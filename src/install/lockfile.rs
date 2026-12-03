@@ -1747,6 +1747,7 @@ impl Lockfile {
         let hoisted = tree::Hoisted {
             late_bound_peer: builder.late_bound_peer,
             places: core::mem::take(&mut builder.places),
+            skipped: cleaned.skipped,
         };
         self.buffers.trees = cleaned.trees;
         self.buffers.hoisted_dependencies = cleaned.dep_ids;
@@ -3659,6 +3660,43 @@ impl Lockfile {
         Ok(core::mem::replace(&mut self.trusted_dependencies, trusted))
     }
 
+    /// For a command that does not parse the project.
+    pub fn read_self_contained_workspaces_from_manifests(
+        &mut self,
+        manifests: &mut crate::package_manager::WorkspacePackageJSONCache,
+    ) -> Result<(), AllocError> {
+        use package::workspace_map::{MissingWorkspace, WorkspaceMap};
+        // What is wrong with a package.json is for an install to report.
+        let log = &mut bun_ast::Log::init();
+        let Some(path) = join_top_level_dir(&[b"package.json"]) else {
+            return Ok(());
+        };
+        let crate::GetJsonResult::Entry(entry) =
+            manifests.get_with_path(log, path.as_bytes(), Default::default())
+        else {
+            return Ok(());
+        };
+        let (source, root) = (entry.source.clone(), entry.root);
+        let mut members = WorkspaceMap::init();
+        let missing = MissingWorkspace::SkipEmptyToo;
+        let _ = members.process_manifest(manifests, log, &root, &source, missing);
+        let bump = bun_alloc::Arena::new();
+        let mut items =
+            (root.get(b"workspaces")).and_then(|it| it.get(b"selfContained")?.as_array());
+        let listed: Vec<_> = core::iter::from_fn(|| items.as_mut()?.next())
+            .filter_map(|item| item.as_string(&bump))
+            .collect();
+        members.mark_self_contained(&listed);
+        let (names, paths) = (self.workspace_paths.keys(), self.workspace_paths.values());
+        for (&name_hash, path) in names.iter().zip(paths) {
+            let member = members.get(path.slice(&self.buffers.string_bytes));
+            if member.is_some_and(|it| it.hoisting_limits) {
+                self.self_contained_workspaces.put(name_hash, ())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_trusted_dependency(
         &self,
         options: &PackageManagerOptions,
@@ -3680,10 +3718,18 @@ impl Lockfile {
         // resolved package's real name, not the dependency alias, so an
         // `npm:`-aliased package can't inherit trust from a default-trusted
         // name.
-        if resolution.tag != ResolutionTag::Npm || !default_trusted_dependencies::has(pkg_name) {
-            return false;
-        }
+        resolution.tag == ResolutionTag::Npm
+            && default_trusted_dependencies::has(pkg_name)
+            && self.has_registry_url(options, pkg_name, resolution)
+    }
 
+    /// For an npm `resolution`.
+    pub(crate) fn has_registry_url(
+        &self,
+        options: &PackageManagerOptions,
+        pkg_name: &[u8],
+        resolution: &Resolution,
+    ) -> bool {
         let buf = self.buffers.string_bytes.as_slice();
         let npm = resolution.npm();
         let url = npm.url.slice(buf);
@@ -3706,7 +3752,7 @@ impl Lockfile {
         let packages = &self.packages;
         let resolutions = packages.items_resolution();
         let dependencies_lists = packages.items_dependencies();
-        for (pkg_resolution, dependencies) in resolutions.iter().zip(dependencies_lists.iter()) {
+        for ((id, pkg_resolution), dependencies) in (0..).zip(resolutions).zip(dependencies_lists) {
             if pkg_resolution.tag != ResolutionTag::Workspace
                 && pkg_resolution.tag != ResolutionTag::Root
             {
@@ -3714,7 +3760,9 @@ impl Lockfile {
             }
             for dep_id in dependencies.begin()..dependencies.end() {
                 let dep = &self.buffers.dependencies[dep_id as usize];
-                if dep.name.slice(buf) != alias {
+                if dep.name.slice(buf) != alias
+                    || crate::borrowed_names::has_taken_by_name(self, id, dep_id)
+                {
                     continue;
                 }
                 let package_id = self.buffers.resolutions[dep_id as usize];

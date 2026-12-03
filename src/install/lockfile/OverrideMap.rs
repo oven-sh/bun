@@ -247,10 +247,27 @@ impl OverrideMap {
         let declared = &lockfile.buffers.dependencies[dependency_id as usize].version;
         self.lookup_selecting(
             lockfile,
-            dependency_id,
+            &|| self.owner_package_id(lockfile, dependency_id),
             name_hash,
             declared,
             Selects::SameRange,
+        )
+    }
+
+    /// Like `lookup_declared`, for a dependency of `owner`. Can run on any thread.
+    pub(crate) fn lookup_in(
+        &self,
+        lockfile: &Lockfile,
+        owner: PackageID,
+        name_hash: PackageNameHash,
+        declared: &dependency::Version,
+    ) -> Option<OverrideRule<'_>> {
+        self.lookup_selecting(
+            lockfile,
+            &|| owner,
+            name_hash,
+            declared,
+            Selects::Overlapping,
         )
     }
 
@@ -264,7 +281,7 @@ impl OverrideMap {
     ) -> Option<OverrideRule<'_>> {
         self.lookup_selecting(
             lockfile,
-            dependency_id,
+            &|| self.owner_package_id(lockfile, dependency_id),
             name_hash,
             declared,
             Selects::Overlapping,
@@ -274,7 +291,7 @@ impl OverrideMap {
     fn lookup_selecting(
         &self,
         lockfile: &Lockfile,
-        dependency_id: DependencyID,
+        owner_id: &dyn Fn() -> PackageID,
         name_hash: PackageNameHash,
         declared: &dependency::Version,
         selects: Selects,
@@ -282,7 +299,7 @@ impl OverrideMap {
         scoped_log!(OverrideMap, "looking up override for {:x}", name_hash);
         if !self.scoped.is_empty() && self.scoped_names.contains(&name_hash) {
             if let Some(rule) =
-                self.scoped_rule_for(lockfile, dependency_id, name_hash, declared, selects)
+                self.scoped_rule_for(lockfile, owner_id, name_hash, declared, selects)
             {
                 return Some(OverrideRule::Scoped(rule));
             }
@@ -303,7 +320,7 @@ impl OverrideMap {
     fn scoped_rule_for<'s>(
         &'s self,
         lockfile: &Lockfile,
-        dependency_id: DependencyID,
+        owner_id: &dyn Fn() -> PackageID,
         name_hash: PackageNameHash,
         declared: &dependency::Version,
         selects: Selects,
@@ -321,7 +338,7 @@ impl OverrideMap {
             let mut tier: u8 = 0;
             if let Some(parent) = &rule.parent {
                 let Some((owner_name_hash, owner_version)) =
-                    *owner.get_or_insert_with(|| self.owner_of(lockfile, dependency_id))
+                    *owner.get_or_insert_with(|| Self::owner_of(lockfile, owner_id()))
                 else {
                     continue;
                 };
@@ -366,11 +383,9 @@ impl OverrideMap {
     }
 
     fn owner_of(
-        &self,
         lockfile: &Lockfile,
-        dependency_id: DependencyID,
+        owner_id: PackageID,
     ) -> Option<(PackageNameHash, Option<SemverVersion>)> {
-        let owner_id = self.owner_package_id(lockfile, dependency_id);
         if owner_id == invalid_package_id {
             return None;
         }

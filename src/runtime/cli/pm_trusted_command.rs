@@ -4,6 +4,7 @@ use bun_alloc::Arena as Bump;
 use bun_collections::{ArrayHashMap, ArrayIdentityContext, StringArrayHashMap};
 use bun_core::strings;
 use bun_core::{Global, Output, Progress};
+use bun_install::borrowed_names::{self, Names, Round};
 use bun_install::lockfile::{
     Lockfile,
     package::PackageColumns as _,
@@ -113,12 +114,31 @@ impl Blocked {
         // look for each package where it resolves from.
         let mut store = Path::from_top_level_dir();
         store.push(b"node_modules/.bun");
-        if linker == NodeLinker::Isolated && bun_sys::exists_z(&store) {
+        if bun_sys::exists_z(&store)
+            && (linker == NodeLinker::Isolated || bun_install::prune::is_isolated_on_disk(pm))
+        {
             return Self::find_in_store(pm);
         }
         // The tree saved in the lockfile also has the dependencies that packages bundle, and no
         // install runs the scripts of those. The install tree leaves them out.
-        bun_install::prune::with_install_tree(pm, Self::find_in_tree)?
+        let without_barriers = bun_install::prune::with_install_tree(pm, Self::find_in_tree)??;
+        if without_barriers.is_empty() {
+            return Ok(without_barriers);
+        }
+        (pm.lockfile)
+            .read_self_contained_workspaces_from_manifests(&mut pm.workspace_package_json_cache)?;
+        if pm.lockfile.self_contained_workspaces.count() == 0 {
+            return Ok(without_barriers);
+        }
+        // bun.lock does not have all that an install puts behind a barrier.
+        let mut blocked = bun_install::prune::with_install_tree(pm, Self::find_in_tree)??;
+        blocked.retain(|it| {
+            without_barriers.iter().any(|other| {
+                other.package_id == it.package_id
+                    && other.scripts_list.cwd.as_bytes() == it.scripts_list.cwd.as_bytes()
+            })
+        });
+        Ok(blocked)
     }
 
     fn find_in_store(pm: &PackageManager) -> crate::Result<Vec<Blocked>> {
@@ -165,11 +185,12 @@ impl Blocked {
         let mut blocked: Vec<Blocked> = Vec::new();
         let mut top_level_dir = Path::from_top_level_dir();
 
+        let contested = borrowed_names::contested_trees(lockfile);
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
         while let Some(node_modules) = tree_iterator.next(None) {
             let mut path = top_level_dir.push_scoped(node_modules.relative_path);
-            if !bun_sys::exists_z(&path) {
+            if !bun_sys::exists_z(&path) || contested.is_set(node_modules.tree_id as usize) {
                 continue;
             }
 
@@ -182,7 +203,9 @@ impl Blocked {
                 }
                 let alias = &lockfile.buffers.dependencies.as_slice()[dep_id as usize].name;
                 let folder = path.push_scoped(alias.slice(buf));
-                if let Some(scripts_list) = Self::scripts_at(pm, dep_id, package_id, &folder)? {
+                if let Some(scripts_list) = Self::scripts_at(pm, dep_id, package_id, &folder)?
+                    && !borrowed_names::is_behind_link_into_store(&folder)
+                {
                     blocked.push(Blocked {
                         dep_id,
                         package_id,
@@ -198,25 +221,33 @@ impl Blocked {
         Ok(blocked)
     }
 
-    fn find_bin_conflicts(pm: &mut PackageManager, blocked: &mut [Blocked]) -> crate::Result<()> {
+    /// Finds the bin conflicts, and returns the round of each.
+    fn look_at_trees(
+        pm: &mut PackageManager,
+        names: &Names,
+        blocked: &mut [Blocked],
+    ) -> crate::Result<Vec<Round>> {
+        let mut rounds = vec![Round::First; blocked.len()];
         if blocked.iter().all(|info| info.tree_id.is_none()) {
-            return Ok(());
+            return Ok(rounds);
         }
         bun_install::prune::with_install_tree(pm, |pm| {
             let direct_packages = bun_install::bin::LinkOrder::direct_packages(&pm.lockfile)?;
-            for info in blocked {
+            for (info, round) in blocked.iter_mut().zip(&mut rounds) {
                 if let Some(tree_id) = info.tree_id
                     && info.action == Action::Run
                 {
+                    *round = names.round(&pm.lockfile, tree_id, info.dep_id);
                     info.scripts_list.bin_conflicts = bun_install::bin::find_bin_conflicts(
                         &pm.lockfile,
                         &direct_packages,
                         tree_id,
                         info.dep_id,
                     );
+                    names.retain_commands(&mut info.scripts_list.bin_conflicts);
                 }
             }
-            Ok(())
+            Ok(rounds)
         })?
     }
 
@@ -435,6 +466,9 @@ impl TrustCommand {
         let linker = load_lockfile.node_linker(&pm.lockfile, pm.options.node_linker);
         update_lockfile_if_needed(pm, &load_lockfile)?;
         let recorded = read_trusted_dependencies(pm);
+        if !dry_run {
+            borrowed_names::release_for_others(&pm.lockfile);
+        }
 
         let mut blocked = Blocked::find_all(pm, linker)?;
         bun_collections::index_sort::sort_slice_by(&mut blocked, |a, b| b.depth.cmp(&a.depth));
@@ -487,7 +521,13 @@ impl TrustCommand {
             return Ok(());
         }
 
-        Blocked::find_bin_conflicts(pm, &mut blocked)?;
+        let running = || blocked.iter().filter(|info| info.action == Action::Run);
+        let trusted: Vec<PackageID> = running().map(|info| info.package_id).collect();
+        let mut names = Names::of_install(pm, &trusted);
+        for info in running() {
+            names.trust_tools(lockfile, info.package_id, info.scripts_list.cwd.as_bytes());
+        }
+        let rounds = Blocked::look_at_trees(pm, &names, &mut blocked)?;
 
         // Opened before any script runs: a script whose trust cannot be recorded must not run.
         let root_package_json_path = pm.root_package_json_path;
@@ -518,12 +558,25 @@ impl TrustCommand {
             pm.scripts_node = Some(scripts_node);
         }
 
-        for same_depth in blocked.chunk_by(|a, b| a.depth == b.depth) {
-            for info in same_depth {
-                if info.action != Action::Run {
-                    continue;
-                }
+        let mut running: Vec<_> = (blocked.iter().zip(rounds))
+            .filter(|(info, _)| info.action == Action::Run)
+            .map(|(info, round)| ((core::cmp::Reverse(info.depth), round), info))
+            .collect();
+        running.sort_by_key(|&(order, _)| order);
+        let names_in_trees = match running.iter().any(|(_, info)| info.tree_id.is_none()) {
+            true => borrowed_names::hold_in_whole_store(pm, names).map(|()| None)?,
+            false => Some(names),
+        };
+        for together in running.chunk_by(|a, b| a.0 == b.0) {
+            if let Some(names) = &names_in_trees {
+                let places: Vec<_> = (together.iter())
+                    .filter_map(|(_, info)| Some((info.tree_id?, info.dep_id)))
+                    .collect();
+                borrowed_names::release()?;
+                borrowed_names::hold_in_install_tree(pm, names, &places)?;
+            }
 
+            for (_, info) in together {
                 while LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
                     >= max_concurrent
                 {
@@ -558,6 +611,7 @@ impl TrustCommand {
                 pm.sleep();
             }
         }
+        borrowed_names::release()?;
 
         if show_progress {
             pm.progress.end();

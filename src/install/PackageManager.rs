@@ -1097,6 +1097,8 @@ impl PackageManager {
     pub(crate) fn sleep_until(&mut self, mut is_done: impl FnMut(&mut Self) -> bool) {
         Output::flush();
         while !is_done(self) {
+            // Before the tick: an earlier one can have taken the wakeup.
+            crate::borrowed_names::exit_after_ctrl_c();
             // No task reads it. It lets `self` escape, because exit handlers write to the manager.
             let ctx = core::ptr::from_mut(self).cast::<c_void>();
             self.event_loop.tick(ctx);

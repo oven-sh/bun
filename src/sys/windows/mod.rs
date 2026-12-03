@@ -2113,12 +2113,12 @@ pub(crate) fn rename_at_w(
             },
         ) {
             bun_sys::Result::Err(_) => {
-                // retry, wtihout FILE_TRAVERSE flag
+                // A running executable and a read-only file do not open for writing.
                 match bun_sys::open_file_at_windows(
                     old_dir_fd,
                     old_path_w,
                     bun_sys::NtCreateFileOptions {
-                        access_mask: win32::SYNCHRONIZE | win32::GENERIC_WRITE | win32::DELETE,
+                        access_mask: win32::SYNCHRONIZE | win32::DELETE,
                         disposition: win32::FILE_OPEN,
                         options: win32::FILE_SYNCHRONOUS_IO_NONALERT
                             | win32::FILE_OPEN_REPARSE_POINT,

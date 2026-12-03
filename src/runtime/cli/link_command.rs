@@ -193,6 +193,7 @@ pub(crate) fn link_global_bins(
         string_buf: lockfile.buffers.string_bytes.as_slice(),
         extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
         seen: None,
+        wants: None,
         is_behind_link: Some(false),
         err: None,
         skipped_due_to_missing_bin: false,

@@ -485,6 +485,7 @@ pub fn do_patch_commit(
         lockfile::LoadResult::Ok(_) => {}
     }
 
+    crate::borrowed_names::release_for_others(&lockfile);
     let target = resolve_target(manager, &lockfile, "bun patch --commit");
     let pkg = target.pkg;
 
@@ -1116,6 +1117,7 @@ fn make_bins_executable(
         target_node_modules_path: Some(&cache_path),
         target_package_name: cache_dir_subpath,
         seen: None,
+        wants: None,
         node_modules_path: &links,
         package_name: cache_dir_subpath,
         global_bin_path: ZStr::EMPTY,

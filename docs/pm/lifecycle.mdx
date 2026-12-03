@@ -53,6 +53,17 @@ A curated list of popular npm packages with lifecycle scripts is allowed by defa
   packages from spoofing trusted package names through local file paths or git repositories.
 </Note>
 
+### What a script finds
+
+While the scripts of dependencies run, a name in `node_modules` leads to one of these:
+
+- The registry's package of that name.
+- A package that your project, a trusted package, or a dependency of a trusted package installs under that name, for example with an `npm:` alias or a git URL. An optional peer dependency does not count.
+
+A command in `node_modules/.bin` has the full name of its package, or belongs to a workspace, a folder, a linked package, a trusted package, or a dependency of a trusted package. A script that runs inside a package that is not trusted does not find the files of that package, what is bundled inside it, or the packages in its scope.
+
+Bun moves everything else to `node_modules/.bun-held`, and puts it back before the scripts of your project and its workspaces run. If a script needs such a package or command, add the package that installs it, or that the script runs inside of, to `trustedDependencies`.
+
 ### Behavior of the `trustedDependencies` field
 
 Defining `trustedDependencies` in `package.json` **replaces** the default list rather than extending it. Exactly one of three modes applies per project:

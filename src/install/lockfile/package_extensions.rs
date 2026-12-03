@@ -380,6 +380,21 @@ impl Lockfile {
         Builder::string_hash(&crate::dedupe::label(self, id))
     }
 
+    pub(crate) fn is_added_by_package_extension(&self, id: PackageID, row: &Dependency) -> bool {
+        let applied = &self.package_extensions.applied;
+        let kind = match row.behavior.is_peer() {
+            true => Kind::Peer,
+            false => Kind::Dependency,
+        };
+        !applied.is_empty()
+            && self.packages.items_resolution()[id as usize].tag == ResolutionTag::Npm
+            && applied.contains(&Applied(
+                self.package_extension_key(id),
+                row.name_hash,
+                kind,
+            ))
+    }
+
     fn package_extension_row(
         &mut self,
         wanted: &Wanted<'_>,

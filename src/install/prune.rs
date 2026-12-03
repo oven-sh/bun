@@ -278,6 +278,9 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
 
     manager.options.enable.set(Enable::FROZEN_LOCKFILE, true);
     manager.summary = exit_unless_lockfile_matches_package_json(manager, "prune")?;
+    if !dry_run {
+        crate::borrowed_names::release_for_others(&manager.lockfile);
+    }
 
     let node_modules = match Dir::open(ROOT_DIR) {
         Ok(node_modules) => node_modules,
@@ -522,6 +525,12 @@ fn detect_layout(manager: &PackageManager, node_modules: &Dir, configured: Layou
         (false, false) if store_has_entries() => Layout::Isolated,
         (false, false) => Layout::Hoisted,
     }
+}
+
+pub fn is_isolated_on_disk(manager: &PackageManager) -> bool {
+    Dir::open(ROOT_DIR).is_ok_and(|node_modules| {
+        detect_layout(manager, &node_modules, Layout::Hoisted) == Layout::Isolated
+    })
 }
 
 fn print_apply_hint() {
@@ -2180,7 +2189,7 @@ fn entry_kind_of(dir: &Dir, alias: &[u8]) -> EntryKind {
     }
 }
 
-fn open_real_subdir(dir: &Dir, name: &[u8]) -> Option<Dir> {
+pub(crate) fn open_real_subdir(dir: &Dir, name: &[u8]) -> Option<Dir> {
     if lstat_kind(dir, name) != EntryKind::Directory {
         return None;
     }
@@ -2188,25 +2197,23 @@ fn open_real_subdir(dir: &Dir, name: &[u8]) -> Option<Dir> {
         .ok()
 }
 
+pub(crate) fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
+    try_lstat_kind(dir, name).unwrap_or(EntryKind::Unknown)
+}
+
 #[cfg(not(windows))]
-fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
-    match sys::lstatat(dir.fd(), &ZBox::from_bytes(name)) {
-        Ok(st) => sys::kind_from_mode(st.st_mode as sys::Mode),
-        Err(_) => EntryKind::Unknown,
-    }
+pub(crate) fn try_lstat_kind(dir: &Dir, name: &[u8]) -> sys::Maybe<EntryKind> {
+    let st = sys::lstatat(dir.fd(), &ZBox::from_bytes(name))?;
+    Ok(sys::kind_from_mode(st.st_mode as sys::Mode))
 }
 
 // `sys::lstatat` fstats the opened reparse point, which reports junctions as directories.
 #[cfg(windows)]
-fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
+pub(crate) fn try_lstat_kind(dir: &Dir, name: &[u8]) -> sys::Maybe<EntryKind> {
     let mut dir_buf = bun_paths::path_buffer_pool::get();
-    let Ok(dir_path) = dir.get_fd_path(&mut dir_buf) else {
-        return EntryKind::Unknown;
-    };
-    match sys::lstat(&bun_paths::Path::join(&[&*dir_path, name])) {
-        Ok(st) => sys::kind_from_mode(st.st_mode as sys::Mode),
-        Err(_) => EntryKind::Unknown,
-    }
+    let mut path = bun_paths::Path::join(&[&*dir.get_fd_path(&mut dir_buf)?, name]);
+    path.make_long_path();
+    Ok(sys::kind_from_mode(sys::lstat(&path)?.st_mode as sys::Mode))
 }
 
 pub(crate) fn entry_kind(dir: &Dir, name: &[u8], kind: EntryKind) -> EntryKind {
@@ -2597,7 +2604,7 @@ fn plan_store_entry_leftovers(store: &Dir, entry: &[u8], plan: &mut Plan) {
     }
 }
 
-fn store_link_target(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
+pub(crate) fn store_link_target(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
     let z = ZBox::from_bytes(name);
     let mut buf = bun_paths::path_buffer_pool::get();
     let len = sys::readlinkat(dir.fd(), &z, buf.as_mut_slice()).ok()?;
@@ -2627,7 +2634,7 @@ pub(crate) fn remove_planted_link(dir: &Dir, path: &ZStr) -> sys::Maybe<()> {
     #[cfg(not(windows))]
     let (stat, remove) = (sys::lstatat(dir, path), || sys::unlinkat(dir, path));
     // `lstatat` reports a junction as a directory. On Windows, every caller passes a `path` that's
-    // relative to the cwd.
+    // absolute or relative to the cwd.
     #[cfg(windows)]
     let (stat, remove) = (sys::lstat(path), || {
         let _ = dir;
@@ -2823,6 +2830,22 @@ pub(crate) fn prune_global_bins(bin_path: &[u8], global_node_modules: &[u8]) {
     }
 }
 
+/// Relative to the parent of `bin`.
+#[cfg(not(windows))]
+pub(crate) fn bin_target(bin: &Dir, command: &[u8]) -> Option<Vec<u8>> {
+    let mut link = bun_paths::path_buffer_pool::get();
+    let len = sys::readlinkat(bin.fd(), &ZBox::from_bytes(command), link.as_mut_slice()).ok()?;
+    link[..len].strip_prefix(b"../").map(<[u8]>::to_vec)
+}
+
+/// Relative to the parent of `bin`, or absolute. See windows-shim/BinLinkingShim.rs.
+#[cfg(windows)]
+pub(crate) fn bin_target(bin: &Dir, command: &[u8]) -> Option<Vec<u8>> {
+    let shim = sys::File::read_from(bin.fd(), &[command, b".bunx"].concat()).ok()?;
+    let len = shim.chunks_exact(2).position(|unit| unit == [b'"', 0])?;
+    Some(strings::to_utf8_alloc_from_le_bytes(&shim[..len * 2]))
+}
+
 #[cfg(not(windows))]
 fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>) -> bool {
     let mut link = bun_paths::path_buffer_pool::get();
@@ -2845,10 +2868,7 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
                 _ => continue,
             }
         } else {
-            if let Ok(len) = sys::readlinkat(bin.fd(), entry.name.as_zstr(), link.as_mut_slice())
-                && (link[..len].strip_prefix(b"../"))
-                    .is_some_and(|path| leads_into_package(parent, path))
-            {
+            if bin_target(bin, name).is_some_and(|path| leads_into_package(parent, &path)) {
                 continue;
             }
         }
@@ -2861,8 +2881,7 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
     removed
 }
 
-// For the `.bunx` layout, see windows-shim/BinLinkingShim.rs. Only Bun writes these files,
-// including in the global folder.
+// Only Bun writes `.bunx` files, including in the global folder.
 #[cfg(windows)]
 fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>) -> bool {
     let mut shims: Vec<Box<[u8]>> = Vec::new();
@@ -2880,13 +2899,9 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
         file_name.clear();
         file_name.extend_from_slice(stem);
         file_name.extend_from_slice(b".bunx");
-        let Ok(shim) = sys::File::read_from(bin.fd(), &file_name) else {
+        let Some(target) = bin_target(bin, stem) else {
             continue;
         };
-        let Some(target_len) = shim.chunks_exact(2).position(|unit| unit == [b'"', 0]) else {
-            continue;
-        };
-        let target = strings::to_utf8_alloc_from_le_bytes(&shim[..target_len * 2]);
         if !is_dangling(parent, &target)
             || (global.is_none() && leads_into_package(parent, &target))
         {

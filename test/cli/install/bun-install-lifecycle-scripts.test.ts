@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import {
   chmodSync,
   closeSync,
+  cpSync,
   createReadStream,
   existsSync,
   constants as fsConstants,
@@ -23,6 +24,7 @@ import {
   bunExe,
   githubTarball,
   isLinux,
+  isRoot,
   isWindows,
   normalizeBunSnapshot,
   readdirSorted,
@@ -33,6 +35,7 @@ import { constants as osConstants, type as osType, tmpdir } from "os";
 import { delimiter, join, parse, sep } from "path";
 import { TestRegistry } from "registry";
 import { pathToFileURL } from "url";
+import { wyhash11 } from "./wyhash11.js";
 
 var verdaccio = new TestRegistry();
 
@@ -2661,39 +2664,49 @@ describe.concurrent("--dry-run and root lifecycle scripts", () => {
 });
 
 // `files` go beside the package.json. The tarball is not sent before `hold` resolves.
-type ScriptPackage = { files?: Record<string, string>; hold?: Promise<unknown>; [field: string]: unknown };
+type ScriptPackage = { files?: Record<string, string>; hold?: PromiseLike<unknown>; [field: string]: unknown };
 
-// A project whose registry serves `packages`, each as version 1.0.0.
-async function setupScriptPackages(linker: "hoisted" | "isolated", packages: Record<string, ScriptPackage>) {
-  const served = new Map<string, { manifest: object; tgz: Uint8Array; hold?: Promise<unknown> }>();
-  for (const [name, { files, hold, ...fields }] of Object.entries(packages)) {
-    const manifest = { name, version: "1.0.0", hasInstallScript: "scripts" in fields, ...fields };
+// A registry that has `packages`. The key is `name@version`, or a name for version 1.0.0.
+async function serveScriptPackages(packages: Record<string, ScriptPackage>) {
+  const served = new Map<string, { manifest: { version: string }; tgz: Uint8Array; hold?: PromiseLike<unknown> }>();
+  for (const [key, { files, hold, ...fields }] of Object.entries(packages)) {
+    const [name, version = "1.0.0"] = key.split(/(?<!^)@/);
+    const manifest = { name, version, hasInstallScript: "scripts" in fields, ...fields };
     const entries: Record<string, string> = { "package/package.json": JSON.stringify(manifest) };
     for (const [path, contents] of Object.entries(files ?? {})) entries[`package/${path}`] = contents;
-    served.set(name, { manifest, hold, tgz: await new Bun.Archive(entries, { compress: "gzip" }).bytes() });
+    served.set(key, { manifest, hold, tgz: await new Bun.Archive(entries, { compress: "gzip" }).bytes() });
   }
-  const ctx = await setupTest();
   const server = Bun.serve({
     port: 0,
     async fetch(request) {
       const { origin, pathname } = new URL(request.url);
-      const pkg = served.get(pathname.slice(1).replace(/-1\.0\.0\.tgz$/, ""));
+      const name = decodeURIComponent(pathname.slice(1)).replace(/-1\.0\.0\.tgz$/, "");
+      const pkg = served.get(name);
       if (!pkg) return new Response("not found", { status: 404 });
       if (pathname.endsWith(".tgz")) {
         await pkg.hold;
         return new Response(pkg.tgz);
       }
-      return Response.json({
-        ...pkg.manifest,
-        "dist-tags": { latest: "1.0.0" },
-        versions: { "1.0.0": { ...pkg.manifest, dist: { tarball: `${origin}${pathname}-1.0.0.tgz` } } },
-      });
+      const versions = [...served]
+        .filter(([key]) => key === name || key.startsWith(`${name}@`))
+        .map(([key, { manifest }]) => [
+          manifest.version,
+          { ...manifest, dist: { tarball: `${origin}/${key}-1.0.0.tgz` } },
+        ]);
+      return Response.json({ name, "dist-tags": { latest: "1.0.0" }, versions: Object.fromEntries(versions) });
     },
   });
-  await writeFile(join(ctx.packageDir, "bunfig.toml"), `[install]\nregistry = "${server.url}"\nlinker = "${linker}"\n`);
+  return { registry: server.url.href, [Symbol.dispose]: () => void server.stop(true) };
+}
+
+// A project with that registry.
+async function setupScriptPackages(linker: "hoisted" | "isolated", packages: Record<string, ScriptPackage>) {
+  const ctx = await setupTest();
+  const { registry, ...server } = await serveScriptPackages(packages);
+  await writeFile(join(ctx.packageDir, "bunfig.toml"), `[install]\nregistry = "${registry}"\nlinker = "${linker}"\n`);
   return {
     ...ctx,
-    registry: server.url.href,
+    registry,
     installed: (...path: string[]) => join(ctx.packageDir, "node_modules", ...path),
     async bun(...args: string[]) {
       await using proc = spawn({
@@ -2708,7 +2721,7 @@ async function setupScriptPackages(linker: "hoisted" | "isolated", packages: Rec
       return { out, err, exitCode };
     },
     [Symbol.dispose]() {
-      server.stop(true);
+      server[Symbol.dispose]();
       ctx[Symbol.dispose]();
     },
   };
@@ -2952,6 +2965,3115 @@ describe.concurrent.each(["hoisted", "isolated"] as const)(
     });
   },
 );
+
+describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a dependency finds (%s)", linker => {
+  const hoisted = linker === "hoisted";
+  const cli = "#!/usr/bin/env bun\n";
+  const optionalPeers = (...names: string[]) => ({
+    peerDependencies: Object.fromEntries(names.map(name => [name, "*"])),
+    peerDependenciesMeta: Object.fromEntries(names.map(name => [name, { optional: true }])),
+  });
+  /** Adds a line to $FOUND: the package behind each name, the commands in PATH, and the files above the package. */
+  const looksFor = ({ packages = [] as string[], commands = [] as string[], files = [] as string[] }, then = "") => ({
+    scripts: { postinstall: "bun --no-install look.js" },
+    files: {
+      "look.js": `
+        const fs = require("fs"), path = require("path"), found = {};
+        for (const name of ${JSON.stringify(packages)}) try { found[name] = require(name); } catch {}
+        for (const name of ${JSON.stringify(commands)}) if (Bun.which(name)) found[name] = "command";
+        for (const name of ${JSON.stringify(files)})
+          for (let dir = process.cwd(); dir.includes("node_modules"); dir = path.dirname(dir))
+            if (fs.existsSync(path.join(dir, name))) found[name] = "file";
+        fs.appendFileSync(process.env.FOUND, JSON.stringify(found) + "\\n");
+        ${then}`,
+    },
+  });
+  const exports = (value: string) => `module.exports = ${JSON.stringify(value)};`;
+  const plain = (...names: string[]) =>
+    Object.fromEntries(names.map(name => [name, { files: { "index.js": exports(name) } }]));
+
+  const command = (...names: string[]) => ({
+    bin: Object.fromEntries(names.map(name => [name, "cli.js"])),
+    files: { "cli.js": cli },
+  });
+  const loads = (name: string) => `try { module.exports = require("${name}"); } catch { module.exports = "alone"; }`;
+  /** For a script. It gives up if the test has. */
+  const waitFor = (path: string, ms = 60_000) =>
+    `for (const end = Date.now() + ${ms}; Date.now() < end && !require("fs").existsSync(process.env.INIT_CWD + "/${path}"); ) Bun.sleepSync(1);`;
+  const waitForCommand = (name: string) =>
+    `for (const end = Date.now() + 200; Date.now() < end && !Bun.which("${name}"); ) Bun.sleepSync(1);`;
+  const touch = (path: string) => `require("fs").writeFileSync(process.env.INIT_CWD + "/${path}", "");`;
+  const runs = (code: string) => ({ scripts: { postinstall: "bun --no-install run.js" }, files: { "run.js": code } });
+
+  function commit(cwd: string) {
+    const config = ["commit.gpgsign=false", "user.name=Test", "user.email=test@example.com"].flatMap(c => ["-c", c]);
+    for (const git of ["init --quiet", "add .", "commit --quiet -m init"]) {
+      expect(Bun.spawnSync({ cmd: ["git", ...config, ...git.split(" ")], cwd, env: baseEnv }).exitCode).toBe(0);
+    }
+    return `git+${pathToFileURL(cwd).href}`;
+  }
+  /** `fork` has the package `peer`. */
+  function repositories() {
+    const files = (name: string) => ({ "package.json": JSON.stringify({ name }), "index.js": exports(name) });
+    const dir = tempDir("lifecycle-override", { peer: files("peer"), other: files("other") });
+    const [fork, other] = ["peer", "other"].map(name => commit(join(String(dir), name)));
+    return { fork, other, [Symbol.dispose]: () => dir[Symbol.dispose]() };
+  }
+  /** The hoisted linker puts `peer` in the folder of `owner`, which has it as a peer. */
+  const peerInside = (owner: string, peer: string) => ({
+    host: { dependencies: { [owner]: "1.0.0", mid: "1.0.0", peer: "npm:other@1.0.0" } },
+    mid: { dependencies: { [owner]: "1.0.0", peer } },
+  });
+
+  async function setup(packages: Record<string, ScriptPackage>, manifest: Record<string, unknown> = {}) {
+    const ctx = await setupScriptPackages(linker, { ...plain("other"), "other@2.0.0": {}, ...packages });
+    ctx.env.FOUND = join(ctx.packageDir, "found.txt");
+    const save = (edit: object) =>
+      writeFile(
+        ctx.packageJson,
+        JSON.stringify({
+          name: "foo",
+          dependencies: { host: "1.0.0" },
+          trustedDependencies: ["addon"],
+          ...manifest,
+          ...edit,
+        }),
+      );
+    await save({});
+    await write(join(ctx.packageDir, "taken", "package.json"), `{ "name": "taken" }`);
+    return Object.assign(ctx, {
+      save,
+      found() {
+        const lines = existsSync(ctx.env.FOUND) ? readFileSync(ctx.env.FOUND, "utf8").trim().split("\n") : [];
+        rmSync(ctx.env.FOUND, { force: true });
+        return lines.map(line => JSON.parse(line));
+      },
+      layout: () =>
+        [...new Bun.Glob("node_modules/**").scanSync({ cwd: ctx.packageDir, dot: true, onlyFiles: false })].sort(),
+      /** Resolves when `path` exists, or after `ms` if it must not exist yet. */
+      async until(path: string, ms: number) {
+        for (const end = Date.now() + ms; Date.now() < end && !existsSync(join(ctx.packageDir, path));)
+          await Bun.sleep(1);
+      },
+      target: (command: string) =>
+        isWindows
+          ? readFileSync(ctx.installed(".bin", `${command}.bunx`), "utf16le")
+              .split('"')[0]
+              .replaceAll(sep, "/")
+          : readlinkSync(ctx.installed(".bin", command)).slice("../".length),
+      async editLockfile(...edits: [string | RegExp, string][]) {
+        const path = join(ctx.packageDir, "bun.lock");
+        let text = readFileSync(path, "utf8");
+        for (const [from, to] of edits) {
+          expect(text).toMatch(from);
+          text = text.split(from).join(to);
+        }
+        await write(path, text);
+      },
+      async ok(...args: string[]) {
+        const { err, exitCode } = await ctx.bun(...args);
+        expect(err).not.toContain("error:");
+        expect(exitCode).toBe(0);
+      },
+    });
+  }
+  type Ctx = Awaited<ReturnType<typeof setup>>;
+
+  const ways: Record<string, (ctx: Ctx) => Promise<unknown>> = {
+    "bun install": ctx => ctx.ok("install"),
+    "from bun.lock": async ctx => (await ctx.ok("install", "--lockfile-only"), ctx.ok("install", "--frozen-lockfile")),
+    "--force": async ctx => (await ctx.ok("install", "--ignore-scripts"), ctx.ok("install", "--force")),
+    "trusted later": async ctx => {
+      await ctx.save({ trustedDependencies: [] });
+      await ctx.ok("install");
+      await ctx.save({});
+      await ctx.ok("install");
+    },
+    "bun pm trust": async ctx => {
+      await ctx.save({ trustedDependencies: ["listed"] });
+      await ctx.ok("install");
+      await ctx.ok("pm", "trust", "addon");
+    },
+  };
+
+  /**
+   * The isolated linker does not wait for packages that are `undeclared`, so they are compared only with the hoisted
+   * one. Also checks that `node_modules` ends up like after an install without scripts.
+   */
+  async function expectFound(ctx: Ctx, way: string, declared: object, undeclared: object = {}) {
+    await ways[way](ctx);
+    const found = ctx.found();
+    if (!hoisted) for (const name in undeclared) delete found[0]?.[name];
+    expect(found).toEqual([{ ...declared, ...(hoisted ? undeclared : {}) }]);
+    const layout = ctx.layout();
+    await rm(ctx.installed(), { recursive: true });
+    await ctx.ok("install", "--ignore-scripts");
+    expect(layout).toEqual(ctx.layout());
+  }
+
+  test.each(Object.keys(ways))("packages: %s", async way => {
+    using tarballs = await serveScriptPackages(plain("tarball", "own-tarball", "peer-tarball"));
+    const host = {
+      addon: "1.0.0",
+      same: "npm:same@1.0.0",
+      undeclared: "npm:other@1.0.0",
+      "@scope/undeclared": "npm:other@1.0.0",
+      "optional-peer": "npm:other@1.0.0",
+      peer: "npm:other@1.0.0",
+      optional: "npm:other@1.0.0",
+      tag: "npm:other@latest",
+      itself: "npm:host@1.0.0",
+      tarball: `${tarballs.registry}tarball-1.0.0.tgz`,
+      "peer-of-dep": "npm:other@1.0.0",
+      repeated: "npm:other@1.0.0",
+      overridden: "1.0.0",
+    };
+    const project = {
+      "of-project": "npm:other@1.0.0",
+      repeated: "npm:other@1.0.0",
+      "own-tarball": `${tarballs.registry}own-tarball-1.0.0.tgz`,
+      "of-catalog": "catalog:",
+    };
+    const addon = { dep: "1.0.0", "of-addon": "npm:other@1.0.0" };
+    const { peerDependencies, peerDependenciesMeta } = optionalPeers("optional-peer", "tag", "itself", "tarball");
+    using ctx = await setup(
+      {
+        ...plain("same", "peer", "overridden"),
+        optional: { os: ["!" + process.platform] },
+        host: { dependencies: host, files: { "index.js": exports("host") } },
+        addon: {
+          dependencies: addon,
+          optionalDependencies: { optional: "1.0.0" },
+          peerDependencies: {
+            ...peerDependencies,
+            peer: "*",
+            "peer-tarball": `${tarballs.registry}peer-tarball-1.0.0.tgz`,
+          },
+          peerDependenciesMeta,
+          ...looksFor({
+            packages: [...Object.keys({ ...host, ...project, ...addon }), "peer-tarball", "of-dep"].filter(
+              name => name !== "addon",
+            ),
+          }),
+        },
+        dep: {
+          ...optionalPeers("peer-of-dep"),
+          dependencies: { "of-dep": "npm:other@1.0.0" },
+          files: { "index.js": loads("peer-of-dep") },
+        },
+      },
+      {
+        dependencies: { host: "1.0.0", ...project },
+        overrides: { overridden: "npm:other@1.0.0" },
+        workspaces: { packages: [], catalog: { "of-catalog": "npm:other@1.0.0" } },
+      },
+    );
+    await expectFound(
+      ctx,
+      way,
+      { dep: "alone", "of-addon": "other", "peer-tarball": "peer-tarball" },
+      {
+        same: "same",
+        repeated: "other",
+        overridden: "other",
+        "of-project": "other",
+        "own-tarball": "own-tarball",
+        "of-catalog": "other",
+        "of-dep": "other",
+      },
+    );
+  });
+
+  test.each(Object.keys(ways))("commands: %s", async way => {
+    using ctx = await setup(
+      {
+        host: { dependencies: { addon: "1.0.0" }, ...command("host", "of-host", "of-both") },
+        "@scope/scoped": command("scoped"),
+        folder: { directories: { bin: "bin" }, files: { "bin/in-folder": cli } },
+        listed: { dependencies: { z: "1.0.0" }, ...command("of-listed") },
+        z: { dependencies: { a: "1.0.0" }, ...command("of-two") },
+        a: command("of-two"),
+        addon: {
+          dependencies: { dep: "1.0.0" },
+          ...looksFor({ commands: ["host", "of-host", "scoped", "in-folder", "of-listed", "of-dep", "of-both"] }),
+        },
+        dep: { dependencies: { inner: "1.0.0" }, ...command("of-dep") },
+        inner: command("of-both"),
+      },
+      {
+        dependencies: { host: "1.0.0", "@scope/scoped": "1.0.0", folder: "1.0.0", listed: "1.0.0" },
+        trustedDependencies: ["addon", "listed"],
+      },
+    );
+    await expectFound(
+      ctx,
+      way,
+      { "of-dep": "command" },
+      { host: "command", "of-listed": "command", "of-both": "command" },
+    );
+    await rm(ctx.installed(), { recursive: true });
+    await ways[way](ctx);
+    expect(ctx.target("of-both")).toBe("host/cli.js");
+    if (hoisted) expect(ctx.target("of-two")).toBe("a/cli.js");
+  });
+
+  // The project has something else under the name `addon`, so the hoisted linker nests the package.
+  test.each(Object.keys(ways))("inside another package: %s", async way => {
+    const deps = { dep: "1.0.0", "@scope/dep": "1.0.0" };
+    using ctx = await setup(
+      {
+        ...plain("bundled", "@scope/dep"),
+        host: {
+          dependencies: { addon: "1.0.0", ...deps, bundled: "1.0.0", folder: "file:folder" },
+          bundleDependencies: ["bundled"],
+          files: {
+            ".hostrc": "",
+            "folder/package.json": `{ "name": "folder" }`,
+            "folder/index.js": exports("host"),
+            "node_modules/.innerrc": "",
+            "node_modules/.bin/shipped.exe": cli,
+            "node_modules/file.js": exports("host"),
+            "node_modules/shipped/index.js": exports("host"),
+            "node_modules/@scope/shipped/index.js": exports("host"),
+            "node_modules/bundled/package.json": `{ "name": "bundled", "version": "1.0.0" }`,
+            "node_modules/bundled/index.js": exports("host"),
+          },
+        },
+        addon: {
+          dependencies: deps,
+          ...looksFor({
+            packages: ["dep", "@scope/dep", "folder", "file", "shipped", "@scope/shipped", "bundled"],
+            commands: ["of-dep"],
+            files: [".hostrc", ".innerrc", ".bin/shipped.exe"],
+          }),
+        },
+        dep: { bin: { "of-dep": "cli.js" }, files: { "index.js": exports("dep"), "cli.js": cli } },
+      },
+      { dependencies: { host: "1.0.0", addon: "file:taken", dep: "file:taken", "@scope/dep": "file:taken" } },
+    );
+    await expectFound(ctx, way, { dep: "dep", "@scope/dep": "@scope/dep", "of-dep": "command" });
+    expect(
+      (await ctx.bun("-p", `require.resolve("bundled", { paths: [require.resolve("host/.hostrc")] })`)).out,
+    ).toContain(join("host", "node_modules", "bundled"));
+  });
+
+  test("a nested dependency is not the copy in the tarball", async () => {
+    using ctx = await setup(
+      {
+        ...plain("dep"),
+        host: {
+          dependencies: { addon: "1.0.0", dep: "1.0.0" },
+          files: {
+            "node_modules/addon/.extra": "",
+            "node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`,
+            "node_modules/dep/index.js": exports("host"),
+            "node_modules/dep/extra.js": exports("host"),
+          },
+        },
+        addon: { dependencies: { dep: "1.0.0" }, ...looksFor({ packages: ["dep", "dep/extra"], files: [".extra"] }) },
+      },
+      { dependencies: { host: "1.0.0", addon: "file:taken", dep: "file:taken" } },
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{ dep: "dep" }]);
+  });
+
+  test.each(["bun install", "bun pm trust"])("inside the package that fills its peer: %s", async way => {
+    using ctx = await setup(
+      {
+        real: { files: { "cli.js": cli } },
+        host: { dependencies: { peer: "npm:inner@1.0.0" }, bin: { command: "cli.js" }, files: { "cli.js": cli } },
+        inner: { dependencies: { addon: "1.0.0", real: "1.0.0" }, bin: { command: "node_modules/real/cli.js" } },
+        addon: { ...optionalPeers("peer"), ...looksFor({ commands: ["command"] }) },
+      },
+      { dependencies: { host: "1.0.0", addon: "file:taken", real: "file:taken" } },
+    );
+    await ways[way](ctx);
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  type Row = {
+    title: string;
+    packages: (tarball: (name: string) => string) => Record<string, ScriptPackage>;
+    manifest?: object | ((tarball: (name: string) => string) => object);
+    files?: Record<string, string | object>;
+    way?: string;
+    found: object;
+  };
+  const host = { dependencies: { peer: "npm:other@1.0.0" }, files: { "index.js": loads("peer") } };
+  const optionalPeer = (version: string) => ({ ...optionalPeers("peer"), peerDependencies: { peer: version } });
+  const platform = { os: [process.platform], cpu: [process.arch], files: { "cli.js": cli } };
+  const inner = { dependencies: { addon: "1.0.0", real: "1.0.0" }, bin: { peer: "node_modules/real/cli.js" } };
+  const nested = { host: "1.0.0", addon: "file:taken", real: "file:taken" };
+  const inScope = ["peer", "dep", "member", "unknown"];
+  const rows: Row[] = [
+    {
+      title: "a workspace in trustedDependencies",
+      packages: () => ({ host, addon: looksFor({ packages: ["peer"] }) }),
+      manifest: { dependencies: { addon: "1.0.0" }, workspaces: ["listed"], trustedDependencies: ["addon", "listed"] },
+      files: { "listed/package.json": { name: "listed", dependencies: { host: "1.0.0" } } },
+      found: {},
+    },
+    {
+      title: "a workspace that is its peer",
+      packages: () => ({ host, addon: { peerDependencies: { member: "*" }, ...looksFor({ packages: ["peer"] }) } }),
+      manifest: { dependencies: { addon: "1.0.0", member: "workspace:*" }, workspaces: ["member"] },
+      files: { "member/package.json": { name: "member", version: "1.0.0", dependencies: { host: "1.0.0" } } },
+      found: {},
+    },
+    {
+      title: "a workspace in the devDependencies of a folder",
+      packages: () => ({ host }),
+      manifest: { dependencies: { addon: "file:./addon" }, workspaces: ["member"] },
+      files: {
+        "member/package.json": { name: "member", version: "1.0.0", dependencies: { host: "1.0.0" } },
+        "addon/package.json": { name: "addon", scripts: looksFor({}).scripts, devDependencies: { member: "*" } },
+        "addon/look.js": looksFor({ packages: ["peer"] }).files["look.js"],
+      },
+      found: {},
+    },
+    ...(["dependencies", "optionalDependencies", "devDependencies"] as const).map(group => ({
+      title: `the ${group} of a workspace that it depends on`,
+      packages: () => ({ host, addon: { dependencies: { member: "*" }, ...looksFor({ packages: ["peer"] }) } }),
+      manifest: { dependencies: { addon: "1.0.0" }, workspaces: ["member"] },
+      files: { "member/package.json": { name: "member", version: "1.0.0", [group]: { host: "1.0.0" } } },
+      found: group === "devDependencies" ? {} : { peer: "other" },
+    })),
+    {
+      title: "an alias on a tag, with an override for the name of the alias",
+      packages: () => ({
+        host: { dependencies: { peer: "npm:other@latest" } },
+        addon: { ...optionalPeers("peer"), ...looksFor({ packages: ["peer"] }) },
+      }),
+      manifest: tarball => ({ dependencies: { host: "1.0.0", addon: "1.0.0" }, overrides: { peer: tarball("one") } }),
+      found: {},
+    },
+    {
+      title: "a command with a long key",
+      packages: () => ({
+        a: command("host"),
+        host: { bin: { host: "cli.js", [Buffer.alloc(5000, "a") + ":of-host"]: "cli.js" }, files: { "cli.js": cli } },
+        addon: looksFor({ commands: ["host", "of-host"] }),
+      }),
+      manifest: { dependencies: { a: "1.0.0", host: "1.0.0", addon: "1.0.0" } },
+      found: { host: "command" },
+    },
+    {
+      title: "the peer of a workspace that it depends on",
+      packages: () => ({ host, addon: { dependencies: { member: "*" }, ...looksFor({ packages: ["peer"] }) } }),
+      manifest: { dependencies: { addon: "1.0.0" }, workspaces: ["member"] },
+      files: { "member/package.json": { name: "member", version: "1.0.0", peerDependencies: { host: "1.0.0" } } },
+      found: { peer: "other" },
+    },
+    {
+      title: "its dependency, which follows an alias in a catalog",
+      packages: () => ({
+        host: { dependencies: { undeclared: "npm:other@1.0.0" } },
+        addon: { dependencies: { peer: "^1" }, ...looksFor({ packages: ["peer", "undeclared"] }) },
+      }),
+      manifest: {
+        dependencies: { host: "1.0.0", addon: "1.0.0" },
+        workspaces: { packages: [], catalog: { peer: "npm:other@1.0.0" } },
+      },
+      found: { peer: "other" },
+    },
+    ...(hoisted ? ["bun install", "bun pm trust"] : []).flatMap(way =>
+      [{}, { dependencies: { other: "1.0.0" } }, { optionalDependencies: { skipped: "1.0.0" } }].map(fields => ({
+        title: `what a bundle has at its place (${way}, ${JSON.stringify(fields)})`,
+        packages: () => ({
+          host: {
+            dependencies: { addon: "1.0.0", real: "1.0.0", z: "1.0.0" },
+            bundleDependencies: ["z"],
+            files: {
+              "node_modules/addon/.addonrc": "",
+              "node_modules/addon/node_modules/peer/index.js": exports("host"),
+              [`node_modules/addon/node_modules/.bin/of-host${isWindows ? ".cmd" : ""}`]: "",
+              "node_modules/addon/node_modules/other/node_modules/inner/index.js": exports("host"),
+              "node_modules/real/node_modules/peer/index.js": exports("host"),
+            },
+          },
+          z: {},
+          skipped: { os: ["!" + process.platform] },
+          other: { files: { "index.js": loads("inner") } },
+          real: { files: { "index.js": loads("peer") } },
+          addon: {
+            ...fields,
+            ...looksFor({
+              packages: ["peer", "real", ...("dependencies" in fields ? ["other"] : [])],
+              files: [".addonrc", `node_modules/.bin/of-host${isWindows ? ".cmd" : ""}`],
+            }),
+          },
+        }),
+        manifest: { dependencies: { ...nested, other: "2.0.0", skipped: "file:taken" } },
+        found: { real: "alone", ...("dependencies" in fields && { other: "alone" }) },
+        way,
+      })),
+    ),
+    {
+      title: "what the bundle of a trusted package has at its place",
+      packages: () => ({
+        listed: {
+          dependencies: { addon: "1.0.0", other: "1.0.0" },
+          bundleDependencies: ["other"],
+          files: { "node_modules/addon/node_modules/peer/index.js": exports("listed") },
+        },
+        real: {},
+        addon: { dependencies: { real: "1.0.0" }, ...looksFor({ packages: ["peer"] }) },
+      }),
+      manifest: {
+        dependencies: { listed: "1.0.0", addon: "file:taken", real: "file:taken" },
+        trustedDependencies: ["addon", "listed"],
+      },
+      found: hoisted ? { peer: "listed" } : {},
+      way: "bun install",
+    },
+    {
+      title: "its own bundle, inside another package",
+      packages: () => ({
+        host: { dependencies: { addon: "1.0.0" } },
+        addon: {
+          dependencies: { other: "1.0.0" },
+          bundleDependencies: ["other"],
+          scripts: looksFor({}).scripts,
+          files: { ...looksFor({ packages: ["other"] }).files, "node_modules/other/index.js": exports("bundled") },
+        },
+      }),
+      manifest: { dependencies: { host: "1.0.0", addon: "file:taken" } },
+      found: { other: "bundled" },
+    },
+    {
+      title: "its own bundle, in a project that publishes one",
+      packages: () => ({
+        addon: {
+          dependencies: { other: "1.0.0" },
+          bundleDependencies: ["other"],
+          scripts: looksFor({}).scripts,
+          files: { ...looksFor({ packages: ["other"] }).files, "node_modules/other/index.js": exports("bundled") },
+        },
+      }),
+      manifest: { dependencies: { addon: "1.0.0" }, bundleDependencies: ["taken"] },
+      found: { other: "bundled" },
+    },
+    {
+      title: "the files of the package above it, inside a package with a bundle",
+      packages: () => ({
+        host: { dependencies: { real: "1.0.0", other: "1.0.0" }, bundleDependencies: ["other"] },
+        real: { dependencies: { addon: "1.0.0" }, files: { ".realrc": "" } },
+        addon: looksFor({ files: [".realrc"] }),
+      }),
+      manifest: { dependencies: nested },
+      found: {},
+    },
+    ...[
+      { title: "a workspace", real: "npm:member@*", manifest: { workspaces: ["member"] } },
+      { title: "a folder", real: "*", manifest: { overrides: { "host>real": "file:./member" } } },
+    ].map(({ title, real, manifest }) => ({
+      title: `what a bundle has at the place of ${title} that depends on it`,
+      packages: () => ({
+        host: {
+          dependencies: { real, other: "1.0.0" },
+          bundleDependencies: ["other"],
+          files: { "node_modules/real/node_modules/peer/index.js": exports("host") },
+        },
+        addon: looksFor({ packages: ["peer"] }),
+      }),
+      manifest: { dependencies: nested, ...manifest },
+      files: { "member/package.json": { name: "member", version: "1.0.0", dependencies: { addon: "1.0.0" } } },
+      found: {},
+      way: "bun install",
+    })),
+    {
+      title: "what a tarball has at its place, with a bundle that is not found",
+      packages: () => ({
+        host: {
+          dependencies: { addon: "1.0.0" },
+          optionalDependencies: { missing: "1.0.0" },
+          bundleDependencies: ["missing"],
+          files: { "node_modules/addon/node_modules/peer/index.js": exports("host") },
+        },
+        addon: looksFor({ packages: ["peer"] }),
+      }),
+      manifest: { dependencies: { host: "1.0.0", addon: "file:taken" } },
+      found: {},
+      way: "bun pm trust",
+    },
+    {
+      title: "a peer in its own folder",
+      packages: tarball => ({
+        ...peerInside("addon", tarball("namesake")),
+        addon: { peerDependencies: { peer: "^2" }, ...looksFor({ packages: ["peer"] }) },
+      }),
+      manifest: { dependencies: { host: "1.0.0" } },
+      found: {},
+    },
+    {
+      title: "a peer in the folder of its dependency",
+      packages: tarball => ({
+        ...peerInside("real", tarball("namesake")),
+        real: { peerDependencies: { peer: "^2" }, files: { "index.js": loads("peer") } },
+        addon: { dependencies: { real: "1.0.0" }, ...looksFor({ packages: ["real"] }) },
+      }),
+      found: { real: "alone" },
+    },
+    {
+      title: "an optional folder of two workspaces",
+      packages: () => ({ addon: { ...optionalPeers("peer"), ...looksFor({ packages: ["peer"] }) } }),
+      manifest: { dependencies: { addon: "file:taken" }, workspaces: ["a", "b"] },
+      files: {
+        "a/package.json": {
+          name: "a",
+          dependencies: { addon: "1.0.0" },
+          optionalDependencies: { peer: "file:../fork" },
+        },
+        "b/package.json": { name: "b", optionalDependencies: { peer: "../fork" } },
+        "fork/package.json": { name: "peer" },
+        "fork/index.js": exports("fork"),
+      },
+      found: { peer: "fork" },
+    },
+    {
+      title: "the command of a workspace and of a folder",
+      packages: () => ({ host, addon: looksFor({ commands: ["of-member", "of-folder"] }) }),
+      manifest: {
+        dependencies: { host: "1.0.0", addon: "1.0.0", member: "workspace:*", folder: "file:./folder" },
+        workspaces: ["member"],
+      },
+      files: {
+        "member/package.json": { name: "member", version: "1.0.0", bin: { "of-member": "cli.js" } },
+        "member/cli.js": cli,
+        "folder/package.json": { name: "folder", bin: { "of-folder": "cli.js" } },
+        "folder/cli.js": cli,
+      },
+      found: { "of-member": "command", "of-folder": "command" },
+    },
+    {
+      title: "the devDependencies of a registry package",
+      packages: () => ({ host, addon: { devDependencies: { host: "1.0.0" }, ...looksFor({ packages: ["peer"] }) } }),
+      found: {},
+    },
+    {
+      title: "what a package that it does not declare has in its own folder",
+      packages: () => ({ host, addon: looksFor({ packages: ["host"] }) }),
+      manifest: { dependencies: { host: "1.0.0", addon: "1.0.0", peer: "file:taken" } },
+      found: { host: "other" },
+    },
+    {
+      title: "an optional dependency on the tarball that another package depends on",
+      packages: tarball => ({
+        host: { dependencies: { peer: tarball("one") } },
+        addon: { optionalDependencies: { peer: tarball("one") }, ...looksFor({ packages: ["peer"] }) },
+      }),
+      found: { peer: "one" },
+    },
+    {
+      title: "a dependency on a tarball, with an override of that name",
+      packages: tarball => ({
+        ...plain("peer"),
+        host: {},
+        addon: { dependencies: { peer: tarball("one") }, ...looksFor({ packages: ["peer"] }) },
+      }),
+      manifest: { overrides: { peer: "1.0.0" } },
+      found: { peer: "one" },
+    },
+    {
+      title: "two optional dependencies with an override to a folder",
+      packages: () => ({
+        ...plain("peer"),
+        host: { optionalDependencies: { peer: "1.0.0" } },
+        addon: { optionalDependencies: { peer: "1.0.0" }, ...looksFor({ packages: ["peer"] }) },
+      }),
+      manifest: { overrides: { peer: "file:./fork" } },
+      files: { "fork/package.json": { name: "peer" }, "fork/index.js": exports("fork") },
+      found: { peer: "fork" },
+    },
+    {
+      title: "its optional folder, with the path of a folder in another package",
+      packages: () => ({
+        a: { dependencies: { peer: "file:./folder" }, files: { "folder/package.json": `{ "name": "peer" }` } },
+        addon: {
+          optionalDependencies: { peer: "file:./folder" },
+          scripts: looksFor({}).scripts,
+          files: {
+            ...looksFor({ packages: ["peer"] }).files,
+            "folder/package.json": `{ "name": "peer" }`,
+            "folder/index.js": exports("own"),
+          },
+        },
+      }),
+      manifest: { dependencies: { a: "1.0.0", addon: "1.0.0" } },
+      found: { peer: "own" },
+    },
+    {
+      title: "its tarball, which another package writes in another way",
+      packages: tarball => ({
+        host: { dependencies: { peer: ` ${tarball("one")}` } },
+        addon: { dependencies: { peer: tarball("one") }, ...looksFor({ packages: ["peer"] }) },
+      }),
+      found: { peer: "one" },
+    },
+    {
+      title: "a peer with an override to a tarball, filled by another tarball",
+      packages: tarball => ({
+        host: { dependencies: { addon: "1.0.0", peer: tarball("two") } },
+        addon: { ...optionalPeers("peer"), ...looksFor({ packages: ["peer"] }) },
+      }),
+      manifest: tarball => ({
+        dependencies: { host: "1.0.0", addon: "file:taken", peer: tarball("one") },
+        overrides: { peer: "$peer" },
+      }),
+      found: { peer: "one" },
+    },
+    {
+      title: "a peer on a tarball, filled by another tarball",
+      packages: tarball => ({
+        host: { dependencies: { addon: "1.0.0", peer: tarball("two") } },
+        addon: { ...optionalPeer(tarball("one")), ...looksFor({ packages: ["peer"] }) },
+      }),
+      found: {},
+    },
+    {
+      title: "a peer on a tarball, filled by an alias",
+      packages: tarball => ({
+        host: { dependencies: { addon: "1.0.0", peer: "npm:other@1.0.0" } },
+        addon: { ...optionalPeer(tarball("one")), ...looksFor({ packages: ["peer"] }) },
+      }),
+      found: {},
+    },
+    {
+      title: "a peer on a folder, filled by the folder with that path in another package",
+      packages: () => ({
+        host: {
+          dependencies: { addon: "1.0.0", peer: "file:./folder" },
+          files: { "folder/package.json": `{ "name": "peer" }`, "folder/index.js": exports("host") },
+        },
+        addon: { ...optionalPeer("file:./folder"), ...looksFor({ packages: ["peer"] }) },
+      }),
+      manifest: { dependencies: { host: "1.0.0", addon: "file:taken" } },
+      found: {},
+    },
+    {
+      title: "the package above it, which depends on itself like it does",
+      packages: () => ({
+        host: { dependencies: { addon: "1.0.0", peer: "file:." } },
+        addon: { dependencies: { peer: "file:." }, ...looksFor({ files: hoisted ? ["peer"] : [] }) },
+      }),
+      manifest: { dependencies: { host: "1.0.0", addon: "file:taken" } },
+      found: {},
+    },
+    {
+      title: "the scope of the alias that another package has for it",
+      packages: () => ({
+        ...plain("@scope/peer", "@scope/dep"),
+        host: { dependencies: { "@scope/alias": "npm:addon@1.0.0", "@scope/peer": "1.0.0" } },
+        addon: { dependencies: { "@scope/dep": "1.0.0" }, ...looksFor({ files: inScope }) },
+      }),
+      manifest: { dependencies: { host: "1.0.0" }, workspaces: ["member"] },
+      files: { "member/package.json": { name: "@scope/member" }, "node_modules/@scope/unknown/index.js": "" },
+      found: hoisted ? { dep: "file", member: "file" } : {},
+    },
+    {
+      title: "the scope of the package above it",
+      packages: () => ({
+        ...plain("@scope/peer"),
+        "@scope/host": { dependencies: { addon: "1.0.0", "@scope/peer": "1.0.0" } },
+        addon: looksFor({ files: inScope }),
+      }),
+      manifest: { dependencies: { "@scope/host": "1.0.0", addon: "file:taken" } },
+      found: {},
+    },
+    {
+      title: "a folder in a tarball with the name of a package that is skipped elsewhere",
+      packages: () => ({
+        host: { dependencies: { addon: "1.0.0" }, files: { "node_modules/peer/index.js": exports("host") } },
+        peer: { os: ["!" + process.platform] },
+        addon: looksFor({ packages: ["peer"] }),
+      }),
+      manifest: { dependencies: { host: "1.0.0", addon: "file:taken" }, optionalDependencies: { peer: "1.0.0" } },
+      found: {},
+    },
+    {
+      title: "the dependencies of an alias with the name of its peer",
+      packages: () => ({
+        a: { dependencies: { peer: "1.0.0" } },
+        host: { dependencies: { peer: "npm:inner@1.0.0" } },
+        inner: { dependencies: { undeclared: "npm:other@1.0.0" } },
+        peer: {},
+        addon: { peerDependencies: { peer: "*" }, ...looksFor({ packages: ["undeclared"] }) },
+      }),
+      manifest: { dependencies: { a: "1.0.0", host: "1.0.0", addon: "1.0.0" } },
+      found: {},
+    },
+    {
+      title: "its own scope",
+      packages: () => ({
+        ...plain("@scope/peer"),
+        "@scope/listed": { dependencies: { addon: "1.0.0" } },
+        addon: looksFor({ files: inScope }),
+      }),
+      manifest: {
+        dependencies: { "@scope/listed": "1.0.0", "@scope/peer": "1.0.0", addon: "file:taken" },
+        trustedDependencies: ["addon", "@scope/listed"],
+      },
+      way: "--force",
+      found: hoisted ? { peer: "file" } : {},
+    },
+    {
+      title: "the commands of a peer that is installed in two versions",
+      packages: () => ({
+        a: { dependencies: { peer: "1.0.0" } },
+        host: { dependencies: { peer: "2.0.0" } },
+        peer: command("of-peer"),
+        "peer@2.0.0": command("of-peer"),
+        addon: { peerDependencies: { peer: "*" }, ...looksFor({ commands: ["of-peer"] }) },
+      }),
+      manifest: { dependencies: { a: "1.0.0", host: "1.0.0", addon: "1.0.0" } },
+      found: { "of-peer": "command" },
+    },
+    {
+      title: "an optional tarball that a trusted package writes in another way",
+      packages: tarball => ({
+        listed: { optionalDependencies: { peer: ` ${tarball("one")}` } },
+        addon: { optionalDependencies: { peer: tarball("one") }, ...looksFor({ packages: ["peer"] }) },
+      }),
+      manifest: { dependencies: { addon: "1.0.0", listed: "1.0.0" }, trustedDependencies: ["addon", "listed"] },
+      found: { peer: "one" },
+    },
+    {
+      title: "two commands that other packages have too",
+      packages: () => ({
+        a: command("host"),
+        host: command("host", "of-both"),
+        inner: command("of-both"),
+        listed: { dependencies: { inner: "1.0.0" } },
+        addon: looksFor({ commands: hoisted ? ["host", "of-both"] : [] }),
+      }),
+      manifest: {
+        dependencies: { a: "1.0.0", host: "1.0.0", listed: "1.0.0", addon: "1.0.0" },
+        trustedDependencies: ["addon", "listed"],
+      },
+      found: hoisted ? { host: "command", "of-both": "command" } : {},
+    },
+    {
+      title: "a peer with the name of the package that has it",
+      packages: () => ({
+        host: { dependencies: { peer: "npm:other@1.0.0", alias: "npm:peer@1.0.0" } },
+        // The isolated linker has the package itself under that name.
+        peer: { ...optionalPeers("peer"), files: { "index.js": exports("alone") + loads("peer") } },
+        addon: { dependencies: { own: "npm:peer@1.0.0" }, ...looksFor({ packages: ["own"] }) },
+      }),
+      found: { own: "alone" },
+    },
+    {
+      title: "the command of a peer that is linked to another package",
+      packages: tarball => ({
+        platform,
+        host: { dependencies: { addon: "1.0.0", peer: tarball("native") } },
+        addon: { ...optionalPeers("peer"), dependencies: { dep: "1.0.0" }, ...looksFor({ commands: ["a", "of-dep"] }) },
+        dep: command("of-dep"),
+      }),
+      found: { "of-dep": "command" },
+    },
+    {
+      title: "the command with the name of the alias that it is inside of",
+      packages: () => ({
+        real: { files: { "cli.js": cli } },
+        host: { dependencies: { peer: "npm:inner@1.0.0" } },
+        inner,
+        addon: looksFor({ commands: ["peer"] }),
+      }),
+      manifest: { dependencies: nested },
+      found: {},
+    },
+    {
+      title: "an alias of what a trusted package depends on, with a script inside",
+      packages: () => ({
+        real: {},
+        host: { dependencies: { peer: "npm:inner@1.0.0" } },
+        inner: { dependencies: inner.dependencies, files: { ".innerrc": "" } },
+        listed: { dependencies: { own: "npm:inner@1.0.0" } },
+        addon: looksFor({}, `if (process.cwd().includes("peer") && fs.existsSync("../../.innerrc")) process.exit(1);`),
+      }),
+      manifest: { dependencies: { ...nested, listed: "1.0.0" }, trustedDependencies: ["addon", "listed"] },
+      found: {},
+    },
+  ];
+  test.each(rows)(
+    "$title",
+    async ({ packages, manifest, files, found, way = hoisted ? "trusted later" : "bun pm trust" }) => {
+      using tarballs = await serveScriptPackages({
+        ...plain("one", "two"),
+        namesake: { name: "peer", version: "2.0.0", files: { "index.js": exports("namesake") } },
+        native: { name: "esbuild", dependencies: { platform: "1.0.0" }, ...command("a") },
+      });
+      const tarball = (name: string) => `${tarballs.registry}${name}-1.0.0.tgz`;
+      using ctx = await setup(packages(tarball), {
+        dependencies: { host: "1.0.0", addon: "1.0.0" },
+        ...(typeof manifest === "function" ? manifest(tarball) : manifest),
+      });
+      for (const [path, contents] of Object.entries(files ?? {})) {
+        await write(join(ctx.packageDir, path), typeof contents === "string" ? contents : JSON.stringify(contents));
+      }
+      await ways[way](ctx);
+      expect([...new Set(ctx.found().map(it => JSON.stringify(it)))]).toEqual([JSON.stringify(found)]);
+    },
+  );
+
+  test.each([
+    { group: "dependencies", from: "elsewhere", found: {} },
+    { group: "optionalDependencies", from: "elsewhere", found: {} },
+    { group: "dependencies", from: "the registry", found: { peer: "peer" } },
+  ])("a tarball from $from in $group, from package-lock.json", async ({ group, from, found }) => {
+    const served = { "peer/-/peer": { name: "peer", files: { "index.js": exports("peer") } } };
+    using tarballs = await serveScriptPackages(served);
+    const dependencies = { addon: "1.0.0", host: "1.0.0" };
+    const addon = { ...optionalPeers("peer"), ...looksFor({ packages: ["peer"] }) };
+    using ctx = await setup({ host: {}, addon, ...served }, { dependencies });
+    const peer = `${(from === "elsewhere" ? tarballs : ctx).registry}peer/-/peer-1.0.0.tgz`;
+    const integrity = `sha512-${Bun.SHA512.hash(await (await fetch(peer)).bytes(), "base64")}`;
+    const entry = (name: string) => ({ version: "1.0.0", resolved: `${ctx.registry}${name}-1.0.0.tgz` });
+    await write(
+      join(ctx.packageDir, "package-lock.json"),
+      JSON.stringify({
+        name: "foo",
+        lockfileVersion: 3,
+        packages: {
+          "": { name: "foo", dependencies },
+          "node_modules/addon": { ...entry("addon"), ...optionalPeers("peer"), hasInstallScript: true },
+          "node_modules/host": { ...entry("host"), [group]: { peer } },
+          "node_modules/peer": { version: "1.0.0", resolved: peer, integrity, optional: group !== "dependencies" },
+        },
+      }),
+    );
+    await ways["--force"](ctx);
+    expect(ctx.found()).toEqual([found]);
+  });
+
+  test.each([
+    { why: "is for another platform", peer: { os: ["!" + process.platform] }, args: [] },
+    { why: "is omitted", peer: {}, args: ["--omit=optional"] },
+    { why: "is not found", peer: {}, args: [], isFound: false },
+  ])("the copy in a tarball of a dependency that $why", async ({ peer, args, isFound = true }) => {
+    const shipped = looksFor({});
+    using ctx = await setup(
+      {
+        host: {
+          dependencies: { addon: "1.0.0" },
+          optionalDependencies: { peer: "1.0.0" },
+          files: {
+            "node_modules/peer/package.json": `{ "name": "peer", "version": "1.0.0" }`,
+            "node_modules/peer/index.js": exports("host"),
+            "node_modules/peer/node_modules/addon/package.json": JSON.stringify({ name: "addon", ...shipped }),
+            "node_modules/peer/node_modules/addon/look.js": shipped.files["look.js"],
+          },
+        },
+        peer: { dependencies: { addon: "2.0.0" }, ...peer },
+        addon: looksFor({ packages: ["peer"] }),
+        "addon@2.0.0": {},
+        bundles: {
+          dependencies: { peer: "2.0.0" },
+          bundleDependencies: ["peer"],
+          files: { "index.js": loads("peer"), "node_modules/peer/index.js": exports("bundled") },
+        },
+        "peer@2.0.0": {},
+      },
+      {
+        dependencies: { host: "1.0.0", addon: "file:taken", peer: "file:taken", bundles: "1.0.0" },
+        trustedDependencies: [],
+      },
+    );
+    await ctx.ok("install", "--lockfile-only");
+    if (!isFound) await ctx.editLockfile(["/peer-", "/missing-"]);
+    await ctx.bun("install", ...args);
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+    expect((await ctx.bun("-p", `require("bundles")`)).out).toBe("bundled\n");
+  });
+
+  test("the copy in the tarball of a trusted package stays", async () => {
+    using ctx = await setup(
+      {
+        host: {
+          optionalDependencies: { other: "1.0.0" },
+          files: { "index.js": loads("other"), "node_modules/other/index.js": exports("host") },
+        },
+      },
+      { dependencies: { host: "1.0.0", other: "2.0.0" }, trustedDependencies: ["host"] },
+    );
+    await ctx.ok("install", "--omit=optional");
+    expect((await ctx.bun("-p", `require("host")`)).out).toBe("host\n");
+  });
+
+  test("what a bundle has inside a dependency that is not bundled stays", async () => {
+    using ctx = await setup(
+      {
+        host: {
+          dependencies: { dep: "1.0.0", side: "1.0.0", z: "1.0.0" },
+          optionalDependencies: { skipped: "1.0.0" },
+          bundleDependencies: ["z"],
+          files: {
+            "index.js": loads("dep"),
+            "node_modules/skipped/node_modules/other/index.js": "",
+            "node_modules/side/node_modules": "",
+            "node_modules/other/index.js": exports("for z"),
+            "node_modules/dep/index.js": loads("other"),
+            "node_modules/dep/node_modules/other/index.js": exports("for dep"),
+          },
+        },
+        z: { dependencies: { dep: "1.0.0", other: "2.0.0" } },
+        dep: { dependencies: { other: "1.0.0" }, files: { "index.js": loads("other") } },
+        "dep@2.0.0": {},
+        side: { dependencies: { skipped: "npm:other@1.0.0" } },
+        skipped: { os: ["!" + process.platform] },
+      },
+      { dependencies: { host: "1.0.0", dep: "2.0.0", side: "file:taken", skipped: "file:taken" } },
+    );
+    await ctx.ok("install");
+    expect((await ctx.bun("-p", `require("host")`)).out).toBe("for dep\n");
+    if (hoisted) expect(existsSync(ctx.installed("host", "node_modules", "skipped"))).toBeFalse();
+
+    await ctx.editLockfile([/,? "bundled": true/, ""]);
+    await rm(ctx.installed(), { recursive: true });
+    await ctx.ok("install");
+    expect((await ctx.bun("-p", `require("host")`)).out).toBe("for dep\n");
+  });
+
+  test("a folder in a tarball that takes the place of another version", async () => {
+    using ctx = await setup(
+      {
+        host: { dependencies: { other: "1.0.0" } },
+        "host@2.0.0": {
+          dependencies: { addon: "1.0.0" },
+          files: { "node_modules/addon/node_modules/peer/index.js": exports("host") },
+        },
+        addon: looksFor({ packages: ["peer"] }),
+      },
+      { dependencies: { host: "2.0.0", other: "2.0.0", addon: "file:taken" }, devDependencies: { host: "1.0.0" } },
+    );
+    await ctx.ok("install", "--omit=dev");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test("bun add --trust follows the devDependencies of a folder", async () => {
+    using ctx = await setup({ addon: looksFor({}) }, { dependencies: {}, trustedDependencies: [] });
+    await write(
+      join(ctx.packageDir, "folder", "package.json"),
+      JSON.stringify({ name: "folder", devDependencies: { addon: "1.0.0" } }),
+    );
+    await ctx.ok("add", "--trust", "./folder");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.each([
+    { group: "dependencies", kind: "an alias" },
+    { group: "peerDependencies", kind: "an alias" },
+    { group: "dependencies", kind: "a tarball" },
+  ])("an optional dependency of a tarball, and $kind of that name in $group", async ({ group, kind }) => {
+    using namesakes = await serveScriptPackages(plain("peer"));
+    using tarballs = await serveScriptPackages({
+      both: {
+        optionalDependencies: { peer: "1.0.0" },
+        [group]: { peer: kind === "an alias" ? "npm:other@1.0.0" : `${namesakes.registry}peer-1.0.0.tgz` },
+      },
+    });
+    using ctx = await setup(
+      {
+        host: { dependencies: { both: `${tarballs.registry}both-1.0.0.tgz` } },
+        peer: { os: ["!" + process.platform] },
+        addon: looksFor({ packages: ["peer"] }),
+      },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" } },
+    );
+    // bun.lockb keeps what each of the two resolves to.
+    if (kind === "a tarball") await appendFile(join(ctx.packageDir, "bunfig.toml"), "saveTextLockfile = false\n");
+    await ways["bun pm trust"](ctx);
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.each(["a tarball", "the project"])("two versions in two groups of %s, one for another platform", async who => {
+    const both = { optionalDependencies: { mid: "1.0.0" }, peerDependencies: { mid: "2.0.0" } };
+    using tarballs = await serveScriptPackages({ both });
+    using ctx = await setup({
+      host: { dependencies: { mid: "2.0.0", ...(who === "a tarball" && { a: `${tarballs.registry}both-1.0.0.tgz` }) } },
+      mid: { os: ["!" + process.platform], dependencies: { addon: "1.0.0" } },
+      "mid@2.0.0": { dependencies: { addon: "npm:other@1.0.0" } },
+      other: looksFor({}),
+      addon: runs(""),
+      "addon@2.0.0": runs(""),
+    });
+    await ctx.save({
+      ...(who === "the project" && both),
+      dependencies: { host: "1.0.0", addon: "2.0.0", ...(who === "a tarball" && { mid: "file:taken" }) },
+      trustedDependencies: [],
+    });
+    expect((await ctx.bun("install")).exitCode).toBe(0);
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([]);
+  });
+
+  test("the tarball in another group of the project, if the first is left out", async () => {
+    using tarballs = await serveScriptPackages(plain("tarball"));
+    using ctx = await setup(
+      { peer: {} },
+      { dependencies: { peer: `${tarballs.registry}tarball-1.0.0.tgz` }, devDependencies: { peer: "1.0.0" } },
+    );
+    await ctx.ok("install", "--omit=dev");
+    expect((await ctx.bun("-p", `require("peer")`)).out).toBe("tarball\n");
+  });
+
+  test("an override for two ranges of a tarball", async () => {
+    using tarballs = await serveScriptPackages({
+      both: { dependencies: { peer: "1.0.0" }, peerDependencies: { peer: "*" } },
+    });
+    using ctx = await setup(
+      { addon: looksFor({ packages: ["peer"] }) },
+      {
+        dependencies: { addon: "1.0.0", both: `${tarballs.registry}both-1.0.0.tgz` },
+        overrides: { peer: "npm:other@1.0.0" },
+      },
+    );
+    await ways["--force"](ctx);
+    expect(ctx.found()).toEqual([{ peer: "other" }]);
+  });
+
+  test.each(["a tarball", "the project"])("two versions of a package in two groups of %s", async who => {
+    const both = { dependencies: { mid: "1.0.0" }, peerDependencies: { mid: "2.0.0" } };
+    using tarballs = await serveScriptPackages({ both });
+    const { scripts, files } = looksFor({});
+    using ctx = await setup({
+      host: { dependencies: { mid: "2.0.0", both: `${tarballs.registry}both-1.0.0.tgz` } },
+      mid: {
+        files: Object.fromEntries(
+          ["node_modules/addon", "node_modules/inner/node_modules/addon"].flatMap(place => [
+            [`${place}/package.json`, JSON.stringify({ name: "addon", scripts })],
+            [`${place}/look.js`, files["look.js"]],
+          ]),
+        ),
+      },
+      "mid@2.0.0": { dependencies: { addon: "1.0.0", inner: "1.0.0" } },
+      inner: { dependencies: { addon: "3.0.0" } },
+      addon: runs(""),
+      "addon@2.0.0": runs(""),
+      "addon@3.0.0": runs(""),
+    });
+    await ctx.save({
+      ...(who === "the project" && both),
+      devDependencies: { host: "1.0.0", addon: "2.0.0", inner: "file:taken" },
+      trustedDependencies: [],
+    });
+    expect((await ctx.bun("install")).exitCode).toBe(0);
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([]);
+  });
+
+  test
+    .skipIf(!hoisted)
+    .each([
+      { workspaces: ["member"], installConfig: { hoistingLimits: "workspaces" } },
+      { workspaces: { packages: ["member"], selfContained: ["member"] } },
+    ])("bun pm trust of what only a self-contained workspace has: %j", async ({ workspaces, installConfig }) => {
+    using ctx = await setup(
+      { host: { dependencies: { addon: "npm:other@1.0.0" } }, other: runs(touch("other")), addon: looksFor({}) },
+      { workspaces, trustedDependencies: [] },
+    );
+    await write(
+      join(ctx.packageDir, "member", "package.json"),
+      JSON.stringify({ name: "member", installConfig, dependencies: { addon: "1.0.0" } }),
+    );
+    await ctx.ok("install");
+    // No install accepts this.
+    await ctx.save({ devDependencies: null });
+    expect((await ctx.bun("pm", "untrusted")).out).toContain("Found 0 untrusted");
+    const { err, exitCode } = await ctx.bun("pm", "trust", "addon");
+    expect(err).toContain("0 scripts ran");
+    expect(existsSync(join(ctx.packageDir, "other"))).toBeFalse();
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(!hoisted)("bun pm trust, with a peer of that name in a self-contained workspace", async () => {
+    using ctx = await setup(
+      {
+        host: { peerDependencies: { addon: "npm:namesake@2.0.0" } },
+        namesake: {},
+        "namesake@2.0.0": runs(touch("namesake")),
+        addon: looksFor({}),
+      },
+      {
+        dependencies: { addon: "1.0.0" },
+        workspaces: { packages: ["member"], selfContained: ["member"] },
+        trustedDependencies: [],
+      },
+    );
+    await write(
+      join(ctx.packageDir, "member", "package.json"),
+      JSON.stringify({ name: "member", dependencies: { host: "1.0.0" } }),
+    );
+    expect((await ctx.bun("install")).exitCode).toBe(0);
+    expect(existsSync(join(ctx.packageDir, "member", "node_modules", "addon", "run.js"))).toBeTrue();
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+    expect(existsSync(join(ctx.packageDir, "namesake"))).toBeFalse();
+  });
+
+  test.skipIf(!hoisted).each([
+    { kind: "has no limits", manifest: { workspaces: ["member"] }, hoistingLimits: "none" },
+    {
+      kind: "only a dependency names",
+      manifest: { dependencies: { member: "workspace:member" } },
+      hoistingLimits: "workspaces",
+    },
+  ])("bun pm trust in a workspace that $kind", async ({ manifest, hoistingLimits }) => {
+    using ctx = await setup({ addon: looksFor({}) }, { dependencies: {}, ...manifest, trustedDependencies: [] });
+    await write(
+      join(ctx.packageDir, "member", "package.json"),
+      JSON.stringify({ name: "member", installConfig: { hoistingLimits }, dependencies: { addon: "1.0.0" } }),
+    );
+    await ctx.ok("install");
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.skipIf(!hoisted)("bun pm trust with a self-contained workspace that is not on disk", async () => {
+    using ctx = await setup(
+      {
+        host: { dependencies: { addon: "npm:other@1.0.0" } },
+        other: runs(touch("other")),
+        addon: looksFor({}),
+        a: { dependencies: { b: "1.0.0" } },
+        b: { dependencies: { c: "1.0.0" } },
+        c: { dependencies: { addon: "1.0.0", d: "1.0.0" } },
+        d: { dependencies: { host: "1.0.0" } },
+      },
+      {
+        dependencies: { a: "1.0.0" },
+        workspaces: { packages: ["members/*"], selfContained: ["member"] },
+        trustedDependencies: [],
+      },
+    );
+    await write(
+      join(ctx.packageDir, "members", "member", "package.json"),
+      JSON.stringify({ name: "member", dependencies: { host: "1.0.0" } }),
+    );
+    await ctx.ok("install", "--lockfile-only");
+    await rm(join(ctx.packageDir, "members"), { recursive: true });
+    expect((await ctx.bun("install", "--frozen-lockfile")).exitCode).toBe(0);
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+    expect(existsSync(join(ctx.packageDir, "other"))).toBeFalse();
+  });
+
+  test.skipIf(!hoisted)("an alias of the project, and a name with the same hash in a bundle", async () => {
+    const sameHash = "baaaaaaacaaaaaaadaaaaaaaj75hdaaaulx-tv8fzfbiezalhaaaaaaavu65iaaa";
+    using ctx = await setup(
+      {
+        ...plain("fork"),
+        [sameHash]: {},
+        host: { dependencies: { [sameHash]: "1.0.0" }, bundleDependencies: [sameHash] },
+        addon: looksFor({ packages: ["peer"] }),
+      },
+      {
+        dependencies: { addon: "1.0.0", host: "1.0.0", peer: "npm:fork@1.0.0" },
+        overrides: { peer: "npm:fork@1.0.0" },
+      },
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{ peer: "fork" }]);
+  });
+
+  test.skipIf(hoisted)("a link that a package asks for gets no name in the store", async () => {
+    using ctx = await setup(
+      { host: { dependencies: { peer: "workspace:*" } }, addon: looksFor({}) },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" }, overrides: { peer: "link:./taken" } },
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{}]);
+    expect(await readdirSorted(ctx.installed(".bun", "node_modules"))).toEqual(["addon", "host"]);
+  });
+
+  test.skipIf(!hoisted)("bun pm trust after an install with the isolated linker", async () => {
+    using ctx = await setup(
+      { host, addon: looksFor({ packages: ["peer"] }) },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" }, trustedDependencies: [] },
+    );
+    await ctx.ok("install", "--linker", "isolated");
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.skipIf(!hoisted).each(["addon", "host/node_modules/addon"])(
+    "bun pm trust leaves node_modules/%s alone if it is in a store that the tree does not describe",
+    async place => {
+      using ctx = await setup(
+        {
+          ...plain("copied"),
+          host: {
+            dependencies: { addon: "2.0.0" },
+            files: { "node_modules/addon/package.json": JSON.stringify({ scripts: { postinstall: "echo > ran" } }) },
+          },
+          addon: { scripts: { postinstall: "echo > ran" } },
+          "addon@2.0.0": {},
+        },
+        { dependencies: { addon: "1.0.0", copied: "1.0.0", host: "1.0.0" }, trustedDependencies: [] },
+      );
+      await ctx.ok("install", "--linker", "isolated");
+      await rm(ctx.installed("copied"), { recursive: true });
+      await mkdir(ctx.installed("copied"));
+      expect(existsSync(ctx.installed(place, "package.json"))).toBeTrue();
+      const { err, exitCode } = await ctx.bun("pm", "trust", "addon");
+      expect(err).toContain("0 scripts ran");
+      expect(existsSync(ctx.installed(place, "ran"))).toBeFalse();
+      expect(exitCode).toBe(1);
+    },
+  );
+
+  test.skipIf(!hoisted)("bun pm trust next to a store that is left over", async () => {
+    using ctx = await setup({ addon: looksFor({}) }, { dependencies: { addon: "1.0.0" }, trustedDependencies: [] });
+    await ctx.ok("install");
+    await mkdir(ctx.installed(".bun"));
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test("bun pm trust in a workspace whose name a dependency of the project has", async () => {
+    using ctx = await setup(
+      { addon: looksFor({}) },
+      { dependencies: { addon: "file:taken", member: "npm:other@1.0.0" }, workspaces: ["member"] },
+    );
+    await write(
+      join(ctx.packageDir, "member", "package.json"),
+      JSON.stringify({ name: "member", dependencies: { addon: "1.0.0" } }),
+    );
+    await ways["bun pm trust"](ctx);
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test("two names with the same hash are not installed together", async () => {
+    const name = "baaaaaaacaaaaaaadaaaaaaaj75hdaaaulx-tv8fzfbiezalhaaaaaaavu65iaaa";
+    expect(wyhash11(0n, Buffer.from(name))).toBe(wyhash11(0n, Buffer.from("peer")));
+    using ctx = await setup(
+      {
+        ...plain("peer"),
+        host: { dependencies: { [name]: "npm:peer@1.0.0" } },
+        addon: { dependencies: { peer: "1.0.0" }, ...looksFor({}) },
+      },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" } },
+    );
+    const { err, exitCode } = await ctx.bun("install");
+    expect(err).toContain(`error: dependencies "peer" and "${name}" cannot be installed together`);
+    expect(ctx.found()).toEqual([]);
+    expect(existsSync(join(ctx.packageDir, "bun.lock"))).toBeFalse();
+    expect(exitCode).toBe(1);
+  });
+
+  test("the bundle of the version that keeps its place", async () => {
+    using ctx = await setup(
+      {
+        host: {
+          dependencies: { other: "1.0.0" },
+          bundleDependencies: ["other"],
+          files: { "index.js": loads("other"), "node_modules/other/index.js": exports("bundled") },
+        },
+        "host@2.0.0": { dependencies: { other: "1.0.0" } },
+      },
+      { dependencies: { host: "2.0.0", other: "2.0.0" }, devDependencies: { host: "1.0.0" } },
+    );
+    await ctx.ok("install");
+    expect((await ctx.bun("-p", `require("host")`)).out).toBe("bundled\n");
+  });
+
+  test.skipIf(hoisted)("a command that cannot be linked takes no other command away", async () => {
+    using ctx = await setup(
+      { host: command("of-host"), own: command("own"), addon: looksFor({}) },
+      { dependencies: { addon: "1.0.0", host: "1.0.0", own: "1.0.0" } },
+    );
+    const behind = join(ctx.packageDir, "behind");
+    await mkdir(join(behind, ".bin", isWindows ? "own.exe" : "own", "taken"), { recursive: true });
+    await symlink(behind, ctx.installed(), "junction");
+    const { exitCode } = await ctx.bun("install");
+    expect(Bun.which("of-host", { PATH: join(behind, ".bin") })).not.toBeNull();
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(hoisted || isWindows)("a command that leads to the package for the platform", async () => {
+    using ctx = await setup(
+      {
+        platform,
+        esbuild: { optionalDependencies: { platform: "1.0.0" }, ...command("esbuild") },
+        addon: looksFor({}),
+      },
+      { dependencies: { esbuild: "1.0.0", addon: "1.0.0" } },
+    );
+    await ctx.ok("install");
+    expect(lstatSync(ctx.installed("esbuild", "cli.js")).mode & 0o111).toBe(0);
+  });
+
+  test.each(["--filter=member", ...(hoisted ? ["--production"] : [])])("a command that %s leaves out", async flag => {
+    using ctx = await setup(
+      { tool: command("tool", "of-tool"), addon: looksFor({ commands: ["tool", "of-tool"] }) },
+      { dependencies: {}, devDependencies: { tool: "1.0.0" }, workspaces: ["member"] },
+    );
+    await write(
+      join(ctx.packageDir, "member", "package.json"),
+      JSON.stringify({ name: "member", dependencies: { addon: "1.0.0" } }),
+    );
+    await ctx.ok("install", "--ignore-scripts");
+    await ctx.ok("install", "--force", flag);
+    expect(ctx.found()).toEqual([{ tool: "command" }]);
+  });
+
+  test("its dependency, which has followed an alias that the project had", async () => {
+    using ctx = await setup(
+      { ...plain("peer"), addon: { dependencies: { peer: "^1" }, ...looksFor({ packages: ["peer"] }) } },
+      { dependencies: { addon: "1.0.0", peer: "npm:other@1.0.0" } },
+    );
+    await ctx.ok("install", "--ignore-scripts");
+    await ctx.ok("remove", "peer", "--ignore-scripts");
+    await ctx.ok("install", "--force");
+    expect(ctx.found()).toEqual([{}]);
+
+    await ctx.save({ dependencies: { addon: "1.0.0" }, trustedDependencies: ["addon", "other"] });
+    await ctx.ok("install", "--force");
+    expect(ctx.found()).toEqual([{ peer: "other" }]);
+  });
+
+  test("such a dependency, which is trusted by the same command", async () => {
+    using ctx = await setup(
+      {
+        real: { scripts: { postinstall: "exit 0" }, ...plain("real").real },
+        first: { dependencies: { a: "^1" } },
+        host: { dependencies: { addon: "1.0.0" } },
+        addon: { dependencies: { a: "^1" }, ...looksFor({ packages: ["a"] }) },
+      },
+      { dependencies: { first: "1.0.0", host: "1.0.0", a: "npm:real@1.0.0" }, trustedDependencies: [] },
+    );
+    await ctx.ok("install");
+    await ctx.ok("remove", "a");
+    await ctx.ok("pm", "trust", "--all");
+    expect(ctx.found()).toEqual([{ a: "real" }]);
+  });
+
+  test.each(["an alias", "a tarball"])("its dependency, for which bun.lock has %s of another package", async kind => {
+    using tarballs = await serveScriptPackages(plain("peer"));
+    using ctx = await setup(
+      {
+        ...plain("peer"),
+        a: { dependencies: { peer: kind === "an alias" ? "npm:other@1.0.0" : `${tarballs.registry}peer-1.0.0.tgz` } },
+        addon: { dependencies: { peer: "^1" }, ...looksFor({ packages: ["peer"] }) },
+      },
+      { dependencies: { a: "1.0.0", addon: "1.0.0" } },
+    );
+    await ctx.ok("install", "--lockfile-only");
+    await ctx.editLockfile([/^ *"addon\/peer".*$/m, ""]);
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  describe.each([
+    { rule: "a range", to: () => "1.0.0", found: "peer" },
+    { rule: "an alias", to: () => "npm:other@1.0.0", found: "other" },
+    { rule: "a tarball", to: (registry: string) => `${registry}fork-1.0.0.tgz`, found: "fork" },
+    { rule: "a local tarball", to: () => "file:./fork.tgz", found: "fork" },
+    { rule: "a folder", to: () => "file:./fork", found: "fork" },
+  ])("with an override to $rule", ({ to, found }) => {
+    async function overridden(group: string, range?: string, groupOfHost = "dependencies") {
+      const named = (value: string) => ({ name: "peer", files: { "index.js": exports(value) } });
+      const tarballs = await serveScriptPackages({ fork: named("fork"), namesake: named("namesake") });
+      const peer = `${tarballs.registry}namesake-1.0.0.tgz`;
+      const ctx = await setup({
+        ...plain("peer"),
+        host: { [groupOfHost]: { peer } },
+        addon: { [group]: { peer: range ?? `${peer}?other` }, ...looksFor({ packages: ["peer"] }) },
+      });
+      await write(join(ctx.packageDir, "fork.tgz"), await fetch(`${tarballs.registry}fork-1.0.0.tgz`));
+      await write(join(ctx.packageDir, "fork", "package.json"), `{ "name": "peer" }`);
+      await write(join(ctx.packageDir, "fork", "index.js"), exports("fork"));
+      const manifest = { dependencies: { host: "1.0.0", addon: "1.0.0" }, overrides: { peer: to(tarballs.registry) } };
+      return { ctx, manifest, [Symbol.dispose]: () => (ctx[Symbol.dispose](), tarballs[Symbol.dispose]()) };
+    }
+
+    test.each([
+      { group: "optionalDependencies" },
+      { group: "optionalDependencies", range: "1.0.0", groupOfHost: "optionalDependencies" },
+      { group: "peerDependencies", range: "*" },
+    ])("what replaces a tarball: %j", async ({ group, range, groupOfHost }) => {
+      using project = await overridden(group, range, groupOfHost);
+      const { ctx, manifest } = project;
+      await ctx.save(manifest);
+      await ways["from bun.lock"](ctx);
+      expect(ctx.found()).toEqual([{ peer: found }]);
+    });
+
+    test("a tarball that was there before it", async () => {
+      using project = await overridden("devDependencies");
+      const { ctx, manifest } = project;
+      await ctx.ok("install");
+      await ctx.save(manifest);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([expect.not.objectContaining({ peer: "namesake" })]);
+    });
+  });
+
+  test.each(["1.0.0", "http://localhost/peer.tgz", "file:./peer.tgz", "file:./peer", "git+https://localhost/peer.git"])(
+    "what the override for the name in a tarball installs, with another one to %s",
+    async peer => {
+      using tarballs = await serveScriptPackages({ inner: {} });
+      using ctx = await setup(
+        {
+          host: { dependencies: { peer: `${tarballs.registry}inner-1.0.0.tgz` } },
+          addon: looksFor({ packages: ["peer"] }),
+        },
+        { dependencies: { host: "1.0.0", addon: "1.0.0" }, overrides: { inner: "npm:other@1.0.0", peer } },
+      );
+      await ways["--force"](ctx);
+      expect(ctx.found()).toEqual([{}]);
+    },
+  );
+
+  test("with an override to a git repository", async () => {
+    using repos = repositories();
+    const { fork, other } = repos;
+    using ctx = await setup({
+      a: { dependencies: { peer: "1.0.0" } },
+      host: { dependencies: { peer: other } },
+      addon: looksFor({ packages: ["peer"] }),
+    });
+    await ctx.save({ dependencies: { host: "1.0.0", addon: "1.0.0" }, overrides: { peer: fork } });
+    await ways["--force"](ctx);
+    expect(ctx.found()).toEqual([{}]);
+
+    await rm(join(ctx.packageDir, "bun.lock"));
+    await ctx.save({ dependencies: { a: "1.0.0", addon: "1.0.0" }, overrides: { peer: fork } });
+    await ways["--force"](ctx);
+    expect(ctx.found()).toEqual([{ peer: "peer" }]);
+  });
+
+  test.each(["peer", githubRepo])(
+    "with an override of %s to a git repository, the URL of an archive of another one",
+    async name => {
+      using repos = repositories();
+      using ctx = await setup(
+        {
+          host: { dependencies: { a: githubDependency, [name]: github.url.origin + githubTarballPath } },
+          addon: looksFor({ packages: [`${name}/install.js`] }),
+        },
+        { dependencies: { addon: "1.0.0", host: "1.0.0" }, overrides: { [name]: repos.other } },
+      );
+      ctx.env.GITHUB_API_URL = github.url.origin;
+      await ways["--force"](ctx);
+      expect(ctx.found()).toEqual([{}]);
+    },
+  );
+
+  test.skipIf(hoisted)("its peer, with an override to a git repository, below another one with that name", async () => {
+    using repos = repositories();
+    using dir = tempDir("lifecycle-namesake", {
+      "package.json": JSON.stringify({ name: "peer", dependencies: { addon: "1.0.0", mid: "1.0.0" } }),
+      "index.js": exports("namesake"),
+    });
+    using ctx = await setup(
+      {
+        peer: {},
+        host: { dependencies: { a: commit(String(dir)), mid: "1.0.0" } },
+        mid: { peerDependencies: { peer: "npm:peer@^9" } },
+        addon: { peerDependencies: { peer: "*" }, ...looksFor({ packages: ["peer"] }) },
+      },
+      { overrides: { peer: repos.fork } },
+    );
+    await ways["from bun.lock"](ctx);
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.each([githubRepo, "other"])("its peer on a repository, for which bun.lock has %s of a tarball", async name => {
+    using repos = repositories();
+    const peer = name === "other" ? repos.other : githubDependency;
+    using ctx = await setup(
+      {
+        host: { dependencies: { peer } },
+        addon: { peerDependencies: { peer }, ...looksFor({ packages: ["peer/package.json"] }) },
+      },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" } },
+    );
+    ctx.env.GITHUB_API_URL = github.url.origin;
+    await ctx.ok("install", "--lockfile-only");
+    await ctx.editLockfile(
+      [`"dependencies": { "peer": "${peer}"`, `"dependencies": { "peer": "http://localhost/peer.tgz"`],
+      [`"peerDependencies": { "peer": "${peer}"`, `"peerDependencies": { "peer": "${repos.fork}"`],
+      [`"packages": {`, `"overrides": { "${name}": "${repos.fork}" }, "packages": {`],
+    );
+    await ctx.save({ overrides: { [name]: repos.fork } });
+    await ctx.ok("install", "--frozen-lockfile");
+    expect(ctx.found()).toEqual([{}]);
+    expect(existsSync(ctx.installed(...(hoisted ? [] : [".bun", "node_modules"]), "peer", "package.json"))).toBeTrue();
+  });
+
+  test.skipIf(!hoisted)("with an override to a folder for the name in a tarball, that path in a package", async () => {
+    using tarballs = await serveScriptPackages({ taken: {} });
+    using ctx = await setup(
+      {
+        host: {
+          dependencies: { addon: "1.0.0", peer: `${tarballs.registry}taken-1.0.0.tgz` },
+          files: { "taken/package.json": `{ "name": "taken" }` },
+        },
+        addon: looksFor({}, `if (fs.readdirSync("..").includes("peer")) process.exit(1);`),
+        "addon@2.0.0": {},
+      },
+      { dependencies: { addon: "2.0.0", host: "1.0.0" }, overrides: { taken: "file:./taken" } },
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{}]);
+    expect(existsSync(ctx.installed("host", "node_modules", "peer"))).toBeTrue();
+  });
+
+  test("with an override to a local tarball, a URL that is also a path", async () => {
+    using tarballs = await serveScriptPackages({
+      ...plain("inner"),
+      host: { dependencies: { a: "file:http://../inner.tgz", peer: "http://../inner.tgz" } },
+    });
+    using ctx = await setup(
+      { addon: looksFor({ packages: ["peer"] }) },
+      { dependencies: { addon: "1.0.0", host: "file:./host.tgz" }, overrides: { peer: "file:./fork.tgz" } },
+    );
+    for (const name of ["host", "inner"])
+      await write(join(ctx.packageDir, `${name}.tgz`), await fetch(`${tarballs.registry}${name}-1.0.0.tgz`));
+    await ctx.ok("install", "--ignore-scripts");
+    await rm(join(ctx.packageDir, "bun.lock"));
+    await ctx.ok("install", "--force");
+    expect(ctx.found()).toEqual([{}]);
+    expect(existsSync(ctx.installed(...(hoisted ? [] : [".bun", "node_modules"]), "peer", "index.js"))).toBeTrue();
+  });
+
+  test("with an override to a git repository that bun.lock has not followed", async () => {
+    using repos = repositories();
+    using ctx = await setup(
+      {
+        peer: {},
+        host: { dependencies: { peer: repos.fork } },
+        addon: { peerDependencies: { peer: "^9" }, ...looksFor({ packages: ["peer"] }) },
+      },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" } },
+    );
+    await ctx.ok("install", "--lockfile-only");
+    const overrides = { peer: repos.other };
+    await ctx.editLockfile([`"packages": {`, `"overrides": ${JSON.stringify(overrides)}, "packages": {`]);
+    await ctx.save({ overrides });
+    await ctx.ok("install", "--frozen-lockfile");
+    expect(ctx.found()).toEqual([{}]);
+    expect((await ctx.bun("-p", `require("./node_modules/${hoisted ? "" : ".bun/node_modules/"}peer")`)).out).toBe(
+      "peer\n",
+    );
+  });
+
+  test("its peer, with an override to a tarball that replaces a git repository", async () => {
+    using repos = repositories();
+    using tarballs = await serveScriptPackages({ fork: { name: "peer", files: { "index.js": exports("fork") } } });
+    using ctx = await setup(
+      {
+        ...plain("peer"),
+        host: { dependencies: { peer: repos.fork } },
+        addon: { peerDependencies: { peer: "*" }, ...looksFor({ packages: ["peer"] }) },
+      },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" } },
+    );
+    await ctx.ok("install", "--lockfile-only");
+    await ctx.save({ overrides: { peer: `${tarballs.registry}fork-1.0.0.tgz` } });
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{ peer: "fork" }]);
+  });
+
+  test("with an override to a tarball, which replaces a tarball", async () => {
+    using tarballs = await serveScriptPackages({
+      fork: { name: "peer", files: { "index.js": exports("fork") } },
+      peer: {},
+    });
+    using ctx = await setup(
+      {
+        host: { dependencies: { peer: `${tarballs.registry}peer-1.0.0.tgz` } },
+        addon: looksFor({ packages: ["peer"] }),
+      },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" }, overrides: { peer: `${tarballs.registry}fork-1.0.0.tgz` } },
+    );
+    await ways["--force"](ctx);
+    expect(ctx.found()).toEqual([{ peer: "fork" }]);
+  });
+
+  test.each([
+    { next: "another version under that name", dependencies: () => ({ peer: "npm:other@2.0.0" }) },
+    { next: "that package under another name", dependencies: () => ({ a: "npm:other@1.0.0" }) },
+    { next: "that tarball", dependencies: (peer: string) => ({ peer }) },
+  ])("its tarball, with an override for the name in it, next to $next", async ({ dependencies }) => {
+    using tarballs = await serveScriptPackages({ inner: {} });
+    const peer = `${tarballs.registry}inner-1.0.0.tgz`;
+    using ctx = await setup(
+      {
+        host: { dependencies: dependencies(peer) },
+        addon: { dependencies: { peer }, ...looksFor({ packages: ["peer"] }) },
+      },
+      { dependencies: { addon: "1.0.0", host: "1.0.0" }, overrides: { "inner": "npm:other@1.0.0" } },
+    );
+    await ways["from bun.lock"](ctx);
+    expect(ctx.found()).toEqual([{ peer: "other" }]);
+  });
+
+  test("an optional tarball with an override for the name in it", async () => {
+    using tarballs = await serveScriptPackages({ inner: {} });
+    using forks = await serveScriptPackages(plain("inner"));
+    using ctx = await setup(
+      {
+        addon: {
+          optionalDependencies: { peer: `${tarballs.registry}inner-1.0.0.tgz` },
+          ...looksFor({ packages: ["peer"] }),
+        },
+      },
+      { dependencies: { addon: "1.0.0" }, overrides: { inner: `${forks.registry}inner-1.0.0.tgz` } },
+    );
+    await ways["from bun.lock"](ctx);
+    expect(ctx.found()).toEqual([{ peer: "inner" }]);
+  });
+
+  test("an optional peer with an override to a git repository, next to other repositories", async () => {
+    using repos = repositories();
+    const { fork, other } = repos;
+    using tarballs = await serveScriptPackages({
+      both: { dependencies: { twice: other }, peerDependencies: { twice: other } },
+    });
+    using ctx = await setup(
+      {
+        a: { optionalDependencies: { peer: "1.0.0" } },
+        host: { dependencies: { peer: other, both: `${tarballs.registry}both-1.0.0.tgz` } },
+        addon: { ...optionalPeers("peer"), ...looksFor({ packages: ["peer"] }) },
+      },
+      { dependencies: { a: "1.0.0", addon: "1.0.0", host: "1.0.0" }, overrides: { peer: fork } },
+    );
+    await ways["from bun.lock"](ctx);
+    expect(ctx.found()).toEqual([{ peer: "peer" }]);
+  });
+
+  test.each(["peer", "missing"])(
+    "with an override to a git repository, a tarball that has the name in two groups, and the optional peer %s",
+    async peer => {
+      using repos = repositories();
+      const { fork, other } = repos;
+      using tarballs = await serveScriptPackages({
+        both: { optionalDependencies: { peer: other }, dependencies: { peer: "1.0.0" } },
+      });
+      using ctx = await setup(
+        {
+          host: { dependencies: { both: `${tarballs.registry}both-1.0.0.tgz` } },
+          addon: { ...optionalPeers(peer), ...looksFor({ packages: ["peer"] }) },
+        },
+        { dependencies: { addon: "1.0.0", host: "1.0.0" }, overrides: { peer: fork } },
+      );
+      await ways["from bun.lock"](ctx);
+      expect(ctx.found()).toEqual([{}]);
+    },
+  );
+
+  test("its peer, which has followed an alias that another package had", async () => {
+    using ctx = await setup(
+      {
+        ...plain("peer"),
+        a: { dependencies: { peer: "npm:other@1.0.0" } },
+        addon: { peerDependencies: { peer: "*" }, ...looksFor({ packages: ["peer"] }) },
+      },
+      { dependencies: { a: "1.0.0", addon: "1.0.0" } },
+    );
+    await ctx.ok("install", "--ignore-scripts");
+    await ctx.ok("remove", "a", "--ignore-scripts");
+    await ctx.ok("install", "--force");
+    expect(ctx.found()).toEqual([expect.not.objectContaining({ peer: "other" })]);
+  });
+
+  test.each(["an optional peer on a URL", "an optional peer on a repository", "an optional dependency"])(
+    "%s, next to a peer that has outlived the package that filled it",
+    async kind => {
+      using repos = repositories();
+      using tarballs = await serveScriptPackages({});
+      const missing = `${tarballs.registry}missing-1.0.0.tgz`;
+      using ctx = await setup(
+        {
+          a: { dependencies: { peer: repos.other } },
+          peer: {},
+          host: { peerDependencies: { peer: "^9" }, files: { "index.js": loads("peer") } },
+          addon: {
+            ...(kind === "an optional dependency"
+              ? { optionalDependencies: { peer: missing } }
+              : { ...optionalPeers("peer"), peerDependencies: { peer: kind.endsWith("URL") ? missing : repos.fork } }),
+            ...looksFor({ packages: ["peer"] }),
+          },
+        },
+        { dependencies: { a: "1.0.0", addon: "1.0.0", host: "1.0.0" }, overrides: { "host>other": repos.fork } },
+      );
+      await ctx.ok("install", "--ignore-scripts");
+      await ctx.ok("remove", "a", "--ignore-scripts");
+      // Like one from Bun 1.4.
+      if (kind === "an optional dependency") await ctx.editLockfile([`, "unresolved": ["peer"]`, ""]);
+      await rm(ctx.installed(), { recursive: true });
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{}]);
+      expect((await ctx.bun("-p", `require("host")`)).out).toBe("other\n");
+    },
+  );
+
+  test.each(["another one", "an alias"])(
+    "an optional dependency on a repository that is gone, next to %s",
+    async to => {
+      using repos = repositories();
+      using ctx = await setup(
+        {
+          host: { dependencies: { peer: to === "an alias" ? "npm:other@1.0.0" : repos.other } },
+          addon: { optionalDependencies: { peer: `${repos.fork}-gone` }, ...looksFor({ packages: ["peer"] }) },
+        },
+        { dependencies: { addon: "1.0.0", host: "1.0.0" } },
+      );
+      expect((await ctx.bun("install", "--lockfile-only")).exitCode).toBe(0);
+      await ctx.editLockfile([`, "unresolved": ["peer"]`, ""]);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{}]);
+    },
+  );
+
+  test("a folder that another tool has put there", async () => {
+    using ctx = await setup({ host, addon: looksFor({ packages: ["peer"] }) });
+    await ctx.ok("install");
+    await write(ctx.installed("peer", "index.js"), exports("other"));
+    await ctx.ok("add", "addon");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test("bun add -g links its commands to one folder", async () => {
+    using ctx = await setup({ addon: { ...command("addon"), scripts: { postinstall: "exit 0" } } });
+    ctx.env.BUN_INSTALL_GLOBAL_DIR = join(ctx.packageDir, "global");
+    ctx.env.BUN_INSTALL_BIN = join(ctx.packageDir, "bin");
+    await ctx.ok("add", "-g", "--trust", "--registry", ctx.registry, "--linker", linker, "addon");
+    expect(Bun.which("addon", { PATH: ctx.env.BUN_INSTALL_BIN })).not.toBeNull();
+    expect(Bun.which("addon", { PATH: join(ctx.packageDir, "global", "node_modules", ".bin") })).toBeNull();
+  });
+
+  test("the links that an earlier install left", async () => {
+    using ctx = await setup({
+      host: { dependencies: host.dependencies, ...command("of-host") },
+      addon: looksFor({ packages: hoisted ? [] : ["peer"], commands: ["of-host"] }),
+    });
+    await ctx.ok("install");
+    await ctx.save({ dependencies: { addon: "1.0.0" } });
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  // With a lockfile, the linker downloads what it links.
+  describe("while linking goes on", () => {
+    test.skipIf(hoisted)("packages that are linked after the first script has started", async () => {
+      const late = Promise.withResolvers<void>();
+      const hold = late.promise;
+      using tarballs = await serveScriptPackages({
+        native: { name: "esbuild", dependencies: { platform: "1.0.0" }, ...command("a") },
+      });
+      using ctx = await setup(
+        {
+          platform,
+          first: runs(touch("started")),
+          other: { hold, files: { "index.js": exports("other") } },
+          host: {
+            dependencies: {
+              addon: "1.0.0",
+              peer: "npm:other@1.0.0",
+              undeclared: "npm:other@1.0.0",
+              native: `${tarballs.registry}native-1.0.0.tgz`,
+            },
+          },
+          addon: {
+            hold,
+            ...optionalPeers("peer", "native"),
+            ...looksFor({ packages: ["peer", "undeclared"], commands: ["a"] }),
+          },
+        },
+        { dependencies: { host: "1.0.0", first: "1.0.0" }, trustedDependencies: ["addon", "first"] },
+      );
+      await ctx.ok("install", "--lockfile-only");
+      ctx.until("started", 60_000).then(late.resolve);
+      await expectFound(ctx, "bun install", {});
+    });
+
+    test.skipIf(!hoisted)("a workspace that is linked in two places", async () => {
+      const late = Promise.withResolvers<void>();
+      const { scripts, files } = looksFor({ commands: ["of-host"] });
+      const wait = `${touch("started")} ${waitFor("node_modules/x/node_modules/y/node_modules/member")}
+        ${waitForCommand("of-host")}`;
+      using ctx = await setup(
+        {
+          addon: { scripts, files: { "look.js": wait + files["look.js"] } },
+          host: { dependencies: { x: "1.0.0" }, ...command("of-host") },
+          x: { dependencies: { y: "1.0.0", member: "npm:other@1.0.0", host: "npm:other@1.0.0" } },
+          y: { hold: late.promise, dependencies: { member: "*" } },
+        },
+        { dependencies: { addon: "file:taken", host: "file:taken", y: "file:taken" }, workspaces: ["member"] },
+      );
+      await write(
+        join(ctx.packageDir, "member", "package.json"),
+        JSON.stringify({ name: "member", version: "1.0.0", dependencies: { addon: "1.0.0", host: "1.0.0" } }),
+      );
+      await ctx.ok("install", "--lockfile-only");
+      ctx.until("started", 500).then(late.resolve);
+      await ctx.ok("install");
+      expect([...new Set(ctx.found().map(it => JSON.stringify(it)))]).toEqual(["{}"]);
+    });
+
+    test.skipIf(!hoisted)("a command that is linked to a package in a later folder", async () => {
+      using tarballs = await serveScriptPackages({
+        native: { name: "esbuild", dependencies: { platform: "1.0.0", addon: "1.0.0" }, ...command("a") },
+      });
+      const { scripts, files } = looksFor({ commands: ["a"] });
+      using ctx = await setup({
+        platform,
+        host: {
+          dependencies: {
+            native: `${tarballs.registry}native-1.0.0.tgz`,
+            addon: "npm:other@1.0.0",
+            platform: "npm:other@1.0.0",
+          },
+        },
+        addon: { scripts, files: { "look.js": waitForCommand("a") + files["look.js"] } },
+      });
+      await expectFound(ctx, "bun install", {});
+    });
+
+    test.skipIf(!hoisted)("a package with a bundle that is late", async () => {
+      const late = Promise.withResolvers<void>();
+      using ctx = await setup(
+        {
+          a: { dependencies: { first: "1.0.0" } },
+          first: runs(touch("started")),
+          host: {
+            dependencies: { addon: "1.0.0", real: "1.0.0", z: "1.0.0" },
+            bundleDependencies: ["z"],
+            files: { "node_modules/real/node_modules/peer/index.js": exports("host") },
+          },
+          z: {},
+          real: { hold: late.promise, dependencies: { other: "1.0.0" }, files: { "index.js": loads("peer") } },
+          addon: looksFor({ packages: ["real"] }),
+        },
+        {
+          dependencies: { ...nested, a: "1.0.0", addon: "npm:other@2.0.0", first: "npm:other@2.0.0", other: "2.0.0" },
+          trustedDependencies: ["addon", "first"],
+        },
+      );
+      await ctx.ok("install", "--lockfile-only");
+      ctx.until("started", 60_000).then(late.resolve);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{ real: "alone" }]);
+    });
+
+    test.skipIf(!hoisted)("a folder above it that is not complete", async () => {
+      let late: Promise<unknown> = Promise.resolve();
+      const { scripts, files } = looksFor({ commands: ["of-host"] });
+      const wait = `${touch("started")} ${waitFor("node_modules/host")} ${waitForCommand("of-host")}`;
+      using ctx = await setup(
+        {
+          host: { hold: { then: resolve => late.then(resolve) }, ...command("of-host") },
+          addon: { scripts, files: { "look.js": wait + files["look.js"] } },
+        },
+        { dependencies: { host: "1.0.0", addon: "npm:other@2.0.0" }, workspaces: ["member"] },
+      );
+      await write(
+        join(ctx.packageDir, "member", "package.json"),
+        JSON.stringify({ name: "member", dependencies: { addon: "1.0.0" } }),
+      );
+      await ctx.save({ trustedDependencies: [] });
+      await ctx.ok("install");
+      for (const path of [ctx.installed("host"), ctx.installed(".bin"), ctx.env.BUN_INSTALL_CACHE_DIR]) {
+        await rm(path, { recursive: true });
+      }
+      await ctx.save({});
+      late = ctx.until("started", 500);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{}]);
+    });
+
+    test.skipIf(!hoisted).each([
+      {
+        path: "real/node_modules/peer",
+        packages: (tarball: string) => ({ ...peerInside("real", tarball), real: { peerDependencies: { peer: "^2" } } }),
+      },
+      {
+        path: "alias",
+        packages: () => ({
+          host: { dependencies: { alias: "npm:inner@1.0.0" } },
+          inner: { dependencies: { deep: "1.0.0" } },
+        }),
+      },
+    ])("node_modules/$path, which is not complete", async ({ path, packages }) => {
+      let late: Promise<unknown> = Promise.resolve();
+      const hold: PromiseLike<unknown> = { then: resolve => late.then(resolve) };
+      using tarballs = await serveScriptPackages({ namesake: { name: "peer", version: "2.0.0", hold } });
+      const look = `${touch("started")}
+        const path = process.env.INIT_CWD + "/node_modules/${path}", fs = require("fs");
+        for (const end = Date.now() + 200; Date.now() < end && !fs.existsSync(path); ) Bun.sleepSync(1);
+        fs.writeFileSync(process.env.FOUND, String(fs.existsSync(path)));`;
+      using ctx = await setup(
+        { ...packages(`${tarballs.registry}namesake-1.0.0.tgz`), deep: { hold }, addon: runs(look) },
+        { dependencies: { host: "1.0.0", addon: "npm:other@2.0.0", deep: "file:taken" }, workspaces: ["member"] },
+      );
+      await write(
+        join(ctx.packageDir, "member", "package.json"),
+        JSON.stringify({ name: "member", dependencies: { addon: "1.0.0" } }),
+      );
+      await ctx.ok("install", "--lockfile-only");
+      await rm(ctx.env.BUN_INSTALL_CACHE_DIR, { recursive: true });
+      late = ctx.until("started", 500);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([false]);
+      expect(existsSync(ctx.installed(path, "package.json"))).toBeTrue();
+    });
+
+    test.skipIf(!hoisted)("the scope of the package above it", async () => {
+      const late = Promise.withResolvers<void>();
+      using ctx = await setup(
+        {
+          ...plain("@scope/peer"),
+          a: { dependencies: { first: "1.0.0" } },
+          first: runs(touch("started")),
+          "@scope/host": { dependencies: { addon: "1.0.0", "@scope/peer": "1.0.0" } },
+          addon: { hold: late.promise, ...looksFor({ files: ["peer"] }) },
+        },
+        {
+          dependencies: { a: "1.0.0", "@scope/host": "1.0.0", first: "npm:other@2.0.0", addon: "npm:other@2.0.0" },
+          trustedDependencies: ["addon", "first"],
+        },
+      );
+      await ctx.ok("install", "--lockfile-only");
+      ctx.until("started", 500).then(late.resolve);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{}]);
+    });
+
+    test.skipIf(hoisted)("the commands of the project", async () => {
+      const late = Promise.withResolvers<void>();
+      const { scripts, files } = looksFor({ commands: ["tool", "of-tool"] });
+      const wait = touch("started") + waitFor(`node_modules/.bin/tool${isWindows ? ".exe" : ""}`);
+      using ctx = await setup(
+        {
+          tool: { hold: late.promise, ...command("of-tool", "tool") },
+          addon: { scripts, files: { "look.js": wait + files["look.js"] } },
+        },
+        { dependencies: { tool: "1.0.0" }, workspaces: ["member"] },
+      );
+      await write(
+        join(ctx.packageDir, "member", "package.json"),
+        JSON.stringify({ name: "member", dependencies: { addon: "1.0.0" } }),
+      );
+      await ctx.ok("install", "--lockfile-only");
+      ctx.until("started", 60_000).then(late.resolve);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{ tool: "command" }]);
+      expect(ctx.target("of-tool")).toBe("tool/cli.js");
+    });
+
+    test.skipIf(!hoisted)("the script of a workspace finds everything", async () => {
+      const late = Promise.withResolvers<void>();
+      const { scripts, files } = looksFor({ packages: ["peer"] }, touch("looked"));
+      using ctx = await setup(
+        { host, addon: { hold: late.promise, ...runs(touch("held") + waitFor("looked", 200)) } },
+        { dependencies: { host: "1.0.0", addon: "npm:other@2.0.0", alias: "file:taken" }, workspaces: ["a", "b", "c"] },
+      );
+      for (const [name, manifest] of Object.entries({
+        a: { scripts },
+        b: { dependencies: { alias: "workspace:a@*" } },
+        c: { dependencies: { addon: "1.0.0" } },
+      })) {
+        await write(join(ctx.packageDir, name, "package.json"), JSON.stringify({ name, ...manifest }));
+      }
+      await write(join(ctx.packageDir, "a", "look.js"), touch("started") + waitFor("held") + files["look.js"]);
+      await ctx.ok("install", "--lockfile-only");
+      ctx.until("started", 500).then(late.resolve);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual(Array(2).fill({ peer: "other" }));
+    });
+
+    test("what another command has moved aside in the meantime", async () => {
+      const requested = Promise.withResolvers<void>();
+      const late = Promise.withResolvers<void>();
+      const { scripts, files } = looksFor({ packages: ["peer"] });
+      const wait = touch("looks") + waitFor(hoisted ? "node_modules/peer" : "node_modules/.bun/node_modules/peer", 200);
+      using ctx = await setup(
+        {
+          host,
+          first: runs(touch("started") + waitFor("go")),
+          addon: {
+            hold: { then: resolve => (requested.resolve(), late.promise.then(resolve)) },
+            scripts,
+            files: { "look.js": wait + files["look.js"] },
+          },
+        },
+        { dependencies: { host: "1.0.0", first: "1.0.0" } },
+      );
+      await ctx.ok("install");
+      await ctx.save({ dependencies: { host: "1.0.0", first: "1.0.0", addon: "1.0.0" } });
+      await ctx.ok("install", "--lockfile-only");
+      const install = ctx.ok("install", "--frozen-lockfile");
+      await Promise.race([install, requested.promise]);
+      const trust = ctx.ok("pm", "trust", "first");
+      await Promise.race([trust, ctx.until("started", 60_000)]);
+      late.resolve();
+      await ctx.until("looks", 500);
+      await writeFile(join(ctx.packageDir, "go"), "");
+      await Promise.all([install, trust]);
+      expect(ctx.found()).toEqual([{}]);
+    });
+
+    test.each([true, false])("a trusted tarball that is late (found: %p)", async isFound => {
+      const late = Promise.withResolvers<void>();
+      const addon = { devDependencies: { tool: "1.0.0" }, ...looksFor({ commands: ["of-tool"] }) };
+      using tarballs = await serveScriptPackages({ addon });
+      await using slow = Bun.serve({
+        port: 0,
+        async fetch() {
+          const response = await fetch(`${tarballs.registry}addon-1.0.0.tgz`);
+          if (!existsSync(join(ctx.packageDir, "bun.lock"))) return response;
+          await late.promise;
+          return isFound ? response : new Response("not found", { status: 404 });
+        },
+      });
+      using ctx = await setup(
+        { first: runs(touch("started")), tool: command("of-tool") },
+        { dependencies: { tool: "1.0.0" }, trustedDependencies: ["addon", "first"] },
+      );
+      await ctx.ok("install");
+      await rm(join(ctx.packageDir, "bun.lock"));
+      await ctx.save({ dependencies: { tool: "1.0.0", first: "1.0.0", addon: `${slow.url}addon.tgz` } });
+      await ctx.ok("install", "--lockfile-only");
+      await rm(ctx.env.BUN_INSTALL_CACHE_DIR, { recursive: true });
+      ctx.until("started", 500).then(late.resolve);
+      const { exitCode } = await ctx.bun("install");
+      expect(ctx.found()).toEqual(isFound ? [{ "of-tool": "command" }] : []);
+      expect(existsSync(join(ctx.packageDir, "started"))).toBeTrue();
+      expect(exitCode).toBe(isFound ? 0 : 1);
+    });
+  });
+
+  test("the other scripts can load that package", async () => {
+    using ctx = await setup(
+      {
+        host: { dependencies: { addon: "1.0.0" }, files: { "index.js": exports("host") } },
+        addon: looksFor({}),
+        second: looksFor({ packages: ["host"] }),
+      },
+      { dependencies: { host: "1.0.0", addon: "file:taken", second: "1.0.0" }, trustedDependencies: [] },
+    );
+    await ctx.ok("install");
+    await ctx.save({ trustedDependencies: ["addon", "second"] });
+    await ctx.ok("install");
+    expect(ctx.found()).toContainEqual({ host: "host" });
+  });
+
+  test.each([
+    { trustedDependencies: ["addon", "second"], then: ["install"] },
+    { trustedDependencies: [], then: ["pm", "trust", "addon", "second"] },
+  ])("trusted packages with an alias of another package run where they are: $then", async ({ then, ...manifest }) => {
+    const trusted = (name: string, other: string) => {
+      const { scripts, files } = looksFor(
+        { packages: [other], commands: hoisted ? ["of-addon", "of-second"] : [] },
+        `fs.writeFileSync("cwd.txt", process.cwd());`,
+      );
+      return {
+        scripts,
+        bin: { [`of-${name}`]: "cli.js" },
+        files: { ...files, "index.js": exports(name), "cli.js": cli },
+      };
+    };
+    using ctx = await setup(
+      {
+        host: { dependencies: { a: "npm:addon@1.0.0", b: "npm:second@1.0.0" } },
+        addon: trusted("addon", "b"),
+        second: trusted("second", "a"),
+      },
+      manifest,
+    );
+    await ctx.ok("install");
+    await ctx.ok(...then);
+    expect(ctx.found().map(Object.keys).sort()).toEqual(hoisted ? [["of-addon"], ["of-second"]] : [[], []]);
+    for (const alias of ["a", "b"]) {
+      const folder = realpathSync(hoisted ? ctx.installed(alias) : ctx.installed(".bun", "node_modules", alias));
+      expect(readFileSync(join(folder, "cwd.txt"), "utf8")).toBe(folder);
+    }
+  });
+
+  test.each([
+    { place: "inside another package", host: { addon: "1.0.0" }, project: { addon: "file:taken" } },
+    { place: "with an alias of another package", host: { alias: "npm:addon@1.0.0" }, project: {} },
+  ])("what the script of its dependency made, $place", async ({ host, project }) => {
+    using ctx = await setup(
+      {
+        host: { dependencies: host },
+        addon: { dependencies: { dep: "1.0.0" }, ...looksFor({ packages: ["dep/made"] }) },
+        dep: { scripts: { postinstall: `bun -e "await Bun.write('made.js', 'module.exports = 1')"` } },
+      },
+      { dependencies: { host: "1.0.0", ...project }, trustedDependencies: ["addon", "dep"] },
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{ "dep/made": 1 }]);
+  });
+
+  test("a trusted package chooses the names of its dependencies", async () => {
+    using ctx = await setup(
+      {
+        host: { dependencies: { addon: "1.0.0", peer: "npm:other@1.0.0" } },
+        addon: { ...optionalPeers("peer"), ...looksFor({ packages: ["peer"] }) },
+      },
+      { trustedDependencies: ["addon", "host"] },
+    );
+    await expectFound(ctx, "bun install", { peer: "other" });
+  });
+
+  test("a peer on workspace:* takes nothing away", async () => {
+    using ctx = await setup({
+      ...plain("dep"),
+      host: { dependencies: { addon: "1.0.0" }, ...optionalPeers("dep"), peerDependencies: { dep: "workspace:*" } },
+      addon: { dependencies: { dep: "1.0.0" }, ...looksFor({ packages: ["dep"] }) },
+    });
+    await expectFound(ctx, "from bun.lock", { dep: "dep" });
+  });
+
+  test("bun add --trust leaves out what fills a peer", async () => {
+    using ctx = await setup(
+      {
+        host: { dependencies: { peer: "npm:other@1.0.0" } },
+        other: looksFor({}),
+        addon: { ...optionalPeers("peer"), ...looksFor({ packages: ["peer/look.js"] }) },
+      },
+      { trustedDependencies: [] },
+    );
+    await ctx.ok("install");
+    await ctx.ok("add", "--trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+    expect((await file(ctx.packageJson).json()).trustedDependencies).toEqual(["addon"]);
+  });
+
+  test.each(["*", "file:./missing.tgz"])(
+    "an optional peer of the project on %s does not declare a tarball",
+    async addon => {
+      using tarballs = await serveScriptPackages({ addon: looksFor({}) });
+      using ctx = await setup(
+        { host: { dependencies: { addon: `${tarballs.registry}addon-1.0.0.tgz` } } },
+        { ...optionalPeers("addon"), peerDependencies: { addon } },
+      );
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([]);
+    },
+  );
+
+  test.each([
+    {
+      name: "in a catalog",
+      manifest: { peerDependencies: { addon: "catalog:" }, workspaces: { packages: [], catalog: { addon: "^9" } } },
+    },
+    {
+      name: "with an override for another package",
+      manifest: { peerDependencies: { addon: "^9" }, overrides: { other: { addon: "1.0.0" } } },
+    },
+    {
+      name: "with an override to a folder for another package",
+      manifest: { peerDependencies: { addon: "^9" }, overrides: { other: { addon: "file:taken" } } },
+    },
+  ])("a peer of the project $name does not declare a tarball", async ({ manifest }) => {
+    using tarballs = await serveScriptPackages({ addon: looksFor({}) });
+    using ctx = await setup(
+      { ...plain("addon"), host: { dependencies: { addon: `${tarballs.registry}addon-1.0.0.tgz` } } },
+      manifest,
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([]);
+  });
+
+  test.each(["on", "with an override to"])(
+    "a peer of the project %s a URL that fails does not declare another tarball",
+    async how => {
+      using tarballs = await serveScriptPackages({ addon: looksFor({}) });
+      const missing = `${tarballs.registry}missing-1.0.0.tgz`;
+      using ctx = await setup(
+        { host: { dependencies: { addon: `${tarballs.registry}addon-1.0.0.tgz` } } },
+        how === "on"
+          ? { peerDependencies: { addon: missing } }
+          : { peerDependencies: { addon: "^9" }, overrides: { "addon@^9": missing } },
+      );
+      const { err } = await ctx.bun("install");
+      expect(err).toContain("missing-1.0.0.tgz - 404");
+      expect(existsSync(ctx.installed("addon", "look.js"))).toBeTrue();
+      expect(ctx.found()).toEqual([]);
+    },
+  );
+
+  test.each([
+    {
+      name: "an optional peer",
+      manifest: { ...optionalPeers("addon"), peerDependencies: { addon: "git+https://localhost/addon.git" } },
+    },
+    {
+      name: "an override for another package",
+      manifest: {
+        peerDependencies: { addon: "^9" },
+        overrides: { other: { addon: "git+https://localhost/addon.git" } },
+      },
+    },
+  ])("$name on a repository does not declare another one", async ({ manifest }) => {
+    const { scripts, files } = looksFor({});
+    using repo = tempDir("lifecycle-repository", {
+      "package.json": JSON.stringify({ name: "addon", scripts }),
+      ...files,
+    });
+    using ctx = await setup({ ...plain("addon"), host: { dependencies: { addon: commit(String(repo)) } } }, manifest);
+    await ctx.ok("install");
+    expect(existsSync(ctx.installed("addon", "look.js"))).toBeTrue();
+    expect(ctx.found()).toEqual([]);
+  });
+
+  test("a range of the project declares the tarball that package-lock.json has for it", async () => {
+    using tarballs = await serveScriptPackages({ addon: looksFor({}) });
+    using ctx = await setup({}, { dependencies: { addon: "1.0.0" } });
+    await write(join(ctx.packageDir, "addon.tgz"), await fetch(`${tarballs.registry}addon-1.0.0.tgz`));
+    await write(
+      join(ctx.packageDir, "package-lock.json"),
+      JSON.stringify({
+        name: "foo",
+        lockfileVersion: 3,
+        packages: {
+          "": { name: "foo", dependencies: { addon: "1.0.0" } },
+          "node_modules/addon": { version: "1.0.0", resolved: "file:addon.tgz", hasInstallScript: true },
+        },
+      }),
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.each(["addon", "addon@1.0.0", "member>addon"])(
+    "an optional dependency of a workspace can declare a tarball with the override %s",
+    async key => {
+      using tarballs = await serveScriptPackages({ addon: looksFor({}) });
+      using ctx = await setup(
+        {},
+        { dependencies: {}, workspaces: ["member"], overrides: { [key]: `${tarballs.registry}addon-1.0.0.tgz` } },
+      );
+      await write(
+        join(ctx.packageDir, "member", "package.json"),
+        JSON.stringify({ name: "member", optionalDependencies: { addon: "1.0.0" } }),
+      );
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{}]);
+    },
+  );
+
+  test("optional dependencies on repositories, for which yarn.lock has archives", async () => {
+    using tarballs = await serveScriptPackages({
+      ...plain("peer"),
+      addon: { optionalDependencies: { peer: "user/peer" }, ...looksFor({ packages: ["peer"] }) },
+    });
+    using ctx = await setup({}, { dependencies: {}, optionalDependencies: { addon: "user/addon" } });
+    ctx.env.GITHUB_API_URL = tarballs.registry;
+    const entry = (name: string) =>
+      `${name}@user/${name}:\n  version "1.0.0"\n  resolved "${tarballs.registry}${name}-1.0.0.tgz"\n`;
+    await write(
+      join(ctx.packageDir, "yarn.lock"),
+      `# yarn lockfile v1\n\n${entry("addon")}  optionalDependencies:\n    peer user/peer\n\n${entry("peer")}`,
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{ peer: "peer" }]);
+  });
+
+  test("an override does not choose the tarball of a dependency", async () => {
+    using tarballs = await serveScriptPackages(plain("tarball"));
+    using ctx = await setup(
+      {
+        host: { dependencies: { addon: "1.0.0", peer: `${tarballs.registry}tarball-1.0.0.tgz` } },
+        addon: looksFor({ packages: ["peer"] }),
+      },
+      { overrides: { peer: "file:taken" } },
+    );
+    await expectFound(ctx, "--force", {});
+  });
+
+  test("packageExtensions choose a name", async () => {
+    using tarballs = await serveScriptPackages({ tarball: { dependencies: { peer: "npm:other@1.0.0" } } });
+    using ctx = await setup(
+      {
+        host: { dependencies: { addon: "1.0.0", tarball: `${tarballs.registry}tarball-1.0.0.tgz` } },
+        addon: looksFor({ packages: ["peer", "added"] }),
+      },
+      { packageExtensions: { "host@*": { dependencies: { added: "npm:other@1.0.0" } } } },
+    );
+    await expectFound(ctx, "--force", { added: "other" });
+  });
+
+  describe("with workspaces", () => {
+    const member = (ctx: Ctx, name: string, manifest: object) =>
+      write(join(ctx.packageDir, name, "package.json"), JSON.stringify({ name, version: "1.0.0", ...manifest }));
+
+    test.each(["bun install", "bun pm trust"])("the peer of one that it loads: %s", async way => {
+      using ctx = await setup(
+        {
+          host: { dependencies: { peer: "npm:other@1.0.0" } },
+          addon: { peerDependencies: { member: "*" }, ...looksFor({ packages: ["member"] }) },
+        },
+        { dependencies: { host: "1.0.0", addon: "1.0.0", member: "workspace:*" }, workspaces: ["member"] },
+      );
+      await member(ctx, "member", optionalPeers("peer"));
+      await write(join(ctx.packageDir, "member", "index.js"), loads("peer"));
+      await ways[way](ctx);
+      expect(ctx.found()).toEqual([{ member: "alone" }]);
+      expect((await ctx.bun("-p", `require("member")`)).out).toBe("other\n");
+    });
+
+    test("the devDependencies of one that has a script", async () => {
+      using ctx = await setup(
+        {
+          host: { dependencies: { peer: "npm:other@1.0.0" } },
+          addon: looksFor({ packages: ["peer"] }),
+        },
+        { dependencies: { addon: "1.0.0" }, workspaces: ["member"] },
+      );
+      await member(ctx, "member", { devDependencies: { host: "1.0.0" }, scripts: { postinstall: "exit 0" } });
+      await expectFound(ctx, "--force", {});
+    });
+
+    test("what --filter leaves out", async () => {
+      using ctx = await setup(
+        {
+          ...plain("of-root"),
+          host: { dependencies: { peer: "npm:other@1.0.0", real: "1.0.0" } },
+          real: { ...optionalPeers("peer"), files: { "index.js": `module.exports = require("peer");` } },
+          addon: looksFor({ packages: ["peer", "real", "of-root"] }),
+        },
+        { dependencies: { "of-root": "1.0.0" }, workspaces: ["a", "b"] },
+      );
+      await member(ctx, "a", { dependencies: { host: "1.0.0" } });
+      await member(ctx, "b", {});
+      await ctx.ok("install");
+      await member(ctx, "b", { dependencies: { addon: "1.0.0" } });
+      await ctx.ok("install", "--filter", "b");
+      expect(ctx.found()).toEqual([{ "of-root": "of-root" }]);
+    });
+
+    test("the commands of the one whose script runs bun install", async () => {
+      using ctx = await setup(
+        {
+          host: { bin: { "of-host": "cli.js" }, files: { "cli.js": cli } },
+          addon: looksFor({ commands: ["of-host"] }),
+        },
+        { dependencies: { host: "file:taken", addon: "1.0.0" }, workspaces: ["member"] },
+      );
+      await member(ctx, "member", {
+        dependencies: { host: "1.0.0" },
+        scripts: { again: "$npm_execpath install --force" },
+      });
+      await ctx.ok("install", "--ignore-scripts");
+      await ctx.ok("run", "--cwd", "member", "again");
+      expect(ctx.found()).toEqual([{}]);
+    });
+
+    test("the commands of a folder in PATH that is none", async () => {
+      using ctx = await setup({ host, addon: looksFor({ commands: ["of-tools"] }) });
+      const bin = join(ctx.packageDir, "tools", "node_modules", ".bin");
+      const tool = join(bin, isWindows ? "of-tools.cmd" : "of-tools");
+      await write(tool, cli);
+      await chmod(tool, 0o755);
+      ctx.env.PATH = bin + delimiter + ctx.env.PATH;
+      await ctx.ok("add", "addon");
+      expect(ctx.found()).toEqual([{ "of-tools": "command" }]);
+    });
+
+    test("one that is linked again keeps what is installed in it", async () => {
+      using ctx = await setup({}, { dependencies: { other: "2.0.0" }, workspaces: ["member"] });
+      await member(ctx, "member", { dependencies: { other: "1.0.0" } });
+      await ctx.ok("install");
+      const made = join(ctx.packageDir, "member", "node_modules", "other", "made.txt");
+      await write(made, "");
+      await rm(ctx.installed("member"), { force: true });
+      await ctx.ok("install");
+      expect(existsSync(made)).toBeTrue();
+    });
+
+    test.skipIf(!hoisted)("the commands of one that is above it on disk", async () => {
+      const late = Promise.withResolvers<void>();
+      const path = "outer/node_modules/.bin";
+      using ctx = await setup(
+        {
+          host: { hold: late.promise, ...command("of-host") },
+          addon: runs(`${touch("started")} ${waitFor(path, 200)}
+            const found = Bun.which("of-host", { PATH: process.env.INIT_CWD + "/${path}" });
+            require("fs").writeFileSync(process.env.FOUND, JSON.stringify(found));`),
+        },
+        { dependencies: { host: "file:taken", addon: "file:taken" }, workspaces: ["outer", "outer/inner"] },
+      );
+      await member(ctx, "outer", { dependencies: { host: "1.0.0" } });
+      await member(ctx, "outer/inner", { name: "inner", dependencies: { addon: "1.0.0" } });
+      await ctx.ok("install", "--lockfile-only");
+      ctx.until("started", 500).then(late.resolve);
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([null]);
+      expect(Bun.which("of-host", { PATH: join(ctx.packageDir, path) })).not.toBeNull();
+    });
+
+    test("bun add --trust follows them", async () => {
+      using ctx = await setup(
+        { first: { peerDependencies: { c: "*" } }, addon: looksFor({}) },
+        { dependencies: {}, workspaces: ["a", "b", "c"], trustedDependencies: [] },
+      );
+      await member(ctx, "a", { dependencies: { b: "workspace:*", first: "1.0.0" } });
+      await member(ctx, "b", { dependencies: { c: "workspace:*" } });
+      await member(ctx, "c", { devDependencies: { addon: "1.0.0" } });
+      await ctx.ok("add", "--trust", "a@workspace:*");
+      expect(ctx.found()).toEqual([{}]);
+    });
+  });
+
+  test("what the install of a security scanner leaves out", async () => {
+    using ctx = await setup({
+      host: { dependencies: { peer: "npm:other@1.0.0", real: "1.0.0" } },
+      real: { ...optionalPeers("peer"), files: { "index.js": loads("peer") } },
+      addon: looksFor({ packages: ["peer", "real"] }),
+      scanner: {
+        dependencies: { addon: "1.0.0" },
+        files: { "index.js": `exports.scanner = { version: "1", scan: async () => [] };` },
+      },
+    });
+    await ctx.ok("install");
+    await appendFile(join(ctx.packageDir, "bunfig.toml"), `[install.security]\nscanner = "scanner"\n`);
+    await ctx.save({ dependencies: { host: "1.0.0", scanner: "1.0.0" } });
+    await ctx.ok("install");
+    expect(ctx.found()[0]).toEqual({ real: "alone" });
+  });
+
+  test("a peer of the project can declare a tarball", async () => {
+    using tarballs = await serveScriptPackages({ addon: looksFor({}) });
+    using ctx = await setup(
+      {},
+      { dependencies: {}, peerDependencies: { addon: `${tarballs.registry}addon-1.0.0.tgz` } },
+    );
+    await ctx.ok("install");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test("bun pm trust after --omit=dev", async () => {
+    using ctx = await setup(
+      {
+        ...plain("peer"),
+        host: { dependencies: { addon: "1.0.0", peer: "npm:other@1.0.0" } },
+        addon: looksFor({ packages: ["peer"] }),
+      },
+      { devDependencies: { peer: "1.0.0" }, trustedDependencies: [] },
+    );
+    await ctx.ok("install", "--omit=dev");
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.each([false, true])("the peer of a package that it does not declare (global store: %p)", async globalStore => {
+    using ctx = await setup(
+      {
+        host: { dependencies: { real: "1.0.0", peer: "npm:other@1.0.0" } },
+        real: { ...optionalPeers("peer"), files: { "index.js": `module.exports = require("peer");` } },
+        addon: looksFor({ packages: ["real"] }),
+      },
+      { trustedDependencies: [] },
+    );
+    await appendFile(join(ctx.packageDir, "bunfig.toml"), `globalStore = ${globalStore}\n`);
+    await ctx.ok("install");
+    await ctx.ok("add", "--trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.each(["git", "file", "link"])("a %s dependency finds its devDependencies", async source => {
+    const names = ["tool", "fork", "host", "namesake"];
+    const { scripts, files } = looksFor({ commands: names.map(name => `of-${name}`) });
+    using repo = tempDir("lifecycle-dev-dependencies", {
+      ...files,
+      "package.json": JSON.stringify({
+        name: "addon",
+        scripts: source === "git" ? { prepare: scripts.postinstall } : scripts,
+        devDependencies: { forked: "1.0.0", namesake: "npm:other@1.0.0" },
+        // The lockfile has the dependencies of the others.
+        ...(source === "link" ? { dependencies: { tool: "1.0.0" } } : { optionalDependencies: { tool: "1.0.0" } }),
+      }),
+    });
+    const dependencies = { host: "1.0.0", tool: "1.0.0", forked: "npm:fork@1.0.0", namesake: "1.0.0" };
+    using ctx = await setup(Object.fromEntries(names.map(name => [name, command(`of-${name}`)])), { dependencies });
+    await ctx.ok("install");
+    if (source !== "git") cpSync(String(repo), join(ctx.packageDir, "addon"), { recursive: true });
+    const addon = source === "git" ? commit(String(repo)) : `${source}:./addon`;
+    await ctx.save({ dependencies: { ...dependencies, addon }, trustedDependencies: [] });
+    await ctx.ok("install");
+    await ctx.ok("pm", "trust", "addon");
+    await ctx.ok("install", "--force");
+    expect(ctx.found()).toEqual(Array(2).fill({ "of-tool": "command", "of-fork": "command" }));
+  });
+
+  test.each(["..", ".bun"])("bun pm trust with the name %s in bun.lock", async name => {
+    using ctx = await setup(
+      { host, addon: looksFor({}) },
+      { dependencies: { host: "1.0.0", addon: "1.0.0" }, trustedDependencies: [] },
+    );
+    await ctx.ok("install");
+    await ctx.editLockfile([`"peer"`, `"${name}"`]);
+    await ctx.ok("pm", "trust", "addon");
+    expect(ctx.found()).toEqual([{}]);
+  });
+
+  test.skipIf(hoisted)("packages with the same alias are in the global store", async () => {
+    using ctx = await setup({ a: host, b: host }, { dependencies: { a: "1.0.0", b: "1.0.0" } });
+    await appendFile(join(ctx.packageDir, "bunfig.toml"), "globalStore = true\n");
+    await ctx.ok("install");
+    const global = (name: string) => lstatSync(ctx.installed(".bun", `${name}@1.0.0`)).isSymbolicLink();
+    expect([global("a"), global("b")]).toEqual([true, true]);
+  });
+
+  test("a name can be as long as a file name", async () => {
+    using ctx = await setup({
+      host: {
+        dependencies: { addon: "1.0.0", [Buffer.alloc(isWindows ? 100 : 250, "a").toString()]: "npm:other@1.0.0" },
+      },
+      addon: looksFor({}),
+    });
+    await expectFound(ctx, "--force", {});
+  });
+
+  test("the scripts of the project find everything", async () => {
+    const { scripts, files } = looksFor({ packages: ["member"], commands: ["of-host"] });
+    using ctx = await setup(
+      {
+        host: {
+          dependencies: { addon: "1.0.0", peer: "npm:other@1.0.0" },
+          bin: { "of-host": "cli.js" },
+          files: { "cli.js": cli },
+        },
+        addon: { scripts: { postinstall: "exit 0" } },
+      },
+      { scripts, workspaces: ["member"], dependencies: { host: "1.0.0", member: "workspace:*" } },
+    );
+    await write(join(ctx.packageDir, "member", "index.js"), loads("peer"));
+    await write(join(ctx.packageDir, "look.js"), files["look.js"]);
+    await write(join(ctx.packageDir, "member", "look.js"), files["look.js"]);
+    await write(
+      join(ctx.packageDir, "member", "package.json"),
+      JSON.stringify({ name: "member", scripts, dependencies: { host: "1.0.0" }, ...optionalPeers("peer") }),
+    );
+    await ctx.ok("install", "--ignore-scripts");
+    await ctx.ok("install", "--force");
+    expect(ctx.found()).toEqual(Array(2).fill({ member: "other", "of-host": "command" }));
+  });
+
+  test.skipIf(!hoisted)("the script of a workspace does not wait if everything is in place", async () => {
+    const { scripts, files } = runs(touch("started"));
+    using ctx = await setup(
+      { addon: runs(waitFor("started") + `require("fs").statSync(process.env.INIT_CWD + "/started");`) },
+      { dependencies: { addon: "1.0.0" }, workspaces: ["member"] },
+    );
+    await write(join(ctx.packageDir, "member", "package.json"), JSON.stringify({ name: "member", scripts }));
+    await write(join(ctx.packageDir, "member", "run.js"), files["run.js"]);
+    await ctx.ok("install", "--concurrent-scripts=2");
+  });
+
+  describe("node_modules afterwards", () => {
+    /** An install with an alias, a command and a folder of the user. The next one adds `addon`. */
+    async function installed(addon: ScriptPackage, group = "dependencies", second: ScriptPackage = {}) {
+      const ctx = await setup({
+        host: { dependencies: { peer: "npm:other@1.0.0" }, bin: { "of-host": "cli.js" }, files: { "cli.js": cli } },
+        addon,
+        "addon-2": second,
+      });
+      await ctx.ok("install");
+      await write(ctx.installed("mine", "index.js"), exports("mine"));
+      await write(ctx.installed(".bin", "written"), "old");
+      const before = ctx.layout();
+      await ctx.save({ [group]: { host: "1.0.0", addon: "1.0.0" } });
+      return Object.assign(ctx, {
+        changes() {
+          const after = ctx.layout().filter(path => !path.includes("addon"));
+          return [...new Set(before).symmetricDifference(new Set(after))].map(path => path.replaceAll(sep, "/"));
+        },
+      });
+    }
+
+    test("has what a script made of the files that no package installs", async () => {
+      using ctx = await installed(
+        looksFor(
+          { packages: ["mine"] },
+          `const root = path.join(process.env.INIT_CWD, "node_modules");
+          fs.appendFileSync(path.join(root, ".bin/written"), " new");
+          fs.rmSync(path.join(root, "mine"), { recursive: true });`,
+        ),
+      );
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{ mine: "mine" }]);
+      expect(ctx.changes()).toEqual(["node_modules/mine", "node_modules/mine/index.js"]);
+      expect(readFileSync(ctx.installed(".bin", "written"), "utf8")).toBe("old new");
+    });
+
+    test("has a command that is running", async () => {
+      const file = isWindows ? "wait.cmd" : "wait.sh";
+      const wait = isWindows ? "@echo started\r\n@set /p line=\r\n" : "#!/bin/sh\necho started\nread line\n";
+      using ctx = await setup({
+        host: { bin: { "of-host": file }, files: { [file]: wait } },
+        addon: looksFor({ commands: ["of-host"] }),
+      });
+      await ctx.ok("install");
+      const path = ctx.installed(".bin", isWindows ? "of-host.exe" : "of-host");
+      await using running = spawn({ cmd: [path], env: ctx.env, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+      try {
+        const { value } = await running.stdout.getReader().read();
+        expect(Buffer.from(value!).toString()).toStartWith("started");
+        await ctx.ok("add", "addon");
+        expect(running.exitCode).toBeNull();
+      } finally {
+        running.stdin.end();
+        await running.exited;
+      }
+      expect(ctx.found()).toEqual([{}]);
+      expect(existsSync(path)).toBeTrue();
+    });
+
+    // On Windows a command is two other files.
+    test.skipIf(isWindows)("has the command that a script wrote", async () => {
+      using ctx = await installed({ scripts: { postinstall: "echo new > $INIT_CWD/node_modules/.bin/of-host" } });
+      await ctx.ok("install");
+      expect(ctx.changes()).toEqual([]);
+      expect(readFileSync(ctx.installed("host", "cli.js"), "utf8")).toBe(cli);
+    });
+
+    // Windows does not run a link in PATH.
+    test.skipIf(isWindows)("has the links of the user where a script finds them", async () => {
+      using ctx = await installed(looksFor({ commands: ["absolute", "relative", "of-linked"] }));
+      await write(join(ctx.packageDir, "tools", "cli.js"), cli);
+      await chmod(join(ctx.packageDir, "tools", "cli.js"), 0o755);
+      await symlink(join(ctx.packageDir, "tools", "cli.js"), ctx.installed(".bin", "absolute"));
+      await symlink("../../tools/cli.js", ctx.installed(".bin", "relative"));
+      await symlink("../tools", ctx.installed("linked"));
+      await symlink("../linked/cli.js", ctx.installed(".bin", "of-linked"));
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{ absolute: "command", relative: "command", "of-linked": "command" }]);
+    });
+
+    test.skipIf(!hoisted || isWindows).each([
+      { postinstall: "rm ../.bin/addon && echo new > ../.bin/addon", left: ["new\n"] },
+      { postinstall: "cd $INIT_CWD && $npm_execpath install --ignore-scripts", left: [cli] },
+      { postinstall: "exit 1", left: [] },
+    ])("has the command of a package inside another one after $postinstall", async ({ postinstall, left }) => {
+      using ctx = await setup(
+        {
+          host: { optionalDependencies: { addon: "1.0.0" } },
+          addon: { scripts: { postinstall }, ...command("addon") },
+        },
+        { dependencies: { host: "1.0.0", addon: "file:taken" } },
+      );
+      await ctx.ok("install");
+      const bin = ctx.installed("host", "node_modules", ".bin");
+      const files = existsSync(bin) ? await readdirSorted(bin) : [];
+      expect(files.map(name => readFileSync(join(bin, name), "utf8"))).toEqual(left);
+    });
+
+    test.each(["dependencies", "optionalDependencies"])(
+      "has no name for one of the %s that is not found",
+      async group => {
+        using tarballs = await serveScriptPackages({});
+        using ctx = await setup({
+          host: { dependencies: { addon: "1.0.0" }, [group]: { addon: "1.0.0", peer: "npm:other@1.0.0" } },
+          addon: looksFor({}),
+        });
+        await ctx.ok("install", "--lockfile-only");
+        await ctx.editLockfile([`${ctx.registry}other-`, `${tarballs.registry}x-`]);
+        await ctx.bun("install");
+        expect(ctx.found()).toEqual([{}]);
+        expect(ctx.layout().filter(path => path.includes("peer") && !path.includes("host"))).toEqual([]);
+      },
+    );
+
+    test.skipIf(!hoisted)("has what a script added to the package above it", async () => {
+      using ctx = await setup(
+        {
+          host: {
+            dependencies: { addon: "1.0.0" },
+            files: { "lib/old.js": "old", "lib/both.js": "old", "lib/kind": "old", "node_modules/.cache/old": "old" },
+          },
+          addon: looksFor(
+            {},
+            `for (const file of ["../../lib/new.js", "../../lib/both.js", "../../lib/kind/new", "../.cache/new"]) {
+              fs.mkdirSync(path.dirname(file), { recursive: true });
+              fs.writeFileSync(file, "new");
+            }`,
+          ),
+        },
+        { dependencies: { host: "1.0.0", addon: "file:taken" } },
+      );
+      await ctx.ok("install");
+      const files = ["lib/old.js", "lib/new.js", "lib/both.js", "lib/kind/new"].concat(
+        ["old", "new"].map(name => `node_modules/.cache/${name}`),
+      );
+      expect(files.map(name => readFileSync(ctx.installed("host", name), "utf8")).join()).toBe(
+        "old,new,new,new,old,new",
+      );
+      expect(ctx.layout().filter(path => path.includes(".bun-held"))).toEqual([]);
+    });
+
+    test("is whole if a script fails, and a note names what it missed", async () => {
+      using ctx = await installed({ ...optionalPeers("peer"), ...looksFor({}, `require("peer");`) });
+      const { err, exitCode } = await ctx.bun("install");
+      expect(err).toContain(`note: scripts find "peer" only if the package that installs it is in trustedDependencies`);
+      expect(ctx.changes()).toEqual([]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("no note names what a script did not miss", async () => {
+      using ctx = await installed({ scripts: { postinstall: "echo include/peer.h: file not found && exit 1" } });
+      const { err, exitCode } = await ctx.bun("install");
+      expect(err).toContain("include/peer.h: file not found");
+      expect(err).not.toContain("note: scripts find");
+      expect(exitCode).toBe(1);
+    });
+
+    // Windows does not delete the folder that a process runs in.
+    test.skipIf(isWindows)("is whole if a script cannot start", async () => {
+      using ctx = await installed({ scripts: { preinstall: "rm -rf $PWD", postinstall: "exit 0" } });
+      const { err, exitCode } = await ctx.bun("install");
+      expect(err).toContain("Failed to run script postinstall");
+      expect(ctx.changes()).toEqual([]);
+      expect(exitCode).toBe(1);
+    });
+
+    // Windows has no signals for this test and the ones with `kill` below.
+    test.skipIf(isWindows)("is whole if a signal ends a script", async () => {
+      using ctx = await installed({ scripts: { postinstall: "kill -TERM $$" } });
+      const { err } = await ctx.bun("install");
+      expect(err).toContain("terminated by SIGTERM");
+      expect(ctx.changes()).toEqual([]);
+    });
+
+    // On Windows `slow` keeps its folder until it has ended.
+    test.skipIf(isWindows)("is left to the next install if a script fails while another one runs", async () => {
+      using ctx = await setup(
+        {
+          host: { dependencies: { alias: "npm:addon@1.0.0", peer: "npm:other@1.0.0" } },
+          addon: looksFor({}),
+          slow: runs(touch("started") + waitFor("go")),
+          failing: runs(
+            `${waitFor("started")} process.exit(require("fs").existsSync(process.env.INIT_CWD + "/go") ? 0 : 1);`,
+          ),
+        },
+        {
+          version: "1.0.0",
+          dependencies: { host: "1.0.0", slow: "1.0.0", failing: "1.0.0" },
+          trustedDependencies: ["addon", "slow", "failing"],
+        },
+      );
+      await ctx.ok("install", "--ignore-scripts");
+      const { err, exitCode } = await ctx.bun("install", "--force", "--concurrent-scripts=3");
+      await writeFile(join(ctx.packageDir, "go"), "");
+      expect(err).toContain("note: node_modules is incomplete until the next bun install");
+      expect(exitCode).toBe(1);
+      // The isolated linker runs all three at once.
+      if (hoisted) expect(ctx.found()).toEqual([]);
+
+      await ctx.ok("pm", "pack", "--dry-run");
+      await ctx.save({ bundledDependencies: ["host"] });
+      const pack = await ctx.bun("pm", "pack");
+      expect(pack.err).toContain("error: node_modules is incomplete until the next bun install");
+      expect(pack.exitCode).toBe(1);
+
+      await ctx.ok("install");
+      if (hoisted) expect(ctx.found()).toEqual([{}]);
+      expect(ctx.layout().filter(path => path.includes(".bun-held"))).toEqual([]);
+    });
+
+    test("is whole if the script of an optional dependency fails", async () => {
+      using ctx = await installed({ scripts: { postinstall: "exit 1" } }, "optionalDependencies");
+      await ctx.ok("install");
+      expect(ctx.changes()).toEqual([]);
+    });
+
+    test.skipIf(isWindows).each(["0", "$PPID"])("is whole after kill -INT %s", async target => {
+      // The install has finished starting both once it has reaped the second. The first ends with the install.
+      const first = `cd $INIT_CWD; echo > started; until test -s pid; do :; done; while kill -0 $(cat pid); do :; done`;
+      using ctx = await installed(
+        { scripts: { postinstall: `${first}; kill -INT ${target}; while kill -0 $PPID; do :; done` } },
+        "dependencies",
+        { scripts: { postinstall: "cd $INIT_CWD; until test -e started; do :; done; echo $$ > pid" } },
+      );
+      await ctx.save({
+        dependencies: { host: "1.0.0", addon: "1.0.0", "addon-2": "1.0.0" },
+        trustedDependencies: ["addon", "addon-2"],
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "install", "--concurrent-scripts=2"],
+        cwd: ctx.packageDir,
+        env: ctx.env,
+        stdio: ["ignore", "ignore", "ignore"],
+        detached: true,
+      });
+      await proc.exited;
+      expect(ctx.changes()).toEqual([]);
+      expect(proc.signalCode).toBe("SIGINT");
+    });
+
+    test.skipIf(isWindows)("stays as it is for a script that starts after SIGINT", async () => {
+      const aliases = Array.from({ length: 200 }, (_, i) => [`alias-${i}`, "npm:other@1.0.0"]);
+      const look = looksFor({ packages: ["peer"] }).files["look.js"];
+      using ctx = await setup(
+        {
+          host: { dependencies: { peer: "npm:other@1.0.0", ...Object.fromEntries(aliases) } },
+          addon: {
+            // It is not a child of the install, and ends after it.
+            scripts: { postinstall: "INSTALL=$PPID bun --no-install look.js; true" },
+            files: { "look.js": `try { for (;;) process.kill(+process.env.INSTALL, 0); } catch {} ${look}` },
+          },
+        },
+        { dependencies: { host: "1.0.0", addon: "1.0.0" }, trustedDependencies: [] },
+      );
+      await ctx.ok("install");
+      await using proc = spawn({
+        cmd: [bunExe(), "pm", "trust", "addon"],
+        cwd: ctx.packageDir,
+        env: ctx.env,
+        stdio: ["ignore", "ignore", "ignore"],
+        detached: true,
+      });
+      for (const end = Date.now() + 20_000; Date.now() < end && !existsSync(ctx.installed(".bun-held")););
+      process.kill(-proc.pid, "SIGINT");
+      await proc.exited;
+      // Without an init process, what has ended can stay in the group.
+      for (const end = Date.now() + 5_000; Date.now() < end && groupExists();) await Bun.sleep(1);
+      expect(ctx.found()).not.toContainEqual({ peer: "other" });
+      expect(proc.signalCode).toBe("SIGINT");
+
+      function groupExists() {
+        try {
+          return process.kill(-proc.pid, 0);
+        } catch {
+          return false;
+        }
+      }
+    });
+
+    test.skipIf(isWindows || isRoot).each(["000", "300", "444"])(
+      "is whole if that of a workspace has the mode %s",
+      async mode => {
+        using ctx = await installed(looksFor({ packages: ["peer"] }));
+        await ctx.save({ dependencies: { host: "1.0.0", addon: "1.0.0" }, workspaces: ["member"] });
+        await write(join(ctx.packageDir, "member", "package.json"), `{ "name": "member" }`);
+        const closed = join(ctx.packageDir, "member", "node_modules");
+        await mkdir(join(closed, "inside"), { recursive: true });
+        chmodSync(closed, parseInt(mode, 8));
+        const { exitCode } = await ctx.bun("install");
+        chmodSync(closed, 0o755);
+        expect(ctx.found()).toEqual([{}]);
+        expect(ctx.layout().filter(path => path.includes(".bun-held"))).toEqual([]);
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    test.skipIf(isWindows || isRoot)("is left to the next install if it cannot be read", async () => {
+      using ctx = await installed({ scripts: { postinstall: "chmod 300 $INIT_CWD/node_modules" } });
+      const { err, exitCode } = await ctx.bun("install");
+      chmodSync(ctx.installed(), 0o755);
+      expect(err).toContain("failed to restore node_modules");
+      expect(exitCode).toBe(1);
+      await ctx.ok("install", "--ignore-scripts");
+      expect(ctx.changes()).toEqual([]);
+    });
+
+    test.skipIf(isWindows)("SIGINT in a script of the project restores the terminal", async () => {
+      using ctx = await installed(looksFor({}));
+      await ctx.save({
+        dependencies: { host: "1.0.0", addon: "1.0.0" },
+        scripts: { postinstall: "stty -echo; kill -INT $PPID" },
+      });
+      await using terminal = new Bun.Terminal({ data() {} });
+      const ECHO = 0x8;
+      await using proc = spawn({ cmd: [bunExe(), "install"], cwd: ctx.packageDir, env: ctx.env, terminal });
+      await proc.exited;
+      expect(terminal.localFlags & ECHO).toBe(ECHO);
+      expect(proc.signalCode).toBe("SIGINT");
+    });
+
+    test.skipIf(isWindows)("is whole if SIGINT is ignored", async () => {
+      using ctx = await installed({ scripts: { postinstall: "kill -INT $PPID" } });
+      await using proc = spawn({
+        cmd: ["sh", "-c", `trap "" INT; exec "$0" install`, bunExe()],
+        cwd: ctx.packageDir,
+        env: ctx.env,
+        stdio: ["ignore", "ignore", "ignore"],
+      });
+      expect(await proc.exited).toBe(0);
+      expect(ctx.changes()).toEqual([]);
+    });
+
+    test
+      .skipIf(isWindows)
+      .each([
+        [["install", "--ignore-scripts"]],
+        [["prune"]],
+        [["pm", "trust", "host"]],
+        [["patch", "--commit", "node_modules/missing"]],
+      ])("is whole after a kill and bun %j", async args => {
+      using ctx = await installed({ scripts: { postinstall: "kill -KILL $PPID" } });
+      await ctx.ok("install", "--lockfile-only");
+      expect((await ctx.bun("install")).exitCode).toBe(137);
+      expect(ctx.changes()).not.toEqual([]);
+      await ctx.bun(...args);
+      expect(ctx.changes().filter(path => !path.includes("mine"))).toEqual([]);
+    });
+
+    test("is whole if a script runs bun install", async () => {
+      const postinstall = "cd $INIT_CWD && $npm_execpath install --ignore-scripts && ls node_modules/.bun-held.lock";
+      using ctx = await installed({ scripts: { postinstall } });
+      const edited = join(
+        realpathSync(ctx.installed(...(hoisted ? [] : [".bun", "node_modules"]), "peer")),
+        "index.js",
+      );
+      await rm(edited);
+      await write(edited, "edited");
+      await ctx.ok("install");
+      expect(ctx.changes()).toEqual([]);
+      expect(readFileSync(edited, "utf8")).toBe("edited");
+    });
+
+    test("is whole for another install, which waits", async () => {
+      const { scripts, files } = looksFor({ packages: ["peer"] });
+      const look = touch("started") + waitFor("go") + files["look.js"];
+      using ctx = await installed({ scripts, files: { "look.js": look } });
+      const first = ctx.ok("install");
+      await Promise.race([first, ctx.until("started", 60_000)]);
+      await using second = spawn({
+        cmd: [bunExe(), "install", "--ignore-scripts"],
+        cwd: ctx.packageDir,
+        env: ctx.env,
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      let err = "";
+      for await (const chunk of second.stderr) {
+        err += Buffer.from(chunk);
+        if (err.includes("note: waiting")) break;
+      }
+      await writeFile(join(ctx.packageDir, "go"), "");
+      await first;
+      expect(err).toContain("note: waiting for the scripts of another install in this project");
+      expect(ctx.found()).toEqual([{}]);
+      expect(await second.exited).toBe(0);
+      expect(ctx.changes()).toEqual([]);
+    });
+
+    test("gets what is in .bun-held, and nothing else does", async () => {
+      using ctx = await installed({});
+      using outside = tempDir("lifecycle-outside", { "kept.txt": "kept", "folder/kept.txt": "kept" });
+      await write(ctx.installed(".bun-held.lock"), "");
+      await write(ctx.installed(".bun-held", "back", "index.js"), "");
+      await write(ctx.installed(".bun-held", "to", "new.txt"), "");
+      await write(ctx.installed(".bun-held", "to", "kept.txt"), "");
+      await write(ctx.installed(".bun-held", "@scope", "to", "new.txt"), "");
+      await mkdir(ctx.installed("@scope"));
+      await mkdir(ctx.installed("from"));
+      for (const link of ["to", "@scope/to", ".bun-held/from"]) {
+        await symlink(String(outside), ctx.installed(link), "junction");
+      }
+      await ctx.ok("install", "--ignore-scripts");
+      expect(await readdirSorted(ctx.installed("back"))).toEqual(["index.js"]);
+      expect(await readdirSorted(ctx.installed("from"))).toEqual([]);
+      expect(await readdirSorted(String(outside))).toEqual(["folder", "kept.txt"]);
+      expect(readFileSync(join(String(outside), "kept.txt"), "utf8")).toBe("kept");
+      expect(ctx.layout().filter(path => path.includes(".bun-held"))).toEqual([]);
+    });
+
+    test("keeps its files if .bun-held has older ones", async () => {
+      using ctx = await installed(looksFor({}));
+      await write(ctx.installed(".bun-held", ".bin", isWindows ? "of-host.exe" : "of-host"), "older");
+      await ctx.ok("install");
+      expect(ctx.changes()).toEqual([]);
+      expect(readFileSync(ctx.installed(".bin", isWindows ? "of-host.exe" : "of-host"), "latin1")).not.toBe("older");
+    });
+
+    test("gets nothing from behind a link at .bun-held", async () => {
+      using ctx = await installed(looksFor({ packages: ["peer"] }));
+      using outside = tempDir("lifecycle-outside", { "kept.txt": "kept" });
+      await symlink(String(outside), ctx.installed(".bun-held.lock"), "junction");
+      await symlink(String(outside), ctx.installed(".bun-held"), "junction");
+      await ctx.ok("install");
+      expect(ctx.found()).toEqual([{}]);
+      expect(ctx.changes()).toEqual([]);
+      expect(await readdirSorted(String(outside))).toEqual(["kept.txt"]);
+    });
+
+    test.skipIf(isWindows || isRoot)("is not written to if there is nothing to move", async () => {
+      using ctx = await setup({ host: {}, addon: looksFor({}) }, { dependencies: { addon: "1.0.0" } });
+      await ctx.save({ trustedDependencies: [] });
+      await ctx.ok("install");
+      await chmod(ctx.installed(), 0o555);
+      const { exitCode } = await ctx.bun("pm", "trust", "addon");
+      await chmod(ctx.installed(), 0o755);
+      expect(ctx.found()).toEqual([{}]);
+      expect(exitCode).toBe(0);
+    });
+
+    test.skipIf(isWindows || isRoot).each([[["install", "--force"]], [["pm", "trust", "addon"]]])(
+      "fails bun %j if it cannot be restored",
+      async args => {
+        const folder = hoisted ? ".bin" : ".bun/node_modules";
+        using ctx = await installed({ scripts: { postinstall: `chmod a-w $INIT_CWD/node_modules/${folder}` } });
+        const dependencies = { host: "1.0.0", addon: "1.0.0" };
+        await ctx.save({ dependencies, trustedDependencies: [] });
+        await ctx.ok("install");
+        if (args[0] === "install") await ctx.save({ dependencies });
+        const { err, exitCode } = await ctx.bun(...args);
+        await chmod(ctx.installed(folder), 0o755);
+        expect(err).toContain("failed to restore node_modules");
+        expect(exitCode).toBe(1);
+
+        await ctx.ok("install", "--ignore-scripts");
+        expect(ctx.changes()).toEqual([]);
+      },
+    );
+
+    test.skipIf(isWindows || isRoot)("counts a package that cannot be linked once", async () => {
+      using ctx = await setup({ host, addon: looksFor({}), "@scope/x": {} });
+      await ctx.ok("install");
+      await mkdir(ctx.installed("@scope"), { mode: 0o555 });
+      await ctx.save({ dependencies: { host: "1.0.0", addon: "1.0.0", "@scope/x": "1.0.0" } });
+      const { out, err, exitCode } = await ctx.bun("install");
+      await chmod(ctx.installed("@scope"), 0o755);
+      expect(out + err).toContain("Failed to install 1 package");
+      expect(exitCode).toBe(1);
+    });
+
+    test.skipIf(!hoisted)("a link over a package is left alone", async () => {
+      using ctx = await setup(
+        { host: { dependencies: { addon: "1.0.0" } }, addon: looksFor({ files: ["mine.txt"] }) },
+        { dependencies: { host: "1.0.0", addon: "file:taken" }, trustedDependencies: [] },
+      );
+      await ctx.ok("install");
+      using checkout = tempDir("lifecycle-checkout", { "mine.txt": "" });
+      cpSync(ctx.installed("host"), String(checkout), { recursive: true });
+      await rm(ctx.installed("host"), { recursive: true });
+      await symlink(String(checkout), ctx.installed("host"), "junction");
+      await write(
+        join(String(checkout), "node_modules", "addon", "look.js"),
+        `const fs = require("fs"); fs.writeFileSync(process.env.FOUND, JSON.stringify(fs.readdirSync("../..").sort()));`,
+      );
+      await ctx.ok("pm", "trust", "addon");
+      expect(ctx.found()).toEqual([["mine.txt", "node_modules", "package.json"]]);
+    });
+
+    test.skipIf(isWindows || isRoot).each(["dependencies", "optionalDependencies"])(
+      "has no package whose scripts could not start (%s)",
+      async group => {
+        using ctx = await installed(looksFor({}), group);
+        await chmod(ctx.installed(".bin"), 0o555);
+        const { err, exitCode } = await ctx.bun("install");
+        await chmod(ctx.installed(".bin"), 0o755);
+        expect(err).toContain("failed to prepare node_modules for scripts");
+        expect(ctx.found()).toEqual([]);
+        expect(ctx.changes()).toEqual([]);
+        expect(exitCode).toBe(1);
+
+        await ctx.ok("install");
+        expect(ctx.found()).toEqual([{}]);
+      },
+    );
+  });
+});
 
 // Bun skips the install scripts of sharp from 0.33.0 on, which gets its binary from `@img/sharp-*` packages.
 describe.concurrent.each(["hoisted", "isolated"] as const)("scripts that bun skips by itself (%s)", linker => {

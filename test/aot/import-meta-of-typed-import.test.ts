@@ -80,21 +80,24 @@ test("import.meta of a typed import in a test run", async () => {
   }
 }, 180_000);
 
-test("a module beside an entry point of the same name is not the main module", async () => {
+test("a module beside an entry point of the same name has a URL of its own", async () => {
   using dir = tempDir("aot-import-meta-beside-entry-point", {
     "package.json": `{ "name": "project", "type": "module" }`,
-    "main.ts": `import "./uses.mjs";\nconsole.log("entry point", import.meta.main);\n`,
-    "main.js": `export const isMain = import.meta.main;\nexport const isPathOfMain = import.meta.path === Bun.main;\n`,
-    "uses.mjs": `import { isMain, isPathOfMain } from "./main.js";\nconsole.log("beside", isMain, isPathOfMain);\n`,
+    "main.ts": `import "./uses.mjs";\nconsole.log("entry point", import.meta.main, import.meta.url === Reflect.get(globalThis, "urlBeside"));\n`,
+    "main.js": `export const url = import.meta.url;\nexport const computed = [import.meta].map(meta => meta["url"])[0];\n`,
+    "uses.mjs": `import { computed, url } from "./main.js";\nglobalThis.urlBeside = url;\nconsole.log("beside", computed === url);\n`,
   });
   const directory = String(dir);
-  const expected = "beside false false\nentry point true\n";
+  const expected = "beside true\nentry point true false\n";
   const plain = await run([bunExe(), "main.ts"], directory, bunEnv);
   expect(plain.stdout).toBe(expected);
   const program = join(directory, "program");
-  const built = await run([bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", program], directory);
-  expect(built.exitCode).toBe(0);
-  const compiled = await run([program], directory, bunEnv);
-  expect(compiled.stdout).toBe(expected);
-  expect(compiled.exitCode).toBe(0);
+  for (const naming of [[], ["--entry-naming", "[name].js"]]) {
+    const build = [bunExe(), "build", "--compile", "--aot", ...naming, "main.ts", "--outfile", program];
+    const built = await run(build, directory);
+    expect(built.exitCode).toBe(0);
+    const compiled = await run([program], directory, bunEnv);
+    expect(compiled.stdout).toBe(expected);
+    expect(compiled.exitCode).toBe(0);
+  }
 }, 180_000);

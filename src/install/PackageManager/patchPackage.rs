@@ -512,12 +512,12 @@ pub fn do_patch_commit(
     make_bins_executable(
         &manager.lockfile,
         &pkg,
-        cache_dir,
+        &cache_path,
         cache_dir_subpath,
         &new_folder,
     );
 
-    let Some(patchfile_contents) = diff_against_cache(manager, &old_folder, &new_folder) else {
+    let Some(patchfile_contents) = diff_against_cache(&old_folder, &new_folder) else {
         Global::crash();
     };
 
@@ -599,6 +599,7 @@ pub fn do_patch_commit(
     // install fail.
     if !patch_applies(
         cache_dir,
+        &cache_path,
         cache_dir_subpath,
         &new_folder,
         &bun_ast::Source::init_path_string(&patch_filename[..], &patchfile_contents[..]),
@@ -674,6 +675,7 @@ fn copy_at_link_position(linker: NodeLinker, folder: Vec<u8>) -> Option<Vec<u8>>
 /// an error and returns `false`.
 fn patch_applies(
     cache_dir: Fd,
+    cache_path: &[u8],
     cache_dir_subpath: &[u8],
     folder: &[u8],
     patch: &bun_ast::Source,
@@ -687,7 +689,7 @@ fn patch_applies(
         return false;
     };
     let scratch = DeleteTreeOnDrop::new(Fd::cwd(), temp_sibling(folder));
-    if let Err(e) = copy_cache_entry(cache_dir, cache_dir_subpath, &scratch) {
+    if let Err(e) = copy_cache_entry(cache_dir, cache_path, cache_dir_subpath, &scratch) {
         bun_core::pretty_errorln!(
             "<r><red>error<r>: failed to copy package to test the patch: {}",
             e.name(),
@@ -707,11 +709,7 @@ fn patch_applies(
 
 /// Returns `None` after printing an error. Calling `Global::crash()` in here would skip
 /// `HiddenFromDiff`'s drop.
-fn diff_against_cache(
-    manager: &PackageManager,
-    old_folder: &[u8],
-    new_folder: &[u8],
-) -> Option<Vec<u8>> {
+fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
     let mut cwdbuf = bun_paths::path_buffer_pool::get();
     let cwd = match sys::getcwd_z(&mut cwdbuf) {
         Ok(fd) => fd,
@@ -755,7 +753,7 @@ fn diff_against_cache(
             return None;
         }
     };
-    let spawned = bun_patch::spawn_git_diff(&paths[0], &paths[1], cwd, &git, manager.event_loop);
+    let spawned = bun_patch::spawn_git_diff(&paths[0], &paths[1], cwd, &git);
     let mut spawn_result = match spawned {
         Err(e) => {
             bun_core::pretty_error!("<r><red>error<r>: failed to make diff {}<r>\n", e.name(),);
@@ -991,7 +989,7 @@ pub fn prepare_patch(manager: &mut PackageManager) -> Result<(), crate::Error> {
     make_bins_executable(
         &manager.lockfile,
         &pkg,
-        cache_result.cache_dir,
+        &cache_path,
         cache_result.cache_dir_subpath.as_bytes(),
         &folder,
     );
@@ -1102,7 +1100,7 @@ fn download_if_not_cached(manager: &mut PackageManager, pkg: &Package) {
 fn make_bins_executable(
     lockfile: &Lockfile,
     pkg: &Package,
-    cache_dir: Fd,
+    cache_path: &[u8],
     cache_dir_subpath: &[u8],
     folder: &[u8],
 ) {
@@ -1112,12 +1110,9 @@ fn make_bins_executable(
     // `bin::Linker` sets the mode of the files it links to. The links themselves are not needed, so
     // they go in a temporary folder.
     let links = DeleteTreeOnDrop::new(Fd::cwd(), temp_sibling(folder));
-    let Ok(cache_path) = sys::get_fd_path_owned(cache_dir) else {
-        return;
-    };
     bin::Linker {
         bin: pkg.bin,
-        target_node_modules_path: Some(&cache_path),
+        target_node_modules_path: Some(cache_path),
         target_package_name: cache_dir_subpath,
         seen: None,
         node_modules_path: &links,
@@ -1343,7 +1338,7 @@ fn replace_with_cache_copy(
 ) -> Result<(), crate::Error> {
     let cwd = Fd::cwd();
     let staging = DeleteTreeOnDrop::new(cwd, temp_sibling(folder));
-    copy_cache_entry(cache_dir, cache_dir_subpath, &staging)?;
+    copy_cache_entry(cache_dir, cache_path, cache_dir_subpath, &staging)?;
 
     let old_path = temp_sibling(folder);
     let folder_z = ZBox::from_bytes(folder);
@@ -1518,6 +1513,7 @@ fn git_diff_path(
 /// that the cache entry has and the copy lacks as deleted.
 fn copy_cache_entry(
     cache_dir: Fd,
+    cache_path: &[u8],
     cache_dir_subpath: &[u8],
     to: &[u8],
 ) -> Result<(), crate::Error> {
@@ -1526,17 +1522,7 @@ fn copy_cache_entry(
 
     // `from_parts` writes native separators.
     let dest_subpath = OSPath::from_parts(&[to]);
-
-    // unused if not windows
-    #[cfg(not(windows))]
-    let src_path = OSPath::new();
-    #[cfg(windows)]
-    let src_path = {
-        let mut path_buf = bun_paths::w_path_buffer_pool::get();
-        let mut path = OSPath::from(sys::get_fd_path_w(cache_dir, &mut path_buf)?);
-        path.push(cache_dir_subpath);
-        path
-    };
+    let src_path = OSPath::from_parts(&[cache_path, cache_dir_subpath]);
 
     FileCopier::init(cached_package_folder.fd, src_path, dest_subpath, &[])?.copy()?;
     Ok(())

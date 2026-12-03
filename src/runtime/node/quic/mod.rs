@@ -1,7 +1,6 @@
 //! Native implementation of `node:quic` (reference: node/src/quic/*, v26.3.0).
 
 pub(crate) mod endpoint;
-pub(crate) mod ffi;
 pub(crate) mod session;
 pub(crate) mod stream;
 pub(crate) mod tls;
@@ -10,8 +9,7 @@ pub(crate) use endpoint::QuicEndpoint;
 pub(crate) use session::QuicSession;
 pub(crate) use stream::QuicStream;
 
-/// Monotonic nanoseconds, mirroring Node's use of `uv_hrtime()` for the
-/// `*_AT` stats slots.
+/// Monotonic nanoseconds for the `*_AT` stats slots.
 pub(crate) fn now_ns() -> u64 {
     bun_core::util::Timespec::now_allow_mocked_time().ns()
 }

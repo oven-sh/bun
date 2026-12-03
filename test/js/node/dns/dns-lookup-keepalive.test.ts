@@ -77,7 +77,7 @@ describe("a settled query does not keep the event loop alive", () => {
       resolver.setServers(dns.getServers());
 
       const outcome = await (async () => { ${query} })().catch(e => e.code);
-      // libuv needs some turns to close the resolver's sockets. The resolver's timer runs for 1000 ms.
+      // Closing the resolver's sockets can take several event loop iterations. The resolver's timer runs for 1000 ms.
       const deadline = performance.now() + 500;
       do await new Promise(resolve => setImmediate(resolve));
       while (getEventLoopStats().loopActive && performance.now() < deadline);
@@ -120,10 +120,10 @@ describe("a settled query does not keep the event loop alive", () => {
          Bun.dns.lookup("a.onion", { backend: "c-ares" }),
          dns.promises.resolve4("a.test"),
          dns.promises.reverse("192.0.2.1"),
-         dns.promises.lookupService("192.0.2.1", 80),
+         Bun.dns.lookupService("192.0.2.1", 80),
        ];
        return Promise.all(queries.map(query => query.catch(e => e.code)))`,
-      [[{ address: "127.0.0.1", family: 4, ttl: 0 }], "DNS_ENOTFOUND", "ENOSERVER", "ENOTFOUND", "ENOTFOUND"],
+      [[{ address: "127.0.0.1", family: 4, ttl: 0 }], "DNS_ENOTFOUND", "ENOSERVER", "ENOTFOUND", "DNS_ENOTFOUND"],
     ],
     [
       "sending a query fails the one in flight",
@@ -158,6 +158,19 @@ test.concurrent("a query that is answered without asking a server takes a turn o
     });
   `;
   expect(await bunRun(["-e", script])).toSpawn("beforeExit 1\n127.0.0.1\nbeforeExit 2\nENOSERVER\nbeforeExit 3");
+});
+
+test.concurrent.each([
+  `dns.resolve4("a..b", () => {})`,
+  `Bun.dns.lookup("127.0.0.1", { backend: "c-ares" }), dns.lookup("a..b", () => {})`,
+  `Bun.dns.lookup("127.0.0.1", { backend: "c-ares" })`,
+])("an immediate that does not keep the process alive runs in the turn that %s takes", async call => {
+  const script = `
+    setImmediate(() => console.log("ran")).unref();
+    ${call};
+  `;
+  const results = await Promise.all([bunRun(["-e", script]), bunRun(["-e", `setTimeout(() => { ${script} });`])]);
+  for (const result of results) expect(result).toSpawn("ran");
 });
 
 describe("script does not run inside the resolver's client", () => {
@@ -239,7 +252,7 @@ describe("script does not run inside the resolver's client", () => {
         ${before}
         Object.defineProperty(Array.prototype, "then", {
           get() {
-            if (!this[0]?.address) return;
+            if (this[0] !== "10.0.0.1") return;
             console.log("dispose");
             graph.dispose();
           },

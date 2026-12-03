@@ -13,8 +13,6 @@ use bun_install::resolution::Tag as ResolutionTag;
 use bun_install::{Dependency, Integrity, PackageID, Resolution};
 use bun_paths::{self as path, Path, PathBuffer};
 use bun_semver as Semver;
-#[cfg(windows)]
-use bun_sys::FdDirExt;
 use bun_sys::{self as sys, Dir, Fd, File};
 
 use super::options::{self, Enable, LogLevel};
@@ -97,16 +95,6 @@ pub enum DirectoryError {
         bun_fmt::s(.err.name())
     )]
     WriteCache { cache: Box<[u8]>, err: sys::Error },
-    #[cfg(windows)]
-    #[error(
-        "{}: failed to read temporary directory path: '{}'",
-        bun_fmt::s(.err.name()),
-        bun_fmt::s(.path)
-    )]
-    TemporaryPath {
-        path: &'static [u8],
-        err: sys::Error,
-    },
     #[error("failed to find a global directory for package caching and global link directories")]
     NoGlobal,
     #[error("{}: failed to open global directory", .0.name())]
@@ -178,9 +166,7 @@ pub fn try_get_temporary_directory(
 
 pub struct TemporaryDirectory {
     pub(crate) handle: Dir,
-    #[cfg(windows)]
     pub(crate) path: ZBox,
-    pub(crate) name: &'static [u8],
     /// On the same filesystem as `handle`.
     pub(crate) cache: &'static CacheDirectory,
 }
@@ -202,22 +188,26 @@ fn get_temporary_directory_run(
     // This makes renameat() work
     let temp_dir_name = FileSystem::get_default_temp_dir();
 
+    let mut path = Path::resolve_as_os(FileSystem::get().top_level_dir(), temp_dir_name);
+
     let mut tried_dot_tmp = false;
-    let mut tempdir: Dir =
-        match sys::make_path::make_open_path(&Dir::cwd(), temp_dir_name, Default::default()) {
-            Ok(d) => d,
-            Err(_) => {
-                tried_dot_tmp = true;
-                match sys::make_path::make_open_path(
-                    cache_directory,
-                    bun_paths::path_literal!(".tmp"),
-                    Default::default(),
-                ) {
-                    Ok(d) => d,
-                    Err(err) => return Err(DirectoryError::OpenTemporary(err)),
-                }
+    // An empty name would resolve to the project directory.
+    let mut tempdir: Dir = match (!temp_dir_name.is_empty())
+        .then(|| Dir::cwd().make_open_path(&path, Default::default()))
+    {
+        Some(Ok(d)) => d,
+        _ => {
+            tried_dot_tmp = true;
+            match sys::make_path::make_open_path(
+                cache_directory,
+                bun_paths::path_literal!(".tmp"),
+                Default::default(),
+            ) {
+                Ok(d) => d,
+                Err(err) => return Err(DirectoryError::OpenTemporary(err)),
             }
-        };
+        }
+    };
 
     let mut tmpbuf = bun_paths::path_buffer_pool::get();
     let tmpname =
@@ -298,46 +288,21 @@ fn get_temporary_directory_run(
     if let Some(timer) = timer.as_mut() {
         let elapsed = timer.read();
         if elapsed > bun_core::time::NS_PER_MS * 100 {
-            let mut path_buf = bun_paths::path_buffer_pool::get();
-            let cache_dir_path: &[u8] = match sys::get_fd_path(cache_directory.fd(), &mut path_buf)
-            {
-                Ok(p) => &p[..],
-                Err(_) => b"it",
-            };
             bun_core::pretty_errorln!(
                 "<r><yellow>warn<r>: Slow filesystem detected. If {} is a network drive, consider setting $BUN_INSTALL_CACHE_DIR to a local folder.",
-                bun_fmt::s(cache_dir_path)
+                bun_fmt::s(path::without_trailing_sep(&cache.path))
             );
         }
     }
 
-    #[cfg(windows)]
-    let mut buf = bun_paths::path_buffer_pool::get();
-    #[cfg(windows)]
-    let temp_dir_path = match sys::get_fd_path_z(Fd::from_std_dir(&tempdir), &mut buf) {
-        Ok(p) => p,
-        Err(err) => {
-            return Err(DirectoryError::TemporaryPath {
-                path: temp_dir_name,
-                err,
-            });
-        }
-    };
-
-    // The node-gyp shim is written via `handle` and put on PATH via `name`.
-    let name: &'static [u8] = if tried_dot_tmp {
-        let joined = path::Path::join(&[&cache.path, b".tmp"]);
-        bun_core::handle_oom(FileSystem::get().dirname_store().append(&joined))
-    } else {
-        temp_dir_name
-    };
+    if tried_dot_tmp {
+        path = Path::join(&[&cache.path, b".tmp"]);
+    }
 
     Ok(TemporaryDirectory {
         handle: tempdir,
-        name,
+        path: path.to_zbox(),
         cache,
-        #[cfg(windows)]
-        path: temp_dir_path.to_zbox(),
     })
 }
 

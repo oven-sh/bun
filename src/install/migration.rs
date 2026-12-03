@@ -141,6 +141,7 @@ pub(crate) fn parse_manifest_bin(
 pub fn detect_and_load_other_lockfile(
     this: &mut Lockfile,
     dir: Fd,
+    dir_path: &[u8],
     manager: &mut PackageManager,
     log: &mut bun_ast::Log,
 ) -> LoadResult {
@@ -156,27 +157,25 @@ pub fn detect_and_load_other_lockfile(
         ("yarn.lock", zstr!("yarn.lock")),
         ("pnpm-lock.yaml", zstr!("pnpm-lock.yaml")),
     ] {
-        let Ok(file) = File::openat(dir, name_z, O::RDONLY, 0) else {
+        let Ok(data) = File::openat(dir, name_z, O::RDONLY, 0).and_then(|file| file.read_to_end())
+        else {
             continue;
         };
-        let Ok(data) = file.read_to_end() else {
-            continue;
-        };
-        found.push((name, name_z, file, data));
+        found.push((name, name_z, data));
     }
 
-    for (i, &(name, name_z, ref file, ref data)) in found.iter().enumerate() {
+    for (i, &(name, name_z, ref data)) in found.iter().enumerate() {
         // The name of the lockfile to try if this one cannot be migrated.
         let next = found.get(i + 1).map(|next| next.0);
-        let mut path_buf = bun_paths::path_buffer_pool::get();
         let migrate_result = match name {
             "yarn.lock" => yarn::migrate_yarn_lockfile(this, manager, log, data),
             "pnpm-lock.yaml" => migrate_pnpm_lockfile(this, manager, log, data),
             _ => {
-                let Ok(path) = bun_sys::get_fd_path(file.handle(), &mut path_buf) else {
+                let path = bun_paths::Path::resolve(&[dir_path, name.as_bytes()]);
+                let Ok(path) = path.check_len() else {
                     continue;
                 };
-                migrate_npm_lockfile(this, manager, log, data, path, dir, name, next)
+                migrate_npm_lockfile(this, manager, log, data, &path, dir, name, next)
             }
         };
         let err = match finish_migration(migrate_result, this, manager, log, &timer, name_z) {
@@ -305,9 +304,6 @@ pub(crate) fn parse_root_overrides(
     }
     let root_package = *this.packages.get(0);
     let (mut builder, lf) = this.string_builder_split();
-    lf.overrides
-        .parse_count(manager, log, source, workspace_names, json, &mut builder);
-    builder.allocate()?;
     lf.overrides.parse_append(
         manager,
         lf.dependencies.as_slice(),
@@ -317,9 +313,7 @@ pub(crate) fn parse_root_overrides(
         workspace_names,
         json,
         &mut builder,
-    )?;
-    builder.clamp();
-    Ok(())
+    )
 }
 
 /// True when the migrator already printed the version warn/error + upgrade note, so lockfile-load reporters must stay quiet.
@@ -518,7 +512,6 @@ fn migrate_npm_lockfile(
                 NamesArray::Immutable(json_array.get(), json_array_loc),
                 &json_src,
                 wksp_loc,
-                None,
                 MissingWorkspace::Skip,
             )?;
             debug!("found {} workspace packages", workspace_packages_count);

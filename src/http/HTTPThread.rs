@@ -124,7 +124,7 @@ pub struct HttpThread {
     pub(crate) dead_ssl_contexts: Vec<NonNull<NewHttpContext<true>>>,
 
     pub(crate) timer: Instant,
-    pub(crate) lazy_libdeflater: Option<LibdeflateState>,
+    pub(crate) lazy_compressor: Option<CompressorState>,
 
     /// What each `InFlightRequest` owns, for `dealloc_in_flight_for_exit`.
     pub(crate) in_flight: Vec<NonNull<AsyncHttp<'static>>>,
@@ -162,7 +162,7 @@ impl HttpThread {
             has_pending_queued_abort: false,
             dead_ssl_contexts: Vec::new(),
             timer: Instant::now(),
-            lazy_libdeflater: None,
+            lazy_compressor: None,
             in_flight: Vec::new(),
             held_bodies: ArrayHashMap::new(),
         }
@@ -204,14 +204,15 @@ struct CertCheckResumeMessage {
     async_http_id: u32,
 }
 
-pub(crate) const LIBDEFLATE_SHARED_BUFFER_LEN: usize = 512 * 1024;
+pub(crate) const SHARED_BUFFER_LEN: usize = 512 * 1024;
 
-pub struct LibdeflateState {
-    pub(crate) compressor: bun_deflate::Compressor,
-    pub(crate) shared_buffer: Box<[u8; LIBDEFLATE_SHARED_BUFFER_LEN]>,
+pub struct CompressorState {
+    pub(crate) compressor: bun_zlib::one_shot::Compressor,
+    /// `SHARED_BUFFER_LEN` bytes of capacity, never reallocated. Not zeroed, so that the pages that nothing is written to stay untouched.
+    pub(crate) shared_buffer: Vec<u8>,
 }
 
-pub(crate) type Queue = UnboundedQueue<AsyncHttp<'static>>;
+pub(crate) type Queue = UnboundedQueue<Box<AsyncHttp<'static>>>;
 
 #[derive(Clone)]
 pub struct InitOpts {
@@ -276,12 +277,11 @@ impl HttpThread {
         u64::try_from(self.timer.elapsed().as_nanos()).expect("int cast")
     }
 
-    pub(crate) fn deflater(&mut self) -> &mut LibdeflateState {
-        self.lazy_libdeflater
-            .get_or_insert_with(|| LibdeflateState {
-                compressor: Default::default(),
-                shared_buffer: bun_core::boxed_zeroed(),
-            })
+    pub(crate) fn deflater(&mut self) -> &mut CompressorState {
+        self.lazy_compressor.get_or_insert_with(|| CompressorState {
+            compressor: Default::default(),
+            shared_buffer: Vec::with_capacity(SHARED_BUFFER_LEN),
+        })
     }
 
     /// One-shot lazy init of the default HTTPS context. See
@@ -356,7 +356,7 @@ impl HttpThread {
                 if let Err(err) = custom_context.init_with_client_config(&mut client) {
                     // `init_with_client_config` fails before `group.init()` runs.
                     // `impl Drop for HTTPContext` tolerates an uninitialized
-                    // group (skips close_all when `group.loop_` is
+                    // group (skips close_all when its loop is
                     // null), so dropping `ctx` here is safe.
                     return client.fail(match err {
                         InitError::InvalidCRL => crate::Error::InvalidCRL,
@@ -457,7 +457,7 @@ impl HttpThread {
                 let found_idx = tracker.keys().iter().position(|&k| k == http.async_http_id);
                 if let Some(idx) = found_idx {
                     let (_k, socket_ptr) = tracker.swap_remove_at(idx);
-                    match socket_ptr {
+                    match socket_ptr.get() {
                         uws::AnySocket::SocketTls(socket) => {
                             // If we only call socket.close(), then it won't
                             // call `onClose` if this happens before `onOpen` is
@@ -514,14 +514,18 @@ impl HttpThread {
         }
     }
 
+    fn tracked_socket(&self, async_http_id: u32) -> Option<uws::AnySocket<'_>> {
+        Some(abort_tracker().get(&async_http_id)?.get())
+    }
+
     fn drain_queued_writes(&mut self) {
         loop {
             let queued_writes = core::mem::take(&mut *INBOX.writes.lock());
             for write in &queued_writes {
                 let message = write.kind;
 
-                if let Some(socket_ptr) = abort_tracker().get(&write.async_http_id) {
-                    match *socket_ptr {
+                if let Some(socket) = self.tracked_socket(write.async_http_id) {
+                    match socket {
                         uws::AnySocket::SocketTls(socket) => {
                             if socket.is_closed() || socket.is_shutdown() {
                                 continue;
@@ -564,8 +568,8 @@ impl HttpThread {
             for resume in &queued_cert_check_resumes {
                 // Both arms are required: an HTTPS target behind a plaintext
                 // proxy parks behind a SocketTcp tracker entry.
-                if let Some(socket_ptr) = abort_tracker().get(&resume.async_http_id) {
-                    match *socket_ptr {
+                if let Some(socket) = self.tracked_socket(resume.async_http_id) {
+                    match socket {
                         uws::AnySocket::SocketTls(socket) => {
                             if socket.is_closed() || socket.is_shutdown() {
                                 continue;
@@ -619,8 +623,8 @@ impl HttpThread {
         queued.sort_unstable();
         queued.dedup();
         for id in queued {
-            if let Some(socket_ptr) = abort_tracker().get(&id) {
-                let session = match *socket_ptr {
+            if let Some(socket) = self.tracked_socket(id) {
+                let session = match socket {
                     uws::AnySocket::SocketTls(socket) => {
                         HTTPContext::enter_client(socket, |c| c.resume_receive(socket))
                             .and_then(ActiveSocketExt::session)
@@ -719,7 +723,7 @@ impl HttpThread {
             }
         }
 
-        while let Some(http) = pop_queued_task() {
+        while let Some(http) = self.pop_queued_task() {
             let aborted = http.client.signals.get(crate::signals::Field::Aborted);
             if !aborted && active >= max {
                 // Can't start this one yet. Defer it (preserves FIFO relative to
@@ -817,7 +821,7 @@ impl HttpThread {
         for http in core::mem::take(&mut self.deferred_tasks) {
             http.release_at_shutdown();
         }
-        while let Some(http) = pop_queued_task() {
+        while let Some(http) = self.pop_queued_task() {
             http.release_at_shutdown();
         }
         for http in core::mem::take(&mut self.in_flight) {
@@ -839,7 +843,7 @@ impl HttpThread {
     pub fn schedule(requests: impl IntoIterator<Item = Box<AsyncHttp<'static>>>) {
         let mut any = false;
         for http in requests {
-            INBOX.tasks.push(bun_core::heap::into_raw_nn(http));
+            INBOX.tasks.push(http);
             any = true;
         }
         if any {
@@ -847,12 +851,11 @@ impl HttpThread {
             Self::wakeup();
         }
     }
-}
 
-fn pop_queued_task() -> Option<Box<AsyncHttp<'static>>> {
-    let http = NonNull::new(INBOX.tasks.pop())?;
-    // SAFETY: a box that `schedule` leaked; a pop hands it to one caller.
-    Some(unsafe { bun_core::heap::take(http.as_ptr()) })
+    fn pop_queued_task(&mut self) -> Option<Box<AsyncHttp<'static>>> {
+        // SAFETY: there is one `HttpThread`, and nothing else pops.
+        unsafe { INBOX.tasks.pop() }
+    }
 }
 
 /// Evict the least-recently-used SSL context cache entry.
@@ -875,7 +878,7 @@ fn evict_oldest_ssl_context() {
 /// Borrow the HTTP-thread abort tracker. PORTING.md §Global mutable state:
 /// HTTP-thread-only, per-statement reborrow.
 #[inline]
-fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocket> {
+fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocketCell> {
     crate::abort_tracker()
 }
 
@@ -889,7 +892,7 @@ fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocket> {
 fn assert_abort_tracker_sockets_alive() {
     if cfg!(debug_assertions) {
         for socket in abort_tracker().values() {
-            if let Some(usocket) = socket.socket().get() {
+            if let Some(usocket) = socket.get().socket().get() {
                 bun_core::asan::assert_unpoisoned(usocket);
             }
         }
@@ -1037,14 +1040,7 @@ mod _event_loop_draft {
     impl HttpThread {
         fn process_events(&mut self, loop_: &MiniEventLoop) -> ! {
             let uws_loop = loop_.loop_;
-            #[cfg(unix)]
-            {
-                uws_loop.num_polls.set(uws_loop.num_polls.get().max(2));
-            }
-            #[cfg(windows)]
-            {
-                uws_loop.inc();
-            }
+            uws_loop.num_polls.set(uws_loop.num_polls.get().max(2));
 
             loop {
                 if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {

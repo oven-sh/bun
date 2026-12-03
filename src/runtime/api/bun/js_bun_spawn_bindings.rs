@@ -1,7 +1,6 @@
 use core::cell::Cell;
 use core::ffi::c_char;
 use core::ptr::NonNull;
-use std::io::Write as _;
 
 use crate::ipc as IPC;
 #[cfg(not(windows))]
@@ -22,11 +21,9 @@ use bun_sys::UV_E;
 use bun_sys::{self as sys, SignalCode};
 
 // Process / spawn machinery is local to this crate (api/bun/process.rs).
-#[cfg(unix)]
 use crate::api::bun_process::ExtraPipe;
-#[cfg(not(windows))]
 use crate::api::bun_process::SpawnResultExt as _;
-use crate::api::bun_process::{self as spawn, Rusage, SpawnOptions};
+use crate::api::bun_process::{self as spawn, Rusage, SpawnOptions, Stdio as SpawnOptionsStdio};
 // User-facing JS `Stdio` enum (extract/as_spawn_option/is_piped).
 use crate::api::bun_spawn::stdio::{self, Stdio};
 use crate::api::bun_subprocess::subprocess_pipe_reader::PipeReader;
@@ -61,13 +58,6 @@ fn subprocess_ipc_owner(ptr: *mut SubprocessT<'_>) -> Option<IPC::SendQueueOwner
 }
 
 bun_output::declare_scope!(Subprocess, hidden);
-
-// Stdio is platform-dependent: process.rs defines `PosixStdio` / `WindowsStdio`
-// as siblings; alias the active one here so the body stays platform-neutral.
-#[cfg(not(windows))]
-type SpawnOptionsStdio = spawn::PosixStdio;
-#[cfg(windows)]
-type SpawnOptionsStdio = spawn::WindowsStdio;
 
 // Reading the symbol address has no precondition (the value itself is a
 // rodata `const char*`); kept `safe` to match the identical declaration in
@@ -115,7 +105,7 @@ fn get_argv0(
 
     // This mimicks libuv's behavior, which mimicks execvpe
     // Only resolve from $PATH when the command is not an absolute path.
-    // libuv never appends .cmd/.bat, so a `\` path without one is still completed here.
+    // Spawning never appends .cmd/.bat, so a `\` path without one is still completed here.
     let names_a_file = strings::index_of_char(argv0_to_use, b'/').is_some()
         || (cfg!(windows) && bun_which::is_windows_path_with_executable_extension(argv0_to_use));
     let path_to_use: &[u8] = if names_a_file {
@@ -181,11 +171,7 @@ fn get_argv(
         cmds_array.next()?.unwrap(),
     )?;
 
-    // CreateProcessW runs `.bat`/`.cmd` files through `cmd.exe`, which
-    // re-tokenizes the command line with shell metacharacter rules
-    // (BatBadBut, CVE-2024-24576 / CVE-2024-27980). libuv's MSVCRT-style
-    // quoting cannot make that safe, so reject arguments that cmd.exe would
-    // reinterpret.
+    // See `bun_which::is_batch_file`.
     let is_batch_file = cfg!(windows) && bun_which::is_batch_file(argv0_result.argv0.as_bytes());
     if is_batch_file && bun_which::batch_arg_has_cmd_metachars(argv0_result.arg0.as_bytes()) {
         return Err(global_this
@@ -219,7 +205,7 @@ fn get_argv(
                 .throw());
         }
 
-        let owned = arg.to_owned_slice_z();
+        let owned = ZBox::from_bytes(arg.to_utf8().slice());
         if is_batch_file && bun_which::batch_arg_has_cmd_metachars(owned.as_bytes()) {
             return Err(global_this
                 .err(
@@ -380,7 +366,6 @@ fn spawn_maybe_sync(
     let mut maybe_ipc_mode: Option<IPC::Mode> = None;
     let mut ipc_callback: JSValue = JSValue::ZERO;
     let mut extra_fds: Vec<SpawnOptionsStdio> = Vec::new();
-    #[cfg(not(windows))]
     let mut socket_fd_indices: Vec<usize> = Vec::new();
     let mut ipc_channel: i32 = -1;
     let mut timeout: Option<i32> = None;
@@ -567,12 +552,7 @@ fn spawn_maybe_sync(
                         .throw_invalid_arguments(format_args!("env must be an object")));
                 };
 
-                // `JSObject` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-                // centralised non-null-ZST deref proof.
-                let (object, lines) = (
-                    JSObject::opaque_ref(object),
-                    env_override.insert(Vec::new()),
-                );
+                let lines = env_override.insert(Vec::new());
                 path = append_envp_from_js(cx.global(), object, lines)?;
             }
 
@@ -734,10 +714,7 @@ fn spawn_maybe_sync(
                             },
                         )?;
                         if timeout_int > 0 {
-                            timeout = Some(
-                                i32::try_from((timeout_int as u32) & 0x7FFF_FFFF)
-                                    .expect("int cast"),
-                            );
+                            timeout = Some(i32::try_from(timeout_int).unwrap_or(i32::MAX));
                         }
                     }
                 }
@@ -842,7 +819,7 @@ fn spawn_maybe_sync(
                     #[cfg(not(unix))]
                     {
                         // On Windows, ConPTY supplies stdio via PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
-                        // Set stdio to .ignore so spawnProcessWindows doesn't allocate pipes.
+                        // Set stdio to .ignore so that spawn creates no pipes.
                         stdio[0] = Stdio::Ignore;
                         stdio[1] = Stdio::Ignore;
                         stdio[2] = Stdio::Ignore;
@@ -950,7 +927,7 @@ fn spawn_maybe_sync(
     // - No auto killer (for tests)
     // - No IPC
     // - No inspector (since they might want to press pause or step)
-    let can_block_entire_thread_to_reduce_cpu_usage_in_fast_path = (cfg!(unix) && is_sync)
+    let can_block_entire_thread_to_reduce_cpu_usage_in_fast_path = is_sync
         && abort_signal.is_none()
         && timeout.is_none()
         && max_buffer.is_none()
@@ -1017,11 +994,10 @@ fn spawn_maybe_sync(
         extra_fds: {
             // Record which extra-stdio slots are 'socket-fd' so we can
             // downgrade them from OwnedFd to UnownedFd after all fallible
-            // init below succeeds. spawn_process_posix pushes OwnedFd for
+            // init below succeeds. spawn_process pushes OwnedFd for
             // SocketFd so every error path's finalize_streams still closes
             // the bun-created fd; the caller-owns-it contract only begins
             // once the Subprocess is returned and .stdio[i] is readable.
-            #[cfg(not(windows))]
             for (j, e) in extra_fds.iter().enumerate() {
                 if matches!(e, SpawnOptionsStdio::SocketFd) {
                     socket_fd_indices.push(j);
@@ -1043,13 +1019,10 @@ fn spawn_maybe_sync(
             .as_deref()
             .or(terminal_info.0.as_deref())
             .and_then(Terminal::get_pseudoconsole),
-
         #[cfg(windows)]
-        windows: spawn::WindowsOptions {
-            hide_window: windows_hide,
-            verbatim_arguments: windows_verbatim_arguments,
-            loop_: loop_handle,
-        },
+        hide_window: windows_hide,
+        #[cfg(windows)]
+        verbatim_arguments: windows_verbatim_arguments,
         #[cfg(any(target_os = "linux", target_os = "android"))]
         cgroup_fd: cgroup_dir.as_ref().map(|c| c.dir.handle()),
         ..Default::default()
@@ -1066,7 +1039,7 @@ fn spawn_maybe_sync(
                 || err == bun_spawn::Error::Sys(bun_errno::SystemErrno::ENFILE) =>
         {
             let display_path: &ZStr = &argv.args[0];
-            let mut systemerror = sys::Error::from_code(
+            let systemerror = sys::Error::from_code(
                 if err == bun_spawn::Error::Sys(bun_errno::SystemErrno::EMFILE) {
                     sys::Errno::EMFILE
                 } else {
@@ -1076,11 +1049,6 @@ fn spawn_maybe_sync(
             )
             .with_path(display_path)
             .to_system_error();
-            systemerror.errno = if err == bun_spawn::Error::Sys(bun_errno::SystemErrno::EMFILE) {
-                -UV_E::MFILE
-            } else {
-                -UV_E::NFILE
-            };
             return Err(cx
                 .global()
                 .throw_value(SystemError::from(systemerror).to_error_instance(cx.global())));
@@ -1101,17 +1069,14 @@ fn spawn_maybe_sync(
                         .throw_value(c.target.blame(&err).to_js(cx.global())));
                 }
                 match err.get_errno() {
-                    errno @ (sys::Errno::EACCES
+                    sys::Errno::EACCES
                     | sys::Errno::ENOENT
                     | sys::Errno::EPERM
                     | sys::Errno::EISDIR
-                    | sys::Errno::ENOTDIR) => {
+                    | sys::Errno::ENOTDIR => {
                         let display_path: &ZStr = &argv.args[0];
                         if !display_path.as_bytes().is_empty() {
-                            let mut systemerror = err.with_path(display_path).to_system_error();
-                            if errno == sys::Errno::ENOENT {
-                                systemerror.errno = -UV_E::NOENT;
-                            }
+                            let systemerror = err.with_path(display_path).to_system_error();
                             return Err(cx.global().throw_value(
                                 SystemError::from(systemerror).to_error_instance(cx.global()),
                             ));
@@ -1196,8 +1161,6 @@ fn spawn_maybe_sync(
     });
     let subprocess_ptr = subprocess_ref.as_ptr();
     let subprocess = &*subprocess_ref;
-    #[cfg(windows)]
-    subprocess_ref.record_stdio_pipe_ownership();
     let subprocess_nn = subprocess_ref.as_non_null();
 
     // Address-dependent fields, filled now that `subprocess` has a stable address.
@@ -1218,7 +1181,6 @@ fn spawn_maybe_sync(
             subprocess.ipc_data.set(Some(IPC::SendQueue::new(
                 ipc_mode,
                 subprocess_ipc_owner(subprocess_ptr),
-                IPC::SocketUnion::Uninitialized,
             )));
         }
     }
@@ -1249,12 +1211,9 @@ fn spawn_maybe_sync(
             // no-op.
             drop((spawned_stdout, spawned_stderr));
             subprocess.finalize_streams();
-            #[cfg(unix)]
             let _ = subprocess
                 .process
                 .kill_and_reap(&mut bun_core::ffi::zeroed::<Rusage>());
-            #[cfg(windows)]
-            let _ = subprocess.try_kill(SignalCode::SIGKILL);
             return Err(err);
         }
     }
@@ -1265,7 +1224,6 @@ fn spawn_maybe_sync(
         subprocess_nn,
         spawned_stdout,
         subprocess.stdout_maxbuf.get().as_ref(),
-        is_sync,
     ));
     subprocess.stderr.set(Readable::init(
         &stderr,
@@ -1273,7 +1231,6 @@ fn spawn_maybe_sync(
         subprocess_nn,
         spawned_stderr,
         subprocess.stderr_maxbuf.get().as_ref(),
-        is_sync,
     ));
 
     // Inline terminals keep slave_fd until on_process_exit (BSD kernels flush
@@ -1307,33 +1264,10 @@ fn spawn_maybe_sync(
         )
     });
 
-    // Note: Option (rather than an uninitialized value) since `IPC::Socket`
-    // is a tagged union (zeroed enum is UB) and it is only read on the
-    // assigned path.
     #[cfg(unix)]
-    let mut posix_ipc_info: Option<IPC::Socket> = None;
-    #[cfg(unix)]
-    if !is_sync {
-        if let Some(mode) = maybe_ipc_mode {
-            let loop_ = jsc_vm.uws_loop();
-            let raw_socket = jsc_vm.rare_data().spawn_ipc_group(loop_).from_fd(
-                bun_uws::SocketKind::SpawnIpc,
-                None,
-                core::mem::size_of::<*mut IPC::SendQueue>() as core::ffi::c_int,
-                posix_ipc_fd.native(),
-                0,
-                true,
-            );
-            if !raw_socket.is_null() {
-                let socket = raw_socket;
-                subprocess.ipc_data.set(Some(IPC::SendQueue::new(
-                    mode,
-                    subprocess_ipc_owner(subprocess_ptr),
-                    IPC::SocketUnion::Uninitialized,
-                )));
-                posix_ipc_info = Some(IPC::Socket::from(socket));
-            }
-        }
+    if !is_sync && let Some(mode) = maybe_ipc_mode {
+        let owner = subprocess_ipc_owner(subprocess_ptr);
+        (subprocess.ipc_data).set(IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd));
     }
 
     let (sync_wrapper, wrapper);
@@ -1348,17 +1282,11 @@ fn spawn_maybe_sync(
         (wrapper.to_js(), &*wrapper)
     };
 
+    #[cfg_attr(unix, expect(unused_mut))]
+    let mut ipc_err = None;
     if let Some(ipc_data) = subprocess.ipc() {
         #[cfg(unix)]
         {
-            if let Some(posix_ipc_info) = posix_ipc_info {
-                if let Some(ctx) = posix_ipc_info.ext::<*mut IPC::SendQueue>() {
-                    // SAFETY: `ctx` is the live ext-slot pointer returned by uSockets;
-                    // it stays valid for the socket's lifetime.
-                    unsafe { *ctx = ipc_data.as_ctx_ptr() };
-                    ipc_data.socket.set(IPC::SocketUnion::Open(posix_ipc_info));
-                }
-            }
             // uws owns the fd now (owns_fd=1).
             subprocess.stdio_pipes.with_mut(|v| {
                 let slot = &mut v[usize::try_from(ipc_channel).expect("int cast")];
@@ -1367,23 +1295,17 @@ fn spawn_maybe_sync(
         }
         #[cfg(not(unix))]
         {
-            let idx = usize::try_from(ipc_channel).expect("int cast");
-            // The IPC channel is always a `buffer` pipe on Windows.
-            let ipc_pipe = subprocess.stdio_pipes.with_mut(|pipes| pipes[idx].take());
-            let spawn::WindowsStdioResult::Buffer(ipc_pipe) = ipc_pipe else {
-                unreachable!("IPC channel stdio is not a buffer pipe");
-            };
-            // `windows_configure_server` stores the pointer in `uv_handle_t.data`
-            // for the pipe's lifetime, so it must be the allocation root
-            // (write provenance), never one re-derived from `&SendQueue`.
-            // SAFETY: `ipc_data` is the live SendQueue owned by `subprocess`.
-            if let Err(err) =
-                unsafe { IPC::SendQueue::windows_configure_server(ipc_data.as_ctx_ptr(), ipc_pipe) }
-            {
-                return Err(cx.global().throw_value(err.to_js(cx.global())));
-            }
+            let ipc_pipe = subprocess.stdio_pipes.with_mut(|v| {
+                let slot = &mut v[usize::try_from(ipc_channel).expect("int cast")];
+                core::mem::replace(slot, ExtraPipe::Unavailable).into_owned()
+            });
+            let ipc_pipe = ipc_pipe.expect("Stdio::Ipc makes a pipe");
+            let ipc_pipe = bun_io::Pipe::new_exclusive(loop_handle.loop_().port(), ipc_pipe);
+            ipc_err = ipc_data.windows_configure_server(ipc_pipe).err();
         }
-        ipc_data.write_version_packet(cx.global());
+        if ipc_err.is_none() {
+            ipc_data.write_version_packet(cx.global());
+        }
     }
 
     if matches!(subprocess.stdin.get(), Writable::Pipe(_)) && promise_for_stream == JSValue::ZERO {
@@ -1460,12 +1382,13 @@ fn spawn_maybe_sync(
     let pipes = [&subprocess.stdout, &subprocess.stderr].map(|out| out.get().pipe());
     for pipe in pipes.iter().flatten() {
         pipe.start(!is_sync && lazy);
-        if is_sync || !lazy {
+        if !is_sync && !lazy {
             pipe.read_all();
         }
     }
 
     let mut setup_err = match subprocess.stdin.get() {
+        _ if ipc_err.is_some() => ipc_err,
         Writable::Buffer(buffer) => {
             let started = buffer.start(loop_handle);
             started.map(|state| subprocess.on_stdin_state(state)).err()
@@ -1474,7 +1397,6 @@ fn spawn_maybe_sync(
     };
     if let Some(err) = &setup_err {
         // A Buffer left here pins the wrapper.
-        #[cfg(not(windows))] // Windows adopts the pipe at create and start() cannot fail there.
         subprocess.close_stdin_buffer();
         // Only this call can reap a sync child: it is killed once watched, and the error thrown after the wait.
         if !is_sync {
@@ -1493,7 +1415,6 @@ fn spawn_maybe_sync(
     // after populating stdio_pipes; on those paths the caller never receives
     // the Subprocess, so the OwnedFd slot must remain for finalize_streams to
     // close.
-    #[cfg(not(windows))]
     if !socket_fd_indices.is_empty() {
         subprocess.stdio_pipes.with_mut(|pipes| {
             for j in &socket_fd_indices {
@@ -1560,6 +1481,18 @@ fn spawn_maybe_sync(
 
     if !subprocess.has_exited() {
         jsc_vm.on_subprocess_spawn(&subprocess.process);
+
+        // Both behind the watch: `Process::kill` leaves alone what is not watched.
+        #[cfg(unix)]
+        if subprocess
+            .flags
+            .get()
+            .contains(Subprocess::Flags::ABORT_SIGNAL_KILLED)
+        {
+            let _ = subprocess.try_kill(subprocess.kill_signal);
+        }
+        // A read that passes `maxBuffer` kills the child.
+        pipes.iter().flatten().for_each(PipeReader::read_all);
     }
 
     let mut did_timeout = false;
@@ -1579,21 +1512,12 @@ fn spawn_maybe_sync(
         // Specifying both `timeout: number` and `AbortSignal.timeout` chooses the soonest one.
         // This does mean if an AbortSignal times out it will throw
         if let Some(signal) = subprocess.abort_signal_ref() {
-            if let Some(abort_signal_timeout) = signal.get_timeout() {
-                // A fake-heap deadline is on the mocked clock, which cannot
-                // advance while this call blocks; only a real-heap one is
-                // comparable with `now`.
-                if abort_signal_timeout.event_loop_timer.state.get()
-                    == crate::timer::EventLoopTimerState::ACTIVE
-                    && abort_signal_timeout.event_loop_timer.clock.get()
-                        == crate::timer::Clock::Real
+            // The mocked clock cannot advance while this call blocks.
+            if let Some(next_ts) = signal.real_timeout() {
+                if user_timespec.eql(&Timespec::EPOCH)
+                    || next_ts.order(&user_timespec) == core::cmp::Ordering::Less
                 {
-                    let next_ts = abort_signal_timeout.event_loop_timer.next.get();
-                    if user_timespec.eql(&Timespec::EPOCH)
-                        || next_ts.order(&user_timespec) == core::cmp::Ordering::Less
-                    {
-                        user_timespec = next_ts;
-                    }
+                    user_timespec = next_ts;
                 }
             }
         }
@@ -1758,20 +1682,28 @@ fn spawn_maybe_sync(
 }
 
 fn throw_spawn_sync_loop_init_failed(global_this: &JSGlobalObject) -> JsError {
-    // us_create_loop returns NULL without the errno; EMFILE is the common cause.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (code, errno, syscall) = {
+        let errno = sys::Errno::from_raw(sys::last_errno() as u16);
+        let syscall = match errno {
+            sys::Errno::ENOSPC => "epoll_ctl",
+            _ => "epoll_create1",
+        };
+        (<&'static str>::from(errno), errno as i32, syscall)
+    };
+    // A failure of mach or Win32 sets no errno; EMFILE is the common cause.
+    #[cfg(windows)]
+    let (code, errno, syscall) = ("EMFILE", UV_E::MFILE, "CreateIoCompletionPort");
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let (code, errno, syscall) = ("EMFILE", UV_E::MFILE, "kqueue");
     let err = SystemError {
         message: BunString::static_(
             b"spawnSync failed to initialize its event loop (system resource exhaustion)",
         ),
-        code: BunString::static_("EMFILE"),
-        errno: -UV_E::MFILE,
+        code: BunString::static_(code),
+        errno: -errno,
         path: BunString::EMPTY,
-        #[cfg(windows)]
-        syscall: BunString::static_("uv_loop_init"),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        syscall: BunString::static_("epoll_create1"),
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        syscall: BunString::static_("kqueue"),
+        syscall: BunString::static_(syscall),
         hostname: BunString::EMPTY,
         fd: -1,
         dest: BunString::EMPTY,
@@ -1827,50 +1759,47 @@ fn append_envp_from_js<'a>(
 
         let value_bunstr = value.to_bun_string(global_this)?;
 
-        // Check for null bytes in env key and value (security: prevent null byte injection)
-        if key.index_of_ascii_char(0).is_some() {
-            return Err(global_this
-                .err(
-                    jsc::ErrorCode::INVALID_ARG_VALUE,
-                    format_args!(
-                        "The property 'options.env['{}']' must be a string without null bytes. Received \"{}\"",
-                        key,
-                        key
-                    ),
-                )
-                .throw());
-        }
-        if value_bunstr.index_of_ascii_char(0).is_some() {
-            return Err(global_this
-                .err(
-                    jsc::ErrorCode::INVALID_ARG_VALUE,
-                    format_args!(
-                        "The property 'options.env['{}']' must be a string without null bytes. Received \"{}\"",
-                        key,
-                        value_bunstr
-                    ),
-                )
-                .throw());
-        }
-
-        // PERF: per-entry allocation — profile if it shows up on a hot path.
         let line: ZBox = {
-            let mut buf: Vec<u8> = Vec::new();
-            write!(&mut buf, "{}={}", key, value_bunstr).map_err(|_| JsError::OutOfMemory)?;
+            let (key, value) = (key.to_utf8(), value_bunstr.to_utf8());
+            let (key, value) = (key.slice(), value.slice());
+            let mut buf = Vec::with_capacity(key.len() + b"=".len() + value.len() + b"\0".len());
+            buf.extend_from_slice(key);
+            buf.push(b'=');
+            buf.extend_from_slice(value);
             ZBox::from_vec(buf)
         };
+        let line_bytes = line.as_bytes();
+
+        // Check for null bytes in env key and value (security: prevent null byte injection)
+        if strings::index_of_char_usize(line_bytes, 0).is_some() {
+            let received = if key.index_of_ascii_char(0).is_some() {
+                &*key
+            } else {
+                &value_bunstr
+            };
+            return Err(global_this
+                .err(
+                    jsc::ErrorCode::INVALID_ARG_VALUE,
+                    format_args!(
+                        "The property 'options.env['{}']' must be a string without null bytes. Received \"{}\"",
+                        key,
+                        received
+                    ),
+                )
+                .throw());
+        }
 
         // Windows environment variable names are case-insensitive: an env
         // object carrying `Path` (the usual casing there) must still drive
         // the executable lookup, like libuv's spawn does.
-        let line_bytes = line.as_bytes();
-        let key_end = strings::index_of_char_usize(line_bytes, b'=').unwrap_or(line_bytes.len());
-        let is_path_key = if cfg!(windows) {
-            strings::eql_case_insensitive_ascii(&line_bytes[..key_end], b"PATH", true)
+        let is_path_line = if cfg!(windows) {
+            line_bytes
+                .get(..b"PATH=".len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"PATH="))
         } else {
-            &line_bytes[..key_end] == b"PATH"
+            line_bytes.starts_with(b"PATH=")
         };
-        if is_path_key && key_end < line_bytes.len() {
+        if is_path_line {
             path_line = Some(lines.len());
         }
 

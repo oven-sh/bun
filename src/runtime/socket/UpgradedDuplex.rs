@@ -19,11 +19,10 @@ use bun_boringssl::ServerIdentity;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, host_fn};
-use bun_ptr::RefPtrCellExt as _;
-use bun_uws::{us_bun_verify_error_t, uws_callback};
+use bun_uws::{SocketOwner as _, us_bun_verify_error_t, uws_callback};
 
-use super::DuplexUpgradeContext;
 use super::ssl_wrapper::{self, SSLWrapper};
+use super::{DuplexUpgradeContext, TLSSocket};
 use crate::dispatch::fold;
 use crate::generated_bindgen::socket_body::js_TLSSocket;
 use crate::generated_bindgen::upgraded_duplex::{self as listeners, DuplexChunk};
@@ -149,16 +148,12 @@ impl ssl_wrapper::Handler for &DuplexUpgradeContext {
     fn on_open(&mut self) {
         bun_output::scoped_log!(UpgradedDuplex, "onOpen");
         self.is_open.set(true);
-        if let Some(tls) = self.tls.cloned() {
-            fold(tls.on_open(self.duplex_socket()));
-        }
+        TLSSocket::on_duplex_or_pipe_open(&self.socket_with_owner());
     }
 
     fn on_data(&mut self, decoded_data: &[u8]) {
         bun_output::scoped_log!(UpgradedDuplex, "onData ({})", decoded_data.len());
-        if let Some(tls) = self.tls.cloned() {
-            fold(tls.on_data(self.duplex_socket(), decoded_data));
-        }
+        TLSSocket::dispatch_data(self.socket_with_owner(), decoded_data);
     }
 
     fn on_session(&mut self, session: &[u8]) {
@@ -192,9 +187,11 @@ impl ssl_wrapper::Handler for &DuplexUpgradeContext {
                 .filter(|_| ssl_error.error_no != 0)
                 .map(Into::into),
         });
-        if let Some(tls) = self.tls.cloned() {
-            fold(tls.on_handshake(self.duplex_socket(), handshake_success as i32, ssl_error));
-        }
+        TLSSocket::dispatch_handshake(
+            self.socket_with_owner(),
+            handshake_success as i32,
+            ssl_error,
+        );
         // Retry writes parked during the handshake, like openssl.cpp's `ssl_write_wants_read`.
         if handshake_success && !self.upgrade.is_shutdown() {
             self.on_writable();
@@ -820,28 +817,21 @@ pub(crate) fn on_close_js(_: &mut JsScope<'_>, callee: JsLocal<'_>) {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-extern "C" fn UpgradedDuplex__set_inline_reject(this: *const c_void) {
-    // SAFETY: `this` is a live `*const UpgradedDuplex` from the uws_sys opaque handle.
-    if let Some(wrapper) = unsafe { (*this.cast::<UpgradedDuplex>()).wrapper_ref() } {
+extern "C" fn UpgradedDuplex__set_inline_reject(this: &UpgradedDuplex) {
+    if let Some(wrapper) = this.wrapper_ref() {
         wrapper.set_inline_reject();
     }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn UpgradedDuplex__latest_session(
-    this: *const c_void,
+    this: &UpgradedDuplex,
 ) -> *mut bun_boringssl_sys::SSL_SESSION {
-    // SAFETY: `this` is a live `*const UpgradedDuplex` from the uws_sys opaque handle.
-    unsafe { (*this.cast::<UpgradedDuplex>()).wrapper_ref() }
+    this.wrapper_ref()
         .map_or(core::ptr::null_mut(), |wrapper| wrapper.latest_session())
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn UpgradedDuplex__ssl(this: *const c_void) -> *mut bun_boringssl_sys::SSL {
-    // SAFETY: `this` is a live `*const UpgradedDuplex` from the uws_sys opaque handle.
-    unsafe {
-        (*this.cast::<UpgradedDuplex>())
-            .ssl()
-            .unwrap_or(core::ptr::null_mut())
-    }
+extern "C" fn UpgradedDuplex__ssl(this: &UpgradedDuplex) -> *mut bun_boringssl_sys::SSL {
+    this.ssl().unwrap_or(core::ptr::null_mut())
 }

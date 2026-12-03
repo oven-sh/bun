@@ -244,6 +244,7 @@ struct ModuleFetch {
     JSC::JSString* specifierJS;
     BunString* typeAttribute;
     BunPlugin::OnLoad::Matches& onLoad;
+    TakesLateAnswer takesLateAnswer { TakesLateAnswer::Yes };
 };
 
 static void setFetchWaitsFor(Zig::GlobalObject* globalObject, const ModuleFetch& fetch, const String& key, JSC::JSModuleLoader::FetchWaitsFor what)
@@ -261,7 +262,8 @@ static JSValue fetchESMSourceCode(
     BunString* referrer,
     BunString* typeAttribute,
     bool onLoadDeclined = false,
-    const CodeString* pluginContents = nullptr);
+    const CodeString* pluginContents = nullptr,
+    TakesLateAnswer = TakesLateAnswer::Yes);
 
 static void waitForOnLoad(Zig::GlobalObject* globalObject, PendingVirtualModuleResult* pendingModule, JSC::JSPromise* promise, const BunPlugin::OnLoad::Matches& matches)
 {
@@ -567,8 +569,7 @@ static JSValue handleVirtualModuleResult(
 
     case OnLoadResultTypePromise: {
         JSC::JSPromise* promise = uncheckedDowncast<JSC::JSPromise>(onLoadResult.value.promise);
-        // require() can't wait, so fetchCommonJSModule() throws when it gets a pending promise back.
-        if (commonJSModule && !wasModuleMock && promise->status() == JSPromise::Status::Pending)
+        if (fetch.takesLateAnswer == TakesLateAnswer::No && promise->status() == JSPromise::Status::Pending)
             return promise;
         JSFunction* performPromiseThenFunction = globalObject->performPromiseThenFunction();
         auto callData = JSC::getCallData(performPromiseThenFunction);
@@ -1029,7 +1030,7 @@ JSValue fetchCommonJSModule(
         auto* entry = loader->registryEntryForRequire(JSC::Identifier::fromString(vm, specifierWtfString));
         onLoad.isForLoadedModule = entry && dynamicDowncast<JSC::JSModuleRecord>(entry->record());
     }
-    const ModuleFetch fetch { target->moduleGraph(), specifierValue.isString() ? asString(specifierValue) : nullptr, typeAttribute, onLoad };
+    const ModuleFetch fetch { target->moduleGraph(), specifierValue.isString() ? asString(specifierValue) : nullptr, typeAttribute, onLoad, TakesLateAnswer::No };
 
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.
@@ -1329,7 +1330,8 @@ static JSValue fetchESMSourceCode(
     BunString* referrer,
     BunString* typeAttribute,
     bool onLoadDeclined,
-    const CodeString* pluginContents)
+    const CodeString* pluginContents,
+    TakesLateAnswer takesLateAnswer)
 {
     void* bunVM = globalObject->bunVM();
     auto& vm = JSC::getVM(globalObject);
@@ -1366,7 +1368,7 @@ static JSValue fetchESMSourceCode(
 
     bool wasModuleMock = false;
     BunPlugin::OnLoad::Matches onLoad;
-    const ModuleFetch fetch { graph, specifierJS, typeAttribute, onLoad };
+    const ModuleFetch fetch { graph, specifierJS, typeAttribute, onLoad, takesLateAnswer };
     const bool asksPlugins = !onLoadDeclined && !pluginContents;
 
     // When "bun test" is enabled, allow users to override builtin modules
@@ -1574,9 +1576,10 @@ JSValue fetchESMSourceCodeSync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute)
+    BunString* typeAttribute,
+    TakesLateAnswer takesLateAnswer)
 {
-    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
+    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, false, nullptr, takesLateAnswer);
 }
 
 JSValue fetchESMSourceCodeAsync(

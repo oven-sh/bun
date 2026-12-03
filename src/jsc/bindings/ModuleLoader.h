@@ -89,6 +89,10 @@ public:
     void finishCreation(JSC::VM&, const WTF::String& specifier, const WTF::String& referrer);
 };
 
+// No: the caller drops a promise that is pending, so nothing is done when a plugin or a mock factory settles it.
+enum class TakesLateAnswer : bool { No,
+    Yes };
+
 // `graph`: the Bun.ModuleGraph whose loader is fetching, or null. A CommonJS file
 // becomes a module of that graph's require cache.
 JSValue fetchESMSourceCodeSync(
@@ -98,7 +102,8 @@ JSValue fetchESMSourceCodeSync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute);
+    BunString* typeAttribute,
+    TakesLateAnswer);
 
 JSValue fetchESMSourceCodeAsync(
     Zig::GlobalObject* globalObject,

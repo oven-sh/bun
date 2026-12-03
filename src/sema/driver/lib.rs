@@ -5858,8 +5858,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     }
                     checker.leave_depth_limit_unreported(false);
                 }
-                let needs_stack_of_last_round = checker.take_needs_stack_of_last_round();
-                if checker.take_ran_out_of_stack() || needs_stack_of_last_round {
+                if checker.take_ran_out_of_stack() {
                     has_run_out_of_stack.store(true, Ordering::Relaxed);
                 }
                 if let Some(progress) = request.progress {

@@ -1124,7 +1124,6 @@ impl<'s> Program<'s> {
             conditional_constraint_depth: 0,
             deepest_stack: std::cell::Cell::new(0),
             ran_out_of_stack: std::cell::Cell::new(false),
-            needs_stack_of_last_round: std::cell::Cell::new(false),
             scopes_inside_exprs: Default::default(),
             containers_inside: Default::default(),
             fns_around: Default::default(),
@@ -1920,8 +1919,6 @@ pub struct Checker<'p, 's> {
     /// computation in progress at that point isn't cached.
     limits: u64,
     ran_out_of_stack: std::cell::Cell<bool>,
-    /// True if the task was discarded where another one would have started over (`starts_over_from_lower`).
-    needs_stack_of_last_round: std::cell::Cell<bool>,
     /// The task that this checker runs. Every access to a `Buffered` or `FileLocal` table takes it
     /// as an argument because it owns the write buffer.
     task: Task<'s>,
@@ -3418,9 +3415,6 @@ impl<'p, 's> Checker<'p, 's> {
     /// from its lower height, what the frames above it couldn't finish, and a chain of functions that's n
     /// links too long would cost n^3. So every query is rejected until `stack` is back at `unwind_to`.
     ///
-    /// A task that's discarded when it gives up doesn't start over. Nothing of what it would compute is kept, and the last
-    /// round computes it.
-    ///
     /// Anything else continues with the stack that's left. See `reject_for_lack_of_stack`.
     #[cold]
     #[inline(never)]
@@ -3483,14 +3477,6 @@ impl<'p, 's> Checker<'p, 's> {
                 return false;
             }
         };
-        self.note_gave_up();
-        if self.task.was_discarded() {
-            self.needs_stack_of_last_round.set(true);
-            self.reject_all_in_flight(q);
-            self.last_enter = EnterOutcome::Rejected;
-            self.bailed_out();
-            return true;
-        }
         let unwound = self.unwound.len();
         self.unwound_set.extend(&between);
         self.unwound.extend(between);

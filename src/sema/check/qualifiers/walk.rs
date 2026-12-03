@@ -47,6 +47,8 @@ struct Frame {
     tries: Vec<Try>,
     /// What the function throws.
     thrown: Option<Value>,
+    /// The facts that hold at its end.
+    gives: Vec<Box<[u8]>>,
     throws_never: bool,
     /// The annotation of what a `return` takes.
     ret: Option<Place>,
@@ -81,6 +83,14 @@ struct Use {
     passed: Value,
     /// It's called right where it is.
     is_called: bool,
+}
+
+/// What calling a function does.
+#[derive(Clone, Default)]
+struct Outcome {
+    result: Value,
+    thrown: Option<Value>,
+    gives: Vec<Box<[u8]>>,
 }
 
 /// What `Walk` goes back to after the code of a function.
@@ -285,6 +295,10 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         for exit in std::mem::take(&mut self.frame.exits) {
             ends.merge(exit);
         }
+        if !ends.is_dead {
+            self.frame.gives = std::mem::take(&mut ends.facts);
+            self.frame.gives.retain(|fact| !is_existence(fact));
+        }
         // It can have assigned to the variables around it.
         for (&symbol, end) in &*ends.variables {
             if symbol.id.is_none() && !sees_this {
@@ -308,7 +322,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// A function in the code being walked. It sees the variables around it.
-    fn closure(&mut self, function: FnId, how: &Use) -> (Value, Option<Value>) {
+    fn closure(&mut self, function: FnId, how: &Use) -> Outcome {
         let hir = self.hir();
         let start = (hir[function].start, hir[function].start + 1);
         let is_async = hir[function].flags.contains(Flags::ASYNC);
@@ -332,15 +346,16 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 let param = hir[of].params.iter().nth(index)?;
                 hir[param].ty.some().map(|ty| (file, ty))
             });
-            let is_number = expected.is_some_and(|(file, ty)| {
+            let is_index = expected.is_some_and(|(file, ty)| {
                 let kind = self.c.hir(file)[ty].kind;
-                matches!(
-                    kind,
-                    TypeNodeKind::Keyword(Keyword::Number | Keyword::Boolean)
-                )
+                self.c.files().module(file).is_lib
+                    && matches!(
+                        kind,
+                        TypeNodeKind::Keyword(Keyword::Number | Keyword::Boolean)
+                    )
             });
             // `files.forEach((file, index) => ..)`
-            let passed = match is_number {
+            let passed = match is_index {
                 true => Value::default(),
                 false => how.passed.clone(),
             };
@@ -356,7 +371,11 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         if let Some(thrown) = frame.thrown.as_ref().filter(|_| how.is_called && !is_async) {
             self.throw(thrown, start);
         }
-        (frame.result.unwrap_or_default(), frame.thrown)
+        Outcome {
+            result: frame.result.unwrap_or_default(),
+            thrown: frame.thrown,
+            gives: frame.gives,
+        }
     }
 
     /// Gives each name that `pat` binds the value of what it's taken from.

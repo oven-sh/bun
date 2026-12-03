@@ -499,6 +499,8 @@ app.ts(6,12): error TS100800: 'string by repo' is not assignable to 'string by u
 
 Bun follows origins through assignments, templates, methods, and your own functions. A value that is made from several others takes the least trusted origin. Bun doesn't check a value that has no origin. It doesn't follow a value from the method that stores it in a field to the method that reads the field: write the origin in the field's type.
 
+These checks find mistakes. They aren't a security boundary: no error doesn't prove that a value is trusted. Bun follows a value through common code, and gives up on long chains of properties, unusual ways to pass arguments, and code without types.
+
 To raise an origin, write a type predicate:
 
 ```ts app.ts icon="/icons/typescript.svg"

@@ -130,6 +130,10 @@ impl Vocabulary<'_> {
 
     /// True if each of `origins` is trusted at least as much as `least`, which is one origin.
     pub(super) fn is_trusted(&self, origins: Origins, least: Origins) -> bool {
+        // Elsewhere nothing would stop it from being read.
+        if self.is_opaque(origins) && !self.is_opaque(least) {
+            return false;
+        }
         let limit = match self.origins.get(least.trailing_zeros() as usize) {
             _ if least != UNDECLARED && origins & UNDECLARED != 0 => return false,
             Some(limit) => limit.level,

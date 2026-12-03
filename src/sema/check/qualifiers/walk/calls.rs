@@ -35,10 +35,18 @@ fn either(one: Option<u64>, two: Option<u64>) -> Option<u64> {
 }
 
 /// The promise that a callback's outcome makes.
-fn settled((result, thrown): (Value, Option<Value>)) -> Promise {
-    let mut promise = promise_of(&result);
-    promise.rejects = either(promise.rejects, thrown.map(|it| it.whole().origins));
+fn settled(outcome: Outcome) -> Promise {
+    let mut promise = promise_of(&outcome.result);
+    let thrown = outcome.thrown.map(|it| it.whole().origins);
+    promise.rejects = either(promise.rejects, thrown);
+    add_facts(&mut promise.gives, &outcome.gives);
     promise
+}
+
+fn add_facts(all: &mut Vec<Box<[u8]>>, more: &[Box<[u8]>]) {
+    all.extend(more.iter().cloned());
+    all.sort_unstable();
+    all.dedup();
 }
 
 /// What a callback of a promise's method gets.
@@ -86,7 +94,7 @@ struct Passed {
     /// The place where the rest parameter that takes it begins.
     rest_from: Option<usize>,
     /// What a function that is written here returns and throws.
-    outcome: Option<(Value, Option<Value>)>,
+    outcome: Option<Outcome>,
 }
 
 impl Passed {
@@ -200,9 +208,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     passed: received(method, index, &receiver).unwrap_or_else(|| arguments.clone()),
                     is_called,
                 };
-                let (result, thrown) = self.closure(function, &how);
-                returned.join(&result.whole());
-                it.outcome = Some((result, thrown));
+                let outcome = self.closure(function, &how);
+                returned.join(&outcome.result.whole());
+                it.outcome = Some(outcome);
             }
             if let Some(place) = place {
                 match hir[it.argument].kind {
@@ -454,7 +462,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             }
             b"map" => {
                 let result = self.outcome(function(self, 0)?, &receiver.property(None));
-                Some(Value::of_parts(Vec::new(), result.0))
+                Some(Value::of_parts(Vec::new(), result.result))
             }
             b"then" | b"catch" | b"finally" => {
                 let promise = promise_of(receiver);
@@ -467,9 +475,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     Some(it) => {
                         let outcome = self.outcome(it, &promise.value);
                         let mut after = settled(outcome);
-                        after.gives.extend(promise.gives.iter().cloned());
-                        after.gives.sort_unstable();
-                        after.gives.dedup();
+                        add_facts(&mut after.gives, &promise.gives);
                         after
                     }
                     None => Promise {
@@ -493,6 +499,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 {
                     let last = settled(self.outcome(it, &Value::default()));
                     after.rejects = either(after.rejects, last.rejects);
+                    add_facts(&mut after.gives, &last.gives);
                 }
                 Some(Value::of_promise(after))
             }
@@ -542,14 +549,17 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// What a function that is passed returns and throws. `received`: its first argument.
-    fn outcome(&mut self, function: &Passed, received: &Value) -> (Value, Option<Value>) {
+    fn outcome(&mut self, function: &Passed, received: &Value) -> Outcome {
         if let Some(known) = &function.outcome {
             return known.clone();
         }
         let ty = self.c.type_of_expr(self.file, function.argument);
         let signature = self.c.only_call_signature(ty);
         let Some((file, of, _)) = signature.and_then(|it| self.c.sig_decl(it)) else {
-            return (received.clone(), None);
+            return Outcome {
+                result: received.clone(),
+                ..Outcome::default()
+            };
         };
         let summary = self.summary_of(Subject::Function(file, of));
         let from = |source: Source| match source.param {
@@ -560,8 +570,11 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         if summary.passes_on_arguments {
             result.join(received);
         }
-        let thrown = summary.thrown.as_ref().map(|it| it.with_passed(&from));
-        (result, thrown)
+        Outcome {
+            result,
+            thrown: summary.thrown.as_ref().map(|it| it.with_passed(&from)),
+            gives: summary.gives.clone(),
+        }
     }
 
     fn is_function(&self, passed: &Passed) -> bool {

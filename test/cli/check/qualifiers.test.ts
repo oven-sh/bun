@@ -391,6 +391,8 @@ async function expectMarkedLines(source: string, extra: Record<string, string> =
   const reported = errors.map(error => Number(/^a\.ts\((\d+),/.exec(error)?.[1]));
   expect({ reported: [...new Set(reported)], errors }).toEqual({ reported: marked, errors });
   expect(marked).not.toEqual([]);
+  // Not an error of TypeScript's that happens to be on that line.
+  expect(errors.filter(error => !/: error TS1008\d\d: /.test(error))).toEqual([]);
 }
 
 const declarations = `
@@ -1012,6 +1014,15 @@ second("x", ...many); // error`,
 declare function files(): (string by repo)[];
 files().forEach((file, i) => git(\`/tmp/\${i}\`));
 files().forEach((file, i) => git(\`/tmp/\${file}\`)); // error`,
+    "a callback with a number": `
+declare function readPort(): number by repo;
+declare function listen(port: number by user): void;
+function withPort(port: number, f: (port: number) => void) { f(port); }
+withPort(readPort(), port => listen(port)); // error`,
+    "a guest's value where others are trusted as much": `
+declare const title: unknown by guest;
+function tidy(value: unknown by plugin) { return String(value); }
+tidy(title); // error`,
   };
   test.each(Object.keys(cases))("%s", async name => {
     await expectMarkedLines(declarations + cases[name]);
@@ -1040,6 +1051,19 @@ serve({ fetch() { console.log(beta); } }); // error`);
   test("this of an object, facts of fields and of a finally block, a call that never returns", async () => {
     await expectMarkedLines(`${declarations}
 interface Message { from: string }
+declare function load(): Promise<void>;
+declare function prepare(): void gives Prepared;
+declare function send(): void needs Prepared;
+async function later() {
+  await load().then(prepare);
+  send();
+}
+later();
+async function inline() {
+  await load().then(() => { prepare(); });
+  send();
+}
+inline();
 declare function configure(): string gives Ready;
 declare function post(): void needs Ready;
 declare function fail(): never;

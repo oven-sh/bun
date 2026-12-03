@@ -795,7 +795,7 @@ pub mod bv2_impl {
             // JSC-aware methods (`add_plugin`, `global_object`, …) are
             // added by `bun_runtime` via the `PluginJscExt` extension trait so
             // this crate stays free of `JSValue` / `JSGlobalObject`.
-            bun_opaque::opaque_ffi! { pub struct Plugin; }
+            bun_opaque::opaque_handle! { pub struct Plugin; }
             unsafe extern "C" {
                 // The three `safe fn`s below take only references, boxes and by-value
                 // scalars: every pointer the C++ side reads is guaranteed valid by
@@ -3594,13 +3594,9 @@ pub mod bv2_impl {
 
             self.increment_scan_counter();
 
-            // SAFETY: `task` is the box just allocated; sole reference here.
-            self.graph
-                .pool()
-                .worker_pool()
-                .schedule(bun_threading::thread_pool::Batch::from(unsafe {
-                    core::ptr::addr_of_mut!((*task).task)
-                }));
+            // SAFETY: a field of the box above. The bundle waits for the task.
+            let batch = unsafe { bun_threading::thread_pool::Batch::from(&raw mut (*task).task) };
+            self.graph.pool().worker_pool().schedule(batch);
 
             Ok(u32::try_from(source_index).expect("int cast"))
         }

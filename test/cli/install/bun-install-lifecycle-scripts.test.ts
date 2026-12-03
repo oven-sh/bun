@@ -687,6 +687,41 @@ test.concurrent.skipIf(!canForceExdevTmpdir)(
   },
 );
 
+// The system follows `link` before it goes up, to `real/tmp`.
+test.concurrent.skipIf(isWindows).each(["tmp", "link/../tmp"])(
+  "node-gyp shim is reachable from a workspace with the relative tempdir %s",
+  async tempdir => {
+    using ctx = await setupTest();
+    const { packageDir, packageJson, env } = ctx;
+
+    const fakeNodeGyp = join(packageDir, "fake-node-gyp.sh");
+    await Promise.all([
+      write(packageJson, JSON.stringify({ name: "root", workspaces: ["member"] })),
+      write(
+        join(packageDir, "member", "package.json"),
+        JSON.stringify({ name: "member", scripts: { postinstall: "node-gyp > ran.txt" } }),
+      ),
+      write(fakeNodeGyp, "#!/bin/sh\necho fake-node-gyp-ok\n"),
+      mkdir(join(packageDir, "real", "dir"), { recursive: true }),
+      symlink(join("real", "dir"), join(packageDir, "link")),
+    ]);
+    chmodSync(fakeNodeGyp, 0o755);
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "install"],
+      cwd: packageDir,
+      env: { ...env, BUN_TMPDIR: tempdir, PATH: "/usr/bin:/bin", npm_config_node_gyp: fakeNodeGyp },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(err).not.toContain("error:");
+    expect(await file(join(packageDir, "member", "ran.txt")).text()).toBe("fake-node-gyp-ok\n");
+    expect(existsSync(join(packageDir, "tmp"))).toBe(tempdir === "tmp");
+    expect(exitCode).toBe(0);
+  },
+);
+
 // The environment `bun install` built is all a lifecycle script gets. On
 // Windows (and on POSIX without a shell) the script runs through `bun exec`,
 // which used to load the .env* files of the script's own directory on top of
@@ -7237,6 +7272,26 @@ for (const forceWaiterThread of isLinux ? [false, true] : [false]) {
         expect(await proc.exited).toBe(0);
         assertManifestsPopulated(join(packageDir, ".bun-cache"), verdaccio.registryUrl());
 
+        expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
+      });
+
+      test("a script waits for another one to exit", async () => {
+        const pkg = { scripts: { postinstall: `if mkdir ../first; then ${bunExe()} -e 'Bun.sleepSync(1000)'; fi` } };
+        using ctx = await setupScriptPackages("hoisted", { a: pkg, b: pkg });
+        await writeFile(
+          ctx.packageJson,
+          JSON.stringify({ dependencies: { a: "1.0.0", b: "1.0.0" }, trustedDependencies: ["a", "b"] }),
+        );
+
+        await using proc = spawn({
+          cmd: [bunExe(), "install", "--concurrent-scripts=1"],
+          cwd: ctx.packageDir,
+          stdio: ["ignore", "ignore", "ignore"],
+          env: forceWaiterThread ? { ...ctx.env, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" } : ctx.env,
+        });
+
+        expect(await proc.exited).toBe(0);
+        expect(existsSync(ctx.installed("first"))).toBeTrue();
         expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
       });
 

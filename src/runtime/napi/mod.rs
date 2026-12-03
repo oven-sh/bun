@@ -13,12 +13,14 @@ pub(crate) use napi_body::{
 };
 
 pub(crate) mod libc_check;
-#[cfg(unix)]
-pub(crate) mod uv_posix;
+pub(crate) mod uv;
+mod uv_stubs;
+#[cfg(windows)]
+mod uv_windows;
 
 // ─── compiling free items ────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `struct napi_env__` from napi.h
     pub(crate) struct NapiEnv;
 }

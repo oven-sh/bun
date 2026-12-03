@@ -74,8 +74,8 @@ mod strings {
     }
 }
 // bun_sys shim — adds the `std.fs`-shaped dir-open surface the resolver names
-// (`openDirAbsoluteZ` / `Dir.openDirZ`) on top of the real `::bun_sys` crate.
-// `open` / `open_dir_for_iteration` / `get_fd_path` / `OpenDirOptions` /
+// (`openDirAbsoluteZ`) on top of the real `::bun_sys` crate.
+// `open` / `open_dir_for_iteration` / `OpenDirOptions` /
 // `iterate_dir` are now provided by the `pub use ::bun_sys::*` glob.
 mod bun_sys {
     pub(super) use ::bun_sys::*;
@@ -96,21 +96,6 @@ mod bun_sys {
         };
         ::bun_sys::open(path, O::DIRECTORY | O::CLOEXEC | O::RDONLY | nofollow, 0)
             .map_err(Into::into)
-    }
-    /// Opens a directory relative to `dir`: `openat(dir, path, O_DIRECTORY|O_RDONLY|O_CLOEXEC)`.
-    pub(super) fn open_dir_z(
-        dir: Fd,
-        path: &[u8],
-        _opts: OpenDirOptions,
-    ) -> crate::CrateResult<Fd> {
-        // NOTE: callers pass either a `&'static [u8]` literal or a NUL-terminated
-        // slice; `open_dir_at` builds its own ZStr internally so we strip the sentinel.
-        let path = if path.last() == Some(&0) {
-            &path[..path.len() - 1]
-        } else {
-            path
-        };
-        ::bun_sys::open_dir_at(dir, path).map_err(Into::into)
     }
     // `iterate_dir` / `dir_iterator::WrappedIterator` are real ports in
     // `::bun_sys::dir_iterator` (POSIX getdents / Windows NtQueryDirectoryFile)
@@ -228,7 +213,6 @@ pub struct Bufs {
     pub(crate) resolve_without_remapping: AbsPath,
     pub(crate) index: AbsPath,
     pub(crate) dir_info_uncached_filename: AbsPath,
-    pub(crate) node_bin_path: PathBuffer,
     pub(crate) dir_info_uncached_path: PathBuffer,
     pub(crate) relative_abs_path: AbsPath,
     pub(crate) load_as_file_or_directory_via_tsconfig_base_path: AbsPath,
@@ -972,6 +956,18 @@ impl<'a> Resolver<'a> {
         self.match_tsconfig_paths(&tsconfig, import_path, kind, kind.is_entry_point(), out)
     }
 
+    /// The enclosing tsconfig's `paths` lead from `import_path` to a file on disk.
+    pub fn is_named_by_tsconfig(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &[u8],
+        kind: ast::ImportKind,
+    ) -> bool {
+        let mut found = MatchResult::default();
+        self.resolve_via_tsconfig_paths(source_dir, import_path, kind, &mut found)
+            .is_success()
+    }
+
     pub(crate) fn flush_debug_logs(&mut self, flush_mode: FlushMode) -> crate::CrateResult<()> {
         // NOTE: capture `log` before partially borrowing `self.debug_logs`
         // so the method call doesn't conflict with the field borrow (`log()`
@@ -1094,9 +1090,11 @@ impl<'a> Resolver<'a> {
         }
         let followed = graph.compiled_program().and_then(|program| {
             let public_root = graph.base_public_path_with_default_suffix();
+            // A path that the program has from `__filename` is of the build machine.
+            let known_to_program = program.public_path_of_source(public_root, source_dir);
             program.find_name_that_build_followed(
                 public_root,
-                source_dir,
+                known_to_program.as_deref().unwrap_or(source_dir),
                 import_path,
                 is_require(kind),
             )
@@ -4246,6 +4244,7 @@ impl<'a> Resolver<'a> {
         Ok(Some(result))
     }
 
+    /// One of them may not exist.
     pub fn bin_dirs() -> Vec<&'static [u8]> {
         BIN_FOLDERS.lock().const_slice().to_vec()
     }
@@ -6082,41 +6081,10 @@ impl<'a> Resolver<'a> {
         }
 
         if self.care_about_bin_folder {
-            'append_bin_dir: {
-                if info.has_node_modules() {
-                    if entries!().has_comptime_query(b"node_modules") {
-                        let Ok(file) = bun_sys::open_dir_z(
-                            fd,
-                            bun_paths::path_literal!("node_modules/.bin").as_bytes(),
-                            Default::default(),
-                        )
-                        .map(bun_sys::Dir::from_fd) else {
-                            break 'append_bin_dir;
-                        };
-                        let Ok(bin_path) = file.get_fd_path(bufs!(node_bin_path)) else {
-                            break 'append_bin_dir;
-                        };
-                        self.add_bin_dir(bin_path);
-                    }
-                }
-
-                if info.is_node_modules() {
-                    if let Some(q) = entries!().get_comptime_query(b".bin") {
-                        if q.entry().kind(self.rfs_ref(), self.store_fd)
-                            == Fs::file_system::EntryKind::Dir
-                        {
-                            let Ok(file) = bun_sys::open_dir_z(fd, b".bin\0", Default::default())
-                                .map(bun_sys::Dir::from_fd)
-                            else {
-                                break 'append_bin_dir;
-                            };
-                            let Ok(bin_path) = file.get_fd_path(bufs!(node_bin_path)) else {
-                                break 'append_bin_dir;
-                            };
-                            self.add_bin_dir(bin_path);
-                        }
-                    }
-                }
+            if info.has_node_modules() {
+                self.add_bin_dir(&bun_paths::Path::from_parts(&[path, b"node_modules/.bin"]));
+            } else if info.is_node_modules() && entries!().has_comptime_query(b".bin") {
+                self.add_bin_dir(&bun_paths::Path::from_parts(&[path, b".bin"]));
             }
         }
         // }

@@ -640,7 +640,7 @@ trait SocketTimeout {
 // The heavy `impl HTTPClient` (socket dispatch / state machine) remains
 // gated below until the missing
 // `bun_uws::NewSocketHandler` methods (`ext`/`timeout`/`raw_write`/`flush`/
-// `shutdown`/`connect_group`/…) land.
+// `shutdown`/…) land.
 
 use bun_url::URL;
 pub use bun_url::strip_ipv6_brackets;
@@ -785,7 +785,7 @@ pub struct HTTPClient<'a> {
     pub(crate) unix_socket_path: &'a [u8],
     /// `fetch({ compress })` — when set, the body is compressed lazily at
     /// write time (h1: `send_initial_request_payload`; h2/h3: at attach) so
-    /// the output can borrow `LibdeflateState::shared_buffer`. Persists across
+    /// the output can borrow `CompressorState::shared_buffer`. Persists across
     /// redirects/retries so each hop re-compresses from the original
     /// `state.original_request_body`.
     pub(crate) compress: Option<compress_body::CompressOption>,
@@ -847,7 +847,7 @@ pub(crate) fn http_thread() -> &'static mut HTTPThread {
 // TODO: this needs to be freed when Worker Threads are implemented
 // HTTP-thread-only; `RacyCell` is the alias-safe static cell.
 pub(crate) static SOCKET_ASYNC_HTTP_ABORT_TRACKER: bun_core::RacyCell<
-    Option<bun_collections::ArrayHashMap<u32, bun_uws::AnySocket>>,
+    Option<bun_collections::ArrayHashMap<u32, bun_uws::AnySocketCell>>,
 > = bun_core::RacyCell::new(None);
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1100,7 +1100,7 @@ pub fn configure_http_client_with_alpn(
 // ── EntryList column accessors ──────────────────────────────────────────
 use bun_http_types::ETag::HeaderEntryColumns;
 
-impl<const SSL: bool> SocketTimeout for HttpSocket<SSL> {
+impl<const SSL: bool> SocketTimeout for HttpSocket<'_, SSL> {
     fn set_timeout(&self, seconds: c_uint) {
         // See `HTTPContext::take_request`.
         debug_assert!(!matches!(self.socket, uws::InternalSocket::Connecting(_)));
@@ -1115,7 +1115,7 @@ impl<const SSL: bool> SocketTimeout for HttpSocket<SSL> {
 /// `*mut` API imposed, now centralized here so 5 call sites drop their
 /// `unsafe` block).
 #[inline]
-fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocket> {
+fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocketCell> {
     // SAFETY: same single-thread invariant as http_thread(). Every call site
     // is a per-statement reborrow (audited in r3); no two `&mut` overlap.
     unsafe { (*SOCKET_ASYNC_HTTP_ABORT_TRACKER.get()).get_or_insert_with(ArrayHashMap::new) }
@@ -1136,7 +1136,7 @@ fn unregister_abort_tracker_for_socket(socket: uws::InternalSocket) {
     let tracker = abort_tracker();
     let mut i = 0usize;
     while i < tracker.count() {
-        if *tracker.values()[i].socket() == socket {
+        if *tracker.values()[i].get().socket() == socket {
             let _ = tracker.swap_remove_at(i);
         } else {
             i += 1;
@@ -1684,12 +1684,9 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) {
         if self.signals.aborted.is_some() {
-            let any = if IS_SSL {
-                uws::AnySocket::SocketTls(uws::SocketTLS::from_any(socket.socket))
-            } else {
-                uws::AnySocket::SocketTcp(uws::SocketTCP::from_any(socket.socket))
-            };
-            // SAFETY: HTTP-thread only; per-statement reborrow.
+            // SAFETY: `on_open` replaces a connecting socket. The request leaves the tracker with
+            // its socket; `unregister_abort_tracker_for_socket` is the backstop.
+            let any = unsafe { uws::AnySocketCell::new(socket) };
             let _ = abort_tracker().put(self.async_http_id, any);
         }
     }
@@ -1964,7 +1961,9 @@ impl<'a> HTTPClient<'a> {
                 // unified here, so rebuild from the InternalSocket.
                 let tls_socket = uws::SocketTLS::from_any(socket.socket);
                 let ctx = self.get_ssl_ctx::<true>();
-                let session = h2::ClientSession::create(ctx, tls_socket, self);
+                // SAFETY: only the registry or the pool stores the session, and lets go of it when the socket closes.
+                let cell = unsafe { uws::SocketCell::new(tls_socket) };
+                let session = h2::ClientSession::create(ctx, cell, self);
                 GenHttpContext::<true>::tag_as_h2(tls_socket, session.as_ptr());
                 self.resolve_pending_h2(PendingH2Resolution::H2(&session));
                 Self::ssl_ctx_mut(ctx).register_h2(session);
@@ -2086,16 +2085,13 @@ impl<'a> HTTPClient<'a> {
         }
         // Windows: only a WSA code names a cause. Below that range is the CRT's
         // `ECONNREFUSED` uSockets stores when every address of a name failed,
-        // a different number in `SystemErrno`; and WSAENOTCONN is its recv()
-        // probe finding the socket unconnected after SO_ERROR was consumed.
+        // a different number in `SystemErrno`.
         const WSA_FIRST: i32 = 10000;
-        const WSAENOTCONN: i32 = 10057;
-        self.state.connect_errno =
-            if cfg!(windows) && (connect_errno < WSA_FIRST || connect_errno == WSAENOTCONN) {
-                0
-            } else {
-                connect_errno
-            };
+        self.state.connect_errno = if cfg!(windows) && connect_errno < WSA_FIRST {
+            0
+        } else {
+            connect_errno
+        };
         self.fail(crate::Error::ConnectionRefused)
     }
 
@@ -2655,7 +2651,7 @@ impl<'a> HTTPClient<'a> {
     /// `state.request_body` (the send cursor) to the compressed bytes;
     /// `state.original_request_body` stays as the original uncompressed slice
     /// so redirects/retries can re-compress from it. When `into_shared` and
-    /// the bound fits, the cursor borrows `LibdeflateState::shared_buffer` —
+    /// the bound fits, the cursor borrows `CompressorState::shared_buffer` —
     /// callers must [`spill_compressed_body`] before returning to the event
     /// loop with bytes left to send. Idempotent per attempt via
     /// `state.flags.body_compressed`.
@@ -3672,13 +3668,13 @@ impl<'a> HTTPClient<'a> {
             return Ok(false);
         }
         let mut budget = signals::BODY_HIGH_WATER_MARK;
-        // A body that one libdeflate call can inflate waits whole for its consumer.
-        if is_final_chunk && self.state.wants_exact_size_inflate() {
-            if self.signals.hold_for_consumer() {
+        if is_final_chunk && let Some(len) = self.state.exact_inflated_len() {
+            if len < internal_state::WHOLE_INFLATE_BUDGET {
+                budget = budget.max(len + 1);
+            } else if self.signals.hold_for_consumer() {
                 self.state.flags.decompress_output_pending = true;
                 return Ok(false);
-            }
-            if self.signals.wants_whole_body() {
+            } else if self.signals.wants_whole_body() {
                 budget = internal_state::EXACT_SIZE_INFLATE_MAX;
             }
         }
@@ -4172,12 +4168,7 @@ impl<'a> HTTPClient<'a> {
             content_length.is_some() && self.state.total_body_received >= content_length.unwrap();
         let is_streaming = self.streams_response_body();
         if is_done || is_streaming || content_length.is_none() {
-            let is_final_chunk = is_done;
-            // A body that arrived whole keeps the libdeflate fast path: it may be held.
-            if !is_final_chunk {
-                self.state.flags.is_libdeflate_fast_path_disabled = true;
-            }
-            let processed = self.process_received_body(is_final_chunk)?;
+            let processed = self.process_received_body(is_done)?;
 
             let total_received = self.state.total_body_received;
             self.report_progress(total_received);
@@ -4220,8 +4211,6 @@ impl<'a> HTTPClient<'a> {
             self.report_progress(buffer_len);
             // streaming chunks
             if self.streams_response_body() {
-                // If we're streaming, we cannot use the libdeflate fast path
-                self.state.flags.is_libdeflate_fast_path_disabled = true;
                 return self.process_received_body(false);
             }
 

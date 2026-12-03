@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, Heap, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
+import { bunEnv, bunExe, Heap, isASAN, isDebug, isMacOS, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
 import fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -41,6 +41,7 @@ const fixtures = {
 };
 
 const isolateFlags = ["--isolate", "--isolate=modules"];
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
 async function runTests(
   dir: string,
@@ -49,7 +50,8 @@ async function runTests(
   env: Record<string, string | undefined> = bunEnv,
 ) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", ...extraArgs, ...files],
+    // Some wait for a server in this process, which the other tests keep busy.
+    cmd: [bunExe(), "test", "--timeout=30000", ...extraArgs, ...files],
     env,
     cwd: dir,
     stderr: "pipe",
@@ -528,17 +530,13 @@ describe.concurrent("bun test --isolate", () => {
         });
       `,
       "b-check.test.ts": `
-        import { test, expect } from "bun:test";
+        import { test } from "bun:test";
         import fs from "node:fs";
 
         test("server saw the disconnect", async () => {
           const closeFile = process.env.CLOSE_FILE!;
-          for (let i = 0; i < 200; i++) {
-            if (fs.existsSync(closeFile)) break;
-            await Bun.sleep(10);
-          }
-          expect(fs.existsSync(closeFile)).toBe(true);
-        });
+          while (!fs.existsSync(closeFile)) await Bun.sleep(10);
+        }, 20_000);
       `,
     });
 
@@ -827,6 +825,88 @@ describe.concurrent("bun test --isolate", () => {
     expect(normalizeBunSnapshot(stderr, dir)).toContain("0 fail");
     expect(exitCode).toBe(0);
   });
+
+  // Windows has no way to preload a library.
+  test.skipIf(isWindows || !cc).each(isolateFlags)(
+    "with %s, a DNS lookup that joins the previous file's in-flight lookup resolves",
+    async isolate => {
+      using dir = tempDir("isolate-dns-lookup", {
+        "hold.c": `
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <netdb.h>
+          #include <unistd.h>
+          static void wait_for_release(void) {
+            int fd = open("calls", O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (write(fd, "x", 1) != 1) _exit(1);
+            close(fd);
+            while (access("release", F_OK)) usleep(1000);
+          }
+          #ifdef __APPLE__
+          static int held(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
+            wait_for_release();
+            return getaddrinfo(a, b, c, d);
+          }
+          __attribute__((used, section("__DATA,__interpose"))) static const struct {
+            const void *replacement, *original;
+          } interpose[] = {{(const void *)held, (const void *)getaddrinfo}};
+          #else
+          int getaddrinfo(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
+            wait_for_release();
+            return ((__typeof__(&getaddrinfo))dlsym(RTLD_NEXT, "getaddrinfo"))(a, b, c, d);
+          }
+          #endif
+        `,
+        "a.test.ts": `
+          import { test } from "bun:test";
+          import fs from "node:fs";
+          test("leak a DNS lookup", () => {
+            Bun.dns.lookup("127.0.0.1", { backend: "libc" }).then(() => console.log("a: resolved"));
+            try {
+              Object.defineProperty(Array.prototype, "then", {
+                configurable: true,
+                get() {
+                  if (this[0]?.address) fs.writeSync(1, "a: then\\n");
+                },
+              });
+            } catch (error) {
+              if (!error.message.includes("read-only in compiled code")) throw error;
+            }
+          });
+        `,
+        "b.test.ts": `
+          import { test } from "bun:test";
+          import fs from "node:fs";
+          test("a lookup of the same name resolves", async () => {
+            const lookup = Bun.dns.lookup("127.0.0.1", { backend: "libc" });
+            fs.writeFileSync("release", "");
+            console.log(JSON.stringify(await lookup));
+          });
+        `,
+      });
+      const [hold, source] = [join(String(dir), "hold.so"), join(String(dir), "hold.c")];
+      // Not `compileFixture()`, which blocks the servers of the other tests.
+      await Bun.$`${cc} -shared -fPIC -o ${hold} ${source} ${isMacOS ? [] : "-ldl"}`.env(bunEnv).quiet();
+      const preload = isMacOS ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
+      const { stdout, stderr, exitCode } = await runTests(String(dir), [isolate], ["./a.test.ts", "./b.test.ts"], {
+        ...bunEnv,
+        BUN_FEATURE_FLAG_NO_ORPHANS: "1",
+        [preload]: [hold, bunEnv[preload]].filter(Boolean).join(":"),
+      });
+      expect({
+        stdout: stdout.replace(/^bun test .*\n/, ""),
+        counts: stderr.match(/^ \d+ (pass|fail)$/gm),
+        calls: fs.readFileSync(join(String(dir), "calls"), "utf8"),
+        exitCode,
+      }).toEqual({
+        stdout: `[{"address":"127.0.0.1","family":4,"ttl":0}]\n`,
+        counts: [" 2 pass", " 0 fail"],
+        calls: "x",
+        exitCode: 0,
+      });
+    },
+  );
 
   test("with --isolate, leaked fs.watch is closed before next file", async () => {
     using dir = tempDir("isolate-fswatch", {
@@ -1403,8 +1483,9 @@ describe.concurrent("bun test --isolate", () => {
       expect(exitCode).toBe(0);
     } finally {
       // Nothing swaps after the last file of a serial run, so its sleeper is
-      // ours to kill, as is anything an unfixed runner leaked.
-      for (const pid of loggedPids()) {
+      // ours to kill, as is anything an unfixed runner leaked. On Windows they
+      // are killed with the runner and their pids may already be reused.
+      for (const pid of isWindows ? [] : loggedPids()) {
         try {
           process.kill(Number(pid));
         } catch {}

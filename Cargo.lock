@@ -299,6 +299,7 @@ name = "bun_boringssl_sys"
 version = "0.0.0"
 dependencies = [
  "bun_core",
+ "bun_opaque",
 ]
 
 [[package]]
@@ -497,7 +498,6 @@ dependencies = [
  "bun_errno",
  "bun_io",
  "bun_paths",
- "bun_ptr",
  "bun_removable_features",
  "bun_sys",
  "bun_threading",
@@ -574,8 +574,6 @@ version = "0.0.0"
 dependencies = [
  "bun_alloc",
  "bun_highway",
- "bun_pod",
- "bun_removable_features",
  "thiserror",
 ]
 
@@ -595,6 +593,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_dns_client",
+ "bun_errno",
  "bun_paths",
  "bun_sys",
  "bun_windows_sys",
@@ -638,7 +637,6 @@ name = "bun_errno"
 version = "0.0.0"
 dependencies = [
  "bun_core",
- "bun_libuv_sys",
  "bun_windows_sys",
  "enum-map",
  "strum",
@@ -745,6 +743,7 @@ name = "bun_highway"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_pod",
 ]
 
 [[package]]
@@ -773,7 +772,6 @@ dependencies = [
  "bun_brotli",
  "bun_collections",
  "bun_core",
- "bun_deflate",
  "bun_dotenv",
  "bun_errno",
  "bun_event_loop",
@@ -907,7 +905,6 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_crash_handler",
- "bun_deflate",
  "bun_dns",
  "bun_dotenv",
  "bun_errno",
@@ -987,6 +984,7 @@ dependencies = [
  "bun_core",
  "bun_dispatch",
  "bun_errno",
+ "bun_iocp",
  "bun_ptr",
  "bun_spawn_sys",
  "bun_sys",
@@ -997,6 +995,18 @@ dependencies = [
  "rustc-hash",
  "strum",
  "thiserror",
+]
+
+[[package]]
+name = "bun_iocp"
+version = "0.0.0"
+dependencies = [
+ "bitflags",
+ "bun_core",
+ "bun_ptr",
+ "bun_sys",
+ "bun_threading",
+ "bun_windows_sys",
 ]
 
 [[package]]
@@ -1105,6 +1115,7 @@ dependencies = [
  "bun_http_types",
  "bun_install",
  "bun_io",
+ "bun_iocp",
  "bun_js_parser",
  "bun_js_printer",
  "bun_jsc_macros",
@@ -1140,16 +1151,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "bun_libuv_sys"
-version = "0.0.0"
-dependencies = [
- "bun_core",
- "bun_windows_sys",
- "bun_wyhash",
- "strum",
 ]
 
 [[package]]
@@ -1364,6 +1365,8 @@ name = "bun_lsquic_sys"
 version = "0.0.0"
 dependencies = [
  "bun_core",
+ "bun_opaque",
+ "bun_sys",
 ]
 
 [[package]]
@@ -1463,7 +1466,6 @@ dependencies = [
  "bstr",
  "bun_core",
  "bun_errno",
- "bun_event_loop",
  "bun_paths",
  "bun_spawn",
  "bun_sys",
@@ -1662,7 +1664,6 @@ dependencies = [
  "bun_csrf",
  "bun_css",
  "bun_css_jsc",
- "bun_deflate",
  "bun_dns",
  "bun_dns_client",
  "bun_dotenv",
@@ -1686,12 +1687,12 @@ dependencies = [
  "bun_install_jsc",
  "bun_install_types",
  "bun_io",
+ "bun_iocp",
  "bun_jpeg",
  "bun_js_parser",
  "bun_js_parser_jsc",
  "bun_js_printer",
  "bun_jsc",
- "bun_libuv_sys",
  "bun_lint",
  "bun_lint_driver",
  "bun_lsquic_sys",
@@ -1974,7 +1975,7 @@ dependencies = [
  "bun_errno",
  "bun_event_loop",
  "bun_io",
- "bun_opaque",
+ "bun_iocp",
  "bun_output",
  "bun_ptr",
  "bun_spawn_sys",
@@ -1992,7 +1993,6 @@ dependencies = [
  "bstr",
  "bun_analytics",
  "bun_core",
- "bun_libuv_sys",
  "bun_sys",
  "enumset",
  "libc",
@@ -2086,7 +2086,6 @@ dependencies = [
  "bun_alloc",
  "bun_core",
  "bun_errno",
- "bun_libuv_sys",
  "bun_opaque",
  "bun_paths",
  "bun_windows_sys",
@@ -2212,7 +2211,7 @@ dependencies = [
  "bun_hpack",
  "bun_http1",
  "bun_http_types",
- "bun_libuv_sys",
+ "bun_iocp",
  "bun_opaque",
  "bun_paths",
  "bun_ptr",
@@ -2267,7 +2266,6 @@ dependencies = [
  "bun_base64",
  "bun_collections",
  "bun_core",
- "bun_deflate",
  "bun_sha_hmac",
  "bun_wyhash",
  "bun_zlib",
@@ -2306,6 +2304,7 @@ dependencies = [
  "bun_core",
  "bun_deflate",
  "bun_highway",
+ "bun_removable_features",
  "thiserror",
 ]
 

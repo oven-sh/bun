@@ -67,7 +67,8 @@ pub unsafe extern "C" fn run_on_region_thread(
         run,
         argument,
     }));
-    region_pool().schedule(Batch::from(call.cast::<Task>()));
+    // SAFETY: the first field of the box above, which `call` takes back.
+    region_pool().schedule(unsafe { Batch::from(call.cast::<Task>()) });
 }
 
 pub fn wake_idle_region_threads() {
@@ -209,6 +210,42 @@ mod tests {
         start_regions_until_a_thread_joins(&|| {});
     }
 
+    #[test]
+    fn threads_that_become_idle_join_in_the_middle_of_a_run() {
+        set_up_output();
+        const THREADS: usize = 3;
+        static ALL_BUSY: Barrier = Barrier::new(THREADS);
+        static HAS_BEGUN: Barrier = Barrier::new(THREADS);
+        let pool = pool_without_spare_threads();
+        pool.limit_threads(THREADS);
+        for _ in 1..THREADS {
+            schedule_on(pool, || {
+                ALL_BUSY.wait();
+                HAS_BEGUN.wait();
+            });
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        schedule_on(pool, move || {
+            ALL_BUSY.wait();
+            crate::POOL_OF_TEST.set(Some(pool));
+            let caches = ThreadCaches::default();
+            let starter = std::thread::current().id();
+            let has_joined = AtomicBool::new(false);
+            for_each_parallel_in_runs(&caches, 2, 2, 1, &|_| {
+                if std::thread::current().id() != starter {
+                    return has_joined.store(true, Ordering::SeqCst);
+                }
+                HAS_BEGUN.wait();
+                while !has_joined.load(Ordering::SeqCst) {
+                    crate::ask_idle_threads_to_join();
+                    std::thread::yield_now();
+                }
+            });
+            sender.send(()).unwrap();
+        });
+        receiver.recv().unwrap();
+    }
+
     #[cfg(panic = "unwind")]
     fn panic_message_of(run: impl FnOnce()) -> String {
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
@@ -328,23 +365,20 @@ mod tests {
     }
 
     fn task_that_calls(run: impl FnOnce() + Send + 'static) -> Batch {
-        #[repr(C)]
         struct Call {
             task: Task,
             run: Box<dyn FnOnce() + Send>,
         }
-        unsafe fn call(task: *mut Task) {
-            // SAFETY: the first field of the `Call` allocated below, which is queued once.
-            let call = unsafe { bun_core::heap::take(task.cast::<Call>()) };
-            (call.run)();
+        bun_threading::intrusive_work_task!(Call, task);
+        impl bun_threading::work_pool::OwnedTask for Call {
+            fn run(self: Box<Self>) {
+                (self.run)();
+            }
         }
-        let task = Task {
-            node: Node::default(),
-            callback: call,
-        };
-        let run: Box<dyn FnOnce() + Send> = Box::new(run);
-        let call = bun_core::heap::into_raw(Box::new(Call { task, run }));
-        Batch::from(call.cast::<Task>())
+        Batch::from_owned(Box::new(Call {
+            task: Task::default(),
+            run: Box::new(run),
+        }))
     }
 
     fn wait_until(is_done: impl Fn() -> bool, what: &str) {

@@ -26,7 +26,7 @@ pub(crate) fn starts_with_id(data: &[u8]) -> bool {
 }
 
 /// Whether `data` starts like a gzip header. The optional fields are not looked at.
-pub fn starts_like_header(data: &[u8]) -> bool {
+pub(crate) fn starts_like_header(data: &[u8]) -> bool {
     data.first_chunk::<HEADER_LEN>()
         .is_some_and(|fixed| fixed_header_flags(fixed).is_some())
 }

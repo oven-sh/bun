@@ -125,7 +125,7 @@ impl Batch {
         let raw = Box::into_raw(task);
         // SAFETY: `raw` is a live heap allocation, which the batch now owns. The `Task` is
         // projected from the raw pointer, so that it covers the whole allocation.
-        Batch::from(unsafe { T::field_of(raw) })
+        unsafe { Batch::from(T::field_of(raw)) }
     }
 }
 
@@ -145,8 +145,10 @@ impl WorkPool {
         POOL.get_or_init(create)
     }
 
-    pub fn schedule(task: *mut Task) {
-        Self::get().schedule(Batch::from(task));
+    /// SAFETY: as [`Batch::from`].
+    pub unsafe fn schedule(task: *mut Task) {
+        // SAFETY: fn contract.
+        Self::get().schedule(unsafe { Batch::from(task) });
     }
 
     /// Schedule a heap-allocated task by value. The pool takes ownership of
@@ -165,6 +167,11 @@ impl WorkPool {
     }
 
     pub fn go<C: Send + 'static>(context: C, function: fn(C)) -> Result<(), bun_alloc::AllocError> {
+        Self::go_in(Self::get(), context, function);
+        Ok(())
+    }
+
+    pub fn go_in<C: Send + 'static>(pool: &'static ThreadPool, context: C, function: fn(C)) {
         // PERF: `function` is stored as a runtime field rather than
         // monomorphized into the callback — profile if it shows up on a hot path.
         #[repr(C)]
@@ -181,13 +188,10 @@ impl WorkPool {
             }
         }
 
-        // `schedule_new` calls `get()` between the two stores to `task.callback`, so both would stay.
-        let batch = Batch::from_owned(Box::new(TaskType {
+        pool.schedule(Batch::from_owned(Box::new(TaskType {
             task: Task::default(),
             context,
             function,
-        }));
-        Self::get().schedule(batch);
-        Ok(())
+        })));
     }
 }

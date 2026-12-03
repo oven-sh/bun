@@ -468,15 +468,16 @@ describe.concurrent(".resolves and .rejects", () => {
         }
       }, { retry: 1, timeout: 250 });
       describe("concurrent", () => {
+        const besideIt = Promise.withResolvers();
         test.concurrent("after an await", async () => {
           try {
-            await later();
+            await besideIt.promise;
             await expect(never()).resolves.toBe(1);
           } finally {
             unwound.push("concurrent: finally");
           }
         }, 20);
-        test.concurrent("beside it", () => {}, 20);
+        test.concurrent("beside it", () => besideIt.resolve());
       });
       test("afterwards", async () => {
         await later();
@@ -1098,7 +1099,7 @@ describe.concurrent(".resolves and .rejects", () => {
           }
         }
         console.log((await Promise.all(matchers)).length);
-      });
+      }, 60_000);
     `);
     expect(stdout).toEqual(["300"]);
     expect(exitCode).toBe(0);

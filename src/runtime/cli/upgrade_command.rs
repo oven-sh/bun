@@ -27,17 +27,6 @@ fn build_argv(parts: &[&[u8]]) -> Vec<Box<[u8]>> {
     parts.iter().map(|p| Box::<[u8]>::from(*p)).collect()
 }
 
-#[cfg(windows)]
-#[inline]
-fn spawn_windows_options() -> crate::api::bun::process::WindowsOptions {
-    crate::api::bun::process::WindowsOptions {
-        loop_: bun_event_loop::EventLoopHandle::init_mini(
-            bun_event_loop::MiniEventLoop::init_global(None),
-        ),
-        ..Default::default()
-    }
-}
-
 // `bun_resolver::fs::FileSystem` (the inline canonical type surface
 // in `resolver/lib.rs`) does not yet expose `tmpdir()`; the full impl lives in
 // the un-exported `fs_full` module. Shim it locally — open
@@ -694,10 +683,17 @@ impl UpgradeCommand {
                 Global::exit(1);
             }
 
-            let save_dir_: sys::Dir = match filesystem.tmpdir() {
+            let mut tmpdir_path = bun_paths::Path::resolve_as_os(
+                filesystem.top_level_dir(),
+                fs::RealFS::tmpdir_path(),
+            );
+            let save_dir_: sys::Dir = match sys::Dir::open(&tmpdir_path) {
                 Ok(d) => d,
                 Err(err) => {
-                    Output::err_generic("Failed to open temporary directory: {}", (err.name(),));
+                    Output::err_generic(
+                        "Failed to open temporary directory: {}",
+                        (bstr::BStr::new(err.name()),),
+                    );
                     Global::exit(1);
                 }
             };
@@ -723,19 +719,8 @@ impl UpgradeCommand {
             };
             let save_dir: sys::Dir = save_dir_it;
 
-            // Reshaped for borrowck — use a stack-local PathBuffer instead of thread_local
-            let mut tmpdir_path_buf = bun_paths::path_buffer_pool::get();
-            let tmpdir_z = match sys::get_fd_path_z(save_dir.fd(), &mut tmpdir_path_buf) {
-                Ok(p) => p,
-                Err(err) => {
-                    Output::err_generic(
-                        "Failed to read temporary directory: {}",
-                        (bstr::BStr::new(err.name()),),
-                    );
-                    Global::exit(1);
-                }
-            };
-
+            tmpdir_path.push(&version_name);
+            let tmpdir_z: &ZStr = &tmpdir_path;
             let _ = sys::chdir(tmpdir_z);
 
             let tmpname: &ZStr = bun_core::zstr!("bun.zip");
@@ -886,7 +871,6 @@ impl UpgradeCommand {
                         stderr: spawn_sync::SyncStdio::Inherit,
                         stdout: spawn_sync::SyncStdio::Inherit,
                         stdin: spawn_sync::SyncStdio::Inherit,
-                        windows: spawn_windows_options(),
                         ..Default::default()
                     });
                     let spawn_res = match spawn_res {
@@ -931,8 +915,6 @@ impl UpgradeCommand {
                         stdout: spawn_sync::SyncStdio::Buffer,
                         stderr: spawn_sync::SyncStdio::Ignore,
                         stdin: spawn_sync::SyncStdio::Ignore,
-                        #[cfg(windows)]
-                        windows: spawn_windows_options(),
                         ..Default::default()
                     });
                     // Any spawn-time failure (allocator/OOM surfaces as
@@ -1197,8 +1179,6 @@ impl UpgradeCommand {
                     stdout: spawn_sync::SyncStdio::Buffer,
                     stderr: spawn_sync::SyncStdio::Buffer,
                     stdin: spawn_sync::SyncStdio::Ignore,
-                    #[cfg(windows)]
-                    windows: spawn_windows_options(),
                     ..Default::default()
                 });
             }

@@ -996,7 +996,6 @@ impl File {
     pub fn stat(&self) -> Stat {
         let mut result: Stat = bun_core::ffi::zeroed();
         result.st_size = self.utf8_contents().len() as _;
-        // `Stat` is `libc::stat` (POSIX) / `uv_stat_t` (Windows, `st_mode: u64`).
         result.st_mode = (libc::S_IFREG | 0o644) as _;
         result
     }
@@ -1118,9 +1117,9 @@ pub(crate) struct Offsets {
     pub compile_exec_argv_ptr: StringPointer,
     pub flags: Flags,
 }
-bun_core::impl_no_uninit!(Offsets);
+bun_core::impl_pod!(Offsets);
 
-// Outside `bitflags!`, whose own struct holds an associated type that `impl_no_uninit!` cannot see through.
+// Outside `bitflags!`, whose own struct holds an associated type that `impl_pod!` cannot see through.
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
 pub struct Flags(u32);
@@ -2332,7 +2331,7 @@ impl CompileResult {
 }
 
 /// The temp copy of the executable that `inject` wrote the module graph into:
-/// the open file plus the absolute path it was created at, which the caller
+/// the open file plus where it was created, which the caller
 /// renames into place (an fd cannot be mapped back to a path on every
 /// filesystem).
 pub(crate) struct Injected {
@@ -2347,14 +2346,15 @@ struct UnfinishedCopy<'a> {
 }
 
 impl Injected {
-    /// `copy` was opened relative to `cwd` (or by an absolute name); pin the name in
-    /// `temp_path` so a later `chdir` cannot retarget the rename/unlink.
+    /// Pins a name that is relative to `cwd`, so a later `chdir` cannot retarget the rename/unlink.
     fn new(copy: UnfinishedCopy<'_>, cwd: &[u8]) -> Option<Injected> {
-        let temp_path = path::Path::resolve(&[cwd, &copy.name]).check_len().ok()?;
+        let dir = copy.name.dir();
+        let base = if dir == Fd::cwd() { cwd } else { b"" };
+        let temp_path = path::Path::resolve(&[base, &copy.name]).check_len().ok()?;
         copy.name.keep();
         Some(Injected {
             file: copy.file,
-            temp_path: UnlinkOnDrop::new(Fd::cwd(), temp_path),
+            temp_path: UnlinkOnDrop::new(dir, temp_path),
         })
     }
 }
@@ -2369,7 +2369,7 @@ pub(crate) fn inject(
     self_exe: &ZStr,
     inject_options: &InjectOptions,
     target: &CompileTarget,
-    output_directory: &[u8],
+    output_directory: Fd,
     additions: &mut InjectionAdditions<'_>,
 ) -> Option<Injected> {
     additions.name_executable(payload);
@@ -2411,11 +2411,11 @@ pub(crate) fn inject(
     };
     // An executable with compiled code can be large: beside the output file, so the rename at the end stays in one directory of one file system.
     #[cfg(not(windows))]
-    {
-        if additions.has_code {
-            zname = zname_owned.insert(path::Path::from_parts(&[output_directory, zname]));
-        }
-    }
+    let mut dir = if additions.has_code {
+        output_directory
+    } else {
+        Fd::cwd()
+    };
     #[cfg(windows)]
     let _ = output_directory;
 
@@ -2430,7 +2430,7 @@ pub(crate) fn inject(
             if let Err(err) = w::CopyFileW(&exe, out, false) {
                 bun_core::pretty_errorln!(
                     "<r><red>error<r><d>:<r> failed to copy bun executable into temporary file: {}",
-                    err.to_system_errno()
+                    err.to_e()
                 );
                 return None;
             }
@@ -2462,10 +2462,10 @@ pub(crate) fn inject(
         {
             // if we're on a mac, use clonefile() if we can
             // failure is okay, clonefile is just a fast path.
-            if let bun_sys::Result::Ok(()) = Syscall::clonefile(self_exe, zname) {
-                let name = UnlinkOnDrop::new(Fd::cwd(), zname);
+            if let bun_sys::Result::Ok(()) = Syscall::clonefileat(Fd::cwd(), self_exe, dir, zname) {
+                let name = UnlinkOnDrop::new(dir, zname);
                 let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
-                if let Ok(file) = ExecutableFile::openat(Fd::cwd(), &name, flags, 0) {
+                if let Ok(file) = ExecutableFile::openat(dir, &name, flags, 0) {
                     break 'brk (file.fd(), UnfinishedCopy { file, name });
                 }
             }
@@ -2478,7 +2478,7 @@ pub(crate) fn inject(
             let mut tried_changing_abs_dir = false;
             for retry in 0..3 {
                 match ExecutableFile::openat(
-                    Fd::cwd(),
+                    dir,
                     zname,
                     bun_sys::O::CLOEXEC | bun_sys::O::RDWR | bun_sys::O::CREAT | bun_sys::O::EXCL,
                     // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
@@ -2505,9 +2505,10 @@ pub(crate) fn inject(
                                 {
                                     let in_tmpdir = path::Path::from_parts(&[
                                         bun_bundler::bun_fs::RealFS::tmpdir_path(),
-                                        path::basename(zname),
+                                        zname,
                                     ]);
                                     zname = zname_owned.insert(in_tmpdir);
+                                    dir = Fd::cwd();
                                     continue;
                                 }
                             }
@@ -2530,7 +2531,7 @@ pub(crate) fn inject(
             unreachable!()
         };
         #[cfg(not(windows))]
-        let name = UnlinkOnDrop::new(Fd::cwd(), zname);
+        let name = UnlinkOnDrop::new(dir, zname);
         #[cfg(not(windows))]
         let (fd, copy) = (file.fd(), UnfinishedCopy { file, name });
         #[cfg(not(windows))]
@@ -3177,8 +3178,6 @@ pub fn to_executable(
     runtime_options: RuntimeOptions,
     additions: &mut ExecutableAdditions<'_, '_>,
 ) -> crate::Result<CompileResult> {
-    #[cfg(windows)]
-    let _ = root_dir;
     let image_place = place_of_image(target, additions.compiled_program.as_deref());
     let GraphBytes { mut bytes, image } = match to_bytes(
         target,
@@ -3212,19 +3211,6 @@ pub fn to_executable(
         Err(e) => return Ok(CompileResult::Err(e)),
     };
 
-    #[cfg(windows)]
-    let output_directory: &[u8] = b".";
-    #[cfg(not(windows))]
-    let mut output_directory_buf = bun_paths::path_buffer_pool::get();
-    #[cfg(not(windows))]
-    let output_directory: &[u8] = if additions.compiled_program.is_some() {
-        match bun_sys::get_fd_path(root_dir, &mut output_directory_buf) {
-            Ok(directory) => directory,
-            Err(_) => b".",
-        }
-    } else {
-        b"."
-    };
     let mut injection = additions.for_injection(image);
     let image_outside_graph = match image_place {
         ImagePlace::InGraph => None,
@@ -3239,7 +3225,7 @@ pub fn to_executable(
         &self_exe,
         windows_options,
         target,
-        output_directory,
+        root_dir,
         &mut injection,
     ) else {
         // inject() has already printed the specific error.
@@ -3291,7 +3277,7 @@ pub fn to_executable(
                 | windows::MOVEFILE_REPLACE_EXISTING
                 | windows::MOVEFILE_WRITE_THROUGH,
         ) {
-            let err = err.to_system_errno();
+            let err = err.to_e();
             if err == bun_sys::SystemErrno::EISDIR {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "{} is a directory. Please choose a different --outfile or delete the directory",
@@ -3338,8 +3324,9 @@ pub fn to_executable(
         let temp_posix: &ZStr = &injected.temp_path;
         let outfile_posix = path::Path::from(bun_paths::basename(outfile));
 
+        let temp_dir = injected.temp_path.dir();
         if let Err(e) =
-            bun_sys::move_file_z_with_handle(fd, Fd::cwd(), temp_posix, root_dir, &outfile_posix)
+            bun_sys::move_file_z_with_handle(fd, temp_dir, temp_posix, root_dir, &outfile_posix)
         {
             if e.get_errno() == bun_errno::SystemErrno::EISDIR {
                 return Ok(CompileResult::fail_fmt(format_args!(
@@ -3417,23 +3404,19 @@ impl StandaloneModuleGraph {
     }
 
     fn read_offsets(base: *mut u8, len: usize) -> Option<Offsets> {
-        if len < size_of::<Offsets>() + TRAILER.len() {
+        let footer_len = size_of::<Offsets>() + TRAILER.len();
+        if len < footer_len {
             bun_core::debug_warn!("bun standalone module graph is too small to be valid");
             return None;
         }
-        // SAFETY: `[len - Offsets - TRAILER, len)` is in-bounds (checked above) and
-        // read-only; build short-lived views via raw `read_unaligned` so no `&[u8]`
-        // ever spans the writable bytecode region carried in `base`'s provenance.
-        let offsets_ptr = unsafe { base.add(len - size_of::<Offsets>() - TRAILER.len()) };
-        // SAFETY: `[len - TRAILER.len(), len)` is in-bounds (length checked above) and read-only.
-        let trailer_bytes =
-            unsafe { core::slice::from_raw_parts(base.add(len - TRAILER.len()), TRAILER.len()) };
-        if trailer_bytes != TRAILER {
+        // SAFETY: `[len - footer_len, len)` is in-bounds (checked above) and read-only: the view does
+        // not span the writable bytecode region carried in `base`'s provenance.
+        let footer = unsafe { core::slice::from_raw_parts(base.add(len - footer_len), footer_len) };
+        if !footer.ends_with(TRAILER) {
             bun_core::debug_warn!("bun standalone module graph has invalid trailer");
             return None;
         }
-        // SAFETY: offsets_ptr has at least size_of::<Offsets>() bytes.
-        Some(unsafe { core::ptr::read_unaligned(offsets_ptr.cast::<Offsets>()) })
+        bun_core::read_prefix(footer)
     }
 
     /// Starts reading the payload pages the entry point's static import closure

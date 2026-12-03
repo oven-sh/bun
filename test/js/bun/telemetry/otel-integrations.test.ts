@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCert } from "harness";
+import dns from "node:dns";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -722,6 +723,61 @@ describe("dns", () => {
       ["dns.lookup", badName, 2],
     ]);
     expect(got[1].attributes["error.type"]).toMatch(/^DNS_E/);
+  });
+
+  const codeOf = {
+    "dns.lookup": (name: string) => new Promise(resolve => dns.lookup(name, err => resolve(err?.code))),
+    "dns.lookup, all": (name: string) =>
+      new Promise(resolve => dns.lookup(name, { all: true }, err => resolve(err?.code))),
+    "dns.promises.lookup": (name: string) =>
+      dns.promises.lookup(name).then(
+        () => undefined,
+        err => err.code,
+      ),
+  };
+
+  test.each(Object.entries(codeOf))("%s span has the code of the error", async (_, lookup) => {
+    const longLabel = Buffer.alloc(70, "a").toString() + ".invalid";
+    const longName = Buffer.alloc(300, "a.").toString() + "invalid";
+    const codes = [await lookup("localhost"), await lookup(longLabel), await lookup(longName)];
+    expect(codes).toEqual([undefined, "ENOTFOUND", "EINVAL"]);
+    const got = await collect("bun.dns");
+    expect(
+      got.map(s => [s.name, s.kind, s.attributes["dns.question.name"], s.status.code, s.attributes["error.type"]]),
+    ).toEqual([
+      ["dns.lookup", 2, "localhost", 0, undefined],
+      ["dns.lookup", 2, longLabel, 2, "ENOTFOUND"],
+      ["dns.lookup", 2, longName, 2, "EINVAL"],
+    ]);
+  });
+
+  test("lookups that share a query have a span each, and their callbacks keep the caller's span", async () => {
+    const seen = await Promise.all(
+      ["a", "b"].map(name =>
+        tracer.startActiveSpan(name, span => {
+          const { promise, resolve } = Promise.withResolvers<[string, string | undefined]>();
+          const id = span.spanContext().spanId;
+          dns.lookup("localhost", () => resolve([id, Bun.otel.activeSpan()?.spanContext().spanId]));
+          return promise.finally(() => span.end());
+        }),
+      ),
+    );
+    expect(seen.map(it => it[1])).toEqual(seen.map(it => it[0]));
+    const got = await collect("bun.dns");
+    expect(got.map(s => s.parentSpanId).sort()).toEqual(seen.map(it => it[0]).sort());
+  });
+
+  test("the span has ended when the callback runs", async () => {
+    await new Promise(resolve => dns.lookup("localhost", () => resolve(tracer.startSpan("callback").end())));
+    const [lookup, callback] = await collect();
+    expect([lookup.name, callback.name]).toEqual(["dns.lookup", "callback"]);
+    expect(lookup.endTime).toBeLessThanOrEqual(callback.startTime);
+  });
+
+  test("the other functions of node:dns have no span", async () => {
+    await dns.promises.lookupService("127.0.0.1", 80).catch(() => {});
+    await dns.promises.resolve4(Buffer.alloc(70, "a").toString() + ".invalid").catch(() => {});
+    expect(await collect("bun.dns")).toEqual([]);
   });
 });
 

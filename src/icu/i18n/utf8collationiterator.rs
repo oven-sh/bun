@@ -54,11 +54,11 @@ impl<'a> FcdUtf8Text<'a> {
     /// Returns whether there may be no FCD boundary after `c`, which ends at `pos`.
     #[inline(always)]
     fn may_fail_fcd_after(&self, c: u32) -> bool {
-        has_tccc(lead_or_bmp(c)) && self.may_fail_fcd_after_tccc(c)
+        has_tccc(lead_or_bmp(c)) && self.needs_check_after_tccc(c)
     }
 
     #[inline(always)]
-    fn may_fail_fcd_after_tccc(&self, c: u32) -> bool {
+    fn needs_check_after_tccc(&self, c: u32) -> bool {
         maybe_tibetan_composite_vowel(c) || self.next_has_lccc()
     }
 
@@ -216,7 +216,7 @@ impl FcdUtf8Text<'_> {
 
     #[inline(never)]
     fn check_after_tccc(&mut self, c: u32, before: usize) -> Result<Option<u32>, UErrorCode> {
-        if !self.may_fail_fcd_after_tccc(c) {
+        if !self.needs_check_after_tccc(c) {
             return Ok(Some(c));
         }
         self.pos = before;

@@ -4768,6 +4768,76 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       });
     });
 
+    // console.log, Bun.inspect and util.inspect read the target of a Proxy without its traps.
+    test("a file that prints or inspects process.env lists the variables", async () => {
+      using dir = tempDir("input-reuse-env-inspected", {
+        "package.json": `{ "name": "env-inspected" }`,
+        "console.test.ts": body(`(console.log(process.env), 1)`),
+        "console-nested.test.ts": body(`(console.log({ env: [process.env] }), 1)`),
+        "console-format.test.ts": body(`(console.log("%o", process.env), 1)`),
+        "bun-inspect.test.ts": body(`Bun.inspect(Bun.env)`),
+        "util-inspect.test.ts": body(`require("node:util").inspect(process.env)`),
+        "util-inspect-nested.test.ts": body(`require("node:util").inspect({ env: [process.env] })`),
+        "util-inspect-proxy.test.ts": body(`require("node:util").inspect(process.env, { showProxy: true })`),
+        "util-format.test.ts": body(`require("node:util").format("%o", process.env)`),
+        "plain.test.ts": body(`(console.log({ env: 1 }), 1)`),
+      });
+      const names = [
+        "bun-inspect",
+        "console",
+        "console-format",
+        "console-nested",
+        "util-format",
+        "util-inspect",
+        "util-inspect-nested",
+        "util-inspect-proxy",
+      ];
+      const all = [...names, "plain"].map(name => `./${name}.test.ts`);
+      const run = (env: Record<string, string>) =>
+        runTests(String(dir), ["--isolate"], all, { ...reuse, GREETING: "hello", ...env });
+      await runTests(String(dir), ["--isolate"], all, { ...record, GREETING: "hello" });
+      const unchanged = await run({});
+      const added = await run({ ADDED: "1" });
+      const changed = await run({ GREETING: "goodbye" });
+      const listed = names.map(name => `${name}.test.ts: env-listed`).sort();
+      expect({
+        unchanged: reusedFiles(unchanged.stderr).length,
+        added: [reusedFiles(added.stderr), explained(added.stderr)],
+        changed: [reusedFiles(changed.stderr), explained(changed.stderr)],
+      }).toEqual({
+        unchanged: 9,
+        added: [["plain.test.ts"], listed],
+        changed: [["plain.test.ts"], listed],
+      });
+    });
+
+    test("process.env is printed and inspected the same with the recorder as without it", async () => {
+      using dir = tempDir("input-reuse-env-printed", {
+        "package.json": `{ "name": "env-printed" }`,
+        "prints.test.ts": `
+          import { expect, test } from "bun:test";
+          import { inspect } from "node:util";
+          test("prints", () => {
+            // The one variable the two runs differ in.
+            delete process.env.BUN_TEST_INPUT_RECORD_DIR;
+            console.log(process.env);
+            console.log({ env: process.env }, [Bun.env]);
+            console.log(Bun.inspect(process.env));
+            console.log(inspect(process.env));
+            expect(inspect(process.env)).toContain("GREETING: 'hello'");
+          });
+        `,
+      });
+      const plain = await runTests(String(dir), ["--isolate"], ["./prints.test.ts"], { ...bunEnv, GREETING: "hello" });
+      const recorded = await runTests(String(dir), ["--isolate"], ["./prints.test.ts"], {
+        ...record,
+        GREETING: "hello",
+      });
+      expect(plain.stdout).toContain(`GREETING: "hello"`);
+      expect(recorded.stdout).toBe(plain.stdout);
+      expect({ plain: plain.exitCode, recorded: recorded.exitCode }).toEqual({ plain: 0, recorded: 0 });
+    });
+
     // Under `--isolate=modules` the files share a global, and the runner lists `process.env` between
     // them to put it back. Under `--parallel` the coordinator, which checks the records, sets
     // variables of its own for the workers, which write them.

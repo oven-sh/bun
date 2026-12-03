@@ -659,6 +659,19 @@ pub extern "C" fn Bun__TestInputRecorder__envIsShared(vm: &VirtualMachine) {
     }
 }
 
+unsafe extern "C" {
+    safe fn Bun__TestInputRecorder__willReadTargetOf(proxy: JSValue);
+}
+
+/// A formatter is about to read the target of `proxy` without running its traps. When `proxy` is
+/// the one `process.env` is behind while its VM records, that lists the variables.
+#[inline(always)]
+pub fn will_read_target_of(proxy: JSValue) {
+    if enabled() {
+        Bun__TestInputRecorder__willReadTargetOf(proxy);
+    }
+}
+
 /// From the proxy `process.env` is behind while this VM records: the variable `name` was looked
 /// up, or with `wrote` set or deleted; without a name, the variables were listed. Outside a test
 /// file nothing is recorded: reading a variable does nothing to the file that runs next.

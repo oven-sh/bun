@@ -3269,35 +3269,35 @@
   },
   "aot/runner-suites/coverage-1.test.ts": {
     "default": 23400,
-    "asan": 74100
+    "asan": 47800
   },
   "aot/runner-suites/coverage-2.test.ts": {
     "default": 18100,
-    "asan": 58400
+    "asan": 72600
   },
   "aot/runner-suites/coverage-3.test.ts": {
     "default": 31100,
-    "asan": 59100
+    "asan": 107900
   },
   "aot/runner-suites/coverage-4.test.ts": {
     "default": 20800,
-    "asan": 48600
+    "asan": 45400
   },
   "aot/runner-suites/coverage-5.test.ts": {
     "default": 29300,
-    "asan": 39600
+    "asan": 67500
   },
   "aot/runner-suites/coverage-6.test.ts": {
     "default": 16100,
-    "asan": 45900
+    "asan": 28400
   },
   "aot/runner-suites/coverage-7.test.ts": {
     "default": 30300,
-    "asan": 84700
+    "asan": 68300
   },
   "aot/runner-suites/coverage-8.test.ts": {
     "default": 23000,
-    "asan": 76300
+    "asan": 42600
   },
   "aot/runner-suites/expect.test.ts": {
     "default": 19400,

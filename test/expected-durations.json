@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/twelve-parameters-stored-in-a-try.test.ts": {
+    "default": 1200,
+    "asan": 4800
+  },
   "aot/promise-all-and-await-of-thenables.test.ts": {
     "default": 1100,
     "asan": 4400

@@ -930,6 +930,38 @@ export function second() {
   if (flag) { cfg = { name: "a", other: "b" }; }
   git(cfg.other); // error
 }`,
+    "a spread for several parameters": `
+declare function two(cwd: string by user, name: string): void;
+declare function reversed(name: string, cwd: string by user): void;
+const pair: [string, string] = [getCwd(), "x"];
+two(...pair); // error
+reversed(...pair);`,
+    "a parameter that is a promise with a rejection type": `
+declare function readPath(): Promise<string> by repo;
+async function f(p: Promise<string, Error>) {
+  git(await p);
+}
+f(readPath()); // error`,
+    "brackets in place of a name": `
+declare const env: Record<string, string by user>;
+declare const key: string;
+env["cwd"] = getCwd(); // error
+env[key] = getCwd(); // error
+env.cwd = getCwd(); // error
+const o = { cwd: getCwd(), name: "x" };
+git(o["name"]);
+git(o["cwd"]); // error
+o["cwd"] = "/tmp";
+git(o.cwd);
+[env.cwd] = [getCwd()]; // error
+const list = [getCwd(), "x"];
+git(list[0x0]); // error
+git(list[1]);`,
+    "a function that needs a fact doesn't give it": `
+declare function send(): void needs Config;
+function flush(): void needs Config { send(); }
+flush(); // error
+send(); // error`,
   };
   test.each(Object.keys(cases))("%s", async name => {
     await expectMarkedLines(declarations + cases[name]);
@@ -1423,7 +1455,7 @@ console.log(git("ok"));
   test("removes them from the program", async () => {
     using dir = project({
       "a.ts": `origin host > repo
-function greet(name: string by host): string by host { return "hello " + name }
+function greet(name: (string | number) by host): string by host { return "hello " + name }
 async function load(): Promise<string, never> { return "loaded" }
 function setup(): void gives Ready {}
 function use(): string needs Ready { return "used" }

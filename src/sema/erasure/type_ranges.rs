@@ -583,8 +583,18 @@ impl<'a, 's> Finder<'a, 's> {
     }
 
     fn find_annotation(&self, ty: TypeNodeId) -> Option<(usize, usize)> {
+        // `(A | B) by P`: the node ends behind its qualifiers, and these parentheses in front of them.
+        let mut closed = 0;
+        for it in self.file.qualifiers_of(ty) {
+            let mut at = self.skip_trivia(it.end_of_type as usize);
+            while at < it.pos as usize && self.byte(at) == b')' {
+                at = self.skip_trivia(at + 1);
+                closed += 1;
+            }
+        }
         let ty = self.file[ty.some()?];
         let (colon_end, count) = self.skip_opening_parentheses_back(ty.pos as usize);
+        let count = count.checked_sub(closed)?;
         if self.byte_before(colon_end) != b':' {
             return None;
         }

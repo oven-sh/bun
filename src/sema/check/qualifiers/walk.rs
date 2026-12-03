@@ -182,7 +182,11 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             true => Vec::new(),
             false => at_exit.facts,
         };
-        gives.retain(|fact| !is_existence(fact));
+        // What it needs isn't what it gives.
+        let needs = qualifiers_of(hir, hir[function].ret).iter();
+        let needs = needs.filter(|it| it.kind == QualifierKind::Needs);
+        let needs: Vec<Box<[u8]>> = needs.map(|it| operand_text(hir, it)).collect();
+        gives.retain(|fact| !is_existence(fact) && !needs.contains(fact));
         let result = self.frame.result.take().unwrap_or_default();
         let thrown = self.frame.thrown.take();
         let flags = hir[function].flags;

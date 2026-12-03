@@ -252,9 +252,8 @@ impl Value {
             return self;
         }
         if let Some(promise) = &declared.promise {
-            let known = self.promise.take().unwrap_or_default();
             return Value::of_promise(Promise {
-                value: known.value.clone().declared_as(promise.value.clone()),
+                value: self.awaited().declared_as(promise.value.clone()),
                 ..(**promise).clone()
             });
         }

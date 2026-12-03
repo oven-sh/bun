@@ -2502,6 +2502,8 @@ pub enum QualifierKind {
 pub struct Qualifier {
     pub ty: TypeNodeId,
     pub kind: QualifierKind,
+    /// Where what it follows ends, without the parentheses around it.
+    pub end_of_type: u32,
     /// The position of its first word.
     pub pos: u32,
     /// What follows the word, as a range of the text.

@@ -57,6 +57,10 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     path.push(name);
                     at = obj;
                 }
+                ExprKind::Index { obj, index, .. } => {
+                    path.push(self.name_of_index(index)?);
+                    at = obj;
+                }
                 ExprKind::NonNull(inner) => at = inner,
                 ExprKind::This => {
                     path.reverse();
@@ -69,6 +73,19 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 }
                 _ => return None,
             }
+        }
+    }
+
+    /// `a["name"]` and `a[0]`
+    pub(super) fn name_of_index(&self, index: ExprId) -> Option<Atom> {
+        let hir = self.hir();
+        match hir[index].kind {
+            ExprKind::String(name) => Some(name),
+            ExprKind::Number(number) => {
+                let text = crate::atom::number_to_string(*hir.numbers.get(number as usize)?);
+                Some(self.c.files().atoms.intern(&text))
+            }
+            _ => None,
         }
     }
 
@@ -237,7 +254,11 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
 
     pub(super) fn place_of_target(&mut self, target: ExprId) -> Option<Place> {
         match self.hir()[target].kind {
-            ExprKind::Dot { obj, name, .. } => self.place_of_property(obj, name),
+            ExprKind::Dot { obj, name, .. } => self.place_of_part(obj, Some(name)),
+            ExprKind::Index { obj, index, .. } => {
+                let name = self.name_of_index(index);
+                self.place_of_part(obj, name)
+            }
             ExprKind::Ident(name) => {
                 let symbol = self.c.symbol_of_identifier(self.file, target, name)?;
                 let (file, pat) = match self.c.files().decls_of(symbol).first()? {
@@ -255,6 +276,22 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    fn place_of_part(&mut self, obj: ExprId, name: Option<Atom>) -> Option<Place> {
+        let own = name.and_then(|name| self.place_of_property(obj, name));
+        own.or_else(|| {
+            let of = self.place_of_target(obj)?;
+            self.c.property_place(of, name)
+        })
+    }
+
+    /// A part of `[a, b.c] = value`
+    fn assign_part(&mut self, target: ExprId, value: &Value) {
+        if let Some(place) = self.place_of_target(target) {
+            self.check_value(value, None, place, self.range(target), MAX_DEPTH);
+        }
+        self.assign(target, value);
+    }
+
     pub(super) fn assign(&mut self, target: ExprId, value: &Value) {
         match self.hir()[target].kind {
             ExprKind::Ident(_) | ExprKind::Dot { .. } => {
@@ -268,6 +305,14 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     }
                     let mut state = std::mem::take(&mut self.state);
                     self.assign_in(&mut state, reference, value);
+                    self.state = state;
+                }
+            }
+            ExprKind::Index { obj, index, .. } if self.name_of_index(index).is_some() => {
+                self.expr(obj);
+                if let Some(reference) = self.reference_of(target) {
+                    let mut state = std::mem::take(&mut self.state);
+                    self.assign_in(&mut state, reference, value.clone());
                     self.state = state;
                 }
             }
@@ -287,13 +332,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                         ExprKind::Spread(_) => value.elements(),
                         _ => value.property(Some(self.c.name_of_element(index))),
                     };
-                    self.assign(part, &part_value);
+                    self.assign_part(part, &part_value);
                 }
             }
             ExprKind::Object(props) => {
                 for prop in props.iter() {
                     let name = self.hir()[prop].key.name();
-                    self.assign(self.hir()[prop].value, &value.property(name));
+                    self.assign_part(self.hir()[prop].value, &value.property(name));
                 }
             }
             ExprKind::Spread(inner) | ExprKind::NonNull(inner) => self.assign(inner, value),
@@ -308,7 +353,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             } => {
                 let mut value = value.clone();
                 value.join(&self.expr(default));
-                self.assign(target, &value);
+                self.assign_part(target, &value);
             }
             _ => {}
         }

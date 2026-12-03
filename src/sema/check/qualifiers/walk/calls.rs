@@ -108,18 +108,28 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         let mut passed: SmallVec<[Passed; 4]> = SmallVec::new();
         let mut is_behind_spread = false;
         for (index, argument) in hir.ids(args).enumerate() {
-            let (value, is_spread) = match hir[argument].kind {
-                ExprKind::Fn(_) => (Value::default(), false),
-                ExprKind::Spread(_) => (self.expr(argument).property(None), true),
-                _ => (self.expr(argument), false),
+            let index = index + first;
+            if matches!(hir[argument].kind, ExprKind::Spread(_)) {
+                let value = self.expr(argument);
+                self.pass_spread(
+                    &mut passed,
+                    argument,
+                    &value,
+                    (index, is_behind_spread),
+                    target,
+                );
+                is_behind_spread = true;
+                continue;
+            }
+            let value = match hir[argument].kind {
+                ExprKind::Fn(_) => Value::default(),
+                _ => self.expr(argument),
             };
-            is_behind_spread |= is_spread;
-            let param = target.and_then(|it| self.param_of_argument(it, index + first));
+            let param = target.and_then(|it| self.param_of_argument(it, index));
             passed.push(Passed {
                 argument,
                 value,
                 outcome: None,
-                // A spread can bring in values for each parameter from there on.
                 param: param.filter(|it| !is_behind_spread || self.is_last_param(target, *it)),
             });
         }
@@ -148,7 +158,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 it.outcome = Some((result, thrown));
             }
             if let Some(place) = place {
-                self.check_against(it.argument, place);
+                match hir[it.argument].kind {
+                    ExprKind::Spread(_) => {
+                        let at = self.range(it.argument);
+                        self.check_value(&it.value, None, place, at, places::MAX_DEPTH);
+                    }
+                    _ => self.check_against(it.argument, place),
+                }
             }
             let is_callback =
                 it.outcome.is_none() && (is_called || matches!(method, b"then" | b"catch"));
@@ -186,6 +202,52 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             if matches!(hir[obj].kind, ExprKind::Ident(name) if self.c.files().atoms.bytes(name) == b"Promise"));
         self.library_method(method, is_of_promise, &receiver, &passed)
             .unwrap_or(value)
+    }
+
+    /// `f(...value)` passes an element to each parameter from there on.
+    fn pass_spread(
+        &self,
+        passed: &mut SmallVec<[Passed; 4]>,
+        argument: ExprId,
+        value: &Value,
+        (index, is_behind_spread): (usize, bool),
+        target: Option<(FileId, FnId)>,
+    ) {
+        let count = target.map_or(0, |(file, of)| self.c.hir(file)[of].params.len());
+        let start = passed.len();
+        for param in index.min(count.saturating_sub(1))..count {
+            let is_last = param + 1 == count;
+            let mut part = match is_behind_spread {
+                true => value.property(None),
+                false => {
+                    let place = param.saturating_sub(index);
+                    value.property(Some(self.c.name_of_element(place)))
+                }
+            };
+            if is_last && !is_behind_spread {
+                // It can be a rest parameter.
+                let is_rest =
+                    target.is_some_and(|it| self.param_of_argument(it, count) == Some(param));
+                for place in (param.saturating_sub(index) + 1..expr::MAX_PLACES).filter(|_| is_rest)
+                {
+                    part.join(&value.property(Some(self.c.name_of_element(place))));
+                }
+            }
+            passed.push(Passed {
+                argument,
+                value: part,
+                outcome: None,
+                param: (!is_behind_spread || is_last).then_some(param),
+            });
+        }
+        if passed.len() == start {
+            passed.push(Passed {
+                argument,
+                value: value.property(None),
+                outcome: None,
+                param: None,
+            });
+        }
     }
 
     /// Compares what a function gets with what its parameters take.

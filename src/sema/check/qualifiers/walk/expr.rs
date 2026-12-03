@@ -1,7 +1,7 @@
 use super::*;
 
 /// The elements of a longer list aren't told apart.
-const MAX_PLACES: usize = 8;
+pub(super) const MAX_PLACES: usize = 8;
 
 impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     /// Evaluates `e` and returns where its value can come from.
@@ -138,13 +138,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             ExprKind::Index { obj, index, .. } => {
                 let value = self.expr(obj);
                 self.touch_expr(&value, obj, "a property read");
-                let mut element = match hir[index].kind {
-                    ExprKind::Number(_) => {
-                        let (start, end) = self.range(index);
-                        let text = &hir.text[start as usize..end as usize];
-                        value.property(Some(self.c.files().atoms.intern(text)))
-                    }
-                    _ => value.property(None),
+                let mut element = match self.name_of_index(index) {
+                    Some(name) => self.property_of(obj, &value, name),
+                    None => value.property(None),
                 };
                 element.join(&self.expr(index).whole());
                 element

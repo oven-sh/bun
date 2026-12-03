@@ -100,12 +100,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return false;
         }
         let end = self.prev_end();
-        if let Some(node) = self.f.types.get_mut(ty.idx()) {
-            node.end = end;
-        }
+        let Some(node) = self.f.types.get_mut(ty.idx()) else {
+            return false;
+        };
+        let end_of_type = std::mem::replace(&mut node.end, end);
         self.f.qualifiers.push(Qualifier {
             ty,
             kind,
+            end_of_type,
             pos,
             operand: (start, end),
             operand_ty,
@@ -129,6 +131,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.f.qualifiers.push(Qualifier {
             ty,
             kind: QualifierKind::Rejects,
+            end_of_type: thrown.pos,
             pos: thrown.pos,
             operand: (thrown.pos, thrown.end),
             operand_ty,

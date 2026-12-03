@@ -18209,6 +18209,23 @@ describe.concurrent("devEngines", () => {
       expect(exitCode).toBe(1);
     });
 
+    it("bun init checks before it creates the folder it is given", async () => {
+      using dir = tempDir("dev-engines-init-folder", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "init", "-y", "sub"],
+        cwd: String(dir),
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure);
+      expect(await exists(join(String(dir), "sub"))).toBe(false);
+      expect(exitCode).toBe(1);
+    });
+
     describe.concurrent("every command that reads or writes the project checks", () => {
       let registry: ReturnType<typeof Bun.serve>;
       beforeAll(() => {

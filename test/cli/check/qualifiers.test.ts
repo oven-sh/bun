@@ -986,6 +986,32 @@ declare function three(a: string, b: string | undefined, cwd: string by user): v
 three(...opt, getCwd()); // error
 function deep(p: { a: { b: { c: { d: string } } } }) { git(p.a.b.c.d); }
 deep({ a: { b: { c: { d: getCwd() } } } }); // error`,
+    "a spread of a parameter into an object": `
+function run(options: { cwd: string; name: string }) {
+  const o = { ...options };
+  git(o.cwd);
+}
+run({ cwd: "x", name: getCwd() });
+run({ cwd: getCwd(), name: "x" }); // error`,
+    "an array in a union": `
+declare function take(list: (string by user)[] | null): void;
+take([getCwd()]); // error
+const raw = [getCwd()];
+take(raw); // error
+take(null);`,
+    "a spread into a rest parameter": `
+function first(...commands: string[]) { git(commands[0]); }
+function second(...commands: string[]) { git(commands[1]); }
+const two: [string, string] = ["x", getCwd()];
+declare const many: (string by repo)[];
+first(...two);
+second(...two); // error
+first("x", ...many);
+second("x", ...many); // error`,
+    "the index that a callback gets": `
+declare function files(): (string by repo)[];
+files().forEach((file, i) => git(\`/tmp/\${i}\`));
+files().forEach((file, i) => git(\`/tmp/\${file}\`)); // error`,
   };
   test.each(Object.keys(cases))("%s", async name => {
     await expectMarkedLines(declarations + cases[name]);

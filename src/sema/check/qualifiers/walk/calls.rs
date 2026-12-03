@@ -1,4 +1,5 @@
 use super::*;
+use crate::atom::Interner;
 
 /// The functions on the way to what needs a fact. Of a long way, the two at each end.
 fn print_path(path: &[Box<[u8]>]) -> Vec<u8> {
@@ -50,6 +51,9 @@ fn received(method: &[u8], index: usize, receiver: &Value) -> Option<Value> {
     }
 }
 
+/// The elements of a longer spread aren't followed.
+const MAX_ELEMENTS: usize = 32;
+
 const CALL_AT_ONCE: &[&[u8]] = &[
     b"every",
     b"filter",
@@ -76,22 +80,28 @@ struct Passed {
     value: Value,
     /// The parameter that takes it.
     param: Option<usize>,
-    /// Its place among the arguments of a rest parameter, as a name. `ELEMENT`: not known.
-    rest: Option<Atom>,
+    /// Its place among the arguments, or the first that it can have.
+    at: usize,
+    is_at_least: bool,
+    /// The place where the rest parameter that takes it begins.
+    rest_from: Option<usize>,
     /// What a function that is written here returns and throws.
     outcome: Option<(Value, Option<Value>)>,
 }
 
 impl Passed {
     /// What `source` stands for in it. `None`: another argument of a rest parameter.
-    fn part(&self, source: Source) -> Option<Value> {
-        let Some(place) = self.rest else {
+    fn part(&self, source: Source, atoms: &Interner<'_>) -> Option<Value> {
+        let Some(from) = self.rest_from else {
             return Some(source.part_of(&self.value));
         };
         let mut path = source.path();
-        let is_other = |step: Atom| is_name(step) && place != ELEMENT && place != step;
-        if path.next().is_some_and(is_other) {
-            return None;
+        if let Some(step) = path.next().filter(|it| is_name(*it)) {
+            let place: usize = std::str::from_utf8(atoms.bytes(step)).ok()?.parse().ok()?;
+            let own = self.at.checked_sub(from)?;
+            if place != own && !(self.is_at_least && place > own) {
+                return None;
+            }
         }
         Some(path.fold(self.value.clone(), |value, step| value.after(step)))
     }
@@ -155,7 +165,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 argument,
                 value,
                 outcome: None,
-                rest: None,
+                at: index,
+                is_at_least: is_behind_spread,
+                rest_from: None,
                 param: param.filter(|it| !is_behind_spread || self.is_last_param(target, *it)),
             });
             index += 1;
@@ -164,12 +176,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             && let Some(last) = self.c.hir(file)[of].params.len().checked_sub(1)
             && self.param_of_argument((file, of), last + 1) == Some(last)
         {
-            let of_rest = passed.iter_mut().filter(|it| it.param == Some(last));
-            for (place, it) in of_rest.enumerate() {
-                it.rest = Some(match is_behind_spread {
-                    true => ELEMENT,
-                    false => self.c.name_of_element(place),
-                });
+            for it in passed.iter_mut().filter(|it| it.param == Some(last)) {
+                it.rest_from = Some(last);
             }
         }
         let mut arguments = receiver.whole();
@@ -270,43 +278,26 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         target: Option<(FileId, FnId)>,
     ) {
         let count = target.map_or(0, |(file, of)| self.c.hir(file)[of].params.len());
-        let start = passed.len();
-        let length = self.length_of_spread(argument).unwrap_or(usize::MAX);
-        let first = index.min(count.saturating_sub(1));
-        let end = index.saturating_add(length).max(first + 1).min(count);
-        for param in first..end {
-            let is_last = param + 1 == count;
-            let mut part = match is_behind_spread {
+        let length = self.length_of_spread(argument);
+        let last = count.saturating_sub(1);
+        // The elements behind the last parameter are told apart if it's known how many there are.
+        let elements = length.unwrap_or_else(|| count.saturating_sub(index).max(1));
+        for element in 0..elements.min(MAX_ELEMENTS) {
+            let at = index + element;
+            let param = target.and_then(|it| self.param_of_argument(it, at));
+            let is_rest = length.is_none() && at >= last;
+            let value = match is_behind_spread || is_rest {
                 true => value.property(None),
-                false => {
-                    let place = param.saturating_sub(index);
-                    value.property(Some(self.c.name_of_element(place)))
-                }
+                false => value.property(Some(self.c.name_of_element(element))),
             };
-            if is_last && !is_behind_spread {
-                // It can be a rest parameter.
-                let is_rest =
-                    target.is_some_and(|it| self.param_of_argument(it, count) == Some(param));
-                for place in (param.saturating_sub(index) + 1..expr::MAX_PLACES).filter(|_| is_rest)
-                {
-                    part.join(&value.property(Some(self.c.name_of_element(place))));
-                }
-            }
             passed.push(Passed {
                 argument,
-                value: part,
+                value,
                 outcome: None,
-                rest: None,
-                param: (!is_behind_spread || is_last).then_some(param),
-            });
-        }
-        if passed.len() == start {
-            passed.push(Passed {
-                argument,
-                value: value.property(None),
-                outcome: None,
-                rest: None,
-                param: None,
+                at,
+                is_at_least: is_behind_spread || is_rest,
+                rest_from: None,
+                param: param.filter(|it| !is_behind_spread || *it == last),
             });
         }
     }
@@ -676,13 +667,14 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         arguments: &Value,
     ) -> Value {
         let summary = self.summary_of(Subject::Function(target.0, target.1));
+        let atoms = &self.c.files().atoms;
         let from = |source: Source| {
             let mut all = Value::default();
             for it in passed
                 .iter()
                 .filter(|it| it.param == Some(source.param as usize))
             {
-                if let Some(part) = it.part(source) {
+                if let Some(part) = it.part(source, atoms) {
                     all.join(&part);
                 }
             }
@@ -701,7 +693,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 }
             }
             for source in summary.touched.iter().filter(own) {
-                let Some(part) = it.part(*source) else {
+                let Some(part) = it.part(*source, atoms) else {
                     continue;
                 };
                 match source.path().next() {
@@ -713,11 +705,11 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 let mut path = sink.source.path();
                 let part = match path.next() {
                     // Its type can say what the value doesn't.
-                    Some(name) if it.rest.is_none() && is_name(name) => {
+                    Some(name) if it.rest_from.is_none() && is_name(name) => {
                         let first = self.property_of(it.argument, &it.value, name);
                         Some(path.fold(first, |value, step| value.after(step)))
                     }
-                    _ => it.part(sink.source),
+                    _ => it.part(sink.source, atoms),
                 };
                 if let Some(part) = part {
                     self.require(&part.whole(), at, sink.least, &sink.name);

@@ -332,7 +332,19 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 let param = hir[of].params.iter().nth(index)?;
                 hir[param].ty.some().map(|ty| (file, ty))
             });
-            self.param(param, how.passed.clone(), expected);
+            let is_number = expected.is_some_and(|(file, ty)| {
+                let kind = self.c.hir(file)[ty].kind;
+                matches!(
+                    kind,
+                    TypeNodeKind::Keyword(Keyword::Number | Keyword::Boolean)
+                )
+            });
+            // `files.forEach((file, index) => ..)`
+            let passed = match is_number {
+                true => Value::default(),
+                false => how.passed.clone(),
+            };
+            self.param(param, passed, expected);
         }
         self.function_body(function);
         let (frame, needed) = self.exit(outer, is_arrow);

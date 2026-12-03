@@ -141,6 +141,14 @@ impl<'p, 's> Checker<'p, 's> {
             let hir = self.hir(place.0);
             place = match hir[place.1].kind {
                 TypeNodeKind::Readonly(inner) => (place.0, inner),
+                // `T | null`
+                TypeNodeKind::Union(list) => {
+                    let mut parts = hir.ids(list).filter(|&part| !is_nothing(hir, part));
+                    match (parts.next(), parts.next()) {
+                        (Some(only), None) => (place.0, only),
+                        _ => return place,
+                    }
+                }
                 TypeNodeKind::Ref { args, .. }
                     if args.len() == 1
                         && self.is_named(place, &[b"Readonly", b"Partial", b"Required"]) =>
@@ -549,6 +557,11 @@ impl<'p, 's> Checker<'p, 's> {
             .trim_ascii()
             .to_vec()
     }
+}
+
+fn is_nothing(hir: &hir::File<'_>, ty: TypeNodeId) -> bool {
+    let nothing = [Keyword::Undefined, Keyword::Null, Keyword::Void];
+    matches!(hir[ty].kind, TypeNodeKind::Keyword(it) if nothing.contains(&it))
 }
 
 pub(super) fn is_never(hir: &hir::File<'_>, ty: TypeNodeId) -> bool {

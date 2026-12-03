@@ -199,7 +199,7 @@ impl Value {
         }
     }
 
-    fn without_parts(&self) -> Value {
+    pub(super) fn without_parts(&self) -> Value {
         Value {
             origins: self.origins,
             sources: self.sources.clone(),
@@ -221,12 +221,9 @@ impl Value {
     }
 
     /// The elements, and the properties that aren't known by name.
-    pub(super) fn unnamed(&self) -> Value {
-        let mut all = self.without_parts();
-        if let Some(parts) = &self.parts {
-            all.join(&parts.rest);
-        }
-        all
+    pub(super) fn unnamed_parts(&self) -> Value {
+        let parts = self.parts.as_ref();
+        parts.map_or_else(Value::default, |it| it.rest.clone())
     }
 
     fn enter(&mut self, step: Atom) {

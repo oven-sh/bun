@@ -2241,7 +2241,6 @@ impl Checker<'_, '_> {
                     Kind::ModuleDeclaration
                         if matches!(decl, Decl::Module(m)
                             if !matches!(hir[m].name, ModuleName::Ident(_))) => {}
-                    // `export default function f() {}`
                     Kind::FunctionDeclaration
                     | Kind::ClassDeclaration
                     | Kind::InterfaceDeclaration
@@ -2250,20 +2249,7 @@ impl Checker<'_, '_> {
                     | Kind::EnumDeclaration
                     | Kind::ModuleDeclaration
                     | Kind::ImportEqualsDeclaration
-                    | Kind::ExportSpecifier
-                        if !hir
-                            .flags(declaration)
-                            .intersects(Flags::EXPORT | Flags::DEFAULT)
-                            || matches!(
-                                decl,
-                                Decl::Alias(_)
-                                    | Decl::Enum(_)
-                                    | Decl::Module(_)
-                                    | Decl::ImportEquals(_)
-                            ) =>
-                    {
-                        self.report_unused_local(u, declaration, name)
-                    }
+                    | Kind::ExportSpecifier => self.report_unused_local(u, declaration, name),
                     _ => {}
                 }
             }

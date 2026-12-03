@@ -4924,7 +4924,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 [keyword, name, b";"].concat(),
             )
         };
-        if let ExprKind::Ident(name) = hir[e].kind
+        // `IsIdentifier(input.Expression)`: a missing expression is an identifier.
+        let name = match hir[e].kind {
+            ExprKind::Ident(name) => Some(name),
+            ExprKind::Missing => Some(known::empty),
+            _ => None,
+        };
+        if let Some(name) = name
             && !is_parenthesized(self.c.hir(self.file()), e)
             && matches!(parent, Parent::File | Parent::Module(_))
         {
@@ -5018,7 +5024,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     // ───────────────────────────── members and signatures ─────────────────────────────
 
     /// `IsImplementationOfOverload`. `getSignaturesOfSymbol` has one signature for each function declaration, except
-    /// the implementation.
+    /// one with a body that immediately follows another declaration of the function.
     fn is_implementation_of_overload(&mut self, f: FnId) -> bool {
         let (file, files) = (self.file(), self.c.files());
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
@@ -5033,12 +5039,37 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             FnOwner::Member(m) => self.c.declarations_of_member(file, Decl::Member(m)),
             _ => return false,
         };
-        let is_function_like = |&&(file, decl): &&(FileId, Decl)| match decl {
-            Decl::Fn(_) => true,
-            Decl::Member(m) => self.c.hir(file)[m].func.is_some(),
-            _ => false,
+        let function_of = |&(file, decl): &(FileId, Decl)| match decl {
+            Decl::Fn(f) => Some((file, f)),
+            Decl::Member(m) => Some((file, self.c.hir(file)[m].func)).filter(|it| it.1.is_some()),
+            _ => None,
         };
-        declarations.iter().filter(is_function_like).count() > 1
+        let functions: SmallVec<[(FileId, FnId); 4]> =
+            declarations.iter().filter_map(function_of).collect();
+        let is_signature = |&i: &usize| {
+            let Some(&(of, previous)) = functions[..i].last() else {
+                return true;
+            };
+            let (next_of, next) = functions[i];
+            if of != next_of {
+                return true;
+            }
+            let owner = |f: FnId| self.c.bound(of).fns[f.idx()].owner;
+            !match (owner(previous), owner(next)) {
+                (FnOwner::Member(previous), FnOwner::Member(next)) => {
+                    self.c.is_implementation_after(of, previous, next)
+                }
+                _ => {
+                    !matches!(self.c.hir(of)[next].body, FnBody::None)
+                        && self.c.is_next_statement(of, previous, next)
+                }
+            }
+        };
+        let mut signatures = (0..functions.len()).filter(is_signature);
+        match (signatures.next(), signatures.next()) {
+            (Some(only), None) => functions[only] != (file, f),
+            (_, second) => second.is_some(),
+        }
     }
 
     /// `GetEffectiveDeclarationFlags(node, ModifierFlagsPrivate) != 0` for a function-like node.

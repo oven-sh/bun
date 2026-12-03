@@ -3477,20 +3477,17 @@ impl<'p, 's> Checker<'p, 's> {
             || self.files().parts(whole).contains(&own_symbol)
     }
 
-    /// The declaration of class `sym` that has the `extends` clause.
+    /// `GetClassLikeDeclarationOfSymbol(sym)`, if it has an `extends` clause.
     fn extending_declaration(&self, sym: Sym) -> Option<(FileId, ClassId)> {
-        self.files()
-            .decls_of(sym)
-            .into_iter()
-            .find_map(|(file, decl)| match decl {
-                Decl::Class(c)
-                    if self.hir(file)[c].extends.is_some()
-                        && self.is_declaration_of_symbol(sym, file, decl) =>
-                {
-                    Some((file, c))
-                }
-                _ => None,
-            })
+        if !self.files().flags(sym).contains(SymFlags::CLASS) {
+            return None;
+        }
+        let class = |(file, decl)| match decl {
+            Decl::Class(c) => Some((file, c)),
+            _ => None,
+        };
+        (self.files().decls_of(sym).into_iter().find_map(class))
+            .filter(|&(file, c)| self.hir(file)[c].extends.is_some())
     }
 
     /// `getBaseConstructorTypeOfClass`: the type of the expression in the `extends` clause of class
@@ -3647,7 +3644,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// is "the implementation of an overloaded function", which isn't a signature itself. It "has a
     /// body and the previous node is of the same kind and immediately precedes" it: "has the same
     /// parent and ends where the implementation starts", or is synthesized from an `@overload` tag.
-    fn is_implementation_after(&self, file: FileId, previous: MemberId, m: MemberId) -> bool {
+    pub(super) fn is_implementation_after(
+        &self,
+        file: FileId,
+        previous: MemberId,
+        m: MemberId,
+    ) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
         has_body(&hir[hir[m].func])
             && bound.member_owner[previous.idx()] == bound.member_owner[m.idx()]
@@ -4523,7 +4525,9 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 let own = b.shape.props.len();
                 // `declare function C(): T` next to `declare class C`.
-                b.shape.call = self.sigs_of_function_declarations(sym);
+                if self.files().flags(sym).contains(SymFlags::FUNCTION) {
+                    b.shape.call = self.sigs_of_function_declarations(sym);
+                }
                 if declared_prototype.is_none() {
                     let instance = self.get_type_of_prototype_property(sym);
                     b.add_new(Prop {

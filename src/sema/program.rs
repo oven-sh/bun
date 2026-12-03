@@ -9869,16 +9869,16 @@ impl<'s> Files<'s> {
 
     /// The type parameter lists of the declarations of a class, an interface or an alias.
     pub(crate) fn type_param_lists(&self, sym: Sym) -> SmallVec<[(FileId, Span<TypeParamId>); 16]> {
-        let flags = self.flags(sym);
-        let is_class = flags.contains(SymFlags::CLASS);
-        let is_interface = flags.contains(SymFlags::INTERFACE);
-        let is_alias = flags.contains(SymFlags::TYPE_ALIAS);
         let mut lists = SmallVec::new();
+        let generic = SymFlags::CLASS | SymFlags::INTERFACE | SymFlags::TYPE_ALIAS;
+        if !self.flags(sym).intersects(generic) {
+            return lists;
+        }
         for &(file, decl) in self.decls_of(sym).iter() {
             let type_params = match decl {
-                Decl::Class(c) if is_class => self.hir(file)[c].type_params,
-                Decl::Interface(i) if is_interface => self.hir(file)[i].type_params,
-                Decl::Alias(a) if is_alias => self.hir(file)[a].type_params,
+                Decl::Class(c) => self.hir(file)[c].type_params,
+                Decl::Interface(i) => self.hir(file)[i].type_params,
+                Decl::Alias(a) => self.hir(file)[a].type_params,
                 _ => continue,
             };
             lists.push((file, type_params));

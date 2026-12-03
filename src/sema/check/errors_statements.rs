@@ -400,10 +400,8 @@ impl Checker<'_, '_> {
                 None => self.early_grammar_error_at(at, 1108, &[]),
             };
         }
-        if let StmtKind::Return(e) = hir[s].kind
-            && e.is_some()
-        {
-            self.never_check(self.start_of(file, e), hir[s].loc.end);
+        if let StmtKind::Return(e) = hir[s].kind {
+            self.leave_unvisited(file, e);
         }
         None
     }

@@ -1971,8 +1971,13 @@ impl Checker<'_, '_> {
             {
                 Some(SymFlags::PROPERTY)
             } else {
-                resolve_name(SymFlags::VALUE.difference(SymFlags::TYPE))
-                    .map(|symbol| self.get_symbol_flags(symbol))
+                resolve_name(SymFlags::VALUE.difference(SymFlags::TYPE)).and_then(|symbol| {
+                    if self.files().flags(symbol).contains(SymFlags::ALIAS) {
+                        self.flags_of_alias_target(symbol)
+                    } else {
+                        Some(self.files().flags(symbol))
+                    }
+                })
             };
             if flags.is_some_and(|it| it != SymFlags::all() && !it.intersects(SymFlags::NAMESPACE))
             {

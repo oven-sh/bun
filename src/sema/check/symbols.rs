@@ -1256,8 +1256,13 @@ impl<'p, 's> Checker<'p, 's> {
         {
             seen_symbols.push(symbol);
             match self.symbol_of_alias_target(symbol) {
-                Ok(target) if seen_symbols.contains(&target) => break,
-                Ok(target) => symbol = target,
+                Ok(target) => {
+                    let target = files.export_symbol_of_value_symbol_if_exported(target);
+                    if seen_symbols.contains(&target) {
+                        break;
+                    }
+                    symbol = target;
+                }
                 Err(target_flags) => return flags | target_flags,
             }
             flags |= files.flags(symbol);
@@ -1265,15 +1270,11 @@ impl<'p, 's> Checker<'p, 's> {
         flags
     }
 
-    /// `getExportSymbolOfValueSymbolIfExported(resolveAlias(alias))`. `Err` has its flags if it
-    /// isn't a symbol in the tables: a property that no symbol declares, or `unknownSymbol`, which
-    /// has every meaning.
+    /// `resolveAlias(alias)`. `Err` has its flags if it isn't a symbol in the tables: a property
+    /// that no symbol declares, or `unknownSymbol`, which has every meaning.
     fn symbol_of_alias_target(&mut self, alias: Sym) -> Result<Sym, SymFlags> {
-        let files = self.files();
         match self.resolve_alias(alias) {
-            AliasTarget::Symbol(target) => {
-                Ok(files.export_symbol_of_value_symbol_if_exported(target))
-            }
+            AliasTarget::Symbol(target) => Ok(target),
             // An export of a namespace or a module is a property of its type, and has the meaning
             // it has there.
             AliasTarget::Property(..) => match self.property_of_alias(alias) {

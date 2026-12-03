@@ -1788,6 +1788,9 @@ impl Checker<'_, '_> {
                 let pos = hir[e].end.min(hir[e].pos);
                 (pos, pos)
             }
+            NodeData::Param(p) if hir[p].loc.pos == hir[p].loc.end => {
+                (hir[p].loc.pos, hir[p].loc.pos)
+            }
             NodeData::Expr(e) => (
                 self.error_start_inside_parentheses(file, e),
                 self.error_end_inside_parentheses(file, e),

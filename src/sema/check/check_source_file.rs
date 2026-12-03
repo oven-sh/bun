@@ -1473,8 +1473,8 @@ impl<'s> Checker<'_, 's> {
                     if matches!(hir[s].kind, StmtKind::ExportAssign(_)) {
                         self.check_grammar_export_equals(file, s);
                     }
-                } else if e.is_some() {
-                    self.never_check(self.start_of(file, e), hir[s].loc.end);
+                } else {
+                    self.leave_unvisited(file, e);
                 }
                 if matches!(hir[s].kind, StmtKind::ExportAssign(_))
                     && matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))

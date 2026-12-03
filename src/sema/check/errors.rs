@@ -3015,6 +3015,7 @@ impl Checker<'_, '_> {
         if !self.p.files.options.exact_optional_property_types
             || is_parenthesized(hir, left)
             || is_private_name_at(hir, hir.name_pos(left))
+            || !self.maybe_type_of_kind(right_type, tf::UNDEFINED)
         {
             return None;
         }

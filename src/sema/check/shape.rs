@@ -6527,7 +6527,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getThisClassAndSymbolTable`: the class whose member contains `e`, an assignment to `this.name`.
-    fn class_of_this_property(&self, file: FileId, e: ExprId) -> Option<ClassId> {
+    pub(super) fn class_of_this_property(&self, file: FileId, e: ExprId) -> Option<ClassId> {
         let bound = self.bound(file);
         let member = match self.this_container(file, e)? {
             Ok(func) => match bound.fns[func.idx()].owner {

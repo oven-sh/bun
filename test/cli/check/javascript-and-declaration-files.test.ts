@@ -112,6 +112,52 @@ export const object = { a: /** @type {const} */ ({ b: 1 }) };
       "main.js(7,25) TS2322",
     ],
   ],
+  [
+    "properties of a class with an index signature",
+    {},
+    {
+      "main.js": `import { Base } from "./base";
+export class A extends Array { constructor() { super(); this.a = null; this.b = undefined; } }
+export class B extends Base {
+  constructor() { super(); this.a = null; this.b = "b"; this.c = 1; this[1] = "d"; this["e"] = "f"; }
+  m() { this.g = "h"; }
+}
+export class C extends Uint8Array { constructor() { super(1); this.a = undefined; } }
+`,
+      "base.ts": `export class Base { [name: string]: number | (() => void); }
+`,
+    },
+    [
+      "main.js(2,57) TS7008",
+      "main.js(2,72) TS7008",
+      "main.js(4,28) TS7008",
+      "main.js(4,43) TS2411",
+      "main.js(4,69) TS2411",
+      "main.js(4,84) TS2411",
+      "main.js(5,9) TS2411",
+      "main.js(7,63) TS7008",
+    ],
+  ],
+  [
+    "null and undefined assigned under exactOptionalPropertyTypes",
+    { exactOptionalPropertyTypes: true },
+    {
+      "main.js": `import { Base } from "./base";
+class A { constructor() { this.a = null; this.b = []; this.c = 1; } }
+class B extends Base { constructor() { super(); this.a = null; } }
+class C { constructor() { this.a = undefined; } }
+`,
+      "base.ts": `export class Base {}
+interface Q { a?: number }
+declare const q: Q;
+declare const u: number | undefined;
+q.a = u;
+q.a = undefined;
+q.a = 1;
+`,
+    },
+    ["base.ts(5,1) TS2412", "base.ts(6,1) TS2412", "main.js(4,27) TS7008"],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

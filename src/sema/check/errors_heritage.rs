@@ -1085,6 +1085,11 @@ impl Checker<'_, '_> {
                     .then(|| (f, self.hir(f).node(p)))
             }
             Decl::Member(m) if is_local(locals, f, m) => Some((f, self.hir(f).node(m))),
+            Decl::ThisProperty(e) => {
+                let class = self.class_of_this_property(f, e)?;
+                let hir = self.hir(f);
+                (locals.contains(&(f, hir[class].members))).then(|| (f, hir.node(e)))
+            }
             _ => None,
         })
     }

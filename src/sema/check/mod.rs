@@ -3396,6 +3396,12 @@ impl<'p, 's> Checker<'p, 's> {
         self.unwound_set.clear();
     }
 
+    /// True if nothing that the rest of the visit computes is kept, and the last round is going to compute it. Every query
+    /// is rejected then. The members of a class are one statement, and each of them would descend the chain again.
+    fn waits_for_last_round(&self) -> bool {
+        self.needs_stack_of_last_round.get() && self.task.was_discarded()
+    }
+
     /// The slow path of the first test in `enter`. Returns false if `q` isn't rejected.
     ///
     /// After a rejection no query in flight is cacheable. Every later query about a part of the same
@@ -3405,6 +3411,12 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn reject_for_lack_of_stack(&mut self, q: Query) -> bool {
+        if self.waits_for_last_round() {
+            self.work_trap = self.work + 1;
+            self.last_enter = EnterOutcome::Rejected;
+            self.bailed_out();
+            return true;
+        }
         if self.unwind_to != usize::MAX {
             if self.work == self.unwind_work && self.stack.len() > self.unwind_to {
                 self.unwind_work = self.work + 1;
@@ -3692,12 +3704,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let restart_with = self.restart_with.take();
         self.unwind_to = usize::MAX;
-        self.work_trap =
-            if self.rejected_expressions.is_empty() && self.deeper_than_stack.is_empty() {
-                WORK_TRAP_DISARMED
-            } else {
-                self.work + 1
-            };
+        self.work_trap = if self.rejected_expressions.is_empty()
+            && self.deeper_than_stack.is_empty()
+            && !self.waits_for_last_round()
+        {
+            WORK_TRAP_DISARMED
+        } else {
+            self.work + 1
+        };
         if restart_with.is_none() {
             return false;
         }

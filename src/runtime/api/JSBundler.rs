@@ -1935,8 +1935,12 @@ pub(crate) mod js_bundler {
         let plugins = Some(unsafe { OwnedPlugin::from_js(get(6)?) });
         let iter = jsc::JSArrayIterator::resume(array, global, i, len);
         let onstart_promise_array = onstart_promise_array.to_js();
-        let build = continue_build(config, target, array, iter, onstart_promise_array, plugins);
-        promise.as_promise().unwrap().settle(global, build)
+        let promise = promise.as_promise().unwrap();
+        match continue_build(config, target, array, iter, onstart_promise_array, plugins) {
+            Ok(build) => promise.pipe_from(global, build.as_promise().unwrap()),
+            Err(err) => promise.reject(global, Err(err))?,
+        }
+        Ok(())
     }
 
     pub(crate) fn on_reject_setup(

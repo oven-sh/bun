@@ -1473,6 +1473,23 @@ describe("Bun.build", () => {
       await expect(Bun.build({ ...input, plugins })).rejects.toThrow("Expected plugin to have a non-empty name");
     });
 
+    test.concurrent("does not call Promise.prototype.then", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `delete Promise.prototype.then;
+           const plugins = [{ name: "p", setup: () => new Promise(setImmediate) }];
+           console.log((await Bun.build({ ...${JSON.stringify(input)}, plugins })).success);`,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    });
+
     test.concurrent("does not keep the process alive or leak the plugin if it never settles", async () => {
       await using proc = Bun.spawn({
         cmd: [

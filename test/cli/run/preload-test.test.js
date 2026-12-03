@@ -378,7 +378,7 @@ plugin({
       const { proc, stdout, stderr } = spawnHot(dir);
       await using _ = proc;
       expect(await stderr("error: from first.js")).toContain("error: from first.js");
-      writeFileSync(join(String(dir), "first.js"), "");
+      writeFileSync(join(String(dir), "first.js"), "// fixed");
       expect(await stdout("main ran\n")).toStartWith("microtask\nimmediate\nmain ran\n");
     });
   });

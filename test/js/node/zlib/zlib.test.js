@@ -569,7 +569,8 @@ describe("zlib", () => {
         runFixtureMaxRSS(fixture, Array(4).fill("ERR_BUFFER_TOO_LARGE")),
         emptyProcessMaxRSS(),
       ]);
-      expect((maxRSS - emptyMaxRSS) / 1024 / 1024).toBeLessThan(128);
+      // 13 MiB, or 47 MiB with ASAN. A call that decompresses all of it takes more than 256 MiB.
+      expect((maxRSS - emptyMaxRSS) / 1024 / 1024).toBeLessThan(isASAN || isDebug ? 192 : 128);
     });
 
     it("the default is 2 ** 32", () => {

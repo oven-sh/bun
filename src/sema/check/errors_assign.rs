@@ -11,7 +11,7 @@ use super::explain_relation::RelationDiagnostic;
 use super::relate::Relation;
 use super::related::FileSpan;
 use super::*;
-use crate::bind::{FnOwner, Parent};
+use crate::bind::{Decl, FnOwner, Parent};
 
 /// `getImpliedConstraint`: reduces `[X] extends [Y]` to `X extends Y`, repeatedly. In tsgo's AST an element with a
 /// name, a `?` or a `...` isn't a tuple type node, and neither is a `ParenthesizedType`, so unwrapping stops there. A
@@ -465,6 +465,17 @@ impl Checker<'_, '_> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let param = &hir[p];
         let is_optional = param.flags.contains(Flags::OPTIONAL);
+        // `bindParameter` declares the property last, so that's the node's symbol.
+        if param.flags.contains(Flags::PARAMETER_PROPERTY) {
+            let declaration = Decl::ParameterProperty(p);
+            let property = bound.symbol_of_declaration(declaration);
+            if property.is_some() && bound.symbol(property).flags.intersects(SymFlags::ACCESSOR) {
+                let property = self.files().sym(file, property);
+                if self.files().value_declaration(property) == Some((file, declaration)) {
+                    return self.type_of_symbol(property);
+                }
+            }
+        }
         if param.ty.is_some() {
             let declared = self.type_from_node(file, param.ty);
             // `addOptionalityEx`: a `?` adds `undefined`. A default without a `?` doesn't.

@@ -268,8 +268,11 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(always)]
     fn resolve_type_of_symbol_once(&mut self, sym: Sym) -> TypeId {
         let mut value_declaration = self.files().value_declaration(sym);
-        // A parameter property has the type of its parameter, which is a separate query.
-        if let Some((file, Decl::ParameterProperty(p))) = value_declaration {
+        // A parameter property has the type of its parameter, which is a separate query, unless it's one symbol with
+        // an accessor: `getTypeOfSymbol` tests for an accessor first.
+        if let Some((file, Decl::ParameterProperty(p))) = value_declaration
+            && !self.files().flags(sym).intersects(SymFlags::ACCESSOR)
+        {
             let scope = self.begin_scope();
             let ty = self.type_of_param(file, p);
             // Cached here once it's cached there, because every `this.x` queries it. The cached value is copied,

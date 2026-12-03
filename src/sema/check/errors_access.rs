@@ -1306,9 +1306,8 @@ impl<'p> Checker<'p, '_> {
         match (Self::value_declaration(prop), &prop.source) {
             (Some(&PropSource::Symbol(sym)), _) => {
                 let flags = match self.files().value_declaration(sym) {
-                    Some((f, Decl::ParameterProperty(p))) => self.hir(f)[p].flags,
                     // Only accessors need the declaration list, because the accessor in use determines the flags.
-                    Some((f, Decl::Member(m)))
+                    Some((f, declaration @ (Decl::Member(_) | Decl::ParameterProperty(_))))
                         if self.files().flags(sym).intersects(SymFlags::ACCESSOR) =>
                     {
                         let declared = self.members_of_symbol(sym);
@@ -1316,11 +1315,15 @@ impl<'p> Checker<'p, '_> {
                             (declared.iter().copied()).find(|&(f, m)| self.hir(f)[m].kind == kind)
                         };
                         let setter = accessor_of_kind(MemberKind::Setter).filter(|_| writing);
-                        let (f, m) = setter
-                            .or_else(|| accessor_of_kind(MemberKind::Getter))
-                            .unwrap_or((f, m));
-                        self.hir(f)[m].flags
+                        let accessor = setter.or_else(|| accessor_of_kind(MemberKind::Getter));
+                        match (accessor, declaration) {
+                            (Some((f, m)), _) => self.hir(f)[m].flags,
+                            (None, Decl::ParameterProperty(p)) => self.hir(f)[p].flags,
+                            (None, Decl::Member(m)) => self.hir(f)[m].flags,
+                            _ => Flags::empty(),
+                        }
                     }
+                    Some((f, Decl::ParameterProperty(p))) => self.hir(f)[p].flags,
                     Some((f, Decl::Member(m))) => self.hir(f)[m].flags,
                     // JSDoc modifiers of the first assignment.
                     Some((f, Decl::ThisProperty(first) | Decl::Expando(first))) => {

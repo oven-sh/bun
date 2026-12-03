@@ -2434,10 +2434,16 @@ impl<'p, 's> Checker<'p, 's> {
                     let existing_prop = &mut b.shape.props[i];
                     let mut other = prop.flags;
                     // A parameter property and a member with the same name are one symbol.
-                    // `symbol.ValueDeclaration` determines its flags.
-                    if matches!(files.value_declaration(sym), Some((_, Decl::Member(_)))) {
+                    // `getDeclarationModifierFlagsFromSymbol`: the getter or `symbol.ValueDeclaration`
+                    // determines its flags.
+                    if list
+                        .iter()
+                        .any(|&(f, m)| self.hir(f)[m].kind == MemberKind::Getter)
+                        || matches!(files.value_declaration(sym), Some((_, Decl::Member(_))))
+                    {
                         other = std::mem::replace(&mut existing_prop.flags, other);
                     }
+                    existing_prop.flags |= other & (PropFlags::ACCESSOR | PropFlags::WRITE_ONLY);
                     if other.contains(PropFlags::OPTIONAL)
                         && !existing_prop.flags.contains(PropFlags::OPTIONAL)
                     {

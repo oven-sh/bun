@@ -1816,18 +1816,9 @@ impl<'p, 's> Checker<'p, 's> {
                         let bound = c.bound(file);
                         let symbol = bound.symbol_of_function(c.hir(file), func);
                         // `lateBindMember` creates a symbol without exports.
-                        let is_late_bound = symbol.is_some()
-                            && bound.symbol(symbol).exports.is_some()
-                            && match c.hir(file).data(c.hir(file).node(func)) {
-                                NodeData::Member(m) => c.is_late_bound(file, m),
-                                NodeData::Prop(p) => {
-                                    let key = c.hir(file)[p].key;
-                                    bound.symbol(symbol).name == known::computed
-                                        && c.declared_member_name(file, key).is_some()
-                                }
-                                _ => false,
-                            };
-                        if !is_late_bound {
+                        let has_exports =
+                            symbol.is_some() && bound.symbol(symbol).exports.is_some();
+                        if has_exports && !c.is_late_bound_function(file, func, symbol) {
                             shape = c.with_expandos(shape, file, symbol);
                         }
                     }
@@ -4933,6 +4924,24 @@ impl<'p, 's> Checker<'p, 's> {
             self.get_named_members(&mut b.shape.props, |_| true, &[]);
         }
         b.shape
+    }
+
+    /// True if `func`, declared as `symbol`, is a method with a late-bound name.
+    pub(super) fn is_late_bound_function(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        symbol: SymbolId,
+    ) -> bool {
+        match self.hir(file).data(self.hir(file).node(func)) {
+            NodeData::Member(m) => self.is_late_bound(file, m),
+            NodeData::Prop(p) => {
+                let key = self.hir(file)[p].key;
+                self.bound(file).symbol(symbol).name == known::computed
+                    && self.declared_member_name(file, key).is_some()
+            }
+            _ => false,
+        }
     }
 
     /// Adds the properties declared by `this.name = value` in JavaScript that have no other

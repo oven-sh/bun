@@ -4454,7 +4454,16 @@ impl<'p, 's> Checker<'p, 's> {
         // whatever is resolving this expression's type.
         let symbol = bound.symbol_of_function(hir, func);
         if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
-            self.late_bound_members(self.files().sym(file, symbol), true);
+            let exported = self.files().sym(file, symbol);
+            self.late_bound_members(exported, true);
+            // `getNamedMembers` resolves an `export =` or `export default`, which is misplaced here.
+            if !self.is_late_bound_function(file, func, symbol) {
+                for (_, export) in self.exports_in_order(exported) {
+                    if self.files().is_non_local_alias(export) {
+                        self.symbol_is_value(export);
+                    }
+                }
+            }
         }
         // This creates the signature.
         if hir.is_js {

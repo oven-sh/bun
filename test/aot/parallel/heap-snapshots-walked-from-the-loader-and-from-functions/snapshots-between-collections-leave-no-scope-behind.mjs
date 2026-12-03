@@ -38,7 +38,8 @@ for (const count of [2000, 10, 5000, 0, 300]) {
   const before = scopesInHeap();
   const found = functionsWithScope();
   collect();
-  console.log(count, "functions held:", found, "lead to a scope with the variable; scopes left behind the snapshot:", scopesInHeap() - before);
+  // Fewer than before is none left: a word that the loop above left in an unwritten slot of a frame can keep one of its scopes until a deeper call.
+  console.log(count, "functions held:", found, "lead to a scope with the variable; scopes left behind the snapshot:", Math.max(0, scopesInHeap() - before));
 }
 console.log(typeof Bun.generateHeapSnapshot("v8"), typeof Bun.generateHeapSnapshot(), sum);
 collect();

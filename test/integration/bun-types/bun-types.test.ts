@@ -1298,6 +1298,32 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  describe("zlib decompression options", () => {
+    typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "zlib-decompression-options.ts": `
+          declare const data: Uint8Array<ArrayBuffer>;
+          declare const settings: {
+            windowBits?: -15 | 15 | 31 | 47;
+            level?: 9;
+            memLevel?: 6;
+            strategy?: number;
+            library?: "zlib";
+          };
+          for (const decompress of [Bun.inflateSync, Bun.gunzipSync]) {
+            decompress(data, { windowBits: settings.windowBits, library: settings.library });
+            decompress(data, { level: settings.level, memLevel: settings.memLevel, strategy: settings.strategy });
+          }
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("zlib-decompression-options.ts"))).toEqual([]);
+      },
+    });
+  });
+
   describe("SQLite options", () => {
     typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
       options: { exactOptionalPropertyTypes: true },

@@ -1549,6 +1549,8 @@ describe.concurrent("matchers that have to wait for a promise", () => {
 
   test("each matcher is called once, however many come before or after the async one", async () => {
     const { stdout, results, exitCode } = await runTests(`
+      // On a busy machine, a collection for each of 250 matchers or a sleep for each late one takes over 5 seconds.
+      Bun.unsafe.gcAggressionLevel(0);
       const calls = [];
       expect.extend({
         toBeNow(received, id) {
@@ -1557,7 +1559,7 @@ describe.concurrent("matchers that have to wait for a promise", () => {
         },
         async toBeLater(received, id) {
           calls.push("later " + id);
-          await later();
+          await new Promise(setImmediate);
           return { pass: received === id, message: () => "toBeLater" };
         },
       });

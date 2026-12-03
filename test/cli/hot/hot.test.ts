@@ -698,7 +698,8 @@ ${Buffer.alloc(counter * 2, " ").toString()}throw new Error(${counter});`,
     expect(reloadCounter).toBe(50);
     bundler.kill();
   },
-  timeout,
+  // The bundler starts 50 times.
+  longTimeout,
 );
 
 const long_comment = Buffer.alloc(400000, "BBBB").toString();

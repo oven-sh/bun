@@ -268,7 +268,12 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
         match func.body {
             FnBody::None => {}
-            FnBody::Block(list) => self.statements(list),
+            FnBody::Block(list) => {
+                self.statements(list);
+                if let Some(result) = self.frame.result.as_mut().filter(|_| !self.state.is_dead) {
+                    result.join_path(&Value::default());
+                }
+            }
             FnBody::Expr(e) => {
                 let value = self.expr(e);
                 self.returned(&value, e);
@@ -346,14 +351,15 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 let param = hir[of].params.iter().nth(index)?;
                 hir[param].ty.some().map(|ty| (file, ty))
             });
-            let is_index = expected.is_some_and(|(file, ty)| {
-                let kind = self.c.hir(file)[ty].kind;
-                self.c.files().module(file).is_lib
-                    && matches!(
-                        kind,
-                        TypeNodeKind::Keyword(Keyword::Number | Keyword::Boolean)
-                    )
-            });
+            let is_index = index > 0
+                && expected.is_some_and(|(file, ty)| {
+                    let kind = self.c.hir(file)[ty].kind;
+                    self.c.files().module(file).is_lib
+                        && matches!(
+                            kind,
+                            TypeNodeKind::Keyword(Keyword::Number | Keyword::Boolean)
+                        )
+                });
             // `files.forEach((file, index) => ..)`
             let passed = match is_index {
                 true => Value::default(),
@@ -890,13 +896,22 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         if self.state.is_dead {
             return;
         }
+        let value_returned = match self.frame.is_async {
+            true => value.awaited(),
+            false => value.clone(),
+        };
+        match &mut self.frame.result {
+            Some(result) => result.join_path(&value_returned),
+            None => self.frame.result = Some(value_returned),
+        }
         let Some(e) = e.some() else {
             return;
         };
-        let result = self.frame.result.get_or_insert_default();
-        match self.frame.is_async {
-            true => result.join(&value.awaited()),
-            false => result.join(value),
+        // It's fulfilled once the returned promise is.
+        if self.frame.is_async
+            && let Some(promise) = &value.promise
+        {
+            promise.gives.iter().for_each(|it| self.state.add_fact(it));
         }
         if let Some(rejects) = value.promise.as_ref().and_then(|it| it.rejects) {
             if self.frame.throws_never {

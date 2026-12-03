@@ -1023,6 +1023,19 @@ withPort(readPort(), port => listen(port)); // error`,
 declare const title: unknown by guest;
 function tidy(value: unknown by plugin) { return String(value); }
 tidy(title); // error`,
+    "a fact that only one return gives, and the elements of a typed array": `
+declare function ready(): Promise<void> gives Ready;
+declare function post(): void needs Ready;
+function maybe() { if (flag) return; return ready(); }
+async function f() { await maybe(); post(); }
+f(); // error
+async function init() { return ready(); }
+async function g() { await init(); post(); }
+g();
+declare function readBytes(): Uint8Array by repo;
+declare function write(b: number by user): void;
+readBytes().forEach(b => write(b)); // error
+readBytes().forEach((b, i) => write(i));`,
   };
   test.each(Object.keys(cases))("%s", async name => {
     await expectMarkedLines(declarations + cases[name]);

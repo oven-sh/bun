@@ -185,11 +185,7 @@ impl Environment {
             vm.set_main(Some(path));
             let _ = vm.ensure_debugger(true);
             let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-            let load = (hooks.load_preloads)(vm, |vm| {
-                let loaded = JSInternalPromise::resolved_promise(vm.global(), JSValue::UNDEFINED);
-                vm.set_pending_internal_promise(Some(loaded));
-                Ok(loaded)
-            })?;
+            let load = (hooks.load_preloads)(vm, bun_jsc::virtual_machine::AfterPreloads::Nothing)?;
             let load = vm.wait_for_test_runner_load(path).unwrap_or(load);
             if let Some(project) = project {
                 teardown(vm, &project);

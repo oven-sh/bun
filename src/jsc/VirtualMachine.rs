@@ -297,11 +297,6 @@ pub struct VirtualMachine {
 
     /// Used by bun:test to set global hooks for beforeAll, beforeEach, etc.
     pub is_in_preload: Cell<bool>,
-    /// Which of `preload` is loading.
-    pub preload_index: Cell<usize>,
-    /// What `preload` is relative to. A preload can change the working directory.
-    pub preload_dir: Cell<&'static [u8]>,
-    pub after_preloads: Cell<AfterPreloads>,
     /// `Watcher::get_hash()` of the preload script currently loading.
     pub preload_hash: Cell<u32>,
     /// True if `load_preloads` kept the preload list for a reload that was deferred while it ran.
@@ -2563,7 +2558,17 @@ pub enum CancelHotRunTimers {
 }
 
 /// What to load once the preloads have loaded.
-pub type AfterPreloads = fn(&VirtualMachine) -> crate::CrateResult<&JSInternalPromise>;
+#[derive(Clone, Copy)]
+pub enum AfterPreloads {
+    Main,
+    TestFile,
+    Nothing,
+}
+
+impl AfterPreloads {
+    /// In the order of the discriminants.
+    pub const ALL: [Self; 3] = [Self::Main, Self::TestFile, Self::Nothing];
+}
 
 pub struct RuntimeHooks {
     /// `bun.api.Timer.All.init()` + `Body.Value.HiveAllocator.init()` +
@@ -2955,9 +2960,6 @@ impl VirtualMachine {
             is_from_devserver: false,
             has_enabled_macro_mode: Cell::new(false),
             is_in_preload: Cell::new(false),
-            preload_index: Cell::new(0),
-            preload_dir: Cell::new(b""),
-            after_preloads: Cell::new(Self::load_main),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
             has_patched_run_main: Cell::new(false),
@@ -3264,10 +3266,25 @@ impl VirtualMachine {
 
         if !self.transpiler.get().options.disable_transpilation && !self.preload.get().is_empty() {
             if let Some(hooks) = hooks {
-                return (hooks.load_preloads)(self, Self::load_main_after_preloads);
+                return (hooks.load_preloads)(self, AfterPreloads::Main);
             }
         }
         self.load_main()
+    }
+
+    pub fn load_after_preloads(
+        &self,
+        then: AfterPreloads,
+    ) -> crate::CrateResult<&JSInternalPromise> {
+        match then {
+            AfterPreloads::Main => self.load_main_after_preloads(),
+            AfterPreloads::TestFile => self.load_test_file(),
+            AfterPreloads::Nothing => {
+                let loaded = crate::JSPromise::resolved_promise(self.global(), JSValue::UNDEFINED);
+                self.set_pending_internal_promise(Some(loaded));
+                Ok(loaded)
+            }
+        }
     }
 
     fn load_main_after_preloads(&self) -> crate::CrateResult<&JSInternalPromise> {
@@ -5213,7 +5230,7 @@ impl VirtualMachine {
 
         if !self.transpiler.get().options.disable_transpilation {
             if let Some(hooks) = runtime_hooks() {
-                return (hooks.load_preloads)(self, Self::load_test_file);
+                return (hooks.load_preloads)(self, AfterPreloads::TestFile);
             }
         }
         self.load_test_file()
@@ -5276,11 +5293,7 @@ impl VirtualMachine {
         let global = self.global();
         let module = if self.is_in_preload.get() {
             self.end_preloads();
-            let preload = &self.preload.get()[self.preload_index.get()];
-            format!(
-                "preload {}",
-                bun_core::fmt::format_json_string_latin1(preload)
-            )
+            "A preload".to_string()
         } else {
             bun_core::fmt::quote(file).to_string()
         };

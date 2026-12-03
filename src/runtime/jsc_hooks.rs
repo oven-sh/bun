@@ -529,8 +529,8 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     bun_ast::stmt::data::Store::deinit();
 }
 
-/// Imports each `--preload` script once the one before has loaded, and calls `then` after the last. The promise
-/// rejects like the first script that fails, or else settles like the promise of `then`.
+/// Imports each `--preload` script once the one before has loaded, and loads `then` after the last. The promise
+/// rejects like the first script that fails, or else settles like the load of `then`.
 fn load_preloads(
     vm: &VirtualMachine,
     then: AfterPreloads,
@@ -538,9 +538,6 @@ fn load_preloads(
     let global = vm.global();
     vm.is_in_preload.set(true);
     bun_jsc::compiled_program::will_run_preloads(global);
-    vm.preload_index.set(0);
-    vm.preload_dir.set(Fs::FileSystem::get().top_level_dir());
-    vm.after_preloads.set(then);
 
     let options = &vm.transpiler.get().options;
     if options.rewrite_jest_for_tests && options.vitest_globals {
@@ -557,24 +554,37 @@ fn load_preloads(
     let load = JSInternalPromise::create(global);
     // The caller reports the error, so don't also report it as an unhandled rejection.
     load.set_handled();
-    continue_load(vm, load)
+    continue_load(vm, load, 0, Fs::FileSystem::get().top_level_dir(), then)
 }
 
 /// Returns `load` if there is a preload left, or else the promise of what comes after them.
 fn continue_load<'a>(
     vm: &'a VirtualMachine,
     load: &'a JSInternalPromise,
+    index: usize,
+    top_level_dir: &[u8],
+    then: AfterPreloads,
 ) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
     let global = vm.global();
-    if let Some(preload) = vm.preload.get().get(vm.preload_index.get()) {
-        let promise = import_preload(vm, preload).inspect_err(|_| _ = vm.end_preloads())?;
+    if let Some(preload) = vm.preload.get().get(index) {
+        let start = || -> bun_jsc::CrateResult<()> {
+            let pending = [
+                load.to_js(),
+                JSValue::js_number((index + 1) as f64),
+                bun_jsc::ArrayBuffer::create_uint8_array(global, top_level_dir)?,
+                JSValue::js_number(f64::from(then as u8)),
+            ];
+            let pending = JSValue::create_array_from_slice(global, &pending)?;
+            (import_preload(vm, preload, top_level_dir)?.to_js()).then_with_value(
+                global,
+                pending,
+                Bun__onResolvePreload,
+                Bun__onRejectPreload,
+            );
+            Ok(())
+        };
+        start().inspect_err(|_| _ = vm.end_preloads())?;
         vm.set_pending_internal_promise(Some(load));
-        promise.to_js().then_with_value(
-            global,
-            load.to_js(),
-            Bun__onResolvePreload,
-            Bun__onRejectPreload,
-        );
         return Ok(load);
     }
     let kept_for_this_run = vm.end_preloads();
@@ -603,7 +613,7 @@ fn continue_load<'a>(
         }
     }
 
-    vm.after_preloads.get()(vm)
+    vm.load_after_preloads(then)
 }
 
 /// `None` if `bun test` gave up on it.
@@ -614,14 +624,18 @@ fn current_load(vm: &VirtualMachine, load: JSValue) -> Option<&JSInternalPromise
 pub(crate) fn on_resolve_preload(
     cx: &mut JsScope<'_>,
     _: JsLocal<'_>,
-    load: JsLocal<'_>,
+    pending: JsLocal<'_>,
 ) -> JsResult<()> {
     let vm = cx.global().bun_vm();
-    let Some(load) = current_load(vm, load.to_js()) else {
+    let get = |i| pending.to_js().get_direct_index(vm.global(), i);
+    let Some(load) = current_load(vm, get(0)?) else {
         return Ok(());
     };
-    vm.preload_index.update(|index| index + 1);
-    let next = continue_load(vm, load).or_else(|err| vm.reject_failed_load(err))?;
+    let index = get(1)?.as_number() as usize;
+    let top_level_dir = get(2)?.as_array_buffer(vm.global()).unwrap();
+    let then = AfterPreloads::ALL[get(3)?.as_number() as usize];
+    let next = continue_load(vm, load, index, top_level_dir.byte_slice(), then)
+        .or_else(|err| vm.reject_failed_load(err))?;
     if !ptr::eq(next, load) {
         load.pipe_from(vm.global(), next);
     }
@@ -631,10 +645,10 @@ pub(crate) fn on_resolve_preload(
 pub(crate) fn on_reject_preload(
     cx: &mut JsScope<'_>,
     error: JsLocal<'_>,
-    load: JsLocal<'_>,
+    pending: JsLocal<'_>,
 ) -> JsResult<()> {
     let vm = cx.global().bun_vm();
-    let Some(load) = current_load(vm, load.to_js()) else {
+    let Some(load) = current_load(vm, pending.to_js().get_direct_index(vm.global(), 0)?) else {
         return Ok(());
     };
     vm.end_preloads();
@@ -647,10 +661,10 @@ pub(crate) fn on_reject_preload(
 fn import_preload<'a>(
     vm: &'a VirtualMachine,
     preload_slice: &[u8],
+    top_level_dir: &[u8],
 ) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
     let global = vm.global();
     let transpiler = vm.transpiler.as_ptr();
-    let top_level_dir = vm.preload_dir.get();
     let global_cache = if vm.standalone_module_graph.is_none() {
         GlobalCache::read_only
     } else {

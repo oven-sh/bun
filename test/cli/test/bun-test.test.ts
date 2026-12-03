@@ -2915,7 +2915,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     );
     expect({ errors, counts, exitCode }).toEqual({
       errors: [
-        'error: preload "preload.ts" never finished loading',
+        "error: A preload never finished loading",
         nothingLeft,
         'note: unsettled top-level await in "preload.ts"',
       ],

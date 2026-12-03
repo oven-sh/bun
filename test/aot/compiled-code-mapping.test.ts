@@ -518,12 +518,16 @@ test.skipIf(!isLinux || !isGlibc)(
 test.skipIf(!canMoveFileMappings || !isGlibc)(
   "moves the segment the loader mapped on a kernel without MREMAP_DONTUNMAP",
   async () => {
-    const { executable, codeOffset, launcher } = await buildServer();
-    const places = await placesOfCode(executable, codeOffset, [bunExe(), launcher, executable, "refuse-dontunmap"]);
-    expectCodeAtAnotherAddressEachTime(places);
-    expect(places.map(mappings => mappings.length)).toEqual(places.map(() => 1));
+    const { executable: readable, codeOffset, launcher } = await buildServer();
+    const unreadable = readable + "-unreadable-without-dontunmap";
+    copyFileSync(readable, unreadable);
+    chmodSync(unreadable, 0o111);
+    for (const executable of [readable, unreadable]) {
+      const places = await placesOfCode(executable, codeOffset, [bunExe(), launcher, executable, "refuse-dontunmap"]);
+      expectCodeAtAnotherAddressEachTime(places);
+      expect(places.map(mappings => mappings.length)).toEqual(places.map(() => 1));
+    }
   },
-  120_000,
 );
 
 test.skipIf(!isLinux || !isGlibc)(

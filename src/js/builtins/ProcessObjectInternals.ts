@@ -486,7 +486,11 @@ export function recordedEnv(env: object, record: RecordEnv) {
     get(target, name) {
       if (typeof name === "string") record(name);
       // The accessors of the target, such as TZ, take the target as `this`.
-      return target[name];
+      const value = target[name];
+      // On Windows the target has functions of its own, toJSON and the one Bun.inspect calls, which read every
+      // variable from behind this proxy.
+      if (typeof value === "function" && Reflect.getOwnPropertyDescriptor(target, name) !== undefined) record();
+      return value;
     },
     has(target, name) {
       if (typeof name === "string") record(name);

@@ -2833,9 +2833,8 @@ impl TestCommand {
             vm.test_isolation_enabled.set(true);
             vm.auto_killer.enabled.set(true);
             // The fingerprint is made only when recording, so a plain `--isolate` run pays nothing.
-            // Recording needs `flock` for its store, so it is Unix only. Code compiled with
-            // `--aot` loads its modules from the compiled graph, which no hook sees, so such a run
-            // neither records nor reuses.
+            // Code compiled with `--aot` loads its modules from the compiled graph, which no hook
+            // sees, so such a run neither records nor reuses.
             let compiled = ctx.bundler_options.aot.is_some() || run_compiled::runs_compiled_code();
             let record_dir = InputReuse::record_dir(ctx, vm);
             if compiled && !run_compiled::is_second_process() && record_dir.is_some() {
@@ -2843,8 +2842,7 @@ impl TestCommand {
                     "<r><yellow>warn<r><d>:<r> --reuse is not available with --aot; nothing is recorded or reused\n"
                 );
             }
-            if cfg!(unix)
-                && !compiled
+            if !compiled
                 && let Some(record_dir) = record_dir
             {
                 // A root that is not above the project ties no record to the repository: refused,

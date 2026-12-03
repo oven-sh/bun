@@ -353,7 +353,13 @@ fn write_environment(out: &mut Vec<u8>, ctx: &ContextData, vm: &VirtualMachine) 
     let mut process: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.as_encoded_bytes();
-            (name.starts_with(b"BUN_JSC_") || name.starts_with(b"BUN_FEATURE_FLAG_"))
+            // Windows finds a variable by its name in any case.
+            let starts_with = |prefix: &[u8]| {
+                name.get(..prefix.len()).is_some_and(|start| {
+                    start == prefix || (cfg!(windows) && start.eq_ignore_ascii_case(prefix))
+                })
+            };
+            (starts_with(b"BUN_JSC_") || starts_with(b"BUN_FEATURE_FLAG_"))
                 .then(|| (name.to_vec(), value.as_encoded_bytes().to_vec()))
         })
         .collect();
@@ -523,13 +529,6 @@ pub(crate) fn take_reusable(
     files: &mut [Interned],
 ) -> Option<(usize, Vec<Reused>)> {
     let mode = mode?;
-    // The store's safety with `--parallel` and two runs at once rests on `flock`.
-    if cfg!(not(unix)) {
-        pretty_error!(
-            "<r><yellow>warn<r><d>:<r> --reuse is not available on this platform; every file runs\n"
-        );
-        return None;
-    }
     let (Some(fingerprint), Some(dir)) = (recorder::fingerprint_hash(vm), recorder::record_dir(vm))
     else {
         pretty_error!(

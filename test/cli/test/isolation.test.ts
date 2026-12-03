@@ -43,6 +43,11 @@ const fixtures = {
 
 const isolateFlags = ["--isolate", "--isolate=modules"];
 
+// A path as `--reuse` prints it and records write it.
+const native = (path: string) => (isWindows ? path.replaceAll("/", "\\") : path);
+// What os.homedir() answers with.
+const home = (path: string) => (isWindows ? { USERPROFILE: path } : { HOME: path });
+
 async function runTests(
   dir: string,
   extraArgs: string[],
@@ -3578,9 +3583,7 @@ describe.concurrent("mocks and spies do not outlive their test file", () => {
   });
 });
 
-// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
-// `--reuse` says it is unavailable and every file runs.
-describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_RECORD_DIR writes one record of inputs per test file", () => {
+describe.concurrent("BUN_TEST_INPUT_RECORD_DIR writes one record of inputs per test file", () => {
   const recorderFixtures = {
     "package.json": `{ "name": "recorded" }`,
     "shared.ts": `export const value = 1;\n`,
@@ -3709,9 +3712,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_RECORD_DIR writes one reco
   });
 });
 
-// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
-// `--reuse` says it is unavailable and every file runs.
-describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files whose record still holds", () => {
+describe.concurrent("BUN_TEST_INPUT_REUSE skips test files whose record still holds", () => {
   const files = {
     "package.json": `{ "name": "reused" }`,
     "shared.ts": `export const value = 1;\n`,
@@ -3778,6 +3779,40 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
     });
   });
 
+  // The drive's letter and the separators are the two parts of a path that Windows reads either way.
+  test.skipIf(!isWindows)(
+    "a path spelled with the other separator or case of the drive is the same input",
+    async () => {
+      using dir = tempDir("input-reuse-spelling", {
+        "package.json": `{ "name": "spelling" }`,
+        "data.txt": "one\n",
+        "reads.test.ts": `
+        import { expect, test } from "bun:test";
+        import { readFileSync } from "node:fs";
+        test("reads", () => {
+          const path = import.meta.dir + "\\\\data.txt";
+          const drive = path[0] === path[0].toLowerCase() ? path[0].toUpperCase() : path[0].toLowerCase();
+          expect(readFileSync(drive + path.slice(1), "utf8")).toBe(readFileSync(path.replaceAll("\\\\", "/"), "utf8"));
+        });
+      `,
+      });
+      const one = ["./reads.test.ts"];
+      const lower = String(dir)[0].toLowerCase() + String(dir).slice(1);
+      const upper = String(dir)[0].toUpperCase() + String(dir).slice(1);
+      await runTests(lower, ["--isolate"], one, { ...record, BUN_TEST_INPUT_RECORD_JSON: "1" });
+      const json = JSON.parse(fs.readFileSync(join(String(dir), "records", "reads.test.ts.json"), "utf8"));
+      const unchanged = await runTests(upper, ["--isolate"], one, reuse);
+      fs.writeFileSync(join(String(dir), "data.txt"), "two\n");
+      const changed = await runTests(upper, ["--isolate"], one, reuse);
+      expect({
+        reads: json.reads.map((read: any) => [read.look, read.path]),
+        unchanged: reusedFiles(unchanged.stderr),
+        changed: reusedFiles(changed.stderr),
+      }).toEqual({ reads: [["content", "data.txt"]], unchanged: ["reads.test.ts"], changed: [] });
+      expect(changed.stderr).toContain("reuse: reads.test.ts runs: own-read content data.txt");
+    },
+  );
+
   test("--shard deals the files before reuse, so shards with their own stores each reuse and report only their own", async () => {
     const four = Object.fromEntries(
       ["a", "b", "c", "d"].map(name => [
@@ -3842,8 +3877,8 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       data: reusedFiles(data.stderr),
       mod: reusedFiles(mod.stderr),
     }).toEqual({ unchanged: ["w.test.ts"], data: [], mod: [] });
-    expect(data.stderr).toContain("reuse: w.test.ts runs: own-read content fixtures/data.json");
-    expect(mod.stderr).toContain("reuse: w.test.ts runs: changed fixtures/mod.ts");
+    expect(data.stderr).toContain(native("reuse: w.test.ts runs: own-read content fixtures/data.json"));
+    expect(mod.stderr).toContain(native("reuse: w.test.ts runs: changed fixtures/mod.ts"));
   });
 
   test("what a link, a rename or a merging copy brings into the file's own paths is still an input", async () => {
@@ -3966,7 +4001,8 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
     }).toEqual({ unchanged: ["t.test.ts"], late: [], sibling: [] });
   });
 
-  test("a content look at a device is its kind: nothing is read from it", async () => {
+  // Windows has no device at a path of its file system.
+  test.skipIf(isWindows)("a content look at a device is its kind: nothing is read from it", async () => {
     using dir = tempDir("input-reuse-devices", {
       "package.json": `{ "name": "devices" }`,
       "dev.test.ts": `
@@ -4044,7 +4080,8 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
     expect(again.stderr).toContain("reuse: throws.test.ts runs: mark resolve-threw");
   });
 
-  test("the owner's permission bits and access() with a mode are inputs", async () => {
+  // Windows has no executable bit: every file is executable by its mode and to access().
+  test.skipIf(isWindows)("the owner's permission bits and access() with a mode are inputs", async () => {
     using dir = tempDir("input-reuse-mode", {
       "package.json": `{ "name": "mode" }`,
       "bin/cli.sh": "#!/bin/sh\n",
@@ -4070,8 +4107,8 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       unchanged: reusedFiles(unchanged.stderr),
       dropped: [reusedFiles(dropped.stderr), dropped.exitCode],
     }).toEqual({ unchanged: ["access.test.ts", "stat.test.ts"], dropped: [[], 1] });
-    expect(dropped.stderr).toContain("reuse: stat.test.ts runs: own-read stat bin/cli.sh");
-    expect(dropped.stderr).toContain("reuse: access.test.ts runs: own-read access bin/cli.sh");
+    expect(dropped.stderr).toContain(native("reuse: stat.test.ts runs: own-read stat bin/cli.sh"));
+    expect(dropped.stderr).toContain(native("reuse: access.test.ts runs: own-read access bin/cli.sh"));
   });
 
   test("BUN_TEST_INPUT_REUSE off values reuse nothing, and an unknown value is an error", async () => {
@@ -4155,7 +4192,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
   test("check runs every file and fails when one whose record held now has other counts", async () => {
     using dir = tempDir("input-reuse-check", {
       ...files,
-      // What native code reads of the environment for a test, here HOME, is in no record.
+      // What native code reads of the environment for a test, here for os.homedir(), is in no record.
       "flavor.test.ts": `
         import { expect, test } from "bun:test";
         import os from "node:os";
@@ -4163,11 +4200,11 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       `,
     });
     const these = ["./a.test.ts", "./flavor.test.ts", "./spawns.test.ts"];
-    await runTests(String(dir), ["--isolate"], these, { ...record, HOME: "/flavor/a" });
+    await runTests(String(dir), ["--isolate"], these, { ...record, ...home("/flavor/a") });
     const report = join(String(dir), "report.jsonl");
     const check = { ...record, BUN_TEST_INPUT_REUSE: "check", BUN_TEST_INPUT_REUSE_REPORT: report };
-    const same = await runTests(String(dir), ["--isolate"], these, { ...check, HOME: "/flavor/a" });
-    const differs = await runTests(String(dir), ["--isolate"], these, { ...check, HOME: "/flavor/b" });
+    const same = await runTests(String(dir), ["--isolate"], these, { ...check, ...home("/flavor/a") });
+    const differs = await runTests(String(dir), ["--isolate"], these, { ...check, ...home("/flavor/b") });
     const lines = fs
       .readFileSync(report, "utf8")
       .trim()
@@ -4329,7 +4366,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       unchanged: reusedFiles(unchanged.stderr),
       edited: [reusedFiles(edited.stderr), edited.exitCode],
     }).toEqual({ unchanged: ["a.test.ts", "refused.test.ts"], edited: [["a.test.ts"], 0] });
-    expect(edited.stderr).toContain("reuse: refused.test.ts runs: changed build/better_sqlite3.node");
+    expect(edited.stderr).toContain(native("reuse: refused.test.ts runs: changed build/better_sqlite3.node"));
   });
 
   test("a module the file wrote before importing it is no input, and what it imports still is", async () => {
@@ -4396,21 +4433,21 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
   test("check says a different number of expect() calls alone, without failing the run", async () => {
     using dir = tempDir("input-reuse-check-expectations", {
       ...files,
-      // What native code reads of the environment for a test, here HOME, is in no record.
+      // What native code reads of the environment for a test, here for os.homedir(), is in no record.
       "varies.test.ts": `
         import { expect, test } from "bun:test";
         import os from "node:os";
         test("varies", () => {
-          for (let i = 0; i < Number(os.homedir().slice(1)); i++) expect(i).toBe(i);
+          for (let i = 0; i < Number(os.homedir().slice(-1)); i++) expect(i).toBe(i);
         });
       `,
     });
     const these = ["./a.test.ts", "./varies.test.ts"];
-    await runTests(String(dir), ["--isolate"], these, { ...record, HOME: "/1" });
+    await runTests(String(dir), ["--isolate"], these, { ...record, ...home("/calls/1") });
     const check = await runTests(String(dir), ["--isolate"], these, {
       ...record,
       BUN_TEST_INPUT_REUSE: "check",
-      HOME: "/3",
+      ...home("/calls/3"),
     });
     expect(check.exitCode).toBe(0);
     expect(check.stderr).toContain(
@@ -4620,6 +4657,31 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       });
     });
 
+    // On Windows `process.env` finds a variable by its name in any case.
+    test.skipIf(!isWindows)("a variable read by its name in another case is the same input", async () => {
+      using dir = tempDir("input-reuse-env-case", {
+        "package.json": `{ "name": "env-case" }`,
+        "lower.test.ts": body(`process.env.api_url ?? "none"`),
+        "mixed.test.ts": body(`"Api_Url" in process.env`),
+        "plain.test.ts": body(`1`),
+      });
+      const all = ["./lower.test.ts", "./mixed.test.ts", "./plain.test.ts"];
+      const run = (env: Record<string, string>) => runTests(String(dir), ["--isolate"], all, { ...reuse, ...env });
+      await runTests(String(dir), ["--isolate"], all, { ...record, API_URL: "http://one" });
+      const same = await run({ Api_Url: "http://one" });
+      const changed = await run({ API_URL: "http://two" });
+      const unset = await run({});
+      expect({
+        same: reusedFiles(same.stderr),
+        changed: [reusedFiles(changed.stderr), explained(changed.stderr)],
+        unset: [reusedFiles(unset.stderr), explained(unset.stderr)],
+      }).toEqual({
+        same: ["lower.test.ts", "mixed.test.ts", "plain.test.ts"],
+        changed: [["plain.test.ts"], ["lower.test.ts: env API_URL", "mixed.test.ts: env API_URL"]],
+        unset: [["plain.test.ts"], ["lower.test.ts: env API_URL", "mixed.test.ts: env API_URL"]],
+      });
+    });
+
     test("Bun.env, import.meta.env, the in operator, hasOwnProperty and destructuring are reads", async () => {
       using dir = tempDir("input-reuse-env-forms", {
         "package.json": `{ "name": "env-forms" }`,
@@ -4705,14 +4767,17 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
             "spread.test.ts: env-listed",
           ],
         ],
-        // Listing asks for each variable by its name too, so the one that changed is named.
+        // Listing asks for each variable by its name too, so the one that changed is named: of
+        // the two that differ from the newest record, the first in the order a process gets
+        // them, which on Windows is sorted by name.
         changed: [
           ["plain.test.ts"],
           [
-            "for-in.test.ts: env GREETING",
-            "json.test.ts: env GREETING",
-            "keys.test.ts: env GREETING",
-            "spread.test.ts: env GREETING",
+            `for-in.test.ts: env ${isWindows ? "ADDED" : "GREETING"}`,
+            // Its toJSON() on Windows reads the variables without asking for each by its name.
+            isWindows ? "json.test.ts: env-listed" : "json.test.ts: env GREETING",
+            `keys.test.ts: env ${isWindows ? "ADDED" : "GREETING"}`,
+            `spread.test.ts: env ${isWindows ? "ADDED" : "GREETING"}`,
           ],
         ],
       });
@@ -4926,7 +4991,8 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
             seen.inspected = util.inspect({ ORDER_A: env.ORDER_A }) === util.inspect({ ORDER_A: "1" });
             seen.isProxy = util.types.isProxy(env);
             fs.writeFileSync(process.env.SEEN_FILE!, JSON.stringify(seen, null, 1));
-            expect(seen.keys).toEqual(["ORDER_B", "ORDER_A", "ORDER_C"]);
+            // Windows hands a process its variables sorted by name.
+            expect(seen.keys).toEqual(process.platform === "win32" ? ["ORDER_A", "ORDER_B", "ORDER_C"] : ["ORDER_B", "ORDER_A", "ORDER_C"]);
           });
         `,
       });
@@ -4941,7 +5007,10 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
         return { exitCode, ...JSON.parse(fs.readFileSync(file, "utf8")) };
       };
       const [plain, recorded] = await Promise.all([seen(bunEnv, "plain.json"), seen(record, "recorded.json")]);
-      expect(plain).toMatchObject({ exitCode: 0, isProxy: false, cloned: ["returned", "1"] });
+      // On Windows process.env is a Proxy without the recorder too, for the case of the names.
+      expect(plain).toMatchObject(
+        isWindows ? { exitCode: 0, isProxy: true } : { exitCode: 0, isProxy: false, cloned: ["returned", "1"] },
+      );
       expect(recorded).toEqual({ ...plain, isProxy: true });
     });
   });
@@ -5015,7 +5084,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       unchanged: ["copy.test.ts", "excl.test.ts", "link.test.ts", "mkdir.test.ts", "sym.test.ts"],
       dangling: [[], 1],
     });
-    expect(dangling.stderr).toContain("reuse: sym.test.ts runs: own-read lstat fixtures/sym-name");
+    expect(dangling.stderr).toContain(native("reuse: sym.test.ts runs: own-read lstat fixtures/sym-name"));
   });
 
   test("a Bun.write, an Archive write or extract, or a Blob unlink that fails leaves what is there an input", async () => {
@@ -5052,10 +5121,19 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
     fs.chmodSync(join(fixtures, "archive.tar"), 0o444);
     fs.chmodSync(join(fixtures, "locked"), 0o555);
     try {
-      const names = ["./write.test.ts", "./archive.test.ts", "./extract.test.ts", "./unlink.test.ts", "./done.test.ts"];
+      // On Windows the mode of a directory does not keep a file in it from being removed.
+      const stems = ["write", "archive", "extract", ...(isWindows ? [] : ["unlink"]), "done"];
+      const names = stems.map(stem => `./${stem}.test.ts`);
       const first = await runTests(String(dir), ["--isolate"], names, record);
       const unchanged = await runTests(String(dir), ["--isolate"], names, reuse);
-      for (const name of ["write.txt", "archive.tar", "extract.txt", "locked/unlink.txt", "done.txt"]) {
+      const written = [
+        "write.txt",
+        "archive.tar",
+        "extract.txt",
+        ...(isWindows ? [] : ["locked/unlink.txt"]),
+        "done.txt",
+      ];
+      for (const name of written) {
         const path = join(fixtures, name);
         const mode = fs.statSync(path).mode & 0o777;
         fs.chmodSync(path, 0o644);
@@ -5069,12 +5147,12 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
         edited: [reusedFiles(edited.stderr), edited.exitCode],
       }).toEqual({
         first: 0,
-        unchanged: ["archive.test.ts", "done.test.ts", "extract.test.ts", "unlink.test.ts", "write.test.ts"],
+        unchanged: stems.map(stem => `${stem}.test.ts`).sort(),
         edited: [[], 1],
       });
       // What a write that succeeded left is the file's own product, not an input: done.test.ts
       // runs because what it wrote is gone, not because it read an edited file.
-      expect(edited.stderr).toContain("reuse: done.test.ts runs: own-write content fixtures/done.txt");
+      expect(edited.stderr).toContain(native("reuse: done.test.ts runs: own-write content fixtures/done.txt"));
     } finally {
       fs.chmodSync(join(fixtures, "locked"), 0o755);
     }
@@ -5136,7 +5214,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       unchanged: ["chain.test.ts", "renamed.test.ts", "updir.test.ts", "via.test.ts"],
       edited: [[], 1],
     });
-    expect(edited.stderr).toContain("reuse: via.test.ts runs: own-read readlink fixtures/via");
+    expect(edited.stderr).toContain(native("reuse: via.test.ts runs: own-read readlink fixtures/via"));
   });
 
   for (const parallel of [[], ["--parallel=2"]]) {
@@ -5184,8 +5262,8 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
         unchanged: [["a.test.ts", "b1.test.ts", "b2.test.ts", "e.test.ts"], 0],
         changed: [[], 1],
       });
-      expect(changed.stderr).toContain("reuse: b2.test.ts runs after the others: own-read content out/gen.txt");
-      expect(changed.stderr).toContain("reuse: e.test.ts runs after the others: own-read content out/gen2.txt");
+      expect(changed.stderr).toContain(native("reuse: b2.test.ts runs after the others: own-read content out/gen.txt"));
+      expect(changed.stderr).toContain(native("reuse: e.test.ts runs after the others: own-read content out/gen2.txt"));
       expect(changed.stderr).toContain("2 fail");
       expect(changed.stderr).toContain("Ran 5 tests across 5 files");
     });
@@ -5294,7 +5372,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       again: [["a.test.ts", "b.test.ts"], 0],
       gone: [[], 0],
     });
-    expect(gone.stderr).toContain("reuse: a.test.ts runs: own-write content out/gen.txt");
+    expect(gone.stderr).toContain(native("reuse: a.test.ts runs: own-write content out/gen.txt"));
   });
 
   test("a write that failed leaves only an lstat look, not a tree of what was there", async () => {
@@ -5329,39 +5407,45 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
     }).toEqual({ after: [["lstat", "shared"]], edited: [["m.test.ts"], 0], removed: [[], 1] });
   });
 
-  test("a path the test passes with .. after a symbolic link is looked at where the kernel goes", async () => {
-    using dir = tempDir("input-reuse-dotdot", {
-      "package.json": `{ "name": "dotdot" }`,
-      "data.txt": "lexical",
-      "real/data.txt": "physical-v1",
-      "real/deep/.keep": "",
-      "dd.test.ts": `
+  // Windows folds a .. in the text of the path, before it follows a link: see the test after these two.
+  test.skipIf(isWindows)(
+    "a path the test passes with .. after a symbolic link is looked at where the kernel goes",
+    async () => {
+      using dir = tempDir("input-reuse-dotdot", {
+        "package.json": `{ "name": "dotdot" }`,
+        "data.txt": "lexical",
+        "real/data.txt": "physical-v1",
+        "real/deep/.keep": "",
+        "dd.test.ts": `
         import { expect, test } from "bun:test";
         import { readFileSync } from "node:fs";
         test("a literal .. after a symlinked directory", () => {
           expect(readFileSync("linkdir/../data.txt", "utf8")).toBe("physical-v1");
         });
       `,
-    });
-    fs.symlinkSync("real/deep", join(String(dir), "linkdir"));
-    const one = ["./dd.test.ts"];
-    const first = await runTests(String(dir), ["--isolate"], one, record);
-    const unchanged = await runTests(String(dir), ["--isolate"], one, reuse);
-    fs.writeFileSync(join(String(dir), "real", "data.txt"), "physical-v2");
-    const edited = await runTests(String(dir), ["--isolate"], one, reuse);
-    expect({
-      first: first.exitCode,
-      unchanged: reusedFiles(unchanged.stderr),
-      edited: [reusedFiles(edited.stderr), edited.exitCode],
-    }).toEqual({ first: 0, unchanged: ["dd.test.ts"], edited: [[], 1] });
-    expect(edited.stderr).toContain("reuse: dd.test.ts runs: own-read content real/data.txt");
-  });
+      });
+      fs.symlinkSync("real/deep", join(String(dir), "linkdir"));
+      const one = ["./dd.test.ts"];
+      const first = await runTests(String(dir), ["--isolate"], one, record);
+      const unchanged = await runTests(String(dir), ["--isolate"], one, reuse);
+      fs.writeFileSync(join(String(dir), "real", "data.txt"), "physical-v2");
+      const edited = await runTests(String(dir), ["--isolate"], one, reuse);
+      expect({
+        first: first.exitCode,
+        unchanged: reusedFiles(unchanged.stderr),
+        edited: [reusedFiles(edited.stderr), edited.exitCode],
+      }).toEqual({ first: 0, unchanged: ["dd.test.ts"], edited: [[], 1] });
+      expect(edited.stderr).toContain(native("reuse: dd.test.ts runs: own-read content real/data.txt"));
+    },
+  );
 
-  test("a write the test makes with .. after a symbolic link is left where the kernel put it", async () => {
-    using dir = tempDir("input-reuse-dotdot-write", {
-      "package.json": `{ "name": "dotdot-write" }`,
-      "real/deep/.keep": "",
-      "w.test.ts": `
+  test.skipIf(isWindows)(
+    "a write the test makes with .. after a symbolic link is left where the kernel put it",
+    async () => {
+      using dir = tempDir("input-reuse-dotdot-write", {
+        "package.json": `{ "name": "dotdot-write" }`,
+        "real/deep/.keep": "",
+        "w.test.ts": `
         import { expect, test } from "bun:test";
         import { writeFileSync } from "node:fs";
         test("a write through a literal .. after a symlinked directory", () => {
@@ -5369,21 +5453,67 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
           expect(1).toBe(1);
         });
       `,
+      });
+      fs.symlinkSync("real/deep", join(String(dir), "linkdir"));
+      const one = ["./w.test.ts"];
+      const first = await runTests(String(dir), ["--isolate"], one, record);
+      const unchanged = await runTests(String(dir), ["--isolate"], one, reuse);
+      fs.rmSync(join(String(dir), "real", "out.txt"));
+      const gone = await runTests(String(dir), ["--isolate"], one, reuse);
+      expect({
+        first: first.exitCode,
+        folded: fs.existsSync(join(String(dir), "out.txt")),
+        unchanged: reusedFiles(unchanged.stderr),
+        gone: [reusedFiles(gone.stderr), gone.exitCode],
+        again: fs.readFileSync(join(String(dir), "real", "out.txt"), "utf8"),
+      }).toEqual({ first: 0, folded: false, unchanged: ["w.test.ts"], gone: [[], 0], again: "made" });
+      expect(gone.stderr).toContain(native("reuse: w.test.ts runs: own-write content real/out.txt"));
+    },
+  );
+
+  test.skipIf(!isWindows)("on Windows a .. after a link to a directory goes up from the link", async () => {
+    using dir = tempDir("input-reuse-dotdot-folded", {
+      "package.json": `{ "name": "dotdot-folded" }`,
+      "data.txt": "lexical-v1",
+      "real/data.txt": "physical",
+      "real/deep/.keep": "",
+      "dd.test.ts": `
+        import { expect, test } from "bun:test";
+        import { readFileSync, writeFileSync } from "node:fs";
+        test("a literal .. after a junction", () => {
+          expect(readFileSync("linkdir/../data.txt", "utf8")).toStartWith("lexical");
+          writeFileSync("linkdir/../out.txt", "made");
+        });
+      `,
     });
-    fs.symlinkSync("real/deep", join(String(dir), "linkdir"));
-    const one = ["./w.test.ts"];
-    const first = await runTests(String(dir), ["--isolate"], one, record);
+    fs.symlinkSync(join(String(dir), "real", "deep"), join(String(dir), "linkdir"), "junction");
+    const one = ["./dd.test.ts"];
+    const first = await runTests(String(dir), ["--isolate"], one, { ...record, BUN_TEST_INPUT_RECORD_JSON: "1" });
+    const json = JSON.parse(fs.readFileSync(join(String(dir), "records", "dd.test.ts.json"), "utf8"));
     const unchanged = await runTests(String(dir), ["--isolate"], one, reuse);
-    fs.rmSync(join(String(dir), "real", "out.txt"));
-    const gone = await runTests(String(dir), ["--isolate"], one, reuse);
+    fs.writeFileSync(join(String(dir), "real", "data.txt"), "physical, edited");
+    const other = await runTests(String(dir), ["--isolate"], one, reuse);
+    fs.writeFileSync(join(String(dir), "data.txt"), "lexical-v2");
+    const edited = await runTests(String(dir), ["--isolate"], one, reuse);
     expect({
       first: first.exitCode,
-      folded: fs.existsSync(join(String(dir), "out.txt")),
+      reads: json.reads.map((it: any) => [it.look, it.path, it.extra ?? ""]).sort(),
+      landed: [fs.existsSync(join(String(dir), "out.txt")), fs.existsSync(join(String(dir), "real", "out.txt"))],
       unchanged: reusedFiles(unchanged.stderr),
-      gone: [reusedFiles(gone.stderr), gone.exitCode],
-      again: fs.readFileSync(join(String(dir), "real", "out.txt"), "utf8"),
-    }).toEqual({ first: 0, folded: false, unchanged: ["w.test.ts"], gone: [[], 0], again: "made" });
-    expect(gone.stderr).toContain("reuse: w.test.ts runs: own-write content real/out.txt");
+      other: reusedFiles(other.stderr),
+      edited: [reusedFiles(edited.stderr), edited.exitCode],
+    }).toEqual({
+      first: 0,
+      reads: [
+        ["content", "data.txt", ""],
+        ["content", "out.txt", "after"],
+      ],
+      landed: [true, false],
+      unchanged: ["dd.test.ts"],
+      other: ["dd.test.ts"],
+      edited: [[], 0],
+    });
+    expect(edited.stderr).toContain("reuse: dd.test.ts runs: own-read content data.txt");
   });
 
   test("after --bail, a reused file whose record no longer holds is said not to have run", async () => {
@@ -5416,7 +5546,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
     fs.writeFileSync(join(String(dir), "src.txt"), "bye");
     const bailed = await runTests(String(dir), flags, names, reuse);
     expect({ reused: reusedFiles(bailed.stderr), exitCode: bailed.exitCode }).toEqual({ reused: [], exitCode: 1 });
-    expect(bailed.stderr).toContain("b.test.ts: not run after --bail: own-read content out/gen.txt");
+    expect(bailed.stderr).toContain(native("b.test.ts: not run after --bail: own-read content out/gen.txt"));
   });
 
   test("a Bun.write still pending at a look applies when a later look finds it fulfilled", async () => {
@@ -5445,7 +5575,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
         .filter((it: any) => !it.extra)
         .map((it: any) => [it.look, it.path])
         .sort(),
-    }).toEqual({ first: 0, inputs: [["content", "fixtures/other.txt"]] });
+    }).toEqual({ first: 0, inputs: [["content", native("fixtures/other.txt")]] });
   });
 
   test("a Bun.write still pending when the file ends makes the record not hold", async () => {
@@ -5652,9 +5782,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
   });
 });
 
-// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
-// `--reuse` says it is unavailable and every file runs.
-describe.concurrent.skipIf(isWindows)("native code a test file loads by a path is an input of its record", () => {
+describe.concurrent("native code a test file loads by a path is an input of its record", () => {
   const record = { ...bunEnv, BUN_TEST_INPUT_RECORD_DIR: "records", BUN_TEST_PARALLEL_SCALE_MS: "0" };
   const reuse = { ...record, BUN_TEST_INPUT_REUSE: "explain" };
   const reusedFiles = (stderr: string) => [...stderr.matchAll(/^(\S+): reused, /gm)].map(m => m[1]).sort();
@@ -5672,16 +5800,27 @@ describe.concurrent.skipIf(isWindows)("native code a test file loads by a path i
 
   // Two builds each of an addon that needs no header (Bun takes what napi_register_module_v1()
   // returns as the exports) and of a library with one function.
-  const compiler = Bun.which("cc");
+  const compiler = Bun.which("cc") ?? (isWindows ? Bun.which("clang") : null);
   const built: Record<string, Buffer> = {};
   beforeAll(async () => {
     if (!compiler) return;
     using dir = tempDir("input-reuse-native-build", {
-      "addon.c": `
-        const char *version(void) { return VERSION; }
-        void *napi_register_module_v1(void *env, void *exports) { return exports; }
+      "export.h": `
+        #ifdef _WIN32
+        #define EXPORT __declspec(dllexport)
+        #else
+        #define EXPORT
+        #endif
       `,
-      "lib.c": `int version(void) { return VERSION; }`,
+      "addon.c": `
+        #include "export.h"
+        EXPORT const char *version(void) { return VERSION; }
+        EXPORT void *napi_register_module_v1(void *env, void *exports) { return exports; }
+      `,
+      "lib.c": `
+        #include "export.h"
+        EXPORT int version(void) { return VERSION; }
+      `,
     });
     for (const [out, define, source] of [
       ["addon1", `-DVERSION="one"`, "addon.c"],
@@ -5690,7 +5829,7 @@ describe.concurrent.skipIf(isWindows)("native code a test file loads by a path i
       ["lib2", "-DVERSION=2", "lib.c"],
     ]) {
       await using proc = Bun.spawn({
-        cmd: [compiler, "-shared", "-fPIC", define, "-o", out, source],
+        cmd: [compiler, "-shared", ...(isWindows ? [] : ["-fPIC"]), define, "-o", out, source],
         cwd: String(dir),
         env: bunEnv,
         stderr: "pipe",
@@ -5741,10 +5880,10 @@ describe.concurrent.skipIf(isWindows)("native code a test file loads by a path i
         rebuilt: [
           ["plain.test.ts"],
           [
-            "again.test.ts: changed native/addon.node",
+            native("again.test.ts: changed native/addon.node"),
             "bare.test.ts: mark native-addon",
-            "dlopen.test.ts: own-read content native/addon.node",
-            "require.test.ts: changed native/addon.node",
+            native("dlopen.test.ts: own-read content native/addon.node"),
+            native("require.test.ts: changed native/addon.node"),
           ],
           0,
         ],
@@ -5779,17 +5918,18 @@ describe.concurrent.skipIf(isWindows)("native code a test file loads by a path i
         rebuilt: [reusedFiles(rebuilt.stderr), explained(rebuilt.stderr), rebuilt.exitCode],
       }).toEqual({
         first: 0,
+        // The loader of Windows looks for a relative path in every directory it searches.
         unchanged: [
-          ["absolute.test.ts", "plain.test.ts", "relative.test.ts"],
-          ["bare.test.ts: mark ffi", "missing.test.ts: mark ffi"],
+          ["absolute.test.ts", "plain.test.ts", ...(isWindows ? [] : ["relative.test.ts"])],
+          ["bare.test.ts: mark ffi", "missing.test.ts: mark ffi", ...(isWindows ? ["relative.test.ts: mark ffi"] : [])],
         ],
         rebuilt: [
           ["plain.test.ts"],
           [
-            "absolute.test.ts: own-read content native/lib.so",
+            native("absolute.test.ts: own-read content native/lib.so"),
             "bare.test.ts: mark ffi",
             "missing.test.ts: mark ffi",
-            "relative.test.ts: own-read content native/lib.so",
+            isWindows ? "relative.test.ts: mark ffi" : "relative.test.ts: own-read content native/lib.so",
           ],
           0,
         ],
@@ -5798,9 +5938,7 @@ describe.concurrent.skipIf(isWindows)("native code a test file loads by a path i
   );
 });
 
-// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
-// `--reuse` says it is unavailable and every file runs.
-describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
+describe.concurrent("bun test --reuse", () => {
   const files = {
     "package.json": `{ "name": "reuse-flag" }`,
     "shared.ts": `export const value = 1;\n`,
@@ -5896,7 +6034,7 @@ describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
     using dir = tempDir("reuse-flag-sample-all", {
       ...files,
       "bunfig.toml": `[test]\nreuse = true\n`,
-      // What native code reads of the environment for a test, here HOME, is in no record.
+      // What native code reads of the environment for a test, here for os.homedir(), is in no record.
       "flavor.test.ts": `
         import { expect, test } from "bun:test";
         import os from "node:os";
@@ -5905,14 +6043,14 @@ describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
     });
     const these = [...names, "./flavor.test.ts"];
     const key = { ...bunEnv, BUN_TEST_INPUT_SAMPLE_KEY: "1" };
-    await runTests(String(dir), [], these, { ...key, HOME: "/flavor/a" });
+    await runTests(String(dir), [], these, { ...key, ...home("/flavor/a") });
     const same = await runTests(String(dir), [], these, {
       ...key,
       BUN_TEST_INPUT_REUSE: "sample=1",
-      HOME: "/flavor/a",
+      ...home("/flavor/a"),
     });
     fs.writeFileSync(join(String(dir), "bunfig.toml"), `[test]\nreuse = "sample=1"\n`);
-    const differs = await runTests(String(dir), [], these, { ...key, HOME: "/flavor/b" });
+    const differs = await runTests(String(dir), [], these, { ...key, ...home("/flavor/b") });
     expect({
       same: [reusedFiles(same.stderr), same.exitCode],
       differs: [reusedFiles(differs.stderr), differs.exitCode],

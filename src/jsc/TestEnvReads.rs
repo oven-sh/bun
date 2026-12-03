@@ -12,6 +12,11 @@
 //! compares against the same values as validation before. What the runner sets for its own
 //! purposes afterwards, such as the worker ids of `--parallel`, is not in it and is no input.
 //!
+//! On Windows a variable has one value whatever the case of its name: `process.env` looks it up by
+//! the name in upper case, and the env loader compares ASCII letters without their case. So every
+//! name is taken in ASCII upper case ([`key`]), and a read of a name with other than ASCII in it,
+//! where the two do not fold alike, counts as a listing.
+//!
 //! What Bun reads natively without the object (the proxies of `fetch`, the credentials of
 //! `Bun.s3`) is not seen here.
 
@@ -62,6 +67,14 @@ const VOLATILE: [&[u8]; 30] = [
     b"SYSTEMD_EXEC_PID",
 ];
 
+/// The name a variable is recorded and looked up by: on Windows in ASCII upper case.
+pub fn key(name: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if cfg!(windows) && name.iter().any(u8::is_ascii_lowercase) {
+        return std::borrow::Cow::Owned(name.to_ascii_uppercase());
+    }
+    std::borrow::Cow::Borrowed(name)
+}
+
 /// More distinct names than this, and the file is taken to depend on every variable instead.
 const MAX_NAMES: usize = 1024;
 
@@ -80,7 +93,13 @@ impl Environment {
         variables: impl Iterator<Item = (Box<[u8]>, Box<[u8]>)>,
         set_by_runner: fn(&[u8]) -> bool,
     ) -> Environment {
-        let mut variables: Vec<_> = variables.filter(|(name, _)| !set_by_runner(name)).collect();
+        let mut variables: Vec<_> = variables
+            .map(|(name, value)| match key(&name) {
+                std::borrow::Cow::Owned(upper) => (upper.into_boxed_slice(), value),
+                std::borrow::Cow::Borrowed(_) => (name, value),
+            })
+            .filter(|(name, _)| !set_by_runner(name))
+            .collect();
         variables.sort();
         variables.dedup_by(|a, b| a.0 == b.0);
         Environment {
@@ -92,6 +111,7 @@ impl Environment {
 
     /// Puts `value` in place of what `name` has; `None` unsets it.
     pub fn set(&mut self, name: &[u8], value: Option<&[u8]>) {
+        let name = &*key(name);
         let at = self.variables.binary_search_by(|(it, _)| (**it).cmp(name));
         match (at, value) {
             (Ok(at), Some(value)) => self.variables[at].1 = Box::from(value),
@@ -106,6 +126,7 @@ impl Environment {
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
+        let name = &*key(name);
         let at = self
             .variables
             .binary_search_by(|(it, _)| (**it).cmp(name))
@@ -116,6 +137,7 @@ impl Environment {
     /// What an entry of the variable `name` carries: a hash of the name and the value, so the
     /// store holds no value and equal values of two variables do not show; `None` when not set.
     pub fn check(&self, name: &[u8]) -> Option<[u8; 32]> {
+        let name = &*key(name);
         let value = self.get(name)?;
         let mut text = Vec::with_capacity(name.len() + 1 + value.len());
         text.extend_from_slice(name);
@@ -161,7 +183,12 @@ pub struct EnvReads {
 }
 
 impl EnvReads {
+    /// `name` is a [`key`].
     pub fn read(&mut self, environment: &Environment, name: &[u8]) {
+        if cfg!(windows) && !name.is_ascii() {
+            self.listed = true;
+            return;
+        }
         if (environment.set_by_runner)(name)
             || self.written.contains_key(name)
             || self.seen.contains_key(name)
@@ -177,6 +204,7 @@ impl EnvReads {
         self.names.push(Box::from(name));
     }
 
+    /// `name` is a [`key`].
     pub fn wrote(&mut self, name: &[u8]) {
         if !self.written.contains_key(name) && self.written.count() < MAX_NAMES {
             bun_core::handle_oom(self.written.put(name, ()));

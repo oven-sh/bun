@@ -67,6 +67,7 @@ A file that loads a native addon with `require()` or `process.dlopen()`, or open
 
 - This holds for a path that names the file, absolute or relative, in or outside `node_modules`.
 - A name without a directory, such as `dlopen("libcrypto.so.3", ...)`, is found by the system's loader in directories Bun does not know. A file that opens one always runs. So does a file that names a path where no file is.
+- On Windows, the loader also searches for a relative path, and adds `.dll` to a name that has no extension. So there, only a file that names the library by its full path, with backslashes and its extension, is reused. `require()` of an addon does.
 - Bun does not see what the native code does: the files and environment variables it reads, and the other libraries it loads. If one of them changes what your tests do, name it in `BUN_TEST_INPUT_RECORD_SALT` or `BUN_TEST_INPUT_RECORD_ENV`.
 - A file that calls `cc()` of `bun:ffi` always runs, because the compiler reads headers and libraries that Bun does not see.
 
@@ -77,6 +78,7 @@ With `--reuse`, Bun records each environment variable that a test file, its prel
 - Asking whether a variable is set, with `"NAME" in process.env` or `Object.hasOwn(process.env, "NAME")`, is a read. So is reading one that is not set: the file runs again when it appears.
 - A variable that the file set or deleted before it read it is not an input. What the file reads then is its own value.
 - The value compared is the one `bun test` started with, after it loaded the `.env` files.
+- On Windows, the case of a variable's name does not count: `process.env.Path` and `process.env.PATH` read the same variable.
 - A file that lists the variables, with `Object.keys(process.env)`, `{ ...process.env }`, `for...in` or `JSON.stringify(process.env)`, depends on all of them. It runs again when any variable changes, appears or goes away. `--reuse=explain` names the variable that changed or went away, and says `env-listed` when one appeared.
 - The variables that a shell, a terminal or a login session sets anew each time do not count for a file that lists the variables. They are `_`, `PWD`, `OLDPWD`, `SHLVL`, `COLUMNS`, `LINES`, `WINDOWID`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `KITTY_WINDOW_ID`, `KITTY_PID`, `KITTY_LISTEN_ON`, `WEZTERM_PANE`, `WEZTERM_UNIX_SOCKET`, `ALACRITTY_WINDOW_ID`, `ALACRITTY_SOCKET`, `WT_SESSION`, `TMUX`, `TMUX_PANE`, `STY`, `WINDOW`, `XDG_SESSION_ID`, `SSH_TTY`, `SSH_CLIENT`, `SSH_CONNECTION`, `SSH_AUTH_SOCK`, `GPG_TTY`, `INVOCATION_ID`, `JOURNAL_STREAM` and `SYSTEMD_EXEC_PID`. A file that reads one of them by name and does not list the variables still depends on it.
 - The variables that `bun test` sets itself are never inputs: `JEST_WORKER_ID`, `BUN_TEST_WORKER_ID`, `VITEST_POOL_ID`, `VITEST_WORKER_ID` and those that start with `BUN_TEST_INPUT_`. Under `--parallel`, `FORCE_COLOR` counts with the value the run started with, not with the one the coordinator sets for its workers.
@@ -120,7 +122,7 @@ These variables work with or without `--reuse`. `BUN_TEST_INPUT_RECORD_DIR` and 
 
 ## Limits
 
-- Reuse works on Linux, macOS and the other Unix systems. On Windows, `--reuse` prints that it is not available, and every file runs.
+- On Windows, Bun compares the name of a file as the test wrote it, apart from the letter of the drive and the direction of the slashes. A test that reads one file under two spellings, such as `Data.txt` and `data.txt`, depends on both.
 - Reuse needs `--isolate`. `--reuse` turns it on, and `--reuse --no-isolate` is an error.
 - Bun sees a change to a path that a file read through the path's size and modification time while the file runs. Two writes of the same size within one timestamp tick can go unseen.
 - A file that reads a variable which differs on every run, such as a port that a setup script picks, runs every time. So does a file that lists the variables when one of them differs on every run, as the run id of a CI job does.

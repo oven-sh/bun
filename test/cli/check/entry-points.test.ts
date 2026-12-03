@@ -488,3 +488,28 @@ test("doesn't deadlock with more files in a bundle, or more concurrent builds, t
     0,
   ]);
 }, 60_000);
+
+test.skipIf(process.platform !== "linux")(
+  "a check of a few small files doesn't start a thread per processor",
+  async () => {
+    const names = Array.from({ length: 7 }, (_, i) => `f${i}`);
+    using dir = tempDir("bun-check", {
+      "tsconfig.json": config({ noEmit: true, skipLibCheck: true }),
+      ...Object.fromEntries(names.map((name, i) => [`${name}.ts`, `export const ${name}: number = ${i};\n`])),
+      "index.ts": names.map(name => `import { ${name} } from "./${name}";\n`).join("") + `export default [${names}];\n`,
+      "build.mjs": `
+      import { readdirSync, readFileSync } from "node:fs";
+      const { success } = await Bun.build({ entrypoints: ["index.ts"], check: true });
+      const threads = readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+      console.log(JSON.stringify({ success, threads: threads.filter(name => name.startsWith("Bun Check")).length }));
+    `,
+    });
+    await using proc = spawn({ cmd: [bunExe(), "build.mjs"], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect([stderr, exitCode]).toEqual(["", 0]);
+    const { success, threads } = JSON.parse(stdout);
+    expect(success).toBe(true);
+    expect(threads).toBeGreaterThan(0);
+    expect(threads).toBeLessThanOrEqual(8);
+  },
+);

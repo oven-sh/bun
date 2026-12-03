@@ -18209,6 +18209,33 @@ describe.concurrent("devEngines", () => {
       expect(exitCode).toBe(1);
     });
 
+    it("a lifecycle script run without a shell does not check the devEngines of its package", async () => {
+      using dir = tempDir("dev-engines-lifecycle-no-shell", {
+        "package.json": JSON.stringify({
+          name: "foo",
+          dependencies: { dep: "file:./dep" },
+          trustedDependencies: ["dep"],
+        }),
+        "dep/package.json": JSON.stringify({
+          name: "dep",
+          version: "1.0.0",
+          devEngines: { packageManager: { name: "npm" } },
+          scripts: { postinstall: "echo ran > postinstall-ran" },
+        }),
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "install"],
+        cwd: String(dir),
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).not.toContain("devEngines");
+      expect(await exists(join(String(dir), "node_modules", "dep", "postinstall-ran"))).toBe(true);
+      expect(exitCode).toBe(0);
+    });
+
     it("bun init checks before it creates the folder it is given", async () => {
       using dir = tempDir("dev-engines-init-folder", {
         "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),

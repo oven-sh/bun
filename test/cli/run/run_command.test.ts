@@ -656,13 +656,13 @@ describe.concurrent("devEngines", () => {
       expect(exitCode).toBe(0);
     });
 
-    test("bunx exec --no-env-file, which runs a lifecycle script without a shell", async () => {
-      using dir = tempDir("run-dev-engines-bunx-exec", {
+    test.each(["bun", "bunx"])("%s exec --no-env-file, which runs a lifecycle script without a shell", async argv0 => {
+      using dir = tempDir("run-dev-engines-exec-no-env-file", {
         "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
       });
       await using proc = Bun.spawn({
         cmd: [bunExe(), "exec", "--no-env-file", "echo ran"],
-        argv0: "bunx",
+        argv0,
         cwd: String(dir),
         env: bunEnv,
         stdout: "pipe",

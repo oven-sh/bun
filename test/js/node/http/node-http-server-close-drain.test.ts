@@ -11,6 +11,7 @@ import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { duplexPair } from "node:stream";
 import { connect as tlsConnect } from "node:tls";
+import { untilRefused } from "../../../_util/until-refused";
 
 // Node's net.Server#close callback (and the 'close' event) only fires once
 // every accepted connection has ended. A connection that was mid-request
@@ -613,8 +614,7 @@ test.each([
     expect(await closed.promise).toBeUndefined();
     expect(called).toBe(false);
     // The port is free again: no second listener is left behind.
-    const refused = connect((address as AddressInfo).port, "127.0.0.1");
-    expect((await once(refused, "error"))[0].code).toBe("ECONNREFUSED");
+    await untilRefused((address as AddressInfo).port);
   } finally {
     server.close();
   }

@@ -190,6 +190,7 @@ test("file-backed config: in-place rotation invalidates cache (mtime+size in dig
     // Warm: first connect may also lazy-init unrelated CTXs (default client,
     // root store) — measure deltas after the first one.
     await connectOnce();
+    Bun.gc(true);
     const after1 = sslCtxLiveCount();
     await connectOnce();
     // Second connect with identical (path, mtime, size) hits cache.
@@ -1106,6 +1107,7 @@ test("fetch takes a context of its own per tls.DEFAULT_CIPHERS, and none while n
     const created = [];
     for (const list of [undefined, undefined, "ECDHE-RSA-AES256-GCM-SHA384", undefined, "ECDHE-RSA-AES128-GCM-SHA256", undefined]) {
       if (list) tls.DEFAULT_CIPHERS = list;
+      Bun.gc(true); // the context the setter validates the list with
       const before = sslCtxLiveCount();
       await request();
       created.push(sslCtxLiveCount() - before);

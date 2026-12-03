@@ -468,19 +468,6 @@ const forms: Form[] = [
     "5,12:2503 6,14:2322",
   ],
   [
-    "behind an alias of a member of a type",
-    [
-      "type T = number;",
-      "import z = T.K;",
-      "namespace a { export interface I { x: number } }",
-      "import c = a.I;",
-      "import a = bbbbbbbbbbbb.I;",
-      "let v: c = { x: '' };",
-      "export {};",
-    ],
-    "2,12:2702 5,12:2503 6,14:2322",
-  ],
-  [
     "behind a class that is the default export",
     [
       "export default class { x = 1 }",
@@ -652,6 +639,43 @@ const forms: Form[] = [
       ],
     },
     "2,33:1380 3,12:1380 4,1:2440 4,12:1380",
+  ],
+  [
+    "behind an exported alias of a value whose type names it",
+    [
+      "namespace a { export interface I { x: number } }",
+      "export import w = ns.v;",
+      "import c = a.I;",
+      "namespace ns { export const v: typeof a = null!; }",
+      "import a = bbbbbbbbbbbb.I;",
+    ],
+    "5,12:2503",
+  ],
+  [
+    "behind an alias of a member of an interface beside a namespace, which has a member of its name",
+    [
+      "namespace a { export interface I { x: number } }",
+      "import x = b.J;",
+      "import c = a.I;",
+      "import a = bbbbbbbbbbbb.I;",
+      "interface b { [a]: number }",
+      "namespace b { export interface J { y: number } }",
+      "export {};",
+    ],
+    "4,12:2304 4,12:2503",
+  ],
+  [
+    "behind an alias of a member of a type",
+    [
+      "type T = number;",
+      "import z = T.K;",
+      "namespace a { export interface I { x: number } }",
+      "import c = a.I;",
+      "import a = bbbbbbbbbbbb.I;",
+      "let v: c = { x: '' };",
+      "export {};",
+    ],
+    "2,12:2702 5,12:2503 6,14:2322",
   ],
   // The check of a class, an interface, an enum, a namespace, a variable or a type alias that is exported asks for an
   // `import a = b.c` of the same name. A namespace asks behind its body.
@@ -1327,6 +1351,45 @@ const forms: Form[] = [
     },
     "b.ts:2,14:2322",
   ],
+  [
+    "behind an alias of a missing member of a namespace, whose later part exports an alias of it",
+    [
+      "namespace a { export interface I { x: number } }",
+      "namespace n { export interface J { y: number } }",
+      "import x = n.zz.K;",
+      "import c = a.I;",
+      "import a = bbbbbbbbbbbb.I;",
+      "namespace n { export import q = a; }",
+      "export {};",
+    ],
+    "3,14:2694 4,1:2303 5,1:2303 5,12:2304 5,12:2503",
+  ],
+  [
+    "behind an alias of a member of a type that names it",
+    [
+      "namespace a { export interface I { x: number } }",
+      "import x = T.K;",
+      "import c = a.I;",
+      "import a = bbbbbbbbbbbb.I;",
+      "type T = typeof a;",
+      "export {};",
+    ],
+    "2,12:2702 3,1:2303 4,1:2303 4,12:2503",
+  ],
+  [
+    "behind an alias of a member of a function beside a namespace, which is assigned a member of its name",
+    [
+      "namespace a { export interface I { x: number } }",
+      "import x = b.J;",
+      "import c = a.I;",
+      "import a = bbbbbbbbbbbb.I;",
+      "function b() {}",
+      "namespace b { export interface J { y: number } }",
+      "b[a] = 1;",
+      "export {};",
+    ],
+    "3,1:2303 4,1:2303 4,12:2304 4,12:2503 7,1:7053",
+  ],
 ];
 
 // Programs for which `bun check` still resolves the aliases in the order of the symbols and differs from TypeScript:
@@ -1563,7 +1626,7 @@ test.concurrent.each(knownDifferences)("not yet like tsc: %s", async (name, file
 
 // Random programs of alias-order-fuzz.ts that `bun check` got wrong while it resolved every alias in the order of the
 // symbols. TypeScript is the oracle, and it gave one answer for each of them in 100 runs.
-test.concurrent.skipIf(!tsc).each([95, 127, 158, 218, 276, 321])("matches tsc on random program %d", async seed => {
+test.concurrent.skipIf(!tsc).each([127, 158, 218, 225, 276, 321])("matches tsc on random program %d", async seed => {
   const { ours, theirs } = await checkProgram(bunExe(), seed, 2);
   for (const output of ours) expect(theirs).toContain(output);
 });

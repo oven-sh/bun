@@ -2930,6 +2930,10 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             return;
         }
         let name = (name, self.atoms.bytes(name));
+        // tsgo reports a name that a library would declare without this search.
+        if crate::check::errors::has_suggested_lib(name.1) {
+            self.note_step_not_followed();
+        }
         // Only called for the aliases that the search resolves. The suggestion itself is for the
         // error, which the checker reports.
         let _ = self.suggested_symbol_for_nonexistent_symbol(

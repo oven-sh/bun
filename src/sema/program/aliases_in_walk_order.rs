@@ -1,7 +1,7 @@
 //! The links of a file whose aliases end in a cycle in symbol order, resolved again in the order of tsgo's walk.
 
 use super::{AliasResolver, FileId, Files, Resolve, Sym};
-use crate::atom::Atom;
+use crate::atom::{Atom, known};
 use crate::bind::{Decl, ScopeId, SymFlags, SymbolId};
 use crate::check::is_in_appropriate_context;
 use crate::hir::{
@@ -216,24 +216,33 @@ impl<'s> Files<'s> {
         asked
     }
 
-    /// Where tsgo's walk of `file` first reaches a statement whose check can ask for an alias. `None` if unknown.
-    fn end_of_followed_walk(&self, file: FileId) -> Option<Place> {
+    /// True if `getDeclaredTypeOfSymbol(ty)` can ask for an alias of `file`: a declaration of `ty` names something.
+    fn declared_type_can_ask(&self, file: FileId, ty: Sym) -> bool {
+        let names_something = |&decl: &Decl| {
+            let loc = self.loc_of_declaration(file, decl);
+            loc.is_none_or(|loc| self.first_ask_in(file, loc.pos..loc.end) != u32::MAX)
+        };
+        ty.file == file && (self.bound(file).symbol(ty.id).decls.iter()).any(names_something)
+    }
+
+    /// The first position in `within` of something whose check can ask for an alias. `u32::MAX` if there is none.
+    fn first_ask_in(&self, file: FileId, within: std::ops::Range<u32>) -> u32 {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let text: &[u8] = &hir.text;
-        let is_whole = !hir.has_errors && !hir.ran_out_of_stack && !bound.ran_out_of_stack;
-        if !is_whole || text.len() != hir.source_len as usize {
-            return None;
-        }
-        // The first position of something that can ask.
         let mut first = u32::MAX;
+        let mut ask = |pos: u32| {
+            if within.contains(&pos) {
+                first = first.min(pos);
+            }
+        };
         for it in hir.exprs.iter() {
             if !expression_asks_for_nothing(it.kind) {
-                first = first.min(it.pos);
+                ask(it.pos);
             }
         }
         for it in hir.types.iter() {
             if !type_asks_for_nothing(it.kind) {
-                first = first.min(it.pos);
+                ask(it.pos);
             }
         }
         for (id, it) in (0u32..).zip(hir.stmts.iter()) {
@@ -279,13 +288,13 @@ impl<'s> Files<'s> {
                 | StmtKind::With { .. } => false,
             };
             if !asks_for_nothing {
-                first = first.min(it.start);
+                ask(it.start);
             }
         }
         // `reportImplicitAny` looks the name of a parameter of a signature that has no type up as a type.
         for it in hir.params.iter() {
             if it.ty.is_none() {
-                first = first.min(it.pos);
+                ask(it.pos);
             }
         }
         // A pattern, `using` and a decorator are not known to ask for nothing.
@@ -293,26 +302,40 @@ impl<'s> Files<'s> {
             match it.kind {
                 PatKind::Ident(_) => {}
                 PatKind::Missing | PatKind::Object(_) | PatKind::Array(_) => {
-                    first = first.min(it.pos);
+                    ask(it.pos);
                 }
             }
         }
         for it in hir.var_decls.iter() {
             match it.kind {
                 VarKind::Var | VarKind::Let | VarKind::Const => {}
-                VarKind::Using | VarKind::AwaitUsing => first = first.min(it.loc.pos),
+                VarKind::Using | VarKind::AwaitUsing => ask(it.loc.pos),
             }
         }
         for it in hir.modifiers.iter() {
             match it.kind {
-                ModifierKind::Decorator(_) => first = first.min(it.pos),
+                ModifierKind::Decorator(_) => ask(it.pos),
                 ModifierKind::Keyword(_) => {}
             }
         }
         // `checkJSDocComment` resolves the name of each `{@link a.b}`.
-        if let Some(link) = strings::index_of(text, b"{@") {
-            first = first.min(link as u32);
+        let to = (within.end as usize).min(text.len());
+        let from = (within.start as usize).min(to);
+        if let Some(link) = strings::index_of(&text[from..to], b"{@") {
+            ask((from + link) as u32);
         }
+        first
+    }
+
+    /// Where tsgo's walk of `file` first reaches a statement whose check can ask for an alias. `None` if unknown.
+    fn end_of_followed_walk(&self, file: FileId) -> Option<Place> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let text: &[u8] = &hir.text;
+        let is_whole = !hir.has_errors && !hir.ran_out_of_stack && !bound.ran_out_of_stack;
+        if !is_whole || text.len() != hir.source_len as usize {
+            return None;
+        }
+        let first = self.first_ask_in(file, 0..u32::MAX);
         let mut start = first;
         // `checkVarDeclaredNamesNotShadowed` looks up the name of a `var` that the binder rejected.
         for it in bound.redeclarations.iter() {
@@ -380,17 +403,33 @@ pub(super) fn target_of_entity_name<'s, R: Resolve<'s> + ?Sized>(
         |n: usize, meaning: SymFlags| resolver.resolve_entity(file, scope, &names[..n], meaning);
     let is_alias = |found: Sym| resolver.flags(found).contains(SymFlags::ALIAS);
     let target = part(names.len(), meaning);
-    if target.is_none() {
-        let as_namespace = |found: Sym| resolver.resolve_alias_as(found, namespace);
-        let container = || part(names.len() - 1, namespace).and_then(as_namespace);
-        if resolver
-            .resolve_name(file, scope, names[0], namespace)
-            .is_none()
-        {
-            resolver.on_failed_to_resolve_symbol(file, scope, names[0], namespace);
-        } else if names.len() > 1 && container().is_some() {
-            // `tryGetQualifiedNameAsValue` reads the name as a value where the namespace lacks its last part.
+    let first = || resolver.resolve_name(file, scope, names[0], namespace);
+    if target.is_none() && first().is_none() {
+        // `checkAndReportErrorForUsingTypeAsNamespace` reads the declared type of a type that is asked for a member.
+        let types = SymFlags::TYPE.difference(namespace);
+        let as_type = |found: Sym| resolver.resolve_alias_as(found, types);
+        let is_type = || {
+            let found = resolver.resolve_name(file, scope, names[0], types);
+            (found.and_then(as_type)).is_some_and(|it| resolver.declared_type_can_ask(file, it))
+        };
+        if names.len() > 1 && is_type() {
             resolver.note_step_not_followed();
+        }
+        resolver.on_failed_to_resolve_symbol(file, scope, names[0], namespace);
+    }
+    for n in 1..names.len() {
+        let as_namespace = |found: Sym| resolver.resolve_alias_as(found, namespace);
+        let Some(container) = part(n, namespace).and_then(as_namespace) else {
+            break;
+        };
+        let member = match n + 1 == names.len() {
+            true => target,
+            false => part(n + 1, namespace),
+        };
+        // `tryGetQualifiedNameAsValue` reads a name that lacks a member as a value: the types on the way.
+        if member.is_none() || binds_exports_late(resolver, container) {
+            resolver.note_step_not_followed();
+            break;
         }
     }
     // In progress, an `import type` alias has its type-only mark in tsgo, and empty links in `alias_links`.
@@ -407,6 +446,12 @@ pub(super) fn target_of_entity_name<'s, R: Resolve<'s> + ?Sized>(
         }
     }
     target
+}
+
+/// True if `getExportsOfSymbol(container)` checks computed names: of a class, or of `f[key] = value` for a function.
+fn binds_exports_late<'s, R: Resolve<'s> + ?Sized>(resolver: &R, container: Sym) -> bool {
+    resolver.flags(container).contains(SymFlags::CLASS)
+        || (resolver.export(container, known::assignment_declaration)).is_some()
 }
 
 /// True if tsgo's check of this kind of expression asks for no alias itself. Every kind is on one side.

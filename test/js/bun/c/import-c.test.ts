@@ -470,6 +470,11 @@ TypeError undefined This C function cannot be called from JavaScript yet, becaus
     });
   });
 
+  test("main() that takes a napi_env and returns an unsigned int", async () => {
+    const files = { "main.c": `#include <node_api.h>\nunsigned main(napi_env env) { return -1; }` };
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 255 });
+  });
+
   test("main() that returns zero leaves process.exitCode alone", async () => {
     const files = { "main.c": program("napi_env env", `return run(env, "process.exitCode = 9");`) };
     expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 9 });

@@ -533,45 +533,60 @@ mod platform {
 
     type Strings = *mut *mut c_char;
 
-    /// In the state in which a C program expects to find its process.
-    fn as_program<R>(
-        name: &[u8],
-        arguments: &[Box<[u8]>],
-        main: impl FnOnce(c_int, Strings, Strings) -> R,
-    ) -> R {
-        let mut argv: Vec<*mut c_char> = core::iter::once(name)
-            .chain(arguments.iter().map(|argument| &**argument))
-            .map(|argument| [argument, b"\0"].concat().leak().as_mut_ptr().cast())
-            .collect();
-        let argc = argv.len() as c_int;
-        argv.push(core::ptr::null_mut());
-        let argv = argv.leak().as_mut_ptr();
-        bun_core::asan::ignore_object(argv.cast());
-        let buffer = vec![0u8; libc::BUFSIZ as usize].leak();
-        let _signals: Vec<_> = bun_core::CRASH_HANDLER_SIGNALS
-            .into_iter()
-            .chain([libc::SIGPIPE, libc::SIGXFSZ])
-            .map(DefaultAction::set)
-            .collect();
-        // SAFETY: the buffer is never freed.
-        let result = unsafe {
+    /// The state in which a C program expects to find its process.
+    struct AsProgram {
+        argc: c_int,
+        argv: Strings,
+        environment: Strings,
+        _signals: Vec<DefaultAction>,
+    }
+
+    impl AsProgram {
+        fn begin(name: &[u8], arguments: &[Box<[u8]>]) -> AsProgram {
+            let mut argv: Vec<*mut c_char> = core::iter::once(name)
+                .chain(arguments.iter().map(|argument| &**argument))
+                .map(|argument| [argument, b"\0"].concat().leak().as_mut_ptr().cast())
+                .collect();
+            let argc = argv.len() as c_int;
+            argv.push(core::ptr::null_mut());
+            let argv = argv.leak().as_mut_ptr();
+            bun_core::asan::ignore_object(argv.cast());
+            let buffer = vec![0u8; libc::BUFSIZ as usize].leak();
             let mode = if bun_sys::isatty(bun_sys::Fd::stdout()) {
                 libc::_IOLBF
             } else {
                 libc::_IOFBF
             };
-            libc::setvbuf(stdout, buffer.as_mut_ptr().cast(), mode, buffer.len());
-            main(argc, argv, environ)
-        };
-        before_exit();
-        result
+            // SAFETY: the buffer is never freed.
+            let environment = unsafe {
+                libc::setvbuf(stdout, buffer.as_mut_ptr().cast(), mode, buffer.len());
+                environ
+            };
+            AsProgram {
+                argc,
+                argv,
+                environment,
+                _signals: bun_core::CRASH_HANDLER_SIGNALS
+                    .into_iter()
+                    .chain([libc::SIGPIPE, libc::SIGXFSZ])
+                    .map(DefaultAction::set)
+                    .collect(),
+            }
+        }
+    }
+
+    impl Drop for AsProgram {
+        fn drop(&mut self) {
+            before_exit();
+        }
     }
 
     fn call_main(main: &Export, name: &[u8], arguments: &[Box<[u8]>]) -> u8 {
         type Main = extern "C" fn(c_int, Strings, Strings) -> c_int;
         // SAFETY: it takes at most these parameters.
         let function = unsafe { core::mem::transmute::<usize, Main>(main.address) };
-        let status = as_program(name, arguments, function);
+        let program = AsProgram::begin(name, arguments);
+        let status = function(program.argc, program.argv, program.environment);
         if main.signature.result == ValueType::Void {
             0
         } else {
@@ -585,14 +600,13 @@ mod platform {
         name: &[u8],
         arguments: &[Box<[u8]>],
     ) -> JsResult<u8> {
-        let status = as_program(name, arguments, |argc, argv, environment| {
-            let pointer = |it: Strings| JSValue::from_ptr_address(it.expose_provenance());
-            let argc = JSValue::js_number_from_int32(argc);
-            let arguments = [argc, pointer(argv), pointer(environment)];
-            main.call(global, JSValue::UNDEFINED, &arguments)
-        })?;
-        Ok(if status.is_int32() {
-            status.as_int32() as u8
+        let program = AsProgram::begin(name, arguments);
+        let pointer = |it: Strings| JSValue::from_ptr_address(it.expose_provenance());
+        let argc = JSValue::js_number_from_int32(program.argc);
+        let arguments = [argc, pointer(program.argv), pointer(program.environment)];
+        let status = main.call(global, JSValue::UNDEFINED, &arguments)?;
+        Ok(if status.is_number() {
+            status.as_number() as i64 as u8
         } else {
             0
         })

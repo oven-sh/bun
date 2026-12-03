@@ -1,7 +1,7 @@
 import { spawnSync } from "bun";
 import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, bunRun, isLinux, isWindows, tempDir } from "harness";
 import { delimiter, dirname, join } from "path";
 
@@ -158,9 +158,8 @@ test.if(isWindows).each([[[]], [["run"]]])(
 // Ctrl+C on a terminal reaches `bun run` and the script together (same pgroup /
 // same console). `bun run` must leave it to the script and report its exit; on
 // Windows it used to die first with STATUS_CONTROL_C_EXIT. The script raises the
-// Ctrl+C itself once it is listening: on POSIX it signals its own foreground
-// process group, which is what the line discipline does for ^C; on Windows it
-// calls GenerateConsoleCtrlEvent on its own (pseudo)console.
+// Ctrl+C itself once it is listening: on POSIX it asks for a ^C to be typed; on
+// Windows it calls GenerateConsoleCtrlEvent on its own (pseudo)console.
 //
 // CI agents start the test runner in a new process group, which on Windows means
 // "Ctrl+C ignored" - an attribute every descendant inherits (it is also why a
@@ -181,13 +180,14 @@ const raiseCtrlC = `
       const k32 = dlopen("kernel32.dll", { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } });
       if (k32.symbols.GenerateConsoleCtrlEvent(0, 0) === 0) throw new Error("GenerateConsoleCtrlEvent failed");
     } else {
-      process.kill(0, "SIGINT");
+      console.log("type ^C");
     }
   };
 `;
 
 async function runInTerminal(cmd: string[], cwd: string) {
   let output = "";
+  let typed = 0;
   const decoder = new TextDecoder();
   const eof = Promise.withResolvers<void>();
   await using proc = Bun.spawn({
@@ -198,8 +198,9 @@ async function runInTerminal(cmd: string[], cwd: string) {
     terminal: {
       cols: 200,
       rows: 24,
-      data(_t, chunk: Uint8Array) {
+      data(terminal, chunk: Uint8Array) {
         output += decoder.decode(chunk, { stream: true });
+        for (const asked = output.split("type ^C").length - 1; typed < asked; typed++) terminal.write("\x03");
       },
       exit: () => eof.resolve(),
     },
@@ -284,6 +285,62 @@ for (const mode of ctrlCModes) {
     }
   });
 }
+
+// `bun run` is stopped while the key is typed, so what it forwards cannot merge with what the terminal sent.
+test.concurrent.skipIf(!isLinux).each([
+  ["SIGINT", "same group", "\x03", ""],
+  ["SIGQUIT", "same group", "\x1c", ""],
+  ["SIGINT", "own session", "\x03", "setsid "],
+])("a %s from the terminal reaches the script once (%s)", async (signal, _, key, prefix) => {
+  using dir = tempDir("run-ctrl-c-once", {
+    "package.json": JSON.stringify({ name: "t", scripts: { go: `exec ${prefix}"${bunExe()}" child.js` } }),
+    "child.js": `
+      let count = 0;
+      process.on("${signal}", () => console.log("got", ++count));
+      process.on("SIGTERM", () => setImmediate(() => process.exit(0)));
+      setTimeout(() => process.exit(9), 30_000);
+      console.log("ready");
+    `,
+  });
+  let output = "";
+  const eof = Promise.withResolvers<void>();
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run", "--shell=system", "go"],
+    cwd: String(dir),
+    // With it, the script has a process group of its own.
+    env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: undefined },
+    terminal: { data: (_t, chunk) => void (output += Buffer.from(chunk).toString()), exit: () => eof.resolve() },
+    killSignal: "SIGKILL",
+  });
+  await using terminal = proc.terminal!;
+  const until = async (done: () => boolean) => {
+    for (const deadline = performance.now() + 20_000; ; await Bun.sleep(1)) {
+      if (proc.exitCode !== null || proc.signalCode !== null || performance.now() > deadline)
+        throw new Error(`never ${done}\n${output}`);
+      if (done()) return;
+    }
+  };
+  const status = (field: string) =>
+    readdirSync(`/proc/${proc.pid}/task`).map(
+      tid => readFileSync(`/proc/${proc.pid}/task/${tid}/status`, "latin1").match(`${field}:\t(\\w+)`)![1],
+    );
+  const asleep = () => status("State").every(state => state === "S");
+  const pending = () => BigInt("0x" + status("ShdPnd")[0]) !== 0n;
+
+  // Asleep with a running script: it is waiting for it, so it knows the pid.
+  await until(() => output.includes("ready") && asleep());
+  proc.kill("SIGSTOP");
+  await until(() => status("State").every(state => state === "T"));
+  terminal.write(key);
+  await until(() => pending() && (prefix !== "" || output.includes("got 1")));
+  proc.kill("SIGCONT");
+  await until(() => !pending() && asleep() && output.includes("got 1"));
+  proc.kill("SIGTERM");
+
+  const [exitCode] = await Promise.all([proc.exited, eof.promise]);
+  expect(output.match(/got \d/g)).toEqual(["got 1"]);
+  expect(exitCode).toBe(0);
+});
 
 // A signal that arrives before `bun run` knows the script's pid is forwarded once the spawn returns.
 // `bun run` blocks every signal during the spawn, which is visible in /proc/<pid>/status.

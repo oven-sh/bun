@@ -1127,11 +1127,13 @@ extern "C" int ffi_fileno(FILE* file)
 #include <signal.h>
 #include <pthread.h>
 #include <wtf/Lock.h>
+#include <wtf/Scope.h>
 
 // The handler below can run on any thread while the spawning thread stores the pid.
 extern "C" std::atomic<int64_t> Bun__currentSyncPID { 0 }; // `AtomicI64` on the Rust side.
 static_assert(std::atomic<int64_t>::is_always_lock_free);
 static std::atomic<int> Bun__pendingSignalToSend { 0 };
+static std::atomic<pthread_t> threadThatWaits {};
 static struct sigaction previous_actions[NSIG];
 // Bun.openInEditor runs spawnSync on detached threads, so register and unregister can overlap.
 static WTF::Lock signalForwardingLock;
@@ -1176,6 +1178,7 @@ static int signalForwardingDepth = 0;
 // the pid. At least one of them sees the other's store, and the exchange ensures only one of them sends the signal.
 extern "C" void Bun__sendPendingSignalIfNecessary()
 {
+    threadThatWaits.store(pthread_self());
     int sig = Bun__pendingSignalToSend.exchange(0);
     int64_t pid = Bun__currentSyncPID.load();
     if (sig == 0 || pid == 0)
@@ -1184,8 +1187,30 @@ extern "C" void Bun__sendPendingSignalIfNecessary()
     kill(pid, sig);
 }
 
+// The terminal signals its whole foreground process group. macOS reports that the same way as a kill(2).
+static bool terminalAlreadySignaled([[maybe_unused]] int64_t pid, [[maybe_unused]] int sig, [[maybe_unused]] const siginfo_t* info)
+{
+#if OS(LINUX)
+    if ((sig != SIGINT && sig != SIGQUIT) || info->si_code != SI_KERNEL || pid <= 0)
+        return false;
+    // Another thread can have taken the signal before the child existed.
+    if (!pthread_equal(threadThatWaits.load(), pthread_self()))
+        return false;
+    int tty = open("/dev/tty", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (tty < 0)
+        return false;
+    pid_t foreground = tcgetpgrp(tty);
+    close(tty);
+    return foreground > 0 && foreground == getpgrp() && foreground == getpgid(pid);
+#else
+    return false;
+#endif
+}
+
 extern "C" void Bun__registerSignalsForForwarding()
 {
+    threadThatWaits.store({});
+
     WTF::Locker locker { signalForwardingLock };
     if (signalForwardingDepth++ != 0)
         return;
@@ -1195,9 +1220,13 @@ extern "C" void Bun__registerSignalsForForwarding()
     memset(&sa, 0, sizeof(sa));
     sigemptyset(&sa.sa_mask);
     // Not SA_RESETHAND: a nested runner sees the signal more than once and must not die on a repeat delivery.
-    sa.sa_flags = 0;
-    sa.sa_handler = [](int sig) {
+    sa.sa_flags = SA_SIGINFO;
+    sa.sa_sigaction = [](int sig, siginfo_t* info, void*) {
+        auto restoreErrno = WTF::makeScopeExit([saved = errno] { errno = saved; });
         int64_t pid = Bun__currentSyncPID.load();
+        if (terminalAlreadySignaled(pid, sig, info))
+            return;
+
         if (pid == 0) {
             Bun__pendingSignalToSend.store(sig);
             pid = Bun__currentSyncPID.load();

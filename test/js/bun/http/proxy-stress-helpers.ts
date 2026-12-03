@@ -728,28 +728,33 @@ export interface DeadPort {
  * never picks a port that `bind()` holds.
  */
 export async function deadPort(): Promise<DeadPort> {
-  // Without a host, the port is free on both address families.
-  const server = net.createServer().listen(0);
-  await once(server, "listening");
-  const { port } = server.address() as net.AddressInfo;
   const held: net.Socket[] = [];
-  const hosts: string[] = [];
-  for (const host of ["127.0.0.1", "::1"]) {
-    const accepted = once(server, "connection");
+  const release = () => held.splice(0).forEach(socket => socket.destroy());
+  async function hold(port: number, host: string) {
+    const server = net.createServer().listen(port, host);
+    await once(server, "listening");
+    ({ port } = server.address() as net.AddressInfo);
     const holder = net.connect(port, host);
-    if (!(await once(holder, "connect").catch(() => null))) continue; // This machine has no IPv6.
-    const [peer] = await accepted;
+    const [[peer]] = await Promise.all([once(server, "connection"), once(holder, "connect")]);
     for (const socket of [holder, peer]) held.push(socket.on("error", () => {}));
-    hosts.push(host);
+    server.close();
+    await untilRefused(port, host);
+    return port;
   }
-  server.close();
-  for (const host of hosts) await untilRefused(port, host);
-  return {
-    port,
-    [Symbol.dispose]() {
-      for (const socket of held) socket.destroy();
-    },
-  };
+  for (;;) {
+    const port = await hold(0, "127.0.0.1");
+    try {
+      await hold(port, "::1");
+    } catch (error: any) {
+      if (error.code === "EADDRINUSE") {
+        release();
+        continue;
+      }
+      // This machine has no IPv6.
+      if (error.code !== "EADDRNOTAVAIL" && error.code !== "EAFNOSUPPORT") throw error;
+    }
+    return { port, [Symbol.dispose]: release };
+  }
 }
 
 /**

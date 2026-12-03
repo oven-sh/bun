@@ -9,6 +9,7 @@ import nodeTls from "node:tls";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { join } from "path";
+import { Lifetimes } from "./module-graph-lifetimes";
 
 const fixtureDirs: string[] = [];
 function fixture(files: Record<string, string>): string {
@@ -412,6 +413,8 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
       fetch: (req, server) => (server.upgrade(req) ? undefined : new Response("no", { status: 400 })),
       websocket: { message: (ws, message) => void ws.send(message), close: () => void serverClosed++ },
     });
+    const lifetimes = new Lifetimes();
+    const names: string[] = [];
     const ofCollected = new Set<WebSocket>();
     const registry = new FinalizationRegistry<WebSocket>(ws => ofCollected.add(ws));
     // Once `keepAlive` is emptied nothing of a graph is referenced but the socket its code made.
@@ -422,17 +425,20 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
       return graphs.map((graph, i) => {
         const ws = graph.run(() => apps[i].connect(server.port));
         registry.register(graph, ws);
+        names.push(`graph ${names.length}`);
+        lifetimes.track(names.at(-1)!, graph);
         return ws;
       });
     };
-    // No one graph is sure to be collected: a word on the stack that looks like a pointer keeps what it points to.
+    // No collection is sure to free one graph, but nothing in the heap may hold any of them.
     const collectedAndClosed = async (sockets: WebSocket[]) => {
       const collected = await until(() => {
         Bun.gc(true);
         const collected = sockets.filter(ws => ofCollected.has(ws));
         return collected.length > sockets.length / 2 && collected;
       });
-      await until(() => (collected as WebSocket[]).every(ws => ws.readyState === WebSocket.CLOSED));
+      expect(await lifetimes.stillAlive(...names)).toEqual([]);
+      await until(() => [...ofCollected].every(ws => ws.readyState === WebSocket.CLOSED));
       return (collected as WebSocket[]).length;
     };
 

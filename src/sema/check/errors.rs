@@ -1441,6 +1441,68 @@ impl Checker<'_, '_> {
             self.note_error_in(file);
         }
         self.unresolved_identifiers.push((file, e, name));
+        self.resolve_aliases_in_reach(file, e, name);
+    }
+
+    /// `getSuggestedSymbolForNonexistentSymbol` resolves the aliases in reach of the identifier `e`, while the query
+    /// that checks `e` is in progress. If the target of one of them depends on that query, it's circular.
+    fn resolve_aliases_in_reach(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let (files, bound) = (self.files(), self.bound(file));
+        // `getTargetOfAliasLikeExpression` runs before any types are known. See `report_unresolved_identifier_if`.
+        // `checkVariableLikeDeclaration` checks a declaration's type node before it asks for the declaration's type.
+        if self.stack.is_empty()
+            || bound.is_in_type_query(e)
+            || !files.failed_lookups_of(file, e).is_empty()
+            || SUGGESTED_LIBS.contains_key(self.atoms().bytes(name))
+        {
+            return;
+        }
+        let has_alias_of_property = match self.aliases_of_properties {
+            (of, known) if of == file => known,
+            _ => (0..bound.symbols.len()).any(|i| {
+                let alias = files.sym(file, crate::bind::SymbolId(i as u32));
+                files.flags(alias) & (SymFlags::VALUE | SymFlags::ALIAS) == SymFlags::ALIAS
+                    && (files.resolve_alias(alias).is_none() || files.has_symbol_to_combine(alias))
+            }),
+        };
+        self.aliases_of_properties = (file, has_alias_of_property);
+        let Ok(i) = bound.free_idents.binary_search_by_key(&e, |ident| ident.0) else {
+            return;
+        };
+        let scope = bound.free_idents[i].1;
+        // `checkAndReportErrorForUsingNamespaceAsTypeOrValue`, `checkAndReportErrorForUsingTypeAsValue`: there's no
+        // suggestion for a name that has another meaning.
+        if !has_alias_of_property
+            || super::errors_enums_names::is_primitive_type_name(self.atoms().bytes(name))
+            || files
+                .resolve_name(file, scope, name, SymFlags::all())
+                .is_some()
+        {
+            return;
+        }
+        // `links.resolvedSymbol` isn't set yet, so a query that gets to `e` again looks it up again, without the aliases
+        // in progress.
+        // An access of the identifier has the error type then, too.
+        let outer = self.reporting_nonexistent.len();
+        let (hir, depth) = (self.hir(file), self.stack.len());
+        self.reporting_nonexistent.push((file, e, depth));
+        let mut accessed = e;
+        while let Parent::Expr(access) = bound.parent_of_expr(accessed)
+            && let ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } = hir[access].kind
+            && obj == accessed
+        {
+            self.reporting_nonexistent.push((file, access, depth));
+            accessed = access;
+        }
+        // The target of a global alias is a module.
+        let _ = files.suggested_symbol_for_nonexistent_symbol(
+            Some((file, scope)),
+            (name, self.atoms().bytes(name)),
+            SymFlags::VALUE | SymFlags::EXPORT_VALUE,
+            self,
+            SuggestionGlobals::Skipped,
+        );
+        self.reporting_nonexistent.truncate(outer);
     }
 
     /// `addLazyDiagnostic`, which wraps `onFailedToResolveSymbol` in checker.ts. Choosing the message queries class
@@ -2326,13 +2388,17 @@ fn spelling_suggestion_in_scope(
     let name = (name, c.atoms().bytes(name));
     let among_globals = std::mem::take(&mut c.suggestions_among_globals);
     // `try_resolve_alias` returns `None` for an alias in progress.
-    let is_cacheable = c.alias_targets_in_progress.is_empty();
+    let is_cacheable =
+        c.alias_targets_in_progress.is_empty() && !c.is_any_alias_target_in_progress();
     let suggested = files.suggested_symbol_for_nonexistent_symbol(
         location,
         name,
         meaning,
         c,
-        is_cacheable.then_some(&among_globals),
+        match is_cacheable {
+            true => SuggestionGlobals::Cached(&among_globals),
+            false => SuggestionGlobals::Searched,
+        },
     );
     c.suggestions_among_globals = among_globals;
     // `Resolve` returns nil where the name can't be used.
@@ -2349,7 +2415,9 @@ impl SuggestionLookup for Checker<'_, '_> {
     fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
         let files = self.files();
         // `findResolutionCycleStartIndex(symbol, TypeSystemPropertyNameAliasTarget) >= 0`
-        if self.alias_targets_in_progress.contains(&candidate) {
+        if self.alias_targets_in_progress.contains(&candidate)
+            || self.is_alias_target_in_progress(candidate)
+        {
             return None;
         }
         // Same as in `get_symbol_flags`: the symbol tables have the target, unless types are needed.
@@ -2387,12 +2455,21 @@ pub(crate) struct SuggestionCache {
 
 pub(crate) type SuggestionsAmongGlobals = std::cell::RefCell<SuggestionCache>;
 
+/// How `suggested_symbol_for_nonexistent_symbol` looks in `globals`.
+#[derive(Copy, Clone)]
+pub(crate) enum SuggestionGlobals<'a> {
+    /// And caches what it finds, there and in every other table. Only if `try_resolve_alias` is a pure function of its
+    /// argument.
+    Cached(&'a SuggestionsAmongGlobals),
+    Searched,
+    Skipped,
+}
+
 impl Files<'_> {
     /// `getSuggestedSymbolForNonexistentSymbol`, plus a flag that's true if the result is among the locals of a block
     /// that exports it.
     /// - `location`: the node's file and scope. `None` is nil, so only `globals` is searched.
     /// - `text`: the text of `name`, which may be a task-local atom.
-    /// - `among_globals`: pass it only if `try_resolve_alias` is a pure function of its argument.
     /// - `Err`: see `resolve_with`.
     pub(crate) fn suggested_symbol_for_nonexistent_symbol(
         &self,
@@ -2400,9 +2477,13 @@ impl Files<'_> {
         (name, text): (Atom, &[u8]),
         meaning: SymFlags,
         symbols: &mut dyn SuggestionLookup,
-        among_globals: Option<&SuggestionsAmongGlobals>,
+        in_globals: SuggestionGlobals<'_>,
     ) -> Result<Option<(SpellingSuggestion, bool)>, (u32, MemberId)> {
         let files = self;
+        let among_globals = match in_globals {
+            SuggestionGlobals::Cached(among_globals) => Some(among_globals),
+            SuggestionGlobals::Searched | SuggestionGlobals::Skipped => None,
+        };
         let (mut word, mut is_among_locals) = (None, false);
         // `getSuggestionForSymbolNameLookup`
         let lookup = &mut |table: SymbolTable, table_entry: Option<Sym>, meaning: SymFlags| {
@@ -2465,6 +2546,7 @@ impl Files<'_> {
                     text,
                     files.each_export(container).filter(is_candidate).map(named),
                 ),
+                SymbolTable::Globals if let SuggestionGlobals::Skipped = in_globals => None,
                 SymbolTable::Globals
                     if let Some(known) = among_globals.and_then(|it| {
                         let known = it.borrow();

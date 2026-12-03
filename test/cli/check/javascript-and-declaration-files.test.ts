@@ -335,6 +335,55 @@ export class A {
       "main.js(25,8) TS2394",
     ],
   ],
+  [
+    "a name that isn't found beside an alias of the same file",
+    {},
+    {
+      "main.js": `const { a } = require("./main");
+module.exports = { b: missing };
+`,
+    },
+    ["main.js(1,9) TS2303", "main.js(1,9) TS2305", "main.js(2,1) TS7022", "main.js(2,23) TS2304"],
+  ],
+  [
+    "the same in a call",
+    {},
+    {
+      "main.js": `module.exports = { b: missing.m(1), c: missing() };
+const { b: a } = require("./main");
+`,
+    },
+    ["main.js(1,23) TS2304", "main.js(1,40) TS2304"],
+  ],
+  [
+    "a name that isn't found and other exports",
+    {},
+    {
+      "main.js": `exports.first = function () {};
+module.exports = { missing };
+const { a } = require("./main");
+module.exports.second = 1;
+`,
+    },
+    [
+      "main.js(2,1) TS2309",
+      "main.js(2,1) TS7022",
+      "main.js(2,20) TS18004",
+      "main.js(3,9) TS2303",
+      "main.js(3,9) TS2305",
+    ],
+  ],
+  [
+    "the same in a type annotation",
+    {},
+    {
+      "main.js": `/** @type {typeof missing} */
+const a = {};
+module.exports.b = a.c;
+`,
+    },
+    ["main.js(1,19) TS2304"],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

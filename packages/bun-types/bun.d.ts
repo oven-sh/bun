@@ -8139,6 +8139,22 @@ declare module "bun" {
       ipv6: boolean;
     }
 
+    /**
+     * Failure passed to a UDP socket's `error` handler.
+     *
+     * A receive failure is a {@link SystemError} (`code`, `errno`, `syscall`).
+     * On Linux, an ICMP report drained from `MSG_ERRQUEUE` also sets `errqueue`.
+     * An exception that `data` or `drain` throws synchronously is forwarded here as well.
+     */
+    export interface SocketError extends SystemError {
+      /**
+       * `true` when this errno was drained from Linux's `MSG_ERRQUEUE`
+       * (an ICMP report about an earlier send) rather than a failed receive.
+       * Absent on other platforms and for other failures.
+       */
+      errqueue?: boolean | undefined;
+    }
+
     export interface SocketHandler<DataBinaryType extends BinaryType> {
       data?(
         socket: Socket<DataBinaryType>,
@@ -8148,7 +8164,12 @@ declare module "bun" {
         flags: ReceiveFlags,
       ): void | Promise<void>;
       drain?(socket: Socket<DataBinaryType>): void | Promise<void>;
-      error?(socket: Socket<DataBinaryType>, error: Error): void | Promise<void>;
+      /**
+       * Called when a receive fails, or when `data` or `drain` throws synchronously.
+       *
+       * The socket is `this`. The failure is the only argument.
+       */
+      error?(this: Socket<DataBinaryType>, error: SocketError): void | Promise<void>;
     }
 
     export interface ConnectedSocketHandler<DataBinaryType extends BinaryType> {
@@ -8160,7 +8181,12 @@ declare module "bun" {
         flags: ReceiveFlags,
       ): void | Promise<void>;
       drain?(socket: ConnectedSocket<DataBinaryType>): void | Promise<void>;
-      error?(socket: ConnectedSocket<DataBinaryType>, error: Error): void | Promise<void>;
+      /**
+       * Called when a receive fails, or when `data` or `drain` throws synchronously.
+       *
+       * The socket is `this`. The failure is the only argument.
+       */
+      error?(this: ConnectedSocket<DataBinaryType>, error: SocketError): void | Promise<void>;
     }
 
     export interface SocketOptions<DataBinaryType extends BinaryType> {

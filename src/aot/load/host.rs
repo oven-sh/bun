@@ -1940,8 +1940,9 @@ impl CodeHost for LoadHost<'_> {
             true => describe_parse_failure(&hir, text),
             false => None,
         };
-        let parse_failure =
-            parse_failure.filter(|_| !fails_where_loaded || !parses_in_bun_run(path, text, loader));
+        let parse_failure = parse_failure.filter(|_| {
+            !fails_where_loaded || !parses_in_bun_run(path, text, loader, request.settings)
+        });
         if parse_failure.is_some()
             && !self.input.options.aot.runs_in_place
             && request.loader == BY_NAME

@@ -388,6 +388,28 @@ pub fn expand_globs_without_bundler(
     expanded
 }
 
+pub(crate) fn create_parser_options(
+    loader: Loader,
+    settings: &TranspileSettings,
+) -> ParserOptions<'static> {
+    let mut pragma = jsx::Pragma::default();
+    apply_jsx_settings(&mut pragma, &settings.jsx);
+    let mut options = ParserOptions::init(pragma, loader);
+    options.warn_about_unbundled_modules = false;
+    options.tree_shaking = true;
+    options.use_define_for_class_fields = settings.use_define_for_class_fields != Some(false);
+    let has_legacy_decorators =
+        settings.experimental_decorators || settings.emits_decorator_metadata;
+    let features = &mut options.features;
+    features.emit_decorator_metadata = settings.emits_decorator_metadata;
+    features.standard_decorators = !loader.is_typescript() || !has_legacy_decorators;
+    features.allow_runtime = true;
+    features.trim_unused_imports = loader.is_typescript();
+    features.no_macros = true;
+    features.top_level_await = true;
+    options
+}
+
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
@@ -397,27 +419,14 @@ fn parse_without_bundler(
     let mut store = ASTMemoryAllocator::borrowing(&arena);
     let _scope = store.enter();
     let source = Source::init_path_string(file.module.path, file.contents);
-    let mut pragma = jsx::Pragma::default();
-    apply_jsx_settings(&mut pragma, &file.settings.jsx);
-    let mut options = ParserOptions::init(pragma, file.loader);
+    let mut options = create_parser_options(file.loader, file.settings);
     options.bundle = true;
-    options.warn_about_unbundled_modules = false;
-    options.tree_shaking = true;
     options.is_entry_point = file.is_entry_point;
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
-    options.use_define_for_class_fields = file.settings.use_define_for_class_fields != Some(false);
     options.import_meta_glob = glob_host;
-    let has_legacy_decorators =
-        file.settings.experimental_decorators || file.settings.emits_decorator_metadata;
     let features = &mut options.features;
     features.react_compiler = file.mode;
-    features.emit_decorator_metadata = file.settings.emits_decorator_metadata;
-    features.standard_decorators = !file.loader.is_typescript() || !has_legacy_decorators;
-    features.allow_runtime = true;
     features.auto_import_jsx = true;
-    features.trim_unused_imports = file.loader.is_typescript();
-    features.no_macros = true;
-    features.top_level_await = true;
     features.dead_code_elimination = true;
     let default_define;
     let define = match define {

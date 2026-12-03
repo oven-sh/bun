@@ -236,6 +236,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         name: &[u8],
         cwd: &[u8],
         env: &mut DotEnv::Loader,
+        passthrough: &[Box<[u8]>],
         silent: bool,
     ) -> crate::Result<()> {
         let mut original_path: Vec<u8> = Vec::new();
@@ -254,7 +255,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             name,
             cwd,
             env,
-            &[],
+            passthrough,
             silent,
             use_system_shell,
             Some(original_path.as_slice()),

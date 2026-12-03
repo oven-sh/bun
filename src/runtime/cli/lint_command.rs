@@ -52,7 +52,7 @@ fn cwd_before(command: &[u8]) -> Option<&'static [u8]> {
 
 /// Returns `--config=<path>` from `bun`'s own flags, which precede `command`. Without the `=`, the path is parsed as
 /// the command.
-fn bunfig_before(command: &[u8]) -> Option<&'static [u8]> {
+pub(crate) fn bunfig_before(command: &[u8]) -> Option<&'static [u8]> {
     (arguments_before(command).into_iter())
         .filter_map(|arg| {
             arg.strip_prefix(b"--config=")
@@ -183,7 +183,7 @@ fn run_script(script: &Script) -> Result<Vec<u8>, Vec<u8>> {
 }
 
 /// Runs git and waits for it to exit.
-fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
+pub(crate) fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
     let path = bun_core::env_var::PATH.get().unwrap_or(b"");
     let Some(found) = bun_which::which(path, command.cwd, b"git") else {
         return Err(git::NotRun::NotFound);

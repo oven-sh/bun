@@ -152,6 +152,8 @@ pub(crate) mod filter_arg;
 pub(crate) mod filter_run;
 #[path = "format_command.rs"]
 pub(crate) mod format_command;
+#[path = "hooks_command.rs"]
+pub(crate) mod hooks_command;
 #[path = "link_command.rs"]
 pub(crate) mod link_command;
 #[path = "lint_command.rs"]
@@ -459,6 +461,7 @@ pub(crate) mod help_command {
   <b><magenta>check<r>                          Type check a TypeScript project
   <b><magenta>lint<r>                           Lint JavaScript and TypeScript, like ESLint
   <b><magenta>fmt<r>                            Format JavaScript and TypeScript, like Prettier
+  <b><magenta>hooks<r>                          Install and run the git hooks in bunfig.toml
   <b><magenta>x<r>         <d>{:<16}<r>     Execute a package binary (CLI), installing if needed <d>(bunx)<r>
   <b><magenta>repl<r>                           Start a REPL session with Bun
   <b><magenta>exec<r>                           Run a shell script directly with Bun
@@ -868,6 +871,12 @@ pub(crate) mod command {
                 false => Tag::FormatCommand,
             };
         }
+        if x == RootCommandMatcher::case(b"hooks") {
+            return match super::script_or_command::is_of_the_project(b"hooks") {
+                true => Tag::AutoCommand,
+                false => Tag::HooksCommand,
+            };
+        }
         if x == RootCommandMatcher::case(b"info") {
             return Tag::InfoCommand;
         }
@@ -1147,6 +1156,7 @@ pub(crate) mod command {
             Tag::CheckCommand => call_removable!(Check, Abort, exec_check, log),
             Tag::LintCommand => call_removable!(Lint, Abort, exec_lint, log),
             Tag::FormatCommand => call_removable!(Fmt, Abort, exec_format, log),
+            Tag::HooksCommand => call_removable!(Tools, Abort, exec_hooks, log),
             Tag::DedupeCommand => call_removable!(Install, Abort, exec_dedupe, log),
             Tag::PruneCommand => call_removable!(Install, Abort, exec_prune, log),
             Tag::WhyCommand => call_removable!(Install, Abort, exec_why, log),
@@ -1494,6 +1504,16 @@ pub(crate) mod command {
             ctx,
             &with_own_flags_before(&argv, b"fmt", knows),
         )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_hooks(log: &mut bun_ast::Log) -> CmdResult {
+        // HooksCommand parses its own argv.
+        let ctx = init(Tag::HooksCommand, log)?;
+        let argv = argv_zslice();
+        print_help_if_asked_before(b"hooks", Tag::HooksCommand);
+        super::hooks_command::HooksCommand::exec(ctx, after_command(&argv, b"hooks"))
     }
 
     #[cold]
@@ -2288,6 +2308,32 @@ Full documentation is available at <magenta>https://bun.com/docs/lint<r>
                     pretty!("See every flag with <b><green>bun lint<r> <cyan>--help --all<r>\n");
                 }
                 print_note_about_script("lint");
+                Output::flush();
+            }
+            Tag::HooksCommand => {
+                pretty!(
+                    "\
+<b>Usage<r>: <b><green>bun hooks<r> <cyan>\\<command\\><r>
+  Install and run the git hooks of <b>[hooks]<r> in bunfig.toml. <b>bun install<r> installs them too.
+
+<b>Commands:<r>
+  <b><green>bun hooks install<r> <cyan>[--force]<r>   Write a script for each hook into git's hooks directory
+                                <cyan>--force<r> replaces hooks that Bun didn't write
+  <b><green>bun hooks uninstall<r>           Remove the scripts that Bun wrote
+  <b><green>bun hooks run<r> <blue>\\<hook\\><r>        Run the commands of a hook, as git does
+
+<b>Example:<r>
+  <d># bunfig.toml<r>
+  [hooks]
+  pre-commit = \"bun lint --staged --fix && bun fmt --staged\"
+  pre-push = [\"bun check\", \"bun test\"]
+
+Set <b>BUN_HOOKS=0<r> to skip the hooks and their installation.
+
+Full documentation is available at <magenta>https://bun.com/docs/hooks<r>
+"
+                );
+                print_note_about_script("hooks");
                 Output::flush();
             }
             Tag::DedupeCommand => {

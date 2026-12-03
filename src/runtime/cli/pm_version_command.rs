@@ -265,6 +265,7 @@ impl PmVersionCommand {
                 name,
                 &package_json_dir,
                 pm.env_mut(),
+                &[],
                 silent,
             )
         };

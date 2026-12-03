@@ -88,5 +88,9 @@ fn install_with_cli(ctx: &mut ContextData, cli: &CommandLineArguments) -> Result
         Global::exit(1);
     }
 
+    if !manager.options.global && !manager.options.dry_run {
+        crate::cli::hooks_command::HooksCommand::exec_after_install(ctx);
+    }
+
     Ok(())
 }

@@ -2050,6 +2050,7 @@ fn run_lifecycle_script(
         name,
         abs_workspace_path,
         ctx.manager.env_mut(),
+        &[],
         ctx.manager.options.log_level == LogLevel::Silent,
     ) {
         Ok(()) => Ok(()),

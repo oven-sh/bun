@@ -886,6 +886,16 @@ threads = 4 # --threads 4
 
 `[fmt]` also applies in a project with a `.prettierrc` or an `.oxfmtrc.json`, where a key overrides the config file as its flag does. `plugins` belong in that config file.
 
+## Git hooks
+
+The `[hooks]` section lists the [git hooks](/hooks) that `bun install` installs. Each key is the name of a git hook, and its value is a command or an array of commands that run in order.
+
+```toml title="bunfig.toml" icon="settings"
+[hooks]
+pre-commit = "bun lint --staged --fix && bun fmt --staged"
+pre-push = ["bun check", "bun test"]
+```
+
 ## Package manager
 
 The `[install]` section configures the behavior of `bun install`.

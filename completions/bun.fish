@@ -35,7 +35,7 @@ end
 set -l bun_install_boolean_flags yarn production no-save dry-run force no-cache silent verbose global
 set -l bun_install_boolean_flags_descriptions "Write a yarn.lock file (yarn v1)" "Don't install devDependencies" "Don't update package.json or save a lockfile" "Don't install anything" "Always request the latest versions from the registry & reinstall all dependencies" "Ignore manifest cache entirely" "Don't output anything" "Excessively verbose logging" "Use global folder"
 
-set -l bun_builtin_cmds_without_run dev create help bun upgrade discord install remove add update audit dedupe prune publish init pm x repl compile check lint fmt
+set -l bun_builtin_cmds_without_run dev create help bun upgrade discord install remove add update audit dedupe prune publish init pm x repl compile check lint fmt hooks
 # The package manager commands and `bun x` reject a flag they do not have.
 set -l bun_builtin_cmds_accepting_flags create help bun upgrade discord run init
 
@@ -352,6 +352,7 @@ complete -c bun -n "__fish_seen_subcommand_from lint" -l "disable-unicorn-plugin
 complete -c bun -n "__fish_seen_subcommand_from lint" -l "disable-oxc-plugin" -d "Turn off the oxc plugin"
 complete -c bun -n "__fish_seen_subcommand_from lint" -l "disable-typescript-plugin" -d "Turn off the typescript plugin"
 complete -c bun -n "__fish_use_subcommand" -a "fmt" -d "Format code the way Prettier does" -f
+complete -c bun -n "__fish_use_subcommand" -a "hooks" -d "Install and run the git hooks in bunfig.toml" -f
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "config" -r -F -d "Use this config file instead of looking for one"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "no-config" -d "Do not look for a config file"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "no-editorconfig" -d "Do not read .editorconfig"

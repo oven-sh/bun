@@ -110,7 +110,7 @@ export const mydep: Dependency = {
   // How to build. `direct` lists sources explicitly; emitDirect compiles
   // each as a first-class cc/cxx edge and the resulting .o's go straight
   // into bun's link line. See `DirectBuild` in ../source.ts for all
-  // optional fields (lang/pic/defines/headers/codegen/groups/steps/forbidUndefined).
+  // optional fields (lang/pic/defines/headers/groups/steps/forbidUndefined).
   build: cfg => ({
     kind: "direct",
     sources: ["src/foo.c", "src/bar.c"],
@@ -147,9 +147,8 @@ export const mydep: Dependency = {
 
 - **brotli.ts** — simplest direct dep
 - **mimalloc.ts** — direct build, single unity TU compiled as C++
-- **tinycc.ts** — direct build with a build-time codegen tool; `enabled` for a dep that only some targets build
 - **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` keeps a dep that bun points at mimalloc from calling libc's allocator behind its back
-- **sqlite.ts** — direct build, in-tree source (lives in `src/`, not `vendor/`)
+- **sqlite.ts** — direct build, in-tree source (lives in `src/`, not `vendor/`); `enabled` for a dep that only some targets build
 - **lolhtml.ts** — cargo build with rustflags
 - **webkit.ts** — `prebuilt`, and for a local checkout a direct build with
   source `groups` (bmalloc, WTF, JavaScriptCore), generator and executable

@@ -161,10 +161,10 @@ new!(pub BUN_RUNTIME_TRANSPILER_CACHE_PATH: string, "BUN_RUNTIME_TRANSPILER_CACH
 new!(pub BUN_SSG_DISABLE_STATIC_ROUTE_VISITOR: boolean, "BUN_SSG_DISABLE_STATIC_ROUTE_VISITOR", { default: false });
 new!(pub BUN_TCC_OPTIONS: string, "BUN_TCC_OPTIONS", {});
 // Standard C compiler environment variable for include paths (colon-separated).
-// Where the C compilers look for headers first, e.g. on NixOS.
+// Where the C compiler looks for headers first, e.g. on NixOS.
 new!(pub C_INCLUDE_PATH: string, "C_INCLUDE_PATH", {});
 // Standard C compiler environment variable for library paths (colon-separated).
-// Used by bun:ffi's TinyCC integration for systems like NixOS.
+// Where the C compiler looks for libraries first, e.g. on NixOS.
 platform_specific_new!(pub LIBRARY_PATH: string, posix = "LIBRARY_PATH", windows = None, {});
 // Drain the event loop after a file's tests finish so node-style
 // `process.on('exit')` checks (e.g. common.mustCall) see completed async work.
@@ -198,6 +198,7 @@ platform_specific_new!(pub HOME: string, posix = "HOME", windows = "USERPROFILE"
 new!(pub HOSTALIASES: string, "HOSTALIASES", {});
 new!(pub HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET: string, "HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET", {});
 platform_specific_new!(pub INCLUDE: string, posix = None, windows = "INCLUDE", {});
+platform_specific_new!(pub LIB: string, posix = None, windows = "LIB", {});
 new!(pub IS_BUN_AUTO_UPDATE: boolean, "IS_BUN_AUTO_UPDATE", { default: false });
 new!(pub JENKINS_URL: string, "JENKINS_URL", {});
 new!(pub LOCALDOMAIN: string, "LOCALDOMAIN", {});

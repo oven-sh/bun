@@ -2,7 +2,7 @@ import { spawnSync } from "bun";
 import { cc, dlopen, type FFIFunction } from "bun:ffi";
 import { beforeAll, describe, expect, it } from "bun:test";
 import { existsSync } from "fs";
-import { bunEnv, bunExe, canBuildNodeAddons, isASAN, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, canBuildNodeAddons, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
 
 import source from "./napi-app/ffi_addon_1.c" with { type: "file" };
@@ -51,29 +51,12 @@ beforeAll(() => {
       throw new Error("build failed");
     }
   }
-  // TinyCC's setjmp/longjmp error handling conflicts with ASan.
-  // Skip cc() calls on ASan, and catch errors on Windows.
-  if (!isASAN) {
-    try {
-      cc1 = cc({
-        source,
-        symbols,
-        flags: `-I${nodeApiHeadersInclude}`,
-      }).symbols;
-      cc2 = cc({
-        source,
-        symbols,
-        flags: `-I${nodeApiHeadersInclude}`,
-      }).symbols;
-    } catch (e) {
-      // ignore compilation failure on Windows
-      if (!isWindows) throw e;
-    }
-  }
+  cc1 = cc({ source, symbols, flags: `-I${nodeApiHeadersInclude}` }).symbols;
+  cc2 = cc({ source, symbols, flags: `-I${nodeApiHeadersInclude}` }).symbols;
 });
 
 describe.skipIf(isFFIUnavailable)("cc() bundled N-API headers", () => {
-  it.todoIf(isWindows || isASAN)("resolves <node_api.h> without any -I flag", () => {
+  it("resolves <node_api.h> without any -I flag", () => {
     const { symbols } = cc({
       source: join(__dirname, "napi-app/bundled_napi_headers.c"),
       symbols: { passthrough: { args: ["napi_env", "napi_value"], returns: "napi_value" } },
@@ -82,7 +65,7 @@ describe.skipIf(isFFIUnavailable)("cc() bundled N-API headers", () => {
     expect(symbols.passthrough(undefined, marker)).toBe(marker);
   });
 
-  it.todoIf(isWindows || isASAN)("provides the Node 26 type surface and NAPI_MODULE_INIT()", () => {
+  it("provides the Node 26 type surface and NAPI_MODULE_INIT()", () => {
     const { symbols } = cc({
       source: join(__dirname, "napi-app/bundled_napi_headers_node26.c"),
       symbols: {
@@ -94,7 +77,7 @@ describe.skipIf(isFFIUnavailable)("cc() bundled N-API headers", () => {
     expect(symbols.use_node26_types(undefined)).toBe(10);
   });
 
-  it.todoIf(isWindows || isASAN)("compiles with NAPI_EXPERIMENTAL defined", () => {
+  it("compiles with NAPI_EXPERIMENTAL defined", () => {
     const { symbols } = cc({
       source: join(__dirname, "napi-app/bundled_napi_headers_experimental.c"),
       symbols: { passthrough: { args: ["napi_env", "napi_value"], returns: "napi_value" } },
@@ -155,9 +138,7 @@ describe.skipIf(isWindows || !systemCC)("in-tree N-API headers", () => {
 });
 
 describe.skipIf(isFFIUnavailable)("cc napi integration", () => {
-  // fails on windows as TCC can't link the napi_ functions
-  // TinyCC's setjmp/longjmp error handling conflicts with ASan.
-  it.todoIf(isWindows || isASAN)("has a different napi_env for each cc invocation", () => {
+  it("has a different napi_env for each cc invocation", () => {
     cc1.set_instance_data(undefined, 5);
     cc2.set_instance_data(undefined, 6);
     expect(cc1.get_instance_data()).toBe(5);

@@ -92,7 +92,7 @@ static u64 overlapping_moves(void) {
 struct declares { struct inner { int x; }; int y; };
 static u64 tag_without_member(void) { return sizeof(struct declares); }
 
-static const int count = 3, table[] = { 5, 7, count }; static const struct { char c; float f; unsigned long long u; } record = { -2, 1.5f, -1ull };
+static const int count = 3, table[] = { 5, 7, count }; static const struct { signed char c; float f; unsigned long long u; } record = { -2, 1.5f, -1ull };
 static int sized[count], derived = table[1] * count + record.c; static double half = record.f / count;
 extern const int later; static u64 constant_objects(void) { switch (derived) { case count: return 0; } return mix(mix(sizeof sized + derived, half * 4), record.u + later); } const int later = 9;
 

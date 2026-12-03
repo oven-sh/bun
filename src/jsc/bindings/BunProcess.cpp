@@ -307,7 +307,6 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         { "zig", BUN_VERSION_ZIG },
         // Not linked: src/zlib stands in for the one that Node.js has.
         { "zlib", ZLIB_VERSION },
-        { "tinycc", BUN_VERSION_TINYCC },
         { "lolhtml", BUN_VERSION_LOLHTML },
         // Not linked: src/dns/client is modeled on this version.
         { "ares", "1.34.9" },

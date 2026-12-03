@@ -76,26 +76,26 @@ mod platform {
 mod platform {
     use super::*;
     use crate::ffi::abi_type::ABIType;
-    use crate::ffi::c_process::{self, Alone, Arguments, arguments_for, before_exit, call};
+    use crate::ffi::c_process::{
+        self, Alone, Arguments, Engine, NapiModule, arguments_for, before_exit, symbol,
+    };
     use crate::ffi::ffi_body::{
         Bun__CreateJSCFFIFunction, throw_if_code_cannot_be_written, throw_if_compiler_is_disabled,
         throw_if_disabled,
     };
-    use bun_bundler::c::compiler::{Find, Process, compile, compiler_was_removed, message_of};
+    use bun_bundler::c::compiler::{Process, compile, compiler_was_removed, message_of};
     use bun_bundler::c::message;
     use bun_cc::image::is_image;
-    use bun_cc::{Diagnostic, Export, Interface, Signature, Source, Target, ValueType};
-    use bun_cc_runtime::{Backend, Image, Program, Purpose};
+    use bun_cc::{Diagnostic, Export, Interface, Options, Signature, Source, Target, ValueType};
+    use bun_cc_runtime::{Image, Program, Purpose};
     use bun_core::{EncodedSlice, Mutex};
     use bun_standalone_graph::is_bun_standalone_file_path;
-    use core::cell::{Cell, OnceCell};
+    use core::cell::OnceCell;
     use core::ffi::{CStr, c_int, c_void};
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    use std::sync::{Once, OnceLock};
+    use std::sync::{Arc, OnceLock};
 
     unsafe extern "C" {
-        fn Bun__C__optimize(input: *const c_void) -> *mut c_void;
-        safe fn Bun__C__hashOfDeclarations() -> u32;
         fn Bun__CreateJSCFFIFunctionWithNapiEnv(
             global: &JSGlobalObject,
             env: *mut c_void,
@@ -149,9 +149,6 @@ mod platform {
         }
     }
 
-    /// `napi_module`
-    type NapiModule = [usize; 9];
-
     struct Loaded {
         code: Code,
         /// By its constructors, once they have run.
@@ -160,61 +157,21 @@ mod platform {
         main_ran_after: AtomicU32,
     }
 
-    thread_local! {
-        static REGISTERED: Cell<Vec<NapiModule>> = const { Cell::new(Vec::new()) };
-    }
-
     impl Loaded {
         fn start(&self) -> &[NapiModule] {
-            self.registered.get_or_init(|| {
-                let interface = self.code.interface();
-                c_process::prepare_for(interface);
-                let outer = REGISTERED.take();
-                interface.constructors.iter().copied().for_each(call);
-                REGISTERED.replace(outer)
-            })
+            self.registered
+                .get_or_init(|| c_process::start(self.code.interface()))
         }
     }
 
     /// Like a shared library, a file is loaded once for all threads and stays: its code may have left pointers anywhere.
     static LOADED: Mutex<Vec<(Box<[u8]>, &'static Loaded)>> = Mutex::new(Vec::new());
 
-    extern "C" fn napi_module_register(module: Option<&NapiModule>) {
-        let mut registered = REGISTERED.take();
-        registered.push(module.copied().unwrap_or_default());
-        REGISTERED.set(registered);
-    }
-
-    fn symbol(name: &CStr, find: Find<'_>) -> *const c_void {
-        match name.to_bytes() {
-            b"napi_module_register" => napi_module_register as *const c_void,
-            _ => c_process::symbol(name, find),
-        }
-    }
-
-    unsafe extern "C" fn initialize_and_optimize(input: *const c_void) -> *mut c_void {
-        static INITIALIZED: Once = Once::new();
-        INITIALIZED.call_once(|| bun_jsc::initialize(Default::default()));
-        // SAFETY: passed on from the compiler.
-        unsafe { Bun__C__optimize(input) }
-    }
-
-    #[derive(Copy, Clone)]
-    enum Engine {
-        Runs,
-        StartsWhenNeeded,
-    }
-
     #[inline(never)]
     fn compile_to_run(source: Source<'_>, engine: Engine) -> Result<Program, Diagnostic> {
-        let optimize = match engine {
-            Engine::Runs => Bun__C__optimize,
-            Engine::StartsWhenNeeded => initialize_and_optimize,
-        };
-        // SAFETY: these are the two functions of `JSC::AOT::C`.
-        let backend = unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) };
-        let process = Process::new(symbol);
-        compile(process, Target::HOST, Purpose::Run(backend), source)
+        let purpose = Purpose::Run(c_process::backend(engine));
+        let options = Options::new(Target::HOST);
+        compile(Arc::new(Process::new(symbol)), options, purpose, &[source])
     }
 
     /// Text is left to the compiler, which reads it to where it is needed.
@@ -517,12 +474,12 @@ mod platform {
                 && loaded.main_ran_after.swap(reloads, Relaxed) != reloads
         });
         let main = main.map(|main| {
-            let name = match bun_core::util::argv().get(0) {
+            let program = match bun_core::util::argv().get(0) {
                 Some(executable) if !is_main => executable.as_bytes(),
                 _ => path,
             };
             let alone = (!uses_napi(&main.signature)).then(Alone::begin);
-            (main, arguments_for(&main.name, name, vm.argv), alone)
+            (main, arguments_for(main, program, vm.argv), alone)
         });
 
         let registered = loaded.start();
@@ -575,7 +532,7 @@ mod platform {
         if uses_napi(&main.signature) {
             return Ok(());
         }
-        let arguments = arguments_for(&main.name, path, arguments);
+        let arguments = arguments_for(main, path, arguments);
         let alone = Alone::begin();
         loaded.start();
         c_process::exit(call_main_alone(main, arguments, alone))

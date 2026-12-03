@@ -70,11 +70,9 @@ const ruleVars = {
   dep_cargo_cross: ["name", "manifestdir", "env", "args", "rust_target"],
   dep_check_defined: ["name", "symbols"],
   dep_check_undefined: ["name", "nm", "symbols"],
-  dep_codegen: ["name", "cwd", "tool", "args"],
   dep_fetch: ["name", "repo", "commit", "dest", "cache", "patches"],
   dep_fetch_prebuilt: ["name", "url", "dest", "identity", "sha256sums", "rm_paths"],
   dep_gen: ["name", "desc", "opts", "cmd"],
-  dep_host_cc: ["flags"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** ninja's `Rule::IsReservedBinding` (src/eval_env.cc; `early_output_prefix` is oven-sh/ninja's). */

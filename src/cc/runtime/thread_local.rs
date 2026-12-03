@@ -35,8 +35,16 @@ pub(crate) unsafe fn free(copies: *mut Copies) {
     }
 }
 
+#[repr(C)]
+pub(crate) struct Variable {
+    /// Zero until the first access.
+    number: AtomicUsize,
+    size: usize,
+}
+
 #[cold]
-unsafe fn first_access(initial: *const u8, number: &AtomicUsize, size: usize) -> *mut u8 {
+unsafe fn first_access(initial: *const u8, variable: &Variable) -> *mut u8 {
+    let &Variable { ref number, size } = variable;
     let _undisturbed = Undisturbed::begin();
     if number.load(SeqCst) == 0 {
         let _ = number.compare_exchange(0, NEXT_VARIABLE.fetch_add(1, SeqCst), SeqCst, SeqCst);
@@ -68,21 +76,17 @@ unsafe fn first_access(initial: *const u8, number: &AtomicUsize, size: usize) ->
     }
 }
 
-/// The copy that this thread has of a variable. `number` is zero until the first access.
-pub(crate) unsafe extern "C" fn thread_local(
-    initial: *const u8,
-    number: &AtomicUsize,
-    size: usize,
-) -> *mut u8 {
+/// The copy that this thread has of a variable.
+pub(crate) unsafe extern "C" fn thread_local(initial: *const u8, variable: &Variable) -> *mut u8 {
     let copies = copies();
     // SAFETY: made by `first_access`. Nothing has the number zero.
     unsafe {
         if !copies.is_null() {
-            let copy = (*copies).0[number.load(SeqCst)];
+            let copy = (*copies).0[variable.number.load(SeqCst)];
             if !copy.is_null() {
                 return copy;
             }
         }
-        first_access(initial, number, size)
+        first_access(initial, variable)
     }
 }

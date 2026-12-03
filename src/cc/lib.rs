@@ -10,6 +10,7 @@ mod arm64;
 mod builtin;
 mod decl;
 mod expr;
+mod flags;
 mod float;
 mod frame;
 pub mod image;
@@ -17,7 +18,9 @@ mod init;
 mod inline;
 mod ir;
 mod lex;
+mod library;
 mod link;
+mod object;
 mod pp;
 mod program;
 mod sroa;
@@ -33,8 +36,8 @@ mod x64;
 pub use ir::{FnIr, Node, Scope, Stmt, Var, hash_of_declarations};
 pub use link::{BYTES_OF_PROGRAM, EXECUTABLE, Link};
 pub use program::{
-    Compiler, Diagnostic, Export, Host, Interface, Machine, Memory, Options, Signature, Sink,
-    Source, ValueType,
+    Compiler, Diagnostic, Export, Host, Interface, Library, Machine, Memory, Options, Signature,
+    Sink, Source, ValueType,
 };
 pub use target::{Arch, Installed, System, Target};
 pub use tier::{Backend, Function, Interrupted};

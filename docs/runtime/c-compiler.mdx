@@ -78,7 +78,7 @@ int main(int argc, char **argv, napi_env env) {
 
 ### Libraries
 
-C code can call what the process has loaded, which includes the C library. `#pragma comment(lib, "name")` loads a shared library, on every platform. Bun looks for it next to the file that has the `#pragma`, or next to the output of `bun build`, and then where the system keeps its libraries.
+C code can call what the process has loaded, which includes the C library. `#pragma comment(lib, "name")` links with a library, shared or static, on every platform. Bun looks for it next to the file that has the `#pragma`, or next to the output of `bun build`, and then where the system keeps its libraries.
 
 ```c main.c
 #include <stdio.h>
@@ -89,6 +89,8 @@ int main(void) {
   puts(zlibVersion());
 }
 ```
+
+`bun build` copies what is used of a static library into its output. On macOS, a framework is loaded when one of its headers is included.
 
 ### Windows
 
@@ -144,7 +146,7 @@ bun hello.ts
 What is the answer to the universe? 42
 ```
 
-`cc` uses [TinyCC](https://bellard.org/tcc/) to compile the C code, then links it with the JavaScript runtime, converting types in-place.
+`cc` compiles the C code with the same compiler as `import`, then links it with the JavaScript runtime, converting types in-place.
 
 ### Primitive types
 
@@ -232,7 +234,7 @@ napi_value hello(napi_env env) {
 
 #### `library: string | string[]`
 
-Use `library` to specify the libraries to link with the C code.
+Use `library` to specify the libraries to link with the C code, shared or static.
 
 ```ts
 type Library = string | string[];
@@ -258,10 +260,10 @@ type Symbols = {
 
 #### `source`
 
-`source` is the path to the C code to compile and link with the JavaScript runtime.
+`source` is the path to the C code to compile and link with the JavaScript runtime. An array names several files, among which may be object files (`.o`, `.obj`) and static libraries (`.a`, `.lib`).
 
 ```ts
-type Source = string | URL | BunFile;
+type Source = string | URL | BunFile | (string | URL | BunFile)[];
 
 cc({
   source: "hello.c",
@@ -276,17 +278,26 @@ cc({
 
 #### `flags: string | string[]`
 
-`flags` is an optional string or array of strings passed to the TinyCC compiler.
+`flags` is an optional string or array of strings passed to the compiler.
 
 ```ts
 type Flags = string | string[];
 ```
 
-These are flags like `-I` for include directories and `-D` for preprocessor definitions.
+| Flags                                                                   |                                      |
+| ----------------------------------------------------------------------- | ------------------------------------ |
+| `-I`, `-isystem`, `-iquote`, `-idirafter`, `-nostdinc`, `--sysroot`     | Where to look for headers            |
+| `-D`, `-U`, `-include`, `-pthread`                                      | What to define ahead of the source   |
+| `-L`, `-l`, `-static`, `-F`, `-framework`                               | What to link with                    |
+| `-std=`, `-ansi`, `-funsigned-char`, `-fsigned-char`, `-fms-extensions` | The dialect                          |
+| `-fshort-enums`, `-fshort-wchar`, `-fpack-struct`, `-mms-bitfields`     | The layout of types                  |
+| `-fcommon`, `-fgnu89-inline`, `-fno-builtin`                            | What definitions and calls stand for |
+
+Other `-f`, `-W`, `-O`, `-g` and `-m` flags are accepted and ignored.
 
 #### `define: Record<string, string>`
 
-`define` is an optional object of preprocessor definitions passed to the TinyCC compiler.
+`define` is an optional object of preprocessor definitions passed to the compiler.
 
 ```ts
 type Defines = Record<string, string>;

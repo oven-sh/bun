@@ -516,7 +516,7 @@ impl Tu {
             }
         }
     }
-    fn has_flexible_member(&self, ty: Ty) -> bool {
+    pub(crate) fn has_flexible_member(&self, ty: Ty) -> bool {
         let t = self.t(ty);
         t.kind == KSTRUCT && t.n != 0 && self.t(self.members[t.first + t.n - 1].ty).size < 0
     }
@@ -526,13 +526,10 @@ impl Tu {
         let t = *self.t(ty);
         let open = t.size < 0 || self.has_flexible_member(ty);
         let l = &mut self.g.link;
-        if open || l.syms[g].fl & G_DEFINED == 0 || (l.syms[g].size as i64) < t.size {
-            l.place(
-                g,
-                if open { 0 } else { t.size as u64 },
-                align as u64,
-                self.init_depth,
-            );
+        if open && l.syms[g].fl & G_DEFINED == 0 {
+            l.place(g, 0, align as u64, self.init_depth);
+        } else if open || !l.place_unless_placed(g, t.size as u64, align as u64, self.init_depth) {
+            return self.err(DOES_NOT_FIT);
         }
         let at = (l.syms[g].addr - l.base) as u32;
         l.back(at, l.syms[g].size);

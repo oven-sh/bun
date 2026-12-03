@@ -1748,7 +1748,6 @@ dependencies = [
  "bun_standalone_graph",
  "bun_sys",
  "bun_sys_jsc",
- "bun_tcc_sys",
  "bun_test_schedule",
  "bun_text_diff",
  "bun_threading",
@@ -2136,18 +2135,6 @@ dependencies = [
  "bun_highway",
  "bun_zlib",
  "itoa",
- "thiserror",
-]
-
-[[package]]
-name = "bun_tcc_sys"
-version = "0.0.0"
-dependencies = [
- "bun_alloc",
- "bun_core",
- "bun_opaque",
- "bun_ptr",
- "strum",
  "thiserror",
 ]
 

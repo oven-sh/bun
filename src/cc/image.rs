@@ -4,7 +4,7 @@ use crate::program::{Diagnostic, Export, Host, Interface, Memory, Signature, Val
 use crate::target::Target;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 struct Writer(Vec<u8>);
 
@@ -191,7 +191,7 @@ fn fill(
     let mut missing = String::new();
     for _ in 0..from.word()? {
         let library = from.bytes()?;
-        if !host.link_with(library, directory) {
+        if !host.link_with(library, &[directory]) {
             missing += &could_not_load(library);
         }
     }

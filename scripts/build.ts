@@ -4,7 +4,7 @@
  *   bun scripts/build.ts --profile=debug
  *   bun scripts/build.ts --profile=release
  *   bun scripts/build.ts --asan=off test foo.test.ts    # override + build + run
- *   bun scripts/build.ts --target tinycc                # build one dep
+ *   bun scripts/build.ts --target lsquic                # build one dep
  *   bun scripts/build.ts --configure-only               # emit ninja, don't run
  *   bun scripts/build.ts -- --target=browser x.ts       # `--` → rest to runtime
  *
@@ -449,7 +449,6 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   canary: "boolean",
   staticSqlite: "boolean",
   staticLibatomic: "boolean",
-  tinycc: "boolean",
   valgrind: "boolean",
   fuzzilli: "boolean",
   fuzzilliCompilerOnly: "boolean",

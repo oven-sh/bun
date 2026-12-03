@@ -1,6 +1,6 @@
 use crate::ir::{F64, FnIr, I8, I32, Ir};
 use crate::lex::{Text, tidy};
-use crate::link::{BYTES_OF_PROGRAM, G_FUNC, Link};
+use crate::link::{BYTES_OF_PROGRAM, G_FUNC, G_OF_OBJECT, Link, hash};
 use crate::pp::{File, OWN_HEADERS};
 use crate::target::{Arch, Target};
 use crate::tier::{Backend, Interrupted};
@@ -52,10 +52,11 @@ pub trait Host: Send {
     /// False if there is no such file.
     fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool;
     fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool;
+    fn names_in(&self, directory: &[u8]) -> Vec<Vec<u8>>;
     /// The address, or zero.
     fn symbol(&self, name: &[u8]) -> u64;
-    /// From now on `symbol` looks there first. False if there is no such library, be it in `directory` or where the system has them.
-    fn link_with(&self, library: &[u8], directory: &[u8]) -> bool;
+    /// From now on `symbol` looks there first. False if there is no such library, be it in `directories` or where the system has them.
+    fn link_with(&self, library: &[u8], directories: &[&[u8]]) -> bool;
 }
 
 /// `BYTES_OF_PROGRAM` bytes in which the program runs. They are zero at first.
@@ -131,15 +132,40 @@ const MOST_BYTES_COMPILED_AT_ONCE: u64 = 1 << 20;
 pub struct Options {
     pub target: Target,
     pub include_dirs: Vec<Vec<u8>>,
+    pub(crate) first_system_include_dirs: Vec<Vec<u8>>,
     /// Searched after the compiler's own headers.
     pub system_include_dirs: Vec<Vec<u8>>,
-    /// Read ahead of every file: what `-D` and `-U` stand for.
-    pub prelude: Vec<u8>,
-    pub gnu89_inline: bool,
-    pub no_builtin: bool,
-    pub no_math_errno: bool,
+    pub(crate) last_include_dirs: Vec<Vec<u8>>,
+    pub(crate) framework_dirs: Vec<Vec<u8>>,
+    pub system_framework_dirs: Vec<Vec<u8>>,
+    pub library_dirs: Vec<Vec<u8>>,
+    pub system_library_dirs: Vec<Vec<u8>>,
+    pub libraries: Vec<Library>,
+    /// Read ahead of every file: what `-D`, `-U` and `-include` stand for.
+    pub(crate) prelude: Vec<u8>,
+    pub(crate) char_is_unsigned: Option<bool>,
+    pub(crate) common: bool,
+    pub(crate) gnu89_inline: bool,
+    pub(crate) ms_bitfields: bool,
+    pub(crate) ms_extensions: bool,
+    pub(crate) no_builtin: bool,
+    pub(crate) no_math_errno: bool,
+    pub(crate) no_system_headers: bool,
+    pub(crate) pack: u8,
+    pub(crate) prefers_archives: bool,
+    pub(crate) short_enums: bool,
+    pub(crate) short_wchar: bool,
+    /// In place of the system's root, or of the SDK of macOS.
+    pub sysroot: Option<Vec<u8>>,
+    /// For `address_of`. The caller is told of every error, so nothing is left for later.
+    pub asked_for: Vec<Vec<u8>>,
     /// Where the counter of every function starts, whatever its size.
     pub optimizes_after: Option<u32>,
+}
+
+pub struct Library {
+    pub name: Vec<u8>,
+    pub is_required: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -211,6 +237,7 @@ pub(crate) struct Global {
     pub(crate) file_index: Vec<(u32, u32, Vec<u8>)>,
     pub(crate) include_dirs: Vec<Vec<u8>>,
     pub(crate) first_system_dir: i32,
+    pub(crate) framework_dirs: Vec<Vec<u8>>,
     /// All but the one that is being read.
     pub(crate) tus: Vec<Option<Box<Tu>>>,
     pub(crate) link: Link,
@@ -361,29 +388,57 @@ impl Compiler {
         if o.target.follows_microsoft() {
             own.push([OWN_HEADERS, b"windows/"].concat());
         }
-        for dir in o
-            .include_dirs
-            .iter()
-            .chain(&own)
-            .chain(&o.system_include_dirs)
-        {
-            g.include_dirs
-                .push([&dir[..], if dir.ends_with(b"/") { &b""[..] } else { b"/" }].concat());
-        }
+        let of_system = |dirs| if o.no_system_headers { &[][..] } else { dirs };
+        let with_slashes = |lists: &[&[Vec<u8>]]| -> Vec<Vec<u8>> {
+            let slash = |dir: &[u8]| if dir.ends_with(b"/") { &b""[..] } else { b"/" };
+            let dirs = lists.iter().copied().flatten();
+            dirs.map(|dir| [dir, slash(dir)].concat()).collect()
+        };
+        g.include_dirs = with_slashes(&[
+            &o.include_dirs,
+            &o.first_system_include_dirs,
+            &own,
+            of_system(&o.system_include_dirs),
+            &o.last_include_dirs,
+        ]);
+        g.framework_dirs = with_slashes(&[&o.framework_dirs, of_system(&o.system_framework_dirs)]);
+        let search = &mut g.link.search;
+        search.first.clone_from(&o.library_dirs);
+        search.of_frameworks.clone_from(&o.framework_dirs);
+        search.of_system.clone_from(&o.system_library_dirs);
+        search.prefers_archives = o.prefers_archives;
         if o.target.arch == Arch::X64 {
             g.generators.x64.place_constants(&mut g.link);
         }
 
         let mut files = Vec::with_capacity(sources.len());
-        for &source in sources {
-            let before = g.bytes_read;
-            let file = g.open_source(source);
-            let file = file.ok_or_else(|| format!("could not read \"{}\"", lossy(source.path)))?;
+        for &(mut source) in sources {
+            let text;
+            let (path, before) = (source.path, g.bytes_read);
+            let could_not_read = || format!("could not read \"{}\"", lossy(path));
+            if path.ends_with(b".s") || path.ends_with(b".S") {
+                return Err(format!("unsupported: assembly in \"{}\"", lossy(path)).into());
+            } else if !path.ends_with(b".c") {
+                let bytes = source.contents.map(<[u8]>::to_vec);
+                let bytes = bytes.or_else(|| g.link.read_file(path));
+                match g.link.add_file(path, bytes.ok_or_else(could_not_read)?) {
+                    Ok(()) => continue,
+                    Err(bytes) => text = bytes,
+                }
+                source.contents = Some(&text);
+            }
+            let file = g.open_source(source).ok_or_else(could_not_read)?;
             g.open_parts_of(file);
+            g.link.objects.units_ahead += 1;
             files.push((file, (g.bytes_read - before) as u32));
         }
+        for Library { name, is_required } in &g.options.libraries {
+            if !g.link.link_with(name, None) && *is_required {
+                return Err(format!("could not load the library \"{}\"", lossy(name)).into());
+            }
+        }
         if let Some((context, first_call, counter_ran_out)) = ways {
-            g.lazy = g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE;
+            g.lazy = g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE && g.options.asked_for.is_empty();
             g.tuning.counts = g.backend.is_some();
             g.tuning.optimizes_after = g.options.optimizes_after;
             if g.lazy || g.tuning.counts {
@@ -434,6 +489,16 @@ impl Compiler {
         self.tu.report(result)
     }
 
+    /// Of what the program defines.
+    pub fn address_of(&mut self, name: &[u8]) -> Option<usize> {
+        let l = &mut self.tu.g.link;
+        let g = l.global(name, false);
+        let is_object = l.syms[l.aliased(g)].fl & (G_FUNC | G_OF_OBJECT) != G_FUNC;
+        let mut exports = self.tu.g.exported.all().iter();
+        (l.defines(g) && (is_object || exports.any(|it| it[0] == g)))
+            .then(|| l.final_address(g) as usize)
+    }
+
     pub fn take_interface(&mut self) -> Interface {
         core::mem::take(&mut self.interface)
     }
@@ -444,12 +509,19 @@ impl Compiler {
         files
             .filter(|file| !file.path.starts_with(OWN_HEADERS))
             .map(|file| file.path.clone())
+            .chain(self.tu.g.link.objects.files.iter().map(|it| it.0.clone()))
             .collect()
     }
 
     /// Whether the files are the same, and the same are missing.
     pub fn has_been_made_of(&self, source: Source<'_>) -> bool {
         let (g, mut now) = (&self.tu.g, Vec::new());
+        let is_same = |(path, known): &(Vec<u8>, u32)| {
+            (g.link.read_file(path)).is_some_and(|bytes| hash(&bytes) == *known)
+        };
+        if !g.link.objects.files.iter().all(is_same) {
+            return false;
+        }
         g.file_index
             .iter()
             .filter(|known| !known.2.starts_with(OWN_HEADERS))
@@ -478,8 +550,46 @@ impl Tu {
     fn report<T>(&mut self, result: Res<T>) -> Result<T, Diagnostic> {
         result.map_err(|Failed| core::mem::take(&mut self.g.error))
     }
+    fn choose_among_weak_definitions(&mut self) {
+        for it in core::mem::take(&mut self.g.link.provisional) {
+            if self.g.link.defines(it.of) {
+                continue;
+            }
+            self.g.link.alias(it.of, it.stand_in);
+            if self.g.link.syms[it.of].fl & G_FUNC != 0 {
+                let ty = self.unit(it.tu).syms[it.sym].ty;
+                self.g.exported.push([it.of, it.tu, ty]);
+            }
+        }
+    }
     fn link_program(&mut self) -> Res<Interface> {
+        self.g.link.add_given_objects();
+        self.g.link.place_common();
+        self.choose_among_weak_definitions();
+        let asked_for: Vec<u32> = (self.g.options.asked_for.iter())
+            .map(|name| self.g.link.global(name, false))
+            .collect();
+        for &g in &asked_for {
+            self.g.link.define_ahead_of_host(g);
+        }
+        let is_complete = !self.g.lazy || self.g.link.objects.may_add_constructors();
+        if is_complete {
+            let l = &mut self.g.link;
+            let listed = [&l.ctors, &l.dtors].into_iter().flatten().map(|it| it.1);
+            let exported = self.g.exported.all().iter().map(|it| it[0]);
+            let mut roots: Vec<u32> = listed.chain(exported).chain(asked_for).collect();
+            roots.retain(|&f| l.defines(f));
+            for f in roots {
+                l.want(f);
+                if l.indirect {
+                    l.final_address(f);
+                }
+            }
+            self.compile_what_is_used()?;
+            self.finish_linking()?;
+        }
         let l = &mut self.g.link;
+        l.register_frames_of_objects();
         let lists = [&l.ctors, &l.dtors, &l.callbacks_for_threads].map(|noted| {
             let mut noted = noted.clone();
             noted.sort_by_key(|&(priority, _)| priority);
@@ -487,7 +597,7 @@ impl Tu {
             functions.filter(|&f| l.defines(f)).collect::<Vec<_>>()
         });
         lists.iter().flatten().for_each(|&f| l.want(f));
-        if !self.g.lazy {
+        if is_complete {
             self.compile_what_is_used()?;
         }
         self.finish_linking()?;

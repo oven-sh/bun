@@ -38,7 +38,7 @@ export function formatElapsed(ms: number): string {
 
 /**
  * Hash a name to a stable 256-color. Same name → same color across runs,
- * so `[tinycc]` in stream output and `tinycc` in the done line match.
+ * so `[lsquic]` in stream output and `lsquic` in the done line match.
  * zig overridden to brand orange.
  *
  * `color` defaults to this module's stderr-TTY check. stream.ts passes

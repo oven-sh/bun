@@ -296,11 +296,8 @@ bun_opaque::opaque_handle! {
     pub struct NapiHandleScope;
 }
 
-// `crate::ffi::ffi_body` re-declares `NapiHandleScope__{open,close}` locally
-// with `*mut c_void` (it only needs the symbol address for TCC injection and
-// cannot name the private `NapiHandleScope` type). Both declarations are
-// ABI-identical thin pointers; suppress the duplicate-signature lint here as
-// well since which side it fires on depends on module traversal order.
+// `crate::ffi::cc` re-declares `NapiHandleScope__{open,close}` to take their
+// addresses. Which side the lint fires on depends on module traversal order.
 #[allow(clashing_extern_declarations)]
 unsafe extern "C" {
     pub(super) fn NapiHandleScope__open(env: *mut NapiEnv, escapable: bool)

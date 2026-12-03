@@ -65,14 +65,22 @@ pub(crate) struct File {
     pub(crate) guard: u32, // where the name of the guard is
     pub(crate) lines: Vec<u32>,
 }
+pub(crate) fn directory_of(path: &[u8]) -> &[u8] {
+    let behind = |c| bun_highway::last_index_of_char(path, c).map_or(0, |i| i + 1);
+    let other = if cfg!(windows) { b'\\' } else { b'/' };
+    &path[..behind(b'/').max(behind(other))]
+}
 impl File {
     pub(crate) fn text<'a>(&self, all: &'a [u8]) -> &'a [u8] {
         &all[self.start as usize..][..self.len as usize]
     }
     fn dir(&self) -> &[u8] {
-        let behind = |c| bun_highway::last_index_of_char(&self.path, c).map_or(0, |i| i + 1);
-        let other = if cfg!(windows) { b'\\' } else { b'/' };
-        &self.path[..behind(b'/').max(behind(other))]
+        directory_of(&self.path)
+    }
+    /// The path of the outermost one in which it lies.
+    fn framework(&self) -> Option<&[u8]> {
+        let at = bun_highway::memmem(&self.path, b".framework/")?;
+        Some(&self.path[..at + b".framework".len()])
     }
 }
 
@@ -93,7 +101,7 @@ specials! {
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($dir:literal: $($name:literal),*;)*) => { static OWN: &[(&[u8], &[u8])] = &[$($(($name.as_bytes(), include_bytes!(concat!($dir, $name)))),*),*]; } }
 own! {
-    "include/": "AvailabilityInternalLegacy.h", "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h",
+    "include/": "AvailabilityInternalLegacy.h", "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
         "windows/crtdefs.h", "windows/excpt.h", "windows/intrin.h", "windows/setjmp.h", "windows/vadefs.h", "windows/vcruntime.h", "windows/vcruntime_new_debug.h", "windows/vcruntime_startup.h", "windows/vcruntime_string.h";
     "../runtime/napi/": "js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h";
 }
@@ -1026,19 +1034,43 @@ impl Tu {
         }
         let mut path = Vec::with_capacity(128);
         if quoted && !next {
-            path.extend_from_slice(g.files[self.file as usize].dir());
+            // What a flag includes is looked for in the working directory.
+            if self.p >= g.files[self.file as usize].start as usize {
+                path.extend_from_slice(g.files[self.file as usize].dir());
+            }
             path.extend_from_slice(name);
             if let Some(f) = g.open_file(&path) {
                 return Some((f, -1));
             }
         }
         let first = if next { self.dir + 1 } else { 0 };
-        (first..g.include_dirs.len() as i32).find_map(|i| {
+        let behind_all = g.include_dirs.len() as i32;
+        let found = (first..behind_all).find_map(|i| {
             path.clear();
             path.extend_from_slice(&g.include_dirs[i as usize]);
             path.extend_from_slice(name);
             g.open_file(&path).map(|f| (f, i))
-        })
+        });
+        if found.is_some() || first > behind_all {
+            return found;
+        }
+        Some((self.find_in_frameworks(name)?, behind_all))
+    }
+    /// `<A/b.h>` is `A.framework/Headers/b.h`. A framework may have others inside.
+    #[cold]
+    fn find_in_frameworks(&mut self, name: &[u8]) -> Option<u32> {
+        let g = &mut self.g;
+        let (framework, header) = name.split_at(bun_highway::index_of_char(name, b'/')?);
+        let rest = [framework, b".framework/Headers", header].concat();
+        let mut includers = self.frames.all().iter().rev().map(|it| it.file);
+        let inside = |g: &mut Global, file: u32| {
+            let outermost = g.files[file as usize].framework()?;
+            g.open_file(&[outermost, b"/Frameworks/", &rest].concat())
+        };
+        (0..g.framework_dirs.len())
+            .find_map(|i| g.open_file(&[&g.framework_dirs[i][..], &rest].concat()))
+            .or_else(|| inside(g, self.file))
+            .or_else(|| includers.find_map(|file| inside(g, file)))
     }
     fn header_name(&mut self) -> Res<(Vec<u8>, bool)> {
         if self.ctxs.is_empty() {
@@ -1164,6 +1196,13 @@ impl Tu {
             .any(|&it| self.g.is_same_file(it, f))
         {
             return Ok(());
+        }
+        let g = &mut self.g;
+        if dir as usize == g.include_dirs.len()
+            && let Some(framework) = g.files[f as usize].framework()
+        {
+            let start = bun_highway::last_index_of_char(framework, b'/').map_or(0, |i| i + 1);
+            g.link.link_with(&framework[start..], None);
         }
         self.check_sizes()?;
         self.includes += 1;
@@ -1403,7 +1442,7 @@ impl Tu {
                 S_PACK => {
                     self.lex_d();
                     let mut t = self.lex_d();
-                    let (mut n, mut set) = (0, true);
+                    let (mut n, mut set) = (self.g.options.pack, true);
                     while t.k() != RP && t.k() != EOL {
                         if t.k() == NUM {
                             n = self.parse_int(t.v()).0 as u8;
@@ -1423,7 +1462,7 @@ impl Tu {
                             self.pack = if !self.packs.is_empty() {
                                 self.packs.pop()
                             } else {
-                                0
+                                self.g.options.pack
                             };
                             set = false;
                         }
@@ -1437,8 +1476,8 @@ impl Tu {
                     let [_, kind, _] = [(); 3].map(|()| self.lex_d());
                     if kind.k() == IDENT && self.name(kind.v()) == b"lib" {
                         let name = self.strings_of_pragma(is_directive)?;
-                        let dir = self.g.files[self.file as usize].dir();
-                        self.g.link.link_with(name, dir);
+                        let (g, file) = (&mut self.g, self.file as usize);
+                        g.link.link_with(&name, Some(g.files[file].dir()));
                     }
                 }
                 S_DATA_SEG | S_CONST_SEG => {
@@ -1746,7 +1785,8 @@ impl Tu {
         }
         p += 1;
         let (mut v, mut n) = (0i32, 0);
-        let are_unsigned = self.g.options.target.characters_are_unsigned();
+        let char_is_unsigned = self.g.options.char_is_unsigned();
+        let wchar_is_unsigned = self.g.options.target.characters_are_unsigned();
         while s[p] != b'\'' {
             if s[p] == b'\n' || s[p] == 0 {
                 return self.err("unterminated character constant");
@@ -1761,9 +1801,9 @@ impl Tu {
             }
         }
         Ok((
-            if pfx == 0 && n == 1 && !are_unsigned {
+            if pfx == 0 && n == 1 && !char_is_unsigned {
                 v as i8 as i64
-            } else if pfx == b'U' || (pfx == b'L' && are_unsigned) {
+            } else if pfx == b'U' || (pfx == b'L' && wchar_is_unsigned) {
                 v as u32 as i64
             } else {
                 v as i64

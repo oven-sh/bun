@@ -30,10 +30,8 @@ struct Rules {
     bytes_below_stack_pointer: i32,
     /// What a call takes on the stack at the least.
     bytes_of_home: u32,
-    /// The stack only grows by a page at a time.
-    probes_stack: bool,
-    describes_frames: bool,
-    returns_pair_in_vector: bool,
+    /// The stack only grows by a page at a time, frames are described, and 16 bytes come back in a vector.
+    is_windows: bool,
 }
 static SYSTEM_V: Rules = Rules {
     arguments: &[RDI, RSI, RDX, RCX, 8, 9],
@@ -48,9 +46,7 @@ static SYSTEM_V: Rules = Rules {
     },
     bytes_below_stack_pointer: 128,
     bytes_of_home: 0,
-    probes_stack: false,
-    describes_frames: false,
-    returns_pair_in_vector: false,
+    is_windows: false,
 };
 static WINDOWS: Rules = Rules {
     arguments: &[RCX, RDX, 8, 9],
@@ -65,9 +61,7 @@ static WINDOWS: Rules = Rules {
     },
     bytes_below_stack_pointer: 0,
     bytes_of_home: BYTES_OF_HOME_ON_WINDOWS,
-    probes_stack: true,
-    describes_frames: true,
-    returns_pair_in_vector: true,
+    is_windows: true,
 };
 impl Rules {
     #[inline(always)]
@@ -269,6 +263,14 @@ pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     let at = l.bump(area, 8, 8);
     let jump = 0x25ff | (slot.wrapping_sub(at + 6) as u64) << 16;
     l.write(at, &jump.to_le_bytes());
+    at
+}
+/// `lea rdi, argument; jmp [slot]`
+pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -> u32 {
+    let at = l.bump(CODE, 8, 8);
+    l.write(at, &[0x90, 0x48, 0x8d, 0x3d]);
+    l.write(at + 4, &argument.wrapping_sub(at + 8).to_le_bytes());
+    write_jump_through(l, CODE, slot);
     at
 }
 /// `movabs r11, context; jmp [rip]`
@@ -2033,7 +2035,7 @@ impl<'a> Gen<'a> {
                 let r = self.own(d.a, NONE);
                 self.alu(0, I64, reg(r), imm(15));
                 self.alu(4, I64, reg(r), imm(-16));
-                if self.rules.probes_stack {
+                if self.rules.is_windows {
                     self.mov(I64, R11, RSP);
                     self.alu(5, I64, reg(R11), reg(r));
                     self.lower_stack_pointer_to_r11();
@@ -2470,7 +2472,7 @@ impl<'a> Gen<'a> {
         if d.x & CALL_NORETURN != 0 {
             self.live = false;
         }
-        if self.rules.returns_pair_in_vector && d.x & CALL_MULTI != 0 && self.x(d.b + 3) & 15 == 5 {
+        if self.rules.is_windows && d.x & CALL_MULTI != 0 && self.x(d.b + 3) & 15 == 5 {
             // movq rax, xmm0; pextrq rdx, xmm0, 1
             self.bytes(0xc0_7e0f_4866, 5);
             self.bytes(0x01_c216_3a0f_4866, 7);
@@ -2639,7 +2641,7 @@ impl<'a> Gen<'a> {
             self.bytes_saved() as u8,
         );
         let (labels, alias) = (&self.labels, self.alias);
-        let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, |l| {
+        let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, &|l| {
             labels[resolve(alias, l)] & !PLACED
         });
         let flags = if handler.is_empty() { 0 } else { HAS_HANDLER };
@@ -2786,7 +2788,7 @@ impl<'a> Gen<'a> {
                 .store(self.counter, self.tuning.start_of_counter(f));
         }
         let mut framed = self.scopes[f.scope0].calls != 0
-            || (self.rules.describes_frames && (self.saved != 0 || f.flags & FN_ENTRY_POINT != 0))
+            || (self.rules.is_windows && (self.saved != 0 || f.flags & FN_ENTRY_POINT != 0))
             || self.saved_fprs != 0
             || f.flags & (FN_VARARG | FN_ALLOCA | FN_FRAME) != 0
             || (self.counter != 0 && f.flags & (FN_LOOPS | FN_LABELADDR) != 0);
@@ -2979,7 +2981,7 @@ impl<'a> Gen<'a> {
                             ty => self.into(self.low(s.a), if ty <= I64 { RAX } else { XMM0 }),
                         }
                     }
-                    if s.op == S_RET2 && self.rules.returns_pair_in_vector {
+                    if s.op == S_RET2 && self.rules.is_windows {
                         // movq xmm0, rax; pinsrq xmm0, rdx, 1
                         self.bytes(0xc0_6e0f_4866, 5);
                         self.bytes(0x01_c222_3a0f_4866, 7);
@@ -3042,7 +3044,7 @@ impl<'a> Gen<'a> {
             self.place(self.exit);
             self.epilogue();
         }
-        let is_described = self.rules.describes_frames && self.fp == RBP;
+        let is_described = self.rules.is_windows && self.fp == RBP;
         if is_described {
             // Where a call that does not return would return to.
             self.b(0xcc);
@@ -3050,7 +3052,7 @@ impl<'a> Gen<'a> {
         if frame != 0 {
             let size = ((self.spill_max + self.out + 15) & !15) - taken;
             self.set_word(frame, size as u32);
-            if self.rules.probes_stack && size >= PAGE {
+            if self.rules.is_windows && size >= PAGE {
                 // `nop; nop; jmp` takes the place of the subtraction.
                 self.set_word(frame - 3, 0xe9_9090);
                 self.set_word(frame, self.here() - (frame + 4));

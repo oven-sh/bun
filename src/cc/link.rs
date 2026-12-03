@@ -2,7 +2,7 @@ use crate::program::{Failed, Host, Memory, Res, Sink};
 use crate::target::{Arch, Target};
 use crate::unit::Tu;
 use crate::util::*;
-use crate::{arm64, x64};
+use crate::{arm64, library, object, x64};
 
 pub(crate) const G_DEFINED: u16 = 1;
 pub(crate) const G_INIT: u16 = 2;
@@ -16,6 +16,10 @@ pub(crate) const G_IMPORT: u16 = 128;
 pub(crate) const G_OPTIMIZED: u16 = 256;
 /// Holds addresses of labels.
 pub(crate) const G_LABELS: u16 = 512;
+pub(crate) const G_PROVISIONAL: u16 = 1024;
+pub(crate) const G_OF_OBJECT: u16 = 2048;
+/// To a definition in another object file.
+pub(crate) const G_YIELDS: u16 = 4096;
 
 #[derive(Copy, Clone)]
 pub(crate) struct GSym {
@@ -49,6 +53,8 @@ pub const EXECUTABLE: [core::ops::Range<usize>; 2] = [
     AREAS[STUBS] as usize..AREAS[STUBS + 1] as usize,
     AREAS[CODE] as usize..BYTES_OF_PROGRAM,
 ];
+pub(crate) const DOES_NOT_FIT: &str =
+    "an earlier definition is smaller or less aligned, which takes -fcommon";
 const NO_MEMORY: &str = "there is not enough memory for the program";
 /// Of a program that is not going to run where it is compiled. No symbol of the host lies near.
 const BASE_OF_IMAGE: u64 = 1 << 62;
@@ -113,10 +119,13 @@ impl Host for NoHost {
     fn is_same_file(&self, _: &[u8], _: &[u8]) -> bool {
         false
     }
+    fn names_in(&self, _: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
     fn symbol(&self, _: &[u8]) -> u64 {
         0
     }
-    fn link_with(&self, _: &[u8], _: &[u8]) -> bool {
+    fn link_with(&self, _: &[u8], _: &[&[u8]]) -> bool {
         false
     }
 }
@@ -127,6 +136,15 @@ impl Default for Box<dyn Host> {
 }
 
 pub(crate) type Noted = [u32; 3];
+
+/// A weak definition, which counts if there is no other.
+#[derive(Copy, Clone)]
+pub(crate) struct Provisional {
+    pub(crate) of: u32,
+    pub(crate) stand_in: u32,
+    pub(crate) tu: u32,
+    pub(crate) sym: u32,
+}
 
 #[derive(Default)]
 pub struct Link {
@@ -150,6 +168,10 @@ pub struct Link {
     pub(crate) wanted: UVec<u32>,
     pub(crate) stubbed: UVec<u32>,
     thread_locals: Vec<[u32; 2]>,
+    thread_locals_with_size: usize,
+    pub(crate) provisional: Vec<Provisional>,
+    /// With the size and the alignment.
+    pub(crate) common: Vec<(u32, u64, u32)>,
     /// The hash, the place and the size.
     strings: UVec<[u32; 3]>,
     table_of_strings: UVec<u32>,
@@ -163,8 +185,10 @@ pub struct Link {
     pub(crate) functions: Vec<u32>,
     /// To that of functions with `__try`, and to that of the entry point.
     ways_to_handlers: [u32; 2],
-    /// As the program names them.
+    /// The shared ones, as the program names them.
     pub(crate) libraries: Vec<Vec<u8>>,
+    pub(crate) objects: object::State,
+    pub(crate) search: library::Search,
     missing_libraries: String,
     pub(crate) strbuf: Vec<u8>,
     spare: Vec<u8>,
@@ -357,7 +381,7 @@ impl Link {
         &mut self,
         tries: &[[u32; 4]],
         is_entry_point: bool,
-        place_of: impl Fn(u32) -> u32,
+        place_of: &dyn Fn(u32) -> u32,
     ) -> Vec<u8> {
         if tries.is_empty() && !is_entry_point {
             return Vec::new();
@@ -376,15 +400,21 @@ impl Link {
             .flat_map(u32::to_le_bytes)
             .collect()
     }
-    /// What cannot be loaded may not be needed.
-    pub(crate) fn link_with(&mut self, library: Vec<u8>, directory: &[u8]) {
-        if self.libraries.contains(&library) {
-            return;
+    pub(crate) fn runs_here(&self) -> bool {
+        self.memory.is_some()
+    }
+    pub(crate) fn read_file(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.host.read_file(path, Sink(&mut bytes)).then_some(bytes)
+    }
+    /// False if it cannot be loaded. It may not be needed.
+    pub(crate) fn link_with_shared(&mut self, library: &[u8], directories: &[&[u8]]) -> bool {
+        self.libraries.push(library.to_vec());
+        let is_missing = self.runs_here() && !self.host.link_with(library, directories);
+        if is_missing {
+            self.missing_libraries += &could_not_load(library);
         }
-        if self.memory.is_some() && !self.host.link_with(&library, directory) {
-            self.missing_libraries += &could_not_load(&library);
-        }
-        self.libraries.push(library);
+        !is_missing
     }
     pub(crate) fn note_code_of(&mut self, g: u32) {
         if self.error.is_some() {
@@ -401,7 +431,7 @@ impl Link {
     }
     /// For code that the caller writes to memory.
     pub fn room_for_code(&mut self, size: u32) -> Option<u64> {
-        debug_assert!(self.pieces[CODE].at == self.top[CODE]);
+        self.finish();
         let at = self.bump(CODE, size as u64, 32);
         self.pieces[CODE].at = self.top[CODE];
         if !self.memory.as_mut()?.provide(at..self.top[CODE]) {
@@ -430,14 +460,25 @@ impl Link {
     pub(crate) fn end_function(&mut self, end: usize) {
         self.bump(CODE, end as u64 - self.top[CODE] as u64, 1);
     }
-    /// The word that holds the number of a thread-local variable.
-    pub(crate) fn number_of_thread_local(&mut self, g: u32) -> u32 {
+    /// The words that hold the number of a thread-local variable and its size.
+    pub(crate) fn description_of_thread_local(&mut self, g: u32) -> u32 {
         if let Some(known) = self.thread_locals.iter().find(|known| known[0] == g) {
             return known[1];
         }
-        let word = self.bump(SLOTS, 8, 8);
-        self.thread_locals.push([g, word]);
-        word
+        let words = self.bump(SLOTS, 16, 8);
+        self.thread_locals.push([g, words]);
+        words
+    }
+    fn write_sizes_of_thread_locals(&mut self) {
+        for i in self.thread_locals_with_size..self.thread_locals.len() {
+            let [g, words] = self.thread_locals[i];
+            if !self.defines(g) {
+                let name = lossy(self.name(g));
+                self.fail(format!("undefined thread-local variable \"{name}\""));
+            }
+            self.store(words + 8, self.syms[self.aliased(g)].size as u64);
+        }
+        self.thread_locals_with_size = self.thread_locals.len();
     }
     pub(crate) fn name(&self, g: u32) -> &[u8] {
         &self.names[self.syms[g].name as usize..][..self.syms[g].len as usize]
@@ -582,6 +623,33 @@ impl Link {
         s.size = size as u32;
         s.fl = s.fl & !G_WEAK | G_DEFINED;
     }
+    /// False if an earlier definition has given it a place that does not do.
+    pub(crate) fn place_unless_placed(
+        &mut self,
+        g: u32,
+        size: u64,
+        align: u64,
+        depth: u32,
+    ) -> bool {
+        let s = self.syms[g];
+        if s.fl & G_DEFINED != 0 {
+            return s.size as u64 >= size && s.addr.is_multiple_of(align.max(1));
+        }
+        self.place(g, size, align, depth);
+        true
+    }
+    /// The largest of the definitions without an initializer counts, if there is no other.
+    pub(crate) fn place_common(&mut self) {
+        let mut all = core::mem::take(&mut self.common);
+        all.sort_unstable();
+        for same in all.chunk_by(|a, b| a.0 == b.0) {
+            let (g, size, _) = same[same.len() - 1];
+            let align = same.iter().map(|it| it.2).max().unwrap_or(1);
+            if !self.defines(g) {
+                self.place(g, size, align as u64, 0);
+            }
+        }
+    }
     pub(crate) fn extend(&mut self, g: u32, size: u64, depth: u32) {
         self.syms[g].size = size as u32;
         self.bump(DATA + depth.min(2) as usize, size.max(1), 1);
@@ -636,6 +704,9 @@ impl Link {
     }
     fn write_jump_to(&mut self, g: u32, area: usize) -> u32 {
         let slot = self.slot(g);
+        self.write_jump_through(area, slot)
+    }
+    pub(crate) fn write_jump_through(&mut self, area: usize, slot: u32) -> u32 {
         match self.target.arch {
             Arch::X64 => x64::write_jump_through(self, area, slot),
             Arch::Arm64 => arm64::write_jump_through(self, area, slot),
@@ -720,16 +791,35 @@ impl Link {
             }
         }
     }
-    pub(crate) fn import(&mut self, g: u32) -> u64 {
+    fn ask_host_for(&self, g: u32) -> u64 {
         // What another platform has shows when the image is loaded.
-        let is_here = self.target == Target::HOST;
-        let a = if is_here {
-            self.host.symbol(self.name(g))
+        match self.target == Target::HOST {
+            true => self.host.symbol(self.name(g)),
+            false => 0,
+        }
+    }
+    pub(crate) fn import(&mut self, g: u32) -> u64 {
+        if self.target.follows_microsoft() {
+            self.define_if_word_for_objects(g);
+        }
+        if self.objects.may_define_more() {
+            self.define_ahead_of_host(g);
+        }
+        let mut a = if self.defines(g) {
+            return self.final_address(g);
         } else {
-            0
+            self.ask_host_for(g)
         };
-        // As does what a library has, to load which is to run it.
-        let is_known = is_here && (self.memory.is_some() || self.libraries.is_empty());
+        if a == 0 && self.define_as_last_resort(g) {
+            self.link_with_what_objects_name();
+            if self.defines(g) || self.syms[g].alias != 0 {
+                return self.final_address(g);
+            }
+            a = self.ask_host_for(g);
+        }
+        // So does what a library has, to load which is to run it.
+        let is_known =
+            self.target == Target::HOST && (self.runs_here() || self.libraries.is_empty());
         if a == 0 && is_known && self.syms[g].fl & G_WEAK == 0 {
             let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
             self.fail(format!("undefined symbol \"{name}\"{missing}"));
@@ -742,7 +832,10 @@ impl Link {
     pub fn final_address(&mut self, g: u32) -> u64 {
         let g = self.aliased(g);
         let s = self.syms[g];
-        if self.indirect && s.fl & G_FUNC != 0 && (s.body != 0 || s.fl & G_DEFINED != 0) {
+        if self.indirect
+            && s.fl & (G_FUNC | G_OF_OBJECT) == G_FUNC
+            && (s.body != 0 || s.fl & G_DEFINED != 0)
+        {
             return self.base + self.stub(g) as u64;
         }
         if s.addr != 0 || s.fl & G_IMPORT != 0 {
@@ -755,47 +848,55 @@ impl Link {
     pub(crate) fn publish(&mut self, g: u32, code: u64) {
         self.store(self.syms[g].slot, code);
     }
+    fn fill_in_what_waits_for(&mut self, g: u32) {
+        let s = self.syms[g];
+        if s.stub != 0 || (s.slot == 0 && s.fix == 0) {
+            return;
+        }
+        let a = self.final_address(g);
+        let foreign = a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64;
+        if s.fix != 0 {
+            let mut target = (a - if foreign { a } else { self.base }) as u32;
+            if foreign {
+                target = self.write_jump_to(g, CODE);
+            }
+            self.patch(s.fix, target);
+            self.syms[g].fix = 0;
+        }
+        let slot = self.syms[g].slot;
+        if slot != 0 && self.syms[g].stub == 0 {
+            self.store(slot, a);
+            if foreign {
+                self.imports.push([slot, self.aliased(g)])
+            } else {
+                self.absolute.push(slot)
+            }
+        }
+    }
     /// Fills in every address.
     fn finish(&mut self) {
-        for i in 0..self.wanted.n() {
-            let g = self.wanted[i];
-            let s = self.syms[g];
-            if s.stub != 0 {
-                continue;
+        self.write_sizes_of_thread_locals();
+        let (mut wanted, mut pending) = (0, 0);
+        // An address may come with a member of an archive, which wants more.
+        while wanted < self.wanted.n() || pending < self.pending.n() || self.has_to_relocate() {
+            self.relocate_objects();
+            while wanted < self.wanted.n() {
+                self.fill_in_what_waits_for(self.wanted[wanted]);
+                wanted += 1;
             }
-            if s.slot == 0 && s.fix == 0 {
-                continue;
-            }
-            let a = self.final_address(g);
-            let foreign = a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64;
-            if s.fix != 0 {
-                let mut target = (a - if foreign { a } else { self.base }) as u32;
-                if foreign {
-                    target = self.write_jump_to(g, CODE);
-                }
-                self.patch(s.fix, target);
-                self.syms[g].fix = 0;
-            }
-            let slot = self.syms[g].slot;
-            if slot != 0 && self.syms[g].stub == 0 {
-                self.store(slot, a);
-                if foreign {
-                    self.imports.push([slot, g])
+            while pending < self.pending.n() {
+                let [at, g] = self.pending[pending];
+                let a = self.final_address(g);
+                self.add_to_word(at, a);
+                if a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64 {
+                    self.imports.push([at, self.aliased(g)])
                 } else {
-                    self.absolute.push(slot)
+                    self.absolute.push(at)
                 }
+                pending += 1;
             }
         }
-        for i in 0..self.pending.n() {
-            let [at, g] = self.pending[i];
-            let a = self.final_address(g);
-            self.add_to_word(at, a);
-            if a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64 {
-                self.imports.push([at, g])
-            } else {
-                self.absolute.push(at)
-            }
-        }
+        self.describe_functions_of_objects();
         self.pending.clear();
         self.wanted.clear();
         self.sealed = true;
@@ -835,6 +936,9 @@ impl Tu {
             l.import(to);
         }
         self.finish_linking()?;
+        let to = self.g.link.aliased(to);
+        self.compile_if_skipped(to)?;
+        self.finish_linking()?;
         let a = self.g.link.syms[to].addr;
         self.g.link.publish(g, a);
         Ok(a)
@@ -843,7 +947,12 @@ impl Tu {
         let mut i = 0;
         if !self.g.link.indirect {
             while i < self.g.link.wanted.n() {
-                self.compile_if_skipped(self.g.link.wanted[i])?;
+                let g = self.g.link.wanted[i];
+                self.compile_if_skipped(g)?;
+                // A member of an archive may want more.
+                if self.g.link.objects.may_define_more() {
+                    self.g.link.final_address(g);
+                }
                 i += 1;
             }
             return Ok(());

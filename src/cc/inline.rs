@@ -218,7 +218,7 @@ impl Tu {
         } else {
             o.inline
         };
-        if fl & (SF_NOINLINE | SF_WEAK) != 0
+        if fl & SF_NOINLINE != 0
             || b.bytes > limit.saturating_mul(24)
             || b.size > limit
             || self.depth == 0

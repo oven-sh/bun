@@ -1,20 +1,11 @@
 import { cc, CString, JSCallback, ptr, type FFIFunction, type Library } from "bun:ffi";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import {
-  chmodSync,
-  existsSync,
-  promises as fs,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  symlinkSync,
-  writeFileSync,
-} from "fs";
+import { promises as fs, readdirSync } from "fs";
 import {
   bunEnv,
   bunExe,
   expectRssDeltaBelow,
-  isASAN,
+  isMacOS,
   isWindows,
   normalizeBunSnapshot,
   tempDir,
@@ -22,10 +13,7 @@ import {
 } from "harness";
 import path from "path";
 
-// TODO: we need to install build-essential and Apple SDK in CI.
-// It can't find includes. It can on machines with that enabled.
-// TinyCC's setjmp/longjmp error handling conflicts with ASan.
-it.todoIf(isWindows || isASAN)("can run a .c file", () => {
+it("can run a .c file", () => {
   const result = Bun.spawnSync({
     cmd: [bunExe(), path.join(__dirname, "cc-fixture.js")],
     cwd: __dirname,
@@ -36,8 +24,7 @@ it.todoIf(isWindows || isASAN)("can run a .c file", () => {
   expect(result.exitCode).toBe(0);
 });
 
-// TinyCC's setjmp/longjmp error handling conflicts with ASan.
-describe.skipIf(isASAN)("given an add(a, b) function", () => {
+describe("given an add(a, b) function", () => {
   const source = /* c */ `
       int add(int a, int b) {
         return a + b;
@@ -305,15 +292,10 @@ it("throws for an empty source array", () => {
   );
 });
 
-// TinyCC's setjmp/longjmp error handling conflicts with ASan.
 it.each([
   ["a symbol is missing", "", '"missing" is missing'],
-  ...(isASAN
-    ? []
-    : [
-        ["the source does not parse", "int missing() { return 1 2; }", "';' expected"],
-        ["a reference is unresolved", "int nowhere(); int missing() { return nowhere(); }", "nowhere"],
-      ]),
+  ["the source does not parse", "int missing() { return 1 2; }", "';' expected"],
+  ["a reference is unresolved", "int nowhere(); int missing() { return nowhere(); }", "nowhere"],
 ])("frees the compiled code when %s", async (_, code, message) => {
   using dir = tempDir("bun-ffi-cc-throw-leak", {
     "big.c": `char big[4 << 20] = { 1 }; ${code}`,
@@ -358,12 +340,7 @@ describe("given a source file with syntax errors", () => {
     await fs.rm(dir, { recursive: true, force: true });
   });
 
-  // FIXME: fails asan poisoning check
-  // TinyCC uses `setjmp` on an internal error handler, then jumps there when it
-  // encounters a syntax error. Newer versions of tcc added a public API to
-  // set a runtime error handler, but we need to upgrade in order to get it.
-  // https://github.com/TinyCC/tinycc/blob/f8bd136d198bdafe71342517fa325da2e243dc68/libtcc.h#L106C9-L106C24
-  it.skip("when compiled, throws an error", () => {
+  it("when compiled, throws an error", () => {
     expect(() => {
       cc({
         source: path.join(dir, "add.c"),
@@ -374,13 +351,12 @@ describe("given a source file with syntax errors", () => {
           },
         },
       });
-    }).toThrow();
+    }).toThrow("add.c:3:17: ';' expected");
   });
 });
 
 // cc() wraps a symbol that returns a cstring in a closure, not in script made from a string.
-// TinyCC's setjmp/longjmp error handling conflicts with ASan.
-describe.skipIf(isASAN)("given a symbol that returns a cstring", () => {
+describe("given a symbol that returns a cstring", () => {
   for (const flag of ["--disallow-code-generation-from-strings", "--disallow-code-generation-from-strings=strict"]) {
     it(`is called with ${flag}`, async () => {
       using dir = tempDir("bun-ffi-cc-cstring", {
@@ -503,13 +479,8 @@ function makeValidCase<Fns extends Record<string, FFIFunction>>(
 
 // =============================================================================
 
-// The fixture needs pthread_create/pthread_join resolved against the host
-// process, which TinyCC's in-memory output only supports on POSIX.
-// TinyCC's setjmp/longjmp error handling conflicts with ASan.
-describe.skipIf(isWindows || isASAN)("threadsafe JSCallback invoked from a foreign thread", () => {
-  // TinyCC only ships its own builtin headers, so we cannot #include
-  // <pthread.h>. pthread_t is `unsigned long` on glibc and a pointer on
-  // macOS/musl; both fit in 8 bytes.
+describe.skipIf(isWindows)("threadsafe JSCallback invoked from a foreign thread", () => {
+  // pthread_t is `unsigned long` on glibc and a pointer on macOS/musl; both fit in 8 bytes.
   const source = /* c */ `
     typedef unsigned long bun_test_pthread_t;
     extern int pthread_create(bun_test_pthread_t*, const void*, void* (*)(void*), void*);
@@ -664,8 +635,7 @@ describe.skipIf(isWindows || isASAN)("threadsafe JSCallback invoked from a forei
 
 // Pins GC liveness: compiled trampolines survive the library wrapper being
 // collected, and a JSCallback's closure stays alive until close().
-// TinyCC's setjmp/longjmp error handling conflicts with ASan.
-describe.skipIf(isASAN)("GC liveness of compiled symbols and callbacks", () => {
+describe("GC liveness of compiled symbols and callbacks", () => {
   it("keeps symbol functions and callback closures alive across forced GC", async () => {
     using dir = tempDir("bun-ffi-cc-gc-liveness", {
       "lib.c": /* c */ `
@@ -809,8 +779,7 @@ describe.concurrent("close()", () => {
     expect(await run(c, js)).toMatchObject({ results: { closing: 41, next: closed("invoke") }, exitCode: 0 });
   });
 
-  // cc()-compiled C resolves napi_* from the host process, which is only tested on POSIX (see cc-fixture.c).
-  it.skipIf(isWindows)("callbacks that the C code registered with Node-API still work after close()", async () => {
+  it("callbacks that the C code registered with Node-API still work after close()", async () => {
     const c = `
       typedef struct napi_env_fake* napi_env_t;
       typedef struct napi_value_fake* napi_value_t;
@@ -844,7 +813,7 @@ describe.concurrent("close()", () => {
       results.seven = seven();
     `;
     const { stderr, ...rest } = await run(c, js);
-    expect({ ...rest, hookRan: stderr.includes("cleanup hook ran\n") }).toEqual({
+    expect({ ...rest, hookRan: stderr.includes("cleanup hook ran") }).toEqual({
       results: { symbol: closed("make_function"), seven: 7 },
       exitCode: 0,
       hookRan: true,
@@ -852,7 +821,7 @@ describe.concurrent("close()", () => {
   });
 });
 
-describe.skipIf(isASAN)("variadic functions inside cc()-compiled C", () => {
+describe("variadic functions inside cc()-compiled C", () => {
   it("va_arg over ints, doubles, and the stack overflow area", async () => {
     using dir = tempDir("bun-ffi-cc-varargs", {
       "varargs.c": /* c */ `
@@ -962,10 +931,7 @@ describe.skipIf(isASAN)("variadic functions inside cc()-compiled C", () => {
   });
 });
 
-// long double is 16 bytes on x86_64 and always va_arg'd through the stack; on
-// aarch64 it is binary128 and its arithmetic needs soft-float helpers
-// (__addtf3, ...) that Bun's TCC states do not provide, so x64 only.
-describe.skipIf(isASAN || process.arch !== "x64")("long double varargs inside cc()-compiled C", () => {
+describe("long double varargs inside cc()-compiled C", () => {
   it("va_arg over long double", async () => {
     using dir = tempDir("bun-ffi-cc-varargs-ld", {
       "ld.c": /* c */ `
@@ -1011,27 +977,388 @@ describe.skipIf(isASAN || process.arch !== "x64")("long double varargs inside cc
   });
 });
 
-// TinyCC emits Local-Exec TLS, which has no PT_TLS segment to target under
-// in-memory relocation and would alias the host's own thread block; it must be
-// rejected up front instead of silently corrupting Bun's thread-locals.
-describe.skipIf(isASAN)("thread-local storage inside cc()-compiled C", () => {
+describe("thread-local storage inside cc()-compiled C", () => {
   it.each([
-    ["_Thread_local", " = 0"],
-    ["__thread", " = 0"],
-    // No initializer: lands in .tbss, so the guard's tbss/SHF_TLS arm is covered too.
-    ["_Thread_local", ""],
-    ["__thread", ""],
-  ])("%s int x%s; is a compile error", (keyword, init) => {
+    ["_Thread_local", " = 5", 6],
+    ["__thread", " = 5", 6],
+    ["_Thread_local", "", 1],
+    ["__thread", "", 1],
+  ])("%s int x%s; starts anew in each library", (keyword, init, first) => {
     using dir = tempDir("bun-ffi-cc-tls", {
       "tls.c": `${keyword} int bun_test_tls_counter${init};\nint bump(void) { return ++bun_test_tls_counter; }\n`,
     });
-    expect(() => {
-      cc({
+    for (let i = 0; i < 2; i++) {
+      const { symbols, close } = cc({
         source: path.join(String(dir), "tls.c"),
         symbols: { bump: { args: [], returns: "int" } },
       });
-    }).toThrow(/thread-local storage is not supported/);
+      expect([symbols.bump(), symbols.bump()]).toEqual([first, first + 1]);
+      close();
+    }
   });
+});
+
+function call(files: Record<string, string>, options: (dir: string) => object, name = "f") {
+  using dir = tempDir("bun-ffi-cc-options", files);
+  const sources = Object.keys(files).filter(file => file.endsWith(".c"));
+  const library = cc({
+    source: sources.map(file => path.join(String(dir), file)),
+    symbols: { [name]: { args: [], returns: "int" } },
+    ...options(String(dir)),
+  });
+  try {
+    return library.symbols[name]();
+  } finally {
+    library.close();
+  }
+}
+
+describe("flags", () => {
+  it.each([
+    ["-DA", "A", 1],
+    ["-D A=2", "A", 2],
+    ['"-DA=1 + 2"', "A", 3],
+    ['-DA=\\"four\\"', "sizeof A - 1", 4],
+    ["-DA(x)=x+x", "A(3)", 6],
+    ["-DA=1 -UA -DA=7", "A", 7],
+    ["-Wp,-DA=8", "A", 8],
+    ["-pthread", "_REENTRANT", 1],
+    ["-std=c99", "__STDC_VERSION__", 199901],
+    ["-std=gnu17", "__STDC_VERSION__", 201710],
+    ["-funsigned-char", "(char)200 + '\\xc8' + __CHAR_UNSIGNED__ + CHAR_MIN", 401],
+    ["-fsigned-char", "(char)200 + '\\xc8' + CHAR_MIN", -240],
+    ["-fms-extensions", "sizeof(struct { struct a; int y; })", 8],
+    ["-ansi", "__GNUC_GNU_INLINE__", 1],
+    ["-fshort-enums", "sizeof(enum { b = 300 })", isWindows ? 4 : 2],
+    ["-fshort-wchar", 'sizeof L"ab" + sizeof(__WCHAR_TYPE__)', 8],
+    ["-fpack-struct=2", "sizeof(struct { char x; int y; })", 6],
+    ["-mms-bitfields", "sizeof(struct { char x : 1; int y : 1; })", 8],
+    ["-bt10 -Xlinker -x -z now", "sizeof(struct __attribute__((ms_struct)) { char x : 1; int y : 1; })", 8],
+    ["-std=c11 -Wl,--export-all-symbols -g -O2 -Wall -fPIC -m64 -arch x -o x -lthere-is-none -lm", "9", 9],
+  ])("%s", (flags, expression, expected) => {
+    const source = `#include <limits.h>\nstruct a { int x; }; int f(void) { return ${expression}; }`;
+    expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
+  });
+
+  it("name directories and files", () => {
+    const files = {
+      "f.c": `#include <a.h>\n#include <b.h>\n#include <c.h>\n#include <stdbool.h>\nint f(void) { return A + B + C + D + true; }`,
+      "a/a.h": "#define A 1",
+      "b/b.h": "#define B 20",
+      "b/stdbool.h": "#define true 50000",
+      "c c/c.h": "#define C 300",
+      "d.h": "#define D 4000",
+    };
+    const options = (dir: string) => ({
+      flags: [`-I${dir}/a`, `-isystem ${dir}/b`, `-include ${dir}/d.h`],
+      include: `${dir}/c c`,
+    });
+    expect(call(files, options)).toBe(54321);
+  });
+
+  it.skipIf(isWindows)("name the root of the system", () => {
+    const files = { "f.c": "#include <a.h>\nint f(void) { return A; }", "root/usr/include/a.h": "#define A 1" };
+    expect(call(files, dir => ({ flags: `--sysroot=${dir}/root` }))).toBe(1);
+    expect(call(files, dir => ({ flags: `-isysroot ${dir}/root` }))).toBe(1);
+  });
+
+  it.each([
+    [{ flags: "--what" }, 'unknown flag "--what"'],
+    [{ flags: "-I" }, '"-I" lacks its argument'],
+    [{ library: "there-is-none" }, 'could not load the library "there-is-none"'],
+    [{ source: "there-is-none.c" }, 'could not read "there-is-none.c"'],
+  ])("%j throws", (options, message) => {
+    expect(() => call({ "f.c": "int f(void) { return 0; }" }, () => options)).toThrow(message);
+  });
+
+  it.skipIf(!isMacOS)("-framework", () => {
+    const source = `
+      #include <CoreFoundation/CoreFoundation.h>
+      #include <Security/Security.h>
+      static const CFStringRef constant = CFSTR("abc");
+      int f(void) {
+        char bytes[4];
+        return SecRandomCopyBytes(kSecRandomDefault, 4, bytes) + CFStringGetLength(constant);
+      }`;
+    expect(call({ "f.c": source }, () => ({ flags: ["-framework CoreFoundation", "-framework Security"] }))).toBe(3);
+  });
+
+  it
+    .skipIf(!isMacOS)
+    .each([
+      "ApplicationServices",
+      "AudioToolbox",
+      "CoreServices",
+      "IOKit/IOKitLib",
+      "OpenGL/gl",
+      "SystemConfiguration",
+    ])("the headers of %s", name => {
+    const source = `#include <${name.includes("/") ? name : name + "/" + name}.h>\nint f(void) { return 1; }`;
+    expect(call({ "f.c": source }, () => ({}))).toBe(1);
+  });
+
+  it.skipIf(!isWindows)("-l finds what the SDK has in static libraries", () => {
+    const source = `
+      #define STRSAFE_LIB
+      #include <windows.h>
+      #include <strsafe.h>
+      int f(void) {
+        char text[4];
+        StringCchPrintfA(text, 4, "%d", 7);
+        return text[0] - '0' + IID_IUnknown.Data4[0];
+      }`;
+    expect(call({ "f.c": source }, () => ({ flags: "-luuid" }))).toBe(7 + 0xc0);
+  });
+});
+
+describe("several files", () => {
+  const weak = "__attribute__((weak))";
+  it.each([
+    ["a function", "int g(void); int f(void) { return g(); }", "int g(void) { return 1; }"],
+    ["an array", "extern int a[]; int *p = a + 1; int f(void) { return *p; }", "int a[] = { 0, 1 };"],
+    ["what is static", "static int g = 1; int f(void) { return g; }", "static int g(void) { return 0; }"],
+    ["a weak function", `${weak} int g(void) { return 0; } int f(void) { return g(); }`, "int g(void) { return 1; }"],
+    [
+      "a weak function, late",
+      "int g(void) { return 1; } int f(void) { return g(); }",
+      `${weak} int g(void) { return 0; }`,
+    ],
+    ["a weak object", `${weak} int g = 2; int *p = &g; int f(void) { return g * *p; }`, "int g = 1;"],
+    ["two weak objects", `${weak} int g = 1; int f(void) { return g; }`, `${weak} int g = 2;`],
+    [
+      "a weak alias",
+      `static int h(void) { return 0; } int g(void) __attribute__((weak, alias("h"))); int f(void) { return g(); }`,
+      "int g(void) { return 1; }",
+    ],
+    ["an alias", `static int h(void) { return 1; } int f(void) __attribute__((alias("h")));`, ""],
+    ["no initializer", "int g; int f(void) { return g; }", "int g = 1;"],
+    [
+      "nothing",
+      "struct s { int n, more[]; } g; int f(void) { return g.n; } struct s g = { 1, { 2 } };",
+      "static int g;",
+    ],
+    [
+      "a thread-local array",
+      "extern _Thread_local int a[]; int f(void) { return a[99]; }",
+      "_Thread_local int a[100] = { [99] = 1 };",
+    ],
+  ])("share %s", (_, a, b) => {
+    expect(call({ "a.c": a, "b.c": b }, () => ({}))).toBe(1);
+  });
+
+  it("agree on the size of an object, or take -fcommon", () => {
+    const files = {
+      "a.c": "int g[1], behind; void fill(void); int f(void) { fill(); return g[0] + behind; }",
+      "b.c": "int g[99]; void fill(void) { for (int i = 0; i < 99; i++) g[i] = 1; }",
+    };
+    expect(() => call(files, () => ({}))).toThrow("-fcommon");
+    expect(call(files, () => ({ flags: "-fcommon" }))).toBe(1);
+  });
+
+  it("do not move what has found its place", () => {
+    const files = { "a.c": "int g[1]; int f(void) { return g[0]; }", "b.c": "int g[] = { 1 };" };
+    expect(() => call(files, () => ({}))).toThrow("-fcommon");
+    expect(call(files, () => ({ flags: "-fcommon" }))).toBe(1);
+  });
+
+  it("are compiled at once, however large", () => {
+    const files = { "a.c": "int f(void) { return missing; }", "b.c": Buffer.alloc(1 << 20, "\n").toString() };
+    expect(() => call(files, () => ({}))).toThrow("missing is not declared");
+  });
+
+  it("define a function once", () => {
+    const f = "int f(void) { return 0; }";
+    expect(() => call({ "a.c": f, "b.c": f }, () => ({}))).toThrow("b.c:1:13: redefinition");
+  });
+});
+
+const compiler = Bun.which("clang") ?? Bun.which("cc");
+const ofCpp = Bun.which("clang++") ?? Bun.which("c++");
+const archiver = Bun.which("llvm-ar") ?? Bun.which("ar");
+describe.skipIf(!compiler || !archiver)("what another compiler has made", () => {
+  let files: ReturnType<typeof tempDir>, dir: string;
+  beforeAll(async () => {
+    files = tempDir("bun-ffi-cc-objects", {
+      "a.c": `
+        #include <stdio.h>
+        #include <stdlib.h>
+        int from_b(int), from_source(int);
+        extern int of_source;
+        int zeros[1000], started, (*pointer)(int) = from_source;
+        static const char *const words[] = { "one", "three" };
+        __attribute__((constructor)) static void start(void) { started = 1; }
+        __attribute__((weak)) int replaced(void) { return 0; }
+        static int choose(int x) {
+          switch (x) { case 0: return abs(zeros[9]); case 1: return from_b(2); case 2: return pointer(3); case 3: return of_source;
+            case 4: return replaced(); case 5: return words[1][4] == 'e'; case 6: return pointer == from_source; default: return fflush(stderr); }
+        }
+        int from_a(void) { int all = started; for (int i = 0; i < 8; i++) all = all * 10 + choose(i); return all; }`,
+      "b.c": `
+        static const double half[] = { 0.5, 1.5 };
+        int from_b(int x) { return x * half[x & 1] * 2; }
+        __attribute__((weak)) int getpid(void) { return -7; }
+        __attribute__((weak)) int absent(void);
+        int calls_weak(void) { return absent ? absent() : getpid(); }`,
+      "unused.c": "int nowhere(void); int unused(void) { return nowhere(); }",
+      "source.c": `
+        int from_a(void), of_source = 4;
+        int from_source(int x) { return x; }
+        int replaced(void) { return 5; }
+        int f(void) { return from_a(); }`,
+      "pragma.c": `#pragma comment(lib, "some")\n#include "source.c"`,
+      "pragma.js": `import { f } from "./pragma.c"; console.log(f());`,
+      "empty.a": "!<arch>\n",
+      "asks.c": `#pragma comment(lib, "changes")\nint from_b(int); int f(void) { return from_b(2); }`,
+      "asks.js": `
+        const { copyFileSync } = require("fs");
+        const again = () => (delete require.cache[require.resolve("./asks.c")], require("./asks.c").f);
+        copyFileSync("libsome.a", "libchanges.a");
+        console.log(again()());
+        copyFileSync("empty.a", "libchanges.a");
+        try { again(); } catch (error) { console.log(error.message); }`,
+      "damaged.a": "!<arch>\n/               0",
+      "helpers.c": `
+        volatile unsigned __int128 x = (unsigned __int128)6 << 100, y = (unsigned __int128)1 << 100;
+        volatile unsigned long long bits = 7, at = 2;
+        int count;
+        int f(void) {
+          volatile char protected[9000];
+          protected[at] = __builtin_popcountll(bits);
+          __atomic_fetch_add(&count, 4, __ATOMIC_SEQ_CST);
+          return (int)(x / y) * 100 + protected[2] * 10 + __atomic_exchange_n(&count, 0, __ATOMIC_ACQUIRE);
+        }`,
+      "statics.cpp": `
+        int *to;
+        struct Lives { int id; Lives(int id) : id(id) {} ~Lives() { *to = *to * 10 + id; } };
+        Lives first(2), second(1);
+        extern "C" void f(int *p) { *(to = p) = 0; }`,
+      "throws.cpp": `
+        int unwound;
+        struct Guard { ~Guard() { unwound++; } };
+        __attribute__((noinline)) void thrower(int n) { Guard guard; throw n; }
+        extern "C" int f() { try { thrower(40); } catch (int n) { return n + unwound; } return 0; }`,
+    });
+    dir = String(files);
+    const run = async (...cmd: string[]) => {
+      await using proc = Bun.spawn({ cmd, cwd: dir, env: bunEnv, stdio: ["ignore", "inherit", "inherit"] });
+      expect(await proc.exited).toBe(0);
+    };
+    await Promise.all([
+      ...["a", "b", "unused"].map(name => run(compiler!, "-O1", "-c", name + ".c", "-o", name + ".o")),
+      run(compiler!, "-O1", "-fstack-protector-all", "-c", "helpers.c", "-o", "helpers.o"),
+      ...["statics", "throws"].map(name => ofCpp && run(ofCpp, "-O1", "-c", name + ".cpp", "-o", name + ".o")),
+    ]);
+    await run(archiver!, "rcs", "libsome.a", "a.o", "b.o", "unused.o");
+  });
+  afterAll(() => files[Symbol.dispose]());
+
+  const link = (names: string[], options = {}, name = "f") =>
+    cc({ source: names.map(name => path.join(dir, name)), symbols: { [name]: { returns: "int" } }, ...options });
+
+  it.each([
+    [["source.c", "a.o", "b.o"], () => ({})],
+    [["a.o", "source.c", "libsome.a"], () => ({})],
+    [["source.c"], () => ({ library: "some", flags: "-L" + dir })],
+    [["source.c"], () => ({ flags: ["-L", dir, "-lsome", "-static"] })],
+    [["source.c"], () => ({ flags: `-Wl,-L,${dir},-lsome` })],
+    [["pragma.c"], () => ({})],
+  ])("is linked with %j", (files, options) => {
+    const { symbols, close } = link(files, options());
+    expect(symbols.f()).toBe(102345110);
+    close();
+  });
+
+  it.each([
+    [["source.c", "a.o", "b.o"], "from_a", 102345110],
+    [["libsome.a"], "from_b", 0],
+    [["b.o"], "getpid", -7],
+    [["b.o"], "calls_weak", -7],
+  ])("is called from JavaScript: %j %s", (names, name, expected) => {
+    const { symbols, close } = cc({
+      source: names.map(name => path.join(dir, name)),
+      symbols: { [name]: { args: ["int"], returns: "int" } },
+    });
+    expect(symbols[name](0)).toBe(expected);
+    close();
+  });
+
+  it("finds what comes with its compiler", () => {
+    const { symbols, close } = link(["helpers.o"]);
+    expect(symbols.f()).toBe(634);
+    close();
+  });
+
+  it.skipIf(!ofCpp)("has the destructors of C++ run by close()", () => {
+    const { symbols, close } = cc({
+      source: path.join(dir, "statics.o"),
+      library: isWindows ? [] : [isMacOS ? "c++" : "stdc++"],
+      symbols: { f: { args: ["ptr"] } },
+    });
+    const seen = new Int32Array(1);
+    symbols.f(seen);
+    close();
+    expect(seen[0]).toBe(12);
+  });
+
+  it.todoIf(!ofCpp || isMacOS)("catches the exceptions of C++", () => {
+    const { symbols, close } = link(["throws.o"], { library: isWindows ? [] : ["stdc++"] });
+    expect(symbols.f()).toBe(41);
+    close();
+  });
+
+  it("becomes a part of the bundle", async () => {
+    const { outputs } = await Bun.build({
+      entrypoints: [path.join(dir, "pragma.js")],
+      outdir: path.join(dir, "out"),
+      target: "bun",
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("102345110\n");
+    expect(exitCode).toBe(0);
+  });
+
+  it("is read again if it has changed", async () => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "asks.js"], cwd: dir, env: bunEnv, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe('2\nundefined symbol "from_b"\n');
+    expect(exitCode).toBe(0);
+  });
+
+  it.each([
+    [["source.c", "a.o", "b.o", "b.o"], '"from_b" is defined twice'],
+    [["source.c", "a.o", "b.o", "unused.o"], 'undefined symbol "nowhere"'],
+    [["source.c", "damaged.a"], 'damaged.a" is damaged'],
+  ])("%j throws", (files, message) => {
+    expect(() => link(files)).toThrow(message);
+  });
+
+  it("may be damaged anywhere", async () => {
+    const bytes = await fs.readFile(path.join(dir, "b.o"));
+    for (let at = 0; at < bytes.length; at += 37) {
+      await fs.writeFile(path.join(dir, "changed.o"), Buffer.from(bytes).fill(0xff, at, at + 2));
+      try {
+        link(["changed.o"], {}, "from_b").close();
+      } catch {}
+    }
+  });
+});
+
+it("constructors run ahead of the first call, and close() runs what is due at the end", () => {
+  using dir = tempDir("bun-ffi-cc-lifetime", {
+    "f.c": `
+      int atexit(void (*)(void));
+      static int started, *to;
+      static void handler(void) { *to = *to * 10 + 2; }
+      __attribute__((constructor)) static void start(void) { started = 1; atexit(handler); }
+      __attribute__((destructor)) static void end(void) { *to = *to * 10 + 3; }
+      void f(int *p) { to = p; *p = started; }`,
+  });
+  const { symbols, close } = cc({ source: path.join(String(dir), "f.c"), symbols: { f: { args: ["ptr"] } } });
+  const seen = new Int32Array(1);
+  symbols.f(seen);
+  close();
+  expect(seen[0]).toBe(123);
 });
 
 describe("double <-> JSValue conversions", () => {
@@ -1408,7 +1735,7 @@ describe("double <-> JSValue conversions", () => {
   // verbatim, so they are the same boundary. cc()-compiled C resolves napi_*
   // from the host process; that lookup is only exercised on POSIX today (see
   // cc-fixture.c).
-  it.skipIf(isWindows)("impure NaNs through napi_create_double and napi_create_date are purified", async () => {
+  it("impure NaNs through napi_create_double and napi_create_date are purified", async () => {
     using dir = tempDir("bun-ffi-impure-nan-napi", {
       "impure_napi.c": /* c */ `
         typedef struct napi_env_fake* napi_env_t;
@@ -1507,8 +1834,7 @@ it("a compiled symbol isn't a constructor", async () => {
   expect(exitCode).toBe(0);
 });
 
-// cc()-compiled C resolves napi_* from the host process, which is only tested on POSIX (see cc-fixture.c).
-it.skipIf(isWindows)("returns undefined for a NULL napi_value and throws a pending napi exception", async () => {
+it("returns undefined for a NULL napi_value and throws a pending napi exception", async () => {
   using dir = tempDir("bun-ffi-napi-null-return", {
     "napi_null.c": /* c */ `
       typedef struct napi_env_fake* napi_env_t;
@@ -1559,7 +1885,7 @@ it.skipIf(isWindows)("returns undefined for a NULL napi_value and throws a pendi
 });
 
 // Only macOS reads it.
-it.skipIf(isASAN || isWindows)("SDKROOT with the name of an SDK is not a directory below the cwd", async () => {
+it.skipIf(isWindows)("SDKROOT with the name of an SDK is not a directory below the cwd", async () => {
   using dir = tempDir("bun-ffi-cc-sdkroot", {
     "macosx/usr/include/in_cwd.h": "",
     "one.c": `#include <in_cwd.h>\nint one(void) { return 1; }`,
@@ -1573,117 +1899,40 @@ it.skipIf(isASAN || isWindows)("SDKROOT with the name of an SDK is not a directo
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain("include file 'in_cwd.h' not found");
+  expect(stderr).toContain('could not find "in_cwd.h"');
   expect(exitCode).toBe(1);
 });
 
-describe.skipIf(isASAN)("compiler runtime header directory under BUN_TMPDIR", () => {
-  const plantedHeader = "#define bool int\n#define true 100\n#define false 0\n";
-  const files = {
-    "sentinel.txt": "sentinel-unchanged\n",
-    "add.c": /* c */ `
-      #include <stdbool.h>
-      int add(int a, int b) {
-        return a + b + (int)true - 1;
-      }
-    `,
-    "fixture.js": /* js */ `
-      import { cc } from "bun:ffi";
-      import path from "path";
-
-      const { symbols } = cc({
-        source: path.join(import.meta.dir, "add.c"),
+it("neither reads headers from the temporary directory nor writes any", async () => {
+  const planted = "#define bool int\n#define true 100\n#define false 0\n";
+  const names = ["bun-cc", `bun-cc-${process.getuid?.()}`];
+  using dir = tempDir("bun-ffi-cc-tmpdir", {
+    ...Object.fromEntries(names.map(name => [`tmp/${name}/stdbool.h`, planted])),
+    "add.c": `#include <stdbool.h>\nint add(int a, int b) { return a + b + (int)true - 1; }`,
+    "fixture.js": `
+      const { symbols } = require("bun:ffi").cc({
+        source: "add.c",
         symbols: { add: { args: ["int", "int"], returns: "int" } },
       });
       console.log(symbols.add(1, 2));
     `,
-  };
-
-  async function runFixture(dir: string) {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "fixture.js"],
-      env: { ...bunEnv, BUN_TMPDIR: String(dir) },
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    return await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  }
-
-  it.skipIf(isWindows)("compiles a source that includes a compiler runtime header", async () => {
-    using dir = tempDir("bun-ffi-cc-rt-dir", files);
-
-    const [stdout, stderr, exitCode] = await runFixture(String(dir));
-
-    expect(readFileSync(path.join(String(dir), `bun-cc-${process.getuid!()}`, "stdbool.h"), "utf8")).toContain(
-      "_STDBOOL_H",
-    );
-    expect(stdout).toBe("3\n");
-    expect(exitCode).toBe(0);
   });
-
-  it.skipIf(isWindows)("does not write compiler runtime headers through a symlinked entry", async () => {
-    using dir = tempDir("bun-ffi-cc-rt-dir-symlink", files);
-    for (const name of ["bun-cc", `bun-cc-${process.getuid!()}`]) {
-      const headerDir = path.join(String(dir), name);
-      mkdirSync(headerDir, { recursive: true });
-      chmodSync(headerDir, 0o755);
-      symlinkSync("../sentinel.txt", path.join(headerDir, "stdbool.h"));
-    }
-
-    const [stdout, stderr, exitCode] = await runFixture(String(dir));
-
-    expect(readFileSync(path.join(String(dir), "sentinel.txt"), "utf8")).toBe("sentinel-unchanged\n");
-    expect(stdout).toBe("3\n");
-    expect(exitCode).toBe(0);
+  const tmp = path.join(String(dir), "tmp");
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.js"],
+    env: { ...bunEnv, BUN_TMPDIR: tmp },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
   });
-
-  it.skipIf(isWindows)(
-    "does not place compiler runtime headers in a pre-existing group- and world-writable directory",
-    async () => {
-      using dir = tempDir("bun-ffi-cc-rt-dir-mode", files);
-      const sharedName = `bun-cc-${process.getuid!()}`;
-      for (const name of ["bun-cc", sharedName]) {
-        const headerDir = path.join(String(dir), name);
-        mkdirSync(headerDir, { recursive: true });
-        writeFileSync(path.join(headerDir, "stdbool.h"), plantedHeader);
-      }
-      chmodSync(path.join(String(dir), "bun-cc"), 0o755);
-      chmodSync(path.join(String(dir), sharedName), 0o777);
-
-      const [stdout, stderr, exitCode] = await runFixture(String(dir));
-
-      expect(readFileSync(path.join(String(dir), "bun-cc", "stdbool.h"), "utf8")).toBe(plantedHeader);
-      expect(readFileSync(path.join(String(dir), sharedName, "stdbool.h"), "utf8")).toBe(plantedHeader);
-      expect(stdout).toBe("3\n");
-      expect(exitCode).toBe(0);
-    },
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("3\n");
+  expect(readdirSync(tmp, { recursive: true }).sort()).toEqual(
+    names.flatMap(name => [name, path.join(name, "stdbool.h")]).sort(),
   );
-
-  it("does not reuse a pre-existing fixed-name bun-cc directory for compiler runtime headers", async () => {
-    using dir = tempDir("bun-ffi-cc-rt-dir-fixed-name", files);
-    const fixedDir = path.join(String(dir), "bun-cc");
-    mkdirSync(fixedDir, { recursive: true });
-    writeFileSync(path.join(fixedDir, "stdbool.h"), plantedHeader);
-
-    const [stdout, stderr, exitCode] = await runFixture(String(dir));
-
-    const staged = readdirSync(String(dir)).filter(
-      name => name !== "bun-cc" && name.includes("bun-cc") && existsSync(path.join(String(dir), name, "stdbool.h")),
-    );
-    expect(staged.length).toBe(1);
-    expect(readFileSync(path.join(String(dir), staged[0], "stdbool.h"), "utf8")).toContain("_STDBOOL_H");
-    expect(readdirSync(fixedDir).sort()).toEqual(["stdbool.h"]);
-    expect(readFileSync(path.join(fixedDir, "stdbool.h"), "utf8")).toBe(plantedHeader);
-    expect(stdout).toBe("3\n");
-    expect(exitCode).toBe(0);
-  });
+  expect(exitCode).toBe(0);
 });
 
-// TinyCC keeps its parser and code generator in process globals, and bun builds
-// it without its own locks. The lock cc() holds around every TinyCC call is the
-// only thing that stops Workers that compile at the same time from corrupting
-// that state.
 describe("cc() called by several Workers at once", () => {
   const workers = 8;
   const files: Record<string, string> = {
@@ -1755,8 +2004,7 @@ describe("cc() called by several Workers at once", () => {
   });
 });
 
-// The gate runs before any option is read or any C is compiled, so these do
-// not need a working TinyCC and run under ASan too. Without the gate, the
+// The gate runs before any option is read or any C is compiled. Without the gate, the
 // empty `symbols` object makes cc() fail with a plain validation error, which
 // is the control for "cc() was not blocked".
 describe.concurrent("disabling cc()", () => {

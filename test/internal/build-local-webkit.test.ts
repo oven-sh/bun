@@ -42,7 +42,6 @@ function mockToolchain(): Toolchain {
   return {
     cc: "/fake/llvm/bin/clang",
     cxx: "/fake/llvm/bin/clang++",
-    hostCc: undefined,
     hostCxx: undefined,
     clangVersion: "23.1.1",
     clangResourceDir: "/fake/llvm/lib/clang/23",

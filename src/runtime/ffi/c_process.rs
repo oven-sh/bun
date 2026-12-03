@@ -1,8 +1,10 @@
 //! What C code shares with the rest of the process: the arguments, the standard streams, the handlers of faults and the way out.
 
 use bun_bundler::c::compiler::Find;
-use bun_cc::Interface;
+use bun_cc::{Export, Interface};
+use bun_cc_runtime::Backend;
 use bun_core::Mutex;
+use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_void};
 use std::sync::Once;
 
@@ -11,29 +13,86 @@ pub(super) use os::{Alone, ENTRY_POINTS, arguments_for, exit};
 /// For the parameters of an entry point, each of which is an integer or a pointer.
 pub(super) type Arguments = [usize; 4];
 
-static AT_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-static AT_QUICK_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+#[derive(Copy, Clone)]
+struct Handler {
+    function: usize,
+    argument: usize,
+    /// An address in the program with which it ends.
+    owner: usize,
+}
+
+impl Handler {
+    fn without_argument(function: usize) -> Handler {
+        Handler {
+            function,
+            argument: 0,
+            owner: function,
+        }
+    }
+
+    fn call(self) {
+        // SAFETY: the address of a C function with no more than this parameter, whose code stays until `finish`.
+        unsafe { core::mem::transmute::<usize, extern "C" fn(usize)>(self.function)(self.argument) }
+    }
+}
+
+static AT_EXIT: Mutex<Vec<Handler>> = Mutex::new(Vec::new());
+static AT_QUICK_EXIT: Mutex<Vec<Handler>> = Mutex::new(Vec::new());
+
+/// `napi_module`
+pub(super) type NapiModule = [usize; 9];
+
+thread_local! {
+    static REGISTERED: Cell<Vec<NapiModule>> = const { Cell::new(Vec::new()) };
+}
 
 unsafe extern "C" {
     safe fn Bun__onExit();
+    fn Bun__C__optimize(input: *const c_void) -> *mut c_void;
+    safe fn Bun__C__hashOfDeclarations() -> u32;
 }
 
-pub(super) fn call(function: usize) {
-    // SAFETY: the address of a C function without parameters, whose code is never freed.
-    unsafe { core::mem::transmute::<usize, extern "C" fn()>(function)() }
+unsafe extern "C" fn initialize_and_optimize(input: *const c_void) -> *mut c_void {
+    static INITIALIZED: Once = Once::new();
+    INITIALIZED.call_once(|| bun_jsc::initialize(Default::default()));
+    // SAFETY: passed on from the compiler.
+    unsafe { Bun__C__optimize(input) }
 }
 
-fn call_last_first(functions: &Mutex<Vec<usize>>) {
+#[derive(Copy, Clone)]
+pub(super) enum Engine {
+    Runs,
+    StartsWhenNeeded,
+}
+
+#[inline(never)]
+fn backend_of(engine: Engine) -> Option<Backend> {
+    let optimize = match engine {
+        Engine::Runs => Bun__C__optimize,
+        Engine::StartsWhenNeeded => initialize_and_optimize,
+    };
+    // SAFETY: these are the two functions of `JSC::AOT::C`.
+    unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) }
+}
+
+pub(super) fn backend(engine: Engine) -> Option<Backend> {
+    bun_removable_features::call_removable!(Jit, ReturnDefault, backend_of, engine)
+}
+
+fn call_last_first(handlers: &Mutex<Vec<Handler>>, is_due: &dyn Fn(usize) -> bool) {
     loop {
-        let Some(function) = functions.lock().pop() else {
+        let mut left = handlers.lock();
+        let Some(at) = left.iter().rposition(|it| is_due(it.owner)) else {
             break;
         };
-        call(function);
+        let handler = left.remove(at);
+        drop(left);
+        handler.call();
     }
 }
 
 pub(super) extern "C" fn before_exit() {
-    call_last_first(&AT_EXIT);
+    call_last_first(&AT_EXIT, &|_| true);
     os::flush_streams();
 }
 
@@ -46,33 +105,63 @@ fn prepare() {
     });
 }
 
-pub(super) fn prepare_for(code: &Interface) {
+/// Returns what the constructors have registered.
+pub(super) fn start(code: &Interface) -> Vec<NapiModule> {
     prepare();
-    AT_EXIT.lock().extend_from_slice(&code.destructors);
+    let destructors = code.destructors.iter().copied();
+    (AT_EXIT.lock()).extend(destructors.map(Handler::without_argument));
     #[cfg(windows)]
     os::add_callbacks_for_threads(&code.callbacks_for_threads);
+    let outer = REGISTERED.take();
+    for &constructor in &code.constructors {
+        Handler::without_argument(constructor).call();
+    }
+    REGISTERED.replace(outer)
+}
+
+/// For code that is about to be freed.
+pub(super) fn finish(holds: &dyn Fn(usize) -> bool) {
+    call_last_first(&AT_EXIT, holds);
+    AT_QUICK_EXIT.lock().retain(|it| !holds(it.owner));
+}
+
+extern "C" fn napi_module_register(module: Option<&NapiModule>) {
+    let mut registered = REGISTERED.take();
+    registered.push(module.copied().unwrap_or_default());
+    REGISTERED.set(registered);
 }
 
 extern "C" fn at_exit(function: usize) -> c_int {
-    AT_EXIT.lock().push(function);
+    AT_EXIT.lock().push(Handler::without_argument(function));
+    0
+}
+
+extern "C" fn at_exit_of(function: usize, argument: usize, owner: usize) -> c_int {
+    AT_EXIT.lock().push(Handler {
+        function,
+        argument,
+        owner,
+    });
     0
 }
 
 extern "C" fn at_quick_exit(function: usize) -> c_int {
-    AT_QUICK_EXIT.lock().push(function);
+    (AT_QUICK_EXIT.lock()).push(Handler::without_argument(function));
     0
 }
 
 extern "C" fn quick_exit(status: c_int) -> ! {
-    call_last_first(&AT_QUICK_EXIT);
+    call_last_first(&AT_QUICK_EXIT, &|_| true);
     os::exit_at_once(status)
 }
 
 pub(super) fn symbol(name: &CStr, find: Find<'_>) -> *const c_void {
     match name.to_bytes() {
         b"atexit" => at_exit as *const c_void,
+        b"__cxa_atexit" => at_exit_of as *const c_void,
         b"at_quick_exit" => at_quick_exit as *const c_void,
         b"quick_exit" => quick_exit as *const c_void,
+        b"napi_module_register" => napi_module_register as *const c_void,
         _ => os::symbol(name, find),
     }
 }
@@ -143,7 +232,7 @@ mod os {
     }
 
     pub(in super::super) fn arguments_for(
-        _: &[u8],
+        _: &Export,
         name: &[u8],
         arguments: &[Box<[u8]>],
     ) -> Arguments {
@@ -248,7 +337,7 @@ mod os {
     }
 
     pub(in super::super) fn arguments_for(
-        entry_point: &[u8],
+        entry_point: &Export,
         name: &[u8],
         arguments: &[Box<[u8]>],
     ) -> Arguments {
@@ -258,7 +347,7 @@ mod os {
             command_line.push(b' '.into());
         }
         command_line.pop();
-        c_library::arguments_for(entry_point, command_line)
+        c_library::arguments_for(&entry_point.name, command_line)
     }
 
     /// The state in which a C program expects to find its process.

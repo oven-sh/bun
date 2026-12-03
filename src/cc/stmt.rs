@@ -1314,10 +1314,8 @@ impl Tu {
         if self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) == 0 {
             let g = self.gsym_of(sym);
             self.g.exported.push([g, self.index, ty]);
-            if s.fl & SF_WEAK == 0 {
-                is_second = self.g.link.syms[g].fl & G_INIT != 0;
-                self.g.link.syms[g].fl |= G_INIT;
-            }
+            is_second = self.g.link.syms[g].fl & G_INIT != 0;
+            self.g.link.syms[g].fl |= G_INIT;
         }
         if is_second {
             return self.err("redefinition");

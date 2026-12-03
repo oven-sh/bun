@@ -278,6 +278,7 @@
 #endif
 #ifdef __APPLE__
 #define __APPLE_CC__ 6000
+#define __CONSTANT_CFSTRINGS__ 1
 typedef struct _Float16 _Float16;
 #define __DYNAMIC__ 1
 #define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 130000

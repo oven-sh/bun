@@ -159,7 +159,6 @@ codegen-for-zig-team.tar.gz
 /src/deps/boringssl
 /src/deps/lol*html
 /src/deps/mimalloc
-/src/deps/tinycc
 /src/deps/WebKit
 /src/deps/zig
 

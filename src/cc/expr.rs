@@ -2370,6 +2370,9 @@ impl Tu {
             }
         }
         let mut target = f.n;
+        if self.t(f.ty).fl & TF_BLOCK != 0 {
+            target = self.pass_block(target, &mut places);
+        }
         let mut slot = self.hold(target);
         let mut held = u32::MAX;
         self.next()?;
@@ -2520,6 +2523,14 @@ impl Tu {
             },
             ret,
         ))
+    }
+    /// Returns the function, which takes its block for the first argument.
+    #[cold]
+    fn pass_block(&mut self, block: u32, places: &mut Places) -> u32 {
+        let block = self.stash(block);
+        self.args.extend(&[block, places.scalar(I64)]);
+        let invoke = self.add_off(block, 16);
+        self.load(I64, invoke, false)
     }
     #[cold]
     fn pass_float_like_integer(&mut self, n: u32, mt: u8, places: &Places) -> (u32, u8) {

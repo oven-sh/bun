@@ -17,8 +17,8 @@ attrs! {
     AT_ALIGNED "aligned", AT_PACKED "packed", AT_NORETURN "noreturn", AT_ALWAYS_INLINE "always_inline", AT_NOINLINE "noinline", AT_WEAK "weak", AT_ALIAS "alias",
     AT_CONSTRUCTOR "constructor", AT_DESTRUCTOR "destructor", AT_CLEANUP "cleanup", AT_MODE "mode", AT_VECTOR_SIZE "vector_size", AT_TRANSPARENT "transparent_union",
     AT_TWICE "returns_twice", AT_GNU_INLINE "gnu_inline", "unused", AT_USED "used", "fallthrough", "format", "cold", "hot",
-    "may_alias", "visibility", "deprecated", "pure", "nonnull", "warn_unused_result", AT_SSO "scalar_storage_order",
-    AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_NAKED "naked", AT_PTR32 "ptr32", AT_ALLOCATE "allocate", AT_SECTION "section",
+    "may_alias", "visibility", "deprecated", "pure", "nonnull", "warn_unused_result", AT_MS_STRUCT "ms_struct", AT_GCC_STRUCT "gcc_struct", AT_SSO "scalar_storage_order",
+    AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_NAKED "naked", AT_PTR32 "ptr32", AT_ALLOCATE "allocate", AT_SECTION "section", AT_MS_ABI "ms_abi", AT_SYSV_ABI "sysv_abi",
 }
 const _: () = assert!(
     crate::pp::SPECIALS.len() < ATTR0 as usize
@@ -43,6 +43,8 @@ const A_DECLSPEC_ALIGN: u32 = 1 << 14;
 const A_WITHOUT_TAG: u32 = 1 << 15;
 const A_PTR32: u32 = 1 << 16;
 pub(crate) const A_NAKED: u32 = 1 << 17;
+const A_MS_STRUCT: u32 = 1 << 18;
+const A_GCC_STRUCT: u32 = 1 << 19;
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct Attr {
@@ -113,6 +115,9 @@ pub(crate) enum DeclOp {
     },
     /// It has its place in structures, and is no more than a number.
     PointerOf32Bits,
+    Block {
+        qualifiers: u32,
+    },
     Array {
         len: i64,
     },
@@ -239,6 +244,13 @@ impl Tu {
                         self.expect(RP)?;
                     }
                     AT_VECTOR_SIZE => return self.err("unsupported: vector types"),
+                    AT_MS_STRUCT => at.fl |= A_MS_STRUCT,
+                    AT_GCC_STRUCT => at.fl |= A_GCC_STRUCT,
+                    AT_MS_ABI | AT_SYSV_ABI
+                        if (sp == AT_MS_ABI) != self.g.options.target.follows_microsoft() =>
+                    {
+                        return self.err("unsupported: the calling convention of another system");
+                    }
                     AT_SSO => return self.err("unsupported: scalar_storage_order"),
                     _ => {}
                 }
@@ -415,6 +427,7 @@ impl Tu {
     }
     #[inline(never)]
     fn record(&mut self, k: u8, ahead: &mut Attr) -> Res<Ty> {
+        let is_type_of_member = core::mem::take(&mut self.is_type_of_member);
         self.next()?;
         let mut at = Attr::default();
         if ahead.fl & A_DECLSPEC_ALIGN != 0 {
@@ -427,7 +440,7 @@ impl Tu {
             let id = self.tok.v();
             self.next()?;
             let s = self.lookup_tag(id);
-            let here = self.tok.k() == LC || self.tok.k() == SEMI;
+            let here = self.tok.k() == LC || (self.tok.k() == SEMI && !is_type_of_member);
             if s != 0 && (!here || self.syms[s].depth == self.depth) {
                 ty = self.syms[s].ty;
             } else {
@@ -453,7 +466,9 @@ impl Tu {
             if self.eat(SEMI)? {
                 continue;
             }
+            self.is_type_of_member = true;
             let s = self.specifiers()?;
+            self.is_type_of_member = false;
             loop {
                 let (mut name, mut mat, mut mty) = (0, s.at, s.ty);
                 if self.tok.k() != COLON && self.tok.k() != SEMI {
@@ -479,7 +494,7 @@ impl Tu {
                 }
                 let is_anonymous = |me: &Self| {
                     s.at.fl & A_WITHOUT_TAG != 0
-                        || (me.g.options.target.follows_microsoft() && me.t(mty).size >= 0)
+                        || (me.g.options.tags_can_be_members() && me.t(mty).size >= 0)
                 };
                 if name != 0 || is_bf || (self.is_record(mty) && is_anonymous(self)) {
                     self.member_stack.push(Member {
@@ -504,7 +519,9 @@ impl Tu {
         self.next()?;
         self.attributes(&mut at)?;
         let first = self.members.n();
-        let layout = if self.g.options.target.follows_microsoft() {
+        let o = &self.g.options;
+        let as_a_rule = o.ms_bitfields || o.target.follows_microsoft();
+        let layout = if at.fl & A_MS_STRUCT != 0 || (as_a_rule && at.fl & A_GCC_STRUCT == 0) {
             self.lay_out_as_microsoft(base, kind == KUNION, pack, &at)?
         } else {
             self.lay_out(base, kind == KUNION, pack, &at)?
@@ -674,7 +691,7 @@ impl Tu {
         insists_on = insists_on.max(at.align as u64);
         size = align_up(align_up(size, align), insists_on);
         align = align.max(insists_on);
-        if size == 0 {
+        if size == 0 && self.g.options.target.follows_microsoft() {
             size = if insists_on >= 4 { align } else { 4 };
         }
         Ok(Layout {
@@ -796,9 +813,10 @@ impl Tu {
                 hi < 1 << bits
             }
         };
-        let like = if at.fl & A_PACKED != 0 && fits(8) {
+        let is_short = at.fl & A_PACKED != 0 || self.g.options.short_enums;
+        let like = if is_short && fits(8) {
             T_SCHAR
-        } else if at.fl & A_PACKED != 0 && fits(16) {
+        } else if is_short && fits(16) {
             T_SHORT
         } else if fits(32) {
             T_INT
@@ -887,6 +905,14 @@ impl Tu {
             ty = match self.ops.pop() {
                 DeclOp::PointerOf32Bits => T_INT,
                 DeclOp::Pointer { qualifiers } => self.ptr_to(ty) | qualifiers,
+                DeclOp::Block { qualifiers } => {
+                    if self.kind(ty) != KFUNC {
+                        return self.err("a block needs the type of a function");
+                    }
+                    let block = self.new_type(KPTR, I64, 8, 8, ty);
+                    self.tm(block).fl = TF_UNSIGNED | TF_BLOCK;
+                    block | qualifiers
+                }
                 DeclOp::Array { len } => self.array_of(ty, len)?,
                 DeclOp::VariableArray { len } => {
                     let size = self.size_node(ty);
@@ -904,9 +930,10 @@ impl Tu {
     /// Pushes the derivations so that the last one applies first.
     fn declarator_ops(&mut self, name: &mut u32, at: &mut Attr) -> Res {
         self.check_depth()?;
-        let (mut stars, mut quals, mut are_narrow) = (0, 0u64, 0u32);
+        let (mut stars, mut quals, mut are_narrow, mut are_blocks) = (0, 0u64, 0u32, 0u32);
         self.attributes(at)?;
-        while self.tok.k() == STAR {
+        while matches!(self.tok.k(), STAR | CARET) {
+            are_blocks = are_blocks << 1 | (self.tok.k() == CARET) as u32;
             self.next()?;
             quals = quals << 2 | self.pointer_qualifiers(at)? as u64;
             are_narrow = are_narrow << 1 | (at.fl & A_PTR32 != 0) as u32;
@@ -974,13 +1001,13 @@ impl Tu {
             return self.err("too many levels of pointers in one declarator");
         }
         for _ in 0..stars {
-            self.ops.push(match are_narrow & 1 {
-                0 => DeclOp::Pointer {
-                    qualifiers: (quals & 3) as u32,
-                },
+            let qualifiers = (quals & 3) as u32;
+            self.ops.push(match (are_narrow & 1, are_blocks & 1) {
+                (0, 0) => DeclOp::Pointer { qualifiers },
+                (0, _) => DeclOp::Block { qualifiers },
                 _ => DeclOp::PointerOf32Bits,
             });
-            (quals, are_narrow) = (quals >> 2, are_narrow >> 1);
+            (quals, are_narrow, are_blocks) = (quals >> 2, are_narrow >> 1, are_blocks >> 1);
         }
         Ok(())
     }
@@ -1245,7 +1272,7 @@ impl Tu {
                 Section::OfCallbacksForThreads(order) => l.callbacks_for_threads.push((order, g)),
             }
             self.next()?;
-            if self.g.link.syms[g].fl & (G_INIT | G_WEAK) == G_INIT {
+            if self.g.link.syms[g].fl & G_INIT != 0 {
                 return self.err("redefinition");
             }
             let noted = self.g.link.noted();
@@ -1254,23 +1281,53 @@ impl Tu {
             // A function that has been read without the value has to look the same when it is read again.
             let is_constant = g == first_unused
                 && self.qualifiers_of_elements(ty) == Q_CONST
-                && self.syms[s].fl & SF_WEAK == 0
                 && noted == self.g.link.noted();
             self.g.link.syms[g].fl |= G_INIT | if is_constant { G_CONSTANT } else { 0 };
-        } else if t.size < 0 {
+        } else if t.size < 0 || (self.depth == 0 && self.has_flexible_member(ty)) {
             if self.depth != 0 {
                 return self.err("variable has incomplete type");
             }
             self.tentative.push(s);
-        } else {
-            let l = &mut self.g.link;
-            if l.syms[g].fl & G_DEFINED == 0 || (l.syms[g].size as i64) < t.size {
-                l.place(g, t.size as u64, align as u64, self.init_depth);
-            }
+        } else if self.g.options.common && self.syms[s].fl & SF_STATIC == 0 {
+            self.g.link.common.push((g, t.size as u64, align));
+        } else if !(self.g.link).place_unless_placed(
+            g,
+            t.size as u64,
+            align as u64,
+            self.init_depth,
+        ) && self.g.link.syms[g].fl & G_INIT == 0
+        {
+            return self.err(DOES_NOT_FIT);
         }
         let s = &mut self.g.link.syms[g];
         s.align = s.align.max(at.align);
         Ok(())
+    }
+    /// What is defined in place of a weak symbol.
+    fn stand_in_if_weak(&mut self, s: u32) -> u32 {
+        let d = self.syms[s];
+        if d.fl & (SF_WEAK | SF_STATIC) != SF_WEAK {
+            return s;
+        }
+        let (of, tu) = (self.gsym_of(s), self.index);
+        let l = &mut self.g.link;
+        if l.syms[of].fl & G_PROVISIONAL != 0
+            && let Some(it) = l.provisional.iter().rfind(|it| it.of == of && it.tu == tu)
+        {
+            self.syms[it.sym].ty = d.ty;
+            return it.sym;
+        }
+        l.syms[of].fl |= G_PROVISIONAL;
+        let fl = d.fl & !SF_WEAK | SF_STATIC;
+        let sym = self.syms.add(Sym { fl, v: 0, ..d });
+        let stand_in = self.gsym_of(sym);
+        self.g.link.provisional.push(Provisional {
+            of,
+            stand_in,
+            tu,
+            sym,
+        });
+        sym
     }
     /// However often a function is read, it has the same objects, but for tables of its labels.
     fn static_local(&mut self, s: u32, at: &Attr) -> Res {
@@ -1330,7 +1387,13 @@ impl Tu {
                 } else {
                     self.t(t.base).size
                 };
-                self.g.link.place(g, size as u64, t.align.max(16) as u64, 0);
+                let l = &mut self.g.link;
+                let align = t.align.max(l.syms[g].align).max(16);
+                if self.g.options.common && self.syms[s].fl & SF_STATIC == 0 {
+                    l.common.push((g, size as u64, align));
+                } else {
+                    l.place(g, size as u64, align as u64, 0);
+                }
             }
         }
         self.tentative.clear();
@@ -1381,7 +1444,11 @@ impl Tu {
                             .link
                             .global(self.idents[at.alias].name(&self.long_names), is_fn)
                     };
-                    self.g.link.alias(g, to);
+                    let stand_in = self.stand_in_if_weak(sym);
+                    if is_fn && self.syms[stand_in].fl & SF_STATIC == 0 {
+                        self.g.exported.push([g, self.index, ty]);
+                    }
+                    self.g.link.alias(self.syms[stand_in].v, to);
                 } else if is_fn {
                     if at.align != 0 {
                         let g = self.gsym_of(sym);
@@ -1408,6 +1475,7 @@ impl Tu {
                         0
                     };
                     if self.tok.k() == LC {
+                        let sym = self.stand_in_if_weak(sym);
                         return self.function_definition(sym, ty, s.storage, &at);
                     }
                 } else {
@@ -1415,7 +1483,9 @@ impl Tu {
                         self.syms[sym].kind = SY_TLS;
                     }
                     if s.storage != K_EXTERN || self.tok.k() == ASSIGN {
-                        self.define_object(sym, &at)?;
+                        let stand_in = self.stand_in_if_weak(sym);
+                        self.define_object(stand_in, &at)?;
+                        self.syms[sym].ty = self.syms[stand_in].ty;
                     }
                 }
             }

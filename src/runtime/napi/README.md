@@ -17,6 +17,4 @@ Intentional divergences from upstream:
 - Default `NAPI_VERSION` is 10, not upstream's 8, so the v9/v10 APIs that
   Bun implements are declared without the includer opting in (#20772).
 - The `NAPI_EXPERIMENTAL` `#warning`/`#pragma message` block is dropped:
-  `cc()`'s TinyCC backend surfaces `#warning` through the error callback
-  and fails the compile, and Bun's own C++ build (which defines
-  `NAPI_EXPERIMENTAL`) is `-Werror`.
+  Bun's own C++ build (which defines `NAPI_EXPERIMENTAL`) is `-Werror`.

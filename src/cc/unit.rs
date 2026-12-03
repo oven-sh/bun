@@ -73,6 +73,7 @@ pub(crate) struct Tu {
     pub(crate) sp: u8,
     pub(crate) in_directive: bool,
     pub(crate) pack: u8,
+    pub(crate) is_type_of_member: bool,
     /// Of `#pragma data_seg`.
     pub(crate) section: decl::Section,
     pub(crate) table_mask: u32,
@@ -164,6 +165,7 @@ impl Tu {
         let mut tu = Box::new(Tu {
             index: g.tus.len() as u32,
             convention: g.options.target.convention(),
+            pack: g.options.pack,
             g,
             p: 0,
             cp: 0,
@@ -179,7 +181,7 @@ impl Tu {
             end_of_body: 0,
             sp: 0,
             in_directive: false,
-            pack: 0,
+            is_type_of_member: false,
             section: decl::Section::Other,
             table_mask: entries - 1,
             mac_limit: u32::MAX,

@@ -20,6 +20,8 @@ pub(crate) const TF_VARIADIC: u8 = 2;
 pub(crate) const TF_OLD: u8 = 4;
 pub(crate) const TF_ATOMIC: u8 = 8;
 pub(crate) const TF_ENUM: u8 = 16;
+/// Of a pointer.
+pub(crate) const TF_BLOCK: u8 = 32;
 pub(crate) const TF_TRANSPARENT: u8 = 64;
 
 #[derive(Copy, Clone)]
@@ -100,7 +102,7 @@ impl Tu {
     }
     pub(crate) fn init_types(&mut self) {
         let target = self.g.options.target;
-        let (character, is_unsigned) = if target.characters_are_unsigned() {
+        let (character, is_unsigned) = if self.g.options.char_is_unsigned() {
             (U8, 1)
         } else {
             (I8, 0)
@@ -137,10 +139,16 @@ impl Tu {
         }
         self.t_voidp = self.ptr_to(T_VOID);
         self.t_valist = self.type_of_unnamed_arguments();
-        self.t_wchar = if is_unsigned != 0 { T_UINT } else { T_INT };
+        self.t_wchar = match target.characters_are_unsigned() {
+            true => T_UINT,
+            false => T_INT,
+        };
         (self.t_ptrdiff, self.as_large_as_next) = (T_LONG, KULONG);
         if target.follows_microsoft() {
             (self.t_wchar, self.t_ptrdiff, self.as_large_as_next) = (T_USHORT, T_LLONG, KUINT);
+        }
+        if self.g.options.short_wchar {
+            self.t_wchar = T_USHORT;
         }
         self.t_size = self.t_ptrdiff + 4;
     }
@@ -266,7 +274,7 @@ impl Tu {
             return false;
         }
         match x.kind {
-            KPTR | KVLA => self.alike(x.base, y.base, steps),
+            KPTR | KVLA => (x.fl ^ y.fl) & TF_BLOCK == 0 && self.alike(x.base, y.base, steps),
             KARRAY => {
                 (x.len < 0 || y.len < 0 || x.len == y.len) && self.alike(x.base, y.base, steps)
             }

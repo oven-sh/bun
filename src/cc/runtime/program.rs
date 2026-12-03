@@ -1,8 +1,10 @@
 use crate::backend::Backend;
 use crate::os::{Region, Undisturbed};
-use crate::stack::{enter, no_address_space};
+use crate::stack::{enter, enter_unless_occupied, no_address_space};
 use crate::{cpu, support};
-use bun_cc::{Compiler, Diagnostic, Host, Interface, Machine, Options, Sink, Source};
+use bun_cc::{
+    BYTES_OF_PROGRAM, Compiler, Diagnostic, Host, Interface, Machine, Memory, Options, Sink, Source,
+};
 use bun_threading::Guarded;
 use core::ffi::{CStr, c_void};
 use std::sync::Arc;
@@ -11,10 +13,11 @@ pub trait System: Send + Sync {
     /// False if there is no such file.
     fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool;
     fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool;
+    fn names_in(&self, directory: &[u8]) -> Vec<Vec<u8>>;
     /// Null if there is no such symbol.
     fn symbol(&self, name: &CStr) -> *const c_void;
     /// As that of `Host`.
-    fn link_with(&self, library: &[u8], directory: &[u8]) -> bool;
+    fn link_with(&self, library: &[u8], directories: &[&[u8]]) -> bool;
     /// An error in a function that is compiled at its first call, where no caller can be told.
     fn fail(&self, error: &Diagnostic) -> !;
 }
@@ -28,11 +31,14 @@ impl<S: core::ops::Deref<Target: System> + Send> Host for HostOf<S> {
     fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool {
         self.0.is_same_file(path, other)
     }
+    fn names_in(&self, directory: &[u8]) -> Vec<Vec<u8>> {
+        self.0.names_in(directory)
+    }
     fn symbol(&self, name: &[u8]) -> u64 {
         support::resolve(&|name| self.0.symbol(name), name)
     }
-    fn link_with(&self, library: &[u8], directory: &[u8]) -> bool {
-        self.0.link_with(library, directory)
+    fn link_with(&self, library: &[u8], directories: &[&[u8]]) -> bool {
+        self.0.link_with(library, directories)
     }
 }
 
@@ -47,12 +53,13 @@ struct Context {
 }
 
 impl Context {
+    fn with_compiler<R>(&self, work: impl FnOnce(&mut Compiler) -> R) -> R {
+        let mut compiler = self.compiler.lock();
+        work(compiler.as_mut().expect("the program has been compiled"))
+    }
+
     fn enter<R>(&self, work: impl FnOnce(&mut Compiler, usize) -> Result<R, Diagnostic>) -> R {
-        let result = enter(|stack_limit| {
-            let mut compiler = self.compiler.lock();
-            let compiler = compiler.as_mut().expect("the program has been compiled");
-            work(compiler, stack_limit)
-        });
+        let result = enter(|stack_limit| self.with_compiler(|it| work(it, stack_limit)));
         result.unwrap_or_else(|error| self.system.fail(&error))
     }
 }
@@ -63,7 +70,10 @@ extern "C" fn compile_for_first_call(context: &Context, function: u32) -> u64 {
 
 extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> u64 {
     let at = saved.interrupted();
-    context.enter(|compiler, stack_limit| compiler.counter_ran_out(at, stack_limit))
+    let result = enter_unless_occupied(|stack_limit| {
+        context.with_compiler(|it| it.counter_ran_out(at, stack_limit))
+    });
+    result.unwrap_or_else(|error| context.system.fail(&error))
 }
 
 #[derive(Copy, Clone)]
@@ -76,6 +86,7 @@ pub enum Purpose {
 pub struct Program {
     context: Arc<Context>,
     interface: Interface,
+    base: usize,
 }
 
 impl Program {
@@ -92,9 +103,10 @@ impl Program {
             system,
             compiler: Guarded::init(None),
         });
-        let mut machine = None;
+        let (mut machine, mut base) = (None, 0);
         if let Purpose::Run(backend) = purpose {
             let memory = Region::for_program_that_grows().ok_or_else(no_address_space)?;
+            base = memory.base() as usize;
             machine = Some(Machine {
                 memory: Box::new(memory),
                 backend: backend.map(|it| Box::new(it) as _),
@@ -114,7 +126,21 @@ impl Program {
             *context.compiler.lock() = Some(compiler);
             Ok(interface)
         })?;
-        Ok(Program { context, interface })
+        Ok(Program {
+            context,
+            interface,
+            base,
+        })
+    }
+
+    /// Of what it defines.
+    pub fn address_of(&self, name: &[u8]) -> Option<usize> {
+        self.context
+            .enter(|compiler, _| Ok(compiler.address_of(name)))
+    }
+
+    pub fn holds(&self, address: usize) -> bool {
+        address.wrapping_sub(self.base) < BYTES_OF_PROGRAM
     }
 
     pub fn interface(&self) -> &Interface {

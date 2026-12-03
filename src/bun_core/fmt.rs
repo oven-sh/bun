@@ -3374,9 +3374,8 @@ pub type DoubleFormatter = FormatDouble;
 // ─── Integer → ASCII ───────────────────────────────────────────────────────
 // One path for every base-10 integer write. Backed by the `itoa` crate (LUT
 // 2-digits-at-a-time — same code serde_json/cssparser ship), already in the
-// workspace link graph. Replaces three competing impls:
-// `core::fmt`-via-SliceCursor (slow + silent-truncate footgun), the hand-
-// rolled `itoa_u64` reverse-fill, and tcc_sys's private `itoa::Buffer` use.
+// workspace link graph. Replaces `core::fmt`-via-SliceCursor (slow +
+// silent-truncate footgun) and the hand-rolled `itoa_u64` reverse-fill.
 
 /// Stack scratch for [`itoa`]. 40 bytes — fits `i128::MIN`. `::new()` is a
 /// const no-op (uninit array), so declare it inline at the call site.

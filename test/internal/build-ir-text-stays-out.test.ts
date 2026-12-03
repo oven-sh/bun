@@ -11,7 +11,6 @@ const tool = (name: string) => `/fake/llvm/bin/${name}`;
 const toolchain: Toolchain = {
   cc: tool("clang"),
   cxx: tool("clang++"),
-  hostCc: undefined,
   hostCxx: undefined,
   clangVersion: "23.1.1",
   clangResourceDir: "/fake/llvm/lib/clang/23",

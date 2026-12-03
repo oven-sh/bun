@@ -23,7 +23,7 @@ builtins! {
     INF "__builtin_inf", "__builtin_inff", "__builtin_infl", "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall", NAN "__builtin_nan", "__builtin_nanf", NANL "__builtin_nanl",
     ISNAN "__builtin_isnan", ISINF "__builtin_isinf", ISFINITE "__builtin_isfinite", ISNORMAL "__builtin_isnormal", ISINF_SIGN "__builtin_isinf_sign", SIGNBIT "__builtin_signbit", "__builtin_signbitf", SIGNBITL "__builtin_signbitl",
     ISGREATER "__builtin_isgreater", "__builtin_isgreaterequal", "__builtin_isless", "__builtin_islessequal", ISLESSGREATER "__builtin_islessgreater", ISUNORDERED "__builtin_isunordered",
-    SETJMP "__builtin_setjmp", LONGJMP "__builtin_longjmp", CLASSIFY "__builtin_classify_type", CLEAR_CACHE "__builtin___clear_cache", EXTRACT_RETURN "__builtin_extract_return_addr",
+    SETJMP "__builtin_setjmp", LONGJMP "__builtin_longjmp", CLASSIFY "__builtin_classify_type", CLEAR_CACHE "__builtin___clear_cache", EXTRACT_RETURN "__builtin_extract_return_addr", CF_STRING "__builtin___CFStringMakeConstantString",
     A_LOAD_N "__atomic_load_n", A_STORE_N "__atomic_store_n", A_XCHG_N "__atomic_exchange_n", A_CAS_N "__atomic_compare_exchange_n", A_LOAD "__atomic_load", A_STORE "__atomic_store", A_XCHG "__atomic_exchange", A_CAS "__atomic_compare_exchange",
     A_FETCH_ADD "__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_fetch_and", "__atomic_fetch_or", "__atomic_fetch_xor",
     "__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_and_fetch", "__atomic_or_fetch", "__atomic_xor_fetch",
@@ -178,12 +178,8 @@ impl Tu {
     pub(crate) extern "C" fn thread_local(&mut self, s: u32) -> Ex {
         let g = self.gsym_of(s);
         let ty = self.syms[s].ty;
-        let number = self.g.link.number_of_thread_local(g);
-        let args = [
-            self.gaddr(g, 0),
-            self.gaddr(0, number as i64),
-            self.iconst(I64, self.t(ty).size),
-        ];
+        let description = self.g.link.description_of_thread_local(g);
+        let args = [self.gaddr(g, 0), self.gaddr(0, description as i64)];
         memx(self.call_runtime("__bun_cc_thread_local", I64, &args), ty)
     }
     /// A call that is better done in place.
@@ -860,6 +856,7 @@ impl Tu {
                 };
                 Ok(int(self, c))
             }
+            CF_STRING => self.string_of_core_foundation(),
             A_LOAD_N => {
                 let (p, order) = (self.pointer_to_word()?, self.order_arg()?);
                 let ty = self.t(p.ty).base & !3;
@@ -993,6 +990,34 @@ impl Tu {
                 Ok(int(self, (size <= 8) as i64))
             }
         }
+    }
+    #[cold]
+    extern "C" fn string_of_core_foundation(&mut self) -> Res<Ex> {
+        let mut bytes = Vec::new();
+        if self.tok.k() != STR || self.string_bytes(&mut bytes)? != T_CHAR {
+            return self.err("string required");
+        }
+        let mut len = bytes.len() - 1;
+        let is_ascii = bytes[..len].iter().all(|it| matches!(it, 1..=127));
+        if !is_ascii {
+            let text = lossy(&bytes);
+            bytes = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            len = bytes.len() / 2 - 1;
+        }
+        let l = &mut self.g.link;
+        let text = l.string(&bytes, 2 - is_ascii as u64);
+        let g = l.global(format!("CFSTR {text} {is_ascii}").as_bytes(), false);
+        if !l.defines(g) {
+            l.place(g, 32, 8, self.init_depth);
+            let at = (l.address(g) - l.base) as u32;
+            let class = l.global(b"__CFConstantStringClassReference", false);
+            l.pointer(at, class, 0);
+            l.write(at + 8, &[if is_ascii { 0xc8 } else { 0xd0 }, 7]);
+            l.pointer(at + 16, 0, text as i64);
+            l.write(at + 24, &(len as u64).to_le_bytes());
+        }
+        let ty = self.ptr_to(T_VOID | Q_CONST);
+        Ok(rvx(self.gaddr(g, 0), ty))
     }
 
     /// The prototype has no assembler. It knows the templates that the programs under test use.

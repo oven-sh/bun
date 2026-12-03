@@ -13,6 +13,9 @@ use libc::__error as errno_location;
 pub(crate) struct Region {
     ptr: *mut u8,
     len: usize,
+    /// By unit. Empty if all is.
+    is_accessible: Vec<bool>,
+    protection_of_code: c_int,
 }
 
 // SAFETY: it owns the mapping, and what takes `&self` is a system call or a read.
@@ -26,6 +29,12 @@ const MAY_HOLD_CODE: c_int = libc::MAP_JIT;
 const MAY_HOLD_CODE: c_int = 0;
 const READ_WRITE: c_int = libc::PROT_READ | libc::PROT_WRITE;
 
+const BYTES_OF_UNIT: usize = 64 << 10;
+
+fn is_code(at: usize) -> bool {
+    EXECUTABLE.iter().any(|part| part.contains(&at))
+}
+
 impl Region {
     fn map(len: usize, protection: c_int, flags: c_int) -> Option<Region> {
         let flags = flags | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
@@ -34,22 +43,52 @@ impl Region {
         (ptr != libc::MAP_FAILED).then_some(Region {
             ptr: ptr.cast(),
             len,
+            is_accessible: Vec::new(),
+            protection_of_code: libc::PROT_NONE,
         })
     }
 
     /// Each part gets its protection once, for Apple's processors allow no change to that of code.
     fn for_program(protection_of_code: c_int) -> Option<Region> {
-        let region = Region::map(BYTES_OF_PROGRAM, libc::PROT_NONE, MAY_HOLD_CODE)?;
+        let reserve = || Region::map(BYTES_OF_PROGRAM, libc::PROT_NONE, MAY_HOLD_CODE);
+        let region = reserve()?;
         let mut data = 0;
         for code in EXECUTABLE {
             let is_done = region.protect(data..code.start, READ_WRITE)
                 && region.protect(code.clone(), protection_of_code);
             if !is_done {
-                return None;
+                // The system counts what may be written, so that comes as it is asked for.
+                drop(region);
+                let mut region = reserve()?;
+                region.is_accessible = vec![false; BYTES_OF_PROGRAM / BYTES_OF_UNIT];
+                region.protection_of_code = protection_of_code;
+                return Some(region);
             }
             data = code.end;
         }
         Some(region)
+    }
+
+    fn first_inaccessible_unit(&self, at: usize, len: usize) -> Option<usize> {
+        let mut units = at / BYTES_OF_UNIT..(at + len).div_ceil(BYTES_OF_UNIT);
+        units.find(|&unit| self.is_accessible.get(unit) == Some(&false))
+    }
+
+    fn make_accessible(&mut self, at: usize, len: usize) -> bool {
+        let Some(first) = self.first_inaccessible_unit(at, len) else {
+            return true;
+        };
+        let end = (at + len).div_ceil(BYTES_OF_UNIT);
+        let protection = if is_code(at) {
+            self.protection_of_code
+        } else {
+            READ_WRITE
+        };
+        let is_done = self.protect(first * BYTES_OF_UNIT..end * BYTES_OF_UNIT, protection);
+        if is_done {
+            self.is_accessible[first..end].fill(true);
+        }
+        is_done
     }
 
     pub(crate) fn for_program_that_grows() -> Option<Region> {
@@ -108,7 +147,7 @@ impl Stack {
     /// As for a call of `f`.
     pub(crate) unsafe fn call(&mut self, f: unsafe extern "C" fn(*mut c_void), arg: *mut c_void) {
         // SAFETY: nothing else uses this stack.
-        unsafe { crate::cpu::call_on_stack(f, arg, self.0.part(self.0.len, 0)) };
+        unsafe { crate::cpu::call_on_stack(f, arg, self.0.ptr.wrapping_add(self.0.len)) };
     }
 }
 
@@ -133,23 +172,32 @@ impl bun_cc::Memory for Region {
         self.ptr as u64
     }
 
-    fn provide(&mut self, _: Range<u32>) -> bool {
-        true
+    fn provide(&mut self, part: Range<u32>) -> bool {
+        self.make_accessible(part.start as usize, part.len())
     }
 
     fn read(&self, at: u32, into: &mut [u8]) {
         let from = self.part(at as usize, into.len());
+        if self
+            .first_inaccessible_unit(at as usize, into.len())
+            .is_some()
+        {
+            return into.fill(0);
+        }
         // SAFETY: the range lies in this region, which can be read.
         unsafe { from.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
     }
 
     fn write(&mut self, at: u32, bytes: &[u8]) {
+        if !self.make_accessible(at as usize, bytes.len()) {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if bytes.len() >= 4 * 4096 {
             self.populate(at as usize, bytes.len());
         }
         let to = self.part(at as usize, bytes.len());
-        let is_code = EXECUTABLE.iter().any(|part| part.contains(&(at as usize)));
+        let is_code = is_code(at as usize);
         if is_code {
             let_this_thread_write_code(true);
         }

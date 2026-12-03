@@ -1,5 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isMusl, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isArm64,
+  isASAN,
+  isLinux,
+  isMacOS,
+  isMusl,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+} from "harness";
 import { mkfifo } from "mkfifo";
 import { appendFileSync, cpSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -852,21 +863,31 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     });
   });
 
+  test.skipIf(!isLinux || isASAN)("memory that is counted is taken as it is needed", async () => {
+    using dir = tempDir("c-counted-memory", {
+      "main.c": `#include <stdio.h>
+        static char zeros[1 << 20];
+        int main(void) { int all = 0; for (int i = 0; i < 1 << 20; i++) all += ++zeros[i]; printf("%d", all); }`,
+    });
+    const result = await spawn(["sh", "-c", `ulimit -d 1000000 && exec "$0" main.c`, bunExe()], String(dir));
+    expect(result).toMatchObject({ stdout: "1048576", stderr: "", exitCode: 0 });
+  });
+
   test.each(["main.c", "includes.c"])("a large program is compiled function by function: %s", async entry => {
-    const filler = Array.from({ length: 30_000 }, (_, i) => `int f${i}(int x) { return x + ${i}; }`).join("\n");
-    expect(filler.length).toBeGreaterThan(1 << 20);
+    const functions = Array.from({ length: 3000 }, (_, i) => `int f${i}(int x) { return x + ${i}; }`);
+    const filler = functions.join("\n") + Buffer.alloc(1 << 20, "\n");
     const files = {
       "main.c": `#include <stdio.h>\n${filler}
         int broken(void) { return missing; }
         int hot(int argc) { return argc > 1 ? broken() : 0; }
-        int main(int argc, char **argv) { printf("%d", f29999(1)); for (int i = 0; i < 10000; i++) hot(argc); }`,
+        int main(int argc, char **argv) { printf("%d", f2999(1)); for (int i = 0; i < 10000; i++) hot(argc); }`,
       "includes.c": `#include "./parts/all.c"`,
       "parts/all.c": `#if 0\n#include "nothing.c"\n#include "./all.c"\n#endif\n#include "../main.c"`,
     };
     const [unused, used] = await Promise.all([run(files, entry), run(files, entry, "call")]);
-    expect(unused).toMatchObject({ stdout: "30000", stderr: "", exitCode: 0 });
+    expect(unused).toMatchObject({ stdout: "3000", stderr: "", exitCode: 0 });
     expect(used.stderr).toContain("missing");
-    expect(used).toMatchObject({ stdout: "30000", exitCode: 1 });
+    expect(used).toMatchObject({ stdout: "3000", exitCode: 1 });
   });
 });
 

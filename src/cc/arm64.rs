@@ -251,6 +251,12 @@ pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     write_code(l, at, &[page, load, rrr(BR, 0, X16, 0)]);
     at
 }
+pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -> u32 {
+    let at = l.bump(CODE, 8, 4);
+    write_code(l, at, &address_in(0, at, argument));
+    write_jump_through(l, CODE, slot);
+    at
+}
 /// `ldr x16, context; stp x16, x17, [sp, #-16]!; ldr x16, to; br x16`
 pub(crate) fn write_way_into_compiler(l: &mut Link, context: u64, to: u64) -> u32 {
     let at = l.bump(STUBS, 32, 8);
@@ -2350,7 +2356,7 @@ impl<'a> Gen<'a> {
         const SAVE_PAIR_OR_ONE: [[u16; 2]; 2] = [[0xc800, 0xd000], [0xd800, 0xdc00]];
         const MOST_BYTES: u32 = ((1 << 18) - 1) * 4;
         let (labels, alias) = (&self.s.labels, self.alias);
-        let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, |l| {
+        let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, &|l| {
             labels[resolve(alias, l)] & !PLACED
         });
         let saved = self.bytes_saved() as u8;

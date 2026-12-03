@@ -20,7 +20,9 @@ unsafe extern "system" {
         instead: *const c_char,
         is_lossy: *mut c_int,
     ) -> c_int;
+    fn RaiseException(code: u32, flags: u32, count: u32, arguments: *const usize);
     fn SetUnhandledExceptionFilter(filter: *mut c_void) -> *mut c_void;
+    fn VirtualQuery(address: usize, information: &mut [usize; 6], bytes: usize) -> usize;
     safe fn GetACP() -> u32;
     safe fn GetCommandLineA() -> *mut c_char;
     safe fn GetCommandLineW() -> *mut u16;
@@ -317,6 +319,22 @@ unsafe extern "system" fn set_filter(filter: *mut c_void) -> *mut c_void {
     if replaced == own { former } else { replaced }
 }
 
+/// The description of the type goes by the start of the program, which the library looks for among the executable files.
+unsafe extern "system" fn throw_exception_of_cpp(object: usize, description: usize) {
+    const CODE: u32 = 0xe06d_7363;
+    const EXCEPTION_NONCONTINUABLE: u32 = 1;
+    const VERSION: usize = 0x1993_0520;
+    let mut information = [0; 6];
+    // SAFETY: both arrays have the sizes that come with them.
+    unsafe {
+        if description != 0 {
+            VirtualQuery(description, &mut information, size_of::<[usize; 6]>());
+        }
+        let arguments = [VERSION, object, description, information[1]];
+        RaiseException(CODE, EXCEPTION_NONCONTINUABLE, 4, arguments.as_ptr());
+    }
+}
+
 /// The library would write to a stream without a buffer byte by byte.
 unsafe extern "C" fn print_in_one_piece(
     options: u64,
@@ -384,6 +402,7 @@ pub(crate) fn replacement_of(_: Lookup<'_>, name: &[u8]) -> *const () {
         b"setjmp" | b"_setjmp" | b"_setjmpex" => crate::cpu::setjmp as *const (),
         b"longjmp" => longjmp as *const (),
         b"__C_specific_handler" => __C_specific_handler as *const (),
+        b"_CxxThrowException" => throw_exception_of_cpp as *const (),
         b"__bun_cc_handler_of_main" => handler_of_main as *const (),
         b"__stdio_common_vfprintf" => print_in_one_piece as *const (),
         b"SetUnhandledExceptionFilter" => set_filter as *const (),
@@ -400,6 +419,25 @@ pub(crate) fn linked_statically(symbol: Lookup<'_>, name: &[u8]) -> *const () {
     if !own.is_null() {
         return own;
     }
+    macro_rules! functions { ($($f:ident)*) => {{
+        unsafe extern "C" { $(fn $f();)* }
+        $(if name == stringify!($f).as_bytes() { return $f as *const (); })*
+    }} }
+    functions!(
+        __GSHandlerCheck __GSHandlerCheck_SEH __report_rangecheckfailure __security_check_cookie
+        __divti3 __modti3 __udivti3 __umodti3
+    );
+    #[cfg(target_arch = "aarch64")]
+    functions!(__security_pop_cookie __security_push_cookie);
+    macro_rules! values { ($($variable:ident: $t:ty),*) => {{
+        unsafe extern "C" { $(safe static $variable: $t;)* }
+        $(if name == concat!("__bun_cc_value_of", stringify!($variable)).as_bytes() {
+            return $variable as usize as *const ();
+        })*
+    }} }
+    values!(__guard_check_icall_fptr: usize, __guard_dispatch_icall_fptr: usize, __security_cookie: usize);
+    #[cfg(target_arch = "x86_64")]
+    values!(__favor: u32, __isa_available: u32);
     let find = |parts: &[&[u8]]| {
         let name = parts.concat();
         let address = symbol(CStr::from_bytes_with_nul(&name).ok()?);

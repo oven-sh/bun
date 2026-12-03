@@ -590,7 +590,7 @@ declare module "bun:ffi" {
   ): Library<Fns>;
 
   /**
-   * **Experimental:** Compile ISO C11 source code using TinyCC, and make {@link symbols} available as functions to JavaScript.
+   * **Experimental:** Compile ISO C11 source code, and make {@link symbols} available as functions to JavaScript.
    *
    * @param options Source file, symbols to expose, and compiler options
    * @returns A library whose `symbols` are the compiled C functions
@@ -625,9 +625,10 @@ declare module "bun:ffi" {
    */
   function cc<Fns extends Record<string, FFIFunction>>(options: {
     /**
-     * File path to an ISO C11 source file to compile and link
+     * File path to an ISO C11 source file to compile and link, or several.
+     * Object files and static libraries may be among them.
      */
-    source: string | import("bun").BunFile | URL;
+    source: string | import("bun").BunFile | URL | (string | import("bun").BunFile | URL)[];
 
     /**
      * Library names to link against
@@ -677,8 +678,6 @@ declare module "bun:ffi" {
      * Flags to pass to the compiler, for example to link against macOS
      * frameworks. Bun makes no guarantees about which compiler version is
      * used.
-     *
-     * @default "-std=c11 -Wl,--export-all-symbols -g -O2"
      *
      * @example
      * ```js

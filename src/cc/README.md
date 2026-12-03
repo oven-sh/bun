@@ -1,6 +1,6 @@
 # The C compiler
 
-`import { f } from "./file.c"`, `bun file.c` and `bun build --compile` use it. It is C17 with the GNU extensions that real code and the system's headers need. It runs on, and compiles for, Linux, macOS and Windows, on x64 and ARM64.
+`import { f } from "./file.c"`, `bun file.c`, `bun build --compile` and `cc()` of `bun:ffi` use it. It is C17 with the GNU extensions that real code and the system's headers need. It runs on, and compiles for, Linux, macOS and Windows, on x64 and ARM64.
 
 ## Crates
 
@@ -20,7 +20,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **One pass, no syntax tree.** The parser checks types and writes the IR (`ir.rs`): a list of statements, whose expressions are trees, and variables that know their scope and how often they are used. The IR of a function is dropped once its code is written.
 - **The baseline** (`x64.rs`, `arm64.rs`) selects instructions over the trees. `frame.rs` gives the most used variables registers, scope by scope.
 - **The platform is a value** (`target.rs`), so an image can be made for any of them. `abi.rs` has the calling conventions: the IR names the register or the place on the stack of each argument, and the code generators follow it. The headers of the C library have to be installed, see `Target::directories_of_headers`, or be named in `C_INCLUDE_PATH`.
-- **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`.
+- **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`, or from what other compilers have made: `object/` reads ELF, Mach-O, COFF and archives, and `library.rs` finds them.
 - **A body can be read at any time.** `Body` (`stmt.rs`) remembers where a function starts and which macros and declarations are visible there. That is what these three are made of:
   - _Compiling at the first call._ Above `MOST_BYTES_COMPILED_AT_ONCE`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
@@ -45,11 +45,11 @@ Everything on Windows. Functions that call `setjmp`, compute with a `long double
 ## What is missing
 
 - `_Complex`, vector types and intrinsics, inline assembly beyond a few idioms, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
-- `_Float16` but for declarations, blocks and frameworks on macOS, and atomic structures, which are read and written like any other.
+- `_Float16` but for declarations, literals of blocks, and atomic structures, which are read and written like any other.
 - FreeBSD and Android.
-- More than one file and defines, which `Options` has for `cc()` and nothing sets yet. Static libraries, such as the one with the GUIDs of Windows.
+- More than one file and flags (`flags.rs`) but for `cc()`.
+- In object files: thread-local variables, indirect functions, and exceptions on macOS.
 - Optimized code in images, optimizing in the background, debug information, and unwind information but on Windows.
-- `cc()` of `bun:ffi` still uses TinyCC.
 
 ## Debt
 
@@ -57,7 +57,9 @@ Everything on Windows. Functions that call `setjmp`, compute with a `long double
 - An index that is out of bounds is a panic, which ends the process.
 - A signal handler that is compiled or optimized while it runs has the compiler allocate memory, which the code that was interrupted may be doing too.
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
-- A program reserves about 3 GB of address space, which fails where overcommit is off, and its code is writable.
+- A program reserves 1.5 GB of address space, and its code is writable.
+- The numbers of thread-local variables are not given back.
+- In an object file `__ImageBase` is the start of the program, which is no module.
 
 ## Testing
 

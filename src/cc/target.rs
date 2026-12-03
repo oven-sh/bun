@@ -40,8 +40,15 @@ const SDKS_OF_MACOS: [&[u8]; 4] = [
 /// What the environment of the process and the registry say.
 pub struct Installed<'a> {
     pub sdk_of_macos: Option<&'a [u8]>,
+    pub root_of_linux: &'a [u8],
     pub sdks_of_windows: Option<Vec<u8>>,
     pub of_developer_prompt: Vec<Vec<u8>>,
+}
+
+fn find_sdk_of_macos(asked_for: Option<&[u8]>, exists: impl Fn(&[u8]) -> bool) -> Option<&[u8]> {
+    // It can be the name of an SDK.
+    let path = asked_for.filter(|it| it.starts_with(b"/"));
+    path.into_iter().chain(SDKS_OF_MACOS).find(|it| exists(it))
 }
 
 impl Default for Target {
@@ -110,10 +117,11 @@ impl Target {
             all.push(b"/usr/local/include".to_vec());
         }
         if self.system == System::MacOs {
-            // It can be the name of an SDK.
-            let sdk = installed.sdk_of_macos.filter(|it| it.starts_with(b"/"));
-            let found = sdk.into_iter().chain(SDKS_OF_MACOS).find(|it| exists(it));
-            all.extend(found.map(|it| [it, b"/usr/include"].concat()));
+            let sdk = find_sdk_of_macos(installed.sdk_of_macos, exists);
+            all.extend(sdk.map(|it| [it, b"/usr/include"].concat()));
+            if self == Target::HOST && self.arch == Arch::Arm64 {
+                all.push(b"/opt/homebrew/include".to_vec());
+            }
             return all;
         }
         let triple = format!(
@@ -129,6 +137,10 @@ impl Target {
                 "gnu"
             },
         );
+        if let root @ [_, ..] = installed.root_of_linux {
+            let parts = [format!("/usr/include/{triple}"), "/usr/include".into()];
+            return parts.map(|it| [root, it.as_bytes()].concat()).into();
+        }
         let (for_cross_compilers, part_that_differs) = (
             format!("/usr/{triple}/include").into_bytes(),
             format!("/usr/include/{triple}").into_bytes(),
@@ -142,6 +154,47 @@ impl Target {
         all.push(part_that_differs);
         if self == Target::HOST || shares_the_rest {
             all.push(b"/usr/include".to_vec());
+        }
+        all
+    }
+
+    /// Of those that go with these headers.
+    pub fn directories_of_libraries(self, of_headers: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let replace = |path: &[u8], part: &[u8], by: &[u8]| {
+            let at = bun_highway::memmem(path, part)?;
+            Some([&path[..at], by, &path[at + part.len()..]].concat())
+        };
+        if self.system == System::Windows {
+            let arch: &[u8] = if self.arch == Arch::X64 {
+                b"/x64"
+            } else {
+                b"/arm64"
+            };
+            let all = (of_headers.iter()).filter_map(|it| {
+                replace(it, b"/Include/", b"/Lib/")
+                    .or_else(|| replace(it, b"\\include\\", b"\\lib\\"))
+            });
+            return all.map(|it| [&it, arch].concat()).collect();
+        }
+        let names: [&[u8]; 2] = [b"/lib", b"/lib64"];
+        (of_headers.iter())
+            .flat_map(|it| names.map(|name| replace(it, b"/include", name)))
+            .flatten()
+            .collect()
+    }
+
+    pub fn directories_of_frameworks(
+        self,
+        sdk_of_macos: Option<&[u8]>,
+        exists: impl Fn(&[u8]) -> bool,
+    ) -> Vec<Vec<u8>> {
+        let mut all = Vec::new();
+        if self.system == System::MacOs {
+            let sdk = find_sdk_of_macos(sdk_of_macos, exists);
+            all.extend(sdk.map(|it| [it, b"/System/Library/Frameworks"].concat()));
+            if self == Target::HOST {
+                all.push(b"/Library/Frameworks".to_vec());
+            }
         }
         all
     }

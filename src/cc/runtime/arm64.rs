@@ -208,7 +208,42 @@ pub(crate) fn make_visible_as_code(start: *const u8, len: usize) {
     unsafe { __clear_cache(start, start.wrapping_add(len)) };
 }
 
+/// What `-moutline-atomics` calls. The strongest order does for all, and callers count on extended results.
+#[cfg(target_os = "linux")]
+fn atomic_operation(name: &[u8]) -> Option<*const ()> {
+    use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst};
+    let name = name.strip_prefix(b"__aarch64_")?;
+    macro_rules! sizes { ($($size:literal $t:ident $atomic:ident)*) => { $({
+        extern "C" fn cas(expected: $t, new: $t, at: &$atomic) -> u64 {
+            at.compare_exchange(expected, new, SeqCst, SeqCst).unwrap_or_else(|found| found) as u64
+        }
+        extern "C" fn swp(value: $t, at: &$atomic) -> u64 { at.swap(value, SeqCst) as u64 }
+        extern "C" fn ldadd(value: $t, at: &$atomic) -> u64 { at.fetch_add(value, SeqCst) as u64 }
+        extern "C" fn ldclr(value: $t, at: &$atomic) -> u64 { at.fetch_and(!value, SeqCst) as u64 }
+        extern "C" fn ldeor(value: $t, at: &$atomic) -> u64 { at.fetch_xor(value, SeqCst) as u64 }
+        extern "C" fn ldset(value: $t, at: &$atomic) -> u64 { at.fetch_or(value, SeqCst) as u64 }
+        for (start, function) in [
+            (concat!("cas", $size, "_"), cas as *const ()),
+            (concat!("swp", $size, "_"), swp as *const ()),
+            (concat!("ldadd", $size, "_"), ldadd as *const ()),
+            (concat!("ldclr", $size, "_"), ldclr as *const ()),
+            (concat!("ldeor", $size, "_"), ldeor as *const ()),
+            (concat!("ldset", $size, "_"), ldset as *const ()),
+        ] {
+            if name.starts_with(start.as_bytes()) {
+                return Some(function);
+            }
+        }
+    })* } }
+    sizes!(1 u8 AtomicU8 2 u16 AtomicU16 4 u32 AtomicU32 8 u64 AtomicU64);
+    None
+}
+
 pub(crate) fn helper(name: &[u8]) -> *const () {
+    #[cfg(target_os = "linux")]
+    if let Some(function) = atomic_operation(name) {
+        return function;
+    }
     #[cfg(target_os = "linux")]
     macro_rules! find { ($($f:ident)*) => {{
         unsafe extern "C" { $(fn $f();)* }

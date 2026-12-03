@@ -87,28 +87,69 @@ pub mod compiler {
             .map_or(core::ptr::null(), <*mut c_void>::cast_const)
     }
 
-    impl System for Process {
+    fn read_file(path: &[u8], into: Sink<'_>) -> bool {
+        let read = || {
+            let file =
+                bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0).ok()?;
+            Some(match file.get_end_pos().ok()? {
+                0 => into.fill(|piece| file.read(piece).ok()),
+                size => {
+                    let append = |text: &mut _| file.read_to_end_into(text);
+                    append_with_huge_pages(into.with_room(size)?, size, append).is_ok()
+                }
+            })
+        };
+        read() == Some(true)
+    }
+
+    fn is_same_file(path: &[u8], other: &[u8]) -> bool {
+        let identity = |path: &[u8]| {
+            let stat = bun_sys::stat(&Path::from(path)).ok()?;
+            Some((stat.st_dev, stat.st_ino))
+        };
+        identity(path).is_some_and(|it| Some(it) == identity(other))
+    }
+
+    /// Runs nothing, so it has no way to load a library.
+    struct Build;
+
+    impl System for Build {
         fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool {
-            let read = || {
-                let file =
-                    bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0).ok()?;
-                Some(match file.get_end_pos().ok()? {
-                    0 => into.fill(|piece| file.read(piece).ok()),
-                    size => {
-                        let append = |text: &mut _| file.read_to_end_into(text);
-                        append_with_huge_pages(into.with_room(size)?, size, append).is_ok()
-                    }
-                })
-            };
-            read() == Some(true)
+            read_file(path, into)
         }
 
         fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool {
-            let identity = |path: &[u8]| {
-                let stat = bun_sys::stat(&Path::from(path)).ok()?;
-                Some((stat.st_dev, stat.st_ino))
-            };
-            identity(path).is_some_and(|it| Some(it) == identity(other))
+            is_same_file(path, other)
+        }
+
+        fn names_in(&self, directory: &[u8]) -> Vec<Vec<u8>> {
+            names_in(directory)
+        }
+
+        fn symbol(&self, name: &CStr) -> *const c_void {
+            symbol_of_process(name)
+        }
+
+        fn link_with(&self, _: &[u8], _: &[&[u8]]) -> bool {
+            false
+        }
+
+        fn fail(&self, _: &Diagnostic) -> ! {
+            unreachable!("an image is complete")
+        }
+    }
+
+    impl System for Process {
+        fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool {
+            read_file(path, into)
+        }
+
+        fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool {
+            is_same_file(path, other)
+        }
+
+        fn names_in(&self, directory: &[u8]) -> Vec<Vec<u8>> {
+            names_in(directory)
         }
 
         fn symbol(&self, name: &CStr) -> *const c_void {
@@ -117,8 +158,11 @@ pub mod compiler {
             })
         }
 
-        fn link_with(&self, library: &[u8], directory: &[u8]) -> bool {
-            let found = open_library(library, directory, |path| {
+        fn link_with(&self, library: &[u8], directories: &[&[u8]]) -> bool {
+            let absolute = |&it| Path::resolve(&[bun_core::top_level_dir(), it]);
+            let directories: Vec<Path> = directories.iter().map(absolute).collect();
+            let directories: Vec<&[u8]> = directories.iter().map(|it| it.as_bytes()).collect();
+            let found = open_library(library, &directories, |path| {
                 // SAFETY: none to give. The program that asks for it is about to run anyway.
                 unsafe { DynLib::open(path) }.ok()
             });
@@ -162,7 +206,7 @@ pub mod compiler {
     #[cfg(windows)]
     fn open_library(
         name: &[u8],
-        directory: &[u8],
+        directories: &[&[u8]],
         open: impl Fn(&[u8]) -> Option<DynLib>,
     ) -> Option<DynLib> {
         const NAMED_OTHERWISE: [(&[u8], &[u8]); 5] = [
@@ -181,21 +225,26 @@ pub mod compiler {
             .iter()
             .find(|it| it.0.eq_ignore_ascii_case(stem));
         let file = known.map_or_else(|| [stem, b".dll"].concat(), |it| it.1.to_vec());
+        // These are no files.
+        if file.starts_with(b"api-ms-") || file.starts_with(b"ext-ms-") {
+            return open(&file);
+        }
         let of_system = bun_sys::windows::system::directory();
         let path = strings::tokenize(env_var::PATH::get().unwrap_or_default(), b";");
-        ([Some(directory), of_system.as_deref()]
-            .into_iter()
-            .flatten())
-        .chain(path)
-        .map(|directory| Path::resolve(&[directory, &file]))
-        .filter(|it| bun_paths::is_absolute(it))
-        .find_map(|it| open(&it))
+        let inside = |directory: &[u8], file: &[u8]| {
+            let path = Path::resolve(&[directory, file]);
+            bun_paths::is_absolute(&path).then(|| open(&path))?
+        };
+        let all = directories.iter().copied().chain(of_system.as_deref());
+        all.chain(path).find_map(|directory| {
+            inside(directory, &file).or_else(|| inside(directory, &[b"lib", &*file].concat()))
+        })
     }
 
     #[cfg(unix)]
     fn open_library(
         name: &[u8],
-        directory: &[u8],
+        directories: &[&[u8]],
         open: impl Fn(&[u8]) -> Option<DynLib>,
     ) -> Option<DynLib> {
         #[cfg(target_os = "macos")]
@@ -217,13 +266,24 @@ pub mod compiler {
         } else {
             b".so"
         };
-        let file = if strings::contains_char(name, b'/') || strings::contains(name, extension) {
+        let framework = |name: &[u8]| {
+            let file = [name, b".framework/", name].concat();
+            let of_system: [&[u8]; 2] = [b"/System/Library/Frameworks", b"/Library/Frameworks"];
+            let mut all = directories.iter().chain(&of_system);
+            all.find_map(|directory| open(&Path::resolve(&[directory, &file])))
+        };
+        if let Some(name) = name.strip_suffix(b".framework") {
+            return framework(name);
+        }
+        let file = if let Some(file) = name.strip_prefix(b":") {
+            file.to_vec()
+        } else if strings::contains_char(name, b'/') || strings::contains(name, extension) {
             name.to_vec()
         } else {
             [b"lib", name, extension].concat()
         };
         let asked_for = env_var::LIBRARY_PATH::get().unwrap_or_default();
-        let mut first = core::iter::once(directory).chain(strings::tokenize(asked_for, b":"));
+        let mut first = (directories.iter().copied()).chain(strings::tokenize(asked_for, b":"));
         let inside = |directory: &[u8]| open(&Path::resolve(&[directory, &file]));
         // What has no number to it may be missing, or a script for the linker.
         let latest_inside = |directory: &[u8]| {
@@ -236,15 +296,11 @@ pub mod compiler {
             let latest = names.iter().max_by_key(|it| version(it))?;
             open(&Path::from_parts(&[directory, latest]))
         };
-        let framework = || {
-            let inside = [name, b".framework/", name].concat();
-            open(&[b"/System/Library/Frameworks/", &*inside].concat())
-        };
         (first.find_map(inside))
             .or_else(|| open(&file))
             .or_else(|| OF_SYSTEM.into_iter().find_map(inside))
             .or_else(|| match cfg!(target_os = "macos") {
-                true => framework(),
+                true => framework(name),
                 false => OF_SYSTEM.into_iter().find_map(latest_inside),
             })
     }
@@ -280,14 +336,21 @@ pub mod compiler {
         names
     }
 
-    fn directories_of_headers(target: Target) -> Vec<Vec<u8>> {
-        let listed = |list: Option<&[u8]>| -> Vec<Vec<u8>> {
-            let all = strings::tokenize(list.unwrap_or_default(), &[bun_paths::DELIMITER]);
-            all.map(<[u8]>::to_vec).collect()
-        };
+    fn listed(list: Option<&[u8]>) -> Vec<Vec<u8>> {
+        let all = strings::tokenize(list.unwrap_or_default(), &[bun_paths::DELIMITER]);
+        all.map(<[u8]>::to_vec).collect()
+    }
+
+    fn sdk_of_macos(sysroot: Option<&[u8]>) -> Option<&[u8]> {
+        let of_environment = env_var::SDKROOT::platform_get();
+        sysroot.or(of_environment)
+    }
+
+    fn directories_of_headers(target: Target, sysroot: Option<&[u8]>) -> Vec<Vec<u8>> {
         let mut all = listed(env_var::C_INCLUDE_PATH::get());
         let installed = Installed {
-            sdk_of_macos: env_var::SDKROOT::platform_get(),
+            sdk_of_macos: sdk_of_macos(sysroot),
+            root_of_linux: sysroot.unwrap_or_default(),
             #[cfg(windows)]
             sdks_of_windows: bun_sys::windows::system::root_of_sdks(),
             #[cfg(unix)]
@@ -299,18 +362,20 @@ pub mod compiler {
     }
 
     pub fn compile(
-        process: Process,
-        target: Target,
+        system: Arc<dyn System>,
+        mut options: Options,
         purpose: Purpose,
-        source: Source<'_>,
+        sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
-        let options = Options {
-            target,
-            system_include_dirs: directories_of_headers(target),
-            optimizes_after: env_var::BUN_DEBUG_C_OPTIMIZE_AFTER::get().map(|it| it as u32),
-            ..Options::default()
-        };
-        Program::compile(Arc::new(process), options, purpose, &[source])
+        let (target, sysroot) = (options.target, options.sysroot.as_deref());
+        let sdk = sdk_of_macos(sysroot);
+        options.system_include_dirs = directories_of_headers(target, sysroot);
+        options.system_library_dirs = target.directories_of_libraries(&options.system_include_dirs);
+        (options.library_dirs).extend(listed(env_var::LIBRARY_PATH::platform_get()));
+        (options.system_library_dirs).extend(listed(env_var::LIB::platform_get()));
+        options.system_framework_dirs = target.directories_of_frameworks(sdk, bun_sys::exists);
+        options.optimizes_after = env_var::BUN_DEBUG_C_OPTIMIZE_AFTER::get().map(|it| it as u32);
+        Program::compile(system, options, purpose, sources)
     }
 
     fn target_for(target: CompileTarget) -> Option<Target> {
@@ -366,10 +431,10 @@ pub mod compiler {
     ) -> Result<Vec<u8>, Box<Msg>> {
         let contents = Some(contents);
         match compile(
-            Process::new(|name, find| find(name)),
-            target,
+            Arc::new(Build),
+            Options::new(target),
             Purpose::Image,
-            Source { path, contents },
+            &[Source { path, contents }],
         ) {
             Ok(program) => {
                 headers.extend(program.files().into_iter().skip(1));

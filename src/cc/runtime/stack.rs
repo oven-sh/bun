@@ -9,7 +9,7 @@ use core::ffi::c_void;
     clippy::disallowed_types,
     reason = "the child of a fork may not unlock a mutex of bun_threading"
 )]
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 const BYTES: usize = 64 << 20;
 /// What the deepest parse leaves to the passes that walk its trees.
@@ -85,14 +85,34 @@ pub(crate) fn no_address_space() -> Diagnostic {
 
 /// One thread at a time gets in. `work` takes the `stack_limit` of the compiler.
 pub(crate) fn enter<R>(work: impl FnOnce(usize) -> Result<R, Diagnostic>) -> Result<R, Diagnostic> {
+    let _undisturbed = Undisturbed::begin();
+    run_with(lock(), work)
+}
+
+/// The one who is in may be waiting for the caller, which has taken the place of a function of the system.
+pub(crate) fn enter_unless_occupied<R: Default>(
+    work: impl FnOnce(usize) -> Result<R, Diagnostic>,
+) -> Result<R, Diagnostic> {
+    let _undisturbed = Undisturbed::begin();
+    match STACK.try_lock() {
+        Ok(stack) => run_with(stack, work),
+        Err(TryLockError::Poisoned(it)) => run_with(it.into_inner(), work),
+        Err(TryLockError::WouldBlock) => Ok(R::default()),
+    }
+}
+
+fn run_with<R>(
+    stack: Held,
+    work: impl FnOnce(usize) -> Result<R, Diagnostic>,
+) -> Result<R, Diagnostic> {
     let (mut work, mut result) = (Some(work), None);
-    run_on_stack(&mut |stack_limit| result = work.take().map(|it| it(stack_limit)));
+    run_on_stack(stack, &mut |stack_limit| {
+        result = work.take().map(|it| it(stack_limit));
+    });
     result.unwrap_or_else(|| Err(no_address_space()))
 }
 
-fn run_on_stack(work: &mut dyn FnMut(usize)) {
-    let _undisturbed = Undisturbed::begin();
-    let mut stack = lock();
+fn run_on_stack(mut stack: Held, work: &mut dyn FnMut(usize)) {
     let _rounding = DefaultRounding::begin();
     if stack.is_none() {
         *stack = new_stack();

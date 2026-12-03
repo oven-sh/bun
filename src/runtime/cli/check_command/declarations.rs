@@ -400,10 +400,17 @@ pub(super) fn build_files(
     entry_points: &mut dyn Iterator<Item = &[u8]>,
     sources: &mut dyn Iterator<Item = &[u8]>,
 ) -> BuildFiles {
-    if outdir.is_empty() {
-        return BuildFiles::default();
-    }
     let entry_points: Vec<Path> = entry_points.map(|it| Path::resolve(&[cwd, it])).collect();
+    let sources = sources.map(|it| from_native(&Path::resolve(&[cwd, it])));
+    let inputs = (entry_points.iter().map(|it| from_native(it)))
+        .chain(sources)
+        .collect();
+    if outdir.is_empty() {
+        return BuildFiles {
+            inputs,
+            ..Default::default()
+        };
+    }
     let may_only_have_outputs = |directory: &&[u8]| {
         let is_outside = |path: &[u8]| bun_paths::strip_prefix(path, directory).is_none();
         is_outside(cwd) && entry_points.iter().all(|it| is_outside(it))
@@ -417,14 +424,11 @@ pub(super) fn build_files(
         .map(|it| package_around(it).unwrap_or_default().1)
         .collect();
     packages.dedup();
-    let sources = sources.map(|it| from_native(&Path::resolve(&[cwd, it])));
     BuildFiles {
         output_directories: (real.iter().map(|it| from_native(it)))
             .chain([from_native(outermost.unwrap_or(&written))])
             .collect(),
-        inputs: (entry_points.iter().map(|it| from_native(it)))
-            .chain(sources)
-            .collect(),
+        inputs,
         packages,
     }
 }

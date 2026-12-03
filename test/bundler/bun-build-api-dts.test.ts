@@ -87,6 +87,22 @@ export { join };
     expect(filesIn(root)).toEqual(before);
   });
 
+  test.each(["out", undefined])("outdir %p: a variable that only the types have is not exported", async outdir => {
+    using dir = tempDir("build-api-dts-temporary", {
+      ...project,
+      "src/index.ts": `export function one() {}\nconst a = 1, b = 2;\none.a = a;\none.b = b + 1;\n`,
+    });
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts")],
+      outdir: outdir && join(root, outdir),
+      tsconfig: join(root, "tsconfig.json"),
+      dts: true,
+    });
+    const declarations = built.outputs.find(output => output.path.endsWith("index.d.ts"))!;
+    expect(await declarations.text()).toContain(`    export { a };\n    var _a: number;\n    export { _a as b };\n`);
+  });
+
   test("a source map that was asked for is kept", async () => {
     using dir = tempDir("build-api-dts-sourcemap", project);
     const root = String(dir);

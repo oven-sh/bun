@@ -1,9 +1,11 @@
-use bun_deflate::Level;
 use bun_zip::{Compression, Compressor, PART_LEN, Sum, ZstdStream, method, size_limit};
+use bun_zlib::deflate::Container;
+use bun_zlib::one_shot::{Level, compress_to_vec, stored_bound};
 
 use crate::build::*;
 use crate::contents::{contents, decode};
 use crate::kernels::crc32;
+use crate::refusals::BYTES_GRANTED;
 
 #[track_caller]
 fn decodes_to(method: u16, compressed: &[u8], data: &[u8]) {
@@ -54,12 +56,15 @@ fn stored_unless_it_shrinks() {
         }
     }
 
-    // Both take 31 bytes.
-    let best = Compression::Deflate(Level::new(12).unwrap());
-    for (repeated, method) in [("abcde", method::STORE), ("abcdef", method::DEFLATE)] {
-        let text = bytes!["abcdefghijklmnopqrst", repeated, "UVWXYZ"];
-        assert_eq!(compressor.whole(&text, best, &mut vec![0; 9]), Ok(method));
-    }
+    let (best, letters) = (Level::new(12).unwrap(), "abcdefghijklmnopqrst");
+    let gains = [3, 4, 5, 6, 7].map(|repeated| {
+        let text = bytes![letters, &letters[..repeated], "UVWXYZ"];
+        let len = compress_to_vec(&text, Container::Raw, best).unwrap().len();
+        let method = compressor.whole(&text, Compression::Deflate(best), &mut vec![0; 9]);
+        (text.len().checked_sub(len), method.unwrap())
+    });
+    assert!(gains.contains(&(Some(0), method::STORE)));
+    assert!(gains.contains(&(Some(1), method::DEFLATE)));
 }
 
 #[test]
@@ -74,6 +79,24 @@ fn parts() {
         (compressor.part(last, Level::DEFAULT, true, &mut out)).unwrap();
         decodes_to(method::DEFLATE, &out, &data[..len]);
     }
+}
+
+#[test]
+fn part_that_does_not_shrink_is_stored_in_long_blocks() {
+    let (mut compressor, data) = (Compressor::default(), Random(1).bytes(130_000));
+    let (mut out, deflate) = (Vec::new(), Compression::Deflate(Level::DEFAULT));
+    for (is_last, len) in [(false, 130_015), (true, 260_025)] {
+        (compressor.part(&data, Level::DEFAULT, is_last, &mut out)).unwrap();
+        assert_eq!(out.len(), len);
+    }
+    decodes_to(method::DEFLATE, &out, &data.repeat(2));
+    let whole = compressor.whole(&data, deflate, &mut out);
+    assert_eq!((whole, out.len()), (Ok(method::STORE), 260_025));
+
+    let text = Random(1).text(20_000);
+    out.clear();
+    compressor.whole(&text, deflate, &mut out).unwrap();
+    assert!(out == compress_to_vec(&text, Container::Raw, Level::DEFAULT).unwrap());
 }
 
 #[test]
@@ -102,20 +125,24 @@ fn zstd_stream() {
 }
 
 #[test]
-fn zstd_window() {
-    for (level, log) in [(16, 22), (19, 23), (20, 23), (22, 23)] {
+fn zstd_window_and_memory() {
+    let levels = [(16, 22), (19, 23), (20, 23), (22, 23)];
+    let [_, for_19, for_20, for_22] = levels.map(|(level, log)| {
+        BYTES_GRANTED.set(0);
         let (mut stream, mut out) = (ZstdStream::new(level, Some(1 << 24)), Vec::new());
         stream.write(&vec![0; 1 << 18], &mut out).unwrap();
         assert_eq!(out[5], (log - 10) << 3);
-    }
+        BYTES_GRANTED.get()
+    });
+    let like_19 = for_19..for_19 / 3 * 4;
+    assert!(like_19.contains(&for_20) && like_19.contains(&for_22));
 }
 
 #[test]
 fn limit_holds_for_what_does_not_shrink() {
     let data = Random(1).bytes(PART_LEN + 1);
     for len in [0, 1, 5001, data.len()] {
-        let bound =
-            |part: &[u8]| bun_deflate::compress_bound(part.len(), bun_deflate::Format::RawPart);
+        let bound = |part: &[u8]| stored_bound(part.len());
         let parts: usize = data[..len].chunks(PART_LEN).map(bound).sum();
         assert!((parts + bound(&[])) as u64 <= size_limit(len as u64));
 

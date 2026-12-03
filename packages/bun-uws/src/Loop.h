@@ -26,7 +26,6 @@
 #include <libusockets.h>
 #include "AsyncSocket.h"
 
-extern "C" int bun_is_exiting();
 extern "C" void __attribute__((__noreturn__)) Bun__panic(const char *message, size_t length);
 #ifndef _WIN32
 extern "C" void __attribute__((__noreturn__)) Bun__loopInitFailed(int err);
@@ -35,24 +34,6 @@ extern "C" void __attribute__((__noreturn__)) Bun__loopInitFailed(int err);
 namespace uWS {
 struct Loop {
 private:
-    static void wakeupCb(us_loop_t *loop) {
-        LoopData *loopData = (LoopData *) us_loop_ext(loop);
-
-        /* Swap current deferQueue */
-        int oldDeferQueue;
-        {
-            std::lock_guard lock(loopData->deferMutex);
-            oldDeferQueue = loopData->currentDeferQueue;
-            loopData->currentDeferQueue = (loopData->currentDeferQueue + 1) % 2;
-        }
-
-        /* Drain the queue */
-        for (auto &x : loopData->deferQueues[oldDeferQueue]) {
-            x();
-        }
-        loopData->deferQueues[oldDeferQueue].clear();
-    }
-
     static void preCb(us_loop_t *loop) {
         LoopData *loopData = (LoopData *) us_loop_ext(loop);
 
@@ -88,7 +69,7 @@ private:
     }
 
     static Loop *create() {
-        Loop *loop = (Loop *) us_create_loop(wakeupCb, preCb, postCb, sizeof(LoopData));
+        Loop *loop = (Loop *) us_create_loop(preCb, postCb, sizeof(LoopData));
         if (!loop) {
             /* The per-thread loop is not recoverable; every caller of get()
              * dereferences it. Only Bun.spawnSync's isolated loop (created
@@ -103,36 +84,24 @@ private:
         return loop->init();
     }
 
-    struct LoopCleaner {
-        ~LoopCleaner() {
-            // There's no need to call this destructor if Bun is in the process of exiting.
-            // This is both a performance thing, and also to prevent freeing some things which are not meant to be freed
-            if(loop && !bun_is_exiting()) {
-                loop->free();
-            }
-        }
-        Loop *loop = nullptr;
-    };
-
-    static LoopCleaner &getLazyLoop() {
-        static thread_local LoopCleaner lazyLoop;
+    static Loop *&getLazyLoop() {
+        static thread_local Loop *lazyLoop = nullptr;
         return lazyLoop;
     }
 
 public:
-    /* Lazily initializes a per-thread loop and returns it.
-     * Will automatically free all initialized loops at exit. */
+    /* Lazily initializes a per-thread loop and returns it. */
     static Loop *get() {
-        if (!getLazyLoop().loop) {
-            getLazyLoop().loop = create();
+        if (!getLazyLoop()) {
+            getLazyLoop() = create();
         }
 
-        return getLazyLoop().loop;
+        return getLazyLoop();
     }
 
     static void freeLoopAtThreadExit() {
-        if (getLazyLoop().loop) {
-            getLazyLoop().loop->free();
+        if (getLazyLoop()) {
+            getLazyLoop()->free();
         }
     }
 
@@ -144,7 +113,7 @@ public:
         us_loop_free((us_loop_t *) this);
 
         /* Reset lazyLoop */
-        getLazyLoop().loop = nullptr;
+        getLazyLoop() = nullptr;
     }
 
     static LoopData* data(struct us_loop_t *loop) {
@@ -163,20 +132,6 @@ public:
     void removeTickHandler(const void *key) {
         data((us_loop_t *) this)->tickHandlers.erase(key);
     }
-
-    /* Defer this callback on Loop's thread of execution */
-    void defer(MoveOnlyFunction<void()> &&cb) {
-        LoopData *loopData = (LoopData *) us_loop_ext((us_loop_t *) this);
-
-        //if (std::thread::get_id() == ) // todo: add fast path for same thread id
-        {
-            std::lock_guard lock(loopData->deferMutex);
-            loopData->deferQueues[loopData->currentDeferQueue].emplace_back(std::move(cb));
-        }
-
-        us_wakeup_loop((us_loop_t *) this);
-    }
-
 };
 
 }

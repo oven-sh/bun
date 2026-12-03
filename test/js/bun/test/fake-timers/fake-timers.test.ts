@@ -1078,15 +1078,14 @@ describe("performance.now() mocking", () => {
     vi.useFakeTimers();
     const initialFakeTime = performance.now();
     expect(initialFakeTime).toBe(0);
-    vi.advanceTimersByTime(1000);
-    const advancedFakeTime = performance.now();
-    expect(advancedFakeTime).toBe(1000);
+    vi.advanceTimersByTime(3_600_000);
+    expect(performance.now()).toBe(3_600_000);
 
     vi.useRealTimers();
 
-    // After disabling fake timers, performance.now() should return real time
     const realNow = performance.now();
-    expect(realNow - initialRealTime).toBeLessThan(100);
+    expect(realNow).toBeGreaterThanOrEqual(initialRealTime);
+    expect(realNow).toBeLessThan(initialRealTime + 60_000);
   });
 
   test("performance.now() advances with advanceTimersToNextTimer", () => {

@@ -166,11 +166,6 @@ pub(crate) use super::node_fs_constant as constants;
 pub(crate) use super::node_fs_stat_watcher as StatWatcher;
 pub(crate) use super::node_fs_watcher as Watcher;
 
-/// `Binding` is the JSC-class instance that owns the per-thread `NodeFS`
-/// (`super::node_fs_binding::Binding`). Re-exported so the async `create()`
-/// entry points keep their `&mut Binding` signature.
-pub(crate) use super::node_fs_binding::Binding;
-
 /// `jsc.JSPromise.Strong` — re-exported under its Rust crate name:
 /// `bun_jsc::js_promise::Strong` / the `JSPromiseStrong` alias.
 use bun_jsc::JSPromiseStrong;
@@ -1844,7 +1839,6 @@ mod _async_tasks {
         /// tracker, and a ticket for this VM's loop.
         pub(crate) fn create(
             cx: &bun_jsc::JsThread<'_>,
-            _binding: &Binding,
             cp_args: ThreadIsolated<args::Cp<'static>>,
             vm: &VirtualMachine,
         ) -> JSValue {

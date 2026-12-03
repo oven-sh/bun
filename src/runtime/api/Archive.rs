@@ -17,7 +17,6 @@ use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, tar, zip};
 use bun_core::{self, Output, Utf8Bytes, ZStr, strings};
-use bun_deflate::Level;
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
@@ -31,6 +30,8 @@ use bun_paths::{OSPathChar, Path, from_portable, portable};
 use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{Dir, E, Fd, FdDirExt as _, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
 use bun_zip::{Compression, DosTime, Source as _};
+use bun_zlib::deflate::Container;
+use bun_zlib::one_shot::{self, Level};
 
 type Fallible<T> = Result<T, Failure>;
 
@@ -1266,10 +1267,9 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
 }
 
 fn gzip(data: &[u8], level: Level) -> Fallible<Vec<u8>> {
-    let compressed = bun_deflate::compress_to_vec(data, bun_deflate::Format::Gzip, level);
-    compressed.map_err(|err| match err {
-        bun_deflate::Error::Alloc(err) => err.into(),
-        _ => tar::Error::GzipCompressionFailed.into(),
+    one_shot::compress_to_vec(data, Container::Gzip, level).map_err(|err| match err {
+        one_shot::Error::Alloc(err) => err.into(),
+        one_shot::Error::InsufficientSpace => tar::Error::GzipCompressionFailed.into(),
     })
 }
 

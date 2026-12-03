@@ -3,10 +3,11 @@
 use core::cell::Cell;
 use std::sync::Arc;
 
-use bun_deflate::{Level, gzip};
+use bun_deflate::gzip;
 use bun_sys::{Fd, File, Mode};
 use bun_tar::writer::{self, Names, Writer};
 use bun_zip::{Compressor, PART_LEN, Source, Sum};
+use bun_zlib::one_shot::Level;
 
 use crate::input::{FileRange, Input, Result, SharedBytes, View};
 use crate::{Failure, zip};

@@ -1275,6 +1275,13 @@ describe.concurrent("zipFiles()", () => {
     expect(header.readUInt16LE(4)).toBe(version);
   });
 
+  test("a file that does not shrink grows by less than half a MiB in 4 GiB", async () => {
+    // It repeats itself further back than Deflate looks.
+    using dir = tempDir("zlib-zip-files", { a: Buffer.alloc(2 * MiB, noise(50_000)) });
+    const [{ compressedSize }] = parse(await collect(zipFiles([[join(String(dir), "a"), "a"]])));
+    expect(compressedSize).toBeWithin(2 * MiB, 2 * MiB + (2 * MiB) / 8192);
+  });
+
   test("does not round the time up", async () => {
     using dir = tempDir("zlib-zip-files", { a: "a" });
     fs.utimesSync(join(String(dir), "a"), 1_700_000_001.9999, 1_700_000_001.9999);

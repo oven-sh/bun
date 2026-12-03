@@ -60,6 +60,7 @@ export async function untilWatched(fd: number) {
 
 /** macOS: resolves when a kqueue of this process has `count` entries. */
 export async function untilKqueueHas(count: number) {
+  // Private to xnu. Without a buffer the call returns the number of entries.
   const PROC_PIDFDKQUEUE_EXTINFO = 9;
   const { proc_pidfdinfo } = dlopen("libc.dylib", {
     proc_pidfdinfo: { args: ["i32", "i32", "i32", "ptr", "i32"], returns: "i32" },

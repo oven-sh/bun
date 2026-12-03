@@ -685,7 +685,7 @@ it("should handle connection error", done => {
   let errored = false;
 
   // @ts-ignore
-  const socket = connect(55555, "127.0.0.1", () => {
+  const socket = connect(1, "127.0.0.1", () => {
     done(new Error("Should not have connected"));
   });
 
@@ -695,11 +695,11 @@ it("should handle connection error", done => {
     }
     errored = true;
     expect(error).toBeDefined();
-    expect(error.message).toBe("connect ECONNREFUSED 127.0.0.1:55555");
+    expect(error.message).toBe("connect ECONNREFUSED 127.0.0.1:1");
     expect((error as any).code).toBe("ECONNREFUSED");
     expect((error as any).syscall).toBe("connect");
     expect((error as any).address).toBe("127.0.0.1");
-    expect((error as any).port).toBe(55555);
+    expect((error as any).port).toBe(1);
   });
 
   socket.on("connect", () => {
@@ -4208,6 +4208,20 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
         "true\nENOENT\n",
       ],
       [
+        "connect() takes a free instance while another client waits",
+        `createPipe(PIPE_ACCESS_DUPLEX);
+         require("fs").openSync(name, "r+");
+         const waiting = net.connect(name);
+         await new Promise(setImmediate);
+         createPipe(PIPE_ACCESS_DUPLEX);
+         const client = net.connect(name);
+         await Promise.race([once(waiting, "connect"), once(client, "connect")]);
+         console.log(waiting.connecting, client.connecting);
+         waiting.destroy();
+         client.destroy();`,
+        "true false\n",
+      ],
+      [
         "connect() on a busy pipe completes while a 'connect' listener runs the event loop",
         `const handle = createPipe(PIPE_ACCESS_DUPLEX);
          const firstClientFd = require("fs").openSync(name, "r+");
@@ -4279,6 +4293,52 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
         for (const client of clients) client.destroy();
       `;
       expect(await run(prelude + script, pipeName())).toEqual(successResult("true\n"));
+    });
+
+    // Sandboxes that rename pipes repeat the request of WaitNamedPipeW, which has no event, routine or context.
+    it("connect() on a busy pipe works if the wait loses its optional arguments", async () => {
+      using dir = tempDir("pipe-wait-hooked", {
+        "hook.c": `
+          static int (*original)(void *, void *, void *, void *, void *, unsigned, void *, unsigned, void *, unsigned);
+          static int waits;
+          static int hook(void *file, void *event, void *routine, void *context, void *status, unsigned code, void *a, unsigned b, void *c, unsigned d) {
+            if (code == 0x110018 /* FSCTL_PIPE_WAIT */) waits++, event = routine = context = 0;
+            return original(file, event, routine, context, status, code, a, b, c, d);
+          }
+          void install(void **slot) {
+            original = *slot;
+            *slot = hook;
+          }
+          int count(void) { return waits; }
+        `,
+      });
+      const script = `
+        const { cc, dlopen, read, CString } = require("bun:ffi");
+        const { GetModuleHandleW, VirtualProtect } = dlopen("kernel32.dll", {
+          GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+          VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+        }).symbols;
+        const symbols = { install: { args: ["ptr"] }, count: { returns: "i32" } };
+        const { install, count } = cc({ source: process.argv[2], symbols }).symbols;
+        const image = GetModuleHandleW(null);
+        for (let library = image + read.u32(image + read.u32(image, 0x3c) + 144); read.u32(library, 16); library += 20) {
+          for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+            if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "NtFsControlFile") continue;
+            const slot = image + read.u32(library, 16) + i;
+            VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+            install(slot);
+          }
+        }
+        createPipe(PIPE_ACCESS_DUPLEX);
+        require("fs").openSync(name, "r+");
+        const clients = [net.connect(name), net.connect(name)];
+        await new Promise(setImmediate);
+        createPipe(PIPE_ACCESS_DUPLEX);
+        await once(clients[0], "connect");
+        console.log(count(), clients[1].connecting);
+        for (const client of clients) client.destroy();
+      `;
+      expect(await run(prelude + script, pipeName(), join(String(dir), "hook.c"))).toEqual(successResult("2 true\n"));
     });
 
     it("client writes to a PIPE_ACCESS_INBOUND pipe", async () => {

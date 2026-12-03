@@ -66,7 +66,6 @@ impl Readable {
         process: NonNull<Subprocess<'static>>,
         result: StdioResult,
         max_size: Option<&max_buf::OwnerRef>,
-        _is_sync: bool,
     ) -> Readable {
         if matches!(stdio, Stdio::Pipe) {
             let _ = bun_sys::set_nonblocking(result.as_ref().unwrap().fd());
@@ -109,7 +108,7 @@ impl Readable {
         *self = Readable::Closed;
     }
 
-    pub(crate) fn to_js(&mut self, cx: &bun_jsc::JsThread<'_>, _exited: bool) -> JsResult<JSValue> {
+    pub(crate) fn to_js(&mut self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         match self {
             Readable::Fd(fd) => Ok(fd.to_js(cx.global())),
             Readable::Pipe(_) => {

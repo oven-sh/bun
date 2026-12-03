@@ -1,9 +1,12 @@
-use bun_deflate::{Format, Level, compress_to_vec};
 use bun_zip::{Checksum, Contents, Problem, Progress, Reader, Source, ZstdStream, method};
 use bun_zlib::Damage;
+use bun_zlib::deflate::Container;
+use bun_zlib::inflate::free_spare_memory;
+use bun_zlib::one_shot::{Level, compress_to_vec};
 
 use crate::build::*;
 use crate::kernels::crc32;
+use crate::lane_kernels::IS_SUPPORTED;
 
 pub(crate) fn contents(method: u16, compressed: &[u8], data: &[u8]) -> Contents {
     Contents {
@@ -17,8 +20,17 @@ pub(crate) fn contents(method: u16, compressed: &[u8], data: &[u8]) -> Contents 
     }
 }
 
+/// With the kernels that inflate, and without.
+pub(crate) fn on_any_cpu<T>(run: impl Fn() -> T) -> [T; 2] {
+    [false, true].map(|is_supported| {
+        IS_SUPPORTED.set(is_supported);
+        free_spare_memory();
+        run()
+    })
+}
+
 fn deflated(data: &[u8]) -> Vec<u8> {
-    compress_to_vec(data, Format::Raw, Level::DEFAULT).unwrap()
+    compress_to_vec(data, Container::Raw, Level::DEFAULT).unwrap()
 }
 
 fn zstd(data: &[u8]) -> Vec<u8> {
@@ -72,8 +84,13 @@ fn in_pieces<S: Source + ?Sized>(
 }
 
 /// At once, and in pieces, which agree however small they are.
-#[track_caller]
 pub(crate) fn decode(contents: Contents, source: &[u8]) -> [Result<Vec<u8>, Problem>; 2] {
+    let [without, with] = on_any_cpu(|| decode_here(contents, source));
+    assert!(without == with);
+    with
+}
+
+fn decode_here(contents: Contents, source: &[u8]) -> [Result<Vec<u8>, Problem>; 2] {
     let (mut reader, mut out) = (Reader::default(), b"-".to_vec());
     let all = reader.read_all(source, contents, Checksum::Verify, &mut out);
     assert!(all.is_ok() || out == b"-");
@@ -208,31 +225,34 @@ fn no_more_memory_than_announced() {
         (method::DEFLATE, deflated(&zeros)),
         (method::ZSTD, zstd(&zeros)),
     ] {
-        let (contents, mut out) = (contents(method, &compressed, &zeros[..100]), Vec::new());
-        let read =
-            Reader::default().read_all(&compressed[..], contents, Checksum::Ignore, &mut out);
-        assert!(read.is_err() && out.capacity() < 100_000);
+        let contents = contents(method, &compressed, &zeros[..100]);
+        on_any_cpu(|| {
+            let (mut reader, mut out) = (Reader::default(), Vec::new());
+            let read = reader.read_all(&compressed[..], contents, Checksum::Ignore, &mut out);
+            assert!(read.is_err() && out.capacity() < 100_000);
+        });
     }
 }
 
 #[test]
 fn room_for_what_is_announced_and_no_more() {
-    for len in [(1 << 20) + 1, 3 << 20] {
-        let zeros = vec![0; len];
-        let compressed = deflated(&zeros);
-        let (contents, mut out) = (contents(method::DEFLATE, &compressed, &zeros), Vec::new());
-        let read =
-            Reader::default().read_all(&compressed[..], contents, Checksum::Verify, &mut out);
-        assert!(read.is_ok() && out.capacity() < len + 1000);
-
+    for (text, len) in [(0, (1 << 20) + 1), (0, 3 << 20), (50_000, 3 << 20)] {
+        let mut data = Random(1).text(text);
+        data.resize(len, 0);
+        let compressed = deflated(&data);
+        let contents = contents(method::DEFLATE, &compressed, &data);
         let inflated = Contents {
             size: 1 << 40,
             ..contents
         };
-        let mut out = Vec::new();
-        let read =
-            Reader::default().read_all(&compressed[..], inflated, Checksum::Verify, &mut out);
-        assert!(read.is_err() && out.capacity() < 3 * len);
+        on_any_cpu(|| {
+            let [mut out, mut other] = [Vec::new(), Vec::new()];
+            let mut reader = Reader::default();
+            let read = reader.read_all(&compressed[..], contents, Checksum::Verify, &mut out);
+            assert!(read.is_ok() && out.capacity() < len + 1000);
+            let read = reader.read_all(&compressed[..], inflated, Checksum::Verify, &mut other);
+            assert!(read.is_err() && other.capacity() < 3 * len);
+        });
     }
 }
 
@@ -332,16 +352,18 @@ fn size_that_has_lost_its_high_bits() {
         }
     };
     for max in [1, 499, 500, 501, 1000, usize::MAX] {
-        for size in [500, 1500, 3500] {
-            assert_eq!(read(size, 1000, max), Ok(true));
-        }
-        assert_eq!(read(0, 500, max), Ok(true));
-        for (size, step) in [(500, 0), (499, 1000), (501, 1000), (3499, 1000)] {
-            assert_eq!(read(size, step, max), Err(Problem::InflatesBeyond(size)));
-        }
-        let (produced, expected) = (3500, 4500);
-        let truncated = Problem::Truncated { produced, expected };
-        assert_eq!(read(expected, 1000, max), Err(truncated));
+        on_any_cpu(|| {
+            for size in [500, 1500, 3500] {
+                assert_eq!(read(size, 1000, max), Ok(true));
+            }
+            assert_eq!(read(0, 500, max), Ok(true));
+            for (size, step) in [(500, 0), (499, 1000), (501, 1000), (3499, 1000)] {
+                assert_eq!(read(size, step, max), Err(Problem::InflatesBeyond(size)));
+            }
+            let (produced, expected) = (3500, 4500);
+            let truncated = Problem::Truncated { produced, expected };
+            assert_eq!(read(expected, 1000, max), Err(truncated));
+        });
     }
 }
 
@@ -399,9 +421,12 @@ fn nothing_is_read_twice() {
             Sparse::<65536>::of(&compressed),
         );
         for max in [1000, 65536, usize::MAX] {
-            assert!(in_pieces(&mut Reader::default(), &source, contents, max).unwrap() == data);
-            assert_eq!(source.bytes_read.take(), compressed.len());
-            assert_eq!(source.reads.take(), compressed.len().div_ceil(65536));
+            on_any_cpu(|| {
+                let read = in_pieces(&mut Reader::default(), &source, contents, max);
+                assert!(read.unwrap() == data);
+                assert_eq!(source.bytes_read.take(), compressed.len());
+                assert_eq!(source.reads.take(), compressed.len().div_ceil(65536));
+            });
         }
     }
 }

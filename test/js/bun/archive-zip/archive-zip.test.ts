@@ -650,6 +650,16 @@ describe.each([
     expect((await endless.files()).get("pagemap")!.size).toBe(16);
   });
 
+  test.concurrent("takes a file of which only some parts shrink", async () => {
+    // It repeats itself further back than Deflate looks.
+    const dense = Buffer.alloc(MiB, noise(50_000));
+    const data = Buffer.concat([dense, counting(MiB), dense]);
+    using dir = tempDir("archive-dense", { data });
+    const file = Bun.file(join(String(dir), "data"));
+    const bytes = await new Bun.Archive({ data: file }, { ...options, level: 1 }).bytes();
+    expect(data.equals(await (await new Bun.Archive(bytes).files()).get("data")!.bytes())).toBe(true);
+  });
+
   test.concurrent("does not read the files that a glob leaves out", async () => {
     using dir = tempDir("archive-glob", {});
     // tar ends a name at a null byte.

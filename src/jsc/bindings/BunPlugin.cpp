@@ -595,12 +595,15 @@ public:
     bool wasInstalledOnPreloadMock { false };
     bool didStashPreloadMock { false };
     bool patchesPreloadMock { false };
+    // The mock of the preload has patched the ES module under it, which the end of a Vitest mock leaves alone in `bun test`.
+    bool endsPatchOfPreload { false };
     // For a compiled file with several variants: whether `bun test` has saved originals for this mock.
     bool foundVariants { false };
     // Only require() has loaded the data file that it was laid over, so an import finds the mock alone.
     bool replacesRequiredDataFile { false };
     bool isDisplacedByTestMock { false };
     bool isOfHook { false };
+    unsigned laidInTestFile { 0 };
     // Restored when the test file's mock ended. `bun test` keeps it displaced until the end of the test file.
     bool wasRestoredByTestMock { false };
     // The module of this preload mock is registered under the key of the original. See stashLoadedModule() and packagesToRestore.
@@ -1509,6 +1512,19 @@ static void tellIfMockBelowWasLaidLater(Zig::GlobalObject* globalObject, JSModul
     });
     if (isLater)
         JSC::AOT::reportReloadableFileKept(globalObject, *file);
+}
+
+static bool isOriginalLoadedAgain(Zig::GlobalObject*, JSModuleMock*, const String&);
+
+// In `bun test` a file that an earlier test file mocked over the mock of a preload's hook, and that the hook mocked again there, runs again for the hook's next mock.
+static bool isKeptUnderMockOfHook(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier)
+{
+    auto& plugins = globalObject->onLoadPlugins;
+    unsigned mockedIn = plugins.filesMockedAgainByHook.get(specifier);
+    if (!mockedIn || mockedIn == plugins.testFile || (mock->isOfHook && mock->laidInTestFile != plugins.testFile)) [[likely]]
+        return false;
+    auto file = Bun::compiledModuleForPath(specifier);
+    return file && JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload && !isOriginalLoadedAgain(globalObject, mock, specifier);
 }
 
 // In `bun test` a Vitest mock loads its own copy of a CommonJS file that a preload has run, also where the mock of a preload has patched it.
@@ -4508,6 +4524,8 @@ static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, co
     unmockModule(globalObject, mock, specifier, evict, alsoEndsInPlainRun ? laterMock : nullptr);
     RETURN_IF_EXCEPTION(scope, );
 #if ENABLE(AOT)
+    if (alsoEndsInPlainRun && mock->endsPatchOfPreload) [[unlikely]]
+        Bun::recordRepeatedFileRun(globalObject, specifier, "the end of a mock undid the mock of a preload under it"_s);
     // `bun test` makes no pass if a patching mock replaces a waiting one.
     evict.endsEvaluatedFileMock &= alsoEndsInPlainRun;
     if (!alsoEndsInPlainRun)
@@ -5171,6 +5189,42 @@ bool deferCompiledPatchToNextLoad(Zig::GlobalObject* globalObject, JSC::AOT::Mod
     return true;
 }
 
+// A mock of a hook that nothing has loaded, where the mock before it, which no test file has loaded, is registered again over the CommonJS file that a preload evaluated.
+static bool isWaitingMockOfHookOverFileOfPreload(Zig::GlobalObject* globalObject, JSModuleMock* registeredAgain, JSModuleMock* mockOfHook, const String& specifier)
+{
+    if (!registeredAgain->isFromPreload || !mockOfHook->isFromPreload || !registeredAgain->isOfVitest() || registeredAgain->coversFileOfPreload || registeredAgain->firstLoadTestFile || registeredAgain->state != JSModuleMock::State::Settled || mockOfHook->state != JSModuleMock::State::NotCalled || isInNodeModules(specifier))
+        return false;
+    auto file = Bun::compiledModuleForPath(specifier);
+    return file && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload;
+}
+
+// The end of the test file has registered the mock before this one again, and the load gets that.
+static bool endMockBehindRegisteredMock(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSC::AOT::ModuleID module)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String specifier = mock->specifier->tryGetValue().data;
+    auto* registered = registeredModuleMock(globalObject, specifier);
+    RETURN_IF_EXCEPTION(scope, true);
+    if (!registered || registered == mock)
+        return false;
+    bool waitsOverFileOfPreload = isWaitingMockOfHookOverFileOfPreload(globalObject, registered, mock, specifier);
+    RETURN_IF_EXCEPTION(scope, true);
+    if (!waitsOverFileOfPreload)
+        return false;
+    ModulesToEvict evict;
+    unmockModule(globalObject, mock, specifier, evict);
+    RETURN_IF_EXCEPTION(scope, true);
+    globalObject->onLoadPlugins.addModuleMock(vm, specifier, registered);
+    RETURN_IF_EXCEPTION(scope, true);
+    registered->isDetached = false;
+    LoadedModule inPlace;
+    inPlace.compiledModule = registered->unevaluatedCompiledModule ? JSC::AOT::ModuleID(*registered->unevaluatedCompiledModule) : module;
+    overrideLoadedModuleExports(globalObject, registered, inPlace);
+    RETURN_IF_EXCEPTION(scope, true);
+    return true;
+}
+
 bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -5184,6 +5238,10 @@ bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
     auto* mock = uncheckedDowncast<JSModuleMock>(waiting[index].second.get());
     waiting.removeAt(index);
     if (!mock)
+        return false;
+    bool endedBehindRegisteredMock = endMockBehindRegisteredMock(globalObject, mock, module);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (endedBehindRegisteredMock)
         return false;
     endWaitForTurn(globalObject, mock);
     // Release the turn that a fetch took for the mock unless a factory is running, as after every waitForTurn().
@@ -5742,7 +5800,9 @@ static bool mayFactoryAwaitFetch(Zig::GlobalObject* globalObject, JSModuleMock* 
         auto* running = findRunningModuleMock(globalObject, uncheckedDowncast<JSModuleMock>(waiting[index]));
         if (!running)
             return true;
-        if (running->importChain.contains(key) || (module && running->compiledImportChain.get(module->index())))
+        if (running->importChain.contains(key))
+            return true;
+        if (module && running->compiledImportChain.get(module->index()) && (!running->importChain.isEmpty() || JSC::AOT::mayFactoryCallAwaitLoader(globalObject, *module)))
             return true;
         for (const auto& other : globalObject->onLoadPlugins.runningModuleMocks) {
             auto* below = uncheckedDowncast<JSModuleMock>(other.mock.get());
@@ -6381,6 +6441,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 #if ENABLE(AOT)
     mock->creationOrder = vm.hasCompiledCode() ? ++globalObject->onLoadPlugins.moduleMockCount : 0;
     mock->isOfHook = mock->isFromPreload && vm.hasCompiledCode() && JSC::AOT::hasBegunTestFile(globalObject);
+    mock->laidInTestFile = globalObject->onLoadPlugins.testFile;
+    if (unsigned mockedIn = mock->isOfHook ? globalObject->onLoadPlugins.filesMockedOverHook.get(specifier) : 0; mockedIn && mockedIn == mock->laidInTestFile) [[unlikely]]
+        globalObject->onLoadPlugins.filesMockedAgainByHook.set(specifier, mockedIn);
     std::optional<size_t> remembered;
     if (vm.hasCompiledCode() && !mock->isFromPreload)
         remembered = recordBodyMock(globalObject, callframe, function);
@@ -6637,6 +6700,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         endedMockTestFile = previous->firstLoadTestFile;
     }
 #endif
+#if ENABLE(AOT)
+    if (auto* ofPreload = keepsLoadedModule && !isInNodeModules(specifier) && loaded.compiledModule && JSC::AOT::isESModule(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload && previous && previous->isFromPreload ? previous : nullptr)
+        mock->endsPatchOfPreload = ofPreload->state == JSModuleMock::State::Settled && !ofPreload->unevaluatedCompiledModule && !ofPreload->spy;
+#endif
     if (keepsLoadedModule && previous && !previous->isFromPreload) {
 #if ENABLE(AOT)
         auto* restoredMock = vm.hasCompiledCode() ? findPreloadMockToRestore(globalObject, previous, specifier) : nullptr;
@@ -6657,6 +6724,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         RETURN_IF_EXCEPTION(scope, {});
     }
 #if ENABLE(AOT)
+    if (keepsLoadedModule && previous && previous->isOfHook && loaded.compiledModule && !isInNodeModules(specifier) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload)
+        globalObject->onLoadPlugins.filesMockedOverHook.set(specifier, globalObject->onLoadPlugins.testFile);
     // What a preload loaded and its mock has patched is put aside unpatched. The end of the test file patches it again.
     if (keepsLoadedModule && remainsOriginal && isInNodeModules(specifier) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload)
         JSC::AOT::noteRequirersBehindMock(globalObject, *loaded.compiledModule);
@@ -7525,6 +7594,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
 #endif
     if (mock) {
 #if ENABLE(AOT)
+        bool mayBeKept = isKeptUnderMockOfHook(globalObject, mock, specifier.key);
         // As in jsFunctionModuleMockImportOriginal(), if the mock's own factory imports by name.
         if (auto factories = factoriesInAsyncContext(globalObject); vm.hasCompiledCode() && !factories.isEmpty() && factories[0] == mock) {
             auto* asyncContext = globalObject->m_asyncContextData.get();
@@ -7538,6 +7608,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
         JSC::JSPromise* original = importOriginalModule(globalObject, mock, true, callerPath(vm, callframe));
         RETURN_IF_EXCEPTION(scope, {});
 #if ENABLE(AOT)
+        if (mayBeKept && original && (original->status() == JSC::JSPromise::Status::Fulfilled || JSC::AOT::isESModule(*Bun::compiledModuleForPath(specifier.key)))) [[unlikely]]
+            Bun::recordRepeatedFileRun(globalObject, specifier.key, "an earlier test file mocked it over the mock of a preload's hook"_s);
         if (auto file = vm.hasCompiledCode() && Bun::isBunTest && original ? Bun::compiledModuleForPath(specifier.key) : std::nullopt)
             JSC::AOT::noteHostImportCall(globalObject, *file, original);
 #endif

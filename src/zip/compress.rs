@@ -1,6 +1,7 @@
 //! Compresses the contents of an entry.
 
-use bun_deflate::{Format, Level, Output};
+use bun_zlib::deflate::Container;
+use bun_zlib::one_shot::{self, Level, Output};
 use bun_zstd::{EndDirective, Status};
 
 use crate::Problem;
@@ -23,7 +24,7 @@ impl Compression {
     }
 }
 
-/// Longer contents are deflated in parts that do not refer to each other, which costs less than half a percent.
+/// Longer contents are deflated in parts that do not refer to each other, which usually costs less than half a percent.
 pub const PART_LEN: usize = 1 << 20;
 
 /// What neither the contents nor the compressed bytes exceed.
@@ -76,13 +77,6 @@ impl Sum {
     }
 }
 
-fn of_deflate(error: bun_deflate::Error) -> Problem {
-    match error {
-        bun_deflate::Error::Alloc(refused) => refused.into(),
-        _ => Problem::Compress,
-    }
-}
-
 fn of_zstd(error: bun_zstd::Error) -> Problem {
     match error {
         bun_zstd::Error::MemoryAllocation => bun_alloc::AllocError.into(),
@@ -92,21 +86,24 @@ fn of_zstd(error: bun_zstd::Error) -> Problem {
 
 /// Memory that is kept from one input to the next.
 #[derive(Default)]
-pub struct Compressor(bun_deflate::Compressor);
+pub struct Compressor(one_shot::Compressor);
 
 impl Compressor {
+    /// Gives up if that takes more room than stored blocks do.
     fn deflate(
         &mut self,
         input: &[u8],
-        format: Format,
         level: Level,
+        is_last: bool,
         vec: &mut Vec<u8>,
-    ) -> Result<(), Problem> {
-        let limit = bun_deflate::compress_bound(input.len(), format);
+    ) -> one_shot::Result<usize> {
+        let limit = one_shot::stored_bound(input.len());
         vec.try_reserve(limit)?;
         let output = Output::Vec { vec, limit };
-        let written = self.0.compress(input, format, level, output);
-        written.map(drop).map_err(of_deflate)
+        match is_last {
+            true => self.0.compress(input, Container::Raw, level, output),
+            false => self.0.compress_part(input, level, output),
+        }
     }
 
     /// Returns the method. With [`method::STORE`], which is taken if nothing is gained, `out` stays as it is.
@@ -119,7 +116,11 @@ impl Compressor {
         let start = out.len();
         match compression {
             Compression::Store => return Ok(method::STORE),
-            Compression::Deflate(level) => self.deflate(input, Format::Raw, level, out)?,
+            Compression::Deflate(level) => match self.deflate(input, level, true, out) {
+                Ok(_) => {}
+                Err(one_shot::Error::InsufficientSpace) => return Ok(method::STORE),
+                Err(one_shot::Error::Alloc(refused)) => return Err(refused.into()),
+            },
             Compression::Zstd(level) => {
                 bun_zstd::compress_append(out, input, level).map_err(of_zstd)?;
             }
@@ -139,11 +140,14 @@ impl Compressor {
         is_last: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), Problem> {
-        let format = match is_last {
-            true => Format::Raw,
-            false => Format::RawPart,
-        };
-        self.deflate(input, format, level, out)
+        let mut written = self.deflate(input, level, is_last, out);
+        if written == Err(one_shot::Error::InsufficientSpace) {
+            written = self.deflate(input, Level::STORE, is_last, out);
+        }
+        written.map(drop).map_err(|error| match error {
+            one_shot::Error::Alloc(refused) => refused.into(),
+            one_shot::Error::InsufficientSpace => Problem::Compress,
+        })
     }
 }
 
@@ -154,12 +158,16 @@ impl ZstdStream {
     /// To know `len` saves memory, on both sides.
     pub fn new(level: i32, len: Option<u64>) -> Self {
         const ZSTD_C_WINDOW_LOG: u32 = 101;
+        const ZSTD_C_HASH_LOG: u32 = 102;
+        const ZSTD_C_CHAIN_LOG: u32 = 103;
         let mut encoder = bun_zstd::Encoder::new(level);
         // It only refuses these in the middle of a frame.
         let _ = encoder.set_pledged_len(len);
         if level > 19 {
-            // The 8 MiB of level 19, and of RFC 8878, 3.1.1.1.2. Each thread would take up to 768 MiB otherwise.
+            // Those of level 19, whose 8 MiB RFC 8878, 3.1.1.1.2 recommends. Each thread would take up to 900 MB otherwise.
             let _ = encoder.set_parameter(ZSTD_C_WINDOW_LOG, 23);
+            let _ = encoder.set_parameter(ZSTD_C_HASH_LOG, 22);
+            let _ = encoder.set_parameter(ZSTD_C_CHAIN_LOG, 22);
         }
         Self(encoder)
     }
@@ -170,7 +178,8 @@ impl ZstdStream {
         directive: EndDirective,
         out: &mut Vec<u8>,
     ) -> Result<(), Problem> {
-        const ROOM: usize = 128 * 1024;
+        /// With less than a block can take, the encoder writes it somewhere else first.
+        const ROOM: usize = 132 * 1024;
         loop {
             out.try_reserve(ROOM)?;
             let mut output = bun_zstd::Output::spare_capacity(out, ROOM);

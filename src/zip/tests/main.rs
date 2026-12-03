@@ -8,9 +8,13 @@ mod directory;
 mod end;
 mod errors;
 mod kernels;
+#[path = "../../zlib/tests/lane_kernels.rs"]
+mod lane_kernels;
 mod local;
 mod metadata;
 #[path = "../../parsers/native_test_shims.rs"]
 mod native_test_shims;
 mod refusals;
 mod writer;
+
+use refusals::uncounted;

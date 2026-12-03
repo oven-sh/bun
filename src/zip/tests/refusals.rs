@@ -2,19 +2,21 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fmt::Debug;
 
-use bun_deflate::Level;
 use bun_zip::{
     Checksum, Compression, Compressor, Directory, Kind, Member, NewEntry, Problem, Reader, Sizes,
     ZstdStream,
 };
+use bun_zlib::inflate::free_spare_memory;
+use bun_zlib::one_shot::Level;
 
 use crate::build::*;
-use crate::contents::{contents, each_method};
+use crate::contents::{contents, each_method, on_any_cpu};
 use crate::writer::{member, new_entry};
 
 thread_local! {
     /// How many allocations are granted, and how many are refused after them.
     static GRANTS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    pub(crate) static BYTES_GRANTED: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Refusing;
@@ -30,6 +32,7 @@ unsafe impl GlobalAlloc for Refusing {
             Some((grants, refusals)) => GRANTS.set(Some((grants - 1, refusals))),
             None => {}
         }
+        BYTES_GRANTED.update(|bytes| bytes + layout.size());
         // SAFETY: the caller's promises are passed on.
         unsafe { System.alloc(layout) }
     }
@@ -43,11 +46,20 @@ unsafe impl GlobalAlloc for Refusing {
 #[global_allocator]
 static ALLOCATOR: Refusing = Refusing;
 
+/// For what stands in for code that does not allocate.
+pub(crate) fn uncounted<T>(run: impl FnOnce() -> T) -> T {
+    let grants = GRANTS.take();
+    let result = run();
+    GRANTS.set(grants);
+    result
+}
+
 /// Each allocation alone, and with all that follow. One that cannot be refused ends the process.
 fn refuse_each_allocation<T: PartialEq + Debug>(run: impl Fn() -> Result<T, Problem>) {
     let expected = run();
     for refusals in [1, usize::MAX] {
         for grants in 0.. {
+            free_spare_memory();
             GRANTS.set(Some((grants, refusals)));
             let result = run();
             let was_refused = GRANTS.take().is_none_or(|it| it.1 < refusals);
@@ -96,14 +108,15 @@ fn decompressing() {
             contents(method, &compressed, data),
             <Sparse>::of(&compressed),
         );
-        refuse_each_allocation(|| {
+        let read_twice = || {
             let (mut reader, mut out) = (Reader::default(), Vec::new());
             let read = reader.read_all(&file, contents, Checksum::Verify, &mut out);
             read.map_err(Failure::problem)?;
             reader.start(contents, Checksum::Verify)?;
             let read = reader.read(&compressed[..], &mut Vec::new(), 10_000);
             read.map_err(|it| it.problem)
-        });
+        };
+        on_any_cpu(|| refuse_each_allocation(read_twice));
     }
 }
 

@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use bun_archive::Failure;
 use bun_archive::input::{FileRange, Location, View};
-use bun_deflate::Level;
 use bun_jsc::bindgen::{
     self, BufferSource, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, PinnedBytes,
 };
@@ -21,6 +20,7 @@ use bun_zip::{
     Modified, NewEntry, PART_LEN, Problem, Progress, Reader, Sizes, Source, Sum, ZstdStream,
     decode_comment, method,
 };
+use bun_zlib::one_shot::Level;
 
 use crate::api::archive::{dos_time_to_ms, error_to_js, ms_to_dos_time};
 use crate::generated_bindgen::node_zip_binding::js_ZipMember;

@@ -11,6 +11,11 @@ const PROPERTIES: [&[u8]; 3] = [b"name", b"version", b"onFail"];
 const ON_FAIL: [&[u8]; 4] = [b"ignore", b"warn", b"error", b"download"];
 const HEADER: &str = "The developer of this package has specified the following through devEngines";
 
+/// Set when Bun runs itself (the cases at the top of `command::which`), which is not a command, so
+/// nothing is checked.
+pub(crate) static SELF_RUN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OnFail {
     Ignore,
@@ -251,6 +256,9 @@ pub(crate) fn check_cwd() {
 /// Checks the `devEngines` of the project that `cwd` is in. Prints every warning, and exits with
 /// the first error.
 pub(crate) fn check_project(cwd: &[u8]) {
+    if SELF_RUN.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let Some(path) = bun_install::package_manager_real::dev_engines_package_json(cwd) else {
         return;
     };

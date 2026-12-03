@@ -708,6 +708,8 @@ pub(crate) mod command {
                     use bun_install::package_manager_real::run_tasks::is_bunx_tree;
                     let mut cwd = bun_paths::path_buffer_pool::get();
                     if bun_sys::getcwd(&mut *cwd).is_ok_and(|len| is_bunx_tree(&cwd[..len])) {
+                        super::dev_engines::SELF_RUN
+                            .store(true, core::sync::atomic::Ordering::Relaxed);
                         return Tag::AddCommand;
                     }
                 }
@@ -716,6 +718,7 @@ pub(crate) mod command {
                 if next_bytes == b"exec"
                     && (argv.get(2)).is_some_and(|flag| flag.as_bytes() == b"--no-env-file")
                 {
+                    super::dev_engines::SELF_RUN.store(true, core::sync::atomic::Ordering::Relaxed);
                     return Tag::ExecCommand;
                 }
             }

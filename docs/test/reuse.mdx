@@ -1,0 +1,132 @@
+---
+title: "Reusing test results"
+description: "Skip test files whose inputs have not changed since they last passed with bun test --reuse"
+---
+
+`bun test --reuse` records what each test file depends on. On the next run, Bun skips every file whose inputs are unchanged since it last passed, and counts its recorded results in the summary.
+
+```sh terminal icon="terminal"
+bun test --reuse
+```
+
+```txt
+bun test v1.4.6
+src/math.test.ts: reused, 2 pass, 2 expect() calls
+
+ 3 pass
+ 0 fail
+ 1 file reused, not run
+ 3 expect() calls
+Ran 3 tests across 2 files. [40.00ms]
+```
+
+`--reuse` implies [`--isolate`](/test/parallel#--isolate), because a record describes one file run in a fresh global object. It works with `--parallel` and `--shard`.
+
+To turn it on for every run, set `reuse` in `bunfig.toml`. The `--reuse` flag overrides it.
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+reuse = true # or "explain", "check", "list", "sample=10"
+```
+
+## What a record holds
+
+Bun keeps the records in one store under `node_modules/.cache/bun-test-reuse`, in the record root. The record root is the nearest directory at or above the working directory that has `bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `yarn.lock` or `package-lock.json`. Without one, it is the working directory. Paths in a record are relative to the root, so records still hold in another checkout of the same repository.
+
+A file's record holds:
+
+- every question the file asked the module resolver, and its answer;
+- every module the file loaded, with a SHA-256 hash of its source;
+- what the file's own code read through `node:fs`, `Bun.file`, `Bun.Glob`, snapshots and `Bun.mmap`;
+- the native addons (`.node` files) the file loaded, and the libraries it opened with `dlopen()` of `bun:ffi`, each with a hash of its bytes;
+- the environment variables the file's own code read, each with a hash of its name and value, or as not set;
+- what each path the file wrote holds when the file ends;
+- the file's pass, fail, skip and todo counts.
+
+A record also has a fingerprint of the run. The fingerprint covers the Bun version and revision, the flags that change how tests run, the transpiler options, the `.env` files `bun test` loads, and the environment variables Bun itself reads. A run with another fingerprint reuses no record, and Bun prints one line that says how many it ignored. So after you upgrade Bun, every file runs once.
+
+## When a file always runs
+
+Bun runs a file, and records it again, when any of these is true:
+
+- The file failed, or an unhandled error happened during it.
+- A module it loaded or a file it read has other bytes.
+- A question it asked the resolver now gets another answer.
+- An environment variable it read has another value, or is now set or unset.
+- A path it wrote no longer holds what it left there.
+- It did something a record cannot replay. Examples are starting a process, calling `Bun.which`, compiling C with `cc()` of `bun:ffi`, starting a `Worker`, opening a SQLite database, and using a macro or `import.meta.glob`.
+- A write it started was still under way when it ended.
+- A path it read changed while it ran, for example from a file in another `--parallel` worker.
+- A plugin answered one of its resolutions or served one of its sources.
+
+A run that collects coverage or uses `--aot` neither records nor reuses.
+
+## Native addons and `bun:ffi` libraries
+
+A file that loads a native addon with `require()` or `process.dlopen()`, or opens a library with `dlopen()` of `bun:ffi`, is reused until the addon or the library has other bytes. `--reuse=explain` names it: `reuse: hash.test.ts runs: changed build/Release/hash.node`.
+
+- This holds for a path that names the file, absolute or relative, in or outside `node_modules`.
+- A name without a directory, such as `dlopen("libcrypto.so.3", ...)`, is found by the system's loader in directories Bun does not know. A file that opens one always runs. So does a file that names a path where no file is.
+- On Windows, the loader also searches for a relative path, and adds `.dll` to a name that has no extension. So there, only a file that names the library by its full path, with backslashes and its extension, is reused. `require()` of an addon does.
+- Bun does not see what the native code does: the files and environment variables it reads, and the other libraries it loads. If one of them changes what your tests do, name it in `BUN_TEST_INPUT_RECORD_SALT` or `BUN_TEST_INPUT_RECORD_ENV`.
+- A file that calls `cc()` of `bun:ffi` always runs, because the compiler reads headers and libraries that Bun does not see.
+
+## Environment variables a test reads
+
+With `--reuse`, Bun records each environment variable that a test file, its preloads and the modules it loads read from `process.env`, `Bun.env` or `import.meta.env`. A file that reads `DATABASE_URL` runs again when `DATABASE_URL` changes, and a file that does not read it is still reused. `--reuse=explain` names the variable: `reuse: db.test.ts runs: env DATABASE_URL`.
+
+- Asking whether a variable is set, with `"NAME" in process.env` or `Object.hasOwn(process.env, "NAME")`, is a read. So is reading one that is not set: the file runs again when it appears.
+- A variable that the file set or deleted before it read it is not an input. What the file reads then is its own value.
+- The value compared is the one `bun test` started with, after it loaded the `.env` files.
+- On Windows, the case of a variable's name does not count: `process.env.Path` and `process.env.PATH` read the same variable.
+- A file that lists the variables, with `Object.keys(process.env)`, `{ ...process.env }`, `for...in` or `JSON.stringify(process.env)`, depends on all of them. It runs again when any variable changes, appears or goes away. `--reuse=explain` names the variable that changed or went away, and says `env-listed` when one appeared.
+- The variables that a shell, a terminal or a login session sets anew each time do not count for a file that lists the variables. They are `_`, `PWD`, `OLDPWD`, `SHLVL`, `COLUMNS`, `LINES`, `WINDOWID`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `KITTY_WINDOW_ID`, `KITTY_PID`, `KITTY_LISTEN_ON`, `WEZTERM_PANE`, `WEZTERM_UNIX_SOCKET`, `ALACRITTY_WINDOW_ID`, `ALACRITTY_SOCKET`, `WT_SESSION`, `TMUX`, `TMUX_PANE`, `STY`, `WINDOW`, `XDG_SESSION_ID`, `SSH_TTY`, `SSH_CLIENT`, `SSH_CONNECTION`, `SSH_AUTH_SOCK`, `GPG_TTY`, `INVOCATION_ID`, `JOURNAL_STREAM` and `SYSTEMD_EXEC_PID`. A file that reads one of them by name and does not list the variables still depends on it.
+- The variables that `bun test` sets itself are never inputs: `JEST_WORKER_ID`, `BUN_TEST_WORKER_ID`, `VITEST_POOL_ID`, `VITEST_WORKER_ID` and those that start with `BUN_TEST_INPUT_`. Under `--parallel`, `FORCE_COLOR` counts with the value the run started with, not with the one the coordinator sets for its workers.
+
+Bun does not record the variables that only its native code reads, because no test code looks them up. Examples are `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` for `fetch`, `S3_*` and `AWS_*` for `Bun.s3`, `REDIS_URL` for `Bun.redis`, `HOME` for `os.homedir()`, and `SSL_CERT_FILE`. If one of them changes what your tests do, name it in `BUN_TEST_INPUT_RECORD_ENV`.
+
+While reads are recorded, `process.env` is a `Proxy` of the object it is otherwise, so `util.types.isProxy(process.env)` is `true`. Reading, writing, deleting and listing do what they do without `--reuse`.
+
+## Modes
+
+| Flag               | What it does                                                                                                  |
+| ------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `--reuse`          | Skips the files whose record holds, and records the others.                                                   |
+| `--reuse=explain`  | The same, and prints why each other file runs, such as `reuse: a.test.ts runs: changed src/a.ts`.             |
+| `--reuse=check`    | Runs every file. The run fails when a file whose record held ends with other pass, fail, skip or todo counts. |
+| `--reuse=list`     | Prints for each file whether it would be reused or why it runs, and runs no file.                             |
+| `--reuse=sample=N` | Skips the files whose record holds, except about 1 in N, which run and are compared as under `--reuse=check`. |
+
+`--reuse=check` tells you whether reuse would have skipped a file that now behaves differently. A different number of `expect()` calls alone gets one dimmed line, and the run does not fail.
+
+`--reuse=sample=N` checks part of the records on every run: it runs about 1 in N of the files `--reuse` would skip. Bun picks them from a hash of `BUN_TEST_INPUT_SAMPLE_KEY` and each file's path from the record root. The same key picks the same files under that root in any checkout. Set the key to a value that changes with each commit, such as the commit hash, and each commit checks other files:
+
+```sh terminal icon="terminal"
+BUN_TEST_INPUT_SAMPLE_KEY=$GITHUB_SHA bun test --reuse=sample=10
+```
+
+## Environment variables
+
+These variables work with or without `--reuse`. `BUN_TEST_INPUT_RECORD_DIR` and `BUN_TEST_INPUT_REUSE` override the store directory and the mode that `--reuse` and `bunfig.toml` set.
+
+| Variable                             | Effect                                                                                                                                            |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BUN_TEST_INPUT_RECORD_DIR=<dir>`    | Records into `<dir>` instead of the default store. With `--isolate` and without `--reuse`, Bun records and skips no file.                         |
+| `BUN_TEST_INPUT_REUSE=<mode>`        | The mode: `1`, `true`, `explain`, `check`, `list` or `sample=N`. `0`, `false`, `no` and `off` turn reuse off and still record. Others are errors. |
+| `BUN_TEST_INPUT_REUSE_REPORT=<file>` | Writes one JSON line per file that says whether its record held, and why not.                                                                     |
+| `BUN_TEST_INPUT_SAMPLE_KEY=<text>`   | Picks the files `--reuse=sample=N` checks. Use a value that changes with each commit, such as the commit hash.                                    |
+| `BUN_TEST_INPUT_RECORD_SALT=<text>`  | Adds `<text>` to the fingerprint. Use it for what you know changes outcomes, such as the version of a database.                                   |
+| `BUN_TEST_INPUT_RECORD_ENV=<A,B>`    | Adds the values of these environment variables to the fingerprint, for the ones that Bun does not record by itself.                               |
+| `BUN_TEST_INPUT_RECORD_ROOT=<dir>`   | The record root, resolved against the working directory. It must be the working directory or a directory above it.                                |
+| `BUN_TEST_INPUT_RECORD_JSON=1`       | Also writes each record as a JSON file beside the store, so you can read it.                                                                      |
+
+## Limits
+
+- On Windows, Bun compares the name of a file as the test wrote it, apart from the letter of the drive and the direction of the slashes. A test that reads one file under two spellings, such as `Data.txt` and `data.txt`, depends on both.
+- Reuse needs `--isolate`. `--reuse` turns it on, and `--reuse --no-isolate` is an error.
+- Bun sees a change to a path that a file read through the path's size and modification time while the file runs. Two writes of the same size within one timestamp tick can go unseen.
+- A file that reads a variable which differs on every run, such as a port that a setup script picks, runs every time. So does a file that lists the variables when one of them differs on every run, as the run id of a CI job does.
+- Bun does not record the environment variables that only its native code reads. See [Environment variables a test reads](#environment-variables-a-test-reads).
+- Bun does not record what a native addon or a `bun:ffi` library reads or loads. See [Native addons and `bun:ffi` libraries](#native-addons-and-bunffi-libraries).
+- After a file starts a `Worker` with `worker_threads.SHARE_ENV`, that file and the files that run after it in the same process are not reused.
+- A file keeps its last four distinct records.

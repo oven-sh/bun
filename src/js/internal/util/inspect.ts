@@ -1299,6 +1299,10 @@ function formatValue(ctx: Context, value, recurseTimes: number, typedArray?: boo
     if (proxy === null || proxy[0] === null) {
       return ctx.stylize("<Revoked Proxy>", "special");
     }
+    // `bun test --reuse` records what a test file reads of process.env in the traps of a Proxy (recordedEnv),
+    // and from here on its target is read without them.
+    const recordEnv = $getByIdDirectPrivate($getProxyInternalField(value, $proxyFieldHandler), "recordEnv");
+    if (recordEnv !== undefined) recordEnv();
     if (ctx.showProxy) {
       return formatProxy(ctx, proxy, recurseTimes);
     }

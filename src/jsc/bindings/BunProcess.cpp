@@ -4,6 +4,7 @@
 #include "BunProcess.h"
 #include "BunCompiledModules.h"
 #include "BunSignalActions.h"
+#include "TestInputRecorder.h"
 #include "ObjectBindings.h"
 #include "OutPtr.h"
 #include "OwnedFd.h"
@@ -607,6 +608,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         globalObject->napiModuleRegisterCallCount = outerRegisterCallCount;
     });
 
+    // Only when it loads: a refusal above depends on nothing but the file name and the run's settings.
+    if (Bun::TestInputRecorder::enabled()) [[unlikely]]
+        Bun__TestInputRecorder__ownLoad(globalObject->bunVM(), utf8.legacyCStringPointer(), utf8.length(), "native-addon");
     Bun__process_dlopen_count++;
 
 #if OS(WINDOWS)

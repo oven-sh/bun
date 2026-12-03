@@ -982,6 +982,7 @@ impl StringArray {
 impl FFI {
     pub(crate) fn cc<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> JsResult<JSValue> {
         let global_this = cx.global();
+        bun_jsc::test_input_recorder::mark(global_this.bun_vm(), b"ffi");
         if !global_this.bun_vm().allow_ffi_cc() {
             return Err(global_this
                 .err(
@@ -1536,8 +1537,11 @@ impl FFI {
 
         throw_if_disabled(global)?;
         let dylib: bun_sys::DynLib = 'brk: {
-            // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
-            let open = |path: &[u8]| unsafe { bun_sys::DynLib::open(path) };
+            let open = |path: &[u8]| {
+                bun_jsc::test_input_recorder::own_load(global.bun_vm(), path, b"ffi");
+                // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
+                unsafe { bun_sys::DynLib::open(path) }
+            };
             // First try using the name directly
             match open(name) {
                 Ok(d) => break 'brk d,

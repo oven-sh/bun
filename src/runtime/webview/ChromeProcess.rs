@@ -564,6 +564,7 @@ fn spawn(
             ..SpawnOptions::default()
         };
 
+        bun_jsc::test_input_recorder::mark_current(b"spawn");
         let spawned = bun_spawn::spawn_process(&opts, argv, Some(env.as_list()))??;
 
         // Keeping our copies of the child's ends would mask Chrome's death (no EOF).

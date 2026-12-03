@@ -38,6 +38,7 @@
 #include "wtf/SIMDUTF.h"
 #include <JavaScriptCore/ObjectPrototype.h>
 #include "BunBuiltinNames.h"
+#include "TestInputRecorder.h"
 #include "sqlite3_error_codes.h"
 #include "wtf/FastBitVector.h"
 #include "wtf/Vector.h"
@@ -1625,6 +1626,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
         openFlags = JSC::toInt32(flags.asNumber());
     }
 
+    // An in-memory database reads nothing.
+    if (Bun::TestInputRecorder::enabled() && !(path.length() == 8 && !memcmp(path.legacyCStringPointer(), ":memory:", 8))) [[unlikely]]
+        Bun__TestInputRecorder__mark(defaultGlobalObject(lexicalGlobalObject)->bunVM(), "sqlite");
     SqlitePtr<sqlite3> db;
     int statusCode = sqlite3_open_v2(path.legacyCStringPointer(), outPtr(db), openFlags, nullptr);
 

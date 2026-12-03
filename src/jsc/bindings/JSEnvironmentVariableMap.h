@@ -61,6 +61,14 @@ private:
 // Returns null with an exception pending if it throws. On Windows, JS finishes building the map.
 JSC::JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject);
 
+// `bun test --reuse`: `env` behind a proxy that reports the variables read, written and listed to the test
+// input recorder. Only for a global whose VM records (`TestInputRecorder::recordsEnv`).
+// Returns null with an exception pending if it throws.
+JSC::JSObject* recordedEnvironmentVariables(Zig::GlobalObject* globalObject, JSC::JSObject* env);
+
+// Whether `object` is the proxy that `recordedEnvironmentVariables` put in front of its global's `process.env`.
+bool isRecordedProcessEnv(JSC::JSObject* object);
+
 // Setting TZ must make *existing* Date instances recompute local time. JSC's DateCache
 // reset only clears shared slots; live DateInstances keep their own cached fields
 // that still match, so walk the heap and invalidate those.

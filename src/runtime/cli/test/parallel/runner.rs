@@ -37,7 +37,7 @@ use bun_sourcemap_jsc::code_coverage;
 const DEFAULT_SCALE_UP_AFTER_MS: i64 = 5;
 
 /// All set to the worker's 1-based index. Vitest instead increments VITEST_WORKER_ID for every file.
-const WORKER_ID_VARIABLES: [&[u8]; 4] = [
+pub(crate) const WORKER_ID_VARIABLES: [&[u8]; 4] = [
     b"JEST_WORKER_ID",
     b"BUN_TEST_WORKER_ID",
     b"VITEST_POOL_ID",
@@ -85,6 +85,30 @@ pub(crate) fn run_as_coordinator(
     // env map once per worker after .put() — appending after the fact would
     // create duplicate entries when the parent already has the variable set,
     // and POSIX getenv() returns the first match.
+    // Workers are started with other arguments than this process (an explicit preload, JSX and
+    // env-file flags, no `--reuse`), so they record into the coordinator's record directory with
+    // the fingerprint of the run that it computed.
+    if let (Some(fingerprint), Some(dir)) = (
+        bun_jsc::test_input_recorder::fingerprint_text(vm),
+        bun_jsc::test_input_recorder::record_dir(vm),
+    ) {
+        let _ = env
+            .map
+            .put(b"BUN_TEST_INPUT_RECORD_FINGERPRINT", fingerprint);
+        let _ = env.map.put(b"BUN_TEST_INPUT_RECORD_DIR", dir);
+        // FORCE_COLOR above may be this process's: a worker records what the run was started with.
+        match bun_jsc::test_input_recorder::started_with(vm, b"FORCE_COLOR") {
+            Some(given) => {
+                let _ = env.map.put(
+                    b"BUN_TEST_INPUT_RECORD_FORCE_COLOR",
+                    &[b"=", given].concat(),
+                );
+            }
+            None => {
+                let _ = env.map.put(b"BUN_TEST_INPUT_RECORD_FORCE_COLOR", b"-");
+            }
+        }
+    }
     let mut envps: Vec<bun_core::CStringList> = Vec::with_capacity(k as usize);
     for i in 0..k {
         let mut id = Vec::new();

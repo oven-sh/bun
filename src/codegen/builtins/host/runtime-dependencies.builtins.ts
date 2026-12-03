@@ -778,7 +778,7 @@ const nativeCalls = [
     ],
     calls: environmentObjectMade(),
     otherMentions: [
-      { file: inBindings("JSEnvironmentVariableMap.cpp") },
+      { file: inBindings("JSEnvironmentVariableMap.cpp"), times: 2 },
       { file: inBindings("JSEnvironmentVariableMap.h") },
       { file: inBindings("JSPropertyIterator.cpp") },
       { file: inBindings("ZigGlobalObject.cpp"), times: 4 },
@@ -1096,4 +1096,6 @@ export default b.declarations(
   b.excluded("builtins/CommonJS", "createRequireCache"),
   // The test runner's own. In the program it would be compiled with the files under test, which are to come out as in an executable.
   b.excluded("builtins/useFakeTimers", "createPerformance"),
+  // `bun test --reuse` puts `process.env` behind it. A run of compiled code does not record, so no program meets it.
+  b.excluded("builtins/ProcessObjectInternals", "recordedEnv"),
 );

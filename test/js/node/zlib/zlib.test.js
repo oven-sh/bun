@@ -1,6 +1,16 @@
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "bun";
 import { describe, expect, it, spyOn } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  emptyProcessMaxRSS,
+  isASAN,
+  isDebug,
+  isWindows,
+  runFixtureMaxRSS,
+  tempDir,
+  tmpdirSync,
+} from "harness";
 import * as buffer from "node:buffer";
 import { randomFillSync } from "node:crypto";
 import { once } from "node:events";
@@ -526,11 +536,40 @@ describe("zlib", () => {
 
     it("a short input does not get the room that an earlier call left", () => {
       const long = Buffer.alloc(60_000, "a");
+      // An input of up to 512 bytes is decompressed into the buffer that deflateSync() reserved and did not fill.
       const compressed = deflateSync(long);
       expect(compressed.length).toBeLessThanOrEqual(512);
-      expect(inflateSync(compressed)).toHaveLength(long.length);
       expect(() => inflateSync(compressed, { maxOutputLength: 1000 })).toThrow(tooLarge(1000));
+      deflateSync(long);
       expect(inflateSync(compressed, { maxOutputLength: long.length })).toHaveLength(long.length);
+    });
+
+    it.concurrent("does not decompress what is behind the limit", async () => {
+      // 256 MiB of zeros in 261 KB.
+      const fixture = `
+        const zlib = require("node:zlib");
+        const block = zlib.deflateRawSync(Buffer.alloc(2 ** 20), { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+        const blocks = [...Array.from({ length: 256 }, () => block), Buffer.from([3, 0])];
+        const raw = Buffer.concat(blocks);
+        const gzip = Buffer.concat([Buffer.from([31, 139, 8, 0, 0, 0, 0, 0, 0, 3]), ...blocks]);
+        const codes = [];
+        for (const [name, data] of [["inflateSync", raw], ["gunzipSync", gzip]]) {
+          for (const library of ["zlib", "libdeflate"]) {
+            try {
+              Bun[name](data, { library, maxOutputLength: 65536 });
+              codes.push("returned");
+            } catch (error) {
+              codes.push(error.code);
+            }
+          }
+        }
+        process.stdout.write(JSON.stringify(codes));
+      `;
+      const [maxRSS, emptyMaxRSS] = await Promise.all([
+        runFixtureMaxRSS(fixture, Array(4).fill("ERR_BUFFER_TOO_LARGE")),
+        emptyProcessMaxRSS(),
+      ]);
+      expect((maxRSS - emptyMaxRSS) / 1024 / 1024).toBeLessThan(128);
     });
 
     it("the default is 2 ** 32", () => {

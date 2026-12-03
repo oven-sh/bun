@@ -6810,12 +6810,12 @@ declare module "bun" {
      * If the data decompresses to more than this, the call stops and throws a `RangeError` whose `code` is
      * `"ERR_BUFFER_TOO_LARGE"`. Output that is exactly this long is returned.
      *
-     * Set this when the data is not trusted: a few kilobytes of compressed data can decompress to gigabytes.
-     * It limits the length of the output, not the memory that the call uses, which can be about twice the limit.
+     * Set this when the data is not trusted: the output can be up to 1032 times as long as the compressed data,
+     * so 1 MB can decompress to 1 GB. It limits the length of the output, not the memory that the call uses.
      *
      * Any other value throws, including `NaN` and a number with a fraction, which `node:zlib` takes.
      */
-    maxOutputLength?: number;
+    maxOutputLength?: number | undefined;
   }
 
   /** Decompression options for `Bun.inflateSync` and `Bun.gunzipSync` with `library: "libdeflate"`, which reads no `windowBits`. */

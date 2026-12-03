@@ -554,7 +554,7 @@ dec.decode(uncompressed);
 // => "hellohellohello..."
 ```
 
-To limit the length of the output, pass `maxOutputLength` in the second argument. Set it when the data is not trusted: a few kilobytes of compressed data can decompress to gigabytes.
+To limit the length of the output, pass `maxOutputLength` in the second argument. Set it when the data is not trusted: the output can be up to 1032 times as long as the compressed data, so 1 MB can decompress to 1 GB.
 
 ```ts
 const compressed = Bun.gzipSync(Buffer.alloc(2 * 1024 * 1024));
@@ -569,7 +569,7 @@ try {
 }
 ```
 
-`maxOutputLength` is an integer from `1` to `4294967296` (the default). Any other value throws. If the data decompresses to more bytes than the limit, the call stops and throws. Output that is exactly as long as the limit is returned. The option limits the length of the output, not the memory that the call uses.
+`maxOutputLength` is an integer from `1` to `4294967296` (the default). Any other value throws. If the data decompresses to more bytes than the limit, the call throws and does not decompress the rest. Output that is exactly as long as the limit is returned. The option limits the length of the output, not the memory that the call uses.
 
 ---
 

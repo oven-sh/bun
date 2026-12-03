@@ -448,8 +448,9 @@ impl Outdir {
 }
 
 fn real_directory(path: &[u8]) -> Option<Path> {
-    let directory = bun_sys::Dir::open(path).ok()?;
-    bun_sys::get_fd_path_owned(directory.fd()).ok()
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    let real = bun_sys::realpath(&Path::from(path), &mut buffer);
+    real.ok().map(Path::from)
 }
 
 struct Emitted {

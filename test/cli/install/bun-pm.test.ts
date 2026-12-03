@@ -2487,13 +2487,16 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
     expect(exitCode).toBe(0);
   });
 
-  test.skipIf(!isLinux)("bun install works when a cache entry fits but <entry>/package.json does not", async () => {
+  test.skipIf(!isLinux).each([
+    ["a cache entry fits but <entry>/package.json does not", 0],
+    ["the cache fits but its entry does not", 8],
+  ])("bun install works when %s", async (_, over) => {
     using dir = tempDir("pm-cache-entry-just-fits", {
       ...project,
       "package.json": JSON.stringify({ dependencies: { bar: "file:bar.tgz" } }),
       "bar.tgz": await Bun.file(join(import.meta.dir, "bar-0.0.2.tgz")).bytes(),
     });
-    const length = MAX_PATH_BYTES - "/@T@sha512-0123456789abcdef0123456789abcdef@@@1\0".length;
+    const length = MAX_PATH_BYTES - "/@T@sha512-0123456789abcdef0123456789abcdef@@@1\0".length + over;
     let cacheDir = String(dir);
     // Each name has to stay under NAME_MAX (255).
     while (length - cacheDir.length > 255) cacheDir = join(cacheDir, Buffer.alloc(200, "d").toString());

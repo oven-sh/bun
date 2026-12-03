@@ -653,22 +653,6 @@ static std::optional<Vector<uint8_t>> copyToVector(BufferSource&& data, Ref<Defe
     return Vector<uint8_t> { std::span { data.data(), data.length() } };
 }
 
-// The specification serializes a key in a new global object, where no script has defined a toJSON().
-static void removePrototypes(VM& vm, JSObject* object)
-{
-    object->setPrototypeDirect(vm, jsNull());
-    auto visit = [&](JSValue member) {
-        if (member.isObject())
-            removePrototypes(vm, asObject(member));
-        return true;
-    };
-    for (unsigned i = 0; object->canGetIndexQuickly(i); ++i)
-        visit(object->getIndexQuickly(i));
-    object->structure()->forEachProperty(vm, [&](const PropertyTableEntry& entry) {
-        return visit(object->getDirect(entry.offset()));
-    });
-}
-
 // For a method that runs script between normalizing the algorithm and using it.
 static bool copyBuffers(CryptoAlgorithmParameters& params, DeferredPromise& promise)
 {
@@ -1453,20 +1437,7 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                     bytes = std::get<Vector<uint8_t>>(key);
                     break;
                 case SubtleCrypto::KeyFormat::Jwk: {
-                    // FIXME: Converting to JS just to JSON-Stringify seems inefficient. We should find a way to go directly from the struct to JSON.
-                    auto jwk = toJS<IDLDictionary<JsonWebKey>>(*(promise->globalObject()), *(promise->globalObject()), WTF::move(std::get<JsonWebKey>(key)));
-                    if (scope.exception()) [[unlikely]] {
-                        weakThis->m_pendingPromises.remove(index);
-                        promise->reject(Exception { ExistingExceptionError });
-                        return;
-                    }
-                    removePrototypes(vm, asObject(jwk));
-                    String jwkString = JSONStringify(promise->globalObject(), jwk, 0);
-                    if (scope.exception()) [[unlikely]] {
-                        weakThis->m_pendingPromises.remove(index);
-                        promise->reject(Exception { ExistingExceptionError });
-                        return;
-                    }
+                    String jwkString = convertDictionaryToJSON(std::get<JsonWebKey>(key));
                     // AES-KW (RFC 3394) can only wrap plaintext whose length is a multiple of
                     // 8 bytes. A serialized JWK usually isn't, so pad it with trailing spaces,
                     // which JSON.parse ignores when the key is unwrapped. This matches Node.js.
@@ -1474,7 +1445,7 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                     size_t paddedSize = jwkUTF8 ? jwkUTF8->bytes().size() : 0;
                     if (wrappingKey->algorithmIdentifier() == CryptoAlgorithmIdentifier::AES_KW)
                         paddedSize = roundUpToMultipleOf(8, paddedSize);
-                    if (!jwkUTF8 || paddedSize > Bun::maxVectorSize<uint8_t>() || !bytes.tryReserveInitialCapacity(paddedSize)) [[unlikely]] {
+                    if (jwkString.isNull() || !jwkUTF8 || paddedSize > Bun::maxVectorSize<uint8_t>() || !bytes.tryReserveInitialCapacity(paddedSize)) [[unlikely]] {
                         weakThis->m_pendingPromises.remove(index);
                         promise->reject(OperationError, "Input data is too large"_s);
                         return;

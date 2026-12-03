@@ -68,16 +68,15 @@ const rows = [
   { method: deriveKey, name: "HKDF", member: "salt", members: () => ({ salt: bytes(8), info: bytes(8) }) },
   { method: deriveKey, name: "HKDF", member: "info", members: () => ({ salt: bytes(8), info: bytes(8) }) },
   { method: deriveKey, name: "HKDF", member: "info", members: () => ({ salt: bytes(8), info: bytes(1025) }) },
-  ...[wrapKey, unwrapKey].flatMap(method => [
-    { method, name: "AES-GCM", member: "iv", members: aead },
-    { method, name: "AES-GCM", member: "additionalData", members: aead },
-    { method, name: "ChaCha20-Poly1305", member: "iv", members: aead },
-    { method, name: "ChaCha20-Poly1305", member: "additionalData", members: aead },
-    { method, name: "AES-CBC", member: "iv", members: () => ({ iv: bytes(16) }) },
-    { method, name: "AES-CFB-8", member: "iv", members: () => ({ iv: bytes(16) }) },
-    { method, name: "AES-CTR", member: "counter", members: () => ({ counter: bytes(16), length: 64 }) },
-    { method, name: "RSA-OAEP", member: "label", members: () => ({ label: bytes(4) }) },
-  ]),
+  { method: wrapKey, name: "AES-GCM", member: "iv", members: aead },
+  { method: unwrapKey, name: "AES-GCM", member: "iv", members: aead },
+  { method: unwrapKey, name: "AES-GCM", member: "additionalData", members: aead },
+  { method: unwrapKey, name: "ChaCha20-Poly1305", member: "iv", members: aead },
+  { method: unwrapKey, name: "ChaCha20-Poly1305", member: "additionalData", members: aead },
+  { method: unwrapKey, name: "AES-CBC", member: "iv", members: () => ({ iv: bytes(16) }) },
+  { method: unwrapKey, name: "AES-CFB-8", member: "iv", members: () => ({ iv: bytes(16) }) },
+  { method: unwrapKey, name: "AES-CTR", member: "counter", members: () => ({ counter: bytes(16), length: 64 }) },
+  { method: unwrapKey, name: "RSA-OAEP", member: "label", members: () => ({ label: bytes(4) }) },
 ];
 const changes = {
   overwritten: view => view.fill(0xee),
@@ -125,6 +124,27 @@ for (const [member, value, jwk] of [
     .then(hex, error => error.name);
   delete Object.prototype[member];
   results[`unwrapKey with Object.prototype.${member}`] = unwrapped;
+}
+
+// What is wrapped is what `exportKey` gives.
+for (const [algorithm, keyUsages] of [
+  [{ name: "AES-KW", length: 128 }, usages],
+  [{ name: "HMAC", hash: "SHA-256" }, ["sign", "verify"]],
+  [{ name: "ECDSA", namedCurve: "P-256" }, ["sign", "verify"]],
+  [{ name: "ECDH", namedCurve: "P-384" }, ["deriveBits"]],
+  [{ name: "Ed25519" }, ["sign", "verify"]],
+  [{ name: "X25519" }, ["deriveBits"]],
+  [{ name: "ML-DSA-44" }, ["sign", "verify"]],
+  [{ name: "RSA-PSS", hash: "SHA-256", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) }, ["sign"]],
+]) {
+  const gcm = { name: "AES-GCM", iv: bytes(12) };
+  const wrapper = await subtle.importKey("raw", bytes(16), "AES-GCM", false, ["decrypt", "wrapKey"]);
+  const made = await subtle.generateKey(algorithm, true, keyUsages);
+  for (const key of made.type ? [made] : [made.publicKey, made.privateKey]) {
+    const json = await subtle.decrypt(gcm, wrapper, await subtle.wrapKey("jwk", key, wrapper, gcm));
+    results[`wrapped ${key.type} ${algorithm.name} key`] =
+      Buffer.from(json).toString() === JSON.stringify(await subtle.exportKey("jwk", key));
+  }
 }
 
 console.log(JSON.stringify(results));

@@ -366,7 +366,6 @@ describe.each([
 
     const both = (result: string) => ({ overwritten: result, detached: result });
     const secret = both("05050505050505050505050505050505");
-    const untouched = both("05050505050505050505050505050505, no script");
     const only = <T>(values: Record<string, T>) => values[runtime];
     expect(JSON.parse(stdout)).toEqual({
       "deriveKey PBKDF2 salt[8]": both("60b95f36d8861995c5e6225b3dcc288a"),
@@ -375,14 +374,7 @@ describe.each([
       "deriveKey HKDF salt[8] from hash": "53afcdb7b3f2a08f267483ef910bec5c",
       "deriveKey HKDF info[8]": both("94cfb5987142541ea82f125c15194d11"),
       "deriveKey HKDF info[1025]": only({ bun: both("OperationError"), node: both("OperationError, no script") }),
-      "wrapKey AES-GCM iv[12]": untouched,
-      "wrapKey AES-GCM additionalData[4]": untouched,
-      "wrapKey ChaCha20-Poly1305 iv[12]": untouched,
-      "wrapKey ChaCha20-Poly1305 additionalData[4]": untouched,
-      "wrapKey AES-CBC iv[16]": untouched,
-      "wrapKey AES-CFB-8 iv[16]": only({ bun: untouched, node: both("NotSupportedError, no script") }),
-      "wrapKey AES-CTR counter[16]": untouched,
-      "wrapKey RSA-OAEP label[4]": untouched,
+      "wrapKey AES-GCM iv[12]": both("05050505050505050505050505050505, no script"),
       "unwrapKey AES-GCM iv[12]": secret,
       "unwrapKey AES-GCM additionalData[4]": secret,
       "unwrapKey ChaCha20-Poly1305 iv[12]": secret,
@@ -393,6 +385,20 @@ describe.each([
       "unwrapKey RSA-OAEP label[4]": secret,
       "unwrapKey with Object.prototype.k": "DataError",
       "unwrapKey with Object.prototype.use": "05050505050505050505050505050505",
+      "wrapped secret AES-KW key": true,
+      "wrapped secret HMAC key": true,
+      "wrapped public ECDSA key": true,
+      "wrapped private ECDSA key": true,
+      "wrapped public ECDH key": true,
+      "wrapped private ECDH key": true,
+      "wrapped public Ed25519 key": true,
+      "wrapped private Ed25519 key": true,
+      "wrapped public X25519 key": true,
+      "wrapped private X25519 key": true,
+      "wrapped public ML-DSA-44 key": true,
+      "wrapped private ML-DSA-44 key": true,
+      "wrapped public RSA-PSS key": true,
+      "wrapped private RSA-PSS key": true,
     });
     expect(exitCode).toBe(0);
   });

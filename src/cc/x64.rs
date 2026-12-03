@@ -1,7 +1,9 @@
+use crate::frame::{Registers, Side, Variables};
 use crate::ir::*;
 use crate::link::*;
 use crate::program::Tuning;
 use crate::util::*;
+use core::mem::take;
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
@@ -22,6 +24,13 @@ const GPR_TEMPS: u64 = 0x07c7;
 const FPR_TEMPS: u64 = 0x7fff_0000;
 const CALLEE: [u8; 5] = [RBX, 12, 13, 14, 15];
 const ARGS: [u8; 6] = [RDI, RSI, RDX, RCX, 8, 9];
+static REGISTERS: Registers = Registers {
+    between_calls: [0x07c0, 0x7f00_0000],
+    of_no_argument: [0x0400, 0x7f00_0000],
+    saved: [0xf008, 0],
+    weight_worth_saving: [40; 2],
+    of_argument: Gen::arg_reg,
+};
 const PLACED: u32 = 1 << 31;
 static CC: [u8; 10] = [4, 5, 12, 13, 14, 15, 2, 3, 6, 7];
 
@@ -188,6 +197,46 @@ struct Gen<'a> {
     masks: u32,
 }
 
+/// In a word of a program that is interrupted at a computed `goto`: its target.
+pub(crate) const REGISTER_OF_TARGET: u8 = RAX;
+pub(crate) const FIRST_FPR: u8 = XMM0;
+
+/// `jmp [slot]`, and what the slot leads to at first: `push g; jmp first_call`.
+pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
+    let at = l.bump(STUBS, 16, 16);
+    let mut code = [0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0];
+    code[2..6].copy_from_slice(&slot.wrapping_sub(at + 6).to_le_bytes());
+    code[7..11].copy_from_slice(&g.to_le_bytes());
+    code[12..].copy_from_slice(&l.first_call.wrapping_sub(at + 16).to_le_bytes());
+    l.write(at, &code);
+    l.write(slot, &(l.base + at as u64 + 6).to_le_bytes());
+    at
+}
+/// `jmp [slot]`
+pub(crate) fn write_jump_through(l: &mut Link, slot: u32) -> u32 {
+    let at = l.bump(CODE, 8, 8);
+    let jump = 0x25ff | (slot.wrapping_sub(at + 6) as u64) << 16;
+    l.write(at, &jump.to_le_bytes());
+    at
+}
+/// `movabs r11, context; jmp [rip]`
+pub(crate) fn write_way_into_compiler(l: &mut Link, context: u64, to: u64) -> u32 {
+    let at = l.bump(STUBS, 24, 16);
+    l.write(at, &[0x49, 0xbb]);
+    l.write(at + 2, &context.to_le_bytes());
+    l.write(at + 10, &[0xff, 0x25, 0, 0, 0, 0]);
+    l.write(at + 16, &to.to_le_bytes());
+    at
+}
+/// Fills in a chain of displacements, each of which holds the place of the next.
+pub(crate) fn patch(l: &mut Link, mut at: u32, target: u32) {
+    while at > 1 {
+        let next = u32::from_le_bytes(l.read_array(at));
+        l.write(at, &target.wrapping_sub(at + 4).to_le_bytes());
+        at = next;
+    }
+}
+
 impl Generator {
     pub(crate) fn place_constants(&mut self, l: &mut Link) {
         let mut masks = [0u8; 80];
@@ -201,7 +250,6 @@ impl Generator {
         self.masks = l.literal(&masks, 16);
     }
     pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr, link: &mut Link, tuning: &Tuning) {
-        use core::mem::take;
         self.exit = ir.alias.add(0);
         ir.back.push(0);
         let mut g = Gen {
@@ -241,15 +289,9 @@ impl Generator {
         g.link.pieces[CODE].bytes = g.code;
         (self.labels, self.order, self.tables) = (g.labels, g.order, g.tables);
         (self.addresses, self.cold) = (g.addresses, g.cold);
-        link.note_code_of(f.func);
     }
-    /// Where a label of the function that has just been compiled lies. Zero stands for its end.
     pub(crate) fn place_of(&self, ir: &Ir, l: u32) -> u32 {
-        let mut l = if l == 0 { self.exit } else { l };
-        while ir.alias[l] != 0 {
-            l = ir.alias[l];
-        }
-        self.labels[l] & !PLACED
+        self.labels[resolve(&ir.alias, if l == 0 { self.exit } else { l })] & !PLACED
     }
 }
 
@@ -455,11 +497,8 @@ impl<'a> Gen<'a> {
         self.b(n);
     }
     #[inline(always)]
-    fn resolve(&self, mut l: u32) -> u32 {
-        while self.alias[l] != 0 {
-            l = self.alias[l];
-        }
-        l
+    fn resolve(&self, l: u32) -> u32 {
+        resolve(self.alias, l)
     }
     /// 16: always.
     fn jump(&mut self, cc: u8, l: u32) {
@@ -2257,7 +2296,7 @@ impl<'a> Gen<'a> {
     }
     #[inline(never)]
     fn pass_on_stack(&mut self, n: u32, place: u32, kept: i32) {
-        let to = mem(RSP, (place & 0xfff_ffff) as i32);
+        let to = mem(RSP, (place & A_OFFSET) as i32);
         let d = self.n(n);
         if place >= A_COPY {
             let size = self.n(d.b).b as i32;
@@ -2386,7 +2425,7 @@ impl<'a> Gen<'a> {
                 mem(self.fp, self.var(self.x(d.b + 2)).off),
                 self.x(d.b + 3) as u8,
             );
-            if abi == crate::types::ABI_X87 {
+            if abi == crate::abi::ABI_X87 {
                 self.rm(0xdb, 0, 7, m);
                 return NONE;
             }
@@ -2430,12 +2469,7 @@ impl<'a> Gen<'a> {
         }
     }
     fn case(&self, at: u32, i: u32) -> (i64, i64, u32) {
-        let p = at + i * 5;
-        (
-            (self.x(p) as u64 | (self.x(p + 1) as u64) << 32) as i64,
-            (self.x(p + 2) as u64 | (self.x(p + 3) as u64) << 32) as i64,
-            self.x(p + 4),
-        )
+        case(self.extra, at, i)
     }
     fn compare_with(&mut self, ty: u8, r: u8, v: i64) {
         if ty == I32 || fits32(v) {
@@ -2526,175 +2560,6 @@ impl<'a> Gen<'a> {
             self.b(0xc3)
         }
     }
-    /// The variables that are used most get the registers. Scopes that do not overlap share them.
-    fn allocate(&mut self, f: &FnIr) -> u32 {
-        let o = self.tuning;
-        self.order.clear();
-        for i in 0..f.nparams {
-            let (v, place) = (
-                self.extra[f.params + i * 4],
-                self.extra[f.params + i * 4 + 1],
-            );
-            let d = &mut self.vars[v];
-            d.fl |= V_PARAM;
-            if place < A_STACK {
-                d.hint = Self::arg_reg(place);
-                d.weight += if d.weight != 0 { 16 } else { 0 };
-            }
-        }
-        if f.flags & FN_INLINED != 0 {
-            // A copy of a variable that nothing can change in the meantime is that variable.
-            for v in 1..f.var1 {
-                let d = self.vars[v];
-                if d.same != 0
-                    && self.vars[d.same].fl
-                        & if d.mt == AGG {
-                            V_ESCAPES
-                        } else {
-                            V_ADDR | V_VOLATILE
-                        }
-                        == 0
-                {
-                    self.vars[v].fl |= V_SAME | V_FIXED;
-                    self.order.push(v as u64);
-                }
-            }
-            for &v in self.order.all() {
-                let d = self.vars[v as u32];
-                let (mut of, mut into) = (d.same, d.off as u32);
-                while self.vars[of].fl & V_SAME != 0 {
-                    into += self.vars[of].off as u32;
-                    of = self.vars[of].same;
-                }
-                self.vars[of].weight += d.weight;
-                self.vars[of].fl |= d.fl & V_ZEXT;
-                (
-                    self.vars[v as u32].scope,
-                    self.vars[v as u32].addrs,
-                    self.vars[v as u32].weight,
-                ) = (of, into, 0);
-            }
-            self.order.clear();
-        }
-        if f.flags & FN_TWICE == 0 && o.allocates_registers {
-            for v in 1..f.var1 {
-                let d = &self.vars[v];
-                if d.fl & (V_ADDR | V_VOLATILE) == 0 && d.mt <= F64 && d.weight != 0 {
-                    self.order.push((!d.weight as u64) << 32 | v as u64);
-                }
-            }
-        }
-        let order = self.order.all_mut();
-        order.sort_unstable();
-        let mut used = 0u32;
-        for &e in order.iter() {
-            let d = self.vars[e as u32];
-            let s = self.scopes[d.scope];
-            let mut busy = s.own | s.down;
-            let mut p = s.parent;
-            while p != 0 {
-                busy |= self.scopes[p].own;
-                p = self.scopes[p].parent;
-            }
-            let mut room = 0;
-            if s.calls == 0 {
-                room = !busy & if d.mt <= I64 { 0x07c0 } else { 0x7f00_0000 };
-            } else if d.fl & V_SHORT != 0 {
-                room = !busy & if d.mt <= I64 { 0x0400 } else { 0x7f00_0000 };
-            }
-            if d.mt <= I64 && room == 0 {
-                room = !busy & used;
-                if room == 0 && d.weight >= 40 {
-                    room = !busy & 0xf008;
-                }
-            }
-            if room == 0 {
-                continue;
-            }
-            let r = if d.hint < 32 && room >> d.hint & 1 != 0 {
-                d.hint as u32
-            } else if room & 0xf008 != 0 {
-                room.trailing_zeros()
-            } else {
-                31 - room.leading_zeros()
-            };
-            used |= 1 << r & 0xf008;
-            self.vars[e as u32].reg = r as u8;
-            self.scopes[d.scope].own |= 1 << r;
-            let mut p = s.parent;
-            while p != 0 && self.scopes[p].down >> r & 1 == 0 {
-                self.scopes[p].down |= 1 << r;
-                p = self.scopes[p].parent;
-            }
-        }
-        self.order.clear();
-        used
-    }
-    /// Returns the bytes below the frame pointer.
-    fn lay_out(&mut self, f: &FnIr, start: u32, incoming: i32) -> (u32, bool) {
-        for i in 0..f.nparams {
-            let (v, place) = (
-                self.extra[f.params + i * 4],
-                self.extra[f.params + i * 4 + 1],
-            );
-            if place >= A_STACK && self.vars[v].reg == NOREG {
-                self.vars[v].fl |= V_FIXED;
-                self.vars[v].off = incoming + (place & 0xfff_ffff) as i32;
-            }
-        }
-        let small = |d: &Var| d.size <= 8 && d.align <= 8;
-        for s in f.scope0..f.scope1 {
-            (self.scopes[s].size, self.scopes[s].size2) = (0, 0);
-        }
-        for v in 1..f.var1 {
-            let d = &mut self.vars[v];
-            if d.reg == NOREG && d.fl & V_FIXED == 0 && (d.weight != 0 || d.fl & V_ADDR != 0) {
-                let s = &mut self.scopes[d.scope];
-                let size = if small(d) { &mut s.size } else { &mut s.size2 };
-                *size = align_up((*size + d.size) as u64, d.align.clamp(1, 16) as u64) as u32;
-                d.off = *size as i32;
-            }
-        }
-        let (mut most, mut most2) = (0, 0);
-        for s in f.scope0..f.scope1 {
-            let p = self.scopes[self.scopes[s].parent];
-            let d = &mut self.scopes[s];
-            d.down = p.down | d.own;
-            d.base = p.base + ((p.size + 7) & !7);
-            d.base2 = p.base2 + ((p.size2 + 15) & !15);
-            most = most.max(d.base + d.size);
-            most2 = most2.max(d.base2 + d.size2);
-        }
-        let start2 = if most2 != 0 {
-            (start + most + 15) & !15
-        } else {
-            (start + most + 7) & !7
-        };
-        for v in 1..f.var1 {
-            let d = &mut self.vars[v];
-            if d.reg == NOREG && d.fl & V_FIXED == 0 {
-                let s = &self.scopes[d.scope];
-                d.off = -((if small(d) {
-                    start + s.base
-                } else {
-                    start2 + s.base2
-                }) as i32
-                    + d.off);
-            }
-        }
-        if f.flags & FN_INLINED != 0 {
-            for v in 1..f.var1 {
-                let d = self.vars[v];
-                if d.fl & V_SAME != 0 {
-                    (self.vars[v].reg, self.vars[v].off) = (
-                        self.vars[d.scope].reg,
-                        self.vars[d.scope].off + d.addrs as i32,
-                    );
-                }
-            }
-        }
-        (start2 + ((most2 + 7) & !7), most2 != 0)
-    }
     fn receive(&mut self, f: &FnIr, incoming: i32) {
         let (mut waiting, mut parameter_in) = (0u32, [0; 32]);
         for i in 0..f.nparams {
@@ -2757,7 +2622,7 @@ impl<'a> Gen<'a> {
                 self.load(
                     d.mt,
                     d.reg,
-                    mem(self.fp, incoming + (place & 0xfff_ffff) as i32),
+                    mem(self.fp, incoming + (place & A_OFFSET) as i32),
                 );
             }
         }
@@ -2767,13 +2632,21 @@ impl<'a> Gen<'a> {
         self.bytes(0x880f, 6);
         self.cold.push([self.here() - 4, id]);
     }
+    fn variables<'b>(&'b mut self, f: &'b FnIr) -> Variables<'b> {
+        Variables {
+            f,
+            vars: self.vars,
+            scopes: self.scopes,
+            extra: self.extra,
+        }
+    }
     fn function(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr) {
-        let used = self.allocate(f)
-            | if f.flags & FN_SAVE_ALL != 0 {
-                0xf008
-            } else {
-                0
-            };
+        let (mut order, to_all) = (take(&mut self.order), self.tuning.allocates_registers);
+        let mut used = self.variables(f).allocate(&REGISTERS, &mut order, to_all);
+        self.order = order;
+        if f.flags & FN_SAVE_ALL != 0 {
+            used = REGISTERS.saved[0];
+        }
         for r in CALLEE {
             if used >> r & 1 != 0 {
                 self.pushed[self.saved as usize] = r;
@@ -2794,8 +2667,10 @@ impl<'a> Gen<'a> {
             } else {
                 8 + 8 * self.saved as i32
             };
+            let start = if framed { self.saved * 8 } else { 0 };
             let (bytes, aligned) =
-                self.lay_out(f, if framed { self.saved * 8 } else { 0 }, incoming);
+                self.variables(f)
+                    .lay_out(Side::BelowFramePointer, start, incoming);
             if framed || (bytes <= 96 && !aligned) {
                 self.fp = if framed { RBP } else { RSP };
                 self.failed = false;
@@ -2851,7 +2726,7 @@ impl<'a> Gen<'a> {
             self.land(none);
         }
         self.receive(f, incoming);
-        self.pool = (GPR_TEMPS | FPR_TEMPS) & !(self.scopes[f.scope0].down as u64);
+        self.pool = (GPR_TEMPS | FPR_TEMPS) & !self.scopes[f.scope0].down;
         self.free = self.pool;
         self.spill_max = bytes;
         self.live = true;
@@ -2873,7 +2748,7 @@ impl<'a> Gen<'a> {
                 continue;
             }
             if s.op == S_SCOPE {
-                self.pool = (GPR_TEMPS | FPR_TEMPS) & !(self.scopes[s.a].down as u64);
+                self.pool = (GPR_TEMPS | FPR_TEMPS) & !self.scopes[s.a].down;
                 self.free = self.pool;
                 continue;
             }
@@ -2889,7 +2764,7 @@ impl<'a> Gen<'a> {
                     while stmts[j].op == S_SCOPE || stmts[j].op == S_NOP {
                         j += 1;
                     }
-                    if stmts[j].op == S_JMP && self.falls_into(stmts, j + 1, s.b) {
+                    if stmts[j].op == S_JMP && falls_into(stmts, j + 1, self.resolve(s.b)) {
                         self.branch(s.a, s.op != S_BRT, stmts[j].b);
                         behind_needless_jump = j + 1;
                     } else {
@@ -2897,7 +2772,7 @@ impl<'a> Gen<'a> {
                     }
                 }
                 S_JMP => {
-                    if i != behind_needless_jump && !self.falls_into(stmts, i, s.b) {
+                    if i != behind_needless_jump && !falls_into(stmts, i, self.resolve(s.b)) {
                         self.jump(16, s.b);
                         self.live = false;
                     }
@@ -3029,38 +2904,10 @@ impl<'a> Gen<'a> {
         if self.failed {
             return;
         }
-        for i in 0..self.link.labels.n() {
-            let [at, label, other] = self.link.labels[i];
-            if other == 0 {
-                let address = self.link.base + self.target(label) as u64;
-                self.link.write(at, &address.to_le_bytes());
-                self.link.absolute.push(at);
-            } else {
-                let d = self
-                    .target(label)
-                    .wrapping_sub(self.target(other & 0xff_ffff));
-                let bytes = (d as i32 as i64).to_le_bytes();
-                self.link.write(at, &bytes[..(other >> 24) as usize]);
-            }
-        }
-        self.link.labels.clear();
+        let (labels, alias) = (&self.labels, self.alias);
+        self.link
+            .write_addresses_of_labels(|l| labels[resolve(alias, l)] & !PLACED);
         let size = self.here() - start;
         self.link.syms[f.func].size = size;
-    }
-    /// Whether nothing but labels lies between here and the label.
-    #[inline(always)]
-    fn falls_into(&self, stmts: &[Stmt], mut i: usize, l: u32) -> bool {
-        let l = self.resolve(l);
-        loop {
-            let s = &stmts[i];
-            if s.op == S_LABEL {
-                if s.a == l {
-                    return true;
-                }
-            } else if s.op != S_SCOPE && s.op != S_NOP {
-                return false;
-            }
-            i += 1;
-        }
     }
 }

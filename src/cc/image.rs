@@ -1,13 +1,10 @@
 //! A compiled program as bytes. Code finds everything relative to itself, but for the pointers that are listed.
 use crate::link::{AREAS, BSS, BYTES_OF_PROGRAM, Link};
 use crate::program::{Diagnostic, Export, Host, Interface, Memory, Signature, ValueType};
+use crate::target::Target;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-const FORMAT: &[u8] = if cfg!(target_env = "musl") {
-    b"1 linux-x64-musl"
-} else {
-    b"1 linux-x64"
-};
+const VERSION: u32 = 2;
 
 struct Writer(Vec<u8>);
 
@@ -45,7 +42,8 @@ pub(crate) fn write(mut link: Link, is_entry_point: bool, interface: &Interface)
     }
 
     let mut out = Writer(MAGIC.to_vec());
-    out.bytes(FORMAT);
+    out.word(VERSION);
+    out.bytes(link.target.name().as_bytes());
     out.word(is_entry_point as u32);
     for (piece, top) in link.pieces.iter().zip(link.top) {
         let size = top - piece.at;
@@ -145,7 +143,7 @@ fn fill<'a>(
     undefined: &mut Option<&'a [u8]>,
 ) -> Option<Loaded> {
     let mut from = Reader(bytes.strip_prefix(MAGIC)?);
-    if from.bytes()? != FORMAT {
+    if from.word()? != VERSION || from.bytes()? != Target::HOST.name().as_bytes() {
         return None;
     }
     let is_entry_point = from.word()? != 0;

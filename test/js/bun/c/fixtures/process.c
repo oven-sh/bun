@@ -29,12 +29,22 @@ static u64 in_child(void) { return step(77) + 1; }
 static u64 keeps_errno(void) { errno = 33; step(1); return errno; }
 static u64 folded(void) { static const double tenth = 1.0 / 10.0; double literal = 0.1; u64 a, b; memcpy(&a, &tenth, 8); memcpy(&b, &literal, 8); return mix(a, b); }
 static u64 atomics(void) {
-  char c = 1; short s = -2; int i = 3; long l = 4, expected = 9; void *p = 0;
+  signed char c = 1; short s = -2; int i = 3; long l = 4, expected = 9; void *p = 0;
   u64 h = mix(__atomic_fetch_add(&c, 127, 5), __atomic_sub_fetch(&s, 32767, 5));
   h = mix(mix(h, __atomic_exchange_n(&i, -1, 5)), __atomic_compare_exchange_n(&l, &expected, 7, 0, 5, 5));
   h = mix(mix(h, __sync_val_compare_and_swap(&i, -1, -5)), __sync_bool_compare_and_swap(&p, 0, &c) + __sync_fetch_and_xor(&l, 6) + __atomic_or_fetch(&c, 3, 0));
   return mix(h, c + s + (unsigned)i + l + expected);
 }
+
+static u64 atomic_operators(void) {
+  _Atomic double d = 1.5; _Atomic float f; _Atomic unsigned char c = 250; _Atomic short s = -3; signed char n = -3, seen = -3;
+  f = 2.5f; d += f; d *= 4; f /= 2;
+  u64 h = mix(mix(d, f * 4), c += 10);
+  h = mix(mix(mix(h, s *= 20000), s <<= 1), c--);
+  return mix(mix(h, __atomic_compare_exchange_n(&n, &seen, 7, 0, 5, 5)), __sync_val_compare_and_swap(&n, 3, 9) + n);
+}
+static _Atomic unsigned product = 1;
+static void *multiply(void *unused) { for (int i = 0; i < 20000; i++) product *= 3; return 0; }
 
 static int order; static _Alignas(256) _Thread_local char aligned;
 __attribute__((constructor)) static void third(void);
@@ -58,7 +68,10 @@ int main(void) {
   qsort(numbers, 3000, sizeof *numbers, descending);
   printf("%d %d %d %d\n", signals, numbers[0], numbers[1500], numbers[2999]);
 
-  REPEAT(keeps_errno); REPEAT(atomics);
+  REPEAT(keeps_errno); REPEAT(atomics); REPEAT(atomic_operators);
+  for (int i = 0; i < 4; i++) pthread_create(&threads[i], 0, multiply, 0);
+  for (int i = 0; i < 4; i++) pthread_join(threads[i], 0);
+  printf("%u\n", product);
   fflush(stdout);
   pid_t child = fork();
   if (!child) { REPEAT(in_child); fflush(stdout); _exit(9); }

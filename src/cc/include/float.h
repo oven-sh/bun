@@ -39,5 +39,5 @@
 #define FLT_RADIX 2
 #define FLT_ROUNDS 1
 #define FLT_EVAL_METHOD 0
-#define DECIMAL_DIG 21
+#define DECIMAL_DIG __DECIMAL_DIG__
 #endif

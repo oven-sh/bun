@@ -1,5 +1,6 @@
 use crate::lex::*;
 use crate::program::{Diagnostic, Failed, Global, Res, Sink, Source};
+use crate::target::Target;
 use crate::util::*;
 use crate::{MOST_BYTES_OF_TEXT, MOST_TOKENS, Tu};
 
@@ -87,7 +88,7 @@ specials! {
 
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($name:literal),*) => { static OWN: &[(&[u8], &[u8])] = &[$(($name.as_bytes(), include_bytes!(concat!("include/", $name)))),*]; } }
-own! { "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdnoreturn.h" }
+own! { "AvailabilityInternalLegacy.h", "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h" }
 const MOST_NESTED_INCLUDES: usize = 200;
 const MOST_BYTES_OF_LIST_OF_PARTS: u32 = 1 << 16;
 
@@ -1115,7 +1116,11 @@ impl Tu {
         self.end_line();
         self.in_directive = false;
         let Some((f, dir)) = self.find_include(&name, quoted, next) else {
-            return self.err_at(At::Text, &format!("could not find \"{}\"", lossy(&name)));
+            let mut message = format!("could not find \"{}\"", lossy(&name));
+            if self.g.options.target != Target::HOST {
+                message = format!("{message} for {}", self.g.options.target.name());
+            }
+            return self.err_at(At::Text, &message);
         };
         if self.frames.len() > MOST_NESTED_INCLUDES {
             return self.err_at(At::Text, "#include is nested too deeply");
@@ -1266,6 +1271,9 @@ impl Tu {
             self.p = skip_to_directive(&self.g.text, self.p);
             if self.g.text[self.p] == 0 {
                 return self.err_at(At::Text, "unterminated #if");
+            }
+            if self.g.text[self.p] == b'd' {
+                continue;
             }
             let t = self.lex_d();
             if t.k() != IDENT {
@@ -1649,6 +1657,7 @@ impl Tu {
         }
         p += 1;
         let (mut v, mut n) = (0i32, 0);
+        let are_unsigned = self.g.options.target.characters_are_unsigned();
         while s[p] != b'\'' {
             if s[p] == b'\n' || s[p] == 0 {
                 return self.err("unterminated character constant");
@@ -1663,9 +1672,9 @@ impl Tu {
             }
         }
         Ok((
-            if pfx == 0 && n == 1 {
+            if pfx == 0 && n == 1 && !are_unsigned {
                 v as i8 as i64
-            } else if pfx == b'U' {
+            } else if pfx == b'U' || (pfx == b'L' && are_unsigned) {
                 v as u32 as i64
             } else {
                 v as i64

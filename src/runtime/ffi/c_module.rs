@@ -50,7 +50,7 @@ pub(crate) fn refuse_call(cx: &mut JsScope<'_>, callee: JsLocal<'_>) -> JsResult
     )))
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
     use bun_bundler::c::compiler::unsupported_platform;
@@ -72,7 +72,7 @@ mod platform {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform {
     use super::*;
     use crate::ffi::abi_type::ABIType;
@@ -84,7 +84,7 @@ mod platform {
         Process, compile, compiler_was_removed, message_of, symbol_of_process,
     };
     use bun_bundler::c::message;
-    use bun_cc::{Diagnostic, Export, Interface, Mode, Source, ValueType, image::is_image};
+    use bun_cc::{Diagnostic, Export, Interface, Mode, Source, Target, ValueType, image::is_image};
     use bun_cc_runtime::{Backend, Image, Program};
     use bun_core::{EncodedSlice, Mutex};
     use core::ffi::{CStr, c_char, c_int, c_void};
@@ -93,6 +93,7 @@ mod platform {
     unsafe extern "C" {
         fn Bun__C__optimize(input: *const c_void) -> *mut c_void;
         safe fn Bun__C__hashOfDeclarations() -> u32;
+        #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
         static stdout: *mut libc::FILE;
         static environ: *mut *mut c_char;
     }
@@ -197,7 +198,8 @@ mod platform {
         };
         // SAFETY: these are the two functions of `JSC::AOT::C`.
         let backend = unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) };
-        compile(Process { symbol }, Mode::RunBySize, backend, source)
+        let process = Process { symbol };
+        compile(process, Mode::RunBySize, Target::HOST, backend, source)
     }
 
     /// Text is left to the compiler, which reads it to where it is needed.

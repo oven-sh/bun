@@ -27,13 +27,6 @@ static u64 conversions(void) {
   return h;
 }
 
-static u64 extended(void) {
-  u64 h = 0;
-  EACH(x) h = mix(mix(h, bits((long double)x / 3)), (uint64_t)((long double)(uint64_t)x / 2));
-  EACH_REAL(x) EACH_REAL(y) h = mix(h, ((long double)x == y) | ((long double)x < y) << 1 | !((long double)x >= y) << 2);
-  return h;
-}
-
 static u64 division(void) {
   u64 h = 0;
   EACH(x) {
@@ -94,18 +87,13 @@ static u64 addresses(void) {
   return mix(mix(a - ((uintptr_t)&far - 0x7fff0000), (uintptr_t)&far + 0x7fff0000 - a), (uintptr_t)&near + 0x100000000 - b);
 }
 
-static const long double folded[] = {
-  1.0L / 3, 0.1L + 0.2L, 1e4000L * 1e-4000L, 0x1p-16445L, 0x1.8p-16446L, 0x1p-16382L / 3, 1e4932L + 1e4932L, 0.0L - 0.0L, -0.0L + -0.0L,
-  18446744073709551615ull, -9223372036854775807ll - 1, 0, 3.64519953188247460253e-4951L, 18446744073709551617.0000000000000000000000001L,
-};
 static const double narrowed[] = { 0.1L, 1e400L, 0x1.fffffffffffff8p0L, 0x1p-1075L, 0x1.8p-1075L, 0x.8p1, 0x1.00000000000008000001p0, 4.9e-324, 1. };
 static const float narrowest[] = { 0.1L, 0x1.000001p0L, 0x1.000003p0f, 16777217.0000000001f, 1e-46f, .5e1f };
 
 int main(void) {
-  for (int i = 0; i < sizeof folded / sizeof *folded; i++) printf("%.21Lg ", folded[i]);
   for (int i = 0; i < sizeof narrowed / sizeof *narrowed; i++) printf("%.17g ", narrowed[i]);
   for (int i = 0; i < sizeof narrowest / sizeof *narrowest; i++) printf("%.9g ", narrowest[i]);
   puts("");
-  REPEAT(conversions); REPEAT(extended); REPEAT(division); REPEAT(shifts_and_bits); REPEAT(comparisons); REPEAT(wide); REPEAT(addresses);
-  printf("%d %u %ld %.20Lg %a %d %d\n", 'a' + '\377', 017u + 0x1fu + 0b11u, -9223372036854775807L - 1, 0.1L, 0x1.8p1, (int)sizeof(1 ? 'a' : 1L), CHAR_BIT);
+  REPEAT(conversions); REPEAT(division); REPEAT(shifts_and_bits); REPEAT(comparisons); REPEAT(wide); REPEAT(addresses);
+  printf("%d %u %ld %a %d %d\n", '\377' == (char)-1 && ('\377' < 0) == (CHAR_MIN < 0), 017u + 0x1fu + 0b11u, -9223372036854775807L - 1, 0x1.8p1, (int)sizeof(1 ? 'a' : 1L), CHAR_BIT);
 }

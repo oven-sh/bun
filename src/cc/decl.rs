@@ -2,6 +2,7 @@ use crate::expr::*;
 use crate::ir::{self, *};
 use crate::lex::{self, *};
 use crate::link::*;
+use crate::target::Convention;
 use crate::types::*;
 use crate::util::*;
 use crate::*;
@@ -309,6 +310,9 @@ impl Tu {
                 T_INT + u
             };
         }
+        if atomic && self.t(s.ty).mt == F80 {
+            return self.err("unsupported: atomic of this type");
+        }
         if atomic && self.t(s.ty).mt < AGG {
             s.ty = self.clone_type(s.ty);
             self.tm(s.ty).fl |= TF_ATOMIC;
@@ -442,6 +446,8 @@ impl Tu {
                 }
                 if m.name != 0 {
                     align = align.max(a);
+                } else if self.convention == Convention::Aapcs {
+                    align = align.max(if w == 0 { asked.max(t.align as u64) } else { a });
                 }
                 let unit = bytes * 8;
                 if bytes > 8 {
@@ -460,6 +466,7 @@ impl Tu {
             self.member_names.push(m.name);
         }
         self.member_stack.truncate(base);
+        let align_of_members = align.min(16) as u8;
         align = align.max(at.align as u64);
         let size = align_up(size, align);
         let n = self.members.n() - first;
@@ -486,6 +493,7 @@ impl Tu {
         let t = self.tm(ty);
         t.size = size as i64;
         t.align = align as u32;
+        t.align_of_members = align_of_members;
         t.first = first;
         t.n = n;
         t.nall = nall;
@@ -525,54 +533,70 @@ impl Tu {
         self.next()?;
         let mut at = Attr::default();
         self.attributes(&mut at)?;
-        let mut ty = 0;
+        let ty;
         let fresh = |s: &mut Self| {
             let t = s.new_type(KUINT, I32, 4, 4, 0);
             s.tm(t).fl = TF_UNSIGNED | TF_ENUM;
             t
         };
-        if self.tok.k() == IDENT {
-            let id = self.tok.v();
-            self.next()?;
-            let s = self.lookup_tag(id);
-            if s != 0 && (self.tok.k() != LC || self.syms[s].depth == self.depth) {
+        let tag = self.tok;
+        let has_tag = self.eat(IDENT)?;
+        let fixed = self.fixed_type_of_enumeration()?;
+        if has_tag {
+            let s = self.lookup_tag(tag.v());
+            let is_here = self.tok.k() == LC || fixed.is_some();
+            if s != 0 && (!is_here || self.syms[s].depth == self.depth) {
                 ty = self.syms[s].ty;
+                let t = self.t(ty);
+                if t.fl & TF_ENUM == 0 || fixed.is_some_and(|it| self.kind(it) != t.kind) {
+                    return self.err("the tag has been declared differently");
+                }
             } else {
                 ty = fresh(self);
-                self.declare(id, SY_TAG, ty, 0);
+                self.declare(tag.v(), SY_TAG, ty, 0);
             }
-            if self.tok.k() != LC {
-                return Ok(ty);
-            }
-        }
-        if ty == 0 {
+        } else {
             ty = fresh(self);
         }
+        if let Some(fixed) = fixed {
+            self.make_enumeration_like(ty, fixed);
+        }
+        if has_tag && self.tok.k() != LC {
+            return Ok(ty);
+        }
         self.expect(LC)?;
-        let (mut v, mut lo, mut hi) = (0i64, 0i64, 0i64);
+        let (mut v, mut lo, mut hi) = (0i128, 0i128, 0i128);
+        let first = self.syms.n();
         while self.tok.k() != RC {
             let id = self.identifier()?;
             self.next()?;
             self.attributes(&mut Attr::default())?;
             if self.eat(ASSIGN)? {
-                v = self.const_int()?;
+                v = self.const_with_sign()?;
+            }
+            if fixed.is_some_and(|it| !self.holds(it, v)) {
+                return self.err("the value does not fit the type of the enumeration");
             }
             let s = self.declare(
                 id,
                 SY_ENUM,
-                if v as i32 as i64 == v {
+                if fixed.is_some() {
+                    ty
+                } else if self.holds(T_INT, v) {
                     T_INT
-                } else if v as u32 as i64 == v {
+                } else if self.holds(T_UINT, v) {
                     T_UINT
-                } else {
+                } else if self.holds(T_LONG, v) {
                     T_LONG
+                } else {
+                    T_ULONG
                 },
-                0,
+                ty,
             );
-            self.syms[s].val = v;
+            self.syms[s].val = v as i64;
             lo = lo.min(v);
             hi = hi.max(v);
-            v = v.wrapping_add(1);
+            v += 1;
             if !self.eat(lex::COMMA)? {
                 break;
             }
@@ -595,11 +619,39 @@ impl Tu {
         } else {
             T_LONG
         } + (lo >= 0) as u32 * 4;
+        self.make_enumeration_like(ty, fixed.unwrap_or(like));
+        if !self.holds(T_INT, lo) || !self.holds(T_INT, hi) {
+            let all = self.syms.slice_mut(first, self.syms.n()).iter_mut();
+            all.filter(|s| s.kind == SY_ENUM && s.v == ty)
+                .for_each(|s| s.ty = ty);
+        }
+        Ok(ty)
+    }
+    fn holds(&self, ty: Ty, v: i128) -> bool {
+        let (t, is_signed) = (self.t(ty), !self.is_unsigned(ty));
+        let bits = if t.kind == KBOOL { 1 } else { t.size * 8 } - is_signed as i64;
+        v >> bits == 0 || (is_signed && v >> bits == -1)
+    }
+    fn fixed_type_of_enumeration(&mut self) -> Res<Option<Ty>> {
+        if self.tok.k() != COLON {
+            return Ok(None);
+        }
+        let next = self.peek()?;
+        if !self.starts_type(next) {
+            return Ok(None);
+        }
+        self.next()?;
+        let ty = self.specifiers()?.ty;
+        if !self.is_int(ty) || self.is_wide(ty) {
+            return self.err("integer type expected");
+        }
+        Ok(Some(ty))
+    }
+    fn make_enumeration_like(&mut self, ty: Ty, like: Ty) {
         let like = *self.t(like);
         let t = self.tm(ty);
         (t.kind, t.mt, t.size, t.align, t.fl) =
             (like.kind, like.mt, like.size, like.align, like.fl | TF_ENUM);
-        Ok(ty)
     }
     pub(crate) fn static_assert(&mut self) -> Res {
         self.next()?;
@@ -940,7 +992,10 @@ impl Tu {
             if self.tok.k() == K_ASM {
                 self.next()?;
                 self.expect(LP)?;
-                at.asm_name = self.string_ident()?;
+                let label = self.string_ident()?;
+                let prefix = self.g.options.target.prefix_of_labels();
+                let name = self.name(label).strip_prefix(prefix).map(<[u8]>::to_vec);
+                at.asm_name = name.map_or(label, |it| self.intern_str(&it));
                 self.expect(RP)?;
             } else if self.tok.k() == K_ATTRIBUTE {
                 self.attributes(at)?;
@@ -1093,6 +1148,9 @@ impl Tu {
                 let is_fn = self.kind(ty) == KFUNC;
                 if is_fn && self.t(ty).fl & TF_OLD != 0 && self.t(ty).nall != 0 {
                     self.old_parameters(ty)?;
+                }
+                if s.storage == K_REGISTER {
+                    return self.err("unsupported: global register variable");
                 }
                 let sym = self.declare_global(name, ty, s.storage, fl);
                 if at.asm_name != 0 && self.syms[sym].v == 0 {

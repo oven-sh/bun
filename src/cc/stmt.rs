@@ -1,9 +1,11 @@
+use crate::abi::*;
 use crate::decl::*;
 use crate::expr::*;
 use crate::ir::*;
 use crate::lex::*;
 use crate::link::*;
 use crate::pp::At;
+use crate::target::Convention;
 use crate::types::*;
 use crate::util::*;
 use crate::*;
@@ -221,16 +223,7 @@ impl Tu {
         v
     }
     pub(crate) fn open_scope(&mut self, calls: bool) -> u32 {
-        self.f.scope = self.ir.scopes.add(Scope {
-            parent: self.f.scope,
-            calls: calls as u32,
-            own: 0,
-            down: 0,
-            size: 0,
-            base: 0,
-            size2: 0,
-            base2: 0,
-        });
+        self.f.scope = self.ir.scopes.add(Scope::new(self.f.scope, calls));
         self.stmt(S_SCOPE, 0, self.f.scope, 0)
     }
     pub(crate) fn close_scope(&mut self) {
@@ -272,16 +265,7 @@ impl Tu {
         self.f.label_base = self.labels.n();
         self.f.unwind_base = self.unwind.n();
         self.f.param_base = self.param_stack.n();
-        self.f.scope = self.ir.scopes.add(Scope {
-            parent: 0,
-            calls: 0,
-            own: 0,
-            down: 0,
-            size: 0,
-            base: 0,
-            size2: 0,
-            base2: 0,
-        });
+        self.f.scope = self.ir.scopes.add(Scope::new(0, false));
     }
     fn check_number_of_labels(&mut self) -> Res {
         if self.labels.n() >= u16::MAX as u32 {
@@ -700,11 +684,14 @@ impl Tu {
             v as i32 as i64
         })
     }
+    fn returns_address_of_result(&self) -> bool {
+        !self.f.template && self.convention == Convention::SystemV
+    }
     fn return_statement(&mut self) -> Res {
         self.next()?;
         let ret = self.f.ret;
         let t = *self.t(ret);
-        let (mut a, mut b) = (0, 0);
+        let (mut a, mut more) = (0, [0; 3]);
         if self.tok.k() != SEMI {
             let e = self.expr()?;
             if t.mt == VOID {
@@ -735,16 +722,20 @@ impl Tu {
                 let e = self.rv(e)?;
                 let s = self.assign(to, e)?;
                 self.discard(s)?;
-                a = if self.f.template { 0 } else { to.n };
+                a = if self.returns_address_of_result() {
+                    to.n
+                } else {
+                    0
+                };
             } else {
                 let e = self.cast(e, ret)?;
                 if e.k == E_PAIR {
-                    (a, b) = (e.n, e.aux);
+                    (a, more[0]) = (e.n, e.aux);
                 } else {
                     let abi = self.classify(ret);
                     if abi == ABI_X87 {
                         a = self.load(F80, e.n, false);
-                    } else if t.size == 0 {
+                    } else if parts(abi).next().is_none() {
                         self.discard(e)?;
                     } else {
                         let at = if t.size <= 8 && matches!(t.size, 1 | 2 | 4 | 8) {
@@ -752,22 +743,27 @@ impl Tu {
                         } else {
                             self.whole_pieces(e)
                         };
-                        a = self.piece(at, 0, t.size, abi & 3);
-                        if abi >> 2 != 0 {
-                            b = self.piece(at, 1, t.size, abi >> 2);
+                        let values = core::iter::once(&mut a).chain(&mut more);
+                        for (value, part) in values.zip(parts(abi)) {
+                            *value = self.piece(at, part, t.size);
                         }
                     }
                 }
             }
         }
         if self.unwind.n() != self.f.unwind_base {
-            if a != 0 {
-                a = self.stash(a);
-            }
-            if b != 0 {
-                b = self.stash(b);
+            for value in core::iter::once(&mut a).chain(&mut more) {
+                if *value != 0 {
+                    *value = self.stash(*value);
+                }
             }
             self.unwind_to(self.f.unwind_base);
+        }
+        let [mut b, c, d] = more;
+        if c != 0 {
+            let ty = self.nd(a).ty;
+            a = self.mk2(OPAQUE, ty, 0, 0, a, b, 0);
+            b = self.mk2(OPAQUE, ty, 0, 0, c, d, 0);
         }
         self.stmt(if b != 0 { S_RET2 } else { S_RET }, 0, a, b);
         self.end_expr();
@@ -1007,12 +1003,12 @@ impl Tu {
         let (syms, gotos) = (self.syms.n(), self.gotos.n());
         self.depth += 1;
         let base = self.args.n();
-        let (mut gpr, mut fpr, mut stack) = (0u32, 0u32, 0u32);
+        let mut places = self.places();
         let template = self.f.template;
         if self.t(ft.base).mt == AGG && (template || self.classify(ft.base) == ABI_MEM) {
             self.f.ret_ptr = self.named_var(I64, 8, 8);
-            self.args.extend(&[self.f.ret_ptr, A_GPR, 0, I64 as u32]);
-            gpr = 1;
+            let place = places.address_of_result();
+            self.args.extend(&[self.f.ret_ptr, place, 0, I64 as u32]);
         }
         for i in ft.first..ft.first + ft.nall {
             let p = self.params[i];
@@ -1031,7 +1027,8 @@ impl Tu {
                 if p.var != 0 {
                     v = p.var;
                 }
-                if mt == F32 && ft.fl & self.t(self.syms[sym].ty).fl & TF_OLD != 0 {
+                let is_promoted = ft.fl & self.t(self.syms[sym].ty).fl & TF_OLD != 0;
+                if mt == F32 && is_promoted {
                     mt = F64;
                     v = self.new_var(F64, 8, 8);
                     let s = self.assign(
@@ -1043,63 +1040,50 @@ impl Tu {
                     )?;
                     self.discard(s)?;
                 }
-                let place = if mt <= I64 && gpr < 6 {
-                    gpr += 1;
-                    A_GPR | (gpr - 1)
-                } else if (mt == F32 || mt == F64) && fpr < 8 {
-                    fpr += 1;
-                    A_FPR | (fpr - 1)
-                } else {
-                    let size = if mt == F80 { 16 } else { 8 };
-                    stack = align_up(stack as u64, size as u64) as u32 + size;
-                    A_STACK | (stack - size)
-                };
+                let place = places.scalar(if is_promoted { mt.max(I32) } else { mt });
                 self.args.extend(&[v, place, 0, mt as u32]);
                 continue;
             }
             if t.size < 0 {
                 return self.err("parameter has incomplete type");
             }
+            let passed = (!template).then(|| self.pass(&mut places, p.ty));
+            if let Some(Passed::ByReference) = passed {
+                let v = self.named_var(I64, 8, 8);
+                self.declare(p.name, SY_VLA, p.ty, v);
+                self.args.extend(&[v, places.scalar(I64), 0, I64 as u32]);
+                continue;
+            }
             let size = align_up(t.size as u64, 8) as u32;
             let v = self.named_var(AGG, size, t.align.clamp(8, 16));
             self.ir.vars[v].fl |= V_ADDR;
             self.declare(p.name, SY_AGG, p.ty, v);
-            if template {
-                self.args.extend(&[v, 0, 0, AGG as u32]);
-                continue;
-            }
-            let abi = self.classify(p.ty);
-            let (c0, c1) = (abi & 3, abi >> 2 & 3);
-            let count = |c| (c0 == c) as u32 + (c1 == c) as u32;
-            if size == 0 {
-            } else if abi < ABI_MEM && gpr + count(CL_INT) <= 6 && fpr + count(CL_SSE) <= 8 {
-                for (i, c) in [c0, c1].into_iter().enumerate() {
-                    if c == CL_INT {
-                        self.args
-                            .extend(&[v, A_GPR | gpr, i as u32 * 8, I64 as u32]);
-                        gpr += 1;
-                    } else if c == CL_SSE {
-                        self.args
-                            .extend(&[v, A_FPR | fpr, i as u32 * 8, F64 as u32]);
-                        fpr += 1;
+            match passed {
+                None => self.args.extend(&[v, 0, 0, AGG as u32]),
+                Some(Passed::InRegisters(abi)) => {
+                    for (off, mt) in parts(abi) {
+                        self.args.extend(&[v, places.scalar(mt), off, mt as u32]);
                     }
                 }
-            } else {
-                stack = align_up(stack as u64, t.align.clamp(8, 16) as u64) as u32;
-                self.args.extend(&[v, A_STACK | stack, 0, AGG as u32]);
-                stack += size;
+                Some(Passed::OnStack(at)) => self.args.extend(&[v, A_STACK | at, 0, AGG as u32]),
+                Some(Passed::NotAtAll | Passed::ByReference) => {}
             }
+        }
+        if places.are_too_many() {
+            return self.err("the parameters are too large");
         }
         fir.params = self.ir.extra.n();
         fir.nparams = (self.args.n() - base) / 4;
         self.ir.extra.extend(self.args.slice(base, self.args.n()));
         self.args.truncate(base);
-        (self.f.gprs, self.f.fprs, self.f.stack) = (gpr, fpr, stack);
+        (self.f.gprs, self.f.fprs, self.f.stack) = (places.gpr, places.fpr, places.stack);
         if ft.fl & TF_VARIADIC != 0 {
             self.f.flags |= FN_VARARG;
-            self.f.save_area = self.named_var(AGG, 176, 16);
-            self.ir.vars[self.f.save_area].fl |= V_ADDR;
-            (fir.save_area, fir.gprs) = (self.f.save_area, gpr);
+            if self.bytes_of_save_area() != 0 {
+                self.f.save_area = self.named_var(AGG, self.bytes_of_save_area(), 16);
+                self.ir.vars[self.f.save_area].fl |= V_ADDR;
+                (fir.save_area, fir.gprs) = (self.f.save_area, places.gpr);
+            }
         }
         self.end_expr();
         self.f.nlabels = 1 << 30;
@@ -1107,7 +1091,7 @@ impl Tu {
         self.body_block()?;
         let zero = if self.name(self.f.name) == b"main" {
             self.iconst(I32, 0)
-        } else if self.f.ret_ptr != 0 && !template {
+        } else if self.f.ret_ptr != 0 && self.returns_address_of_result() {
             self.var_node(self.f.ret_ptr)
         } else {
             0
@@ -1249,10 +1233,8 @@ impl Tu {
         }
         if self.g.options.mode != Mode::CheckSyntax {
             self.check_linking()?;
-            let g = &mut self.g;
-            g.generator
-                .generate(&mut self.ir, &fir, &mut g.link, &g.options.tuning);
-            g.statistics.functions_compiled += 1;
+            self.g.generate(&mut self.ir, &fir);
+            self.g.statistics.functions_compiled += 1;
             self.check_linking()?;
             if self.g.options.tuning.threshold != 0 {
                 self.note_homes(&fir, body);

@@ -1,5 +1,5 @@
 //! `bun-cc`: the C compiler by itself, to run test suites and to measure. Never part of the real build.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 #![allow(
     clippy::disallowed_macros,
     clippy::disallowed_methods,
@@ -7,7 +7,7 @@
     reason = "links none of Bun's C++"
 )]
 
-use bun_cc::{Diagnostic, Interface, Mode, Options, Sink, Source, Tuning};
+use bun_cc::{Diagnostic, Interface, Mode, Options, Sink, Source, Target, Tuning};
 use bun_cc_runtime::{Backend, Image, Program, System, append_with_huge_pages};
 use core::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{Read, Write};
@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 const USAGE: &str = "usage: bun-cc [options] <file.c>... [-o <image>] [-- <argv>...]
        bun-cc --image <image> <argument>...
-  -I<dir> -D<name>[=<value>] -U<name> -E -std=gnu89 -fno-builtin -fno-math-errno
+  --target=<platform> -nostdinc -I<dir> -D<name>[=<value>] -U<name> -E -std=gnu89 -fno-builtin -fno-math-errno
   --lazy --syntax --time --exact --no-regs --no-split --no-osr --optimize-all --validate
   --inline=<n> --always=<n> --inline2=<n> --always2=<n> --hot=<n> --call-cost=<n>";
 
@@ -175,10 +175,19 @@ pub fn main(backend: Option<Backend>) -> ! {
         threshold: 0,
         ..options.tuning
     };
-    options.system_include_dirs = vec![
-        b"/usr/include/x86_64-linux-gnu".to_vec(),
-        b"/usr/include".to_vec(),
-    ];
+    if let Some(target) = Target::ALL
+        .into_iter()
+        .find(|it| has(&format!("--target={}", it.name())))
+    {
+        options.target = target;
+    }
+    if !has("-nostdinc") {
+        let sdk = std::env::var_os("SDKROOT").map(OsStringExt::into_vec);
+        let exists =
+            |path: &[u8]| std::fs::exists(std::ffi::OsStr::from_bytes(path)).unwrap_or(false);
+        options.system_include_dirs =
+            (options.target).directories_of_headers(sdk.as_deref(), exists);
+    }
     let (mut files, mut output, mut argv) = (Vec::new(), None, None);
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {

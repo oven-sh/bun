@@ -5,10 +5,13 @@
     reason = "the C ABI returns 16 bytes in registers"
 )]
 
+mod abi;
+mod arm64;
 mod builtin;
 mod decl;
 mod expr;
 mod float;
+mod frame;
 pub mod image;
 mod init;
 mod inline;
@@ -19,6 +22,7 @@ mod pp;
 mod program;
 mod sroa;
 mod stmt;
+mod target;
 mod tier;
 mod types;
 mod unit;
@@ -32,6 +36,7 @@ pub use program::{
     Compiler, Diagnostic, Export, Host, Interface, Machine, Memory, Mode, Options, Signature, Sink,
     Source, Statistics, Tuning, ValueType,
 };
+pub use target::{Arch, System, Target};
 pub use tier::{Backend, Function, Interrupted};
 
 use program::Res;

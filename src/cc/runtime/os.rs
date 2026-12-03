@@ -1,6 +1,11 @@
+use bun_cc::{BYTES_OF_PROGRAM, EXECUTABLE};
 use core::ffi::c_int;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering::Release};
+#[cfg(not(target_os = "macos"))]
+use libc::__errno_location as errno_location;
+#[cfg(target_os = "macos")]
+use libc::__error as errno_location;
 
 /// Address space that reads as zeros and takes memory only where it is touched.
 pub(crate) struct Region {
@@ -13,18 +18,48 @@ unsafe impl Send for Region {}
 // SAFETY: as above.
 unsafe impl Sync for Region {}
 
+#[cfg(target_os = "macos")]
+const MAY_HOLD_CODE: c_int = libc::MAP_JIT;
+#[cfg(not(target_os = "macos"))]
+const MAY_HOLD_CODE: c_int = 0;
+const READ_WRITE: c_int = libc::PROT_READ | libc::PROT_WRITE;
+
 impl Region {
-    pub(crate) fn new(len: usize) -> Option<Region> {
-        let (protection, flags) = (
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-        );
+    fn map(len: usize, protection: c_int, flags: c_int) -> Option<Region> {
+        let flags = flags | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         // SAFETY: the kernel picks an address that nothing uses.
         let ptr = unsafe { libc::mmap(core::ptr::null_mut(), len, protection, flags, -1, 0) };
         (ptr != libc::MAP_FAILED).then_some(Region {
             ptr: ptr.cast(),
             len,
         })
+    }
+
+    pub(crate) fn new(len: usize) -> Option<Region> {
+        Region::map(len, READ_WRITE, 0)
+    }
+
+    /// Each part gets its protection once, for Apple's processors allow no change to that of code.
+    fn for_program(protection_of_code: c_int) -> Option<Region> {
+        let region = Region::map(BYTES_OF_PROGRAM, libc::PROT_NONE, MAY_HOLD_CODE)?;
+        let mut data = 0;
+        for code in EXECUTABLE {
+            let is_done = region.protect(data..code.start, READ_WRITE)
+                && region.protect(code.clone(), protection_of_code);
+            if !is_done {
+                return None;
+            }
+            data = code.end;
+        }
+        Some(region)
+    }
+
+    pub(crate) fn for_program_that_grows() -> Option<Region> {
+        Region::for_program(READ_WRITE | libc::PROT_EXEC)
+    }
+
+    pub(crate) fn for_image() -> Option<Region> {
+        Region::for_program(READ_WRITE | if WRITES_BY_THREAD { libc::PROT_EXEC } else { 0 })
     }
 
     pub(crate) fn as_ptr(&self) -> *mut u8 {
@@ -42,12 +77,11 @@ impl Region {
         unsafe { libc::mprotect(start.cast(), part.len(), protection) == 0 }
     }
 
-    pub(crate) fn allow_execution(&self, part: Range<usize>) -> bool {
-        self.protect(part, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC)
-    }
-
-    pub(crate) fn seal_as_code(&self, part: Range<usize>) -> bool {
-        self.protect(part, libc::PROT_READ | libc::PROT_EXEC)
+    pub(crate) fn seal_code(&self) -> bool {
+        WRITES_BY_THREAD
+            || EXECUTABLE
+                .into_iter()
+                .all(|part| self.protect(part, libc::PROT_READ | libc::PROT_EXEC))
     }
 
     pub(crate) fn forbid_access(&self, part: Range<usize>) -> bool {
@@ -55,11 +89,25 @@ impl Region {
     }
 
     /// One call in place of a page fault for each page. Kernels before 5.14 refuse, and then the pages come by fault.
+    #[cfg(target_os = "linux")]
     fn populate(&self, at: usize, len: usize) {
-        let (start, len) = (at & !4095, len + (at & 4095));
+        // SAFETY: takes no pointer.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let (start, len) = (at - at % page, len + at % page);
         // SAFETY: the range lies in this region, and its contents stay.
         unsafe { libc::madvise(self.part(start, len).cast(), len, libc::MADV_POPULATE_WRITE) };
     }
+}
+
+/// A thread can either write code or run it.
+const WRITES_BY_THREAD: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+pub(crate) fn let_this_thread_write_code(_writes: bool) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    // SAFETY: takes no pointer, and the caller is not such code.
+    unsafe {
+        libc::pthread_jit_write_protect_np(!_writes as c_int)
+    };
 }
 
 impl bun_cc::Memory for Region {
@@ -74,12 +122,21 @@ impl bun_cc::Memory for Region {
     }
 
     fn write(&mut self, at: u32, bytes: &[u8]) {
+        #[cfg(target_os = "linux")]
         if bytes.len() >= 4 * 4096 {
             self.populate(at as usize, bytes.len());
         }
         let to = self.part(at as usize, bytes.len());
+        let is_code = EXECUTABLE.iter().any(|part| part.contains(&(at as usize)));
+        if is_code {
+            let_this_thread_write_code(true);
+        }
         // SAFETY: the range lies in this region, which can be written for as long as the compiler has it.
         unsafe { to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+        if is_code {
+            let_this_thread_write_code(false);
+            crate::cpu::make_visible_as_code(to, bytes.len());
+        }
     }
 
     fn store(&mut self, at: u32, word: u64) {
@@ -97,6 +154,7 @@ impl Drop for Region {
 }
 
 /// Spares most of the page faults that it takes to append `bytes` to a vector that has room for them.
+#[cfg(target_os = "linux")]
 pub fn append_with_huge_pages<R>(
     vector: &mut Vec<u8>,
     bytes: usize,
@@ -117,6 +175,25 @@ pub fn append_with_huge_pages<R>(
     // The allocator does not want them for what it puts here later.
     advise(libc::MADV_NOHUGEPAGE);
     result
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn append_with_huge_pages<R>(
+    vector: &mut Vec<u8>,
+    _: usize,
+    append: impl FnOnce(&mut Vec<u8>) -> R,
+) -> R {
+    append(vector)
+}
+
+pub(crate) fn is_main_thread() -> bool {
+    // SAFETY: these take no arguments.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        return libc::pthread_main_np() != 0;
+        #[cfg(not(target_os = "macos"))]
+        return libc::syscall(libc::SYS_gettid) == libc::getpid().into();
+    }
 }
 
 pub(crate) fn now_ms() -> f64 {
@@ -143,7 +220,7 @@ impl Undisturbed {
         );
         // SAFETY: `sigfillset` initializes `all`, and `pthread_sigmask` initializes `mask`.
         unsafe {
-            let errno = *libc::__errno_location();
+            let errno = *errno_location();
             libc::sigfillset(all.as_mut_ptr());
             for fault in [
                 libc::SIGSEGV,
@@ -166,7 +243,7 @@ impl Drop for Undisturbed {
         // SAFETY: `begin` initialized `mask`.
         unsafe {
             libc::pthread_sigmask(libc::SIG_SETMASK, self.mask.as_ptr(), core::ptr::null_mut());
-            *libc::__errno_location() = self.errno;
+            *errno_location() = self.errno;
         }
     }
 }

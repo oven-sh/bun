@@ -1,6 +1,8 @@
 use crate::program::{Failed, Host, Memory, Res, Sink};
+use crate::target::{Arch, Target};
 use crate::unit::Tu;
 use crate::util::*;
+use crate::{arm64, x64};
 
 pub(crate) const G_DEFINED: u16 = 1;
 pub(crate) const G_INIT: u16 = 2;
@@ -116,6 +118,7 @@ pub(crate) type Noted = [u32; 3];
 #[derive(Default)]
 pub struct Link {
     pub(crate) host: Box<dyn Host>,
+    pub(crate) target: Target,
     memory: Option<Box<dyn Memory>>,
     pub(crate) base: u64,
     pub(crate) top: [u32; 8],
@@ -168,9 +171,14 @@ fn area_of(at: u32) -> usize {
     AREA_OF_8_MB[at as usize >> 23] as usize & 7
 }
 impl Link {
-    pub(crate) fn new(host: Box<dyn Host>, memory: Option<Box<dyn Memory>>) -> Link {
+    pub(crate) fn new(
+        host: Box<dyn Host>,
+        target: Target,
+        memory: Option<Box<dyn Memory>>,
+    ) -> Link {
         let mut l = Link {
             host,
+            target,
             base: memory.as_ref().map_or(BASE_OF_IMAGE, |it| it.base()),
             memory,
             top: AREAS,
@@ -286,13 +294,33 @@ impl Link {
         self.imports.clear();
         self.new_string = None;
     }
-    /// Fills in a chain of displacements, each of which holds the place of the next.
-    fn patch(&mut self, mut at: u32, target: u32) {
-        while at > 1 {
-            let next = u32::from_le_bytes(self.read_array(at));
-            self.write(at, &target.wrapping_sub(at + 4).to_le_bytes());
-            at = next;
+    /// Fills in a chain of instructions that wait for an address.
+    fn patch(&mut self, at: u32, target: u32) {
+        match self.target.arch {
+            Arch::X64 => x64::patch(self, at, target),
+            Arch::Arm64 => arm64::patch(self, at, target),
         }
+    }
+    pub(crate) fn way_into_compiler(&mut self, context: u64, to: u64) -> u32 {
+        match self.target.arch {
+            Arch::X64 => x64::write_way_into_compiler(self, context, to),
+            Arch::Arm64 => arm64::write_way_into_compiler(self, context, to),
+        }
+    }
+    pub(crate) fn write_addresses_of_labels(&mut self, place_of: impl Fn(u32) -> u32) {
+        for i in 0..self.labels.n() {
+            let [at, label, other] = self.labels[i];
+            if other == 0 {
+                let address = self.base + place_of(label) as u64;
+                self.write(at, &address.to_le_bytes());
+                self.absolute.push(at);
+            } else {
+                let distance = place_of(label).wrapping_sub(place_of(other & 0xff_ffff));
+                let bytes = (distance as i32 as i64).to_le_bytes();
+                self.write(at, &bytes[..(other >> 24) as usize]);
+            }
+        }
+        self.labels.clear();
     }
     pub(crate) fn note_code_of(&mut self, g: u32) {
         if self.error.is_some() {
@@ -314,10 +342,12 @@ impl Link {
         self.error.is_none().then_some(self.base + at as u64)
     }
     #[inline(always)]
-    fn end_of(area: usize) -> u64 {
-        AREAS
-            .get(area + 1)
-            .map_or(BYTES_OF_PROGRAM as u64, |&end| end as u64)
+    fn end_of(&self, area: usize) -> u64 {
+        let end_of_code = match self.target.arch {
+            Arch::X64 => BYTES_OF_PROGRAM as u32,
+            Arch::Arm64 => AREAS[CODE] + arm64::REACH_OF_CALL,
+        };
+        AREAS.get(area + 1).copied().unwrap_or(end_of_code) as u64
     }
     /// To the end of the area.
     pub(crate) fn room_at(&self, address: u64) -> i64 {
@@ -397,7 +427,7 @@ impl Link {
     #[inline(always)]
     pub(crate) fn bump(&mut self, area: usize, size: u64, align: u64) -> u32 {
         let at = align_up(self.top[area] as u64, align);
-        if at.saturating_add(size) > Self::end_of(area) {
+        if at.saturating_add(size) > self.end_of(area) {
             self.fail("the program is too large".into());
             return self.top[area] - 1;
         }
@@ -548,13 +578,10 @@ impl Link {
             return self.syms[g].stub;
         }
         let slot = self.bump(SLOTS, 16, 8);
-        let at = self.bump(STUBS, 16, 16);
-        let mut code = [0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0];
-        code[2..6].copy_from_slice(&slot.wrapping_sub(at + 6).to_le_bytes());
-        code[7..11].copy_from_slice(&g.to_le_bytes());
-        code[12..].copy_from_slice(&self.first_call.wrapping_sub(at + 16).to_le_bytes());
-        self.write(at, &code);
-        self.write(slot, &(self.base + at as u64 + 6).to_le_bytes());
+        let at = match self.target.arch {
+            Arch::X64 => x64::write_stub(self, slot, g),
+            Arch::Arm64 => arm64::write_stub(self, slot, g),
+        };
         let s = &mut self.syms[g];
         (s.slot, s.stub) = (slot, at);
         self.stubbed.push(g);
@@ -619,8 +646,14 @@ impl Link {
         }
     }
     pub(crate) fn import(&mut self, g: u32) -> u64 {
-        let a = self.host.symbol(self.name(g));
-        if a == 0 && self.syms[g].fl & G_WEAK == 0 {
+        // What another platform has shows when the image is loaded.
+        let is_here = self.target == Target::HOST;
+        let a = if is_here {
+            self.host.symbol(self.name(g))
+        } else {
+            0
+        };
+        if a == 0 && is_here && self.syms[g].fl & G_WEAK == 0 {
             self.fail(format!("undefined symbol \"{}\"", lossy(self.name(g))));
         }
         self.syms[g].fl |= G_IMPORT;
@@ -661,9 +694,10 @@ impl Link {
                 let mut target = (a - if foreign { a } else { self.base }) as u32;
                 if foreign {
                     let slot = self.slot(g);
-                    target = self.bump(CODE, 8, 8);
-                    let jump = 0x25ff | (slot.wrapping_sub(target + 6) as u64) << 16;
-                    self.write(target, &jump.to_le_bytes());
+                    target = match self.target.arch {
+                        Arch::X64 => x64::write_jump_through(self, slot),
+                        Arch::Arm64 => arm64::write_jump_through(self, slot),
+                    };
                 }
                 self.patch(s.fix, target);
                 self.syms[g].fix = 0;

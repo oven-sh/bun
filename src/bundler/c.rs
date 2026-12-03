@@ -23,15 +23,13 @@ pub(crate) fn compile_to_image(
     if !options.target.is_bun() {
         return Err(message("To import a C file, set target to \"bun\""));
     }
-    if options.compiles_for_other_platform {
-        return Err(message("C cannot be compiled for another platform yet"));
-    }
-    compiler::compile_to_image(path, contents, is_entry_point, headers)
+    compiler::compile_to_image(options.target_of_c, path, contents, is_entry_point, headers)
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub mod compiler {
     use bun_ast::Msg;
+    use bun_options_types::compile_target::CompileTarget;
 
     pub fn unsupported_platform() -> Box<Msg> {
         super::message(
@@ -40,6 +38,7 @@ pub mod compiler {
     }
 
     pub(super) fn compile_to_image(
+        _: CompileTarget,
         _: &[u8],
         _: &[u8],
         _: bool,
@@ -49,11 +48,14 @@ pub mod compiler {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod compiler {
     use bun_ast::{Location, Msg};
-    use bun_cc::{Diagnostic, Mode, Options, Sink, Source, image::is_image};
+    use bun_cc::{Arch, Diagnostic, Mode, Options, Sink, Source, Target, image::is_image};
     use bun_cc_runtime::{Backend, Program, System, append_with_huge_pages};
+    use bun_core::env::{Architecture, OperatingSystem};
+    use bun_core::{env_var, strings};
+    use bun_options_types::compile_target::{CompileTarget, Libc};
     use core::ffi::{CStr, c_void};
     use std::sync::Arc;
 
@@ -119,29 +121,38 @@ pub mod compiler {
     pub fn compile(
         process: Process,
         mode: Mode,
+        target: Target,
         backend: Option<Backend>,
         source: Source<'_>,
     ) -> Result<Program, Diagnostic> {
-        Program::compile(Arc::new(process), options(mode), backend, &[source])
+        let mut options = Options::new(mode);
+        options.target = target;
+        let asked_for = env_var::C_INCLUDE_PATH::get().unwrap_or_default();
+        options.system_include_dirs = strings::tokenize(asked_for, b":")
+            .map(<[u8]>::to_vec)
+            .chain(target.directories_of_headers(env_var::SDKROOT::get(), bun_sys::exists))
+            .collect();
+        Program::compile(Arc::new(process), options, backend, &[source])
     }
 
-    fn options(mode: Mode) -> Options {
-        let mut options = Options::new(mode);
-        options.system_include_dirs = [
-            "/usr/local/include",
-            if cfg!(target_env = "musl") {
-                "/usr/include/x86_64-linux-musl"
-            } else {
-                "/usr/include/x86_64-linux-gnu"
+    fn target_for(target: CompileTarget) -> Option<Target> {
+        Some(Target {
+            arch: match target.arch {
+                Architecture::X64 => Arch::X64,
+                Architecture::Arm64 => Arch::Arm64,
+                Architecture::Wasm => return None,
             },
-            "/usr/include",
-        ]
-        .map(|dir| dir.as_bytes().to_vec())
-        .into();
-        options
+            system: match (target.os, target.libc) {
+                (OperatingSystem::Linux, Libc::Default) => bun_cc::System::LinuxGnu,
+                (OperatingSystem::Linux, Libc::Musl) => bun_cc::System::LinuxMusl,
+                (OperatingSystem::Mac, _) => bun_cc::System::MacOs,
+                _ => return None,
+            },
+        })
     }
 
     pub(super) fn compile_to_image(
+        target: CompileTarget,
         path: &[u8],
         contents: &[u8],
         is_entry_point: bool,
@@ -150,11 +161,15 @@ pub mod compiler {
         if is_image(contents) {
             return Ok(contents.to_vec());
         }
+        let Some(target) = target_for(target) else {
+            return Err(super::message("C cannot be compiled for this target yet"));
+        };
         bun_removable_features::call_removable_or!(
             Jit,
             Throw,
             { Err(message_of(&compiler_was_removed())) },
             compile_text_to_image,
+            target,
             path,
             contents,
             is_entry_point,
@@ -164,6 +179,7 @@ pub mod compiler {
 
     #[inline(never)]
     fn compile_text_to_image(
+        target: Target,
         path: &[u8],
         contents: &[u8],
         is_entry_point: bool,
@@ -173,6 +189,7 @@ pub mod compiler {
         match compile(
             Process { symbol },
             Mode::Image,
+            target,
             None,
             Source { path, contents },
         ) {

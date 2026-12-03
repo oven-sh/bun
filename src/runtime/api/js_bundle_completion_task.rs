@@ -1057,10 +1057,9 @@ impl JSBundleCompletionTask {
         transpiler.configure_linker();
         transpiler.configure_defines()?;
 
-        transpiler.options.compiles_for_other_platform = config
-            .compile
-            .as_ref()
-            .is_some_and(|compile| !compile.compile_target.is_host_platform());
+        if let Some(compile) = &config.compile {
+            transpiler.options.target_of_c = compile.compile_target;
+        }
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         transpiler.options.compile_target_builtins = match &config.compile {

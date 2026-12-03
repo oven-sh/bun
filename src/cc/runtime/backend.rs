@@ -3,7 +3,7 @@
     clippy::disallowed_types,
     reason = "bun_threading would bring Bun's C++ into bun-cc"
 )]
-use crate::os::now_ms;
+use crate::os::{let_this_thread_write_code, now_ms};
 use bun_cc::{FnIr, Function, Link, Node, Scope, Stmt, Var, hash_of_declarations};
 use core::ffi::{CStr, c_char, c_void};
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering::Relaxed};
@@ -90,12 +90,9 @@ unsafe extern "C" fn symbol_named(name: *const c_char) -> u32 {
 }
 
 unsafe extern "C" fn allocate_code(size: u32) -> *mut u8 {
+    let_this_thread_write_code(true);
     // SAFETY: as above.
-    match unsafe { link() }.room_for_code(size) {
-        Some(address) => address as *mut u8,
-        // The compiler is going to report the error.
-        None => vec![0; size as usize].leak().as_mut_ptr(),
-    }
+    unsafe { link() }.room_for_code(size).unwrap_or(0) as *mut u8
 }
 
 impl Thread {

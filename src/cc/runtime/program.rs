@@ -1,10 +1,9 @@
 use crate::backend::Backend;
-use crate::os::{Region, now_ms};
+use crate::os::{Region, Undisturbed, now_ms};
 use crate::stack::{enter, no_address_space};
-use crate::support;
+use crate::{cpu, support};
 use bun_cc::{
-    BYTES_OF_PROGRAM, Compiler, Diagnostic, EXECUTABLE, Host, Interface, Interrupted, Machine,
-    Mode, Options, Sink, Source, Statistics,
+    Compiler, Diagnostic, Host, Interface, Machine, Mode, Options, Sink, Source, Statistics,
 };
 use core::ffi::{CStr, c_void};
 #[allow(
@@ -77,7 +76,8 @@ pub(crate) extern "C" fn compile_for_first_call(context: &Context, function: u32
     context.compile_more(|compiler, stack_limit| compiler.first_call(function, stack_limit))
 }
 
-pub(crate) extern "C" fn compile_what_is_hot(context: &Context, at: &mut Interrupted) -> u64 {
+pub(crate) extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> u64 {
+    let at = saved.interrupted();
     context.compile_more(|compiler, stack_limit| compiler.counter_ran_out(at, stack_limit))
 }
 
@@ -101,14 +101,12 @@ impl Program {
         });
         let mut machine = None;
         if matches!(options.mode, Mode::Run | Mode::RunLazily | Mode::RunBySize) {
-            let memory = Region::new(BYTES_OF_PROGRAM)
-                .filter(|it| EXECUTABLE.into_iter().all(|part| it.allow_execution(part)))
-                .ok_or_else(no_address_space)?;
+            let memory = Region::for_program_that_grows().ok_or_else(no_address_space)?;
             machine = Some(Machine {
                 memory: Box::new(memory),
                 backend: backend.map(|it| Box::new(it) as _),
-                first_call: support::first_call as *const () as u64,
-                counter_ran_out: support::counter_ran_out as *const () as u64,
+                first_call: cpu::first_call as *const () as u64,
+                counter_ran_out: cpu::counter_ran_out as *const () as u64,
                 context: Arc::as_ptr(&context) as u64,
             });
         }
@@ -172,9 +170,10 @@ pub struct Image {
 
 impl Image {
     pub fn load(system: &dyn System, bytes: &[u8]) -> Result<Image, Diagnostic> {
-        let mut memory = Region::new(BYTES_OF_PROGRAM).ok_or_else(no_address_space)?;
+        let _undisturbed = Undisturbed::begin();
+        let mut memory = Region::for_image().ok_or_else(no_address_space)?;
         let loaded = bun_cc::image::load(&HostOf(system), &mut memory, bytes)?;
-        if !EXECUTABLE.into_iter().all(|part| memory.seal_as_code(part)) {
+        if !memory.seal_code() {
             return Err(no_address_space());
         }
         Ok(Image {

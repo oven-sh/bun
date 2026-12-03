@@ -1,3 +1,4 @@
+use crate::abi::{ABI_FLOATS, ABI_X87};
 use crate::util::*;
 
 macro_rules! consts { ($e:ident: $($n:ident),* $(,)?) => {
@@ -5,7 +6,7 @@ macro_rules! consts { ($e:ident: $($n:ident),* $(,)?) => {
     $(pub(crate) const $n: u8 = $e::$n as u8;)*
     impl $e { const NAMES: &str = concat!($(stringify!($n), ","),*); }
 } }
-// How a value lies in memory. From I32 on these are also the types of values.
+// How a value lies in memory. From I32 on these are also the types of values. F80 is `long double`, which has 128 bits on ARM64.
 consts! { Mt: I8, U8, I16, U16, I32, I64, F32, F64, F80, AGG, VOID }
 pub(crate) static MT_SIZE: [u8; 11] = [1, 1, 2, 2, 4, 8, 4, 8, 16, 0, 0];
 #[inline(always)]
@@ -28,6 +29,8 @@ pub(crate) const F_SIDE: u8 = 2;
 pub(crate) const F_TRAP: u8 = 4;
 pub(crate) const F_VOL: u8 = 8;
 pub(crate) const F_POST: u8 = 8;
+/// In `c` of a volatile load or store: it acquires or releases.
+pub(crate) const ORDERED: u32 = 1;
 pub(crate) const INHERITED: u8 = 7;
 
 #[derive(Copy, Clone)]
@@ -90,18 +93,29 @@ pub struct Var {
 pub struct Scope {
     pub(crate) parent: u32,
     pub(crate) calls: u32,
-    pub(crate) own: u32,
-    pub(crate) down: u32,
-    pub(crate) size: u32,
-    pub(crate) base: u32,
-    pub(crate) size2: u32,
-    pub(crate) base2: u32,
+    pub(crate) own: u64,
+    pub(crate) down: u64,
+    pub(crate) bytes: [u32; 2],
+}
+impl Scope {
+    pub(crate) fn new(parent: u32, calls: bool) -> Scope {
+        Scope {
+            parent,
+            calls: calls as u32,
+            own: 0,
+            down: 0,
+            bytes: [0; 2],
+        }
+    }
 }
 // Places of arguments: kind << 28 | number. A copy is followed by a word with its size.
 pub(crate) const A_GPR: u32 = 0 << 28;
 pub(crate) const A_FPR: u32 = 1 << 28;
 pub(crate) const A_STACK: u32 = 2 << 28;
 pub(crate) const A_COPY: u32 = 3 << 28;
+/// Times the size of what takes one or two bytes on the stack.
+pub(crate) const A_BYTE: u32 = 1 << 26;
+pub(crate) const A_OFFSET: u32 = A_BYTE - 1;
 // Of a call, in `x`.
 pub(crate) const CALL_VARARG: u8 = 1;
 pub(crate) const CALL_TWICE: u8 = 2;
@@ -175,7 +189,18 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
         V_VOLATILE,
         V_SAME,
     ];
-    let words = [A_FPR, A_STACK, A_COPY, FN_VARARG, FN_ALLOCA, FN_FRAME];
+    let words = [
+        ORDERED,
+        ABI_FLOATS as u32,
+        ABI_X87 as u32,
+        A_FPR,
+        A_STACK,
+        A_COPY,
+        A_BYTE,
+        FN_VARARG,
+        FN_ALLOCA,
+        FN_FRAME,
+    ];
     names
         .map(|&c| (c | 0x20) as u32)
         .chain(sizes.map(|size| size as u32))
@@ -184,6 +209,35 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
         .fold(2166136261, |hash, value| {
             (hash ^ value).wrapping_mul(16777619)
         })
+}
+
+#[inline(always)]
+pub(crate) fn resolve(alias: &UVec<u32>, mut l: u32) -> u32 {
+    while alias[l] != 0 {
+        l = alias[l];
+    }
+    l
+}
+/// Whether nothing but labels lies between here and the label.
+#[inline(always)]
+pub(crate) fn falls_into(stmts: &[Stmt], mut i: usize, l: u32) -> bool {
+    loop {
+        let s = &stmts[i];
+        if s.op == S_LABEL {
+            if s.a == l {
+                return true;
+            }
+        } else if s.op != S_SCOPE && s.op != S_NOP {
+            return false;
+        }
+        i += 1;
+    }
+}
+/// The first value, the last one and the label.
+pub(crate) fn case(extra: &UVec<u32>, at: u32, i: u32) -> (i64, i64, u32) {
+    let p = at + i * 5;
+    let value = |p: u32| (extra[p] as u64 | (extra[p + 1] as u64) << 32) as i64;
+    (value(p), value(p + 2), extra[p + 4])
 }
 
 #[derive(Default, Clone)]
@@ -250,16 +304,7 @@ impl Ir {
             addrs: 0,
         });
         self.scopes.clear();
-        self.scopes.push(Scope {
-            parent: 0,
-            calls: 0,
-            own: 0,
-            down: 0,
-            size: 0,
-            base: 0,
-            size2: 0,
-            base2: 0,
-        });
+        self.scopes.push(Scope::new(0, false));
         self.extra.clear();
         self.alias.clear();
         self.alias.push(0);

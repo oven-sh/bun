@@ -24,13 +24,12 @@ pub trait Backend: Send {
     fn compile(&mut self, function: Function<'_>, link: &mut Link) -> u64;
 }
 
-/// What the code at `Machine::counter_ran_out` has on the stack.
-#[repr(C)]
-pub struct Interrupted {
-    pub gprs: [u64; 16],
-    pub resume_at: u64,
-    pub function: u64,
-    pub place: u64,
+/// What the code at `Machine::counter_ran_out` has found.
+pub struct Interrupted<'a> {
+    pub gprs: &'a mut [u64],
+    pub resume_at: &'a mut u64,
+    pub function: u32,
+    pub place: u32,
 }
 
 /// Some passes of the back end take more than linear time.
@@ -143,12 +142,19 @@ impl Tu {
         }
         b.homes[1] = s.homes.len() as u32;
         b.labels[0] = s.labels.len() as u32;
-        let place_of = |l| self.g.generator.place_of(&self.ir, l);
-        let labels = self.user_labels.all().iter();
-        s.labels
-            .extend(labels.map(|&l| self.g.link.base + place_of(l) as u64));
-        b.labels[1] = s.labels.len() as u32;
-        b.exit = place_of(0);
+        b.labels[1] = b.labels[0] + self.user_labels.n();
+        for &l in self.user_labels.all() {
+            let address = self.g.link.base + self.g.place_of(&self.ir, l) as u64;
+            self.g.tier.labels.push(address);
+        }
+        self.g.bodies[body].exit = self.g.place_of(&self.ir, 0);
+    }
+    /// The one with the target of a computed `goto`, and the first for floating point numbers.
+    fn registers_of_baseline(&self) -> (u8, u8) {
+        match self.g.options.target.arch {
+            Arch::X64 => (x64::REGISTER_OF_TARGET, x64::FIRST_FPR),
+            Arch::Arm64 => (arm64::REGISTER_OF_TARGET, arm64::FIRST_FPR),
+        }
     }
     /// Turns the function into one that takes the registers and the frame of the baseline and starts at `place`.
     fn enter_at(
@@ -180,6 +186,7 @@ impl Tu {
             self.ir.extra.extend(&[v, A_GPR | i as u32, 0, I64 as u32]);
         }
         let [gprs, fprs, frame] = vars.map(|v| self.var_node(v));
+        let (target, first_fpr) = self.registers_of_baseline();
         let old = self.ir.stmts.n();
         let mut shared = Vec::new();
         for i in b.homes[0]..b.homes[1] {
@@ -188,10 +195,10 @@ impl Tu {
             let d = self.ir.vars[v];
             let from = if h.reg == NOREG {
                 self.add_off(frame, h.at as i64)
-            } else if h.reg < 16 {
+            } else if h.reg < first_fpr {
                 self.add_off(gprs, h.reg as i64 * 8)
             } else {
-                self.add_off(fprs, (h.reg - 16) as i64 * 16)
+                self.add_off(fprs, (h.reg - first_fpr) as i64 * 16)
             };
             let n = if h.mt == AGG {
                 let to = self.laddr(v, 0);
@@ -211,7 +218,8 @@ impl Tu {
             }
         }
         if place == DISPATCH {
-            let n = self.load(I64, gprs, false);
+            let n = self.add_off(gprs, target as i64 * 8);
+            let n = self.load(I64, n, false);
             self.stmt(S_IJMP, 0, n, 0);
         } else {
             self.stmt(S_JMP, 0, 0, head);
@@ -335,8 +343,13 @@ impl Tu {
         }
         Ok(())
     }
-    pub(crate) fn heat(&mut self, at: &mut Interrupted) -> Res<u64> {
-        let (g, place) = (at.function as u32, at.place as u32);
+    pub(crate) fn heat(&mut self, at: Interrupted<'_>) -> Res<u64> {
+        let Interrupted {
+            gprs,
+            resume_at,
+            function: g,
+            place,
+        } = at;
         let sym = self.g.link.syms[g];
         let counter = sym.slot + 8;
         self.g.link.store(counter, i32::MAX as u64);
@@ -353,7 +366,7 @@ impl Tu {
                 return Ok(0);
             }
             if place == 0 {
-                at.resume_at = self.g.link.syms[g].addr;
+                *resume_at = self.g.link.syms[g].addr;
             }
             return Ok(0);
         }
@@ -376,17 +389,18 @@ impl Tu {
         }
         if place == DISPATCH {
             let labels = &self.g.tier.labels;
+            let target = &mut gprs[self.registers_of_baseline().0 as usize];
             let Some(i) = labels[b.labels[0] as usize..b.labels[1] as usize]
                 .iter()
-                .position(|&a| a == at.gprs[0])
+                .position(|&a| a == *target)
             else {
                 return Ok(0);
             };
-            at.gprs[0] = labels[entry.labels as usize + i];
+            *target = labels[entry.labels as usize + i];
         }
         // The next to come by, be it at the entry or in a loop, is sent on at once.
         self.g.link.store(counter, 0);
-        at.resume_at = self.g.link.base + b.exit as u64;
+        *resume_at = self.g.link.base + b.exit as u64;
         Ok(entry.code)
     }
 }

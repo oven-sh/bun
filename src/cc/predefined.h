@@ -5,7 +5,6 @@
 #define __ATOMIC_RELAXED 0
 #define __ATOMIC_RELEASE 3
 #define __ATOMIC_SEQ_CST 5
-#define __BIGGEST_ALIGNMENT__ 16
 #define __BOOL_WIDTH__ 1
 #define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
 #define __CHAR16_TYPE__ unsigned short
@@ -27,7 +26,6 @@
 #define __DBL_MIN__ 2.2250738585072014e-308
 #define __DBL_NORM_MAX__ 1.7976931348623157e+308
 #define __DECIMAL_DIG__ __LDBL_DECIMAL_DIG__
-#define __ELF__ 1
 #define __FINITE_MATH_ONLY__ 0
 #define __FLT_DECIMAL_DIG__ 9
 #define __FLT_DENORM_MIN__ 1.40129846e-45F
@@ -68,9 +66,6 @@
 #define __INT16_TYPE__ short
 #define __INT32_MAX__ 2147483647
 #define __INT32_TYPE__ int
-#define __INT64_C_SUFFIX__ L
-#define __INT64_MAX__ 9223372036854775807L
-#define __INT64_TYPE__ long int
 #define __INT8_MAX__ 127
 #define __INT8_TYPE__ signed char
 #define __INTMAX_C_SUFFIX__ L
@@ -82,21 +77,9 @@
 #define __INTPTR_WIDTH__ 64
 #define __INT_MAX__ 2147483647
 #define __INT_WIDTH__ 32
-#define __LDBL_DECIMAL_DIG__ 21
-#define __LDBL_DENORM_MIN__ 3.64519953188247460253e-4951L
-#define __LDBL_DIG__ 18
-#define __LDBL_EPSILON__ 1.08420217248550443401e-19L
 #define __LDBL_HAS_DENORM__ 1
 #define __LDBL_HAS_INFINITY__ 1
 #define __LDBL_HAS_QUIET_NAN__ 1
-#define __LDBL_MANT_DIG__ 64
-#define __LDBL_MAX_10_EXP__ 4932
-#define __LDBL_MAX_EXP__ 16384
-#define __LDBL_MAX__ 1.18973149535723176502e+4932L
-#define __LDBL_MIN_10_EXP__ (-4931)
-#define __LDBL_MIN_EXP__ (-16381)
-#define __LDBL_MIN__ 3.36210314311209350626e-4932L
-#define __LDBL_NORM_MAX__ 1.18973149535723176502e+4932L
 #define __LITTLE_ENDIAN__ 1
 #define __LLONG_WIDTH__ 64
 #define __LONG_LONG_MAX__ 9223372036854775807LL
@@ -110,7 +93,6 @@
 #define __PTRDIFF_MAX__ 9223372036854775807L
 #define __PTRDIFF_TYPE__ long int
 #define __PTRDIFF_WIDTH__ 64
-#define __REGISTER_PREFIX__
 #define __SCHAR_MAX__ 127
 #define __SHRT_MAX__ 32767
 #define __SHRT_WIDTH__ 16
@@ -122,7 +104,6 @@
 #define __SIZEOF_FLOAT__ 4
 #define __SIZEOF_INT128__ 16
 #define __SIZEOF_INT__ 4
-#define __SIZEOF_LONG_DOUBLE__ 16
 #define __SIZEOF_LONG_LONG__ 8
 #define __SIZEOF_LONG__ 8
 #define __SIZEOF_POINTER__ 8
@@ -144,9 +125,6 @@
 #define __UINT32_C_SUFFIX__ U
 #define __UINT32_MAX__ 4294967295U
 #define __UINT32_TYPE__ unsigned int
-#define __UINT64_C_SUFFIX__ UL
-#define __UINT64_MAX__ 18446744073709551615UL
-#define __UINT64_TYPE__ long unsigned int
 #define __UINT8_MAX__ 255
 #define __UINT8_TYPE__ unsigned char
 #define __UINTMAX_C_SUFFIX__ UL
@@ -156,27 +134,8 @@
 #define __UINTPTR_MAX__ 18446744073709551615UL
 #define __UINTPTR_TYPE__ long unsigned int
 #define __UINTPTR_WIDTH__ 64
-#define __USER_LABEL_PREFIX__
-#define __WCHAR_MAX__ 2147483647
-#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
-#define __WCHAR_TYPE__ int
 #define __WCHAR_WIDTH__ 32
-#define __WINT_MAX__ 4294967295U
-#define __WINT_MIN__ 0U
-#define __WINT_TYPE__ unsigned int
-#define __WINT_UNSIGNED__ 1
 #define __WINT_WIDTH__ 32
-#define __amd64 1
-#define __amd64__ 1
-#define __gnu_linux__ 1
-#define __linux 1
-#define __linux__ 1
-#define __unix 1
-#define __unix__ 1
-#define __x86_64 1
-#define __x86_64__ 1
-#define linux 1
-#define unix 1
 #define __VERSION__ "4.2.1 compatible"
 #define __FLT_EVAL_METHOD__ 0
 #define __DATE__ "Jan  1 2000"
@@ -184,10 +143,131 @@
 #define __INT_LEAST8_TYPE__ signed char
 #define __INT_LEAST16_TYPE__ short
 #define __INT_LEAST32_TYPE__ int
-#define __INT_LEAST64_TYPE__ long int
 #define __UINT_LEAST8_TYPE__ unsigned char
 #define __UINT_LEAST16_TYPE__ unsigned short
 #define __UINT_LEAST32_TYPE__ unsigned int
+#ifdef __x86_64__
+#define __REGISTER_PREFIX__
+#define __amd64 1
+#define __amd64__ 1
+#define __x86_64 1
+#else
+#define __AARCH64EL__ 1
+#define __AARCH64_CMODEL_SMALL__ 1
+#define __ARM_64BIT_STATE 1
+#define __ARM_ALIGN_MAX_STACK_PWR 4
+#define __ARM_ARCH 8
+#define __ARM_ARCH_ISA_A64 1
+#define __ARM_ARCH_PROFILE 'A'
+#define __ARM_FEATURE_UNALIGNED 1
+#define __ARM_FP 0xE
+#define __ARM_PCS_AAPCS64 1
+#define __ARM_SIZEOF_MINIMAL_ENUM 4
+#define __ARM_SIZEOF_WCHAR_T 4
+#endif
+#ifdef __linux__
+#define __ELF__ 1
+#define __INT64_C_SUFFIX__ L
+#define __INT64_MAX__ 9223372036854775807L
+#define __INT64_TYPE__ long int
+#define __UINT64_C_SUFFIX__ UL
+#define __UINT64_MAX__ 18446744073709551615UL
+#define __UINT64_TYPE__ long unsigned int
+#define __USER_LABEL_PREFIX__
+#define __WINT_MAX__ 4294967295U
+#define __WINT_MIN__ 0U
+#define __WINT_TYPE__ unsigned int
+#define __WINT_UNSIGNED__ 1
+#define __gnu_linux__ 1
+#define __linux 1
+#define __unix 1
+#define __unix__ 1
+#define linux 1
+#define unix 1
+#define __INT_LEAST64_TYPE__ long int
 #define __UINT_LEAST64_TYPE__ long unsigned int
+#else
+#define __APPLE_CC__ 6000
+typedef struct _Float16 _Float16;
+#define __DYNAMIC__ 1
+#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 130000
+#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ 130000
+#define __MACH__ 1
+#define __NO_MATH_ERRNO__ 1
+#define __STDC_NO_THREADS__ 1
+#define __INT64_C_SUFFIX__ LL
+#define __INT64_MAX__ 9223372036854775807LL
+#define __INT64_TYPE__ long long int
+#define __UINT64_C_SUFFIX__ ULL
+#define __UINT64_MAX__ 18446744073709551615ULL
+#define __UINT64_TYPE__ long long unsigned int
+#define __USER_LABEL_PREFIX__ _
+#define __WINT_MAX__ 2147483647
+#define __WINT_MIN__ (-__WINT_MAX__ - 1)
+#define __WINT_TYPE__ int
+#define __INT_LEAST64_TYPE__ long long int
+#define __UINT_LEAST64_TYPE__ long long unsigned int
+#endif
+#ifdef __x86_64__
+#define __BIGGEST_ALIGNMENT__ 16
+#define __LDBL_DECIMAL_DIG__ 21
+#define __LDBL_DENORM_MIN__ 3.64519953188247460253e-4951L
+#define __LDBL_DIG__ 18
+#define __LDBL_EPSILON__ 1.08420217248550443401e-19L
+#define __LDBL_MANT_DIG__ 64
+#define __LDBL_MAX_10_EXP__ 4932
+#define __LDBL_MAX_EXP__ 16384
+#define __LDBL_MAX__ 1.18973149535723176502e+4932L
+#define __LDBL_MIN_10_EXP__ (-4931)
+#define __LDBL_MIN_EXP__ (-16381)
+#define __LDBL_MIN__ 3.36210314311209350626e-4932L
+#define __LDBL_NORM_MAX__ 1.18973149535723176502e+4932L
+#define __SIZEOF_LONG_DOUBLE__ 16
+#elif defined __linux__
+#define __BIGGEST_ALIGNMENT__ 16
+#define __LDBL_DECIMAL_DIG__ 36
+#define __LDBL_DENORM_MIN__ 6.47517511943802511092443895822764655e-4966L
+#define __LDBL_DIG__ 33
+#define __LDBL_EPSILON__ 1.92592994438723585305597794258492732e-34L
+#define __LDBL_MANT_DIG__ 113
+#define __LDBL_MAX_10_EXP__ 4932
+#define __LDBL_MAX_EXP__ 16384
+#define __LDBL_MAX__ 1.18973149535723176508575932662800702e+4932L
+#define __LDBL_MIN_10_EXP__ (-4931)
+#define __LDBL_MIN_EXP__ (-16381)
+#define __LDBL_MIN__ 3.36210314311209350626267781732175260e-4932L
+#define __LDBL_NORM_MAX__ 1.18973149535723176508575932662800702e+4932L
+#define __SIZEOF_LONG_DOUBLE__ 16
+#else
+#define __BIGGEST_ALIGNMENT__ 8
+#define __LDBL_DECIMAL_DIG__ 17
+#define __LDBL_DENORM_MIN__ 4.9406564584124654e-324L
+#define __LDBL_DIG__ 15
+#define __LDBL_EPSILON__ 2.2204460492503131e-16L
+#define __LDBL_MANT_DIG__ 53
+#define __LDBL_MAX_10_EXP__ 308
+#define __LDBL_MAX_EXP__ 1024
+#define __LDBL_MAX__ 1.7976931348623157e+308L
+#define __LDBL_MIN_10_EXP__ (-307)
+#define __LDBL_MIN_EXP__ (-1021)
+#define __LDBL_MIN__ 2.2250738585072014e-308L
+#define __LDBL_NORM_MAX__ 1.7976931348623157e+308L
+#define __SIZEOF_LONG_DOUBLE__ 8
+#define __arm64 1
+#define __arm64__ 1
+#define __ARM64_ARCH_8__ 1
+#define __REGISTER_PREFIX__
+#endif
+#if defined __aarch64__ && defined __linux__
+#define __CHAR_UNSIGNED__ 1
+#define __WCHAR_UNSIGNED__ 1
+#define __WCHAR_MAX__ 4294967295U
+#define __WCHAR_MIN__ 0U
+#define __WCHAR_TYPE__ unsigned int
+#else
+#define __WCHAR_MAX__ 2147483647
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+#define __WCHAR_TYPE__ int
+#endif
 typedef __int128 __int128_t;
 typedef unsigned __int128 __uint128_t;

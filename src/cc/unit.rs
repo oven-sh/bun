@@ -2,6 +2,7 @@ use crate::ir::*;
 use crate::lex::*;
 use crate::pp::*;
 use crate::program::{Global, Res};
+use crate::target::Convention;
 use crate::types::*;
 use crate::util::*;
 use crate::{builtin, decl, init, sroa, stmt};
@@ -118,6 +119,8 @@ pub(crate) struct Tu {
     pub(crate) syms: UVec<Sym>,
     pub(crate) t_voidp: Ty,
     pub(crate) t_valist: Ty,
+    pub(crate) t_wchar: Ty,
+    pub(crate) convention: Convention,
     pub(crate) depth: u16,
     pub(crate) tentative: UVec<u32>,
 
@@ -154,6 +157,7 @@ impl Tu {
         g.link.syms.reserve(one_in(2000));
         let mut tu = Box::new(Tu {
             index: g.tus.len() as u32,
+            convention: g.options.target.convention(),
             g,
             p: 0,
             cp: 0,
@@ -214,6 +218,7 @@ impl Tu {
             syms: UVec::new(one_in(1000)),
             t_voidp: 0,
             t_valist: 0,
+            t_wchar: 0,
             depth: 0,
             tentative: UVec::new(16),
             ir,

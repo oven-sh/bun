@@ -1,5 +1,5 @@
 use crate::expr::*;
-use crate::float::F80 as LongDouble;
+use crate::float::{Format, LongDouble};
 use crate::ir::*;
 use crate::lex::{self, *};
 use crate::link::*;
@@ -62,7 +62,7 @@ impl Tu {
                 match mt {
                     F32 => l.write(p, &(v as f32).to_le_bytes()),
                     F64 => l.write(p, &v.to_le_bytes()),
-                    _ => l.write(p, &LongDouble::from_f64(v).to_bytes()),
+                    _ => return self.write_rare(p, mt, n),
                 }
             }
             LABELADDR => l.labels.push([p, d.a, 0]),
@@ -74,7 +74,11 @@ impl Tu {
     fn write_rare(&mut self, p: u32, mt: u8, n: u32) -> Res {
         let mut d = *self.nd(n);
         if mt == F80 || d.op == F2F {
-            let Some(v) = self.eval_f80(if d.op == F2F { d.a } else { n }) else {
+            let (format, n) = (
+                self.g.options.target.long_double(),
+                if d.op == F2F { d.a } else { n },
+            );
+            let Some(v) = format.and_then(|it| self.eval_long_double(it, n)) else {
                 return self.err("initializer is not constant");
             };
             match mt {
@@ -99,28 +103,31 @@ impl Tu {
         }
         Ok(())
     }
-    fn eval_f80(&mut self, n: u32) -> Option<LongDouble> {
+    fn eval_long_double(&mut self, format: Format, n: u32) -> Option<LongDouble> {
         if self.stack_is_exhausted() {
             return None;
         }
         let d = *self.nd(n);
         Some(match d.op {
-            FCONST => LongDouble::from_f64(self.fval(n)),
+            FCONST => LongDouble::from_f64(format, self.fval(n)),
             LOAD if self.nd(d.a).op == GADDR && self.nd(d.a).a == 0 => {
-                let at = self.literal_at(d.a, 10)?;
-                LongDouble::from_bytes(self.g.link.read_array(at))
+                let at = self.literal_at(d.a, 16)?;
+                LongDouble::from_bytes(format, self.g.link.read_array(at))
             }
-            NEG => self.eval_f80(d.a)?.neg(),
+            NEG => self.eval_long_double(format, d.a)?.neg(),
             I2F | U2F if self.is_const(d.a) => {
                 let v = self.nd(d.a).imm();
                 if d.op == U2F {
-                    LongDouble::from_integer(false, v as u64)
+                    LongDouble::from_integer(format, false, v as u64)
                 } else {
-                    LongDouble::from_integer(v < 0, v.unsigned_abs())
+                    LongDouble::from_integer(format, v < 0, v.unsigned_abs())
                 }
             }
             ADD | SUB | MUL | DIV => {
-                let (a, b) = (self.eval_f80(d.a)?, self.eval_f80(d.b)?);
+                let (a, b) = (
+                    self.eval_long_double(format, d.a)?,
+                    self.eval_long_double(format, d.b)?,
+                );
                 match d.op {
                     ADD => a.add(b),
                     SUB => a.sub(b),

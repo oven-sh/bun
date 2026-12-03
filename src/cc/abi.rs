@@ -1,0 +1,480 @@
+//! Where arguments and results go.
+use crate::expr::*;
+use crate::ir::*;
+use crate::target::Convention::{self, *};
+use crate::types::*;
+use crate::util::align_up;
+use crate::{Res, Tu};
+
+// How an aggregate is passed. Up to 16 bytes: two bits for each eightbyte.
+const CL_NONE: u8 = 0;
+const CL_INT: u8 = 1;
+const CL_SSE: u8 = 2;
+// These only occur on the way.
+const CL_X87: u8 = 3;
+const CL_X87_UP: u8 = 4;
+const CL_MEM: u8 = 5;
+/// Up to four floating point numbers of one type, each in a register: their number less one, and the type in two bits each.
+pub(crate) const ABI_FLOATS: u8 = 0x20;
+pub(crate) const ABI_MEM: u8 = 0x40;
+pub(crate) const ABI_X87: u8 = 0x41;
+const ABI_KNOWN: u8 = 0x80;
+
+/// The offset and the type of what each register holds.
+pub(crate) fn parts(abi: u8) -> impl Iterator<Item = (u32, u8)> + Clone {
+    let (count, float) = if abi >= ABI_MEM {
+        (0, VOID)
+    } else if abi >= ABI_FLOATS {
+        ((abi & 3) + 1, F32 + (abi >> 2 & 3))
+    } else {
+        (2, VOID)
+    };
+    (0..count).filter_map(move |i| match abi >> (i * 2) & 3 {
+        _ if float != VOID => Some(((i * MT_SIZE[float as usize]) as u32, float)),
+        CL_INT => Some((i as u32 * 8, I64)),
+        CL_SSE => Some((i as u32 * 8, F64)),
+        _ => None,
+    })
+}
+
+fn merge(a: u8, b: u8) -> u8 {
+    match (a, b) {
+        _ if a == b => a,
+        (CL_NONE, it) | (it, CL_NONE) => it,
+        (CL_MEM, _) | (_, CL_MEM) => CL_MEM,
+        (CL_INT, _) | (_, CL_INT) => CL_INT,
+        _ => CL_MEM,
+    }
+}
+
+pub(crate) enum Passed {
+    NotAtAll,
+    /// Each of the `parts` like a scalar.
+    InRegisters(u8),
+    OnStack(u32),
+    /// The address of a copy, like a scalar.
+    ByReference,
+}
+
+/// What the arguments have taken up so far.
+#[derive(Copy, Clone)]
+pub(crate) struct Places {
+    pub(crate) gpr: u32,
+    pub(crate) fpr: u32,
+    pub(crate) stack: u32,
+    /// The most that anything on the stack asks for.
+    pub(crate) align: u32,
+    gprs: u32,
+    widest_in_fpr: u8,
+    /// What lies on the stack takes no more than its size.
+    packs: bool,
+    convention: Convention,
+}
+const FPRS: u32 = 8;
+
+impl Places {
+    pub(crate) fn new(convention: Convention) -> Places {
+        Places {
+            gpr: 0,
+            fpr: 0,
+            stack: 0,
+            align: 0,
+            gprs: if convention == SystemV { 6 } else { 8 },
+            widest_in_fpr: if convention == SystemV { F64 } else { F80 },
+            packs: convention == AppleArm64,
+            convention,
+        }
+    }
+    pub(crate) fn address_of_result(&mut self) -> u32 {
+        if self.convention != SystemV {
+            return A_GPR | 8;
+        }
+        self.scalar(I64)
+    }
+    /// What follows stands for `...`.
+    pub(crate) fn begin_unnamed(&mut self) {
+        if self.convention == AppleArm64 {
+            (self.gpr, self.fpr, self.packs) = (self.gprs, FPRS, false);
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn scalar(&mut self, mt: u8) -> u32 {
+        if mt <= I64 {
+            if self.gpr < self.gprs {
+                self.gpr += 1;
+                return A_GPR | (self.gpr - 1);
+            }
+        } else if mt <= self.widest_in_fpr && self.fpr < FPRS {
+            self.fpr += 1;
+            return A_FPR | (self.fpr - 1);
+        }
+        let size = MT_SIZE[mt as usize].max(if self.packs { 1 } else { 8 }) as u32;
+        A_STACK | self.room(size, size) | if size < 4 { size * A_BYTE } else { 0 }
+    }
+    fn room(&mut self, size: u32, align: u32) -> u32 {
+        let at = align_up(self.stack as u64, align as u64) as u32;
+        self.align = self.align.max(align);
+        self.stack = at.saturating_add(size).min(A_OFFSET);
+        at
+    }
+    pub(crate) fn are_too_many(&self) -> bool {
+        self.stack == A_OFFSET
+    }
+}
+
+impl Tu {
+    pub(crate) fn places(&self) -> Places {
+        Places::new(self.convention)
+    }
+    /// The classes of the two eightbytes.
+    fn classes_of(&self, ty: Ty, off: u32, steps: &mut Steps) -> [u8; 2] {
+        let t = self.t(ty);
+        let align = if t.mt < AGG { t.size as u32 } else { t.align };
+        if !steps.take() || !off.is_multiple_of(align) {
+            return [CL_MEM; 2];
+        }
+        let mut all = [CL_NONE; 2];
+        let mut add = |of: [u8; 2]| all = [merge(all[0], of[0]), merge(all[1], of[1])];
+        match t.kind {
+            KARRAY if t.size <= 0 => {}
+            KSTRUCT | KUNION => {
+                for m in self.members.slice(t.first, t.first + t.n) {
+                    if !m.is_bf {
+                        add(self.classes_of(m.ty, off + m.off, steps));
+                    } else if m.name != 0 {
+                        let bit = (off + m.off) * 8 + m.bfo as u32;
+                        add([bit < 64, bit + m.bfw as u32 > 64].map(|is_in| is_in as u8 * CL_INT));
+                    }
+                }
+            }
+            KARRAY => {
+                for at in (off..off + t.size as u32).step_by(self.t(t.base).size as usize) {
+                    add(self.classes_of(t.base, at, steps));
+                }
+            }
+            KLDOUBLE => return [CL_X87, CL_X87_UP],
+            KI128 | KU128 => return [CL_INT; 2],
+            KFLOAT | KDOUBLE => all[(off / 8) as usize] = CL_SSE,
+            _ => all[(off / 8) as usize] = CL_INT,
+        }
+        if all[1] == CL_MEM || (all[1] == CL_X87_UP && all[0] != CL_X87) {
+            all[0] = CL_MEM;
+        }
+        all
+    }
+    /// Has nothing but padding.
+    fn is_empty(&self, ty: Ty, steps: &mut Steps) -> bool {
+        let t = self.t(ty);
+        match t.kind {
+            _ if !steps.take() => false,
+            KARRAY => t.len == 0 || (t.len > 0 && self.is_empty(t.base, steps)),
+            KSTRUCT | KUNION => (self.members.slice(t.first, t.first + t.n).iter())
+                .all(|m| (m.is_bf && m.name == 0) || self.is_empty(m.ty, steps)),
+            _ => false,
+        }
+    }
+    /// The type and the number of the members, if all are floating point numbers of one type that leave no gap.
+    fn floats_in(&self, ty: Ty, steps: &mut Steps) -> Option<(u8, i64)> {
+        let t = self.t(ty);
+        let (mut mt, mut count) = (VOID, 0);
+        match t.kind {
+            _ if !steps.take() => return None,
+            KFLOAT..=KLDOUBLE => return Some((t.mt, 1)),
+            KARRAY if t.len > 0 => {
+                (mt, count) = self.floats_in(t.base, steps)?;
+                count = count.checked_mul(t.len)?;
+            }
+            KSTRUCT | KUNION => {
+                for m in self.members.slice(t.first, t.first + t.n) {
+                    let has_length = self.kind(m.ty) != KARRAY || self.t(m.ty).len > 0;
+                    if (m.is_bf && m.bfw == 0) || (has_length && self.is_empty(m.ty, steps)) {
+                        continue;
+                    }
+                    let (of, n) = self.floats_in(m.ty, steps)?;
+                    if mt != VOID && of != mt {
+                        return None;
+                    }
+                    mt = of;
+                    count = if t.kind == KUNION {
+                        count.max(n)
+                    } else {
+                        count + n
+                    };
+                }
+            }
+            _ => return None,
+        }
+        (count <= 4 && count * MT_SIZE[mt as usize] as i64 == t.size).then_some((mt, count))
+    }
+    /// How a struct, a union or an __int128 is passed.
+    pub(crate) fn classify(&mut self, ty: Ty) -> u8 {
+        let t = self.t(ty);
+        if t.abi != 0 {
+            return t.abi & !ABI_KNOWN;
+        }
+        let abi = if self.convention != SystemV {
+            match self.floats_in(ty, &mut Steps::new()) {
+                Some((mt, count @ 1..)) => ABI_FLOATS | (mt - F32) << 2 | (count as u8 - 1),
+                _ if t.size == 0 || self.is_empty(ty, &mut Steps::new()) => CL_NONE,
+                _ if t.size > 16 => ABI_MEM,
+                _ if t.size > 8 => CL_INT | CL_INT << 2,
+                _ => CL_INT,
+            }
+        } else if t.size > 16 {
+            ABI_MEM
+        } else {
+            match self.classes_of(ty, 0, &mut Steps::new()) {
+                [CL_X87, CL_X87_UP] => ABI_X87,
+                [low @ ..=CL_SSE, high] => low | high << 2,
+                _ => ABI_MEM,
+            }
+        };
+        self.tm(ty).abi = abi | ABI_KNOWN;
+        abi
+    }
+    /// On the stack. An aggregate has been classified.
+    fn alignment_of_argument(&self, ty: Ty) -> u32 {
+        let t = self.t(ty);
+        let counts = if self.convention == Aapcs && t.mt == AGG {
+            t.align_of_members as u32
+        } else if self.convention == Aapcs {
+            t.size as u32
+        } else if (ABI_FLOATS..ABI_MEM).contains(&(t.abi & !ABI_KNOWN)) {
+            8
+        } else {
+            t.align
+        };
+        let most = if self.convention == SystemV {
+            u32::MAX
+        } else {
+            16
+        };
+        counts.clamp(8, most)
+    }
+    pub(crate) fn pass(&mut self, p: &mut Places, ty: Ty) -> Passed {
+        let (abi, t) = (self.classify(ty), self.t(ty));
+        if abi == CL_NONE {
+            return Passed::NotAtAll;
+        }
+        if abi == ABI_MEM && p.convention != SystemV {
+            return Passed::ByReference;
+        }
+        let (mut size, mut align) = (align_up(t.size as u64, 8), self.alignment_of_argument(ty));
+        let gprs = parts(abi).filter(|part| part.1 == I64).count() as u32;
+        let fprs = parts(abi).count() as u32 - gprs;
+        if p.convention == Aapcs && gprs != 0 && align == 16 {
+            p.gpr += p.gpr & 1;
+        }
+        if abi < ABI_MEM && p.gpr + gprs <= p.gprs && p.fpr + fprs <= FPRS {
+            return Passed::InRegisters(abi);
+        }
+        if p.convention != SystemV && gprs != 0 {
+            p.gpr = p.gprs;
+        } else if p.convention != SystemV {
+            p.fpr = FPRS;
+        }
+        if p.packs && fprs != 0 {
+            (size, align) = (t.size as u64, t.size as u32 / fprs);
+        }
+        Passed::OnStack(p.room(size.min(A_OFFSET as u64) as u32, align))
+    }
+
+    /// Of `va_list`.
+    pub(crate) fn type_of_unnamed_arguments(&mut self) -> Ty {
+        if self.convention == AppleArm64 {
+            return self.ptr_to(T_CHAR);
+        }
+        let size = if self.convention == Aapcs { 32 } else { 24 };
+        let tag = self.new_type(KSTRUCT, AGG, size, 8, 0);
+        if self.convention == Aapcs {
+            self.tm(tag).abi = ABI_MEM | ABI_KNOWN;
+            return tag;
+        }
+        let array = self.new_type(KARRAY, AGG, size, 8, tag);
+        self.tm(array).len = 1;
+        array
+    }
+    /// Where a function with variable arguments keeps the registers that may hold them.
+    pub(crate) fn bytes_of_save_area(&self) -> u32 {
+        match self.convention {
+            SystemV => 6 * 8 + 8 * 16,
+            Aapcs => 8 * 8 + 8 * 16,
+            AppleArm64 => 0,
+        }
+    }
+    pub(crate) fn va_start(&mut self, ap: u32) {
+        let (gprs, fprs, area) = (self.f.gprs as i64, self.f.fprs as i64, self.f.save_area);
+        let frame = self.mk(FRAMEADDR, I64, 0x10, 0, 0, 0, 0);
+        let stack = 16 + align_up(self.f.stack as u64, 8) as i64;
+        let fields: &[(u8, i64, u32)] = match self.convention {
+            SystemV => &[
+                (I32, 0, self.iconst(I32, gprs * 8)),
+                (I32, 4, self.iconst(I32, 48 + fprs * 16)),
+                (I64, 8, self.add_off(frame, stack)),
+                (I64, 16, self.laddr(area, 0)),
+            ],
+            Aapcs => &[
+                (I64, 0, self.add_off(frame, stack)),
+                (I64, 8, self.laddr(area, 64)),
+                (I64, 16, self.laddr(area, 192)),
+                (I32, 24, self.iconst(I32, (gprs - 8) * 8)),
+                (I32, 28, self.iconst(I32, (fprs - 8) * 16)),
+            ],
+            AppleArm64 => &[(I64, 0, self.add_off(frame, stack))],
+        };
+        for &(mt, off, v) in fields {
+            let a = self.add_off(ap, off);
+            let s = self.store(mt, a, v, false);
+            self.eval(s);
+        }
+    }
+    fn va_arg_from_registers_of_system_v(&mut self, ap: u32, abi: u8, at: u32, other: u32) {
+        let classes = [abi & 3, abi >> 2];
+        let mut offsets = [0; 3];
+        for (c, field, limit, step) in [(CL_INT, 0, 48, 8), (CL_SSE, 4, 176, 16)] {
+            let n = classes.iter().filter(|&&x| x == c).count() as i64;
+            if n != 0 {
+                let a = self.add_off(ap, field);
+                let v = self.load(I32, a, false);
+                offsets[c as usize] = self.stash(v);
+                let l = self.iconst(I32, limit - n * step);
+                let x = self.cmp(C_A, offsets[c as usize], l);
+                self.stmt(S_BRT, 0, x, other);
+            }
+        }
+        let a = self.add_off(ap, 16);
+        let area = self.load(I64, a, false);
+        let area = self.stash(area);
+        let tmp = if classes[1] != 0 {
+            self.temp_agg(T_U128)
+        } else {
+            0
+        };
+        for (i, &c) in classes.iter().enumerate().filter(|x| *x.1 != 0) {
+            let o = self.widen(offsets[c as usize], true);
+            let from = self.bin(ADD, I64, area, o);
+            let s = if tmp == 0 {
+                self.set_var(at, from)
+            } else {
+                let (v, to) = (self.load(I64, from, false), self.laddr(tmp, i as i32 * 8));
+                self.store(I64, to, v, false)
+            };
+            self.eval(s);
+            offsets[c as usize] =
+                self.add_off(offsets[c as usize], if c == CL_INT { 8 } else { 16 });
+        }
+        for (c, field) in [(CL_INT, 0), (CL_SSE, 4)] {
+            if offsets[c as usize] != 0 {
+                let a = self.add_off(ap, field);
+                let s = self.store(I32, a, offsets[c as usize], false);
+                self.eval(s);
+            }
+        }
+        if tmp != 0 {
+            let a = self.laddr(tmp, 0);
+            let s = self.set_var(at, a);
+            self.eval(s);
+        }
+    }
+    fn va_arg_from_registers_of_aapcs(
+        &mut self,
+        ap: u32,
+        abi: u8,
+        align: i64,
+        at: u32,
+        other: u32,
+    ) {
+        let is_float = abi >= ABI_FLOATS;
+        let (top, field, step) = if is_float { (16, 28, 16) } else { (8, 24, 8) };
+        let (field, zero) = (self.add_off(ap, field), self.iconst(I32, 0));
+        let offset = self.load(I32, field, false);
+        let mut offset = self.stash(offset);
+        let are_used_up = self.cmp(C_GE, offset, zero);
+        self.stmt(S_BRT, 0, are_used_up, other);
+        if !is_float && align == 16 {
+            let (up, mask) = (self.add_off(offset, 15), self.iconst(I32, -16));
+            let aligned = self.bin(AND, I32, up, mask);
+            offset = self.stash(aligned);
+        }
+        let count = parts(abi).count() as i64;
+        let next = self.add_off(offset, count * step);
+        let next = self.store(I32, field, next, false);
+        let do_not_suffice = self.cmp(C_GT, next, zero);
+        self.stmt(S_BRT, 0, do_not_suffice, other);
+        let top = self.add_off(ap, top);
+        let (top, offset) = (self.load(I64, top, false), self.widen(offset, false));
+        let mut from = self.bin(ADD, I64, top, offset);
+        if is_float && count > 1 {
+            let first = self.stash(from);
+            self.expr_scope();
+            let gathered = self.new_var(AGG, 64, 16);
+            for (i, (off, mt)) in parts(abi).enumerate() {
+                let a = self.add_off(first, i as i64 * step);
+                let (v, to) = (self.load(mt, a, false), self.laddr(gathered, off as i32));
+                let s = self.store(mt, to, v, false);
+                self.eval(s);
+            }
+            from = self.laddr(gathered, 0);
+        }
+        let s = self.set_var(at, from);
+        self.eval(s);
+    }
+    pub(crate) extern "C" fn va_arg(&mut self, ap: u32, ty: Ty) -> Res<Ex> {
+        self.require_object_type(ty)?;
+        let t = *self.t(ty);
+        let abi = match (t.mt, self.convention) {
+            (AGG, _) => self.classify(ty),
+            (..=I64, _) => CL_INT,
+            (F80, SystemV) => ABI_MEM,
+            (_, SystemV) => CL_SSE,
+            (mt, _) => ABI_FLOATS | (mt - F32) << 2,
+        };
+        if t.mt == AGG && abi == ABI_MEM && self.convention != SystemV {
+            let address = self.va_arg(ap, self.t_voidp)?;
+            let address = self.rv(address)?.n;
+            return Ok(Ex {
+                fl: X_TEMP,
+                ..memx(address, ty)
+            });
+        }
+        if abi == CL_NONE {
+            self.eval(ap);
+            let nothing = self.address_of_temp(ty);
+            return Ok(Ex {
+                fl: X_TEMP,
+                ..memx(nothing, ty)
+            });
+        }
+        let align = self.alignment_of_argument(ty) as i64;
+        let at = self.temp(I64);
+        let end = self.label();
+        if abi < ABI_MEM && self.convention != AppleArm64 {
+            let other = self.label();
+            if self.convention == SystemV {
+                self.va_arg_from_registers_of_system_v(ap, abi, at, other);
+            } else {
+                self.va_arg_from_registers_of_aapcs(ap, abi, align, at, other);
+            }
+            self.jmp(end);
+            self.place(other);
+        }
+        let field = self.add_off(ap, if self.convention == SystemV { 8 } else { 0 });
+        let mut p = self.load(I64, field, false);
+        if align > 8 {
+            p = self.add_off(p, align - 1);
+            let m = self.iconst(I64, -align);
+            p = self.bin(AND, I64, p, m);
+        }
+        let s = self.set_var(at, p);
+        self.eval(s);
+        let p = self.var_node(at);
+        let next = self.add_off(p, align_up(t.size as u64, 8) as i64);
+        let s = self.store(I64, field, next, false);
+        self.eval(s);
+        self.place(end);
+        Ok(Ex {
+            fl: X_TEMP,
+            ..memx(p, ty)
+        })
+    }
+}

@@ -1,6 +1,8 @@
 use crate::expr::*;
+use crate::float::LongDouble;
 use crate::ir::{self, *};
 use crate::lex::{self, *};
+use crate::target::{Arch, System};
 use crate::types::*;
 use crate::util::*;
 use crate::*;
@@ -30,6 +32,9 @@ builtins! {
     A_THREAD_FENCE "__atomic_thread_fence", A_SIGNAL_FENCE "__atomic_signal_fence", S_SYNC "__sync_synchronize", S_BOOL_CAS "__sync_bool_compare_and_swap", S_VAL_CAS "__sync_val_compare_and_swap",
     S_TAS "__sync_lock_test_and_set", S_RELEASE "__sync_lock_release", A_TAS "__atomic_test_and_set", A_CLEAR "__atomic_clear", "__atomic_always_lock_free", "__atomic_is_lock_free",
 }
+const RELAXED: i64 = 0;
+const RELEASE: i64 = 3;
+const SEQUENTIALLY_CONSISTENT: i64 = 5;
 pub(crate) const LIBC0: u8 = 100;
 const L_MEMCPY: u8 = 100;
 const L_MEMMOVE: u8 = 101;
@@ -64,7 +69,7 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
 /// What is known of functions that have not been declared: the result, then the parameters.
 static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:pzz realloc:ppz free:vp alloca:pz memcpy:pppz mempcpy:pppz memmove:pppz memset:ppiz memcmp:ippz memchr:ppiz bcmp:ippz bcopy:vppz bzero:vpz \
     strlen:zc strnlen:zcz strcpy:ccc stpcpy:ccc strncpy:cccz stpncpy:cccz strcat:ccc strncat:cccz strcmp:icc strncmp:iccz strcasecmp:icc strncasecmp:iccz strchr:cci strrchr:cci index:cci rindex:cci strstr:ccc strpbrk:ccc strspn:zcc strcspn:zcc strdup:cc strndup:ccz \
-    printf:ic. sprintf:icc. snprintf:iczc. fprintf:ipc. vprintf:icp vsprintf:iccp vsnprintf:iczcp vfprintf:ipcp sscanf:icc. puts:ic putchar:ii fputs:icp fputc:iip fwrite:zpzzp \
+    printf:ic. sprintf:icc. snprintf:iczc. fprintf:ipc. vprintf:icV vsprintf:iccV vsnprintf:iczcV vfprintf:ipcV sscanf:icc. puts:ic putchar:ii fputs:icp fputc:iip fwrite:zpzzp \
     abs:ii labs:ll llabs:ll imaxabs:ll ffs:ii isdigit:ii isprint:ii isalpha:ii isspace:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi \
     fabs:dd fabsf:ff fabsl:DD sqrt:dd sqrtf:ff sqrtl:DD floor:dd floorf:ff floorl:DD ceil:dd ceilf:ff ceill:DD trunc:dd truncf:ff truncl:DD round:dd roundf:ff rint:dd rintf:ff nearbyint:dd \
     sin:dd sinf:ff cos:dd cosf:ff tan:dd exp:dd expf:ff log:dd logf:ff log2:dd log10:dd pow:ddd powf:fff atan:dd atan2:ddd fmod:ddd fmodf:fff copysign:ddd copysignf:fff copysignl:DDD fmax:ddd fmin:ddd fmaxf:fff fminf:fff \
@@ -94,7 +99,7 @@ impl Tu {
         } else {
             self.intern_str(name)
         };
-        let charp = self.ptr_to(T_CHAR);
+        let (charp, list) = (self.ptr_to(T_CHAR), self.adjust_parameter(self.t_valist));
         let of = |s: &Self, c: u8| match c {
             b'v' => T_VOID,
             b'i' => T_INT,
@@ -102,6 +107,7 @@ impl Tu {
             b'z' => T_ULONG,
             b'p' => s.t_voidp,
             b'c' => charp,
+            b'V' => list,
             b'd' => T_DOUBLE,
             b'f' => T_FLOAT,
             _ => T_LDOUBLE,
@@ -210,7 +216,8 @@ impl Tu {
             }
             (k @ (L_FABS | L_SQRT), 1)
                 if self.nd(arg(self, 0)).ty >= F32
-                    && (k == L_FABS || self.g.options.no_math_errno) =>
+                    && (k == L_FABS
+                        || (self.may_leave_errno() && self.nd(arg(self, 0)).ty != F80)) =>
             {
                 let a = arg(self, 0);
                 let vt = self.nd(a).ty;
@@ -314,6 +321,21 @@ impl Tu {
         let e = self.kept_arg()?;
         self.pointer(e)
     }
+    fn may_leave_errno(&self) -> bool {
+        self.g.options.no_math_errno || self.g.options.target.system == System::MacOs
+    }
+    /// The address of a `va_list`.
+    fn list_arg(&mut self) -> Res<u32> {
+        if self.kind(self.t_valist) == KARRAY {
+            return Ok(self.pointer_arg()?.n);
+        }
+        let e = self.assignment()?;
+        if !self.compatible(e.ty & !3, self.t_valist) {
+            return self.err("va_list required");
+        }
+        self.eat(lex::COMMA)?;
+        Ok(self.address_of(e)?.n)
+    }
     /// To what one instruction reads or writes.
     extern "C" fn pointer_to_word(&mut self) -> Res<Ex> {
         let e = self.kept_pointer_arg()?;
@@ -322,96 +344,21 @@ impl Tu {
         }
         Ok(e)
     }
+    /// The strongest if it is not known.
+    fn order_arg(&mut self) -> Res<i64> {
+        let e = self.arg()?;
+        if self.is_const(e.n) {
+            return Ok(self.nd(e.n).imm());
+        }
+        self.discard(e)?;
+        Ok(SEQUENTIALLY_CONSISTENT)
+    }
     fn drop_args(&mut self) -> Res {
         while self.tok.k() != RP {
             let e = self.arg()?;
             self.discard(e)?;
         }
         Ok(())
-    }
-    extern "C" fn va_arg(&mut self, ap: u32, ty: Ty) -> Res<Ex> {
-        self.require_object_type(ty)?;
-        let t = *self.t(ty);
-        let abi = if t.mt == AGG {
-            self.classify(ty)
-        } else if t.mt <= I64 {
-            CL_INT
-        } else if t.mt == F80 {
-            ABI_MEM
-        } else {
-            CL_SSE
-        };
-        let at = self.temp(I64);
-        let end = self.label();
-        if abi < ABI_MEM && t.size != 0 {
-            let other = self.label();
-            let classes = [abi & 3, abi >> 2];
-            let mut offsets = [0; 3];
-            for (c, field, limit, step) in [(CL_INT, 0, 48, 8), (CL_SSE, 4, 176, 16)] {
-                let n = classes.iter().filter(|&&x| x == c).count() as i64;
-                if n != 0 {
-                    let a = self.add_off(ap, field);
-                    let v = self.load(I32, a, false);
-                    offsets[c as usize] = self.stash(v);
-                    let l = self.iconst(I32, limit - n * step);
-                    let x = self.cmp(C_A, offsets[c as usize], l);
-                    self.stmt(S_BRT, 0, x, other);
-                }
-            }
-            let a = self.add_off(ap, 16);
-            let area = self.load(I64, a, false);
-            let area = self.stash(area);
-            let tmp = if classes[1] != 0 {
-                self.temp_agg(T_U128)
-            } else {
-                0
-            };
-            for (i, &c) in classes.iter().enumerate().filter(|x| *x.1 != 0) {
-                let o = self.widen(offsets[c as usize], true);
-                let from = self.bin(ADD, I64, area, o);
-                let s = if tmp == 0 {
-                    self.set_var(at, from)
-                } else {
-                    let (v, to) = (self.load(I64, from, false), self.laddr(tmp, i as i32 * 8));
-                    self.store(I64, to, v, false)
-                };
-                self.eval(s);
-                offsets[c as usize] =
-                    self.add_off(offsets[c as usize], if c == CL_INT { 8 } else { 16 });
-            }
-            for (c, field) in [(CL_INT, 0), (CL_SSE, 4)] {
-                if offsets[c as usize] != 0 {
-                    let a = self.add_off(ap, field);
-                    let s = self.store(I32, a, offsets[c as usize], false);
-                    self.eval(s);
-                }
-            }
-            if tmp != 0 {
-                let a = self.laddr(tmp, 0);
-                let s = self.set_var(at, a);
-                self.eval(s);
-            }
-            self.jmp(end);
-            self.place(other);
-        }
-        let field = self.add_off(ap, 8);
-        let mut p = self.load(I64, field, false);
-        if t.align > 8 {
-            p = self.add_off(p, 15);
-            let m = self.iconst(I64, -16);
-            p = self.bin(AND, I64, p, m);
-        }
-        let s = self.set_var(at, p);
-        self.eval(s);
-        let p = self.var_node(at);
-        let next = self.add_off(p, align_up(t.size as u64, 8) as i64);
-        let s = self.store(I64, field, next, false);
-        self.eval(s);
-        self.place(end);
-        Ok(Ex {
-            fl: X_TEMP,
-            ..memx(p, ty)
-        })
     }
     extern "C" fn overflow(&mut self, k: u8, store: bool) -> Res<Ex> {
         let (a, b) = (self.kept_arg()?, self.kept_arg()?);
@@ -560,29 +507,19 @@ impl Tu {
                 Ok(rvx(e.n, T_ULONG))
             }
             VA_START => {
-                if self.f.save_area == 0 {
+                if self.f.flags & FN_VARARG == 0 {
                     return self.err("va_start in a function without variable arguments");
                 }
-                let ap = self.kept_pointer_arg()?.n;
+                let ap = self.list_arg()?;
+                let ap = self.stash(ap);
                 let mark = self.mark();
                 self.drop_args()?;
                 self.rewind(mark);
-                let frame = self.mk(FRAMEADDR, I64, 0x10, 0, 0, 0, 0);
-                let values = [
-                    (I32, 0, self.iconst(I32, self.f.gprs as i64 * 8)),
-                    (I32, 4, self.iconst(I32, 48 + self.f.fprs as i64 * 16)),
-                    (I64, 8, self.add_off(frame, 16 + self.f.stack as i64)),
-                    (I64, 16, self.laddr(self.f.save_area, 0)),
-                ];
-                for (mt, off, v) in values {
-                    let a = self.add_off(ap, off);
-                    let s = self.store(mt, a, v, false);
-                    self.eval(s);
-                }
+                self.va_start(ap);
                 Ok(void(0))
             }
             VA_ARG => {
-                let ap = self.pointer_arg()?.n;
+                let ap = self.list_arg()?;
                 let ap = if self.is_simple(ap) {
                     ap
                 } else {
@@ -592,8 +529,16 @@ impl Tu {
                 self.va_arg(ap, ty)
             }
             VA_COPY => {
-                let (d, s) = (self.pointer_arg()?, self.pointer_arg()?);
-                Ok(void(self.copy(d.n, s.n, 24)))
+                let (d, s) = (self.list_arg()?, self.list_arg()?);
+                Ok(void(self.copy(d, s, self.t(self.t_valist).size)))
+            }
+            CLEAR_CACHE if self.g.options.target.arch == Arch::Arm64 => {
+                let range = [self.kept_pointer_arg()?.n, self.kept_pointer_arg()?.n];
+                Ok(void(self.call_runtime(
+                    "__bun_cc_clear_cache",
+                    VOID,
+                    &range,
+                )))
             }
             VA_END | A_SIGNAL_FENCE | CLEAR_CACHE => {
                 self.drop_args()?;
@@ -778,11 +723,9 @@ impl Tu {
                     ISINF => self.cmp(C_EQ, abs, inf),
                     ISFINITE => self.cmp(C_LT, abs, inf),
                     ISNORMAL => {
-                        let min = if vt == F80 {
-                            let at = self
-                                .literal(&[0, 0, 0, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 0, 0, 0, 0], 16);
-                            let a = self.gaddr(0, at as i64);
-                            self.load(F80, a, false)
+                        let format = self.g.options.target.long_double();
+                        let min = if let (F80, Some(format)) = (vt, format) {
+                            self.long_double(format, LongDouble::smallest_normal(format))
                         } else {
                             self.fconst(
                                 vt,
@@ -863,18 +806,29 @@ impl Tu {
                 Ok(int(self, c))
             }
             A_LOAD_N => {
-                let p = self.pointer_to_word()?;
-                self.drop_args()?;
-                let ty = self.t(p.ty).base;
-                self.rv(memx(p.n, ty | Q_VOL))
+                let (p, order) = (self.pointer_to_word()?, self.order_arg()?);
+                let ty = self.t(p.ty).base & !3;
+                let mt = self.t(ty).mt;
+                let n = if order == RELAXED {
+                    self.load(mt, p.n, true)
+                } else {
+                    self.load_atomic(mt, p.n)
+                };
+                Ok(rvx(n, ty))
             }
-            A_STORE_N | A_XCHG_N | S_TAS => {
+            A_STORE_N => {
+                let (p, v, order) = (self.pointer_to_word()?, self.arg()?, self.order_arg()?);
+                let ty = self.t(p.ty).base & !3;
+                let (mt, v) = (self.t(ty).mt, self.conv(v, ty)?);
+                Ok(void(if order == RELAXED {
+                    self.store(mt, p.n, v, true)
+                } else {
+                    self.store_atomic(mt, p.n, v, order == RELEASE)
+                }))
+            }
+            A_XCHG_N | S_TAS => {
                 let (p, v) = (self.pointer_to_word()?, self.arg()?);
-                let order = if self.tok.k() != RP { self.arg()?.n } else { 0 };
-                if b == A_STORE_N && self.is_const(order) && self.nd(order).imm() != 5 {
-                    let ty = self.t(p.ty).base;
-                    return Ok(void(self.assign(memx(p.n, ty | Q_VOL), v)?.n));
-                }
+                self.drop_args()?;
                 self.atomic(p, v, NOP)
             }
             A_LOAD | A_STORE | A_XCHG => {
@@ -890,7 +844,7 @@ impl Tu {
                 self.drop_args()?;
                 let ty = self.t(p.ty).base;
                 let old = if b == A_LOAD {
-                    self.rv(memx(p.n, ty | Q_VOL))?
+                    rvx(self.load_atomic(self.t(ty).mt, p.n), ty)
                 } else {
                     self.atomic(p, memx(q.n, ty), NOP)?
                 };
@@ -1048,10 +1002,18 @@ impl Tu {
             let a = s.assign(l, v)?;
             s.discard(a)
         };
-        if text.is_empty()
-            || text.starts_with(".p2align")
-            || text.starts_with('#')
-            || matches!(text, "nop" | "pause" | "rep; nop")
+        let is_x64 = self.g.options.target.arch == Arch::X64;
+        let lacks = |c| bun_highway::index_of_char(text.as_bytes(), c).is_none();
+        let is_one = |start| text.starts_with(start) && lacks(b';') && lacks(b'\n');
+        let takes = |operands: &[(Vec<u8>, Ex)], n, fits: &dyn Fn(&[u8], &Ex) -> bool| {
+            operands.len() >= n && operands.iter().all(|(c, e)| fits(c, e))
+        };
+        if matches!(
+            text,
+            "" | "nop" | "pause" | "rep; nop" | "yield" | "isb" | "isb sy"
+        ) || is_one(".p2align")
+            || is_one("#")
+            || is_one("prfm ")
         {
             for (i, (c, l)) in outs.iter().enumerate() {
                 if let Some(t) = ins.iter().find(|x| x.0 == [b'0' + i as u8]) {
@@ -1062,10 +1024,13 @@ impl Tu {
             }
             let n = self.mk(FENCE, VOID, F_SIDE, 0, 0, 0, 0);
             self.eval(n);
-        } else if text == "mfence" {
+        } else if text == "mfence" || is_one("dmb ") {
             let n = self.mk(FENCE, VOID, F_SIDE, 1, 0, 0, 0);
             self.eval(n);
-        } else if text == "cpuid" {
+        } else if is_x64
+            && text == "cpuid"
+            && takes(&outs, 0, &|c, _| matches!(c, [b'=', b'a'..=b'd']))
+        {
             let v = self.temp_agg(T_U128);
             let mut args = [self.laddr(v, 0), 0, 0];
             for (i, r) in [b"a", b"c"].into_iter().enumerate() {
@@ -1081,7 +1046,12 @@ impl Tu {
                 let s = self.assign(*l, memx(a, T_UINT))?;
                 self.discard(s)?;
             }
-        } else if text.starts_with("cmp %1, %2") && text.ends_with("cmova %3, %0") {
+        } else if is_x64
+            && text.starts_with("cmp %1, %2")
+            && text.ends_with("cmova %3, %0")
+            && takes(&outs, 1, &|_, e| self.t(e.ty).mt <= I64)
+            && takes(&ins, 3, &|_, e| e.k == E_RV && self.t(e.ty).mt <= I64)
+        {
             let c = self.cmp(C_A, ins[1].1.n, ins[0].1.n);
             let old = self.rv(outs[0].1)?;
             let v = self.select(c, ins[2].1.n, old.n);

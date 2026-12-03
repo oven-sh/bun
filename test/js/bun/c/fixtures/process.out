@@ -3,6 +3,8 @@
 2000 3000 1500 0
 keeps_errno 21 same
 atomics ef18fb00395dede8 same
+atomic_operators a27f4c33429e13eb same
+3136001
 in_child e8 same
 9
 folded 1fdccc same

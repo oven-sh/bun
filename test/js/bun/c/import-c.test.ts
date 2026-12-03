@@ -1,14 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isLinux, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isMusl, normalizeBunSnapshot, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { readdirSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-const isSupported = isLinux && !isArm64;
+const isSupported = isLinux || isMacOS;
+const otherProcessor = process.platform + (isArm64 ? "-x64" : "-arm64") + (isMusl ? "-musl" : "");
 
-async function spawn(cmd: string[], cwd: string) {
-  await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function spawn(cmd: string[], cwd: string, env = {}) {
+  await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, ...env }, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return {
     stdout: normalizeBunSnapshot(stdout, cwd),
@@ -399,6 +400,12 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["unordered integers", "int f(int x) { return __builtin_isunordered(x, x); }", "floating point number required"],
     ["cleanup by a variable", "void f(void) { int x __attribute__((cleanup(x))); }", "cleanup takes a function"],
     ["shift of a struct", "struct s { int a; } v; int main(void) { v >>= 1; }", "invalid operands"],
+    ["tag of another kind", "struct s { int a; }; enum s { a };", "the tag has been declared differently"],
+    ["enumeration of another type", "enum e { a }; enum e : long;", "the tag has been declared differently"],
+    ["enumerator out of range", "enum : unsigned char { a = 256 };", "does not fit the type of the enumeration"],
+    ["global register variable", 'register long sp asm("sp");', "unsupported: global register variable"],
+    ["fence and more", 'void f(void) { asm("dmb ish; nop"); }', "unsupported: asm"],
+    ["cpuid to memory", 'void f(int x) { asm("cpuid" : "=m"(x)); }', "unsupported: asm"],
     ["huge designator", "int a[] = { [200000000] = 1 };", "object is too large"],
     ["huge local", "int main(void) { char a[1l << 40]; }", "local variables are too large"],
     ["no main", add, "has no main()"],
@@ -456,6 +463,17 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(exitCode).toBe(3);
   });
 
+  test("C_INCLUDE_PATH comes ahead of the system's headers", async () => {
+    using dir = tempDir("c-include-path", {
+      "main.c": `#include <errno.h>\nint main(void) { return OWN; }`,
+      "headers/errno.h": "#define OWN 7",
+    });
+    expect(await spawn([bunExe(), "main.c"], String(dir), { C_INCLUDE_PATH: "nowhere::headers" })).toMatchObject({
+      stderr: "",
+      exitCode: 7,
+    });
+  });
+
   test("a signal ends the program as it ends any other", async () => {
     const { stderr, signalCode } = await run(
       {
@@ -473,10 +491,17 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     const files = {
       "main.c": "int main(void) { return 0; }",
       "main.js": "",
-      "preload.js": `process.on("exit", () => console.log(require("fs").readFileSync("/proc/self/status", "utf8").match(/Sig(Ign|Cgt).*/g)));`,
+      "handlers.c": `
+        #include <signal.h>
+        int kind(int number) { struct sigaction a; sigaction(number, 0, &a); return a.sa_handler == SIG_DFL ? 0 : a.sa_handler == SIG_IGN ? 1 : 2; }
+      `,
+      "preload.js": `
+        const { kind } = require("./handlers.c");
+        process.on("exit", () => console.log(Array.from({ length: 31 }, (_, i) => kind(i + 1)).join("")));
+      `,
     };
     const [c, js] = await Promise.all(["main.c", "main.js"].map(main => run(files, "--preload=./preload.js", main)));
-    expect(c.stdout).toContain("SigIgn");
+    expect(c.stdout).toMatch(/^[012]*1[012]*$/);
     expect(c).toEqual(js);
   });
 
@@ -544,7 +569,8 @@ describe.skipIf(!isSupported).concurrent("programs", () => {
   afterAll(() => bundles[Symbol.dispose]());
 
   async function check(name: string, entry: string) {
-    const expected = await Bun.file(join(fixtures, name.replace(/\.c$/, ".out"))).text();
+    const variant = name === "long-double.c" ? "." + (!isArm64 ? 64 : isMacOS ? 53 : 113) : "";
+    const expected = await Bun.file(join(fixtures, name.replace(/\.c$/, variant + ".out"))).text();
     const { stdout, stderr, exitCode } = await spawn([bunExe(), entry], fixtures);
     expect(stderr).toBe("");
     expect(stdout).toBe(normalizeBunSnapshot(expected));
@@ -571,6 +597,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     "bare.js": `import "./start.c";`,
     "add.txt": add,
     "attribute.js": `import { add } from "./add.txt" with { type: "c" }; console.log(add(1, 2));`,
+    "lacks.c": `#include <nothing.h>`,
     "broken.js": `import "./broken.c";`,
     "broken.c": `int f(void) {\n  return missing;\n}`,
   };
@@ -597,6 +624,26 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       stdout: "2 arg",
       stderr: "",
       exitCode: 5,
+    });
+  });
+
+  test("--compile for another processor", async () => {
+    using dir = tempDir("cross-c", {
+      "add.c": `#include <stdint.h>\nvoid missing_here(void);\nint32_t add(int32_t a, int32_t b) { return a + b; }\nvoid call(void) { missing_here(); }`,
+      "index.js": `
+        const image = Buffer.from(await Bun.embeddedFiles[0].arrayBuffer());
+        console.log(image.subarray(16, 16 + image.readUInt32LE(12)).toString());
+        console.log(image.includes(Buffer.from("${isArm64 ? "8d0437c3" : "0000010bc0035fd6"}", "hex")));
+        try { require("./add.c"); } catch (error) { console.log(error.message); }
+      `,
+    });
+    const args = ["--target=bun-" + otherProcessor, "--compile-executable-path=" + bunExe(), "--outfile=out"];
+    expect(await spawn([bunExe(), "build", "--compile", ...args, "index.js"], String(dir))).toMatchObject({
+      exitCode: 0,
+    });
+    expect(await spawn(["./out"], String(dir))).toMatchObject({
+      stdout: `${otherProcessor}\ntrue\nthe compiled C code is damaged, or for another platform or version of Bun`,
+      exitCode: 0,
     });
   });
 
@@ -662,7 +709,8 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
   test.each([
     [["--target=browser", "index.js"], 'To import a C file, set target to "bun"'],
     [["--target=node", "index.js"], 'To import a C file, set target to "bun"'],
-    [["--compile", "--target=bun-darwin-arm64", "index.js"], "C cannot be compiled for another platform yet"],
+    [["--compile", "--target=bun-windows-x64", "index.js"], "C cannot be compiled for this target yet"],
+    [["--compile", "--target=bun-" + otherProcessor, "lacks.c"], `could not find "nothing.h" for ${otherProcessor}`],
     [["--target=bun", "broken.js"], "broken.c:2:"],
   ])("%j fails", async (args, message) => {
     const { stderr, exitCode } = await run(files, "build", ...args);

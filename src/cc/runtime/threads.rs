@@ -1,21 +1,21 @@
 //! What C code has for each thread, and the count of the threads that it has started.
-use crate::os::Undisturbed;
-use core::cell::Cell;
+use crate::os::{Undisturbed, is_main_thread};
 use core::ffi::{CStr, c_int, c_void};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error};
+use std::thread::Thread;
 
 const MOST_VARIABLES: usize = 1 << 16;
-const TABLE: Layout = Layout::new::<[usize; MOST_VARIABLES]>();
+#[repr(align(16))]
+struct Copies([*mut u8; MOST_VARIABLES]);
 /// `PTHREAD_DESTRUCTOR_ITERATIONS`
 const ROUNDS_OF_DESTRUCTORS: usize = 4;
-const IS_COUNTED: usize = 1 << 8;
+const ROUND: usize = 7;
+const IS_COUNTED: usize = 8;
 
 static NEXT_VARIABLE: AtomicUsize = AtomicUsize::new(1);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
-
-// Without a destructor, for those run ahead of the handlers of `atexit` and `pthread_key_create`.
-thread_local! { static COPIES: Cell<*mut *mut u8> = const { Cell::new(core::ptr::null_mut()) }; }
+static WAITS_FOR_THE_LAST: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Of a copy that is aligned as the initial value is. The layout is kept right ahead of the copy, in room as large as the alignment.
 fn layout_for(initial: *const u8, size: usize) -> Layout {
@@ -23,28 +23,27 @@ fn layout_for(initial: *const u8, size: usize) -> Layout {
     Layout::from_size_align(alignment + size, alignment).expect("sizes have 32 bits")
 }
 
-fn futex(operation: c_int, value: u32) {
-    // SAFETY: the address of a static, and no timeout.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            RUNNING.as_ptr(),
-            operation | libc::FUTEX_PRIVATE_FLAG,
-            value,
-            0usize,
-        )
-    };
+/// The address of the copies, `IS_COUNTED`, and the round of destructors that comes next.
+/// What `thread_local!` makes may be gone ahead of the handlers of `atexit` and `pthread_key_create`.
+fn state() -> usize {
+    // SAFETY: the key exists.
+    unsafe { libc::pthread_getspecific(key()) as usize }
 }
 
-/// Its value is the round of destructors that comes next, and `IS_COUNTED`.
+fn set_state(state: usize) {
+    // SAFETY: as above.
+    unsafe { libc::pthread_setspecific(key(), state as *const c_void) };
+}
+
+fn copies_in(state: usize) -> *mut Copies {
+    (state & !(IS_COUNTED | ROUND)) as *mut Copies
+}
+
 fn key() -> libc::pthread_key_t {
     extern "C" fn after_fork_in_child() {
         RUNNING.store(0, SeqCst);
-        // SAFETY: the key exists.
-        unsafe {
-            let state = libc::pthread_getspecific(key()) as usize;
-            libc::pthread_setspecific(key(), (state & !IS_COUNTED) as *const c_void);
-        }
+        WAITS_FOR_THE_LAST.store(core::ptr::null_mut(), SeqCst);
+        set_state(state() & !IS_COUNTED);
     }
     static KEY: std::sync::OnceLock<libc::pthread_key_t> = std::sync::OnceLock::new();
     *KEY.get_or_init(|| {
@@ -60,28 +59,27 @@ fn key() -> libc::pthread_key_t {
 
 unsafe extern "C" fn at_end_of_thread(state: *mut c_void) {
     let state = state as usize;
-    if state & !IS_COUNTED < ROUNDS_OF_DESTRUCTORS {
-        // SAFETY: the key exists.
-        unsafe { libc::pthread_setspecific(key(), (state + 1) as *const c_void) };
-        return;
+    if state & ROUND < ROUNDS_OF_DESTRUCTORS {
+        return set_state(state + 1);
     }
-    let copies = COPIES.replace(core::ptr::null_mut());
+    let copies = copies_in(state);
     if !copies.is_null() {
         // SAFETY: `first_access` has made the table and what it points to.
         unsafe {
             for index in 1..NEXT_VARIABLE.load(SeqCst).min(MOST_VARIABLES) {
-                let copy = *copies.add(index);
+                let copy = (*copies).0[index];
                 if !copy.is_null() {
                     let kept = copy.sub(size_of::<Layout>());
                     let layout = kept.cast::<Layout>().read_unaligned();
                     dealloc(copy.sub(layout.align()), layout);
                 }
             }
-            dealloc(copies.cast(), TABLE);
+            dealloc(copies.cast(), Layout::new::<Copies>());
         }
     }
     if state & IS_COUNTED != 0 && RUNNING.fetch_sub(1, SeqCst) == 1 {
-        futex(libc::FUTEX_WAKE, 1);
+        // SAFETY: null, or leaked by `pthread_exit`.
+        unsafe { WAITS_FOR_THE_LAST.load(SeqCst).as_ref() }.map(Thread::unpark);
     }
 }
 
@@ -95,17 +93,14 @@ unsafe fn first_access(initial: *const u8, number: &AtomicUsize, size: usize) ->
     assert!(index < MOST_VARIABLES, "too many thread-local variables");
     // SAFETY: the table has room for `index`, and `initial` has `size` bytes.
     unsafe {
-        if COPIES.get().is_null() {
-            let table = alloc_zeroed(TABLE);
+        if copies_in(state()).is_null() {
+            let table = alloc_zeroed(Layout::new::<Copies>());
             if table.is_null() {
-                handle_alloc_error(TABLE);
+                handle_alloc_error(Layout::new::<Copies>());
             }
-            COPIES.set(table.cast());
-            if libc::pthread_getspecific(key()).is_null() {
-                libc::pthread_setspecific(key(), core::ptr::without_provenance(1));
-            }
+            set_state(table as usize | state().max(1));
         }
-        let place = COPIES.get().add(index);
+        let place = &mut (*copies_in(state())).0[index];
         if (*place).is_null() {
             let layout = layout_for(initial, size);
             let start = alloc(layout);
@@ -127,11 +122,11 @@ pub(crate) unsafe extern "C" fn thread_local(
     number: &AtomicUsize,
     size: usize,
 ) -> *mut u8 {
-    let copies = COPIES.get();
-    // SAFETY: a number lies in the table, where nothing has the number zero.
+    let copies = copies_in(state());
+    // SAFETY: made by `first_access`. Nothing has the number zero.
     unsafe {
         if !copies.is_null() {
-            let copy = *copies.add(number.load(SeqCst));
+            let copy = (*copies).0[number.load(SeqCst)];
             if !copy.is_null() {
                 return copy;
             }
@@ -146,7 +141,7 @@ unsafe extern "C" fn run(start: *mut c_void) -> usize {
     // SAFETY: made by `count`.
     unsafe {
         let (start, argument) = *Box::from_raw(start.cast::<(Start, *mut c_void)>());
-        libc::pthread_setspecific(key(), (IS_COUNTED | 1) as *const c_void);
+        set_state(IS_COUNTED | 1);
         start(argument)
     }
 }
@@ -195,17 +190,16 @@ unsafe extern "C" fn thrd_create(thread: usize, start: Start, argument: *mut c_v
 unsafe extern "C" fn pthread_exit(result: usize) -> ! {
     // SAFETY: as above.
     unsafe {
-        if libc::syscall(libc::SYS_gettid) != libc::getpid().into() {
+        if !is_main_thread() {
             core::mem::transmute::<usize, unsafe extern "C" fn(usize) -> !>(
                 PTHREAD_EXIT.load(SeqCst),
             )(result);
         }
-        loop {
-            match RUNNING.load(SeqCst) {
-                0 => libc::exit(0),
-                running => futex(libc::FUTEX_WAIT, running),
-            }
+        WAITS_FOR_THE_LAST.store(Box::leak(Box::new(std::thread::current())), SeqCst);
+        while RUNNING.load(SeqCst) != 0 {
+            std::thread::park();
         }
+        libc::exit(0)
     }
 }
 

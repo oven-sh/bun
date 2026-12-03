@@ -7,7 +7,7 @@
 NOINLINE static void bump(int *p) { ++*p; }
 struct state { int a; double b; unsigned short c; long d; };
 
-NOINLINE static long registers(char c, short s, int i, long l, float f, double d) {
+NOINLINE static long registers(signed char c, short s, int i, long l, float f, double d) {
   for (int n = 0; n < TURNS; n++) { c += 3; s ^= n; i += c; l += i; f = f / 2 + 1; d += f; }
   return c + s + i + l + f + d;
 }
@@ -16,7 +16,7 @@ NOINLINE static long pointed_to(void) { int x = 0, *p = &x, a[4] = { 1, 2, 3, 4 
 NOINLINE static struct state pieces(struct state s) { struct state t = s; for (int n = 0; n < TURNS; n++) { t.a += n & 7; t.b += 0.5; t.c++; s.d += t.c; } t.d = s.d; return t; }
 NOINLINE static long nested(int n) { long s = 0; for (int i = 0; i < 3; i++) { int outer = i * n; for (int j = 0; j < TURNS; j++) { if (j == outer) continue; s += j ^ outer; } s *= 3; } return s; }
 NOINLINE static long allocated(int n) { int *first = alloca(n * sizeof *first); first[n - 1] = 5; long s = 0; for (int i = 0; i < TURNS; i++) { s += first[n - 1]; if (i % 100000 == 0) { int *more = alloca(64); more[3] = i; s += more[3]; } } return s; }
-NOINLINE static long variable_length(int n) { long s = 0; for (int i = 0; i < TURNS; i++) { char a[n + 1 + (i & 7)]; a[n] = i; s += a[n] + sizeof a; } return s; }
+NOINLINE static long variable_length(int n) { long s = 0; for (int i = 0; i < TURNS; i++) { signed char a[n + 1 + (i & 7)]; a[n] = i; s += a[n] + sizeof a; } return s; }
 NOINLINE static long restarts(int n, ...) { long s = 0; for (int i = 0; i < TURNS / 4; i++) { va_list ap; va_start(ap, n); for (int j = 0; j < n; j++) s += va_arg(ap, int); s += va_arg(ap, double); va_end(ap); } return s; }
 NOINLINE static long on_stack(long a, long b, long c, long d, long e, long f, long g, struct state h) { for (int i = 0; i < TURNS; i++) { g += a; h.d += g; bump(&h.a); } return b + c + d + e + f + g + h.d + h.a; }
 NOINLINE static long in_expression(int k) { return k * 3 + ({ long s = k; for (int i = 0; i < TURNS; i++) s += i % 5; s; }) + k; }

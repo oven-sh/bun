@@ -582,9 +582,17 @@ impl Tu {
                 match d.op {
                     ADD..=UMULHI => self.bin(d.op, d.ty, a, b),
                     CMP if d.x & C_NEG == 0 => self.cmp(d.x, a, b),
+                    CMP => {
+                        let opposite = self.cmp(d.x ^ C_NEG, a, b);
+                        self.negate(opposite)
+                    }
                     ir::COMMA => self.comma(a, b),
                     COPY => self.copy(a, b, d.c as i64),
-                    STORE => self.store(d.x, a, b, d.fl & F_VOL != 0),
+                    STORE => {
+                        let s = self.store(d.x, a, b, d.fl & F_VOL != 0);
+                        self.ir.nodes[s].c = d.c;
+                        s
+                    }
                     _ => self.mk2(
                         d.op,
                         d.ty,
@@ -599,7 +607,9 @@ impl Tu {
             _ => {
                 let a = self.clone_node(c, d.a);
                 match d.op {
+                    LOAD if d.c == ORDERED => self.load_atomic(d.x, a),
                     LOAD => self.load(d.x, a, d.fl & F_VOL != 0),
+                    I2F..=F2F => self.convert(d.op, d.ty, a),
                     EXT => self.ext(d.x, a),
                     SEXT | ZEXT => self.widen(a, d.op == ZEXT),
                     TRUNC => self.trunc(a),

@@ -1,7 +1,7 @@
 //! The compiler has a stack of its own, because compiled code may run on a small one.
 use crate::backend;
+use crate::cpu::{DefaultRounding, call_on_stack};
 use crate::os::{Region, Undisturbed};
-use crate::support::{DefaultRounding, call_on_stack};
 use bun_cc::Diagnostic;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -12,6 +12,8 @@ use core::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const BYTES: usize = 64 << 20;
+/// The largest size of pages.
+const BYTES_OF_GUARD: usize = 64 << 10;
 /// What the deepest parse leaves to the passes that walk its trees.
 const BYTES_KEPT_FREE: usize = 48 << 20;
 
@@ -46,7 +48,7 @@ extern "C" fn after_fork_in_child() {
 }
 
 fn new_stack() -> Option<Region> {
-    let stack = Region::new(BYTES).filter(|stack| stack.forbid_access(0..4096))?;
+    let stack = Region::new(BYTES).filter(|stack| stack.forbid_access(0..BYTES_OF_GUARD))?;
     backend::start_in_this_process();
     // SAFETY: functions without parameters.
     unsafe {

@@ -1,6 +1,6 @@
+use crate::abi::{ABI_X87, parts};
 use crate::inline::each_child;
 use crate::ir::*;
-use crate::types::ABI_X87;
 use crate::*;
 
 /// What is known of a variable whose address is taken.
@@ -12,6 +12,7 @@ pub(crate) struct Cut {
     floats: u128, // by the first byte
     ints: u128,
     signed: u128,
+    halves: u128, // a register brings four bytes from here on
     bad: bool,
     copied: bool,
     first: u32,
@@ -57,6 +58,10 @@ impl Tu {
             cut.bad |= mt == F80;
         }
     }
+    fn touch_by_register(&mut self, c: u32, off: u32, mt: u8) {
+        self.touch(c, off, MT_SIZE[mt as usize] as u32, mt);
+        self.cuts[c].halves |= ((mt == F32) as u128) << off;
+    }
     fn survey_cuts(&mut self, n: u32) {
         let d = *self.nd(n);
         let mut skip = [0; 2];
@@ -96,17 +101,8 @@ impl Tu {
                     self.ir.extra[d.b + 3] as u8,
                 );
                 if c != 0 {
-                    self.cuts[c - 1].bad |= abi == ABI_X87;
-                    for i in 0..2 {
-                        if abi >> (i * 2) & 3 != 0 {
-                            self.touch(
-                                c - 1,
-                                i * 8,
-                                8,
-                                if abi >> (i * 2) & 3 == 1 { I64 } else { F64 },
-                            );
-                        }
-                    }
+                    self.cuts[c - 1].bad |= abi == ABI_X87 || parts(abi).count() > 2;
+                    parts(abi).for_each(|(off, mt)| self.touch_by_register(c - 1, off, mt));
                 }
             }
             _ => {}
@@ -141,7 +137,10 @@ impl Tu {
                 end = at + (1 << (end - at).ilog2().min((at | 8).trailing_zeros()));
             }
             let size = end - at;
-            if cut.inner >> cell_end & 1 != 0 || !size.is_power_of_two() {
+            if cut.inner >> cell_end & 1 != 0
+                || !size.is_power_of_two()
+                || (mixed && cut.halves & bits(at & !7, cell_end) != 0)
+            {
                 self.cuts[c].bad = true;
                 break;
             }
@@ -244,7 +243,12 @@ impl Tu {
                 let n = self.raw_bits(n);
                 return self.from_bits(n, mt);
             }
-            let n = self.wide_bits(n, v.size);
+            let mut n = self.wide_bits(n, v.size);
+            if v.size < 8 && p.off + v.size < off + size {
+                // The register of a piece that has never been set holds anything.
+                let mask = self.iconst(I64, (1 << (v.size * 8)) - 1);
+                n = self.bin(AND, I64, n, mask);
+            }
             let s = self.iconst(I32, off.abs_diff(p.off) as i64 * 8);
             let n = self.bin(if p.off < off { ir::SHR } else { ir::SHL }, I64, n, s);
             sum = if sum == 0 {
@@ -403,7 +407,9 @@ impl Tu {
             CALL if d.x & (CALL_MULTI | CALL_PAIR) == CALL_MULTI => {
                 let c = self.ir.vars[self.ir.extra[d.b + 2]].addrs;
                 if c != 0 {
-                    let (lo, hi) = (self.piece_at(c - 1, 0), self.piece_at(c - 1, 8));
+                    let second = parts(self.ir.extra[d.b + 3] as u8).nth(1);
+                    let lo = self.piece_at(c - 1, 0);
+                    let hi = self.piece_at(c - 1, second.map_or(8, |part| part.0));
                     self.ir.extra[d.b + 2] = lo;
                     self.ir.extra[d.b + 3] |= hi << 8;
                     self.ir.nodes[n].x |= CALL_PAIR;
@@ -457,6 +463,7 @@ impl Tu {
                     floats: 0,
                     ints: 0,
                     signed: 0,
+                    halves: 0,
                     bad: false,
                     copied: false,
                     first: 0,
@@ -474,7 +481,7 @@ impl Tu {
                 if p[1] >= A_STACK {
                     self.cuts[c - 1].bad = true
                 } else {
-                    self.touch(c - 1, p[2], 8, p[3] as u8)
+                    self.touch_by_register(c - 1, p[2], p[3] as u8)
                 }
             }
         }

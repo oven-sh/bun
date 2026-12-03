@@ -65,8 +65,17 @@ impl Tu {
             return Ok(pair(e.n, e.aux, to));
         }
         if self.is_float(e.ty) {
-            let x = self.conv(e, T_LDOUBLE)?;
-            return Ok(self.wide_call("__bun_cc_long_double_to_int128", &[x], to));
+            if self.t(e.ty).mt != F80 {
+                let x = self.conv(e, T_DOUBLE)?;
+                return Ok(self.wide_call("__bun_cc_double_to_int128", &[x], to));
+            }
+            let v = self.temp_agg(T_U128);
+            let a = self.laddr(v, 0);
+            let s = self.store(F80, a, e.n, false);
+            self.eval(s);
+            let bits = self.load_wide(memx(a, T_U128));
+            let halves = [bits.n, bits.aux];
+            return Ok(self.wide_call("__bun_cc_long_double_to_int128", &halves, to));
         }
         let lo = self.conv(e, T_LONG)?;
         let lo = self.stash(lo);
@@ -85,12 +94,20 @@ impl Tu {
         self.load_wide(memx(a, ty))
     }
     pub(crate) extern "C" fn wide_to_float(&mut self, e: Ex, to: Ty) -> Res<u32> {
-        let u = self.iconst(I32, self.is_unsigned(e.ty) as i64);
+        let is_unsigned = self.is_unsigned(e.ty);
+        if self.t(to).mt == F80 {
+            // All is exact but the sum.
+            let high = rvx(e.aux, if is_unsigned { T_ULONG } else { T_LONG });
+            let (low, high) = (self.conv(rvx(e.n, T_ULONG), to)?, self.conv(high, to)?);
+            let weight = self.fconst(F80, 18446744073709551616.0);
+            let high = self.bin(MUL, F80, high, weight);
+            return Ok(self.bin(ADD, F80, high, low));
+        }
+        let u = self.iconst(I32, is_unsigned as i64);
         if self.kind(to) == KFLOAT {
             return Ok(self.call_runtime("__bun_cc_int128_to_float", F32, &[e.n, e.aux, u]));
         }
-        let d = self.call_runtime("__bun_cc_int128_to_double", F64, &[e.n, e.aux, u]);
-        self.conv(rvx(d, T_DOUBLE), to)
+        Ok(self.call_runtime("__bun_cc_int128_to_double", F64, &[e.n, e.aux, u]))
     }
     pub(crate) extern "C" fn wide_shift(&mut self, k: u8, l: Ex, s: u32) -> Ex {
         let op = if k == lex::SHL {
@@ -180,16 +197,15 @@ impl Tu {
                     };
                     let (a, b) = (v(l), v(r));
                     let q = match (k == SLASH, u) {
-                        (true, true) => (a as u128 / b as u128) as i128,
-                        (true, false) => a / b,
-                        (false, true) => (a as u128 % b as u128) as i128,
-                        _ => a % b,
+                        (true, true) => (a as u128).checked_div(b as u128).map(|q| q as i128),
+                        (true, false) => a.checked_div(b),
+                        (false, true) => (a as u128).checked_rem(b as u128).map(|q| q as i128),
+                        _ => a.checked_rem(b),
                     };
-                    return Ok(pair(
-                        self.iconst(I64, q as i64),
-                        self.iconst(I64, (q >> 64) as i64),
-                        ty,
-                    ));
+                    if let Some(q) = q {
+                        let (lo, hi) = (q as i64, (q >> 64) as i64);
+                        return Ok(pair(self.iconst(I64, lo), self.iconst(I64, hi), ty));
+                    }
                 }
                 let o = self.iconst(I32, (k == PERCENT) as i64 * 2 + u as i64);
                 return Ok(self.wide_call("__bun_cc_divide128", &[l.n, l.aux, r.n, r.aux, o], ty));

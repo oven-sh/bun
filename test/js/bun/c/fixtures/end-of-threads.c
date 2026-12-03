@@ -1,4 +1,5 @@
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
@@ -23,7 +24,11 @@ int main(void) {
   pthread_join(thread, &result);
   printf("%ld %ld\n", (long)result, hot(0));
 
-  long child = syscall(SYS_fork);
+#ifdef SYS_clone
+  long child = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+#else
+  long child = fork();
+#endif
   if (!child) _exit(hot_in_child(0) % 251);
   waitpid(child, &status, 0);
   printf("%d\n", WEXITSTATUS(status));

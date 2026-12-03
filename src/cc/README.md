@@ -1,6 +1,6 @@
 # The C compiler
 
-`import { f } from "./file.c"`, `bun file.c` and `bun build --compile` use it. It is C17 with the GNU extensions that real code and the system's headers need. So far it runs on, and compiles for, Linux x64.
+`import { f } from "./file.c"`, `bun file.c` and `bun build --compile` use it. It is C17 with the GNU extensions that real code and the system's headers need. So far it runs on, and compiles for, Linux and macOS, on x64 and ARM64.
 
 ## Crates
 
@@ -13,13 +13,14 @@
 ## How a file becomes code
 
 ```
-text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of one function ─┬─ x64.rs ── baseline code
+text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of one function ─┬─ x64.rs, arm64.rs ── baseline code
                                                                                    └─ runtime/backend.rs ── optimized code
 ```
 
 - **Tokens come in batches.** A Highway kernel (`highway_c.cpp`) finds where the tokens of 64 bytes start and end. One table has the identifiers, keywords, punctuators and small numbers.
 - **One pass, no syntax tree.** The parser checks types and writes the IR (`ir.rs`): a list of statements, whose expressions are trees, and variables that know their scope and how often they are used. The IR of a function is dropped once its code is written.
-- **The baseline** (`x64.rs`) gives the most used variables registers, scope by scope, and selects instructions over the trees.
+- **The baseline** (`x64.rs`, `arm64.rs`) selects instructions over the trees. `frame.rs` gives the most used variables registers, scope by scope.
+- **The platform is a value** (`target.rs`), so an image can be made for any of them. `abi.rs` has the calling conventions: the IR names the register or the place on the stack of each argument, and the code generators follow it. The headers of the C library have to be installed, see `Target::directories_of_headers`, or be named in `C_INCLUDE_PATH`.
 - **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`.
 - **A body can be read at any time.** `Body` (`stmt.rs`) remembers where a function starts and which macros and declarations are visible there. That is what these three are made of:
   - _Compiling at the first call._ Above `Tuning::most_bytes_compiled_at_once`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
@@ -33,12 +34,13 @@ One thread at a time is in the compiler, on a stack that the runtime gives it. W
 
 ## What stays in the baseline
 
-Functions that call `setjmp`, compute with `long double`, are very large, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
+Functions that call `setjmp`, compute with a `long double` that is wider than `double`, are very large, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
 
 ## What is missing
 
 - `_Complex`, vector types and intrinsics, inline assembly beyond a few idioms, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
-- ARM64, macOS, Windows, and compiling for another platform than the one that runs the compiler.
+- `_Float16` but for declarations, blocks and frameworks on macOS, and atomic structures, which are read and written like any other.
+- Windows, FreeBSD and Android.
 - More than one file, defines and libraries. `Options` has the first two, and only `bun-cc` sets them.
 - Optimized code in images, optimizing in the background, unwind and debug information.
 - `cc()` of `bun:ffi` still uses TinyCC.
@@ -48,6 +50,7 @@ Functions that call `setjmp`, compute with `long double`, are very large, pass a
 - The back end reads the IR in place and trusts it. A mistake in `bun_cc` cannot damage memory there, but it can in the back end, as it can in the code that comes out.
 - An index that is out of bounds is a panic, which ends the process.
 - A signal handler that is compiled or optimized while it runs has the compiler allocate memory, which the code that was interrupted may be doing too.
+- On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program reserves about 3 GB of address space, which fails where overcommit is off, and its code is writable.
 
 ## Testing
@@ -58,4 +61,4 @@ Functions that call `setjmp`, compute with `long double`, are very large, pass a
 cargo run --release -p bun_cc_standalone -- --time file.c -- argv0 arguments
 ```
 
-It has the optimizing back end only if `bun_cc_standalone::main` is given one by a program that links JavaScriptCore.
+`--target=linux-arm64 -o image` compiles for another platform, where `bun-cc --image image` runs the result. It has the optimizing back end only if `bun_cc_standalone::main` is given one by a program that links JavaScriptCore.

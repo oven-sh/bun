@@ -1,7 +1,7 @@
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native;
 
 fn main() {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     bun_cc_standalone::main(None);
 }

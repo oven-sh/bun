@@ -1,12 +1,13 @@
-use crate::ir::Ir;
+use crate::ir::{F64, FnIr, I8, Ir};
 use crate::lex::{BOL, EOF, Text, tidy};
-use crate::link::{AREAS, CODE, Link, STUBS};
+use crate::link::{AREAS, CODE, Link};
 use crate::pp::{File, OWN_HEADERS};
+use crate::target::{Arch, Target};
 use crate::tier::{Backend, Interrupted};
 use crate::types::*;
 use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
 use crate::util::{UVec, lossy};
-use crate::{inline, stmt, tier, x64};
+use crate::{arm64, inline, stmt, tier, x64};
 use std::sync::Arc;
 
 /// Where the text of a file is appended.
@@ -71,7 +72,7 @@ pub struct Machine {
     pub first_call: u64,
     /// The address of code that calls `Compiler::counter_ran_out`.
     pub counter_ran_out: u64,
-    /// Both find it in r11.
+    /// What both are given.
     pub context: u64,
 }
 
@@ -147,6 +148,7 @@ impl Tuning {
 #[derive(Default)]
 pub struct Options {
     pub mode: Mode,
+    pub target: Target,
     pub tuning: Tuning,
     pub include_dirs: Vec<Vec<u8>>,
     /// Searched after the compiler's own headers.
@@ -249,7 +251,7 @@ pub(crate) struct Global {
     pub(crate) statics: UVec<[u32; 3]>,
     /// The symbol, the translation unit, the type.
     pub(crate) exported: UVec<[u32; 3]>,
-    pub(crate) generator: x64::Generator,
+    pub(crate) generators: Generators,
     pub(crate) tier: tier::State,
     pub(crate) statistics: Statistics,
     pub(crate) error: Diagnostic,
@@ -268,15 +270,27 @@ impl From<String> for Diagnostic {
     }
 }
 
-impl Link {
-    /// `movabs r11, context; jmp [rip]`
-    fn way_into_compiler(&mut self, context: u64, to: u64) -> u32 {
-        let at = self.bump(STUBS, 24, 16);
-        self.write(at, &[0x49, 0xbb]);
-        self.write(at + 2, &context.to_le_bytes());
-        self.write(at + 10, &[0xff, 0x25, 0, 0, 0, 0]);
-        self.write(at + 16, &to.to_le_bytes());
-        at
+#[derive(Default)]
+pub(crate) struct Generators {
+    x64: x64::Generator,
+    arm64: arm64::Generator,
+}
+
+impl Global {
+    pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr) {
+        let (link, tuning) = (&mut self.link, &self.options.tuning);
+        match self.options.target.arch {
+            Arch::X64 => self.generators.x64.generate(ir, f, link, tuning),
+            Arch::Arm64 => self.generators.arm64.generate(ir, f, link, tuning),
+        }
+        link.note_code_of(f.func);
+    }
+    /// Where a label of the function that has just been compiled lies. Zero stands for its end.
+    pub(crate) fn place_of(&self, ir: &Ir, l: u32) -> u32 {
+        match self.options.target.arch {
+            Arch::X64 => self.generators.x64.place_of(ir, l),
+            Arch::Arm64 => self.generators.arm64.place_of(ir, l),
+        }
     }
 }
 
@@ -286,8 +300,8 @@ impl Tu {
         match t.kind {
             KVOID => ValueType::Void,
             KBOOL => ValueType::Bool,
-            KCHAR | KSCHAR => ValueType::I8,
-            KUCHAR => ValueType::U8,
+            KCHAR..=KUCHAR if t.mt == I8 => ValueType::I8,
+            KCHAR..=KUCHAR => ValueType::U8,
             KSHORT => ValueType::I16,
             KUSHORT => ValueType::U16,
             KINT => ValueType::I32,
@@ -295,7 +309,7 @@ impl Tu {
             KLONG | KLLONG => ValueType::I64,
             KULONG | KULLONG => ValueType::U64,
             KFLOAT => ValueType::F32,
-            KDOUBLE => ValueType::F64,
+            KDOUBLE | KLDOUBLE if t.mt == F64 => ValueType::F64,
             KPTR if self.kind(t.base) == KCHAR && t.base & Q_CONST != 0 => ValueType::String,
             KPTR => ValueType::Pointer,
             _ => ValueType::Other,
@@ -357,11 +371,11 @@ impl Compiler {
             ways = Some((it.context, it.first_call, it.counter_ran_out));
         }
         let mut g = Global {
+            link: Link::new(host, options.target, memory),
             options,
             backend,
             stack_limit,
             text: Text::new(),
-            link: Link::new(host, memory),
             bodies: UVec::with_first(1, stmt::Body::NONE),
             statics: UVec::with_first(64, [0; 3]),
             ..Global::default()
@@ -376,9 +390,8 @@ impl Compiler {
         } else {
             b"#define __GNUC_STDC_INLINE__ 1\n"
         };
-        g.prelude = g
-            .text
-            .add(&[b"\n", include_bytes!("predefined.h"), inline, &o.prelude]);
+        let ([arch, system], rest) = (o.target.macros(), include_bytes!("predefined.h"));
+        g.prelude = g.text.add(&[b"\n", arch, system, rest, inline, &o.prelude]);
         g.first_system_dir = o.include_dirs.len() as i32;
         let own = [OWN_HEADERS.to_vec()];
         for dir in o
@@ -390,7 +403,9 @@ impl Compiler {
             g.include_dirs
                 .push([&dir[..], if dir.ends_with(b"/") { &b""[..] } else { b"/" }].concat());
         }
-        g.generator.place_constants(&mut g.link);
+        if o.target.arch == Arch::X64 {
+            g.generators.x64.place_constants(&mut g.link);
+        }
 
         let mut files = Vec::with_capacity(sources.len());
         for &source in sources {
@@ -453,7 +468,7 @@ impl Compiler {
     /// Returns the address of the code that runs the rest of the call, or zero.
     pub fn counter_ran_out(
         &mut self,
-        at: &mut Interrupted,
+        at: Interrupted<'_>,
         stack_limit: usize,
     ) -> Result<u64, Diagnostic> {
         self.tu.g.stack_limit = stack_limit;

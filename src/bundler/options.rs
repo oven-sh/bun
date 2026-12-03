@@ -1475,8 +1475,8 @@ pub struct BundleOptions<'a> {
     pub debugger: bool,
 
     pub compile_mode: CompileMode,
-    /// `--compile` for another operating system, processor or C library than this one.
-    pub compiles_for_other_platform: bool,
+    /// The platform on which compiled C is going to run.
+    pub target_of_c: bun_options_types::compile_target::CompileTarget,
     /// `--compile`: the name of the entry point's chunk, `/$bunfs/root/<name>` in the executable.
     pub compile_entry_point_name: Box<[u8]>,
     pub metafile: bool,
@@ -1691,7 +1691,7 @@ impl<'a> BundleOptions<'a> {
             defers_requires: self.defers_requires,
             debugger: self.debugger,
             compile_mode: self.compile_mode,
-            compiles_for_other_platform: self.compiles_for_other_platform,
+            target_of_c: self.target_of_c,
             compile_entry_point_name: self.compile_entry_point_name.clone(),
             metafile: self.metafile,
             metafile_json_path: self.metafile_json_path.clone(),
@@ -1949,7 +1949,7 @@ impl<'a> BundleOptions<'a> {
             defers_requires: false,
             debugger: false,
             compile_mode: CompileMode::None,
-            compiles_for_other_platform: false,
+            target_of_c: Default::default(),
             compile_entry_point_name: Box::default(),
             metafile: false,
             metafile_json_path: Box::default(),

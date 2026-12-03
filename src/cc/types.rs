@@ -35,6 +35,8 @@ pub(crate) struct Type {
     pub(crate) n: u32,     // members or parameters
     pub(crate) nall: u32,  // with the members of anonymous members
     pub(crate) origin: u32,
+    /// Whatever the type itself asks for. No more than 16.
+    pub(crate) align_of_members: u8,
     pub(crate) len: i64,
     pub(crate) ptr: [u32; 4],
 }
@@ -48,21 +50,14 @@ pub(crate) struct Member {
     pub(crate) is_bf: bool,
     pub(crate) unit: u8, // in which a bit-field is read
 }
-// Classes of the ABI, two bits for each eightbyte.
-pub(crate) const CL_NONE: u8 = 0;
-pub(crate) const CL_INT: u8 = 1;
-pub(crate) const CL_SSE: u8 = 2;
-pub(crate) const ABI_MEM: u8 = 0x40;
-pub(crate) const ABI_X87: u8 = 0x41;
-const ABI_KNOWN: u8 = 0x80;
 
 /// A few lines of `typedef` make a type of any depth, or one with more parts than can be visited.
-struct Steps(u32);
+pub(crate) struct Steps(u32);
 impl Steps {
-    fn new() -> Steps {
+    pub(crate) fn new() -> Steps {
         Steps(20_000)
     }
-    fn take(&mut self) -> bool {
+    pub(crate) fn take(&mut self) -> bool {
         self.0 = self.0.saturating_sub(1);
         self.0 != 0
     }
@@ -95,15 +90,23 @@ impl Tu {
             n: 0,
             nall: 0,
             origin,
+            align_of_members: align.min(16) as u8,
             len: 0,
             ptr: [0; 4],
         }) << 2
     }
     pub(crate) fn init_types(&mut self) {
+        let target = self.g.options.target;
+        let (character, is_unsigned) = if target.characters_are_unsigned() {
+            (U8, 1)
+        } else {
+            (I8, 0)
+        };
+        let long_double = target.long_double().map_or(F64, |_| F80);
         for (k, mt, size, u) in [
             (KVOID, VOID, 1, 0),
             (KBOOL, U8, 1, 1),
-            (KCHAR, I8, 1, 0),
+            (KCHAR, character, 1, is_unsigned),
             (KSCHAR, I8, 1, 0),
             (KUCHAR, U8, 1, 1),
             (KSHORT, I16, 2, 0),
@@ -118,15 +121,19 @@ impl Tu {
             (KU128, AGG, 16, 1),
             (KFLOAT, F32, 4, 0),
             (KDOUBLE, F64, 8, 0),
-            (KLDOUBLE, F80, 16, 0),
+            (
+                KLDOUBLE,
+                long_double,
+                MT_SIZE[long_double as usize] as i64,
+                0,
+            ),
         ] {
             let t = self.new_type(k, mt, size, size as u32, 0);
             self.tm(t).fl = u;
         }
         self.t_voidp = self.ptr_to(T_VOID);
-        let tag = self.new_type(KSTRUCT, AGG, 24, 8, 0);
-        self.t_valist = self.new_type(KARRAY, AGG, 24, 8, tag);
-        self.tm(self.t_valist).len = 1;
+        self.t_valist = self.type_of_unnamed_arguments();
+        self.t_wchar = if is_unsigned != 0 { T_UINT } else { T_INT };
     }
     #[inline(always)]
     pub(crate) fn ptr_to(&mut self, ty: Ty) -> Ty {
@@ -267,82 +274,5 @@ impl Tu {
             }
             _ => x.fl & y.fl & TF_ENUM == 0 || x.origin == y.origin,
         }
-    }
-    fn classify_into(&self, ty: Ty, off: u32, cl: &mut [u8; 2], steps: &mut Steps) -> bool {
-        let t = self.t(ty);
-        if !steps.take() {
-            return false;
-        }
-        match t.kind {
-            KARRAY if t.size <= 0 => true,
-            KSTRUCT | KUNION => (0..t.n).all(|i| {
-                let m = self.members[t.first + i];
-                if m.is_bf {
-                    if m.name != 0 && m.bfw != 0 {
-                        let bit = (off + m.off) * 8 + m.bfo as u32;
-                        cl[(bit / 64) as usize] = CL_INT;
-                        cl[((bit + m.bfw as u32 - 1) / 64) as usize] = CL_INT;
-                    }
-                    return true;
-                }
-                self.classify_into(m.ty, off + m.off, cl, steps)
-            }),
-            KARRAY => (0..t.len as u32).all(|i| {
-                self.classify_into(t.base, off + i * self.t(t.base).size as u32, cl, steps)
-            }),
-            KLDOUBLE => false,
-            KI128 | KU128 => {
-                *cl = [CL_INT; 2];
-                true
-            }
-            k => {
-                if !off.is_multiple_of(t.size as u32) {
-                    return false;
-                }
-                let c = &mut cl[(off / 8) as usize];
-                *c = if (k == KFLOAT || k == KDOUBLE) && *c != CL_INT {
-                    CL_SSE
-                } else {
-                    CL_INT
-                };
-                true
-            }
-        }
-    }
-    fn is_lone_ldouble(&self, ty: Ty, steps: &mut Steps) -> bool {
-        let t = self.t(ty);
-        match t.kind {
-            _ if !steps.take() => false,
-            KLDOUBLE => true,
-            KSTRUCT | KUNION => {
-                t.n > 0
-                    && t.size == 16
-                    && (0..t.n).all(|i| self.is_lone_ldouble(self.members[t.first + i].ty, steps))
-            }
-            KARRAY => t.len == 1 && self.is_lone_ldouble(t.base, steps),
-            _ => false,
-        }
-    }
-    /// How a struct, a union or an __int128 is passed.
-    pub(crate) fn classify(&mut self, ty: Ty) -> u8 {
-        let t = self.t(ty);
-        if t.abi != 0 {
-            return t.abi & !ABI_KNOWN;
-        }
-        let mut cl = [CL_NONE; 2];
-        let abi = if t.size > 16 {
-            ABI_MEM
-        } else if self.classify_into(ty, 0, &mut cl, &mut Steps::new()) {
-            if t.size > 8 && cl[0] == CL_NONE {
-                cl[0] = CL_SSE;
-            }
-            cl[0] | cl[1] << 2
-        } else if self.is_lone_ldouble(ty, &mut Steps::new()) {
-            ABI_X87
-        } else {
-            ABI_MEM
-        };
-        self.tm(ty).abi = abi | ABI_KNOWN;
-        abi
     }
 }

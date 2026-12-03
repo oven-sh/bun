@@ -556,7 +556,6 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                             ty: TypeNodeId::NONE,
                             init: ExprId::NONE,
                             func,
-                            name_pos: tag.name_pos,
                             start: tag.name_pos,
                             loc,
                             ..member
@@ -696,7 +695,8 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             kind,
             flags: flags | Flags::REPARSED,
             name,
-            name_pos: pos,
+            // `clonedName`: the name of the function the `@overload` tag is on, at its own position.
+            name_pos: like.map_or(pos, |like| like.name_pos),
             type_params,
             params,
             this_param,

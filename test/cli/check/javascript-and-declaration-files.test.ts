@@ -221,6 +221,120 @@ export { other };
     },
     ["a.ts(3,14) TS2322", "c.ts(2,14) TS2322"],
   ],
+  [
+    "overloads beside another declaration of the name",
+    {},
+    {
+      "main.js": `/** @overload */
+export function twice() {}
+export function twice() {}
+/**
+ * @overload
+ * @param {string} x
+ * @returns {number}
+ */
+/** @param {any} x */
+function bound(x) { return x; }
+const bound = 1;
+export {};
+`,
+    },
+    [
+      "main.js(1,6) TS7012",
+      "main.js(2,17) TS2323",
+      "main.js(2,17) TS2393",
+      "main.js(3,17) TS2323",
+      "main.js(3,17) TS2393",
+      "main.js(10,10) TS2300",
+      "main.js(11,7) TS2300",
+    ],
+  ],
+  [
+    "an unused function with overloads",
+    { noUnusedLocals: true },
+    {
+      "main.js": `/**
+ * @overload
+ * @param {string} x
+ * @returns {number}
+ */
+/**
+ * @overload
+ * @param {number} x
+ * @returns {string}
+ */
+/** @param {any} x */
+function unused(x) { return x; }
+export class A {
+  /**
+   * @overload
+   * @param {string} x
+   * @returns {number}
+   */
+  /** @param {any} x */
+  #m(x) { return x; }
+}
+`,
+    },
+    ["main.js(12,10) TS6133", "main.js(20,3) TS6133"],
+  ],
+  [
+    "overloads that are and aren't exported",
+    {},
+    {
+      "main.js": `var both = 1;
+/**
+ * @overload
+ * @returns {number}
+ */
+export function both() { return 1; }
+`,
+    },
+    ["main.js(1,5) TS2395", "main.js(6,17) TS2395"],
+  ],
+  [
+    "overloads that a class and its implementation don't go with",
+    {},
+    {
+      "main.js": `/**
+ * @overload
+ * @param {string} x
+ * @returns {boolean}
+ */
+/**
+ * @param {number} x
+ * @returns {number}
+ */
+function f(x) { return x; }
+class f {}
+export class A {
+  /**
+   * @overload
+   * @param {string} x
+   * @returns {boolean}
+   */
+  /**
+   * @param {number} x
+   * @returns {number}
+   */
+  m(x) { return x; }
+  /** @overload */
+  n() {}
+  /** @overload */
+  /** @param {any} x */
+  constructor(x) {}
+}
+`,
+    },
+    [
+      "main.js(2,5) TS2394",
+      "main.js(10,10) TS2814",
+      "main.js(11,7) TS2813",
+      "main.js(14,7) TS2394",
+      "main.js(23,8) TS7012",
+      "main.js(25,8) TS2394",
+    ],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

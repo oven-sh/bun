@@ -344,6 +344,11 @@ impl Checker<'_, '_> {
             Decl::Member(m) if self.hir(file)[m].kind == MemberKind::Method => {
                 (self.hir(file)[m].name_pos, self.end_of_member_name(file, m))
             }
+            // The range of an `@overload` tag's signature is the tag.
+            Decl::Fn(f) if self.hir(file)[f].flags.contains(Flags::REPARSED) => {
+                let (_, start, end) = self.span_of_declaration(file, decl)?;
+                (start, end)
+            }
             _ => self.error_range_of_declaration(file, decl)?,
         };
         Some(self.error_at((file, start, end), code, args))

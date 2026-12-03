@@ -179,7 +179,7 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     await using fx = await startFixture({ tls: false });
     const raw = await RawH2.connect(fx.port, false);
     await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
-    raw.headers(1, baseHeaders("/slow?ms=300"));
+    raw.headers(1, baseHeaders("/echo", "POST"), F.END_HEADERS);
     raw.headers(3, baseHeaders("/stop"));
     const g = await raw.goaway();
     expect(g.code).toBe(0);
@@ -187,6 +187,7 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     raw.headers(5, baseHeaders("/echo", "POST"), F.END_HEADERS);
     raw.write(frame(T.DATA, 0, 5, Buffer.alloc(16384)));
     raw.write(frame(T.DATA, F.END_STREAM, 5, Buffer.alloc(16384)));
+    raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.from("slow")));
     expect((await raw.body(3)).toString()).toBe("stopping");
     expect((await raw.body(1)).toString()).toBe("slow");
     await raw.waitForClose();

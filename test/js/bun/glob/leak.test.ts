@@ -1,16 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, tempDir, withoutAsanQuarantine } from "harness";
 
-// ASAN's quarantine retains freed allocations (default 256 MB) so RSS deltas
-// run far higher under bun-asan; widen the threshold there.
-const thresholdMB = isASAN ? 400 : 100;
+const thresholdMB = isASAN ? 200 : 100;
 const timeout = 60_000;
 
 async function run(dir: string, code: string) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "--smol", "-e", code],
     cwd: dir,
-    env: bunEnv,
+    env: withoutAsanQuarantine(bunEnv),
     stdio: ["inherit", "inherit", "inherit"],
   });
   expect(await proc.exited).toBe(0);

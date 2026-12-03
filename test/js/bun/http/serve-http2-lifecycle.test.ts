@@ -4,7 +4,6 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCert } from "harness";
 import { mkfifo } from "mkfifo";
 import { closeSync, openSync, writeSync } from "node:fs";
-import http2 from "node:http2";
 import { join } from "node:path";
 import tls from "node:tls";
 import {

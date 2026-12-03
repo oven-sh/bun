@@ -736,6 +736,16 @@ pub(crate) mod command {
             return Tag::RunAsNodeCommand;
         }
 
+        // Without a POSIX shell, `bun install` runs each lifecycle script by running this
+        // executable again as `bun exec --no-env-file`. See `ScriptArgv`.
+        if argv.get(1).is_some_and(|it| it.as_bytes() == b"exec")
+            && argv
+                .get(2)
+                .is_some_and(|it| it.as_bytes() == b"--no-env-file")
+        {
+            super::dev_engines::SELF_RUN.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+
         let Some(mut first_arg_name) = iter.next() else {
             return Tag::AutoCommand;
         };

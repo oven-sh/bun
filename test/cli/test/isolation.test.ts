@@ -5826,17 +5826,23 @@ describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
     using dir = tempDir("reuse-flag-sample-all", {
       ...files,
       "bunfig.toml": `[test]\nreuse = true\n`,
+      // What native code reads of the environment for a test, here HOME, is in no record.
       "flavor.test.ts": `
         import { expect, test } from "bun:test";
-        test("flavor", () => expect(process.env.FLAVOR).toBe("a"));
+        import os from "node:os";
+        test("flavor", () => expect(os.homedir()).toBe("/flavor/a"));
       `,
     });
     const these = [...names, "./flavor.test.ts"];
     const key = { ...bunEnv, BUN_TEST_INPUT_SAMPLE_KEY: "1" };
-    await runTests(String(dir), [], these, { ...key, FLAVOR: "a" });
-    const same = await runTests(String(dir), [], these, { ...key, BUN_TEST_INPUT_REUSE: "sample=1", FLAVOR: "a" });
+    await runTests(String(dir), [], these, { ...key, HOME: "/flavor/a" });
+    const same = await runTests(String(dir), [], these, {
+      ...key,
+      BUN_TEST_INPUT_REUSE: "sample=1",
+      HOME: "/flavor/a",
+    });
     fs.writeFileSync(join(String(dir), "bunfig.toml"), `[test]\nreuse = "sample=1"\n`);
-    const differs = await runTests(String(dir), [], these, { ...key, FLAVOR: "b" });
+    const differs = await runTests(String(dir), [], these, { ...key, HOME: "/flavor/b" });
     expect({
       same: [reusedFiles(same.stderr), same.exitCode],
       differs: [reusedFiles(differs.stderr), differs.exitCode],

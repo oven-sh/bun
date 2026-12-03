@@ -472,3 +472,7 @@ controller.signal.addEventListener("abort", event => {
 controller.signal.removeEventListener("abort", event => {
   expectType(event).is<Event>();
 });
+
+expectType(Bun.escapeHTML(42n)).is<string>();
+// @ts-expect-error symbols cannot be converted to strings
+Bun.escapeHTML(Symbol.iterator);

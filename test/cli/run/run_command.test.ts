@@ -45,7 +45,8 @@ describe("bun", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.concurrent.skipIf(isWindows).each([
+  // Serial: `unprivilegedSpawnOptions` may change and restore the modes of directories above the test's own.
+  test.serial.skipIf(isWindows).each([
     ["000", "script"],
     ["044", "script"],
     ["600", "file"],

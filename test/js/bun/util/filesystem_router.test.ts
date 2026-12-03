@@ -2,7 +2,18 @@ import { FileSystemRouter } from "bun";
 import { heapStats } from "bun:jsc";
 import { expect, it } from "bun:test";
 import fs, { mkdirSync, rmSync } from "fs";
-import { bunEnv, bunExe, bunRun, isASAN, isMacOS, isWindows, normalizeBunSnapshot, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  isASAN,
+  isMacOS,
+  isRoot,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+  tmpdirSync,
+} from "harness";
 import path, { dirname } from "path";
 
 function createTree(basedir: string, paths: string[]) {
@@ -1150,7 +1161,7 @@ it("follows a link that is newer than the cached listing of its parent", async (
   );
 });
 
-it.skipIf(isWindows || process.getuid?.() === 0)("throws for a route that can't be read", () => {
+it.skipIf(isWindows || isRoot)("throws for a route that can't be read", () => {
   using dir = tempDir("fsr-unreadable", { "secret.tsx": "" });
   fs.chmodSync(`${dir}/secret.tsx`, 0);
   expect(() => new FileSystemRouter({ dir: String(dir), style: "nextjs" })).toThrow("EACCES opening route");

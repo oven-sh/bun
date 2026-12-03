@@ -1322,7 +1322,8 @@ describe("@types/bun integration test", () => {
           for (const compress of [Bun.deflateSync, Bun.gzipSync]) {
             compress(data, { windowBits: zlib.windowBits, library: zlib.library });
             compress(data, { level: zlib.level, memLevel: zlib.memLevel, strategy: zlib.strategy });
-            compress(data, { level: libdeflate.level, library: libdeflate.library });
+            // A level that both libraries take: 10 to 12 throw when \`library\` is not set.
+            compress(data, { level: zlib.level, library: libdeflate.library });
           }
         `,
       },

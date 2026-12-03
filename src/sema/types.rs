@@ -2315,6 +2315,7 @@ impl<'s, V: Record> Interned<'s, V> {
     }
 
     /// Number of reserved ids without a record. Call it while no task publishes.
+    #[cfg(any(test, feature = "test_support"))]
     fn count_holes(&self) -> usize {
         let is_hole = |&id: &u32| self.get(id).is_same(&V::hole());
         (self.first_published_id..self.items.len())
@@ -3370,7 +3371,8 @@ impl<'s> TypeStore<'s> {
         }
     }
 
-    /// Number of ids that tasks have reserved, not used and not returned, for tests. Call it while no other task runs.
+    /// Number of ids that tasks have reserved, not used and not returned. Call it while no other task runs.
+    #[cfg(any(test, feature = "test_support"))]
     pub fn count_unreturned_ids(&self) -> usize {
         let holes = self.components.count_holes()
             + self.mappers.count_holes()

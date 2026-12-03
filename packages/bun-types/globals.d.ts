@@ -210,12 +210,6 @@ declare var Worker: Bun.__internal.UseLibDomIfAvailable<
   {
     prototype: Worker;
     new (scriptURL: string | URL, options?: Bun.WorkerOptions | undefined): Worker;
-    /**
-     * The cloned value of the `data` property passed to `new Worker()`.
-     *
-     * Bun's equivalent of `workerData` in Node.js.
-     */
-    data: any;
   }
 >;
 
@@ -1427,6 +1421,12 @@ declare var module: NodeModule;
  */
 declare function structuredClone<T>(value: T, options?: Bun.StructuredSerializeOptions): T;
 
+/**
+ * Post a message to the parent thread.
+ *
+ * Only useful in a worker thread; calling this from the main thread does nothing.
+ */
+declare function postMessage(message: any, options?: Bun.StructuredSerializeOptions): void;
 /**
  * Post a message to the parent thread.
  *

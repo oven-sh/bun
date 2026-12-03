@@ -161,7 +161,7 @@ export function runSetupFunction(
   promises: Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined,
   is_last: boolean,
   isBake: boolean,
-  runSetupFn: Function,
+  runSetupFn: AnyFunction,
 ): Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined {
   if ($isPromise<Promise<unknown>[] | undefined>(promises)) {
     return promises.$then(promises => runSetupFn.$call(this, setup, config, promises, is_last, isBake, runSetupFn));

@@ -570,8 +570,8 @@ fn a_walk_for_the_name_of_a_type_query_that_skips_gets_to_the_loop_that_a_walk_t
     ] {
         let text = write_program_of_a_type_query(&between);
         let (through, _) = ask_for_names(&text, u32::MAX);
-        let position = unchecked(&text).find("typeof box.part").unwrap() + "typeof ".len();
-        let asked = format!("{position}: {queried}");
+        let at = bun_core::strings::index_of(unchecked(&text).as_bytes(), b"typeof box.part");
+        let asked = format!("{}: {queried}", at.unwrap() + "typeof ".len());
         assert!(through.contains(&asked), "{asked}: {through:?}");
         for far_walk in [0, 32, 64] {
             let (skipping, _) = ask_for_names(&text, far_walk);

@@ -2504,15 +2504,7 @@ impl<'p, 's> Checker<'p, 's> {
         name: Atom,
         local: Sym,
     ) -> Option<Sym> {
-        let hir = self.hir(file);
-        let pos = hir[e].pos;
-        let is_in_augmentation = hir.modules.iter().any(|module| {
-            let loc = hir[module.stmt].loc;
-            !matches!(module.name, crate::hir::ModuleName::Ident(_))
-                && loc.pos <= pos
-                && pos < loc.end
-        });
-        if !is_in_augmentation {
+        if !self.is_in_augmentation(file, self.hir(file)[e].pos) {
             return None;
         }
         let scope = self.enclosing_scope_of_expr(file, e);
@@ -2522,6 +2514,25 @@ impl<'p, 's> Checker<'p, 's> {
         let found = files.resolve_name(file, scope, name, meaning)?;
         let found = files.export_symbol_of_value_symbol_if_exported(found);
         (found.file != file && found != local).then_some(found)
+    }
+
+    /// Whether `pos` is in a `declare module "m"` or a `declare global`. It's asked for every identifier.
+    fn is_in_augmentation(&self, file: FileId, pos: u32) -> bool {
+        let hir = self.hir(file);
+        if hir.modules.is_empty() {
+            return false;
+        }
+        let mut known = self.augmentation_ranges.borrow_mut();
+        let ranges = known.entry(file).or_insert_with(|| {
+            let augmentations = (hir.modules.iter())
+                .filter(|module| !matches!(module.name, hir::ModuleName::Ident(_)));
+            let mut ranges: Vec<_> = augmentations.map(|module| hir[module.stmt].loc).collect();
+            ranges.sort_unstable_by_key(|loc| (loc.pos, std::cmp::Reverse(loc.end)));
+            ranges.dedup_by(|inner, outer| inner.end <= outer.end);
+            ranges.into_boxed_slice()
+        });
+        let before = ranges.partition_point(|loc| loc.pos <= pos);
+        before > 0 && pos < ranges[before - 1].end
     }
 
     /// `getSymbol` for `found`, the symbol `resolve_identifier` returned for `e`, this time using

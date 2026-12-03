@@ -72,6 +72,16 @@ impl AliasResolver<'_, '_> {
         }
     }
 
+    /// True if an alias of `file` is circular here. A cycle that closes in another file counts in `cycles` too.
+    fn has_circular_alias_of(&self, file: FileId) -> bool {
+        let Some(buffer) = &self.buffer else {
+            return false;
+        };
+        let buffer = buffer.borrow();
+        let mut circular = buffer.alias_links.iter().filter(|it| it.1.is_circular);
+        circular.any(|(alias, _)| alias.file == file)
+    }
+
     /// True if an alias is circular here that isn't circular in `other`.
     fn adds_a_cycle_to(&self, other: &AliasResolver<'_, '_>) -> bool {
         let (Some(these), Some(those)) = (&self.buffer, &other.buffer) else {
@@ -99,7 +109,7 @@ impl<'s> Files<'s> {
         in_symbol_order: &AliasResolver<'a, 's>,
         mut resolver: AliasResolver<'a, 's>,
     ) -> Option<AliasResolver<'a, 's>> {
-        if !self.walk_order_can_differ(file) {
+        if !in_symbol_order.has_circular_alias_of(file) || !self.walk_order_can_differ(file) {
             return None;
         }
         resolver.is_in_walk_order = true;

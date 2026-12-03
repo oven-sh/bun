@@ -1329,10 +1329,12 @@ const forms: Form[] = [
   ],
 ];
 
-// What TypeScript reports where `bun check` still resolves the aliases in the order of the symbols and reports something
-// else. The order of the walk is not tried in a script, in a declaration file, in a file of an import cycle or in a
-// file that another file augments. It is only known up to the first statement that names something.
-const knownDifferences: Form[] = [
+// Programs for which `bun check` still resolves the aliases in the order of the symbols and differs from TypeScript:
+// what TypeScript reports, then what `bun check` reports. The order of the walk is not tried in a script, in a
+// declaration file, in a file of an import cycle or in a file that another file augments. It is only known up to the
+// first statement that names something. A row whose two lists become equal belongs in `forms`.
+type Difference = [name: string, files: Form[1], tsc: string, bun: string];
+const knownDifferences: Difference[] = [
   [
     "behind a use of a constant",
     [
@@ -1344,6 +1346,7 @@ const knownDifferences: Form[] = [
       "export {};",
     ],
     "4,12:2503 5,14:2322",
+    "3,1:2303 4,1:2303 4,12:2503",
   ],
   [
     "valid code: its error silenced, behind a use of a constant",
@@ -1357,6 +1360,7 @@ const knownDifferences: Form[] = [
       "export {};",
     ],
     "",
+    "3,1:2303",
   ],
   [
     "beside a namespace that names a type of the library",
@@ -1368,6 +1372,7 @@ const knownDifferences: Form[] = [
       "export {};",
     ],
     "3,12:2503 4,14:2322",
+    "2,1:2303 3,1:2303 3,12:2503",
   ],
   [
     "behind an import of another file",
@@ -1383,6 +1388,7 @@ const knownDifferences: Form[] = [
       "helper.ts": ["export function helper(n: number): number { return n; }"],
     },
     "5,12:2503 6,14:2322",
+    "4,1:2303 5,1:2303 5,12:2503",
   ],
   [
     "behind a pattern",
@@ -1395,6 +1401,7 @@ const knownDifferences: Form[] = [
       "export {};",
     ],
     "4,12:2503 5,14:2322",
+    "3,1:2303 4,1:2303 4,12:2503",
   ],
   [
     "behind `export default` of a number",
@@ -1406,6 +1413,7 @@ const knownDifferences: Form[] = [
       "let v: c = { x: '' };",
     ],
     "4,12:2503 5,14:2322",
+    "3,1:2303 4,1:2303 4,12:2503",
   ],
   [
     "valid code in a script: a constant of the same name nearer than the namespace",
@@ -1419,6 +1427,7 @@ const knownDifferences: Form[] = [
       "const v: a = { x: 1 };",
     ],
     "",
+    "4,3:2303 6,1:2303",
   ],
   [
     "in a file of an import cycle",
@@ -1434,6 +1443,7 @@ const knownDifferences: Form[] = [
       "b.ts": ["import { y } from './a';", "export const z = y;"],
     },
     "5,12:2503 6,14:2322",
+    "4,1:2303 5,1:2303 5,12:2503",
   ],
   [
     "in a declaration file",
@@ -1447,6 +1457,7 @@ const knownDifferences: Form[] = [
       ],
     },
     "a.d.ts:3,12:2503",
+    "a.d.ts:2,1:2303 a.d.ts:3,1:2303 a.d.ts:3,12:2503",
   ],
   [
     "in a file that another file augments",
@@ -1460,11 +1471,13 @@ const knownDifferences: Form[] = [
       "b.ts": ["import './a';", "declare module './a' { interface J { z: string } }"],
     },
     "3,12:2503",
+    "2,1:2303 3,1:2303 3,12:2503",
   ],
   [
     "beside a class that is the default export, before an alias that a function declares first",
     ["export default class a {}", "import c = a.I;", "import a = bbbbbbbbbbbb.I;", "function c() {}"],
     "2,1:2303 3,1:2303 3,12:2503",
+    "3,12:2503",
   ],
   [
     "an alias before it that is exported",
@@ -1476,6 +1489,21 @@ const knownDifferences: Form[] = [
       "export { c };",
     ],
     "2,1:2303 3,1:2303 3,12:2304 3,12:2503 5,10:2303",
+    "2,1:2303 3,1:2303 3,12:2304 3,12:2503",
+  ],
+  [
+    "behind an exported alias of an alias in a cycle",
+    [
+      "export import x = p;",
+      "import p = q;",
+      "import q = p;",
+      "namespace a { export interface I { x: number } }",
+      "import c = a.I;",
+      "import a = bbbbbbbbbbbb.I;",
+      "let v: c = { x: '' };",
+    ],
+    "2,1:2303 3,1:2303 6,12:2503 7,14:2322",
+    "2,1:2303 3,1:2303 5,1:2303 6,1:2303 6,12:2503",
   ],
 ];
 
@@ -1528,9 +1556,9 @@ test.concurrent.each(["--threads=1", "--threads=8"])("an alias of a member befor
   expect(await check(form, threads)).toEqual(expected(form));
 });
 
-// Each of these fails until `bun check` reports what TypeScript does. Then the row belongs in `forms`.
-test.failing.each(knownDifferences)("not yet like tsc: %s", async (...form) => {
-  expect(await check(form)).toEqual(expected(form));
+test.concurrent.each(knownDifferences)("not yet like tsc: %s", async (name, files, tsc, bun) => {
+  expect(bun).not.toBe(tsc);
+  expect(await check([name, files, bun])).toEqual(expected([name, files, bun]));
 });
 
 // Random programs of alias-order-fuzz.ts that `bun check` got wrong while it resolved every alias in the order of the

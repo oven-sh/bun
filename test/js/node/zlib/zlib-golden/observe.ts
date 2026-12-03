@@ -68,13 +68,24 @@ export function deflate(c: DeflateCase) {
   const lengths: number[] = [];
   /** Where each is in the source and in the output. */
   const streams = [{ read: 0, written: 0, isFinished: false }];
+  /** The first reset that went another way than it does in Node.js. */
+  let misjudged: string | undefined;
   function write(length: number, flush: number, drains?: boolean) {
-    engine.write(source.subarray(engine.read, engine.read + length), flush, drains);
-    streams.at(-1)!.isFinished = flush === Z_FINISH;
+    const piece = source.subarray(engine.read, engine.read + length);
+    engine.write(piece, flush, drains);
+    // A write that does not drain makes no call if it has nothing to give.
+    if (drains !== false || piece.length !== 0) streams.at(-1)!.isFinished = flush === Z_FINISH;
   }
   for (const step of c.steps.split(" ").filter(Boolean)) {
     if (step === "r") {
+      const { written, isFinished } = streams.at(-1)!;
+      // Node.js refuses to reset a gzip member that is open and has given output, and no other stream.
+      const isRefused = c.mode === "Gzip" && engine.written > written && !isFinished;
+      const refused = engine.refusedResets;
       engine.reset();
+      if (engine.refusedResets - refused !== Number(isRefused)) {
+        misjudged ??= `reset ${streams.length} was ${isRefused ? "allowed" : "refused"}`;
+      }
       streams.push({ read: engine.read, written: engine.written, isFinished: false });
     } else if (step[0] === "p" || step[0] === "P") {
       const [level, strategy] = step.slice(1).split(",").map(Number);
@@ -88,7 +99,7 @@ export function deflate(c: DeflateCase) {
     lengths.push(engine.written);
   }
   write(source.length, Z_FINISH);
-  const { output, error, refusedResets } = engine;
+  const { output, error = misjudged, refusedResets } = engine;
   return { source, lengths, streams, output, error, refusedResets };
 }
 

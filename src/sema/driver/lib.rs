@@ -265,7 +265,7 @@ pub(crate) fn for_each_fitted(
     unsafe { joinable.ask_for_threads(fitted.threads()) };
     region_pool().each_while(
         (),
-        // SAFETY: this thread started the region.
+        // SAFETY: `each_while` waits for every thread that runs this, and `region` outlives `each_while`.
         |(), (), _| region.work_off_asking(&mut |own| unsafe { joinable.ask(own) }),
         &vec![(); first],
         || {
@@ -878,7 +878,7 @@ impl JoinableRegion {
     /// Asks for helpers, as far as there is a run for each, and the next `own` for this thread.
     ///
     /// # Safety
-    /// `region` is valid: the caller started the region, or `state` counts it.
+    /// `region` is valid: the thread that started the region waits for the caller to return, or `state` counts the caller.
     unsafe fn ask(self: &Arc<JoinableRegion>, own: usize) {
         match &self.helpers {
             // SAFETY: the caller's.
@@ -2108,6 +2108,8 @@ fn line_text(text: &[u8], starts: &[u32], line: u32) -> Vec<u8> {
 }
 
 static CHECKS_NOW: AtomicUsize = AtomicUsize::new(0);
+/// Whether a check that has run since the I/O threads last returned their free pages reads files on them.
+static USES_IO_POOL: AtomicBool = AtomicBool::new(false);
 
 struct RunsNow;
 
@@ -2166,6 +2168,9 @@ pub fn check_provided_then<R>(
         (false, _) => Some(AllowedThreads::new(pool, threads)),
     };
     let runs_now = RunsNow::begin();
+    if disk.io_pool().is_some() {
+        USES_IO_POOL.store(true, Ordering::Relaxed);
+    }
     if let Libs::Bundled(libs) = request.libs {
         disk.bundled_libs = Some(libs);
     }
@@ -2213,8 +2218,8 @@ pub fn check_provided_then<R>(
     drop(runs_now);
     if CHECKS_NOW.load(Ordering::Acquire) == 0 {
         release_free_pages_of(region_pool(), true);
-        if let Some(io_pool) = disk.io_pool() {
-            release_free_pages_of(io_pool, false);
+        if USES_IO_POOL.swap(false, Ordering::Relaxed) {
+            release_free_pages_of(bun_threading::io_thread_pool::get(), false);
         }
     }
     bun_core::Global::mimalloc_cleanup(true);

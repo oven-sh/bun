@@ -249,6 +249,7 @@ impl Checker<'_, '_> {
         self.note_visited_trees(file);
         self.provisional.clear();
         self.forget_rejected();
+        self.forget_unwound();
         self.side_effect_free.get_mut().clear();
         self.context_sensitive_functions.get_mut().clear();
         self.work_trap = WORK_TRAP_DISARMED;

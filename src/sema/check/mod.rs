@@ -3275,6 +3275,12 @@ impl<'p, 's> Checker<'p, 's> {
         self.deeper_than_stack.clear();
     }
 
+    pub(super) fn forget_unwound(&mut self) {
+        self.restart_with = None;
+        self.unwound.clear();
+        self.unwound_set.clear();
+    }
+
     /// The slow path of the first test in `enter`. Returns false if `q` isn't rejected.
     ///
     /// After a rejection no query in flight is cacheable. Every later query about a part of the same
@@ -3294,7 +3300,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // The frame has been popped, and it isn't one that starts over.
             self.unwind_to = usize::MAX;
-            self.restart_with = None;
+            self.forget_restart();
         }
         if self.is_stack_low() || self.is_rejected(q) {
             self.reject_all_in_flight(q);
@@ -3320,7 +3326,17 @@ impl<'p, 's> Checker<'p, 's> {
         self.unwind_to = 0;
         self.unwind_work = self.work + 1;
         self.work_trap = self.work + 1;
-        self.restart_with = None;
+        self.forget_restart();
+    }
+
+    /// Call when the queries that `starts_over_from_lower` unwound last don't start over.
+    fn forget_restart(&mut self) {
+        if let Some((_, unwound)) = self.restart_with.take() {
+            let unwound = unwound.min(self.unwound.len());
+            for q in self.unwound.drain(unwound..) {
+                self.unwound_set.remove(&q);
+            }
+        }
     }
 
     /// Returns the file, start and end of the expression or type node that `q` is about.
@@ -3524,7 +3540,10 @@ impl<'p, 's> Checker<'p, 's> {
     fn retry_too_deep_query(&mut self, waiting: Query) -> bool {
         // Every `enter` since the rejection was rejected in turn.
         let is_unwinding = self.unwind_work == self.work + 1;
-        let restart_with = self.restart_with.take().filter(|_| is_unwinding);
+        if !is_unwinding {
+            self.forget_restart();
+        }
+        let restart_with = self.restart_with.take();
         self.unwind_to = usize::MAX;
         self.work_trap =
             if self.rejected_expressions.is_empty() && self.deeper_than_stack.is_empty() {
@@ -3564,7 +3583,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.ran_out_of_stack.set(true);
             }
         }
-        let unwound = restart_with.map_or(0, |it| it.1);
+        let unwound = restart_with.map_or(0, |it| it.1).min(self.unwound.len());
         for q in self.unwound.drain(unwound..) {
             self.unwound_set.remove(&q);
             if !is_resolved {

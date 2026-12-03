@@ -1282,6 +1282,9 @@ declare module "bun" {
     /**
      * The hostname the server is listening on. Does not include the port.
      *
+     * When no `hostname` option was given, the server listens on all
+     * interfaces and this is `"localhost"`.
+     *
      * This is `undefined` when the server is listening on a unix socket.
      *
      * @example

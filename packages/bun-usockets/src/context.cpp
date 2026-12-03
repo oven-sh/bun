@@ -494,10 +494,6 @@ struct us_listen_socket_t *us_listen_socket_next(struct us_listen_socket_t *ls) 
     return ls->next;
 }
 
-struct us_socket_group_t *us_listen_socket_group(struct us_listen_socket_t *ls) {
-    return ls->accept_group;
-}
-
 void us_listen_socket_set_shared(struct us_listen_socket_t *ls) {
     ls->shared = 1;
 }

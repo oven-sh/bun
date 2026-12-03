@@ -56,7 +56,6 @@ struct H3App {
         memcpy(&raw, &options, sizeof(raw));
         return http3Context->addServerName(hostname, raw);
     }
-    void *getNativeHandle() { return http3Context.get(); }
 };
 
 }

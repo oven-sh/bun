@@ -60,8 +60,6 @@ private:
     /* readError: 0, or the error of the failed read (a peer RST). peerEnded: the peer sent its FIN first. */
     using OnSocketClosedCallback = void (*)(void* userData, int is_ssl, struct us_socket_t *rawSocket, int readError, bool peerEnded);
 
-    MoveOnlyFunction<void(const char *hostname)> missingServerNameHandler;
-
     struct RouterData {
         HttpResponse<SSL> *httpResponse;
         HttpRequest *httpRequest;

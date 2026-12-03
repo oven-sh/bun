@@ -825,7 +825,7 @@ const nativeCalls = [
   }),
 ];
 
-// Whoever names it calls `inspect` of a start-up module: the host where it calls the custom inspect method of an operand, the prompt, which no executable has, and the method by which a class of the host prints itself.
+// Whoever names it calls `inspect` of a start-up module: the host where it calls the custom inspect method of an operand, and the method by which a class of the host prints itself.
 const callsOfInspect = b.nativeCalls({
   through: ["utilInspectFunction"],
   calls: [],
@@ -833,7 +833,6 @@ const callsOfInspect = b.nativeCalls({
     { file: inBindings("UtilInspect.cpp") },
     { file: inBindings("ZigGlobalObject.cpp"), times: 2 },
     { file: inBindings("ZigGlobalObject.h") },
-    { file: inBindings("bindings.cpp") },
     { file: inBindings("webcore/JSBroadcastChannel.cpp") },
     { file: inBindings("webcore/JSPerformanceEntry.cpp") },
     { file: inBindings("webcore/JSURLSearchParams.cpp") },

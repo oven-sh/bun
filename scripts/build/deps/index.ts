@@ -48,6 +48,3 @@ export const allDeps: readonly Dependency[] = [
   // above might reference (via JavaScriptCore types in headers).
   webkit,
 ];
-
-// Re-export individuals for direct import when needed.
-export { boringssl, highway, lolhtml, lsqpack, lsquic, mimalloc, nodejsHeaders, rustArgon2, sqlite, tinycc, webkit };

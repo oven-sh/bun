@@ -130,7 +130,6 @@ public:
     void setInternalHeaders(HTTPHeaderMap&& headers) { m_headers.willChange() = WTF::move(headers); }
     const HTTPHeaderMap& internalHeaders() const { return m_headers.get(); }
 
-    void setGuard(Guard);
     Guard guard() const { return m_guard; }
 
 private:
@@ -175,12 +174,6 @@ inline FetchHeaders::FetchHeaders(const FetchHeaders& other)
     , m_guard(other.m_guard)
     , m_headers(other.internalHeaders())
 {
-}
-
-inline void FetchHeaders::setGuard(Guard guard)
-{
-    ASSERT(!internalHeaders().size());
-    m_guard = guard;
 }
 
 } // namespace WebCore

@@ -102,7 +102,6 @@
 #define LIBUS_RECV_BUFFER_PADDING 32
 /* Guaranteed alignment of extension memory */
 #define LIBUS_EXT_ALIGNMENT 16
-#define ALLOW_SERVER_RENEGOTIATION 0
 
 /* close() codes — two orthogonal bits collapsed into three states:
  *   0  graceful: TLS sends close_notify and DEFERS the fd close until the
@@ -379,9 +378,6 @@ void us_listen_socket_close(struct us_listen_socket_t *ls) nonnull_fn_decl;
  * earlier one. */
 void us_listen_socket_add_server_name(struct us_listen_socket_t *ls,
     const char *hostname_pattern, struct ssl_ctx_st *ssl_ctx) nonnull_fn_decl;
-/* Returns an owned reference; the caller must release it. */
-struct ssl_ctx_st *us_listen_socket_find_server_name_ctx(struct us_listen_socket_t *ls,
-    const char *hostname_pattern) nonnull_fn_decl;
 /* tls.Server#setSecureContext(): swap the default SSL_CTX used for NEWLY
  * accepted sockets (SNI-selected contexts are untouched). Up_refs ctx; live
  * connections keep the previous context alive through their own SSL refs. */
@@ -672,7 +668,6 @@ void us_socket_local_address(us_socket_r s, char *nonnull_arg buf, int *nonnull_
 
 int us_socket_ipc_write_fd(us_socket_r s, const char *data, int length, int fd) nonnull_fn_decl;
 void us_socket_sendfile_needs_more(us_socket_r s) nonnull_fn_decl;
-struct us_socket_group_t *us_listen_socket_group(struct us_listen_socket_t *ls) nonnull_fn_decl;
 /* Call before another process gets a duplicate of the listening socket. */
 void us_listen_socket_set_shared(struct us_listen_socket_t *ls) nonnull_fn_decl;
 /* Walk a group's live listeners. The list is the source of truth — anything

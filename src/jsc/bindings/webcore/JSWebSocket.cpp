@@ -815,12 +815,6 @@ template<> NEVER_INLINE JSC::JSValue toJS<WebSocket>(JSC::JSGlobalObject* lexica
     return wrap(lexicalGlobalObject, globalObject, impl);
 }
 
-// https://github.com/oven-sh/bun/issues/11866
-JSC::JSValue getWebSocketConstructor(Zig::GlobalObject* globalObject)
-{
-    return WebCore::JSWebSocket::getConstructor(globalObject->vm(), globalObject);
-}
-
 // Parses the `ws` module options shared by createWebSocket() and createWebSocketOverStream().
 static void convertConnectedOptionsForWs(JSGlobalObject* lexicalGlobalObject, JSObject* object, WebSocketConnectedOptions& options)
 {

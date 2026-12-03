@@ -46,7 +46,6 @@ struct H2App {
     bool drain() { return http2Context->drain(); }
 
     void clearRoutes() { http2Context->clearRoutes(); }
-    void *getNativeHandle() { return http2Context.get(); }
 };
 
 }

@@ -569,12 +569,6 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     loop->data.tick_depth--;
 }
 
-#ifdef WIN32
-#define us_ioctl ioctlsocket
-#else
-#define us_ioctl ioctl
-#endif
-
 /* The peer's FIN is the end of a socket whose TLS spill still goes out: from here on it only writes, and its writable event closes it. */
 static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) {
     if (!s || us_socket_is_closed(s) || !s->ssl || !us_internal_ssl_defer_end(s)) {
@@ -1220,5 +1214,3 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 __attribute__((always_inline)) void *us_loop_ext(struct us_loop_t *loop) {
     return loop + 1;
 }
-
-#undef us_ioctl

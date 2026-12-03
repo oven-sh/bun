@@ -22,7 +22,6 @@ export const bold = (s: string): string => (useColor ? `\x1b[1m${s}\x1b[22m` : s
 export const dim = (s: string): string => (useColor ? `\x1b[2m${s}\x1b[22m` : s);
 export const cyan = (s: string): string => (useColor ? `\x1b[36m${s}\x1b[39m` : s);
 export const green = (s: string): string => (useColor ? `\x1b[32m${s}\x1b[39m` : s);
-export const red = (s: string): string => (useColor ? `\x1b[31m${s}\x1b[39m` : s);
 
 /**
  * An elapsed time: "412ms" under a second, then seconds to a tenth, with minutes in front from a minute on: "3.2s",

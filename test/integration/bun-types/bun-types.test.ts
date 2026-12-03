@@ -671,7 +671,7 @@ describe("@types/bun integration test", () => {
       "Sink.bind.ts: new FileSink().close is not published",
       // `undefined` once the sink is done, and what a write answers otherwise.
       "Sink.bind.ts: new FileSink().flush() is number | boolean | Promise<unknown> | undefined, not number | Promise<number>",
-      // Published, and a `FileSink` does not read it.
+      // Published as deprecated, so that a call that passes it still compiles. A `FileSink` does not read it.
       "Sink.bind.ts: new FileSink().start(options?: { highWaterMark?: number | undefined; } | undefined): void: options takes FileSinkStartOptions | null | undefined, not { highWaterMark?: number | undefined; } | undefined",
       "Sink.bind.ts: new FileSink()._getFd is not published",
       "Sink.bind.ts: new FileSink().sinkId is not published",

@@ -35,8 +35,7 @@ declare module "bun" {
      */
     start(options?: {
       /**
-       * Preallocate an internal buffer of this size.
-       * This can significantly improve performance when the chunk size is small.
+       * @deprecated This option has no effect. A {@link FileSink} and a {@link NetworkSink} ignore it.
        */
       highWaterMark?: number;
     }): void;

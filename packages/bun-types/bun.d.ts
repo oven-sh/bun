@@ -2731,7 +2731,14 @@ declare module "bun" {
     /**
      * Incremental writer for files and pipes.
      */
-    writer(options?: { highWaterMark?: number }): FileSink;
+    writer(options?: {
+      /**
+       * @deprecated This option has no effect. A {@link FileSink} has not read it since Bun v1.0.31.
+       * To write a chunk to the file at once, call {@link FileSink.flush} after {@link FileSink.write}.
+       * To write to the file less often, join small chunks before you pass them to `write()`.
+       */
+      highWaterMark?: number;
+    }): FileSink;
 
     // TODO
     // readonly readable: ReadableStream<Uint8Array>;

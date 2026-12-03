@@ -179,12 +179,12 @@ The `FileSink` buffers these chunks internally. To flush the buffer to disk, use
 writer.flush(); // write buffer to disk
 ```
 
-The buffer also auto-flushes when the `FileSink`'s _high water mark_ is reached; that is, when its internal buffer is full. You can configure this value.
+The `FileSink` also flushes the buffer on its own:
 
-```ts
-const file = Bun.file("output.txt");
-const writer = file.writer({ highWaterMark: 1024 * 1024 }); // 1MB
-```
+- when the buffer holds a few kilobytes
+- at the end of the current tick of the event loop
+
+You cannot set the size of the buffer. `.writer()` accepts a `highWaterMark` option, and the `FileSink` ignores it. To write a chunk to disk at once, call `.flush()` after `.write()`. To write to disk less often, join small chunks into one chunk before you pass them to `.write()`.
 
 To flush the buffer and close the file:
 
@@ -292,7 +292,7 @@ interface BunFile {
   arrayBuffer(): Promise<ArrayBuffer>;
   json(): Promise<any>;
   bytes(): Promise<Uint8Array>;
-  writer(params?: { highWaterMark?: number }): FileSink;
+  writer(): FileSink;
   exists(): Promise<boolean>;
   delete(): Promise<void>;
 }
@@ -301,7 +301,7 @@ export interface FileSink {
   write(chunk: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer): number;
   flush(): number | Promise<number>;
   end(error?: Error): number | Promise<number>;
-  start(options?: { highWaterMark?: number }): void;
+  start(): void;
   ref(): void;
   unref(): void;
 }

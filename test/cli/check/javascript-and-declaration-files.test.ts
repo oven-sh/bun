@@ -384,6 +384,29 @@ module.exports.b = a.c;
     },
     ["main.js(1,19) TS2304"],
   ],
+  [
+    "types of aliased exports",
+    {},
+    {
+      "main.js": `const config = { a: 1 };
+/** @type {import("./missing").Config} */
+module.exports = config;
+`,
+      "other.js": `const { a } = require("./main");
+/** @type {import("./missing").A} */
+exports.a = a;
+/** @type {import("./missing").B} */
+exports.b = Math.PI;
+/** @type {import("./missing").C} */
+exports.c = class {};
+/** @type {import("./missing").D} */
+exports.d = 1;
+/** @type {import("./missing").E[]} */
+exports.e = (a);
+`,
+    },
+    ["other.js(8,19) TS2307", "other.js(10,19) TS2307", "other.js(11,1) TS2322"],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

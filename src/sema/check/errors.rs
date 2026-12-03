@@ -607,8 +607,11 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         let is_ambient = hir.kind == FileKind::Declaration;
         // `getTypeFromImportTypeNode`
+        let ignored = self.types_of_aliased_exports(file);
         for &specifier_use in &hir.specifier_uses {
-            if specifier_use.kind == SpecifierKind::ImportType {
+            if specifier_use.kind == SpecifierKind::ImportType
+                && !ignored.contain(specifier_use.pos)
+            {
                 let site = SpecifierSite {
                     is_ambient,
                     ..Default::default()
@@ -685,6 +688,32 @@ impl Checker<'_, '_> {
                 self.resolve_required_module(file, argument, spec);
             }
         }
+    }
+
+    /// The types of the `@type` tags on the assignments of `file` that declare an alias (`exports.a = b`). Nothing
+    /// resolves them.
+    fn types_of_aliased_exports(&self, file: FileId) -> RangeSet {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let count = match hir.jsdoc_types.is_empty() {
+            true => 0,
+            false => bound.symbols.len(),
+        };
+        let symbols = (0..count).map(|i| bound.symbol(crate::bind::SymbolId(i as u32)));
+        let aliases = symbols
+            .filter(|symbol| symbol.flags & (SymFlags::VALUE | SymFlags::ALIAS) == SymFlags::ALIAS);
+        let annotations = aliases
+            .flat_map(|alias| alias.decls.iter())
+            .filter_map(|&decl| {
+                let (Decl::ModuleExports(e) | Decl::ExportsProperty(e)) = decl else {
+                    return None;
+                };
+                let annotation = hir.jsdoc_type(JsDocTypeOwner::Assign(e));
+                annotation.is_some().then(|| TextRange {
+                    pos: hir[annotation].pos,
+                    end: hir[annotation].end,
+                })
+            });
+        RangeSet::new(annotations)
     }
 
     /// `resolveExternalModuleName` for `argument`, the argument of `require(spec)`. Returns true if the module is

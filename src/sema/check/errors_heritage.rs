@@ -349,11 +349,11 @@ impl Checker<'_, '_> {
         broad_diag: u32,
     ) {
         let hir = self.hir(file);
-        let apparent_base = self.apparent_type(base_with_this);
         let mut issued_member_error = false;
         for m in hir[c].members.iter() {
             let member = &hir[m];
-            if member.flags.contains(Flags::STATIC) {
+            // The symbol of a constructor is `__constructor`, which is the name of no property.
+            if member.flags.contains(Flags::STATIC) || member.kind == MemberKind::Constructor {
                 continue;
             }
             // `declaredProp.Name != ast.InternalSymbolNameComputed`
@@ -361,8 +361,8 @@ impl Checker<'_, '_> {
                 continue;
             };
             let (Some((prop, mapper)), Some((base_prop, base_mapper))) = (
-                self.prop_ref(type_with_this, name),
-                self.prop_ref(apparent_base, name),
+                self.get_property_of_type(type_with_this, name),
+                self.get_property_of_type(base_with_this, name),
             ) else {
                 continue;
             };

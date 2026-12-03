@@ -1313,7 +1313,7 @@ impl<'s> Program<'s> {
             signatures_resolved_within: Vec::new(),
             resolutions_with_unused_result: 0,
             errors_of_nested_resolutions: Vec::new(),
-            calls_failed_unstored: Default::default(),
+            unstored_call_outcomes: Default::default(),
             restrictive_instantiations: Default::default(),
             unresolved_renamed_params: Default::default(),
             pinned_restrictive_instantiations: Default::default(),
@@ -2769,8 +2769,8 @@ pub struct Checker<'p, 's> {
     frames_with_result: std::cell::RefCell<Vec<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
-    /// The calls whose last resolution here failed, until `Program::call_diagnostics` says so. See `is_call_deferred`.
-    calls_failed_unstored: crate::util::FxHashSet<(FileId, ExprId)>,
+    /// Whether the last resolution here of a call failed, where no stored signature says it. See `is_call_deferred`.
+    unstored_call_outcomes: FxHashMap<(FileId, ExprId), bool>,
     /// During declaration emit: the indentation depth of the current line.
     declaration_indent: Option<usize>,
     /// `varianceTypeParameter`: its name.

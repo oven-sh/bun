@@ -1204,7 +1204,7 @@ impl<'s> Checker<'_, 's> {
         if !self.context_checked_under.is_empty() {
             self.publish_context_checks_of_popped_frames();
         }
-        if !self.calls_failed_unstored.is_empty() {
+        if !self.unstored_call_outcomes.is_empty() {
             self.publish_unstored_failures();
         }
         if let Some(view) = self.task.view() {

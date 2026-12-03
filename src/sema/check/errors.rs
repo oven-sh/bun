@@ -237,7 +237,7 @@ impl Checker<'_, '_> {
         self.permanently_early_bound
             .retain(|key| is_kept(key.0.file));
         self.context_checked_here.retain(|key| is_kept(key.0));
-        self.calls_failed_unstored.retain(|key| is_kept(key.0));
+        self.unstored_call_outcomes.retain(|key, _| is_kept(key.0));
         self.prepared.retain(|key| is_kept(key.0));
         self.circular_before_parameter_symbol
             .retain(|key| is_kept(key.0));

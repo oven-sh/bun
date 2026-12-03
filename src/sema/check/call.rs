@@ -371,7 +371,7 @@ impl<'p, 's> Checker<'p, 's> {
         if outcome != CallOutcome::Chosen {
             self.note_unstored_failure(file, call);
         } else {
-            self.forget_unstored_failure(file, call);
+            self.note_unstored_choice(file, call);
         }
         self.is_call_re_resolved = is_re_resolved;
         let reported = std::mem::replace(&mut self.call_resolution_errors, outer_errors);
@@ -470,7 +470,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // `Program::call_diagnostics` says it from here on.
             if outcome != CallOutcome::Chosen {
-                self.forget_unstored_failure(file, call);
+                self.forget_unstored_outcome(file, call);
             }
             if !self.context_checked_under.is_empty() {
                 self.publish_context_checks_kept_for(self.stack.len(), serial);
@@ -564,24 +564,26 @@ impl<'p, 's> Checker<'p, 's> {
         (self.p.call_diagnostics)
             .get_ref(&self.task, &(file, call))
             .is_some()
-            || (!self.calls_failed_unstored.is_empty()
+            || (!self.unstored_call_outcomes.is_empty()
                 || self.p.has_published_unstored_failures.load(SeqCst))
                 && self.is_unstored_failure(file, call)
     }
 
-    /// `is_call_deferred` for a signature that isn't stored. Another task's failures: `publish_unstored_failures`.
+    /// `is_call_deferred` without a stored signature: this checker's own resolution, or `publish_unstored_failures`.
     #[cold]
     #[inline(never)]
     fn is_unstored_failure(&self, file: FileId, call: ExprId) -> bool {
-        self.calls_failed_unstored.contains(&(file, call))
-            || (self.p.deferred_nodes.get(&self.task, &(file, call))).is_some()
+        match self.unstored_call_outcomes.get(&(file, call)) {
+            Some(&is_failed) => is_failed,
+            None => (self.p.deferred_nodes.get(&self.task, &(file, call))).is_some(),
+        }
     }
 
     /// At a commit: tells the check of a call's own file, which finds this task's results and doesn't resolve the call.
     #[cold]
     pub(super) fn publish_unstored_failures(&self) {
-        for &(file, call) in &self.calls_failed_unstored {
-            if self.task.file != Some(file) {
+        for (&(file, call), &is_failed) in &self.unstored_call_outcomes {
+            if is_failed && self.task.file != Some(file) {
                 // Before the commit, so whoever sees the entry sees this.
                 self.p.has_published_unstored_failures.store(true, SeqCst);
                 (self.p.deferred_nodes).insert(&self.task, (file, call), (), Stored::new());
@@ -592,21 +594,43 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn note_unstored_failure(&mut self, file: FileId, call: ExprId) {
-        self.calls_failed_unstored.insert((file, call));
+        self.unstored_call_outcomes.insert((file, call), true);
     }
 
-    /// A later resolution of `call` chose a candidate, or its stored signature has the failure in `call_diagnostics`.
+    /// A later resolution of `call` chose a candidate.
     #[inline(always)]
-    pub(super) fn forget_unstored_failure(&mut self, file: FileId, call: ExprId) {
-        if !self.calls_failed_unstored.is_empty() {
-            self.remove_unstored_failure(file, call);
+    fn note_unstored_choice(&mut self, file: FileId, call: ExprId) {
+        if !self.unstored_call_outcomes.is_empty() {
+            self.end_unstored_failure(file, call);
+        }
+    }
+
+    /// The entry stays where another task has published a failure of `call`: this later choice decides over it.
+    #[cold]
+    #[inline(never)]
+    fn end_unstored_failure(&mut self, file: FileId, call: ExprId) {
+        let key = (file, call);
+        if let Some(is_failed) = self.unstored_call_outcomes.get_mut(&key) {
+            if (self.p.deferred_nodes.get(&self.task, &key)).is_some() {
+                *is_failed = false;
+            } else {
+                self.unstored_call_outcomes.remove(&key);
+            }
+        }
+    }
+
+    /// The stored signature of `call` has the failure in `call_diagnostics` from here on.
+    #[inline(always)]
+    pub(super) fn forget_unstored_outcome(&mut self, file: FileId, call: ExprId) {
+        if !self.unstored_call_outcomes.is_empty() {
+            self.remove_unstored_outcome(file, call);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn remove_unstored_failure(&mut self, file: FileId, call: ExprId) {
-        self.calls_failed_unstored.remove(&(file, call));
+    fn remove_unstored_outcome(&mut self, file: FileId, call: ExprId) {
+        self.unstored_call_outcomes.remove(&(file, call));
     }
 
     fn store_errors_of_nested_resolutions(&mut self, file: FileId, call: ExprId) {

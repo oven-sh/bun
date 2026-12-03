@@ -665,18 +665,14 @@ describe.concurrent("native binlink optimization", () => {
       });
       await install();
 
+      const nested = join(packageDir, "node_modules", "test-postinstall-skip-parent", "node_modules");
       expect(
         postinstallRanMarkers({
           hoisted: join(packageDir, "node_modules", "test-postinstall-skip"),
-          nested: join(
-            packageDir,
-            "node_modules",
-            "test-postinstall-skip-parent",
-            "node_modules",
-            "test-postinstall-skip",
-          ),
+          nested: join(nested, "test-postinstall-skip"),
         }),
       ).toEqual({ hoisted: true, nested: true });
+      expect(readBinTarget(join(nested, ".bin"), "skip-test-cmd")).toContain("test-postinstall-skip-native");
     });
   });
 });

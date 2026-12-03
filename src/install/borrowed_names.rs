@@ -1176,6 +1176,12 @@ fn package_of(path: &[u8]) -> &[u8] {
     }
 }
 
+fn up_to_last_package(path: &[u8]) -> &[u8] {
+    let node_modules = b"/node_modules/";
+    let start = strings::last_index_of(path, node_modules).map_or(0, |at| at + node_modules.len());
+    &path[..start + package_of(&path[start..]).len()]
+}
+
 pub fn is_behind_link_into_store(folder: &[u8]) -> bool {
     bun_paths::ancestors(folder).any(|it| leads_into_store(&Path::from(it)))
 }
@@ -1345,12 +1351,18 @@ fn move_entry(from: &Dir, to: &Dir, name: &[u8], moving: &mut Moving) -> sys::Re
 fn move_entries(name: &[u8], from: &Dir, to: &Dir, moving: &mut Moving) -> sys::Result<()> {
     let entries = list_in(from)?;
     if name == b".bin" && moving.bin_links == BinLinks::Leave {
-        let package = |bin: &Dir, file: &[u8]| {
-            (bin_target(bin, command_of(file)))
-                .map(|target| package_of(&Path::from(&target).into_portable()).to_vec())
+        let target = |bin: &Dir, file: &[u8]| {
+            bin_target(bin, command_of(file)).map(|it| Path::from(&it).into_portable())
+        };
+        let is_replaced = |file: &[u8]| {
+            target(to, file).is_some_and(|now| {
+                target(from, file).is_none_or(|held| {
+                    bun_paths::strip_prefix(&now, up_to_last_package(&held)).is_none()
+                })
+            })
         };
         let replaced: Vec<_> = (entries.iter().map(|(file, _)| file))
-            .filter(|file| package(to, file).is_some_and(|it| Some(it) != package(from, file)))
+            .filter(|file| is_replaced(file))
             .collect();
         for file in replaced {
             let _ = sys::unlinkat(to.fd(), &ZBox::from_bytes(file));

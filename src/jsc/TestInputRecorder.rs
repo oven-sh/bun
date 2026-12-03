@@ -622,7 +622,7 @@ pub fn own_load(vm: &VirtualMachine, path: &[u8], mark: &[u8]) {
 fn own_load_slow(vm: &VirtualMachine, path: &[u8], mark: &[u8]) {
     let named = if cfg!(windows) {
         bun_paths::is_fully_qualified(path)
-            && !path.contains(&b'/')
+            && !bun_core::strings::contains_char(path, b'/')
             && bun_paths::extension(path).len() > 1
             && !path.ends_with(b" ")
     } else {

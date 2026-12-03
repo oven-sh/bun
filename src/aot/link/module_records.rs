@@ -1244,7 +1244,9 @@ impl RecordBuilder<'_, '_, '_> {
                 let query = parsed_source(files, file.file)
                     .and_then(|it| it.file_with_query.as_ref())
                     .map_or(&b""[..], |it| &*it.query);
-                if has_form_suffix(sources.public_path(file.file), file_name, query, loader) {
+                if sources.is_second_form(file.file)
+                    && has_form_suffix(sources.public_path(file.file), file_name, query, loader)
+                {
                     let attribute = type_attribute_of(loader).as_bytes();
                     record.type_attribute = Some(self.strings.intern(attribute));
                 }

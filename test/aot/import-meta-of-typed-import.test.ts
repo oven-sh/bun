@@ -79,3 +79,22 @@ test("import.meta of a typed import in a test run", async () => {
     expect(ran.exitCode).toBe(0);
   }
 }, 180_000);
+
+test("a module beside an entry point of the same name is not the main module", async () => {
+  using dir = tempDir("aot-import-meta-beside-entry-point", {
+    "package.json": `{ "name": "project", "type": "module" }`,
+    "main.ts": `import "./uses.mjs";\nconsole.log("entry point", import.meta.main);\n`,
+    "main.js": `export const isMain = import.meta.main;\nexport const isPathOfMain = import.meta.path === Bun.main;\n`,
+    "uses.mjs": `import { isMain, isPathOfMain } from "./main.js";\nconsole.log("beside", isMain, isPathOfMain);\n`,
+  });
+  const directory = String(dir);
+  const expected = "beside false false\nentry point true\n";
+  const plain = await run([bunExe(), "main.ts"], directory, bunEnv);
+  expect(plain.stdout).toBe(expected);
+  const program = join(directory, "program");
+  const built = await run([bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", program], directory);
+  expect(built.exitCode).toBe(0);
+  const compiled = await run([program], directory, bunEnv);
+  expect(compiled.stdout).toBe(expected);
+  expect(compiled.exitCode).toBe(0);
+}, 180_000);

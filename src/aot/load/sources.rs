@@ -256,6 +256,7 @@ struct SourceEntry {
     loader: Loader,
     byte_count: u64,
     depends_on_more_than_source: bool,
+    is_second_form: bool,
     public_path: Box<[u8]>,
     display_path: OnceLock<Box<[u8]>>,
     diagnostic_path: Box<[u8]>,
@@ -290,6 +291,10 @@ impl Sources {
 
     pub fn depends_on_more_than_source(&self, file: FileId) -> bool {
         self.entries[file.idx()].depends_on_more_than_source
+    }
+
+    pub fn is_second_form(&self, file: FileId) -> bool {
+        self.entries[file.idx()].is_second_form
     }
 
     pub fn is_data(&self, file: FileId) -> bool {

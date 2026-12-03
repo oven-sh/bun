@@ -86,9 +86,12 @@ impl<'s> FileMaps<'s> {
             && self.entry_point_paths.contains(public_path)
     }
 
-    fn needs_suffix(&self, file: FileId, canonical_path: &[u8], public_path: &[u8]) -> bool {
+    pub(super) fn is_second_form(&self, file: FileId, canonical_path: &[u8]) -> bool {
         self.primary_file(canonical_path) != Some(file)
-            || self.shadows_entry_point(file, public_path)
+    }
+
+    fn needs_suffix(&self, file: FileId, canonical_path: &[u8], public_path: &[u8]) -> bool {
+        self.is_second_form(file, canonical_path) || self.shadows_entry_point(file, public_path)
     }
 }
 

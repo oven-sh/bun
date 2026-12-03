@@ -1,6 +1,9 @@
 #pragma once
 #include <vcruntime.h>
-typedef enum _EXCEPTION_DISPOSITION { ExceptionContinueExecution, ExceptionContinueSearch, ExceptionNestedException, ExceptionCollidedUnwind } EXCEPTION_DISPOSITION;
+typedef enum _EXCEPTION_DISPOSITION { ExceptionContinueExecution,
+    ExceptionContinueSearch,
+    ExceptionNestedException,
+    ExceptionCollidedUnwind } EXCEPTION_DISPOSITION;
 unsigned long _exception_code(void);
 void* _exception_info(void);
 int _abnormal_termination(void);

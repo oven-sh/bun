@@ -41,8 +41,7 @@ pub(crate) fn uv_translate_sys_error(errno: f64) -> i32 {
     }
     #[cfg(windows)]
     {
-        let uv_err = bun_libuv_sys::uv_translate_sys_error(n);
-        if uv_err != 0 { uv_err } else { -UV_E::INVAL }
+        bun_errno::uv_translate_sys_error(n)
     }
     #[cfg(not(windows))]
     {
@@ -77,6 +76,16 @@ pub(crate) fn extracted_split_new_lines_fast_path_strings_only(
         EncodingNonAscii::Utf8 => strings::is_all_ascii(value.byte_slice())
             .then(|| split(value.byte_slice(), BunString::clone_utf8)),
     }
+}
+
+/// The numbers count from 0 without gaps.
+pub(crate) fn diff_numbers(actual: &[u8], expected: &[u8]) -> Vec<i32> {
+    let [a, b] =
+        [actual, expected].map(|it| bun_core::vec_from_bytes::<u32>(it).unwrap_or_default());
+    let distinct = a.iter().chain(&b).max().map_or(0, |&max| max as usize + 1);
+    let hunks = bun_text_diff::tokens::diff_ids(&a, &b, distinct, usize::MAX).unwrap_or_default();
+    let ends = |h: bun_text_diff::Hunk| [h.a_lo, h.a_hi, h.b_lo, h.b_hi].map(|end| end as i32);
+    hunks.into_iter().flat_map(ends).collect()
 }
 
 fn split<T: Copy + PartialEq + From<u8>>(

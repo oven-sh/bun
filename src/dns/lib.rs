@@ -1,39 +1,52 @@
 #![warn(unused_must_use)]
 
 use core::ffi::c_int;
+use core::net::SocketAddr;
+#[cfg(not(windows))]
 use core::ptr::{self, NonNull};
-use std::io::Write as _;
 
-use bun_core::{String as BunString, ZStr};
+use bun_core::String as BunString;
+#[cfg(not(windows))]
+use bun_core::ZStr;
+use bun_core::ip_address::IpText;
+use bun_dns_client::Error;
 // `bun_wyhash` exports `Wyhash11` (iterative init/update/final_ surface).
 // Hash is in-memory dedupe only — algorithm identity is not load-bearing.
 use bun_wyhash::Wyhash11 as Wyhash;
 
 // `libc` does not expose winsock types/constants on Windows; route every
-// `libc::AF_*` / `addrinfo` reference through this shim so
-// the body of this crate stays cfg-free.
+// `libc::AF_*` / `addrinfo` reference through this shim.
 #[cfg(not(windows))]
 mod sock {
     pub use libc::addrinfo;
     pub(crate) use libc::{
-        AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_STREAM, freeaddrinfo,
-        getaddrinfo,
+        AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP, SO_RCVBUF, SOCK_DGRAM, SOCK_STREAM,
+        SOL_SOCKET, TCP_NODELAY, freeaddrinfo, getaddrinfo, getnameinfo,
     };
+    #[cfg(target_os = "freebsd")]
+    pub(crate) use libc::{IPPROTO_IPV6, IPV6_V6ONLY};
 }
 #[cfg(windows)]
 mod sock {
     pub use bun_windows_sys::ws2_32::addrinfo;
     pub(crate) use bun_windows_sys::ws2_32::{
-        AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_STREAM, freeaddrinfo,
-        getaddrinfo,
+        AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, IPV6_V6ONLY, SO_RANDOMIZE_PORT,
+        SO_RCVBUF, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY, getnameinfo,
     };
 }
 
+pub mod os;
+
+pub use bun_dns_client::Family;
+#[cfg(windows)]
+pub use bun_sys::windows::AddrInfoList;
 pub use sock::addrinfo;
 
 /// What `getaddrinfo` returns.
+#[cfg(not(windows))]
 pub struct AddrInfoList(NonNull<addrinfo>);
 
+#[cfg(not(windows))]
 impl AddrInfoList {
     /// `Err` is the `EAI_*` status, or 0 for an empty list.
     pub fn lookup(
@@ -62,12 +75,9 @@ impl AddrInfoList {
         // SAFETY: live until `drop`.
         Addresses(Some(unsafe { self.0.as_ref() }))
     }
-
-    pub fn to_list(&self) -> ResultList {
-        self.addresses().into_list()
-    }
 }
 
+#[cfg(not(windows))]
 impl Drop for AddrInfoList {
     fn drop(&mut self) {
         // SAFETY: from `getaddrinfo`.
@@ -76,21 +86,11 @@ impl Drop for AddrInfoList {
 }
 
 /// Iterator over the bytes of each non-null `ai_addr` of a `getaddrinfo` result.
+#[cfg(not(windows))]
 #[derive(Clone)]
 pub struct Addresses<'a>(Option<&'a addrinfo>);
 
-impl Addresses<'_> {
-    fn into_list(self) -> ResultList {
-        let mut list = ResultList::with_capacity(self.clone().count());
-        list.extend(self.map(|address| GetAddrInfoResult {
-            address: Address::from_bytes(address),
-            // no TTL in POSIX getaddrinfo()
-            ttl: 0,
-        }));
-        list
-    }
-}
-
+#[cfg(not(windows))]
 impl<'a> Iterator for Addresses<'a> {
     type Item = &'a [u8];
 
@@ -105,6 +105,73 @@ impl<'a> Iterator for Addresses<'a> {
                 return Some(unsafe { core::slice::from_raw_parts(addr, len) });
             }
         }
+    }
+}
+
+#[cfg(unix)]
+mod eai {
+    use core::ffi::c_int;
+    pub(crate) use libc::{EAI_AGAIN as AGAIN, EAI_FAIL as FAIL, EAI_NONAME as NONAME};
+
+    // `libc` lacks these.
+    pub(crate) const ADDRFAMILY: c_int = if cfg!(target_os = "linux") { -9 } else { 1 };
+    pub(crate) const NODATA: c_int = if cfg!(target_os = "linux") { -5 } else { 7 };
+    #[cfg(target_env = "gnu")]
+    pub(crate) const IDN_ENCODE: c_int = -105;
+}
+#[cfg(windows)]
+mod eai {
+    pub(crate) use bun_windows_sys::ws2_32::{
+        EAI_AGAIN as AGAIN, EAI_FAIL as FAIL, EAI_NONAME as NONAME,
+    };
+}
+
+/// `status` is an `EAI_*`, or 0.
+#[cfg(unix)]
+pub fn getaddrinfo_error(status: c_int) -> Option<Error> {
+    Some(match status {
+        0 => return None,
+        // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/internal/errors.js#L807-L815
+        eai::NODATA | eai::NONAME => Error::ENOTFOUND,
+        eai::ADDRFAMILY | libc::EAI_FAMILY => Error::EBADFAMILY,
+        eai::AGAIN => Error::EAI_AGAIN,
+        eai::FAIL => Error::EBADRESP,
+        #[cfg(target_env = "gnu")]
+        eai::IDN_ENCODE => Error::EBADSTR,
+        libc::EAI_BADFLAGS => Error::EBADFLAGS,
+        libc::EAI_MEMORY => Error::ENOMEM,
+        libc::EAI_SERVICE => Error::ESERVICE,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        libc::EAI_SOCKTYPE => Error::ECONNREFUSED,
+        libc::EAI_SYSTEM => Error::ESERVFAIL,
+        _ => Error::ENOTIMP,
+    })
+}
+
+/// `status` is an `EAI_*`, or 0.
+#[cfg(windows)]
+pub fn getaddrinfo_error(status: c_int) -> Option<Error> {
+    use bun_windows_sys::ws2_32;
+    Some(match status {
+        0 => return None,
+        eai::AGAIN => Error::EAI_AGAIN,
+        ws2_32::EAI_BADFLAGS => Error::EBADFLAGS,
+        ws2_32::EAI_FAMILY => Error::EBADFAMILY,
+        ws2_32::EAI_MEMORY => Error::ENOMEM,
+        ws2_32::EAI_SERVICE => Error::ESERVICE,
+        ws2_32::EAI_SOCKTYPE => Error::ECONNREFUSED,
+        ws2_32::WSA_E_CANCELLED => Error::ECANCELLED,
+        _ => Error::ENOTFOUND,
+    })
+}
+
+/// What [`getaddrinfo_error`] takes for the `EAI_*` called `name`.
+pub fn getaddrinfo_status_by_name(name: &[u8]) -> Option<c_int> {
+    match name {
+        b"EAI_AGAIN" => Some(eai::AGAIN),
+        b"EAI_FAIL" => Some(eai::FAIL),
+        b"EAI_NONAME" => Some(eai::NONAME),
+        _ => None,
     }
 }
 
@@ -131,17 +198,6 @@ pub struct GetAddrInfo {
 }
 
 impl GetAddrInfo {
-    pub fn to_cares(&self) -> bun_cares_sys::c_ares_draft::AddrInfo_hints {
-        let mut hints: bun_cares_sys::c_ares_draft::AddrInfo_hints = bun_core::ffi::zeroed();
-
-        hints.ai_family = self.options.family.to_libc();
-        hints.ai_socktype = self.options.socktype.to_libc();
-        hints.ai_protocol = self.options.protocol.to_libc();
-        hints.ai_flags = self.options.flags;
-
-        hints
-    }
-
     pub fn hash(&self) -> u64 {
         let mut hasher = Wyhash::init(0);
         hasher.update(&self.port.to_ne_bytes());
@@ -194,7 +250,11 @@ impl Options {
 
         let mut hints: sock::addrinfo = bun_core::ffi::zeroed();
 
-        hints.ai_family = self.family.to_libc();
+        hints.ai_family = match self.family {
+            Family::Unspecified => 0,
+            Family::Inet => sock::AF_INET,
+            Family::Inet6 => sock::AF_INET6,
+        };
         hints.ai_socktype = self.socktype.to_libc();
         hints.ai_protocol = self.protocol.to_libc();
         hints.ai_flags = self.flags;
@@ -226,14 +286,6 @@ pub enum OptionsFromJsError {
     InvalidFlags,
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    Unspecified,
-    Inet,
-    Inet6,
-}
-
 bun_core::comptime_string_map! {
     pub static FAMILY_MAP: Family = {
         b"IPv4" => Family::Inet,
@@ -242,16 +294,6 @@ bun_core::comptime_string_map! {
         b"ipv6" => Family::Inet6,
         b"any"  => Family::Unspecified,
     };
-}
-
-impl Family {
-    pub(crate) fn to_libc(self) -> i32 {
-        match self {
-            Family::Unspecified => 0,
-            Family::Inet => sock::AF_INET,
-            Family::Inet6 => sock::AF_INET6,
-        }
-    }
 }
 
 #[repr(u8)]
@@ -332,9 +374,7 @@ impl Backend {
         Backend::System
     }
 
-    // Android: c-ares can't discover nameservers (no /etc/resolv.conf,
-    // no JNI for ares_library_init_android). bionic getaddrinfo proxies
-    // through netd which knows the real resolvers.
+    // Android: the nameservers are known to netd, which bionic's getaddrinfo asks.
     #[cfg(all(not(any(target_os = "macos", windows)), target_os = "android"))]
     pub const fn default() -> Backend {
         Backend::System
@@ -350,60 +390,34 @@ pub type Address = bun_sys::net::Address;
 
 pub struct GetAddrInfoResult {
     pub address: Address,
-    pub ttl: i32,
+    pub ttl: u32,
 }
 
 pub type ResultList = Vec<GetAddrInfoResult>;
 
-#[cfg(windows)]
-impl GetAddrInfoResult {
-    /// # Safety
-    /// `addrinfo` is an entry of a `getaddrinfo` result.
-    pub unsafe fn to_list(addrinfo: &sock::addrinfo) -> ResultList {
-        Addresses(Some(addrinfo)).into_list()
-    }
+pub fn to_result_list(addr_info: &AddrInfoList) -> ResultList {
+    let addresses = addr_info.addresses();
+    let mut list = ResultList::with_capacity(addresses.clone().count());
+    list.extend(addresses.map(|address| GetAddrInfoResult {
+        address: Address::from_bytes(address),
+        // no TTL in POSIX getaddrinfo()
+        ttl: 0,
+    }));
+    list
 }
 
 pub fn address_to_string(address: &Address) -> BunString {
-    // Reshaped — bun_sys::net::Address exposes family()/as_in4()/
-    // as_in6() rather than .in/.in6/.un union views.
-    match address.family() {
-        sock::AF_INET => {
-            let v4 = address.as_in4().unwrap(); // family() just checked
-            let bytes: [u8; 4] = v4.addr.to_ne_bytes();
-            BunString::create_format(format_args!(
-                "{}.{}.{}.{}",
-                bytes[0], bytes[1], bytes[2], bytes[3]
-            ))
+    #[cfg(unix)]
+    if let Some(un) = address.as_un() {
+        return BunString::clone_latin1(bun_core::slice_as_bytes(&un.sun_path));
+    }
+    match address.to_socket_addr() {
+        Some(SocketAddr::V6(v6)) if v6.scope_id() != 0 => {
+            let ip = IpText::new((*v6.ip()).into());
+            BunString::create_format(format_args!("{ip}%{}", v6.scope_id()))
         }
-        sock::AF_INET6 => {
-            let v6 = address.as_in6().unwrap(); // family() just checked
-            // Render the bare address directly via ares_inet_ntop, then
-            // re-append the `%scope_id` suffix for nonzero scope (e.g. fe80::
-            // link-local from getaddrinfo) — ntop only sees the 16 raw addr
-            // bytes and cannot emit it itself.
-            let mut buf = [0u8; 64]; // >= INET6_ADDRSTRLEN (46) + "%4294967295" (11)
-            let n = match bun_cares_sys::ntop(&v6.addr, &mut buf) {
-                Some(s) => s.len(),
-                None => return BunString::EMPTY,
-            };
-            let len = if v6.scope_id != 0 {
-                let mut cursor = &mut buf[n..];
-                let before = cursor.len();
-                // 64 - 46 = 18 > len("%4294967295") = 11, cannot truncate.
-                let _ = write!(cursor, "%{}", v6.scope_id);
-                n + (before - cursor.len())
-            } else {
-                n
-            };
-            BunString::clone_latin1(&buf[..len])
-        }
-        #[cfg(unix)]
-        libc::AF_UNIX => {
-            let un = address.as_un().unwrap(); // family() just checked
-            BunString::clone_latin1(bun_core::slice_as_bytes(&un.sun_path))
-        }
-        _ => BunString::EMPTY,
+        Some(address) => BunString::clone_latin1(&IpText::new(address.ip())),
+        None => BunString::EMPTY,
     }
 }
 
@@ -470,11 +484,9 @@ static GLOBAL_DEFAULT_ORDER: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(Order::Verbatim as u8);
 
 /// A numeric address, or a host name within the RFC 1035 limits made of the bytes
-/// c-ares allows in one (`ares_is_hostnamech`) or of non-ASCII bytes (UTF-8 mDNS names).
+/// `bun_dns_client` allows in one or of non-ASCII bytes (UTF-8 mDNS names).
 pub fn is_valid_hostname(name: &[u8]) -> bool {
-    fn is_hostname_byte(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'*') || !b.is_ascii()
-    }
+    let is_hostname_byte = |b: u8| bun_dns_client::is_hostname_byte(b) || !b.is_ascii();
     if name.is_empty() || bun_core::strings::contains_char(name, 0) {
         return false;
     }
@@ -489,8 +501,35 @@ pub fn is_valid_hostname(name: &[u8]) -> bool {
         .all(|label| (1..=63).contains(&label.len()) && label.iter().all(|&b| is_hostname_byte(b)))
 }
 
+/// UTS #46 ToASCII. `None` if `name` is already ASCII or does not convert to a valid host name.
+#[cfg(windows)]
+pub fn to_ascii(name: &[u8]) -> Option<Vec<u8>> {
+    unsafe extern "C" {
+        /// Empty when `domain` does not convert.
+        safe fn Bun__idnaToASCII(domain: &BunString) -> BunString;
+    }
+    if name.len() > AddrInfoList::MAX_NAME_LEN || bun_core::strings::is_all_ascii(name) {
+        return None;
+    }
+    let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(name)).to_owned_slice();
+    let is_dns_name =
+        bun_core::ip_address::to_ip_address(&ascii).is_none() && !has_numeric_last_label(&ascii);
+    (is_dns_name && is_valid_hostname(&ascii)).then_some(ascii)
+}
+
+/// https://url.spec.whatwg.org/#ends-in-a-number-checker
+#[cfg(windows)]
+fn has_numeric_last_label(name: &[u8]) -> bool {
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    let last_dot = bun_core::strings::last_index_of_char(name, b'.');
+    match &name[last_dot.map_or(0, |dot| dot + 1)..] {
+        [b'0', b'x', digits @ ..] => digits.iter().all(u8::is_ascii_hexdigit),
+        digits => digits.iter().all(u8::is_ascii_digit),
+    }
+}
+
 /// The process-wide DNS
-/// cache lives in `bun_runtime` (it owns libinfo/libuv worker threads + JSC
+/// cache lives in `bun_runtime` (it owns the resolver backends + JSC
 /// stat counters). `bun_install` reaches it via a link-time extern
 /// rather than a `bun_runtime` crate dep, which would cycle.
 pub mod internal {

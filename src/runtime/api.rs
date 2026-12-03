@@ -13,7 +13,6 @@ pub(crate) use crate::server::SavedRequest;
 
 pub(crate) use crate::socket;
 pub(crate) use crate::socket::Listener;
-pub(crate) use crate::socket::NewSocket;
 pub(crate) use crate::socket::SocketAddress;
 
 pub(crate) use crate::crypto;
@@ -36,6 +35,8 @@ pub(crate) mod cron;
 pub(crate) mod cron_os;
 #[path = "api/csrf_jsc.rs"]
 pub(crate) mod csrf_jsc;
+#[path = "api/DiffObject.rs"]
+pub(crate) mod diff_object;
 #[path = "api/filesystem_router.rs"]
 pub(crate) mod filesystem_router;
 #[path = "api/glob.rs"]
@@ -80,7 +81,7 @@ pub(crate) mod yaml_object;
 // inline `mod bun { }` below is a re-export façade only — module bodies are
 // declared flat to avoid the non-mod-rs nested-path resolution rules.
 
-// Process struct + posix_spawn/uv_spawn machinery.
+// Process struct + spawn machinery.
 #[path = "api/bun/process.rs"]
 pub(crate) mod bun_process;
 

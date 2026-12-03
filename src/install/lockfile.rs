@@ -2,6 +2,7 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use std::borrow::Cow;
 use std::io::Write as _;
 
 use crate::Error as BunError;
@@ -13,7 +14,7 @@ use bun_collections::{
 };
 use bun_core::fmt::PathSep;
 use bun_core::{Global, Output, UnwrapOrOom as _};
-use bun_paths::{MAX_PATH_BYTES, SEP, SEP_STR, platform, resolve_path};
+use bun_paths::{Path, SEP};
 // `bun_install` sits above `bun_resolver` in the crate graph (no cycle), so use
 // the real resolver `FileSystem` directly — same as `PackageManager.rs`.
 use crate::bun_json as JSON;
@@ -31,7 +32,7 @@ use crate::package_manager::WorkspaceFilter;
 use crate::package_manager_real::{
     Options as PackageManagerOptions, options::LogLevel, populate_manifest_cache,
 };
-use crate::resolution_real::{self as resolution, Resolution};
+use crate::resolution_real::{self as resolution, Resolution, TaggedValue};
 use crate::string_builder;
 use crate::update_request::UpdateRequest;
 use crate::{
@@ -142,6 +143,8 @@ pub struct Lockfile {
     pub(crate) text_lockfile_version: bun_lock::Version,
 
     pub(crate) meta_hash: MetaHash,
+    /// `hashed_rows` after and before `convert_windows_paths`, line for line, while the file has the old spelling.
+    pub(crate) converted_rows: Option<Box<[Vec<u8>; 2]>>,
 
     pub packages: PackageList,
     pub buffers: Buffers,
@@ -220,7 +223,7 @@ impl LinkedMembers {
         if self.members.is_empty() {
             return None;
         }
-        self.members.get(strings::without_trailing_slash(path))
+        self.members.get(bun_paths::without_trailing_sep(path))
     }
 
     /// Records the workspace at `path` if a symlink leads to it. `is_behind_link` is what the
@@ -239,18 +242,16 @@ impl LinkedMembers {
     fn is_in(folder: &[u8], path: &[u8]) -> bool {
         !folder.is_empty()
             && !path.is_empty()
-            && resolve_path::is_parent_or_equal(folder, path)
-                != resolve_path::ParentEqual::Unrelated
+            && bun_paths::is_parent_or_equal(folder, path) != bun_paths::ParentEqual::Unrelated
     }
 
     /// Checks every folder on the way to the workspace at `path` with `lstat`. This is for a
     /// workspace that no directory listing covered.
     pub(crate) fn look_at(&mut self, path: &[u8]) {
-        let path = strings::without_trailing_slash(path);
+        let path = bun_paths::without_trailing_sep(path);
         if crate::bin::path_climbs_out(path) || self.get(path).is_some() {
             return;
         }
-        let mut buf = bun_paths::path_buffer_pool::get();
         let mut end = 0;
         while end < path.len() {
             end = strings::index_of_char_pos(path, b'/', end + 1).unwrap_or(path.len());
@@ -258,13 +259,8 @@ impl LinkedMembers {
             if self.real_folders.contains_key(folder) {
                 continue;
             }
-            let is_link = !resolve_path::join_abs_string_buf_z_checked::<platform::Auto>(
-                FileSystem::get().top_level_dir(),
-                &mut buf.0,
-                &[folder],
-            )
-            .and_then(|folder| sys::lstat(folder).ok())
-            .is_some_and(|st| {
+            let abs = Path::resolve(&[FileSystem::get().top_level_dir(), folder]);
+            let is_link = !sys::lstat(&abs).is_ok_and(|st| {
                 sys::kind_from_mode(st.st_mode as sys::Mode) != sys::EntryKind::SymLink
             });
             if is_link {
@@ -276,7 +272,7 @@ impl LinkedMembers {
 
     /// Records the workspace at `path`, which is known to be reached through a symlink.
     pub(crate) fn add(&mut self, path: &[u8]) {
-        let path = strings::without_trailing_slash(path);
+        let path = bun_paths::without_trailing_sep(path);
         if crate::bin::path_climbs_out(path) || self.get(path).is_some() {
             return;
         }
@@ -294,16 +290,9 @@ impl LinkedMembers {
     /// `path` is absolute or relative to the project root. Returns an empty path if `realpath`
     /// fails.
     pub(crate) fn real_path_of(path: &[u8]) -> Box<[u8]> {
-        let mut buf = bun_paths::path_buffer_pool::get();
         let mut real_buf = bun_paths::path_buffer_pool::get();
-        let Some(path) = resolve_path::join_abs_string_buf_z_checked::<platform::Auto>(
-            FileSystem::get().top_level_dir(),
-            &mut buf.0,
-            &[path],
-        ) else {
-            return Box::default();
-        };
-        match sys::realpath(path, &mut *real_buf) {
+        let path = Path::resolve(&[FileSystem::get().top_level_dir(), path]);
+        match sys::realpath(&path, &mut *real_buf) {
             Ok(real_path) => real_path.into(),
             Err(_) => Box::default(),
         }
@@ -607,6 +596,7 @@ impl Lockfile {
     ) -> LoadResult {
         let result = self.read_from_dir(ATTEMPT_LOADING_FROM_OTHER_LOCKFILE, dir, manager, log);
         if matches!(result, LoadResult::Ok(_)) {
+            self.convert_windows_paths(dir).unwrap_or_oom();
             self.rebase_folder_dependencies().unwrap_or_oom();
         }
         result
@@ -715,11 +705,83 @@ impl Lockfile {
         })
     }
 
+    /// Older versions wrote `\`. `dir` is the project.
+    fn convert_windows_paths(&mut self, dir: Fd) -> Result<(), AllocError> {
+        let packages_len = self.packages.len();
+        let mut as_stored = None;
+        // An install resolves the members again, so the hash has `/` for them.
+        for is_member in [true, false] {
+            for id in 0..packages_len {
+                let resolution = self.packages.items_resolution()[id];
+                let (stored, tagged): (_, fn(_) -> _) = match (resolution.tag, is_member) {
+                    (ResolutionTag::Workspace, true) => {
+                        (*resolution.workspace(), TaggedValue::Workspace)
+                    }
+                    (ResolutionTag::Folder, false) => (*resolution.folder(), TaggedValue::Folder),
+                    (ResolutionTag::Symlink, false) => {
+                        (*resolution.symlink(), TaggedValue::Symlink)
+                    }
+                    _ => continue,
+                };
+                if !strings::contains_char(self.str(&stored), b'\\') {
+                    continue;
+                }
+                let mut path = self.convert_windows_path(Some(dir), stored)?;
+                if path.is_none()
+                    && resolution.tag == ResolutionTag::Folder
+                    && !self.is_trusted_folder_package(id as PackageID)
+                {
+                    path = self.convert_windows_path(None, stored)?;
+                }
+                let Some(path) = path else { continue };
+                if !is_member && as_stored.is_none() {
+                    let order = self.hash_order(packages_len);
+                    as_stored = Some((self.hashed_rows(&order), order));
+                }
+                self.packages.items_resolution_mut()[id] = Resolution::init(tagged(path));
+            }
+        }
+        self.converted_rows =
+            as_stored.map(|(rows, order)| Box::new([self.hashed_rows(&order), rows]));
+        for i in 0..self.workspace_paths.count() {
+            let stored = self.workspace_paths.values()[i];
+            if let Some(path) = self.convert_windows_path(Some(dir), stored)? {
+                self.workspace_paths.values_mut()[i] = path;
+            }
+        }
+        for id in 0..self.buffers.dependencies.len() {
+            if let dependency::Value::Workspace(stored) =
+                self.buffers.dependencies[id].version.value
+                && let Some(path) = self.convert_windows_path(Some(dir), stored)?
+            {
+                self.buffers.dependencies[id].version.value = dependency::Value::Workspace(path);
+            }
+        }
+        Ok(())
+    }
+
+    /// `None` if `stored` stays, as it does when `dir` has something of that name.
+    fn convert_windows_path(
+        &mut self,
+        dir: Option<Fd>,
+        stored: SemverString,
+    ) -> Result<Option<SemverString>, AllocError> {
+        let path = self.str(&stored);
+        let spelling = match dir {
+            _ if cfg!(windows) => bun_paths::to_portable(path),
+            Some(dir) => sys::existing_spelling(dir, path),
+            None => bun_paths::from_portable(path),
+        };
+        match spelling {
+            Cow::Borrowed(_) => Ok(None),
+            Cow::Owned(converted) => self.string_buf().append(&converted).map(Some),
+        }
+    }
+
     /// The stored literal is relative to the package. `Package::parse` also rebases the
     /// dependencies of local packages.
     pub(crate) fn rebase_folder_dependencies(&mut self) -> Result<(), AllocError> {
         let pkgs = &self.packages;
-        let mut path_buf = bun_paths::path_buffer_pool::get();
         for (pkg_resolution, pkg_dependencies) in
             (pkgs.items_resolution().iter()).zip(pkgs.items_dependencies())
         {
@@ -756,13 +818,12 @@ impl Lockfile {
                 if is_link && !dependency::is_link_path(declared_path) {
                     continue;
                 }
-                let Some(relative) = package::folder_relative_to_top_level_dir(
-                    pkg_dir.slice(buf),
-                    declared_path,
-                    &mut path_buf[..],
-                ) else {
+                let Some(relative) =
+                    package::folder_relative_to_top_level_dir(pkg_dir.slice(buf), declared_path)
+                else {
                     continue;
                 };
+                let relative = relative.as_bytes();
                 let mut string_buf = SemverStringBuf {
                     bytes: &mut self.buffers.string_bytes,
                     pool: &mut self.string_pool,
@@ -1008,18 +1069,17 @@ impl Lockfile {
         let Some(selected) = join_top_level_dir(&[folder.slice(buf)]) else {
             return false;
         };
-        let selected = strings::without_trailing_slash(selected.slice());
         (self.buffers.resolutions.iter().enumerate()).any(|(row, &target)| {
             let dependency = &self.buffers.dependencies[row];
             target == id
                 && crate::dedupe::applied_override(self, row as DependencyID, dependency)
                     .and_then(|rule| match &rule.version().value {
                         dependency::Value::Folder(folder) => {
-                            join_top_level_dir(&[folder.slice(buf)])
+                            join_top_level_dir(&[&bun_paths::from_portable(folder.slice(buf))])
                         }
                         _ => None,
                     })
-                    .is_some_and(|named| strings::without_trailing_slash(named.slice()) == selected)
+                    .is_some_and(|named| named.as_bytes() == selected.as_bytes())
         })
     }
 
@@ -1153,7 +1213,13 @@ impl Lockfile {
                 rows.get(self.buffers.dependencies.as_slice())
             })
             .iter()
-            .filter(|dependency| dependency.behavior.is_bundled())
+            .filter(move |dependency| {
+                let name = dependency.name.slice(buf);
+                dependency.behavior.is_bundled()
+                    && !bun_paths::portable::has_dot_dot(name)
+                    && !strings::contains_char(name, 0)
+                    && bun_paths::components(name).any(|part| part != b".")
+            })
     }
 
     pub(crate) fn is_overridden_dependency(&self, id: DependencyID) -> bool {
@@ -1289,11 +1355,9 @@ impl Lockfile {
         {
             let old_buf = old.buffers.string_bytes.as_slice();
             let (mut builder, lf) = new.string_builder_split();
-            old.overrides.count(old_buf, &mut builder);
-            old.catalogs.count(old_buf, &mut builder);
-            builder.allocate()?;
             *lf.overrides = old.overrides.clone(manager, old_buf, &mut builder)?;
             *lf.catalogs = old.catalogs.clone(manager, old_buf, &mut builder)?;
+            builder.pad_repeats();
         }
 
         // Step 1. Recreate the lockfile with only the packages that are still alive
@@ -1335,15 +1399,7 @@ impl Lockfile {
                 }
 
                 let old_string_buf = old.buffers.string_bytes.as_slice();
-                for path in old.workspace_paths.values() {
-                    workspace_paths_builder.count(path.slice(old_string_buf));
-                }
                 let versions: &[Semver::Version] = old.workspace_versions.values();
-                for version in versions {
-                    version.count(old_string_buf, &mut workspace_paths_builder);
-                }
-
-                workspace_paths_builder.allocate()?;
 
                 new.workspace_paths.set_entries(
                     old.workspace_paths.keys(),
@@ -1357,8 +1413,6 @@ impl Lockfile {
                         version.append(old_string_buf, &mut workspace_paths_builder)
                     }),
                 );
-
-                workspace_paths_builder.clamp();
             }
             for key in old.self_contained_workspaces.keys() {
                 new.self_contained_workspaces.put(*key, ())?;
@@ -1374,6 +1428,7 @@ impl Lockfile {
         new.trusted_dependencies = old_trusted_dependencies;
         new.scripts = old_scripts;
         new.meta_hash = old.meta_hash;
+        new.converted_rows = old.converted_rows.take();
         // Carry the on-disk format version over from the lockfile we loaded so a
         // re-save preserves it (a fresh `new` defaults to the current version).
         new.text_lockfile_version = old.text_lockfile_version;
@@ -1447,10 +1502,6 @@ fn clean_migrate_patched_dependencies_cold(
     new: &mut Lockfile,
 ) -> Result<(), BunError> {
     let mut builder = string_builder!(new);
-    for patched_dep in old.patched_dependencies.values() {
-        builder.count(patched_dep.path.slice(old.buffers.string_bytes.as_slice()));
-    }
-    builder.allocate()?;
     for (k, v) in old
         .patched_dependencies
         .keys()
@@ -1463,6 +1514,7 @@ fn clean_migrate_patched_dependencies_cold(
             .append::<SemverString>(patchdep.path.slice(old.buffers.string_bytes.as_slice()));
         new.patched_dependencies.put(*k, patchdep)?;
     }
+    builder.pad_repeats();
     Ok(())
 }
 
@@ -1853,30 +1905,12 @@ impl Lockfile {
                 }
             }
 
-            let mut builder = string_builder!(self);
-
-            let bin_extern_strings_count = pkg.package.bin.count(
-                &manifest.string_buf,
-                &manifest.extern_strings_bin_entries,
-                &mut builder,
-            );
-
-            builder.allocate()?;
-
-            let extern_strings_list = &mut self.buffers.extern_strings;
-            let start = extern_strings_list.len();
-            let extern_strings_slice =
-                bun_core::vec::grow_default(extern_strings_list, bin_extern_strings_count as usize);
-
             *pkg_bin = pkg.package.bin.clone_with_buffers(
                 &manifest.string_buf,
                 &manifest.extern_strings_bin_entries,
-                start as u32,
-                extern_strings_slice,
-                &mut builder,
+                &mut self.buffers.extern_strings,
+                &mut string_builder!(self),
             );
-
-            builder.clamp();
 
             let pkg_meta = &mut pkg_metas[i];
             // Neither yarn.lock nor pnpm-lock.yaml records this.
@@ -1926,26 +1960,17 @@ pub mod printer {
 impl<'a> Printer<'a> {
     #[cold]
     pub fn print(log: &mut bun_ast::Log, input_lockfile_path: &[u8]) -> Result<(), BunError> {
-        // We truncate longer than allowed paths. We should probably throw an error instead.
-        let path = &input_lockfile_path[..input_lockfile_path.len().min(MAX_PATH_BYTES)];
-
-        let mut cwd_buf = bun_paths::path_buffer_pool::get();
-        let mut joined_buf = bun_paths::path_buffer_pool::get();
-        let lockfile_path: &[u8] = if bun_paths::is_absolute(path) {
-            path
+        let lockfile_path = if bun_paths::is_absolute(input_lockfile_path) {
+            Path::from(input_lockfile_path)
         } else {
-            let cwd_len = bun_sys::getcwd(&mut cwd_buf[..])?;
-            resolve_path::join_abs_string_buf::<platform::Auto>(
-                &cwd_buf[..cwd_len],
-                &mut joined_buf.0,
-                &[path],
-            )
+            let mut cwd_buf = bun_paths::path_buffer_pool::get();
+            let mut path = Path::resolve(&[sys::getcwd_z(&mut cwd_buf)?, input_lockfile_path]);
+            path.copy_trailing_sep_from(input_lockfile_path);
+            path
         };
 
         if lockfile_path.first() == Some(&SEP) {
-            let dir = bun_paths::dirname(lockfile_path).unwrap_or(SEP_STR.as_bytes());
-            let mut dir_buf = bun_paths::path_buffer_pool::get();
-            let _ = sys::chdir(resolve_path::z(dir, &mut dir_buf));
+            let _ = sys::chdir(&Path::from(bun_paths::dirname_or_root(&lockfile_path)));
         }
 
         // An entry point (`bun bun.lockb`): the resolver FS singleton may not exist yet.
@@ -1954,7 +1979,7 @@ impl<'a> Printer<'a> {
         let mut lockfile = Box::<Lockfile>::default();
 
         // git's textconv hands over `<random>_bun.lockb`. `bun bun.lockb` also prints a bun.lock.
-        let load_from_disk = match File::read_from(Fd::cwd(), lockfile_path) {
+        let load_from_disk = match File::read_from(Fd::cwd(), &lockfile_path) {
             Ok(bytes) => lockfile.load_from_bytes(None, bytes, log),
             Err(_) => lockfile.load_from_cwd::<false>(None, log),
         };
@@ -1979,12 +2004,12 @@ impl<'a> Printer<'a> {
                 bun_core::pretty_errorln!(
                     "<r><red>lockfile not found:<r> {}",
                     bun_core::fmt::QuotedFormatter {
-                        text: lockfile_path
+                        text: &lockfile_path
                     },
                 );
                 Global::crash();
             }
-            crate::lockfile::LoadResult::Ok(_) => {}
+            crate::lockfile::LoadResult::Ok(_) => lockfile.convert_windows_paths(Fd::cwd())?,
         }
 
         match printer::Yarn::print(&lockfile, &mut Output::writer_buffered()) {
@@ -2029,6 +2054,11 @@ impl Lockfile {
                 }
 
                 break 'bytes writer_buf;
+            }
+
+            // Only an install has the scripts to hash the new spelling with.
+            if self.converted_rows.take().is_some() {
+                self.meta_hash = ZERO_HASH;
             }
 
             let mut bytes: Vec<u8> = Vec::new();
@@ -2123,34 +2153,20 @@ pub(crate) fn replace_in_cwd(filename: &ZStr, bytes: &[u8], mode: sys::Mode) -> 
         ZStr::from_buf(&tmpname_buf, written - 1)
     };
 
-    let flags = sys::O::CREAT | sys::O::EXCL | sys::O::WRONLY;
-    let file = File::openat(Fd::cwd(), tmpname, flags, mode).unwrap_or_else(|e| {
-        Output::err(
-            e,
-            "failed to create temporary file to save lockfile",
-            format_args!(""),
-        );
-        Global::crash();
-    });
-
-    if let Err(e) = file.write_all(bytes) {
-        drop(file);
-        let _ = sys::unlink(tmpname);
-        Output::err(e, "failed to write lockfile", format_args!(""));
-        Global::crash();
-    }
-
-    if let Err(e) = file.close_and_move_to(tmpname, filename) {
-        bun_core::handle_error_return_trace(&e);
-
-        // note: file is already closed here.
-        let _ = sys::unlink(tmpname);
-
-        Output::err(
-            &e,
-            "Failed to replace old lockfile with new lockfile on disk",
-            format_args!(""),
-        );
+    let replace = || {
+        let flags = sys::O::CREAT | sys::O::EXCL | sys::O::WRONLY;
+        let tmp = sys::Tmpfile::open(Fd::cwd(), tmpname, flags, mode)
+            .map_err(|e| (e, "failed to create temporary file to save lockfile"))?;
+        (tmp.file.write_all(bytes)).map_err(|e| (e, "failed to write lockfile"))?;
+        tmp.finish(filename).map_err(|(e, _)| {
+            (
+                e,
+                "Failed to replace old lockfile with new lockfile on disk",
+            )
+        })
+    };
+    if let Err((e, what)) = replace() {
+        Output::err(e, what, ());
         Global::crash();
     }
     true
@@ -2199,12 +2215,11 @@ pub(crate) fn linked_workspace_path_in(
     range.satisfies(version, range_buf, buf).then_some(path)
 }
 
-/// Use this for paths from a lockfile, because `join` resolves absolute paths and `..`. Returns
-/// `None` if the result doesn't fit in a path buffer.
-pub(crate) fn join_top_level_dir(parts: &[&[u8]]) -> Option<bun_paths::AutoAbsPathChecked> {
-    let mut path = bun_paths::AutoAbsPathChecked::init_top_level_dir();
-    path.join(parts).ok()?;
-    Some(path)
+/// Resolves `parts` against the project root. `None` if it doesn't fit in a path buffer.
+pub(crate) fn join_top_level_dir(parts: &[&[u8]]) -> Option<Path> {
+    let mut path = Path::from_top_level_dir();
+    path.resolve_in_place(parts);
+    path.check_len().ok()
 }
 
 impl Lockfile {
@@ -2228,6 +2243,7 @@ impl Lockfile {
             catalogs: CatalogMap::default(),
             package_extensions: Default::default(),
             meta_hash: ZERO_HASH,
+            converted_rows: None,
             patched_dependencies: PatchedDependenciesMap::default(),
             saved_config_version: None,
             loaded_package_count: 0,
@@ -2688,14 +2704,7 @@ impl Lockfile {
 
     #[inline]
     pub(crate) fn string_builder(&mut self) -> StringBuilder<'_> {
-        StringBuilder {
-            len: 0,
-            cap: 0,
-            off: 0,
-            allocated: false,
-            string_bytes: &mut self.buffers.string_bytes,
-            string_pool: &mut self.string_pool,
-        }
+        string_builder!(self)
     }
 
     /// Borrowck-approved disjoint split: returns a fresh `StringBuilder`
@@ -2712,14 +2721,7 @@ impl Lockfile {
             ..
         } = &mut self.buffers;
         (
-            StringBuilder {
-                len: 0,
-                cap: 0,
-                off: 0,
-                allocated: false,
-                string_bytes,
-                string_pool: &mut self.string_pool,
-            },
+            StringBuilder::new(string_bytes, &mut self.string_pool),
             LockfileFields {
                 packages: &mut self.packages,
                 dependencies,
@@ -2978,12 +2980,10 @@ pub(crate) struct LockfileFields<'a> {
 /// fields like `packages` / `buffers.dependencies` while a builder is alive)
 /// so callers can split-borrow at the field level.
 pub struct StringBuilder<'a> {
-    pub len: usize,
-    pub cap: usize,
-    pub off: usize,
-    pub allocated: bool,
+    start: usize,
+    repeated: usize,
     pub string_bytes: &'a mut Vec<u8>,
-    pub string_pool: &'a mut StringPool,
+    string_pool: &'a mut StringPool,
 }
 
 /// Construct a `StringBuilder` with a *field-level* split borrow of `$lockfile`
@@ -2994,119 +2994,52 @@ pub struct StringBuilder<'a> {
 #[macro_export]
 macro_rules! string_builder {
     ($lockfile:expr) => {
-        $crate::lockfile_real::StringBuilder {
-            len: 0,
-            cap: 0,
-            off: 0,
-            allocated: false,
-            string_bytes: &mut $lockfile.buffers.string_bytes,
-            string_pool: &mut $lockfile.string_pool,
-        }
+        $crate::lockfile_real::StringBuilder::new(
+            &mut $lockfile.buffers.string_bytes,
+            &mut $lockfile.string_pool,
+        )
     };
 }
 
 use bun_semver::semver_string::BuilderStringType as StringBuilderType;
 
 impl<'a> StringBuilder<'a> {
-    #[inline]
-    pub(crate) fn count(&mut self, slice: &[u8]) {
-        self.assert_not_allocated();
-
-        if SemverString::can_inline(slice) {
-            return;
-        }
-        self.count_with_hash(slice, SemverStringBuilder::string_hash(slice));
-    }
-
-    #[inline]
-    fn assert_not_allocated(&self) {
-        if cfg!(debug_assertions) {
-            if self.allocated {
-                Output::panic(format_args!(
-                    "StringBuilder.count called after StringBuilder.allocate. This is a bug in Bun. Please make sure to call StringBuilder.count before allocating."
-                ));
-            }
+    pub(crate) fn new(string_bytes: &'a mut Vec<u8>, string_pool: &'a mut StringPool) -> Self {
+        StringBuilder {
+            start: string_bytes.len(),
+            repeated: 0,
+            string_bytes,
+            string_pool,
         }
     }
 
-    #[inline]
-    fn count_with_hash(&mut self, slice: &[u8], hash: u64) {
-        self.assert_not_allocated();
-
-        // `append` also stores a string whose hash collides with another string's.
-        let bytes = self.string_bytes.as_slice();
-        let pooled = self.string_pool.get(hash);
-        if !pooled.is_some_and(|pooled| strings::eql(pooled.slice(bytes), slice)) {
-            self.cap += slice.len();
-        }
-    }
-
-    pub(crate) fn clamp(&mut self) {
-        debug_assert!(self.cap >= self.len);
-        // assert that no other builder was allocated while this builder was being used
-        debug_assert!(self.string_bytes.len() == self.off + self.cap);
-
-        let excess = self.cap - self.len;
-
-        if excess > 0 {
-            let new_len = self.string_bytes.len() - excess;
-            self.string_bytes.truncate(new_len);
-        }
-    }
-
-    pub(crate) fn allocate(&mut self) -> Result<(), AllocError> {
-        let string_bytes = &mut *self.string_bytes;
-        let prev_len = string_bytes.len();
-        // Zeroed: `as_slice()` callers read the full slice including the not-yet-appended tail.
-        string_bytes.resize(prev_len + self.cap, 0);
-        self.off = prev_len;
-        self.allocated = true;
-        self.len = 0;
-        Ok(())
-    }
-
-    /// Keys the pool by the hash of `slice`, as `count` does, so it never writes uncounted bytes.
     pub(crate) fn append<T: StringBuilderType>(&mut self, slice: &[u8]) -> T {
         let hash = SemverStringBuilder::string_hash(slice);
-        if SemverString::can_inline(slice) {
-            return T::from_init(self.string_bytes.as_slice(), slice, hash);
+        T::from_pooled(self.append_with_hash(slice, hash), hash)
+    }
+
+    fn append_with_hash(&mut self, slice: &[u8], hash: u64) -> SemverString {
+        let appended = self.start..self.string_bytes.len();
+        let mut buf = SemverStringBuf {
+            bytes: self.string_bytes,
+            pool: self.string_pool,
+        };
+        let string = buf.append_with_hash(slice, hash).unwrap_or_oom();
+        if !string.is_inline() && appended.contains(&(string.ptr().off as usize)) {
+            self.repeated += slice.len();
         }
+        string
+    }
 
-        debug_assert!(self.len <= self.cap); // didn't count everything
-        debug_assert!(self.allocated); // must call allocate first
-
-        let string_entry = self.string_pool.get_or_put(hash).expect("unreachable");
-        if string_entry.found_existing
-            && strings::eql(
-                string_entry.value_ptr.slice(self.string_bytes.as_slice()),
-                slice,
-            )
-        {
-            return T::from_pooled(*string_entry.value_ptr, hash);
-        }
-
-        // Safe indexing into the region `allocate()` already resized.
-        let start = self.off + self.len;
-        let end = start + slice.len();
-        self.string_bytes[start..end].copy_from_slice(slice);
-        let final_slice = &self.string_bytes[start..end];
-        self.len += slice.len();
-        debug_assert!(self.len <= self.cap);
-
-        let appended = SemverString::init(self.string_bytes.as_slice(), final_slice);
-        // Equal hashes don't mean equal strings, so the second string isn't added to the pool.
-        if !string_entry.found_existing {
-            *string_entry.value_ptr = appended;
-        }
-        T::from_pooled(appended, hash)
+    /// After its overrides, catalogs and patch paths, bun.lockb has a zero for each byte of a new
+    /// string that they repeat. Without them, saving an unchanged lockfile would change the file.
+    fn pad_repeats(self) {
+        let len = self.string_bytes.len() + self.repeated;
+        self.string_bytes.resize(len, 0);
     }
 }
 
 impl<'a> bun_semver::StringBuilder for StringBuilder<'a> {
-    #[inline]
-    fn count(&mut self, slice_: &[u8]) {
-        StringBuilder::count(self, slice_)
-    }
     #[inline]
     fn append<T: bun_semver::semver_string::BuilderStringType>(&mut self, slice_: &[u8]) -> T {
         StringBuilder::append::<T>(self, slice_)
@@ -3259,7 +3192,7 @@ impl Lockfile {
 
         let mut sort_buf: Vec<PathToId> = Vec::with_capacity(l_len + r_len);
 
-        let mut path_buf = bun_paths::path_buffer_pool::get();
+        let mut path_buf = Path::new();
         let mut depth_buf: tree::DepthBuf = tree::depth_buf_uninit();
 
         // Track owned tree-path allocations so they outlive the sort and are freed at scope end.
@@ -3398,6 +3331,53 @@ impl Lockfile {
         Ok(!strings::eql_long(&previous_meta_hash, &self.meta_hash))
     }
 
+    fn hash_order(&self, packages_len: usize) -> Vec<PackageID> {
+        let mut alphabetized_names: Vec<PackageID> = (1..packages_len as PackageID).collect();
+        let alphabetizer = package::Alphabetizer::<u64> {
+            names: self.packages.items_name().into(),
+            buf: self.buffers.string_bytes.as_slice().into(),
+            resolutions: self.packages.items_resolution().into(),
+        };
+        index_sort::sort_indices_unstable(&mut alphabetized_names, &mut |a, b| {
+            alphabetizer.order(a, b)
+        });
+        alphabetized_names
+    }
+
+    fn hashed_rows(&self, order: &[PackageID]) -> Vec<u8> {
+        let names = self.packages.items_name();
+        let resolutions = self.packages.items_resolution();
+        let bytes = self.buffers.string_bytes.as_slice();
+        let mut rows = Vec::new();
+        for &i in order {
+            let _ = writeln!(
+                rows,
+                "{}@{}",
+                bstr::BStr::new(names[i as usize].slice(bytes)),
+                resolutions[i as usize].fmt(bytes, PathSep::Any)
+            );
+        }
+        rows
+    }
+
+    /// `rows` in the spelling and the order of the file, if it has them all. It can have more.
+    fn rows_as_stored(&self, rows: &[u8]) -> Option<Vec<u8>> {
+        let [converted, as_stored] = self.converted_rows.as_deref()?;
+        let mut missing = StringHashMap::<usize>::default();
+        for row in strings::split(rows, b"\n") {
+            *missing.get_or_put_value(row, 0).unwrap_or_oom() += 1;
+        }
+        let mut found = Vec::new();
+        for (row, stored) in strings::split(converted, b"\n").zip(strings::split(as_stored, b"\n"))
+        {
+            if let Some(count @ 1..) = missing.get_mut(row) {
+                *count -= 1;
+                found.push(stored);
+            }
+        }
+        (missing.values().all(|count| *count == 0)).then(|| found.join(&b'\n'))
+    }
+
     pub(crate) fn generate_meta_hash(
         &self,
         print_name_version_string: bool,
@@ -3408,24 +3388,13 @@ impl Lockfile {
         }
 
         let mut string_builder = bun_core::StringBuilder::default();
-        let names: &[SemverString] = &self.packages.items_name()[..packages_len];
-        let resolutions: &[Resolution] = &self.packages.items_resolution()[..packages_len];
-        let bytes = self.buffers.string_bytes.as_slice();
-        let mut alphabetized_names: Vec<PackageID> = vec![0; packages_len.saturating_sub(1)];
+        let rows = self.hashed_rows(&self.hash_order(packages_len));
+        let rows = self.rows_as_stored(&rows).unwrap_or(rows);
 
         const HASH_PREFIX: &[u8] =
             b"\n-- BEGIN SHA512/256(`${alphabetize(name)}@${order(version)}`) --\n";
         const HASH_SUFFIX: &[u8] = b"-- END HASH--\n";
-        string_builder.cap += HASH_PREFIX.len() + HASH_SUFFIX.len();
-        for i in 1..packages_len {
-            alphabetized_names[i - 1] = i as PackageID;
-            // posix path separators because we only use posix in the lockfile
-            string_builder.fmt_count(format_args!(
-                "{}@{}\n",
-                bstr::BStr::new(names[i].slice(bytes)),
-                resolutions[i].fmt(bytes, PathSep::Posix)
-            ));
-        }
+        string_builder.cap += HASH_PREFIX.len() + rows.len() + HASH_SUFFIX.len();
 
         const SCRIPTS_BEGIN: &[u8] = b"\n-- BEGIN SCRIPTS --\n";
         const SCRIPTS_END: &[u8] = b"\n-- END SCRIPTS --\n";
@@ -3449,27 +3418,9 @@ impl Lockfile {
             string_builder.count(SCRIPTS_END);
         }
 
-        {
-            let alphabetizer = package::Alphabetizer::<u64> {
-                names: names.into(),
-                buf: bytes.into(),
-                resolutions: resolutions.into(),
-            };
-            index_sort::sort_indices_unstable(&mut alphabetized_names, &mut |a, b| {
-                alphabetizer.order(a, b)
-            });
-        }
-
         string_builder.allocate().expect("unreachable");
         let _ = string_builder.append(HASH_PREFIX);
-
-        for &i in alphabetized_names.iter() {
-            let _ = string_builder.fmt(format_args!(
-                "{}@{}\n",
-                bstr::BStr::new(names[i as usize].slice(bytes)),
-                resolutions[i as usize].fmt(bytes, PathSep::Any)
-            ));
-        }
+        let _ = string_builder.append(&rows);
 
         if has_scripts {
             let _ = string_builder.append(SCRIPTS_BEGIN);
@@ -3679,7 +3630,7 @@ impl Lockfile {
             else {
                 continue;
             };
-            let path = package_json_path.slice();
+            let path = package_json_path.as_bytes();
             let entry = match manifests.get_with_path(log, path, Default::default()) {
                 crate::GetJsonResult::Entry(entry) => entry,
                 // An install also skips a workspace that isn't on disk.

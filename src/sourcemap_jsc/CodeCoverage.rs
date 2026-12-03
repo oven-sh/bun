@@ -91,10 +91,7 @@ impl<'a> Report<'a> {
         ignore_sourcemap_: bool,
     ) -> Option<Report<'a>> {
         bun_jsc::mark_binding();
-        // Use the raw `*mut VM` accessor instead of narrowing through `&VM` and
-        // casting back to `*mut` — C++ mutates the VM (controlFlowProfiler /
-        // functionHasExecutedCache), so we must preserve write provenance.
-        let vm = global_this.vm_ptr();
+        let vm = global_this.vm();
 
         let mut generator = Generator::default();
 
@@ -404,9 +401,11 @@ pub mod text {
         base_path: &[u8],
         writer: &mut impl bun_io::Write,
     ) -> bun_io::Result<()> {
+        let relative;
         let mut filename: &[u8] = &report.source_url;
         if !base_path.is_empty() {
-            filename = bun_paths::resolve_path::relative(base_path, filename);
+            relative = bun_paths::Path::relative(base_path, filename);
+            filename = &relative;
         }
 
         write_format_with_values::<ENABLE_COLORS>(
@@ -477,9 +476,11 @@ pub mod lcov {
         base_path: &[u8],
         writer: &mut impl bun_io::Write,
     ) -> bun_io::Result<()> {
+        let relative;
         let mut filename: &[u8] = &report.source_url;
         if !base_path.is_empty() {
-            filename = bun_paths::resolve_path::relative(base_path, filename);
+            relative = bun_paths::Path::relative(base_path, filename);
+            filename = &relative;
         }
 
         // TN: test name
@@ -539,7 +540,7 @@ pub mod lcov {
 
 unsafe extern "C" {
     fn CodeCoverage__withBlocksAndFunctions(
-        vm: *mut VM,
+        vm: &VM,
         source_id: i32,
         ctx: *mut c_void,
         cb: extern "C" fn(&mut Generator, *const BasicBlockRange, usize, usize),

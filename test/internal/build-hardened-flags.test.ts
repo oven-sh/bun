@@ -274,8 +274,8 @@ test("_FORTIFY_SOURCE is left out where nothing is optimized or ASan checks the 
   }
 });
 
-// -mtune keeps the fortified wrappers out of line: it is left out where the build is hardened. WebKit's .github/scripts/lanes.mjs does the same.
-test("a hardened build for arm64 names no processor to tune for", () => {
+// -mtune keeps the fortified wrappers out of line. WebKit's .github/scripts/lanes.mjs leaves it out too.
+test("a build for arm64 names no processor to tune for, hardened or not", () => {
   using dir = tempDir("build-hardened-flags-tune", {});
   const tunes = (cfg: Config) =>
     Object.values(everyFlagOf(cfg)).flatMap(list => list.filter(flag => /^-(mtune|Ztune-cpu)=/.test(flag)));
@@ -285,7 +285,7 @@ test("a hardened build for arm64 names no processor to tune for", () => {
     expect(list).toContain("-D_FORTIFY_SOURCE=2");
     expect(list).toContain("-march=armv8-a+crc");
   }
-  expect(tunes(linuxConfig({ arch: "aarch64" }, String(dir)))).toContain("-mtune=ampere1");
+  expect(tunes(linuxConfig({ arch: "aarch64" }, String(dir)))).toEqual([]);
 });
 
 test("--hardened=on is refused where nothing can be hardened", () => {
@@ -307,7 +307,7 @@ test("--hardened=on strips with llvm-strip, which keeps PT_GNU_RELRO, or not at 
   expect(linuxConfig({}, String(dir), mockToolchain({ llvmStrip: undefined })).strip).toEndWith("strip");
 });
 
-test("the kernels of zstd, which never call back into JavaScript, keep their arrays on a second stack", () => {
+test("the kernels of Brotli, DEFLATE and zstd, which never call back into JavaScript, keep their arrays on a second stack", () => {
   using dir = tempDir("build-hardened-flags-safe-stack", {});
   const on = linuxConfig({ hardened: true }, String(dir));
   const off = linuxConfig({}, String(dir));
@@ -317,7 +317,14 @@ test("the kernels of zstd, which never call back into JavaScript, keep their arr
       fileOverrides.map(it => it.file).filter(file => extraFlagsFor(cfg, file).includes("-fsanitize=safe-stack")),
     ),
   ];
-  expect(filesWithIt(on)).toEqual(["src/jsc/bindings/highway_zstd.cpp"]);
+  expect(filesWithIt(on)).toEqual([
+    "src/jsc/bindings/highway_brotli_quick.cpp",
+    "src/jsc/bindings/highway_inflate.cpp",
+    "src/jsc/bindings/highway_deflate.cpp",
+    "src/jsc/bindings/highway_zstd_stages.cpp",
+    "src/jsc/bindings/highway_zstd.cpp",
+    "src/jsc/bindings/highway_zstd_ladder.cpp",
+  ]);
   expect(filesWithIt({ ...on, debug: true })).toEqual(filesWithIt(on));
   expect(filesWithIt(off)).toEqual([]);
   expect(filesWithIt(withAddressSanitizer)).toEqual([]);

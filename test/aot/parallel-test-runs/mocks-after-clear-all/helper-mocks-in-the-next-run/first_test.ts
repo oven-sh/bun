@@ -1,0 +1,12 @@
+import { expect, test } from "bun:test";
+import { plugin } from "bun";
+import { withoutTax } from "./catalog.ts";
+
+test("first", async () => {
+  plugin.clearAll();
+  withoutTax();
+  const { price } = await import("./prices.ts");
+  const { tax } = await import("./taxes.ts");
+  console.log("first", price(), tax());
+  expect(tax()).toBe(0);
+});

@@ -175,6 +175,7 @@ pub(crate) mod pm_diff_normalize;
 pub(crate) mod pm_diff_profile;
 pub(crate) mod pm_diff_relayout;
 pub(crate) mod pm_diff_semantic;
+pub(crate) mod pm_diff_unseen;
 pub(crate) mod pm_fetch_command;
 #[path = "pm_licenses_command.rs"]
 pub(crate) mod pm_licenses_command;
@@ -275,6 +276,15 @@ fn cli_arena() -> &'static bun_alloc::Arena {
     // before any caller of `cli_arena()` / `cli_dupe` / `cli_dupe_z` exists.
     // Read-only for the rest of the process lifetime.
     unsafe { (*CLI_ARENA.get()).assume_init_ref() }
+}
+
+/// The executable's directory if the working directory is gone, like Node's `Environment::GetCwd`.
+pub(crate) fn getcwd_or_exe_dir(buf: &mut bun_paths::PathBuffer) -> &[u8] {
+    if let Ok(cwd) = bun_core::getcwd(buf) {
+        return cwd;
+    }
+    let exe_dir = (bun_core::self_exe_path().ok()).and_then(|exe| bun_paths::dirname(exe));
+    exe_dir.unwrap_or(if cfg!(windows) { b"C:\\" } else { b"/" })
 }
 
 /// Dupe `s` into the process-lifetime CLI arena. Replaces ad-hoc
@@ -669,34 +679,8 @@ pub(crate) mod command {
         if first == b'-' {
             return false;
         }
-        if arg == b"." || arg == b".." {
-            return true;
-        }
-        // Unix relative/absolute path prefixes.
-        if first == b'/' || arg.starts_with(b"./") || arg.starts_with(b"../") {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            if first == b'\\' || arg.starts_with(b".\\") || arg.starts_with(b"..\\") {
-                return true;
-            }
-            // Drive-letter root: `C:\…` / `C:/…`.
-            if arg.len() >= 3
-                && first.is_ascii_alphabetic()
-                && arg[1] == b':'
-                && (arg[2] == b'\\' || arg[2] == b'/')
-            {
-                return true;
-            }
-        }
-        // Has a `.` in the basename — `foo.js`, `dir/foo.ts`, `.dotfile`, …
-        // (no subcommand keyword contains a `.`).
-        let basename = match strings::last_index_of_any(arg, b"/\\") {
-            Some(i) => &arg[i + 1..],
-            None => arg,
-        };
-        strings::contains_char(basename, b'.')
+        // No subcommand keyword contains a `.`.
+        !bun_paths::is_package_path(arg) || strings::contains_char(bun_paths::basename(arg), b'.')
     }
 
     /// `#[inline(never)]`: argv→`Tag` classification, called once from
@@ -1025,10 +1009,10 @@ pub(crate) mod command {
 
         // bun build --compile entry point
         if !bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
-            if let Some(graph) = bun_standalone_graph::Graph::from_executable()? {
+            if let Some(graph) = bun_standalone_graph::Graph::from_executable() {
                 // Never taken for a plain `bun` binary; ~2 KB of argv-splice
                 // and ctx-setup code lives behind this cold call.
-                return boot_standalone(graph, log);
+                return boot_standalone(graph?, log);
             }
             // Only `bun build --compile` removes the command line, so this file had a program.
             if bun_removable_features::is_removed(bun_removable_features::Feature::Tools) {
@@ -1194,12 +1178,9 @@ pub(crate) mod command {
     #[cold]
     #[inline(never)]
     fn boot_standalone(
-        graph: *mut bun_standalone_graph::Graph,
+        graph: &'static bun_standalone_graph::Graph,
         log: &mut bun_ast::Log,
     ) -> CmdResult {
-        // SAFETY: `from_executable` returns a non-null `*mut Graph` whose
-        // backing storage is process-static (owned by the executable image).
-        let graph: &'static bun_standalone_graph::Graph = unsafe { &*graph };
         #[cfg(bun_hardened)]
         if bun_resolver::StandaloneModuleGraph::compiled_program(graph).is_some() {
             bun_jsc::compiled_program::deny_write_execute_memory();

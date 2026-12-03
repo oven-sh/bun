@@ -6,12 +6,12 @@ use bun_io::FileType;
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, Chunk, IoEvent, Owner, PollTag, ReadResult, ReadState};
 use bun_jsc::JsCell;
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sys::{self as sys, Fd};
 
+use crate::node::types::PathLikeExt as _;
 use crate::webcore::SinkHandle;
 use crate::webcore::blob;
-use crate::webcore::jsc::SysErrorJsc as _;
 use crate::webcore::jsc::bindgen::{JsLocal, JsScope};
 use crate::webcore::jsc::{self as jsc, EventLoopHandle, JSValue};
 use crate::webcore::jsc::{EnsureStillAlive, strong::Optional as Strong};
@@ -27,14 +27,13 @@ pub struct FileReader {
     pub(crate) done: Cell<bool>,
     pub(crate) pending: streams::Pending,
     pub(crate) pending_value: JsCell<Strong>, // Strong.Optional
-    pub(crate) fd: Cell<Fd>,
     /// Read-only after construction (set via struct literal in `from_blob_*`).
     pub(crate) start_offset: Option<usize>,
     /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
     pub(crate) max_size: Option<usize>,
     pub(crate) started: Cell<bool>,
     /// Held while a read can complete from the event loop, until the reader is done.
-    pub(crate) io_ref: JsCell<Option<RefPtr<Source>>>,
+    pub(crate) io_ref: Cell<Option<RefPtr<Source>>>,
     pub(crate) event_loop: Cell<EventLoopHandle>,
     pub(crate) lazy: JsCell<Lazy>,
     pub(crate) buffered: JsCell<Vec<u8>>,
@@ -57,11 +56,10 @@ impl Default for FileReader {
             done: Cell::new(false),
             pending: streams::Pending::default(),
             pending_value: JsCell::new(Strong::empty()),
-            fd: Cell::new(Fd::INVALID),
             start_offset: None,
             max_size: None,
             started: Cell::new(false),
-            io_ref: JsCell::new(None),
+            io_ref: Cell::new(None),
             // Sentinel only; never dispatched (callers must overwrite before use).
             event_loop: Cell::new(EventLoopHandle::init(core::ptr::null_mut())),
             lazy: JsCell::new(Lazy::None),
@@ -81,23 +79,11 @@ pub(crate) enum Lazy {
 }
 
 pub(crate) struct OpenedFileBlob {
-    pub(crate) fd: Fd,
+    pub(crate) file: sys::File,
     pub(crate) pollable: bool,
     pub(crate) nonblocking: bool,
     #[cfg(not(windows))]
     pub(crate) file_type: FileType,
-}
-
-impl Default for OpenedFileBlob {
-    fn default() -> Self {
-        Self {
-            fd: Fd::INVALID,
-            pollable: false,
-            nonblocking: true,
-            #[cfg(not(windows))]
-            file_type: FileType::File,
-        }
-    }
 }
 
 unsafe extern "C" {
@@ -107,15 +93,10 @@ unsafe extern "C" {
 
 impl Lazy {
     pub(crate) fn open_file_blob(file: &mut blob::store::File) -> sys::Result<OpenedFileBlob> {
-        let mut this = OpenedFileBlob {
-            fd: Fd::INVALID,
-            ..Default::default()
-        };
-        let mut file_buf = bun_paths::path_buffer_pool::get();
         #[cfg(unix)]
         let mut is_nonblocking = false;
 
-        let fd: Fd = match &file.pathlike {
+        let opened: sys::File = match &file.pathlike {
             PathOrFileDescriptor::Fd(pl_fd) => {
                 if pl_fd.stdio_tag().is_some() {
                     'brk: {
@@ -125,13 +106,14 @@ impl Lazy {
                             if rc > -1 {
                                 is_nonblocking = true;
                                 file.is_atty = Some(true);
-                                break 'brk Fd::from_native(rc);
+                                break 'brk sys::File::from_fd(Fd::from_native(rc));
                             }
                         }
-                        break 'brk *pl_fd;
+                        // `File` leaves a standard stream open.
+                        break 'brk sys::File::from_fd(*pl_fd);
                     }
                 } else {
-                    let duped = sys::dup_with_flags(*pl_fd, 0);
+                    let duped = sys::dup(*pl_fd);
 
                     let fd: Fd = match duped {
                         Ok(fd) => fd,
@@ -149,22 +131,20 @@ impl Lazy {
                     }
 
                     sys::File::from_fd(fd)
-                        .make_lib_uv_owned_for_syscall(sys::Tag::dup)?
-                        .into_raw()
                 }
             }
             PathOrFileDescriptor::Path(path) => {
-                match sys::open(
-                    bun_paths::resolve_path::z(path.slice(), &mut file_buf),
+                match sys::File::open(
+                    path.slice_z(&mut bun_paths::Path::new()),
                     sys::O::RDONLY | sys::O::NONBLOCK | sys::O::CLOEXEC,
                     0,
                 ) {
-                    Ok(fd) => {
+                    Ok(opened) => {
                         #[cfg(unix)]
                         {
                             is_nonblocking = true;
                         }
-                        fd
+                        opened
                     }
                     Err(err) => {
                         return Err(crate::node::fs::error_for_caller(
@@ -175,10 +155,18 @@ impl Lazy {
                 }
             }
         };
-        let opened = sys::File::from_fd(fd);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut this = OpenedFileBlob {
+            file: opened,
+            pollable: false,
+            nonblocking: true,
+            #[cfg(not(windows))]
+            file_type: FileType::File,
+        };
 
         #[cfg(unix)]
         {
+            let fd = this.file.fd();
             if file.is_atty.unwrap_or(false)
                 || (fd.stdio_tag().is_some() && sys::isatty(fd))
                 || (matches!(&file.pathlike, PathOrFileDescriptor::Fd(pl_fd)
@@ -225,8 +213,6 @@ impl Lazy {
             }
         }
 
-        this.fd = opened.into_raw();
-
         Ok(this)
     }
 }
@@ -268,7 +254,9 @@ impl FileReader {
 
     pub(crate) fn on_start(&self) -> streams::Start {
         self.set_reader_owner();
+        #[cfg(unix)]
         let was_lazy = !matches!(self.lazy.get(), Lazy::None);
+        let mut lazy_file = None;
         let mut pollable = false;
         #[cfg(unix)]
         let mut file_type = FileType::File;
@@ -286,13 +274,9 @@ impl FileReader {
                     // drop the RefPtr<Store>; `lazy` was already cleared above
                     drop(store);
                     match open_result {
-                        Err(err) => {
-                            self.fd.set(Fd::INVALID);
-                            return streams::Start::Err(err);
-                        }
+                        Err(err) => return streams::Start::Err(err),
                         Ok(opened) => {
-                            debug_assert!(opened.fd.is_valid());
-                            self.fd.set(opened.fd);
+                            lazy_file = Some(opened.file);
                             pollable = opened.pollable;
                             #[cfg(unix)]
                             {
@@ -309,13 +293,6 @@ impl FileReader {
         }
 
         {
-            let reader_fd = self.reader.get_fd();
-            if reader_fd != Fd::INVALID && self.fd.get() == Fd::INVALID {
-                self.fd.set(reader_fd);
-            }
-        }
-
-        {
             let global = self.parent_const().global_this();
             // `bun_vm()` is the live thread-local VM; `event_loop()` is its
             // per-thread `jsc::EventLoop`.
@@ -323,24 +300,19 @@ impl FileReader {
                 .set(EventLoopHandle::init(global.bun_vm().event_loop_ptr()));
         }
 
-        if was_lazy {
+        if let Some(file) = lazy_file {
             // The across-read ref roots the JS wrapper (`increment_count`
             // upgrades `this_jsvalue` to Strong) so an event-loop callback
             // firing with no JS on the stack never lands on a freed box. For a
-            // POSIX non-pollable regular file every read is synchronous
+            // non-pollable regular file every read is synchronous
             // (`read_file` → `sys::pread`), so there is no such callback —
             // holding the Strong there would root an abandoned reader forever
-            // and leak its fd. Windows file reads are async via libuv even for
-            // regular files, so the ref is always taken there.
-            #[cfg(unix)]
-            let need_io_ref = pollable;
-            #[cfg(windows)]
-            let need_io_ref = true;
-            if need_io_ref {
+            // and leak its fd.
+            if pollable {
                 self.io_ref.set(Some(self.ref_guard()));
             }
             self.reader.set_limit(self.max_size);
-            let (event_loop, fd) = (self.event_loop_ctx(), self.fd.get());
+            let (event_loop, fd) = (self.event_loop_ctx(), file.into());
             let start_result = if let Some(offset) = self.start_offset {
                 self.reader
                     .start_file_offset(event_loop, fd, pollable, offset)
@@ -348,7 +320,13 @@ impl FileReader {
                 self.reader.start(event_loop, fd, pollable)
             };
             match start_result {
-                Ok(result) => self.on_read_result(result),
+                Ok(result) => {
+                    #[cfg(windows)]
+                    if !self.reader.has_flag(ReaderFlags::DISK_FILE) {
+                        self.io_ref.set(Some(self.ref_guard()));
+                    }
+                    self.on_read_result(result);
+                }
                 Err(e) => {
                     self.io_ref.set(None);
                     return streams::Start::Err(e);
@@ -358,7 +336,7 @@ impl FileReader {
             #[cfg(unix)]
             {
                 if !self.started.get()
-                    && self.io_ref.get().is_none()
+                    && self.io_ref.is_none()
                     && self.reader.has_flag(ReaderFlags::POLLABLE)
                     && !self.reader.is_done()
                 {
@@ -368,10 +346,9 @@ impl FileReader {
             #[cfg(windows)]
             {
                 // Non-lazy fromPipe path (Bun.spawn stdout/stderr): hold a
-                // ref across the pending uv_read_start so the source is not
-                // finalized while IOCP has a read queued on it.
+                // ref so the source is not finalized while it is read.
                 if !self.started.get()
-                    && self.io_ref.get().is_none()
+                    && self.io_ref.is_none()
                     && self.reader.has_source()
                     && !self.reader.is_done()
                 {
@@ -416,9 +393,7 @@ impl FileReader {
         if self.started.get() {
             return None;
         }
-        self.parent_const()
-            .global_this
-            .set(Some(bun_ptr::BackRef::new(global)));
+        self.parent_const().global_this.set(Some(global.into()));
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
             other => Some(other),
@@ -495,7 +470,7 @@ impl FileReader {
     /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
     pub(crate) fn error_native_consumer(&self, reason: jsc::JSValue) {
         let _pin = self.ref_guard();
-        let global = self.parent_const().global_this();
+        let global = &*self.parent_const().global_this();
         let err = streams::StreamError::JSValue(jsc::strong::Optional::create(reason, global));
         let sink = *self.sink.get();
         if sink.is_some() {
@@ -578,7 +553,7 @@ impl FileReader {
             });
             match wrote {
                 streams::Writable::Backpressure(_) => {
-                    // Returning `false` ends a synchronous read loop; an event-driven reader (Windows, pollable fds) has to be paused or its next completion piles into the sink. `pull_into_sink` unpauses.
+                    // Returning `false` ends a synchronous read loop; an event-driven reader (pollable fds) has to be paused or its next completion piles into the sink. `pull_into_sink` unpauses.
                     self.sink_paused.set(true);
                     self.reader.pause();
                     return false;
@@ -606,7 +581,7 @@ impl FileReader {
     /// Settles the parked JS read with `chunk` (invariant: a parked read means `buffered` was already drained into it).
     fn resolve_pending_read(&self, chunk: Chunk<'_>, has_more: bool) -> bool {
         let was_done = self.reader.is_done();
-        let global = self.parent_const().global_this();
+        let global = &*self.parent_const().global_this();
         let mut pending_array_buffer = self
             .pending_value
             .get()
@@ -766,20 +741,6 @@ impl FileReader {
         }
     }
 
-    pub(crate) fn set_raw_mode(&self, _flag: bool) -> sys::Result<()> {
-        #[cfg(not(windows))]
-        {
-            panic!(
-                "FileReader.setRawMode must not be called on {}",
-                std::env::consts::OS
-            );
-        }
-        #[cfg(windows)]
-        {
-            self.reader.set_raw_mode(_flag)
-        }
-    }
-
     pub(crate) fn set_flowing(&self, flag: bool) {
         bun_core::scoped_log!(
             FileReader,
@@ -897,7 +858,7 @@ impl readable_stream::SourceContext for FileReader {
         }
 
         let buffer_len = buffer.len();
-        let global = self.parent_const().global_this();
+        let global = &*self.parent_const().global_this();
         self.pending_value.with_mut(|p| p.set(global, array));
         #[cfg(windows)]
         if self.flowing.get() {
@@ -918,8 +879,8 @@ impl readable_stream::SourceContext for FileReader {
     }
 
     fn wrapper_finalized(&self) {
-        debug_assert!(!(self.done.get() && self.io_ref.get().is_some()));
-        if self.done.get() || self.io_ref.get().is_none() {
+        debug_assert!(!(self.done.get() && self.io_ref.is_some()));
+        if self.done.get() || self.io_ref.is_none() {
             return;
         }
         self.done.set(true);
@@ -944,15 +905,6 @@ impl readable_stream::SourceContext for FileReader {
 }
 
 impl Source {
-    pub fn set_raw_mode(&self, cx: &mut JsScope<'_>, flag: JsLocal<'_>) -> JSValue {
-        let flag = flag.to_js();
-        debug_assert!(flag.is_boolean());
-        match self.context.set_raw_mode(flag == JSValue::TRUE) {
-            Ok(()) => JSValue::UNDEFINED,
-            Err(e) => e.to_js(cx.global()),
-        }
-    }
-
     pub fn set_flowing(&self, _: &mut JsScope<'_>, flag: JsLocal<'_>) {
         let flag = flag.to_js();
         debug_assert!(flag.is_boolean());

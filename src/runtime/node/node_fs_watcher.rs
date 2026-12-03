@@ -1,11 +1,9 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 
-#[cfg(not(windows))]
 use bun_core::BoundedArray;
 use bun_core::Output;
 use bun_core::strings;
-#[cfg(not(windows))]
 use bun_event_loop::ConcurrentTask::ConcurrentTask;
 use bun_event_loop::{BoxedTask, TaskTag, task_tag};
 use bun_io::KeepAlive;
@@ -19,9 +17,8 @@ use bun_jsc::{
     CommonAbortReasonExt as _, GlobalRef, JSGlobalObject, JSValue, JsRef, JsResult,
     VirtualMachineRef as VirtualMachine,
 };
-use bun_jsc::{JsCell, JsCellRefExt as _};
-use bun_paths::resolve_path::{self as Path, platform};
-use bun_ptr::{RefPtr, ThisPtr, ThreadSafeRefCount};
+use bun_jsc::{JsCell, JsCellRefExt as _, WrapperGuard};
+use bun_ptr::{RefPtr, ThreadSafeRefCount};
 use bun_sys::{self, SystemErrno};
 use bun_threading::Mutex;
 
@@ -49,12 +46,9 @@ pub(crate) struct FSWatcher {
     /// JS-thread uses only.
     ctx: bun_ptr::BackRef<VirtualMachine>,
     /// How the (process-wide) watcher thread delivers event batches to the
-    /// VM while this watcher is attached (POSIX; on Windows libuv delivers fs
-    /// events on the JS thread). Weak: `detach()` — close, the VM's stop
+    /// VM while this watcher is attached. Weak: `detach()` — close, the VM's stop
     /// phase, or finalize — is what ends the thread's access to `self`.
-    #[cfg(not(windows))]
     handle: bun_jsc::VmHandle,
-    #[cfg(not(windows))]
     loop_kind: bun_jsc::LoopKind,
     verbose: bool,
 
@@ -65,17 +59,15 @@ pub(crate) struct FSWatcher {
     poll_ref: KeepAlive,
     global_this: GlobalRef,
     /// The JS wrapper, held strong while the watcher is open so that the listener stays callable.
-    js_this: JsCell<JsRef>,
-    // pub(super): read directly by `win_watcher::PathWatcher::emit`.
-    pub(super) encoding: Encoding,
+    pub(crate) js_this: JsCell<JsRef>,
+    encoding: Encoding,
 
     /// User can call close and pre-detach so we need to track this
     closed: Cell<bool>,
 
     /// The JS wrapper holds one ref, and so does each task queued for the JS thread.
     ref_count: ThreadSafeRefCount<FSWatcher>,
-    /// What the next task delivers. Under the lock of `PathWatcherManager`.
-    #[cfg(not(windows))]
+    /// What the next task delivers. On POSIX, under the lock of `PathWatcherManager`.
     pending_events: JsCell<Events>,
 
     /// Armed until `detach()`: the watcher closes with the context that started it.
@@ -84,10 +76,11 @@ pub(crate) struct FSWatcher {
 
 bun_jsc::impl_abort_handle_owner!(FSWatcher, abort_handle, |this, cause| {
     // SAFETY: trait contract — `this` is live (armed ⇒ not yet detached).
-    let this = unsafe { &*this };
-    match cause {
-        bun_jsc::AbortCause::Signal(reason) => this.emit_abort(reason),
-        bun_jsc::AbortCause::ContextStopped(_) => this.close_without_event(),
+    unsafe {
+        match cause {
+            bun_jsc::AbortCause::Signal(reason) => RefPtr::init_ref(this).emit_abort(reason),
+            bun_jsc::AbortCause::ContextStopped(_) => (*this).close_without_event(),
+        }
     }
 });
 
@@ -108,23 +101,13 @@ impl FSWatcher {
     }
 }
 
-#[cfg(windows)]
-pub(crate) type FSWatchTask = FSWatchTaskWindows;
-#[cfg(not(windows))]
-pub(crate) type FSWatchTask = FSWatchTaskPosix;
-
-// `Event::Rename`/`Change` carry `StringOrBytesToDecode` on Windows, which
-// does not coerce to the `&[u8]` `emit()` expects — gate the whole posix task
-// to keep the Windows build sound.
-#[cfg(not(windows))]
-pub(crate) struct FSWatchTaskPosix {
+pub(crate) struct FSWatchTask {
     events: Events,
     concurrent_task: ConcurrentTask,
     ctx: RefPtr<FSWatcher>,
 }
 
-#[cfg(not(windows))]
-impl BoxedTask for FSWatchTaskPosix {
+impl BoxedTask for FSWatchTask {
     const TAG: TaskTag = task_tag::FSWatchTask;
     /// A batch of events the watcher thread posted that nobody will emit.
     fn release_unrun(self: Box<Self>) {}
@@ -135,11 +118,9 @@ impl BoxedTask for FSWatchTaskPosix {
     }
 }
 
-#[cfg(not(windows))]
 type Events = BoundedArray<Event, 8>;
 
-#[cfg(not(windows))]
-impl FSWatchTaskPosix {
+impl FSWatchTask {
     /// JS thread: deliver each batched event to the listener.
     pub(crate) fn run(&mut self) -> JsResult<()> {
         for event in self.events.as_slice() {
@@ -156,6 +137,11 @@ impl FSWatchTaskPosix {
                     self.ctx.emit_null_filename(*event_type);
                     Ok(())
                 }
+                #[cfg(windows)]
+                Event::Deleted(errno) => {
+                    self.ctx.emit_deleted(*errno);
+                    Ok(())
+                }
                 Event::Abort => {
                     self.ctx.emit_if_aborted();
                     Ok(())
@@ -169,43 +155,37 @@ impl FSWatchTaskPosix {
     }
 }
 
-#[cfg(not(windows))]
 impl FSWatcher {
-    fn append_event(this: ThisPtr<Self>, event: Event) {
-        if this.pending_events.get().len() == 8 {
-            Self::enqueue_events(this);
+    fn append_event(self: &RefPtr<Self>, event: Event) {
+        if self.pending_events.get().len() == 8 {
+            self.enqueue_events();
         }
-        this.pending_events
+        self.pending_events
             .with_mut(|events| events.append_assume_capacity(event));
     }
 
-    fn enqueue_abort(this: ThisPtr<Self>) {
-        Self::append_event(this, Event::Abort);
-        Self::enqueue_events(this);
+    fn enqueue_abort(self: &RefPtr<Self>) {
+        self.append_event(Event::Abort);
+        self.enqueue_events();
     }
 
-    fn enqueue_events(this: ThisPtr<Self>) {
-        if this.pending_events.get().is_empty() {
+    fn enqueue_events(self: &RefPtr<Self>) {
+        if self.pending_events.get().is_empty() {
             return;
         }
-        let Some(ctx) = Self::ref_task(this) else {
-            this.pending_events.with_mut(Events::clear);
+        let Some(ctx) = self.ref_task() else {
+            self.pending_events.with_mut(Events::clear);
             return;
         };
-        let batch = Box::new(FSWatchTaskPosix {
-            events: this.pending_events.take(),
+        let batch = Box::new(FSWatchTask {
+            events: self.pending_events.take(),
             concurrent_task: ConcurrentTask::default(),
             ctx,
         });
         let _ =
-            (this.handle).post_intrusive(this.loop_kind, batch, |batch| &mut batch.concurrent_task);
+            (self.handle).post_intrusive(self.loop_kind, batch, |batch| &mut batch.concurrent_task);
     }
 }
-
-#[cfg(windows)]
-pub(crate) type EventPathString = StringOrBytesToDecode;
-#[cfg(not(windows))]
-pub(crate) type EventPathString = Box<[u8]>;
 
 /// The kind of change a watcher backend reports for a path, before it becomes a JS event.
 /// Every backend (inotify, kqueue, FSEvents, Windows) produces exactly these two.
@@ -219,7 +199,7 @@ pub enum WatchEventKind {
 }
 
 impl WatchEventKind {
-    pub(crate) fn to_event(self, path: EventPathString) -> Event {
+    pub(crate) fn to_event(self, path: Box<[u8]>) -> Event {
         match self {
             WatchEventKind::Rename => Event::Rename(path),
             WatchEventKind::Change => Event::Change(path),
@@ -228,18 +208,20 @@ impl WatchEventKind {
 }
 
 pub(crate) enum Event {
-    Rename(EventPathString),
-    Change(EventPathString),
+    Rename(Box<[u8]>),
+    Change(Box<[u8]>),
     #[cfg(not(target_os = "macos"))]
     Error {
         err: bun_sys::Error,
         close: bool,
     },
     /// An event with no filename, surfaced to JS with `null`, matching node:
-    /// `Change` when the OS event queue overflowed and changes were lost,
-    /// `Rename` when libuv could not convert a name to UTF-8 (Windows).
+    /// `Change` when the OS event queue overflowed and changes were lost.
     #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
     NoFilename(WatchEventKind),
+    /// Deleting the watched directory ends the watch, as in libuv 1.53: https://github.com/libuv/libuv/pull/5013
+    #[cfg(windows)]
+    Deleted(bun_sys::E),
     Abort,
 }
 
@@ -262,133 +244,25 @@ unsafe extern "C" {
     safe fn Bun__domEventNameToJS(global: &JSGlobalObject, event_type: EventType) -> JSValue;
 }
 
-#[cfg(windows)]
-pub(crate) struct FSWatchTaskWindows {
-    event: Event,
-    ctx: RefPtr<FSWatcher>,
-}
-
-#[cfg(windows)]
-impl BoxedTask for FSWatchTaskWindows {
-    const TAG: TaskTag = task_tag::FSWatchTask;
-    /// As the POSIX task.
-    fn release_unrun(self: Box<Self>) {}
-    /// As `FSWatchTaskPosix`.
-    fn context(&self) -> bun_event_loop::ContextId {
-        bun_event_loop::ContextId::NONE
-    }
-}
-
-#[cfg(windows)]
-pub(crate) enum StringOrBytesToDecode {
-    String(bun_core::String),
-    BytesToFree(Box<[u8]>),
-}
-
-// `PathWatcher::emit` and `Event::dupe` take a borrowed `&[u8]` rel-path and box
-// it into the owned `bytes_to_free` arm so the Windows task can carry it across
-// the thread hop.
-#[cfg(windows)]
-impl From<&[u8]> for StringOrBytesToDecode {
-    #[inline]
-    fn from(bytes: &[u8]) -> Self {
-        StringOrBytesToDecode::BytesToFree(Box::<[u8]>::from(bytes))
-    }
-}
-
-#[cfg(windows)]
-impl core::fmt::Display for StringOrBytesToDecode {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            StringOrBytesToDecode::String(s) => write!(f, "{}", s),
-            StringOrBytesToDecode::BytesToFree(utf8) => {
-                write!(f, "{}", bstr::BStr::new(utf8))
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-impl FSWatchTaskWindows {
-    /// this runs on JS Context Thread
-    pub(crate) fn run(&mut self) -> JsResult<()> {
-        let ctx: &FSWatcher = &self.ctx;
-        match &mut self.event {
-            Event::Rename(path) => Self::run_path::<{ EventType::Rename }>(ctx, path),
-            Event::Change(path) => Self::run_path::<{ EventType::Change }>(ctx, path),
-            Event::Error { err, close } => {
-                ctx.emit_error(err, *close);
-                Ok(())
-            }
-            Event::NoFilename(event_type) => {
-                ctx.emit_null_filename(*event_type);
-                Ok(())
-            }
-            Event::Abort => {
-                ctx.emit_if_aborted();
-                Ok(())
-            }
-        }
-    }
-
-    fn run_path<const EVENT_TYPE: EventType>(
-        ctx: &FSWatcher,
-        path: &mut StringOrBytesToDecode,
-    ) -> JsResult<()> {
-        use bun_jsc::StringJsc;
-        if ctx.encoding == Encoding::Utf8 {
-            let StringOrBytesToDecode::String(s) = path else {
-                // Producer invariant (win_watcher::on_path_update_windows): when
-                // `ctx.encoding == Utf8` the payload is always the `String`
-                // variant, and `encoding` is immutable after init.
-                unreachable!()
-            };
-            let js = core::mem::take(s).into_js(&ctx.global_this)?;
-            ctx.emit_with_filename::<EVENT_TYPE>(js);
-            Ok(())
-        } else {
-            let StringOrBytesToDecode::BytesToFree(bytes_ref) = path else {
-                unreachable!()
-            };
-            let bytes = core::mem::take(bytes_ref);
-            ctx.emit::<EVENT_TYPE>(&bytes)
-        }
-    }
-}
-
-#[cfg(windows)]
-impl FSWatcher {
-    fn enqueue_abort(this: ThisPtr<Self>) {
-        Self::enqueue_event(this, Event::Abort);
-    }
-
-    fn enqueue_event(this: ThisPtr<Self>, event: Event) {
-        if let Some(ctx) = Self::ref_task(this) {
-            let task = Box::new(FSWatchTaskWindows { event, ctx });
-            (this.ctx.event_loop()).enqueue_task(bun_event_loop::Task::from_boxed(task));
-        }
-    }
-}
-
 impl FSWatcher {
     /// Recover the `FSWatcher` from the `*mut c_void` userdata stashed in `init`.
     ///
-    /// Centralises the set-once `Option<*mut c_void> → ThisPtr` cast so the
-    /// three watcher-backend callbacks (`on_path_update_*`, `on_update_end`)
+    /// Centralises the set-once `Option<*mut c_void> → &RefPtr` cast so the
+    /// watcher-backend callbacks (`on_path_update`, `on_update_end`)
     /// stay safe at the call site. R-2: deref as shared — all `FSWatcher`
     /// mutation goes through `Cell`/`JsCell`.
     #[inline]
-    fn from_ctx(ctx: Option<*mut c_void>) -> ThisPtr<FSWatcher> {
+    fn from_ctx(ctx: &Option<*mut c_void>) -> &RefPtr<FSWatcher> {
         // SAFETY: ctx was registered as `*mut FSWatcher` cast to `*mut c_void`
         // in `init`. The FSWatcher is heap-stable and
         // outlives every watcher callback — it owns the `path_watcher`
-        // registration, which is dropped before the FSWatcher in `finalize`.
-        unsafe { ThisPtr::new(ctx.unwrap().cast::<FSWatcher>()) }
+        // registration, which is dropped before the wrapper's ref in `finalize`.
+        // `RefPtr` is a transparent pointer.
+        unsafe { &*core::ptr::from_ref(ctx.as_ref().unwrap()).cast() }
     }
 
-    #[cfg(not(windows))]
-    pub(crate) fn on_path_update_posix(ctx: Option<*mut c_void>, event: Event, is_file: bool) {
-        let this = Self::from_ctx(ctx);
+    pub(crate) fn on_path_update(ctx: Option<*mut c_void>, event: Event, is_file: bool) {
+        let this = Self::from_ctx(&ctx);
 
         if this.verbose {
             match &event {
@@ -409,46 +283,15 @@ impl FSWatcher {
             }
         }
 
-        Self::append_event(this, event);
+        this.append_event(event);
     }
-
-    #[cfg(windows)]
-    pub(crate) fn on_path_update_windows(ctx: Option<*mut c_void>, event: Event, is_file: bool) {
-        let this = Self::from_ctx(ctx);
-
-        if this.verbose {
-            match &event {
-                Event::Rename(value) | Event::Change(value) => {
-                    if is_file {
-                        bun_core::pretty_errorln!("<r> <d>File changed: {}<r>", value);
-                    } else {
-                        bun_core::pretty_errorln!("<r> <d>Dir changed: {}<r>", value);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Self::enqueue_event(this, event);
-    }
-
-    #[cfg(windows)]
-    pub(crate) const ON_PATH_UPDATE: fn(Option<*mut c_void>, Event, bool) =
-        Self::on_path_update_windows;
-    #[cfg(not(windows))]
-    pub(crate) const ON_PATH_UPDATE: fn(Option<*mut c_void>, Event, bool) =
-        Self::on_path_update_posix;
 
     pub(crate) fn on_update_end(ctx: Option<*mut c_void>) {
-        let this = Self::from_ctx(ctx);
+        let this = Self::from_ctx(&ctx);
         if this.verbose {
             Output::flush();
         }
-        #[cfg(unix)]
-        {
-            // we only enqueue after all events are processed
-            Self::enqueue_events(this);
-        }
+        this.enqueue_events();
     }
 }
 
@@ -577,33 +420,35 @@ impl<'a> Arguments<'a> {
 }
 
 impl FSWatcher {
-    /// The GC wrapper takes over `this`.
-    fn init_js(this: RefPtr<Self>, listener: JSValue) {
-        let this_ref = this.this_ptr();
-        if this_ref.persistent.get() {
-            let vm_ctx = this_ref.ctx.loop_ctx();
-            this_ref.poll_ref.ref_(vm_ctx);
+    /// The GC wrapper takes over `self`.
+    fn init_js(
+        self: RefPtr<Self>,
+        global: &JSGlobalObject,
+        listener: JSValue,
+    ) -> WrapperGuard<'_, Self> {
+        if self.persistent.get() {
+            let vm_ctx = self.ctx.loop_ctx();
+            self.poll_ref.ref_(vm_ctx);
         }
 
-        let js_this = js::to_js(this, &this_ref.global_this);
-        this_ref
-            .js_this
-            .set(JsRef::init_strong(js_this, &this_ref.global_this));
-        js::listener_set_cached(js_this, &this_ref.global_this, listener);
-
-        if let Some(s) = this_ref.signal.get() {
+        if let Some(s) = self.signal.get() {
             // already aborted?
             if s.aborted() {
                 // safely abort next tick
-                Self::enqueue_abort(this_ref);
+                self.enqueue_abort();
             } else {
                 // SAFETY: this is the live boxed FSWatcher; `detach()` disarms the handle.
-                unsafe { bun_jsc::AbortHandle::follow_owner(this_ref.as_ptr(), s.clone()) };
+                unsafe { bun_jsc::AbortHandle::follow_owner(self.as_ptr(), s.clone()) };
             }
         }
+
+        let this = js::wrap(self, global);
+        this.set_js_ref_strong(global);
+        js::listener_set_cached(this.to_js(), global, listener);
+        this
     }
 
-    pub(crate) fn emit_if_aborted(&self) {
+    pub(crate) fn emit_if_aborted(self: &RefPtr<Self>) {
         let reason = match self.signal.get() {
             Some(s) if s.aborted() => Some(s.js_reason(&self.global_this)),
             _ => None,
@@ -620,13 +465,10 @@ impl FSWatcher {
     /// `Cell::get()` after the callback observes that write because
     /// `UnsafeCell` suppresses `noalias` on `&Self`; the trailing
     /// `self.close()` then no-ops.
-    pub(crate) fn emit_abort(&self, err: JSValue) {
+    pub(crate) fn emit_abort(self: &RefPtr<Self>, err: JSValue) {
         if self.closed.get() {
             return;
         }
-        // SAFETY: `self` is live. Once the listener closes it, only this ref keeps it alive.
-        let guard = unsafe { RefPtr::init_ref(self.as_ctx_ptr()) };
-
         err.ensure_still_alive();
         let js_this = self.js_this.try_get();
         if let Some(js_this) = js_this {
@@ -658,7 +500,15 @@ impl FSWatcher {
         }
 
         self.close();
-        drop(guard);
+    }
+
+    /// Reported like an abort: not thrown when there is no 'error' listener.
+    #[cfg(windows)]
+    fn emit_deleted(self: &RefPtr<Self>, errno: bun_sys::E) {
+        if !self.closed.get() {
+            let err = bun_sys::Error::from_code(errno, bun_sys::Tag::watch);
+            self.emit_abort(err.to_js(&self.global_this));
+        }
     }
 
     /// R-2: see `emit_abort` — `&self` + `Cell` so the trailing `close()`
@@ -781,10 +631,10 @@ impl FSWatcher {
 
     // this can be called from Watcher Thread or JS Context Thread
     /// Never the last ref on the watcher thread: `finalize` detaches the watcher before the wrapper's ref is dropped.
-    fn ref_task(this: ThisPtr<Self>) -> Option<RefPtr<Self>> {
+    fn ref_task(self: &RefPtr<Self>) -> Option<RefPtr<Self>> {
         // Serialises the read of `closed` against the JS thread's `close()`.
-        let _guard = this.mutex.lock_guard();
-        (!this.closed.get()).then(|| RefPtr::from_this(this))
+        let _guard = self.mutex.lock_guard();
+        (!self.closed.get()).then(|| self.clone())
     }
 
     pub(crate) fn close(&self) {
@@ -855,7 +705,6 @@ impl FSWatcher {
 
     /// Returns the JS wrapper (`undefined` once `detach()` has cleared it).
     pub(crate) fn init(args: Arguments<'_>) -> bun_sys::Result<JSValue> {
-        let mut joined_buf = bun_paths::path_buffer_pool::get();
         let slice = {
             let mut s = args.path.slice();
             if strings::starts_with(s, b"file://") {
@@ -864,27 +713,28 @@ impl FSWatcher {
             s
         };
         let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
-        let Some(file_path) =
-            Path::join_abs_string_buf_z_checked::<platform::Auto>(cwd, &mut joined_buf, &[slice])
-        else {
+        let mut file_path = bun_paths::Path::resolve(&[cwd, slice]);
+        // The Windows backend does not need the trailing separator.
+        if cfg!(not(windows)) {
+            file_path.copy_trailing_sep_from(slice);
+        }
+        if file_path.len() >= bun_paths::MAX_PATH_BYTES {
             return Err(bun_sys::Error {
                 errno: SystemErrno::ENAMETOOLONG as _,
                 syscall: bun_sys::Tag::watch,
                 path: args.path.slice().into(),
                 ..Default::default()
             });
-        };
+        }
+        let file_path: &bun_core::ZStr = &file_path;
 
         let vm_ref = args.global_this.bun_vm();
         let is_aborted = args.signal.as_ref().is_some_and(|s| s.aborted());
 
         let watcher = RefPtr::new(FSWatcher {
             ctx: bun_ptr::BackRef::new(vm_ref),
-            #[cfg(not(windows))]
             handle: vm_ref.handle(),
-            #[cfg(not(windows))]
             loop_kind: vm_ref.current_loop_kind(),
-            #[cfg(not(windows))]
             pending_events: JsCell::new(Events::new()),
             mutex: Mutex::default(),
             signal: JsCell::new(args.signal),
@@ -900,27 +750,12 @@ impl FSWatcher {
             abort_handle: bun_jsc::AbortHandle::for_owner::<FSWatcher>(),
         });
         let ctx = watcher.as_ptr();
-        let ctx_ref = watcher.this_ptr();
 
-        ctx_ref.path_watcher.set(if !is_aborted {
-            // The two backends take different arities (the Windows
-            // backend dropped the callback parameters — only one valid
-            // value each), so the call is cfg-split.
-            #[cfg(windows)]
-            let r = path_watcher::watch(vm_ref, file_path, args.recursive, ctx as *mut c_void);
-            #[cfg(not(windows))]
-            let r = path_watcher::watch(
-                vm_ref,
-                file_path,
-                args.recursive,
-                FSWatcher::ON_PATH_UPDATE,
-                FSWatcher::on_update_end,
-                ctx.cast::<c_void>(),
-            );
-            match r {
+        watcher.path_watcher.set(if !is_aborted {
+            match path_watcher::watch(vm_ref, file_path, args.recursive, ctx.cast()) {
                 Ok(r) => Some(r),
                 Err(err) => {
-                    ctx_ref.detach();
+                    watcher.detach();
                     return Err(bun_sys::Error {
                         errno: err.errno,
                         syscall: bun_sys::Tag::watch,
@@ -932,12 +767,10 @@ impl FSWatcher {
         } else {
             None
         });
-        FSWatcher::init_js(
-            watcher,
-            args.listener.with_async_context_if_needed(args.global_this),
-        );
+        let listener = args.listener.with_async_context_if_needed(args.global_this);
+        let watcher = watcher.init_js(args.global_this, listener);
         // SAFETY: `ctx` is heap-allocated; `detach()` disarms it before it is finalized.
         unsafe { bun_jsc::AbortHandle::arm_owner(ctx, args.context) };
-        Ok(ctx_ref.js_this.get_or_undefined())
+        Ok(watcher.js_this.get_or_undefined())
     }
 }

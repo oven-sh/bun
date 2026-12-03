@@ -3,12 +3,14 @@ use crate::diagnostics::ProgramView;
 use crate::ir::{InParallel, collect_from_each, for_each_mut};
 use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
-use crate::load::module_paths::with_separators_of_host;
+use crate::load::contents::worker_entries::source_path_of;
+use crate::load::installed_packages::{InstalledPackages, is_loose_in_node_modules};
 use crate::load::sources::SourceKind;
 use crate::load::{
     EntryPointKind, PerProject, ProgramFile, ProjectId, Sources, file_size, is_host_path,
     read_file_bytes,
 };
+use crate::module_keys::path_without_form;
 use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer};
 use crate::report::{FunctionSources, ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
@@ -44,7 +46,7 @@ pub(super) fn collect_entry_point_paths(
             EntryPointPaths {
                 source_path: match is_host_path(file_name) {
                     true => public_path.clone(),
-                    false => with_separators_of_host(to_native(file_name), cfg!(windows)),
+                    false => source_path_of(file_name),
                 },
                 public_path,
             }
@@ -53,9 +55,7 @@ pub(super) fn collect_entry_point_paths(
 }
 
 fn folder_of(path: &[u8]) -> &[u8] {
-    let end = path
-        .iter()
-        .rposition(|&byte| bun_paths::is_sep_native(byte));
+    let end = path.iter().rposition(|&byte| bun_paths::is_sep(byte));
     &path[..end.unwrap_or(0)]
 }
 
@@ -70,10 +70,7 @@ pub(super) fn collect_program_file_paths(
         .map(|&file| {
             let paths = EntryPointPaths {
                 public_path: sources.public_path(file).to_vec(),
-                source_path: with_separators_of_host(
-                    to_native(files.module(file).file_name()),
-                    cfg!(windows),
-                ),
+                source_path: source_path_of(files.module(file).file_name()),
             };
             (file, paths)
         })
@@ -144,6 +141,15 @@ fn find_folder_looked_from(
     from_file(file).or_else(|| from_file(found))
 }
 
+/// The path under which require.resolve() gives a file, whatever form of the file the program has.
+fn path_of_file_itself<'a>(files: &Files<'_>, sources: &'a Sources, file: FileId) -> &'a [u8] {
+    let path = sources.public_path(file);
+    let is_query_its_own = bun_core::strings::contains_char(files.module(file).file_name(), b'?');
+    path_without_form(path)
+        .filter(|_| !is_query_its_own)
+        .unwrap_or(path)
+}
+
 pub(super) fn collect_names_followed(
     files: &Files<'_>,
     sources: &Sources,
@@ -164,7 +170,11 @@ pub(super) fn collect_names_followed(
             let Some(folder) = find_folder_looked_from(files, sources, file, site, target) else {
                 return;
             };
-            let found = || Some(sources.public_path(target).to_vec());
+            let path = match site {
+                ImportSiteKind::RequireResolve(_) => path_of_file_itself(files, sources, target),
+                _ => sources.public_path(target),
+            };
+            let found = || Some(path.to_vec());
             names.push(FollowedName {
                 folder_and_name_as_written: [&folder[..], b"//", name].concat(),
                 public_path_for_require: is_required.then(found).flatten(),
@@ -191,12 +201,23 @@ pub(super) fn collect_names_followed(
                 }
                 _ => continue,
             };
-            if !names_parent
-                && let ImportSpecifier::Constant(written) = site.specifier
-                && let Some(SiteAnswer::Module(ModuleRef::File(target))) =
-                    graph.find_site_answer(file, site.kind)
-            {
-                write_down(site.kind, files.atoms.bytes(written), target);
+            match (site.specifier, graph.find_site_answer(file, site.kind)) {
+                (
+                    ImportSpecifier::Constant(written),
+                    Some(SiteAnswer::Module(ModuleRef::File(target))),
+                ) if !names_parent => {
+                    write_down(site.kind, files.atoms.bytes(written), target);
+                }
+                (_, Some(SiteAnswer::Computed(candidates)))
+                    if matches!(site.kind, ImportSiteKind::RequireResolve(_)) =>
+                {
+                    for spelled in candidates.spelled_modules() {
+                        if let ModuleRef::File(target) = spelled.module {
+                            write_down(site.kind, files.atoms.bytes(spelled.spelling), target);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     };
@@ -261,6 +282,7 @@ pub(super) fn collect_folder_paths(
 
 pub(super) fn collect_source_texts(
     projects: &PerProject<ProgramView<'_, '_>>,
+    packages: &InstalledPackages<'_>,
     modules: &[ProgramModule],
     erased_ranges_by_file: &FxHashMap<ProgramFile, PackedTypeRanges>,
     runs_tests: bool,
@@ -280,6 +302,7 @@ pub(super) fn collect_source_texts(
     for_each_mut(&mut slots, in_parallel, &|slot| {
         slot.source = create_module_source(
             projects,
+            packages,
             slot.module,
             erased_ranges_by_file,
             holds_function_sources,
@@ -356,6 +379,7 @@ fn hold_function_sources(
 
 fn create_module_source(
     projects: &PerProject<ProgramView<'_, '_>>,
+    packages: &InstalledPackages<'_>,
     module: ProgramModule,
     erased_ranges_by_file: &FxHashMap<ProgramFile, PackedTypeRanges>,
     holds_function_sources: bool,
@@ -373,9 +397,9 @@ fn create_module_source(
     }
     let text = &files.hir(file).text[..];
     let types = erased_ranges_by_file.get(&program_file).cloned();
-    let origin = find_module_origin(view, program_file);
     let path = view.sources.diagnostic_path(file);
     let path_on_disk = files.module(file).file_name();
+    let (origin, package_name) = find_origin_and_package(view, packages, program_file);
     // Whoever wants a text that is held apart from its function source compares it with what is on disk then.
     let is_on_disk = project == ProjectId::Application
         && match types {
@@ -387,7 +411,24 @@ fn create_module_source(
         true => ModuleSource::new_on_disk(path, path_on_disk, text),
         false => ModuleSource::new(path, text),
     };
-    Some(source.with_function_source(types).with_origin(origin))
+    let source = source.with_function_source(types).with_origin(origin);
+    Some(source.with_package_name(package_name))
+}
+
+pub(super) fn find_origin_and_package(
+    view: ProgramView<'_, '_>,
+    packages: &InstalledPackages<'_>,
+    file: ProgramFile,
+) -> (ModuleOrigin, Option<Box<[u8]>>) {
+    let origin = find_module_origin(view, file);
+    if origin != ModuleOrigin::Dependency {
+        return (origin, None);
+    }
+    let path = view.files().module(file.file).file_name();
+    match packages.name_of_package_with(path) {
+        None if !is_loose_in_node_modules(path) => (ModuleOrigin::Program, None),
+        name => (origin, name),
+    }
 }
 
 fn find_module_origin(view: ProgramView<'_, '_>, file: ProgramFile) -> ModuleOrigin {

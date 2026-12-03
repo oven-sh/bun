@@ -18,7 +18,7 @@ pub(crate) fn print_log(log: &bun_ast::Log) {
 }
 
 /// A report names a file of the program as the lines around it do: from the working directory.
-pub(crate) fn print_report_log(mut log: bun_ast::Log) {
+pub(crate) fn print_report_messages(mut messages: Vec<report::ReportMessage>) {
     let mut buffer = bun_paths::path_buffer_pool::get();
     if let Ok(directory) = bun_core::getcwd(&mut buffer) {
         let directory = directory.as_bytes();
@@ -26,16 +26,18 @@ pub(crate) fn print_report_log(mut log: bun_ast::Log) {
             if let Some(location) = data.location.as_mut()
                 && bun_paths::is_absolute(&location.file)
             {
-                let shown = bun_paths::resolve_path::relative(directory, &location.file);
-                location.file = Box::from(shown);
+                let shown = bun_paths::Path::relative(directory, &location.file);
+                location.file = shown.as_bytes().into();
             }
         };
-        for message in log.msgs.iter_mut() {
+        for report::ReportMessage { message, .. } in &mut messages {
             shorten(&mut message.data);
             message.notes.iter_mut().for_each(shorten);
         }
     }
-    print_log(&log);
+    let mut text = Vec::new();
+    report::write_messages(&messages, Output::enable_ansi_colors_stderr(), &mut text);
+    let _ = Output::error_writer().write_all(&text);
 }
 
 pub(crate) fn print_error_and_notes(message: &[u8]) {
@@ -135,9 +137,7 @@ pub(super) fn print_outcome(
 
     let mut lines = Vec::new();
     report::write_lines(&outcome.report_messages, false, &mut lines);
-    let mut reports_log = bun_ast::Log::init();
-    report::add_messages_to_log(outcome.report_messages, &mut reports_log);
-    print_report_log(reports_log);
+    print_report_messages(outcome.report_messages);
 
     for line in &outcome.trim_log_lines {
         lines.extend_from_slice(line);

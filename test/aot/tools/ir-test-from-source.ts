@@ -3,6 +3,7 @@
 //
 //   bun test/aot/tools/ir-test-from-source.ts main.ts > main.ir        needs testaot: $TESTAOT, or beside the Bun that runs this
 //
+// The front end is $FRONT_END, or the Bun that runs this.
 // The source comes first, as comments, then a header that prints the code that the walk builds for every function, then the records with ids from 0: those of the
 // program's files, the library functions that Link does not call unreached, and what either names. A library function that is only named
 // has a body that ends at once.
@@ -12,7 +13,7 @@
 import { bunEnv, bunExe, tempDir } from "harness";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { testaot, toolEnv } from "../shell/tools";
+import { frontEnd, testaot, toolEnv } from "../shell/tools";
 
 /** `written`: a file that counts as success where it is there, whatever the exit code. What a signal has ended has not succeeded. */
 function run(cmd: string[], cwd: string, env: typeof bunEnv, written?: string) {
@@ -77,7 +78,7 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
   const flags = /^\/\/ Flags:.* --aot-erase-types\b/m.test(sourceText) ? ["--aot-erase-types"] : [];
   run(
     // Only the program is wanted. The executable is as large as Bun, and writing it takes longer than the build.
-    [bunExe(), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
+    [resolve(frontEnd ?? bunExe()), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
     dirname(resolve(source)),
     bunEnv,
     program,
@@ -111,6 +112,11 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
       .filter(id => !unreached.has(id)),
   );
 
+  const runtimeFunctions = records.filter(
+    record => record.kind === "runtimefunction" && reached.has(/ function=(f\d+)/.exec(record.lines[0])?.[1] ?? ""),
+  );
+  const listed = new Set(runtimeFunctions.map(record => / id=(\w+)/.exec(record.lines[0])?.[1]));
+
   function stripped(record: IRRecord) {
     const isWhole = record.kind !== "function" || isOwn(record) || reached.has(record.id!) || !hasBody(record);
     // The verifier wants a body where the role says that there is one: the first block, which takes what the function takes, and no way on.
@@ -127,7 +133,10 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
       if (record.kind !== "function") return line;
       // An operation says where in the text it stands, as in a build of the program.
       if (index) return line;
-      return withoutField(line, "sourceRange");
+      // The verifier wants the function that encloses it listed. That of a function that is only named may be unreached.
+      return outsideQuotes(withoutField(line, "sourceRange"), part =>
+        part.replace(/ enclosingRuntimeFunction=(\w+)/, (field, id) => (listed.has(id) ? field : "")),
+      );
     });
   }
 
@@ -155,9 +164,7 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
         return part;
       });
   }
-  for (const record of records)
-    if (record.kind === "runtimefunction" && reached.has(/ function=(f\d+)/.exec(record.lines[0])?.[1] ?? ""))
-      texts.set(record, record.lines);
+  for (const record of runtimeFunctions) texts.set(record, record.lines);
 
   const newIDs = new Map<string, string>();
   const counts: Record<string, number> = {};

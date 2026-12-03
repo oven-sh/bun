@@ -282,9 +282,9 @@ test.concurrent("an unread chunked response does not hold memory for its framing
 test("fetch() compress option does not leak bodies or compressor state", async () => {
   // Exercises:
   //  - all four encodings
-  //  - the custom-level path (allocates a temporary libdeflate compressor that
+  //  - the custom-level path (allocates a temporary compressor that
   //    must be freed each call)
-  //  - a small body (HTTP-thread LibdeflateState shared_buffer fast path)
+  //  - a small body (HTTP-thread CompressorState shared_buffer fast path)
   //  - a ~700 KiB body (zlib-streaming slow path → per-request Vec, freed
   //    with the request)
   using server = Bun.serve({
@@ -310,7 +310,7 @@ test("fetch() compress option does not leak bodies or compressor state", async (
       { compress: "deflate" },
       { compress: "br" },
       { compress: "zstd" },
-      // custom level → temp libdeflate compressor alloc/free each call
+      // custom level → temp compressor alloc/free each call
       { compress: { encoding: "gzip", level: 1 } },
     ];
 
@@ -323,7 +323,7 @@ test("fetch() compress option does not leak bodies or compressor state", async (
       await Promise.all(promises);
     }
 
-    // Warm up: HTTP-thread LibdeflateState (lazy compressor + 512 KiB
+    // Warm up: HTTP-thread CompressorState (lazy compressor + 512 KiB
     // shared_buffer) is allocated once here and stays for the process.
     for (let i = 0; i < 10; i++) await round();
     Bun.gc(true);
@@ -353,11 +353,8 @@ test("fetch() compress option does not leak bodies or compressor state", async (
   expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
 }, 60000);
 
-// Response-side: a compressed body that arrives across many packets bypasses
-// the libdeflate one-shot fast path (InternalState.rs:256) and allocates a
-// boxed streaming Decompressor (zlib/brotli/zstd) per request,
-// freed via Drop on InternalState::reset(). Dripping the body over chunked
-// transfer encoding forces that path.
+// Response-side: a compressed body allocates a boxed streaming Decompressor (zlib/brotli/zstd) per request,
+// freed via Drop on InternalState::reset(). Dripping the body makes it allocate its window too.
 // Paired with compress: on the request side so the same loop covers the
 // multi-write send of a large compressed request body too.
 test("fetch() does not leak streaming decompressor state across fragmented compressed responses", async () => {
@@ -558,8 +555,6 @@ test.concurrent(
     // for the small per-call leak to show in RSS.
     const script = /* js */ `
     const pad = Buffer.alloc(900, "a").toString();
-    // Windows strips the leading "/" then asserts is_absolute_windows() in
-    // PosixToWinNormalizer under debug_assertions, which needs a drive letter.
     const prefix = process.platform === "win32" ? "file:///C:/" : "file:///";
     const rss = process.memoryUsage.rss;
     async function hit(i) {
@@ -960,7 +955,7 @@ test.concurrent("a fetch Response held only by its signal's abort listener is co
       Bun.gc(true);
       await new Promise(resolve => setImmediate(resolve));
       counts = heapStats().objectTypeCounts;
-      if ((counts.Response ?? 0) <= 2) break;
+      if ((counts.Response ?? 0) <= 2 && (counts.AbortSignal ?? 0) <= 2) break;
     }
     server.stop(true);
     console.log(JSON.stringify({ Response: counts.Response ?? 0, AbortSignal: counts.AbortSignal ?? 0 }));
@@ -1087,7 +1082,7 @@ test("aborting in-flight streaming fetch() responses does not retain the buffere
       ITERATIONS: "60",
       // Unfixed, every held iteration retains its multi-MB buffered body
       // (>100MB total); 55 absorbs allocator noise (Windows release measured
-      // 32.8MB of it) while staying far below the leak.
+      // 37MB of it) while staying far below the leak.
       MAX_GROWTH_MB: "55",
       ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "quarantine_size_mb=0", "thread_local_quarantine_size_kb=0"]
         .filter(Boolean)

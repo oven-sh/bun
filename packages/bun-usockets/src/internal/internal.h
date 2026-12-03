@@ -59,8 +59,8 @@ void us_internal_loop_update_pending_ready_polls(struct us_loop_t *loop,
 #include "internal/eventing/epoll_kqueue.h"
 #endif
 
-#ifdef LIBUS_USE_LIBUV
-#include "internal/eventing/libuv.h"
+#ifdef LIBUS_USE_IOCP
+#include "internal/eventing/iocp.h"
 #endif
 
 #ifndef LIKELY
@@ -115,7 +115,7 @@ struct us_allocated_t {
 #define IS_EINTR(rc) (rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR)
 #define LIBUS_ERR WSAGetLastError()
 #define LIBUS_ECONNRESET WSAECONNRESET
-/* What libuv translates to UV_ECANCELED (uv_translate_sys_error). */
+/* The Winsock code that the runtime maps to ECANCELED. */
 #define LIBUS_ECANCELED WSAEINTR
 #else
 #include <errno.h>
@@ -139,10 +139,8 @@ enum {
   POLL_TYPE_POLLING_IN = 16,
 };
 
-#define POLL_TYPE_BITSIZE 5 // make sure to update epoll_kqueue.h if you change this
 #define POLL_TYPE_KIND_MASK 0b111
 #define POLL_TYPE_POLLING_MASK 0b11000
-#define POLL_TYPE_MASK (POLL_TYPE_KIND_MASK | POLL_TYPE_POLLING_MASK)
 
 /* Bun APIs implemented in Zig */
 void Bun__lock(zig_mutex_t *lock);
@@ -194,24 +192,32 @@ extern void Bun__addrinfo_set(struct addrinfo_request* ptr, struct us_connecting
 extern int Bun__addrinfo_cancel(struct addrinfo_request* ptr, struct us_connecting_socket_t* socket);
 extern void Bun__addrinfo_freeRequest(struct addrinfo_request* addrinfo_req, int error);
 extern struct addrinfo_result Bun__addrinfo_getRequestResult(struct addrinfo_request* addrinfo_req);
+/* BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS; 0 = dial the first four addresses at once. */
+extern int Bun__addrinfo_attemptDelayMs(void);
+/* The address that last connected through this cache entry: get returns 0 when none is recorded. */
+extern int Bun__addrinfo_getLastAddress(struct addrinfo_request* addrinfo_req, struct sockaddr_storage* out);
+extern void Bun__addrinfo_setLastAddress(struct addrinfo_request* addrinfo_req, const struct sockaddr_storage* addr);
 
 
 /* Loop related */
 /* `eof` values for us_internal_dispatch_ready_poll: nonzero = read-side EOF hint (half-open honored);
- * LIBUS_POLL_HANGUP = epoll EPOLLHUP, both directions down, re-reported until the fd is closed. */
+ * LIBUS_POLL_HANGUP = both directions down with no socket error: epoll's EPOLLHUP (re-reported until the fd
+ * is closed), or kqueue's write-filter EV_EOF once the peer's EOF is seen (reported each time it is armed). */
 #define LIBUS_POLL_EOF 1
 #define LIBUS_POLL_HANGUP 2
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events);
 void us_internal_timer_sweep(us_loop_r loop);
 void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);
-#ifndef LIBUS_USE_LIBUV
 /* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
  * against, so anything comparing against one must read it and not another. */
 uint64_t us_internal_monotonic_ns(void);
 long long us_internal_sweep_timeout_ns(struct us_loop_t *loop);
 void us_internal_sweep_if_due(struct us_loop_t *loop);
-#endif
+/* Wake the loop no later than `ns` to start a staggered connect attempt. */
+void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns);
+/* Start every staggered attempt that is due and re-arm for the next one. */
+void us_internal_connect_sweep(struct us_loop_t *loop);
 void us_internal_free_closed_sockets(us_loop_r loop);
 /* Defers closing `s` with `code` to us_internal_loop_post. */
 void us_internal_loop_close_unresumable_socket(struct us_loop_t *loop, struct us_socket_t *s, int code);
@@ -228,7 +234,6 @@ struct us_socket_t *us_internal_socket_close_raw(us_socket_r s, int code, void *
 void us_internal_socket_connect_failed(us_socket_r s, int error);
 struct us_socket_t *us_internal_ssl_close(us_socket_r s, int code, void *reason);
 int us_internal_loop_data_init(struct us_loop_t *loop,
-                               void (*wakeup_cb)(us_loop_r loop),
                                void (*pre_cb)(us_loop_r loop),
                                void (*post_cb)(us_loop_r loop));
 void us_internal_loop_data_free(us_loop_r loop);
@@ -248,22 +253,23 @@ struct lsquic_engine_api;
 struct lsquic_engine *us_quic_engine_new(unsigned flags, const struct lsquic_engine_api *api);
 
 /* Asyncs (old) */
-struct us_internal_async *us_internal_create_async(struct us_loop_t *loop,
-                                                   int fallthrough,
-                                                   unsigned int ext_size);
+struct us_internal_async *us_internal_create_async(struct us_loop_t *loop);
 void us_internal_async_close(struct us_internal_async *a);
-void us_internal_async_set(struct us_internal_async *a,
-                           void (*cb)(struct us_internal_async *));
 void us_internal_async_wakeup(struct us_internal_async *a);
 
 /* Eventing related */
-size_t us_internal_accept_poll_event(struct us_poll_t *p);
 int us_internal_poll_type(struct us_poll_t *p);
 void us_internal_poll_set_type(struct us_poll_t *p, int poll_type);
-/* Closes a stopped poll's descriptor. On epoll/kqueue this is bsd_close_socket.
- * On libuv the descriptor must outlive the handle's uv_close, which can be
- * deferred (see us_poll_stop in eventing/libuv.c). */
-void us_internal_poll_close_fd(struct us_poll_t *p);
+#ifdef _WIN32
+void us_internal_poll_set_shared(struct us_poll_t *p);
+#endif
+struct timespec;
+int us_internal_loop_has_polls(us_loop_r loop);
+/* Nonzero if us_internal_loop_wait is known not to block. */
+int us_internal_loop_prepare_wait(us_loop_r loop);
+/* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger. */
+void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, int will_idle);
+void us_internal_loop_dispatch(us_loop_r loop);
 
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
@@ -483,6 +489,18 @@ struct us_connecting_socket_t {
     uint16_t port;
     int error;
     struct addrinfo *addrinfo_head;
+    /* Staggered dial (RFC 8305 §5), only when attempt_delay_ms != 0: `lead` is
+     * dialed first, then the families alternate and addrinfo_head stays at the
+     * head. next_attempt_ns is when the next address may start (0 = not armed). */
+    struct addrinfo *lead;
+    struct addrinfo *next_address;
+    struct addrinfo *next_of_other_family;
+    long long next_attempt_ns;
+    /* The loop's iteration_nr when a sweep found next_attempt_ns elapsed, or 0. */
+    size_t due_iteration;
+    int attempt_delay_ms;
+    /* Attempts opened and not yet failed. */
+    unsigned char pending_attempts;
     // this is used to track pending connecting sockets in the context
     struct us_connecting_socket_t* next_pending;
     struct us_connecting_socket_t* prev_pending;
@@ -507,33 +525,6 @@ struct us_udp_socket_t {
     uint16_t shared_fd : 1;
     struct us_udp_socket_t *next;
 };
-
-#if defined(LIBUS_USE_KQUEUE) && defined(__APPLE__)
-/* Internal callback types are polls just like sockets */
-struct us_internal_callback_t {
-  alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
-  struct us_loop_t *loop;
-  int cb_expects_the_loop;
-  int leave_poll_ready;
-  void (*cb)(struct us_internal_callback_t *cb);
-  mach_port_t port;
-  void *machport_buf;
-};
-
-#else
-
-struct us_internal_callback_t {
-  alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
-  struct us_loop_t *loop;
-  int cb_expects_the_loop;
-  int leave_poll_ready;
-  void (*cb)(struct us_internal_callback_t *cb);
-#ifdef LIBUS_USE_LIBUV
-  unsigned has_added_timer_to_event_loop;
-#endif
-};
-
-#endif
 
 /* Listen sockets are sockets, with their own embedded group for the listener
  * itself (for the accept-readable poll) plus the accepted-socket parameters
@@ -562,6 +553,8 @@ struct us_listen_socket_t {
   unsigned char deferred_accept;
   /* LIBUS_SOCKET_OPEN_PAUSED: accepted sockets start without read interest. */
   unsigned char accept_paused;
+  /* Another process can accept on this socket too: it was sent over IPC or adopted from a descriptor (bsd_accept_socket). */
+  unsigned char shared;
 };
 
 void us_internal_socket_group_link_connecting_socket(us_socket_group_r group, struct us_connecting_socket_t *c);
@@ -594,7 +587,7 @@ struct us_poll_deleter_t {
 /* NULL if the loop refuses `fd` (e.g. ENOSPC at fs.epoll.max_user_watches), with the reason in errno. */
 inline struct us_poll_t *us_internal_start_poll(struct us_loop_t *loop, LIBUS_SOCKET_DESCRIPTOR fd, int poll_type,
                                                 unsigned int ext_size, int events) {
-    std::unique_ptr<struct us_poll_t, us_poll_deleter_t> p{us_create_poll(loop, 0, ext_size), {loop}};
+    std::unique_ptr<struct us_poll_t, us_poll_deleter_t> p{us_create_poll(loop, ext_size), {loop}};
     us_poll_init(p.get(), fd, poll_type);
     return us_poll_start_rc(p.get(), loop, events) == 0 ? p.release() : NULL;
 }

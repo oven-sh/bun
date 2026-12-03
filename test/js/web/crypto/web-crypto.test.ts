@@ -352,8 +352,8 @@ describe("oversized inputs", () => {
 
 describe.each([
   { runtime: "bun", exe: bunExe() },
-  // The oldest release that was checked.
-  { runtime: "node", exe: nodeExeAtLeast("24.20.0") },
+  // 24.20 checks the length of `info` before it reads the second algorithm.
+  { runtime: "node", exe: nodeExeAtLeast("26.12.0") },
 ])("$runtime", ({ runtime, exe }) => {
   it.skipIf(!exe)("deriveKey, wrapKey and unwrapKey while other script runs", async () => {
     await using proc = Bun.spawn({
@@ -366,21 +366,20 @@ describe.each([
 
     const both = (result: string) => ({ overwritten: result, detached: result });
     const secret = both("05050505050505050505050505050505");
-    const only = <T>(values: Record<string, T>) => values[runtime];
     expect(JSON.parse(stdout)).toEqual({
       "deriveKey PBKDF2 salt[8]": both("60b95f36d8861995c5e6225b3dcc288a"),
       "deriveKey PBKDF2 salt[8] from hash": "9b378574a42e2e9ec727c9284175e8e7",
       "deriveKey HKDF salt[8]": both("94cfb5987142541ea82f125c15194d11"),
       "deriveKey HKDF salt[8] from hash": "53afcdb7b3f2a08f267483ef910bec5c",
       "deriveKey HKDF info[8]": both("94cfb5987142541ea82f125c15194d11"),
-      "deriveKey HKDF info[1025]": only({ bun: both("OperationError"), node: both("OperationError, no script") }),
+      "deriveKey HKDF info[1025]": both("OperationError"),
       "wrapKey AES-GCM iv[12]": both("05050505050505050505050505050505, no script"),
       "unwrapKey AES-GCM iv[12]": secret,
       "unwrapKey AES-GCM additionalData[4]": secret,
       "unwrapKey ChaCha20-Poly1305 iv[12]": secret,
       "unwrapKey ChaCha20-Poly1305 additionalData[4]": secret,
       "unwrapKey AES-CBC iv[16]": secret,
-      "unwrapKey AES-CFB-8 iv[16]": only({ bun: secret, node: both("NotSupportedError, no script") }),
+      "unwrapKey AES-CFB-8 iv[16]": runtime === "bun" ? secret : both("NotSupportedError, no script"),
       "unwrapKey AES-CTR counter[16]": secret,
       "unwrapKey RSA-OAEP label[4]": secret,
       "unwrapKey with Object.prototype.k": "DataError",

@@ -468,11 +468,12 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
     });
     // A read that no thread has started yet is cancelled. This open fails until the other end is being opened.
     let writer: number | undefined;
+    const deadline = Date.now() + 60_000;
     while (writer === undefined && proc.exitCode === null) {
       try {
         writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
       } catch (error: any) {
-        if (error.code !== "ENXIO") throw error;
+        if (error.code !== "ENXIO" || Date.now() > deadline) throw error;
         await Bun.sleep(1);
       }
     }

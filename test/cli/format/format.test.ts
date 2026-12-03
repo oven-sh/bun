@@ -11454,11 +11454,17 @@ describe.concurrent("files that are formatted, or nearly", () => {
         .replace(/function \w+/g, "x = function ")
         .replace(/^}$/gm, "};"),
     };
-    // The first run of an executable takes longer.
-    await format({ "a.js": formatted }, ["-l"]);
-    const start = await format({ "a.js": formatted }, ["-l"]);
-    const [settled, all] = [await format(files, ["-l"]), await format(files, ["-l"], { env: formatsAll })];
-    expect([settled.stdout, all.stdout]).toEqual(["", ""]);
-    expect(all.cpu - start.cpu).toBeGreaterThan(1.5 * (settled.cpu - start.cpu));
+    // What else the machine does only adds to a run, so the least counts.
+    let [start, settled, all] = [Infinity, Infinity, Infinity];
+    for (let i = 0; i < 3; i++) {
+      const runs = [
+        await format({ "a.js": formatted }, ["-l"]),
+        await format(files, ["-l"]),
+        await format(files, ["-l"], { env: formatsAll }),
+      ];
+      expect(runs.map(it => it.stdout)).toEqual(["", "", ""]);
+      [start, settled, all] = [start, settled, all].map((least, i) => Math.min(least, runs[i].cpu));
+    }
+    expect(all - start).toBeGreaterThan(1.5 * (settled - start));
   });
 });

@@ -7,6 +7,7 @@ const {
   openSync,
   readFile,
   readFileSync,
+  writeSync,
 } = require('node:fs');
 const { Utf8Stream } = require('node:fs');
 const { isMainThread } = require('node:worker_threads');
@@ -19,6 +20,12 @@ if (isMainThread) {
   process.umask(0o000);
 }
 
+// Bun: upstream leaves this to the thread pool, where it races with the read and the close.
+function write(...args) {
+  const callback = args.pop();
+  setImmediate(callback, null, writeSync(...args));
+}
+
 function getTempFile() {
   return join(tmpdir.path, `fastutf8stream-${process.pid}-${Date.now()}-${fileCounter++}.log`);
 }
@@ -26,7 +33,7 @@ function getTempFile() {
 {
   const dest = getTempFile();
   const fd = openSync(dest, 'w');
-  const stream = new Utf8Stream({ fd, sync: false });
+  const stream = new Utf8Stream({ fd, sync: false, fs: { write } });
 
   // Test successful write
   assert.ok(stream.write('hello world\n'));

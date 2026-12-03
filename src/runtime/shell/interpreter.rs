@@ -2044,26 +2044,19 @@ fn locate_operand(
     Ok((relative, true))
 }
 
-/// Removes the `..` that lead above the root, where a path stops and a handle fails with `error`.
+/// A handle fails with `EINVAL` if `..` leads out of its volume, where a path stops or goes on above the mount folder.
 #[cfg(windows)]
-fn stop_at_root(dir: Fd, relative: &mut bun_paths::Path, error: &bun_sys::Error) -> bool {
-    let is_above_root = |error: &bun_sys::Error| error.get_errno() == bun_sys::E::EINVAL;
-    if !is_above_root(error) {
-        return false;
+fn path_out_of_volume(
+    cwd: &ShellCwd,
+    relative: &[u8],
+    error: &bun_sys::Error,
+) -> Option<bun_paths::Path> {
+    if error.get_errno() != bun_sys::E::EINVAL || !bun_paths::climbs_out(relative) {
+        return None;
     }
-    let ups = bun_paths::components(relative).take_while(|name| name == b"..");
-    let ups = ups.count();
-    let mut up = bun_paths::Path::new();
-    for _ in 0..ups {
-        let len = up.len();
-        up.push(b"..");
-        if bun_sys::fstatat(dir, &up).is_err_and(|error| is_above_root(&error)) {
-            let down = relative.get(ups * "../".len()..).unwrap_or_default();
-            *relative = bun_paths::Path::join(&[&up[..len], down]);
-            return true;
-        }
-    }
-    false
+    let mut buf = bun_paths::path_buffer_pool::get();
+    let real = bun_sys::realpath(&bun_paths::Path::from(&cwd.path[..]), &mut buf).ok()?;
+    Some(bun_paths::Path::join(&[real, relative]))
 }
 
 #[cfg(windows)]
@@ -2071,15 +2064,13 @@ fn with_shell_path<T>(
     cwd: &ShellCwd,
     to: &bun_core::ZStr,
     syscall: bun_sys::Tag,
-    by_handle: impl Fn(Fd, &bun_core::ZStr) -> bun_sys::Result<T>,
+    by_handle: impl FnOnce(Fd, &bun_core::ZStr) -> bun_sys::Result<T>,
     by_path: impl FnOnce(&bun_core::ZStr) -> bun_sys::Result<T>,
 ) -> bun_sys::Result<T> {
     match locate_operand(cwd, to, syscall)? {
         (path, false) => by_path(&path),
-        (mut path, true) => match by_handle(cwd.fd, &path) {
-            Err(error) if stop_at_root(cwd.fd, &mut path, &error) => by_handle(cwd.fd, &path),
-            result => result,
-        },
+        (path, true) => by_handle(cwd.fd, &path)
+            .or_else(|error| by_path(&*path_out_of_volume(cwd, &path, &error).ok_or(error)?)),
     }
     .map_err(|error| error.with_path(to.as_bytes()))
 }

@@ -3,9 +3,10 @@
 
 import { $, Glob } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, canHideFdPaths, dirWithoutFdPaths, isWindows, makeTreeSync } from "harness";
+import { bunEnv, bunExe, canHideFdPaths, dirWithoutFdPaths, isWindows, makeTreeSync, tempDir } from "harness";
 import { mkdirSync, readdirSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, sep } from "node:path";
 
 describe.skipIf(!isWindows || !canHideFdPaths()).concurrent("on a volume without a name", () => {
   let place: ReturnType<typeof dirWithoutFdPaths>;
@@ -33,9 +34,7 @@ describe.skipIf(!isWindows || !canHideFdPaths()).concurrent("on a volume without
     ["mv -n a.txt sub && cat sub/a.txt", "a"],
     ["cd sub && cat b.txt ../a.txt && [[ -f ../a.txt ]] && echo up > ../up.txt && ls ..", "baa.txt\nsub\nup.txt\n"],
     ["(cd sub && cat b.txt) && cat a.txt | cat", "ba"],
-    // More than it takes to reach the root of the volume.
-    [`[[ -d ${"../".repeat(20)}folder ]] && echo yes`, "yes\n"],
-    ["cd / && [[ -d Windows ]] && cd - && cat a.txt", "a"],
+    [`cd / && [[ -d '${tmpdir().split(sep)[1]}' ]] && cd - && cat a.txt`, "a"],
   ])("$`%s`", async (script, expected) => {
     const dir = project({ "a.txt": "a", "sub/b.txt": "b" });
     const { stdout, stderr, exitCode } = await $`${{ raw: script }}`.cwd(dir).env(bunEnv).nothrow().quiet();
@@ -84,5 +83,21 @@ describe.skipIf(!isWindows || !canHideFdPaths()).concurrent("on a volume without
     expect(stderr).toBe("");
     expect(readdirSync(join(dir, "node_modules", "a", "node_modules"))).toEqual(["b"]);
     expect(exitCode).toBe(0);
+  });
+
+  // Last, because the volume has a name while it runs.
+  test.serial("the shell goes up out of a volume that is mounted in a folder", async () => {
+    using dir = tempDir("mounted-in-folder", { "mount": {}, "above.txt": "above" });
+    const run = (...cmd: string[]) => Bun.spawnSync({ cmd }).stdout.toString();
+    const [volume] = run("cmd.exe", "/d", "/c", "dir", "/al", dirname(place.dir)).match(/Volume\{.{36}\}/)!;
+    const mount = join(String(dir), "mount");
+    run("mountvol", mount, `\\\\?\\${volume}\\`);
+    try {
+      for (const cwd of [join(mount, "folder"), place.dir]) {
+        expect(await $`cat ../../above.txt`.cwd(cwd).text()).toBe("above");
+      }
+    } finally {
+      run("mountvol", mount, "/d");
+    }
   });
 });

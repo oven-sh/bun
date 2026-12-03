@@ -5237,6 +5237,21 @@ fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
     Some((device_len + component_end(server_end + 1), true))
 }
 
+/// What follows the device in `nt`, if the device is a disk or a share. The name of another one may have more parts.
+#[cfg(windows)]
+fn below_known_device(nt: &[u16]) -> Option<&[u16]> {
+    use bun_core::w;
+    let rest = nt.strip_prefix(w!("\\Device\\"))?;
+    let end = rest.iter().position(|&unit| unit == u16::from(b'\\'))?;
+    let (device, below) = rest.split_at(end);
+    let is_digit = |unit: &u16| u8::try_from(*unit).is_ok_and(|byte| byte.is_ascii_digit());
+    let is_known = match device.strip_prefix(w!("HarddiskVolume")) {
+        Some(number) => number.iter().all(is_digit),
+        None => device == w!("Mup") && !below.starts_with(w!("\\;")),
+    };
+    is_known.then_some(below)
+}
+
 /// Whether the `..` in `path` lead above where it starts. Nothing in it is a drive or a share.
 #[cfg(windows)]
 fn climbs_above_start(path: &[u16]) -> bool {
@@ -5342,19 +5357,24 @@ pub(crate) fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_path
     // The generic normalizer's `..` clamp knows drive/UNC roots, not
     // device roots: copy the device prefix (the NT object name minus the
     // volume-relative name) verbatim and normalize only the remainder.
-    let mut rel_buf = bun_paths::w_path_buffer_pool::get();
-    let vol_rel = match windows::GetFinalPathNameByHandle(
-        base_fd,
-        bun_windows_sys::GetFinalPathNameByHandleFormat {
-            volume_name: bun_windows_sys::VolumeName::None,
-        },
-        &mut rel_buf.0[..],
-    ) {
-        Ok(p) => p,
-        Err(windows::GetFinalPathNameByHandleError::NameTooLong) => {
-            return Err(too_long());
+    let mut rel_buf;
+    let vol_rel = if let Some(below) = below_known_device(base) {
+        below
+    } else {
+        rel_buf = bun_paths::w_path_buffer_pool::get();
+        match windows::GetFinalPathNameByHandle(
+            base_fd,
+            bun_windows_sys::GetFinalPathNameByHandleFormat {
+                volume_name: bun_windows_sys::VolumeName::None,
+            },
+            &mut rel_buf.0[..],
+        ) {
+            Ok(p) => p,
+            Err(windows::GetFinalPathNameByHandleError::NameTooLong) => {
+                return Err(too_long());
+            }
+            Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
         }
-        Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
     };
     // A mis-placed boundary would resolve `..` to the wrong file; fail
     // loud when the two names don't compose (e.g. a rename race).
@@ -8526,6 +8546,23 @@ mod normalize_path_windows_tests {
         );
         // Prefix-extension lookalike is NOT a redirector.
         split_at("\\Device\\Mupp\\x", "\\x", "\\Device\\Mupp", false);
+    }
+
+    #[test]
+    fn only_disks_and_shares_are_known_devices() {
+        for (nt, below) in [
+            (r"\Device\HarddiskVolume3\a\b", Some(r"\a\b")),
+            (r"\Device\HarddiskVolume12\", Some(r"\")),
+            (r"\Device\Mup\srv\share\a", Some(r"\srv\share\a")),
+            (r"\Device\Mup\;LanmanRedirector\;X:0\srv\share", None),
+            (r"\Device\HarddiskVolumeShadowCopy1\a", None),
+            (r"\Device\HarddiskDmVolumes\Physical\Block1\a", None),
+            (r"\Device\HarddiskVolume3", None),
+            (r"\Device\Mupp\a", None),
+        ] {
+            let nt = wide(nt);
+            assert_eq!(below_known_device(&nt), below.map(wide).as_deref());
+        }
     }
 
     // ── branch-review matrix ────────────────────────────────────────────

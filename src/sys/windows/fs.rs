@@ -165,14 +165,16 @@ fn open_synchronous(
 #[derive(Clone, Copy, PartialEq)]
 enum FollowSymlinks {
     Yes,
+    /// Like libuv, a stat follows a reparse point that is no link.
     No,
+    Never,
 }
 
 impl FollowSymlinks {
     fn create_options(self) -> u32 {
         match self {
             Self::Yes => 0,
-            Self::No => w::FILE_OPEN_REPARSE_POINT,
+            Self::No | Self::Never => w::FILE_OPEN_REPARSE_POINT,
         }
     }
 }
@@ -595,9 +597,14 @@ fn with_link_target<T>(
 fn stat_handle(file: HANDLE, follow: FollowSymlinks) -> Result<Stat, Win32Error> {
     let info = query_stat_basic(file)?;
     let is_reparse_point = info.FileAttributes & w::FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    let link_size = if is_reparse_point && follow == FollowSymlinks::No {
+    let link_size = if is_reparse_point && follow != FollowSymlinks::Yes {
         match with_link_target(file, |target| Ok(target.len())) {
             Err(Win32Error::INVALID_DATA) => Some(0),
+            Err(Win32Error::SYMLINK_NOT_SUPPORTED | Win32Error::NOT_A_REPARSE_POINT)
+                if follow == FollowSymlinks::Never =>
+            {
+                None
+            }
             len => Some(len?),
         }
     } else {
@@ -695,15 +702,7 @@ pub(crate) fn fstatat(dir: Fd, path: &ZStr) -> Maybe<Stat> {
 }
 
 pub(crate) fn lstatat(dir: Fd, path: &ZStr) -> Maybe<Stat> {
-    let nt_path = resolve_nt_path_at(dir, path)?;
-    let result = match stat_nt_path(&nt_path, FollowSymlinks::No) {
-        // A reparse point that is no link and that nothing follows, like a socket.
-        Err(Win32Error::CANT_ACCESS_FILE) => {
-            open_synchronous(nt_path.root_and_name(), 0, w::FILE_OPEN_REPARSE_POINT)
-                .and_then(|file| stat_handle(file.as_raw_handle(), FollowSymlinks::Yes))
-        }
-        result => result,
-    };
+    let result = stat_nt_path(&resolve_nt_path_at(dir, path)?, FollowSymlinks::Never);
     map_path_error(result, Tag::fstatat, path)
 }
 

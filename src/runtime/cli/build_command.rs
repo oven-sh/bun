@@ -144,18 +144,23 @@ impl BuildCommand {
             Global::exit(1);
         }
 
-        let naming = &ctx.bundler_options.entry_naming;
         let extension = match ctx.bundler_options.output_format {
             options::Format::Cjs => ".cjs",
             _ => ".mjs",
         };
-        let is_loadable = |it: &&str| naming.ends_with(it.as_bytes());
-        if ctx.bundler_options.library && ![".js", ".[ext]", extension].iter().any(is_loadable) {
-            Output::err_generic(
-                "Node.js cannot load the files that --entry-naming names in this --format. End it with .[ext], .js or {}",
-                (extension,),
-            );
-            Global::exit(1);
+        for (flag, naming) in [
+            ("--entry-naming", &ctx.bundler_options.entry_naming),
+            ("--chunk-naming", &ctx.bundler_options.chunk_naming),
+        ] {
+            let is_named = |it: &&str| bun_paths::extension(naming) == it.as_bytes();
+            if ctx.bundler_options.library && !["", ".js", ".[ext]", extension].iter().any(is_named)
+            {
+                Output::err_generic(
+                    "Node.js cannot load the files that {} names in this --format. End it with .[ext], .js or {}",
+                    (flag, extension),
+                );
+                Global::exit(1);
+            }
         }
 
         // Note: clone the first entry point so `outfile` can borrow owned

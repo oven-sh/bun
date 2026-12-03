@@ -624,6 +624,22 @@ export = twice;
       { "index.d.ts": `export type { b } from "./icon.svg";\n` },
     ]),
     [
+      "--format=cjs: a file that forwards does not name what stripInternal leaves out",
+      ["--format=cjs", "src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, stripInternal: true },
+        }),
+        "src/index.ts": `export type * from "./shape";\n/** @internal */\nexport const hidden = 1;\nexport const shown = 1;\n`,
+        "src/shape.ts": `export class Shape {}\n`,
+      },
+      {
+        "index-2.d.ts": `export type * from "./shape.js";\nexport declare const shown = 1;\n`,
+        "index.d.ts": `export { shown } from "./index-2.js";\nexport type { Shape } from "./index-2.js";\n`,
+        "shape.d.ts": `export declare class Shape {\n}\n`,
+      },
+    ],
+    [
       "an export of a pattern does not hide a global from another global",
       ["src/index.ts"],
       {
@@ -632,7 +648,7 @@ export = twice;
         "src/globals.d.ts": `type Global = 2;\ntype Uses = Global;\n`,
       },
       {
-        "_.svg.d.ts": `export type Global = 1;\nexport const b: Uses;\nexport {};\nimport type { Uses } from "./globals.globals.js";\n`,
+        "_.svg.d.ts": `export type Global = 1;\nexport const b: Uses;\nexport {};\nimport { Uses } from "./globals.globals.js";\n`,
         "globals.globals.d.ts": `export type Global = 2;\nexport type Uses = Global;\n`,
         "index.d.ts": `export type { b } from "./_.svg.js";\n`,
       },
@@ -863,7 +879,7 @@ export = twice;
         "src/script.ts": `#!/usr/bin/env bun\ntype InScript = number;\n`,
       },
       {
-        "_.svg.d.ts": `export type Both = [InComment, InScript];\nexport {};\nimport type { InScript } from "./script.globals.js";\n`,
+        "_.svg.d.ts": `export type Both = [InComment, InScript];\nexport {};\nimport { InScript } from "./script.globals.js";\n`,
         "index.d.ts": `export type { Both } from "./_.svg.js";\n`,
         "script.globals.d.ts": `export type InScript = number;\n`,
       },
@@ -1245,6 +1261,11 @@ export = twice;
       `warn: index.js does not export 2 of the values that its types declare (the first is "a"). It only has a default export, because it is made of CommonJS. --format=cjs keeps the names`,
     ],
     ["cjs", `export const here = import.meta.resolve;\n`, `warn: "import.meta.resolve" is undefined in CommonJS`],
+    [
+      "cjs",
+      `export const here = import.meta.url;\n`,
+      `warn: "import.meta.url" is the place of the source on this machine in CommonJS`,
+    ],
   ])("--format=%s: a warning for what the format doesn't have", async (format, source, warning) => {
     using dir = tempDir("library-format-warning", {
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
@@ -1259,8 +1280,20 @@ export = twice;
   const outdirIsProject = (dir: string) =>
     `error: --library writes a package.json into --outdir, so --outdir can't be the project folder (${dir}). Use a folder inside it, such as --outdir=dist\n`;
 
-  const cannotBeLoaded = (extension: string) =>
-    `error: Node.js cannot load the files that --entry-naming names in this --format. End it with .[ext], .js or ${extension}\n`;
+  test.each([
+    ["a#b.ts", "a#b.js"],
+    ["c%d/index.ts", "c%d/index.js"],
+  ])("the entry point src/%s is refused", async (source, output) => {
+    using dir = tempDir("library-url-syntax", { ...sources, [`src/${source}`]: `export const a = 1;\n` });
+    const { stderr, exitCode } = await bun(String(dir), "build", "--library", "src/index.ts", `src/${source}`);
+    expect({ stderr, exitCode }).toEqual({
+      stderr: `error: the entry point ${output} has a #, ?, % or * in its path, which means something else in package.json\n`,
+      exitCode: 1,
+    });
+  });
+
+  const cannotBeLoaded = (extension: string, flag = "--entry-naming") =>
+    `error: Node.js cannot load the files that ${flag} names in this --format. End it with .[ext], .js or ${extension}\n`;
 
   const buildsOnePackage = (flag: string) =>
     `error: --library builds one package, so it cannot be used with ${flag}. To run "build" scripts, use bun run\n`;
@@ -1285,11 +1318,7 @@ export = twice;
     [["--entry-naming=[name].cjs"], () => cannotBeLoaded(".mjs")],
     [["--entry-naming=[name].mjs", "--format=cjs"], () => cannotBeLoaded(".cjs")],
     [["--entry-naming=[name].jsx"], () => cannotBeLoaded(".mjs")],
-    [
-      ["src/a#b.ts"],
-      () =>
-        "error: the entry point src/a#b.ts has a #, ?, % or * in its name, which means something else in package.json\n",
-    ],
+    [["--splitting", "--chunk-naming=[hash].cjs"], () => cannotBeLoaded(".mjs", "--chunk-naming")],
     [["--filter=a"], () => buildsOnePackage("--filter")],
     [["--filter", "a"], () => buildsOnePackage("--filter")],
     [["--workspaces"], () => buildsOnePackage("--workspaces")],

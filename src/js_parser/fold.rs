@@ -581,6 +581,28 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         });
                     }
 
+                    if p.options.features.is_library
+                        && p.options.bundle
+                        && p.options.output_format == js_parser::options::Format::Cjs
+                        && !p.is_control_flow_dead
+                        && !p.is_source_runtime()
+                    {
+                        let value = match name {
+                            b"dir" | b"dirname" | b"file" | b"path" | b"url" => {
+                                "the place of the source on this machine"
+                            }
+                            _ => "undefined",
+                        };
+                        p.log().add_warning_fmt(
+                            Some(p.source),
+                            target.loc,
+                            format_args!(
+                                "\"import.meta.{}\" is {value} in CommonJS",
+                                bstr::BStr::new(name)
+                            ),
+                        );
+                    }
+
                     // Inline import.meta properties for Bake
                     if p.options.framework.is_some()
                         || (p.options.bundle
@@ -607,22 +629,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             );
                             return Some(p.new_expr(e_string_init(url), name_loc));
                         }
-                    }
-
-                    if p.options.features.is_library
-                        && p.options.bundle
-                        && p.options.output_format == js_parser::options::Format::Cjs
-                        && !p.is_control_flow_dead
-                        && !p.is_source_runtime()
-                    {
-                        p.log().add_warning_fmt(
-                            Some(p.source),
-                            target.loc,
-                            format_args!(
-                                "\"import.meta.{}\" is undefined in CommonJS",
-                                bstr::BStr::new(name)
-                            ),
-                        );
                     }
 
                     // Make all property accesses on `import.meta.url` side effect free.

@@ -658,6 +658,22 @@ impl<'p, 's> Checker<'p, 's> {
         files.export(module, known::export_equals).is_some()
     }
 
+    /// By `stripInternal`.
+    fn is_stripped(&self, symbol: Sym) -> bool {
+        let files = self.files();
+        let is_kept = |&(file, decl): &(FileId, Decl)| {
+            let start = files.start_of_declaration(file, decl);
+            let mut around =
+                (self.hir(file).stmts.iter()).filter(|it| (it.start..it.loc.end).contains(&start));
+            self.file_text(file).is_some()
+                || !around.any(|it| self.should_strip_internal(file, it.loc.pos))
+        };
+        let declarations = files.decls_of(symbol);
+        files.options.strips_internal_declarations
+            && !declarations.is_empty()
+            && !declarations.iter().any(is_kept)
+    }
+
     /// The names that `import` gets from the declaration file of `file`: `getExportsAndPropertiesOfModule`.
     pub fn declared_exports(&mut self, file: FileId) -> Vec<(Vec<u8>, ExportKind)> {
         let files = self.files();
@@ -680,6 +696,9 @@ impl<'p, 's> Checker<'p, 's> {
             .filter(|it| has_export_equals && !resolved.iter().any(|other| other.0 == it.0));
         for (name, symbol) in (resolved.iter().copied().chain(added)).filter(|it| is_written(it.0))
         {
+            if self.is_stripped(symbol) {
+                continue;
+            }
             let flags = self.get_symbol_flags_ex(symbol);
             let kind = if !flags.intersects(SymFlags::VALUE) {
                 ExportKind::Type

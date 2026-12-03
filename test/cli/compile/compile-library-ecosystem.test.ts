@@ -671,6 +671,7 @@ const exportedWith: Record<string, [source: string, ...ones: string[]]> = {
   "bundled.ts": [`export { a, type A } from "bundled";`, "ns.a", "1 as ns.A"],
   "untyped.ts": [`// @ts-expect-error\nexport { a as untyped } from "untyped";\nexport const a = 1;`, "ns.a"],
   "globals.ts": [`export const a: Size = 1;\nexport const b: Sizes.Inner = 1;`, "ns.a", "ns.b"],
+  "global-value.ts": [`Object.assign(globalThis, { count: 1 });\nexport default count;`, "DEFAULT"],
   "stems.ts": [`export { a } from "./inner/stem.js";\nexport { b } from "./inner/stem.mjs";`, "ns.a", "ns.b"],
   "[glob].ts": [`export const a = 1;`, "ns.a"],
   "lazy.ts": [`export const load = () => import("./inner/stem.js");`, "(await ns.load()).a"],
@@ -703,7 +704,7 @@ const forms = {
   "library/src/declared-object.d.ts": `declare const all: { a: number };\nexport default all;`,
   "library/src/declared-over-errors.d.ts": `export declare const a: number;`,
   "library/types/elsewhere.d.ts": `export declare const a: number;`,
-  "library/types/globals.d.ts": `type Size = number;\ndeclare namespace Sizes {\n  type Inner = Size;\n}`,
+  "library/types/globals.d.ts": `type Size = number;\ndeclare namespace Sizes {\n  type Inner = Size;\n}\ndeclare const count: 1;`,
   "library/src/inner/private.js": `class A {
   #a = 1;
   /** @param {Date} it */

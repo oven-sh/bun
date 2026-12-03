@@ -4,6 +4,7 @@ use bstr::BStr;
 use bun_alloc::Arena;
 use bun_ast::{E, Expr, Loc, Log};
 use bun_bundler::options::{OutputFile, OutputKind};
+use bun_core::strings::index_of_any;
 use bun_core::{Global, Output, UnwrapOrOom};
 use bun_options_types::Format;
 use bun_options_types::context::ContextData;
@@ -15,7 +16,7 @@ use bun_sema_driver::typed_files::typed_path_beside;
 
 use super::declarations::{declaration_path_beside, is_declaration_file};
 use super::typed_files::is_typed_file;
-use super::{Project, absolute_path};
+use super::{LibraryError, Project, absolute_path};
 use crate::cli::check_command::{CompilerOptions, declaration_file_beside};
 use crate::cli::compile_command::build::asset_output_file;
 
@@ -632,6 +633,11 @@ pub(super) fn write_package_json(
     let json = JsonBuilder { arena: &arena };
     let existing = request.project.parse_package_json(&arena).ok().flatten();
     let exported = find_exported_files(request, output_files);
+    let mut paths = exported.iter().flat_map(|it| [&it.javascript, &it.subpath]);
+    if let Some(path) = paths.find(|it| index_of_any(it, b"#?%*").is_some()) {
+        let entry_point = path.clone();
+        LibraryError::UrlSyntaxInEntryPoint { entry_point }.exit();
+    }
     let mut paths: Vec<Vec<u8>> = output_files.iter().map(posix_dest_path).collect();
     paths.extend_from_slice(request.already_in_outdir);
     paths.shared_sort();

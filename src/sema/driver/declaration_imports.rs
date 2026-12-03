@@ -244,7 +244,7 @@ fn with_globals(
         // `env.globals.d.ts` for `env.d.ts`
         let (stem, extension) = path.split_at(remove_file_extension(path).len());
         let source = [stem, b".globals*", extension].concat();
-        let before = [b"import type { ", name, b" } from "].concat();
+        let before = [b"import { ", name, b" } from "].concat();
         declarations.add_import(&before, b"", b";\n").target =
             Target::Described(source, Described::Globals(file));
     }

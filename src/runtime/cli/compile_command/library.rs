@@ -54,7 +54,7 @@ impl LibraryError {
             Self::UrlSyntaxInEntryPoint { entry_point } => write(&[
                 b"the entry point ",
                 entry_point,
-                b" has a #, ?, % or * in its name, which means something else in package.json",
+                b" has a #, ?, % or * in its path, which means something else in package.json",
             ]),
             Self::UnparsablePackageJson { path } => write(&[path, b" could not be parsed"]),
             Self::NoEntryPoint { directory } => write(&[
@@ -198,14 +198,6 @@ fn find_external_packages(
     };
     if let Some(entry_point) = entry_points.iter().find(|it| has_backslash(it)) {
         return Err(LibraryError::BackslashInEntryPoint {
-            entry_point: entry_point.to_vec(),
-        });
-    }
-    let has_url_syntax = |entry_point: &[u8]| {
-        bun_core::strings::index_of_any(bun_paths::basename(entry_point), b"#?%*").is_some()
-    };
-    if let Some(entry_point) = entry_points.iter().find(|it| has_url_syntax(it)) {
-        return Err(LibraryError::UrlSyntaxInEntryPoint {
             entry_point: entry_point.to_vec(),
         });
     }

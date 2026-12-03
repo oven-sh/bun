@@ -110,7 +110,7 @@
 #define __PTRDIFF_MAX__ 9223372036854775807L
 #define __PTRDIFF_TYPE__ long int
 #define __PTRDIFF_WIDTH__ 64
-#define __REGISTER_PREFIX__ 
+#define __REGISTER_PREFIX__
 #define __SCHAR_MAX__ 127
 #define __SHRT_MAX__ 32767
 #define __SHRT_WIDTH__ 16
@@ -156,7 +156,7 @@
 #define __UINTPTR_MAX__ 18446744073709551615UL
 #define __UINTPTR_TYPE__ long unsigned int
 #define __UINTPTR_WIDTH__ 64
-#define __USER_LABEL_PREFIX__ 
+#define __USER_LABEL_PREFIX__
 #define __WCHAR_MAX__ 2147483647
 #define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
 #define __WCHAR_TYPE__ int
@@ -189,4 +189,5 @@
 #define __UINT_LEAST16_TYPE__ unsigned short
 #define __UINT_LEAST32_TYPE__ unsigned int
 #define __UINT_LEAST64_TYPE__ long unsigned int
-typedef __int128 __int128_t; typedef unsigned __int128 __uint128_t;
+typedef __int128 __int128_t;
+typedef unsigned __int128 __uint128_t;

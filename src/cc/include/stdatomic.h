@@ -1,6 +1,11 @@
 #ifndef _STDATOMIC_H
 #define _STDATOMIC_H
-typedef enum { memory_order_relaxed, memory_order_consume, memory_order_acquire, memory_order_release, memory_order_acq_rel, memory_order_seq_cst } memory_order;
+typedef enum { memory_order_relaxed,
+    memory_order_consume,
+    memory_order_acquire,
+    memory_order_release,
+    memory_order_acq_rel,
+    memory_order_seq_cst } memory_order;
 typedef _Atomic _Bool atomic_bool;
 typedef _Atomic char atomic_char;
 typedef _Atomic signed char atomic_schar;
@@ -17,8 +22,10 @@ typedef _Atomic __SIZE_TYPE__ atomic_size_t;
 typedef _Atomic __PTRDIFF_TYPE__ atomic_ptrdiff_t;
 typedef _Atomic long atomic_intptr_t;
 typedef _Atomic unsigned long atomic_uintptr_t;
-typedef struct { unsigned char __v; } atomic_flag;
-#define ATOMIC_FLAG_INIT {0}
+typedef struct {
+    unsigned char __v;
+} atomic_flag;
+#define ATOMIC_FLAG_INIT { 0 }
 #define ATOMIC_VAR_INIT(v) (v)
 #define atomic_init(p, v) atomic_store_explicit(p, v, 0)
 #define kill_dependency(y) (y)

@@ -322,7 +322,8 @@ describe.concurrent("WriteStream destroy()", () => {
       }
       (async () => {
         // A debug build opens each builtin module's file on first use, so load them while it still can.
-        const copiesOfStdout = () => fs.readdirSync("/dev/fd").filter(fd => isOpen(+fd) && fs.fstatSync(+fd).ino === fs.fstatSync(1).ino).length;
+        const inode = fd => { try { return fs.fstatSync(fd).ino; } catch {} };
+        const copiesOfStdout = () => fs.readdirSync("/dev/fd").filter(fd => inode(+fd) === inode(1)).length;
         const copies = ${exhaustDescriptors} && copiesOfStdout();
         const warmup = new tty.WriteStream(1);
         warmup.destroy();

@@ -1083,6 +1083,7 @@ describe("performance.now() mocking", () => {
 
     const realNow = performance.now();
     expect(realNow).toBeGreaterThanOrEqual(initialRealTime);
+    expect(realNow).toBeLessThan(initialRealTime + 60_000);
     expect(realNow - initialRealTime).toBeLessThanOrEqual((Bun.nanoseconds() - start) / 1e6);
   });
 

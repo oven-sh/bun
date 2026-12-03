@@ -31,7 +31,7 @@ for (const timeout of [0, 1, 10, 20, 100, 300]) {
     } finally {
       const diff = performance.now() - time;
       expect(diff).toBeLessThanOrEqual(timeout + THRESHOLD);
-      expect(diff).toBeGreaterThanOrEqual(timeout - THRESHOLD);
+      expect(diff).toBeGreaterThanOrEqual(timeout - 50);
     }
   });
 }

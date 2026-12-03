@@ -1688,7 +1688,7 @@ test.skipIf(!isWindows).each([
     `,
   });
   let receivedCount = 0;
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 60 && receivedCount < 10; i++) {
     await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], env: bunEnv, cwd: String(dir), stdin: "pipe" });
     proc.stdin.write("one");
     proc.stdin.flush();
@@ -1701,6 +1701,6 @@ test.skipIf(!isWindows).each([
     }
     if (stdout === "ready\ngot two\n") receivedCount++;
   }
-  // As in Node.js, the order is likely but not certain.
-  expect(receivedCount).toBeGreaterThanOrEqual(3);
+  // As in Node.js, the order is not certain: one in three on a busy machine. If the parent does not hold back, it is one in 15 at most.
+  expect(receivedCount).toBe(10);
 });

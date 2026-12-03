@@ -315,6 +315,9 @@ retry = 3
   expect(exitCode).toBe(0);
 });
 
+// The timer is due after 1 s, just when an attempt that has to beat its time limit starts. A collection waits for other threads.
+const withoutGCTimer = { ...bunEnv, BUN_GC_TIMER_DISABLE: "1" };
+
 test("leftover work from an earlier attempt doesn't end or fail the retry", async () => {
   using dir = tempDir("retry-stale", {
     "stale.test.ts": `
@@ -374,7 +377,7 @@ test("leftover work from an earlier attempt doesn't end or fail the retry", asyn
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", "stale.test.ts"],
-    env: bunEnv,
+    env: withoutGCTimer,
     cwd: String(dir),
     stdout: "pipe",
     stderr: "pipe",
@@ -430,7 +433,7 @@ test("a first attempt that throws after its time limit doesn't fail the run", as
   });
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", "late.test.ts", "--reporter=junit", "--reporter-outfile=junit.xml"],
-    env: bunEnv,
+    env: withoutGCTimer,
     cwd: String(dir),
     stdout: "pipe",
     stderr: "pipe",

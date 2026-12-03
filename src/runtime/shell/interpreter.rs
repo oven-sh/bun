@@ -2011,32 +2011,77 @@ fn shell_get_path<'a>(
     Ok(buf)
 }
 
-/// Goes by the handle of `cwd`, unless `to` has a root or Win32 reads something else into the name.
+/// A path for `to`, and whether it is relative to the handle of `cwd`. It is, unless `to` has a root or Win32 reads
+/// something else into the name.
+#[cfg(windows)]
+fn locate_operand(
+    cwd: &ShellCwd,
+    to: &bun_core::ZStr,
+    syscall: bun_sys::Tag,
+) -> bun_sys::Result<(bun_paths::Path, bool)> {
+    use bun_paths::Path;
+    let is_trimmed =
+        |name: &[u8]| matches!(name, [.., b'.' | b' ']) && !matches!(name, b"." | b"..");
+    if !bun_paths::root(to).is_empty()
+        || (syscall == bun_sys::Tag::open && bun_paths::has_trailing_sep(to))
+        || bun_paths::components(to).any(is_trimmed)
+    {
+        let mut buf = Path::new();
+        let path = shell_get_path(cwd, to, &mut buf, syscall)?;
+        return Ok((Path::from(path.as_bytes()), false));
+    }
+    let relative = Path::join(&[bun_paths::without_trailing_sep(to)]);
+    let mut device = Path::join(&[bun_paths::root(&cwd.path), relative.basename()]);
+    device.strip_nt_prefix();
+    let is_missing = |folder: &[u8]| {
+        bun_sys::fstatat(cwd.fd, &Path::from(folder))
+            .is_err_and(|e| e.get_errno() == bun_sys::E::ENOENT)
+    };
+    // `nul` is in every folder that exists.
+    if bun_sys::windows::is_device_path(&device) && !relative.dirname().is_some_and(is_missing) {
+        return Ok((device, false));
+    }
+    Ok((relative, true))
+}
+
+/// Removes the `..` that lead above the root, where a path stops and a handle fails with `error`.
+#[cfg(windows)]
+fn stop_at_root(dir: Fd, relative: &mut bun_paths::Path, error: &bun_sys::Error) -> bool {
+    let is_above_root = |error: &bun_sys::Error| error.get_errno() == bun_sys::E::EINVAL;
+    if !is_above_root(error) {
+        return false;
+    }
+    let ups = bun_paths::components(relative).take_while(|name| name == b"..");
+    let ups = ups.count();
+    let mut up = bun_paths::Path::new();
+    for _ in 0..ups {
+        let len = up.len();
+        up.push(b"..");
+        if bun_sys::fstatat(dir, &up).is_err_and(|error| is_above_root(&error)) {
+            let down = relative.get(ups * "../".len()..).unwrap_or_default();
+            *relative = bun_paths::Path::join(&[&up[..len], down]);
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 fn with_shell_path<T>(
     cwd: &ShellCwd,
     to: &bun_core::ZStr,
     syscall: bun_sys::Tag,
-    by_handle: impl FnOnce(Fd, &bun_core::ZStr) -> bun_sys::Result<T>,
+    by_handle: impl Fn(Fd, &bun_core::ZStr) -> bun_sys::Result<T>,
     by_path: impl FnOnce(&bun_core::ZStr) -> bun_sys::Result<T>,
 ) -> bun_sys::Result<T> {
-    let is_trimmed =
-        |name: &[u8]| matches!(name, [.., b'.' | b' ']) && !matches!(name, b"." | b"..");
-    if bun_paths::root(to).is_empty()
-        && !(syscall == bun_sys::Tag::open && bun_paths::has_trailing_sep(to))
-        && !bun_paths::components(to).any(is_trimmed)
-        && let relative = bun_paths::Path::join(&[bun_paths::without_trailing_sep(to)])
-        && let name = relative.substring(relative.len() - relative.basename().len())
-        && !bun_sys::windows::is_device_path(name)
-    {
-        match by_handle(cwd.fd, &relative) {
-            // `..` leads above the root, where a path stops.
-            Err(e) if e.get_errno() == bun_sys::E::EINVAL && bun_paths::climbs_out(&relative) => {}
-            result => return result.map_err(|e| e.with_path(to.as_bytes())),
-        }
+    match locate_operand(cwd, to, syscall)? {
+        (path, false) => by_path(&path),
+        (mut path, true) => match by_handle(cwd.fd, &path) {
+            Err(error) if stop_at_root(cwd.fd, &mut path, &error) => by_handle(cwd.fd, &path),
+            result => result,
+        },
     }
-    let mut buf = bun_paths::Path::new();
-    by_path(shell_get_path(cwd, to, &mut buf, syscall)?).map_err(|e| e.with_path(to.as_bytes()))
+    .map_err(|error| error.with_path(to.as_bytes()))
 }
 
 /// On Windows `//a/b` is below the root of the drive for `shell_get_path`, and a share for the system.

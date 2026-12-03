@@ -357,7 +357,7 @@ test.concurrent("an operand goes up from where the working directory really is",
       .quiet();
   expect({ stdout: stdout.toString().split("\n").sort(), stderr: stderr.toString(), exitCode }).toEqual({
     stdout: ["", "a.txt", "b.txt", "cwd", "d", "real"],
-    stderr: expect.stringContaining("cat: ../missing.txt: No such file or directory\n"),
+    stderr: expect.stringMatching(/[ ']\.\.\/missing\.txt'?: No such file or directory\n$/),
     exitCode: 1,
   });
 });
@@ -365,7 +365,10 @@ test.concurrent("an operand goes up from where the working directory really is",
 test.concurrent("the working directory is still found after it was renamed", async () => {
   using dir = tempDir("shell-cwd-renamed", { "old/a.txt": "a\n" });
   const [from, to] = [join(String(dir), "old"), join(String(dir), "new")];
-  const text = await $`cd old && mv ${from} ${to} && [[ -f a.txt ]] && echo b >> a.txt`.cwd(String(dir)).text();
+  const text =
+    await $`cd old && mv ${from} ${to} && [[ -f a.txt ]] && echo b >> a.txt && echo > ${{ raw: isWindows ? "nul" : "/dev/null" }}`
+      .cwd(String(dir))
+      .text();
   expect(text + fs.readFileSync(join(to, "a.txt"), "utf8")).toBe("a\nb\n");
 });
 

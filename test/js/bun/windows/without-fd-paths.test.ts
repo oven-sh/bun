@@ -33,6 +33,8 @@ describe.skipIf(!isWindows || !canHideFdPaths()).concurrent("on a volume without
     ["mv -n a.txt sub && cat sub/a.txt", "a"],
     ["cd sub && cat b.txt ../a.txt && [[ -f ../a.txt ]] && echo up > ../up.txt && ls ..", "baa.txt\nsub\nup.txt\n"],
     ["(cd sub && cat b.txt) && cat a.txt | cat", "ba"],
+    // More than it takes to reach the root of the volume.
+    [`[[ -d ${"../".repeat(20)}folder ]] && echo yes`, "yes\n"],
     ["cd / && [[ -d Windows ]] && cd - && cat a.txt", "a"],
   ])("$`%s`", async (script, expected) => {
     const dir = project({ "a.txt": "a", "sub/b.txt": "b" });

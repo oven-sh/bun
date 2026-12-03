@@ -22,7 +22,11 @@ test.skipIf(isDebug || isASAN)(
     const codes = new Set(Array.from((stdout + stderr).matchAll(/error (TS\d+)/g), ([, code]) => code));
     codes.delete("TS7022");
     codes.delete("TS7023");
-    expect({ codes: [...codes], exitCode }).toEqual({ codes: [], exitCode: 1 });
+    expect({ codes: [...codes], stderr, exitCode }).toEqual({
+      codes: [],
+      stderr: expect.stringContaining("ran out of stack in main.ts"),
+      exitCode: 1,
+    });
   },
   60_000,
 );

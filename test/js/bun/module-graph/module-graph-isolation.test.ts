@@ -3846,7 +3846,7 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
     await using proc = Bun.spawn({
       cmd: [bunExe(), join(dir, "disposed-while-building-pages.mjs")],
       cwd: join(dir, "serve-plugin"),
-      env: bunEnv,
+      env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
       stdout: "pipe",
       stderr: "inherit",
       timeout: 30_000,

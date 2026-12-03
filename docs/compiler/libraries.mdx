@@ -60,7 +60,7 @@ For Angular, the pages are the `.mjs` files beside `server.mjs`. If you use `nex
 
 ## Publish a package with its types
 
-Most packages ship JavaScript and `.d.ts` files, so the types inside their functions are gone. `bun compile --library` also writes your TypeScript, and a `package.json` whose `exports` point `bun compile` at it.
+Most packages ship JavaScript and `.d.ts` files, so the types inside their functions are gone. `bun build --library` also writes your TypeScript, and a `package.json` whose `exports` point `bun compile` at it.
 
 ```ts src/index.ts icon="/icons/typescript.svg"
 export function greet(name: string): string {
@@ -73,7 +73,7 @@ export function greet(name: string): string {
 ```
 
 ```bash terminal icon="terminal"
-bun compile --library
+bun build --library
 ```
 
 ```txt

@@ -157,6 +157,7 @@ pub struct OBJECT_ATTRIBUTES {
 }
 
 pub const OBJ_CASE_INSENSITIVE: ULONG = 0x0000_0040;
+pub const OBJ_DONT_REPARSE: ULONG = 0x0000_1000;
 
 /// `RTL_RELATIVE_NAME_U` (`ntrtl.h` of phnt).
 #[repr(C)]

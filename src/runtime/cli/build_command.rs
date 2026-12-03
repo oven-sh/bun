@@ -466,43 +466,22 @@ impl BuildCommand {
             }
         }
 
-        let mut src_root_dir_buf = bun_paths::path_buffer_pool::get();
-        let src_root_dir: &[u8] = 'brk1: {
-            let path: &[u8] = 'brk2: {
-                if !ctx.bundler_options.root_dir.is_empty() {
-                    break 'brk2 &ctx.bundler_options.root_dir;
-                }
-
-                options::default_root_dir(&this_transpiler.options.entry_points)
-            };
-
-            // `bun_sys::Dir` is the owning RAII
-            // handle; its Drop closes the fd when this block ends.
-            let dir = match bun_sys::open_dir_at(Fd::cwd(), path) {
-                Ok(d) => bun_sys::Dir { fd: d },
-                Err(err) => {
+        let path: &[u8] = if !ctx.bundler_options.root_dir.is_empty() {
+            &ctx.bundler_options.root_dir
+        } else {
+            options::default_root_dir(&this_transpiler.options.entry_points)
+        };
+        let src_root_dir: &[u8] =
+            &options::resolve_root_dir(path, &this_transpiler.options.entry_points).unwrap_or_else(
+                |err| {
                     bun_core::pretty_errorln!(
                         "<r><red>{}<r> opening root directory {}",
                         bstr::BStr::new(err.name()),
                         bun_fmt::quote(path),
                     );
                     Global::exit(1);
-                }
-            };
-
-            let result = match bun_sys::get_fd_path(dir.fd, &mut src_root_dir_buf) {
-                Ok(p) => p,
-                Err(err) => {
-                    bun_core::pretty_errorln!(
-                        "<r><red>{}<r> resolving root directory {}",
-                        bstr::BStr::new(err.name()),
-                        bun_fmt::quote(path),
-                    );
-                    Global::exit(1);
-                }
-            };
-            break 'brk1 &*result;
-        };
+                },
+            );
 
         this_transpiler.options.root_dir = src_root_dir.into();
         this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;

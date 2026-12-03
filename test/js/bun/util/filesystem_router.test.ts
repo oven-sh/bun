@@ -1129,6 +1129,33 @@ it("loads routes from a directory already cached by Bun.build()", async () => {
   }).toEqual({ stdout: "/a /b /sub/c /b", stderr: "", exitCode: 0, signalCode: null });
 });
 
+it("follows a link that is newer than the cached listing of its parent", async () => {
+  using dir = tempDir("fsr-new-link", {
+    "fixture.js": `
+      const fs = require("fs");
+      require("./shared/index.tsx");
+      fs.rmSync("shared/file.tsx");
+      fs.symlinkSync(require("path").join("sub", "index.tsx"), "shared/file.tsx");
+      fs.symlinkSync(require("path").resolve("shared"), "pages", "junction");
+      const { routes } = new Bun.FileSystemRouter({ dir: "pages", style: "nextjs" });
+      console.log(routes["/"], routes["/sub"], routes["/file"]);
+    `,
+    "shared/index.tsx": "",
+    "shared/file.tsx": "",
+    "shared/sub/index.tsx": "",
+  });
+  const shared = `${dir}/shared`.replaceAll("\\", "/");
+  expect(await bunRun(`${dir}/fixture.js`)).toSpawn(
+    `${shared}/index.tsx ${shared}/sub/index.tsx ${shared}/sub/index.tsx`,
+  );
+});
+
+it.skipIf(isWindows || process.getuid?.() === 0)("throws for a route that can't be read", () => {
+  using dir = tempDir("fsr-unreadable", { "secret.tsx": "" });
+  fs.chmodSync(`${dir}/secret.tsx`, 0);
+  expect(() => new FileSystemRouter({ dir: String(dir), style: "nextjs" })).toThrow("EACCES opening route");
+});
+
 it(".query drops a pair with a malformed percent escape without shifting later parameters", () => {
   const { dir } = make(["posts.tsx", "shows/[id].tsx"]);
 

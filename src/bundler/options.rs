@@ -55,6 +55,41 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
     }
 }
 
+/// The directory `path`, under the name that the resolver gives to what is in it. See [`bun_sys::resolve_links`].
+pub(crate) fn resolve_directory(path: &[u8], like: &[u8]) -> bun_sys::Result<bun_paths::Path> {
+    use bun_paths::Path;
+    use bun_sys::{E, Error, Tag};
+    // No drive, so nothing to open.
+    if cfg!(windows) && bun_paths::has_leading_sep(path) && bun_paths::volume(path).is_empty() {
+        return Err(Error::from_code(E::EINVAL, Tag::open));
+    }
+    let mut dir = Path::from(path);
+    if !path.is_empty() {
+        // A file fails with `ENOTDIR`. macOS forgets the separator when it follows a link.
+        dir.push_trailing_sep();
+        if cfg!(target_os = "macos") {
+            dir.extend_from_slice(b".");
+        }
+    }
+    match bun_sys::resolve_links(&dir, like, &mut bun_paths::path_buffer_pool::get()) {
+        Ok(dir) => Ok(Path::from(dir.as_bytes())),
+        // A build in memory does not need the working directory, which may have been deleted.
+        Err(err) if err.get_errno() == E::ENOENT && matches!(path, b"." | b"./") => {
+            Ok(Path::resolve(&[bun_core::top_level_dir()]))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn resolve_root_dir(
+    path: &[u8],
+    entry_points: &[Box<[u8]>],
+) -> bun_sys::Result<bun_paths::Path> {
+    let first = entry_points.first().and_then(|it| bun_paths::dirname(it));
+    let is_cwd = cfg!(windows) && path.is_empty();
+    resolve_directory(if is_cwd { b"." } else { path }, first.unwrap_or(b"."))
+}
+
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
 fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
@@ -2526,23 +2561,29 @@ impl PathTemplate {
         path_template_needs(&self.data, field)
     }
 
-    /// Makes `[dir]` lead to a real path, as `root_dir` is. On Windows the working directory keeps junctions and `subst` drives.
+    /// For a `[dir]` that seems to be outside of `root_dir`. On Windows a junction or a `subst` drive may be in only one of them.
     pub(crate) fn resolve_dir(&mut self, root_dir: &[u8]) {
         use bun_paths::Path;
         if !cfg!(windows) || !self.needs(PlaceholderField::Dir) {
             return;
         }
+        let real = |path: &[u8]| {
+            let mut buf = bun_paths::path_buffer_pool::get();
+            bun_paths::ancestors(path).find_map(|ancestor| {
+                let real = bun_sys::realpath(&Path::from(ancestor), &mut buf).ok()?;
+                Some(Path::join(&[real, &path[ancestor.len()..]]))
+            })
+        };
         let dir = Path::resolve(&[root_dir, &self.placeholder.dir]);
-        if !matches!(bun_paths::volume(&dir), [_, b':']) {
+        let Some(root_dir) = real(root_dir) else {
             return;
-        }
-        let mut buf = bun_paths::path_buffer_pool::get();
-        for ancestor in bun_paths::ancestors(&dir) {
-            if let Ok(real) = bun_sys::realpath(&Path::from(ancestor), &mut buf) {
-                let real = Path::join(&[real, &dir[ancestor.len()..]]);
-                self.placeholder.dir = Path::relative(root_dir, &real).as_bytes().into();
-                return;
-            }
+        };
+        let volume = bun_paths::volume(&dir);
+        if (matches!(volume, [_, b':'])
+            || volume.eq_ignore_ascii_case(bun_paths::volume(&root_dir)))
+            && let Some(dir) = real(&dir)
+        {
+            self.placeholder.dir = Path::relative(&root_dir, &dir).as_bytes().into();
         }
     }
 

@@ -6915,41 +6915,12 @@ impl NodeFS {
                         || is_embedded_in_compiled_program(path.as_bytes()))
             };
 
-            #[cfg(target_os = "macos")]
-            let buf = match sys::get_full_path(path, &mut outbuf) {
+            let buf = match sys::resolve_links(path, path, &mut outbuf) {
                 Err(err) if is_only_in_the_executable(&err) => {
                     return Ok(encode_path_result(path.as_bytes(), args.encoding));
                 }
                 Err(err) => return Err(err),
-                Ok(buf_) => buf_,
-            };
-            #[cfg(not(target_os = "macos"))]
-            let buf = {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                let flags = sys::O::PATH; // O_PATH is faster
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                let flags = sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY;
-
-                let file = match sys::open(path, flags, 0) {
-                    Err(err) if is_only_in_the_executable(&err) => {
-                        return Ok(encode_path_result(path.as_bytes(), args.encoding));
-                    }
-                    Err(err) => return Err(err.with_path(path)),
-                    Ok(fd) => sys::File::from_fd(fd),
-                };
-                let fd = file.fd();
-
-                let buf = match sys::get_fd_path(fd, &mut outbuf) {
-                    Err(err) => return Err(err.with_path(path)),
-                    Ok(buf_) => buf_,
-                };
-
-                // Linux appends " (deleted)" to the path of a file that has been unlinked. A name can end like that too.
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                if buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0 {
-                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::realpath));
-                }
-                buf
+                Ok(buf) => buf.as_bytes(),
             };
 
             if args.encoding == Encoding::Utf8 {

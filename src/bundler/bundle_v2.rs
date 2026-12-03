@@ -3979,7 +3979,7 @@ pub mod bv2_impl {
 
                             template.placeholder.name = pathname.base.to_vec().into_boxed_slice();
                             template.placeholder.dir = pathname.dir.to_vec().into_boxed_slice();
-                            // In an executable `node:fs` finds `D:/a/b.txt`, and not `./b.txt`.
+                            // In an executable `D:/a/b.txt` is found after `path.resolve`, and `../b.txt` is not.
                             if bun_paths::is_absolute(&relative) && !is_executable {
                                 template.resolve_dir(&self.transpiler.options.root_dir);
                             }

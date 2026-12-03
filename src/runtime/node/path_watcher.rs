@@ -338,10 +338,7 @@ pub(crate) fn watch(
     let resolved = match &probe {
         Some(probe) => sys::get_fd_path_z(probe.fd(), &mut resolve_buf),
         #[cfg(target_os = "macos")]
-        None => match sys::get_full_path(path, &mut resolve_buf).map(|full| full.len()) {
-            Ok(len) => Ok(ZStr::nul_terminate(&mut resolve_buf, len)),
-            Err(e) => Err(e),
-        },
+        None => sys::resolve_links(path, path, &mut resolve_buf),
         #[cfg(not(target_os = "macos"))]
         None => Ok(path),
     };

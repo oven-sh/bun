@@ -796,14 +796,25 @@ impl Disk {
         }
     }
 
-    fn query_real_path(path: &[u8]) -> Vec<u8> {
+    fn query_real_path(path: &[u8], like: &[u8]) -> Vec<u8> {
         let rooted = with_root(path);
         let Some(native) = to_syscall_path(&rooted) else {
             return path.to_vec();
         };
         let mut real = path_buffer_pool::get();
-        bun_sys::realpath(&Path::from(native), &mut real)
-            .map_or_else(|_| path.to_vec(), from_native)
+        match bun_sys::resolve_links(&Path::from(native), to_native(&with_root(like)), &mut real) {
+            Ok(real) if bun_paths::is_absolute(real) => from_native(real),
+            _ => path.to_vec(),
+        }
+    }
+
+    /// On Windows the working directory and the folders above it keep the spelling they were entered by.
+    fn as_entered(&self, path: &[u8]) -> Option<&[u8]> {
+        let (start, rest) = self.working_directory.split_at_checked(path.len())?;
+        (cfg!(windows)
+            && start.eq_ignore_ascii_case(path)
+            && (rest.is_empty() || rest.starts_with(b"/")))
+        .then_some(start)
     }
 
     /// Returns `path` with every name in it spelled the way its directory lists it. Links aren't followed.
@@ -815,6 +826,9 @@ impl Disk {
         let mut names = Vec::new();
         let mut above = path;
         loop {
+            if self.as_entered(above) == Some(above) {
+                break;
+            }
             let Split { parent, name } = split(above);
             if name.is_empty() || Self::is_never_listed(parent) {
                 break;
@@ -822,22 +836,31 @@ impl Disk {
             names.push((parent, name));
             above = parent;
         }
-        let mut spelled = above.to_vec();
+        let mut spelled = self.as_entered(above).unwrap_or(above).to_vec();
         // Nothing inside a directory that doesn't exist is queried.
         let mut exists = true;
         for (parent, name) in names.into_iter().rev() {
-            let found = match exists.then(|| self.directory(parent)) {
-                Some(Directory::Listed(listing)) => listing.find(name),
+            let listing = match exists.then(|| self.directory(parent)) {
+                Some(Directory::Listed(listing)) => Some(listing),
                 Some(Directory::Missing) => {
                     exists = false;
                     None
                 }
                 Some(Directory::Unreadable) | None => None,
             };
+            let find = |name| listing.and_then(|it| it.find(name));
             if !spelled.ends_with(b"/") {
                 spelled.push(b'/');
             }
-            spelled.extend_from_slice(found.unwrap_or(name));
+            let start = spelled.len();
+            spelled.extend_from_slice(find(name).unwrap_or(name));
+            // A directory can have entries that differ only in case.
+            if let Some(entered) = self.as_entered(&spelled)
+                && entered[..start] == spelled[..start]
+                && find(&entered[start..]) == find(name)
+            {
+                spelled[start..].copy_from_slice(&entered[start..]);
+            }
         }
         spelled
     }
@@ -845,20 +868,20 @@ impl Disk {
     /// `path` must exist.
     fn real_path_of(&self, path: &[u8]) -> Vec<u8> {
         let Split { parent, name } = split(path);
-        if name.is_empty() || Self::is_never_listed(parent) {
-            return Self::query_real_path(path);
+        if name.is_empty() || Self::is_never_listed(parent) || self.as_entered(path).is_some() {
+            return Self::query_real_path(path, &self.working_directory);
         }
         let Some(Directory::Listed(listing)) = self.directory_for_lookup(parent) else {
-            return Self::query_real_path(path);
+            return Self::query_real_path(path, &self.working_directory);
         };
         let Some(found) = self.find_in(listing, name) else {
-            return Self::query_real_path(path);
+            return Self::query_real_path(path, &self.working_directory);
         };
         let Some((listed_name, _)) = found else {
             return path.to_vec();
         };
         if matches!(listing.look_up(listed_name), Found::Exact(it) if it.is_link) {
-            return Self::query_real_path(path);
+            return Self::query_real_path(path, parent);
         }
         let real_parent = match self.real_directories.get_ref(parent) {
             Some(known) => known,
@@ -870,7 +893,7 @@ impl Disk {
                 } else if self.known_directory(above).is_some() {
                     self.real_path_of(parent)
                 } else {
-                    Self::query_real_path(parent)
+                    Self::query_real_path(parent, &self.working_directory)
                 };
                 self.real_directories.insert_ref(parent.to_vec(), real)
             }
@@ -1411,7 +1434,7 @@ impl Host for UncachedDisk<'_> {
         Self::is_directory(path) == Some(true)
     }
     fn realpath(&self, path: &[u8]) -> Vec<u8> {
-        Disk::query_real_path(path)
+        Disk::query_real_path(path, split(path).parent)
     }
     fn list_dir(&self, path: &[u8]) -> Vec<Vec<u8>> {
         match self.lists.then(|| list(path)) {

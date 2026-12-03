@@ -2740,12 +2740,6 @@ impl RunCommand {
             return false;
         }
 
-        // We OPEN the file (rather than
-        // just stat()ing the path), fstat() the fd, then derive the canonical
-        // absolute path via `get_fd_path` before booting. The
-        // get_fd_path step matters: it resolves symlinks so module-relative
-        // resolution sees the real location.
-
         // Build a NUL-terminated path to open (branching for
         // absolute vs. simple-relative vs. `..`/`~`-prefixed).
         let to_open = if paths::is_absolute(target) {
@@ -2767,30 +2761,27 @@ impl RunCommand {
             path
         };
 
-        let absolute_script_path: Box<[u8]> = {
-            let Ok(file) =
-                bun_sys::open(&to_open, bun_sys::O::RDONLY, 0).map(sys::CloseOnDrop::new)
-            else {
-                return false;
-            };
-
-            match file.stat() {
-                Ok(stat) if !bun_sys::S::ISDIR(stat.st_mode as _) => {}
-                _ => return false,
-            }
-
-            Global::configure_allocator(core::Global::AllocatorConfiguration {
-                long_running: true,
-                ..Default::default()
-            });
-
-            // With symlinks resolved.
-            let mut script_name_buf = bun_paths::path_buffer_pool::get();
-            let Ok(resolved) = file.get_path(&mut script_name_buf) else {
-                return false;
-            };
-            resolved.into()
+        let Ok(mode) = bun_sys::stat(&to_open).map(|stat| stat.st_mode as bun_sys::Mode) else {
+            return false;
         };
+        if bun_sys::S::ISDIR(mode as _)
+            || bun_sys::S::ISSOCK(mode as _)
+            || mode & 0o444 == 0 && bun_sys::access(&to_open, bun_sys::posix::R_OK).is_err()
+        {
+            return false;
+        }
+
+        Global::configure_allocator(core::Global::AllocatorConfiguration {
+            long_running: true,
+            ..Default::default()
+        });
+
+        // Imports are looked for from where the file really is.
+        let absolute_script_path: Box<[u8]> =
+            match bun_sys::resolve_links(&to_open, b".", &mut bun_paths::path_buffer_pool::get()) {
+                Ok(resolved) => resolved.as_bytes().into(),
+                Err(_) => return false,
+            };
 
         Self::boot_and_handle_error(ctx, &absolute_script_path, None)
     }

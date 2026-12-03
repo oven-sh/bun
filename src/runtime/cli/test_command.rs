@@ -281,10 +281,12 @@ fn find_folder_of_package(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> {
         .map(|ancestor| Path::from_parts(&[ancestor, b"node_modules", name]))
         .find(|it| bun_sys::directory_exists_at(Fd::cwd(), it).unwrap_or(false))?;
     let mut real = bun_paths::path_buffer_pool::get();
-    Some(match bun_sys::realpath(&installed, &mut real) {
-        Ok(real) => real.to_vec(),
-        Err(_) => installed.to_vec(),
-    })
+    Some(
+        match bun_sys::resolve_links(&installed, folder, &mut real) {
+            Ok(real) => real.to_vec(),
+            Err(_) => installed.to_vec(),
+        },
+    )
 }
 
 // Whether the folder is a package: it has a package.json with a name.

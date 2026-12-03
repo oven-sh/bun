@@ -115,6 +115,21 @@ pub struct AotBuildFailure {
     pub statistics: Statistics,
 }
 
+#[cfg(windows)]
+fn is_another_name(path: &[u8], file: &[u8]) -> bool {
+    use bun_paths::{Path, basename, dirname_or_root};
+    let stat = |path| bun_sys::stat(&Path::from(path)).ok();
+    let is_same = |a, b| (stat(a).zip(stat(b))).is_some_and(|(a, b)| a.is_same_file(&b));
+    basename(path).eq_ignore_ascii_case(basename(file))
+        && is_same(dirname_or_root(path), dirname_or_root(file))
+        && is_same(path, file)
+}
+
+#[cfg(not(windows))]
+fn is_another_name(_: &[u8], _: &[u8]) -> bool {
+    false
+}
+
 pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailure> {
     let AotBuildRequest {
         transpiler,
@@ -294,9 +309,10 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
                 embedded: &options.paths.entry_point_file_names,
             };
             let is_source_replaced = replaced_file.is_some_and(|replaced| {
+                let is_replaced = |path: &[u8]| path == replaced || is_another_name(path, replaced);
                 let mut sources = compilation.program_files.iter();
-                sources.any(|source| source.source_path == replaced)
-                    || embedded.iter().any(|file| &*file.src_path == replaced)
+                sources.any(|source| is_replaced(&source.source_path))
+                    || embedded.iter().any(|file| is_replaced(&file.src_path))
             });
             let mut build = output::finish_build(compilation, &names, embedded);
             build.is_source_replaced = is_source_replaced;

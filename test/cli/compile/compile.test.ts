@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, linkSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, substDrive, tempDir } from "harness";
 import { basename, join } from "path";
 import { unsupported } from "../../aot/harness/commands";
 import { run as runCommand } from "../../aot/harness/run";
@@ -806,6 +806,20 @@ for (const request of requests) {
       exitCode: 0,
     });
   });
+});
+
+test.skipIf(!isWindows || !!unsupported)("an executable never replaces an embedded file on a subst drive", async () => {
+  using dir = tempDir("compile-overwrite-subst", {
+    "app.ts": `// @ts-ignore\nimport tool from "./tool.exe" with { type: "file" };\nconsole.log(tool);\n`,
+    "tool.exe": "tool",
+  });
+  using drive = substDrive(String(dir));
+  for (const outfile of ["tool.exe", join(String(dir), "tool.exe")]) {
+    const built = await compile(drive.root, "app.ts", "--outfile", outfile);
+    expect(built.stderr).toContain("which is part of the program");
+    expect(built.exitCode).toBe(1);
+  }
+  expect(await Bun.file(join(String(dir), "tool.exe")).text()).toBe("tool");
 });
 
 describe.concurrent("bun compile without an entry point", () => {

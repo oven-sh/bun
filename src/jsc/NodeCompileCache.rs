@@ -471,7 +471,7 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
             // Resolve symlinks (e.g. macOS /var -> /private/var) so relative
             // keys match Bun's realpath'd module paths.
             let mut real_buf = bun_paths::path_buffer_pool::get();
-            if let Ok(real) = sys::realpath(&tagged, &mut real_buf) {
+            if let Ok(real) = sys::resolve_links(&tagged, b".", &mut real_buf) {
                 tagged.set(real);
             }
         }

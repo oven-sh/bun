@@ -795,6 +795,11 @@ pub(crate) trait PathOrFdExt {
         Self: Sized;
 }
 
+/// `[dir]` puts `.` and `..` into such a name.
+fn is_name_of_embedded_file(path: &[u8]) -> bool {
+    bun_standalone_graph::Graph::get_ref().is_some_and(|graph| graph.find(path).is_some())
+}
+
 impl PathLikeExt for PathLike<'_> {
     fn slice_z<'a>(&self, buf: &'a mut Path) -> &'a ZStr {
         let sliced = self.slice();
@@ -802,7 +807,7 @@ impl PathLikeExt for PathLike<'_> {
         if cfg!(windows) && bun_paths::is_absolute(sliced) {
             if bun_paths::has_leading_sep(sliced) {
                 buf.add_current_drive();
-            } else {
+            } else if !is_name_of_embedded_file(sliced) {
                 buf.make_long_path();
                 if sliced.ends_with(b"\\") {
                     buf.push_trailing_sep();

@@ -637,59 +637,54 @@ pub(crate) fn compute_chunks<'a>(
             } else {
                 b"."
             };
-            let mut real_path_buf = bun_paths::path_buffer_pool::get();
+            let root_dir = &this.resolver.opts.root_dir;
+            let real_dir = crate::options::resolve_directory(dir_path, root_dir);
+            let is_real = real_dir.is_ok();
             let in_memory;
-            let mut is_real = true;
-            let dir: &[u8] = 'dir: {
-                let Ok(dir_file) = bun_sys::File::openat(
-                    bun_sys::Fd::cwd(),
-                    dir_path,
-                    bun_sys::O::PATH | bun_sys::O::DIRECTORY,
-                    0,
-                ) else {
+            let dir: &[u8] = match &real_dir {
+                Ok(dir) => dir,
+                Err(err) => {
+                    use bun_sys::E;
+                    let has_no_name =
+                        !matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::EINVAL)
+                            && bun_sys::exists(dir_path);
                     // An entry point that is only in memory. `/a/b.js` is written to `a/b.js`.
-                    let Ok(normalized) = Path::resolve(&[b"/", dir_path]).check_len() else {
+                    let normalized = Path::resolve(&[b"/", dir_path]).check_len().ok();
+                    let Some(normalized) = normalized.filter(|_| !has_no_name) else {
                         log.add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "ENAMETOOLONG: Failed to get full path for directory '{}'",
+                                "{}: Failed to get full path for directory '{}'",
+                                bstr::BStr::new(if has_no_name {
+                                    err.name()
+                                } else {
+                                    b"ENAMETOOLONG"
+                                }),
                                 bstr::BStr::new(dir_path)
                             ),
                         );
                         return Err(crate::Error::BuildFailed);
                     };
                     in_memory = normalized;
-                    is_real = false;
                     let has_volume = !bun_paths::volume(&in_memory).is_empty();
-                    break 'dir &in_memory[usize::from(!has_volume)..];
-                };
-
-                match dir_file.get_path(&mut real_path_buf) {
-                    Ok(p) => break 'dir p,
-                    Err(err) => {
-                        log.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "{}: Failed to get full path for directory '{}'",
-                                bstr::BStr::new(err.name()),
-                                bstr::BStr::new(dir_path)
-                            ),
-                        );
-                        return Err(crate::Error::BuildFailed);
-                    }
+                    &in_memory[usize::from(!has_volume)..]
                 }
             };
 
-            let root_dir = &this.resolver.opts.root_dir;
             chunk.template.placeholder.dir = Path::relative(root_dir, dir).as_bytes().into();
-            // In an executable `node:fs` finds `D:/a/b.js`, and not `../a/b.js`.
-            if !is_real
-                && bun_paths::climbs_out(&chunk.template.placeholder.dir)
-                && !this.options.compile_mode.is_executable()
-            {
-                chunk.template.resolve_dir(root_dir);
+            let relative = &chunk.template.placeholder.dir;
+            if is_real {
+                if bun_paths::is_absolute(relative) {
+                    chunk.template.resolve_dir(root_dir);
+                }
+            } else if bun_paths::climbs_out(relative) {
+                if !this.options.compile_mode.is_executable() {
+                    chunk.template.resolve_dir(root_dir);
+                } else if !bun_paths::volume(dir).is_empty() {
+                    // In an executable `node:fs` finds `D:/a/b.js`, and not `../a/b.js`.
+                    chunk.template.placeholder.dir = dir.into();
+                }
             }
         }
 

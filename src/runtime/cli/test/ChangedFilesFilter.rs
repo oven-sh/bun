@@ -417,7 +417,7 @@ fn get_changed_files(
     // Find the git repository root so we can make the paths git prints
     // absolute (git prints paths relative to the repo toplevel with these
     // commands).
-    let git_root: Box<[u8]> =
+    let mut git_root: Box<[u8]> =
         match run_git(git_path, top_level_dir, &[b"rev-parse", b"--show-toplevel"]) {
             GitResult::SpawnFailed => return Err(GitError::GitFailed),
             GitResult::ExitError { stderr } => {
@@ -433,6 +433,16 @@ fn get_changed_files(
             }
             GitResult::Ok { stdout } => Box::<[u8]>::from(strings::trim(&stdout, b" \r\n\t")),
         };
+    let mut buf = bun_paths::path_buffer_pool::get();
+    if cfg!(windows)
+        && let Ok(name) = sys::resolve_links(
+            &bun_paths::Path::from(&git_root[..]),
+            top_level_dir,
+            &mut buf,
+        )
+    {
+        git_root = name.as_bytes().into();
+    }
 
     let mut set = StringSet::new();
 

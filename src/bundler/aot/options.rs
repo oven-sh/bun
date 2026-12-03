@@ -301,7 +301,9 @@ fn paths_of_preloads(input: &OptionsInput<'_, '_, '_>) -> Vec<Vec<u8>> {
     (input.aot.replaced_by_tests.preloads.iter())
         .flat_map(|preload| {
             let absolute = absolute_path(input.working_directory, preload);
-            real_file_path(&absolute).into_iter().chain([absolute])
+            real_path(&absolute, input.working_directory)
+                .into_iter()
+                .chain([absolute])
         })
         .collect()
 }
@@ -417,13 +419,18 @@ fn root_directory(
             input.assets
         };
         let directory = widen_to_assets(input.working_directory, directory, assets);
-        let directory = real_directory_path(&directory).unwrap_or(directory);
+        let directory = real_path(&directory, input.working_directory).unwrap_or(directory);
         return Some(widen_out_of_packages(&directory).to_vec());
     }
     let root_directory = absolute_path(input.working_directory, written);
     if root_directory.len() >= MAX_PATH_BYTES {
         report_long_path(log, "root directory", written);
         return None;
+    }
+    // It is written like the entry points were before `follow_links`.
+    if cfg!(windows) {
+        let like = common_entry_directory(input.working_directory, entry_points);
+        return real_path(&root_directory, &like).or(Some(root_directory));
     }
     Some(root_directory)
 }
@@ -483,7 +490,7 @@ fn follow_links(input: &OptionsInput<'_, '_, '_>, entry_points: Vec<Vec<u8>>) ->
         let absolute = absolute_path(input.working_directory, &entry);
         let real = match is_in_memory {
             true => None,
-            false => real_file_path(&absolute).filter(|real| *real != absolute),
+            false => real_path(&absolute, input.working_directory).filter(|real| *real != absolute),
         };
         let entry = real.unwrap_or(entry);
         if seen.insert(entry.clone()) {
@@ -511,17 +518,10 @@ fn start_with_first_script(
     Some(entry_points)
 }
 
-fn real_file_path(path: &[u8]) -> Option<Vec<u8>> {
+fn real_path(path: &[u8], like: &[u8]) -> Option<Vec<u8>> {
     let mut buffer = bun_paths::path_buffer_pool::get();
-    let real_path = bun_sys::realpath(&Path::from(path), &mut buffer).ok()?;
-    Some(real_path.to_vec())
-}
-
-fn real_directory_path(directory: &[u8]) -> Option<Vec<u8>> {
-    let opened = bun_sys::Dir::open(directory).ok()?;
-    let mut buffer = bun_paths::path_buffer_pool::get();
-    let real_path = opened.get_fd_path(&mut buffer).ok()?;
-    Some(real_path.to_vec())
+    let real = bun_sys::resolve_links(&Path::from(path), like, &mut buffer).ok()?;
+    bun_paths::is_absolute(real).then(|| real.to_vec())
 }
 
 fn entry_point_names(

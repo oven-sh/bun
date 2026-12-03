@@ -1,5 +1,5 @@
 import { pathToFileURL } from "bun";
-import { describe, expect, it, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
 import {
   chmodSync,
   chownSync,
@@ -16,7 +16,9 @@ import {
   bunEnv,
   bunExe,
   bunRun,
+  canHideFdPaths,
   type DirectoryTree,
+  dirWithoutFdPaths,
   isASAN,
   isDebug,
   isLinux,
@@ -24,10 +26,12 @@ import {
   isRoot,
   isWindows,
   joinP,
+  makeTreeSync,
+  substDrive,
   tempDir,
   tempDirWithFiles,
 } from "harness";
-import { join, resolve, sep } from "path";
+import { basename, dirname, join, parse, resolve, sep } from "path";
 
 const fixture = (...segs: string[]) => resolve(import.meta.dir, "fixtures", ...segs);
 
@@ -3141,3 +3145,238 @@ test.concurrent(
     expect(await bunRun(join(String(dir), "entry.js"))).toSpawn("missing\nfound");
   },
 );
+
+// A module is named by following the links in its path, so it has a name where the system can't say which path an open
+// file has. https://github.com/oven-sh/bun/issues/26192
+describe("the name of a module", () => {
+  const files = {
+    "names.js": `console.log(JSON.stringify({
+    file: __filename,
+    isMain: require.main === module && Bun.main === __filename,
+    linked: require.resolve("a"),
+    isLoadedOnce: require("a") === require("./packages/a") && require(require("path").resolve("names.js")) === module.exports,
+  }));`,
+    "routes.js": `const { filePath, src } = new Bun.FileSystemRouter({
+    dir: process.argv[2] ?? "pages",
+    style: "nextjs",
+    origin: "http://a",
+  }).match("/");
+  console.log(filePath, src);`,
+    "build.mjs": `const { outputs } = await Bun.build({
+    entrypoints: ["./src/entry.js", "./packages/a/index.js"],
+    naming: { asset: "[dir]/[name].[ext]" },
+  });
+  console.log(outputs.map(it => it.path.replace(/^\\.\\//, "")).join());`,
+    "pages/index.tsx": "export default 1;",
+    "src/entry.js": `import a from "./img/a.png"; console.log(a);`,
+    "src/img/a.png": "png",
+    "src/typed.ts": `export { a } from "typed"; export { a as b } from "../packages/typed";`,
+    "packages/a/index.js": `exports.a = 1;`,
+    "packages/typed/package.json": `{ "name": "typed", "main": "index.ts" }`,
+    "packages/typed/index.ts": `import "../../src/typed"; export const a: number = 1;`,
+    ".oxlintrc.json": `{ "plugins": ["import"], "rules": { "import/no-cycle": "error" } }`,
+    "tsconfig.json": `{ "compilerOptions": { "module": "preserve", "types": [] } }`,
+    "node_modules/.keep": "",
+  };
+
+  function makeProject(dir: string) {
+    mkdirSync(dir, { recursive: true });
+    makeTreeSync(dir, files);
+    for (const name of ["a", "typed"]) {
+      symlinkSync(join(dir, "packages", name), join(dir, "node_modules", name), "junction");
+    }
+  }
+
+  async function run(cwd: string, args: string[], prefix: string[] = []) {
+    await using proc = Bun.spawn({ cmd: [...prefix, bunExe(), ...args], cwd, env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim(), stderr, exitCode };
+  }
+
+  const ok = (stdout: unknown) => ({ stdout, stderr: "", exitCode: 0 });
+  const names = (cwd: string) =>
+    ok(
+      JSON.stringify({
+        file: join(cwd, "names.js"),
+        isMain: true,
+        linked: join(cwd, "packages", "a", "index.js"),
+        isLoadedOnce: true,
+      }),
+    );
+
+  const routes = (cwd: string) => ok(`${join(cwd, "pages", "index.tsx").replaceAll("\\", "/")} http://a/index.tsx`);
+
+  function namesEverythingFrom(place: () => { cwd: string; cmd?: string[] }) {
+    const bun = (...args: string[]) => run(place().cwd, args, place().cmd);
+    test.each(["names.js", "run names.js"])("bun %s", async args => {
+      expect(await bun(...args.split(" "))).toEqual(names(place().cwd));
+    });
+    test("FileSystemRouter", async () => {
+      expect(await bun("routes.js")).toEqual(routes(place().cwd));
+    });
+    test("Bun.build", async () => {
+      expect(await bun("build.mjs")).toEqual(ok("src/entry.js,packages/a/index.js,src/img/a.png"));
+    });
+    test("bun build", async () => {
+      expect(await bun("build", "names.js", "--target=bun")).toEqual(
+        ok(expect.stringContaining("// packages/a/index.js")),
+      );
+    });
+  }
+
+  describe.skipIf(!canHideFdPaths()).concurrent("without fd paths", () => {
+    let place: ReturnType<typeof dirWithoutFdPaths>;
+    // `diskpart` does not fit the default of 5 seconds.
+    beforeAll(() => {
+      place = dirWithoutFdPaths();
+      makeProject(join(place.dir, "project"));
+    }, 60_000);
+    afterAll(() => place?.[Symbol.dispose](), 60_000);
+
+    namesEverythingFrom(() => ({ cwd: join(place.dir, "project"), cmd: place.cmd }));
+
+    test("a link from outside", async () => {
+      using dir = tempDir("link-to-no-fd-paths", { "index.js": `console.log(require.resolve("./linked"));` });
+      const target = join(place.dir, "project", "packages", "a");
+      symlinkSync(target, join(String(dir), "linked"), "junction");
+      expect(await run(String(dir), ["index.js"], place.cmd)).toEqual(ok(join(target, "index.js")));
+    });
+
+    test.skipIf(!isWindows)("a link below the name of the volume", async () => {
+      const project = join(junctionTarget(place.dir), "project");
+      const script = `console.log(Bun.resolveSync("a", process.argv.at(-1)))`;
+      expect(await run(dirname(place.dir), ["-e", script, project])).toEqual(
+        ok(join(project, "packages", "a", "index.js")),
+      );
+    });
+
+    test.skipIf(isWindows)("fs.realpath", async () => {
+      const cwd = join(place.dir, "project");
+      const script = `console.log(fs.realpathSync("node_modules/a"), fs.realpathSync.native("node_modules/a"))`;
+      const real = join(cwd, "packages", "a");
+      expect(await run(cwd, ["-e", script], place.cmd)).toEqual(ok(`${real} ${real}`));
+    });
+  });
+
+  /** `fs.readlinkSync` only reads junctions to drive letters. */
+  function junctionTarget(junction: string) {
+    const { stdout } = Bun.spawnSync({ cmd: ["cmd.exe", "/d", "/c", "dir", "/al", dirname(junction)] });
+    return "\\\\?\\" + stdout.toString().match(/(Volume\{.+)\]/)![1];
+  }
+
+  function shortName(path: string) {
+    const { stdout } = Bun.spawnSync({
+      cmd: ["cmd.exe", "/d", "/c", `for %i in ("${path}") do @echo %~snxi`],
+      windowsVerbatimArguments: true,
+    });
+    return stdout.toString().trim();
+  }
+
+  // As in Node.js, the folder keeps the name it was entered by. The links are written with the real name: Node.js loads
+  // what is behind them twice.
+  describe.skipIf(!isWindows).each([
+    ["a subst drive", (real, stack) => join(stack.use(substDrive(dirname(real))).root, basename(real))],
+    ["another case", real => join(dirname(real), basename(real).toUpperCase())],
+    ["a short name", real => join(dirname(real), shortName(real))],
+  ] as [string, (real: string, stack: DisposableStack) => string][])("entered by %s", (_, enter) => {
+    const stack = new DisposableStack();
+    let cwd: string, real: string;
+    beforeAll(() => {
+      real = join(String(stack.use(tempDir("resolve-entered-by", {}))), "long-project-name");
+      makeProject(real);
+      cwd = enter(real, stack);
+    });
+    afterAll(() => stack.dispose());
+
+    describe.concurrent("names", () => namesEverythingFrom(() => ({ cwd })));
+
+    test("a script that is written the other way", async () => {
+      expect(await run(cwd, [join(real, "names.js")])).toEqual(names(cwd));
+      expect(await run(real, [join(cwd, "names.js")])).toEqual(names(real));
+    });
+
+    test("FileSystemRouter with a folder that is written the other way", async () => {
+      expect(await run(cwd, ["routes.js", join(real, "pages")])).toEqual(routes(cwd));
+      expect(await run(real, ["routes.js", join(cwd, "pages")])).toEqual(routes(real));
+    });
+
+    test("bun check and bun lint", async () => {
+      expect(await run(cwd, ["check", "src/typed.ts"])).toMatchObject({ exitCode: 0 });
+      const { stdout } = await run(cwd, ["lint", "--format=unix", "src"]);
+      expect(stdout).toContain("import(no-cycle)");
+    });
+
+    test("a link that leads back from outside", async () => {
+      using outside = tempDir("resolve-outside", { "index.js": `module.exports = require("a");`, "node_modules": {} });
+      symlinkSync(join(real, "packages", "a"), join(String(outside), "node_modules", "a"), "junction");
+      const script = `console.log(require(${JSON.stringify(String(outside))}) === require("./packages/a"))`;
+      expect(await run(cwd, ["-e", script])).toEqual(ok("true"));
+    });
+
+    test.each([
+      ["like the entry point", () => [cwd, "src/typed.ts", "."]],
+      ["with the real name", () => [cwd, "src/typed.ts", real]],
+      ["with the other name", () => [real, "src/typed.ts", cwd]],
+      ["unlike an absolute entry point", () => [cwd, join(real, "src", "typed.ts"), "."]],
+    ])("bun build --dts with a root that is written %s", async (_, args) => {
+      const [dir, entry, root] = args();
+      using out = tempDir("resolve-dts", {});
+      const { stdout, exitCode } = await run(dir, ["build", entry, "--dts", `--root=${root}`, `--outdir=${out}`]);
+      expect(stdout.match(/\S+\.(d\.ts|js)/g)).toEqual(["src/typed.js", "packages/typed/index.d.ts", "src/typed.d.ts"]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test.skipIf(!isWindows)("a script is named as its folders list it", async () => {
+    using dir = tempDir("resolve-listed-name", {
+      "some-folder/long-script-name.js": `console.log(__filename, require.main === module, Bun.main === __filename);`,
+    });
+    const script = join(String(dir), "some-folder", "long-script-name.js");
+    const expected = ok(`${script} true true`);
+    expect(await run(String(dir), ["SOME-FOLDER/Long-Script-Name.js"])).toEqual(expected);
+    expect(await run(String(dir), [script + ". "])).toEqual(expected);
+    expect(await run(String(dir), [`./${shortName(dirname(script))}/${shortName(script)}`])).toEqual(expected);
+  });
+
+  test.skipIf(!isWindows)("a link that is written in another case leads to the same module", async () => {
+    using dir = tempDir("resolve-link-case", {});
+    makeProject(String(dir));
+    rmSync(join(String(dir), "node_modules", "a"));
+    symlinkSync(join(String(dir), "PACKAGES", "A"), join(String(dir), "node_modules", "a"), "junction");
+    expect(await run(String(dir), ["names.js"])).toEqual(names(String(dir)));
+  });
+
+  test.skipIf(!isWindows)(
+    "a junction that is written with the name of the volume leads to the same module",
+    async () => {
+      using dir = tempDir("resolve-link-volume", {});
+      makeProject(String(dir));
+      const { root } = parse(String(dir));
+      const volume = Bun.spawnSync({ cmd: ["mountvol", root, "/L"] })
+        .stdout.toString()
+        .trim();
+      const link = join(String(dir), "node_modules", "a");
+      rmSync(link);
+      const target = join(volume, String(dir).slice(root.length), "packages", "a");
+      expect(Bun.spawnSync({ cmd: ["cmd.exe", "/d", "/c", "mklink", "/J", link, target] }).exitCode).toBe(0);
+      expect(await run(String(dir), ["names.js"])).toEqual(names(String(dir)));
+    },
+  );
+
+  test.skipIf(!isWindows)("a script on a subst drive that is not the working directory", async () => {
+    using dir = tempDir("resolve-other-subst", { "drive/index.js": `console.log(__filename);`, "cwd": {} });
+    using drive = substDrive(join(String(dir), "drive"));
+    const script = join(drive.root, "index.js");
+    expect(await run(join(String(dir), "cwd"), [script])).toEqual(ok(script));
+  });
+
+  test.skipIf(!isWindows)("a link that leaves a subst drive", async () => {
+    using dir = tempDir("resolve-leaves-subst", {
+      "drive/index.js": `console.log(require.resolve("./linked"));`,
+      "outside/index.js": "",
+    });
+    symlinkSync(join(String(dir), "outside"), join(String(dir), "drive", "linked"), "junction");
+    using drive = substDrive(join(String(dir), "drive"));
+    expect(await run(drive.root, ["index.js"])).toEqual(ok(join(String(dir), "outside", "index.js")));
+  });
+});

@@ -7,6 +7,7 @@ import {
   isASAN,
   isLinux,
   isWindows,
+  substDrive,
   tempDir,
   tmpdirSync,
   untilEveryThreadIs,
@@ -125,6 +126,18 @@ describe.concurrent("bun test --changed", () => {
     appendFileSync(join(String(dir), "src", "other.ts"), "// touched\n");
 
     const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, names)).toEqual(["b.test.ts"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(!isWindows)("change to a dependency on a subst drive selects the importing test", async () => {
+    using dir = tempDir("test-changed-subst", fixture);
+    initRepo(String(dir));
+    using drive = substDrive(String(dir));
+
+    appendFileSync(join(String(dir), "src", "other.ts"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(drive.root);
     expect(ranFiles(stderr, names)).toEqual(["b.test.ts"]);
     expect(exitCode).toBe(0);
   });

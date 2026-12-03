@@ -1103,4 +1103,32 @@ describe("bundler files option", () => {
     const script = result.outputs.find(output => output.path.endsWith(".js"))!;
     expect(await script.text()).not.toContain("// @bun");
   });
+
+  test("an entry point below a name that is too long for a folder", async () => {
+    const long = Buffer.alloc(300, "a").toString();
+    const { outputs } = await Bun.build({
+      entrypoints: [`/${long}/a.js`, "/b.js"],
+      files: { [`/${long}/a.js`]: "a()", "/b.js": "b()" },
+    });
+    expect(outputs.map(it => it.path)).toEqual([`${long}/a.js`, "./b.js"]);
+  });
+
+  test.skipIf(!isWindows)("an entry point without a drive is not in the folder of that name", async () => {
+    const entry = `/${process.cwd().split(sep)[1]}/in-memory.js`;
+    const { outputs } = await Bun.build({ entrypoints: [entry], files: { [entry]: "a()" } });
+    expect(outputs.map(it => it.path)).toEqual([entry.slice(1)]);
+  });
+
+  test.skipIf(isWindows)("the working directory has been deleted", async () => {
+    using dir = tempDir("files-deleted-cwd", {
+      "build.js": `
+        process.chdir("gone");
+        require("fs").rmdirSync(process.cwd());
+        const { outputs } = await Bun.build({ entrypoints: ["/src/a.js"], files: { "/src/a.js": "a()" } });
+        console.log(outputs[0].path);
+      `,
+      "gone": {},
+    });
+    expect(await bunRun(`${dir}/build.js`)).toSpawn("src/a.js");
+  });
 });

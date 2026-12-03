@@ -192,7 +192,9 @@ pub(crate) fn check_entry_points_are_kept<'a>(
 fn find_replaced_file(path: &[u8]) -> Option<Vec<u8>> {
     let stat = bun_sys::lstat(&ZBox::from_bytes(path)).ok()?;
     let is_replaced = bun_sys::S::ISREG(stat.st_mode as _);
-    if is_replaced { real_path(path) } else { None }
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    let found = is_replaced.then(|| bun_sys::resolve_links(&Path::from(path), b".", &mut buffer));
+    Some(found?.ok()?.to_vec())
 }
 
 fn identify(stat: &bun_sys::Stat, find_path: impl FnOnce() -> Option<Vec<u8>>) -> FileIdentity {
@@ -1293,8 +1295,12 @@ fn path_from_root(
     let written_path = Path::resolve(&[working_directory, asset_path]);
     let written_folder = bun_paths::dirname(&written_path)?;
     let mut real_path_buffer = bun_paths::path_buffer_pool::get();
-    let real_folder =
-        bun_sys::realpath(&ZBox::from_bytes(written_folder), &mut real_path_buffer).ok();
+    let real_folder = bun_sys::resolve_links(
+        &ZBox::from_bytes(written_folder),
+        root_directory,
+        &mut real_path_buffer,
+    );
+    let real_folder = real_folder.ok().map(|it| it.as_bytes());
 
     let folders_below_root =
         |folder: &'_ [u8]| match bun_paths::strip_prefix(folder, root_directory)? {
@@ -1337,13 +1343,15 @@ fn add_assets_in_place(
         let asset_path = bun_paths::without_trailing_sep(asset);
         let asset_name = to_embedded_name(bun_paths::basename(asset_path));
         let written_path = Path::resolve(&[working_directory.as_bytes(), asset_path]);
-        let real_path =
-            bun_sys::realpath(&written_path, &mut real_path_buffer).map_err(|error| {
-                AssetError::Unreadable {
-                    asset: asset.clone(),
-                    error,
-                }
-            })?;
+        let real_path: &[u8] = bun_sys::resolve_links(
+            &written_path,
+            working_directory.as_bytes(),
+            &mut real_path_buffer,
+        )
+        .map_err(|error| AssetError::Unreadable {
+            asset: asset.clone(),
+            error,
+        })?;
 
         for mut file in files {
             let path_in_asset = file

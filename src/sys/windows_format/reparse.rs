@@ -163,6 +163,17 @@ pub(crate) fn parse_link_target(buffer: &[u8]) -> Option<LinkTarget<'_>> {
     }
 }
 
+/// The target of a junction to `\??\Volume{..}\folder`, which `readlink` does not take for a link.
+#[cfg(windows)]
+pub(crate) fn parse_folder_of_volume(buffer: &[u8]) -> Option<LinkTarget<'_>> {
+    let (IO_REPARSE_TAG_MOUNT_POINT, data) = split_header(buffer)? else {
+        return None;
+    };
+    let name = parse_substitute_name(data, data.get(MOUNT_POINT_PATH_BUFFER_OFFSET..)?)?;
+    let mut names = (name.strip_prefix(&NT_OBJECT_PREFIX)?).split(|&unit| unit == BACKSLASH);
+    (!names.nth(1)?.is_empty()).then_some(LinkTarget::Utf16(name))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum JunctionError {
     RelativeTarget,

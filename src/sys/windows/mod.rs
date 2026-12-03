@@ -623,9 +623,19 @@ pub fn NtCreateFile(
     object_name: &[u16],
     options: NtCreateFileOptions,
 ) -> Result<OwnedHandle, NTSTATUS> {
+    nt_create_file(root_directory, object_name, options, 0)
+}
+
+fn nt_create_file(
+    root_directory: Option<HANDLE>,
+    object_name: &[u16],
+    options: NtCreateFileOptions,
+    object_attributes: u32,
+) -> Result<OwnedHandle, NTSTATUS> {
     let mut io: IO_STATUS_BLOCK = bun_core::ffi::zeroed();
     let mut handle: HANDLE = ptr::null_mut();
     let rc = nt::with_file_object_attributes(root_directory, object_name, |attributes| {
+        attributes.Attributes |= object_attributes;
         // SAFETY: every pointer is null or valid for the call.
         unsafe {
             ntdll::NtCreateFile(

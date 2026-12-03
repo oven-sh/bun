@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _, OwnedHandle};
 
 use bun_core::vec::BorrowedCursor;
 use bun_core::{PathBuffer, S, WStr, ZBox, ZStr};
-use bun_paths::{path_buffer_pool, w_path_buffer_pool};
+use bun_paths::{OSPath, Path, path_buffer_pool, w_path_buffer_pool};
 use bun_windows_sys::externs as w;
 
 use super::nt::{self, NtPath};
@@ -1006,17 +1006,16 @@ pub(crate) fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
     map_path_error(result, Tag::readlink, path)
 }
 
+fn final_path(file: HANDLE, buf: &mut [u16]) -> Result<&[u16], Win32Error> {
+    let len = super::GetFinalPathNameByHandleW(file, buf, w::VOLUME_NAME_DOS)?;
+    path_syntax::strip_verbatim_prefix(&mut buf[..len]).ok_or(Win32Error::INVALID_HANDLE)
+}
+
 pub fn realpath<'a>(path: &ZStr, buf: &'a mut PathBuffer) -> Maybe<&'a [u8]> {
     let result = resolve_nt_path(path).and_then(|nt_path| {
         let file = open_synchronous(nt_path.root_and_name(), 0, 0)?;
         let mut wide_buf = w_path_buffer_pool::get();
-        let len = super::GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            &mut wide_buf[..],
-            w::VOLUME_NAME_DOS,
-        )?;
-        let final_path = path_syntax::strip_verbatim_prefix(&mut wide_buf[..len])
-            .ok_or(Win32Error::INVALID_HANDLE)?;
+        let final_path = final_path(file.as_raw_handle(), &mut wide_buf[..])?;
         let decoded_len = wtf16::decode(final_path.iter().copied(), &mut buf[..]);
         nul_terminate(decoded_len, &mut buf[..])
     });
@@ -1028,6 +1027,396 @@ pub fn device_path(file: HANDLE) -> Option<Vec<u8>> {
     let mut buf = w_path_buffer_pool::get();
     let len = super::GetFinalPathNameByHandleW(file, &mut buf[..], w::VOLUME_NAME_NT).ok()?;
     Some(bun_core::strings::wtf16_to_wtf8(&buf[..len]))
+}
+
+fn open_absolute(path: &[u8], options: u32, attributes: u32) -> Result<OwnedHandle, Win32Error> {
+    let mut name = OSPath::from(path);
+    name.make_nt_path();
+    let options = NtCreateFileOptions {
+        access_mask: w::SYNCHRONIZE | w::FILE_READ_ATTRIBUTES,
+        disposition: w::FILE_OPEN,
+        options: options | w::FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
+        attributes: 0,
+        sharing_mode: FILE_SHARE,
+    };
+    map_nt_error(super::nt_create_file(None, &name, options, attributes))
+}
+
+fn real_name(path: &[u8]) -> Option<Vec<u8>> {
+    device_path(open_absolute(path, 0, 0).ok()?.as_raw_handle())
+}
+
+fn has_drive_or_share(path: &[u8]) -> bool {
+    !matches!(path, [b'\\', b'\\' | b'?', b'.' | b'?', b'\\', ..])
+}
+
+/// `path[..end]`, opened without following it.
+struct Opened {
+    end: usize,
+    file: OwnedHandle,
+    link_text: Option<Path>,
+    /// No mount point is below `path[..floor]`. It is 0 if the drive is not another name for a folder or a share either.
+    floor: usize,
+    /// The folder at `path[..floor]`, if something is mounted there.
+    mount_point: Option<OwnedHandle>,
+}
+
+impl Opened {
+    fn new(file: OwnedHandle, end: usize, floor: usize) -> Self {
+        let mut buf = path_buffer_pool::get();
+        let data = nt::get_reparse_point(
+            file.as_raw_handle(),
+            &mut buf[..reparse::MAXIMUM_REPARSE_DATA_BUFFER_SIZE],
+        );
+        let link_text = data.ok().and_then(|data| {
+            let target = reparse::parse_link_target(data)
+                .or_else(|| reparse::parse_folder_of_volume(data))?;
+            let mut text = path_buffer_pool::get();
+            let len = target.decode(&mut text[..])?;
+            Some(Path::from(&text[..len]))
+        });
+        Self {
+            end,
+            file,
+            link_text,
+            floor,
+            mount_point: None,
+        }
+    }
+}
+
+/// The first link below `path[..followed]`, or else `path`. `options` are for the last name.
+fn open_first_link(path: &[u8], followed: usize, options: u32) -> Result<Opened, Win32Error> {
+    let options = options | w::FILE_OPEN_REPARSE_POINT;
+    // `OBJ_DONT_REPARSE` refuses links and mount points above the last name, `subst` drives and shares.
+    match open_absolute(path, options, w::OBJ_DONT_REPARSE) {
+        Ok(file) => return Ok(Opened::new(file, path.len(), 0)),
+        Err(
+            error @ (Win32Error::FILE_NOT_FOUND
+            | Win32Error::PATH_NOT_FOUND
+            | Win32Error::DIRECTORY),
+        ) => return Err(error),
+        Err(_) => {}
+    }
+    let parents: Vec<_> = (bun_paths::ancestors(path).skip(1))
+        .take_while(|parent| parent.len() > followed)
+        .collect();
+    let (mut floor, mut mount_point) = (followed, None);
+    for parent in parents.into_iter().rev() {
+        let mut name = OSPath::from(parent);
+        name.make_long_path();
+        let attributes = super::GetFileAttributesW(&name);
+        if attributes.is_ok_and(|it| it & w::FILE_ATTRIBUTE_REPARSE_POINT == 0) {
+            continue;
+        }
+        // A folder that may be passed through does not have to open.
+        if attributes.is_err() {
+            open_absolute(path, options, 0)?;
+        }
+        let file = open_absolute(parent, w::FILE_OPEN_REPARSE_POINT, 0);
+        match file.map(|file| Opened::new(file, parent.len(), floor)) {
+            Ok(opened) if opened.link_text.is_some() => return Ok(opened),
+            opened => (floor, mount_point) = (parent.len(), opened.ok().map(|it| it.file)),
+        }
+    }
+    Ok(Opened {
+        mount_point,
+        ..Opened::new(open_absolute(path, options, 0)?, path.len(), floor)
+    })
+}
+
+fn is_on_same_drive(a: &[u8], b: &[u8]) -> bool {
+    bun_paths::volume(a).eq_ignore_ascii_case(bun_paths::volume(b))
+}
+
+/// The length of the names that both start with. A folder can be case-sensitive.
+fn shared_len(path: &[u8], like: &[u8]) -> usize {
+    let is_shared =
+        |dir: &&[u8]| like.starts_with(dir) && bun_paths::strip_prefix(like, dir).is_some();
+    bun_paths::ancestors(path)
+        .find(is_shared)
+        .map_or(0, <[u8]>::len)
+}
+
+/// `path` with the names below `path[..kept]` as their folders list them. `real` has not followed the last name.
+fn with_listed_names(path: &[u8], kept: usize, real: &[u8]) -> Option<Path> {
+    use bun_paths::{ancestors, components, root};
+    let (kept, rest) = path.split_at_checked(kept.max(root(path).len()))?;
+    let above = ancestors(real).nth(components(rest).count())?;
+    let name = Path::join(&[kept, &real[above.len()..]]);
+    let open = || open_absolute(&name, w::FILE_OPEN_REPARSE_POINT, 0).ok();
+    (name.eq_ignore_ascii_case(path) || device_path(open()?.as_raw_handle())? == real)
+        .then_some(name)
+}
+
+/// The way to `real` that goes up in `from` and then down. Above `from[..floor]`, up may lead somewhere else.
+fn name_from(from: &[u8], real_from: &[u8], floor: usize, real: &[u8]) -> Option<Path> {
+    use bun_paths::{ancestors, common_ancestor, components, without_trailing_sep};
+    let shared = common_ancestor([real_from, real].into_iter())?;
+    let real_up = || components(&real_from[shared.len()..]);
+    let base = ancestors(from).nth(real_up().count())?;
+    let down = real.strip_prefix(shared)?;
+    // DFS and filter drivers redirect folders that are no reparse points.
+    let is_known = base.len() == from.len()
+        || base.len() >= floor
+            && !shared.starts_with(b"\\Device\\Mup\\")
+            && (components(from).rev().zip(real_up().rev()))
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    (is_known || without_trailing_sep(&real_name(base)?) == shared)
+        .then(|| Path::join(&[base, down]))
+}
+
+fn may_be_another_name(path: &[u8], like: &[u8]) -> bool {
+    let shared = shared_len(path, like);
+    let next_name = bun_paths::components(&path[shared..]).next();
+    shared == 0
+        || (bun_paths::components(&like[shared..]).next()).is_some_and(|name| {
+            bun_core::strings::contains_char(name, b'~')
+                || next_name.is_some_and(|it| it.eq_ignore_ascii_case(name))
+        })
+}
+
+struct WorkingDirectory {
+    entered_by: Path,
+    followed: Path,
+    real: Vec<u8>,
+    is_on_plain_drive: bool,
+}
+
+impl WorkingDirectory {
+    fn new(entered_by: Path) -> Option<Self> {
+        let followed = follow_links(&entered_by, &entered_by, 0, &mut { MAX_LINKS }).ok()?;
+        let plain = open_absolute(&followed, 0, w::OBJ_DONT_REPARSE);
+        Some(Self {
+            real: match &plain {
+                Ok(file) => device_path(file.as_raw_handle())?,
+                Err(_) => real_name(&followed)?,
+            },
+            is_on_plain_drive: plain.is_ok(),
+            entered_by,
+            followed,
+        })
+    }
+}
+
+/// For a link in `parent` that leads from elsewhere into the folders that the working directory was entered by.
+fn name_from_working_directory(name: &[u8], file: &OwnedHandle, parent: &[u8]) -> Option<Path> {
+    thread_local! {
+        static LAST: core::cell::RefCell<Option<WorkingDirectory>> = const { core::cell::RefCell::new(None) };
+    }
+    let entered_by = full_path(b".").ok().filter(|it| has_drive_or_share(it))?;
+    if !may_be_another_name(name, &entered_by) {
+        return None;
+    }
+    LAST.with(|last| {
+        // It is in use while the links above the working directory are followed.
+        let mut last = last.try_borrow_mut().ok()?;
+        if last
+            .as_ref()
+            .is_none_or(|it| it.entered_by[..] != entered_by[..])
+        {
+            *last = WorkingDirectory::new(entered_by);
+        }
+        let cwd = last.as_ref()?;
+        if !may_be_another_name(name, &cwd.followed)
+            || cwd.is_on_plain_drive && !is_on_same_drive(name, &cwd.followed)
+        {
+            return None;
+        }
+        let real = device_path(file.as_raw_handle())?;
+        let name = name_from(&cwd.followed, &cwd.real, usize::MAX, &real)?;
+        let shared = bun_paths::common_ancestor([&cwd.real[..], &real].into_iter())?;
+        let is_from_elsewhere = bun_paths::strip_prefix(&real_name(parent)?, shared).is_none();
+        (is_from_elsewhere && real_name(&name)? == real).then_some(name)
+    })
+}
+
+/// A name without links for `followed`, which is what the link at `path` leads to. It is `path` if there is no other name.
+fn link_destination(
+    path: &[u8],
+    link: &Opened,
+    text: &[u8],
+    followed: &OwnedHandle,
+    like: &[u8],
+    links_left: &mut u8,
+) -> Result<Path, Win32Error> {
+    use bun_paths::{dirname_or_root, root};
+    let final_path = || {
+        let mut buf = w_path_buffer_pool::get();
+        let path = final_path(followed.as_raw_handle(), &mut buf[..]);
+        path.ok().map(Path::from)
+    };
+    let parent = dirname_or_root(path);
+    let mut written = Path::resolve(&[parent, text]);
+    written.strip_nt_prefix();
+
+    let is_written_on_other_drive =
+        has_drive_or_share(&written) && !is_on_same_drive(path, &written);
+
+    if link.floor == 0
+        && is_written_on_other_drive
+        && let Some(name) = final_path().filter(|name| is_on_same_drive(name, &written))
+    {
+        return Ok(name);
+    }
+    // A file has to have one name, with the link and without it. Node.js takes the text, and loads such a module twice.
+    let real = device_path(followed.as_raw_handle());
+    if let Some(real) = &real
+        && let Some(real_link) = device_path(link.file.as_raw_handle())
+    {
+        let real_parent = dirname_or_root(&real_link);
+        let kept = shared_len(parent, like).max(link.floor);
+        let listed = with_listed_names(parent, kept, real_parent);
+        let parent = listed.as_ref().map_or(parent, |it| it.as_bytes());
+        if let Some(name) = name_from(parent, real_parent, link.floor, real) {
+            return Ok(name);
+        }
+    }
+    if is_written_on_other_drive
+        && let Some(real) = &real
+        && let Some(real_root) = real_name(root(&written))
+        && let Some(name) = name_from(root(&written), &real_root, 0, real)
+    {
+        return Ok(name);
+    }
+    let final_path = final_path();
+    // It is not the same if the text is for the server of a share, or leads above a `subst` drive.
+    let stat = |file: &OwnedHandle| stat_handle(file.as_raw_handle(), FollowSymlinks::Yes);
+    if has_drive_or_share(&written)
+        && !(final_path.as_ref()).is_some_and(|it| it.eq_ignore_ascii_case(&written))
+        && let Ok(file) = open_absolute(&written, 0, 0)
+        && stat(&file)?.is_same_file(&stat(followed)?)
+    {
+        return follow_links(&written, parent, 0, links_left);
+    }
+    Ok(final_path.unwrap_or_else(|| Path::from(path)))
+}
+
+/// `path` has no links.
+fn spell_like(path: Path, opened: &Opened, like: &[u8]) -> Path {
+    let shared = shared_len(&path, like);
+    if shared == path.len() {
+        return path;
+    }
+    let Some(real) = device_path(opened.file.as_raw_handle()) else {
+        return path;
+    };
+    let mut path = with_listed_names(&path, shared.max(opened.floor), &real).unwrap_or(path);
+    let mount_point = opened
+        .mount_point
+        .as_ref()
+        .filter(|_| shared < opened.floor);
+    if let Some(mount_point) = mount_point
+        && let Some(real) = device_path(mount_point.as_raw_handle())
+        && let Some(above) = with_listed_names(&path[..opened.floor], shared, &real)
+    {
+        path = Path::join(&[&above, &path[opened.floor..]]);
+    }
+    if (mount_point.is_some() || may_be_another_name(&path, like))
+        && let Ok(like) = follow_links(like, like, 0, &mut { MAX_LINKS })
+        && let Some(real_like) = real_name(&like)
+        && let Some(name) = name_from(&like, &real_like, usize::MAX, &real)
+        // A `subst` drive that has nothing to do with `like` stays.
+        && (shared != 0 || shared_len(&name, &like) == name.len().min(like.len()))
+    {
+        return name;
+    }
+    path
+}
+
+/// As many as Windows follows.
+const MAX_LINKS: u8 = 63;
+
+fn follow_links(
+    path: &[u8],
+    like: &[u8],
+    options: u32,
+    links_left: &mut u8,
+) -> Result<Path, Win32Error> {
+    let (mut found, mut like) = (Path::from(path), Path::from(like));
+    let mut followed = bun_paths::root(&found).len();
+    loop {
+        let opened = open_first_link(&found, followed, options)?;
+        let Some(text) = &opened.link_text else {
+            return Ok(spell_like(found, &opened, &like));
+        };
+        *links_left = (links_left.checked_sub(1)).ok_or(Win32Error::CANT_RESOLVE_FILENAME)?;
+        let (path, rest) = found.split_at(opened.end);
+        let file = open_absolute(path, if rest.is_empty() { options } else { 0 }, 0)?;
+        let name = link_destination(path, &opened, text, &file, &like, links_left)?;
+        let name = name_from_working_directory(&name, &file, bun_paths::dirname_or_root(path))
+            .unwrap_or(name);
+        if rest.is_empty() && (is_on_same_drive(path, &like) || path.eq_ignore_ascii_case(&name)) {
+            return Ok(name);
+        }
+        followed = name.len();
+        if shared_len(path, &like) == path.len() {
+            like = Path::join(&[&name, &like[path.len()..]]);
+        }
+        found = Path::join(&[&name, rest]);
+    }
+}
+
+fn win32_full_path(path: &[u8]) -> Result<Path, Win32Error> {
+    let full = with_wide_path(&Path::from(path), super::get_full_path_name)?;
+    Ok(Path::resolve(&[&full[..]]))
+}
+
+fn full_path(path: &[u8]) -> Result<Path, Win32Error> {
+    let mut full = if bun_paths::is_fully_qualified(path) {
+        Path::resolve(&[path])
+    } else {
+        win32_full_path(path)?
+    };
+    full.strip_nt_prefix();
+    Ok(full)
+}
+
+/// The name that a module is known by. As in Node.js, symlinks and junctions are replaced, and a `subst` drive, a
+/// mapped share and a mounted volume stay. Folders that are shared with `like` are written as they are there, be it a
+/// short name or another case. The other names are written as they are listed.
+pub fn resolve_links<'a>(path: &ZStr, like: &[u8], buf: &'a mut PathBuffer) -> Maybe<&'a ZStr> {
+    let mut found = map_path_error(full_path(path), Tag::realpath, path)?;
+    if !has_drive_or_share(&found) {
+        match realpath(path, buf).map(<[u8]>::len) {
+            Ok(len) => return Ok(ZStr::from_buf(&buf[..], len)),
+            // The volume may have no other name.
+            Err(error) if error.get_errno() == crate::E::ENOENT => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let like = (full_path(like).ok())
+        .filter(|like| has_drive_or_share(like) || is_on_same_drive(like, &found))
+        .unwrap_or_else(|| Path::from(bun_paths::root(&found)));
+    let (drive, rest) = found.split_at(bun_paths::volume(&found).len());
+    if is_on_same_drive(&found, &like) {
+        found = Path::join(&[bun_paths::volume(&like), rest]);
+    } else if let [letter, b':'] = *drive {
+        found = Path::join(&[&[letter.to_ascii_uppercase(), b':'], rest]);
+    }
+    let options = if bun_paths::has_trailing_sep(path) {
+        w::FILE_DIRECTORY_FILE
+    } else {
+        0
+    };
+    let follow = |path: &[u8]| follow_links(path, &like, options, &mut { MAX_LINKS });
+    let result = follow(&found).or_else(|error| match win32_full_path(&found) {
+        // Dots and spaces at the end of a name count only if it is listed with them.
+        Ok(trimmed) if trimmed.len() < found.len() && has_drive_or_share(&trimmed) => {
+            follow(&trimmed)
+        }
+        _ => Err(error),
+    });
+    let result = result.and_then(|found| {
+        let start = buf.get_mut(..found.len());
+        let len = start.map(|start| start.copy_from_slice(&found));
+        nul_terminate(len.map(|()| found.len()), &mut buf[..])
+    });
+    if result == Err(Win32Error::DIRECTORY) {
+        return Err(Error::new(crate::E::ENOTDIR, Tag::realpath).with_path(path.as_bytes()));
+    }
+    let len = map_path_error(result, Tag::realpath, path)?;
+    Ok(ZStr::from_buf(&buf[..], len))
 }
 
 // ── attributes ──────────────────────────────────────────────────────────────

@@ -268,7 +268,8 @@ fn count_levels_above(root: &[u8], asset: &[u8]) -> usize {
         return 0;
     };
     let mut buffer = bun_paths::path_buffer_pool::get();
-    let real_folder = bun_sys::realpath(&ZBox::from_bytes(written_folder), &mut buffer).ok();
+    let real_folder = bun_sys::resolve_links(&ZBox::from_bytes(written_folder), root, &mut buffer);
+    let real_folder = real_folder.ok().map(|it| it.as_bytes());
     let folders = [real_folder, Some(written_folder)];
     if folders.iter().flatten().any(|it| is_at_or_below(it, root)) {
         return 0;

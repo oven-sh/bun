@@ -417,7 +417,7 @@ impl<'a> RouteLoader<'a> {
             index: None,
             route_dirname_len,
         };
-        this.load(resolver, root_dir_info, base_dir);
+        this.load(resolver, root_dir_info, root_dir_info.abs_path, base_dir);
         if this.all_routes.is_empty() {
             return Routes {
                 static_: this.static_list,
@@ -472,6 +472,7 @@ impl<'a> RouteLoader<'a> {
         &mut self,
         resolver: &mut R,
         root_dir_info: &DirInfo,
+        real_dir: &[u8],
         base_dir: &[u8],
     ) {
         let fs = self.fs;
@@ -505,7 +506,7 @@ impl<'a> RouteLoader<'a> {
                         .build_abs_path()
                         .and_then(|path| resolver.read_dir_info_ignore_error(&path));
                     if let Some(dir_info) = dir_info {
-                        self.load(resolver, &dir_info, base_dir);
+                        self.load(resolver, &dir_info, &real_path(entry, real_dir), base_dir);
                     }
                 }
 
@@ -535,6 +536,7 @@ impl<'a> RouteLoader<'a> {
                                 entry.base(),
                                 extname,
                                 entry,
+                                real_dir,
                                 self.log,
                                 public_dir,
                                 self.route_dirname_len,
@@ -551,6 +553,22 @@ impl<'a> RouteLoader<'a> {
             }
         }
     }
+}
+
+fn real_path(entry: &Fs::Entry, real_dir: &[u8]) -> Path {
+    let mut path = Path::from_parts(&[real_dir, entry.base()]);
+    // What `entry` has cached can be older than the link.
+    #[cfg(windows)]
+    let is_link = bun_sys::get_file_attributes(&path).is_some_and(|it| it.is_reparse_point);
+    #[cfg(not(windows))]
+    let is_link = bun_sys::lstat(&path).is_ok_and(|it| bun_sys::S::ISLNK(it.st_mode as _));
+    if is_link {
+        let mut buf = bun_paths::path_buffer_pool::get();
+        if let Ok(real) = bun_sys::resolve_links(&path, &path, &mut buf) {
+            path.set(real);
+        }
+    }
+    path
 }
 
 // Packed `{ offset: u16, len: u16 }` pair stored in a u32.
@@ -625,6 +643,7 @@ impl Route {
         base_: &[u8],
         extname: &[u8],
         entry: &Fs::Entry,
+        real_dir: &[u8],
         log: &mut bun_ast::Log,
         public_dir_: &[u8],
         routes_dirname_len: u16,
@@ -710,51 +729,27 @@ impl Route {
 
         // The closure runs under the per-entry mutex, like every other write to a cached `Entry`.
         let Ok(entry_abs_path) = entry.abs_path_or_try_fill(|| {
-            let abs_path = entry.build_abs_path().ok_or(())?;
-            let opened;
-            let fd = if let Some(cached) = entry.cache().fd.unwrap_valid() {
-                cached
-            } else {
-                match bun_sys::open_file_absolute_z(&abs_path, bun_sys::OpenFlags::READ_ONLY) {
-                    Ok(file) => opened = file,
-                    Err(err) => {
-                        log.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "{} opening route: {}",
-                                bstr::BStr::new(err.name()),
-                                bstr::BStr::new(abs_path.as_bytes())
-                            ),
-                        );
-                        return Err(());
-                    }
-                }
-                FileSystem::set_max_fd(opened.handle().native());
-                opened.handle()
-            };
-
-            let mut fd_path_buf = bun_paths::path_buffer_pool::get();
-            let _abs = match bun_sys::get_fd_path(fd, &mut fd_path_buf) {
-                Ok(p) => &p[..],
-                Err(err) => {
-                    log.add_error_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
-                        format_args!(
-                            "{} resolving route: {}",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(abs_path.as_bytes())
-                        ),
-                    );
-                    return Err(());
-                }
-            };
+            let real_path = real_path(entry, real_dir);
+            if !entry.cache().fd.is_valid()
+                && let Err(err) =
+                    bun_sys::open_file_absolute_z(&real_path, bun_sys::OpenFlags::READ_ONLY)
+            {
+                log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "{} opening route: {}",
+                        bstr::BStr::new(err.name()),
+                        bstr::BStr::new(real_path.as_bytes())
+                    ),
+                );
+                return Err(());
+            }
 
             Ok(Interned::from_static(
                 FileSystem::get()
                     .dirname_store()
-                    .append(_abs)
+                    .append(&real_path)
                     .expect("unreachable"),
             ))
         }) else {

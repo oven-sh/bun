@@ -2783,6 +2783,23 @@ test.skipIf(isWindows)(
   30_000,
 );
 
+test("Bun.build refuses a file as root", async () => {
+  using dir = tempDir("bun-build-root-file", { "a.js": "" });
+  const file = join(String(dir), "a.js");
+  symlinkSync(file, join(String(dir), "link"));
+  for (const root of [file, join(String(dir), "link")]) {
+    expect(() => Bun.build({ entrypoints: [file], root })).toThrow("ENOTDIR: failed to open root directory");
+  }
+});
+
+test.skipIf(!isWindows)("Bun.build takes an empty root for the working directory", async () => {
+  using dir = tempDir("bun-build-root-empty", {
+    "build.js": `console.log((await Bun.build({ entrypoints: ["./src/a.js"], root: "" })).outputs[0].path);`,
+    "src/a.js": "",
+  });
+  expect(await bunRun(join(String(dir), "build.js"))).toSpawn("src/a.js");
+});
+
 describe.concurrent("Bun.build with a path longer than the path buffer", () => {
   const components = Math.ceil((MAX_PATH_BYTES * 1.25) / 201);
 

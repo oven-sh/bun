@@ -2904,21 +2904,24 @@ mod posix_impl {
         let len = unsafe { libc::strlen(p) };
         Ok(&buf.0[..len])
     }
-    /// The canonical path of `path`, as `open` followed by `get_fd_path` reports it, but normally in one system call that opens nothing.
-    #[cfg(target_os = "macos")]
-    pub fn get_full_path<'a>(
+    /// The name that a module is known by: what [`realpath`] finds, in fewer system calls. A pipe behind `/dev/stdin` is `pipe:[1]` on Linux.
+    /// `_like` is for Windows, where a folder has several names.
+    pub fn resolve_links<'a>(
         path: &ZStr,
+        _like: &[u8],
         out: &'a mut bun_core::PathBuffer,
-    ) -> Maybe<&'a mut [u8]> {
+    ) -> Maybe<&'a ZStr> {
         // The kernel repeats the first two, which only tell it how to resolve the rest. `/dev/fd/3` stands for an open file.
+        #[cfg(target_os = "macos")]
         const PREFIXES_THAT_NEED_OPEN: [&[u8]; 3] = [b"/.nofollow/", b"/.resolve/", b"/dev/fd/"];
+        #[cfg(target_os = "macos")]
         match get_full_path_attribute(path, out) {
             Ok(len)
                 if !PREFIXES_THAT_NEED_OPEN
                     .iter()
                     .any(|prefix| out.0[..len].starts_with(prefix)) =>
             {
-                return Ok(&mut out.0[..len]);
+                return Ok(ZStr::from_buf(&out.0, len));
             }
             // `open` does not find these either, and it needs a free descriptor to say so.
             Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::ELOOP) => {
@@ -2927,8 +2930,33 @@ mod posix_impl {
             // `getattrlist` can fail where `open` succeeds: `EPERM` on a resource fork, `EACCES` under an ACL that denies only `readattr`, `ENOSPC` after a prefix, `ENOTSUP` on a volume without it.
             _ => {}
         }
-        let file = CloseOnDrop::new(open(path, O::RDONLY | O::NONBLOCK | O::NOCTTY, 0)?);
-        get_fd_path(file.fd(), out).map_err(|err| err.with_path(path.as_bytes()))
+        // `F_KINFO` may name another hard link.
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            #[cfg(target_os = "macos")]
+            let flags = O::RDONLY | O::NONBLOCK | O::NOCTTY;
+            #[cfg(not(target_os = "macos"))]
+            let flags = O::PATH;
+            match open(path, flags, 0).map(CloseOnDrop::new) {
+                Ok(file) => {
+                    if let Ok(len) = get_fd_path(file.fd(), out).map(|it| it.len()) {
+                        // Linux appends this to the path of a file that has been unlinked. A name can end like that too.
+                        if out.0[..len].ends_with(b" (deleted)") && file.stat()?.st_nlink == 0 {
+                            let err = Error::from_code(E::ENOENT, Tag::realpath);
+                            return Err(err.with_path(path.as_bytes()));
+                        }
+                        return Ok(ZStr::nul_terminate(&mut out.0, len));
+                    }
+                }
+                Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::ELOOP) => {
+                    return Err(err);
+                }
+                Err(_) => {}
+            }
+        }
+        // No `/proc`, no free descriptor, or no permission to read.
+        let len = realpath(path, out)?.len();
+        Ok(ZStr::from_buf(&out.0, len))
     }
     /// Copies `ATTR_CMN_FULLPATH` and its NUL into `out`, and returns the length without the NUL.
     #[cfg(target_os = "macos")]
@@ -3441,8 +3469,8 @@ mod windows_impl {
 
     pub use w::fs::{
         chmod, chown, fchmod, fchown, fdatasync, fstat, fsync, ftruncate, futimens, lchown, link,
-        lstat, lutimens, mkdir, open, preadv, pwrite, pwritev, readv, realpath, rename, stat,
-        statfs, symlink, umask, unlink, utimens, write, writev,
+        lstat, lutimens, mkdir, open, preadv, pwrite, pwritev, readv, realpath, rename,
+        resolve_links, stat, statfs, symlink, umask, unlink, utimens, write, writev,
     };
     pub(crate) use w::fs::{pread_uninit, read_uninit};
 

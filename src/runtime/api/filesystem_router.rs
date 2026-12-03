@@ -61,7 +61,7 @@ enum Load {
 /// The routes of `config.dir`, or `None` if there is no such directory.
 fn load_router(
     global: &JSGlobalObject,
-    config: RouteConfig,
+    mut config: RouteConfig,
     load: Load,
 ) -> JsResult<Option<(Router::Router, bun_resolver::DirInfoRef)>> {
     let transpiler = &VirtualMachine::get().transpiler;
@@ -73,6 +73,17 @@ fn load_router(
             core::ptr::NonNull::from(&mut log),
         )
     };
+    let like: &[u8] = if load == Load::Cached {
+        b"."
+    } else {
+        &config.dir
+    };
+    let mut buf = path::path_buffer_pool::get();
+    if let Ok(real) = bun_sys::resolve_links(&path::Path::from(&config.dir[..]), like, &mut buf) {
+        let mut real = path::Path::from(real.as_bytes());
+        real.push_trailing_sep();
+        config.dir = real.as_bytes().into();
+    }
     if load == Load::FromDisk {
         FileSystemRouter::bust_dir_cache_recursive(path::without_trailing_sep(&config.dir));
     }

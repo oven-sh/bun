@@ -1385,34 +1385,23 @@ pub(crate) mod js_bundler {
                     });
                 };
 
-                let dir = match bun_sys::open_dir_at(bun_sys::Fd::cwd(), path.slice()) {
-                    Ok(d) => bun_sys::File::from_fd(d),
-                    Err(err) => {
-                        let message = format!(
-                            "{}: failed to open root directory: {}",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(path.slice())
-                        );
-                        if is_root_written || !asks_for_aot(global_this, config)? {
-                            return Err(global_this.throw(format_args!("{message}")));
+                let rootdir =
+                    match options::resolve_root_dir(path.slice(), this.entry_points.keys()) {
+                        Ok(rootdir) => rootdir,
+                        Err(err) => {
+                            let message = format!(
+                                "{}: failed to open root directory: {}",
+                                bstr::BStr::new(err.name()),
+                                bstr::BStr::new(path.slice())
+                            );
+                            if is_root_written || !asks_for_aot(global_this, config)? {
+                                return Err(global_this.throw(format_args!("{message}")));
+                            }
+                            derived_root_error = Some(message);
+                            break 'root;
                         }
-                        derived_root_error = Some(message);
-                        break 'root;
-                    }
-                };
-
-                let mut rootdir_buf = bun_paths::path_buffer_pool::get();
-                let rootdir = match bun_sys::get_fd_path(dir.fd(), &mut rootdir_buf) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        return Err(global_this.throw(format_args!(
-                            "{}: failed to get full root directory path: {}",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(path.slice())
-                        )));
-                    }
-                };
-                this.rootdir.append_slice_exact(rootdir)?;
+                    };
+                this.rootdir.append_slice_exact(&rootdir)?;
                 drop(path);
             }
 

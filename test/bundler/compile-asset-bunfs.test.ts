@@ -384,6 +384,29 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
     TIMEOUT,
   );
 
+  test(
+    "node:fs reads an asset that is named with [dir]",
+    async () => {
+      using dir = tempDir("bunfs-dir-naming", {
+        "v/w/src/index.ts": /* ts */ `
+          import fs from "node:fs";
+          import beside from "./beside.txt" with { type: "file" };
+          import top from "../../top.txt" with { type: "file" };
+          console.log(fs.readFileSync(beside, "utf8"), fs.readFileSync(top, "utf8"));
+        `,
+        "v/w/src/beside.txt": "beside",
+        "v/top.txt": "top",
+      });
+      await Bun.build({
+        entrypoints: [join(String(dir), "v/w/src/index.ts")],
+        naming: { asset: "[dir]/[name].[ext]" },
+        compile: { outfile: join(String(dir), "app") },
+      });
+      expect(await run(String(dir))).toEqual({ stdout: "beside top\n", stderr: "", code: 0 });
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!isWindows)(
     "node:fs reads what is named with [dir] on a drive that stands for a directory",
     async () => {

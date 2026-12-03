@@ -1273,6 +1273,16 @@ describe.concurrent("stdio in a terminal", () => {
       expect(await child.receive()).toBe(length);
     });
 
+    it("raw mode leaves the rest of a paste queued for a slice of stdin", async () => {
+      await using child = await spawnChild(`
+        process.stdin.setRawMode(true);
+        writeKeyEvents(Array(6_000).fill([1, 0x41, 0x61]));
+        const { value } = await Bun.stdin.slice(0, 1).stream().getReader().read();
+        send([value.length, k32.WaitForSingleObject(k32.GetStdHandle(STD_INPUT_HANDLE), 0)]);
+      `);
+      expect(await child.receive()).toEqual([1, 0 /* WAIT_OBJECT_0 */]);
+    });
+
     const openConinScript = `const input = new tty.ReadStream(fs.openSync("\\\\\\\\.\\\\CONIN$", "r+")).setEncoding("utf8");`;
 
     describe("line read in progress", () => {

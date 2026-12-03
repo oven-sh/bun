@@ -148,6 +148,7 @@ const VK_ESCAPE: u16 = 0x1B;
 const VK_END: u16 = 0x23;
 const VK_F4: u16 = 0x73;
 const VK_NONAME: u16 = 0xFC;
+const RECORD_BATCH_SIZE: usize = 256;
 
 /// Has no scan code, unlike a real key press.
 fn make_key_record(virtual_key: u16, character: u16) -> InputRecord {
@@ -186,34 +187,45 @@ impl Shared {
         });
     }
 
-    /// Takes everything that is queued, so that no part of a paste is left for the next program.
-    fn read_keys(&mut self, input: &Input) {
-        let mut records = Vec::new();
-        let read_count = console::queued_record_count(input.raw()).and_then(|count| {
-            records.resize(count.max(1) as usize, InputRecord::default());
-            console::read_records(input.raw(), &mut records).map(<[_]>::len)
-        });
-        match read_count {
-            Ok(read_count) => records.truncate(read_count),
+    /// Takes everything that is queued unless `max_len` is reached, so that no part of a paste is left for the next program.
+    fn read_keys(&mut self, input: &Input, max_len: usize) {
+        let mut remaining = match console::queued_record_count(input.raw()) {
+            Ok(count) => count as usize,
             Err(err) => return self.record_error(err),
-        }
+        };
         // Changing the screen buffer empties the input buffer but leaves the handle signaled.
-        if records.is_empty() && input.is_signaled() {
+        if remaining == 0 && input.is_signaled() {
             let _ = input.write_noop_record();
         }
-        let is_resize =
-            |record: &InputRecord| record.event_type == key_input::WINDOW_BUFFER_SIZE_EVENT;
-        if records.iter().any(is_resize) {
+        let mut records = [InputRecord::default(); RECORD_BATCH_SIZE];
+        let mut is_resized = false;
+        while remaining > 0 && self.buffered_text.len() < max_len {
+            let batch = &mut records[..remaining.min(RECORD_BATCH_SIZE)];
+            let records = match console::read_records(input.raw(), batch) {
+                // Another reader was faster.
+                Ok([]) => break,
+                Ok(records) => records,
+                Err(err) => return self.record_error(err),
+            };
+            remaining -= records.len();
+            for record in records {
+                is_resized |= record.event_type == key_input::WINDOW_BUFFER_SIZE_EVENT;
+                let is_synthetic_key = self.pending_wake_count > 0
+                    && [VK_END, VK_F4]
+                        .map(|key| make_key_record(key, 0))
+                        .contains(record);
+                if record.is_key_input()
+                    && !is_synthetic_key
+                    && !self.try_consume_wake_char(record.character)
+                {
+                    self.untranslated_records.push_back(*record);
+                }
+            }
+            self.translate_records();
+        }
+        if is_resized {
             crate::console_signals::check_window_size();
         }
-        let synthetic_keys = [VK_END, VK_F4].map(|key| make_key_record(key, 0));
-        records.retain(|record| {
-            record.is_key_input()
-                && !(self.pending_wake_count > 0 && synthetic_keys.contains(record))
-                && !self.try_consume_wake_char(record.character)
-        });
-        self.untranslated_records = records.into();
-        self.translate_records();
     }
 
     /// Repeated keys expand, so a series of them is spread over several reads.
@@ -225,7 +237,7 @@ impl Shared {
             key_input::translate(&record, &mut self.decoder, &mut self.buffered_text);
         }
         if self.untranslated_records.is_empty() {
-            self.untranslated_records.shrink_to_fit();
+            self.untranslated_records.shrink_to(RECORD_BATCH_SIZE);
         }
     }
 
@@ -685,15 +697,13 @@ impl Inner {
         let address = Rc::as_ptr(self).addr();
         shared.readers.retain(|reader| reader.0 != address);
         let should_read_keys = input.is_raw() && !shared.is_reading_line();
+        let max_len = self.state.read_limit().unwrap_or(usize::MAX);
         shared.translate_records();
         if should_read_keys && has_waited && shared.untranslated_records.is_empty() {
-            shared.read_keys(input);
+            shared.read_keys(input, max_len);
         }
         if !shared.buffered_text.is_empty() {
-            let len = shared
-                .buffered_text
-                .len()
-                .min(self.state.read_limit().unwrap_or(usize::MAX));
+            let len = shared.buffered_text.len().min(max_len);
             let remainder = shared.buffered_text.split_off(len);
             return Some(ReadEvent::Data(core::mem::replace(
                 &mut shared.buffered_text,

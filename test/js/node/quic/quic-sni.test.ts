@@ -469,7 +469,7 @@ test("a context without `ca` verifies against the default CA store", async () =>
       const session = await connect(server.address, {
         alpn: "quic-test",
         servername,
-        ca: ca && [readKey(ca)],
+        ca: ca?.map(readKey),
         crl: crl && [readKey(crl)],
       });
       session.onerror = () => {};
@@ -482,7 +482,8 @@ test("a context without `ca` verifies against the default CA store", async () =>
       SSL_CERT_FILE: await verdict("agent1"),
       NODE_EXTRA_CA_CERTS: await verdict("agent3"),
       bundledRoot: await verdict("bundled-root-probe"),
-      caReplacesTheDefaults: await verdict("agent3", { ca: "ca1-cert.pem" }),
+      caReplacesTheDefaults: await verdict("agent3", { ca: ["ca1-cert.pem"] }),
+      emptyCa: await verdict("agent3", { ca: [] }),
       crl: await verdict("agent3", { crl: "ca2-crl-agent3.pem" }),
       nextContextWithoutCrl: await verdict("agent3"),
     };
@@ -516,6 +517,7 @@ test("a context without `ca` verifies against the default CA store", async () =>
       NODE_EXTRA_CA_CERTS: "verified",
       bundledRoot: "CERT_SIGNATURE_FAILURE",
       caReplacesTheDefaults: "SELF_SIGNED_CERT_IN_CHAIN",
+      emptyCa: "SELF_SIGNED_CERT_IN_CHAIN",
       crl: "CERT_REVOKED",
       nextContextWithoutCrl: "verified",
       emptyDefaultList: "SELF_SIGNED_CERT_IN_CHAIN",

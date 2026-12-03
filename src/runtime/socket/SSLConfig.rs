@@ -118,10 +118,10 @@ pub(crate) fn protocol_version_code(name: &[u8]) -> i32 {
 pub(crate) struct ParsedTls(Option<SSLConfig>);
 
 impl ParsedTls {
-    /// For an API where `tls: {}` means `tls: true`.
-    pub(crate) fn or_defaults(self, vm: &VirtualMachine, is_server: bool) -> SSLConfig {
+    /// For a client, where `tls: {}` means `tls: true`.
+    pub(crate) fn or_defaults(self, vm: &VirtualMachine) -> SSLConfig {
         self.0
-            .unwrap_or_else(|| vm.tls_config(Default::default(), is_server))
+            .unwrap_or_else(|| vm.tls_config(Default::default(), false))
     }
 
     /// For an API where `tls: {}` means no `tls`.
@@ -191,8 +191,6 @@ impl ParsedTls {
         });
 
         result.ca = handle_file_for_field(global, "ca", &generated.ca)?;
-        result.ca_is_empty =
-            matches!(&generated.ca, generated::TLSOptionsFile::Array(list) if list.is_empty());
         result.cert = handle_file_for_field(global, "cert", &generated.cert)?;
         result.key = handle_file_for_field(global, "key", &generated.key)?;
         result.crl = handle_file_for_field(global, "crl", &generated.crl)?;
@@ -234,11 +232,17 @@ impl ParsedTls {
             || result.low_memory_mode
             || result.reject_unauthorized.is_some()
             || generated.request_cert
-            // It doesn't turn a server's TLS on.
-            || (result.ca_is_empty && !is_server)
             || result.client_renegotiation_limit != 0
             || result.client_renegotiation_window != 0;
 
+        // `ca: []` trusts nothing. By itself it doesn't turn a server's TLS on.
+        if matches!(&generated.ca, generated::TLSOptionsFile::Array(list) if list.is_empty())
+            && (any || !is_server)
+        {
+            result.ca = Some(Box::default());
+            result.requires_custom_request_ctx = true;
+            return Ok(Some(result));
+        }
         Ok(any.then_some(result))
     }
 }

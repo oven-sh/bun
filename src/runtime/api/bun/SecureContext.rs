@@ -15,6 +15,7 @@
 
 use crate::api::SSLContextCache::SSLContextCache;
 use crate::crypto::boringssl_jsc::err_to_js;
+use crate::generated_bindgen::ssl_config::TLSOptions;
 use crate::socket::SSLConfig;
 use crate::socket::ssl_config::ParsedTls;
 use crate::socket::uws_jsc::create_bun_socket_error_to_js;
@@ -107,9 +108,9 @@ impl SecureContext {
     }
 
     fn config_from_js(global: &JSGlobalObject, options: JSValue) -> JsResult<SSLConfig> {
-        let vm = global.bun_vm();
+        let given = ParsedTls::given(global, &TLSOptions::from_js(global, options)?, false)?;
         // Only a server reads `rejectUnauthorized` back from a context (`server_ctx_rejects_unauthorized`).
-        Ok(ParsedTls::from_js(vm, global, options, true)?.or_defaults(vm, true))
+        Ok(global.bun_vm().tls_config(given.unwrap_or_default(), true))
     }
 
     /// `SecureContext.parsePkcs12(pfx, passphrase)` - parses a PKCS#12 blob

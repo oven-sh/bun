@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tls as serverCert, tempDir } from "harness";
 import { readFileSync } from "node:fs";
+import https from "node:https";
 import { join } from "node:path";
 
 const fixture = (name: string) => readFileSync(join(import.meta.dir, "fixtures", name), "utf8");
@@ -116,13 +117,25 @@ test.concurrent("an empty list trusts nothing", async () => {
 });
 
 test.concurrent.each([
-  ["", "OK", "OK"],
-  ["other", "OK", "OK"],
-  ["good", refused.fetch, "REFUSED"],
-])("an empty ca uses the built-in store, not the default list [%s]", async (list, verdict, native) => {
+  ["the built-in store", "", { SSL_CERT_FILE: "good" } as const],
+  ["the default list", "tls.setDefaultCACertificates([good]);", undefined],
+])("a client with an empty ca doesn't trust %s", async (_, setup, env) => {
   const result = await run(
     `
-    tls.setDefaultCACertificates([${list}]);
+    ${setup}
+    const { default: https } = await import("node:https");
+    const viaHttps = options => {
+      const { promise, resolve } = Promise.withResolvers();
+      https.get(server.url, options, res => res.resume().on("end", () => resolve("OK"))).on("error", e => resolve(e.code));
+      return promise;
+    };
+    // What the agent keeps of a request without the option: the socket, or the session.
+    const afterDefault = async (agent, options) => (await viaHttps({ agent }), viaHttps({ agent, ...options }));
+    const extended = (options, cert) => {
+      const secureContext = tls.createSecureContext(options);
+      secureContext.context.addCACert(cert);
+      return { secureContext };
+    };
     const viaTls = options => {
       const { promise, resolve } = Promise.withResolvers();
       const socket = tls.connect({ port: server.port, host: "localhost", ...options });
@@ -140,36 +153,94 @@ test.concurrent.each([
       });
       return promise;
     };
-    const all = async tls => ({
-      fetch: await viaFetch({ tls }),
-      session: await viaFetch({ session: new Bun.FetchSession({ tls }) }),
-      ws: await viaWs({ tls }),
-      connect: await viaConnect(tls),
-      tls: await viaTls(tls),
+    const all = async options => ({
+      fetch: await viaFetch({ tls: options }),
+      session: await viaFetch({ session: new Bun.FetchSession({ tls: options }) }),
+      ws: await viaWs({ tls: options }),
+      connect: await viaConnect(options),
+      tls: await viaTls(options),
+      context: await viaTls({ secureContext: tls.createSecureContext(options) }),
+      contextAndOther: await viaTls(extended(options, other)),
+      contextAndGood: await viaTls(extended(options, good)),
+      pooledSocket: await afterDefault(new https.Agent({ keepAlive: true }), options),
+      cachedSession: await afterDefault(new https.Agent(), options),
     });
-    console.log(JSON.stringify([await all({ ca: [] }), await all({ ca: [], serverName: "localhost" })]));
+    console.log(JSON.stringify([await all({}), await all({ ca: [] }), await all({ ca: [], serverName: "localhost" })]));
   `,
-    // The built-in store trusts the server only in the rows whose list doesn't.
-    list === "good" ? undefined : { SSL_CERT_FILE: "good" },
+    env,
   );
-  const expected = { fetch: verdict, session: verdict, ws: native, connect: native, tls: verdict };
-  expect(result).toEqual([expected, expected]);
+  const verdicts = (node: string, native: string) => ({
+    fetch: node,
+    session: node,
+    ws: native,
+    connect: native,
+    tls: node,
+    context: node,
+    contextAndOther: node,
+    contextAndGood: "OK",
+    pooledSocket: node,
+    cachedSession: node,
+  });
+  expect(result).toEqual([
+    verdicts("OK", "OK"),
+    verdicts(refused.fetch, "REFUSED"),
+    verdicts(refused.fetch, "REFUSED"),
+  ]);
 });
 
-test.concurrent("a server with an empty ca doesn't take client certificates of the default list", async () => {
-  const result = await run(`
-    tls.setDefaultCACertificates([other]);
-    const options = { cert: good, key, ca: [], requestCert: true, rejectUnauthorized: true };
-    const native = Bun.serve({ port: 0, tls: options, fetch: () => new Response("ok") });
-    const node = (await import("node:https")).createServer(options, (req, res) => res.end("ok"));
-    await new Promise(resolve => node.listen(0, resolve));
-    const client = { tls: { ca: good, cert: clientCert, key: clientKey } };
-    console.log(JSON.stringify([
-      (await viaFetch(client, native.url)) === "OK",
-      (await viaFetch(client, "https://localhost:" + node.address().port)) === "OK",
-    ]));
-  `);
-  expect(result).toEqual([false, false]);
+test.concurrent.each([
+  ["the built-in store", "", { SSL_CERT_FILE: "good" } as const],
+  ["the default list", "tls.setDefaultCACertificates([good]);", undefined],
+])("a server with an empty ca doesn't take client certificates of %s", async (_, setup, env) => {
+  const result = await run(
+    `
+    ${setup}
+    const { default: https } = await import("node:https");
+    const reply = "HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n";
+    const onSocket = socket => socket.on("error", () => {}).once("data", () => socket.end(reply));
+    const listen = node => new Promise(resolve => node.listen(0, () => resolve(node.address().port)));
+    const served = async (port, protocol) =>
+      (await viaFetch({ protocol, tls: { ca: good, cert: good, key } }, "https://localhost:" + port)) === "OK";
+    const plain = async options =>
+      (await viaFetch({}, "http://localhost:" + Bun.serve({ port: 0, ...options, fetch: () => new Response("ok") }).port)) === "OK";
+    const all = async options => {
+      const identity = { cert: good, key, ...options };
+      const mutual = { requestCert: true, rejectUnauthorized: true };
+      const native = Bun.serve({ port: 0, http3: true, tls: { ...identity, ...mutual }, fetch: () => new Response("ok") });
+      const named = tls.createServer({ cert: good, key, ...mutual }, onSocket);
+      named.addContext("localhost", identity);
+      return {
+        serve: await served(native.port),
+        http3: await served(native.port, "http3"),
+        listen: await served(Bun.listen({ hostname: "localhost", port: 0, tls: { ...identity, ...mutual }, socket: { data: socket => socket.end(reply) } }).port),
+        https: await served(await listen(https.createServer({ ...identity, ...mutual }, (req, res) => res.end("ok")))),
+        tls: await served(await listen(tls.createServer({ ...identity, ...mutual }, onSocket))),
+        addContext: await served(await listen(named)),
+        withoutRequestCert: await served(await listen(tls.createServer(identity, onSocket))),
+        aloneIsNoTls: [await plain({ tls: options }), await plain({ tls: [options] }), await plain(options)],
+      };
+    };
+    console.log(JSON.stringify([await all({}), await all({ ca: [] })]));
+  `,
+    env,
+  );
+  const verdicts = (served: boolean) => ({
+    serve: served,
+    http3: served,
+    listen: served,
+    https: served,
+    tls: served,
+    addContext: served,
+    withoutRequestCert: true,
+    aloneIsNoTls: [true, true, true],
+  });
+  expect(result).toEqual([verdicts(true), verdicts(false)]);
+});
+
+test("https.Agent doesn't give a ca without content the name of no ca", () => {
+  const agent = new https.Agent();
+  const names = [[], [""], Buffer.alloc(0), [Buffer.alloc(0)]].map(ca => agent.getName({ host: "localhost", ca }));
+  expect(names).not.toContain(agent.getName({ host: "localhost" }));
 });
 
 // fetch.preconnect() does nothing on Windows.

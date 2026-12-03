@@ -3519,7 +3519,7 @@ impl UpgradeOptions {
                         .ok_or_else(|| global.throw(format_args!("Expected \"tls\" option")))?
                 } else {
                     // A client's object that sets no option is `true`, as in `Bun.connect`.
-                    parsed.or_defaults(vm, false)
+                    parsed.or_defaults(vm)
                 }
             };
             (Self::cached_ctx(global, &config, is_server)?, Some(config))

@@ -180,7 +180,7 @@ mod sql_hooks {
         let vm = global.bun_vm_ref();
         match ParsedTls::from_js(vm, global, value, false) {
             // `sslmode` already asked for TLS, so `tls: {}` is `tls: true`.
-            Ok(parsed) => Some(Box::new(parsed.or_defaults(vm, false))),
+            Ok(parsed) => Some(Box::new(parsed.or_defaults(vm))),
             Err(bun_jsc::JsError::OutOfMemory) => {
                 let _ = global.throw_out_of_memory();
                 None

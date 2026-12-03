@@ -557,7 +557,7 @@ impl SocketConfig {
                     if mode.is_server() {
                         parsed.or_none()
                     } else {
-                        Some(parsed.or_defaults(vm, false))
+                        Some(parsed.or_defaults(vm))
                     }
                 }
             };

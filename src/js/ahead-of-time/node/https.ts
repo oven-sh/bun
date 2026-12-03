@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 56929ba4d63ac5226dccc2df0e4f66b325127aa0221dc4984e82aed49c62b36b.
+// Written against that file with the SHA-256 287dedc8aa48d60346cbb0c0becfead2491695c90409e38e73018f1d0598cbc0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -494,7 +494,9 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   } = options;
 
   name += ":";
+  const caStart = name.length;
   if (ca) name += poolKeyPart(ca);
+  const caIsEmpty = ca && name.length === caStart;
 
   name += ":";
   if (cert) name += poolKeyPart(cert);
@@ -559,6 +561,8 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   if (caFile) name += `:caFile=${JSONStringify(caFile)}`;
   if (allowPartialTrustChain) name += ":allowPartialTrustChain";
   if (secureContext) name += `:secureContext=${poolKeyPart(secureContext)}`;
+  // It trusts nothing, so it can't take what the default roots verified.
+  if (caIsEmpty) name += ":ca=empty";
 
   const perRequestCheckServerIdentity = options[kPerRequestCheckServerIdentity];
   if (perRequestCheckServerIdentity) name += `:${perRequestCheckServerIdentity}`;

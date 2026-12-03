@@ -117,10 +117,7 @@ impl TlsConfig {
         if tls.is_object()
             && let Some(v) = tls.get(global, "ca")?
         {
-            let ca_pem = collect_pem(global, v)?;
-            if !ca_pem.is_empty() {
-                given.ca = Some(c_strings(&ca_pem).collect());
-            }
+            given.ca = Some(c_strings(&collect_pem(global, v)?).collect());
         }
         let trust = global.bun_vm().tls_config(given, is_server);
         let mut config = TlsConfig {

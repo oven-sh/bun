@@ -7,7 +7,7 @@
 //! Those targets live in `bun_runtime`, which depends on this crate —
 //! re-exporting them here would create a cycle. Callers reference
 //! `bun_runtime::{webcore,api,node}` directly; lower-tier consumers that
-//! constructed those types (e.g. `output_file_jsc`, `BlobArrayBuffer_deallocator`)
+//! constructed those types (e.g. `output_file_jsc`)
 //! have been moved up into `bun_runtime`, and the few that only need an opaque
 //! borrow (e.g. `DOMFormData::for_each`) are generic over the caller's `Blob`.
 
@@ -50,7 +50,7 @@ pub(crate) mod clone_serializer;
 #[path = "CommonAbortReason.rs"]
 pub mod common_abort_reason;
 #[path = "CustomGetterSetter.rs"]
-pub(crate) mod custom_getter_setter;
+mod custom_getter_setter;
 #[path = "ErrorCode.rs"]
 pub mod error_code;
 #[path = "Errorable.rs"]
@@ -131,8 +131,6 @@ pub mod common_strings;
 pub mod console_object;
 #[path = "Counters.rs"]
 pub mod counters;
-#[path = "DecodedJSValue.rs"]
-pub mod decoded_js_value;
 #[path = "DOMURL.rs"]
 pub mod dom_url;
 #[path = "EncodedSlice.rs"]
@@ -341,7 +339,6 @@ impl<'a> ConsoleFormatter for self::console_object::Formatter<'a> {
 }
 
 pub use self::counters::Counters;
-pub use self::decoded_js_value::DecodedJSValue;
 pub use self::js_array::JSArray;
 pub use self::js_ref::{HasJsRef, JsCellRefExt, JsRef};
 pub use self::string_builder::StringBuilder;
@@ -849,7 +846,7 @@ pub use self::resolved_source_tag::ResolvedSourceTag;
 // ──────────────────────────────────────────────────────────────────────────
 #[path = "FetchHeaders.rs"]
 pub mod fetch_headers;
-pub use self::fetch_headers::{FetchHeaders, HTTPHeaderName};
+pub use self::fetch_headers::{FetchHeaders, HTTPHeaderName, HeadersRef};
 
 /// `BuiltinName` — fast-path property keys preallocated as `JSC::Identifier`s
 /// in C++ (`BunBuiltinNames.h`). Passed to `JSValue::fast_get` as a `u8` index
@@ -993,7 +990,6 @@ pub use bun_core::String;
 /// `VirtualMachine` struct itself.
 pub use self::virtual_machine::VirtualMachine as VirtualMachineRef;
 
-/// `jsc.AnyPromise` — `JSPromise | JSInternalPromise`.
 pub use self::any_promise::AnyPromise;
 
 pub use self::js_promise::UnwrapMode as PromiseUnwrapMode;
@@ -1003,19 +999,11 @@ pub use self::js_promise::UnwrapMode as PromiseUnwrapMode;
 /// via `jsc::PromiseResult::{Pending,Fulfilled,Rejected}`).
 pub use self::js_promise::Unwrapped as PromiseResult;
 
-// `JSPropertyIteratorOptions` / `PropertyIteratorOptions` / `IntoIterObject` are
-// defined in `js_property_iterator` and re-exported below alongside
-// `JSPropertyIterator`.
-
 // `JSGlobalObject` inherent methods that are NOT covered by the dedicated
 // port file (`JSGlobalObject.rs`). The bulk of the surface (throw_*, vm,
 // bun_vm, take_exception, …) lives there; this block only adds the handful
 // of helpers that grew on the lib.rs side during the port.
 impl JSGlobalObject {
-    // `vm_ptr()` lives in `JSGlobalObject.rs` (canonical impl block); the
-    // duplicate that grew here during the port has been removed to avoid
-    // E0034 multiple-applicable-items at every call site.
-
     /// `globalThis.ERR(.INVALID_ARG_TYPE, fmt, args).toJS()` — Node-compat error
     /// builder. Returns the error JSValue; caller decides whether to throw or wrap.
     #[allow(non_snake_case)]
@@ -1215,7 +1203,7 @@ pub use self::web_worker::WebWorker;
 // instead of routing through `bun_jsc`. No alias is exported here.
 
 pub use self::js_property_iterator::{
-    IntoIterObject, JSPropertyIterator, JSPropertyIteratorOptions, PropertyIteratorOptions,
+    JSPropertyIterator, JSPropertyIteratorOptions, PropertyIteratorOptions,
 };
 
 #[path = "event_loop.rs"]
@@ -1223,15 +1211,11 @@ pub mod event_loop;
 pub use self::event_loop as EventLoop;
 pub mod job;
 pub use self::event_loop::{
-    AnyTaskWithExtraContext, ConcurrentCppTask, ConcurrentTask, CppTask, DeferredTaskQueue,
-    EventLoopHandle, EventLoopTask, GarbageCollectionController, MiniEventLoop, PosixSignalTask,
-    Stopped, Task, WorkPool, WorkPoolTask,
+    ConcurrentCppTask, ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
+    GarbageCollectionController, MiniEventLoop, PosixSignalTask, Stopped, Task, WorkPool,
+    WorkPoolTask,
 };
 pub use self::job::{Completion, Job, JobContext, JsPtr, JsThread};
-#[cfg(unix)]
-pub type PlatformEventLoop = bun_uws::Loop;
-#[cfg(not(unix))]
-pub type PlatformEventLoop = bun_io::Loop;
 
 pub use self::array_buffer::JSTypedArrayBytesDeallocator;
 
@@ -1287,19 +1271,6 @@ pub fn mark_binding() {
     if bun_core::env::IS_DEBUG && bun_core::Global::JSC_SCOPE.is_visible() {
         let loc = core::panic::Location::caller();
         bun_core::Global::JSC_SCOPE.log(format_args!("[jsc] ({}:{})\n", loc.file(), loc.line()));
-    }
-}
-
-/// Like [`mark_binding`], with a class-name prefix.
-#[inline]
-pub(crate) fn mark_member_binding(class: &'static str, src: &core::panic::Location<'static>) {
-    if bun_core::env::IS_DEBUG && bun_core::Global::JSC_SCOPE.is_visible() {
-        bun_core::Global::JSC_SCOPE.log(format_args!(
-            "[jsc] {} ({}:{})\n",
-            class,
-            src.file(),
-            src.line()
-        ));
     }
 }
 

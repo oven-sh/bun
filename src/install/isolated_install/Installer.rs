@@ -8,6 +8,7 @@ use bun_core::fmt::EscapeControlChars;
 use bun_core::{Environment, Global, Output};
 use bun_core::{ZStr, strings};
 use bun_paths::{self as paths, OSPath, Path};
+use bun_ptr::IntrusivePtr;
 use bun_sys::{self as sys, Fd};
 use bun_threading::{UnboundedQueue, WaitGroup, thread_pool};
 
@@ -67,7 +68,7 @@ pub struct Installer<'a> {
 
     pub(crate) store: &'a Store,
 
-    pub(crate) task_queue: UnboundedQueue<Task>, // intrusive via .next
+    pub(crate) task_queue: UnboundedQueue<Returned>,
     pub(crate) tasks: Box<[Task]>,
     /// Counts the tasks on the thread pool. `start_task` adds one, and `Task::task` removes itself
     /// when it's done.
@@ -157,7 +158,9 @@ impl<'a> Installer<'a> {
 
         task.result = Result::None;
         self.tasks_in_flight.add_one();
-        THREAD_POOL.schedule(thread_pool::Batch::from(&raw mut task.task.task));
+        // SAFETY: an entry starts once, then only after its last run left `task_queue`. `tasks` is not freed
+        // before `tasks_in_flight` is done.
+        THREAD_POOL.schedule(unsafe { thread_pool::Batch::from(&raw mut task.task.task) });
     }
 
     /// Called from main thread, for an existing project-local store entry.
@@ -948,12 +951,21 @@ pub struct Task {
     pub(crate) left_out_links: Vec<Box<[u8]>>,
 }
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue<Task>`.
-unsafe impl bun_threading::Linked for Task {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
+bun_core::intrusive_field!(Task, next: bun_threading::Link<Self>);
+
+/// From the pool thread that ran it.
+pub(crate) struct Returned(*mut Task);
+
+// SAFETY: an element of `Installer::tasks`, which is not started again before it has left the queue.
+unsafe impl IntrusivePtr for Returned {
+    type Target = Task;
+
+    fn into_raw(self) -> *mut Task {
+        self.0
+    }
+
+    unsafe fn from_raw(ptr: *mut Task) -> Self {
+        Self(ptr)
     }
 }
 
@@ -1366,7 +1378,7 @@ impl Task {
                 Result::Err(err)
             }
         };
-        installer.task_queue.push(core::ptr::NonNull::from(this));
+        installer.task_queue.push(Returned(this));
         INBOX.wake();
     }
 }
@@ -1515,20 +1527,22 @@ impl<'a> Installer<'a> {
         let path: &[u8] = self.lockfile().str(self.resolution(entry_id).folder());
         // The folder isn't in the cache, so whether it's on another device is checked for each
         // folder dependency.
-        let folder_dir = sys::Dir::open(path)?;
+        let abs_path = Path::resolve(&[bun_fs::FileSystem::get().top_level_dir(), path]);
+        // Windows lists the folder through a handle and reads its files by `abs_path`.
+        let open_folder = || sys::Dir::open(if cfg!(windows) { &abs_path } else { path });
+        let folder_dir = open_folder()?;
 
         self.remove_planted_links_in(entry_id, Self::store_path_len())?;
 
         // The hardlink and copy walks below only visit what the folder contains now. First remove
         // what it no longer has from the old copy, and any symlink that they would write through.
         let copy = self.store_path(entry_id)?;
-        if let (Ok(src), Ok(dest)) = (sys::Dir::open(path), sys::Dir::open(&copy)) {
+        if let (Ok(src), Ok(dest)) = (open_folder(), sys::Dir::open(&copy)) {
             crate::prune::remove_entries_missing_from(&src, &dest);
         }
 
         let hardlinked = {
-            let top_level_dir = bun_fs::FileSystem::get().top_level_dir();
-            let src = long_os_path(&Path::resolve(&[top_level_dir, path]));
+            let src = long_os_path(&abs_path);
             let dest = OSPath::from(&copy);
 
             let mut hardlinker =
@@ -1553,23 +1567,9 @@ impl<'a> Installer<'a> {
             #[cfg(not(windows))]
             sys::set_file_offset(folder_dir.fd(), 0)?;
 
-            #[cfg(not(windows))]
-            let src_path = OSPath::new();
-            #[cfg(windows)]
-            let src_path = {
-                let mut buf = paths::w_path_buffer_pool::get();
-                let len = bun_sys::windows::GetFinalPathNameByHandleW(
-                    folder_dir.fd().native(),
-                    &mut buf[..],
-                    0,
-                )
-                .map_err(|err| sys::Error::from_win32(err, sys::Tag::copyfile))?;
-                OSPath::from(&buf[..len])
-            };
-
             let mut file_copier = bun_core::handle_oom(FileCopier::init(
                 folder_dir.fd(),
-                src_path,
+                long_os_path(&abs_path),
                 OSPath::from(&copy),
                 skip_dirnames,
             ));
@@ -2527,7 +2527,7 @@ impl<'a> Installer<'a> {
             if !is_new {
                 match sys::readlink(&dest, current.as_mut_slice()) {
                     // Keep a link that is already correct, so the package stays loadable during the
-                    // install. libuv reports a junction's target with a trailing slash.
+                    // install. A junction's target has a trailing slash.
                     Ok(len)
                         if paths::without_trailing_sep(&current[..len])
                             == target_abs.as_bytes() =>

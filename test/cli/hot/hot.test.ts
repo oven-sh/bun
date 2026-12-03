@@ -927,10 +927,12 @@ it.each([
         });
       });
     `;
-  writeFileSync(join(String(dir), "main.js"), second);
+  // One event a save. Without "r+", writeFileSync() sets the length behind the write, and that can be a load of its own.
+  const save = (text: string) =>
+    writeFileSync(join(String(dir), "main.js"), text.padEnd(second.length), { flag: "r+" });
+  save(second);
   await line("collected");
-  // writeFileSync() cuts a longer file off behind the write: a load in between would read the rest of the second text.
-  writeFileSync(join(String(dir), "main.js"), `console.log("third load"); process.exit(0);`.padEnd(second.length));
+  save(`console.log("third load"); process.exit(0);`);
   await line("third load");
   const stderr = (await runner.stderr.text()).split("\n").filter(line => line && !line.startsWith("DEBUG: "));
   expect({ stdout: stdout.split("\n"), stderr }).toEqual({
@@ -1243,7 +1245,7 @@ it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exc
         for (let i = 1; i <= 2; i++) await fetch(new URL("/" + i, server.url));
         console.log("still running");
       })();
-      // The timers of a run stop at its first uncaught exception. On Windows, libuv goes on firing them.
+      // The timers of a run stop at its first uncaught exception. On Windows, they go on firing.
       if (process.platform !== "win32") setTimeout(() => process.exit(1), 1);
       throw new Error("from the entry point");
     `,
@@ -1266,6 +1268,27 @@ it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exc
     `setTimeout(() => {\n  console.log("timer fired");\n  process.exit(0);\n}, 1);\n`,
   );
   expect(await stdout("timer fired")).toBe(true);
+  expect(await runner.exited).toBe(0);
+});
+
+it.skipIf(!isWindows).each(["--hot", "--watch"])("%s keeps firing timers after an uncaught exception", async flag => {
+  using dir = tempDir("hot-uncaught-timers", {
+    "main.js": `
+      setTimeout(() => {
+        setTimeout(() => (console.log("timer fired"), process.exit(0)), 1);
+        throw new Error("from a timer");
+      }, 1);
+    `,
+  });
+  await using runner = spawn({
+    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "ignore",
+    stdin: "ignore",
+  });
+  expect(await runner.stdout.text()).toBe("timer fired\n");
   expect(await runner.exited).toBe(0);
 });
 

@@ -284,14 +284,9 @@ pub fn install_with_manager(
 
                 if !had_any_diffs {
                     // always grab latest scripts for root package
-                    maybe_root
-                        .scripts
-                        .count(&lockfile.buffers.string_bytes, builder);
-                    builder.allocate()?;
                     lf.packages.items_scripts_mut()[0] = maybe_root
                         .scripts
                         .clone_into(&lockfile.buffers.string_bytes, builder);
-                    builder.clamp();
                     if bare_update {
                         transitive = TransitiveUpdate::plan(manager, &direct_deps_before)?;
                         transitive.enqueue(manager)?;
@@ -322,30 +317,6 @@ pub fn install_with_manager(
                             .collect()
                     };
 
-                    for new_dep in new_dependencies {
-                        new_dep.count(&lockfile.buffers.string_bytes, builder);
-                    }
-
-                    for path in lockfile.workspace_paths.values() {
-                        builder.count(path.slice(&lockfile.buffers.string_bytes));
-                    }
-                    for version in lockfile.workspace_versions.values() {
-                        version.count(&lockfile.buffers.string_bytes, builder);
-                    }
-                    for patch_dep in lockfile.patched_dependencies.values() {
-                        builder.count(patch_dep.path.slice(&lockfile.buffers.string_bytes));
-                    }
-
-                    lockfile
-                        .overrides
-                        .count(&lockfile.buffers.string_bytes, builder);
-                    lockfile
-                        .catalogs
-                        .count(&lockfile.buffers.string_bytes, builder);
-                    maybe_root
-                        .scripts
-                        .count(&lockfile.buffers.string_bytes, builder);
-
                     let off = lf.dependencies.len() as u32;
                     let len = (new_dependencies.len() + kept_pruned.len()) as u32;
                     let old_resolutions_list = lf.packages.items_resolutions()[0];
@@ -353,7 +324,6 @@ pub fn install_with_manager(
                         lockfile::DependencySlice::new(off, len);
                     lf.packages.items_resolutions_mut()[0] =
                         lockfile::PackageIDSlice::new(off, len);
-                    builder.allocate()?;
 
                     let all_name_hashes: Vec<PackageNameHash> = if !summary.overrides_changed {
                         Vec::new()
@@ -486,8 +456,6 @@ pub fn install_with_manager(
                             let _ = lf.patched_dependencies.ordered_remove(&hash);
                         }
                     }
-
-                    builder.clamp();
 
                     manager
                         .summary
@@ -1761,7 +1729,7 @@ fn enqueue_named_updates(
         }
         // The root's link to a workspace has no version to update. Other dependencies on that name
         // can only link to the workspace while it stays resolved. The differ has just resolved a row
-        // that is at an appended package, and the package's download finds it through that row.
+        // that is at an appended package.
         if package_id == invalid_package_id
             || package_id >= manager.lockfile.loaded_package_count
             || dependency.behavior.is_bundled()

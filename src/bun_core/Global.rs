@@ -1,6 +1,6 @@
 #![allow(non_upper_case_globals, non_snake_case)]
 
-use core::ffi::{CStr, c_char, c_int};
+use core::ffi::{CStr, c_int};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use const_format::{concatcp, formatcp};
@@ -584,14 +584,14 @@ pub fn set_thread_name(name: &ZStr) {
     {
         // SAFETY: macOS pthread_setname_np takes the current thread implicitly.
         unsafe {
-            let _ = libc::pthread_setname_np(name.as_ptr().cast::<c_char>());
+            let _ = libc::pthread_setname_np(name.as_ptr());
         }
     }
     #[cfg(target_os = "freebsd")]
     {
         // SAFETY: FreeBSD signature is (pthread_t, const char*).
         unsafe {
-            libc::pthread_set_name_np(libc::pthread_self(), name.as_ptr().cast::<c_char>());
+            libc::pthread_set_name_np(libc::pthread_self(), name.as_ptr());
         }
     }
     #[cfg(windows)]
@@ -649,17 +649,6 @@ fn run_exit_callbacks() {
     }
 }
 
-static IS_EXITING: AtomicBool = AtomicBool::new(false);
-
-#[unsafe(no_mangle)]
-extern "C" fn bun_is_exiting() -> c_int {
-    is_exiting() as c_int
-}
-
-fn is_exiting() -> bool {
-    IS_EXITING.load(Ordering::Relaxed)
-}
-
 // libc process-termination entry points used by `exit` /
 // `raise_ignoring_panic_handler_raw` below. All take by-value `c_int` or no
 // args and are `noreturn`/kernel-validated — no memory-safety preconditions,
@@ -683,7 +672,6 @@ unsafe extern "C" {
 
 /// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code.
 pub fn exit(code: u32) -> ! {
-    IS_EXITING.store(true, Ordering::Relaxed);
     // MOVE_DOWN: bun_analytics::features → bun_core (move-in pass).
     crate::features::EXITED.fetch_add(1, Ordering::Relaxed);
 
@@ -840,12 +828,10 @@ pub fn crash() -> ! {
 
 pub const user_agent: &str = concatcp!("Bun/", package_json_version);
 
-#[repr(transparent)]
-pub struct SyncCStr(pub *const c_char);
-// SAFETY: points into a `'static` string literal; the pointer is never mutated.
-unsafe impl Sync for SyncCStr {}
+const USER_AGENT_Z: &str = concatcp!(user_agent, "\0");
+/// A `const char*` to C++: a reference to an array is one pointer wide.
 #[unsafe(no_mangle)]
-static Bun__userAgent: SyncCStr = SyncCStr(concatcp!(user_agent, "\0").as_ptr().cast::<c_char>());
+static Bun__userAgent: &[u8; USER_AGENT_Z.len()] = USER_AGENT_Z.as_bytes().as_array().unwrap();
 
 /// The certificate authorities that TLS trusts when a connection names none, besides those in
 /// `NODE_EXTRA_CA_CERTS`.

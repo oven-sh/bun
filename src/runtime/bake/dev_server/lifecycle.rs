@@ -205,12 +205,8 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 Ok(s) => s,
                 Err(e) => Output::panic(format_args!("unhandled {}", e)),
             };
-            // Note: `sys::Stat` is `libc::stat` on POSIX / `uv_stat_t` on
-            // Windows (where mtime is `mtim.sec`). Debug-only cache-bust key.
-            #[cfg(not(windows))]
-            bun_core::write_any_to_hasher(&mut h, stat.st_mtime as i64);
-            #[cfg(windows)]
-            bun_core::write_any_to_hasher(&mut h, stat.mtim.sec as i64);
+            // Debug-only cache-bust key.
+            bun_core::write_any_to_hasher(&mut h, bun_sys::stat_mtime(&stat).sec);
             h.update(crate::bake::get_hmr_runtime(bake::Side::Client).code);
             h.update(crate::bake::get_hmr_runtime(bake::Side::Server).code);
         } else {
@@ -575,21 +571,19 @@ impl DevServer {
     pub(crate) fn set_routes<const SSL: bool, const DEBUG: bool>(
         &mut self,
         server: &crate::server::NewServer<SSL, DEBUG>,
+        app: &mut uws::NewApp<SSL>,
     ) -> crate::Result<bool> {
         // TODO: all paths here must be prefixed with publicPath if set.
         self.server = Some(AnyServer::from(server));
         // The server has its routes now; the scan of the pages ran before it had them.
         self.report_pages_hidden_by_server_routes();
-        let app = server.app().unwrap();
         let dev = std::ptr::from_mut::<Self>(self).cast::<c_void>();
 
         // Each `dev_route_tramp::<SSL, ID>` is a distinct C function with its handler baked in.
         macro_rules! route {
-            ($method:ident, $pattern:expr, $id:expr) => {{
-                // SAFETY: `app` is set before `set_routes` (server init path)
-                // and outlives it; the borrow is statement-scoped.
-                unsafe { &mut *app }.$method($pattern, Some(dev_route_tramp::<SSL, { $id }>), dev);
-            }};
+            ($method:ident, $pattern:expr, $id:expr) => {
+                app.$method($pattern, Some(dev_route_tramp::<SSL, { $id }>), dev)
+            };
         }
 
         route!(
@@ -619,8 +613,7 @@ impl DevServer {
         );
         route!(any, INTERNAL_PREFIX.as_bytes(), DevHandlerId::NotFound);
 
-        // SAFETY: see `route!` — statement-scoped reborrow of the live app.
-        unsafe { &mut *app }.ws::<Self, HmrSocket>(
+        app.ws::<Self, HmrSocket>(
             const_format::concatcp!(INTERNAL_PREFIX, "/hmr").as_bytes(),
             dev,
             0,

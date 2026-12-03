@@ -633,9 +633,14 @@ export const exposedInternals = {
   // Node's internal/fixed_queue module IS the FixedQueue class.
   "internal/fixed_queue": require("internal/fixed_queue").FixedQueue,
   "internal/assert/myers_diff": require("internal/assert/myers_diff"),
-  // Bun's internal/errors only carries aggregateTwoErrors; the ERR_* hierarchy
-  // is native, not a JS `codes` table, so nothing else is exposed here.
-  "internal/errors": require("internal/errors"),
+  // Bun's internal/errors only carries aggregateTwoErrors, and DNSException is in
+  // internal/dns; the ERR_* hierarchy is native, not a JS `codes` table.
+  "internal/errors": {
+    ...require("internal/errors"),
+    get DNSException() {
+      return require("internal/dns").DNSException;
+    },
+  },
   // normalizeEncoding wraps the same Rust binding node:crypto and the
   // webstream adapters call; the rest are node's own JS helpers, ported
   // verbatim from lib/internal/util.js where Bun has no native equivalent.
@@ -1002,7 +1007,7 @@ export const getEventLoopStats: () => {
   numPolls: number;
   loopActive: boolean;
   eventLoopAlive: boolean;
-  /** usockets/libuv loop iterations so far (us_internal_loop_pre count). */
+  /** usockets loop iterations so far (us_internal_loop_pre count). */
   iteration: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 
@@ -1010,8 +1015,6 @@ export const hostedGitInfo = {
   parseUrl: $bindgen("hosted_git_info_jsc.bind.ts", "parseUrl"),
   fromUrl: $bindgen("hosted_git_info_jsc.bind.ts", "fromUrl"),
 };
-
-export const translateUVErrorToE = $bindgen("error_jsc.bind.ts", "translateUVErrorToE");
 
 export const translateNtStatusToE = $bindgen("error_jsc.bind.ts", "translateNtStatusToE");
 

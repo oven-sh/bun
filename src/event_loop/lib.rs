@@ -7,9 +7,7 @@ pub mod EventLoopTimer;
 
 // ────────────────────────────────────────────────────────────────────────────
 // AnyEventLoop / MiniEventLoop.
-// `EventLoopHandle::set_as_parent_of` wires the parent. The Windows-only `uv_loop` projection
-// lives on `EventLoopHandle::uv_loop` (`#[cfg(windows)]`); the POSIX build is
-// gate-free.
+// `EventLoopHandle::set_as_parent_of` wires the parent.
 // ────────────────────────────────────────────────────────────────────────────
 
 #[path = "MiniEventLoop.rs"]
@@ -25,9 +23,7 @@ pub mod any_event_loop;
 // ─── public surface ─────────────────────────────────────────────────────────
 
 pub type JsResult<T> = core::result::Result<T, bun_core::JsError>;
-pub use ConcurrentTask::{
-    BoxedTask, ContextId, IntoTask, RefTask, Task, TaskTag, Taskable, task_tag,
-};
+pub use ConcurrentTask::{BoxedTask, ContextId, Task, TaskTag, Taskable, task_tag};
 
 // snake_case alias for the file-level-struct module so higher tiers avoid
 // the type/module namespace collision on the PascalCase form.

@@ -1331,6 +1331,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.args.absolute_working_dir = Some(cwd);
     ctx.positionals = slice_to_owned(args.positionals());
     if cmd == CommandTag::TestCommand {
+        // `bun --shell bun test`: this table doesn't know that `bun` is the value of a flag.
+        let before = ctx.positionals.iter().position(|it| &**it == b"test");
+        ctx.positionals.drain(..before.unwrap_or(0));
         let typed = ctx.positionals.len();
         for list in args.options(b"--files-from") {
             append_test_files_from(list, &mut ctx.positionals);
@@ -2503,10 +2506,8 @@ fn parse_build_command_options(
     bun_removable_features::removable_definition!(BuildCommand, parse_build_command_options);
     let library = args.flag(b"--library");
     let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
-    if library || cmd == CommandTag::CompileCommand {
-        let before = cli::script_or_command::count_before_command(args.positionals());
-        ctx.positionals.drain(..before);
-    }
+    let before = cli::script_or_command::count_before_command(args.positionals());
+    ctx.positionals.drain(..before);
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {

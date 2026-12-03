@@ -2702,6 +2702,9 @@ it("process.execArgv", async () => {
     ["index.ts --bun -a -b -c", [], ["--bun", "-a", "-b", "-c"]],
     ["--bun index.ts index.ts", ["--bun"], ["index.ts"]],
     ["run -e bruh -b index.ts foo -a -b -c", ["-e", "bruh", "-b"], ["foo", "-a", "-b", "-c"]],
+    ["--title run index.ts foo", ["--title", "run"], ["foo"]],
+    ["--title run run index.ts foo", ["--title", "run"], ["foo"]],
+    ["--title --filter run index.ts foo", ["--title", "--filter"], ["foo"]],
   ];
 
   for (const [cmd, execArgv, argv] of fixtures) {

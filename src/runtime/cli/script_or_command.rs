@@ -7,7 +7,7 @@ use bun_core::strings::without_trailing_slash;
 use bun_core::{Global, UnwrapOrOom, env_var};
 
 use super::check_command::working_directory;
-use super::command::Tag;
+use super::command::{Tag, command_named};
 
 /// The kind of thing `bun <command>` runs.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -58,7 +58,8 @@ fn place_of_short_with_value(shorts: &[u8]) -> Option<usize> {
 
 /// Whether `flag` is one of `bun`'s that has its value in the argument after it.
 fn has_value_in_next_argument(flag: &[u8]) -> bool {
-    match flag {
+    let mut aliases = super::arguments::NODE_SHORT_ALIASES.iter();
+    match aliases.find(|it| it.0 == flag).map_or(flag, |it| it.1) {
         [b'-', b'-', long @ ..] => matches!(
             values_of(&|names| names.matches_long(long)),
             Some(bun_clap::Values::One | bun_clap::Values::Many)
@@ -148,18 +149,136 @@ pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
     positionals.iter().position(is_command).unwrap_or(0)
 }
 
-/// `bun --cwd <dir> lint`: the command, which comes after the flags of `bun` and their values.
+/// The name of the command in a line that starts with flags, or `None` if the line names something to run. `first`, the
+/// first argument without a dash, can be the value of a flag: `bun --cwd test server.ts`.
 #[cold]
 #[inline(never)]
-pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
+pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]> {
     let args: Vec<&'static [u8]> = bun_core::argv().into_iter().collect();
-    let is_command = |arg: &&[u8]| matches!(*arg, b"check" | b"lint" | b"fmt" | b"compile");
-    if !args.iter().any(|arg| is_command(arg) || *arg == b"build") {
+    let is_command = |arg: &[u8]| command_named(arg) != Tag::AutoCommand;
+    if !args[1..].iter().any(|arg| is_command(arg)) {
         return None;
     }
-    let word = args.get(place_of_first_word(&args)?)?;
-    // `bun --cwd <dir> build` runs a script.
-    (is_command(word) || (*word == b"build" && has_library(&args))).then_some(*word)
+    let can_be_script = |arg: &[u8]| matches!(arg, b"check" | b"lint" | b"fmt" | b"compile");
+    let (before, after) = args.split_at(place_of_first_word(&args).unwrap_or(args.len()));
+    let word = after.first().copied();
+    if word.is_some_and(|it| can_be_script(it) || (it == b"build" && has_library(&args))) {
+        return word;
+    }
+    let chooses_packages = chooses_packages(before);
+    if let Some(name) = find_name_of(first, &args[1..], chooses_packages) {
+        return Some(name);
+    }
+    if without_values(before).any(asks_version) {
+        return None;
+    }
+    let Some(name) = word else {
+        // `bun --cwd test` runs the tests. The help in their place would exit with code 0.
+        return (first == b"test" && !without_values(before).any(evaluates)).then_some(first);
+    };
+    // As values, those four have never been taken for the command.
+    let reads_like_command = is_command(first) && !can_be_script(first);
+    let is_typed = typed(before).iter().any(|arg| core::ptr::eq(*arg, first));
+    let chooses_directory = || without_values(typed(before)).any(|arg| arg == b"--cwd");
+    match command_named(name) {
+        Tag::AutoCommand => None,
+        Tag::ReservedCommand if is_typed => None,
+        Tag::RunCommand if reads_like_command => word,
+        // `bun --filter app run dev` passes `dev` to the script `run`.
+        Tag::RunCommand if chooses_packages => None,
+        // `"test": "bun test"` would inherit a value in `BUN_OPTIONS`, and start itself.
+        Tag::RunCommand if is_typed => word,
+        // `bun --cwd <dir> build` runs a script.
+        _ if !reads_like_command || chooses_packages || chooses_directory() => None,
+        // It would take `-u <origin>` for `--update-snapshots`.
+        Tag::TestCommand if without_values(before).any(|it| short_with_value(it) == Some(b'u')) => {
+            Some(first)
+        }
+        // Not the script, which can be what is running: `"test": "bun --conditions bun test"`.
+        Tag::TestCommand | Tag::BuildCommand => word,
+        // The others can take the value for a package or a directory.
+        _ => Some(first),
+    }
+}
+
+/// The one of `args` that names the command `first` spells, as that command reads them. It has other flags than `bun`: `-p`
+/// has no value in `bun -p install`, and `--loglevel` has one in `bun --cwd ci --loglevel error install`.
+fn find_name_of(
+    first: &[u8],
+    args: &[&'static [u8]],
+    chooses_packages: bool,
+) -> Option<&'static [u8]> {
+    let tag_of = |name: &[u8]| match command_named(name) {
+        // `bun install <package>` is `bun add <package>`.
+        Tag::AddCommand => Tag::InstallCommand,
+        tag => tag,
+    };
+    let command = tag_of(first);
+    let manages_packages =
+        command.is_npm_related() || matches!(command, Tag::InfoCommand | Tag::WhyCommand);
+    let letters_without_value: &[u8] = match command {
+        Tag::TestCommand => b"u",
+        Tag::BunxCommand => b"dl",
+        _ if manages_packages => b"dpr",
+        _ => b"",
+    };
+    let has_no_value = |flag: &[u8]| {
+        short_with_value(flag)
+            .is_some_and(|it| bun_core::strings::contains_char(letters_without_value, it))
+    };
+    // `bun --cwd test test` runs the tests, and `bun --filter test test` a script.
+    let counts_again = match command {
+        Tag::AutoCommand | Tag::ReservedCommand | Tag::CreateCommand => false,
+        _ => !chooses_packages || manages_packages,
+    };
+    let mut args = args.iter().copied();
+    let mut can_be_value = false;
+    while let Some(arg) = args.next() {
+        if !arg.starts_with(b"-") || arg == b"-" {
+            if core::ptr::eq(arg, first) || (counts_again && tag_of(arg) == command) {
+                return Some(arg);
+            }
+            if !can_be_value {
+                return None;
+            }
+        } else if has_value_in_next_argument(arg) && !has_no_value(arg) {
+            args.next();
+        }
+        can_be_value = is_foreign_flag(arg);
+    }
+    None
+}
+
+/// Whether `arg` is a flag that `bun` doesn't have, so that the argument after it can be its value.
+fn is_foreign_flag(arg: &[u8]) -> bool {
+    match arg {
+        _ if name_of(arg) != arg => false,
+        [b'-', b'-', long @ ..] => {
+            !long.is_empty() && values_of(&|names| names.matches_long(long)).is_none()
+        }
+        [b'-', shorts @ ..] => {
+            let is_foreign = |short: &u8| values_of(&|names| names.short == Some(*short)).is_none();
+            short_with_value(arg).is_none() && shorts.iter().any(is_foreign)
+        }
+        _ => false,
+    }
+}
+
+fn asks_version(flag: &[u8]) -> bool {
+    match name_of(flag) {
+        [b'-', b'-', long @ ..] => matches!(long, b"version" | b"revision"),
+        [b'-', shorts @ ..] => {
+            let switches = place_of_short_with_value(shorts).map_or(shorts, |at| &shorts[..at]);
+            bun_core::strings::contains_char(switches, b'v')
+        }
+        _ => false,
+    }
+}
+
+/// `args` without the executable and what comes from `BUN_OPTIONS`.
+fn typed<'a>(args: &'a [&'a [u8]]) -> &'a [&'a [u8]] {
+    let start = 1 + bun_core::bun_options_argc();
+    args.get(start..).unwrap_or_default()
 }
 
 /// `args` up to `--`, without the values of flags of `bun` and `bun build`.
@@ -209,8 +328,7 @@ pub(crate) fn command_that_reads_like_build() -> Tag {
 
 /// Whether the flags `before` a name choose the packages whose script it is, which gets what follows the name.
 fn chooses_packages(before: &[&[u8]]) -> bool {
-    let typed = before.get(1 + bun_core::bun_options_argc()..);
-    let typed = || without_values(typed.unwrap_or_default());
+    let typed = || without_values(typed(before));
     let chooses = |flag: &[u8]| {
         matches!(name_of(flag), b"--filter" | b"--workspaces")
             || short_with_value(flag) == Some(b'F')
@@ -260,7 +378,7 @@ fn asks_the_command(command: &[u8], arg: &[u8]) -> bool {
 #[inline(never)]
 pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
     let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
-    // `bun --cwd lint dev`: `lint` is a directory.
+    // `bun --print=1 lint`: `lint` is an argument.
     let Some(at) = place_of_command(command) else {
         return true;
     };

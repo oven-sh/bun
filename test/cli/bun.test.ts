@@ -614,6 +614,207 @@ describe("bun", () => {
     });
   });
 
+  describe.concurrent("the value of a flag is not the command", () => {
+    // prettier-ignore
+    const packageManager = [
+      "add", "audit", "dedupe", "info", "install", "link", "outdated", "patch", "patch-commit", "pm", "prune", "publish",
+      "remove", "unlink", "update", "why",
+    ];
+    // prettier-ignore
+    const packages = [
+      ...packageManager, "app", "auth", "build", "bun", "check", "ci", "compile", "completions", "create", "discord", "exec",
+      "fmt", "getcompletes", "help", "init", "lint", "repl", "run", "test", "upgrade", "x",
+    ];
+    const program = (name: string) => `console.log(["${name}", ...process.argv.slice(2)].join(" "));`;
+    const manifest = (name: string) => ({
+      name,
+      scripts: Object.fromEntries(["dev", "build", "test", "deploy", "run"].map(it => [it, `echo ${it} of ${name}`])),
+    });
+
+    async function run(
+      args: readonly string[],
+      env: Record<string, string> = {},
+      scripts: Record<string, string> = {},
+    ) {
+      const words = [...args, ...Object.values(scripts).flatMap(script => script.split(" "))];
+      const named = packages.filter(name => words.includes(name));
+      using dir = tempDir("flag-value", {
+        "package.json": JSON.stringify({
+          name: "root",
+          workspaces: named,
+          scripts: { ...manifest("root").scripts, ...scripts },
+        }).replaceAll("BUN", `'${bunExe().replaceAll("\\", "/")}'`),
+        "file.ts": program("root"),
+        "node_modules/config/index.js": `console.log("config");`,
+        "test/a.test.ts": `import { test } from "bun:test"; test("passes", () => {});`,
+        ...Object.fromEntries(named.map(name => [`${name}/package.json`, JSON.stringify(manifest(name))])),
+        ...Object.fromEntries(named.map(name => [`${name}/file.ts`, program(name)])),
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        cwd: String(dir),
+        // A command that starts by mistake finds no registry and no file of the user.
+        env: {
+          ...bunEnv,
+          HOME: String(dir),
+          BUN_INSTALL: String(dir),
+          BUN_CONFIG_REGISTRY: "http://127.0.0.1:1/",
+          NO_COLOR: "1",
+          ...env,
+        },
+        stdin: Buffer.from(program("stdin")),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.replaceAll("\r\n", "\n"), stderr, exitCode };
+    }
+
+    test.each(packages)("bun --cwd %s file.ts runs the file", async name => {
+      expect(await run(["--cwd", name, "file.ts", "a", "--b"])).toEqual({
+        stdout: `${name} a --b\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      [["--cwd", "test", "dev"], "dev of test\n"],
+      [["--cwd", "test", "build"], "build of test\n"],
+      [["--cwd", "test", "run", "test"], "test of test\n"],
+      [["--cwd", "test", "--", "file.ts", "test"], "test test\n"],
+      [["--cwd", "test", "--title=a", "file.ts", "test"], "test test\n"],
+      [["--enable-source-maps", "--cwd", "test", "file.ts"], "test\n"],
+      [["--cwd", "test", "-"], "stdin\n"],
+      [["--cwd", "auth", "deploy"], "deploy of auth\n"],
+      [["--filter", "auth", "dev"], "auth dev: dev of auth\nauth dev: Exited with code 0\n"],
+      [["--filter", "test", "test"], "test test: test of test\ntest test: Exited with code 0\n"],
+      [["-F", "build", "build"], "build build: build of build\nbuild build: Exited with code 0\n"],
+      [
+        ["-F", "build", "run", "dev", "--library"],
+        "build dev: dev of build --library\nbuild dev: Exited with code 0\n",
+      ],
+      [["--shell", "bun", "dev"], "dev of root\n"],
+      [["--shell", "bun", "deploy"], "deploy of root\n"],
+      [["--conditions", "bun", "file.ts"], "root\n"],
+      [["--conditions", "bun", "-p", "1 + 1"], "2\n"],
+      [["--title", "test", "--cwd", "app", "build"], "build of app\n"],
+      [["-r", "config", "file.ts"], "config\nroot\n"],
+      [["-", "test"], "stdin test\n"],
+      // https://github.com/oven-sh/bun/issues/10333
+      [["--cwd", "app", "run", "dev"], "dev of app\n"],
+      [["--console-depth", "5", "run", "file.ts"], "root\n"],
+      [["--cwd", "app", "build"], "build of app\n"],
+      [["--cwd", "app", "test"], "test of app\n"],
+      [["--title", "check", "test"], "test of root\n"],
+      [["--filter", "app", "run", "dev"], "app run: run of app dev\napp run: Exited with code 0\n"],
+      [["--cwd", "run", "run", "dev"], "dev of run\n"],
+      [["--cwd", "exec", "exec", "echo executed"], "executed\n"],
+    ])("bun %j prints %j", async (args, printed) => {
+      const { stdout, exitCode } = await run(args);
+      expect(stdout).toBe(printed);
+      expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      ["--conditions bun", ["file.ts"], "root\n"],
+      ["--conditions test", ["run", "dev"], "dev of root\n"],
+      ["--smol", ["--cwd", "app", "run", "dev"], "dev of app\n"],
+    ])("BUN_OPTIONS=%j bun %j prints %j", async (BUN_OPTIONS, args, printed) => {
+      const { stdout, exitCode } = await run(args, { BUN_OPTIONS });
+      expect(stdout).toBe(printed);
+      expect(exitCode).toBe(0);
+    });
+
+    // It fails the second time.
+    const once = (rest: string) => `mkdir started && BUN ${rest}`;
+
+    test.each([
+      ["test", "", { test: once("--conditions bun test") }, " 1 pass"],
+      ["test", "", { test: once("run unit"), unit: "BUN --conditions bun test" }, " 1 pass"],
+      ["test", "--conditions bun", { test: once("test") }, " 1 pass"],
+      ["build", "", { build: once("--shell bun build file.ts") }, "// file.ts"],
+      ["build", "--title test", { build: once("build file.ts") }, "// file.ts"],
+      ["build", "", { build: once("--cwd auth build") }, "build of auth"],
+      ["test", "", { test: once("--filter test test") }, "test of test"],
+    ])("bun run %s works (BUN_OPTIONS=%j, %j)", async (name, BUN_OPTIONS, scripts, printed) => {
+      const { stdout, stderr, exitCode } = await run(["run", name], { BUN_OPTIONS }, scripts);
+      expect(stdout + stderr).toContain(printed);
+      expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      ["test", "--conditions app"],
+      ["audit", "--conditions bun"],
+      ["deploy", "--conditions bun"],
+    ])("the script %s does not start itself with BUN_OPTIONS=%j", async (name, BUN_OPTIONS) => {
+      const { stderr } = await run(["run", name], { BUN_OPTIONS }, { [name]: once(name) });
+      expect(stderr.split("$ mkdir started").length - 1).toBeLessThanOrEqual(1);
+    });
+
+    test("it is not a filter of bun test", async () => {
+      const { stderr, exitCode } = await run(["--shell", "bun", "test", "nothing"]);
+      expect(stderr).toContain("The following filters did not match any test files:\n nothing\n");
+      expect(exitCode).toBe(1);
+    });
+
+    test.each(["-p", "-pe", "--print", "--eval"])("bun %s test evaluates it", async flag => {
+      const { stderr, exitCode } = await run([flag, "test"]);
+      expect(stderr).toContain("ReferenceError: test is not defined");
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([
+      [["--cwd", "test", "--version"], ["--version"]],
+      [["--cwd", "app", "--version", "run", "dev"], ["--version"]],
+      [["--cwd", "app", "-bv", "run", "dev"], ["--version"]],
+      [["--cwd", "app", "--revision", "run", "dev"], ["--revision"]],
+    ])("bun %j is bun %j", async (args, same) => {
+      const [actual, expected] = await Promise.all([run(args), run(same)]);
+      expect(actual).toEqual(expected);
+    });
+
+    test.each(["app", "update", "publish"])("bun --cwd %s prints the help", async name => {
+      const { stdout, exitCode } = await run(["--cwd", name]);
+      expect(stdout).toContain("Usage: bun <command>");
+      expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      [["--cwd", "test"]],
+      [["--cwd", "test", "test"]],
+      [["--cwd", "test", "--timeout", "9000", "test"]],
+      [["--conditions", "bun", "test"]],
+      [["-u", "test"]],
+    ])("bun %j runs the tests", async args => {
+      const { stderr, exitCode } = await run(args);
+      expect(stderr).toContain(" 1 pass");
+      expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      ...packageManager.map(name => [["-p", name], `bun ${name}`] as [string[], string]),
+      [["-d", "add"], "bun add"],
+      [["-r", "update"], "bun update"],
+      [["-p", "--frozen-lockfile", "install"], "bun install"],
+      [["--cwd", "ci", "--loglevel", "error", "install"], "bun install"],
+      [["--cwd", "ci", "add"], "bun add"],
+      [["--cwd", "add", "install"], "bun install"],
+      [["--filter", "ci", "install"], "bun install"],
+      [["-d", "x"], "bunx"],
+      [["-y", "-p=app", "x"], "bunx"],
+      [["--cwd", "x", "-p", "app", "x"], "bunx"],
+      [["--title", "upgrade", "upgrade"], "bun upgrade"],
+      [["--title", "upgrade", "-u", "http://localhost/", "test"], "bun upgrade"],
+      [["--cwd", "test", "--no-script", "check", "test"], "bun check"],
+      [["--cwd", "repl", "repl"], "bun run"],
+    ])("bun %j --help is the help of %s", async (args, command) => {
+      const { stdout, stderr, exitCode } = await run([...args, "--help"]);
+      expect((stdout + stderr).split("\n").find(line => line.startsWith("Usage: "))).toStartWith(`Usage: ${command} `);
+      expect(exitCode).toBe(0);
+    });
+  });
+
   test("--help lists check, lint and fmt", async () => {
     await using proc = Bun.spawn({ cmd: [bunExe(), "--help"], env: bunEnv, stderr: "pipe" });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);

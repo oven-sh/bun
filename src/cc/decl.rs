@@ -347,6 +347,7 @@ impl Tu {
                 ty = self.syms[s].ty;
             } else {
                 ty = self.new_type(kind, AGG, -1, 1, 0);
+                self.tm(ty).len = id as i64;
                 self.declare(id, SY_TAG, ty, 0);
             }
             if self.tok.k() != LC {

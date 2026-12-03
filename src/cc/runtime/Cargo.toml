@@ -11,4 +11,5 @@ workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 bun_cc.workspace = true
+bun_threading.workspace = true
 libc.workspace = true

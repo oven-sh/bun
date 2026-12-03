@@ -56,18 +56,7 @@ impl Target {
         },
     };
 
-    pub const ALL: [Target; 6] = {
-        let mut all = [Target::HOST; 6];
-        let mut i = 0;
-        while i < all.len() {
-            all[i].arch = [Arch::X64, Arch::Arm64][i % 2];
-            all[i].system = [System::LinuxGnu, System::LinuxMusl, System::MacOs][i / 2];
-            i += 1;
-        }
-        all
-    };
-
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match (self.system, self.arch) {
             (System::LinuxGnu, Arch::X64) => "linux-x64",
             (System::LinuxGnu, Arch::Arm64) => "linux-arm64",
@@ -115,7 +104,9 @@ impl Target {
         if self != Target::HOST && exists(&for_cross_compilers) {
             return vec![for_cross_compilers];
         }
-        let shares_the_rest = self.system == Target::HOST.system && exists(&part_that_differs);
+        // The headers of the kernel come here, too.
+        let of_c_library = [&part_that_differs[..], b"/bits"].concat();
+        let shares_the_rest = self.system == Target::HOST.system && exists(&of_c_library);
         all.push(part_that_differs);
         if self == Target::HOST || shares_the_rest {
             all.push(b"/usr/include".to_vec());

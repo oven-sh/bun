@@ -1,13 +1,9 @@
 //! The optimizing code generator, which is a part of JavaScriptCore.
-#![allow(
-    clippy::disallowed_types,
-    reason = "bun_threading would bring Bun's C++ into bun-cc"
-)]
-use crate::os::{let_this_thread_write_code, now_ms};
+use crate::os::let_this_thread_write_code;
 use bun_cc::{FnIr, Function, Link, Node, Scope, Stmt, Var, hash_of_declarations};
+use bun_threading::{Condvar, Guarded};
 use core::ffi::{CStr, c_char, c_void};
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, PoisonError};
+use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering::Relaxed};
 
 /// `JSC::AOT::C::Input`
 #[repr(C)]
@@ -43,8 +39,9 @@ enum Mail {
 
 /// WTF wants to find a thread on the stack that the system has given it, which C code does not promise.
 struct Thread {
-    mail: Mutex<Mail>,
-    has_changed: Condvar,
+    mail: Guarded<Mail>,
+    has_input: Condvar,
+    has_code: Condvar,
 }
 
 /// A child of `vfork`, `_Fork` or `clone`, of which `pthread_atfork` does not tell, neither has the thread nor can start it.
@@ -54,15 +51,10 @@ const BYTES_OF_STACK: usize = 64 << 20;
 
 static THREAD: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
 static LINK: AtomicPtr<Link> = AtomicPtr::new(core::ptr::null_mut());
-static MS_SPENT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn start_in_this_process() {
     THREAD.store(core::ptr::null_mut(), Relaxed);
     PROCESS.store(std::process::id() as i32, Relaxed);
-}
-
-pub(crate) fn ms_spent() -> f64 {
-    f64::from_bits(MS_SPENT.load(Relaxed))
 }
 
 /// # Safety
@@ -96,28 +88,25 @@ unsafe extern "C" fn allocate_code(size: u32) -> *mut u8 {
 }
 
 impl Thread {
-    fn send(&self, mail: Mail) {
-        *self.mail.lock().unwrap_or_else(PoisonError::into_inner) = mail;
-        self.has_changed.notify_one();
+    fn send(&self, mail: Mail, has_mail: &Condvar) {
+        *self.mail.lock() = mail;
+        has_mail.notify_one();
     }
 
-    fn receive<T>(&self, open: impl Fn(&Mail) -> Option<T>) -> T {
-        let mut mail = self.mail.lock().unwrap_or_else(PoisonError::into_inner);
+    fn receive<T>(&self, has_mail: &Condvar, open: impl Fn(&Mail) -> Option<T>) -> T {
+        let mut mail = self.mail.lock();
         loop {
             if let Some(contents) = open(&mail) {
                 *mail = Mail::Empty;
                 return contents;
             }
-            mail = self
-                .has_changed
-                .wait(mail)
-                .unwrap_or_else(PoisonError::into_inner);
+            has_mail.wait_guarded(&mut mail);
         }
     }
 
     fn run(&self) {
         loop {
-            let (compile, input) = self.receive(|mail| {
+            let (compile, input) = self.receive(&self.has_input, |mail| {
                 if let Mail::Input(compile, input) = *mail {
                     Some((compile, input))
                 } else {
@@ -125,15 +114,17 @@ impl Thread {
                 }
             });
             // SAFETY: the sender waits, holds the compiler's lock for this thread and keeps `input` alive.
-            self.send(Mail::Code(unsafe { compile(input as *const c_void) } as u64));
+            let code = unsafe { compile(input as *const c_void) };
+            self.send(Mail::Code(code as u64), &self.has_code);
         }
     }
 
     /// Takes the signal mask and the rounding mode of the thread that is in the compiler.
     fn start() -> Option<&'static Thread> {
         let thread: &'static Thread = Box::leak(Box::new(Thread {
-            mail: Mutex::new(Mail::Empty),
-            has_changed: Condvar::new(),
+            mail: Guarded::init(Mail::Empty),
+            has_input: Condvar::new(),
+            has_code: Condvar::new(),
         }));
         std::thread::Builder::new()
             .name("C compiler".into())
@@ -181,19 +172,17 @@ impl bun_cc::Backend for Backend {
             callee_of,
             symbol_named,
             allocate_code,
-            validates: function.validates,
+            validates: cfg!(debug_assertions),
         };
         LINK.store(link, Relaxed);
-        let start = now_ms();
-        thread.send(Mail::Input(self.0, (&raw const input).expose_provenance()));
-        let code = thread.receive(|mail| {
+        let mail = Mail::Input(self.0, (&raw const input).expose_provenance());
+        thread.send(mail, &thread.has_input);
+        thread.receive(&thread.has_code, |mail| {
             if let Mail::Code(code) = *mail {
                 Some(code)
             } else {
                 None
             }
-        });
-        MS_SPENT.store((ms_spent() + now_ms() - start).to_bits(), Relaxed);
-        code
+        })
     }
 }

@@ -51,8 +51,8 @@ pub mod compiler {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod compiler {
     use bun_ast::{Location, Msg};
-    use bun_cc::{Arch, Diagnostic, Mode, Options, Sink, Source, Target, image::is_image};
-    use bun_cc_runtime::{Backend, Program, System, append_with_huge_pages};
+    use bun_cc::{Arch, Diagnostic, Options, Sink, Source, Target, image::is_image};
+    use bun_cc_runtime::{Program, Purpose, System, append_with_huge_pages};
     use bun_core::env::{Architecture, OperatingSystem};
     use bun_core::{env_var, strings};
     use bun_options_types::compile_target::{CompileTarget, Libc};
@@ -120,19 +120,21 @@ pub mod compiler {
 
     pub fn compile(
         process: Process,
-        mode: Mode,
         target: Target,
-        backend: Option<Backend>,
+        purpose: Purpose,
         source: Source<'_>,
     ) -> Result<Program, Diagnostic> {
-        let mut options = Options::new(mode);
-        options.target = target;
         let asked_for = env_var::C_INCLUDE_PATH::get().unwrap_or_default();
-        options.system_include_dirs = strings::tokenize(asked_for, b":")
-            .map(<[u8]>::to_vec)
-            .chain(target.directories_of_headers(env_var::SDKROOT::get(), bun_sys::exists))
-            .collect();
-        Program::compile(Arc::new(process), options, backend, &[source])
+        let options = Options {
+            target,
+            system_include_dirs: strings::tokenize(asked_for, b":")
+                .map(<[u8]>::to_vec)
+                .chain(target.directories_of_headers(env_var::SDKROOT::get(), bun_sys::exists))
+                .collect(),
+            optimizes_after: env_var::BUN_DEBUG_C_OPTIMIZE_AFTER::get().map(|it| it as u32),
+            ..Options::default()
+        };
+        Program::compile(Arc::new(process), options, purpose, &[source])
     }
 
     fn target_for(target: CompileTarget) -> Option<Target> {
@@ -188,9 +190,8 @@ pub mod compiler {
         let (symbol, contents) = (symbol_of_process, Some(contents));
         match compile(
             Process { symbol },
-            Mode::Image,
             target,
-            None,
+            Purpose::Image,
             Source { path, contents },
         ) {
             Ok(program) => {

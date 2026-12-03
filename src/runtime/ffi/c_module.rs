@@ -84,15 +84,44 @@ mod platform {
         Process, compile, compiler_was_removed, message_of, symbol_of_process,
     };
     use bun_bundler::c::message;
-    use bun_cc::{Diagnostic, Export, Interface, Mode, Source, Target, ValueType, image::is_image};
-    use bun_cc_runtime::{Backend, Image, Program};
+    use bun_cc::image::is_image;
+    use bun_cc::{Diagnostic, Export, Interface, Signature, Source, Target, ValueType};
+    use bun_cc_runtime::{Backend, Image, Program, Purpose};
     use bun_core::{EncodedSlice, Mutex};
+    use core::cell::OnceCell;
     use core::ffi::{CStr, c_char, c_int, c_void};
     use std::sync::Once;
 
     unsafe extern "C" {
         fn Bun__C__optimize(input: *const c_void) -> *mut c_void;
         safe fn Bun__C__hashOfDeclarations() -> u32;
+        fn Bun__CreateJSCFFIFunctionWithNapiEnv(
+            global: &JSGlobalObject,
+            env: *mut c_void,
+            name: &EncodedSlice,
+            parameters: *const u8,
+            count: u32,
+            result: u8,
+            target: usize,
+        ) -> JSValue;
+        fn Bun__CreateFunctionForNapiCallback(
+            env: *mut c_void,
+            name: &EncodedSlice,
+            callback: usize,
+        ) -> JSValue;
+        fn Bun__makeNapiEnvForFile(
+            global: &JSGlobalObject,
+            get_version: usize,
+            default_version: i32,
+            path: *const u8,
+            path_len: usize,
+        ) -> *mut c_void;
+        fn Bun__initializeNapiModule(env: *mut c_void, initialize: usize) -> JSValue;
+        fn Bun__initializeRegisteredNapiModules(
+            global: &JSGlobalObject,
+            modules: *const NapiModule,
+            count: usize,
+        ) -> JSValue;
         #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
         static stdout: *mut libc::FILE;
         static environ: *mut *mut c_char;
@@ -111,14 +140,24 @@ mod platform {
             }
         }
 
-        fn main(&self) -> Option<&Export> {
+        fn export(&self, name: &[u8]) -> Option<&Export> {
             let mut exports = self.interface().exports.iter();
-            exports.find(|export| export.name == b"main")
+            exports.find(|export| export.name == name)
         }
     }
 
+    /// `napi_module`
+    type NapiModule = [usize; 9];
+
+    struct Loaded {
+        code: Code,
+        /// By its constructors.
+        registered: Vec<NapiModule>,
+    }
+
     /// Like a shared library, a file is loaded once for all threads and stays: its code may have left pointers anywhere.
-    static LOADED: Mutex<Vec<(Box<[u8]>, &'static Code)>> = Mutex::new(Vec::new());
+    static LOADED: Mutex<Vec<(Box<[u8]>, &'static Loaded)>> = Mutex::new(Vec::new());
+    static REGISTERED: Mutex<Vec<NapiModule>> = Mutex::new(Vec::new());
     static AT_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static AT_QUICK_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -168,11 +207,16 @@ mod platform {
         unsafe { libc::_exit(status) }
     }
 
+    extern "C" fn napi_module_register(module: Option<&NapiModule>) {
+        REGISTERED.lock().push(module.copied().unwrap_or_default());
+    }
+
     fn symbol(name: &CStr) -> *const c_void {
         match name.to_bytes() {
             b"atexit" => at_exit as *const c_void,
             b"at_quick_exit" => at_quick_exit as *const c_void,
             b"quick_exit" => quick_exit as *const c_void,
+            b"napi_module_register" => napi_module_register as *const c_void,
             _ => Bun__FFI__replaceSignalFunction(symbol_of_process(name).cast_mut()),
         }
     }
@@ -199,7 +243,7 @@ mod platform {
         // SAFETY: these are the two functions of `JSC::AOT::C`.
         let backend = unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) };
         let process = Process { symbol };
-        compile(process, Mode::RunBySize, Target::HOST, backend, source)
+        compile(process, Target::HOST, Purpose::Run(backend), source)
     }
 
     /// Text is left to the compiler, which reads it to where it is needed.
@@ -216,7 +260,7 @@ mod platform {
         contents: Option<&[u8]>,
         engine: Engine,
         watch: &mut dyn FnMut(&[u8]),
-    ) -> Result<&'static Code, Box<bun_ast::Msg>> {
+    ) -> Result<&'static Loaded, Box<bun_ast::Msg>> {
         let read;
         let contents = match contents {
             Some(contents) => Some(contents),
@@ -233,13 +277,13 @@ mod platform {
 
         let mut loaded = LOADED.lock();
         let latest = loaded.iter().rfind(|entry| *entry.0 == *path);
-        if let Some(&(_, code)) = latest
-            && match code {
+        if let Some(&(_, latest)) = latest
+            && match &latest.code {
                 Code::Program(program) => image.is_none() && program.has_been_made_of(source),
                 Code::Image(_, bytes) => image == Some(bytes),
             }
         {
-            return Ok(code);
+            return Ok(latest);
         }
 
         let code = if let Some(bytes) = image {
@@ -255,20 +299,23 @@ mod platform {
             )
             .map(Code::Program)
         };
-        let code: &'static Code = Box::leak(Box::new(code.map_err(|error| {
+        let code = code.map_err(|error| {
             watch(&error.path);
             message_of(&error)
-        })?));
-        if let Code::Program(program) = code {
+        })?;
+        if let Code::Program(program) = &code {
             program.files().iter().skip(1).for_each(|file| watch(file));
         }
-        loaded.push((path.into(), code));
 
         run_handlers_at_exit();
         let interface = code.interface();
         AT_EXIT.lock().extend_from_slice(&interface.destructors);
+        REGISTERED.lock().clear();
         interface.constructors.iter().copied().for_each(call);
-        Ok(code)
+        let registered = core::mem::take(&mut *REGISTERED.lock());
+        let latest: &'static Loaded = Box::leak(Box::new(Loaded { code, registered }));
+        loaded.push((path.into(), latest));
+        Ok(latest)
     }
 
     fn abi_type(value: ValueType) -> Option<ABIType> {
@@ -285,13 +332,98 @@ mod platform {
             ValueType::U64 => ABIType::U64Fast,
             ValueType::F32 => ABIType::Float,
             ValueType::F64 => ABIType::Double,
-            ValueType::Pointer => ABIType::Ptr,
+            ValueType::Pointer | ValueType::NapiCallbackInfo => ABIType::Ptr,
             ValueType::String => ABIType::CString,
+            ValueType::NapiEnv => ABIType::NapiEnv,
+            ValueType::NapiValue => ABIType::NapiValue,
             ValueType::Other => return None,
         })
     }
 
     const MOST_PARAMETERS: usize = 32;
+
+    fn is_napi_callback(signature: &Signature) -> bool {
+        signature.result == ValueType::NapiValue
+            && signature.parameters == [ValueType::NapiEnv, ValueType::NapiCallbackInfo]
+    }
+
+    fn uses_napi(signature: &Signature) -> bool {
+        let mut all = signature.parameters.iter().chain([&signature.result]);
+        all.any(|it| matches!(it, ValueType::NapiEnv | ValueType::NapiValue))
+    }
+
+    fn tag(value: ValueType) -> u8 {
+        abi_type(value).expect("it can be called") as u8
+    }
+
+    /// The functions of a module share it.
+    struct NapiEnv<'a> {
+        code: &'a Code,
+        path: &'a [u8],
+        made: OnceCell<*mut c_void>,
+    }
+
+    impl NapiEnv<'_> {
+        fn get(&self, global: &JSGlobalObject) -> *mut c_void {
+            const VERSION_OF_HEADERS: i32 = 10;
+            let version = self.code.export(b"node_api_module_get_api_version_v1");
+            // SAFETY: what has this name has the type that `NAPI_MODULE_INIT` gives it.
+            *self.made.get_or_init(|| unsafe {
+                Bun__makeNapiEnvForFile(
+                    global,
+                    version.map_or(0, |it| it.address),
+                    VERSION_OF_HEADERS,
+                    self.path.as_ptr(),
+                    self.path.len(),
+                )
+            })
+        }
+    }
+
+    #[inline(never)]
+    fn function_with_napi(
+        global: &JSGlobalObject,
+        export: &'static Export,
+        env: &NapiEnv<'_>,
+    ) -> JsResult<JSValue> {
+        let env = env.get(global);
+        let (name, signature) = (EncodedSlice::utf8(&export.name), &export.signature);
+        let parameters: Vec<u8> = signature.parameters.iter().copied().map(tag).collect();
+        // SAFETY: `parameters` outlives the call, and `address` is a function of this signature.
+        bun_jsc::call_check_slow(global, || unsafe {
+            if is_napi_callback(signature) {
+                return Bun__CreateFunctionForNapiCallback(env, &name, export.address);
+            }
+            Bun__CreateJSCFFIFunctionWithNapiEnv(
+                global,
+                env,
+                &name,
+                parameters.as_ptr(),
+                parameters.len() as u32,
+                tag(signature.result),
+                export.address,
+            )
+        })
+    }
+
+    #[inline(never)]
+    fn initialize_addon(
+        global: &JSGlobalObject,
+        registered: &[NapiModule],
+        initialize: Option<&Export>,
+        env: &NapiEnv<'_>,
+    ) -> JsResult<JSValue> {
+        // SAFETY: as above.
+        bun_jsc::call_zero_is_throw(global, || unsafe {
+            match initialize.filter(|_| registered.is_empty()) {
+                Some(it) => Bun__initializeNapiModule(env.get(global), it.address),
+                None => {
+                    let (modules, count) = (registered.as_ptr(), registered.len());
+                    Bun__initializeRegisteredNapiModules(global, modules, count)
+                }
+            }
+        })
+    }
 
     fn why_it_cannot_be_called(export: &Export) -> Option<&'static CStr> {
         let signature = &export.signature;
@@ -303,12 +435,22 @@ mod platform {
             Some(c"it returns a struct, a union, a long double or a 128-bit integer")
         } else if signature.parameters.contains(&ValueType::Other) {
             Some(c"it takes a struct, a union, a long double or a 128-bit integer")
+        } else if signature.result == ValueType::NapiEnv {
+            Some(c"it returns a napi_env")
+        } else if signature.parameters.contains(&ValueType::NapiCallbackInfo)
+            && !is_napi_callback(signature)
+        {
+            Some(c"it takes a napi_callback_info, and is not a napi_callback")
         } else {
             None
         }
     }
 
-    fn function_for(global: &JSGlobalObject, export: &'static Export) -> JsResult<JSValue> {
+    fn function_for(
+        global: &JSGlobalObject,
+        export: &'static Export,
+        env: &NapiEnv<'_>,
+    ) -> JsResult<JSValue> {
         let name = EncodedSlice::utf8(&export.name);
         let signature = &export.signature;
         if let Some(refusal) = why_it_cannot_be_called(export) {
@@ -320,7 +462,17 @@ mod platform {
                 refusal.as_ptr().cast_mut().cast(),
             ));
         }
-        let tag = |value| abi_type(value).expect("checked above") as u8;
+        if uses_napi(signature) {
+            return bun_removable_features::call_removable_or!(
+                NativeAddons,
+                Throw,
+                { Err(throw_for_removed_feature(global, Feature::NativeAddons)) },
+                function_with_napi,
+                global,
+                export,
+                env
+            );
+        }
         let parameters: Vec<u8> = signature.parameters.iter().copied().map(tag).collect();
         // SAFETY: `parameters` outlives the call, and `address` is a function of this signature.
         bun_jsc::call_check_slow(global, || unsafe {
@@ -406,13 +558,14 @@ mod platform {
         throw_if_disabled(global)?;
         throw_if_compiler_is_disabled(global)?;
         throw_if_code_cannot_be_written(global)?;
-        let code = find_or_compile(path, contents, Engine::Runs, watch)
+        let loaded = find_or_compile(path, contents, Engine::Runs, watch)
             .map_err(|error| report(log, *error))?;
+        let code = &loaded.code;
 
         let is_program = is_main || matches!(code, Code::Image(image, _) if image.is_entry_point());
         let vm = global.bun_vm();
         if let Some(main) = code
-            .main()
+            .export(b"main")
             .filter(|_| is_program && vm.is_main_thread.get())
         {
             let name = match bun_core::util::argv().get(0) {
@@ -424,9 +577,25 @@ mod platform {
                 .set(call_main(main, name, vm.argv));
         }
 
+        let made = OnceCell::new();
+        let env = NapiEnv { code, path, made };
+        let initialize = code.export(b"napi_register_module_v1");
+        if initialize.is_some() || !loaded.registered.is_empty() {
+            return Ok(bun_removable_features::call_removable_or!(
+                NativeAddons,
+                Throw,
+                { Err(throw_for_removed_feature(global, Feature::NativeAddons)) },
+                initialize_addon,
+                global,
+                &loaded.registered,
+                initialize,
+                &env
+            )?);
+        }
+
         let exports = JSValue::create_empty_object(global, code.interface().exports.len());
         for export in &code.interface().exports {
-            let function = function_for(global, export)?;
+            let function = function_for(global, export, &env)?;
             exports.put(global, EncodedSlice::utf8(&export.name), function);
         }
         Ok(exports)
@@ -438,9 +607,9 @@ mod platform {
         arguments: &[Box<[u8]>],
         log: &mut bun_ast::Log,
     ) -> crate::Result<u8> {
-        let code = find_or_compile(path, None, Engine::StartsWhenNeeded, &mut |_| {})
+        let loaded = find_or_compile(path, None, Engine::StartsWhenNeeded, &mut |_| {})
             .map_err(|error| report(log, *error))?;
-        let Some(main) = code.main() else {
+        let Some(main) = loaded.code.export(b"main") else {
             let error = message([b"\"", path, b"\" has no main()"].concat());
             return Err(report(log, *error));
         };

@@ -77,12 +77,22 @@ enum { beyond_int = 0x80000000, below_zero = -1 };
 NOINLINE static unsigned enumerators(unsigned x, int never) { return never ? (x >> -1) & 255 : x + most + (x < most) + (top > 0) + (all > x) + sizeof(all) + sizeof(beyond_int) + sizeof(below_zero); }
 static u64 of_the_library(void) { ldiv_t l = ldiv(1000003, 7); div_t d = div(-17, 5); return mix(mix(l.quot, l.rem), mix(d.quot, d.rem)); }
 
+extern inline __attribute__((gnu_inline, always_inline)) u64 defined_again(void) { return 6; }
+#define DEFINE_AGAIN u64 defined_again(void) { return 7; }
+DEFINE_AGAIN
+u64 (*volatile to_defined_again)(void) = defined_again;
+
 int main(int argc, char **argv) {
   REPEAT(in_floating_point_registers); REPEAT(on_the_stack); REPEAT(in_memory); REPEAT(variable_arguments);
-  REPEAT(aligned_beyond_the_stack); REPEAT(bytes_that_are_never_set); REPEAT(unusual_classes); REPEAT(of_the_library);
+  REPEAT(aligned_beyond_the_stack); REPEAT(bytes_that_are_never_set); REPEAT(unusual_classes); REPEAT(of_the_library); REPEAT(to_defined_again);
   char text[200];
   snprintf(text, sizeof text, "%d %g %s %ld %c %g %d %g %d %g %d %g %g %g %g %g %lld", 1, 2.5, "3", 4L, '5', 6.5, 7, 8.5, 9, 10.5, 11, 12.5, 13.5, 14.5, 15.5, 16.5, 17LL);
   printf("%s\n%d %d %d %d %d\n", text, (int)sizeof(enum small), (int)sizeof(most), (int)sizeof(wide), negative < 0, (int)sizeof(struct bits));
+  __builtin___memset_chk(text, 'x', 9, __builtin_object_size(text, 0));
+  __builtin___strcpy_chk(text + 3, "yz", __builtin_object_size(text, 1));
+  __builtin___snprintf_chk(text + 5, 9, 0, __builtin_object_size(text, 1), "%d", 42);
+  __builtin___memcpy_chk(text + 1, (char[]){ 'a', 'b' }, 2, __builtin_object_size(text, 0));
+  __builtin___printf_chk(1, "%s ", text);
   printf("%u\n", enumerators(7, argc > 9));
   if (argc > 9) return ((__int128)1 << 127) / -1 + (__int128)5 % 0;
 }

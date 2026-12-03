@@ -8,7 +8,6 @@ members = [
   "src/bundler",
   "src/cc",
   "src/cc/runtime",
-  "src/cc/standalone",
   "src/collections",
   "src/css",
   "src/errno",

@@ -37,7 +37,7 @@ pub(crate) struct Type {
     pub(crate) origin: u32,
     /// Whatever the type itself asks for. No more than 16.
     pub(crate) align_of_members: u8,
-    pub(crate) len: i64,
+    pub(crate) len: i64, // of an array; the tag of a structure; the arguments that a call drops
     pub(crate) ptr: [u32; 4],
 }
 #[derive(Copy, Clone)]

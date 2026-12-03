@@ -87,8 +87,17 @@ specials! {
 }
 
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
-macro_rules! own { ($($name:literal),*) => { static OWN: &[(&[u8], &[u8])] = &[$(($name.as_bytes(), include_bytes!(concat!("include/", $name)))),*]; } }
-own! { "AvailabilityInternalLegacy.h", "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h" }
+macro_rules! own { ($($dir:literal: $($name:literal),*;)*) => { static OWN: &[(&[u8], &[u8])] = &[$($(($name.as_bytes(), include_bytes!(concat!($dir, $name)))),*),*]; } }
+own! {
+    "include/": "AvailabilityInternalLegacy.h", "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h";
+    "../runtime/napi/": "js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h";
+}
+fn own_header(name: &[u8]) -> Option<&'static [u8]> {
+    let of_node = name.strip_prefix(b"node/");
+    let is_of_node = |it: &&[u8]| it.starts_with(b"node_") || it.starts_with(b"js_");
+    let name = of_node.filter(is_of_node).unwrap_or(name);
+    Some(OWN.iter().find(|header| header.0 == name)?.1)
+}
 const MOST_NESTED_INCLUDES: usize = 200;
 const MOST_BYTES_OF_LIST_OF_PARTS: u32 = 1 << 16;
 
@@ -132,8 +141,7 @@ impl Global {
         {
             return (known.1 != u32::MAX).then_some(known.1);
         }
-        let own = path.strip_prefix(OWN_HEADERS);
-        let own = own.map(|name| Some(OWN.iter().find(|header| header.0 == name)?.1));
+        let own = path.strip_prefix(OWN_HEADERS).map(own_header);
         let loaded = self
             .text
             .add_file(|text| match own.or_else(|| contents.map(Some)) {
@@ -144,7 +152,7 @@ impl Global {
                 }),
             });
         let f = loaded.map(|(start, len)| {
-            self.statistics.bytes_read += len as u64;
+            self.bytes_read += len as u64;
             let file = File {
                 path: path.to_vec(),
                 start,
@@ -153,7 +161,7 @@ impl Global {
                 lines: Vec::new(),
             };
             // `__COUNTER__` counts in the order of the text. Its end is faster to look for.
-            self.options.tuning.captures_bodies |=
+            self.captures_bodies |=
                 bun_highway::memmem(file.text(&self.text), b"UNTER__").is_some();
             self.files.push(file);
             self.files.len() as u32 - 1
@@ -1117,7 +1125,9 @@ impl Tu {
         self.in_directive = false;
         let Some((f, dir)) = self.find_include(&name, quoted, next) else {
             let mut message = format!("could not find \"{}\"", lossy(&name));
-            if self.g.options.target != Target::HOST {
+            if name == b"napi.h" {
+                message += ", which is for C++. Node-API for C is in \"node_api.h\"";
+            } else if self.g.options.target != Target::HOST {
                 message = format!("{message} for {}", self.g.options.target.name());
             }
             return self.err_at(At::Text, &message);

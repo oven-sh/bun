@@ -10,7 +10,6 @@ pub(crate) const G_WEAK: u16 = 4;
 pub(crate) const G_FUNC: u16 = 8;
 pub(crate) const G_LOCAL: u16 = 16;
 pub(crate) const G_WANTED: u16 = 32;
-pub(crate) const G_SOFT_BODY: u16 = 64;
 pub(crate) const G_IMPORT: u16 = 128;
 pub(crate) const G_OPTIMIZED: u16 = 256;
 /// Holds addresses of labels.
@@ -542,7 +541,7 @@ impl Link {
             return;
         }
         s.body = body;
-        s.fl = s.fl & !(G_SOFT_BODY | G_WEAK) | if soft { G_SOFT_BODY } else { 0 };
+        s.fl &= !G_WEAK;
     }
     pub(crate) fn may_be_null(&self, g: u32) -> bool {
         self.syms[g].fl & G_WEAK != 0

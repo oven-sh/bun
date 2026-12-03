@@ -33,8 +33,8 @@ mod x64;
 pub use ir::{FnIr, Node, Scope, Stmt, Var, hash_of_declarations};
 pub use link::{BYTES_OF_PROGRAM, EXECUTABLE, Link};
 pub use program::{
-    Compiler, Diagnostic, Export, Host, Interface, Machine, Memory, Mode, Options, Signature, Sink,
-    Source, Statistics, Tuning, ValueType,
+    Compiler, Diagnostic, Export, Host, Interface, Machine, Memory, Options, Signature, Sink,
+    Source, ValueType,
 };
 pub use target::{Arch, System, Target};
 pub use tier::{Backend, Function, Interrupted};

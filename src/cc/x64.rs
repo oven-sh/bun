@@ -2641,8 +2641,8 @@ impl<'a> Gen<'a> {
         }
     }
     fn function(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr) {
-        let (mut order, to_all) = (take(&mut self.order), self.tuning.allocates_registers);
-        let mut used = self.variables(f).allocate(&REGISTERS, &mut order, to_all);
+        let mut order = take(&mut self.order);
+        let mut used = self.variables(f).allocate(&REGISTERS, &mut order);
         self.order = order;
         if f.flags & FN_SAVE_ALL != 0 {
             used = REGISTERS.saved[0];
@@ -2653,10 +2653,10 @@ impl<'a> Gen<'a> {
                 self.saved += 1;
             }
         }
-        if self.tuning.threshold != 0 && f.flags & (FN_TWICE | FN_NO_TIER) == 0 {
+        if self.tuning.counts && f.flags & (FN_TWICE | FN_NO_TIER) == 0 {
             self.counter = self.link.call_slot(f.func) + 8;
-            let start = self.tuning.threshold.saturating_mul(f.node1 + f.stmt1);
-            self.link.store(self.counter, start.min(1 << 30) as u64);
+            self.link
+                .store(self.counter, self.tuning.start_of_counter(f));
         }
         let mut framed = self.scopes[f.scope0].calls != 0
             || f.flags & (FN_VARARG | FN_ALLOCA | FN_FRAME) != 0
@@ -2695,7 +2695,7 @@ impl<'a> Gen<'a> {
         self.addresses.clear();
         self.cold.clear();
         if self.counter != 0 {
-            self.count(self.tuning.call_cost, 0);
+            self.count(Tuning::COST_OF_CALL, 0);
         }
         if self.fp == RBP {
             self.bytes(0xe589_4855, 4);

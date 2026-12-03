@@ -2390,16 +2390,16 @@ impl<'a> Gen<'a> {
     }
     fn function(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr) {
         const BYTES_LIKELY_TO_BE_SPILLED: i32 = 64;
-        let (mut order, to_all) = (take(&mut self.s.order), self.tuning.allocates_registers);
-        self.saved = self.variables(f).allocate(&REGISTERS, &mut order, to_all);
+        let mut order = take(&mut self.s.order);
+        self.saved = self.variables(f).allocate(&REGISTERS, &mut order);
         self.s.order = order;
         if f.flags & FN_SAVE_ALL != 0 {
             self.saved = REGISTERS.saved[0] | REGISTERS.saved[1];
         }
-        if self.tuning.threshold != 0 && f.flags & (FN_TWICE | FN_NO_TIER) == 0 {
+        if self.tuning.counts && f.flags & (FN_TWICE | FN_NO_TIER) == 0 {
             self.counter = self.link.call_slot(f.func) + 8;
-            let start = self.tuning.threshold.saturating_mul(f.node1 + f.stmt1);
-            self.link.store(self.counter, start.min(1 << 30) as u64);
+            self.link
+                .store(self.counter, self.tuning.start_of_counter(f));
         }
         // Small displacements reach further up than down, but up there may be the arguments.
         let mut start = self.bytes_saved() as u32 + 16;
@@ -2447,7 +2447,7 @@ impl<'a> Gen<'a> {
         self.s.cold.clear();
         self.s.awaited.clear();
         if self.counter != 0 {
-            self.count(self.tuning.call_cost, 0);
+            self.count(Tuning::COST_OF_CALL, 0);
         }
         let form = self.form_of_frame(self.bytes_of_frame());
         let frame = self.framed.then(|| self.prologue(form));

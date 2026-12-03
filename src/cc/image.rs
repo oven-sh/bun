@@ -4,7 +4,7 @@ use crate::program::{Diagnostic, Export, Host, Interface, Memory, Signature, Val
 use crate::target::Target;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 struct Writer(Vec<u8>);
 
@@ -109,8 +109,9 @@ impl<'a> Reader<'a> {
 
 fn value_type(word: u32) -> ValueType {
     use ValueType::*;
-    const ALL: [ValueType; 14] = [
-        Void, Bool, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64, Pointer, String,
+    #[rustfmt::skip]
+    const ALL: [ValueType; Other as usize] = [
+        Void, Bool, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64, Pointer, String, NapiEnv, NapiValue, NapiCallbackInfo,
     ];
     ALL.get(word as usize).copied().unwrap_or(Other)
 }

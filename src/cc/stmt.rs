@@ -1150,9 +1150,10 @@ impl Tu {
     pub(crate) fn function_definition(&mut self, sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
         let s = self.syms[sym];
         let inline = at.fl & A_INLINE != 0;
-        let (o, gnu89) = (self.g.options.tuning, self.g.options.gnu89_inline);
+        let (o, gnu89) = (self.g.tuning, self.g.options.gnu89_inline);
         // What other translation units cannot see is compiled if it is used.
         let gnu = at.fl & A_GNU_INLINE != 0 || gnu89;
+        self.syms[sym].fl &= !SF_INLINE_ONLY;
         if inline
             && s.fl & SF_STATIC == 0
             && if gnu {
@@ -1167,10 +1168,22 @@ impl Tu {
                 return self.next();
             }
             self.syms[sym].fl |= SF_INLINE_ONLY;
+        } else if s.fl & SF_INLINE_ONLY != 0 {
+            self.syms[sym].body = 0;
+            self.g.link.syms[s.v].body = 0;
         }
+        let mut is_second =
+            s.fl & SF_STATIC != 0 && (s.body != 0 || (s.v != 0 && self.g.link.defines(s.v)));
         if self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) == 0 {
             let g = self.gsym_of(sym);
             self.g.exported.push([g, self.index, ty]);
+            if s.fl & SF_WEAK == 0 {
+                is_second = self.g.link.syms[g].fl & G_INIT != 0;
+                self.g.link.syms[g].fl |= G_INIT;
+            }
+        }
+        if is_second {
+            return self.err("redefinition");
         }
         let on_demand = (inline
             && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
@@ -1185,7 +1198,7 @@ impl Tu {
                     .link
                     .set_body(g, b, self.syms[sym].fl & SF_INLINE_ONLY != 0);
             }
-        } else if (o.inline_always != 0 || o.threshold != 0)
+        } else if (o.inline_always != 0 || o.counts)
             && self.ir.vars.n() == 1
             && self.ctxs.is_empty()
             && self.tok.v() == self.id_brace
@@ -1227,18 +1240,13 @@ impl Tu {
         fir.func = self.gsym_of(sym);
         self.g.link.syms[fir.func].fl |= G_DEFINED;
         self.g.bodies[body].size = self.ir.nodes.n() + self.ir.stmts.n();
-        if self.g.options.tuning.splits_aggregates {
-            let all = fir.flags & FN_INLINED != 0;
-            self.split(&mut fir, all);
-        }
-        if self.g.options.mode != Mode::CheckSyntax {
-            self.check_linking()?;
-            self.g.generate(&mut self.ir, &fir);
-            self.g.statistics.functions_compiled += 1;
-            self.check_linking()?;
-            if self.g.options.tuning.threshold != 0 {
-                self.note_homes(&fir, body);
-            }
+        let all = fir.flags & FN_INLINED != 0;
+        self.split(&mut fir, all);
+        self.check_linking()?;
+        self.g.generate(&mut self.ir, &fir);
+        self.check_linking()?;
+        if self.g.tuning.counts {
+            self.note_homes(&fir, body);
         }
         Ok(())
     }
@@ -1253,7 +1261,7 @@ impl Tu {
         }
         let mut b = self.body_here(sym, ty);
         let mut depth = 1;
-        if from_text && self.unbalanced.is_empty() && !self.g.options.tuning.captures_bodies {
+        if from_text && self.unbalanced.is_empty() && !self.g.captures_bodies {
             let frames = self.frames.n();
             loop {
                 self.p = skip_nested(&self.g.text, self.p, b'{', b'}', &mut depth);

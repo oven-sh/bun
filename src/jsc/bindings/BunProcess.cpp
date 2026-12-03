@@ -485,6 +485,58 @@ struct CloseLibrary {
 // Released, so never closed, once an init function of the library is going to run.
 using Library = std::unique_ptr<std::remove_pointer_t<Bun::DLHandleMap::DLHandle>, CloseLibrary>;
 
+using NapiModuleVersion = int32_t (*)();
+
+// The global object owns the result.
+extern "C" napi_env Bun__makeNapiEnvForFile(Zig::GlobalObject* globalObject, NapiModuleVersion getVersion, int32_t defaultVersion, const char* path, size_t pathLength)
+{
+    auto filename = toFileURI(std::span { path, pathLength });
+
+    napi_module nmodule {
+        .nm_version = getVersion ? getVersion() : defaultVersion,
+        .nm_flags = 0,
+        .nm_filename = filename.get(),
+        .nm_register_func = nullptr,
+        .nm_modname = "[no modname]",
+        .nm_priv = nullptr,
+        .reserved = {},
+    };
+
+    globalObject->makeNapiEnv(nmodule)->filename = WTF::move(filename);
+    return globalObject->m_napiEnvs.last().ptr();
+}
+
+// Calls what `NAPI_MODULE_INIT` defines. The caller has opened a handle scope.
+static JSValue initializeNapiModule(napi_env env, napi_addon_register_func initialize, JSValue exports)
+{
+    static_assert(sizeof(napi_value) == sizeof(EncodedJSValue), "EncodedJSValue must be reinterpretable as a pointer");
+
+    auto scope = DECLARE_THROW_SCOPE(env->vm());
+    auto encoded = reinterpret_cast<EncodedJSValue>(initialize(env, reinterpret_cast<napi_value>(JSValue::encode(exports))));
+    env->throwPendingException();
+    RETURN_IF_EXCEPTION(scope, {});
+    return encoded == 0 ? exports : JSValue::decode(encoded);
+}
+
+extern "C" EncodedJSValue Bun__initializeNapiModule(napi_env env, napi_addon_register_func initialize)
+{
+    NapiHandleScope handleScope(env->globalObject());
+    return JSValue::encode(initializeNapiModule(env, initialize, constructEmptyObject(env->globalObject())));
+}
+
+extern "C" EncodedJSValue Bun__initializeRegisteredNapiModules(Zig::GlobalObject* globalObject, const napi_module* modules, size_t count)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* moduleObject = constructEmptyObject(globalObject);
+    moduleObject->putDirect(vm, builtinNames(vm).exportsPublicName(), constructEmptyObject(globalObject));
+    for (auto& mod : std::span { modules, count }) {
+        Napi::executePendingNapiModule(globalObject, mod, nullptr, moduleObject);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(moduleObject->get(globalObject, builtinNames(vm).exportsPublicName())));
+}
+
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((minsize)), (JSC::JSGlobalObject * globalObject_, JSC::CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(NativeAddons, Process_functionDlopen);
@@ -779,36 +831,12 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     auto handle = library.release();
 
     // TODO(@heimskr): get the API version without node_api_module_get_api_version_v1 a different way
-    int module_version = 8;
-    if (node_api_module_get_api_version_v1) {
-        module_version = node_api_module_get_api_version_v1();
-    }
+    Ref env = *Bun__makeNapiEnvForFile(globalObject, node_api_module_get_api_version_v1, 8, utf8.legacyCStringPointer(), utf8.length());
 
     NapiHandleScope handleScope(globalObject);
 
-    EncodedJSValue exportsValue = JSC::JSValue::encode(exports);
-
-    auto filename_cstr = toFileURI(byteCast<char>(utf8.span()));
-
-    napi_module nmodule {
-        .nm_version = module_version,
-        .nm_flags = 0,
-        .nm_filename = filename_cstr.get(),
-        .nm_register_func = nullptr,
-        .nm_modname = "[no modname]",
-        .nm_priv = nullptr,
-        .reserved = {},
-    };
-
-    static_assert(sizeof(napi_value) == sizeof(EncodedJSValue), "EncodedJSValue must be reinterpretable as a pointer");
-
-    auto env = globalObject->makeNapiEnv(nmodule);
-    env->filename = WTF::move(filename_cstr);
-
-    auto encoded = reinterpret_cast<EncodedJSValue>(napi_register_module_v1(env.ptr(), reinterpret_cast<napi_value>(exportsValue)));
-    env->throwPendingException();
+    JSValue resultValue = initializeNapiModule(env.ptr(), napi_register_module_v1, exports);
     RETURN_IF_EXCEPTION(scope, {});
-    JSC::JSValue resultValue = encoded == 0 ? exports : JSValue::decode(encoded);
 
     if (auto resultObject = resultValue.getObject()) {
 #if OS(DARWIN) || OS(LINUX) || OS(FREEBSD)

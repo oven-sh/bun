@@ -211,7 +211,7 @@ impl Tu {
     }
     #[inline(never)]
     fn worth_inlining(&mut self, body: u32) -> Res<Option<Arc<Template>>> {
-        let (b, o) = (self.g.bodies[body], self.g.options.tuning);
+        let (b, o) = (self.g.bodies[body], self.g.tuning);
         let fl = self.unit(b.tu).syms[b.sym].fl;
         let limit = if fl & SF_ALWAYS_INLINE != 0 {
             o.inline_always
@@ -229,7 +229,7 @@ impl Tu {
         }
         Ok(self
             .template_of(body)?
-            .filter(|t| t.size <= limit && !(o.threshold != 0 && t.f.flags & FN_LOOPS != 0)))
+            .filter(|t| t.size <= limit && !(o.counts && t.f.flags & FN_LOOPS != 0)))
     }
     pub(crate) extern "C" fn inline_call(&mut self, t: &Template, fty: Ty) -> Res<Ex> {
         let ft = *self.t(fty);

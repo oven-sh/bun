@@ -429,16 +429,7 @@ name = "bun_cc_runtime"
 version = "0.0.0"
 dependencies = [
  "bun_cc",
- "libc",
-]
-
-[[package]]
-name = "bun_cc_standalone"
-version = "0.0.0"
-dependencies = [
- "bun_cc",
- "bun_cc_runtime",
- "bun_highway",
+ "bun_threading",
  "libc",
 ]
 

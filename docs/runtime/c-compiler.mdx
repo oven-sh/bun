@@ -9,7 +9,10 @@ Bun has experimental support for compiling and running C from JavaScript with lo
 
 ## Importing a `.c` file
 
-<Note>Only on Linux x64 for now. The headers of the C library, such as `stdio.h`, come from `/usr/include`.</Note>
+<Note>
+  Only on Linux and macOS for now. The headers of the C library, such as `stdio.h`, come from `/usr/include` or the
+  macOS SDK, and from the directories in `C_INCLUDE_PATH`.
+</Note>
 
 Every function that is not `static` is an export. Its C signature says how values are converted.
 
@@ -31,9 +34,37 @@ console.log(add(1, 2)); // 3
 | integers up to 32 bits, `float`, `double` | `number`                                                     | `number`                     |
 | 64-bit integers                           | `number` or `bigint`                                         | `number`, `bigint` if larger |
 | `const char *`                            | `string`, typed array, pointer or `null`                     | `string` or `null`           |
+| `napi_value`                              | any value                                                    | any value                    |
 | other pointers                            | typed array, [`JSCallback`](/runtime/ffi), pointer or `null` | pointer or `null`            |
 
-A function that is variadic, or that takes or returns a struct, a union, a `long double` or a 128-bit integer, throws when JavaScript calls it.
+A function that is variadic, or that takes or returns a struct, a union, a 128-bit integer or a `long double` that is wider than `double`, throws when JavaScript calls it.
+
+### Node-API
+
+`node_api.h` comes with Bun. A function gets its `napi_env` from Bun, so JavaScript does not pass one.
+
+```c greet.c
+#include <node_api.h>
+
+napi_value greet(napi_env env, napi_value name) {
+  napi_value greeting;
+  napi_create_object(env, &greeting);
+  napi_set_named_property(env, greeting, "hello", name);
+  return greeting;
+}
+```
+
+```ts index.ts icon="file-code"
+import { greet } from "./greet.c";
+
+console.log(greet("world")); // { hello: "world" }
+```
+
+A function with the signature of a `napi_callback` is called as one. A file that uses `NAPI_MODULE_INIT` or `NAPI_MODULE` is loaded like a `.node` addon: it exports what that function returns, and nothing else.
+
+`napi.h`, of the package `node-addon-api`, is C++ and cannot be included.
+
+### When the code is compiled
 
 Bun compiles the file when it is imported, and optimizes the functions that turn out to be hot while they run. The functions of a file of more than 1 MB are compiled when they are first called. An error in such a function ends the process at that time.
 

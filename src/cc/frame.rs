@@ -27,12 +27,7 @@ pub(crate) struct Variables<'a> {
 
 impl Variables<'_> {
     /// The variables that are used most get the registers. Scopes that do not overlap share them. Returns those that have to be saved.
-    pub(crate) fn allocate(
-        self,
-        registers: &Registers,
-        order: &mut UVec<u64>,
-        to_all: bool,
-    ) -> u64 {
+    pub(crate) fn allocate(self, registers: &Registers, order: &mut UVec<u64>) -> u64 {
         let f = self.f;
         order.clear();
         for i in 0..f.nparams {
@@ -81,7 +76,7 @@ impl Variables<'_> {
             }
             order.clear();
         }
-        if f.flags & FN_TWICE == 0 && to_all {
+        if f.flags & FN_TWICE == 0 {
             for v in 1..f.var1 {
                 let d = &self.vars[v];
                 if d.fl & (V_ADDR | V_VOLATILE) == 0 && d.mt <= F64 && d.weight != 0 {

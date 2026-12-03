@@ -4,10 +4,12 @@
 #include <JavaScriptCore/BunFFI.h>
 #include <JavaScriptCore/FFIConversions.h>
 #include <JavaScriptCore/FFISignature.h>
+#include <JavaScriptCore/FFIStubs.h>
 #include <JavaScriptCore/FFIType.h>
 #include <JavaScriptCore/FFIContext.h>
 #include <JavaScriptCore/JSFFICallback.h>
 #include <JavaScriptCore/JSFFIFunction.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include "ScriptExecutionContext.h"
 #include <JavaScriptCore/JSCJSValueInlines.h>
@@ -17,6 +19,8 @@
 
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
+#include "napi.h"
+#include "napi_handle_scope.h"
 
 #if defined(BUN_DISABLE_FFI)
 
@@ -28,6 +32,11 @@ static JSC::EncodedJSValue throwBuiltWithoutFFI(JSC::JSGlobalObject* globalObjec
 }
 
 extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(Zig::GlobalObject* globalObject, const EncodedSlice*, const uint8_t*, unsigned, uint8_t, void*, JSC::EncodedJSValue)
+{
+    return throwBuiltWithoutFFI(globalObject);
+}
+
+extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunctionWithNapiEnv(Zig::GlobalObject* globalObject, napi_env, const EncodedSlice*, const uint8_t*, unsigned, uint8_t, void*)
 {
     return throwBuiltWithoutFFI(globalObject);
 }
@@ -94,6 +103,70 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(
         RELEASE_AND_RETURN(scope, {});
 
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(function));
+}
+
+// The caller in JavaScript does not pass a `napi_env`.
+extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunctionWithNapiEnv(
+    Zig::GlobalObject* globalObject,
+    napi_env env,
+    const EncodedSlice* symbolName,
+    const uint8_t* argTypes,
+    unsigned argCount,
+    uint8_t returnType,
+    void* target)
+{
+    using namespace JSC::FFI;
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    static_assert(Signature::maxArguments <= 32);
+    uint32_t isEnv = 0;
+    Vector<Type, 8> arguments(argCount, [&](size_t i) {
+        auto type = static_cast<Type>(argTypes[i]);
+        if (type != Type::RESERVED_WasNapiEnv)
+            return type;
+        isEnv |= 1u << i;
+        return Type::Pointer;
+    });
+
+    RefPtr<Signature> signature = Signature::tryCreate(arguments.span(), static_cast<Type>(returnType));
+    if (!signature)
+        return JSC::throwVMTypeError(globalObject, scope, "bun:ffi: unsupported signature"_s);
+
+    auto call = [env, signature = signature.releaseNonNull(), isEnv, target](JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame) -> JSC::EncodedJSValue {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+        FFIContext& context = globalObject->ffiContext();
+        StringArena::Scope arenaScope(context);
+
+        unsigned count = signature->argumentCount();
+        uint64_t slots[Signature::maxArguments + 1];
+        for (unsigned i = 0, next = 0; i < count; ++i) {
+            if (isEnv >> i & 1) {
+                slots[i] = std::bit_cast<uintptr_t>(env);
+                continue;
+            }
+            writeSlotFromJSValue(globalObject, context, signature->argumentType(i), callFrame->argument(next++), slots[i], &context.stringArena());
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        slots[count] = 0;
+
+        Bun::NapiHandleScope handleScope(env->globalObject());
+        if (const Stubs* stubs = Stubs::current())
+            invokeThroughStub(stubs->invoke(), signature.get(), target, slots);
+        else if (auto thunk = signature->invokeThunk())
+            thunk.taggedPtr<InvokeThunkFunction>()(target, slots);
+        else {
+            JSC::throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
+        env->throwPendingException();
+        RETURN_IF_EXCEPTION(scope, {});
+
+        JSC::JSValue result = jsValueFromSlot(globalObject, context, signature->returnType(), slots[count]);
+        RETURN_IF_EXCEPTION(scope, {});
+        return JSC::JSValue::encode(result ? result : JSC::jsUndefined());
+    };
+    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::JSNativeStdFunction::create(vm, globalObject, argCount - std::popcount(isEnv), Zig::toStringCopy(*symbolName), WTF::move(call))));
 }
 
 static void Bun__jscFFIThreadsafeDispatch(JSC::FFI::ThreadsafeInvocation& invocation)
@@ -192,6 +265,11 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
 }
 
 #endif // defined(BUN_DISABLE_FFI)
+
+extern "C" JSC::EncodedJSValue Bun__CreateFunctionForNapiCallback(napi_env env, const EncodedSlice* symbolName, napi_callback callback)
+{
+    return JSC::JSValue::encode(Zig::NapiClass::create(env->vm(), env, Zig::toStringCopy(*symbolName), callback, nullptr, 0, nullptr));
+}
 
 extern "C" bool Bun__FFI__isDisabled()
 {

@@ -67,8 +67,8 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("getcontext", L_SETJMP),
 ];
 /// What is known of functions that have not been declared: the result, then the parameters.
-static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:pzz realloc:ppz free:vp alloca:pz memcpy:pppz mempcpy:pppz memmove:pppz memset:ppiz memcmp:ippz memchr:ppiz bcmp:ippz bcopy:vppz bzero:vpz \
-    strlen:zc strnlen:zcz strcpy:ccc stpcpy:ccc strncpy:cccz stpncpy:cccz strcat:ccc strncat:cccz strcmp:icc strncmp:iccz strcasecmp:icc strncasecmp:iccz strchr:cci strrchr:cci index:cci rindex:cci strstr:ccc strpbrk:ccc strspn:zcc strcspn:zcc strdup:cc strndup:ccz \
+static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:pzz realloc:ppz free:vp alloca:pz memcpy:pppz memccpy:pppiz mempcpy:pppz memmove:pppz memset:ppiz memcmp:ippz memchr:ppiz bcmp:ippz bcopy:vppz bzero:vpz \
+    strlen:zc strnlen:zcz strcpy:ccc stpcpy:ccc strncpy:cccz stpncpy:cccz strlcpy:zccz strlcat:zccz strcat:ccc strncat:cccz strcmp:icc strncmp:iccz strcasecmp:icc strncasecmp:iccz strchr:cci strrchr:cci index:cci rindex:cci strstr:ccc strpbrk:ccc strspn:zcc strcspn:zcc strdup:cc strndup:ccz \
     printf:ic. sprintf:icc. snprintf:iczc. fprintf:ipc. vprintf:icV vsprintf:iccV vsnprintf:iczcV vfprintf:ipcV sscanf:icc. puts:ic putchar:ii fputs:icp fputc:iip fwrite:zpzzp \
     abs:ii labs:ll llabs:ll imaxabs:ll ffs:ii isdigit:ii isprint:ii isalpha:ii isspace:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi \
     fabs:dd fabsf:ff fabsl:DD sqrt:dd sqrtf:ff sqrtl:DD floor:dd floorf:ff floorl:DD ceil:dd ceilf:ff ceill:DD trunc:dd truncf:ff truncl:DD round:dd roundf:ff rint:dd rintf:ff nearbyint:dd \
@@ -81,7 +81,22 @@ impl Tu {
             || self
                 .name(id)
                 .strip_prefix(b"__builtin_")
-                .is_some_and(|n| Self::signature(n).is_some())
+                .is_some_and(|n| Self::signature(Self::without_checks(n).0).is_some())
+    }
+    /// What `__memcpy_chk` and the like come to, and where the arguments are that it does without. Zero for the last one.
+    fn without_checks(name: &[u8]) -> (&[u8], Option<i64>) {
+        let checked = name.strip_prefix(b"__");
+        let Some(plain) = checked.and_then(|it| it.strip_suffix(b"_chk")) else {
+            return (name, None);
+        };
+        let dropped = match plain.strip_prefix(b"v").unwrap_or(plain) {
+            b"printf" => 0b1,
+            b"fprintf" => 0b10,
+            b"sprintf" => 0b110,
+            b"snprintf" => 0b1100,
+            _ => 0,
+        };
+        (plain, Some(dropped))
     }
     fn signature(name: &[u8]) -> Option<&'static [u8]> {
         let key = format!(" {}:", lossy(name));
@@ -93,6 +108,7 @@ impl Tu {
     pub(crate) fn library_function(&mut self, id: u32) -> Option<Ex> {
         let full = self.name(id).to_vec();
         let name = full.strip_prefix(b"__builtin_").unwrap_or(&full);
+        let (name, dropped) = Self::without_checks(name);
         let sig = Self::signature(name)?;
         let plain = if name.len() == full.len() {
             id
@@ -123,6 +139,7 @@ impl Tu {
         }
         let n = self.params.n() - first;
         let t = self.tm(ty);
+        t.len = dropped.map_or(0, |it| if it == 0 { 1 << n } else { it });
         (t.first, t.n, t.nall, t.fl) = (
             first,
             n,

@@ -1,16 +1,11 @@
 use crate::backend::Backend;
-use crate::os::{Region, Undisturbed, now_ms};
+use crate::os::{Region, Undisturbed};
 use crate::stack::{enter, no_address_space};
 use crate::{cpu, support};
-use bun_cc::{
-    Compiler, Diagnostic, Host, Interface, Machine, Mode, Options, Sink, Source, Statistics,
-};
+use bun_cc::{Compiler, Diagnostic, Host, Interface, Machine, Options, Sink, Source};
+use bun_threading::Guarded;
 use core::ffi::{CStr, c_void};
-#[allow(
-    clippy::disallowed_types,
-    reason = "bun_threading would bring Bun's C++ into bun-cc"
-)]
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 pub trait System: Send + Sync {
     /// False if there is no such file.
@@ -32,53 +27,36 @@ impl<S: core::ops::Deref<Target: System> + Send> Host for HostOf<S> {
     }
 }
 
-#[derive(Copy, Clone, Default)]
-pub struct Times {
-    pub ms_after_start: f64,
-    pub ms_in_backend: f64,
-}
-
 /// Compiled code has its address.
 pub(crate) struct Context {
     system: Arc<dyn System>,
     /// Only what `enter` runs takes the lock, so that it is free in the child of a `fork`.
-    #[allow(clippy::disallowed_types, reason = "as above")]
-    state: Mutex<Option<(Compiler, f64)>>,
+    compiler: Guarded<Option<Compiler>>,
 }
 
 impl Context {
-    fn enter<R>(
-        &self,
-        work: impl FnOnce(&mut Compiler, &mut f64, usize) -> Result<R, Diagnostic>,
-    ) -> R {
+    fn enter<R>(&self, work: impl FnOnce(&mut Compiler, usize) -> Result<R, Diagnostic>) -> R {
         let result = enter(|stack_limit| {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let (compiler, ms) = state.as_mut().expect("the program has been compiled");
-            work(compiler, ms, stack_limit)
+            let mut compiler = self.compiler.lock();
+            let compiler = compiler.as_mut().expect("the program has been compiled");
+            work(compiler, stack_limit)
         });
         result.unwrap_or_else(|error| self.system.fail(&error))
-    }
-
-    fn compile_more(
-        &self,
-        work: impl FnOnce(&mut Compiler, usize) -> Result<u64, Diagnostic>,
-    ) -> u64 {
-        self.enter(|compiler, ms, stack_limit| {
-            let start = now_ms();
-            let result = work(compiler, stack_limit);
-            *ms += now_ms() - start;
-            result
-        })
     }
 }
 
 pub(crate) extern "C" fn compile_for_first_call(context: &Context, function: u32) -> u64 {
-    context.compile_more(|compiler, stack_limit| compiler.first_call(function, stack_limit))
+    context.enter(|compiler, stack_limit| compiler.first_call(function, stack_limit))
 }
 
 pub(crate) extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> u64 {
     let at = saved.interrupted();
-    context.compile_more(|compiler, stack_limit| compiler.counter_ran_out(at, stack_limit))
+    context.enter(|compiler, stack_limit| compiler.counter_ran_out(at, stack_limit))
+}
+
+pub enum Purpose {
+    Run(Option<Backend>),
+    Image,
 }
 
 /// Its code may run for as long as it lives.
@@ -91,16 +69,16 @@ impl Program {
     pub fn compile(
         system: Arc<dyn System>,
         options: Options,
-        backend: Option<Backend>,
+        purpose: Purpose,
         sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
         let host = Box::new(HostOf(Arc::clone(&system)));
         let context = Arc::new(Context {
             system,
-            state: Default::default(),
+            compiler: Guarded::init(None),
         });
         let mut machine = None;
-        if matches!(options.mode, Mode::Run | Mode::RunLazily | Mode::RunBySize) {
+        if let Purpose::Run(backend) = purpose {
             let memory = Region::for_program_that_grows().ok_or_else(no_address_space)?;
             machine = Some(Machine {
                 memory: Box::new(memory),
@@ -118,7 +96,7 @@ impl Program {
             } else {
                 Interface::default()
             };
-            *context.state.lock().unwrap_or_else(PoisonError::into_inner) = Some((compiler, 0.0));
+            *context.compiler.lock() = Some(compiler);
             Ok(interface)
         })?;
         Ok(Program { context, interface })
@@ -130,34 +108,19 @@ impl Program {
 
     /// The paths of all that has been read from the system.
     pub fn files(&self) -> Vec<Vec<u8>> {
-        self.context.enter(|compiler, _, _| Ok(compiler.files()))
+        self.context.enter(|compiler, _| Ok(compiler.files()))
     }
 
     /// Whether the files are the same, and the same are missing.
     pub fn has_been_made_of(&self, source: Source<'_>) -> bool {
         self.context
-            .enter(|compiler, _, _| Ok(compiler.has_been_made_of(source)))
+            .enter(|compiler, _| Ok(compiler.has_been_made_of(source)))
     }
 
-    pub fn take_preprocessed(&self) -> Vec<u8> {
-        self.context
-            .enter(|compiler, _, _| Ok(compiler.take_preprocessed()))
-    }
-
-    pub fn statistics(&self) -> (Statistics, Times) {
-        self.context.enter(|compiler, &mut ms_after_start, _| {
-            let times = Times {
-                ms_after_start,
-                ms_in_backend: crate::backend::ms_spent(),
-            };
-            Ok((compiler.statistics(), times))
-        })
-    }
-
-    /// Of a program that has been compiled with `Mode::Image`.
+    /// Of a program that has been compiled for `Purpose::Image`.
     pub fn into_image(self, is_entry_point: bool) -> Vec<u8> {
-        let state = Arc::into_inner(self.context).and_then(|it| it.state.into_inner().ok()?);
-        let (compiler, _) = state.expect("the program has been compiled");
+        let compiler = self.context.compiler.lock().take();
+        let compiler = compiler.expect("the program has been compiled");
         compiler.into_image(is_entry_point)
     }
 }

@@ -4,11 +4,10 @@
 
 ## Crates
 
-|                     |               |                                                                                                                          |
-| ------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `bun_cc`            | `.`           | The compiler. It forbids `unsafe`, and reaches files, memory and the back end through `Host`, `Memory` and `Backend`.    |
-| `bun_cc_runtime`    | `runtime/`    | What runs code: it maps memory, is called by the code that has been compiled, and has the functions that the code needs. |
-| `bun_cc_standalone` | `standalone/` | `bun-cc`, see [Testing](#testing).                                                                                       |
+|                  |            |                                                                                                                          |
+| ---------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `bun_cc`         | `.`        | The compiler. It forbids `unsafe`, and reaches files, memory and the back end through `Host`, `Memory` and `Backend`.    |
+| `bun_cc_runtime` | `runtime/` | What runs code: it maps memory, is called by the code that has been compiled, and has the functions that the code needs. |
 
 ## How a file becomes code
 
@@ -23,7 +22,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **The platform is a value** (`target.rs`), so an image can be made for any of them. `abi.rs` has the calling conventions: the IR names the register or the place on the stack of each argument, and the code generators follow it. The headers of the C library have to be installed, see `Target::directories_of_headers`, or be named in `C_INCLUDE_PATH`.
 - **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`.
 - **A body can be read at any time.** `Body` (`stmt.rs`) remembers where a function starts and which macros and declarations are visible there. That is what these three are made of:
-  - _Compiling at the first call._ Above `Tuning::most_bytes_compiled_at_once`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
+  - _Compiling at the first call._ Above `MOST_BYTES_COMPILED_AT_ONCE`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
   - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with inlining, and handed to the back end of JavaScriptCore's ahead-of-time compiler (`aot/c` and `aot/machine` in oven-sh/WebKit). A running loop is taken over at its head, an interpreter at its computed `goto`.
 - **An image** (`image.rs`) is the baseline code of a whole program, with inlining, and the list of pointers to adjust. The bundler makes it, and loading it compiles nothing.
@@ -41,7 +40,7 @@ Functions that call `setjmp`, compute with a `long double` that is wider than `d
 - `_Complex`, vector types and intrinsics, inline assembly beyond a few idioms, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
 - `_Float16` but for declarations, blocks and frameworks on macOS, and atomic structures, which are read and written like any other.
 - Windows, FreeBSD and Android.
-- More than one file, defines and libraries. `Options` has the first two, and only `bun-cc` sets them.
+- More than one file, defines and libraries. `Options` has the first two, for `cc()`, and nothing sets them yet.
 - Optimized code in images, optimizing in the background, unwind and debug information.
 - `cc()` of `bun:ffi` still uses TinyCC.
 
@@ -55,10 +54,9 @@ Functions that call `setjmp`, compute with a `long double` that is wider than `d
 
 ## Testing
 
-`test/js/bun/c` runs with everything else. `bun-cc` (`standalone/`) is the compiler by itself, for test suites and measurements:
+Through `bun`, as in `test/js/bun/c`:
 
-```sh
-cargo run --release -p bun_cc_standalone -- --time file.c -- argv0 arguments
-```
-
-`--target=linux-arm64 -o image` compiles for another platform, where `bun-cc --image image` runs the result. It has the optimizing back end only if `bun_cc_standalone::main` is given one by a program that links JavaScriptCore.
+- `bun file.c` runs the baseline, and what is hot in optimized code.
+- `BUN_DEBUG_C_OPTIMIZE_AFTER=1` optimizes a function at its first call, and a number above 15 at a turn of a loop.
+- A megabyte of line feeds at the end of a file has it compiled function by function.
+- `bun build --target=bun file.c` makes an image.

@@ -7,7 +7,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 #[allow(
     clippy::disallowed_types,
-    reason = "bun_threading would bring Bun's C++ into bun-cc"
+    reason = "the child of a fork may not unlock a mutex of bun_threading"
 )]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

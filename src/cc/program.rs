@@ -1,6 +1,6 @@
 use crate::ir::{F64, FnIr, I8, Ir};
-use crate::lex::{BOL, EOF, Text, tidy};
-use crate::link::{AREAS, CODE, Link};
+use crate::lex::{Text, tidy};
+use crate::link::Link;
 use crate::pp::{File, OWN_HEADERS};
 use crate::target::{Arch, Target};
 use crate::tier::{Backend, Interrupted};
@@ -86,70 +86,43 @@ pub struct Diagnostic {
     pub line_text: Vec<u8>,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Default)]
-pub enum Mode {
-    /// Compiles everything before it returns, and again what becomes hot.
-    Run,
-    /// Compiles a function at its first call, and again if it becomes hot.
-    RunLazily,
-    /// `Run` up to `Tuning::most_bytes_compiled_at_once`, `RunLazily` above.
-    RunBySize,
-    /// For `Compiler::image`.
-    Image,
-    #[default]
-    CheckSyntax,
-    Preprocess,
-}
-
 #[derive(Copy, Clone, Default)]
-pub struct Tuning {
-    pub most_bytes_compiled_at_once: u32,
+pub(crate) struct Tuning {
     /// The largest function that is inlined, in nodes and statements.
-    pub inline: u32,
+    pub(crate) inline: u32,
     /// The same for `__attribute__((always_inline))`.
-    pub inline_always: u32,
-    pub inline_when_optimizing: u32,
-    pub inline_always_when_optimizing: u32,
-    /// Times the size of a function: the counter starts there. Zero for no counters.
-    pub threshold: u32,
-    /// What a call takes from the counter. A turn of a loop takes one.
-    pub call_cost: i32,
-    pub enters_loops: bool,
-    /// Does not wait for functions to become hot.
-    pub optimizes_at_once: bool,
-    pub splits_aggregates: bool,
-    pub allocates_registers: bool,
-    /// Keeps the tokens of a skipped body instead of pairing up braces in the text.
-    pub captures_bodies: bool,
-    pub validates: bool,
+    pub(crate) inline_always: u32,
+    pub(crate) counts: bool,
+    optimizes_after: Option<u32>,
 }
 
 impl Tuning {
-    pub fn for_mode(mode: Mode) -> Tuning {
-        let is_image = mode == Mode::Image;
+    /// What a call takes from the counter. A turn of a loop takes one.
+    pub(crate) const COST_OF_CALL: i32 = 15;
+    pub(crate) const WHEN_OPTIMIZING: Tuning = Tuning::inlining(150, 100_000);
+    const FOR_IMAGE: Tuning = Tuning::inlining(40, 400);
+
+    const fn inlining(inline: u32, inline_always: u32) -> Tuning {
         Tuning {
-            most_bytes_compiled_at_once: 1 << 20,
-            inline: if is_image { 40 } else { 0 },
-            inline_always: if is_image { 400 } else { 0 },
-            inline_when_optimizing: 150,
-            inline_always_when_optimizing: 100_000,
-            threshold: if is_image { 0 } else { 200 },
-            call_cost: 15,
-            enters_loops: true,
-            optimizes_at_once: false,
-            splits_aggregates: true,
-            allocates_registers: true,
-            captures_bodies: false,
-            validates: cfg!(debug_assertions),
+            inline,
+            inline_always,
+            counts: false,
+            optimizes_after: None,
         }
+    }
+
+    pub(crate) fn start_of_counter(&self, f: &FnIr) -> u64 {
+        let by_size = || (f.node1 + f.stmt1).saturating_mul(200);
+        self.optimizes_after.unwrap_or_else(by_size).min(1 << 30) as u64
     }
 }
 
+/// A larger program is compiled function by function, each at its first call.
+const MOST_BYTES_COMPILED_AT_ONCE: u64 = 1 << 20;
+
 #[derive(Default)]
 pub struct Options {
-    pub mode: Mode,
     pub target: Target,
-    pub tuning: Tuning,
     pub include_dirs: Vec<Vec<u8>>,
     /// Searched after the compiler's own headers.
     pub system_include_dirs: Vec<Vec<u8>>,
@@ -158,16 +131,8 @@ pub struct Options {
     pub gnu89_inline: bool,
     pub no_builtin: bool,
     pub no_math_errno: bool,
-}
-
-impl Options {
-    pub fn new(mode: Mode) -> Options {
-        Options {
-            mode,
-            tuning: Tuning::for_mode(mode),
-            ..Options::default()
-        }
-    }
+    /// Where the counter of every function starts, whatever its size.
+    pub optimizes_after: Option<u32>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -188,6 +153,9 @@ pub enum ValueType {
     Pointer,
     /// `const char *`
     String,
+    NapiEnv,
+    NapiValue,
+    NapiCallbackInfo,
     /// A structure, a union, `long double` or `__int128`.
     Other,
 }
@@ -217,22 +185,15 @@ pub struct Interface {
     pub destructors: Vec<usize>,
 }
 
-#[derive(Default, Clone, Copy)]
-pub struct Statistics {
-    pub bytes_read: u64,
-    pub functions_compiled: u32,
-    pub bytes_of_code: u32,
-    pub optimized: u32,
-    pub entered_in_loop: u32,
-    pub refused_by_backend: u32,
-}
-
 /// What all translation units share.
 #[derive(Default)]
 pub(crate) struct Global {
     pub(crate) options: Options,
+    pub(crate) tuning: Tuning,
     pub(crate) backend: Option<Box<dyn Backend>>,
     pub(crate) lazy: bool,
+    /// Keeps the tokens of a skipped body instead of pairing up braces in the text.
+    pub(crate) captures_bodies: bool,
     pub(crate) stack_limit: usize,
     pub(crate) text: Text,
     pub(crate) known_names: u32,
@@ -253,7 +214,7 @@ pub(crate) struct Global {
     pub(crate) exported: UVec<[u32; 3]>,
     pub(crate) generators: Generators,
     pub(crate) tier: tier::State,
-    pub(crate) statistics: Statistics,
+    pub(crate) bytes_read: u64,
     pub(crate) error: Diagnostic,
 }
 
@@ -278,7 +239,7 @@ pub(crate) struct Generators {
 
 impl Global {
     pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr) {
-        let (link, tuning) = (&mut self.link, &self.options.tuning);
+        let (link, tuning) = (&mut self.link, &self.tuning);
         match self.options.target.arch {
             Arch::X64 => self.generators.x64.generate(ir, f, link, tuning),
             Arch::Arm64 => self.generators.arm64.generate(ir, f, link, tuning),
@@ -311,6 +272,12 @@ impl Tu {
             KFLOAT => ValueType::F32,
             KDOUBLE | KLDOUBLE if t.mt == F64 => ValueType::F64,
             KPTR if self.kind(t.base) == KCHAR && t.base & Q_CONST != 0 => ValueType::String,
+            KPTR if self.kind(t.base) == KSTRUCT => match self.name(self.t(t.base).len as u32) {
+                b"NapiEnv" | b"napi_env__" => ValueType::NapiEnv,
+                b"napi_value__" => ValueType::NapiValue,
+                b"napi_callback_info__" => ValueType::NapiCallbackInfo,
+                _ => ValueType::Pointer,
+            },
             KPTR => ValueType::Pointer,
             _ => ValueType::Other,
         }
@@ -336,16 +303,6 @@ impl Tu {
             is_variadic: t.fl & TF_VARIADIC != 0,
         }
     }
-    fn preprocess(&mut self, out: &mut Vec<u8>) -> Res {
-        loop {
-            let t = self.next_x()?;
-            if t.k() == EOF {
-                return Ok(());
-            }
-            out.push(if t.has(BOL) { b'\n' } else { b' ' });
-            out.extend_from_slice(self.spell(t));
-        }
-    }
 }
 
 /// A program, and what it takes to go on compiling it while it runs.
@@ -354,10 +311,10 @@ impl Tu {
 pub struct Compiler {
     tu: Box<Tu>,
     interface: Interface,
-    preprocessed: Vec<u8>,
 }
 
 impl Compiler {
+    /// Without a machine to run on, the program is for `into_image`.
     pub fn compile(
         host: Box<dyn Host>,
         options: Options,
@@ -380,11 +337,7 @@ impl Compiler {
             statics: UVec::with_first(64, [0; 3]),
             ..Global::default()
         };
-        let o = &mut g.options;
-        o.tuning.inline_always = o.tuning.inline_always.max(o.tuning.inline);
-        if g.backend.is_none() {
-            o.tuning.threshold = 0;
-        }
+        let o = &g.options;
         let inline: &[u8] = if o.gnu89_inline {
             b"#define __GNUC_GNU_INLINE__ 1\n"
         } else {
@@ -409,32 +362,29 @@ impl Compiler {
 
         let mut files = Vec::with_capacity(sources.len());
         for &source in sources {
-            let before = g.statistics.bytes_read;
+            let before = g.bytes_read;
             let file = g.open_source(source);
             let file = file.ok_or_else(|| format!("could not read \"{}\"", lossy(source.path)))?;
             g.open_parts_of(file);
-            files.push((file, (g.statistics.bytes_read - before) as u32));
+            files.push((file, (g.bytes_read - before) as u32));
         }
-        let o = &mut g.options;
-        let mode = o.mode;
-        g.lazy = mode == Mode::RunLazily
-            || (mode == Mode::RunBySize
-                && g.statistics.bytes_read > o.tuning.most_bytes_compiled_at_once as u64);
-        if let Some((context, first_call, counter_ran_out)) = ways
-            && (g.lazy || (matches!(mode, Mode::Run | Mode::RunBySize) && o.tuning.threshold != 0))
-        {
-            g.link.indirect = true;
-            g.link.first_call = g.link.way_into_compiler(context, first_call);
-            g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out);
+        if let Some((context, first_call, counter_ran_out)) = ways {
+            g.lazy = g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE;
+            g.tuning.counts = g.backend.is_some();
+            g.tuning.optimizes_after = g.options.optimizes_after;
+            if g.lazy || g.tuning.counts {
+                g.link.indirect = true;
+                g.link.first_call = g.link.way_into_compiler(context, first_call);
+                g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out);
+            }
         } else {
-            (g.lazy, o.tuning.threshold) = (false, 0);
+            g.tuning = Tuning::FOR_IMAGE;
         }
 
         let bytes = files.first().map_or(0, |it| it.1);
         let mut compiler = Compiler {
             tu: Tu::new(g, Ir::with_room(), bytes),
             interface: Interface::default(),
-            preprocessed: Vec::new(),
         };
         for (i, (file, bytes)) in files.into_iter().enumerate() {
             let tu = &mut compiler.tu;
@@ -444,17 +394,11 @@ impl Compiler {
                 tu.g.tus[i - 1] = Some(before);
             }
             tu.start_main(file);
-            let result = if mode == Mode::Preprocess {
-                tu.preprocess(&mut compiler.preprocessed)
-            } else {
-                tu.translation_unit()
-            };
+            let result = tu.translation_unit();
             tu.report(result)?;
         }
-        if !matches!(mode, Mode::CheckSyntax | Mode::Preprocess) {
-            let result = compiler.tu.link_program();
-            compiler.interface = compiler.tu.report(result)?;
-        }
+        let result = compiler.tu.link_program();
+        compiler.interface = compiler.tu.report(result)?;
         Ok(compiler)
     }
 
@@ -478,10 +422,6 @@ impl Compiler {
 
     pub fn take_interface(&mut self) -> Interface {
         core::mem::take(&mut self.interface)
-    }
-
-    pub fn take_preprocessed(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.preprocessed)
     }
 
     /// The paths of all that has been read from the host.
@@ -514,14 +454,7 @@ impl Compiler {
             })
     }
 
-    pub fn statistics(&self) -> Statistics {
-        Statistics {
-            bytes_of_code: self.tu.g.link.top[CODE] - AREAS[CODE],
-            ..self.tu.g.statistics
-        }
-    }
-
-    /// Of a program that has been compiled with `Mode::Image`.
+    /// Of a program that has been compiled without a machine.
     pub fn into_image(self, is_entry_point: bool) -> Vec<u8> {
         crate::image::write(self.tu.g.link, is_entry_point, &self.interface)
     }
@@ -547,9 +480,6 @@ impl Tu {
             self.compile_what_is_used()?;
         }
         self.finish_linking()?;
-        if self.g.options.tuning.optimizes_at_once {
-            self.optimize_all()?;
-        }
         let mut addresses = |functions: Vec<u32>| {
             let functions = functions.into_iter();
             functions

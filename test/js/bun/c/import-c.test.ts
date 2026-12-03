@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isMusl, normalizeBunSnapshot, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
-import { readdirSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, readdirSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -158,7 +158,7 @@ describe.skipIf(!isSupported).concurrent("import", () => {
           struct point { int x, y; };
           struct point returns(void) { return (struct point){ 1, 2 }; }
           int takes(struct point p) { return p.x; }
-          long double wide(void) { return 1; }
+          __int128 wide(void) { return 1; }
           int variadic(int n, ...) { return n; }
           int many(${Array.from({ length: 33 }, (_, i) => "int p" + i)}) { return p0; }
           int most(${Array.from({ length: 32 }, (_, i) => "int p" + i)}) { return p31; }
@@ -313,6 +313,120 @@ describe.skipIf(!isSupported).concurrent("import", () => {
   });
 });
 
+describe.skipIf(!isSupported).concurrent("Node-API", () => {
+  const files = {
+    "plain.c": `
+      #include <node_api.h>
+      napi_value hello(napi_env env) { napi_value s; napi_create_string_utf8(env, "hello", NAPI_AUTO_LENGTH, &s); return s; }
+      napi_value pair(int a, napi_env env, napi_value b) {
+        napi_value array, first;
+        napi_create_array(env, &array);
+        napi_create_int32(env, a, &first);
+        napi_set_element(env, array, 0, first);
+        napi_set_element(env, array, 1, b);
+        return array;
+      }
+      napi_value same(napi_value value) { return value; }
+      napi_value nothing(node_api_basic_env env) { return NULL; }
+      napi_value count(napi_env env, napi_callback_info info) {
+        size_t n = 0;
+        napi_value result;
+        napi_get_cb_info(env, info, &n, NULL, NULL, NULL);
+        napi_create_uint32(env, n, &result);
+        return result;
+      }
+      void keep(napi_env env, void *data) { napi_set_instance_data(env, data, NULL, NULL); }
+      void *kept(napi_env env) { void *data; napi_get_instance_data(env, &data); return data; }
+      int fail(napi_env env, const char *message) { napi_throw_range_error(env, "CODE", message); return 1; }
+      napi_value call(napi_env env, napi_value f) { napi_value result = NULL; napi_call_function(env, f, f, 0, NULL, &result); return result; }
+      const char *file(napi_env env) { const char *name; node_api_get_module_file_name(env, &name); return name; }
+      napi_status refer(napi_env env, napi_value value) {
+        napi_ref ref;
+        napi_status status = napi_create_reference(env, value, 1, &ref);
+        return status ? status : napi_delete_reference(env, ref);
+      }
+      int odd(napi_callback_info info) { return 0; }
+      napi_env back(napi_env env) { return env; }
+    `,
+    "plain.js": `
+      import * as c from "./plain.c";
+      c.keep(4096);
+      console.log(JSON.stringify([c.hello(), c.pair(1, { b: 2 }), c.same("x"), c.count(1, 2, 3), c.kept(), c.call(() => 5)]));
+      console.log(c.same(), c.nothing(), c.pair.name, c.pair.length, c.count.name, /^file:.*plain.*c$/.test(c.file()), c.refer(1));
+      for (const f of [() => c.fail("message"), () => c.call(() => { throw new Error("thrown"); }), () => c.pair(Symbol()), c.odd, c.back])
+        try { f(); } catch (e) { console.log(e.name, e.code, e.message); }
+    `,
+    "addon.c": `
+      #define NAPI_VERSION 9
+      #include <node/node_api.h>
+      static int loads;
+      int hidden(void) { return 1; }
+      static napi_value file(napi_env env, napi_callback_info info) {
+        const char *name;
+        napi_value result;
+        node_api_get_module_file_name(env, &name);
+        napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &result);
+        return result;
+      }
+      NAPI_MODULE_INIT() {
+        napi_value f, n;
+        napi_create_function(env, "file", NAPI_AUTO_LENGTH, file, NULL, &f);
+        napi_set_named_property(env, exports, "file", f);
+        napi_create_int32(env, ++loads, &n);
+        napi_set_named_property(env, exports, "loads", n);
+        return NULL;
+      }
+    `,
+    "addon.js": `import { file, loads } from "./addon.c"; import * as all from "./addon.c"; console.log(file().slice(0, 8), loads, "hidden" in all);`,
+    "again.js": `
+      const first = require("./addon.c");
+      delete require.cache[require.resolve("./addon.c")];
+      console.log(first.file(), first.loads, require("./addon.c").loads);
+      new Worker("./addon.js");
+    `,
+    "returns.c": `#include <node_api.h>\nNAPI_MODULE_INIT() { napi_value n; napi_create_int32(env, 7, &n); return n; }`,
+    "throws.c": `#include <node_api.h>\nNAPI_MODULE_INIT() { napi_throw_error(env, NULL, "not today"); return NULL; }`,
+    "registers.c": `
+      #include <node_api.h>
+      static napi_value init(napi_env env, napi_value exports) { napi_value array; napi_create_array_with_length(env, 3, &array); return array; }
+      __attribute__((constructor)) static void start(void) { napi_module_register(&(napi_module){ .nm_register_func = init, .nm_modname = "old" }); }
+    `,
+    "others.js": `
+      import seven from "./returns.c";
+      console.log(seven, require("./registers.c").length);
+      try { require("./throws.c"); } catch (e) { console.log(e.message); }
+    `,
+    "main.c": `#include <js_native_api.h>\nint main(void) { return NAPI_VERSION; }`,
+  };
+  const plain = `["hello",[1,{"b":2}],"x",3,4096,5]
+undefined undefined pair 2 count true 0
+RangeError CODE message
+Error undefined thrown
+TypeError undefined bun:ffi cannot convert argument to 'i32'
+TypeError undefined This C function cannot be called from JavaScript yet, because it takes a napi_callback_info, and is not a napi_callback
+TypeError undefined This C function cannot be called from JavaScript yet, because it returns a napi_env`;
+  const cases = [
+    ["plain.js", plain],
+    ["addon.js", "file:/// 1 false"],
+    ["others.js", "7 3\nnot today"],
+  ];
+
+  test.each([...cases, ["again.js", "file://<dir>/addon.c 1 2\nfile:/// 3 false"]])("%s", async (entry, stdout) => {
+    expect(await run(files, entry)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.each(cases)("%s, bundled", async (entry, stdout) => {
+    using dir = tempDir("napi-c", files);
+    const built = await spawn([bunExe(), "build", "--target=bun", entry, "--outdir=out"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await spawn([bunExe(), "out/" + entry], String(dir))).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("a program may include the headers", async () => {
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 10 });
+  });
+});
+
 describe.skipIf(!isSupported).concurrent("errors", () => {
   test("are build messages with a position", async () => {
     const { stdout, exitCode } = await run(
@@ -381,6 +495,14 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
   test.each([
     ["syntax", "int f( { }", "')' expected"],
     ["missing header", "#include <nothing/here.h>", 'could not find "nothing/here.h"'],
+    ["napi.h", "#include <napi.h>", 'could not find "napi.h", which is for C++. Node-API for C is in "node_api.h"'],
+    ["function defined twice", "int f(void) { return 1; } int f(void) { return 2; }", "redefinition"],
+    [
+      "static function defined twice",
+      "static int f(void) { return 1; } static int f(void) { return 2; }",
+      "redefinition",
+    ],
+    ["inline function defined twice", "static inline void f(void) {} static inline void f(void) {}", "redefinition"],
     ["#error", "#error stop here", "error: #error stop here"],
     ["undefined symbol", "int nowhere(void); int main(void) { return nowhere(); }", 'undefined symbol "nowhere"'],
     ["duplicate case", "int f(int x) { switch (x) { case 1: case 0 ... 2: return 1; } }", "duplicate case value"],
@@ -474,6 +596,17 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     });
   });
 
+  test("what is hot is compiled again", async () => {
+    const source = `
+      __attribute__((noinline)) static void *caller(void) { return __builtin_return_address(0); }
+      static long hot(void) { return (long)caller() + 1; }
+      int main(void) {
+        long first = hot();
+        for (int i = 0; i < 1000000; i++) if (hot() != first) return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
   test("a signal ends the program as it ends any other", async () => {
     const { stderr, signalCode } = await run(
       {
@@ -560,23 +693,31 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
 describe.skipIf(!isSupported).concurrent("programs", () => {
   const fixtures = join(import.meta.dir, "fixtures");
   const names = readdirSync(fixtures).filter(name => name.endsWith(".c"));
-  let bundles: ReturnType<typeof tempDir>;
+  let bundles: ReturnType<typeof tempDir>, large: ReturnType<typeof tempDir>;
   beforeAll(async () => {
+    large = tempDir("large-c", {});
+    cpSync(fixtures, String(large), { recursive: true });
+    for (const name of names) appendFileSync(join(String(large), name), Buffer.alloc(1 << 20, "\n"));
     bundles = tempDir("bundled-c", {});
     const built = await spawn([bunExe(), "build", "--target=bun", ...names, "--outdir=" + bundles], fixtures);
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
   });
-  afterAll(() => bundles[Symbol.dispose]());
+  afterAll(() => {
+    bundles[Symbol.dispose]();
+    large[Symbol.dispose]();
+  });
 
-  async function check(name: string, entry: string) {
+  async function check(name: string, entry: string, cwd = fixtures, env = {}) {
     const variant = name === "long-double.c" ? "." + (!isArm64 ? 64 : isMacOS ? 53 : 113) : "";
     const expected = await Bun.file(join(fixtures, name.replace(/\.c$/, variant + ".out"))).text();
-    const { stdout, stderr, exitCode } = await spawn([bunExe(), entry], fixtures);
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), entry], cwd, env);
     expect(stderr).toBe("");
     expect(stdout).toBe(normalizeBunSnapshot(expected));
     expect(exitCode).toBe(0);
   }
   test.each(names)("%s", name => check(name, name));
+  test.each(names)("%s, function by function", name => check(name, name, String(large)));
+  test.each(names)("%s, optimized early", name => check(name, name, fixtures, { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" }));
   test.each(names)("%s, bundled", name => check(name, join(String(bundles), name.replace(/\.c$/, ".js"))));
 });
 

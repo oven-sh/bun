@@ -1,6 +1,7 @@
 use crate::inline::each_child;
 use crate::ir::*;
 use crate::link::*;
+use crate::program::Tuning;
 use crate::*;
 
 /// The IR of a function.
@@ -15,7 +16,6 @@ pub struct Function<'a> {
     pub labels: &'a [u32],
     pub addresses_of_labels: &'a mut [u64],
     pub frame_that_is_left: u32,
-    pub validates: bool,
 }
 
 /// An optimizing code generator.
@@ -270,7 +270,6 @@ impl Tu {
             labels: self.user_labels.all(),
             addresses_of_labels: &mut labels[first..],
             frame_that_is_left: frame,
-            validates: self.g.options.tuning.validates,
         };
         let backend = self.g.backend.as_mut();
         let code = backend.map_or(0, |it| it.compile(function, l));
@@ -294,27 +293,15 @@ impl Tu {
         let body = self.g.link.syms[g].body;
         let b = self.g.bodies[body];
         self.turn_into(b.tu);
-        let o = &mut self.g.options.tuning;
-        let kept = (o.inline, o.inline_always, o.threshold);
-        (o.inline, o.inline_always, o.threshold) =
-            (o.inline_when_optimizing, o.inline_always_when_optimizing, 0);
+        let kept = core::mem::replace(&mut self.g.tuning, Tuning::WHEN_OPTIMIZING);
         self.g.tier.is_optimizing = true;
         let outer = self.begin_late(&b)?;
         let r = self.read_and_optimize(g, body, place)?;
         self.g.link.labels.clear();
         self.end_late(outer);
         self.g.tier.is_optimizing = false;
-        let o = &mut self.g.options.tuning;
-        (o.inline, o.inline_always, o.threshold) = kept;
+        self.g.tuning = kept;
         self.finish_linking()?;
-        let counts = &mut self.g.statistics;
-        *(if r.0 == 0 {
-            &mut counts.refused_by_backend
-        } else if place == 0 {
-            &mut counts.optimized
-        } else {
-            &mut counts.entered_in_loop
-        }) += 1;
         Ok(r)
     }
     fn replace(&mut self, g: u32) -> Res<bool> {
@@ -326,22 +313,6 @@ impl Tu {
             l.publish(g, code);
         }
         Ok(code != 0)
-    }
-    pub(crate) fn optimize_all(&mut self) -> Res {
-        if self.g.backend.is_none() {
-            return Ok(());
-        }
-        for i in 0..self.g.link.stubbed.n() {
-            let g = self.g.link.stubbed[i];
-            let s = self.g.link.syms[g];
-            if s.body != 0
-                && s.fl & G_DEFINED != 0
-                && self.g.bodies[s.body].flags & (FN_TWICE | FN_NO_TIER) == 0
-            {
-                self.replace(g)?;
-            }
-        }
-        Ok(())
     }
     pub(crate) fn heat(&mut self, at: Interrupted<'_>) -> Res<u64> {
         let Interrupted {
@@ -357,11 +328,7 @@ impl Tu {
             return Ok(0);
         }
         let b = self.g.bodies[sym.body];
-        if place == 0
-            || place == NOWHERE
-            || !self.g.options.tuning.enters_loops
-            || b.flags & FN_VLA != 0
-        {
+        if place == 0 || place == NOWHERE || b.flags & FN_VLA != 0 {
             if sym.fl & G_OPTIMIZED == 0 && !self.replace(g)? {
                 return Ok(0);
             }

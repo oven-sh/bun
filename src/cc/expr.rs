@@ -2304,7 +2304,7 @@ impl Tu {
             return self.err("called object is not a function");
         }
         let ft = *self.t(fty);
-        if self.g.options.tuning.inline_always != 0
+        if self.g.tuning.inline_always != 0
             && ft.fl == 0
             && !(callee.k == E_MEM && self.idents[callee.aux].special >= crate::builtin::LIBC0)
         {
@@ -2335,8 +2335,17 @@ impl Tu {
         let mut slot = self.hold(target);
         let mut held = u32::MAX;
         self.next()?;
-        let mut i = 0;
+        let (mut i, mut dropped) = (0, ft.len);
         while self.tok.k() != RP {
+            let is_dropped = dropped & 1 != 0;
+            dropped >>= 1;
+            if is_dropped {
+                let mark = self.mark();
+                self.assignment()?;
+                self.rewind(mark);
+                self.eat(lex::COMMA)?;
+                continue;
+            }
             let a = self.assignment()?;
             let mut a = self.rv(a)?;
             let pty = if i < ft.n {

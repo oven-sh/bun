@@ -476,3 +476,6 @@ controller.signal.removeEventListener("abort", event => {
 expectType(Bun.escapeHTML(42n)).is<string>();
 // @ts-expect-error symbols cannot be converted to strings
 Bun.escapeHTML(Symbol.iterator);
+
+// @ts-expect-error - a ShellPromise has no `stdin`; a command takes its stdin from a `<` redirect
+Bun.$`cat`.stdin;

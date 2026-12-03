@@ -21,7 +21,7 @@ pub(super) use annotations::TypesWithOrigins;
 use state::State;
 use std::rc::Rc;
 use value::{Source, Sources, Value};
-pub(super) use vocabulary::Vocabulary;
+pub(super) use vocabulary::{Declared, Vocabulary};
 use vocabulary::{Origins, qualifiers_of};
 
 /// What a call of a function does, as far as qualifiers can express it.
@@ -82,7 +82,7 @@ pub(super) struct Known {
 
 /// The part that one file's check keeps.
 pub(super) struct Analysis<'v> {
-    vocabulary: &'v Vocabulary,
+    vocabulary: &'v Vocabulary<'v>,
     known: Known,
     summaries: Summaries,
     reported: FxHashSet<(u32, u32)>,
@@ -104,8 +104,13 @@ struct Summaries {
 }
 
 impl<'p, 's> Checker<'p, 's> {
-    /// Whether `Promise` can have a second type argument. It doesn't depend on which other files are checked.
-    pub(super) fn takes_rejections(&self, file: FileId) -> bool {
+    /// Whether the reference `node` to `Promise` can have a second type argument. It doesn't depend on which other files
+    /// are checked.
+    pub(super) fn takes_rejection(&self, file: FileId, node: TypeNodeId) -> bool {
+        let mut all = self.hir(file).qualifiers_of(node).iter();
+        if !all.any(|it| it.kind == hir::QualifierKind::Rejects) {
+            return false;
+        }
         let Some(vocabulary) = &self.p.vocabulary else {
             return false;
         };
@@ -155,8 +160,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn check_origin_declarations(&mut self, file: FileId, vocabulary: &Vocabulary) {
-        for &(of, start, end) in &vocabulary.redeclared {
+    fn check_origin_declarations(&mut self, file: FileId, vocabulary: &Vocabulary<'_>) {
+        for &(of, start, end) in vocabulary.redeclared {
             if of == file {
                 self.error_at((file, start, end), 100807, &[]);
             }
@@ -168,7 +173,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn check_origin_names(&mut self, file: FileId, vocabulary: &Vocabulary) {
+    fn check_origin_names(&mut self, file: FileId, vocabulary: &Vocabulary<'_>) {
         let hir = self.hir(file);
         for it in hir.qualifiers.iter() {
             let (start, end) = it.operand;

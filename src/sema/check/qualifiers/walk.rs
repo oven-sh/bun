@@ -456,14 +456,34 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 self.state.is_dead = true;
             }
             StmtKind::If { test, yes, no } => {
-                let outer = self.state.condition.clone();
-                let ways_out = self.frame.ways_out;
-                let (when_true, when_false) = self.branch(test);
-                self.state = when_true;
-                self.stmt(yes);
-                let after_yes = std::mem::replace(&mut self.state, when_false);
-                self.stmt(no);
-                self.join_branches(&outer, ways_out, after_yes);
+                // So can a chain of `else if`.
+                let mut open = Vec::new();
+                let (mut test, mut yes, mut no) = (test, yes, no);
+                loop {
+                    let outer = self.state.condition.clone();
+                    let ways_out = self.frame.ways_out;
+                    let (when_true, when_false) = self.branch(test);
+                    self.state = when_true;
+                    self.stmt(yes);
+                    let after_yes = std::mem::replace(&mut self.state, when_false);
+                    open.push((outer, ways_out, after_yes));
+                    let Some(next) = no.some() else {
+                        break;
+                    };
+                    let StmtKind::If {
+                        test: a,
+                        yes: b,
+                        no: c,
+                    } = hir[next].kind
+                    else {
+                        self.stmt(next);
+                        break;
+                    };
+                    (test, yes, no) = (a, b, c);
+                }
+                for (outer, ways_out, after_yes) in open.into_iter().rev() {
+                    self.join_branches(&outer, ways_out, after_yes);
+                }
             }
             StmtKind::While { test, body } => self.loops(|w| {
                 let (inside, outside) = w.branch(test);
@@ -969,38 +989,45 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
 
     /// The state if `test` is true, and if it's false.
     fn branch(&mut self, test: ExprId) -> (State, State) {
+        let hir = self.hir();
+        // A chain of operators can be too long to recurse into.
+        let (mut first, mut chain) = (test, Vec::new());
+        while let ExprKind::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            left,
+            right,
+        } = hir[first].kind
+        {
+            chain.push((first, op, left, right));
+            first = left;
+        }
+        let (mut when_true, mut when_false) = self.branch_on_operand(first);
+        for (e, op, left, right) in chain.into_iter().rev() {
+            if op == BinOp::And {
+                self.state = when_true;
+                let (both, not_both) = self.branch(right);
+                when_true = both;
+                when_false.merge(not_both);
+            } else {
+                self.state = when_false;
+                let (either, neither) = self.branch(right);
+                when_true.merge(either);
+                when_false = neither;
+            }
+            self.note_value_of_test(e, left, right);
+        }
+        (when_true, when_false)
+    }
+
+    fn branch_on_operand(&mut self, test: ExprId) -> (State, State) {
         match self.hir()[test].kind {
             ExprKind::Unary {
                 op: UnOp::Not,
                 operand,
-            } => {
+            } if !self.c.is_stack_low() => {
                 let (when_true, when_false) = self.branch(operand);
                 self.note_value_of_test(test, operand, operand);
                 (when_false, when_true)
-            }
-            ExprKind::Binary {
-                op: BinOp::And,
-                left,
-                right,
-            } => {
-                let (both, mut neither) = self.branch(left);
-                self.state = both;
-                let (when_true, when_false) = self.branch(right);
-                neither.merge(when_false);
-                self.note_value_of_test(test, left, right);
-                (when_true, neither)
-            }
-            ExprKind::Binary {
-                op: BinOp::Or,
-                left,
-                right,
-            } => {
-                let (mut either, both_false) = self.branch(left);
-                self.state = both_false;
-                let (when_true, when_false) = self.branch(right);
-                either.merge(when_true);
-                self.note_value_of_test(test, left, right);
-                (either, when_false)
             }
             ExprKind::True => {
                 self.expr(test);

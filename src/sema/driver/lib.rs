@@ -4324,11 +4324,13 @@ fn text_may_declare_a_global(
         let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
         let name = rest.iter().take_while(|b| is_part(b)).count();
         let behind = rest[name..].iter().find(|b| !matches!(b, b' ' | b'\t'));
-        if name > 0
-            && matches!(
-                behind,
-                None | Some(b'>' | b'|' | b';' | b'/' | b'\n' | b'\r')
-            )
+        // A comment can come before the first name.
+        if rest.starts_with(b"/")
+            || name > 0
+                && matches!(
+                    behind,
+                    None | Some(b'>' | b'|' | b';' | b'/' | b'\n' | b'\r')
+                )
         {
             return true;
         }

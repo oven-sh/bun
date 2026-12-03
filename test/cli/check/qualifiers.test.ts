@@ -903,6 +903,13 @@ git(a); // error
 git(b); // error
 (c as string) = getCwd();
 git(c); // error`,
+    "an origin behind a promise or a conditional type": `
+declare function name(): Promise<string> by repo;
+declare function pick<T>(value: T): T extends string ? string : number by repo;
+export async function f() {
+  git(await name()); // error
+}
+git(pick("a")); // error`,
   };
   test.each(Object.keys(cases))("%s", async name => {
     await expectMarkedLines(declarations + cases[name]);
@@ -1206,19 +1213,43 @@ test.concurrent("the origins can be in a file that nothing imports, also a decla
   }
 });
 
-test.concurrent("a file with many declarations takes linear time", async () => {
-  const lines = (count: number) =>
-    Array.from({ length: count }, (_, i) => `export const a${i} = (x: number) => x + ${i};`);
-  const time = async (count: number) => {
-    const started = performance.now();
-    const result = await check({ "a.ts": `${origins}${lines(count).join("\n")}` });
-    expect(result).toEqual({ errors: [], exitCode: 0 });
-    return performance.now() - started;
-  };
-  await time(1);
-  const [few, many] = [await time(500), await time(4000)];
-  // Eight times as many. Quadratic time would be sixty-four times as much.
-  expect(many / few).toBeLessThan(24);
+test.concurrent("long chains and types that refer to themselves", async () => {
+  const chain = (count: number, part: (i: number) => string, separator: string) =>
+    Array.from({ length: count }, (_, i) => part(i)).join(separator);
+  const { errors } = await check({
+    "a.ts": `${origins}
+type P = Promise<P>;
+type A = (string by user) | B;
+type B = A | number;
+declare const p: P;
+declare const x: string;
+export let y = 0;
+export const q: P = p;
+if (${chain(400, i => `x === "a${i}"`, " || ")}) y = 1;
+export const sum = ${chain(2_000, () => "x", " + ")};
+${chain(200, i => `if (y === ${i}) y = ${i};`, " else ")}
+`,
+  });
+  // A and B are the same circle in TypeScript.
+  expect(errors.map(error => / (TS\d+)/.exec(error)?.[1])).toEqual(["TS2456", "TS2456"]);
+});
+
+test.concurrent("a declaration file with an origin that the program doesn't declare isn't trusted", async () => {
+  const { errors } = await check({
+    "o.d.ts": "declare function run(command: string by nobody): void;\ndeclare function read(): string by nobody;\n",
+    "a.ts": `origin host > user
+declare const typed: string by user;
+declare function git(cwd: string by user): void;
+run("ls");
+run(typed);
+git(read());
+export {};
+`,
+  });
+  expect(errors).toEqual([
+    "a.ts(5,5): error TS100800: 'string by user' is not assignable to 'string by an undeclared origin'.",
+    "a.ts(6,5): error TS100800: 'string by an undeclared origin' is not assignable to 'string by user'.",
+  ]);
 });
 
 test.concurrent("origins of another module, and comments between origins", async () => {

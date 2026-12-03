@@ -1969,11 +1969,6 @@ impl<'p> Printer<'_, 'p, '_> {
         let TypeNodeKind::Ref { name, mut args } = hir[node].kind else {
             return None;
         };
-        // `Promise<T, E>`: declaration files have no qualifiers.
-        let rejects = |it: &Qualifier| it.ty == node && it.kind == QualifierKind::Rejects;
-        if args.len() == 2 && self.c.takes_rejections(file) && hir.qualifiers.iter().any(rejects) {
-            args = IdList::new(args.start, 1);
-        }
         let names: Vec<Atom> = hir.texts(name).collect();
         let &first = names.first()?;
         // The node builder replaces a reference whose name is missing. `transformTypeReference`
@@ -1982,6 +1977,13 @@ impl<'p> Printer<'_, 'p, '_> {
             return Some(Node::simple(b"any"));
         }
         let scope = self.c.bound(file).type_scope[node.idx()];
+        // `Promise<T, E>`: declaration files have no qualifiers.
+        if args.len() == 2 && self.c.takes_rejection(file, node) {
+            let named = files.resolve_entity(file, scope, &names, SymFlags::TYPE);
+            if named.is_some() && named == self.c.global_type_symbol(known::Promise) {
+                args = IdList::new(args.start, 1);
+            }
+        }
         let declared = self.c.type_from_node(file, node);
         let is_type_parameter = files
             .resolve_entity(file, scope, &names, SymFlags::TYPE)

@@ -39,6 +39,22 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         all
     }
 
+    fn operator(&mut self, op: BinOp, (left, left_value): (ExprId, Value), right: ExprId) -> Value {
+        let right_value = self.expr(right);
+        if op == BinOp::Comma {
+            return right_value;
+        }
+        if !matches!(op, BinOp::EqEqEq | BinOp::NotEqEq) {
+            let what = match op {
+                BinOp::Instanceof => "'instanceof'",
+                _ => "an operator",
+            };
+            self.touch_expr(&left_value, left, what);
+            self.touch_expr(&right_value, right, what);
+        }
+        self.mixed(&[&left_value, &right_value])
+    }
+
     fn compute(&mut self, e: ExprId) -> Value {
         let hir = self.hir();
         match hir[e].kind {
@@ -173,21 +189,21 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 self.state.merge(into);
                 value
             }
-            ExprKind::Binary { op, left, right } => {
-                let left_value = self.expr(left);
-                let right_value = self.expr(right);
-                if op == BinOp::Comma {
-                    return right_value;
+            ExprKind::Binary { .. } => {
+                // A chain of operators can be too long to recurse into.
+                let (mut first, mut chain) = (e, Vec::new());
+                while let ExprKind::Binary { op, left, right } = hir[first].kind
+                    && !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish)
+                {
+                    chain.push((first, op, left, right));
+                    first = left;
                 }
-                if !matches!(op, BinOp::EqEqEq | BinOp::NotEqEq) {
-                    let what = match op {
-                        BinOp::Instanceof => "'instanceof'",
-                        _ => "an operator",
-                    };
-                    self.touch_expr(&left_value, left, what);
-                    self.touch_expr(&right_value, right, what);
+                let mut value = self.expr(first);
+                for (e, op, left, right) in chain.into_iter().rev() {
+                    value = self.operator(op, (left, value), right);
+                    self.values.insert(e, value.clone());
                 }
-                self.mixed(&[&left_value, &right_value])
+                value
             }
             ExprKind::Assign { op, target, value } => {
                 let is_logical = matches!(op, Some(BinOp::And | BinOp::Or | BinOp::Nullish));

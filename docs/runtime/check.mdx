@@ -523,7 +523,7 @@ A value `by guest` is opaque. Reading a property, spreading, converting, or awai
 
 ### Thrown values
 
-`Promise` takes a second type argument: what the promise rejects with. A `catch` gets the origin of what its `try` block throws.
+In a program with an `origin` declaration, and in each file that has another qualifier, `Promise` takes a second type argument: what the promise rejects with. A `catch` gets the origin of what its `try` block throws.
 
 ```ts app.ts icon="/icons/typescript.svg"
 declare function run(code: string): Promise<string, unknown by guest>;

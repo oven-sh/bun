@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 const MAX_STEPS: u32 = 8;
 
 /// How deep the parts of a declared type are told apart.
-const MAX_DEPTH: u32 = 3;
+const MAX_DEPTH: u32 = 5;
 
 /// An annotation in a file.
 pub(super) type Place = (FileId, TypeNodeId);
@@ -33,20 +33,33 @@ impl<'p, 's> Checker<'p, 's> {
     /// The origin after the `by` that is written at `ty` itself.
     pub(super) fn written_origin(
         &self,
-        vocabulary: &Vocabulary,
+        vocabulary: &Vocabulary<'_>,
         (file, ty): Place,
     ) -> Option<Origins> {
         let hir = self.hir(file);
         let by = qualifier_of(hir, ty, QualifierKind::By)?;
-        vocabulary.find(&operand_text(hir, &by))
+        let name = operand_text(hir, &by);
+        match hir.kind {
+            FileKind::Declaration => vocabulary.find_or_undeclared(&name),
+            _ => vocabulary.find(&name),
+        }
     }
 
     /// The origin that a value needs at this type, and the part of the type that says so. A union asks for what its least
     /// trusted member takes.
     pub(super) fn accepted_origin(
         &mut self,
-        vocabulary: &Vocabulary,
+        vocabulary: &Vocabulary<'_>,
         place: Place,
+    ) -> Option<(Origins, Place)> {
+        self.accepted_origin_in(vocabulary, place, MAX_STEPS)
+    }
+
+    fn accepted_origin_in(
+        &mut self,
+        vocabulary: &Vocabulary<'_>,
+        place: Place,
+        steps: u32,
     ) -> Option<(Origins, Place)> {
         if let Some(origin) = self.written_origin(vocabulary, place) {
             return Some((origin, place));
@@ -77,9 +90,9 @@ impl<'p, 's> Checker<'p, 's> {
         for part in parts {
             let part = self.resolved_place((place.0, part));
             let origin = match self.hir(part.0)[part.1].kind {
-                TypeNodeKind::Union(_) | TypeNodeKind::Intersection(_) => {
-                    self.accepted_origin(vocabulary, part).map(|it| it.0)
-                }
+                TypeNodeKind::Union(_) | TypeNodeKind::Intersection(_) if steps > 0 => self
+                    .accepted_origin_in(vocabulary, part, steps - 1)
+                    .map(|it| it.0),
                 _ => self.written_origin(vocabulary, part),
             };
             match (origin, accepted) {
@@ -445,7 +458,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// What a value of this type has. `None` if the annotation says nothing about it.
     pub(super) fn declared_value(
         &mut self,
-        vocabulary: &Vocabulary,
+        vocabulary: &Vocabulary<'_>,
         place: Place,
     ) -> Option<Value> {
         self.declared_value_in(vocabulary, place, MAX_DEPTH)
@@ -453,12 +466,20 @@ impl<'p, 's> Checker<'p, 's> {
 
     fn declared_value_in(
         &mut self,
-        vocabulary: &Vocabulary,
+        vocabulary: &Vocabulary<'_>,
         place: Place,
         depth: u32,
     ) -> Option<Value> {
+        if depth == 0 {
+            return None;
+        }
         if let Some(inner) = self.promised_place(place) {
-            let value = self.declared_value_in(vocabulary, inner, depth);
+            let promise = self.resolved_place(place);
+            let written = self.written_origin(vocabulary, promise).map(Value::of);
+            let value = match written {
+                Some(value) => Some(value),
+                None => self.declared_value_in(vocabulary, inner, depth - 1),
+            };
             let rejection = self.rejection_place(place);
             if value.is_none() && rejection.is_none() {
                 return None;
@@ -466,7 +487,7 @@ impl<'p, 's> Checker<'p, 's> {
             let rejects = match rejection {
                 Some((file, ty)) if is_never(self.hir(file), ty) => None,
                 Some(place) => {
-                    let thrown = self.declared_value_in(vocabulary, place, depth);
+                    let thrown = self.declared_value_in(vocabulary, place, depth - 1);
                     Some(thrown.map_or(0, |it| it.whole().origins))
                 }
                 None => None,
@@ -477,7 +498,7 @@ impl<'p, 's> Checker<'p, 's> {
                 gives: Vec::new(),
             }));
         }
-        if place.1.is_none() || depth == 0 || !self.holds_origin(place) {
+        if place.1.is_none() || !self.holds_origin(place) {
             return None;
         }
         if let Some((origin, _)) = self.accepted_origin(vocabulary, place) {

@@ -72,8 +72,17 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         ty
     }
 
-    /// `parseType`
+    /// `parseType`, with the qualifiers behind the type.
     pub(crate) fn ty(&mut self) -> TypeNodeId {
+        let ty = self.unqualified_type();
+        if self.token() == T::Identifier && !self.newline_before() && self.has_qualifiers() {
+            self.qualifiers(ty);
+        }
+        ty
+    }
+
+    /// `parseType`
+    pub(super) fn unqualified_type(&mut self) -> TypeNodeId {
         if self.is_too_deep() {
             return TypeNodeId::NONE;
         }
@@ -82,14 +91,6 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         {
             return word;
         }
-        let ty = self.unqualified_type();
-        if self.token() == T::Identifier && !self.newline_before() && self.has_qualifiers() {
-            self.qualifiers(ty);
-        }
-        ty
-    }
-
-    pub(super) fn unqualified_type(&mut self) -> TypeNodeId {
         let saved = self.enter_context(ctx::TYPE, self.cleared_in_types);
         let ty = self.type_in_context();
         self.context = saved;
@@ -149,7 +150,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let saved = self.enter_context(0, ctx::DISALLOW_CONDITIONAL_TYPES);
         let yes = self.ty();
         self.expect(T::Colon);
-        let no = self.ty();
+        // A qualifier behind it belongs to the whole type.
+        let no = self.unqualified_type();
         self.context = saved;
         let kind = TypeNodeKind::Cond {
             check,

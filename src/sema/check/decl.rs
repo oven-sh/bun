@@ -3657,8 +3657,8 @@ impl<'p, 's> Checker<'p, 's> {
         let is_class_or_interface = flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE);
         // `Promise<T, E>`: what it rejects with is a qualifier.
         let args = match args.len() == 2
-            && self.takes_rejections(file)
             && self.global_type_symbol(known::Promise) == Some(sym)
+            && self.takes_rejection(file, node)
         {
             true => IdList::new(args.start, 1),
             false => args,

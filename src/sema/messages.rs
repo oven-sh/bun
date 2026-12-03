@@ -55,7 +55,7 @@ const OWN_MESSAGES: &[(u32, &str)] = &[
         100807,
         "The origins of a program are declared once, and another declaration comes first.",
     ),
-    (100808, "A program can have 64 origins."),
+    (100808, "A program can have 63 origins."),
     (
         100809,
         "This spread can bring in values of type '{0}', and the index signature takes '{1}'.",

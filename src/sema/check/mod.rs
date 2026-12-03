@@ -292,7 +292,7 @@ pub struct Program<'s> {
     /// See `Services::file_info`. Built on first use.
     package_names_of_linked_files: std::sync::OnceLock<FxHashMap<FileId, Vec<u8>>>,
     /// `None`: no file has a qualifier.
-    vocabulary: Option<qualifiers::Vocabulary>,
+    vocabulary: Option<qualifiers::Vocabulary<'s>>,
     /// See `Checker::modules_that_export`. Built on first use.
     exporting_modules: std::sync::OnceLock<errors_declaration_emit::ExportingModules>,
     /// What `exporting_modules` returns to a task that was discarded.
@@ -613,6 +613,7 @@ pub struct ProgramInputs {
     /// For each file: whether it is a leaf, and how many nodes of each kind it has.
     node_counts: Vec<(bool, [usize; 10])>,
     aot_symbols: aot::ProgramSymbols,
+    qualifiers: Option<qualifiers::Declared>,
 }
 
 impl ProgramInputs {
@@ -637,6 +638,7 @@ impl ProgramInputs {
         ProgramInputs {
             node_counts: counts.collect(),
             aot_symbols: aot::ProgramSymbols::resolve(files),
+            qualifiers: qualifiers::Declared::read(files),
         }
     }
 }
@@ -702,7 +704,7 @@ impl<'s> Program<'s> {
             properties_referenced_before: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
-            vocabulary: qualifiers::Vocabulary::read(files),
+            vocabulary: (inputs.qualifiers.as_ref()).map(|it| it.in_arena(session.arena())),
             exporting_modules: Default::default(),
             no_exporting_modules: Default::default(),
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),

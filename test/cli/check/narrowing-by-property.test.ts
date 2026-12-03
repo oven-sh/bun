@@ -366,6 +366,23 @@ export function expressionFirst(box: Box, n: number) {
     if (box.w?.kind !== "a") return;
   }
 }
+// The body of these loops always leaves them, so there is one way to the start of the loop, and no type is kept there.
+// The chain above does not narrow the name, whichever is read first.
+export function loopThatNeverRepeats(box: Box) {
+  if (box.w?.kind !== "a") return;
+  for (;;) {
+    const e: never = box.w; //: { kind: "a"; n: number; }
+    const q: never = null! as typeof box.w; //: { kind: "a"; n: number; } | undefined
+    break;
+  }
+}
+export function doOnce(box: Box) {
+  if (box.w?.kind !== "a") return;
+  do {
+    const q: never = null! as typeof box.w; //: { kind: "a"; n: number; } | undefined
+    const e: never = box.w; //: { kind: "a"; n: number; }
+  } while (false);
+}
 declare function f(): void;
 declare const c: boolean;
 // One way to the name has a loop, and the other has none. What the walk for the name finds at the test on its way

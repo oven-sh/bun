@@ -552,17 +552,20 @@ export function run() {
 }
 
 /// The name of a type query is narrowed by other rules from its first loop label on. A far skip for it ends at a
-/// loop, and it takes no leap over the antecedents of a label, of which only the first here has a loop.
+/// loop, and it takes no leap over the antecedents of a label, of which only the first here has a loop. A loop that
+/// never repeats has one antecedent and keeps no type (`getTypeAtFlowNode`), so the rules don't change there.
 #[test]
 fn a_walk_for_the_name_of_a_type_query_that_skips_gets_to_the_loop_that_a_walk_through_gets_to() {
     let branches = "  if (flag) step();\n".repeat(40);
     let behind_a_loop = format!("  while (flag) {{\n    step();\n  }}\n{branches}");
+    let behind_one_turn = format!("  for (;;) {{\n    step();\n    break;\n  }}\n{branches}");
     let ways = "    if (flag) break out;\n".repeat(20);
     let around_a_loop = format!(
         "  out: {{\n    if (flag) {{\n      while (flag) {{}}\n      break out;\n    }}\n{ways}  }}\n{branches}"
     );
     for (between, queried) in [
         (behind_a_loop, "{ kind: \"a\"; n: number; }"),
+        (behind_one_turn, "{ kind: \"a\"; n: number; } | undefined"),
         (around_a_loop, "{ kind: \"a\"; n: number; } | undefined"),
     ] {
         let text = write_program_of_a_type_query(&between);

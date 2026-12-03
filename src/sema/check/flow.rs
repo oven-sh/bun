@@ -131,7 +131,9 @@ pub(super) struct Reference {
 enum ReferenceKind {
     Unknown,
     NameOfTypeQuery,
-    /// The name of a type query whose walk is above a loop label (`flow_type`).
+    /// The name of a type query above the first loop label that its walk asks for a type
+    /// (`getTypeAtFlowLoopLabel`). tsgo keeps one there for the name and the expression, from
+    /// whichever asks first. Here it's the expression's.
     NameAboveALoop,
     /// It isn't the name of a type query.
     Expression,
@@ -178,14 +180,9 @@ impl Reference {
         }
     }
 
-    /// True if it's the `QualifiedName` of a type query: `a.b` in `typeof a.b`. tsgo tests the kind
-    /// of the reference's node, and a qualified name is no access expression. `x` in `typeof x` is an
-    /// identifier like any other. `bound` is that of its file.
-    ///
-    /// In tsgo the `this` of `typeof this` is an identifier too, and not the keyword. Here it's
-    /// narrowed as the keyword.
-    ///
-    /// False while its walk is above a loop label, where it's narrowed as the expression.
+    /// True if it's the `QualifiedName` of a type query, `a.b` in `typeof a.b`, and not yet
+    /// `NameAboveALoop`. tsgo tests the kind of the reference's node, and a qualified name is no
+    /// access expression. The `this` of `typeof this` is an identifier there, and the keyword here.
     fn is_type_query_name(&self, bound: &Bound) -> bool {
         if self.kind.get() == ReferenceKind::Unknown {
             let is_name =
@@ -7174,9 +7171,8 @@ impl<'p, 's> Checker<'p, 's> {
             walk.start_over();
             evolved = self.flow_type(walk, flow);
         }
-        // Above a loop label the walk for the name of a type query doesn't look up what it found
-        // below, so it can get deeper than tsgo's, which has one table. Narrowed as the expression
-        // all the way, it has one too.
+        // With a table for each side of a loop label, the walk for the name of a type query can get
+        // deeper than tsgo's. Narrowed as the expression all the way, it has one table too.
         if walk.too_deep && walk.reference.kind.get() == ReferenceKind::NameOfTypeQuery {
             cold_path();
             walk.start_over();
@@ -8475,15 +8471,9 @@ impl<'p, 's> Checker<'p, 's> {
                             break FlowType::new(so_far, true).ty;
                         }
                     }
-                    // The name in `typeof a.b` and the expression `a.b` share the entry, from
-                    // whichever asks first. So the tests above this label narrow the name as they
-                    // narrow the expression, as they did before there were rules for a name. tsc has
-                    // that type if the expression asked first. What the walk finds by the one set of
-                    // rules, it doesn't look up by the other.
-                    //
-                    // Only `kind` changes. The walk still goes on where a function starts and
-                    // passes an assignment to its object (`Reference::crossing`), so the entry still
-                    // depends on who asks first where one of those is above the label.
+                    // `ReferenceKind::NameAboveALoop`: what the walk found by the rules for a name, it
+                    // doesn't look up above. It still passes a function start and an assignment to its
+                    // object there (`Reference::crossing`), which the expression's walk doesn't.
                     if walk.reference.is_type_query_name(bound) {
                         walk.reference.kind.set(ReferenceKind::NameAboveALoop);
                         found_as_name = Some(Box::new(FoundAsName {

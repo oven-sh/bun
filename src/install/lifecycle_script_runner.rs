@@ -567,17 +567,16 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     /// Used to be called from multiple threads during isolated installs; now single-threaded
     /// TODO: re-evaluate whether some variables still need to be atomic
     fn spawn_next_script(mut self: Box<Self>, next_script_index: u8) {
-        crate::borrowed_names::exit_after_ctrl_c();
+        if crate::borrowed_names::exit_after_ctrl_c().is_break() {
+            return;
+        }
         bun_core::analytics::Features::LIFECYCLE_SCRIPTS.fetch_add(1, Ordering::Relaxed);
         // Relaxed is enough, because it's only read and written on the main thread.
         let _ = ALIVE_COUNT.fetch_add(1, Ordering::Relaxed);
 
         self.current_script_index = next_script_index;
         match self.spawn() {
-            Ok(spawned) => {
-                crate::borrowed_names::exit_after_ctrl_c_in_spawn();
-                self.watch(spawned)
-            }
+            Ok(spawned) => self.watch(spawned),
             Err(err) => {
                 let _ = ALIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
                 self.exit_with_error(err)
@@ -788,7 +787,9 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
         // Relaxed is enough, because it's only read and written on the main thread.
         let _ = ALIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
-        crate::borrowed_names::exit_after_ctrl_c();
+        if crate::borrowed_names::exit_after_ctrl_c().is_break() {
+            return;
+        }
 
         match status {
             Status::Exited(exit) => {

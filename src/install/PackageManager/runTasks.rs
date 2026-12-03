@@ -206,7 +206,7 @@ pub(crate) fn run_tasks(
     install_peer: bool,
     log_level: Options::LogLevel,
 ) -> crate::Result<()> {
-    crate::borrowed_names::exit_after_ctrl_c();
+    let _ = crate::borrowed_names::exit_after_ctrl_c();
     // `Cell<bool>` so `FinishPass` below can read it via `&self`
     // while the loop body sets it — no raw-ptr provenance dance needed.
     let has_updated_this_run = Cell::new(false);

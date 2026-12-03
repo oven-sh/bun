@@ -3,8 +3,10 @@
 //! aside.
 
 use core::cell::LazyCell;
+use core::ops::ControlFlow;
 use core::sync::atomic::Ordering;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use bun_collections::{DynamicBitSet, HashMap, StringArrayHashMap, StringHashMap};
 use bun_core::env_var::feature_flag;
@@ -1065,8 +1067,9 @@ impl Folder {
                     // What leads into no package is from the user or from a script.
                     let stays = matches!(self.writer, Writer::Project | Writer::Owner)
                         && bin_target(&bin, command).is_none_or(|target| {
-                            let target = Path::resolve(&[&self.path, &target]);
-                            match bun_paths::strip_prefix(&target, &self.path) {
+                            let node_modules = &self.path;
+                            let target = Path::resolve(&[node_modules, &target]);
+                            match bun_paths::strip_prefix(&target, node_modules) {
                                 Some(below) => {
                                     let below = Path::from(below).into_portable();
                                     self.may_link(lockfile, names, package_of(&below), command)
@@ -1139,27 +1142,13 @@ impl Folder {
                     && self.may_link(lockfile, names, package, command)
             },
         );
-        let bin = Dir::open(&bin_path)?;
-        for file in commands {
-            if let Some(target) = bin_target(&bin, command_of(&file)) {
-                let below = &bin_path[self.base.len()..];
-                let mut original = Path::from_parts(&[&self.base, HELD_FOLDER]);
-                original.extend_from_slice(below);
-                original.push(&file);
-                held.stand_ins.push(StandIn {
-                    path: Path::from_parts(&[&bin_path, &file]),
-                    target,
-                    original,
-                });
-            }
-            held.names.push(command_of(&file).to_vec());
-        }
+        (held.names).extend(commands.iter().map(|file| command_of(file).to_vec()));
         Ok(())
     }
 
     /// `names` are in `folder`, or in a scope in it.
     fn move_aside(&self, folder: &[u8], names: &[Vec<u8>]) -> sys::Result<()> {
-        let mut retry = RenameRetry::new();
+        let mut moving = Moving::new(BinLinks::Stay);
         for same in names.chunk_by(|a, b| bun_paths::dirname(a) == bun_paths::dirname(b)) {
             let mut from = Dir::open(&self.base)?;
             let mut to = make_real_subdir(&from, HELD_FOLDER, 0o755)?;
@@ -1169,7 +1158,7 @@ impl Folder {
                 to = make_real_subdir(&to, name, 0o755)?;
             }
             for name in same {
-                move_entry(&from, &to, bun_paths::basename(name), &mut retry)
+                move_entry(&from, &to, bun_paths::basename(name), &mut moving)
                     .map_err(|err| err.with_path(&Path::from_parts(&[folder, name])[..]))?;
             }
         }
@@ -1235,17 +1224,9 @@ struct Held {
     /// See `own_node_modules`.
     bases: Vec<Path>,
     names: Vec<Vec<u8>>,
-    stand_ins: Vec<StandIn>,
     /// See `prune_bins`.
     lost_packages: Vec<Path>,
     _ctrl_c: ctrl_c::Child,
-}
-
-/// A command with the name of one that is missing.
-struct StandIn {
-    path: Path,
-    target: Vec<u8>,
-    original: Path,
 }
 
 static HELD: Guarded<Option<Held>> = Guarded::new(None);
@@ -1294,7 +1275,7 @@ impl Lock {
     }
 
     fn put_back_and_unlock(self, bases: &[Path]) -> sys::Result<()> {
-        put_back(bases)?;
+        put_back(bases, BinLinks::Leave)?;
         if let Lock::Own(file) = self {
             let _ = sys::unlink(&Lock::path());
             drop(file);
@@ -1320,8 +1301,29 @@ fn make_real_subdir(dir: &Dir, name: &[u8], mode: sys::Mode) -> sys::Result<Dir>
     }
 }
 
+/// To another package, at the place of a command that comes back.
+#[derive(Clone, Copy, PartialEq)]
+enum BinLinks {
+    /// An install has written them since.
+    Stay,
+    /// `Folder::hold` has written them.
+    Leave,
+}
+
+struct Moving {
+    retry: RenameRetry,
+    bin_links: BinLinks,
+}
+
+impl Moving {
+    fn new(bin_links: BinLinks) -> Moving {
+        let retry = RenameRetry::new();
+        Moving { retry, bin_links }
+    }
+}
+
 /// Follows no link. If both sides have a file, the one in `to` stays and the other is deleted.
-fn move_entry(from: &Dir, to: &Dir, name: &[u8], retry: &mut RenameRetry) -> sys::Result<()> {
+fn move_entry(from: &Dir, to: &Dir, name: &[u8], moving: &mut Moving) -> sys::Result<()> {
     let name_z = ZBox::from_bytes(name);
     let is_folder =
         || if_exists(try_lstat_kind(from, name)).map(|kind| kind == Some(EntryKind::Directory));
@@ -1330,7 +1332,7 @@ fn move_entry(from: &Dir, to: &Dir, name: &[u8], retry: &mut RenameRetry) -> sys
             Ok(()) => return Ok(()),
             Err(err) if err.get_errno() == E::ENOENT => return Ok(()),
             Err(_) if !is_folder()? => {
-                let moved = retry.rename(from.fd(), &name_z, to.fd(), &name_z);
+                let moved = (moving.retry).rename(from.fd(), &name_z, to.fd(), &name_z);
                 return moved.map_err(|refused| refused.err);
             }
             // An open file on Windows, or a lower layer of overlayfs.
@@ -1341,19 +1343,33 @@ fn move_entry(from: &Dir, to: &Dir, name: &[u8], retry: &mut RenameRetry) -> sys
     }
     let folder = real_subdir(from, name)?;
     let mode = sys::fstat(folder.fd())?.st_mode as sys::Mode & 0o777 | 0o700;
-    move_entries(&folder, &make_real_subdir(to, name, mode)?, retry)?;
+    move_entries(name, &folder, &make_real_subdir(to, name, mode)?, moving)?;
     drop(folder);
     let _ = sys::rmdirat(from, &name_z);
     Ok(())
 }
 
-fn move_entries(from: &Dir, to: &Dir, retry: &mut RenameRetry) -> sys::Result<()> {
-    (list_in(from)?.iter())
-        .map(|(name, _)| move_entry(from, to, name, retry))
+/// `name` is that of `from`.
+fn move_entries(name: &[u8], from: &Dir, to: &Dir, moving: &mut Moving) -> sys::Result<()> {
+    let entries = list_in(from)?;
+    if name == b".bin" && moving.bin_links == BinLinks::Leave {
+        let package = |bin: &Dir, file: &[u8]| {
+            (bin_target(bin, command_of(file)))
+                .map(|target| package_of(&Path::from(&target).into_portable()).to_vec())
+        };
+        let replaced: Vec<_> = (entries.iter().map(|(file, _)| file))
+            .filter(|file| package(to, file).is_some_and(|it| Some(it) != package(from, file)))
+            .collect();
+        for file in replaced {
+            let _ = sys::unlinkat(to.fd(), &ZBox::from_bytes(file));
+        }
+    }
+    (entries.iter())
+        .map(|(name, _)| move_entry(from, to, name, moving))
         .fold(Ok(()), Result::and)
 }
 
-fn put_back(bases: &[Path]) -> sys::Result<()> {
+fn put_back(bases: &[Path], bin_links: BinLinks) -> sys::Result<()> {
     let empty = |base: &Path| {
         let node_modules = match Dir::open(base) {
             Ok(node_modules) => node_modules,
@@ -1369,7 +1385,12 @@ fn put_back(bases: &[Path]) -> sys::Result<()> {
             // A volume can take the name of a dependency for this one.
             Ok(Some(EntryKind::Directory)) if is_listed()? => {
                 let held = real_subdir(&node_modules, HELD_FOLDER)?;
-                move_entries(&held, &node_modules, &mut RenameRetry::new())?;
+                move_entries(
+                    HELD_FOLDER,
+                    &held,
+                    &node_modules,
+                    &mut Moving::new(bin_links),
+                )?;
                 drop(held);
                 let _ = sys::rmdirat(&node_modules, &ZBox::from_bytes(HELD_FOLDER));
                 Ok(())
@@ -1393,31 +1414,18 @@ pub(crate) fn all_own_node_modules(lockfile: &Lockfile) -> Vec<Path> {
 impl Held {
     fn new(lockfile: &Lockfile) -> sys::Result<Held> {
         let (lock, bases) = (Lock::acquire()?, all_own_node_modules(lockfile));
-        put_back(&bases)?;
+        put_back(&bases, BinLinks::Stay)?;
         Global::add_exit_callback(release_unless_scripts_run);
         Ok(Held {
             lock,
             bases,
             names: Vec::new(),
-            stand_ins: Vec::new(),
             lost_packages: Vec::new(),
             _ctrl_c: ctrl_c::Child::enter_waking(|| crate::package_manager_real::INBOX.wake()),
         })
     }
 
     fn put_back(self) -> crate::Result<()> {
-        let replaced: Vec<&Path> = (self.stand_ins.iter())
-            .filter(|it| {
-                is_link(&it.original).is_some()
-                    && (it.path.dirname().and_then(|bin| Dir::open(bin).ok()))
-                        .and_then(|bin| bin_target(&bin, command_of(it.path.basename())))
-                        .is_some_and(|now| now == it.target)
-            })
-            .map(|it| &it.path)
-            .collect();
-        for path in replaced {
-            let _ = sys::unlinkat(Fd::cwd(), path);
-        }
         (self.lock.put_back_and_unlock(&self.bases))
             .inspect_err(|err| Output::err(err, "failed to restore node_modules", ()))?;
         for node_modules in self.lost_packages {
@@ -1512,23 +1520,35 @@ pub fn release() -> crate::Result<()> {
     result
 }
 
-pub(crate) fn exit_after_ctrl_c() {
-    if ctrl_c::was_received() {
-        let _ = release();
+/// `Break`: it waits for the scripts that run, and starts no others.
+pub(crate) fn exit_after_ctrl_c() -> ControlFlow<()> {
+    if !ctrl_c::was_received() || !is_held() {
+        return ControlFlow::Continue(());
     }
+    if scripts_run() && scripts_have_time() {
+        return ControlFlow::Break(());
+    }
+    release_unless_scripts_run();
+    ctrl_c::exit_like_child()
 }
 
-/// The signal can have come too early for a script that has just started.
-pub(crate) fn exit_after_ctrl_c_in_spawn() {
-    if ctrl_c::was_received() && is_held() {
-        release_unless_scripts_run();
-        ctrl_c::exit_like_child();
-    }
+/// From the first call on. A script can ignore the signal, or not get it.
+fn scripts_have_time() -> bool {
+    static END: OnceLock<Option<Instant>> = OnceLock::new();
+    let end = END.get_or_init(|| {
+        let end = Instant::now() + Duration::from_secs(1);
+        crate::retry_timer::wake_at(end).then_some(end)
+    });
+    end.is_some_and(|end| Instant::now() < end)
+}
+
+fn scripts_run() -> bool {
+    LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed) > 0
 }
 
 /// A script that outlives this process must not find them.
 pub(crate) extern "C" fn release_unless_scripts_run() {
-    if LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed) == 0 {
+    if !scripts_run() {
         let held = HELD.lock().take();
         let _ = held.map(Held::put_back);
     } else if is_held() {

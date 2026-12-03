@@ -3282,9 +3282,9 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
     using ctx = await setup(
       {
         real: { files: { "cli.js": cli } },
-        host: { dependencies: { peer: "npm:inner@1.0.0" }, bin: { command: "cli.js" }, files: { "cli.js": cli } },
-        inner: { dependencies: { addon: "1.0.0", real: "1.0.0" }, bin: { command: "node_modules/real/cli.js" } },
-        addon: { ...optionalPeers("peer"), ...looksFor({ commands: ["command"] }) },
+        host: { dependencies: { peer: "npm:inner@1.0.0" }, bin: { tool: "cli.js" }, files: { "cli.js": cli } },
+        inner: { dependencies: { addon: "1.0.0", real: "1.0.0" }, bin: { tool: "node_modules/real/cli.js" } },
+        addon: { ...optionalPeers("peer"), ...looksFor({ commands: ["tool"] }) },
       },
       { dependencies: { host: "1.0.0", addon: "file:taken", real: "file:taken" } },
     );
@@ -5572,11 +5572,11 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
 
   describe("node_modules afterwards", () => {
     /** An install with an alias, a command and a folder of the user. The next one adds `addon`. */
-    async function installed(addon: ScriptPackage, group = "dependencies", second: ScriptPackage = {}) {
+    async function installed(addon: ScriptPackage, group = "dependencies", more: Record<string, ScriptPackage> = {}) {
       const ctx = await setup({
         host: { dependencies: { peer: "npm:other@1.0.0" }, bin: { "of-host": "cli.js" }, files: { "cli.js": cli } },
         addon,
-        "addon-2": second,
+        ...more,
       });
       await ctx.ok("install");
       await write(ctx.installed("mine", "index.js"), exports("mine"));
@@ -5694,7 +5694,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
           addon: looksFor(
             {},
             `for (const file of ["../../lib/new.js", "../../lib/both.js", "../../lib/kind/new", "../.cache/new"]) {
-              fs.mkdirSync(path.dirname(file), { recursive: true });
+              fs.mkdirSync(path.resolve(file, ".."), { recursive: true });
               fs.writeFileSync(file, "new");
             }`,
           ),
@@ -5786,67 +5786,73 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
       expect(ctx.changes()).toEqual([]);
     });
 
-    test.skipIf(isWindows).each(["0", "$PPID"])("is whole after kill -INT %s", async target => {
-      // The install has finished starting both once it has reaped the second. The first ends with the install.
-      const first = `cd $INIT_CWD; echo > started; until test -s pid; do :; done; while kill -0 $(cat pid); do :; done`;
-      using ctx = await installed(
-        { scripts: { postinstall: `${first}; kill -INT ${target}; while kill -0 $PPID; do :; done` } },
-        "dependencies",
-        { scripts: { postinstall: "cd $INIT_CWD; until test -e started; do :; done; echo $$ > pid" } },
-      );
-      await ctx.save({
-        dependencies: { host: "1.0.0", addon: "1.0.0", "addon-2": "1.0.0" },
-        trustedDependencies: ["addon", "addon-2"],
-      });
+    /** In a process group of its own. */
+    async function interrupted(
+      ctx: { packageDir: string; env: Record<string, string | undefined> },
+      ...args: string[]
+    ) {
       await using proc = spawn({
-        cmd: [bunExe(), "install", "--concurrent-scripts=2"],
+        cmd: [bunExe(), ...args],
         cwd: ctx.packageDir,
         env: ctx.env,
-        stdio: ["ignore", "ignore", "ignore"],
+        stdio: ["ignore", "ignore", "pipe"],
         detached: true,
       });
-      await proc.exited;
+      const [err] = await Promise.all([proc.stderr.text(), proc.exited]);
+      return { err, signal: proc.signalCode };
+    }
+
+    test.skipIf(isWindows)("is whole after a SIGINT for all processes", async () => {
+      using ctx = await installed({ scripts: { postinstall: "kill -INT 0; while kill -0 $PPID; do :; done" } });
+      const { err, signal } = await interrupted(ctx, "install");
+      expect(err).not.toContain("incomplete");
       expect(ctx.changes()).toEqual([]);
-      expect(proc.signalCode).toBe("SIGINT");
+      expect(signal).toBe("SIGINT");
     });
 
-    test.skipIf(isWindows)("stays as it is for a script that starts after SIGINT", async () => {
-      const aliases = Array.from({ length: 200 }, (_, i) => [`alias-${i}`, "npm:other@1.0.0"]);
-      const look = looksFor({ packages: ["peer"] }).files["look.js"];
-      using ctx = await setup(
-        {
-          host: { dependencies: { peer: "npm:other@1.0.0", ...Object.fromEntries(aliases) } },
-          addon: {
-            // It is not a child of the install, and ends after it.
-            scripts: { postinstall: "INSTALL=$PPID bun --no-install look.js; true" },
-            files: { "look.js": `try { for (;;) process.kill(+process.env.INSTALL, 0); } catch {} ${look}` },
-          },
-        },
-        { dependencies: { host: "1.0.0", addon: "1.0.0" }, trustedDependencies: [] },
-      );
-      await ctx.ok("install");
-      await using proc = spawn({
-        cmd: [bunExe(), "pm", "trust", "addon"],
-        cwd: ctx.packageDir,
-        env: ctx.env,
-        stdio: ["ignore", "ignore", "ignore"],
-        detached: true,
+    test.skipIf(isWindows).each([
+      { args: ["install"], trustedDependencies: ["addon", "addon-2", "addon-3"] },
+      { args: ["pm", "trust", "--all"], trustedDependencies: [] },
+    ])("is whole after SIGINT for bun $args, once the scripts have ended", async ({ args, trustedDependencies }) => {
+      const until = (file: string) => `until test -s ${file} || ! kill -0 $PPID; do :; done`;
+      // The first one looks when the second one is reaped, which is after the signal.
+      const reaped = "while kill -0 $(cat pid) && kill -0 $PPID; do :; done";
+      const peer = hoisted ? "node_modules/peer" : "node_modules/.bun/node_modules/peer";
+      const first = `echo > started; ${until("pid")}; ${reaped}; test -e ${peer} || echo > missed; kill -INT $PPID`;
+      const second = `${until("started")}; kill -INT $PPID; echo $$ > pid; exit 1`;
+      const scripts = {
+        install: `cd $INIT_CWD; if mkdir first; then ${first}; elif mkdir second; then ${second}; else echo > late; fi`,
+        postinstall: "echo > $INIT_CWD/late",
+      };
+      using ctx = await installed({ scripts }, "dependencies", { "addon-2": { scripts }, "addon-3": { scripts } });
+      await ctx.save({
+        dependencies: { host: "1.0.0", addon: "1.0.0", "addon-2": "1.0.0", "addon-3": "1.0.0" },
+        trustedDependencies,
       });
-      for (const end = Date.now() + 20_000; Date.now() < end && !existsSync(ctx.installed(".bun-held")););
-      process.kill(-proc.pid, "SIGINT");
-      await proc.exited;
-      // Without an init process, what has ended can stay in the group.
-      for (const end = Date.now() + 5_000; Date.now() < end && groupExists();) await Bun.sleep(1);
-      expect(ctx.found()).not.toContainEqual({ peer: "other" });
-      expect(proc.signalCode).toBe("SIGINT");
+      if (args[0] === "pm") await ctx.ok("install");
+      const { err, signal } = await interrupted(ctx, ...args, "--concurrent-scripts=2");
+      expect(err).not.toContain("error:");
+      expect(["missed", "late"].filter(file => existsSync(join(ctx.packageDir, file)))).toEqual(["missed"]);
+      expect(ctx.changes()).toEqual([]);
+      expect(signal).toBe("SIGINT");
+    });
 
-      function groupExists() {
-        try {
-          return process.kill(-proc.pid, 0);
-        } catch {
-          return false;
-        }
-      }
+    test.skipIf(isWindows)("is left to the next install if a script does not end after SIGINT", async () => {
+      const look = looksFor({ packages: ["peer"] }, touch("looked")).files["look.js"];
+      using ctx = await installed({
+        // It is not a child of the install, and ends after it.
+        scripts: { postinstall: "INSTALL=$PPID bun --no-install look.js; true" },
+        files: {
+          "look.js": `try { for (let signal = 2; ; signal = 0) process.kill(+process.env.INSTALL, signal); } catch {} ${look}`,
+        },
+      });
+      const { err, signal } = await interrupted(ctx, "install");
+      expect(err).toContain("note: node_modules is incomplete until the next bun install");
+      expect(signal).toBe("SIGINT");
+      await ctx.until("looked", 60_000);
+      expect(ctx.found()).toEqual([{}]);
+      await ctx.ok("install", "--ignore-scripts");
+      expect(ctx.changes()).toEqual([]);
     });
 
     test.skipIf(isWindows || isRoot).each(["000", "300", "444"])(
@@ -5902,20 +5908,57 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
       expect(ctx.changes()).toEqual([]);
     });
 
-    test
-      .skipIf(isWindows)
-      .each([
-        [["install", "--ignore-scripts"]],
-        [["prune"]],
-        [["pm", "trust", "host"]],
-        [["patch", "--commit", "node_modules/missing"]],
-      ])("is whole after a kill and bun %j", async args => {
+    const restoring = [
+      [["install", "--ignore-scripts"]],
+      [["prune"]],
+      [["pm", "trust", "host"]],
+      [["patch", "--commit", "node_modules/missing"]],
+    ];
+
+    test.skipIf(isWindows).each(restoring)("is whole after a kill and bun %j", async args => {
       using ctx = await installed({ scripts: { postinstall: "kill -KILL $PPID" } });
       await ctx.ok("install", "--lockfile-only");
       expect((await ctx.bun("install")).exitCode).toBe(137);
       expect(ctx.changes()).not.toEqual([]);
       await ctx.bun(...args);
       expect(ctx.changes().filter(path => !path.includes("mine"))).toEqual([]);
+    });
+
+    test.skipIf(isWindows).each(restoring)("has the first of two commands after a kill and bun %j", async args => {
+      using ctx = await setup(
+        {
+          host: command("both"),
+          tool: command("both"),
+          addon: { dependencies: { tool: "1.0.0" }, scripts: { postinstall: "kill -KILL $PPID" } },
+        },
+        { dependencies: { host: "1.0.0", tool: "1.0.0", addon: "1.0.0" } },
+      );
+      await ctx.ok("install", "--ignore-scripts");
+      expect(readlinkSync(ctx.installed(".bin", "both"))).toBe("../host/cli.js");
+      expect((await ctx.bun("install", "--force")).exitCode).toBe(137);
+      expect(readlinkSync(ctx.installed(".bin", "both"))).toBe("../tool/cli.js");
+      await ctx.bun(...args);
+      expect(readlinkSync(ctx.installed(".bin", "both"))).toBe("../host/cli.js");
+    });
+
+    test.skipIf(isWindows).each([
+      { link: ".bin/of-host", older: "../host/older.js", newer: "../host/cli.js" },
+      { link: "@scope/link", older: "../addon", newer: "../host" },
+    ])("has the newer of two links at $link", async ({ link, older, newer }) => {
+      using ctx = await installed({});
+      await ctx.ok("install");
+      await write(ctx.installed(".bun-held.lock"), "");
+      for (const [path, target] of [
+        [ctx.installed(link), newer],
+        [ctx.installed(".bun-held", link), older],
+      ]) {
+        await rm(path, { force: true });
+        await mkdir(join(path, ".."), { recursive: true });
+        await symlink(target, path);
+      }
+      await ctx.bun("patch", "--commit", "node_modules/missing");
+      expect(readlinkSync(ctx.installed(link))).toBe(newer);
+      expect(ctx.layout().filter(path => path.includes(".bun-held"))).toEqual([]);
     });
 
     test("is whole if a script runs bun install", async () => {

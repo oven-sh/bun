@@ -191,7 +191,7 @@ static TIMER: Guarded<Timer> = Guarded::new(Timer {
 static CHANGED: Condition = Condition::new();
 
 /// Returns false if the thread couldn't be started, because nothing would end the wait then.
-fn wake_at(deadline: Instant) -> bool {
+pub(crate) fn wake_at(deadline: Instant) -> bool {
     let mut timer = TIMER.lock();
     if timer.thread.is_none() {
         timer.thread = std::thread::Builder::new()

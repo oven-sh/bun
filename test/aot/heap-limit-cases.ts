@@ -2443,6 +2443,10 @@ const map = new Map<string, number>();
 // A key takes a cell as well as its text. What is let go of here leaves whole blocks free, so that the text is what finds no room.
 const ballast: unknown[] = new Array(200_000).fill(null);
 for (let i = 0; i < ballast.length; i++) ballast[i] = { at: i };
+// malloc maps 64 KB for the first page behind a multiple of 512 MB, and the size of the executable can put the range just below one. These tables go where those of the map will.
+const ahead = new Map<number, number>();
+while (ahead.size < 200_000) ahead.set(ahead.size, 0);
+ahead.clear();
 ballast.fill(null);
 Bun.gc(true);
 for (const kib of [262144, 16384, 1024, 64]) {

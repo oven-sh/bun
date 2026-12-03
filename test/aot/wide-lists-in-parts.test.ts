@@ -2,10 +2,10 @@
 // and holds such a list is lowered as a whole: each part gave up, and the build did not end.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { rmSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { built, slot, spawned } from "./harness/commands";
-import "./harness/real-executables";
 import { describe, test } from "./supported";
 
 const numbers = (count: number) => Array.from({ length: count }, (_, i) => i);
@@ -59,7 +59,7 @@ async function digestOf(path: string) {
 }
 
 describe("a list of objects of many classes in a file that is lowered in parts", () => {
-  test.each(programs)("%s", (_, file, text, prints, staysInParts) =>
+  test.concurrent.each(programs)("%s", (_, file, text, prints, staysInParts) =>
     slot(async () => {
       using dir = tempDir("wide-lists-in-parts", { [file]: text });
       const folder = String(dir);
@@ -70,13 +70,16 @@ describe("a list of objects of many classes in a file that is lowered in parts",
       const env = staysInParts ? { ...bunEnv, BUN_JSC_logAOTPhaseTimes: "1" } : bunEnv;
       const images: string[] = [];
       for (const threads of [1, 8]) {
+        // What the first build wrote lies at the path of the second. A build passes over an executable there. A program without
+        // a copy of Bun (harness/program-alone.ts) it takes for a file that `./main` may name, and then it writes other bytes.
+        if (bunEnv.BUN_AOT_WRITES_PROGRAM_ALONE) rmSync(executable, { force: true });
         const flags = ["--compile", "--aot", "--aot-testing=LowersInParts", `--aot-threads=${threads}`];
         // A build that does not end is killed at the limit of the harness, and that fails the case.
         const build = await spawned([bunExe(), "build", ...flags, file, "--outfile", executable], folder, env);
         built(build);
-        // The build on one thread shows that the flag reaches a file of this shape. Nothing is asked of the other files: of
+        // The line shows that the flag reaches a file of this shape. Nothing is asked of the other files: of
         // "without a variable" a build says the same, and then throws the parts away.
-        if (staysInParts && threads === 1) expect(build.stderr).toContain("AOT file in parts: Lower |");
+        if (staysInParts) expect(build.stderr).toContain("AOT file in parts: Lower |");
         images.push(await digestOf(executable));
       }
       expect(images[1]).toBe(images[0]);

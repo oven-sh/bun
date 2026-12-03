@@ -16,6 +16,7 @@ use crate::webcore::{Blob, BlobExt as _};
 use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View};
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, tar, zip};
+use bun_collections::index_sort::try_sort_slice_unstable_by;
 use bun_core::{self, Output, Utf8Bytes, ZStr, strings};
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -501,6 +502,7 @@ impl Contents {
         }
     }
 
+    #[optimize(size)]
     fn from_js(
         global: &JSGlobalObject,
         data: JSValue,
@@ -555,6 +557,7 @@ impl Contents {
         .ok_or_else(|| global.throw_invalid_arguments(format_args!("Expected {expected}")))
     }
 
+    #[optimize(size)]
     fn from_object(
         global: &JSGlobalObject,
         object: &jsc::JSObject,
@@ -673,9 +676,12 @@ impl Contents {
 
         if is_zip {
             // What a directory has in it comes right behind a file of that name.
-            let order = |&it: &u8| if it == b'/' { 0 } else { it };
+            let order = |&it: &u8| (it != b'/', it);
             let mut names = Vec::from_iter(files.iter().map(|file| &*file.name));
-            names.sort_unstable_by(|a, b| a.iter().map(order).cmp(b.iter().map(order)));
+            try_sort_slice_unstable_by(&mut names, |a, b| {
+                let same = bun_highway::common_prefix_length(a, b);
+                a.get(same).map(order).cmp(&b.get(same).map(order))
+            })?;
             let clash = |&&[name, next]: &&[&[u8]; 2]| match next.strip_prefix(name) {
                 Some(rest) => rest.is_empty() || (rest[0] == b'/' && !pack::is_directory(name)),
                 None => false,
@@ -926,6 +932,7 @@ impl Archive {
 
     /// `Bun.write(destination, archive, options?)`
     #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn write_to_blob(
         &self,
         cx: &JsThread<'_>,
@@ -987,6 +994,7 @@ impl Archive {
 
 /// Parse a string or array of strings into a pattern list.
 /// Returns null for empty strings or empty arrays (treated as "no filter").
+#[optimize(size)]
 fn parse_pattern_arg(
     global: &JSGlobalObject,
     arg: JSValue,
@@ -1374,6 +1382,7 @@ impl NewArchiveFile<'_> {
     }
 
     /// Without holding the archive in memory, and without touching the path before it is complete. `None` if that cannot be done.
+    #[optimize(size)]
     fn stream(&self, write: &dyn Fn(&File) -> Fallible<u64>) -> Fallible<Option<u64>> {
         let name = Path::from(bun_paths::basename(&self.resolved));
         // A share and `c:name` are not in the working directory, and nothing is renamed to a stream.
@@ -1446,6 +1455,7 @@ impl NewArchiveFile<'_> {
     }
 
     /// To what is there, which keeps its owner, its permissions and its other names as with anything else that is written to it.
+    #[optimize(size)]
     fn copy(
         &self,
         draft: Draft<'_>,
@@ -1641,6 +1651,7 @@ impl Task {
         }
     }
 
+    #[optimize(size)]
     fn write(&self, file: &NewArchiveFile<'_>) -> Fallible<Outcome> {
         let streamed = match &self.contents {
             Contents::Loose { files, recipe } => {
@@ -1769,6 +1780,7 @@ impl Task {
         shown.to_error_instance(global)
     }
 
+    #[optimize(size)]
     fn value(
         self,
         cx: &JsThread<'_>,
@@ -1875,6 +1887,7 @@ struct WaitingForBytes {
 }
 
 impl ReadBytesHandler for WaitingForBytes {
+    #[optimize(size)]
     fn on_read_bytes(mut self: Box<Self>, result: ReadBytesResult) -> JsResult<()> {
         let global = self.global.get();
         match result {

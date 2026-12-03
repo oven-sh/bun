@@ -61,10 +61,12 @@ impl Sum {
     }
 
     /// With `next` behind it.
+    #[inline(never)]
+    #[optimize(size)]
     pub fn and(self, next: Self) -> Self {
         // A byte moves all that is in front of it up by x⁸.
         let (mut crc32, mut power, mut bytes) = (self.crc32, 1 << (31 - 8), next.size);
-        while bytes != 0 {
+        while bytes != 0 && crc32 != 0 {
             if bytes & 1 != 0 {
                 crc32 = multiply(crc32, power);
             }

@@ -126,7 +126,7 @@ struct Piece {
 impl Piece {
     /// The memory that it takes up until it is written.
     fn weight(&self) -> usize {
-        (size_of::<Self>() + self.entry.header.len())
+        (size_of::<(Place, Self, Outline)>() + self.entry.header.capacity())
             + match &self.done.bytes {
                 Bytes::Own(bytes) => bytes.capacity(),
                 Bytes::PartOf(_) => 0,
@@ -379,6 +379,7 @@ impl Work for Packing {
     }
 }
 
+#[optimize(size)]
 pub(crate) fn write(files: Arc<[NewFile]>, settings: Settings, output: Output) -> Result<Output> {
     const FILES_PER_HELPER: usize = 8;
     let helpers = files.len() / FILES_PER_HELPER;

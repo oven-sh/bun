@@ -55,6 +55,7 @@ impl<W: Work> Shift<'_, W> {
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "as the pool calls it")]
+#[optimize(size)]
 fn help<W: Work>(crew: Arc<Crew<W>>) {
     let mut state = crew.state.lock();
     let Some(work) = state.work.clone() else {
@@ -83,6 +84,7 @@ fn help<W: Work>(crew: Arc<Crew<W>>) {
 }
 
 /// Does not wait for helpers that have not begun: all threads of the pool could be waiting here.
+#[optimize(size)]
 pub(crate) fn work_together<W: Work>(work: W, helpers: usize) -> W {
     let work = Arc::new(work);
     let crew = Arc::new(Crew {

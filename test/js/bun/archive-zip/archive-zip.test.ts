@@ -380,6 +380,15 @@ describe.concurrent("creating a zip archive", () => {
     });
   });
 
+  test.concurrent.each(["deflate", "zstd"] as const)("several files of several parts, with %s", async compress => {
+    const data = counting(3 * MiB);
+    const lengths = Array.from({ length: 32 }, (_, i) => (i % 8 ? i : (3 - i / 16) * MiB));
+    const files = Object.fromEntries(lengths.map((length, i) => [`f${i}`, data.subarray(0, length)]));
+    const entries = parse(await new Bun.Archive(files, { ...zip, compress, level: 1 }).bytes());
+    expect(entries.map(it => it.name)).toEqual(Object.keys(files));
+    expect(entries.filter(it => !it.data.equals(files[it.name]))).toEqual([]);
+  });
+
   test("zstd is told how long a file of several parts is", async () => {
     const bytes = Buffer.from(await new Bun.Archive({ a: counting(MiB + 1) }, { ...zip, compress: "zstd" }).bytes());
     const [{ dataOffset }] = parse(bytes);

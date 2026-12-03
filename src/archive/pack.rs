@@ -194,6 +194,7 @@ impl Gzip {
     }
 }
 
+#[optimize(size)]
 fn write_tar(files: &[NewFile], gzip: Option<Level>, mut output: Output) -> Result<Output> {
     let mut gzip = (gzip.map(|level| Gzip::start(level, &mut output))).transpose()?;
     let failure = Cell::new(None);
@@ -244,6 +245,7 @@ pub enum Recipe {
     Zip(zip::Settings),
 }
 
+#[optimize(size)]
 fn pack(files: Arc<[NewFile]>, recipe: Recipe, sink: Sink) -> Result<Output> {
     let buffer = Vec::new();
     let output = Output { sink, buffer };

@@ -39,6 +39,7 @@ fn with_room(len: usize) -> Result<Vec<u8>, AllocError> {
 }
 
 /// The same for paths that a file system may take for the same: it can ignore case, and how characters are composed.
+#[optimize(size)]
 pub fn folded(path: &[u8]) -> Path {
     /// No file system has longer names, and marks take long to put in order.
     const MAX_NAME_LEN: usize = 4 * 255;
@@ -264,6 +265,7 @@ impl Destination {
         Some(real).filter(|real| !real.as_ref().is_ok_and(|real| real == folder))
     }
 
+    #[optimize(size)]
     fn make_parents(&self, path: &[u8]) -> bun_sys::Result<()> {
         let Some(parent) = bun_paths::dirname(path) else {
             return Ok(());
@@ -449,6 +451,7 @@ impl DeferredSymlinks {
     }
 
     /// Returns how many there are now.
+    #[optimize(size)]
     pub(super) fn create(
         &self,
         destination: &Destination,

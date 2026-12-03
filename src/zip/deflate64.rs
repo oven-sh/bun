@@ -86,6 +86,8 @@ impl Code {
     };
 
     /// Returns how many codes of the greatest length are unused, or `None` if there are too few.
+    #[inline(never)]
+    #[optimize(size)]
     fn set(&mut self, lens: &[u8]) -> Option<u32> {
         self.counts = [0; _];
         for &len in lens {
@@ -119,16 +121,22 @@ impl Code {
     fn decode(&mut self, bits: &mut Bits<'_>) -> Option<u16> {
         let next = bits.peek();
         let entry = *wrapped(&mut self.fast, next as usize);
-        if entry != 0 {
-            bits.position += usize::from(entry % (1 << LEN_BITS));
-            return Some(entry >> LEN_BITS);
-        }
+        let (symbol, len) = match entry {
+            0 => self.decode_long(next)?,
+            _ => (entry >> LEN_BITS, usize::from(entry % (1 << LEN_BITS))),
+        };
+        bits.position += len;
+        Some(symbol)
+    }
+
+    #[inline(never)]
+    fn decode_long(&mut self, next: u64) -> Option<(u16, usize)> {
         let (mut code, mut first, mut index) = (0u32, 0u32, 0u32);
         for (len, &count) in self.counts.iter().enumerate().skip(1) {
             code |= (next >> (len - 1)) as u32 & 1;
             if code - first < u32::from(count) {
-                bits.position += len;
-                return Some(*wrapped(&mut self.symbols, (index + code - first) as usize));
+                let symbol = wrapped(&mut self.symbols, (index + code - first) as usize);
+                return Some((*symbol, len));
             }
             index += u32::from(count);
             (code, first) = (code << 1, (first + u32::from(count)) << 1);
@@ -260,6 +268,8 @@ impl Deflate64 {
         }
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn read_block_header(&mut self, bits: &mut Bits<'_>) -> Result<(), Problem> {
         self.is_last_block = bits.take(1) == 1;
         self.state = State::Symbols;
@@ -287,6 +297,7 @@ impl Deflate64 {
         }
     }
 
+    #[optimize(size)]
     fn read_codes(&mut self, bits: &mut Bits<'_>) -> Result<(), Problem> {
         const ORDER: [u8; 19] = [
             16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,

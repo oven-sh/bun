@@ -82,7 +82,11 @@ fn listing() {
     let few = bytes!["stub", commented(&[old.clone(), flagged], b"comment")];
     let many = archive(&vec![Raw::stored("a", ""); 65537]);
     let overlapping = archive(&[old.both(|it| it.compressed_size = 1)]);
-    for bytes in [few, many, overlapping] {
+    let (front, directory) = halves(&[Raw::stored("a", ""), Raw::stored("b", "")], 0);
+    let last = end(2, directory.len(), front.len(), b"");
+    let swapped = bytes![front, &directory[47..], &directory[..47], last];
+    let respelled = Raw::stored("a/b", "").with(|it| it.local.name = b"a\\b".to_vec());
+    for bytes in [few, many, overlapping, swapped, archive(&[respelled])] {
         let file = <Sparse>::of(&bytes);
         refuse_each_allocation(|| {
             let archive = located(&file).map_err(Failure::problem)?;

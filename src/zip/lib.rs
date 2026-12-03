@@ -10,6 +10,7 @@
 )]
 #![warn(unused_must_use)]
 #![feature(allocator_ext)]
+// `#[optimize(size)]` is for what is large, and not where the time goes.
 
 mod archive;
 mod compress;

@@ -209,6 +209,7 @@ pub(crate) enum Standing {
     Disapproved,
 }
 
+#[optimize(size)]
 pub(crate) fn find<'a, S: Source + ?Sized>(
     source: &S,
     tail: &Tail<'a>,
@@ -298,6 +299,7 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
 }
 
 /// Fails if [`find`] can fail for an input whose last `bytes` are at `start`.
+#[optimize(size)]
 pub(crate) fn check(start: u64, bytes: &[u8], standing: Standing) -> Result<(), Problem> {
     let tail = Tail { start, bytes };
     let checked = find(&tail, &tail, standing).and_then(|end| end.check_for_writing());
@@ -305,6 +307,7 @@ pub(crate) fn check(start: u64, bytes: &[u8], standing: Standing) -> Result<(), 
 }
 
 /// Whether the Zip64 record at `offset` leads to the directory of `end`, also for those who take it to be in front of the record.
+#[optimize(size)]
 fn is_for<S: Source + ?Sized>(end: &End<'_>, source: &S, offset: u64) -> Result<bool, S::Error> {
     let Range { start, end: stop } = end.directory;
     let (len, mut buffer) = (source.size() - offset, Vec::new());
@@ -338,6 +341,7 @@ fn can_stand_in<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Result<b
 }
 
 /// Whether it ends another archive that starts where the input does.
+#[optimize(size)]
 fn ends_this_input<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Result<bool, S::Error> {
     if let Some(locator) = earlier.locator
         && let Some(len) = (earlier.position - Locator::LEN as u64).checked_sub(locator.offset)
@@ -368,6 +372,7 @@ fn ends_part_of_it<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Resul
 }
 
 /// The record that `locator` is for, and where it is.
+#[optimize(size)]
 fn find_zip64<S: Source + ?Sized>(
     source: &S,
     tail: &Tail<'_>,
@@ -454,6 +459,7 @@ fn claim_of_classic(record: &EndRecord) -> Result<Claim, Problem> {
     })
 }
 
+#[optimize(size)]
 fn follow<'a, S: Source + ?Sized>(
     source: &S,
     tail: &Tail<'a>,

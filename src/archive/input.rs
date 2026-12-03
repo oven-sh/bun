@@ -195,6 +195,7 @@ impl FileRange {
         Ok((file, stat))
     }
 
+    #[optimize(size)]
     pub fn open(&self) -> Result<(Input, Stat)> {
         let (file, stat) = self.open_file().map_err(Failure::Read)?;
         let (start, size) = (self.offset, stat.st_size as u64);

@@ -333,6 +333,7 @@ impl Directory {
     pub const LOOKBEHIND: usize = TAIL_LEN;
 
     /// The rest of the archive, which goes to `offset`, behind `in_front` as far as that is known. More entries can take its place.
+    #[optimize(size)]
     pub fn finish(
         &mut self,
         offset: u64,
@@ -377,6 +378,7 @@ impl Directory {
     }
 
     /// For a directory at `offset`. They go to the end, and are going to be `at` bytes into it.
+    #[optimize(size)]
     fn write_zip64_records(&mut self, offset: u64, at: usize) -> Result<(), Problem> {
         End64Record {
             rest_len: (End64Record::LEN - End64Record::START_LEN) as u64,
@@ -417,6 +419,7 @@ impl Directory {
         Ok(records_at)
     }
 
+    #[optimize(size)]
     fn write_end(
         &mut self,
         ending: Ending,

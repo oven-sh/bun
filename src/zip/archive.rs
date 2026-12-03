@@ -2,6 +2,7 @@
 
 use core::ops::Range;
 
+use bun_collections::index_sort::try_sort_slice_unstable_by;
 use bun_core::strings;
 
 use crate::contents::Contents;
@@ -114,7 +115,11 @@ fn by_offset<'a>(
     let mut sorted = Vec::new();
     sorted.try_reserve_exact(most).map_err(Problem::from)?;
     sorted.extend(places);
-    sorted.sort_unstable_by_key(|place| (place.local_offset, place.header_at));
+    let key = |place: &&mut Place| (place.local_offset, place.header_at);
+    if !sorted.is_sorted_by_key(key) {
+        try_sort_slice_unstable_by(&mut sorted, |a, b| key(a).cmp(&key(b)))
+            .map_err(Problem::from)?;
+    }
     Ok(sorted)
 }
 
@@ -205,6 +210,7 @@ impl Archive {
     }
 
     /// To those who go by the local headers, a file must replace the same files as to the others.
+    #[optimize(size)]
     fn refuse_names_of_others(&mut self) -> Result<(), Problem> {
         let is_respelled =
             |it: &Place| matches!(it.local, Local::Found { name_lens, .. } if name_lens != [0; 2]);
@@ -225,7 +231,7 @@ impl Archive {
             spellings.extend(all.map(|spelling| (spelling, at, name, [spelled, path], index)));
         }
         spellings.retain(|it| !it.0.1.is_empty());
-        spellings.sort_unstable();
+        try_sort_slice_unstable_by(&mut spellings, Ord::cmp)?;
         let slashed = |names: [_; 2]| names.map(text::with_slashes);
         for same in spellings.chunk_by(|a, b| a.0 == b.0) {
             let are_one = (same.array_windows())
@@ -721,6 +727,7 @@ fn compare(
 }
 
 /// For [`Entry::local_names`]
+#[optimize(size)]
 fn other_names<'a>(
     flags: u16,
     name: &'a [u8],

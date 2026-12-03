@@ -23,9 +23,11 @@ test.each(crates)("src/%s does not ask for memory in a way that aborts on a refu
       String.raw`\b(?:vec|format)!`,
       String.raw`\b(?:Box|Rc|Arc)::(?:<.*?>::)?(?:new\w*|from)\b`,
       String.raw`\b(?:Vec|String)::(?:<.*?>::)?from\b`,
+      String.raw`\bbun_collections\b(?!::(?:index_sort::try_|hashbrown|DynamicBitSet))`,
     ].join("|"),
   );
   expect("out.shrink_to_fit();").toMatch(aborts);
+  expect("use bun_collections::index_sort::sort_slice;").toMatch(aborts);
 
   const found: string[] = [];
   let scanned = 0;

@@ -7008,7 +7008,7 @@ declare module "bun" {
     /**
      * The loader to use for this file
      */
-    loader?: Loader;
+    loader?: Loader | undefined;
   }
 
   interface OnLoadResultObject {

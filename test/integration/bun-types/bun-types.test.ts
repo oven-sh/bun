@@ -1782,6 +1782,29 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  describe("Plugin onLoad result", () => {
+    typeTest("accepts a loader that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "onload-loader.ts": `
+          import type { BunPlugin, Loader } from "bun";
+
+          declare const loader: Loader | undefined;
+          export const plugin: BunPlugin = {
+            name: "loader-not-set",
+            setup(build) {
+              build.onLoad({ filter: /\\.md$/ }, () => ({ contents: "", loader }));
+            },
+          };
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("onload-loader.ts"))).toEqual([]);
+      },
+    });
+  });
+
   describe("Bunland reaching for JSX", () => {
     typeTest("Bun.markdown.react() returns type compatible with React.ReactElement", {
       packages: ["@types/react", "@types/react-dom"],

@@ -29,10 +29,6 @@ impl Encoding {
         }
     }
 
-    pub fn can_use_lib_deflate(self) -> bool {
-        matches!(self, Encoding::Gzip | Encoding::Deflate)
-    }
-
     pub fn is_compressed(self) -> bool {
         matches!(
             self,

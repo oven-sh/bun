@@ -382,7 +382,13 @@ describe("dns", () => {
       await Bun.$`${cc} -shared -fPIC -o ${hook} hook.c`.cwd(String(dir));
       await using proc = Bun.spawn({
         cmd: [bunExe(), "main.js", hook],
-        env: { ...bunEnv, LD_PRELOAD: [hook, bunEnv.LD_PRELOAD].filter(Boolean).join(":"), UV_THREADPOOL_SIZE: "2" },
+        env: {
+          ...bunEnv,
+          LD_PRELOAD: [hook, bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
+          UV_THREADPOOL_SIZE: "2",
+          NO_PROXY: "*",
+          no_proxy: "*",
+        },
         cwd: String(dir),
         stdout: "pipe",
         stderr: "inherit",
@@ -495,7 +501,7 @@ describe("dns", () => {
       });
       await using proc = Bun.spawn({
         cmd: [bunExe(), "main.js"],
-        env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+        env: { ...bunEnv, UV_THREADPOOL_SIZE: "2", NO_PROXY: "*", no_proxy: "*" },
         cwd: String(dir),
         stdout: "pipe",
         stderr: "inherit",

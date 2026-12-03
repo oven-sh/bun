@@ -1197,7 +1197,7 @@ impl VirtualMachine {
     }
 
     /// With no script on the stack: while the guard lives nothing is entered, as at the top of the event loop.
-    pub fn leave_entered_contexts(&self) -> ContextScope<'_> {
+    pub(crate) fn leave_entered_contexts(&self) -> ContextScope<'_> {
         ContextScope {
             vm: self,
             context: self.root_context.id(),

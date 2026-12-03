@@ -1662,8 +1662,6 @@ impl RunTestsTask {
         if this.global_this.vm().is_entered() || strong.is_loading.get() {
             return Ok(());
         }
-        // The last test may have ended in a callback of a `Bun.ModuleGraph`. The next one is not that graph's.
-        let _context = this.global_this.bun_vm().leave_entered_contexts();
         if let Err(e) = BunTest::run(&strong, &this.global_this) {
             // A termination is the tick's to fold, not a test failure.
             if this.global_this.has_pending_termination_exception() {

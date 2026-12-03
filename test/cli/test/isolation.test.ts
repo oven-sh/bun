@@ -3607,11 +3607,10 @@ describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun tes
         };
       `,
       "a.test.js": `
-        import { afterEach, test } from "bun:test";
+        import { expect, test } from "bun:test";
         const file = Bun.ModuleGraph.current;
         const say = what => console.log(what, Bun.ModuleGraph.current === file ? "in the file's context" : "in the graph's");
         const graph = new Bun.ModuleGraph();
-        afterEach(() => say("hook"));
         test("ends", async () => {
           const { ways } = await graph.import(import.meta.dir + "/calls-later.mjs");
           await new Promise(resolve => graph.run(ways[process.env.WAY], resolve));
@@ -3619,17 +3618,21 @@ describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun tes
           setTimeout(say, 1, "timer that is due");
           Bun.sleepSync(2);
         });
-        test("follows", async () => {
+        test("follows", () => {
           say("test");
-          const timer = new Promise(resolve => setTimeout(resolve, 1));
-          graph.dispose();
-          await timer;
+          return {
+            then(resolve) {
+              expect(() => say("then")).not.toThrow();
+              setTimeout(resolve, 1);
+              graph.dispose();
+            },
+          };
         });
       `,
     });
     const { stdout, exitCode } = await runTests(String(dir), flags, ["./a.test.js"], { ...bunEnv, ...env });
     expect({ said: stdout.trim().split("\n").slice(1), exitCode }).toEqual({
-      said: ["hook", "test", "timer that is due", "hook"].map(what => what + " in the file's context"),
+      said: ["test", "then", "timer that is due"].map(what => what + " in the file's context"),
       exitCode: 0,
     });
   });

@@ -1270,7 +1270,7 @@ const dir = String(
       graph.dispose();
       // Each is released when the thread that works on it is done: no number of this thread's turns bounds that.
       let kept = started;
-      for (const end = Date.now() + 20_000; kept !== 0 && Date.now() < end; ) {
+      for (const end = Date.now() + ${isCI ? 20_000 : 3000}; kept !== 0 && Date.now() < end; ) {
         await new Promise(resolve => setImmediate(resolve));
         Bun.gc(true);
         kept = count() - baseline;

@@ -2,7 +2,7 @@
 // connect() through an endpoint; a later connect in the other mode must fail
 // loudly instead of silently reusing an engine that cannot frame it.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isLinux, normalizeBunSnapshot, tempDir } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { readFileSync } from "node:fs";
@@ -357,12 +357,28 @@ describe("a handshake in flight", () => {
   );
 });
 
-// lsquic queues a stateless reset for retry when its send fails. The endpoint socket sets IP_RECVERR,
-// so on Linux the ICMP port unreachable for one reset fails the next send with ECONNREFUSED.
+// lsquic queues a stateless reset for retry when its send fails.
 describe("endpoint.close() with an unsent stateless reset", () => {
-  test.skipIf(!isASAN || !isLinux)(
+  test.skipIf(!isASAN || !isLinux || !Bun.which("cc"))(
     "frees the reset's connection object",
     async () => {
+      using dir = tempDir("quic-unsent-reset", {
+        "shim.c": /* c */ `
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <sys/socket.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+
+          // A reset is shorter than the 64 bytes that it answers.
+          int sendmmsg(int fd, struct mmsghdr *messages, unsigned int count, int flags) {
+            static int resets;
+            size_t length = messages->msg_hdr.msg_iov->iov_len;
+            if (length > 8 && length < 64 && ++resets > 2) return errno = EPERM, -1;
+            return syscall(SYS_sendmmsg, fd, messages, count, flags);
+          }
+        `,
+      });
       const fixture = `
         import { createPrivateKey } from "node:crypto";
         import { readFileSync } from "node:fs";
@@ -388,8 +404,7 @@ describe("endpoint.close() with an unsent stateless reset", () => {
         await answered.promise;
         live.close();
 
-        // Trigger two resets to ports that close before the server answers. The ICMP
-        // error for the first reset makes the second send fail.
+        // Trigger two more resets. The shim fails the last one.
         const fills = [0x41, 0x42];
         const gone = await Promise.all(fills.map(() => Bun.udpSocket({ hostname: "127.0.0.1" })));
         gone.forEach((socket, i) => socket.send(stray(fills[i]), port, "127.0.0.1"));
@@ -409,6 +424,7 @@ describe("endpoint.close() with an unsent stateless reset", () => {
         cmd: [bunExe(), "-e", fixture],
         env: {
           ...bunEnv,
+          LD_PRELOAD: compileFixture(join(String(dir), "shim.c")),
           NODE_NO_WARNINGS: "1",
           BUN_DESTRUCT_VM_ON_EXIT: "1",
           ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),

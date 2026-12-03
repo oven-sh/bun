@@ -1,10 +1,9 @@
 // Coverage for the fifth parameter of Bun.udpSocket's `data` callback
-// (`ReceiveFlags.truncated` from MSG_TRUNC) and for Linux's IP_RECVERR
-// surfacing ICMP errors as `error` events on the socket.
+// (`ReceiveFlags.truncated` from MSG_TRUNC) and for which sockets get ICMP errors.
 
-import { udpSocket } from "bun";
+import { udpSocket, type udp } from "bun";
 import { describe, expect, test } from "bun:test";
-import { isLinux } from "harness";
+import { isWindows } from "harness";
 
 describe("udpSocket() receive flags", () => {
   test("data callback receives flags object with truncated=false for normal packets", async () => {
@@ -35,62 +34,82 @@ describe("udpSocket() receive flags", () => {
       server.close();
     }
   });
+});
 
-  // IP_RECVERR is Linux-specific. On BSDs and Windows, ICMP errors on
-  // unconnected UDP sockets either propagate by default or are delivered
-  // through different channels that we don't currently surface.
-  test.skipIf(!isLinux)(
-    "surfaces ECONNREFUSED from ICMP port unreachable (IP_RECVERR) and keeps the socket usable",
-    async () => {
-      const { promise: errPromise, resolve: resolveErr } = Promise.withResolvers<Error & { code?: string }>();
-      const { promise: msgPromise, resolve: resolveMsg } = Promise.withResolvers<string>();
+describe("udpSocket() and a closed port", () => {
+  const hostname = "127.0.0.1";
 
-      const receiver = await udpSocket({
-        socket: {
-          data(_socket, data) {
-            resolveMsg(data.toString());
-          },
+  async function closedPort() {
+    const socket = await udpSocket({ hostname });
+    const { port } = socket;
+    socket.close();
+    return port;
+  }
+
+  async function receiver(onData?: (socket: udp.Socket<"buffer">) => void) {
+    const events: string[] = [];
+    let wake = () => {};
+    const socket = await udpSocket({
+      hostname,
+      socket: {
+        data(socket, data) {
+          events.push(data.toString());
+          onData?.(socket);
+          wake();
         },
-      });
+        error: (err: any) => void events.push(err.code),
+      },
+    });
+    async function until(event: string) {
+      while (!events.includes(event)) await new Promise<void>(resolve => (wake = resolve));
+    }
+    return { port: socket.port, events, until, [Symbol.dispose]: () => socket.close() };
+  }
 
-      const sender = await udpSocket({
-        socket: {
-          error(err: Error & { code?: string }) {
-            resolveErr(err);
-          },
-        } as any,
-      });
+  test.skipIf(isWindows)("a connected socket gets ECONNREFUSED and stays open", async () => {
+    const { promise, resolve } = Promise.withResolvers<any>();
+    const peer = await udpSocket({ hostname });
+    const socket = await udpSocket({ connect: { hostname, port: peer.port }, socket: { error: resolve } });
+    peer.close();
+    try {
+      socket.send("a");
+      expect((await promise).code).toBe("ECONNREFUSED");
+      expect(socket.closed).toBe(false);
+      expect(socket.send("b")).toBe(true);
+    } finally {
+      socket.close();
+    }
+  });
 
-      // Send to a closed port on localhost. The kernel replies with ICMP
-      // port unreachable; with IP_RECVERR the next recv surfaces ECONNREFUSED.
-      let gotError = false;
-      function sendDead() {
-        if (!gotError && !sender.closed) {
-          sender.send("dead", 1, "127.0.0.1");
-          setTimeout(sendDead, 10);
-        }
+  test("an unconnected socket sends the next datagram", async () => {
+    using target = await receiver();
+    const socket = await udpSocket({ hostname });
+    const closed = await closedPort();
+    try {
+      expect([
+        socket.send("a", closed, hostname),
+        socket.send("b", target.port, hostname),
+        socket.sendMany(["c", closed, hostname, "d", target.port, hostname]),
+      ]).toEqual([true, true, 2]);
+      await target.until("d");
+      expect(target.events).toEqual(["b", "d"]);
+    } finally {
+      socket.close();
+    }
+  });
+
+  test("an unconnected socket gets no error", async () => {
+    using target = await receiver(socket => socket.send("reply", closed, hostname));
+    const socket = await udpSocket({ hostname });
+    const closed = await closedPort();
+    try {
+      for (const message of ["a", "b"]) {
+        socket.send(message, target.port, hostname);
+        await target.until(message);
       }
-      sendDead();
-
-      try {
-        const err = await errPromise;
-        gotError = true;
-        expect(err?.code).toBe("ECONNREFUSED");
-        // The sender socket must remain usable after an ICMP error.
-        expect(sender.closed).toBe(false);
-
-        function sendAlive() {
-          if (!sender.closed && !receiver.closed) {
-            sender.send("alive", receiver.port, "127.0.0.1");
-            setTimeout(sendAlive, 10);
-          }
-        }
-        sendAlive();
-        expect(await msgPromise).toBe("alive");
-      } finally {
-        sender.close();
-        receiver.close();
-      }
-    },
-  );
+      expect(target.events).toEqual(["a", "b"]);
+    } finally {
+      socket.close();
+    }
+  });
 });

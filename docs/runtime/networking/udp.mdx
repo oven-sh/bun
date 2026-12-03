@@ -79,6 +79,8 @@ client.send("Hello");
 
 Connections are implemented at the operating system level, so they can also improve performance.
 
+On Linux and macOS, a connected socket calls its `error` handler with `ECONNREFUSED` if the peer's port is closed. An unconnected socket gets no such error.
+
 ### Send many packets at once using `sendMany()`
 
 To send a large volume of packets without the overhead of a system call for each, batch them with `sendMany()`.

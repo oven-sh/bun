@@ -780,6 +780,45 @@ test("unconnected socket does not emit ICMP unreachable errors like Node", async
   }
 });
 
+describe("an unconnected socket that has sent to a closed port", () => {
+  async function bound() {
+    const socket = createSocket("udp4");
+    await once(socket.bind(0, "127.0.0.1"), "listening");
+    return Object.assign(socket, { [Symbol.dispose]: () => socket.close() });
+  }
+
+  test("sends the next datagram", async () => {
+    using source = await bound();
+    using target = await bound();
+    const deadPort = await getDeadPort();
+    const received = once(target, "message");
+    const errors = [deadPort, target.address().port].map(
+      port => new Promise(resolve => source.send("hello", port, "127.0.0.1", resolve)),
+    );
+    expect(await Promise.all(errors)).toEqual([null, null]);
+    expect(String((await received)[0])).toBe("hello");
+  });
+
+  test("from 'message' receives the next datagram", async () => {
+    using source = await bound();
+    using target = await bound();
+    const deadPort = await getDeadPort();
+    const events: string[] = [];
+    target.on("error", err => events.push(err.message));
+    target.on("message", message => {
+      events.push(String(message));
+      target.send(message, deadPort, "127.0.0.1");
+    });
+    for (const message of ["a", "b"]) {
+      const { promise, resolve } = Promise.withResolvers();
+      target.once("message", resolve);
+      source.send(message, target.address().port, "127.0.0.1");
+      await promise;
+    }
+    expect(events).toEqual(["a", "b"]);
+  });
+});
+
 // Node/libuv report a send request that was still queued when the socket
 // closed as ECANCELED, not EBADF (uv__udp_finish_close sets req->status =
 // UV_ECANCELED). Kernel backpressure can't be forced deterministically on a
@@ -904,9 +943,8 @@ async function getDeadPort() {
 
 // A connected socket's ICMP error must be *emitted*, not treated as fatal.
 // On the BSDs there is no error queue, so the kernel only delivers it via the
-// next recvmsg failing with so_error. On Linux an adopted descriptor has no
-// IP_RECVERR (that deliberately matches libuv's uv_udp_open), so its error
-// queue is empty and the kernel reports a bare EPOLLERR with no EPOLLIN.
+// next recvmsg failing with so_error. On Linux there is no IP_RECVERR, so the
+// error queue is empty and the kernel reports a bare EPOLLERR with no EPOLLIN.
 // Either way loop.c used to treat the failure as fatal and silently close the
 // socket; Node emits `recvmsg ECONNREFUSED` and keeps it open.
 const icmpBindModes = {

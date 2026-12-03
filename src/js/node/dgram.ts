@@ -899,8 +899,8 @@ function startBunSocket(
         },
         error: error => {
           if (error?.syscall === "recv") {
-            // Drop errqueue-origin ICMP errors on unconnected sockets like
-            // Node (which never enables IP_RECVERR); always emit real
+            // Only an adopted descriptor can have IP_RECVERR. Drop its errqueue-origin
+            // ICMP errors while it is unconnected; always emit real
             // recvmmsg failures — the errno namespaces overlap.
             if (error.errqueue === true && state.connectState !== CONNECT_STATE_CONNECTED) {
               return;

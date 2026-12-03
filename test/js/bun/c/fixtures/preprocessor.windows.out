@@ -6,7 +6,7 @@ xy 21 a b <<= 1e5 AA BB [] 1 + 2 + 3
 a "b\n" '\\' c
 none
 1 two
-1 1 5 8 2 1 11 1 42 82
+1 1 5 8 2 1 11 1 42 88
 3
 500 main 2 6 6 4
 spliced

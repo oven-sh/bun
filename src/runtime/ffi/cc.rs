@@ -65,25 +65,30 @@ mod platform {
         safe fn Bun__FFI__offsets() -> Offsets;
     }
 
-    pub(in super::super) struct Compiled {
-        program: ManuallyDrop<Program>,
+    struct Code {
+        program: Program,
         wrappers: Image,
+    }
+
+    pub(in super::super) struct Compiled {
+        code: ManuallyDrop<Box<Code>>,
+        /// It may have registered callbacks that are never unregistered.
+        stays: bool,
     }
 
     impl Compiled {
         /// For the function at this index.
         pub(in super::super) fn wrapper(&self, index: usize) -> *const c_void {
-            self.wrappers.interface().exports[index].address as *const c_void
+            self.code.wrappers.interface().exports[index].address as *const c_void
         }
     }
 
     impl Drop for Compiled {
         fn drop(&mut self) {
-            // The system goes on calling these.
-            if self.program.interface().callbacks_for_threads.is_empty() {
-                c_process::finish(&|address| self.program.holds(address));
+            if !self.stays {
+                c_process::finish(&|address| self.code.program.holds(address));
                 // SAFETY: this is the end of `self`.
-                unsafe { ManuallyDrop::drop(&mut self.program) };
+                unsafe { ManuallyDrop::drop(&mut self.code) };
             }
         }
     }
@@ -92,12 +97,15 @@ mod platform {
         if error.path.is_empty() {
             return global.throw(format_args!("{}", error.message));
         }
+        let from = (error.column as usize).saturating_sub(100);
+        let shown = &error.line_text[from.min(error.line_text.len())..];
         global.throw(format_args!(
-            "{}:{}:{}: {}",
+            "{}:{}:{}: {}\n{}",
             BStr::new(&error.path),
             error.line,
             error.column,
-            error.message
+            error.message,
+            BStr::new(shown[..shown.len().min(200)].trim_ascii_end())
         ))
     }
 
@@ -242,7 +250,12 @@ mod platform {
         }
         let wrappers = compile_wrappers(global, functions).map_err(|it| throw(global, &it))?;
         c_process::start(program.interface());
-        let program = ManuallyDrop::new(program);
-        Ok(Compiled { program, wrappers })
+        let stays = !program.interface().callbacks_for_threads.is_empty()
+            || functions.iter().any(Function::needs_napi_env);
+        let code = Box::new(Code { program, wrappers });
+        // What is never closed stays, with nothing but machine code to refer to it.
+        bun_core::asan::ignore_object((&raw const *code).cast());
+        let code = ManuallyDrop::new(code);
+        Ok(Compiled { code, stays })
     }
 }

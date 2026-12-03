@@ -27,6 +27,12 @@
 #else
 #error not reached ' "
 #endif
+#if __has_extension(attribute_unavailable_with_message) && __has_feature(__c_alignas__) && !__has_feature(nothing)
+void gone(void) __attribute__((unavailable("it is gone")));
+enum { OLD __attribute__((deprecated("it is old"))) = 1 };
+#else
+#error "features are missing"
+#endif
 #if __has_include(<stdio.h>) && !__has_include("nothing.h") && __has_builtin(__builtin_expect) && __has_attribute(packed)
 #define SECOND 1
 #endif

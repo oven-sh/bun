@@ -111,6 +111,23 @@ fn own_header(name: &[u8]) -> Option<&'static [u8]> {
     let name = of_node.filter(is_of_node).unwrap_or(name);
     Some(OWN.iter().find(|header| header.0 == name)?.1)
 }
+fn is_feature(name: &[u8]) -> bool {
+    let bare = name
+        .strip_prefix(b"__")
+        .and_then(|it| it.strip_suffix(b"__"));
+    matches!(
+        bare.unwrap_or(name),
+        b"attribute_deprecated_with_message"
+            | b"attribute_unavailable_with_message"
+            | b"c_alignas"
+            | b"c_alignof"
+            | b"c_generic_selections"
+            | b"c_static_assert"
+            | b"c_thread_local"
+            | b"enumerator_attributes"
+            | b"tls"
+    )
+}
 const MOST_NESTED_INCLUDES: usize = 200;
 const MOST_BYTES_OF_LIST_OF_PARTS: u32 = 1 << 16;
 
@@ -972,6 +989,7 @@ impl Tu {
                     && match sp {
                         B_HAS_BUILTIN => self.is_builtin(a.v()),
                         B_HAS_ATTRIBUTE => self.knows_attribute(a.v()),
+                        B_HAS_FEATURE | B_HAS_EXTENSION => is_feature(self.name(a.v())),
                         _ => false,
                     };
                 self.num_tok(yes as u32, t)

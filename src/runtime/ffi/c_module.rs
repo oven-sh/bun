@@ -5,8 +5,6 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, host_fn};
 use bun_removable_features::Feature;
 
-pub(crate) use platform::run;
-
 unsafe extern "C" {
     /// Defined in `JSCFFIBridge.cpp`.
     pub(crate) safe fn Bun__FFI__isDisabled() -> bool;
@@ -40,6 +38,23 @@ pub(crate) fn load(
     )
 }
 
+/// Ends the process, unless the module loader has to take over.
+pub(crate) fn run(
+    path: &[u8],
+    arguments: &[Box<[u8]>],
+    log: &mut bun_ast::Log,
+) -> crate::Result<()> {
+    bun_removable_features::call_removable_or!(
+        Ffi,
+        Throw,
+        { Ok(()) },
+        platform::run,
+        path,
+        arguments,
+        log
+    )
+}
+
 pub(crate) fn refuse_call(cx: &mut JsScope<'_>, callee: JsLocal<'_>) -> JsResult<()> {
     let reason = host_fn::get_function_data(callee.to_js()).expect("set in `function_for`");
     // SAFETY: `function_for` has stored a string literal.
@@ -67,7 +82,8 @@ mod platform {
         Err(report(log, *unsupported_platform()))
     }
 
-    pub(crate) fn run(_: &[u8], _: &[Box<[u8]>], log: &mut bun_ast::Log) -> crate::Result<()> {
+    #[inline(never)]
+    pub(super) fn run(_: &[u8], _: &[Box<[u8]>], log: &mut bun_ast::Log) -> crate::Result<()> {
         Err(report(log, *unsupported_platform()))
     }
 }
@@ -83,10 +99,10 @@ mod platform {
         Bun__CreateJSCFFIFunction, throw_if_code_cannot_be_written, throw_if_compiler_is_disabled,
         throw_if_disabled,
     };
-    use bun_bundler::c::compiler::{Process, compile, compiler_was_removed, message_of};
+    use bun_bundler::c::compiler::{Process, compile, message_of};
     use bun_bundler::c::message;
     use bun_cc::image::is_image;
-    use bun_cc::{Diagnostic, Export, Interface, Options, Signature, Source, Target, ValueType};
+    use bun_cc::{Export, Interface, Options, Signature, Source, Target, ValueType};
     use bun_cc_runtime::{Image, Program, Purpose};
     use bun_core::{EncodedSlice, Mutex};
     use bun_standalone_graph::is_bun_standalone_file_path;
@@ -167,13 +183,6 @@ mod platform {
     /// Like a shared library, a file is loaded once for all threads and stays: its code may have left pointers anywhere.
     static LOADED: Mutex<Vec<(Box<[u8]>, &'static Loaded)>> = Mutex::new(Vec::new());
 
-    #[inline(never)]
-    fn compile_to_run(source: Source<'_>, engine: Engine) -> Result<Program, Diagnostic> {
-        let purpose = Purpose::Run(c_process::backend(engine));
-        let options = Options::new(Target::HOST);
-        compile(Arc::new(Process::new(symbol)), options, purpose, &[source])
-    }
-
     /// Text is left to the compiler, which reads it to where it is needed.
     fn read_if_image(path: &[u8]) -> bun_sys::Maybe<Option<Vec<u8>>> {
         let file = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0)?;
@@ -228,15 +237,9 @@ mod platform {
             let image = Image::load(&Process::new(symbol), bytes, directory);
             image.map(|image| Code::Image(image, bytes.into()))
         } else {
-            bun_removable_features::call_removable_or!(
-                Jit,
-                Throw,
-                { Err(compiler_was_removed()) },
-                compile_to_run,
-                source,
-                engine
-            )
-            .map(Code::Program)
+            let purpose = Purpose::Run(c_process::backend(engine));
+            let options = Options::new(Target::HOST);
+            compile(Arc::new(Process::new(symbol)), options, purpose, &[source]).map(Code::Program)
         };
         let code = code.map_err(|error| {
             watch(&error.path);
@@ -517,8 +520,9 @@ mod platform {
         Ok(exports)
     }
 
-    /// Ends the process, unless the program needs the engine, which has to start ahead of its code.
-    pub(crate) fn run(
+    /// Leaves a program alone that needs the engine, which has to start ahead of its code.
+    #[inline(never)]
+    pub(super) fn run(
         path: &[u8],
         arguments: &[Box<[u8]>],
         log: &mut bun_ast::Log,

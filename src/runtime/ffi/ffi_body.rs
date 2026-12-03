@@ -10,7 +10,7 @@ use bun_core::{EncodedSlice, ZBox, env_var};
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
-    self as jsc, ErrorCode, JSGlobalObject, JSObject, JSPropertyIterator, JSValue, JsCell, JsClass,
+    self as jsc, ErrorCode, JSGlobalObject, JSObject, JSPropertyIterator, JSValue, JsClass,
     JsResult, SystemError,
 };
 use bun_resolver::fs as Fs;
@@ -145,8 +145,6 @@ pub(crate) struct FFI {
     /// Leaked when not close()d: dlclose on GC is unsound because .ptr addresses escape the collector's view.
     pub dylib: ManuallyDrop<Cell<Option<bun_sys::DynLib>>>,
     /// Leaked like `dylib`.
-    pub functions: ManuallyDrop<JsCell<StringArrayHashMap<Function>>>,
-    /// Leaked like `dylib`.
     compiled: ManuallyDrop<Cell<Option<cc::Compiled>>>,
 }
 
@@ -154,7 +152,6 @@ impl Default for FFI {
     fn default() -> Self {
         Self {
             dylib: ManuallyDrop::new(Cell::new(None)),
-            functions: ManuallyDrop::new(JsCell::new(StringArrayHashMap::default())),
             compiled: ManuallyDrop::new(Cell::new(None)),
         }
     }
@@ -344,7 +341,6 @@ impl FFI {
         let lib = FFI {
             dylib: ManuallyDrop::new(Cell::new(None)),
             compiled: ManuallyDrop::new(Cell::new(Some(compiled))),
-            functions: ManuallyDrop::new(JsCell::new(symbols)),
         };
 
         let js_object = lib.to_js(global_this);
@@ -430,19 +426,11 @@ impl FFI {
         // that `cc` filled from 0 to its length, which JS never sees.
         let is_running = unsafe { Bun__FFI__closeFunctions(cx.global(), this_value.to_js()) };
         self.dylib.set(None);
-        // C code with a `napi_env` can register callbacks into itself that are never unregistered, so leak it.
-        let has_napi_env = self
-            .functions
-            .get()
-            .values()
-            .iter()
-            .any(Function::needs_napi_env);
         let compiled = self.compiled.take();
         // The running call returns into the compiled code.
-        if is_running || has_napi_env {
+        if is_running {
             let _leaked = ManuallyDrop::new(compiled);
         }
-        self.functions.set(StringArrayHashMap::default());
     }
 
     pub(crate) fn print_callback(global: &JSGlobalObject, object: JSValue) -> JsResult<JSValue> {
@@ -721,9 +709,7 @@ impl FFI {
             obj.put_may_be_index(global, &key, cb)?;
         }
 
-        let lib = this_value.payload_guard();
-        lib.dylib.set(Some(dylib));
-        lib.functions.set(symbols);
+        this_value.payload_guard().dylib.set(Some(dylib));
         js::symbols_value_set_cached(js_object, global, obj);
         Ok(js_object)
     }
@@ -795,7 +781,6 @@ impl FFI {
             obj.put_may_be_index(global, &key, cb)?;
         }
 
-        this_value.payload_guard().functions.set(symbols);
         js::symbols_value_set_cached(js_object, global, obj);
         Ok(js_object)
     }
@@ -1257,7 +1242,7 @@ impl Function {
         None
     }
 
-    fn needs_napi_env(&self) -> bool {
+    pub(super) fn needs_napi_env(&self) -> bool {
         for arg in self.arg_types.iter() {
             if *arg == ABIType::NapiEnv || *arg == ABIType::NapiValue {
                 return true;

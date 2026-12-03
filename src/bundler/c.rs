@@ -320,11 +320,6 @@ pub mod compiler {
         message
     }
 
-    pub fn compiler_was_removed() -> Diagnostic {
-        String::from("This executable was built without the JIT, which it takes to compile C")
-            .into()
-    }
-
     fn names_in(directory: &[u8]) -> Vec<Vec<u8>> {
         let mut names = Vec::new();
         if let Ok(directory) = bun_sys::Dir::open(directory) {
@@ -409,9 +404,13 @@ pub mod compiler {
             return Err(super::message("C cannot be compiled for this target yet"));
         };
         bun_removable_features::call_removable_or!(
-            Jit,
+            Ffi,
             Throw,
-            { Err(message_of(&compiler_was_removed())) },
+            {
+                Err(super::message(
+                    "This executable was built without the C compiler",
+                ))
+            },
             compile_text_to_image,
             target,
             path,

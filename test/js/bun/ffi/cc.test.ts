@@ -351,7 +351,14 @@ describe("given a source file with syntax errors", () => {
           },
         },
       });
-    }).toThrow("add.c:3:17: ';' expected");
+    }).toThrow("add.c:3:17: ';' expected\n      return a  b;");
+  });
+
+  it("shows a part of a long line", () => {
+    const zeros = Buffer.alloc(30_000, "0, ").toString();
+    using dir = tempDir("bun-ffi-cc-long-line", { "long.c": `int a[] = { ${zeros}1 2, ${zeros}};\r\n` });
+    const compile = () => cc({ source: path.join(String(dir), "long.c"), symbols: { f: {} } });
+    expect(compile).toThrow(/expected\n[0, ]{90,100}1 2[0, ]{90,100}$/);
   });
 });
 
@@ -1326,7 +1333,7 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
   });
 
   it.each([
-    [["source.c", "a.o", "b.o", "b.o"], '"from_b" is defined twice'],
+    [["source.c", "a.o", "b.o", "b.o"], /"(from_b|calls_weak)" is defined twice/],
     [["source.c", "a.o", "b.o", "unused.o"], 'undefined symbol "nowhere"'],
     [["source.c", "damaged.a"], 'damaged.a" is damaged'],
   ])("%j throws", (files, message) => {

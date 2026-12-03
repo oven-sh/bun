@@ -575,7 +575,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       "int x;\n#define 1",
       '#include "/dev/zero"',
       'void f(void) {\n  asm("nop");\n  int x;\n  asm(".error \\"stop\\"");\n}',
-      'asm(".text");\nasm(".data; .long 1f");\nint x;',
+      'asm(".text");\nasm(".data\\n.long 1f");\nint x;',
       '#pragma comment(lib, "broken.S")',
     ];
     const { stdout, exitCode } = await run(
@@ -650,7 +650,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["enumerator out of range", "enum : unsigned char { a = 256 };", "does not fit the type of the enumeration"],
     ["no such register", 'register long x asm("");', 'there is no register ""'],
     ["no such clobber", 'void f(void) { asm("" : : : "r99"); }', 'there is no register "r99"'],
-    ["no such instruction", 'void f(void) { asm("nop; frobnicate"); }', "in `frobnicate`"],
+    ["no such instruction", 'void f(void) { asm("nop\\nfrobnicate"); }', "in `frobnicate`"],
     ["no such constraint", 'void f(int x) { asm("nop" : : "~"(x)); }', 'the constraint "~"'],
     ["no such operand", 'void f(int x) { asm("nop %1" : : "r"(x)); }', 'there is no operand "1"'],
     ["no such output", 'void f(int x) { asm("nop" : : "0"(x)); }', "there is no output 0"],
@@ -662,7 +662,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["macro that expands itself", 'asm(".macro m\\nm\\n.endm\\nm");', "macros do not come to an end"],
     ["endless repetition", 'asm(".rept 1 << 40\\nnop\\n.endr");', "too many repetitions"],
     ["huge section", 'asm(".space 1 << 40");', "the section is too large"],
-    ["symbol equal to itself", 'asm(".set a, b; .set b, a; .data; .quad a");', "is not defined"],
+    ["symbol equal to itself", 'asm(".set a, b\\n.set b, a\\n.data\\n.quad a");', "is not defined"],
     ["huge designator", "int a[] = { [200000000] = 1 };", "object is too large"],
     ["huge local", "int main(void) { char a[1ll << 40]; }", "local variables are too large"],
     ["no main", add, "has no main()"],

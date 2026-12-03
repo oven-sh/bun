@@ -223,7 +223,7 @@ impl<'a> Allowed<'a> {
     }
 
     pub(super) fn takes_symbol(&self) -> bool {
-        self.constants.iter().any(|it| matches!(it, b'i' | b's'))
+        bun_highway::index_of_any_char(&self.constants, b"is").is_some()
     }
 
     pub(super) fn takes_number(&self, number: i64, arch: Arch) -> bool {

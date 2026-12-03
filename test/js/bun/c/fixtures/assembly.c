@@ -70,7 +70,7 @@ APART double on_the_stack_of_x87(double a, double b) {
   asm("fyl2x" : "=t"(a) : "0"(a), "u"(b) : "st(1)");
   return a;
 #else
-  return (a + b) * b;
+  return a * b * b;
 #endif
 }
 APART int is_less(int a, int b) { int r; asm(EITHER("cmpl %2, %1", "cmp %w1, %w2") : EITHER("=@ccl", "=@cclt")(r) : "r"(a), "r"(b)); return r; }

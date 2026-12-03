@@ -2404,18 +2404,7 @@ impl<'a> Transpiler<'a> {
         }
         self.options.transform_only = true;
 
-        // Only the main-thread transpiler reaches here; worker option clones
-        // carry `output_dir_handle: None` and would route output to stdout.
-        let outstream = match self
-            .options
-            .output_dir_handle
-            .as_ref()
-            .map(bun_sys::Dir::fd)
-        {
-            None => TransformOutstream::Stdout,
-            Some(output_dir) => TransformOutstream::Dir(output_dir),
-        };
-        self.process_resolve_queue(self.options.import_path_format, outstream)?;
+        self.process_resolve_queue(self.options.import_path_format)?;
 
         if bun_core::FeatureFlags::TRACING
             && self.options.log().level.at_least(bun_ast::Level::Info)
@@ -2443,7 +2432,6 @@ impl<'a> Transpiler<'a> {
     fn process_resolve_queue(
         &mut self,
         import_path_format: options::ImportPathFormat,
-        outstream: TransformOutstream,
     ) -> crate::Result<()> {
         let macro_load_states = MacroLoadStates::default();
         while let Some(item) = self.resolve_queue.pop_front() {
@@ -2455,7 +2443,6 @@ impl<'a> Transpiler<'a> {
             let output_file = match self.build_with_resolve_result_eager(
                 &item,
                 import_path_format,
-                outstream,
                 &macro_load_states,
             ) {
                 Ok(Some(f)) => f,
@@ -2541,7 +2528,6 @@ impl<'a> Transpiler<'a> {
         &mut self,
         resolve_result: &resolver::Result,
         import_path_format: options::ImportPathFormat,
-        _outstream: TransformOutstream,
         macro_load_states: &MacroLoadStates,
     ) -> crate::Result<Option<options::OutputFile>> {
         if resolve_result.flags.is_external() {
@@ -2902,13 +2888,4 @@ impl<'a> Transpiler<'a> {
             },
         ))
     }
-}
-
-/// Outstream selector for `process_resolve_queue` /
-/// `build_with_resolve_result_eager` — a runtime enum since the only
-/// behavioural difference is unused (`_ = outstream`).
-#[derive(Clone, Copy)]
-enum TransformOutstream {
-    Stdout,
-    Dir(#[expect(dead_code)] bun_sys::Fd),
 }

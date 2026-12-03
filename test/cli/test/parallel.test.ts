@@ -16,9 +16,17 @@ import { mkfifo } from "mkfifo";
 import path from "path";
 
 test("--parallel: each worker has a unique JEST_WORKER_ID and BUN_TEST_WORKER_ID", async () => {
-  // Sleep so worker 0 is busy when workers 1/2 come online and pick up the
-  // remaining files; otherwise one fast worker handles all three.
-  const fixture = `import {test} from "bun:test"; test("t", async () => { await Bun.sleep(200); console.log("WID="+process.env.JEST_WORKER_ID+" "+process.env.BUN_TEST_WORKER_ID); });`;
+  // No file ends before all have begun; otherwise one fast worker handles all three.
+  const fixture = `
+    import { test } from "bun:test";
+    import { readdirSync, writeFileSync } from "fs";
+    const count = ending => readdirSync(".").filter(name => name.endsWith(ending)).length;
+    test("t", async () => {
+      writeFileSync(import.meta.file + ".begun", "");
+      while (count(".begun") < count(".test.js")) await Bun.sleep(1);
+      console.log("WID=" + process.env.JEST_WORKER_ID + " " + process.env.BUN_TEST_WORKER_ID);
+    }, 30_000);
+  `;
   using dir = tempDir("parallel-worker-id", {
     "a.test.js": fixture,
     "b.test.js": fixture,

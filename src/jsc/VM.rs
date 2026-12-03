@@ -22,6 +22,7 @@ unsafe extern "C" {
     safe fn JSC__VM__executionForbidden(vm: &VM) -> bool;
     safe fn JSC__VM__notifyNeedTermination(vm: &VM);
     safe fn JSC__VM__isEntered(vm: &VM) -> bool;
+    safe fn JSC__VM__isTerminatingScript(vm: &VM) -> bool;
     safe fn JSC__VM__terminationException(vm: &VM) -> JSValue;
     safe fn JSC__VM__throwError(vm: &VM, global_object: &JSGlobalObject, value: JSValue);
     safe fn JSC__VM__releaseWeakRefs(vm: &VM);
@@ -114,6 +115,12 @@ impl VM {
     /// A script frame is on this VM's stack (JSC::VM::isEntered — a VMEntryScope is live).
     pub fn is_entered(&self) -> bool {
         JSC__VM__isEntered(self)
+    }
+
+    /// The script on the stack is unwinding from a termination, or will at the next check for
+    /// exceptions. This is not one.
+    pub fn is_terminating_script(&self) -> bool {
+        JSC__VM__isTerminatingScript(self)
     }
 
     /// The VM's TerminationException cell (created on demand) — what a pending one reads as; inert

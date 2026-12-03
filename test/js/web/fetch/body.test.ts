@@ -1384,12 +1384,15 @@ describe("constructing a body from an unusable ReadableStream", () => {
 test("a fetch() Response still reports the Content-Length after .body created the stream", async () => {
   const payload = "0123456789";
   const { promise: upstream, resolve: gotUpstream } = Promise.withResolvers<Socket>();
+  let request = "";
   using listener = Bun.listen({
     hostname: "127.0.0.1",
     port: 0,
     socket: {
       // Not on open: a socket that is closed with an unread request sends a reset.
-      data(socket) {
+      data(socket, data) {
+        request += data.toString("latin1");
+        if (!request.endsWith("\r\n\r\n")) return;
         socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n`);
         gotUpstream(socket);
       },

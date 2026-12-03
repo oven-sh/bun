@@ -917,13 +917,13 @@ declare module "bun" {
        *
        * @default false
        */
-      reusePort?: boolean;
+      reusePort?: boolean | undefined;
 
       /**
        * Whether the `IPV6_V6ONLY` flag should be set.
        * @default false
        */
-      ipv6Only?: boolean;
+      ipv6Only?: boolean | undefined;
 
       /**
        * Also listen for HTTP/3 (QUIC) on the same port. Requires {@link tls}.

@@ -1206,6 +1206,39 @@ describe("@types/bun integration test", () => {
   });
 
   // Runs on debug builds too, same as the Bun.mmap block above.
+  describe("Socket options", () => {
+    typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "socket-options.ts": `
+          declare const settings: { reusePort?: boolean; ipv6Only?: boolean };
+          const options = {
+            hostname: "::",
+            port: 0,
+            socket: {},
+            reusePort: settings.reusePort,
+            ipv6Only: settings.ipv6Only,
+          };
+          Bun.listen(options);
+          Bun.listen({ hostname: "::", port: 0, socket: {}, reusePort: settings.reusePort, ipv6Only: settings.ipv6Only });
+
+          // Bun.connect ignores the two, and takes the same bag.
+          declare const listenOptions: Bun.TCPSocketListenOptions;
+          Bun.connect(listenOptions);
+          Bun.connect({ hostname: "::", port: 0, socket: {}, reusePort: settings.reusePort, ipv6Only: settings.ipv6Only });
+
+          // The address part of a listen bag spreads into Bun.serve.
+          const { socket: _socket, data: _data, tls: _tls, ...address } = listenOptions;
+          Bun.serve({ ...address, fetch: () => new Response("") });
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("socket-options.ts"))).toEqual([]);
+      },
+    });
+  });
+
   describe('"vitest" types', () => {
     async function check(fixtureDir: string, types: string[], files: string[]) {
       const tsconfig = structuredClone(sourceTsconfig);

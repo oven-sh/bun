@@ -276,6 +276,11 @@ function dispatch(this: Scope, query: Query, handle: QueryHandle) {
   start(this, query, handle);
 }
 
+/// A statement of the caller on a reservation. It is bound to the handle, so a query keeps the handle until it runs.
+function dispatchToReservation(this: Scope, _reserved: Bun.ReservedSQL, query: Query, handle: QueryHandle) {
+  dispatch.$call(this, query, handle);
+}
+
 /// BEGIN, and what follows the first statement of the end.
 function dispatchOwn(this: Scope, query: Query, handle: QueryHandle) {
   if (this.connection === null) {
@@ -987,14 +992,20 @@ function flushScope(this: Scope) {
 const handleName = { __proto__: null, value: "sql", configurable: true };
 
 function makeHandle(target: Client | Scope) {
-  const client = target.client;
-  const handle: any = tag.bind(target);
+  const { client, pool, flags } = target;
+  const isReservation = target instanceof Scope && target.kind === Kind.reservation;
+  // Not the scope itself, which never references its handle.
+  const queries: Target = isReservation ? { client, pool, flags, handler: target.handler } : target;
+  const handle: any = tag.bind(queries);
+  if (isReservation) {
+    queries.handler = dispatchToReservation.bind(target, handle);
+  }
   defineProperty(handle, "name", handleName);
-  handle.unsafe = unsafe.bind(target);
-  handle.file = file.bind(target);
-  handle.notify = notify.bind(target);
-  handle.commitDistributed = finishDistributed.bind(target, true);
-  handle.rollbackDistributed = finishDistributed.bind(target, false);
+  handle.unsafe = unsafe.bind(queries);
+  handle.file = file.bind(queries);
+  handle.notify = notify.bind(queries);
+  handle.commitDistributed = finishDistributed.bind(queries, true);
+  handle.rollbackDistributed = finishDistributed.bind(queries, false);
   // reserve() takes another connection from the pool, whatever it is called on, as in the postgres package
   handle.reserve = client.reserve;
   handle.listen = client.listen;
@@ -1011,7 +1022,7 @@ function makeHandle(target: Client | Scope) {
   } else {
     handle.connect = connectScope.bind(target, handle);
     handle.flush = flushScope.bind(target);
-    if (target.kind === Kind.reservation) {
+    if (isReservation) {
       handle.begin = handle.transaction = begin.bind(target, false);
       handle.beginDistributed = handle.distributed = begin.bind(target, true);
       handle.close = handle.end = closeReservation.bind(target);

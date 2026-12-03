@@ -1949,6 +1949,28 @@ describe("what a handle keeps", () => {
     expect(queries.length).toBe(50);
   });
 
+  test.each(adapters)("$adapter: a query that has not started keeps its reservation", entry =>
+    withServer(entry, async ({ sql, log }) => {
+      using dir = tempDir("sql-queries-of-a-reservation", { "statement.sql": "SELECT 'file'" });
+      const path = join(String(dir), "statement.sql");
+      const build = async () => {
+        const reserved = await sql.reserve();
+        return [reserved`SELECT 'tagged'`, reserved.unsafe("SELECT 'unsafe'"), reserved.file(path)];
+      };
+      const queries = await build();
+      for (let i = 0; i < 5; i++) {
+        Bun.gc(true);
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      const outcomes: unknown[] = [];
+      for (const query of queries) outcomes.push(await outcome(query));
+      expect({ outcomes, log: log() }).toEqual({
+        outcomes: ["resolved", "resolved", "resolved"],
+        log: ["SELECT 'tagged'", "SELECT 'unsafe'", "SELECT 'file'"],
+      });
+    }),
+  );
+
   test.each(adapters)("$adapter: close() cancels no statement that begin() or savepoint() sent itself", entry =>
     withServer(entry, async ({ sql, log, hold }) => {
       const prototype = Object.getPrototypeOf(sql`SELECT 1`);

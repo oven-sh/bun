@@ -37,8 +37,8 @@ pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>>
 #[inline]
 fn child_singleton<'a>() -> &'a mut InternalMsgHolder {
     // SAFETY: `RacyCell::get` returns `*mut Option<_>` into this thread's
-    // storage, which outlives every caller on this thread. Aliasing: each of the three callers borrows for a single
-    // statement/block with no nested call to this fn.
+    // storage, which outlives every caller on this thread. Aliasing: no caller uses its borrow after a call that
+    // can get here again.
     unsafe { (*CHILD_SINGLETON.get()).get_or_insert_with(Default::default) }
 }
 
@@ -130,7 +130,7 @@ pub(crate) fn send_helper_primary<'a>(
             if raw_fd < 0 {
                 return Ok(None);
             }
-            bun_sys::Fd::from_uv(raw_fd)
+            bun_sys::Fd::from_crt(raw_fd)
         };
         #[cfg(windows)]
         let native_fd = {
@@ -143,17 +143,14 @@ pub(crate) fn send_helper_primary<'a>(
         message.put(global, b"$hasHandle", JSValue::TRUE);
         #[cfg(windows)]
         {
-            let peer_pid = subprocess.pid() as u32;
-            let Some(hex) = crate::ipc_host::attach_windows_socket_payload(
-                global, message, native_fd, peer_pid,
-            )?
-            else {
+            if subprocess.has_exited() {
                 return Ok(None);
-            };
-            let mut h = crate::ipc::Handle::init(native_fd, handle);
-            h.win_export_hex = Some(hex);
-            h.peer_pid = peer_pid;
-            native_handle = Some(h);
+            }
+            let peer_pid = subprocess.pid() as u32;
+            native_handle = crate::ipc::Handle::init_export(native_fd, peer_pid, handle, false);
+            if native_handle.is_none() {
+                return Ok(None);
+            }
         }
         #[cfg(not(windows))]
         {
@@ -350,13 +347,9 @@ pub(crate) fn cluster_raw_bind<'a>(
             BindAddressType::Family(_) | BindAddressType::Ignored(_) => {}
         }
 
-        let (host_owned, fallback_host): (Vec<u8>, Option<&[u8]>) = match address {
-            BindAddress::Text(host) => {
-                let mut v = host.to_vec();
-                v.push(0);
-                (v, None)
-            }
-            BindAddress::Ignored(_) => (b"::\0".to_vec(), Some(b"0.0.0.0\0")),
+        let (host_owned, fallback_host) = match address {
+            BindAddress::Text(host) => (bun_core::ZBox::from_bytes(host), None),
+            BindAddress::Ignored(_) => (bun_core::ZBox::from_bytes(b"::"), Some(c"0.0.0.0")),
         };
 
         let options: core::ffi::c_int = if flags & 1 != 0 {
@@ -367,30 +360,24 @@ pub(crate) fn cluster_raw_bind<'a>(
 
         let mut out_port: core::ffi::c_int = 0;
         let mut err: core::ffi::c_int = 0;
-        // SAFETY: `host_owned` is NUL-terminated; out params are live locals.
-        let mut fd = unsafe {
-            bun_uws::socket_transfer::bsd_create_bound_socket(
-                host_owned.as_ptr().cast(),
-                if port >= 0 { port } else { 0 },
-                options,
-                &mut out_port,
-                &mut err,
-            )
-        };
+        let mut fd = bun_uws::socket_transfer::bsd_create_bound_socket(
+            host_owned.as_zstr().into(),
+            if port >= 0 { port } else { 0 },
+            options,
+            &mut out_port,
+            &mut err,
+        );
         const WSAEADDRINUSE: core::ffi::c_int = 10048;
         if fd == bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX && err != WSAEADDRINUSE {
             if let Some(v4) = fallback_host {
                 let mut err2: core::ffi::c_int = 0;
-                // SAFETY: as above.
-                let retry = unsafe {
-                    bun_uws::socket_transfer::bsd_create_bound_socket(
-                        v4.as_ptr().cast(),
-                        if port >= 0 { port } else { 0 },
-                        options,
-                        &mut out_port,
-                        &mut err2,
-                    )
-                };
+                let retry = bun_uws::socket_transfer::bsd_create_bound_socket(
+                    v4.into(),
+                    if port >= 0 { port } else { 0 },
+                    options,
+                    &mut out_port,
+                    &mut err2,
+                );
                 if retry != bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX {
                     err = 0;
                     fd = retry;
@@ -398,8 +385,10 @@ pub(crate) fn cluster_raw_bind<'a>(
             }
         }
         if fd == bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX {
-            let uv_err = bun_libuv_sys::uv_translate_sys_error(err);
-            return Ok(BindResult::Errno(if uv_err != 0 { uv_err } else { -4094 }));
+            return Ok(BindResult::Errno(match err {
+                0 => bun_errno::uv::UV_UNKNOWN,
+                err => bun_errno::uv_translate_sys_error(err),
+            }));
         }
 
         return Ok(BindResult::Handle(BoundHandle {

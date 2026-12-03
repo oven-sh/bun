@@ -1,12 +1,22 @@
+use bstr::ByteSlice;
+use bun_core::identifier::is_identifier_part;
+
 use super::ReportInput;
+use super::outline::Outline;
 use super::source_texts::{ModuleOrigin, SourceTexts};
-use crate::engine::{EngineResult, FunctionNameRecord, TextRange};
+use crate::engine::{EngineResult, FunctionNameRecord, Position, TextRange};
 use crate::ir::ids::{FunctionId, LayoutId, ModuleId};
 
 #[derive(Copy, Clone)]
 pub(super) struct Names<'a> {
     engine: &'a EngineResult,
     texts: &'a SourceTexts,
+}
+
+fn first_word(text: &[u8]) -> &[u8] {
+    let parts = text.char_indices();
+    let parts = parts.take_while(|&(_, _, it)| is_identifier_part(it as i32));
+    &text[..parts.last().map_or(0, |(_, end, _)| end)]
 }
 
 impl<'a> Names<'a> {
@@ -32,12 +42,43 @@ impl<'a> Names<'a> {
         self.function_record(function)?.module_id()
     }
 
-    pub(super) fn layout_name(&self, layout: LayoutId) -> &'a [u8] {
-        let records = self.engine.layout_names();
-        match records.binary_search_by_key(&layout.to_word(), |record| record.layout) {
-            Ok(index) => self.engine.text(records[index].name),
-            Err(_) => &[],
+    pub(super) fn is_module_body(&self, function: FunctionId) -> bool {
+        self.texts.is_module_body(function)
+    }
+
+    /// The layout that an operation expects tells classes of one name apart.
+    pub(super) fn class_origin(
+        &self,
+        name: &[u8],
+        expected: Option<LayoutId>,
+    ) -> Option<ModuleOrigin> {
+        match expected.filter(|&layout| self.layout_name(layout) == name) {
+            Some(layout) => self.texts.layout_origin(layout),
+            None => self.texts.class_origin(name),
         }
+    }
+
+    pub(super) fn layout_origin(&self, layout: LayoutId) -> Option<ModuleOrigin> {
+        self.texts.layout_origin(layout)
+    }
+
+    pub(super) fn is_field_name(&self, name: &[u8]) -> bool {
+        self.texts.is_field_name(name)
+    }
+
+    pub(super) fn range_of_layout_name(&self, layout: LayoutId) -> Option<TextRange> {
+        let records = self.engine.layout_names();
+        let index = records.binary_search_by_key(&layout.to_word(), |record| record.layout);
+        Some(records[index.ok()?].name)
+    }
+
+    pub(super) fn layout_name(&self, layout: LayoutId) -> &'a [u8] {
+        let range = self.range_of_layout_name(layout);
+        range.map_or(&[], |range| self.engine.text(range))
+    }
+
+    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &'a Outline)> {
+        self.texts.outlines_of_program()
     }
 
     pub(super) fn text(&self, range: TextRange) -> &'a [u8] {
@@ -48,8 +89,48 @@ impl<'a> Names<'a> {
         self.texts.path(module)
     }
 
+    pub(super) fn package_name(&self, module: ModuleId) -> Option<&'a [u8]> {
+        self.texts.package_name(module)
+    }
+
     pub(super) fn module_origin(&self, module: ModuleId) -> ModuleOrigin {
         self.texts.origin(module)
+    }
+
+    pub(super) fn outline_says(
+        &self,
+        question: impl Fn(&Outline, u32) -> bool,
+        position: Option<Position>,
+    ) -> bool {
+        position.is_some_and(|position| {
+            let outline = self.outline(position.module);
+            outline.is_some_and(|outline| question(outline, position.offset))
+        })
+    }
+
+    pub(super) fn outline(&self, module: ModuleId) -> Option<&'a Outline> {
+        self.texts.outline(module)
+    }
+
+    pub(super) fn is_written_at(&self, name: &[u8], position: Position) -> bool {
+        let text = self.texts.get(position.module).and_then(|it| it.text());
+        let rest = text.and_then(|text| text.get(position.offset as usize..));
+        let behind = rest.and_then(|rest| rest.strip_prefix(name));
+        behind.is_some_and(|it| first_word(it).is_empty())
+    }
+
+    pub(super) fn word_at(&self, position: Position) -> &'a [u8] {
+        let text = self.texts.get(position.module).and_then(|it| it.text());
+        let rest = text.and_then(|text| text.get(position.offset as usize..));
+        first_word(rest.unwrap_or_default())
+    }
+
+    /// The name of the member that an access reports at `position`, and whether it's called.
+    pub(super) fn member_at(&self, position: Position) -> Option<(&'a [u8], bool)> {
+        let member = self.outline(position.module)?.member_at(position.offset)?;
+        let name = member.name.start as usize..member.name.end as usize;
+        let text = self.texts.get(position.module)?.text()?;
+        Some((text.get(name)?, member.is_called))
     }
 
     fn function_record(&self, function: FunctionId) -> Option<&'a FunctionNameRecord> {

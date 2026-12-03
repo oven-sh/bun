@@ -14,16 +14,22 @@ use crate::link::{
     run_steps_beside,
 };
 use crate::load::contents::load_names::is_object_handed_on;
+use crate::load::installed_packages::InstalledPackages;
 use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::{ProgramFile, ProjectId};
 use crate::module_keys::{path_without_form, stamp_of_file};
 use crate::modules::Shape;
 use crate::statistics::{Stage, StatisticId, StepClock};
+use bun_options_types::aot_options::ExplainSet;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
 
 impl Build<'_> {
+    pub(super) fn explains_causes(&self) -> bool {
+        (self.options.aot.explain).intersects(ExplainSet::TEXT | ExplainSet::JSON)
+    }
+
     pub(crate) fn take_unreached_runtime_files(&mut self) -> Vec<FileId> {
         core::mem::take(&mut self.unreached_runtime_files)
     }
@@ -108,7 +114,10 @@ impl Build<'_> {
         self.statistics.count(StatisticId::Facades, facades);
         let mut steps = StepClock::new(Stage::LinkAndEmit);
         let views = loaded.projects.as_ref().map(|_, project| project.view());
+        let host = loaded.project(ProjectId::Application).host;
+        let packages = InstalledPackages::new(host, &self.options.load.project_root);
         let runs_tests = self.options.aot.runs_tests;
+        let module_bodies = self.explains_causes().then(|| functions.module_bodies());
         let hands_code_over_beside_program = self.hands_code_over_beside_program;
         let (mut texts, (functions, added)) = run_steps_beside(
             &beside,
@@ -120,6 +129,7 @@ impl Build<'_> {
             || {
                 collect_source_texts(
                     &views,
+                    &packages,
                     &modules,
                     &erased_ranges_by_file,
                     runs_tests,
@@ -293,6 +303,21 @@ impl Build<'_> {
             },
         );
         texts.set_written_names(core::mem::take(&mut self.written_function_names));
+        if let Some(module_bodies) = module_bodies {
+            texts.set_module_bodies(module_bodies);
+            let outlines = modules.iter().map(|module| match module {
+                ProgramModule::File(file) => self.outlines.remove(file),
+                _ => None,
+            });
+            texts.set_outlines(outlines.collect(), &self.parallel_runner());
+            for layout in &program.layouts {
+                let name = layout.name.map(|name| program.strings.get(name));
+                let keys = layout.fields.iter().filter_map(|field| field.key);
+                let fields = keys.filter_map(|key| program.property_keys.get(key).text);
+                let fields = fields.map(|name| program.strings.get(name));
+                texts.add_layout(name.unwrap_or_default(), layout.module, fields);
+            }
+        }
         let (entry_points, folders, listed_modules) = added;
         let (functions, functions_without_code) = functions;
         self.leftovers.push(leftovers);

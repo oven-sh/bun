@@ -1,11 +1,11 @@
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering, fence};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use bun_core::strings;
 use bun_core::{Timespec, TimespecMockMode, ZBox, ZStr};
-use bun_event_loop::ConcurrentTask::{ConcurrentTask, Task};
+use bun_event_loop::ConcurrentTask::ConcurrentTask;
 use bun_io::JsKeepAlive;
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::node::PathLike;
@@ -45,6 +45,8 @@ fn stat_to_js_stats(
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub(crate) struct StatWatcherScheduler {
     current_interval: AtomicI32,
+    /// The shortest interval appended since the last pass was scheduled, which that pass may have missed. JS thread only.
+    appended_interval: Cell<Option<i32>>,
     /// Set by `timer_callback` immediately before scheduling `work_pool_callback`
     /// on the thread pool, cleared by `work_pool_callback` once it has finished
     /// touching `watchers`. `shutdown_for_exit` spin-waits on this so it never
@@ -61,7 +63,7 @@ pub(crate) struct StatWatcherScheduler {
     /// Held while the periodic stat pass is out on the pool (set in
     /// `timer_callback`, moved out by `work_pool_callback`).
     ticket: Cell<Option<bun_jsc::Ticket>>,
-    watchers: WatcherQueue,
+    watchers: UnboundedQueue<Appended>,
 
     pub(crate) event_loop_timer: EventLoopTimer,
 
@@ -76,42 +78,29 @@ struct StatPass {
     ticket: bun_jsc::Ticket,
 }
 
-/// Holds a ref on each watcher in it.
-#[derive(Default)]
-struct WatcherQueue(UnboundedQueue<StatWatcher>);
+/// The ref that [`StatWatcherScheduler::append`] keeps.
+struct Appended(RefPtr<StatWatcher>);
 
-impl WatcherQueue {
-    fn push(&self, watcher: RefPtr<StatWatcher>) {
-        self.0.push(watcher.into_non_null());
+// SAFETY: only the hop of the initial stat appends, and a watcher has one.
+unsafe impl bun_ptr::IntrusivePtr for Appended {
+    type Target = StatWatcher;
+
+    fn into_raw(self) -> *mut StatWatcher {
+        self.0.into_raw()
     }
 
-    fn pop_all(&self) -> impl Iterator<Item = RefPtr<StatWatcher>> {
-        let mut batch = self.0.pop_batch().iterator();
-        core::iter::from_fn(move || {
-            let watcher = batch.next();
-            // SAFETY: the ref `push` gave up.
-            (!watcher.is_null()).then(|| unsafe { RefPtr::from_raw(watcher) })
-        })
+    unsafe fn from_raw(ptr: *mut StatWatcher) -> Self {
+        // SAFETY: fn contract.
+        Self(unsafe { RefPtr::from_raw(ptr) })
     }
 }
 
-// Intrusive `next`-link accessors for `UnboundedQueue<StatWatcher>`.
-//
-// SAFETY: all four route through the same `next: *mut StatWatcher` field; the
-// atomic variants reinterpret it as `AtomicPtr<StatWatcher>` (same size/align,
-// `addr_of!` preserves provenance).
-unsafe impl bun_threading::Linked for StatWatcher {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(StatWatcher, next: bun_threading::Link<Self>);
 
 impl Drop for StatWatcherScheduler {
     fn drop(&mut self) {
         assert!(
-            self.watchers.0.is_empty(),
+            self.watchers.is_empty(),
             "destroying StatWatcherScheduler while it still has watchers",
         );
     }
@@ -130,6 +119,7 @@ impl StatWatcherScheduler {
     pub(crate) fn init(vm: &VirtualMachine) -> RefPtr<StatWatcherScheduler> {
         RefPtr::new(StatWatcherScheduler {
             current_interval: AtomicI32::new(0),
+            appended_interval: Cell::new(None),
             work_pool_in_flight: AtomicBool::new(false),
             is_shutdown: AtomicBool::new(false),
             task: WorkPoolTask {
@@ -139,7 +129,7 @@ impl StatWatcherScheduler {
             main_thread: thread::current().id(),
             vm: BackRef::new(vm),
             ticket: Cell::new(None),
-            watchers: WatcherQueue::default(),
+            watchers: UnboundedQueue::default(),
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::StatWatcherScheduler),
             ref_count: ThreadSafeRefCount::init(),
         })
@@ -156,7 +146,11 @@ impl StatWatcherScheduler {
         let this = watcher.scheduler.clone();
         let interval = watcher.interval;
         debug_assert_eq!(this.main_thread, thread::current().id());
-        this.watchers.push(watcher);
+        this.watchers.push(Appended(watcher));
+        this.appended_interval
+            .update(|appended| Some(appended.map_or(interval, |appended| appended.min(interval))));
+        // Pairs with the fence in `work_pool_callback`: either it sees the watcher, or this sees its 0.
+        fence(Ordering::SeqCst);
         let current = this.get_interval();
         if current == 0 || current > interval {
             // we are not running or the new watcher has a smaller interval
@@ -208,20 +202,19 @@ impl StatWatcherScheduler {
         // from `initial_stat_success_on_main_thread` while `self.task` is
         // still in flight, so guard here: if already in flight, re-arm the
         // one-shot timer and try again next fire. `work_pool_callback` clears
-        // the flag on exit; the re-arm must be unconditional because its
-        // `!contain_watchers` branch stores `current_interval = 0` directly
-        // (no `set_interval` / no timer update) and can race an `append()`
-        // that landed after its `pop_batch()`, which would otherwise leave a
-        // live watcher with the timer disarmed. `.max(5)` matches the clamp
-        // applied to every watcher interval in `StatWatcher::init`.
+        // the flag on exit; the re-arm must be unconditional because a pass
+        // that found the queue empty posts no timer update, also if an
+        // `append()` lands before it clears the flag. `.max(5)` matches the
+        // clamp applied to every watcher interval in `StatWatcher::init`.
         if self.work_pool_in_flight.swap(true, Ordering::AcqRel) {
             self.set_timer(self.get_interval().max(5));
             return;
         }
 
+        self.appended_interval.set(None);
         self.ticket.set(Some(self.vm().ticket()));
-        // SAFETY: a field projection of the live scheduler, whose ref `work_pool_callback` adopts.
-        WorkPool::schedule(unsafe { &raw mut (*self.into_raw()).task });
+        // SAFETY: not in flight, and `work_pool_callback` adopts the ref.
+        unsafe { WorkPool::schedule(&raw mut (*self.into_raw()).task) };
     }
 
     /// Thread-pool callback (safe fn — coerces to the `WorkPoolTask.callback`
@@ -242,7 +235,7 @@ impl StatWatcherScheduler {
         let mut min_interval: i32 = i32::MAX;
         let mut closest_next_check: u64 = u64::try_from(min_interval).expect("int cast");
         let mut contain_watchers = false;
-        for w in this.watchers.pop_all() {
+        for Appended(w) in this.watchers.pop_batch() {
             if w.closed.load(Ordering::Relaxed) {
                 continue;
             }
@@ -259,17 +252,19 @@ impl StatWatcherScheduler {
                 closest_next_check = (interval - time_since).min(closest_next_check);
             }
             min_interval = min_interval.min(w.interval);
-            this.watchers.push(w);
+            this.watchers.push(Appended(w));
         }
 
-        let rearm = contain_watchers && !this.is_shutdown.load(Ordering::Relaxed);
-        let interval = if rearm {
+        let interval = if contain_watchers {
             // choose the smallest interval or the closest time to the next check
             min_interval.min(i32::try_from(closest_next_check).expect("int cast"))
         } else {
             0
         };
         this.current_interval.store(interval, Ordering::Relaxed);
+        // Pairs with the fence in `append`.
+        fence(Ordering::SeqCst);
+        let rearm = !this.watchers.is_empty() && !this.is_shutdown.load(Ordering::Relaxed);
         // Publish the queue writes above before declaring the work-pool hop
         // finished; `shutdown_for_exit` Acquire-loads this and then drains.
         this.work_pool_in_flight.store(false, Ordering::Release);
@@ -308,7 +303,7 @@ impl StatWatcherScheduler {
             core::hint::spin_loop();
         }
 
-        for w in this.watchers.pop_all() {
+        for Appended(w) in this.watchers.pop_batch() {
             if !w.closed.load(Ordering::Relaxed) {
                 // Downgrade the `JsRef` Strong so the JS wrapper becomes
                 // collectible at `lastChanceToFinalize`.
@@ -402,7 +397,7 @@ impl StatWatcher {
     /// Pool thread → JS thread, where `hop` runs unless the VM is tearing down.
     fn post_to_js_thread(self: RefPtr<Self>, hop: StatWatcherHop, ticket: &bun_jsc::Ticket) {
         self.pending_hop.set(hop as u8);
-        ticket.post(ConcurrentTask::create(Task::from_ref::<Self>(self)));
+        ticket.post(ConcurrentTask::create::<Self>(self));
     }
 
     /// JS thread dispatch of a [`post_to_js_thread`](Self::post_to_js_thread) hop.
@@ -753,13 +748,13 @@ pub(crate) enum StatWatcherHop {
     Changed = 3,
 }
 
-impl bun_event_loop::RefTask for StatWatcher {
+impl bun_event_loop::Taskable for StatWatcher {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::StatWatcherHop;
-    type Ref = RefPtr<Self>;
-    fn release_unrun(_: Self::Ref) {}
+    type Payload = RefPtr<Self>;
+    fn release_unrun(_: Self::Payload) {}
     /// The watcher closes with the context that started it (`abort_handle`); a hop that arrives
     /// afterwards finds it closed.
-    fn context(_: &Self::Ref) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -810,7 +805,13 @@ impl StatWatcherTimerUpdate {
     pub(crate) fn run(self: Box<Self>) {
         // `bun test --isolate` retires a file's scheduler and goes on ticking.
         if !self.scheduler.is_shutdown.load(Ordering::Relaxed) {
-            let interval = self.scheduler.get_interval();
+            let mut interval = self.scheduler.get_interval();
+            if let Some(appended) = self.scheduler.appended_interval.get()
+                && (interval == 0 || interval > appended)
+            {
+                interval = appended;
+                (self.scheduler.current_interval).store(interval, Ordering::Relaxed);
+            }
             self.scheduler.set_timer(interval);
         }
     }

@@ -15,7 +15,6 @@
 #include <wtf/SetForScope.h>
 #include <wtf/Threading.h>
 #include <JavaScriptCore/WeakInlines.h>
-extern "C" void Bun__startLoop(us_loop_t* loop);
 
 namespace WebCore {
 static constexpr ScriptExecutionContextIdentifier INITIAL_IDENTIFIER_INTERNAL = 1;
@@ -274,9 +273,7 @@ void ScriptExecutionContext::willDestroyActiveDOMObject(ActiveDOMObject& activeD
 
 static void postThroughHandle(const BunVmHandleRef* handle, BunLoopKind loopKind, Function<void(ScriptExecutionContext&)>&& lambda)
 {
-    auto task = makeUnique<EventLoopTask>(WTF::move(lambda));
-    if (Bun__VmHandle__post(handle, task.get(), loopKind))
-        task.release();
+    Bun__VmHandle__post(handle, new EventLoopTask(WTF::move(lambda)), loopKind);
 }
 
 bool ScriptExecutionContext::postTaskTo(ScriptExecutionContextIdentifier identifier, BunLoopKind loopKind, Function<void(ScriptExecutionContext&)>&& task)

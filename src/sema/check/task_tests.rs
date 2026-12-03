@@ -681,7 +681,7 @@ fn store<'s>(
     prepared: &PreparedLog,
     number: u32,
 ) -> u64 {
-    let stored = commits.store(&tables.all(), prepared, number, None);
+    let stored = commits.store(&tables.all(), prepared, number);
     task.view().unwrap().has_committed(number);
     task.resume_writing_immediately();
     stored.iter().sum()
@@ -788,6 +788,7 @@ fn is_like_new(task: &mut Task) -> bool {
         immediate_tables,
         immediate_tables_after_commit,
         diagnostics_logged_before_stop,
+        commits_only_between_files,
         own,
         buffer,
         file_local,
@@ -817,6 +818,7 @@ fn is_like_new(task: &mut Task) -> bool {
         && immediate_tables.get() == 0
         && *immediate_tables_after_commit == 0
         && diagnostics_logged_before_stop.get() == usize::MAX
+        && !commits_only_between_files.get()
         && own.is_like_new()
         && buffer.get_mut().is_like_new()
         && file_local.get_mut().is_like_new()
@@ -885,6 +887,7 @@ fn ended_task_is_like_new() {
     check(&|task| task.immediate_tables.set(1));
     check(&|task| task.immediate_tables_after_commit = 1);
     check(&|task| task.diagnostics_logged_before_stop.set(0));
+    check(&|task| task.commits_only_between_files.set(true));
     // The task's own records.
     check(&|task| task.own.add_visited_file(A));
     check(&|task| task.own.add_unimported_file(A));
@@ -1039,7 +1042,7 @@ fn expression_entries_of_visited_file_stay_local() {
     table.insert(&task, (B, 1), STRING, stored());
     assert_eq!((task.buffer().logged(), task.held_back()), (1, 1));
     let prepared = Commits::prepare(&[&table], &task, &task.buffer().take_log());
-    assert_eq!(commits.store(&[&table], &prepared, 1, None), [0, 1]);
+    assert_eq!(commits.store(&[&table], &prepared, 1), [0, 1]);
     let mut other = begin_committing(&session, &tables, &commits, 1);
     assert_eq!(table.get(&other, &(A, 1)), None);
     assert_eq!(table.get(&other, &(B, 1)), Some(STRING));

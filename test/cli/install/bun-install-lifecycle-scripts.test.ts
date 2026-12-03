@@ -5668,6 +5668,20 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
       expect(files.map(name => readFileSync(join(bin, name), "utf8"))).toEqual(left);
     });
 
+    test.skipIf(!hoisted || isWindows)("has the file that an earlier script wrote over its command", async () => {
+      using ctx = await setup(
+        {
+          host: { dependencies: { addon: "1.0.0", later: "1.0.0" } },
+          addon: { scripts: { postinstall: "rm ../.bin/addon && echo new > ../.bin/addon" }, ...command("addon") },
+          later: { scripts: { postinstall: "exit 0" } },
+        },
+        { dependencies: { host: "1.0.0", addon: "file:taken", later: "file:taken" } },
+      );
+      await ctx.ok("install");
+      await ctx.ok("pm", "trust", "later");
+      expect(readFileSync(ctx.installed("host", "node_modules", ".bin", "addon"), "utf8")).toBe("new\n");
+    });
+
     test.each(["dependencies", "optionalDependencies"])(
       "has no name for one of the %s that is not found",
       async group => {

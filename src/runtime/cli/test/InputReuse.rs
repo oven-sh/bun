@@ -353,7 +353,13 @@ fn write_environment(out: &mut Vec<u8>, ctx: &ContextData, vm: &VirtualMachine) 
     let mut process: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.as_encoded_bytes();
-            (name.starts_with(b"BUN_JSC_") || name.starts_with(b"BUN_FEATURE_FLAG_"))
+            // Windows finds a variable by its name in any case.
+            let starts_with = |prefix: &[u8]| {
+                name.get(..prefix.len()).is_some_and(|start| {
+                    start == prefix || (cfg!(windows) && start.eq_ignore_ascii_case(prefix))
+                })
+            };
+            (starts_with(b"BUN_JSC_") || starts_with(b"BUN_FEATURE_FLAG_"))
                 .then(|| (name.to_vec(), value.as_encoded_bytes().to_vec()))
         })
         .collect();

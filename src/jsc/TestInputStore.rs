@@ -24,6 +24,10 @@
 //! the store and segments of one moment. A torn chunk at the end of a segment fails its length or
 //! checksum and is ignored with what follows it, so a killed writer loses only its last file.
 //!
+//! On Windows the lock is `LockFileEx` over the whole file, which also keeps every other handle
+//! from reading it: a segment is read only once its writer has exited or closed it, and until then
+//! a load goes without the states in it.
+//!
 //! Every file starts with `BTIS` and [`STORE_VERSION`]; a file of another version is ignored, and
 //! the next merge replaces it.
 
@@ -408,7 +412,9 @@ impl Segment {
         bun_sys::mkdir_recursive(&segments)?;
         let name = format!("{}-{}", std::process::id(), now_ns());
         let new = Path::from_parts(&[&segments, format!("{name}.new").as_bytes()]);
-        let flags = O::WRONLY | O::CREAT | O::EXCL | O::APPEND | O::CLOEXEC;
+        // `LockFileEx` refuses a handle that can only append.
+        let access = if cfg!(windows) { O::RDWR } else { O::WRONLY };
+        let flags = access | O::CREAT | O::EXCL | O::APPEND | O::CLOEXEC;
         let file = bun_sys::File::open(&new, flags, 0o666)?;
         // Held until the process exits, so a merge leaves the segment alone while it can still grow.
         // Taken before the segment has the name a merge looks for.

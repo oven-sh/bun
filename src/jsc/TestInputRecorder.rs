@@ -607,8 +607,10 @@ fn own_read_with_slow(vm: &VirtualMachine, look: Look, path: &[u8], extra: &[u8]
 /// like those of a file the code read, so the record holds until they change. Where the loader
 /// decides which file it opens, no record can name it, and the file gets `mark` instead: a name
 /// without a separator, which the loader searches for in its own directories, and a path where
-/// nothing is, for which macOS goes on to look for the name in its fallback directories. What the
-/// library reads or loads in turn is not seen.
+/// nothing is, for which macOS goes on to look for the name in its fallback directories. On Windows
+/// that is every path but a fully qualified one with `\` and an extension: the loader appends a
+/// relative path to each directory it searches, adds `.dll` to a name without an extension, and
+/// drops a trailing dot or space. What the library reads or loads in turn is not seen.
 #[inline(always)]
 pub fn own_load(vm: &VirtualMachine, path: &[u8], mark: &[u8]) {
     if enabled() {
@@ -618,7 +620,14 @@ pub fn own_load(vm: &VirtualMachine, path: &[u8], mark: &[u8]) {
 
 #[cold]
 fn own_load_slow(vm: &VirtualMachine, path: &[u8], mark: &[u8]) {
-    let named = path.iter().any(|&c| bun_paths::is_sep(c));
+    let named = if cfg!(windows) {
+        bun_paths::is_fully_qualified(path)
+            && !path.contains(&b'/')
+            && bun_paths::extension(path).len() > 1
+            && !path.ends_with(b" ")
+    } else {
+        path.iter().any(|&c| bun_paths::is_sep(c))
+    };
     if named && bun_sys::exists(&joined_now(path)) {
         own_read_with_slow(vm, Look::Content, path, b"");
     } else {
@@ -683,10 +692,11 @@ pub extern "C" fn Bun__TestInputRecorder__env(
         return;
     };
     let name = name.to_utf8();
+    let name = crate::test_env_reads::key(name.slice());
     if wrote {
-        file.env.wrote(name.slice());
+        file.env.wrote(&name);
     } else {
-        file.env.read(&recorder.environment, name.slice());
+        file.env.read(&recorder.environment, &name);
     }
 }
 

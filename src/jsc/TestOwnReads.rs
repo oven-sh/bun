@@ -155,7 +155,9 @@ const MAX_LINKS: u32 = 40;
 /// `path` with the symbolic links of its parent directory resolved, when that changes it.
 fn real_parent(path: &[u8]) -> Option<Vec<u8>> {
     let split = path.iter().rposition(|&c| bun_paths::is_sep(c))?;
-    let (parent, name) = (&path[..split.max(1)], &path[split + 1..]);
+    // A root keeps its separator: `C:` alone is the working directory of that drive.
+    let root = bun_paths::root(path).len().clamp(1, split + 1);
+    let (parent, name) = (&path[..split.max(root)], &path[split + 1..]);
     let zparent = bun_core::ZBox::from_vec(parent.to_vec());
     let mut buf = bun_paths::path_buffer_pool::get();
     let real: &[u8] = bun_sys::realpath(&zparent, &mut buf).ok()?;
@@ -195,7 +197,7 @@ impl Root {
     /// separator after it.
     pub fn relative<'p>(&self, path: &'p [u8]) -> Option<&'p [u8]> {
         [&*self.given, &*self.real].into_iter().find_map(|root| {
-            let rest = path.strip_prefix(root)?;
+            let rest = strip_prefix(path, root)?;
             if rest.is_empty() {
                 return Some(&b"."[..]);
             }
@@ -214,9 +216,23 @@ impl Root {
     }
 }
 
+/// `path` without the bytes of `prefix` at its start. On Windows the letter of a drive is the same
+/// in either case, and the working directory may have it in the other one than the resolver writes.
+/// The rest is compared as it is spelled: a directory can be case-sensitive there, so two spellings
+/// of one file are two paths, each looked at on its own.
+fn strip_prefix<'p>(path: &'p [u8], prefix: &[u8]) -> Option<&'p [u8]> {
+    if cfg!(windows)
+        && let ([drive, b':', ..], [other, b':', ..]) = (path, prefix)
+        && drive.eq_ignore_ascii_case(other)
+    {
+        return path[2..].strip_prefix(&prefix[2..]);
+    }
+    path.strip_prefix(prefix)
+}
+
 /// `inner` is `outer` or below it.
 fn under(inner: &[u8], outer: &[u8]) -> bool {
-    match inner.strip_prefix(outer) {
+    match strip_prefix(inner, outer) {
         Some(rest) => {
             rest.is_empty()
                 || bun_paths::is_sep(rest[0])
@@ -231,7 +247,7 @@ impl OwnReads {
     /// wrote, or a path in a tree it removed, made new or replaced.
     pub fn generated(&self, path: &[u8]) -> bool {
         self.written.iter().any(|(written, wrote)| match wrote {
-            Wrote::File => **written == *path,
+            Wrote::File => strip_prefix(path, written) == Some(&[][..]),
             Wrote::Tree => under(path, written),
             Wrote::Meta | Wrote::Merge => false,
         })
@@ -393,10 +409,11 @@ impl OwnReads {
     }
 }
 
-/// Whether `path` has a `..` component, which only a walk resolves: after a symbolic link it goes up
-/// from where the link led, not from the link.
+/// Whether `path` has a `..` component that only a walk resolves: after a symbolic link it goes up
+/// from where the link led, not from the link. Never on Windows, where a `..` is folded in the text
+/// of the path before the system sees it, so it goes up from the link.
 pub fn has_dotdot(path: &[u8]) -> bool {
-    path.split(|&c| bun_paths::is_sep(c)).any(|it| it == b"..")
+    cfg!(not(windows)) && path.split(|&c| bun_paths::is_sep(c)).any(|it| it == b"..")
 }
 
 /// The absolute `path` with its `..` components taken where the kernel's walk takes them, now: what
@@ -430,13 +447,31 @@ pub fn walked(path: &[u8]) -> Vec<u8> {
 /// what is there decides the look. The links on the way that `made` does not claim are returned.
 /// `None` past [`MAX_LINKS`] links.
 fn land(path: &[u8], follow_last: bool, made: &dyn Fn(&[u8]) -> bool) -> Option<Landing> {
-    let mut pending: Vec<Vec<u8>> = path
-        .split(|&c| bun_paths::is_sep(c))
-        .filter(|it| !it.is_empty() && *it != b".")
-        .rev()
-        .map(<[u8]>::to_vec)
-        .collect();
-    let mut at: Vec<u8> = vec![bun_paths::SEP];
+    // `/`, or on Windows the drive or share.
+    let root_of = |path: &[u8]| -> Vec<u8> {
+        let root = bun_paths::root(path);
+        if root.last().is_some_and(|&c| bun_paths::is_sep(c)) {
+            root.to_vec()
+        } else {
+            vec![bun_paths::SEP]
+        }
+    };
+    let below_root = |path: &[u8]| -> Vec<Vec<u8>> {
+        let root = bun_paths::root(path);
+        let rest = if root.last().is_some_and(|&c| bun_paths::is_sep(c)) {
+            &path[root.len()..]
+        } else {
+            path
+        };
+        rest.split(|&c| bun_paths::is_sep(c))
+            .filter(|it| !it.is_empty() && *it != b".")
+            .rev()
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let mut pending = below_root(path);
+    let mut at = root_of(path);
+    let mut root_len = at.len();
     let mut links = Vec::new();
     let mut hops = 0;
     let join = |dir: &[u8], name: &[u8]| {
@@ -453,7 +488,7 @@ fn land(path: &[u8], follow_last: bool, made: &dyn Fn(&[u8]) -> bool) -> Option<
         }
         if name == b".." {
             if let Some(split) = at.iter().rposition(|&c| bun_paths::is_sep(c)) {
-                at.truncate(split.max(1));
+                at.truncate(split.max(root_len));
             }
             continue;
         }
@@ -475,20 +510,20 @@ fn land(path: &[u8], follow_last: bool, made: &dyn Fn(&[u8]) -> bool) -> Option<
             let Ok(len) = bun_sys::readlink(&znext, &mut buf[..]) else {
                 return Some(Landing { path: next, links });
             };
-            let target = buf[..len].to_vec();
+            let target = bun_paths::without_nt_prefix(&buf[..len]).to_vec();
             if !made(&next) {
                 links.push(next);
             }
-            if target.first().is_some_and(|&c| bun_paths::is_sep(c)) {
-                at = vec![bun_paths::SEP];
+            if bun_paths::is_absolute(&target) {
+                // On Windows, `\a` keeps the drive the walk is on.
+                if bun_paths::root(&target).len() > 1 {
+                    at = root_of(&target);
+                    root_len = at.len();
+                } else {
+                    at.truncate(root_len);
+                }
             }
-            pending.extend(
-                target
-                    .split(|&c| bun_paths::is_sep(c))
-                    .filter(|it| !it.is_empty())
-                    .rev()
-                    .map(<[u8]>::to_vec),
-            );
+            pending.extend(below_root(&target));
             continue;
         }
         at = next;

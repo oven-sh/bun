@@ -6745,7 +6745,7 @@ declare module "bun" {
   /** Extends the standard web formats with `brotli` and `zstd` support. */
   type CompressionFormat = "gzip" | "deflate" | "deflate-raw" | "brotli" | "zstd";
 
-  /** Compression options for `Bun.deflateSync` and `Bun.gzipSync` */
+  /** Options for `Bun.deflateSync`, `Bun.gzipSync`, `Bun.inflateSync` and `Bun.gunzipSync` */
   interface ZlibCompressionOptions {
     /**
      * The compression level to use. Must be between `-1` and `9`.
@@ -6769,6 +6769,7 @@ declare module "bun" {
      * Larger values of this parameter result in better compression at the expense of memory usage.
      *
      * The following value ranges are supported:
+     * - `0`: (`Bun.inflateSync` and `Bun.gunzipSync` only) the input is a zlib stream, and the window size is read from its header
      * - `9..15`: The output has a zlib header and footer (Deflate)
      * - `-9..-15`: The output does **not** have a zlib header or footer (Raw Deflate)
      * - `25..31` (16+`9..15`): The output has a gzip header and footer (gzip)
@@ -6776,7 +6777,7 @@ declare module "bun" {
      * The gzip header has no file name, no extra data, no comment, no modification time (set to zero) and no header CRC.
      */
     windowBits?:
-      -9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31;
+      0 | -9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31;
     /**
      * Tunes the compression algorithm. One of these `constants` of `node:zlib`; any other value throws.
      *

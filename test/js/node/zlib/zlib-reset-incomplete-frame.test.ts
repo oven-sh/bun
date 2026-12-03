@@ -70,18 +70,6 @@ function init(handle: Handle, writeState: Uint32Array, callback: () => void) {
 }
 
 describe("Gzip: reset() in an open member", () => {
-  test("after a flush, destroys the stream before it returns", async () => {
-    const stream = quiet(zlib.createGzip());
-    const chunks = collect(stream);
-    stream.write("hello");
-    await flushed(stream);
-    assert.ok(Buffer.concat(chunks).length > 0);
-
-    assert.strictEqual(stream.reset(), undefined);
-    assert.strictEqual(stream.destroyed, true);
-    await assert.rejects(finished(stream), { name: "Error", ...refusal });
-  });
-
   test("after output and then a write that gives none", async () => {
     const stream = quiet(zlib.createGzip());
     const chunks = collect(stream);
@@ -93,9 +81,10 @@ describe("Gzip: reset() in an open member", () => {
     await written(stream, "world");
     assert.strictEqual(Buffer.concat(chunks).length, given);
 
-    stream.reset();
+    // It returns as an allowed reset() does. The stream is destroyed by then, and 'error' follows.
+    assert.strictEqual(stream.reset(), undefined);
     assert.strictEqual(stream.destroyed, true);
-    await assert.rejects(finished(stream), { code: "ERR_ZLIB_INCOMPLETE_FRAME" });
+    await assert.rejects(finished(stream), { name: "Error", ...refusal });
   });
 
   test("is allowed once a finish flush completed it, and the next one is guarded again", async () => {
@@ -172,6 +161,25 @@ describe("Gzip: reset() in an open member", () => {
     });
   });
 
+  test("while nobody reads, when a long finish write has more chunks to give", async () => {
+    // The stream takes the options of a Transform too. Their types are not in ZlibOptions.
+    const options = { level: 0, chunkSize: 2048, readableHighWaterMark: 1 } as zlib.ZlibOptions;
+    const stream = quiet(zlib.createGzip(options));
+    const done = finished(stream);
+    stream.end(Buffer.alloc(5000, "a"));
+    // With its first chunk unread, the stream puts the next write off until something reads: it replaces _read().
+    const deadline = Date.now() + 30_000;
+    while (!Object.hasOwn(stream, "_read")) {
+      assert.ok(Date.now() < deadline, "the stream never waited for a reader");
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.strictEqual(stream.readableLength, 2048);
+
+    stream.reset();
+    assert.strictEqual(stream.destroyed, true);
+    await assert.rejects(done, { code: "ERR_ZLIB_INCOMPLETE_FRAME" });
+  });
+
   test("after a synchronous _processChunk()", async () => {
     const stream = quiet(zlib.createGzip());
     const handle = stream._handle;
@@ -227,32 +235,38 @@ describe("Gzip: reset() in an open member", () => {
       assert.deepStrictEqual([...stream._writeState], [output.length, 0]);
       handle.reset();
       assert.deepStrictEqual(reports, [refusal]);
+      // The refusal leaves the member open, so the next one is refused too.
+      handle.reset();
+      assert.deepStrictEqual(reports, [refusal, refusal]);
     } finally {
       stream.destroy();
     }
   });
 
-  test("on the native handle, after a write() on the thread pool", async () => {
-    const stream = quiet(zlib.createGzip());
-    const handle = new stream._handle.constructor(zlib.constants.GZIP);
-    stream.destroy();
-    const { promise: wrote, resolve, reject } = Promise.withResolvers<void>();
-    // Node.js writes the result of a write through a pointer to this array, so the array has to stay referenced.
-    const writeState = new Uint32Array(2);
-    init(handle, writeState, resolve);
-    const reports = reportsOf(handle, reject);
-    const input = Buffer.from("hello");
-    const output = Buffer.alloc(4096);
-    try {
-      handle.write(Z_SYNC_FLUSH, input, 0, input.length, output, 0, output.length);
-      await wrote;
-      assert.ok(writeState[0] < output.length);
-      handle.reset();
-      assert.deepStrictEqual(reports, [refusal]);
-    } finally {
-      handle.close();
-    }
-  });
+  // Node.js does each asynchronous write on its thread pool. Bun does a write of up to 4,096 bytes at once.
+  for (const size of [5, 1 << 16]) {
+    test(`on the native handle, after an asynchronous write() of ${size} bytes`, async () => {
+      const stream = quiet(zlib.createGzip());
+      const handle = new stream._handle.constructor(zlib.constants.GZIP);
+      stream.destroy();
+      const { promise: wrote, resolve, reject } = Promise.withResolvers<void>();
+      // Node.js writes the result of a write through a pointer to this array, so the array has to stay referenced.
+      const writeState = new Uint32Array(2);
+      init(handle, writeState, resolve);
+      const reports = reportsOf(handle, reject);
+      const input = Buffer.alloc(size, "a");
+      const output = Buffer.alloc(4096);
+      try {
+        handle.write(Z_SYNC_FLUSH, input, 0, input.length, output, 0, output.length);
+        await wrote;
+        assert.ok(writeState[0] < output.length);
+        handle.reset();
+        assert.deepStrictEqual(reports, [refusal]);
+      } finally {
+        handle.close();
+      }
+    });
+  }
 
   test("on the native handle, a second init() forgets the output of the first one", () => {
     const stream = quiet(zlib.createGzip());
@@ -348,22 +362,6 @@ describe("Gzip: a deflate() result that is not the end of the member leaves it o
   // A finish write into this much room stops 7 bytes before the end of the trailer.
   const room = member.length - 7;
 
-  test("a second flush with nothing to do (Z_BUF_ERROR, no output)", async () => {
-    const stream = quiet(zlib.createGzip());
-    const chunks = collect(stream);
-    stream.write("hello");
-    await flushed(stream);
-    const given = Buffer.concat(chunks).length;
-    assert.ok(given > 0);
-    await flushed(stream);
-    assert.strictEqual(Buffer.concat(chunks).length, given);
-    assert.strictEqual(stream.destroyed, false);
-
-    stream.reset();
-    assert.strictEqual(stream.destroyed, true);
-    await assert.rejects(finished(stream), { code: "ERR_ZLIB_INCOMPLETE_FRAME" });
-  });
-
   test("a finish write with new input gives the pending end and then fails (Z_BUF_ERROR with output)", () => {
     const stream = quiet(zlib.createGzip({ level: 0 }));
     const handle = stream._handle;
@@ -431,23 +429,53 @@ describe("Gzip: a deflate() result that is not the end of the member leaves it o
   });
 });
 
-// Node.js refuses neither of these.
-const neverRefused: [name: string, create: () => Stream][] = [
-  ["Deflate", () => zlib.createDeflate()],
-  ["DeflateRaw", () => zlib.createDeflateRaw()],
+// Node.js refuses none of these, also in the middle of a long write. Bun has made the next chunks of that write by then.
+const plain = Buffer.alloc(60_000, 0xff);
+const neverRefused: [name: string, input: Buffer, unpack?: (packed: Buffer) => Buffer][] = [
+  ["Deflate", plain, zlib.inflateSync],
+  ["DeflateRaw", plain, zlib.inflateRawSync],
+  ["Inflate", zlib.deflateSync(plain, { level: 0 })],
+  ["InflateRaw", zlib.deflateRawSync(plain, { level: 0 })],
+  ["Gunzip", zlib.gzipSync(plain, { level: 0 })],
+  ["Unzip", zlib.gzipSync(plain, { level: 0 })],
 ];
 
-for (const [name, create] of neverRefused) {
-  test(`${name}: reset() after a flush is allowed`, async () => {
-    const stream = quiet(create());
-    const chunks = collect(stream);
-    stream.write("hello");
-    await flushed(stream);
-    assert.ok(Buffer.concat(chunks).length > 0);
-    stream.reset();
-    assert.strictEqual(stream.destroyed, false);
-    stream.end("world");
-    await finished(stream);
+for (const [name, input, unpack] of neverRefused) {
+  test(`${name}: reset() inside a 'data' listener of a long write is allowed`, async () => {
+    async function run(resetAt: number) {
+      const stream = quiet(new (zlib as any)[name]({ level: 0, chunkSize: 1024 }));
+      const done = finished(stream);
+      const afterReset: Buffer[] = [];
+      let chunks = 0;
+      let destroyed: boolean | undefined;
+      let read = 0;
+      stream.on("data", (chunk: Buffer) => {
+        if (chunks >= resetAt) afterReset.push(chunk);
+        if (++chunks === resetAt) {
+          stream.reset();
+          [destroyed, read] = [stream.destroyed, stream.bytesWritten];
+        }
+      });
+      stream.end(input);
+      const error = await done.then(
+        () => undefined,
+        (error: NodeJS.ErrnoException) => error,
+      );
+      return { chunks, destroyed, read, code: error?.code, afterReset: Buffer.concat(afterReset) };
+    }
+    const whole = await run(0);
+    assert.deepStrictEqual([whole.chunks > 50, whole.destroyed, whole.code], [true, undefined, undefined]);
+
+    const { chunks, destroyed, read, code, afterReset } = await run(2);
+    assert.strictEqual(destroyed, false);
+    if (unpack) {
+      // A new stream starts at the reset: what follows is the rest of the input, packed on its own.
+      assert.deepStrictEqual([code, read > 0], [undefined, true]);
+      assert.deepStrictEqual(unpack(afterReset), input.subarray(read));
+    } else {
+      // The decoder takes the middle of the input for the start of a stream.
+      assert.deepStrictEqual([chunks, code], [2, "Z_DATA_ERROR"]);
+    }
   });
 }
 

@@ -1207,6 +1207,14 @@ describe.concurrent("stdio in a terminal", () => {
         await child.expectData(expected + "!");
       });
 
+      it("delivers a series of keys that are held down in full", async () => {
+        const events = [..."abc"].flatMap(char => keystroke(0x41, char.charCodeAt(0), 0, 50_000));
+        await using child = await spawnChild(
+          `${keyEventPrelude} writeKeyEvents(${JSON.stringify([...events, ...keystroke(0x31, 0x21)])});`,
+        );
+        await child.expectData([..."abc"].map(char => Buffer.alloc(50_000, char).toString()).join("") + "!");
+      });
+
       it("translates navigation and function keys with every Shift and Ctrl combination", async () => {
         const sequencesByKey: [number, string][] = [
           [0x21, "5~ 5;2~ 5;5~ 5;6~"],
@@ -1243,6 +1251,36 @@ describe.concurrent("stdio in a terminal", () => {
           sequencesByKey.flatMap(([, sequences]) => sequences.split(" ").map(sequence => "\x1b[" + sequence)).join(""),
         );
       });
+    });
+
+    // The shell gets what a program that exits in this turn leaves in the queue.
+    it.each([
+      ["a paste of 6 KB", 0x208, `Array(6_000).fill([1, 0x41, 0x61])`, 6_000],
+      ["a paste of 70 KB", 0x208, `Array(70_000).fill([1, 0x41, 0x61])`, 70_000],
+      ["a paste of 70 KB without VT input", 0x8, `Array(70_000).fill([1, 0x41, 0x61])`, 70_000],
+      ["keys far apart", 0x8, `[[1, 0x41, 0x61], ...Array(10_000).fill([0, 0x41, 0x61]), [1, 0x41, 0x61]]`, 2],
+    ])("raw mode reads %s in one turn", async (_, mode, events, length) => {
+      await using child = await spawnChild(`
+        process.stdin.setRawMode(true);
+        k32.SetConsoleMode(k32.GetStdHandle(STD_INPUT_HANDLE), ${mode});
+        writeKeyEvents(${events});
+        let received = 0;
+        process.stdin.on("data", chunk => {
+          received += chunk.length;
+          setImmediate(() => send(received));
+        });
+      `);
+      expect(await child.receive()).toBe(length);
+    });
+
+    it("raw mode leaves the rest of a paste queued for a slice of stdin", async () => {
+      await using child = await spawnChild(`
+        process.stdin.setRawMode(true);
+        writeKeyEvents(Array(6_000).fill([1, 0x41, 0x61]));
+        const { value } = await Bun.stdin.slice(0, 1).stream().getReader().read();
+        send([value.length, k32.WaitForSingleObject(k32.GetStdHandle(STD_INPUT_HANDLE), 0)]);
+      `);
+      expect(await child.receive()).toEqual([1, 0 /* WAIT_OBJECT_0 */]);
     });
 
     const openConinScript = `const input = new tty.ReadStream(fs.openSync("\\\\\\\\.\\\\CONIN$", "r+")).setEncoding("utf8");`;

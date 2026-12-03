@@ -3254,6 +3254,7 @@ fn body_used_rejection(global: &JSGlobalObject) -> JSValue {
 pub(crate) struct WriteFileOptions {
     pub(crate) mkdirp_if_not_exists: Option<bool>,
     pub(crate) extra_options: Option<JSValue>,
+    /// The permissions of the destination file, for the open that creates it.
     pub(crate) mode: Option<bun_sys::Mode>,
 }
 
@@ -3271,11 +3272,13 @@ fn write_file_with_empty_source_to_destination(
         store::Data::File(file) => {
             // TODO: make this async
             let mut node_fs = node::fs::NodeFS::default();
+            let mode = options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
             let mut result = node_fs.truncate(
                 &node::fs::args::Truncate {
                     path: file.pathlike.clone(),
                     len: 0,
                     flags: bun_sys::O::CREAT,
+                    mode,
                 },
                 node::fs::Flavor::Sync,
             );
@@ -3329,8 +3332,6 @@ fn write_file_with_empty_source_to_destination(
 
                                 // SAFETY: we check if `file.pathlike` is an fd above, returning if it is.
                                 let mut buf = bun_paths::Path::new();
-                                let mode: bun_sys::Mode =
-                                    options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
                                 match bun_sys::File::open(
                                     file.pathlike.path().slice_z(&mut buf),
                                     bun_sys::O::CREAT | bun_sys::O::TRUNC,
@@ -3444,6 +3445,7 @@ pub(crate) fn write_file_with_source_destination(
             source_store,
             source_blob,
             options.mkdirp_if_not_exists.unwrap_or(true),
+            options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION),
             cx,
         ));
     }
@@ -3714,6 +3716,7 @@ pub(crate) fn write_file_internal(
                             cx.global(),
                             pathlike,
                             &str,
+                            options.mode,
                             &mut needs_async,
                         )
                     } else {
@@ -3721,6 +3724,7 @@ pub(crate) fn write_file_internal(
                             cx.global(),
                             pathlike,
                             &str,
+                            options.mode,
                             &mut needs_async,
                         )
                     };
@@ -3745,6 +3749,7 @@ pub(crate) fn write_file_internal(
                             cx.global(),
                             pathlike,
                             buffer_view.byte_slice(),
+                            options.mode,
                             &mut needs_async,
                         )
                     } else {
@@ -3752,6 +3757,7 @@ pub(crate) fn write_file_internal(
                             cx.global(),
                             pathlike,
                             buffer_view.byte_slice(),
+                            options.mode,
                             &mut needs_async,
                         )
                     };
@@ -3963,6 +3969,7 @@ pub(crate) fn write_file_internal(
                         ),
                         promise: jsc::JSPromiseStrong::init(cx.global()),
                         mkdirp_if_not_exists: options.mkdirp_if_not_exists.unwrap_or(true),
+                        mode: options.mode,
                     });
                     let promise = task.promise.value();
                     // SAFETY: re-borrow after the early-return paths.
@@ -4095,10 +4102,19 @@ pub(crate) fn write(
     };
     let mode = match own_options.mode {
         Some(mode) => {
-            let mode_int = mode as i64;
-            if mode_int < 0 || mode_int > 0o777 {
+            if !mode.is_finite() || mode.fract() != 0.0 {
                 return Err(global_this.throw_range_error(
-                    mode_int,
+                    mode,
+                    jsc::RangeErrorOptions {
+                        field_name: b"mode",
+                        msg: b"an integer",
+                        ..Default::default()
+                    },
+                ));
+            }
+            if !(0.0..=f64::from(0o777)).contains(&mode) {
+                return Err(global_this.throw_range_error(
+                    mode,
                     jsc::RangeErrorOptions {
                         field_name: b"mode",
                         min: 0,
@@ -4107,7 +4123,7 @@ pub(crate) fn write(
                     },
                 ));
             }
-            Some(mode_int as bun_sys::Mode)
+            Some(mode as bun_sys::Mode)
         }
         None => None,
     };
@@ -4130,9 +4146,10 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     str: &BunString,
+    mode: Option<bun_sys::Mode>,
     needs_async: &mut bool,
 ) -> JSValue {
-    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8(), needs_async)
+    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8(), mode, needs_async)
 }
 
 #[cfg(windows)]
@@ -4140,11 +4157,12 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
+    mode: Option<bun_sys::Mode>,
     needs_async: &mut bool,
 ) -> JSValue {
     // `write_file_with_empty_source_to_destination` is synchronous too.
     let promise = (!bytes.is_empty())
-        .then(|| write_file::WriteFile::start_small(pathlike, bytes, global_this))
+        .then(|| write_file::WriteFile::start_small(pathlike, bytes, mode, global_this))
         .flatten();
     *needs_async = promise.is_none();
     promise.unwrap_or_default()
@@ -4155,6 +4173,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     str: &BunString,
+    mode: Option<bun_sys::Mode>,
     needs_async: &mut bool,
 ) -> JSValue {
     let (lent, opened);
@@ -4168,7 +4187,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
             // we deliberately don't use O_TRUNC here
             // it's a perf optimization
             bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
-            WRITE_PERMISSIONS,
+            mode.unwrap_or(WRITE_PERMISSIONS),
         ) {
             bun_sys::Result::Ok(result) => {
                 opened = bun_sys::CloseOnDrop::new(result);
@@ -4240,6 +4259,7 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
+    mode: Option<bun_sys::Mode>,
     needs_async: &mut bool,
 ) -> JSValue {
     let (lent, opened);
@@ -4251,7 +4271,7 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
         match bun_sys::open(
             pathlike.path().slice_z(&mut file_path),
             bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
-            WRITE_PERMISSIONS,
+            mode.unwrap_or(WRITE_PERMISSIONS),
         ) {
             bun_sys::Result::Ok(result) => {
                 opened = bun_sys::CloseOnDrop::new(result);

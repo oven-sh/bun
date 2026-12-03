@@ -12,6 +12,7 @@ use bun_sys::{self as sys, E, Mode, O, Tag, Win32ErrorExt as _};
 
 use super::blocking::{BlockingIo, run_and_finish};
 use super::job_file::{JobFile, Target, create_parent_dirs, strip_error_context};
+use crate::node::fs::DEFAULT_PERMISSION;
 use crate::webcore::blob::{MAX_SIZE, SizeType, Store};
 
 pub(crate) struct CopyFile {
@@ -194,7 +195,8 @@ impl CopyFile {
         let is_destination_fd = matches!(self.destination, Target::Fd(_));
         let open_destination = |flags| {
             let mkdirp = self.mkdirp_if_not_exists;
-            let file = JobFile::open_destination(&self.destination, flags, mkdirp)?;
+            let mode = self.destination_mode.unwrap_or(DEFAULT_PERMISSION);
+            let file = JobFile::open_destination(&self.destination, flags, mkdirp, mode)?;
             file.can_block().map(|can_block| (file, can_block))
         };
         let borrowed_destination = is_destination_fd.then(|| open_destination(0)).transpose()?;

@@ -151,6 +151,31 @@ describe.skipIf(!isWindows)("Bun.write(destination, bytes)", () => {
     expect(await captureError(Bun.write("a*", body))).toMatchObject({ code: "ENOENT", path: "a*" });
   });
 
+  // Of a mode, Windows keeps whether the owner can write.
+  test.each<[string, () => any]>([
+    ["a string", () => "x"],
+    ["an empty string", () => ""],
+    ["a 300 KiB string", () => Buffer.alloc(300 * 1024, "x").toString()],
+    ["a Blob", () => new Blob(["x"])],
+    ["an empty Blob", () => new Blob([])],
+    ["a Response", () => new Response("x")],
+    ["a ReadableStream", () => new Blob(["x"]).stream()],
+  ])("a mode without the write bit makes a new file read-only (%s)", async (_, input) => {
+    using dir = tempDir("bun-write-mode", {});
+    const tempPath = (name: string) => join(String(dir), name);
+    const permissions = (name: string) => fs.statSync(tempPath(name)).mode & 0o777;
+    await Bun.write(tempPath("read-only"), input(), { mode: 0o444 });
+    await Bun.write(tempPath("no-bits"), input(), { mode: 0 });
+    await Bun.write(tempPath("writable"), input(), { mode: 0o644 });
+    await Bun.write(tempPath("default"), input());
+    expect({
+      readOnly: permissions("read-only"),
+      noBits: permissions("no-bits"),
+      writable: permissions("writable"),
+      default: permissions("default"),
+    }).toEqual({ readOnly: 0o444, noBits: 0o444, writable: 0o666, default: 0o666 });
+  });
+
   test("writes to a path longer than MAX_PATH", async () => {
     using dir = tempDir("bun-write-long-path", {});
     const longName = Buffer.alloc(200, "a").toString();

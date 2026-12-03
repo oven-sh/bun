@@ -161,12 +161,13 @@ pub(crate) fn is_primary_zone(tzid: &[u16], country: &[u8]) -> bool {
 fn meta_zone_periods(tzid: &'static [u16]) -> &'static [MetaZonePeriod] {
     static PERIODS: StaticSet<(&[u16], &[MetaZonePeriod])> = StaticSet::new();
     let hash = hash_of(tzid);
-    let found = PERIODS.find(hash, |(id, _)| id == tzid).or_else(|| {
-        let periods = load_meta_zone_periods(tzid);
-        let finish = |periods| (tzid, &*Vec::leak(periods));
-        defer_oom(PERIODS.find_or_insert(hash, periods, |(id, _), _| id == tzid, finish))
-    });
-    found.map_or(&[], |(_, periods)| periods)
+    if let Some((_, periods)) = PERIODS.find(hash, |(id, _)| id == tzid) {
+        return periods;
+    }
+    let periods = load_meta_zone_periods(tzid);
+    let finish = |periods| (tzid, &*Vec::leak(periods));
+    let inserted = PERIODS.find_or_insert(hash, periods, |(id, _), _| id == tzid, finish);
+    defer_oom(inserted).map_or(&[], |(_, periods)| periods)
 }
 
 /// Returns the meta zone of each period of `tzid`.

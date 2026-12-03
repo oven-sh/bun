@@ -210,8 +210,8 @@ impl TimeZoneNames {
         self.display_name_and_meta_zone(tzid, name_type, date).0
     }
 
-    /// Also returns the meta zone if the name is not that of the zone. Perf: it locks once.
-    #[inline]
+    /// Also returns the meta zone if the name is not that of the zone. Perf: it locks once, and the pair is not returned in memory.
+    #[inline(always)]
     pub(crate) fn display_name_and_meta_zone(
         &self,
         tzid: &'static [u16],

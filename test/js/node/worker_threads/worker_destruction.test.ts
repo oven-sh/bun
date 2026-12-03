@@ -241,16 +241,26 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
             NtQueryObject: { args: ["i64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
           }).symbols;
           const snapshot = Buffer.alloc(1 << 20);
-          const type = Buffer.alloc(1024);
+          const info = Buffer.alloc(1024);
+          // Up to Windows Server 2022, ClosePseudoConsole() waits for the console host and leaves its handle open.
+          const isExitedConsoleHost = handle =>
+            // PROCESS_BASIC_INFORMATION starts with the exit status, which is STATUS_PENDING until then.
+            ntdll.NtQueryInformationProcess(handle, 0, info, 48, null) >= 0 &&
+            info.readInt32LE(0) !== 259 &&
+            // ProcessImageFileName
+            ntdll.NtQueryInformationProcess(handle, 27, info, info.length, null) >= 0 &&
+            /\\\\conhost\\.exe$/i.test(info.toString("utf16le", 16, 16 + info.readUInt16LE(0)));
           const countHandles = () => {
             // PROCESS_HANDLE_SNAPSHOT_INFORMATION
             const status = ntdll.NtQueryInformationProcess(-1n, 51, snapshot, snapshot.length, null);
             if (status < 0) throw new Error("NtQueryInformationProcess: " + status);
             const counts = {};
             for (let i = 0, length = Number(snapshot.readBigUInt64LE(0)); i < length; i++) {
+              const handle = snapshot.readBigInt64LE(16 + i * 40);
               // OBJECT_TYPE_INFORMATION. Fails for a handle that is closed by now.
-              if (ntdll.NtQueryObject(snapshot.readBigInt64LE(16 + i * 40), 2, type, type.length, null) < 0) continue;
-              const name = type.toString("utf16le", 104, 104 + type.readUInt16LE(0));
+              if (ntdll.NtQueryObject(handle, 2, info, info.length, null) < 0) continue;
+              const name = info.toString("utf16le", 104, 104 + info.readUInt16LE(0));
+              if (name === "Process" && isExitedConsoleHost(handle)) continue;
               counts[name] = (counts[name] ?? 0) + 1;
             }
             return counts;

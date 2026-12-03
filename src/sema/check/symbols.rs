@@ -3033,7 +3033,7 @@ impl<'p, 's> Checker<'p, 's> {
                                     stored,
                                 );
                             }
-                            self.forget_unstored_outcome(file, e);
+                            self.forget_unstored_failure(file, e);
                             self.cache_call(file, e, signature, stored);
                         }
                     }

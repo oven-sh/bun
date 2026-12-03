@@ -259,6 +259,7 @@ impl Checker<'_, '_> {
             + self.flow_type_skips.len()
             + self.permanently_early_bound.len()
             + self.context_checked_here.len()
+            + self.unstored_call_outcomes.len()
             + self.prepared.len()
             + self.circular_before_parameter_symbol.len()
     }

@@ -5,6 +5,7 @@ use super::relate::Relation;
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, ScopeId, ScopeKind};
 use smallvec::{SmallVec, smallvec};
+use std::collections::hash_map::Entry;
 use std::sync::atomic::Ordering::SeqCst;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -470,7 +471,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // `Program::call_diagnostics` says it from here on.
             if outcome != CallOutcome::Chosen {
-                self.forget_unstored_outcome(file, call);
+                self.forget_unstored_failure(file, call);
             }
             if !self.context_checked_under.is_empty() {
                 self.publish_context_checks_kept_for(self.stack.len(), serial);
@@ -610,27 +611,31 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn end_unstored_failure(&mut self, file: FileId, call: ExprId) {
         let key = (file, call);
-        if let Some(is_failed) = self.unstored_call_outcomes.get_mut(&key) {
+        if let Entry::Occupied(mut own) = self.unstored_call_outcomes.entry(key) {
             if (self.p.deferred_nodes.get(&self.task, &key)).is_some() {
-                *is_failed = false;
+                *own.get_mut() = false;
             } else {
-                self.unstored_call_outcomes.remove(&key);
+                own.remove();
             }
         }
     }
 
-    /// The stored signature of `call` has the failure in `call_diagnostics` from here on.
+    /// The stored signature of `call` has the failure in `call_diagnostics` from here on. The entry of a choice stays.
     #[inline(always)]
-    pub(super) fn forget_unstored_outcome(&mut self, file: FileId, call: ExprId) {
+    pub(super) fn forget_unstored_failure(&mut self, file: FileId, call: ExprId) {
         if !self.unstored_call_outcomes.is_empty() {
-            self.remove_unstored_outcome(file, call);
+            self.remove_unstored_failure(file, call);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn remove_unstored_outcome(&mut self, file: FileId, call: ExprId) {
-        self.unstored_call_outcomes.remove(&(file, call));
+    fn remove_unstored_failure(&mut self, file: FileId, call: ExprId) {
+        if let Entry::Occupied(own) = self.unstored_call_outcomes.entry((file, call))
+            && *own.get()
+        {
+            own.remove();
+        }
     }
 
     fn store_errors_of_nested_resolutions(&mut self, file: FileId, call: ExprId) {

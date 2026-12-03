@@ -516,6 +516,18 @@ const bunFor = (execPath: string, testPath: string) =>
 // With AddressSanitizer what has failed is tried again on the Bun that has its debug information in it. An executable is a copy of it, so its reports too then name files, lines and inlined functions.
 const bunForTry = (execPath: string, testPath: string, attempt: number) =>
   attempt > 1 && basename(execPath).includes("asan") ? execPath : bunFor(execPath, testPath);
+// dumpSimulatedThrows calls backtrace() at the end of every ThrowScope. On Linux that needs unwind tables, which Bun is compiled without: it finds no frame.
+const validatesExceptionChecks = {
+  BUN_JSC_validateExceptionChecks: "1",
+  ...(!isLinux && { BUN_JSC_dumpSimulatedThrows: "1" }),
+};
+/** See bun-of-scripts.ts and program-alone.ts in test/aot/harness. An executable is 650 MB here, and the disk takes 125 MB a second. */
+function envOfAotTestUnderSanitizer(path: string): SpawnEnv {
+  // A bucket has one environment, and whether a file that may run in one does so goes by how the shards are dealt.
+  const buildsExecutables =
+    isParallelAllowlisted(path) || aotTestsThatAskTheSystem.some(beginning => path.startsWith(beginning));
+  return { AOT_BUN_OF_SCRIPTS: which(["bun"]), AOT_PROGRAMS_ALONE: buildsExecutables ? undefined : "1" };
+}
 const spawnTimeout = 5_000;
 const spawnBunTimeout = 20_000; // when running with ASAN/LSAN bun can take a bit longer to exit, not a bug.
 const testTimeout = 3 * 60_000;
@@ -533,12 +545,6 @@ function getNodeParallelTestTimeout(testPath: string): number {
   if (testPath.includes("test-cluster-")) return 60_000; // cluster IPC + socket-handle passing is process-heavy under runner concurrency
   if (testPath.includes("-docker-")) return 60_000;
   if (testPath.includes("test-stdin-pipe-large")) return 60_000; // pipes 1MB stdin->stdout through an extra child process; slow under runner concurrency
-  // test-fs-read-stream-pos.js exit condition is a pure timing race (writer must append
-  // between two consecutive ReadStream preads) with a 90s upstream safety timer; solo
-  // runtimes are ~1s on linux-x64 but 1-40s on Windows since #34834 raised its timer
-  // resolution, and aarch64 CI retries running alone have exceeded 20s (builds 85866,
-  // 85400). 120s lets the safety timer fire.
-  if (testPath.includes("test-fs-read-stream-pos")) return 120_000;
   if (!isCI) return 60_000; // everything slower in debug mode
   if (options.step?.includes("-asan-")) return 60_000;
   return 20_000;
@@ -1225,14 +1231,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         );
   const isParallelSafeTest = (testPath: string) => {
     const p = testPath.replaceAll("\\", "/");
-    if (!p.includes("js/node/test/parallel/") && !p.includes("js/bun/test/parallel/")) return false;
-    // test-fs-read-stream-pos.js arms a common.mustCallAtLeast per stream; under
-    // I/O-heavy neighbours (e.g. test-fs-read-stream-fd-leak) the 1ms append
-    // interval is starved long enough for a stream to catch cur == EOF and get
-    // zero 'data' events, failing the mustCallAtLeast check on exit. Run it in
-    // the serial phase so the writer keeps its 1ms cadence.
-    if (p.endsWith("test-fs-read-stream-pos.js")) return false;
-    return true;
+    return p.includes("js/node/test/parallel/") || p.includes("js/bun/test/parallel/");
   };
   console.log("parallel-safe width", parallelSafeWidth);
   const validationApplies = basename(execPath).includes("asan") || !isCI;
@@ -1475,6 +1474,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(testPath)) {
           env.BUN_JSC_validateExceptionChecks = "1";
+          // On Linux too: without it the first stream of test-fs-read-stream-pos.js ends just ahead of the timer of the second, which finds nothing to read.
           env.BUN_JSC_dumpSimulatedThrows = "1";
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateLeakSan(testPath)) {
@@ -1555,8 +1555,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       const perTestTimeout = Math.ceil(testTimeout / 2) * (isAsan ? 3 : 1);
       const env: SpawnEnv = {};
       if (validationApplies) {
-        env.BUN_JSC_validateExceptionChecks = "1";
-        env.BUN_JSC_dumpSimulatedThrows = "1";
+        Object.assign(env, validatesExceptionChecks);
         env.BUN_DESTRUCT_VM_ON_EXIT = "1";
         env.ASAN_OPTIONS = "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=1:abort_on_error=1";
         env.LSAN_OPTIONS = `malloc_context_size=30:print_suppressions=0:suppressions=${process.cwd()}/test/leaksan.supp`;
@@ -2493,6 +2492,7 @@ async function spawnBun(
     BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1",
     BUN_DEBUG_QUIET_LOGS: "1",
     BUN_DISABLE_SLOW_FILESYSTEM_WARNING: "1",
+    BUN_INTERNAL_CHECK_COMPRESSION: "1",
     BUN_GARBAGE_COLLECTOR_LEVEL: "1",
     BUN_JSC_randomIntegrityAuditRate: "1.0",
     BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
@@ -2684,14 +2684,14 @@ async function spawnBunTest(
   const isAsan = basename(execPath).includes("asan");
   const perTestTimeout = Math.ceil(timeout / 2) * (isAsan ? 3 : 1);
   const absPath = join(opts.cwd, testPath);
+  const pathInTests = relative(testsPath, absPath);
   const isReallyTest = isTestStrict(testPath) || absPath.includes("vendor");
   const args = opts.args ?? [];
 
   const testArgs = ["test", ...args, `--timeout=${perTestTimeout}`, "--reporter=dots"];
   // A test holds the executables that it has built until it ends, and `bun test` has twenty tests under way. More of them than
   // there are processors end no sooner: their executables only lie there together.
-  if (buildsManyExecutables(relative(testsPath, absPath)))
-    testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
+  if (buildsManyExecutables(pathInTests)) testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
 
   // This will be set if a JUnit file is generated
   let junitFilePath: string | null = null;
@@ -2716,11 +2716,11 @@ async function spawnBunTest(
   const env: SpawnEnv = {
     GITHUB_ACTIONS: "true", // always true so annotations are parsed
     TEST_CASE_TIMEOUT: `${perTestTimeout}`, // for the limits that a file brings: test/aot/harness/default-timeout.ts
+    ...(isCI && isAsan && pathInTests.startsWith("aot/") && envOfAotTestUnderSanitizer(pathInTests)),
     ...opts.env,
   };
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(relative(cwd, absPath))) {
-    env.BUN_JSC_validateExceptionChecks = "1";
-    env.BUN_JSC_dumpSimulatedThrows = "1";
+    Object.assign(env, validatesExceptionChecks);
   }
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateLeakSan(relative(cwd, absPath))) {
     env.BUN_DESTRUCT_VM_ON_EXIT = "1";
@@ -2730,7 +2730,7 @@ async function spawnBunTest(
   }
   // A file that builds many executables is ended at its time limit in the middle of a build that keeps every processor busy,
   // or beside a server that it has started, and the next try begins seconds later.
-  if (basename(execPath).includes("asan") || buildsManyExecutables(relative(testsPath, absPath))) {
+  if (basename(execPath).includes("asan") || buildsManyExecutables(pathInTests)) {
     // ASAN test processes are slow and memory-heavy; if the bun test runner is
     // SIGKILLed (timeout, OOM) its spawned subprocesses keep running and pile
     // up, eventually OOM-killing the agent. --no-orphans makes every spawned

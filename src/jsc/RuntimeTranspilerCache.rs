@@ -364,7 +364,7 @@ impl Entry {
             debug_assert!(file_len == vecs.iter().map(sys::IoVec::size).sum());
 
             let end_position = i64::try_from(file_len).expect("int cast");
-            let _ = sys::preallocate_file(tmpfile.file.fd().cast(), 0, end_position);
+            let _ = sys::preallocate_file(tmpfile.file.fd().native(), 0, end_position);
             while position < end_position {
                 let written = sys::pwritev(tmpfile.file.fd(), vecs, position)?;
                 if written == 0 {

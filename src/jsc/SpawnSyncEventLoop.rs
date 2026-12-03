@@ -61,41 +61,12 @@ pub struct SpawnSyncEventLoop {
     uws_loop: NonNull<uws::Loop>,
 }
 
-/// Minimal handler for the isolated loop
-mod handler {
-    use super::uws;
-
-    // No-op handlers: the pointer arg is never dereferenced. Safe fn items
-    // coerce to the `unsafe extern "C" fn` slots in `uws::LoopHandler` below.
-    extern "C" fn wakeup(_loop: *mut uws::Loop) {
-        // No-op: we don't need to wake up from another thread for spawnSync
-    }
-
-    extern "C" fn pre(_loop: *mut uws::Loop) {
-        // No-op: no pre-tick work needed for spawnSync
-    }
-
-    extern "C" fn post(_loop: *mut uws::Loop) {
-        // No-op: no post-tick work needed for spawnSync
-    }
-
-    /// Adapter for `uws::Loop::create<H: LoopHandler>()` — a trait
-    /// with associated `const fn`-ptr slots.
-    pub(super) struct Handler;
-    impl uws::LoopHandler for Handler {
-        const WAKEUP: unsafe extern "C" fn(*mut uws::Loop) = wakeup;
-        const PRE: Option<unsafe extern "C" fn(*mut uws::Loop)> = Some(pre);
-        const POST: Option<unsafe extern "C" fn(*mut uws::Loop)> = Some(post);
-    }
-}
-
 impl SpawnSyncEventLoop {
     /// `None` if the isolated loop cannot be created.
     ///
     /// SAFETY: `vm` is this thread's `VirtualMachine`, and the result is dropped only with it.
     pub(crate) unsafe fn init(vm: &VirtualMachine) -> Option<Box<Self>> {
-        // `uws::Loop::create` takes a `LoopHandler` impl with associated-const fn ptrs.
-        let uws_loop = uws::Loop::create::<handler::Handler>()?;
+        let uws_loop = uws::Loop::create()?;
         // SAFETY: freed with the VM, and a call takes what it put on the loop off again.
         let loop_ = unsafe { uws_loop.as_ref() };
 

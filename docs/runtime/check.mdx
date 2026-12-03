@@ -523,7 +523,7 @@ A value `by guest` is opaque. Reading a property, spreading, converting, or awai
 
 ### Thrown values
 
-In a program with an `origin` declaration, and in each file that has another qualifier, `Promise` takes a second type argument: what the promise rejects with. A `catch` gets the origin of what its `try` block throws.
+In a program with an `origin` declaration, and in each file that has another qualifier, the type `Promise` takes a second type argument: what the promise rejects with. A `catch` gets the origin of what its `try` block throws.
 
 ```ts app.ts icon="/icons/typescript.svg"
 declare function run(code: string): Promise<string, unknown by guest>;
@@ -549,10 +549,10 @@ app.ts(4,1): error TS100803: 'send' needs 'Config', and nothing gives it before 
 
 These options work in any project. They are off by default, and `tsc` rejects a `tsconfig.json` that sets them.
 
-| Option                      | Reports                                                                                 |
-| --------------------------- | --------------------------------------------------------------------------------------- |
-| `noUncheckedSpreads`        | A spread of a record into a type with an index signature that doesn't accept its values |
-| `noAnyFromConditionalTypes` | A reference to a conditional type that is `any` although its type arguments aren't      |
+| Option                      | Reports                                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------------- |
+| `noUncheckedSpreads`        | A spread of a record into a type with an index signature that doesn't accept its values           |
+| `noAnyFromConditionalTypes` | A reference to a conditional type whose false branch is `any`, if its type arguments aren't `any` |
 
 ## If `package.json` has a `check` script
 

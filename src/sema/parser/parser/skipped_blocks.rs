@@ -120,6 +120,27 @@ pub(crate) fn may_reach_beyond_the_module(text: &[u8]) -> bool {
         || holds_word(text, b"module", Some(b"'\"/"))
         || holds_word(text, b"global", Some(b"{/"))
         || holds_word(text, b"export", None)
+        || may_declare_origins(text)
+}
+
+/// `origin a > b`, which is for the whole program.
+pub fn may_declare_origins(text: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(found) = strings::index_of(&text[from..], b"origin ") {
+        from += found + b"origin ".len();
+        let rest = text[from..].trim_ascii_start();
+        let name = rest.iter().take_while(|&&it| is_name_byte(it)).count();
+        let behind = rest[name..].iter().find(|it| !matches!(it, b' ' | b'\t'));
+        let ends = matches!(
+            behind,
+            None | Some(b'>' | b'|' | b';' | b'/' | b'\n' | b'\r')
+        );
+        // A comment can come before the first name.
+        if rest.starts_with(b"/") || name > 0 && ends {
+            return true;
+        }
+    }
+    false
 }
 
 fn names_what_loads_modules_in_statements(text: &[u8]) -> bool {

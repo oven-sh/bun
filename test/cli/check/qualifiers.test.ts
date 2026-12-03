@@ -910,6 +910,26 @@ export async function f() {
   git(await name()); // error
 }
 git(pick("a")); // error`,
+    "a value that a promise with a rejection type leads to": `
+async function pick(path: string): Promise<string, Error> { return path; }
+export async function f() {
+  git(await pick(getCwd())); // error
+  git(await pick("/tmp"));
+}`,
+    "an object that is replaced on one path": `
+declare function load(): Record<string, string> by repo;
+export function first() {
+  let cfg: Record<string, string> = load();
+  cfg.name = "x";
+  if (flag) {} else { cfg = { name: "a", other: "b" }; }
+  git(cfg.other); // error
+}
+export function second() {
+  let cfg: Record<string, string> = load();
+  cfg.name = "x";
+  if (flag) { cfg = { name: "a", other: "b" }; }
+  git(cfg.other); // error
+}`,
   };
   test.each(Object.keys(cases))("%s", async name => {
     await expectMarkedLines(declarations + cases[name]);
@@ -1387,6 +1407,19 @@ export const all = [origin as number, needs("a", "b"), {} as Names];
 });
 
 describe.concurrent("bun compile", () => {
+  test("finds origins behind another statement of a file that nothing imports", async () => {
+    using dir = project({
+      "origins.ts": "export {};\norigin host > user > repo\n",
+      "a.ts": `declare var process: { argv: string[] };
+function git(cwd: string by user) { return cwd; }
+console.log(git("ok"));
+`,
+    });
+    const { stderr, exitCode } = await run(String(dir), [bunExe(), "compile", "a.ts", "--outfile", "out"]);
+    expect(stderr).not.toContain("TS100806");
+    expect(exitCode).toBe(0);
+  });
+
   test("removes them from the program", async () => {
     using dir = project({
       "a.ts": `origin host > repo

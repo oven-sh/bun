@@ -4317,23 +4317,8 @@ fn text_may_declare_a_global(
         return true;
     }
     // `origin a > b`, which is for the whole program.
-    let mut from = 0;
-    while let Some(found) = strings::index_of(&text[from..], b"origin ") {
-        from += found + b"origin ".len();
-        let rest = text[from..].trim_ascii_start();
-        let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
-        let name = rest.iter().take_while(|b| is_part(b)).count();
-        let behind = rest[name..].iter().find(|b| !matches!(b, b' ' | b'\t'));
-        // A comment can come before the first name.
-        if rest.starts_with(b"/")
-            || name > 0
-                && matches!(
-                    behind,
-                    None | Some(b'>' | b'|' | b';' | b'/' | b'\n' | b'\r')
-                )
-        {
-            return true;
-        }
+    if bun_sema_parser::may_declare_origins(text) {
+        return true;
     }
     // `declare global`, and `declare module "x"`, which in a module adds to the module x.
     for word in [&b"global"[..], b"module"] {

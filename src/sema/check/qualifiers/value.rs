@@ -136,10 +136,16 @@ impl Value {
         }
         self.parts = match (self.parts.take(), &other.parts) {
             (None, None) => None,
-            (None, Some(theirs)) => theirs.joined_with(&self.without_parts()).bounded(),
-            (Some(ours), None) => ours.joined_with(&other.without_parts()).bounded(),
+            (None, Some(theirs)) => {
+                let own = other.without_parts();
+                theirs.joined_with(&own, &self.without_parts()).bounded()
+            }
+            (Some(ours), None) => {
+                let own = self.without_parts();
+                ours.joined_with(&own, &other.without_parts()).bounded()
+            }
             (Some(ours), Some(theirs)) if Rc::ptr_eq(&ours, theirs) => Some(ours),
-            (Some(ours), Some(_)) => ours.joined_with(other).bounded(),
+            (Some(ours), Some(_)) => ours.joined_with(&self.without_parts(), other).bounded(),
         };
         self.promise = match (self.promise.take(), &other.promise) {
             (Some(ours), Some(theirs)) => {
@@ -242,7 +248,17 @@ impl Value {
 
     /// What an annotation says, and for the properties that it says nothing about what `self` has.
     pub(super) fn declared_as(mut self, declared: Value) -> Value {
-        if declared.origins != 0 || declared.promise.is_some() || declared.parts.is_none() {
+        if declared.is_unknown() {
+            return self;
+        }
+        if let Some(promise) = &declared.promise {
+            let known = self.promise.take().unwrap_or_default();
+            return Value::of_promise(Promise {
+                value: known.value.clone().declared_as(promise.value.clone()),
+                ..(**promise).clone()
+            });
+        }
+        if declared.origins != 0 || declared.parts.is_none() {
             return declared;
         }
         for (name, value) in declared.known_properties() {
@@ -373,7 +389,8 @@ impl Parts {
         self.into_value(Value::default()).parts
     }
 
-    fn joined_with(&self, other: &Value) -> Parts {
+    /// `own`: the value that has these parts, without them.
+    fn joined_with(&self, own: &Value, other: &Value) -> Parts {
         let mut both = self.clone();
         for (name, value) in &mut both.named {
             value.join(&other.property(Some(Atom(*name))));
@@ -386,6 +403,7 @@ impl Parts {
             if let Err(at) = both.named.binary_search_by_key(name, |it| it.0) {
                 let mut value = value.clone();
                 value.join(&self.rest);
+                value.join(&own.property(Some(Atom(*name))));
                 both.named.insert(at, (*name, value));
             }
         }

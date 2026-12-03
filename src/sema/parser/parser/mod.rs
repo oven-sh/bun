@@ -20,6 +20,7 @@ mod recover;
 mod reparse;
 mod runtime_syntax;
 mod skipped_blocks;
+pub use skipped_blocks::may_declare_origins;
 mod stmt;
 mod ty;
 

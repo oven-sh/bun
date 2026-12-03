@@ -1,16 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isDebug, isLinux, tempDir } from "harness";
+import { join } from "node:path";
 
 // Coverage for the WebKit 2a7d2c3b26 sync. Five cases pin a difference between the old and the new JavaScriptCore: the
 // order of a store under a computed key to undefined or null, the order of a relational comparison with a symbol, the
 // body function that the calls of a generator share, the size of an object whose class has accessors, and the one pool
 // of threads that helps the collector and compiles. The others pin what had to stay the same in code that the sync
 // rewrote and that Bun's fork changes, or that only Bun reaches: the state of each call of a generator, a program given
-// with -e that starts no helper thread, a pool that does not count the VMs that run JavaScript, typeof tests over Bun's
-// kinds of function, for-of, positions behind every kind of line terminator, buffers with many views that Bun
-// transfers, text with invalid UTF-8, a text of one character above Latin-1 in an array of atoms, deletes by index
-// beside Bun's Reflect.deleteProperty(), and the text of a date. Upstream's own tests of what the sync changed in the
-// engine alone are fixtures of test/js/bun/jsc-stress.
+// with -e that starts no helper thread, a pool that does not count the VMs that run JavaScript, a synchronous compile of
+// a WebAssembly module that does not wait for that pool, a rejected module that its queue does not keep, a worker that
+// sleeps in the middle of a collection and does not keep its threads, typeof tests over Bun's kinds of function,
+// for-of, positions behind every kind of line terminator, buffers with many views that Bun transfers, text with invalid
+// UTF-8, a text of one character above Latin-1 in an array of atoms, deletes by index beside Bun's
+// Reflect.deleteProperty(), and the text of a date. Upstream's own tests of what the sync changed in the engine alone
+// are fixtures of test/js/bun/jsc-stress.
 
 // What depends on the compiler runs in two children: one with the interpreter alone, one in which every tier of
 // JavaScript compiles after a few calls, on the thread that asks.
@@ -405,6 +408,218 @@ describe.concurrent("WebKit 2a7d2c3b26 upgrade", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout: stdout.trim(), stderr: stderr.trim() }).toEqual({
       stdout: JSON.stringify({ enteredVMs: 0 }),
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // Upstream's synchronous compile of a module gives its plan to the pool and waits for a thread of it. The pool gives
+  // the WebAssembly compilers one thread while marking helpers have the others, and a compile that was asked for
+  // before can keep that one for seconds: new WebAssembly.Module() of an empty module then takes as long. Bun's
+  // JavaScriptCore compiles on the thread that asks (oven-sh/WebKit#1119). Here the pool may run one thread, and one
+  // function of many calls keeps it. The child reads two times: from the start of that long compile to the end of
+  // three synchronous ones, and from there to the end of the long one. Where a synchronous compile waits for the pool,
+  // the first time is the whole long compile and the second is nothing.
+  test("a synchronous compile of a WebAssembly module does not wait for the helper pool", async () => {
+    // A call that a release build validates in 40 ns takes a debug build 2800 ns.
+    const calls = isDebug ? 150_000 : isASAN ? 1_000_000 : 3_500_000;
+    const source = `
+      const leb = n => { const r = []; do r.push((n & 127) | (n > 127 ? 128 : 0)); while ((n >>>= 7)); return r; };
+      const section = (id, payload) => [id, ...leb(payload.length), ...payload];
+      // Every function takes an i32 and returns one. The last function is the export "f".
+      const head = count => [0, 97, 115, 109, 1, 0, 0, 0, ...section(1, [1, 96, 1, 127, 1, 127]), ...section(3, [...leb(count), ...new Array(count).fill(0)]), ...section(7, [1, 1, 102, 0, ...leb(count - 1)])];
+      const adds = k => [0, 32, 0, 65, k, 106, 11];
+      function moduleOf(count, bodyOf) {
+        const code = [];
+        for (let i = 0; i < count; i++) {
+          const body = bodyOf(i);
+          code.push(...leb(body.length), ...body);
+        }
+        return Uint8Array.from([...head(count), 10, ...leb(leb(count).length + code.length), ...leb(count), ...code]);
+      }
+      // One function that calls itself many times in a row: work for one thread, and for long.
+      function moduleOfOneLongFunction(calls) {
+        const bodyLength = 3 + 2 * calls + 1;
+        const start = [...head(1), 10, ...leb(1 + leb(bodyLength).length + bodyLength), 1, ...leb(bodyLength), 0, 32, 0];
+        const bytes = new Uint8Array(start.length + 2 * calls + 1);
+        bytes.set(start, 0);
+        for (let i = 0; i < calls; i++) bytes[start.length + 2 * i] = 16;
+        bytes[bytes.length - 1] = 11;
+        return bytes;
+      }
+      const empty = Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]);
+      const small = moduleOf(3, adds);
+      // More bytes of functions than one thread takes at a time: this one is given to the pool too.
+      const large = moduleOf(1200, i => adds(i % 60));
+      const long = moduleOfOneLongFunction(${calls});
+      (async () => {
+        const times = [];
+        // Again where this thread did not run for as long as the long compile took.
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const start = performance.now();
+          const longCompile = WebAssembly.compile(long);
+          new WebAssembly.Module(empty);
+          const isValid = WebAssembly.validate(small);
+          const answer = new WebAssembly.Instance(new WebAssembly.Module(large)).exports.f(5);
+          const behindSynchronous = performance.now();
+          await longCompile;
+          const behindLong = performance.now();
+          times.push([behindSynchronous - start, behindLong - behindSynchronous]);
+          if (behindSynchronous - start < behindLong - behindSynchronous) {
+            console.log(JSON.stringify({ isValid, answer, throughBeforeTheLongCompile: true }));
+            return;
+          }
+        }
+        console.log(JSON.stringify({ throughBeforeTheLongCompile: false, times }));
+      })();
+    `;
+    using dir = tempDir("webkit-upgrade-synchronous-compile", { "main.cjs": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      env: { ...bunEnv, BUN_JSC_helperThreadPoolTargetCapacity: "1" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr: stderr.trim() }).toEqual({
+      stdout: JSON.stringify({ isValid: true, answer: 5 + (1199 % 60), throughBeforeTheLongCompile: true }),
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // WebAssembly.compile() of a module that does not parse rejects where its plan is made. Upstream gives that plan to
+  // the worklist too, and no thread of the pool comes for a queue without work: the plan stays there with its module.
+  // 150 such compiles of a module of 1 MB kept 307 MB. In Bun's JavaScriptCore a plan without work does not go to the
+  // worklist (oven-sh/WebKit#1119), and the same compiles keep 5 MB.
+  test("a WebAssembly module that is rejected keeps nothing", async () => {
+    const source = `
+      const leb = n => { const r = []; do r.push((n & 127) | (n > 127 ? 128 : 0)); while ((n >>>= 7)); return r; };
+      // A custom section of 1 MB with the name "x", and behind it a type section with a result type that is none.
+      const megabyte = 1024 * 1024;
+      const start = [0, 97, 115, 109, 1, 0, 0, 0, 0, ...leb(megabyte + 2), 1, 120];
+      const types = [1, 6, 1, 96, 1, 127, 1, 64];
+      const bytes = new Uint8Array(start.length + megabyte + types.length);
+      bytes.set(start, 0);
+      bytes.set(types, start.length + megabyte);
+      async function rejectedCompiles(count) {
+        for (let i = 0; i < count; i++) {
+          const error = await WebAssembly.compile(bytes).then(() => undefined, error => error);
+          if (!(error instanceof WebAssembly.CompileError)) throw new Error("compile " + i + " of a module that does not parse: " + error);
+        }
+      }
+      await rejectedCompiles(10);
+      Bun.gc(true);
+      const before = process.memoryUsage.rss();
+      await rejectedCompiles(150);
+      Bun.gc(true);
+      console.log(JSON.stringify({ deltaMiB: Math.round((process.memoryUsage.rss() - before) / megabyte) }));
+    `;
+    using dir = tempDir("webkit-upgrade-rejected-module", { "main.mjs": source });
+    await expectRssDeltaBelow([join(String(dir), "main.mjs")], { release: 100, debug: 100 });
+  });
+
+  // A thread that sleeps with a collection of its heap under way leaves the marking helpers of that collection with
+  // nothing to do: only it can end the collection. Upstream's helpers keep their threads of the pool until then
+  // (a3610f18d8), so a worker that sleeps in Atomics.wait() can leave every other heap without helpers and every
+  // WebAssembly compile with one thread. In Bun's JavaScriptCore such helpers give their threads back
+  // (oven-sh/WebKit#1119). Here the pool may run four threads, and the collection of the worker has four helpers. When
+  // they are gone, a collection of the main heap has helpers and a module is compiled by more than one thread of the
+  // pool. The worker reads the time of all its collections before and behind its sleep, which grows when one ends: its
+  // collection was under way all that time.
+  test.skipIf(!isDebug && !isASAN)("a sleeping worker's collection gives the pool's threads back", async () => {
+    const source = `
+      const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
+      const sleeps = 0, wakes = 1;
+      const pool = () => $vm.helperThreadPoolStatistics();
+      if (isMainThread) {
+        const leb = n => { const r = []; do r.push((n & 127) | (n > 127 ? 128 : 0)); while ((n >>>= 7)); return r; };
+        // Many functions, so that the compile is work for several threads.
+        function moduleOfManyFunctions(functions, operations) {
+          const body = [0, 32, 0];
+          for (let i = 0; i < operations; i++) body.push(65, ...leb(i % 60), 106);
+          body.push(11);
+          const entry = Uint8Array.from([...leb(body.length), ...body]);
+          const count = leb(functions);
+          const section = (id, payload) => [id, ...leb(payload.length), ...payload];
+          const head = [0, 97, 115, 109, 1, 0, 0, 0, ...section(1, [1, 96, 1, 127, 1, 127]), ...section(3, [...count, ...new Array(functions).fill(0)]), 10, ...leb(count.length + functions * entry.length), ...count];
+          const bytes = new Uint8Array(head.length + functions * entry.length);
+          bytes.set(head, 0);
+          for (let i = 0, at = head.length; i < functions; i++, at += entry.length) bytes.set(entry, at);
+          return bytes;
+        }
+        // Without the change the helpers never leave. A test that is out of time does not end its child, so the child
+        // gives up by itself.
+        function waitUntil(isTrue, what) {
+          for (const start = performance.now(); !isTrue(); Bun.sleepSync(1)) {
+            if (performance.now() - start > 10000) throw new Error("never: " + what + ". The pool: " + JSON.stringify(pool()));
+          }
+        }
+
+        const state = new Int32Array(new SharedArrayBuffer(8));
+        const worker = new Worker(__filename, { workerData: state });
+        const wasUnderWay = new Promise((resolve, reject) => { worker.once("message", resolve); worker.once("error", reject); });
+        // Enough in the main heap for its collections to last until helpers come.
+        globalThis.live = Array.from({ length: 30000 }, (_, i) => ({ i, a: [i] }));
+        let result;
+        try {
+          waitUntil(() => Atomics.load(state, sleeps) === 1, "the worker asks for a collection and sleeps");
+          // No collection of the main heap is under way behind Bun.gc(true): the helpers that the pool has are the worker's.
+          Bun.gc(true);
+          waitUntil(() => !pool().GC.running && !pool().GC.demand, "the helpers of the worker's collection give their threads back");
+
+          const tasks = pool().GC.tasks;
+          for (let collections = 0; pool().GC.tasks === tasks && collections < 100; collections++) Bun.gc(true);
+          const bytes = moduleOfManyFunctions(300, 1500);
+          for (let compiles = 0; pool().Wasm.peakRunning < 2 && compiles < 100; compiles++) new WebAssembly.Module(bytes);
+          result = { capacity: pool().capacity, helpersCame: pool().GC.tasks > tasks, threadsThatCompiled: Math.min(pool().Wasm.peakRunning, 2) };
+        } finally {
+          Atomics.store(state, wakes, 1);
+          Atomics.notify(state, wakes);
+        }
+        wasUnderWay.then(async wasUnderWay => {
+          await worker.terminate();
+          console.log(JSON.stringify({ ...result, wasUnderWay }));
+        });
+      } else {
+        const keep = [];
+        const grow = () => keep.push(new Map(Array.from({ length: 20000 }, (_, i) => [i, { k: "v" + i, a: [i] }])));
+        grow();
+        // A full collection that is asked for here comes back under way where marking takes longer than the collector's
+        // first turn. One that ends before this thread sleeps is tried again with more to mark.
+        let time;
+        for (;;) {
+          time = $vm.totalGCTime();
+          $vm.gcSweepAsynchronously();
+          if ($vm.totalGCTime() === time) break;
+          grow();
+        }
+        // Nothing is allocated from here to the sleep, so this thread does not look at its collection again before it.
+        Atomics.store(workerData, sleeps, 1);
+        Atomics.wait(workerData, wakes, 0);
+        const wasUnderWay = $vm.totalGCTime() === time;
+        parentPort.postMessage(wasUnderWay);
+      }
+    `;
+    using dir = tempDir("webkit-upgrade-sleeping-worker", { "main.cjs": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      env: {
+        ...bunEnv,
+        BUN_JSC_useDollarVM: "1",
+        BUN_JSC_helperThreadPoolTargetCapacity: "4",
+        // The helpers of a collection are its markers but one.
+        BUN_JSC_numberOfGCMarkers: "5",
+        BUN_JSC_numberOfWasmCompilerThreads: "4",
+      },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr: stderr.trim() }).toEqual({
+      stdout: JSON.stringify({ capacity: 4, helpersCame: true, threadsThatCompiled: 2, wasUnderWay: true }),
       stderr: "",
     });
     expect(exitCode).toBe(0);

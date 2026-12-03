@@ -18,8 +18,10 @@ async function run(cmd: string[], cwd: string) {
 // pins every version, so the install asks the registry for no packument, and the build
 // runs only packages whose hashes are in the lockfile. An install that resolves `latest`
 // fails while one of its packages is being published: the registry lists a new version
-// a few minutes before it serves the tarball. `--frozen-lockfile` fails the install if
-// the lockfile stops covering package.json, where a plain install would resolve again.
+// a few minutes before it serves the tarball, and a package before the dependencies that
+// are published after it. A minimum release age repeats the second failure when the age
+// ends (#45239). `--frozen-lockfile` fails the install if the lockfile stops covering
+// package.json, where a plain install would resolve again.
 //
 // The app is on rsbuild 1.x because #29926 pinned the test there:
 // @rspack/binding-win32-arm64-msvc 2.0.1 crashes at exit on Windows arm64, under Node too

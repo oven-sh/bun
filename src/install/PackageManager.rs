@@ -269,7 +269,8 @@ type PreallocatedTaskStore = HiveArrayFallback<Task::Task, 64>;
 type PreallocatedNetworkTasks = HiveArrayFallback<NetworkTask, 128>;
 type ResolveTaskQueue = UnboundedQueue<Unique<Task::Task>>;
 
-type RepositoryMap = HashMap<Task::Id, Fd /* , IdentityContext<Task::Id>, 80 */>;
+/// The clone tasks whose bare repository is in the cache.
+type RepositoryMap = HashMap<Task::Id, () /* , IdentityContext<Task::Id>, 80 */>;
 /// Git-commit task id -> the SHA it resolved, for the waiters that re-enter.
 type GitCommitMap = HashMap<Task::Id, Vec<u8> /* , IdentityContext<Task::Id>, 80 */>;
 /// Resolve-task id (git checkout / tarball extract) -> the package that task
@@ -1319,7 +1320,7 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
     }
 
     // `bun x` removes the PATH entry that equals BUN_WHICH_IGNORE_CWD, so the two must be identical.
-    let node_gyp_abs_dir = Path::from_parts(&[tempdir.name, &manager.node_gyp_tempdir_name]);
+    let node_gyp_abs_dir = Path::from_parts(&[&tempdir.path, &manager.node_gyp_tempdir_name]);
 
     // Add our node-gyp tempdir to the path
     let existing_path = manager.env().get(b"PATH").unwrap_or(b"");
@@ -2763,7 +2764,7 @@ fn init_with_runtime_once(
         && let Ok(dir) = bun_sys::Dir::open(project_dir)
     {
         let mut lockfile = core::mem::replace(&mut manager.lockfile, Box::new(Lockfile::default()));
-        match lockfile.load_from_dir::<false>(dir.fd(), Some(&mut *manager), log) {
+        match lockfile.load_from_dir::<false>(dir.fd(), project_dir, Some(&mut *manager), log) {
             lockfile::LoadResult::Ok(_) => {}
             _ => lockfile.init_empty(),
         }

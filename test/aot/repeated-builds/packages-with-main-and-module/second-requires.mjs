@@ -1,0 +1,1 @@
+globalThis.requiretwo = () => require("./two");

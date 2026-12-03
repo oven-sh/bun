@@ -1622,20 +1622,22 @@ impl<'a> Installer<'a> {
         let path: &[u8] = self.lockfile().str(self.resolution(entry_id).folder());
         // The folder isn't in the cache, so whether it's on another device is checked for each
         // folder dependency.
-        let folder_dir = sys::Dir::open(path)?;
+        let abs_path = Path::resolve(&[bun_fs::FileSystem::get().top_level_dir(), path]);
+        // Windows lists the folder through a handle and reads its files by `abs_path`.
+        let open_folder = || sys::Dir::open(if cfg!(windows) { &abs_path } else { path });
+        let folder_dir = open_folder()?;
 
         self.remove_planted_links_in(entry_id, Self::store_path_len())?;
 
         // The hardlink and copy walks below only visit what the folder contains now. First remove
         // what it no longer has from the old copy, and any symlink that they would write through.
         let copy = self.store_path(entry_id)?;
-        if let (Ok(src), Ok(dest)) = (sys::Dir::open(path), sys::Dir::open(&copy)) {
+        if let (Ok(src), Ok(dest)) = (open_folder(), sys::Dir::open(&copy)) {
             crate::prune::remove_entries_missing_from(&src, &dest);
         }
 
         let hardlinked = {
-            let top_level_dir = bun_fs::FileSystem::get().top_level_dir();
-            let src = long_os_path(&Path::resolve(&[top_level_dir, path]));
+            let src = long_os_path(&abs_path);
             let dest = OSPath::from(&copy);
 
             let mut hardlinker =
@@ -1660,23 +1662,9 @@ impl<'a> Installer<'a> {
             #[cfg(not(windows))]
             sys::set_file_offset(folder_dir.fd(), 0)?;
 
-            #[cfg(not(windows))]
-            let src_path = OSPath::new();
-            #[cfg(windows)]
-            let src_path = {
-                let mut buf = paths::w_path_buffer_pool::get();
-                let len = bun_sys::windows::GetFinalPathNameByHandleW(
-                    folder_dir.fd().native(),
-                    &mut buf[..],
-                    0,
-                )
-                .map_err(|err| sys::Error::from_win32(err, sys::Tag::copyfile))?;
-                OSPath::from(&buf[..len])
-            };
-
             let mut file_copier = bun_core::handle_oom(FileCopier::init(
                 folder_dir.fd(),
-                src_path,
+                long_os_path(&abs_path),
                 OSPath::from(&copy),
                 skip_dirnames,
             ));

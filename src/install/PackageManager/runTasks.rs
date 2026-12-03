@@ -919,10 +919,7 @@ pub(crate) fn run_tasks(
 
                 name_progress(manager, alias, EXTRACT);
             }
-            &mut Task::Job::GitClone {
-                request: ref clone,
-                repo: repo_fd,
-            } => {
+            Task::Job::GitClone { request: clone } => {
                 let name = clone.name.slice();
                 let url = clone.url.slice();
 
@@ -979,7 +976,7 @@ pub(crate) fn run_tasks(
                     continue;
                 }
 
-                manager.git_repositories.insert(task.id, repo_fd);
+                manager.git_repositories.insert(task.id, ());
 
                 // `bun pm fetch` has no installer, but like an installer, it queues its checkouts
                 // on the clone task.
@@ -1025,7 +1022,6 @@ pub(crate) fn run_tasks(
                         let queued = enqueue::enqueue_git_checkout(
                             manager,
                             checkout_id,
-                            repo_fd,
                             Task::Subject::Package {
                                 id: package_id,
                                 reached_by: dep_id,

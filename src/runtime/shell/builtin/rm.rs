@@ -12,7 +12,7 @@ use crate::node::fs::{
 use crate::shell::builtin::{BadFlag, Builtin, Kind};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
-    Interpreter, NodeId, ShellTask, WorkPoolTask, names_two_files, shell_openat,
+    Interpreter, NodeId, ShellCwd, ShellTask, WorkPoolTask, names_two_files, shell_openat,
 };
 use crate::shell::yield_::Yield;
 
@@ -98,7 +98,7 @@ pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
     let (stop, running) = (BackRef::new(&bltn.stop), BackRef::new(&bltn.running));
     let cwd = Builtin::cwd(interp, cmd);
     for path in paths {
-        ShellRmTask::schedule(interp, cmd, opts, path, cwd, stop, running);
+        ShellRmTask::schedule(interp, cmd, opts, path, cwd.clone(), stop, running);
     }
     Yield::suspended()
 }
@@ -167,7 +167,7 @@ enum Owner {
 pub(crate) struct ShellRmTask {
     pub(crate) cmd: NodeId,
     pub(crate) opts: Opts,
-    pub(crate) cwd: bun_sys::Fd,
+    pub(crate) cwd: ShellCwd,
     operand: ZBox,
     /// [`Builtin::stop`]
     pub(crate) error_signal: BackRef<AtomicBool>,
@@ -207,20 +207,20 @@ impl ShellRmTask {
         cmd: NodeId,
         opts: Opts,
         root_path: &[u8],
-        cwd: bun_sys::Fd,
+        cwd: ShellCwd,
         error_signal: BackRef<AtomicBool>,
         running: BackRef<AtomicUsize>,
     ) {
         let this = bun_core::heap::alloc(ShellRmTask {
             cmd,
             opts,
-            cwd,
             operand: ZBox::from_bytes(root_path),
             error_signal,
             running,
             err: bun_threading::Guarded::new(None),
             join_style: JoinStyle::from_path(root_path),
-            was_on_disk: !root_path.is_empty() && is_on_disk_at(cwd, root_path),
+            was_on_disk: !root_path.is_empty() && is_on_disk_at(cwd.fd, root_path),
+            cwd,
             task: ShellTask::new(interp),
         });
         DirTask::schedule(this, core::ptr::null_mut(), None, interp.as_ctx_ptr(), cmd);
@@ -317,7 +317,7 @@ impl ShellRmTask {
 
         if !self.opts.recursive {
             if self.opts.remove_empty_dirs {
-                match bun_sys::rmdirat(self.cwd, path) {
+                match bun_sys::rmdirat(self.cwd.fd, path) {
                     Ok(()) => {
                         self.verbose_deleted(dir_task, path);
                         return Ok(None);
@@ -338,7 +338,7 @@ impl ShellRmTask {
         // swapped in between classification and open from redirecting the
         // recursive delete into an unrelated tree (same as Dir::delete_tree).
         let flags = bun_sys::O::DIRECTORY | bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW;
-        match shell_openat(self.cwd, path, flags, 0) {
+        match shell_openat(&self.cwd, path, flags, 0) {
             Ok(fd) => Ok(Some(File::from_fd(fd))),
             Err(e) if e.get_errno() == E::ENOTDIR => {
                 self.remove_entry_file(dir_task, path).map(|_| None)
@@ -406,7 +406,7 @@ impl ShellRmTask {
         #[cfg(windows)]
         drop(dir);
 
-        match bun_sys::rmdirat(self.cwd, path) {
+        match bun_sys::rmdirat(self.cwd.fd, path) {
             Ok(()) => self.verbose_deleted(dir_task, path),
             Err(e) if e.get_errno() == E::ENOENT => self.forgive(dir_task, path, &e)?,
             Err(e) => return Err(e),
@@ -418,7 +418,7 @@ impl ShellRmTask {
         // SAFETY: `dir_task` is live; this thread owns it.
         let path: &ZStr = unsafe { (*dir_task).path.as_ref() }.unwrap_or(&self.operand);
         loop {
-            match bun_sys::rmdirat(self.cwd, path) {
+            match bun_sys::rmdirat(self.cwd.fd, path) {
                 Ok(()) => {
                     self.verbose_deleted(dir_task, path);
                     return Ok(Owner::ThisThread);
@@ -440,7 +440,7 @@ impl ShellRmTask {
     }
 
     fn remove_entry_file(&self, dir_task: *mut DirTask, path: &ZStr) -> Maybe<Unlinked> {
-        let Err(e) = bun_sys::unlinkat(self.cwd, path) else {
+        let Err(e) = bun_sys::unlinkat(self.cwd.fd, path) else {
             self.verbose_deleted(dir_task, path);
             return Ok(Unlinked::Done);
         };
@@ -452,7 +452,7 @@ impl ShellRmTask {
                 if !self.opts.recursive && !self.opts.remove_empty_dirs {
                     return Ok(Unlinked::IsDir);
                 }
-                let Err(as_dir) = bun_sys::rmdirat(self.cwd, path) else {
+                let Err(as_dir) = bun_sys::rmdirat(self.cwd.fd, path) else {
                     self.verbose_deleted(dir_task, path);
                     return Ok(Unlinked::Done);
                 };

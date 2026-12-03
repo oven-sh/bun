@@ -75,7 +75,7 @@ where
         ctx,
         on_tty,
         is_pollable,
-        bun_sys::openat,
+        &bun_sys::openat,
     )
 }
 
@@ -91,7 +91,7 @@ pub fn open_for_writing_impl<P, C>(
     ctx: C,
     on_tty: fn(C),
     is_pollable: fn(mode: Mode) -> bool,
-    openat: fn(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> bun_sys::Result<Fd>,
+    openat: &dyn Fn(Fd, &ZStr, i32, Mode) -> bun_sys::Result<Fd>,
 ) -> bun_sys::Result<File>
 where
     P: OpenForWritingInput,
@@ -105,7 +105,7 @@ where
     let mut isatty = false;
     let mut is_nonblocking = false;
     let result =
-        input_path.open_for_writing_result(dir, input_flags, mode, &mut is_nonblocking, &openat);
+        input_path.open_for_writing_result(dir, input_flags, mode, &mut is_nonblocking, openat);
     let file = File::from_fd(result?);
     let fd = file.fd();
 

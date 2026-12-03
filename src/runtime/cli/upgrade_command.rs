@@ -1252,9 +1252,6 @@ pub(crate) mod upgrade_js_bindings {
             use sys::windows as w;
 
             let tmpdir = bun_paths::OSPath::from(fs::RealFS::get_default_temp_dir());
-            let Ok(path) = sys::normalize_path_windows(sys::Fd::INVALID, &tmpdir) else {
-                return;
-            };
 
             let options = sys::NtCreateFileOptions {
                 access_mask: w::STANDARD_RIGHTS_READ
@@ -1269,9 +1266,9 @@ pub(crate) mod upgrade_js_bindings {
                 attributes: 0,
                 sharing_mode: w::FILE_SHARE_READ | w::FILE_SHARE_WRITE,
             };
-            if let Ok(handle) = w::NtCreateFile(None, &path, options) {
+            if let Ok(fd) = sys::open_file_at_windows(sys::Fd::cwd(), &tmpdir, options) {
                 // SAFETY: test-only helper; access is single-threaded (JS thread).
-                unsafe { TEMPDIR_FD.write(Some(handle.into())) };
+                unsafe { TEMPDIR_FD.write(Some(sys::File::from_fd(fd))) };
             }
         }
     }

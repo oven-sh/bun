@@ -8,7 +8,7 @@
 //! module; the rest carry the body inline (mostly `run_from_main_thread()` →
 //! resume the parent state via NodeId).
 
-use crate::shell::interpreter::{Interpreter, NodeId, PoolTask, ShellTask, ShellWork};
+use crate::shell::interpreter::{Interpreter, NodeId, PoolTask, ShellCwd, ShellTask, ShellWork};
 use crate::shell::yield_::Yield;
 
 /// Stat task backing shell conditional expressions (`[ -f x ]` etc.).
@@ -16,10 +16,10 @@ pub(crate) struct ShellCondExprStatTask {
     pub cond: NodeId,
     pub stat: bun_sys::Result<bun_sys::Stat>,
     pub path: Vec<u8>,
-    /// The shell env's cwd fd, captured at schedule time so
+    /// The shell env's cwd, captured at schedule time so
     /// `run_from_thread_pool` can
     /// `statat` without touching the interpreter off-thread.
-    pub cwd_fd: bun_sys::Fd,
+    pub cwd: ShellCwd,
 }
 
 /// Error result of a glob-expansion task.

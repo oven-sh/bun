@@ -1239,8 +1239,6 @@ pub(crate) fn bin_kind_without_following_symlinks(
     let bin_path = without_trailing_sep(bin_path);
     let slashes = (bin_path.iter().enumerate()).filter_map(|(i, &c)| (c == b'/').then_some(i));
     for end in slashes.chain([bin_path.len()]) {
-        // Use the absolute path, because on Windows `lstatat` reports a reparse point as the kind
-        // of its target.
         let stat = match bun_sys::lstat(&Path::join(&[abs_workspace_path, &bin_path[..end]])) {
             Ok(stat) => stat,
             Err(err) if is_absent(err.get_errno()) => break,

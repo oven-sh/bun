@@ -16,7 +16,9 @@ use crate::shell::builtins::{
     basename, cat, cd, cp, dirname, echo, exit, export, ls, mkdir, mv, pwd, rm, seq, touch, which,
     yes,
 };
-use crate::shell::interpreter::{Interpreter, NodeId, is_pollable_from_mode, shell_openat};
+use crate::shell::interpreter::{
+    Interpreter, NodeId, ShellCwd, is_pollable_from_mode, shell_openat,
+};
 use crate::shell::io::{InKind, OutFd, OutKind};
 use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::{self, IOWriter};
@@ -367,7 +369,7 @@ impl Builtin {
                 let raw = &interp.as_cmd(cmd).redirection_file;
                 let path: &bun_core::ZStr = &bun_core::ZBox::from_bytes(&raw[..raw.len() - 1]);
                 let perm: bun_sys::Mode = 0o666;
-                let cwd_fd = Self::cwd(interp, cmd);
+                let cwd_dir = &Self::cwd(interp, cmd);
                 let evtloop = interp.event_loop;
 
                 let mut pollable = false;
@@ -376,7 +378,7 @@ impl Builtin {
 
                 let redirfd: bun_sys::File = if redirect.stdin() {
                     let flags = redirect.to_flags();
-                    let opened = shell_openat(cwd_fd, path, flags, perm).or_else(|error| {
+                    let opened = shell_openat(cwd_dir, path, flags, perm).or_else(|error| {
                         let cwd = Self::shell(interp, cmd).cwd();
                         open_embedded_shell_operand(cwd, path.as_bytes(), flags, error)
                     });
@@ -400,7 +402,7 @@ impl Builtin {
                     let refused = refuse_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
                     let result = refused.and_then(|()| {
                         bun_io::open_for_writing_impl(
-                            cwd_fd,
+                            cwd_dir.fd,
                             &path,
                             redirect.to_flags(),
                             perm,
@@ -411,7 +413,7 @@ impl Builtin {
                             (),
                             |_| {},
                             is_pollable_from_mode,
-                            shell_openat,
+                            &|_, path, flags, perm| shell_openat(cwd_dir, path, flags, perm),
                         )
                     });
                     match result {
@@ -656,10 +658,10 @@ impl Builtin {
         &interp.as_cmd(cmd).shell
     }
 
-    /// Cwd fd of the owning Cmd's shell env.
+    /// Cwd of the owning Cmd's shell env.
     #[inline]
-    pub(crate) fn cwd(interp: &Interpreter, cmd: NodeId) -> bun_sys::Fd {
-        Self::shell(interp, cmd).cwd_fd.fd()
+    pub(crate) fn cwd(interp: &Interpreter, cmd: NodeId) -> ShellCwd {
+        Self::shell(interp, cmd).cwd_dir()
     }
 
     pub(crate) fn sink(interp: &Interpreter, cmd: NodeId, to: IoKind) -> Sink<'_> {

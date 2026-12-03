@@ -737,12 +737,7 @@ pub fn lstatat(fd: impl AsFd, path: &ZStr) -> Result<Stat> {
     }
     #[cfg(windows)]
     {
-        // Open with `O.NOFOLLOW` (→ `FILE_OPEN_REPARSE_POINT`),
-        // `fstat` the handle, then close.
-        match openat_windows_a(fd, path.as_bytes(), O::NOFOLLOW, 0) {
-            Ok(file) => CloseOnDrop::new(file).stat(),
-            Err(err) => Err(err),
-        }
+        windows::fs::lstatat(fd, path)
     }
 }
 /// Read cwd into a stack
@@ -3618,23 +3613,14 @@ mod windows_impl {
             mkdirat(dir, &bun_paths::Path::from(p), mode)
         })
     }
-    pub fn symlinkat(target: &ZStr, dirfd: impl AsFd, dest: &ZStr) -> Maybe<()> {
-        let dirfd = dirfd.as_fd();
-        let dir = super::get_fd_path_owned(dirfd)?;
-        symlink(target, &bun_paths::Path::join(&[&dir, dest]))
+    pub fn linkat(src_dir: impl AsFd, src: &ZStr, dest_dir: impl AsFd, dest: &ZStr) -> Maybe<()> {
+        w::fs::linkat(src_dir.as_fd(), src, dest_dir.as_fd(), dest)
     }
     pub fn readlinkat(fd: impl AsFd, path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
-        let fd = fd.as_fd();
-        // No `readlinkat` on Windows — resolve and call `readlink`.
-        let dir = super::get_fd_path_owned(fd)?;
-        readlink(&bun_paths::Path::join(&[&dir, path]), buf)
+        w::fs::readlinkat(fd.as_fd(), path, buf)
     }
     pub fn fstatat(fd: impl AsFd, path: &ZStr) -> Maybe<Stat> {
-        let fd = fd.as_fd();
-        // `openat(fd, path, 0, 0)` (flags=0
-        // → FOLLOWS reparse points) then `fstat(file)`. Do NOT use `lstat` here —
-        // that's the `lstatat` no-follow variant.
-        super::CloseOnDrop::new(openat(fd, path, 0, 0)?).stat()
+        w::fs::fstatat(fd.as_fd(), path)
     }
     pub fn access(path: &ZStr, mode: i32) -> Maybe<()> {
         // GetFileAttributesW, then if
@@ -5199,24 +5185,6 @@ impl Default for NtCreateFileOptions {
     }
 }
 
-/// `normalizePathWindows` options.
-#[cfg(windows)]
-#[derive(Copy, Clone)]
-pub struct NormalizePathWindowsOpts {
-    /// `false` emits Win32-consumable paths for kernel32 APIs: plain (no
-    /// `\??\`) for absolute inputs, `\\?\GLOBALROOT\Device\…` for dotted or
-    /// multi-component relatives. Bare names still pass through verbatim.
-    pub add_nt_prefix: bool,
-}
-#[cfg(windows)]
-impl Default for NormalizePathWindowsOpts {
-    fn default() -> Self {
-        Self {
-            add_nt_prefix: true,
-        }
-    }
-}
-
 /// `..`-clamp boundary from the kernel's own two answers (full NT object name
 /// minus volume-relative name), plus whether the device is an allowlisted
 /// share-rooted redirector. `None` when the names don't compose (rename race).
@@ -5269,14 +5237,6 @@ fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
     Some((device_len + component_end(server_end + 1), true))
 }
 
-/// `normalizePathWindows` — convert a (possibly relative) path into an NT
-/// object name for `NtCreateFile` against `dir_fd`: absolute inputs become
-/// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names.
-#[cfg(windows)]
-pub fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_paths::OSPath> {
-    normalize_path_windows_opts(dir_fd, path, NormalizePathWindowsOpts::default())
-}
-
 /// Whether the `..` in `path` lead above where it starts. Nothing in it is a drive or a share.
 #[cfg(windows)]
 fn climbs_above_start(path: &[u16]) -> bool {
@@ -5290,16 +5250,9 @@ fn climbs_above_start(path: &[u16]) -> bool {
     names.try_fold(0, step).is_none()
 }
 
-/// Like [`normalize_path_windows`]; `opts.add_nt_prefix = false` makes the
-/// output Win32-consumable: absolute inputs lose `\??\`, dotted or
-/// multi-component relatives become `\\?\GLOBALROOT\Device\…`, and bare names
-/// pass through verbatim (Win32 resolves those against the cwd).
+/// The name of `path` for `NtCreateFile`. It is relative to `dir_fd` unless `path` is absolute or leads above `dir_fd`.
 #[cfg(windows)]
-pub fn normalize_path_windows_opts(
-    dir_fd: Fd,
-    path: &[u16],
-    opts: NormalizePathWindowsOpts,
-) -> Maybe<bun_paths::OSPath> {
+pub(crate) fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_paths::OSPath> {
     use bun_core::w;
     use bun_paths::{OSPath, PATH_MAX_WIDE, is_sep};
     let too_long = || Error::from_code(E::ENAMETOOLONG, Tag::open);
@@ -5321,7 +5274,7 @@ pub fn normalize_path_windows_opts(
             // `NtCreateFile` does not open a device path. The callers know it by this prefix.
             out.set(w!("\\\\.\\"));
             out.extend_from_slice(rest);
-        } else if opts.add_nt_prefix && bun_paths::is_fully_qualified(path) {
+        } else if bun_paths::is_fully_qualified(path) {
             out.set(path);
             out.make_nt_path();
         } else {
@@ -5350,18 +5303,23 @@ pub fn normalize_path_windows_opts(
         return Ok(out);
     }
 
-    let climbs_above_base = climbs_above_start(rel);
+    // `NtCreateFile` rejects `.` and `..`.
+    if !climbs_above_start(rel) {
+        out.push_inside(rel);
+        return Ok(out);
+    }
 
-    // Otherwise: resolve `dir_fd` to its NT device path, join, normalize.
-    // Win32 consumers (`add_nt_prefix = false`) get the `\\?\GLOBALROOT`
-    // spelling of the same object — no mount manager, valid for kernel32.
-    const GLOBALROOT: &[u16] = bun_core::w!("\\\\?\\GLOBALROOT");
-    let base_fd = if dir_fd.is_valid() {
-        dir_fd.native()
-    } else {
-        Fd::cwd().native()
-    };
     let mut base_buf = bun_paths::w_path_buffer_pool::get();
+    if !dir_fd.is_valid() || dir_fd == Fd::cwd() {
+        // As in Win32, `..` goes up in the name that the directory was entered by.
+        let len = windows::GetCurrentDirectoryW(&mut base_buf[..])
+            .map_err(|err| Error::from_win32(err, Tag::open))?;
+        out = OSPath::from_parts(&[&base_buf[..len], rel]);
+        out.make_nt_path();
+        return out.check_len().map_err(|_| too_long());
+    }
+
+    let base_fd = dir_fd.native();
     // `VolumeName::Nt` is answered from the handle itself (no mount-manager
     // IOCTL), so it works under AppContainer tokens and on volumes with no
     // DOS drive letter; the `\Device\…` result feeds `NtCreateFile` as-is.
@@ -5381,39 +5339,27 @@ pub fn normalize_path_windows_opts(
         Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
     };
 
-    // The volume boundary is only needed when `..` resolves above the dirfd:
-    // the base suffix is kernel-normalized (pure depth), so within-tree
-    // dotdots cannot reach any floor and any split yields identical output.
-    let mut share_rooted = false;
-    let mut prefix_len = if !climbs_above_base {
-        base.len()
-    } else {
-        // The generic normalizer's `..` clamp knows drive/UNC roots, not
-        // device roots: copy the device prefix (the NT object name minus the
-        // volume-relative name) verbatim and normalize only the remainder.
-        let mut rel_buf = bun_paths::w_path_buffer_pool::get();
-        let vol_rel = match windows::GetFinalPathNameByHandle(
-            base_fd,
-            bun_windows_sys::GetFinalPathNameByHandleFormat {
-                volume_name: bun_windows_sys::VolumeName::None,
-            },
-            &mut rel_buf.0[..],
-        ) {
-            Ok(p) => p,
-            Err(windows::GetFinalPathNameByHandleError::NameTooLong) => {
-                return Err(too_long());
-            }
-            Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
-        };
-        // A mis-placed boundary would resolve `..` to the wrong file; fail
-        // loud when the two names don't compose (e.g. a rename race).
-        match nt_clamp_prefix_len(base, vol_rel) {
-            Some((len, rooted)) => {
-                share_rooted = rooted;
-                len
-            }
-            None => return Err(Error::from_code(E::EBADFD, Tag::open)),
+    // The generic normalizer's `..` clamp knows drive/UNC roots, not
+    // device roots: copy the device prefix (the NT object name minus the
+    // volume-relative name) verbatim and normalize only the remainder.
+    let mut rel_buf = bun_paths::w_path_buffer_pool::get();
+    let vol_rel = match windows::GetFinalPathNameByHandle(
+        base_fd,
+        bun_windows_sys::GetFinalPathNameByHandleFormat {
+            volume_name: bun_windows_sys::VolumeName::None,
+        },
+        &mut rel_buf.0[..],
+    ) {
+        Ok(p) => p,
+        Err(windows::GetFinalPathNameByHandleError::NameTooLong) => {
+            return Err(too_long());
         }
+        Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
+    };
+    // A mis-placed boundary would resolve `..` to the wrong file; fail
+    // loud when the two names don't compose (e.g. a rename race).
+    let Some((mut prefix_len, share_rooted)) = nt_clamp_prefix_len(base, vol_rel) else {
+        return Err(Error::from_code(E::EBADFD, Tag::open));
     };
     // The `\Device\…` name of a volume-root handle ends in `\`; keep the
     // prefix separator-free (the join below adds exactly one).
@@ -5421,23 +5367,15 @@ pub fn normalize_path_windows_opts(
         prefix_len -= 1;
     }
     let (prefix, base_below_prefix) = base.split_at(prefix_len);
-    if !opts.add_nt_prefix {
-        out.set(GLOBALROOT);
-    }
     out.extend_from_slice(prefix);
     let prefix_end = out.len();
 
-    // `NtCreateFile` rejects `.` and `..`.
-    if climbs_above_base {
-        let below = OSPath::from_parts(&[w!("\\"), base_below_prefix, rel]);
-        // An unknown device may hold many mounts under its root, so `..` cannot be clamped there.
-        if !share_rooted && climbs_above_start(&below) {
-            return Err(Error::from_code(E::EINVAL, Tag::open));
-        }
-        out.push_inside(&below);
-    } else {
-        out.push_inside(rel);
+    let below = OSPath::from_parts(&[w!("\\"), base_below_prefix, rel]);
+    // An unknown device may hold many mounts under its root, so `..` cannot be clamped there.
+    if !share_rooted && climbs_above_start(&below) {
+        return Err(Error::from_code(E::EINVAL, Tag::open));
     }
+    out.push_inside(&below);
     // After a bare device name, a separator selects the root directory over the volume device.
     if out.len() == prefix_end && !base_below_prefix.is_empty() {
         out.extend_from_slice(w!("\\"));
@@ -8219,14 +8157,10 @@ mod normalize_path_windows_tests {
         String::from_utf16(norm.as_slice()).unwrap()
     }
 
-    fn normalize_opts(dir: Fd, path: &str, add_nt_prefix: bool) -> String {
-        let norm = normalize_path_windows_opts(
-            dir,
-            &wide(path),
-            NormalizePathWindowsOpts { add_nt_prefix },
-        )
-        .expect(path);
-        String::from_utf16(norm.as_slice()).unwrap()
+    /// The name of a directory below the root of its volume, by way of its parent.
+    fn nt_name(path: &std::path::Path) -> String {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        normalize(open_dir_handle(path).fd(), &format!("..\\{name}"))
     }
 
     fn normalize_err(dir: Fd, path: &str) -> Error {
@@ -8285,16 +8219,41 @@ mod normalize_path_windows_tests {
     }
 
     #[test]
-    fn relative_resolves_to_nt_device_name() {
+    fn below_the_handle_stays_relative() {
+        // Nothing is asked of the handle.
+        for dir in [Fd::INVALID, Fd::cwd(), Fd::from_system(4 as _)] {
+            for (path, expected) in [
+                ("a\\b", "a\\b"),
+                ("a/b/", "a\\b"),
+                ("a.b", "a.b"),
+                (".\\a", "a"),
+                ("a\\..\\b", "b"),
+                ("a/../b", "b"),
+                ("C:a.b", "a.b"),
+                ("??\\C:\\a", "??\\C:\\a"),
+                (":\\x", ":\\x"),
+                (":a.b", ":a.b"),
+                (".\\:\\x", ":\\x"),
+                ("a\\:\\x", "a\\:\\x"),
+                (".", ""),
+                ("sub\\..", ""),
+            ] {
+                assert_eq!(normalize(dir, path), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dotdot_above_the_cwd_is_text() {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
-        let tree = TempTree::new("nt_norm_rel");
-        let dir = open_dir_handle(&tree.0);
-        let got = normalize(dir.fd(), "a\\b");
-        assert!(got.starts_with("\\Device\\"), "{got}");
-        assert!(got.ends_with("\\a\\b"), "{got}");
-        assert!(!got.contains("\\??\\"), "{got}");
-        // `..`-free rel: exactly the base directory's NT name plus the rel.
-        assert_eq!(got, format!("{}\\a\\b", normalize(dir.fd(), ".")));
+        let cwd = std::env::current_dir().unwrap();
+        let parent = cwd.parent().unwrap_or(&cwd).join("x");
+        let root = cwd.ancestors().last().unwrap().join("x");
+        for dir in [Fd::INVALID, Fd::cwd()] {
+            let absolute = |path: &std::path::Path| normalize(dir, path.to_str().unwrap());
+            assert_eq!(normalize(dir, "..\\x"), absolute(&parent));
+            assert_eq!(normalize(dir, &("../".repeat(64) + "x")), absolute(&root));
+        }
     }
 
     #[test]
@@ -8302,24 +8261,11 @@ mod normalize_path_windows_tests {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_dotdot");
         std::fs::create_dir_all(tree.0.join("child")).unwrap();
-        let parent = open_dir_handle(&tree.0);
         let child = open_dir_handle(&tree.0.join("child"));
         let got = normalize(child.fd(), "..\\x");
-        let base = normalize(parent.fd(), ".");
+        assert!(got.starts_with("\\Device\\"), "{got}");
+        let base = nt_name(&tree.0);
         assert_eq!(got, format!("{base}\\x"));
-    }
-
-    #[test]
-    fn within_tree_dotdot_resolves_under_base() {
-        let _g = crate::file::tests::FD_TEST_LOCK.lock();
-        let tree = TempTree::new("nt_norm_within");
-        let dir = open_dir_handle(&tree.0);
-        let base = normalize(dir.fd(), ".");
-        // Non-climbing `..` needs no clamp boundary; it resolves in place.
-        assert_eq!(normalize(dir.fd(), "a\\..\\b"), format!("{base}\\b"));
-        // Collapsing to nothing lands exactly on the base directory (the
-        // join's lone separator is dropped).
-        assert_eq!(normalize(dir.fd(), "sub\\.."), base);
     }
 
     #[test]
@@ -8327,7 +8273,7 @@ mod normalize_path_windows_tests {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_clamp");
         let dir = open_dir_handle(&tree.0);
-        let base = normalize(dir.fd(), ".");
+        let base = nt_name(&tree.0);
         let depth = floor_depth(dir.fd());
         assert!(depth >= 1, "{base}");
         // Enough `..` to cross the volume-root floor: local volumes are not
@@ -8341,8 +8287,6 @@ mod normalize_path_windows_tests {
         // Same without a trailing component.
         let over_only = "..\\".repeat(depth + 1);
         assert_eq!(normalize_err(dir.fd(), &over_only).get_errno(), E::EINVAL);
-        // Within-tree `..` (never crosses the floor) still resolves.
-        assert_eq!(normalize(dir.fd(), "sub\\..\\ok"), format!("{base}\\ok"));
     }
 
     #[test]
@@ -8350,10 +8294,6 @@ mod normalize_path_windows_tests {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_fwd");
         let dir = open_dir_handle(&tree.0);
-        let base = normalize(dir.fd(), ".");
-        // `/` separates components exactly like `\` — lexically for the
-        // within-tree rel, and in the floor walk for the climbing one.
-        assert_eq!(normalize(dir.fd(), "a/../b"), format!("{base}\\b"));
         let over = format!("{}x", "../".repeat(floor_depth(dir.fd()) + 1));
         assert_eq!(
             normalize_err(dir.fd(), &over).get_errno(),
@@ -8367,13 +8307,12 @@ mod normalize_path_windows_tests {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_climb_name");
         std::fs::create_dir_all(tree.0.join("child")).unwrap();
-        let parent = open_dir_handle(&tree.0);
         let child = open_dir_handle(&tree.0.join("child"));
         // Net-climbing despite the leading name: the walk sees +1,−1,−1,+1
         // and stays above the floor while `..` resolves into the parent.
         assert_eq!(
             normalize(child.fd(), "a\\..\\..\\x"),
-            format!("{}\\x", normalize(parent.fd(), "."))
+            format!("{}\\x", nt_name(&tree.0))
         );
         // Same shape pushed one past the floor fails closed.
         let over = format!("a\\..\\{}x", "..\\".repeat(floor_depth(child.fd()) + 1));
@@ -8389,7 +8328,7 @@ mod normalize_path_windows_tests {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_floor");
         let dir = open_dir_handle(&tree.0);
-        let base = normalize(dir.fd(), ".");
+        let base = nt_name(&tree.0);
         // Exactly base-depth `..` lands ON the floor (allowed): the volume
         // root DIRECTORY — the device prefix plus its lone separator.
         let root = normalize(dir.fd(), &"..\\".repeat(floor_depth(dir.fd())));
@@ -8403,9 +8342,8 @@ mod normalize_path_windows_tests {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_bare_dotdot");
         std::fs::create_dir_all(tree.0.join("child")).unwrap();
-        let parent = open_dir_handle(&tree.0);
         let child = open_dir_handle(&tree.0.join("child"));
-        let base = normalize(parent.fd(), ".");
+        let base = nt_name(&tree.0);
         assert_eq!(normalize(child.fd(), ".."), base);
         assert_eq!(normalize(child.fd(), "..\\"), base);
         // From the volume root itself, `..` crosses the floor.
@@ -8418,11 +8356,10 @@ mod normalize_path_windows_tests {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_dotneutral");
         std::fs::create_dir_all(tree.0.join("child")).unwrap();
-        let parent = open_dir_handle(&tree.0);
         let child = open_dir_handle(&tree.0.join("child"));
         // `.` and empty components cost no depth in the floor walk.
         let got = normalize(child.fd(), ".\\..\\\\.\\x");
-        assert_eq!(got, format!("{}\\x", normalize(parent.fd(), ".")));
+        assert_eq!(got, format!("{}\\x", nt_name(&tree.0)));
     }
 
     #[test]
@@ -8431,14 +8368,10 @@ mod normalize_path_windows_tests {
         let tree = TempTree::new("nt_norm_colon");
         std::fs::create_dir_all(tree.0.join("child")).unwrap();
         let dir = open_dir_handle(&tree.0);
-        let base = normalize(dir.fd(), ".");
+        let base = nt_name(&tree.0);
         // Colon components survive normalization verbatim — running under
         // debug_assertions, these ARE the no-panic proof; the invalid stream
         // spelling is NtCreateFile's to reject at open time.
-        assert_eq!(normalize(dir.fd(), ":\\x"), format!("{base}\\:\\x"));
-        assert_eq!(normalize(dir.fd(), ":a.b"), format!("{base}\\:a.b"));
-        assert_eq!(normalize(dir.fd(), ".\\:\\x"), format!("{base}\\:\\x"));
-        assert_eq!(normalize(dir.fd(), "a\\:\\x"), format!("{base}\\a\\:\\x"));
         // `..` collapse promoting `:` toward the front of the output.
         let child = open_dir_handle(&tree.0.join("child"));
         assert_eq!(normalize(child.fd(), "..\\:\\x"), format!("{base}\\:\\x"));
@@ -8468,33 +8401,6 @@ mod normalize_path_windows_tests {
             normalize(child.fd(), "C:..\\x"),
             normalize(child.fd(), "..\\x")
         );
-    }
-
-    #[test]
-    fn dot_in_name_resolves_under_base() {
-        let _g = crate::file::tests::FD_TEST_LOCK.lock();
-        let tree = TempTree::new("nt_norm_dotname");
-        let dir = open_dir_handle(&tree.0);
-        // Dot without separator routes to fd resolution (not the bare
-        // passthrough) and needs no `..` clamp.
-        assert_eq!(
-            normalize(dir.fd(), "a.b"),
-            format!("{}\\a.b", normalize(dir.fd(), "."))
-        );
-    }
-
-    #[test]
-    fn dot_resolves_to_base_dir() {
-        let _g = crate::file::tests::FD_TEST_LOCK.lock();
-        let tree = TempTree::new("nt_norm_dot");
-        let dir = open_dir_handle(&tree.0);
-        let got = normalize(dir.fd(), ".");
-        assert!(got.starts_with("\\Device\\"), "{got}");
-        assert!(!got.ends_with('\\'), "{got}");
-        let name = tree.0.file_name().unwrap().to_str().unwrap();
-        // Exact, trailing-sep-free expectation built from the parent handle.
-        let parent = open_dir_handle(tree.0.parent().unwrap());
-        assert_eq!(got, format!("{}\\{name}", normalize(parent.fd(), ".")));
     }
 
     #[test]
@@ -8622,50 +8528,21 @@ mod normalize_path_windows_tests {
         split_at("\\Device\\Mupp\\x", "\\x", "\\Device\\Mupp", false);
     }
 
-    #[test]
-    fn win32_output_uses_globalroot() {
-        let _g = crate::file::tests::FD_TEST_LOCK.lock();
-        let tree = TempTree::new("nt_norm_gr");
-        let dir = open_dir_handle(&tree.0);
-        let got = normalize_opts(dir.fd(), "a\\b", false);
-        assert!(got.starts_with("\\\\?\\GLOBALROOT\\Device\\"), "{got}");
-        assert!(got.ends_with("\\a\\b"), "{got}");
-        // rel `.`: GLOBALROOT + base, no trailing separator.
-        assert_eq!(
-            normalize_opts(dir.fd(), ".", false),
-            format!("\\\\?\\GLOBALROOT{}", normalize(dir.fd(), "."))
-        );
-    }
-
-    #[test]
-    fn win32_globalroot_output_creates_directories() {
-        let _g = crate::file::tests::FD_TEST_LOCK.lock();
-        let tree = TempTree::new("nt_norm_gr_mkdir");
-        let dir = open_dir_handle(&tree.0);
-        let name = normalize_opts(dir.fd(), ".\\fresh", false);
-        let wname: Vec<u16> = wide(&name).into_iter().chain([0u16]).collect();
-        // SAFETY: `wname` is NUL-terminated.
-        let ok = unsafe { w::CreateDirectoryW(wname.as_ptr(), core::ptr::null_mut()) };
-        assert_ne!(ok, 0, "CreateDirectoryW({name})");
-        assert!(std::fs::metadata(tree.0.join("fresh")).unwrap().is_dir());
-    }
-
     // ── branch-review matrix ────────────────────────────────────────────
 
     #[test]
     fn volume_root_base_shapes() {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let root = open_dir_handle(std::path::Path::new("C:\\"));
-        let dot = normalize(root.fd(), ".");
+        let windows_dir = open_dir_handle(std::path::Path::new("C:\\Windows"));
+        let dot = normalize(windows_dir.fd(), "..");
         assert!(dot.starts_with("\\Device\\"), "{dot}");
         // The lone separator is load-bearing: `\Device\<vol>\` is the root
         // directory, `\Device\<vol>` the volume device.
         assert!(dot.ends_with('\\'), "{dot}");
         // Generic across device shapes (incl. nested `HarddiskDmVolumes\…`):
         // a child of the root carries exactly the root's prefix + its name.
-        let windows_dir = open_dir_handle(std::path::Path::new("C:\\Windows"));
-        assert_eq!(normalize(windows_dir.fd(), "."), format!("{dot}Windows"));
-        assert_eq!(normalize(root.fd(), ".\\x"), format!("{dot}x"));
+        assert_eq!(normalize(windows_dir.fd(), "..\\x"), format!("{dot}x"));
         // Any `..` from the volume root would cross the floor: fail closed.
         assert_eq!(normalize_err(root.fd(), "..\\x").get_errno(), E::EINVAL);
     }
@@ -8674,10 +8551,11 @@ mod normalize_path_windows_tests {
     fn buffer_boundary_exact_fit() {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_bound");
-        let dir = open_dir_handle(&tree.0);
-        let base_len = wide(&normalize(dir.fd(), ".")).len();
+        std::fs::create_dir_all(tree.0.join("child")).unwrap();
+        let dir = open_dir_handle(&tree.0.join("child"));
+        let base_len = wide(&nt_name(&tree.0)).len();
         let longest = bun_paths::PATH_MAX_WIDE - 1 - (base_len + 1);
-        let rel = |len: usize| format!("a\\{}", "b".repeat(len - 2));
+        let rel = |len: usize| format!("..\\{}", "b".repeat(len));
         assert!(normalize_path_windows(dir.fd(), &wide(&rel(longest))).is_ok());
         let err = normalize_err(dir.fd(), &rel(longest + 1));
         assert_eq!(err.get_errno(), E::ENAMETOOLONG);
@@ -8700,7 +8578,7 @@ mod normalize_path_windows_tests {
             )
             .expect("open NUL"),
         );
-        assert_eq!(normalize_err(nul.fd(), ".\\x").get_errno(), E::EBADFD);
+        assert_eq!(normalize_err(nul.fd(), "..\\x").get_errno(), E::EBADFD);
     }
 
     #[test]
@@ -8709,17 +8587,5 @@ mod normalize_path_windows_tests {
         // The bypass copies the ORIGINAL path (drive prefix included); only
         // the post-strip remainder decides the routing.
         assert_eq!(normalize(Fd::INVALID, "C:foo"), "C:foo");
-    }
-
-    #[test]
-    fn win32_globalroot_dotdot_composes() {
-        let _g = crate::file::tests::FD_TEST_LOCK.lock();
-        let tree = TempTree::new("nt_norm_gr_dotdot");
-        std::fs::create_dir_all(tree.0.join("child")).unwrap();
-        let child = open_dir_handle(&tree.0.join("child"));
-        assert_eq!(
-            normalize_opts(child.fd(), "..\\x", false),
-            format!("\\\\?\\GLOBALROOT{}", normalize(child.fd(), "..\\x"))
-        );
     }
 }

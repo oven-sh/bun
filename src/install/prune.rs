@@ -2188,22 +2188,8 @@ fn open_real_subdir(dir: &Dir, name: &[u8]) -> Option<Dir> {
         .ok()
 }
 
-#[cfg(not(windows))]
 fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
     match sys::lstatat(dir.fd(), &ZBox::from_bytes(name)) {
-        Ok(st) => sys::kind_from_mode(st.st_mode as sys::Mode),
-        Err(_) => EntryKind::Unknown,
-    }
-}
-
-// `sys::lstatat` fstats the opened reparse point, which reports junctions as directories.
-#[cfg(windows)]
-fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
-    let mut dir_buf = bun_paths::path_buffer_pool::get();
-    let Ok(dir_path) = dir.get_fd_path(&mut dir_buf) else {
-        return EntryKind::Unknown;
-    };
-    match sys::lstat(&bun_paths::Path::join(&[&*dir_path, name])) {
         Ok(st) => sys::kind_from_mode(st.st_mode as sys::Mode),
         Err(_) => EntryKind::Unknown,
     }
@@ -2626,8 +2612,7 @@ fn remove_link(dir: &Dir, name: &[u8]) -> sys::Maybe<()> {
 pub(crate) fn remove_planted_link(dir: &Dir, path: &ZStr) -> sys::Maybe<()> {
     #[cfg(not(windows))]
     let (stat, remove) = (sys::lstatat(dir, path), || sys::unlinkat(dir, path));
-    // `lstatat` reports a junction as a directory. On Windows, every caller passes a `path` that's
-    // relative to the cwd.
+    // On Windows, every caller passes a `path` that's relative to the cwd.
     #[cfg(windows)]
     let (stat, remove) = (sys::lstat(path), || {
         let _ = dir;

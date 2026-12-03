@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _, OwnedHandle};
 
 use bun_core::vec::BorrowedCursor;
 use bun_core::{PathBuffer, S, WStr, ZBox, ZStr};
-use bun_paths::{path_buffer_pool, w_path_buffer_pool};
+use bun_paths::{OSPath, path_buffer_pool, w_path_buffer_pool};
 use bun_windows_sys::externs as w;
 
 use super::nt::{self, NtPath};
@@ -101,6 +101,13 @@ fn resolve_nt_path(path: &ZStr) -> Result<NtPath, Win32Error> {
     let mut buf = w_path_buffer_pool::get();
     let len = wtf16::encode(path.as_bytes(), &mut buf[..])?.len();
     NtPath::new(buf, len)
+}
+
+/// Finds what [`crate::openat`] finds.
+fn resolve_nt_path_at(dir: Fd, path: &ZStr) -> Maybe<NtPath> {
+    let name = crate::normalize_path_windows(dir, &OSPath::from(path))
+        .map_err(|error| error.with_path(path.as_bytes()))?;
+    Ok(NtPath::At(crate::nt_root_directory(dir, &name), name))
 }
 
 fn resolve_nt_path_to_open(path: &ZStr) -> Result<NtPath, Win32Error> {
@@ -235,17 +242,26 @@ fn into_crt_fd(file: OwnedHandle) -> Result<Fd, Win32Error> {
     }
 }
 
+fn open_nt_path(nt_path: &NtPath, flags: i32, mode: Mode) -> Result<Fd, Win32Error> {
+    let params = open_flags::translate(flags, mode & !current_umask())
+        .ok_or(Win32Error::INVALID_PARAMETER)?;
+    let file = create_file(nt_path, &params)?;
+    if params.should_truncate && GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK {
+        set_size(file.as_raw_handle(), 0)?;
+    }
+    into_crt_fd(file)
+}
+
 /// Returns a CRT descriptor.
 pub fn open(path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
-    let result = resolve_nt_path_to_open(path).and_then(|nt_path| {
-        let params = open_flags::translate(flags, mode & !current_umask())
-            .ok_or(Win32Error::INVALID_PARAMETER)?;
-        let file = create_file(&nt_path, &params)?;
-        if params.should_truncate && GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK {
-            set_size(file.as_raw_handle(), 0)?;
-        }
-        into_crt_fd(file)
-    });
+    let result =
+        resolve_nt_path_to_open(path).and_then(|nt_path| open_nt_path(&nt_path, flags, mode));
+    map_path_error(result, Tag::open, path)
+}
+
+/// Finds the file like [`crate::openat`], and opens it like [`open`].
+pub fn open_crt_at(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
+    let result = open_nt_path(&resolve_nt_path_at(dir, path)?, flags, mode);
     map_path_error(result, Tag::open, path)
 }
 
@@ -596,9 +612,13 @@ fn stat_directory_entry(
     follow: FollowSymlinks,
     open_error: Win32Error,
 ) -> Result<Stat, Win32Error> {
+    let root = match *nt_path {
+        NtPath::At(root, _) => root,
+        _ => None,
+    };
     let (parent, file_name) =
         path_syntax::split_file_name(nt_path.full_name()).ok_or(open_error)?;
-    let directory = open_synchronous((None, parent), w::FILE_LIST_DIRECTORY, 0)?;
+    let directory = open_synchronous((root, parent), w::FILE_LIST_DIRECTORY, 0)?;
     let directory = directory.as_raw_handle();
     let entry: w::FILE_ID_FULL_DIR_INFORMATION =
         map_nt_error(nt::query_directory_entry(directory, file_name))?;
@@ -643,8 +663,11 @@ fn open_and_stat(nt_path: &NtPath, follow: FollowSymlinks) -> Result<Stat, Win32
 fn stat_path(path: &ZStr, follow: FollowSymlinks) -> Result<Stat, Win32Error> {
     let mut buf = w_path_buffer_pool::get();
     let len = path_syntax::len_without_trailing_sep(wtf16::encode(path.as_bytes(), &mut buf[..])?);
-    let nt_path = NtPath::new(buf, len)?;
-    match map_nt_error(nt::query_stat_basic_by_name(&nt_path)) {
+    stat_nt_path(&NtPath::new(buf, len)?, follow)
+}
+
+fn stat_nt_path(nt_path: &NtPath, follow: FollowSymlinks) -> Result<Stat, Win32Error> {
+    match map_nt_error(nt::query_stat_basic_by_name(nt_path)) {
         Ok(info) if info.FileAttributes & w::FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
             Ok(Stat::new(&info, None))
         }
@@ -654,7 +677,7 @@ fn stat_path(path: &ZStr, follow: FollowSymlinks) -> Result<Stat, Win32Error> {
             | Win32Error::NOT_READY
             | Win32Error::BAD_NET_NAME),
         ) => Err(error),
-        _ => open_and_stat(&nt_path, follow),
+        _ => open_and_stat(nt_path, follow),
     }
 }
 
@@ -664,6 +687,24 @@ pub fn stat(path: &ZStr) -> Maybe<Stat> {
 
 pub fn lstat(path: &ZStr) -> Maybe<Stat> {
     map_path_error(stat_path(path, FollowSymlinks::No), Tag::lstat, path)
+}
+
+pub(crate) fn fstatat(dir: Fd, path: &ZStr) -> Maybe<Stat> {
+    let result = stat_nt_path(&resolve_nt_path_at(dir, path)?, FollowSymlinks::Yes);
+    map_path_error(result, Tag::fstatat, path)
+}
+
+pub(crate) fn lstatat(dir: Fd, path: &ZStr) -> Maybe<Stat> {
+    let nt_path = resolve_nt_path_at(dir, path)?;
+    let result = match stat_nt_path(&nt_path, FollowSymlinks::No) {
+        // A reparse point that is no link and that nothing follows, like a socket.
+        Err(Win32Error::CANT_ACCESS_FILE) => {
+            open_synchronous(nt_path.root_and_name(), 0, w::FILE_OPEN_REPARSE_POINT)
+                .and_then(|file| stat_handle(file.as_raw_handle(), FollowSymlinks::Yes))
+        }
+        result => result,
+    };
+    map_path_error(result, Tag::fstatat, path)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -931,6 +972,20 @@ pub fn link(from: &ZStr, to: &ZStr) -> Maybe<()> {
     map_path_error(result, Tag::link, from).map_err(|error| error.with_dest(to.as_bytes()))
 }
 
+pub(crate) fn linkat(from_dir: Fd, from: &ZStr, to_dir: Fd, to: &ZStr) -> Maybe<()> {
+    let source = resolve_nt_path_at(from_dir, from)?;
+    let dest = resolve_nt_path_at(to_dir, to)?;
+    let options = w::FILE_NON_DIRECTORY_FILE | w::FILE_OPEN_REPARSE_POINT;
+    let access = w::FILE_WRITE_ATTRIBUTES;
+    let result = open_synchronous(source.root_and_name(), access, options).and_then(|file| {
+        map_nt_error(nt::create_hard_link(
+            file.as_raw_handle(),
+            dest.root_and_name(),
+        ))
+    });
+    map_path_error(result, Tag::link, from).map_err(|error| error.with_dest(to.as_bytes()))
+}
+
 fn create_symlink(target: &ZStr, link: &ZStr, flags: u32) -> Maybe<()> {
     let result = with_wide_path_pair(target, link, |target, link| {
         let flags = flags | w::SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
@@ -991,18 +1046,25 @@ fn nul_terminate(len: Option<usize>, buf: &mut [u8]) -> Result<usize, Win32Error
     }
 }
 
+fn readlink_nt_path(nt_path: &NtPath, buf: &mut [u8]) -> Result<usize, Win32Error> {
+    let link = open_synchronous(nt_path.root_and_name(), 0, w::FILE_OPEN_REPARSE_POINT)?;
+    with_link_target(link.as_raw_handle(), |target| {
+        nul_terminate(target.decode(buf), buf)
+    })
+    .map_err(|error| match error {
+        Win32Error::NOT_A_REPARSE_POINT => Win32Error::INVALID_PARAMETER,
+        error => error,
+    })
+}
+
 /// NUL-terminates the target in `buf`.
 pub(crate) fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
-    let result = resolve_nt_path(path).and_then(|nt_path| {
-        let link = open_synchronous(nt_path.root_and_name(), 0, w::FILE_OPEN_REPARSE_POINT)?;
-        with_link_target(link.as_raw_handle(), |target| {
-            nul_terminate(target.decode(buf), buf)
-        })
-        .map_err(|error| match error {
-            Win32Error::NOT_A_REPARSE_POINT => Win32Error::INVALID_PARAMETER,
-            error => error,
-        })
-    });
+    let result = resolve_nt_path(path).and_then(|nt_path| readlink_nt_path(&nt_path, buf));
+    map_path_error(result, Tag::readlink, path)
+}
+
+pub(crate) fn readlinkat(dir: Fd, path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
+    let result = readlink_nt_path(&resolve_nt_path_at(dir, path)?, buf);
     map_path_error(result, Tag::readlink, path)
 }
 

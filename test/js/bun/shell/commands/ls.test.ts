@@ -1,7 +1,7 @@
 import { $ } from "bun";
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { isLinux, isPosix, isRoot, isWindows, tempDir, tempDirWithFiles } from "harness";
-import { chmodSync } from "node:fs";
+import { chmodSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createTestBuilder } from "../util";
 const TestBuilder = createTestBuilder(import.meta.path);
@@ -285,6 +285,13 @@ describe.concurrent("bunshell ls", () => {
       seen[mode] = (await $`ls -l ${mode}`.cwd(String(dir)).text()).slice(0, 10);
     }
     expect(seen).toEqual(expected);
+  });
+
+  test("-l shows a link as a link", async () => {
+    using dir = tempDir("ls-link", { "target/.keep": "" });
+    symlinkSync(join(String(dir), "target"), join(String(dir), "link"), "junction");
+    const lines = (await $`ls -l`.cwd(String(dir)).text()).trim().split("\n");
+    expect(lines.map(line => line[0] + " " + line.split(" ").at(-1)).sort()).toEqual(["d target", "l link"]);
   });
 
   describe("errors", () => {

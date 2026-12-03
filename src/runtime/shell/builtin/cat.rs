@@ -68,7 +68,7 @@ impl Cat {
         let Some(path) = arg.and_then(|arg| ZStr::from_slice_until_nul(arg)) else {
             return Builtin::done(interp, cmd, 0);
         };
-        match shell_openat(Builtin::cwd(interp, cmd), path, bun_sys::O::RDONLY, 0) {
+        match shell_openat(&Builtin::cwd(interp, cmd), path, bun_sys::O::RDONLY, 0) {
             Ok(fd) => {
                 let file = bun_sys::File::from_fd(fd);
                 let reader = IOReader::init_exclusive(file, interp.event_loop);

@@ -308,6 +308,7 @@ impl FILE_INFORMATION_CLASS {
     pub const FileStandardInformation: Self = Self(5);
     pub const FileAccessInformation: Self = Self(8);
     pub const FileRenameInformation: Self = Self(10);
+    pub const FileLinkInformation: Self = Self(11);
     pub const FileDispositionInformation: Self = Self(13);
     pub const FilePositionInformation: Self = Self(14);
     pub const FileModeInformation: Self = Self(16);

@@ -324,18 +324,11 @@ fn is_embedded_folder(path: &[u8]) -> bool {
 }
 
 /// The same refusal as `rename()`'s for `mv` in the shell, whose operands are relative to its working directory.
-pub(crate) fn refuse_move(from: (FD, &[u8]), to: (FD, &[u8])) -> Option<sys::Error> {
+pub(crate) fn refuse_move(cwd: &[u8], from: &[u8], to: &[&[u8]]) -> Option<sys::Error> {
     compiled_program_graph()?;
-    let resolve = |(folder, name): (FD, &[u8])| {
-        if bun_paths::is_absolute(name) {
-            return Some(name.to_vec());
-        }
-        let mut buffer = bun_paths::path_buffer_pool::get();
-        let folder = sys::get_fd_path(folder, &mut buffer).ok()?;
-        Some([&*folder, b"/", name].concat())
-    };
-    let (old, new) = (resolve(from)?, resolve(to)?);
-    let error = |errno: E| sys::Error::from_code(errno, sys::Tag::rename).with_path(from.1);
+    let old = resolve_shell_operand(cwd, from);
+    let new = resolve_shell_operand(cwd, &Path::from_parts(to));
+    let error = |errno: E| sys::Error::from_code(errno, sys::Tag::rename).with_path(from);
     if holds_more_than_disk(&old) {
         return Some(error(E::EROFS));
     }
@@ -2233,22 +2226,8 @@ mod _async_tasks {
                 .map_err(|err| err.with_path(&path_to_show(src)))?;
             let fd = dir.fd();
 
-            #[cfg(windows)]
-            let normdest: &OSPathSliceZ = &sys::normalize_path_windows_opts(
-                FD::INVALID,
-                dest.as_slice(),
-                // No NT prefix — `normdest` feeds
-                // `mkdirRecursiveOSPath` / `CopyFileW` which expect Win32 paths,
-                // not `\??\` NT object paths.
-                sys::NormalizePathWindowsOpts {
-                    add_nt_prefix: false,
-                },
-            )?;
-            #[cfg(not(windows))]
-            let normdest: &OSPathSliceZ = dest;
-
-            nodefs.mkdir_recursive_os_path(normdest, args::Mkdir::DEFAULT_MODE, false)?;
-            this_ref.on_copy(src, normdest);
+            nodefs.mkdir_recursive_os_path(dest, args::Mkdir::DEFAULT_MODE, false)?;
+            this_ref.on_copy(src, dest);
 
             let mut iterator = DirIterator::iterate(fd);
             loop {

@@ -9,7 +9,8 @@ use bun_sys::{E, O, S, dir_iterator};
 use crate::shell::builtin::{BadFlag, Builtin, Kind};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
-    Interpreter, NodeId, PoolTask, ShellTask, ShellWork, shell_lstatat, shell_openat, shell_statat,
+    Interpreter, NodeId, PoolTask, ShellCwd, ShellTask, ShellWork, shell_lstatat, shell_openat,
+    shell_statat,
 };
 use crate::shell::yield_::Yield;
 
@@ -24,7 +25,7 @@ pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
     let cwd = Builtin::cwd(interp, cmd);
     let schedule = |path: &[u8]| {
         let path = ZBox::from_bytes(path);
-        let task = ShellLsTask::new(cmd, opts, paths.len() > 1, running, cwd, path);
+        let task = ShellLsTask::new(cmd, opts, paths.len() > 1, running, cwd.clone(), path);
         PoolTask::schedule_no_ref(interp, task);
     };
     if paths.is_empty() {
@@ -44,7 +45,7 @@ pub(crate) struct ShellLsTask {
     pub print_directory: bool,
     /// [`Builtin::running`]
     pub running: BackRef<AtomicUsize>,
-    pub cwd: bun_sys::Fd,
+    pub cwd: ShellCwd,
     pub path: ZBox,
     pub output: Vec<u8>,
     pub err: Option<bun_sys::Error>,
@@ -59,7 +60,7 @@ impl ShellLsTask {
         opts: Opts,
         print_directory: bool,
         running: BackRef<AtomicUsize>,
-        cwd: bun_sys::Fd,
+        cwd: ShellCwd,
         path: ZBox,
     ) -> Self {
         Self {
@@ -79,7 +80,14 @@ impl ShellLsTask {
     /// discovered subdirectory.
     fn enqueue(&self, task: &ShellTask, name: &[u8]) {
         let path = self.join(name);
-        let subtask = Self::new(self.cmd, self.opts, true, self.running, self.cwd, path);
+        let subtask = Self::new(
+            self.cmd,
+            self.opts,
+            true,
+            self.running,
+            self.cwd.clone(),
+            path,
+        );
         self.running.fetch_add(1, Ordering::Relaxed);
         PoolTask::schedule_child(task, subtask);
     }
@@ -97,7 +105,7 @@ impl ShellLsTask {
             this.now_secs = bun_core::time::timestamp().max(0) as u64;
         }
 
-        let dir = match shell_openat(this.cwd, this.path.as_zstr(), O::RDONLY | O::DIRECTORY, 0) {
+        let dir = match shell_openat(&this.cwd, this.path.as_zstr(), O::RDONLY | O::DIRECTORY, 0) {
             Err(open_err) => {
                 this.list_non_directory_operand(&open_err);
                 return;
@@ -145,7 +153,7 @@ impl ShellLsTask {
 
     /// coreutils operand rule: `stat`, and on ENOENT or ELOOP `lstat` so a symlink is itself.
     fn list_non_directory_operand(&mut self, open_err: &bun_sys::Error) {
-        match shell_statat(self.cwd, self.path.as_zstr()) {
+        match shell_statat(&self.cwd, self.path.as_zstr()) {
             // A directory that would not open: report the open error.
             Ok(stat) if S::ISDIR(stat.st_mode as _) => {
                 self.err = Some(self.error_with_path(open_err));
@@ -158,7 +166,7 @@ impl ShellLsTask {
                 return;
             }
         }
-        match shell_lstatat(self.cwd, self.path.as_zstr()) {
+        match shell_lstatat(&self.cwd, self.path.as_zstr()) {
             Ok(stat) => {
                 // An operand is never subject to the -a/-A filter.
                 let name = self.path.to_zbox();

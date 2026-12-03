@@ -113,7 +113,7 @@ pub(crate) fn parent(nt_name: &[u16]) -> Option<&[u16]> {
 
 /// The [`parent`], and a file name that matches only itself as a directory query pattern.
 pub(crate) fn split_file_name(nt_name: &[u16]) -> Option<(&[u16], &[u16])> {
-    let (directory, file_name) = nt_name.split_at(parent(nt_name)?.len());
+    let (directory, file_name) = nt_name.split_at(parent(nt_name).map_or(0, <[u16]>::len));
     let is_literal = file_name.iter().all(|unit| !w!("*?<>\":").contains(unit));
     (!file_name.is_empty() && is_literal).then_some((directory, file_name))
 }
@@ -224,8 +224,10 @@ mod tests {
     fn splits_parent_and_file_name() {
         let name = to_wide("\\??\\C:\\a");
         assert_eq!(split_file_name(&name), Some(name.split_at(7)));
+        let name = to_wide("a");
+        assert_eq!(split_file_name(&name), Some(name.split_at(0)));
         for name in [
-            "a",
+            "",
             "\\??\\C:",
             "\\??\\C:\\",
             "\\??\\C:\\a*",

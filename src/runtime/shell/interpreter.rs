@@ -511,6 +511,8 @@ impl Interpreter {
                 cmd_local_env: EnvMap::init(),
                 export_env,
                 __prev_cwd: cwd_arr.clone(),
+                #[cfg(windows)]
+                opened_cwd: cwd_z.as_bytes().into(),
                 __cwd: cwd_arr,
                 cwd_fd,
             }),
@@ -1527,6 +1529,17 @@ pub(crate) struct ShellExecEnv {
     pub(crate) __prev_cwd: Vec<u8>,
     pub(crate) __cwd: Vec<u8>,
     pub(crate) cwd_fd: OwnedFd,
+    /// `__cwd` has no drive after `cd /`.
+    #[cfg(windows)]
+    opened_cwd: std::sync::Arc<[u8]>,
+}
+
+/// The working directory of a [`ShellExecEnv`], which closes `fd`.
+#[derive(Clone)]
+pub(crate) struct ShellCwd {
+    pub(crate) fd: Fd,
+    #[cfg(windows)]
+    path: std::sync::Arc<[u8]>,
 }
 
 pub(crate) enum Bufio {
@@ -1571,6 +1584,8 @@ impl ShellExecEnv {
             __prev_cwd: Vec::new(),
             __cwd: Vec::new(),
             cwd_fd: OwnedFd(Fd::INVALID),
+            #[cfg(windows)]
+            opened_cwd: Default::default(),
         }
     }
 
@@ -1592,6 +1607,14 @@ impl ShellExecEnv {
             return b"";
         }
         &self.__cwd[..self.__cwd.len().saturating_sub(1)]
+    }
+
+    pub(crate) fn cwd_dir(&self) -> ShellCwd {
+        ShellCwd {
+            fd: self.cwd_fd.fd(),
+            #[cfg(windows)]
+            path: std::sync::Arc::clone(&self.opened_cwd),
+        }
     }
 
     #[inline]
@@ -1699,6 +1722,8 @@ impl ShellExecEnv {
             __prev_cwd: self.__prev_cwd.clone(),
             __cwd: self.__cwd.clone(),
             cwd_fd,
+            #[cfg(windows)]
+            opened_cwd: std::sync::Arc::clone(&self.opened_cwd),
         }))
     }
 
@@ -1747,12 +1772,16 @@ impl ShellExecEnv {
         }
         let new_cwd_z: &bun_core::ZStr = &new_cwd;
 
-        self.cwd_fd = OwnedFd(shell_openat(
-            self.cwd_fd.fd(),
-            new_cwd_z,
-            bun_sys::O::DIRECTORY | bun_sys::O::RDONLY,
-            0,
-        )?);
+        let cwd = &self.cwd_dir();
+        let flags = bun_sys::O::DIRECTORY | bun_sys::O::RDONLY;
+        let cwd_fd = OwnedFd(shell_openat(cwd, new_cwd_z, flags, 0)?);
+        #[cfg(windows)]
+        {
+            let mut buf = bun_paths::Path::new();
+            let opened = shell_get_path(cwd, new_cwd_z, &mut buf, bun_sys::Tag::chdir)?;
+            self.opened_cwd = opened.as_bytes().into();
+        }
+        self.cwd_fd = cwd_fd;
 
         self.__prev_cwd.clear();
         self.__prev_cwd.extend_from_slice(&self.__cwd[..]);
@@ -1951,13 +1980,13 @@ pub(crate) fn shell_resolve_operand(
 }
 
 /// Windows-only: rewrite shell paths so POSIX-absolute `/foo` resolves onto
-/// `dirfd`'s drive root, `/dev/null` maps to `NUL`, and relative paths are
-/// joined against `dirfd`'s real path. Returns a NUL-terminated slice that
+/// `cwd`'s drive root, `/dev/null` maps to `NUL`, and relative paths are
+/// joined against `cwd`. Returns a NUL-terminated slice that
 /// either borrows `buf` or is `to` itself. Fails with `ENAMETOOLONG` (tagged
 /// with `syscall` and `to`) if the rewritten path is too long.
 #[cfg(windows)]
 fn shell_get_path<'a>(
-    dirfd: Fd,
+    cwd: &ShellCwd,
     to: &'a bun_core::ZStr,
     buf: &'a mut bun_paths::Path,
     syscall: bun_sys::Tag,
@@ -1968,13 +1997,11 @@ fn shell_get_path<'a>(
     if bun_paths::is_fully_qualified(to) && !to.starts_with(b"/") {
         return Ok(to);
     }
-    let mut dir_buf = bun_paths::path_buffer_pool::get();
-    let dirpath = |buf| bun_sys::get_fd_path(dirfd, buf).map_err(|e| e.with_fd(dirfd));
     let base: &[u8] = match to.first() {
         // On the current drive, as for `cp`, `mkdir` and `touch`.
         Some(b'\\') => b"",
-        Some(b'/') => bun_paths::volume(dirpath(&mut dir_buf)?),
-        _ => dirpath(&mut dir_buf)?,
+        Some(b'/') => bun_paths::volume(&cwd.path),
+        _ => &cwd.path,
     };
     let mut path = bun_paths::Path::join(&[base, to.as_bytes()]);
     path.add_current_drive();
@@ -1984,58 +2011,88 @@ fn shell_get_path<'a>(
     Ok(buf)
 }
 
+/// Goes by the handle of `cwd`, unless `to` has a root or Win32 reads something else into the name.
+#[cfg(windows)]
+fn with_shell_path<T>(
+    cwd: &ShellCwd,
+    to: &bun_core::ZStr,
+    syscall: bun_sys::Tag,
+    by_handle: impl FnOnce(Fd, &bun_core::ZStr) -> bun_sys::Result<T>,
+    by_path: impl FnOnce(&bun_core::ZStr) -> bun_sys::Result<T>,
+) -> bun_sys::Result<T> {
+    let is_trimmed =
+        |name: &[u8]| matches!(name, [.., b'.' | b' ']) && !matches!(name, b"." | b"..");
+    if bun_paths::root(to).is_empty()
+        && !(syscall == bun_sys::Tag::open && bun_paths::has_trailing_sep(to))
+        && !bun_paths::components(to).any(is_trimmed)
+        && let relative = bun_paths::Path::join(&[bun_paths::without_trailing_sep(to)])
+        && let name = relative.substring(relative.len() - relative.basename().len())
+        && !bun_sys::windows::is_device_path(name)
+    {
+        match by_handle(cwd.fd, &relative) {
+            // `..` leads above the root, where a path stops.
+            Err(e) if e.get_errno() == bun_sys::E::EINVAL && bun_paths::climbs_out(&relative) => {}
+            result => return result.map_err(|e| e.with_path(to.as_bytes())),
+        }
+    }
+    let mut buf = bun_paths::Path::new();
+    by_path(shell_get_path(cwd, to, &mut buf, syscall)?).map_err(|e| e.with_path(to.as_bytes()))
+}
+
 /// On Windows `//a/b` is below the root of the drive for `shell_get_path`, and a share for the system.
 pub(crate) fn names_two_files(path: &[u8]) -> bool {
     cfg!(windows) && path.starts_with(b"/") && bun_paths::is_fully_qualified(path)
 }
 
-/// Windows: rewrite the path via `shell_get_path` then `bun_sys::stat`, tagging
-/// the error with the *original* `path_` (not the rewritten one). POSIX: plain
-/// `bun_sys::fstatat(dir, path_)`.
 // consumed by states/CondExpr (`[[ -e/-f/-d ... ]]`) and the `ls` builtin
-pub(crate) fn shell_statat(dir: Fd, path_: &bun_core::ZStr) -> bun_sys::Result<bun_sys::Stat> {
+pub(crate) fn shell_statat(
+    cwd: &ShellCwd,
+    path_: &bun_core::ZStr,
+) -> bun_sys::Result<bun_sys::Stat> {
     #[cfg(windows)]
     {
-        let mut buf = bun_paths::Path::new();
-        let p = shell_get_path(dir, path_, &mut buf, bun_sys::Tag::fstatat)?;
-        return bun_sys::stat(p).map_err(|e| e.with_path(path_.as_bytes()));
+        use bun_sys::{Tag, fstatat, stat};
+        with_shell_path(cwd, path_, Tag::fstatat, fstatat, stat)
     }
     #[cfg(not(windows))]
     {
-        bun_sys::fstatat(dir, path_)
+        bun_sys::fstatat(cwd.fd, path_)
     }
 }
 
 /// `shell_statat` without following a final symlink.
-pub(crate) fn shell_lstatat(dir: Fd, path_: &bun_core::ZStr) -> bun_sys::Result<bun_sys::Stat> {
+pub(crate) fn shell_lstatat(
+    cwd: &ShellCwd,
+    path_: &bun_core::ZStr,
+) -> bun_sys::Result<bun_sys::Stat> {
     #[cfg(windows)]
     {
-        let mut buf = bun_paths::Path::new();
-        let p = shell_get_path(dir, path_, &mut buf, bun_sys::Tag::fstatat)?;
-        return bun_sys::lstat(p).map_err(|e| e.with_path(path_.as_bytes()));
+        use bun_sys::{Tag, lstat, lstatat};
+        with_shell_path(cwd, path_, Tag::fstatat, lstatat, lstat)
     }
     #[cfg(not(windows))]
     {
-        bun_sys::lstatat(dir, path_)
+        bun_sys::lstatat(cwd.fd, path_)
     }
 }
 
 /// POSIX: `bun_sys::openat` with the error tagged `.with_path(path)`.
 /// Windows: for `O_DIRECTORY` opens, rewrite POSIX-absolute paths via
-/// `shell_get_path` and use `openDirAtWindowsA(.iterable=true)`; for file
-/// opens, resolve via `shell_get_path` then `bun_sys::open`.
+/// `shell_get_path` and use `openDirAtWindowsA(.iterable=true)`; a file is
+/// opened like `bun_sys::open` does.
 pub(crate) fn shell_openat(
-    dir: Fd,
+    cwd: &ShellCwd,
     path: &bun_core::ZStr,
     flags: i32,
     perm: bun_sys::Mode,
 ) -> bun_sys::Result<Fd> {
+    let dir = cwd.fd;
     #[cfg(windows)]
     {
         if flags & bun_sys::O::DIRECTORY != 0 {
             if bun_paths::has_leading_sep(path.as_bytes()) {
                 let mut buf = bun_paths::Path::new();
-                let p = shell_get_path(dir, path, &mut buf, bun_sys::Tag::open)?;
+                let p = shell_get_path(cwd, path, &mut buf, bun_sys::Tag::open)?;
                 return bun_sys::open_dir_at_windows_a(
                     dir,
                     p.as_bytes(),
@@ -2058,9 +2115,13 @@ pub(crate) fn shell_openat(
             )
             .map_err(|e| e.with_path(path.as_bytes()));
         }
-        let mut buf = bun_paths::Path::new();
-        let p = shell_get_path(dir, path, &mut buf, bun_sys::Tag::open)?;
-        return bun_sys::open(p, flags, perm);
+        with_shell_path(
+            cwd,
+            path,
+            bun_sys::Tag::open,
+            |dir, path| bun_sys::windows::open_crt_at(dir, path, flags, perm),
+            |path| bun_sys::open(path, flags, perm),
+        )
     }
     #[cfg(not(windows))]
     {

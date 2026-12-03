@@ -752,10 +752,10 @@ impl Cmd {
                 let path = &bun_core::ZBox::from_bytes(&raw[..raw.len() - 1]);
                 log!("Expanded Redirect: {}\n", bstr::BStr::new(path.as_bytes()));
                 let shell = &*interp.as_cmd(this).shell;
-                let cwd_fd = shell.cwd_fd.fd();
+                let cwd = &shell.cwd_dir();
                 let refused = refuse_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
                 let opened = refused.and_then(|()| {
-                    crate::shell::interpreter::shell_openat(cwd_fd, path, flags.to_flags(), 0o666)
+                    crate::shell::interpreter::shell_openat(cwd, path, flags.to_flags(), 0o666)
                 });
                 let opened = opened.inspect(|_| {
                     note_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());

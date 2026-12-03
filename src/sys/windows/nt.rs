@@ -1,13 +1,14 @@
 //! Safe wrappers for the ntdll file APIs.
 
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr;
 use std::sync::LazyLock;
 
 use bun_core::ffi::{Zeroable, zeroed};
 use bun_core::{WStr, wstr};
-use bun_paths::WPathBuffer;
 use bun_paths::path_buffer_pool::PoolGuard;
+use bun_paths::{OSPath, WPathBuffer};
 use bun_windows_sys::externs::{self as w, FILE_INFORMATION_CLASS, FS_INFORMATION_CLASS};
 
 use super::{
@@ -74,6 +75,8 @@ pub(super) fn with_file_object_attributes(
 pub(super) enum NtPath {
     Verbatim(PoolGuard<WPathBuffer>, usize),
     Resolved(w::UNICODE_STRING, w::RTL_RELATIVE_NAME_U),
+    /// `RootDirectory` and `ObjectName`.
+    At(Option<HANDLE>, OSPath),
 }
 
 /// SAFETY: `string.Buffer` is readable for `string.Length` bytes as long as `string` is borrowed.
@@ -109,8 +112,10 @@ impl NtPath {
         }
     }
 
+    /// For [`Self::At`], relative to its root.
     pub(super) fn full_name(&self) -> &[u16] {
         match self {
+            Self::At(_, name) => name,
             Self::Verbatim(buf, len) => &buf[..*len],
             // SAFETY: `self` owns the buffer.
             Self::Resolved(full_name, _) => unsafe { as_wide_slice(full_name) },
@@ -125,6 +130,7 @@ impl NtPath {
                 let name = unsafe { as_wide_slice(&relative.RelativeName) };
                 (Some(relative.ContainingDirectory), name)
             }
+            Self::At(root, name) => (*root, name),
             _ => (None, self.full_name()),
         }
     }
@@ -299,6 +305,31 @@ pub(super) fn set_file_info<T: NtInformation<FILE_INFORMATION_CLASS>>(
     let len = size_of::<T>() as u32;
     // SAFETY: `info` is readable for `len` bytes, and the call returns after the request completes.
     check_status(unsafe { ntdll::NtSetInformationFile(file, &raw mut io, info, len, T::CLASS) })
+}
+
+pub(super) fn create_hard_link(
+    file: HANDLE,
+    (root, name): (Option<HANDLE>, &[u16]),
+) -> Result<(), NTSTATUS> {
+    // `FILE_LINK_INFORMATION` has the same layout.
+    type LinkInfo = w::FILE_RENAME_INFORMATION_EX<{ bun_paths::PATH_MAX_WIDE }>;
+    let mut info = LinkInfo {
+        Flags: 0,
+        RootDirectory: root.unwrap_or(ptr::null_mut()),
+        FileNameLength: size_of_val(name) as u32,
+        FileName: const { [MaybeUninit::uninit(); _] },
+    };
+    (info.FileName.get_mut(..name.len()))
+        .ok_or(NTSTATUS::NAME_TOO_LONG)?
+        .write_copy_of_slice(name);
+    let len = size_of::<w::FILE_RENAME_INFORMATION_EX>() + size_of_val(name);
+    let len = len.min(size_of::<LinkInfo>()) as u32;
+    let mut io: IO_STATUS_BLOCK = zeroed();
+    let class = FILE_INFORMATION_CLASS::FileLinkInformation;
+    // SAFETY: `info` spans `len` bytes, and the call returns after the request completes.
+    check_status(unsafe {
+        ntdll::NtSetInformationFile(file, &raw mut io, (&raw mut info).cast(), len, class)
+    })
 }
 
 /// Returns the status and the number of bytes written to `output`.

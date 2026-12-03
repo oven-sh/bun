@@ -326,3 +326,58 @@ test.concurrent.skipIf(!isWindows)("cd with a relative operand stays on the driv
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: `/${fromRoot}\nread\n`, stderr: "", exitCode: 0 });
 });
+
+test.concurrent.skipIf(!isWindows)("an operand that starts with a slash is on the drive of the shell", async () => {
+  using dir = tempDir("shell-slash-drive", { "cfg/a.txt": "read\n", "w/.keep": "" });
+  using drive = substDrive(String(dir));
+  const { stdout, stderr, exitCode } = await $`cat /cfg/a.txt && cd / && ls cfg`
+    .cwd(join(drive.root, "w"))
+    .nothrow()
+    .quiet();
+  expect({ stdout: stdout.toString(), stderr: stderr.toString(), exitCode }).toEqual({
+    stdout: "read\na.txt\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("an operand goes up from where the working directory really is", async () => {
+  using dir = tempDir("shell-up-from-link", {
+    "real/cwd/.keep": "",
+    "real/a.txt": "real\n",
+    "real/d/.keep": "",
+    "typed/a.txt": "typed\n",
+  });
+  const cwd = join(String(dir), "typed", "cwd");
+  fs.symlinkSync(join(String(dir), "real", "cwd"), cwd, "junction");
+  const { stdout, stderr, exitCode } =
+    await $`cat ../a.txt && echo > ../b.txt && ls .. && [[ -d ../d/ ]] && cat ../missing.txt`
+      .cwd(cwd)
+      .nothrow()
+      .quiet();
+  expect({ stdout: stdout.toString().split("\n").sort(), stderr: stderr.toString(), exitCode }).toEqual({
+    stdout: ["", "a.txt", "b.txt", "cwd", "d", "real"],
+    stderr: expect.stringContaining("cat: ../missing.txt: No such file or directory\n"),
+    exitCode: 1,
+  });
+});
+
+test.concurrent("the working directory is still found after it was renamed", async () => {
+  using dir = tempDir("shell-cwd-renamed", { "old/a.txt": "a\n" });
+  const [from, to] = [join(String(dir), "old"), join(String(dir), "new")];
+  const text = await $`cd old && mv ${from} ${to} && [[ -f a.txt ]] && echo b >> a.txt`.cwd(String(dir)).text();
+  expect(text + fs.readFileSync(join(to, "a.txt"), "utf8")).toBe("a\nb\n");
+});
+
+test.concurrent.skipIf(!isWindows)("an operand is read like Win32 reads it", async () => {
+  using dir = tempDir("shell-win32-names", { "cwd/.keep": "" });
+  const cwd = join(String(dir), "cwd");
+  await $`echo > nul && echo > ../nul && echo > dot. && echo > 'space ' && mkdir d && echo > d./f && echo > d/nul`.cwd(
+    cwd,
+  );
+  const { exitCode } = await $`echo > slash/`.cwd(cwd).nothrow().quiet();
+  expect(fs.readdirSync(String(dir), { recursive: true }).sort()).toEqual(
+    ["", ".keep", "d", "d/f", "dot", "space"].map(name => join("cwd", name)),
+  );
+  expect(exitCode).toBe(1);
+});

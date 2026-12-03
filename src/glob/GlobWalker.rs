@@ -47,12 +47,6 @@ fn name_too_long(path: &[u8]) -> SysError {
     SysError::from_code(E::ENAMETOOLONG, Syscall::Tag::open).with_path(path)
 }
 
-#[cfg(windows)]
-pub(crate) fn statat_windows(fd: Syscall::Fd, path: &ZStr) -> Maybe<Stat> {
-    let dir = Syscall::get_fd_path_owned(fd)?;
-    Syscall::stat(&bun_paths::Path::join(&[&dir, path]))
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Accessor trait
 // ─────────────────────────────────────────────────────────────────────────────
@@ -144,21 +138,11 @@ impl Accessor for SyscallAccessor {
     }
 
     fn statat(handle: &Dir, path: &ZStr) -> Maybe<Stat> {
-        #[cfg(windows)]
-        {
-            return statat_windows(handle.fd(), path);
-        }
-        #[cfg(not(windows))]
         Syscall::fstatat(handle.fd(), path)
     }
 
     /// Like statat but does not follow symlinks.
     fn lstatat(handle: &Dir, path: &ZStr) -> Maybe<Stat> {
-        #[cfg(windows)]
-        {
-            return statat_windows(handle.fd(), path);
-        }
-        #[cfg(not(windows))]
         Syscall::lstatat(handle.fd(), path)
     }
 

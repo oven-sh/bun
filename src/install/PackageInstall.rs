@@ -645,22 +645,14 @@ fn lay_link(
     let name = &bun_core::ZBox::from_bytes(&rel[dir_len..]);
     let _ = dest.delete_tree(name.as_bytes());
     match FolderLink::of(root, rel, dir_len, src) {
+        #[cfg(windows)]
+        FolderLink::Link(_) => unreachable!("Windows keeps no link"),
+        #[cfg(not(windows))]
         FolderLink::Link(text) => sys::symlinkat(&bun_core::ZBox::from_bytes(&text), dest, name)
             .map_err(|_| "failed to create link"),
         FolderLink::File(real, target) => {
-            #[cfg(not(windows))]
-            {
-                if sys::linkat(Fd::cwd(), &real, dest, name).is_ok() {
-                    return Ok(());
-                }
-            }
-            #[cfg(windows)]
-            {
-                if let Ok(dir) = sys::get_fd_path_owned(dest.fd())
-                    && sys::link(&real, &path::Path::from_parts(&[&dir, name])).is_ok()
-                {
-                    return Ok(());
-                }
+            if sys::linkat(Fd::cwd(), &real, dest, name).is_ok() {
+                return Ok(());
             }
             sys::File::open(&real, sys::O::RDONLY | sys::O::CLOEXEC, 0)
                 .and_then(|from| {

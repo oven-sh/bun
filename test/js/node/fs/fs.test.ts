@@ -9765,3 +9765,26 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
     );
   });
 });
+
+it.skipIf(!isWindows)(".. goes up in the name that the working directory was entered by", async () => {
+  using dir = tempDir("fs-up-from-junction", { "real/cwd/.keep": "", "real/up/real": "", "typed/up/typed": "" });
+  const cwd = join(String(dir), "typed", "cwd");
+  symlinkSync(join(String(dir), "real", "cwd"), cwd, "junction");
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `fs.writeFileSync("../up/written", "");
+       fs.cpSync("../up", "copy", { recursive: true });
+       console.log(JSON.stringify([fs.readdirSync("../up"), await fs.promises.readdir("../up"), fs.readdirSync("copy")]));`,
+    ],
+    cwd,
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual(Array(3).fill(["typed", "written"]));
+  expect(exitCode).toBe(0);
+});

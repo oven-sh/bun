@@ -4,7 +4,9 @@ use crate::node::fs::stat_embedded_shell_operand;
 use crate::shell::ExitCode;
 use crate::shell::ast;
 use crate::shell::dispatch_tasks::ShellCondExprStatTask;
-use crate::shell::interpreter::{Interpreter, Node, NodeId, PoolTask, ShellTask, ShellWork};
+use crate::shell::interpreter::{
+    Interpreter, Node, NodeId, PoolTask, ShellCwd, ShellTask, ShellWork,
+};
 use crate::shell::io::IO;
 use crate::shell::states::base::{Base, Env};
 use crate::shell::states::expansion::Expansion;
@@ -98,16 +100,15 @@ impl CondExpr {
                 // Post a
                 // `ShellCondExprStatTask` to the thread pool; the result comes
                 // back on the main thread via `on_stat_task_done`.
-                let (cwd_fd, mut path) = {
+                let (cwd, mut path) = {
                     let me = interp.as_condexpr(this);
-                    let cwd_fd = me.shell.cwd_fd.fd();
-                    (cwd_fd, me.args[0].clone())
+                    (me.shell.cwd_dir(), me.args[0].clone())
                 };
                 if path.last() != Some(&0) {
                     path.push(0);
                 }
                 interp.as_condexpr_mut(this).state = CondExprState::WaitingStat;
-                Self::do_stat(interp, this, cwd_fd, path)
+                Self::do_stat(interp, this, cwd, path)
             }
             Op::DashZ => {
                 let exit = {
@@ -260,14 +261,14 @@ impl CondExpr {
     }
 
     /// `path` is NUL-terminated by the caller.
-    fn do_stat(interp: &Interpreter, this: NodeId, cwd_fd: bun_sys::Fd, path: Vec<u8>) -> Yield {
+    fn do_stat(interp: &Interpreter, this: NodeId, cwd: ShellCwd, path: Vec<u8>) -> Yield {
         debug_assert!(path.last() == Some(&0));
         let task = ShellCondExprStatTask {
             cond: this,
             // Overwritten by `run_from_thread_pool`.
             stat: Err(Default::default()),
             path,
-            cwd_fd,
+            cwd,
         };
         PoolTask::schedule(interp, task);
         Yield::suspended()
@@ -312,7 +313,7 @@ impl ShellWork for ShellCondExprStatTask {
 
     fn run_from_thread_pool(&mut self, _: &ShellTask) {
         let z = bun_core::ZStr::from_slice_with_nul(&self.path);
-        self.stat = crate::shell::interpreter::shell_statat(self.cwd_fd, z);
+        self.stat = crate::shell::interpreter::shell_statat(&self.cwd, z);
     }
 
     fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {

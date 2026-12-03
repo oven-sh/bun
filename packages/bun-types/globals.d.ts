@@ -68,6 +68,20 @@ declare module "bun" {
       : import("node:stream/web").ReadableStreamBYOBRequest;
 
     /**
+     * The methods Bun adds to `ReadableStreamDefaultReader`. The global
+     * interface and the one that `node:stream/web` exports (see overrides.d.ts)
+     * both have them, so a reader has them whichever of the two `getReader()`
+     * returns.
+     */
+    interface BunReadableStreamDefaultReaderMethods<R> {
+      /**
+       * Only available in Bun. If there are multiple chunks in the queue, returns all of them at once.
+       * Returns a promise only if the data is not immediately available.
+       */
+      readMany(): Promise<Bun.ReadableStreamDefaultReadManyResult<R>> | Bun.ReadableStreamDefaultReadManyResult<R>;
+    }
+
+    /**
      * The Node.js-flavored members of the global `Event`. The global interface
      * picks them up only when lib.dom.d.ts is not loaded: lib.dom declares
      * `composedPath(): EventTarget[]`, which is incompatible with the tuple
@@ -770,13 +784,9 @@ declare var ReadableStreamDefaultController: {
   new (): ReadableStreamDefaultController;
 };
 
-interface ReadableStreamDefaultReader<R = any> extends ReadableStreamGenericReader {
+interface ReadableStreamDefaultReader<R = any>
+  extends ReadableStreamGenericReader, Bun.__internal.BunReadableStreamDefaultReaderMethods<R> {
   read(): Promise<Bun.ReadableStreamDefaultReadResult<R>>;
-  /**
-   * Only available in Bun. If there are multiple chunks in the queue, returns all of them at once.
-   * Returns a promise only if the data is not immediately available.
-   */
-  readMany(): Promise<Bun.ReadableStreamDefaultReadManyResult<R>> | Bun.ReadableStreamDefaultReadManyResult<R>;
   releaseLock(): void;
 }
 

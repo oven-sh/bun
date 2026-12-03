@@ -5,6 +5,8 @@ declare module "stream/web" {
   // interface.
   interface ReadableStream extends Bun.__internal.BunReadableStreamConsumerMethods {}
 
+  interface ReadableStreamDefaultReader<R = any> extends Bun.__internal.BunReadableStreamDefaultReaderMethods<R> {}
+
   // @types/node 22 and 24 declare this interface without `signal`. The global
   // interface (globals.d.ts) has it, and the two are one class at runtime.
   interface WritableStreamDefaultController {

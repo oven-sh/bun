@@ -138,3 +138,25 @@ expectType(plainStream.blob()).is<Promise<Blob>>();
   // @ts-expect-error A result without a `value` is not one that `read()` gives.
   const withoutValue: Bun.ReadableStreamDefaultReadResult<string> = { done: true };
 }
+
+import { ReadableStreamDefaultReader as NodeStreamReadableStreamDefaultReader } from "node:stream/web";
+
+// readMany() is a Bun-only method of ReadableStreamDefaultReader. Every default
+// reader has it, whichever stream it reads.
+{
+  type Many<T> = Bun.ReadableStreamDefaultReadManyResult<T> | Promise<Bun.ReadableStreamDefaultReadManyResult<T>>;
+
+  expectType(new ReadableStream<Uint8Array>().getReader().readMany()).is<Many<Uint8Array>>();
+  expectType(new ReadableStreamDefaultReader(stream).readMany()).is<Many<Uint8Array>>();
+  expectType(node_stream.getReader().readMany()).is<Many<Uint8Array>>();
+  expectType(new NodeStreamReadableStreamDefaultReader(node_stream).readMany()).is<Many<Uint8Array>>();
+  expectType(Bun.file("./foo.csv").stream().getReader().readMany()).is<Many<Uint8Array<ArrayBuffer>>>();
+  expectType(Bun.spawn(["echo"], { stdout: "pipe" }).stdout.getReader().readMany()).is<Many<Uint8Array<ArrayBuffer>>>();
+  expectType(uint8Transform.readable.getReader().readMany()).is<Many<Uint8Array<ArrayBuffer>>>();
+  new Response("").body!.getReader().readMany();
+  stream.tee()[0].getReader().readMany();
+  uint8stream.pipeThrough(new TextDecoderStream()).getReader().readMany();
+
+  // @ts-expect-error A BYOB reader has no readMany()
+  stream.getReader({ mode: "byob" }).readMany();
+}

@@ -17,8 +17,8 @@ let base: string;
 const big = Buffer.alloc(256 * 1024, "abcdefghijklmnop");
 const { liveCounts } = fetchH3Internals;
 
-beforeAll(async () => {
-  server = Bun.serve({
+const serve = () =>
+  Bun.serve({
     port: 0,
     tls,
     http3: true,
@@ -164,15 +164,16 @@ beforeAll(async () => {
     },
     fetch: () => new Response("not found", { status: 404 }),
   });
-  base = `https://127.0.0.1:${server.port}`;
 
-  // Gate the suite: plain HTTPS over TCP must be refused.
-  let tcpReached = false;
-  try {
-    await fetch(`${base}/hello`, { tls: { rejectUnauthorized: false } });
-    tcpReached = true;
-  } catch {}
-  if (tcpReached) throw new Error("server accepted TCP; http1:false not honoured — suite would not prove HTTP/3");
+// Gate the suite: TCP must be refused. Another program has some of the ports, the server would have all of them.
+beforeAll(async () => {
+  for (let i = 0; i < 32; i++) {
+    server = serve();
+    base = `https://127.0.0.1:${server.port}`;
+    if (await isRefused(server.port!)) return;
+    server.stop(true);
+  }
+  throw new Error("server accepted TCP; http1:false not honoured — suite would not prove HTTP/3");
 });
 
 // Don't await: the H3 client's pooled session to this origin stays open

@@ -1,5 +1,21 @@
 import net from "node:net";
 
+function connect(port: number, host: string): Promise<string | undefined> {
+  const { promise, resolve } = Promise.withResolvers<string | undefined>();
+  const socket = net.connect(port, host);
+  socket.on("connect", () => resolve("a connection"));
+  socket.on("error", (error: NodeJS.ErrnoException) => resolve(error.code));
+  return promise.finally(() => socket.destroy());
+}
+
+/**
+ * Whether a TCP connection to the port is refused. A number that is free for UDP can be taken for TCP: Windows hands
+ * out UDP ports in turn, and from 49664 on RPC listens on them, which accepts and never answers.
+ */
+export async function isRefused(port: number, host = "127.0.0.1"): Promise<boolean> {
+  return (await connect(port, host)) === "ECONNREFUSED";
+}
+
 /**
  * Resolves once a connection to the port is refused. A server that has been closed may still take connections for a
  * moment: on Windows they are reset.
@@ -7,12 +23,7 @@ import net from "node:net";
 export async function untilRefused(port: number, host = "127.0.0.1"): Promise<void> {
   let last: string | undefined;
   for (let i = 0; i < 100; i++) {
-    const { promise, resolve } = Promise.withResolvers<string | undefined>();
-    const socket = net.connect(port, host);
-    socket.on("connect", () => resolve("a connection"));
-    socket.on("error", (error: NodeJS.ErrnoException) => resolve(error.code));
-    last = await promise;
-    socket.destroy();
+    last = await connect(port, host);
     if (last === "ECONNREFUSED") return;
     await Bun.sleep(10);
   }

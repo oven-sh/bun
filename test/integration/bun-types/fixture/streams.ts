@@ -120,3 +120,21 @@ expectType(plainStream.text()).is<Promise<string>>();
 expectType(plainStream.bytes()).is<Promise<Uint8Array<ArrayBuffer>>>();
 expectType(plainStream.json()).is<Promise<any>>();
 expectType(plainStream.blob()).is<Promise<Blob>>();
+
+{
+  // A finished read has a `value` of its own, which is undefined. So `read()` can be the
+  // `next()` of an async iterator.
+  const reader = new ReadableStreamDefaultReader(new ReadableStream<string>({} as any));
+  const iterator: AsyncIterator<string> = { next: () => reader.read() };
+
+  const result = await reader.read();
+  if (result.done) {
+    expectType(result.value).is<undefined>();
+  } else {
+    expectType(result.value).is<string>();
+  }
+
+  const finished: Bun.ReadableStreamDefaultReadResult<string> = { done: true, value: undefined };
+  // @ts-expect-error A result without a `value` is not one that `read()` gives.
+  const withoutValue: Bun.ReadableStreamDefaultReadResult<string> = { done: true };
+}

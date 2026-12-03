@@ -237,7 +237,7 @@ impl Generator {
             cold: take(&mut self.cold),
             masks: self.masks,
         };
-        g.function(ir.stmts.slice_mut(0, f.stmt1), &ir.back, f);
+        g.function(ir.stmts.slice(0, f.stmt1), &ir.back, f);
         g.link.pieces[CODE].bytes = g.code;
         (self.labels, self.order, self.tables) = (g.labels, g.order, g.tables);
         (self.addresses, self.cold) = (g.addresses, g.cold);
@@ -498,6 +498,25 @@ impl<'a> Gen<'a> {
     }
     fn land(&mut self, from: usize) {
         self.code[from - 1] = (self.pc - from) as u8;
+        self.flags_pc = usize::MAX;
+    }
+    /// The code of a tree may have any length.
+    fn jump_over(&mut self, cc: u8, n: u32) -> usize {
+        if Self::is_leaf(self.n(n)) {
+            return self.short(cc);
+        }
+        if cc == 16 {
+            self.bytes(0xe9, 5)
+        } else {
+            self.bytes(0x800f | (cc as u64) << 8, 6)
+        }
+        self.pc
+    }
+    fn land_behind(&mut self, n: u32, from: usize) {
+        if Self::is_leaf(self.n(n)) {
+            return self.land(from);
+        }
+        self.patch(self.origin + from as u32 - 4, self.here());
         self.flags_pc = usize::MAX;
     }
 
@@ -1684,26 +1703,25 @@ impl<'a> Gen<'a> {
         let in_place = y.op == VAR && self.var(y.a).reg == hint;
         if early {
             // Short of registers, a branch does.
-            let (other, done);
-            if c.op == CMP && !(self.n(c.a).ty > I64 && c.x <= C_NE) {
-                let cc = self.compare(c);
-                other = self.short(cc ^ 1);
+            let is_false = if c.op == CMP && !(self.n(c.a).ty > I64 && c.x <= C_NE) {
+                self.compare(c) ^ 1
             } else {
                 self.test(d.a);
-                other = self.short(4);
-            }
+                4
+            };
+            let other = self.jump_over(is_false, d.b);
             let r = self.dst(d.ty, hint);
             self.release(reg(r));
             self.into(d.b, r);
             if in_place {
-                self.land(other);
+                self.land_behind(d.b, other);
                 return r;
             }
             self.release(reg(r));
-            done = self.short(16);
-            self.land(other);
+            let done = self.jump_over(16, d.c);
+            self.land_behind(d.b, other);
             self.into(d.c, r);
-            self.land(done);
+            self.land_behind(d.c, done);
             return r;
         }
         let r = if in_place {
@@ -2134,6 +2152,13 @@ impl<'a> Gen<'a> {
         } else {
             1
         };
+        if let (Some(f), 16, 8) = (from, size, step) {
+            // This may be a `memmove`.
+            self.load(I64, R11, f);
+            self.load(F64, XMM15, f.plus(8));
+            self.store(I64, to, reg(R11));
+            return self.store(F64, to.plus(8), reg(XMM15));
+        }
         if from.is_none() {
             if step == 16 {
                 self.rm(E0F | 0x57, 0, XMM15, reg(XMM15))
@@ -2671,8 +2696,7 @@ impl<'a> Gen<'a> {
         (start2 + ((most2 + 7) & !7), most2 != 0)
     }
     fn receive(&mut self, f: &FnIr, incoming: i32) {
-        let mut waiting = 0u32;
-        let mut sources = 0u32;
+        let (mut waiting, mut parameter_in) = (0u32, [0; 32]);
         for i in 0..f.nparams {
             let p = f.params + i * 4;
             let (d, place, mt) = (
@@ -2691,20 +2715,20 @@ impl<'a> Gen<'a> {
                     reg(from),
                 );
             } else {
-                waiting |= 1 << i;
-                sources |= 1 << from;
+                waiting |= 1 << from;
+                parameter_in[from as usize] = p;
             }
         }
+        let mut sources = waiting;
         // A register is written when its argument has been moved away.
         let mut moved = NONE;
         while waiting != 0 {
             let mut progress = false;
             let mut left = waiting;
             while left != 0 {
-                let i = left.trailing_zeros();
+                let from = left.trailing_zeros() as u8;
                 left &= left - 1;
-                let p = f.params + i * 4;
-                let (d, from) = (self.vars[self.extra[p]], Self::arg_reg(self.extra[p + 1]));
+                let d = self.vars[self.extra[parameter_in[from as usize]]];
                 if d.reg != from && sources >> d.reg & 1 != 0 {
                     continue;
                 }
@@ -2717,11 +2741,11 @@ impl<'a> Gen<'a> {
                     self.mov(d.mt, d.reg, at);
                 }
                 sources &= !(1 << from);
-                waiting &= !(1 << i);
+                waiting &= !(1 << from);
                 progress = true;
             }
             if !progress {
-                moved = Self::arg_reg(self.extra[f.params + waiting.trailing_zeros() * 4 + 1]);
+                moved = waiting.trailing_zeros() as u8;
                 self.mov(I64, R11, moved);
                 sources &= !(1 << moved);
             }
@@ -2743,7 +2767,7 @@ impl<'a> Gen<'a> {
         self.bytes(0x880f, 6);
         self.cold.push([self.here() - 4, id]);
     }
-    fn function(&mut self, stmts: &mut [Stmt], back: &UVec<u8>, f: &FnIr) {
+    fn function(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr) {
         let used = self.allocate(f)
             | if f.flags & FN_SAVE_ALL != 0 {
                 0xf008
@@ -2783,7 +2807,7 @@ impl<'a> Gen<'a> {
             framed = true;
         }
     }
-    fn emit(&mut self, stmts: &mut [Stmt], back: &UVec<u8>, f: &FnIr, bytes: i32, incoming: i32) {
+    fn emit(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr, bytes: i32, incoming: i32) {
         let l = &mut *self.link;
         let start = l.bump(CODE, 0, l.syms[f.func].align.max(16) as u64);
         if l.error.is_some() {
@@ -2831,7 +2855,7 @@ impl<'a> Gen<'a> {
         self.free = self.pool;
         self.spill_max = bytes;
         self.live = true;
-        let mut i = 0;
+        let (mut i, mut behind_needless_jump) = (0, 0);
         while i < stmts.len() {
             let s = stmts[i];
             i += 1;
@@ -2867,13 +2891,13 @@ impl<'a> Gen<'a> {
                     }
                     if stmts[j].op == S_JMP && self.falls_into(stmts, j + 1, s.b) {
                         self.branch(s.a, s.op != S_BRT, stmts[j].b);
-                        stmts[j].op = S_NOP;
+                        behind_needless_jump = j + 1;
                     } else {
                         self.branch(s.a, s.op == S_BRT, s.b);
                     }
                 }
                 S_JMP => {
-                    if !self.falls_into(stmts, i, s.b) {
+                    if i != behind_needless_jump && !self.falls_into(stmts, i, s.b) {
                         self.jump(16, s.b);
                         self.live = false;
                     }

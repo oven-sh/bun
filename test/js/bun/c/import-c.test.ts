@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isArm64, isLinux, normalizeBunSnapshot, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { readdirSync, rmSync } from "node:fs";
@@ -534,13 +534,24 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
 // Every fixture prints what is in the file beside it, which is the output of clang's build.
 describe.skipIf(!isSupported).concurrent("programs", () => {
   const fixtures = join(import.meta.dir, "fixtures");
-  test.each(readdirSync(fixtures).filter(name => name.endsWith(".c")))("%s", async name => {
+  const names = readdirSync(fixtures).filter(name => name.endsWith(".c"));
+  let bundles: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    bundles = tempDir("bundled-c", {});
+    const built = await spawn([bunExe(), "build", "--target=bun", ...names, "--outdir=" + bundles], fixtures);
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+  afterAll(() => bundles[Symbol.dispose]());
+
+  async function check(name: string, entry: string) {
     const expected = await Bun.file(join(fixtures, name.replace(/\.c$/, ".out"))).text();
-    const { stdout, stderr, exitCode } = await spawn([bunExe(), name], fixtures);
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), entry], fixtures);
     expect(stderr).toBe("");
     expect(stdout).toBe(normalizeBunSnapshot(expected));
     expect(exitCode).toBe(0);
-  });
+  }
+  test.each(names)("%s", name => check(name, name));
+  test.each(names)("%s, bundled", name => check(name, join(String(bundles), name.replace(/\.c$/, ".js"))));
 });
 
 describe.skipIf(!isSupported).concurrent("bun build", () => {

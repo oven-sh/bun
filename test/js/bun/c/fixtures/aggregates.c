@@ -81,4 +81,12 @@ static u64 initializers(void) {
   return mix(mix(h, local.s + copy.s + local.x), strlen(words[2][1]) + !words[1][0] + memcmp(&local.p, &copy.p, sizeof local.p));
 }
 
-int main(void) { REPEAT(calls); REPEAT(in_memory); REPEAT(bit_fields); REPEAT(initializers); }
+static u64 overlapping_moves(void) {
+  char up[32] = "0123456789abcdefghijklmnopqrstu", down[32] = "0123456789abcdefghijklmnopqrstu";
+  u64 h = 0;
+  memmove(up + 8, up, 16); memmove(down + 1, down + 9, 16); memmove(up + 25, up + 23, 4);
+  for (int i = 0; i < 32; i++) h = mix(mix(h, up[i]), down[i]);
+  return h;
+}
+
+int main(void) { REPEAT(overlapping_moves); REPEAT(calls); REPEAT(in_memory); REPEAT(bit_fields); REPEAT(initializers); }

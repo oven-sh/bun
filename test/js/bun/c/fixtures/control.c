@@ -99,4 +99,26 @@ static u64 addresses_of_literals(void) {
 static int inlined(int x) { return NEXT(x); }
 static u64 line_behind_an_inlined_call(void) { return WITH_LINE(1); }
 
-int main(void) { REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(addresses_of_literals); }
+static int defined_later(void);
+NOINLINE static int (*leaf_that_names_a_later_function(int *a, int n))(void) {
+  for (int i = 0; i < n; i++) { if (a[i] == 3) break; if (a[i] == 1) continue; a[i] = 0; }
+  return defined_later;
+}
+static int defined_later(void) { return 7; }
+static u64 later_function(void) {
+  int a[4] = { 1, 2, 3, 4 }, seven = leaf_that_names_a_later_function(a, 4)();
+  return seven * 10000 + a[0] * 1000 + a[1] * 100 + a[2] * 10 + a[3];
+}
+
+#define TEN(f, x) f(x##0) f(x##1) f(x##2) f(x##3) f(x##4) f(x##5) f(x##6) f(x##7) f(x##8) f(x##9)
+#define FORTY(f) TEN(f, 1) TEN(f, 2) TEN(f, 3) TEN(f, 4)
+#define LOCAL(n) int v##n = same(n);
+#define TERM(n) v##n +
+#define PARAMETER(n) int v##n,
+#define ARGUMENT(n) n,
+NOINLINE static int same(int x) { return x; }
+static int long_arms(int which) { FORTY(LOCAL) return 1 + (same(which) ? FORTY(TERM) 1 : FORTY(TERM) FORTY(TERM) 2); }
+NOINLINE static double late_registers(FORTY(PARAMETER) double d, double e) { double s = 0; for (int i = 0; i < v13; i++) s += d * e + d; return s + v49; }
+static u64 many_operands(void) { return mix(mix(long_arms(0), long_arms(1)), late_registers(FORTY(ARGUMENT) 1.5, 2.0) * 2); }
+
+int main(void) { REPEAT(many_operands); REPEAT(later_function); REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(addresses_of_literals); }

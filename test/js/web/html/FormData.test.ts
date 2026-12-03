@@ -974,29 +974,79 @@ describe("Content-Type header propagation", () => {
   });
 });
 
-// https://github.com/oven-sh/bun/issues/33012
-it.each([
-  ["banner", "image/webp"],
-  ["a.txt", "text/plain"],
-  ["a.json", "text/plain; charset=iso-8859-1"],
-  ["a.html", "Text/HTML; Charset=X"],
-])("a multipart file part named %s keeps its Content-Type %s", async (filename, type) => {
-  const body =
-    "--formboundary\r\n" +
-    `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
-    "X-Other: 1\r\n" +
-    `Content-Type: ${type}\r\n` +
-    "\r\n" +
-    "content\r\n" +
-    "--formboundary--\r\n";
-  const formData = await new Response(body, {
-    headers: { "Content-Type": "multipart/form-data; boundary=formboundary" },
-  }).formData();
-  const file = formData.get("file") as File;
-  expect({ name: file.name, type: file.type, text: await file.text() }).toEqual({
-    name: filename,
-    type: type.toLowerCase(),
-    text: "content",
+describe.each(["after", "before"])("a multipart file part with Content-Type %s Content-Disposition", order => {
+  it.each([
+    // https://github.com/oven-sh/bun/issues/33012
+    ["banner", "image/webp", "content", "image/webp"],
+    ["a.txt", "text/plain", "content", "text/plain"],
+    ["a.json", "text/plain; charset=iso-8859-1", "content", "text/plain; charset=iso-8859-1"],
+    ["a.bin", "image/png", "content", "image/png"],
+    ["a.png", "text/html", "content", "text/html"],
+    ["a.webm", "audio/webm", "content", "audio/webm"],
+    ["a.ts", "video/mp2t", "content", "video/mp2t"],
+    ["notes", "text/plain", "BM: milk", "text/plain"],
+    ["a.html", "Text/HTML; Charset=X", "content", "text/html; charset=x"],
+    ["a.xml", "text/xml", "content", "text/xml"],
+    ["a.xml", "application/atom+xml; a=b", "content", "application/atom+xml; a=b"],
+    ["a.rs", "text/plain", "content", "text/plain"],
+    ["a.html.png", "image/png", "content", "image/png"],
+    ["a.html5", "text/plain", "content", "text/plain"],
+    ["a.js_old", "text/plain", "content", "text/plain"],
+    ["a.webm", "video/webm;codecs=vp8,opus", "content", "video/webm;codecs=vp8,opus"],
+    ["a.png", "application/octet-streamx", "content", "application/octet-streamx"],
+
+    ["a.png", "application/octet-stream", "content", "image/png"],
+    ["a.png", "Application/Octet-Stream ; x=y", "content", "image/png"],
+    ["10:30.png", "application/octet-stream", "content", "image/png"],
+    ["blob", "application/octet-stream", "GIF89a", "image/gif"],
+    ["blob", "application/octet-stream", "content", "application/octet-stream"],
+    ["a.png", "", "content", "image/png"],
+    ["blob", "", "content", ""],
+    ["a.png", "image/png;, text/html", "content", "image/png"],
+
+    ["a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.HTML", "text/plain", "content", "text/html;charset=utf-8"],
+    [".html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html. .", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html::$DATA", "image/png", "content", "text/html;charset=utf-8"],
+    ["C:\\b.png\\a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["b:a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html/", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html", "image/png; x=text/html", "content", "text/html;charset=utf-8"],
+    ["a.html", "video/x+xml", "content", "text/html;charset=utf-8"],
+    ["a.html", "text/xml", "content", "text/html;charset=utf-8"],
+    ["a.html?", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html/x/..", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html.", "application/octet-stream", "GIF89a", "text/html;charset=utf-8"],
+    ["a.js", "image/png", "content", "text/javascript;charset=utf-8"],
+    ["a.xml", "video/x+xml", "content", "application/xml"],
+    ["a.svg", "image/png", "content", "image/svg+xml"],
+    ["a.xhtml", "image/png", "content", "application/xhtml+xml"],
+    ["a.xml", "image/png", "content", "application/xml"],
+  ])("named %s and sent as %s (%s) has the type %j", async (filename, declared, text, type) => {
+    const lines = [
+      `Content-Disposition: form-data; name="file"; filename="${filename}"`,
+      "X-Other: 1",
+      `Content-Type: ${declared}`,
+    ];
+    if (order === "before") lines.reverse();
+    const formData = await new Response(`--b\r\n${lines.join("\r\n")}\r\n\r\n${text}\r\n--b--\r\n`, {
+      headers: { "Content-Type": "multipart/form-data; boundary=b" },
+    }).formData();
+    const file = formData.get("file") as File;
+    using server = Bun.serve({ port: 0, fetch: req => Response.json(req.headers.get("content-type")) });
+    expect({
+      name: file.name,
+      type: file.type,
+      forwarded: await (await fetch(server.url, { method: "PUT", body: file })).json(),
+      text: await file.text(),
+    }).toEqual({
+      name: filename,
+      type,
+      // fetch() doesn't send a guess.
+      forwarded: type && type === declared.toLowerCase() ? type : null,
+      text,
+    });
   });
 });
 

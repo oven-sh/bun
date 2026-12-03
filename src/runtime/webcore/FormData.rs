@@ -2,6 +2,7 @@
 
 use bun_core::{self, declare_scope, scoped_log};
 use bun_core::{EncodedSlice, strings};
+use bun_http::MimeType;
 use bun_jsc::bindgen::JsHeap;
 use bun_jsc::{DOMFormData, JSGlobalObject, JSValue, JsError, JsResult};
 use bun_semver::{self, SlicedString};
@@ -10,6 +11,7 @@ use core::ffi::c_void;
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
+use crate::webcore::blob::BlobContentType;
 
 declare_scope!(FormData, visible);
 
@@ -92,6 +94,49 @@ pub(crate) fn from_blob(
     from_bytes(heap, input.blob().shared_view(), boundary)
 }
 
+fn essence(mime_type: &[u8]) -> &[u8] {
+    let end = strings::index_of_char_usize(mime_type, b';').unwrap_or(mime_type.len());
+    strings::trim(&mime_type[..end], b" \t")
+}
+
+/// The type of a name that a browser would run. `.html`, `a.html.`, `a.html::$DATA` and `a.html?` can all end up as one.
+fn executable_type(filename: &[u8]) -> Option<MimeType::MimeType> {
+    let name = strings::trim_right(filename, b". /\\");
+    let extension = &name[strings::last_index_of_char(name, b'.')? + 1..];
+    let len = extension
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'~'))
+        .count();
+    let extension = extension[..len].to_ascii_lowercase();
+    match &extension[..] {
+        b"html" | b"htm" | b"shtml" | b"xhtml" | b"xht" | b"svg" | b"svgz" | b"xml" | b"xsl"
+        | b"xslt" | b"js" | b"mjs" | b"cjs" => MimeType::by_extension_no_default(&extension),
+        _ => None,
+    }
+}
+
+/// The type of a file part, if it isn't the one of its `Content-Type`. Node always takes that one.
+fn type_over_declared(
+    filename: &[u8],
+    declared: &[u8],
+    bytes: &[u8],
+) -> Option<MimeType::MimeType> {
+    match essence(declared) {
+        // What a client sends for a type it doesn't know.
+        b"" | b"application/octet-stream" => (bun_paths::extension(filename).strip_prefix(b"."))
+            .and_then(MimeType::by_extension_no_default)
+            .or_else(|| executable_type(filename))
+            .or_else(|| MimeType::sniff(bytes)),
+        declared => executable_type(filename).filter(|named| match essence(&named.value) {
+            b"application/xml" if matches!(declared, b"text/xml" | b"image/svg+xml") => false,
+            b"application/xml" if declared.starts_with(b"application/") => {
+                !declared.ends_with(b"xml")
+            }
+            named => named != declared,
+        }),
+    }
+}
+
 pub(crate) fn to_js_from_multipart_data(
     global: &JSGlobalObject,
     input: &[u8],
@@ -126,30 +171,20 @@ pub(crate) fn to_js_from_multipart_data(
                     .map_err(|_| wrap.global.throw_out_of_memory())?;
                 let filename = EncodedSlice::utf8(filename_str);
 
-                if !field.content_type.is_empty() {
-                    let ct = field.content_type.slice(buf).to_ascii_lowercase();
+                let mut declared = field.content_type.slice(buf).to_ascii_lowercase();
+                // A browser takes the last type of `image/png;, text/html`. `codecs=vp8,opus` is one type.
+                if strings::index_of_char_usize(&declared, b',')
+                    .is_some_and(|comma| strings::contains_char(&declared[comma..], b'/'))
+                {
+                    declared.clear();
+                }
+                if let Some(mime) = type_over_declared(filename_str, &declared, value_str) {
+                    blob.content_type.set(BlobContentType::from(mime));
+                    blob.content_type_was_set.set(false);
+                } else if !declared.is_empty() {
                     blob.content_type
-                        .set(crate::webcore::blob::BlobContentType::Owned(ct.into()));
+                        .set(BlobContentType::Owned(declared.into()));
                     blob.content_type_was_set.set(true);
-                } else {
-                    let mime = 'brk: {
-                        if !filename_str.is_empty() {
-                            let extension = bun_paths::extension(filename_str);
-                            if !extension.is_empty() {
-                                if let Some(m) =
-                                    bun_http::MimeType::by_extension_no_default(&extension[1..])
-                                {
-                                    break 'brk Some(m);
-                                }
-                            }
-                        }
-                        bun_http::MimeType::sniff(value_str)
-                    };
-                    if let Some(mime) = mime {
-                        blob.content_type
-                            .set(crate::webcore::blob::BlobContentType::from(mime));
-                        blob.content_type_was_set.set(false);
-                    }
                 }
 
                 wrap.form.append_blob(

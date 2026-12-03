@@ -1814,20 +1814,30 @@ describe.concurrent("the store of an import() call is the store of what it evalu
 test("an import() call that has settled does not keep its store alive", async () => {
   using dir = tempDir("als-import-gc", {
     "main.mjs": `
+      import { generateHeapSnapshotForDebugging } from "bun:jsc";
       import { AsyncLocalStorage } from "node:async_hooks";
       const als = new AsyncLocalStorage();
-      const stores = new Map(process.argv.slice(2).map(file => [file, []]));
-      async function load(file, copy) {
-        const store = {};
-        stores.get(file).push(new WeakRef(store));
-        await als.run(store, () => import(file + "?" + copy).catch(() => {}));
-      }
-      for (const file of stores.keys()) for (let copy = 0; copy < 8; copy++) await load(file, copy);
+      const load = file => als.run({ ["store of " + file]: {} }, () => import(file).catch(() => {}));
+      globalThis.pending = new Promise(() => {});
+      load("./never-settles.mjs");
+      for (const file of process.argv.slice(2)) await load(file);
       await new Promise(setImmediate);
-      Bun.gc(true);
-      // The padding behind a flag in VM::drainMicrotasks() can complete a pointer into one cell. What the loader kept, it kept of every copy.
-      console.log(JSON.stringify([...stores.keys()].filter(file => stores.get(file).filter(ref => ref.deref()).length > 1)));
+
+      // Not a WeakRef: a word that the native frames below never write can keep any one cell, and is no edge of the snapshot.
+      const { edges, edgeTypes, edgeNames } = generateHeapSnapshotForDebugging();
+      const edgesFrom = new Map();
+      for (let i = 0; i < edges.length; i += 4) edgesFrom.getOrInsert(edges[i], []).push(i);
+      const reached = new Set([0]);
+      const held = [];
+      for (const cell of reached) {
+        for (const i of edgesFrom.get(cell) ?? []) {
+          reached.add(edges[i + 1]);
+          if (edgeTypes[edges[i + 2]] === "Property" && edgeNames[edges[i + 3]].startsWith("store of ")) held.push(edgeNames[edges[i + 3]]);
+        }
+      }
+      console.log(JSON.stringify(held));
     `,
+    "never-settles.mjs": `await pending;`,
     "es.mjs": `export {};`,
     "common.cjs": `exports.x = 1;`,
     "waits.mjs": `await 0;`,
@@ -1855,7 +1865,11 @@ test("an import() call that has settled does not keep its store alive", async ()
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[]\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: '["store of ./never-settles.mjs"]\n',
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 test("AsyncLocalStorage.bind() names the argument when it is not a function", () => {

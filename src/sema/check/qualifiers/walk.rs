@@ -3,7 +3,7 @@
 use super::super::*;
 use super::annotations::{Held, Place, is_never};
 use super::state::Variable;
-use super::value::{Promise, Source, Value, join_sources};
+use super::value::{ELEMENT, Promise, Source, Value, join_sources};
 use super::vocabulary::{compact, operand_text, qualifier_of, qualifiers_of};
 use super::{Analysis, Decision, Need, Sink, Sources, State, Subject, Summaries, Summary};
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, SymbolId};

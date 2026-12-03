@@ -971,6 +971,21 @@ declare function three(a: string, b: string by user, c: string): void;
 const one: [string] = ["a"];
 three(...one, getCwd(), "y"); // error
 three(...one, "y", getCwd());`,
+    "elements and awaited values of a parameter": `
+function run(o: { targets: { cwd: string; name: string }[] }) { for (const t of o.targets) git(t.cwd); }
+run({ targets: [{ cwd: getCwd(), name: "x" }] }); // error
+run({ targets: [{ cwd: "x", name: getCwd() }] });
+async function load(o: { a: Promise<{ b: string }> }) { git((await o.a).b); }
+declare function raw(): Promise<{ b: string by repo }>;
+load({ a: raw() }); // error
+function rest(...commands: string[]) { git(commands[0]); }
+rest("safe", getCwd());
+rest(getCwd(), "safe"); // error
+declare const opt: [string, string?];
+declare function three(a: string, b: string | undefined, cwd: string by user): void;
+three(...opt, getCwd()); // error
+function deep(p: { a: { b: { c: { d: string } } } }) { git(p.a.b.c.d); }
+deep({ a: { b: { c: { d: getCwd() } } } }); // error`,
   };
   test.each(Object.keys(cases))("%s", async name => {
     await expectMarkedLines(declarations + cases[name]);

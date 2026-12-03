@@ -10,6 +10,11 @@ fn print_path(path: &[Box<[u8]>]) -> Vec<u8> {
     }
 }
 
+/// Whether a step of a path is a property's name.
+fn is_name(step: Atom) -> bool {
+    step.0 < ELEMENT.0 - 1
+}
+
 /// What a value that may be a promise leads to.
 fn promise_of(value: &Value) -> Promise {
     match &value.promise {
@@ -71,8 +76,25 @@ struct Passed {
     value: Value,
     /// The parameter that takes it.
     param: Option<usize>,
+    /// Its place among the arguments of a rest parameter, as a name. `ELEMENT`: not known.
+    rest: Option<Atom>,
     /// What a function that is written here returns and throws.
     outcome: Option<(Value, Option<Value>)>,
+}
+
+impl Passed {
+    /// What `source` stands for in it. `None`: another argument of a rest parameter.
+    fn part(&self, source: Source) -> Option<Value> {
+        let Some(place) = self.rest else {
+            return Some(source.part_of(&self.value));
+        };
+        let mut path = source.path();
+        let is_other = |step: Atom| is_name(step) && place != ELEMENT && place != step;
+        if path.next().is_some_and(is_other) {
+            return None;
+        }
+        Some(path.fold(self.value.clone(), |value, step| value.after(step)))
+    }
 }
 
 impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
@@ -133,9 +155,22 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 argument,
                 value,
                 outcome: None,
+                rest: None,
                 param: param.filter(|it| !is_behind_spread || self.is_last_param(target, *it)),
             });
             index += 1;
+        }
+        if let Some((file, of)) = target
+            && let Some(last) = self.c.hir(file)[of].params.len().checked_sub(1)
+            && self.param_of_argument((file, of), last + 1) == Some(last)
+        {
+            let of_rest = passed.iter_mut().filter(|it| it.param == Some(last));
+            for (place, it) in of_rest.enumerate() {
+                it.rest = Some(match is_behind_spread {
+                    true => ELEMENT,
+                    false => self.c.name_of_element(place),
+                });
+            }
         }
         let mut arguments = receiver.whole();
         passed
@@ -216,7 +251,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         let ty = self.c.type_of_expr(self.file, inner);
         match self.c.data(ty) {
             TypeData::Tuple { flags, .. }
-                if flags.iter().all(|it| it.contains(ElemFlags::REQUIRED)) =>
+                if !(flags.iter())
+                    .any(|it| it.intersects(ElemFlags::REST | ElemFlags::VARIADIC)) =>
             {
                 Some(flags.len())
             }
@@ -260,6 +296,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 argument,
                 value: part,
                 outcome: None,
+                rest: None,
                 param: (!is_behind_spread || is_last).then_some(param),
             });
         }
@@ -268,6 +305,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 argument,
                 value: value.property(None),
                 outcome: None,
+                rest: None,
                 param: None,
             });
         }
@@ -644,7 +682,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 .iter()
                 .filter(|it| it.param == Some(source.param as usize))
             {
-                all.join(&source.part_of(&it.value));
+                if let Some(part) = it.part(source) {
+                    all.join(&part);
+                }
             }
             all
         };
@@ -661,24 +701,27 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 }
             }
             for source in summary.touched.iter().filter(own) {
+                let Some(part) = it.part(*source) else {
+                    continue;
+                };
                 match source.path().next() {
-                    Some(_) => {
-                        let part = source.part_of(&it.value);
-                        self.touch(&part, at, "a call that converts it");
-                    }
+                    Some(_) => self.touch(&part, at, "a call that converts it"),
                     None => self.touch_expr(&it.value, it.argument, "a call that converts it"),
                 }
             }
             for sink in summary.sinks.iter().filter(|it| own(&&it.source)) {
                 let mut path = sink.source.path();
-                let mut value = match path.next() {
-                    Some(name) => self.property_of(it.argument, &it.value, name),
-                    None => it.value.clone(),
+                let part = match path.next() {
+                    // Its type can say what the value doesn't.
+                    Some(name) if it.rest.is_none() && is_name(name) => {
+                        let first = self.property_of(it.argument, &it.value, name);
+                        Some(path.fold(first, |value, step| value.after(step)))
+                    }
+                    _ => it.part(sink.source),
                 };
-                for name in path {
-                    value = value.property(Some(name));
+                if let Some(part) = part {
+                    self.require(&part.whole(), at, sink.least, &sink.name);
                 }
-                self.require(&value.whole(), at, sink.least, &sink.name);
             }
         }
         let name = self.name_of_function(target, callee);

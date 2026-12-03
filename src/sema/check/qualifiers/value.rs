@@ -12,10 +12,14 @@ const MAX_DEPTH: u8 = 4;
 const MAX_SIZE: u32 = 64;
 
 /// The sources after these aren't followed.
-const MAX_SOURCES: usize = 8;
+const MAX_SOURCES: usize = 32;
 
 /// How deep the properties of a parameter are told apart.
-const MAX_PATH: usize = 3;
+const MAX_PATH: usize = 6;
+
+/// Steps of a path that aren't properties: an element, and what a promise leads to.
+pub(super) const ELEMENT: Atom = Atom(u32::MAX);
+const AWAITED: Atom = Atom(u32::MAX - 1);
 
 /// A parameter of the function being summarized, or a property of one.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -34,11 +38,15 @@ impl Source {
     /// The part of the argument that it stands for.
     pub(super) fn part_of(self, argument: &Value) -> Value {
         self.path()
-            .fold(argument.clone(), |value, name| value.property(Some(name)))
+            .fold(argument.clone(), |value, step| value.after(step))
     }
 
-    /// Returns false if the property is too deep to be told apart from the others.
+    /// Returns false if the path is too long. The source is then dropped: a shorter path would stand for other
+    /// properties too, and report those.
     fn enter(&mut self, name: Atom) -> bool {
+        if name == AWAITED && self.path().last() == Some(AWAITED) {
+            return true;
+        }
         let free = self.path.iter_mut().find(|it| **it == Atom::NONE.0);
         free.map(|it| *it = name.0).is_some()
     }
@@ -221,13 +229,25 @@ impl Value {
         all
     }
 
+    fn enter(&mut self, step: Atom) {
+        self.sources.retain(|source| source.enter(step));
+        self.sources.sort_unstable();
+        self.sources.dedup();
+    }
+
+    /// What a step of a path leads to.
+    pub(super) fn after(&self, step: Atom) -> Value {
+        match step {
+            ELEMENT => self.property(None),
+            AWAITED => self.awaited(),
+            name => self.property(Some(name)),
+        }
+    }
+
     /// `None`: an element, or a property whose name isn't known.
     pub(super) fn property(&self, name: Option<Atom>) -> Value {
         let mut own = self.without_parts();
-        if let Some(name) = name {
-            own.sources.retain(|source| source.enter(name));
-            own.sources.sort_unstable();
-        }
+        own.enter(name.unwrap_or(ELEMENT));
         let Some(parts) = &self.parts else {
             return own;
         };
@@ -331,10 +351,15 @@ impl Value {
         match &self.promise {
             Some(promise) => {
                 let mut value = self.without_parts();
+                value.enter(AWAITED);
                 value.join(&promise.value);
                 value
             }
-            None => self.clone(),
+            None => {
+                let mut value = self.clone();
+                value.enter(AWAITED);
+                value
+            }
         }
     }
 

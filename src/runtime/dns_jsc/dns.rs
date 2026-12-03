@@ -797,14 +797,6 @@ impl ReadyLookups {
                 .post_without_waking::<DeferredAnswers>(vm.current_loop_kind(), self.task()),
         );
     }
-
-    fn complete_after_call(self: Rc<Self>, vm: &VirtualMachine) {
-        if vm.current_loop_kind() == jsc::LoopKind::Macro {
-            // All that the regular loop takes from a macro's once the macro has returned.
-            self.post(vm);
-        }
-        (vm.event_loop()).enqueue_chained_task(jsc::Task::from_boxed(self.task()));
-    }
 }
 
 pub(crate) enum DeferredAnswers {
@@ -816,10 +808,6 @@ pub(crate) enum DeferredAnswers {
 impl DeferredAnswers {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
-        if matches!(&*self, Self::Shared(ready) if ready.0.get().is_empty()) {
-            return;
-        }
-        VirtualMachine::get().event_loop().count_chained_task();
         match *self {
             Self::Early(answers) => PendingQuery::complete_all(PendingQuery::of_client(answers)),
             Self::Shared(ready) => ready.complete(),
@@ -1829,8 +1817,6 @@ pub(crate) struct Resolver {
     pub(crate) timer_ref: Cell<Option<RefPtr<Resolver>>>,
 
     pending: enum_map::EnumMap<QueryKind, PendingCache>,
-    /// The last turn of the event loop in which a promise was settled inside the call, and how many were.
-    settled_in_call: Cell<(u64, u32)>,
 
     /// Armed while the client is open: its queries need the context that opened it, which closes it if nobody did before.
     pub(crate) abort_handle: bun_jsc::AbortHandle,
@@ -1981,7 +1967,6 @@ impl Resolver {
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DNSResolver),
             timer_ref: Cell::new(None),
             pending: Default::default(),
-            settled_in_call: Cell::default(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<Resolver>(),
         }
     }
@@ -2030,29 +2015,20 @@ impl Resolver {
         }
         answers.iter_mut().for_each(|(query, _)| query.detach());
         // An error waits: it takes its stack from what awaits the promise.
-        if matches!(&answers[..], [(query, Ok(_))] if query.settles_only_a_promise())
-            && self.may_settle_in_call()
-        {
+        if matches!(&answers[..], [(query, Ok(_))] if query.settles_only_a_promise()) {
             return PendingQuery::complete_all(PendingQuery::of_client(answers));
         }
         let vm = self.vm();
-        if vm.current_loop_kind() == jsc::LoopKind::Macro {
+        let task = if vm.current_loop_kind() == jsc::LoopKind::Macro {
             let answers = PendingQuery::of_client(answers).filter_map(|it| it.0.answer(it.1));
-            return ReadyLookups::new(answers).complete_after_call(vm);
-        }
-        let task = jsc::Task::from_boxed(Box::new(DeferredAnswers::Early(answers)));
-        vm.event_loop().enqueue_chained_task(task);
-    }
-
-    /// What awaits the promise can ask again. Timers and I/O have their turn after so many.
-    fn may_settle_in_call(&self) -> bool {
-        const MAX_PER_TURN: u32 = 1024;
-
-        let turn = self.vm().uws_loop().iteration_number();
-        let (last_turn, count) = self.settled_in_call.get();
-        let count = if last_turn == turn { count } else { 0 };
-        self.settled_in_call.set((turn, count.saturating_add(1)));
-        count < MAX_PER_TURN
+            let ready = ReadyLookups::new(answers);
+            // All that the regular loop takes from a macro's once the macro has returned.
+            ready.post(vm);
+            ready.task()
+        } else {
+            Box::new(DeferredAnswers::Early(answers))
+        };
+        vm.enqueue_task(jsc::Task::from_boxed(task));
     }
 
     fn complete_now(self: &RefPtr<Self>, answers: Answers<PendingQuery>) {

@@ -638,23 +638,6 @@ describe("event loop routing around macros", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.concurrent("a timer fires during a macro's loop of lookups that need no I/O", async () => {
-    const { lines, stderr, exitCode } = await run({
-      "m.ts": [
-        `import { lookup } from "node:dns/promises";`,
-        `export async function m() {`,
-        `  let fired = false;`,
-        `  setTimeout(() => (fired = true));`,
-        `  for (let i = 0; i < 100_000 && !fired; i++) await lookup("a..b").catch(() => {});`,
-        `  return fired;`,
-        `}`,
-      ].join("\n"),
-      "index.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log(m());\n`,
-    });
-    expect({ lines, stderr }).toEqual({ lines: ["true"], stderr: "" });
-    expect(exitCode).toBe(0);
-  });
-
   test.concurrent("a chain of lookups that need no I/O ends with the macro that starts it", async () => {
     const { lines, stderr, exitCode } = await run({
       "m.ts": [
@@ -663,7 +646,7 @@ describe("event loop routing around macros", () => {
         `const next = () => --left && lookup("a..b", next);`,
         `export async function start() {`,
         `  await 0;`,
-        `  left = 20;`,
+        `  left = 100;`,
         `  next();`,
         `  return "left";`,
         `}`,

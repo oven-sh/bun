@@ -78,9 +78,6 @@ pub struct EventLoop {
     /// until the queue is empty (a task that re-posts itself there never lets
     /// the loop poll). Promoted into `tasks` by `auto_tick`, like immediates.
     yield_tasks: Cell<Vec<Task>>,
-    /// See [`EventLoop::enqueue_chained_task`].
-    chained_tasks: Cell<Vec<Task>>,
-    chained_tasks_left: Cell<u32>,
 
     pub(crate) concurrent_tasks: ConcurrentQueue,
     /// See `TaskTag::is_plugin_request`: as other threads post them, and as this thread has taken them.
@@ -134,8 +131,6 @@ impl EventLoop {
             immediate_tasks: Cell::default(),
             next_immediate_tasks: Cell::default(),
             yield_tasks: Cell::default(),
-            chained_tasks: Cell::default(),
-            chained_tasks_left: Cell::new(Self::CHAINED_TASKS_PER_TURN),
             concurrent_tasks: ConcurrentQueue::default(),
             concurrent_plugin_requests: ConcurrentQueue::default(),
             plugin_requests: UnsafeCell::new(Queue::init()),
@@ -715,7 +710,6 @@ impl EventLoop {
     /// returning and timers / I/O never run. What is left is picked up by the
     /// next `tick()`, after a non-blocking poll (`has_pending_tasks`).
     const CONCURRENT_REFILLS_PER_TICK: u32 = 8;
-    const CHAINED_TASKS_PER_TURN: u32 = 32;
 
     /// Work is queued that the next `tick()` will run: the poll before it must
     /// not block.
@@ -975,53 +969,21 @@ impl EventLoop {
     }
 
     pub(crate) fn has_yield_tasks(&self) -> bool {
-        self.yield_tasks.len() > 0 || self.chained_tasks.len() > 0
+        self.yield_tasks.len() > 0
     }
 
     /// `auto_tick`, before it polls: last iteration's yielded tasks become
     /// runnable. Returns whether there are any, so the poll does not block.
     pub fn promote_yield_tasks(&self) -> bool {
-        self.promote_chained_tasks() | self.promote(&self.yield_tasks)
-    }
-
-    fn promote(&self, waiting: &Cell<Vec<Task>>) -> bool {
-        if waiting.len() == 0 {
+        if !self.has_yield_tasks() {
             return false;
         }
         // SAFETY: `write_item` only allocates.
         let tasks = unsafe { &mut *self.tasks.get() };
-        for task in waiting.take() {
+        for task in self.yield_tasks.take() {
             let _ = tasks.write_item(task);
         }
         true
-    }
-
-    /// For a task whose script can queue the next of its kind. Once so many of them have run in a turn
-    /// ([`count_chained_task`](Self::count_chained_task)), they yield. Unlike [`EventLoop::yield_tasks`] they also
-    /// go on where no `auto_tick` follows.
-    pub fn enqueue_chained_task(&self, task: Task) {
-        if self.chained_tasks_left.get() > 0 || self.closed_for_tasks.get() {
-            return self.enqueue_task(task);
-        }
-        // SAFETY: `push` only allocates.
-        unsafe { &mut *self.chained_tasks.as_ptr() }.push(task);
-    }
-
-    pub fn count_chained_task(&self) {
-        (self.chained_tasks_left).update(|left| left.saturating_sub(1));
-    }
-
-    pub fn promote_chained_tasks(&self) -> bool {
-        self.chained_tasks_left.set(Self::CHAINED_TASKS_PER_TURN);
-        self.promote(&self.chained_tasks)
-    }
-
-    /// For the REPL, which blocks on its input next: nothing would get the turn.
-    pub fn tick_without_yielding(&self) {
-        let _ = self.promote_chained_tasks();
-        self.chained_tasks_left.set(u32::MAX);
-        self.tick();
-        self.chained_tasks_left.set(Self::CHAINED_TASKS_PER_TURN);
     }
 
     /// `tickImmediateTasks` — swaps the two
@@ -1286,9 +1248,6 @@ impl EventLoop {
             self.auto_tick_active();
         } else {
             vm.gc_controller.process_gc_timer();
-            if self.promote_chained_tasks() || self.has_pending_tasks() {
-                self.wakeup();
-            }
             // `tick()` below can start work (e.g. a --hot reload) whose only wake
             // source is a cross-thread `wakeup()`; bound the park, same as the GC
             // timerfd used to.

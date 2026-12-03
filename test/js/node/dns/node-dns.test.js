@@ -1685,38 +1685,6 @@ describe("resolve record types", () => {
     }
   });
 
-  test.concurrent.each([
-    ["dns.promises.resolve4", "10.0.0.1"],
-    ["util.promisify(dns.resolve4)", "10.0.0.1"],
-    ["Bun.dns.resolveNs", "ns1.example.test"],
-  ])("a timer fires during a loop of %s() that the cache answers", async (method, expected) => {
-    const { socket, resolver } = await startFakeServer();
-    try {
-      const script = `
-        dns.setServers(${JSON.stringify(resolver.getServers())});
-        const resolve = ${method};
-        await resolve("${NAME}");
-        let fired = false, last;
-        setTimeout(() => (fired = true));
-        for (let i = 0; i < 100_000 && !fired; i++) [last] = await resolve("${NAME}");
-        console.log(fired, last);
-      `;
-      expect(await bunRun(["-e", script])).toSpawn(`true ${expected}`);
-    } finally {
-      socket.close();
-    }
-  });
-
-  test.concurrent("a timer fires during a loop that makes a resolver for each call", async () => {
-    const script = `
-      let fired = false;
-      setTimeout(() => (fired = true));
-      for (let i = 0; i < 100_000 && !fired; i++) await new dns.promises.Resolver().resolve4("a..b").catch(() => {});
-      console.log(fired);
-    `;
-    expect(await bunRun(["-e", script])).toSpawn("true");
-  });
-
   test.concurrent("a callback runs in the async context of its call", async () => {
     const { socket, resolver: other } = await startFakeServer();
     try {
@@ -1778,13 +1746,9 @@ describe("resolve record types", () => {
 
   test.concurrent("Bun.dns has fulfilled its promise on return if it needs no I/O", async () => {
     const script = `
-      const lookup = () => Bun.dns.lookup("127.0.0.1", { backend: "c-ares" });
-      console.log(...new Set(Array.from({ length: 100 }, lookup).map(Bun.peek.status)));
-      // A few of these give the event loop its turn.
-      for (let i = 0; i < 1100; i++) await lookup();
-      console.log(Bun.peek.status(lookup()));
+      console.log(Bun.peek.status(Bun.dns.lookup("127.0.0.1", { backend: "c-ares" })));
     `;
-    expect(await bunRun(["-e", script])).toSpawn("fulfilled\nfulfilled");
+    expect(await bunRun(["-e", script])).toSpawn("fulfilled");
   });
 
   test("a callback finds the promise of Bun.dns settled that shares its answer", async () => {
@@ -1855,21 +1819,6 @@ describe("resolve record types", () => {
       `);
       expect(result).toSpawn("returned");
     });
-  });
-
-  test.concurrent("a timer fires during a loop of lookups whose steps turn the event loop", async () => {
-    const script = `
-      let fired = false;
-      setTimeout(() => (fired = true));
-      for (let i = 0; i < 1000 && !fired; i++) {
-        await dns.promises.resolve4("a..b").catch(() => {});
-        try {
-          (${turnEventLoopUntil})(Promise.resolve().then(() => Promise.reject()));
-        } catch {}
-      }
-      console.log(fired);
-    `;
-    expect(await bunRun(["-e", script])).toSpawn("true");
   });
 
   const turnEventLoopForever = JSON.stringify(`(${turnEventLoopUntil})(new Promise(() => {}))`);
@@ -2011,33 +1960,18 @@ describe("resolve record types", () => {
     expect(await bunRun(["-e", script])).toSpawn("store");
   });
 
-  test.concurrent.each([
-    [
-      "a loop of answers that need no I/O goes on",
-      `async function data() {
-        for (let i = 0; i < 500; i++) await dns.promises.resolve4("a..b").catch(() => {});
-        done(true);
-      }
-      queueMicrotask(fail);`,
-    ],
-    [
-      "an answer that needs no I/O does not wait for the loop to wake up, which takes a second,",
-      `function data() {
-        let reported;
-        queueMicrotask(() => (reported = performance.now()));
-        dns.resolve4("a..b", () => done(performance.now() - reported < 900));
-        fail();
-      }`,
-    ],
-  ])("%s under --watch after an uncaught error", async (_, source) => {
+  test.concurrent("answers that need no I/O arrive under --watch after an uncaught error", async () => {
     using dir = tempDir("dns-watch", {
       "index.js": `
         const dns = require("node:dns");
-        const done = result => (console.log(result), process.exit(0));
-        const fail = () => { throw new Error("uncaught"); };
+        async function data() {
+          for (let i = 0; i < 500; i++) await dns.promises.resolve4("a..b").catch(() => {});
+          console.log("done");
+          process.exit(0);
+        }
         const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data } });
         Bun.connect({ hostname: "127.0.0.1", port, socket: { open: socket => socket.write("x"), data() {} } });
-        ${source}
+        queueMicrotask(() => { throw new Error("uncaught"); });
       `,
     });
     await using proc = Bun.spawn({
@@ -2046,23 +1980,17 @@ describe("resolve record types", () => {
       cwd: String(dir),
       stderr: "ignore",
     });
-    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["true\n", 0]);
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["done\n", 0]);
   });
 
-  test.concurrent.each([
-    ["many at once", `let left = 100; for (let i = left; i--; ) dns.lookup("a..b", () => --left || done())`],
-    [
-      "one after many",
-      `for (let i = 0; i < 32; i++) await dns.promises.lookup("a..b").catch(() => {}); dns.lookup("a..b", done)`,
-    ],
-  ])("answers that need no I/O arrive before the last test's file ends: %s", async (_, source) => {
+  test.concurrent("answers that need no I/O arrive before the last test's file ends", async () => {
     using dir = tempDir("dns-last-test", {
       "a.test.js": `
         const [dns, fs, { test }] = ["node:dns", "node:fs", "bun:test"].map(require);
-        const done = () => console.log("done");
         test("a", async () => {
           await fs.promises.stat(".");
-          ${source};
+          let left = 100;
+          (function next() { --left ? dns.lookup("a..b", next) : console.log("done"); })();
         });
       `,
     });
@@ -2076,7 +2004,6 @@ describe("resolve record types", () => {
     using home = tempDir("dns-repl", {});
     const lines = [
       `var dns = require("node:dns"), count = 0`,
-      `for (let i = 0; i < 100; i++) dns.resolve4("a..b", () => count++)`,
       `(function next() { if (++count < 300) dns.resolve4("a..b", next) })()`,
       `"answers: " + count`,
     ];

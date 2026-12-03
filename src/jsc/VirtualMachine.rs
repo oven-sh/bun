@@ -1736,7 +1736,6 @@ impl VirtualMachine {
         });
         self.macro_mode.set(true);
         self.event_loop.set(&raw const self.macro_event_loop);
-        let _ = self.macro_event_loop.promote_chained_tasks();
         bun_analytics::features::macros.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.transpiler_store.enabled.set(false);
     }

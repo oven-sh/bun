@@ -529,13 +529,6 @@ pub(crate) fn take_reusable(
     files: &mut [Interned],
 ) -> Option<(usize, Vec<Reused>)> {
     let mode = mode?;
-    // The store's safety with `--parallel` and two runs at once rests on `flock`.
-    if cfg!(not(unix)) {
-        pretty_error!(
-            "<r><yellow>warn<r><d>:<r> --reuse is not available on this platform; every file runs\n"
-        );
-        return None;
-    }
     let (Some(fingerprint), Some(dir)) = (recorder::fingerprint_hash(vm), recorder::record_dir(vm))
     else {
         pretty_error!(

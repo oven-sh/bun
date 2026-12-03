@@ -3578,9 +3578,7 @@ describe.concurrent("mocks and spies do not outlive their test file", () => {
   });
 });
 
-// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
-// `--reuse` says it is unavailable and every file runs.
-describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_RECORD_DIR writes one record of inputs per test file", () => {
+describe.concurrent("BUN_TEST_INPUT_RECORD_DIR writes one record of inputs per test file", () => {
   const recorderFixtures = {
     "package.json": `{ "name": "recorded" }`,
     "shared.ts": `export const value = 1;\n`,
@@ -3709,9 +3707,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_RECORD_DIR writes one reco
   });
 });
 
-// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
-// `--reuse` says it is unavailable and every file runs.
-describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files whose record still holds", () => {
+describe.concurrent("BUN_TEST_INPUT_REUSE skips test files whose record still holds", () => {
   const files = {
     "package.json": `{ "name": "reused" }`,
     "shared.ts": `export const value = 1;\n`,
@@ -3777,6 +3773,40 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       exitCode: 0,
     });
   });
+
+  // The drive's letter and the separators are the two parts of a path that Windows reads either way.
+  test.skipIf(!isWindows)(
+    "a path spelled with the other separator or case of the drive is the same input",
+    async () => {
+      using dir = tempDir("input-reuse-spelling", {
+        "package.json": `{ "name": "spelling" }`,
+        "data.txt": "one\n",
+        "reads.test.ts": `
+        import { expect, test } from "bun:test";
+        import { readFileSync } from "node:fs";
+        test("reads", () => {
+          const path = import.meta.dir + "\\data.txt";
+          const drive = path[0] === path[0].toLowerCase() ? path[0].toUpperCase() : path[0].toLowerCase();
+          expect(readFileSync(drive + path.slice(1), "utf8")).toBe(readFileSync(path.replaceAll("\\", "/"), "utf8"));
+        });
+      `,
+      });
+      const one = ["./reads.test.ts"];
+      const lower = String(dir)[0].toLowerCase() + String(dir).slice(1);
+      const upper = String(dir)[0].toUpperCase() + String(dir).slice(1);
+      await runTests(lower, ["--isolate"], one, { ...record, BUN_TEST_INPUT_RECORD_JSON: "1" });
+      const json = JSON.parse(fs.readFileSync(join(String(dir), "records", "reads.test.ts.json"), "utf8"));
+      const unchanged = await runTests(upper, ["--isolate"], one, reuse);
+      fs.writeFileSync(join(String(dir), "data.txt"), "two\n");
+      const changed = await runTests(upper, ["--isolate"], one, reuse);
+      expect({
+        reads: json.reads.map((read: any) => [read.look, read.path]),
+        unchanged: reusedFiles(unchanged.stderr),
+        changed: reusedFiles(changed.stderr),
+      }).toEqual({ reads: [["content", "data.txt"]], unchanged: ["reads.test.ts"], changed: [] });
+      expect(changed.stderr).toContain("reuse: reads.test.ts runs: own-read content data.txt");
+    },
+  );
 
   test("--shard deals the files before reuse, so shards with their own stores each reuse and report only their own", async () => {
     const four = Object.fromEntries(
@@ -4617,6 +4647,31 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
         same: ["plain.test.ts", "reads.test.ts"],
         changed: [["plain.test.ts"], ["reads.test.ts: env API_URL"]],
         unset: ["plain.test.ts", "reads.test.ts"],
+      });
+    });
+
+    // On Windows `process.env` finds a variable by its name in any case.
+    test.skipIf(!isWindows)("a variable read by its name in another case is the same input", async () => {
+      using dir = tempDir("input-reuse-env-case", {
+        "package.json": `{ "name": "env-case" }`,
+        "lower.test.ts": body(`process.env.api_url ?? "none"`),
+        "mixed.test.ts": body(`"Api_Url" in process.env`),
+        "plain.test.ts": body(`1`),
+      });
+      const all = ["./lower.test.ts", "./mixed.test.ts", "./plain.test.ts"];
+      const run = (env: Record<string, string>) => runTests(String(dir), ["--isolate"], all, { ...reuse, ...env });
+      await runTests(String(dir), ["--isolate"], all, { ...record, API_URL: "http://one" });
+      const same = await run({ Api_Url: "http://one" });
+      const changed = await run({ API_URL: "http://two" });
+      const unset = await run({});
+      expect({
+        same: reusedFiles(same.stderr),
+        changed: [reusedFiles(changed.stderr), explained(changed.stderr)],
+        unset: [reusedFiles(unset.stderr), explained(unset.stderr)],
+      }).toEqual({
+        same: ["lower.test.ts", "mixed.test.ts", "plain.test.ts"],
+        changed: [["plain.test.ts"], ["lower.test.ts: env API_URL", "mixed.test.ts: env API_URL"]],
+        unset: [["plain.test.ts"], ["lower.test.ts: env API_URL", "mixed.test.ts: env API_URL"]],
       });
     });
 
@@ -5582,9 +5637,7 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
   });
 });
 
-// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
-// `--reuse` says it is unavailable and every file runs.
-describe.concurrent.skipIf(isWindows)("native code a test file loads by a path is an input of its record", () => {
+describe.concurrent("native code a test file loads by a path is an input of its record", () => {
   const record = { ...bunEnv, BUN_TEST_INPUT_RECORD_DIR: "records", BUN_TEST_PARALLEL_SCALE_MS: "0" };
   const reuse = { ...record, BUN_TEST_INPUT_REUSE: "explain" };
   const reusedFiles = (stderr: string) => [...stderr.matchAll(/^(\S+): reused, /gm)].map(m => m[1]).sort();
@@ -5728,9 +5781,7 @@ describe.concurrent.skipIf(isWindows)("native code a test file loads by a path i
   );
 });
 
-// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
-// `--reuse` says it is unavailable and every file runs.
-describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
+describe.concurrent("bun test --reuse", () => {
   const files = {
     "package.json": `{ "name": "reuse-flag" }`,
     "shared.ts": `export const value = 1;\n`,

@@ -596,6 +596,7 @@ pub struct Spare<'s> {
     widened_types: shortcuts::TypeMap<TypeId>,
     apparent_types_of_intersections: shortcuts::TypeMap<TypeId>,
     aot_answers: aot::KeptAnswers,
+    spare_of_probes: Option<Box<Spare<'s>>>,
 }
 
 /// `Checker::rechecked_exprs` and `Checker::rechecked_members`.
@@ -867,6 +868,7 @@ impl<'s> Program<'s> {
             widened_types: Default::default(),
             apparent_types_of_intersections: Default::default(),
             aot_answers: Default::default(),
+            spare_of_probes: None,
         })
     }
 
@@ -1245,6 +1247,7 @@ impl<'s> Program<'s> {
             work_trap: WORK_TRAP_DISARMED,
             rejected_expressions: Vec::new(),
             aot_answers: spare.aot_answers,
+            spare_of_probes: spare.spare_of_probes,
             side_effect_free: Default::default(),
             context_sensitive_functions: Default::default(),
             context_sensitivity_visits: Default::default(),
@@ -2519,6 +2522,8 @@ pub struct Checker<'p, 's> {
         reason = "taking one moves a pointer instead of 592 bytes"
     )]
     spare_inferences: Vec<Box<infer::Inference>>,
+    /// What the next probe of `are_variances_order_independent` reuses.
+    spare_of_probes: Option<Box<Spare<'s>>>,
     variances_in_progress: Vec<Sym>,
     /// In-progress symbols that a cycle re-entered. Their variances read as empty until the measurement finishes.
     variances_marked_empty: Vec<Sym>,

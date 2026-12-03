@@ -861,8 +861,8 @@ impl<'s> Checker<'_, 's> {
         self.task.see_commits(view, is_alone, immediate_tables);
     }
 
-    /// Call right after `begin_task`, for a task that publishes nothing and only lives inside another one. It sees other
-    /// tasks' commits.
+    /// Call right after `begin_task`, for a task that commits nothing and only lives inside another one, until
+    /// `end_probe`. It sees other tasks' commits.
     pub(super) fn begin_probe(&mut self) {
         let files = self.p.files.modules.len();
         self.task.see_commits(self.p.commits.view(files), false, 0);
@@ -1341,6 +1341,7 @@ impl<'p, 's> Checker<'p, 's> {
             widened_types: self.widened_types,
             apparent_types_of_intersections: self.apparent_types_of_intersections,
             aot_answers: self.aot_answers,
+            spare_of_probes: self.spare_of_probes,
         });
         spare.task_facts.clear();
         spare.simplified.iter_mut().for_each(|map| map.clear());
@@ -1351,6 +1352,12 @@ impl<'p, 's> Checker<'p, 's> {
         spare.apparent_types_of_intersections.clear();
         spare.aot_answers.end_task();
         spare
+    }
+
+    /// Ends a task that `begin_probe` was called for and drops the checker, like `into_spare`.
+    pub(super) fn end_probe(mut self: Box<Self>) -> Box<Spare<'s>> {
+        self.task.end(self.p);
+        self.into_spare()
     }
 }
 

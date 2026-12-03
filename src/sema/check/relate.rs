@@ -3385,14 +3385,15 @@ impl<'p, 's> Checker<'p, 's> {
     /// dropped with everything it stored and reported.
     ///
     /// That's as many symbols as there are in the cycle, from each of them. For a large cycle a thrown-away visit is cheaper.
-    fn are_variances_order_independent(&self) -> bool {
+    fn are_variances_order_independent(&mut self) -> bool {
         const LARGEST_CYCLE: usize = 16;
-        let measured = &self.variances_measured;
-        if measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
+        if self.variances_measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
             return false;
         }
-        measured.iter().all(|&(first, _)| {
-            let mut checker = Box::new(self.p.checker_reusing(None));
+        let mut spare = self.spare_of_probes.take();
+        let measured = &self.variances_measured;
+        let is_independent = measured.iter().all(|&(first, _)| {
+            let mut checker = Box::new(self.p.checker_reusing(spare.take()));
             checker.set_requested(self.expected);
             checker.copy_left_out_from(self);
             checker.stack_base = self.stack_base;
@@ -3405,12 +3406,16 @@ impl<'p, 's> Checker<'p, 's> {
             for &(sym, _) in measured {
                 checker.variances_of(sym);
             }
-            !checker.task.was_discarded()
+            let has_same_variances = !checker.task.was_discarded()
                 && checker.task.order_dependent_variances.is_empty()
                 && (checker.variances_measured.iter()).all(|&(sym, variances)| {
                     (measured.iter().find(|it| it.0 == sym)).is_none_or(|it| it.1 == variances)
-                })
-        })
+                });
+            spare = Some(checker.end_probe());
+            has_same_variances
+        });
+        self.spare_of_probes = spare;
+        is_independent
     }
 
     fn note_variances_awaiting_commit(&mut self) {

@@ -802,6 +802,90 @@ fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the
     });
 }
 
+#[test]
+fn measuring_cyclic_variances_returns_unused_ids() {
+    let rings = [
+        "export interface N0<T> { m0(x: N1<T>): N1<T>; m3: T }\n\
+         export interface N1<T> { m1: (x: N0<() => T>) => void }\n",
+        "export interface N0<T> { m0: <U extends T>(x: U) => N1<T[]>; m1: N2<T> }\n\
+         export interface N1<T> { m0: N1<() => T>; m1: <U extends T>(x: U) => N2<T>; m2: (x: T) => void }\n\
+         export interface N2<T> { m0: T[]; m1: N0<{ a: T }>; m2: <U extends T>(x: U) => N2<() => T> }\n",
+        "export interface N0<T> { m0: (x: N1<T>) => N1<T>; m1: N2<T | string> }\n\
+         export interface N1<T> { m0: N2<{ a: T; b(x: T): T }>; m1: T }\n\
+         export interface N2<T> { m0: () => N0<[T, { a: T }]>; m1: N1<(x: T) => T> }\n",
+        "export interface N0<T> { m0(x: N1<string>): N1<string>; m1(x: N1<T[]>): N1<T[]> }\n\
+         export interface N1<T> { m0: N2<T>; m1(x: N2<N0<T>>): N2<N0<T>>; m2: (x: N2<T[]>) => void }\n\
+         export interface N2<T> { readonly m0: T; readonly m1: N0<T>; m2: (x: N1<string>) => void; m3: (x: T) => void }\n",
+        "export interface N0<T> { m0: N1<{ a: T }>; m1: (x: T) => void }\n\
+         export interface N1<T> { m0: N0<{ b: () => T }>; m1: () => T }\n",
+    ];
+    let names: Vec<[String; 2]> = (0..rings.len())
+        .map(|ring| [format!("ring{ring}.ts"), format!("uses{ring}.ts")])
+        .collect();
+    let uses: Vec<String> = (0..rings.len())
+        .map(|ring| {
+            format!(
+                "import type {{ N0 }} from \"./ring{ring}\";\n\
+                 export const v: N0<{{ a: string }}> = null! as N0<{{ a: \"x\"; b: number }}>;\n"
+            )
+        })
+        .collect();
+    let imports: String = (0..rings.len())
+        .map(|ring| format!("import \"./uses{ring}\";\n"))
+        .collect();
+    let main = format!("import \"./first\";\n{imports}");
+    let mut files = vec![
+        ("main.ts", &main[..]),
+        ("first.ts", "export const first = 1;\n"),
+    ];
+    for ((names, ring), uses) in names.iter().zip(rings).zip(&uses) {
+        files.extend([(&names[0][..], ring), (&names[1][..], &uses[..])]);
+    }
+    with_program(&files, &["./main.ts"], 1, |program| {
+        let first = program.file("first.ts");
+        let readers: Vec<FileId> = names.iter().map(|it| program.file(&it[1])).collect();
+        let visits = AtomicUsize::new(0);
+        let mut to_check: Vec<FileId> = (0..program.files().modules.len() as u32)
+            .map(FileId)
+            .collect();
+        to_check.shared_sort_by_key(|&file| program.files().rank_of_file(file));
+        let report = run_queue(
+            program.loaded,
+            program.host,
+            program.request,
+            to_check,
+            &FileWork {
+                requested: &|_| Requested::All,
+                after_file: Some(&|checker, file, parts| {
+                    if file != first {
+                        return;
+                    }
+                    let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
+                        checker.set_first_in_order(false, false);
+                        checker.set_first_in_round(false);
+                        checker.set_requested(Requested::All);
+                        drop(checker.check_file(readers[part]));
+                        visits.fetch_add(1, Ordering::Relaxed);
+                    };
+                    let types = &checker.p.types;
+                    let before = types.count_unreturned_ids();
+                    parts.run(readers.len(), &check_reader, &mut || {});
+                    assert_eq!(types.count_unreturned_ids(), before);
+                }),
+                after_commit: &|_| {},
+                frees_tree: &|_| false,
+                is_last_pass: &|| false,
+                note_cycles_entered: None,
+                cycles_entered_before: &Default::default,
+                first_round: LOWERING_ROUNDS,
+                left_out_bodies: None,
+            },
+        );
+        assert_eq!(visits.into_inner(), readers.len());
+        drop(report);
+    });
+}
+
 fn check_file_at_limits(limited: &str, discards_first_visits: bool) -> (usize, [usize; 2]) {
     let letters = ('a'..='z').chain('A'..='Z');
     let letters: Vec<String> = letters.map(|it| format!("\"{it}\"")).collect();

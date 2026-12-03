@@ -267,6 +267,107 @@ function f() {
       "main.ts(7,14): TS2304: Cannot find name 'absent'.",
     ],
   ],
+  [
+    "a method that is declared twice",
+    {},
+    `export {};
+class C {
+  m() {
+    export = absent;
+  }
+  x = 1;
+  m() {}
+}
+const n: number = new C().m;
+`,
+    [
+      "main.ts(3,3): TS2393: Duplicate function implementation.",
+      "main.ts(4,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(4,14): TS2304: Cannot find name 'absent'.",
+      "main.ts(7,3): TS2393: Duplicate function implementation.",
+      "main.ts(9,7): TS2322: Type '{ (): void; (): void; \"export=\": any; }' is not assignable to type 'number'.",
+    ],
+  ],
+  [
+    "a method whose second declaration has a decorator",
+    {},
+    `export {};
+declare function d(...a: any[]): any;
+class C {
+  m() {
+    export = absent;
+  }
+  [k: string]: number;
+  @d m() {}
+}
+`,
+    [
+      "main.ts(4,3): TS2393: Duplicate function implementation.",
+      "main.ts(4,3): TS2411: Property 'm' of type '{ (): void; (): void; \"export=\": any; }' is not assignable to 'string' index type 'number'.",
+      "main.ts(5,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(5,14): TS2304: Cannot find name 'absent'.",
+      "main.ts(8,6): TS2393: Duplicate function implementation.",
+    ],
+  ],
+  [
+    "a static method that is declared twice",
+    {},
+    `export {};
+class C {
+  static m() {
+    export default absent;
+  }
+  x = 1;
+  static m() {}
+}
+const n: number = C.m;
+`,
+    [
+      "main.ts(3,10): TS2393: Duplicate function implementation.",
+      "main.ts(4,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(4,20): TS2304: Cannot find name 'absent'.",
+      "main.ts(7,10): TS2393: Duplicate function implementation.",
+      "main.ts(9,7): TS2322: Type '{ (): void; (): void; default: any; }' is not assignable to type 'number'.",
+    ],
+  ],
+  [
+    "a method with a late-bound name that is declared twice",
+    {},
+    `export {};
+const k = 'q';
+class C {
+  [k]() {
+    export = absent;
+  }
+  x = 1;
+  [k]() {}
+}
+const n: number = new C().q;
+`,
+    [
+      "main.ts(4,3): TS2393: Duplicate function implementation.",
+      "main.ts(5,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(8,3): TS2393: Duplicate function implementation.",
+      "main.ts(10,7): TS2322: Type '{ (): void; (): void; }' is not assignable to type 'number'.",
+    ],
+  ],
+  [
+    "a member of a type-only export that is circular",
+    {},
+    `export {};
+const o = {
+  m() {
+    export default E.A;
+    export type { E };
+  },
+};
+`,
+    [
+      "main.ts(4,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(5,5): TS1233: An export declaration can only be used at the top level of a namespace or module.",
+      "main.ts(5,19): TS2303: Circular definition of import alias 'E'.",
+    ],
+  ],
 ])("%s", async (_, options, program, errors) => {
   using dir = tempDir("check-misplaced-exports", {
     "main.ts": program,

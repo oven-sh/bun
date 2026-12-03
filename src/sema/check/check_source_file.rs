@@ -70,6 +70,12 @@ impl<'s> Checker<'_, 's> {
         self.ran_out_of_stack.replace(false)
     }
 
+    /// Call after `check_file`. Returns true if a query in that file is so deep that the task was discarded, and resets the
+    /// flag.
+    pub fn take_needs_stack_of_last_round(&mut self) -> bool {
+        self.needs_stack_of_last_round.replace(false)
+    }
+
     /// `checkSourceFile`
     pub(super) fn check_source_file(&mut self, file: FileId) {
         self.deferred_nodes.clear();

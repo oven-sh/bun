@@ -46,11 +46,10 @@ fn topics() -> Vec<Topic> {
     let others = [
         Topic::Inheritance,
         Topic::DynamicImport,
+        Topic::BoundFunction,
         Topic::DataFile,
         Topic::CommonJsExports,
         Topic::Decorator,
-        Topic::ListMethod,
-        Topic::BoundFunction,
     ];
     topics.chain(others).collect()
 }

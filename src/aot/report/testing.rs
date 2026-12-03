@@ -1,9 +1,8 @@
 use std::borrow::Cow;
-use std::num::NonZero;
 
 use bun_options_types::aot_options::AotOptions;
 use bun_sema::atom::Interner;
-use bun_sema::bind::{BindOptions, Decl, RuntimeBindOptions, bind};
+use bun_sema::bind::{BindOptions, RuntimeBindOptions, bind};
 use bun_sema::hir::FnId;
 use bun_sema::program::FileId;
 use bun_sema::session::Session;
@@ -148,13 +147,8 @@ pub(super) fn unlinked_outlines_of(
             is_in_program: file == 0,
             inner_modules,
             export_behind_import: &|_| None,
-            is_import_of_runtime: &|it| match bound.symbol(it).decls {
-                [Decl::ImportDefault(it)] => atoms.bytes(hir[*it].spec).starts_with(b"node:"),
-                _ => false,
-            },
-            declaration_behind_import: &|_| None,
             export_behind_member: &|_| None,
-            exports_used_without_name: &[],
+            exports_read_from_object: &[],
         };
         Some(Outline::of(&hir, &bound, &links))
     };
@@ -182,7 +176,7 @@ impl<'a> ReportFixture<'a> {
             statistics: Statistics::default(),
             // The thread pool has no threads in a unit test.
             options: AotOptions {
-                thread_count: NonZero::new(1),
+                thread_count: std::num::NonZero::new(1),
                 ..AotOptions::default()
             },
             used_features: UsedFeatures {

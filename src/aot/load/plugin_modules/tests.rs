@@ -322,14 +322,6 @@ fn virtual_path_holds_the_path_that_the_plugin_gave() {
 }
 
 #[test]
-fn module_without_a_place_on_disk_is_made_by_a_plugin() {
-    use crate::load::installed_packages::is_made_by_plugin;
-    assert!(is_made_by_plugin(&create_virtual_path(b"a", b"b/c")));
-    assert!(!is_made_by_plugin(&create_virtual_path(b"a", b"/b/c")));
-    assert!(!is_made_by_plugin(b"/p/a.js"));
-}
-
-#[test]
 fn resolve_answers_without_virtual_path() {
     let provider = TestProvider {
         resolve_answer: resolve_specifier_in_namespace,

@@ -91,7 +91,7 @@ pub fn to_messages(texts: &SourceTexts, entries: &[ReportEntry]) -> Vec<ReportMe
     let mut order: Vec<usize> = (0..parts.len()).collect();
     order.shared_sort_unstable_by_key(|&index| parts[index].1);
 
-    let mut locator = ModuleLocator::of_written_text(texts);
+    let mut locator = ModuleLocator::new(texts);
     let mut located: Vec<Option<driver::Diagnostic>> = parts.iter().map(|_| None).collect();
     for index in order {
         let (text, position) = take(&mut parts[index]);

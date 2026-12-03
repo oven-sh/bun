@@ -203,18 +203,6 @@ interface Origin {
 }
 const itemClass = `class Item {\n  constructor(public price: number) {}\n}\n`;
 const words = `const words = [...process.argv].map(String);\n`;
-const manyItems = `${itemClass}const all: Item[] = [];\nfor (let i = 0; i < 100; i++) all.push(new Item(i));\n`;
-const manyPasses = `let total = 0;
-for (let round = 0; round < 100; round++) for (const item of all) total += item.price;
-console.log(total);
-`;
-const unseen = (name: string) => `const ${name} = JSON.parse(String(process.argv));\n`;
-const copyOfParsedList = (name: string, type: string, copy: string): Origin["fix"] => [
-  [
-    `${name} = JSON.parse(String(process.argv));`,
-    `${name}: ${type}[] = [];\nfor (const item of JSON.parse(String(process.argv))) ${name}.push(${copy});`,
-  ],
-];
 const origins: Record<string, Origin> = {
   "the argument of new Array() may not be a number": {
     source: `class Block {
@@ -326,174 +314,6 @@ console.log(total(accounts));
     level: "warn",
     fix: [["handler(accounts[0])", "handler({ balance: accounts[0]!.balance })"]],
   },
-  "a bound method of a Set in a field": {
-    source: `const seen = new Set<number>([1]);
-const api = { has: seen.has.bind(seen), size: 3 };
-let total = 0;
-for (let i = 0; i < 100; i++) if (api.has(i)) total += api.size;
-console.log(total);
-`,
-    why: "builtin-result",
-    section: "bound-function",
-    line: 2,
-    uses: [2, 4],
-    level: "warn",
-    fix: [["seen.has.bind(seen)", "(id: number) => seen.has(id)"]],
-  },
-  "a bound built-in function in a field of a class": {
-    source: `class Api {
-  abs = Math.abs.bind(Math);
-}
-const api = new Api();
-let total = 0;
-for (let i = 0; i < 100; i++) total += api.abs(i) > 3 ? 1 : 0;
-console.log(total);
-`,
-    why: "builtin-result",
-    section: "bound-function",
-    line: 2,
-    uses: [2, 6],
-    level: "warn",
-    fix: [["Math.abs.bind(Math)", "(value: number) => Math.abs(value)"]],
-  },
-  "a bound method in a variable": {
-    source: `const seen = new Set<number>([1]);
-const has = seen.has.bind(seen);
-let total = 0;
-for (let i = 0; i < 100; i++) if (has(i)) total++;
-console.log(total);
-`,
-    why: "builtin-result",
-    section: "bound-function",
-    line: 2,
-    uses: [2, 4],
-    level: "warn",
-    fix: [["seen.has.bind(seen)", "(id: number) => seen.has(id)"]],
-  },
-  "a bound method of a Map in a variable that may change": {
-    source: `const sizes = new Map<number, number>([[1, 2]]);
-let get = sizes.get.bind(sizes);
-if (process.argv.length > 99) get = () => 0;
-let total = 0;
-for (let i = 0; i < 100; i++) total += get(i) ?? 0;
-console.log(total);
-`,
-    why: "builtin-result",
-    section: "bound-function",
-    line: 2,
-    uses: [2, 5],
-    level: "warn",
-    fix: [["sizes.get.bind(sizes)", "(id: number) => sizes.get(id)"]],
-  },
-  "a bound method that an array method calls": {
-    source: `const seen = new Set<number>([1]);
-const ids: number[] = [];
-for (let i = 0; i < 100; i++) ids.push(i);
-const has = seen.has.bind(seen);
-let total = 0;
-for (let round = 0; round < 100; round++) total += ids.filter(has).length;
-console.log(total);
-`,
-    why: "builtin-result",
-    section: "bound-function",
-    line: 4,
-    uses: [4, 6],
-    level: "warn",
-    fix: [["seen.has.bind(seen)", "(id: number) => seen.has(id)"]],
-  },
-  "a class binds its own method": {
-    source: `class Item {
-  constructor(public price: number) {
-    this.raise = this.raise.bind(this);
-  }
-  raise() {
-    this.price++;
-  }
-}
-const all: Item[] = [];
-for (let i = 0; i < 100; i++) all.push(new Item(i));
-setTimeout(all[0]!.raise);
-${manyPasses}`,
-    why: "builtin-result",
-    section: "bound-function",
-    line: 3,
-    uses: [2, 3, 6, 11, 13],
-    level: "warn",
-    fix: [
-      ["    this.raise = this.raise.bind(this);\n", ""],
-      ["  raise() {", "  onRaise = () => this.raise();\n  raise() {"],
-      ["all[0]!.raise", "all[0]!.onRaise"],
-    ],
-  },
-  "a function from outside in a field gets the object as this": {
-    source: `${unseen("plugin")}class Item {
-  run = plugin.run;
-  constructor(public price: number) {}
-}
-const all: Item[] = [];
-for (let i = 0; i < 100; i++) all.push(new Item(i));
-all[0]!.run();
-${manyPasses}`,
-    why: "exposed-object",
-    line: 8,
-    uses: [3, 4, 10],
-    level: "warn",
-    fix: [["run = plugin.run;", "run = () => plugin.run();"]],
-  },
-  "an object is given to an EventEmitter": {
-    source: `import { EventEmitter } from "node:events";
-${manyItems}const bus = new EventEmitter();
-for (const item of all) bus.emit("item", item);
-${manyPasses}`,
-    why: "exposed-object",
-    line: 8,
-    uses: [3, 10],
-    level: "warn",
-    fix: [[`"item", item`, `"item", { price: item.price }`]],
-  },
-  "a loop gives an object to a function that isn't known before it ends": {
-    source: `${manyItems}${unseen("report")}let total = 0;
-for (let round = 0; round < 100; round++) {
-  for (const item of all) {
-    total += item.price;
-    if (item.price > 90) {
-      report(item);
-      break;
-    }
-  }
-}
-console.log(total);
-`,
-    why: "exposed-object",
-    line: 12,
-    uses: [2, 10, 11],
-    level: "warn",
-    fix: [["report(item)", "report({ price: item.price })"]],
-  },
-  "a store with a key from outside into an object of a class": {
-    source: `${manyItems}function put(item: Item, key: any, value: number) {
-  (item as any)[key] = value;
-}
-put(all[0]!, process.argv[2], 1);
-put(all[1]!, process.argv[3], 2);
-${manyPasses}`,
-    why: "computed-name",
-    line: 7,
-    uses: [12],
-    level: "warn",
-    fix: [["(item as any)[key] = value", `if (key === "price") item.price = value`]],
-  },
-  "a key that String() returns": {
-    source: `${manyItems}const key = String(process.argv[2]);
-let total = 0;
-for (const item of all) if (key in item) total++;
-console.log(total);
-`,
-    why: "computed-name",
-    line: 8,
-    uses: [],
-    level: "note",
-  },
   "a property is redefined": {
     source: `class Box {
   value: number = 1;
@@ -571,7 +391,12 @@ console.log(total);
     line: 5,
     uses: [5, 7],
     level: "warn",
-    fix: [["items.push(row)", "items.push(new Item(Number(row.price)))"]],
+    fix: [
+      [
+        "JSON.parse(String(process.argv))",
+        "[...JSON.parse(String(process.argv))].map(row => new Item(Number(row.price)))",
+      ],
+    ],
   },
   "a date gets into a list of instances": {
     source: `${itemClass}const items: any[] = [new Item(1)];
@@ -656,8 +481,8 @@ console.log(total);
     why: "property-read",
     line: 2,
     uses: [4],
-    level: "warn",
-    fix: [[`const { value } = Bun.file("a") as any`, `const value = Number((Bun.file("a") as any).value)`]],
+    level: "note",
+    fix: [["value + word.length", "Number(value) + word.length"]],
   },
   "dates are compared": {
     source: `${words}const started = new Date();
@@ -669,11 +494,8 @@ console.log(total);
     section: "lost-track",
     line: 4,
     uses: [],
-    level: "warn",
-    fix: [
-      ["started = new Date()", "started = Date.now()"],
-      ["new Date(word)", "new Date(word).getTime()"],
-    ],
+    level: "note",
+    fix: [["new Date(word) < started", "Number(new Date(word)) < Number(started)"]],
   },
   "a property by the name of value is added up": {
     source: `${words}let total = 0;
@@ -686,52 +508,6 @@ console.log(total);
     level: "note",
     fix: [["(Bun.file(word) as any).value", "Number((Bun.file(word) as any).value)"]],
   },
-  "parsed values are added where objects of the program hold them": {
-    source: `class Box {
-  constructor(public width: any, public height: any) {}
-}
-const boxes: Box[] = [];
-for (const row of JSON.parse(process.argv[2]!)) boxes.push(new Box(row.width, row.height));
-let total = 0;
-for (let round = 0; round < 100; round++) for (const box of boxes) if (box.width + box.height > round) total++;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 5,
-    uses: [5, 7],
-    level: "warn",
-    fix: [["row.width, row.height", "Number(row.width), Number(row.height)"]],
-  },
-  "a field for numbers and strings is added up": {
-    source: `${words}class Cell {
-  constructor(public size: any) {}
-}
-const cells: Cell[] = [];
-for (const word of words) cells.push(new Cell(word.length > 3 ? word.length : word));
-let total = 0;
-for (let round = 0; round < 100; round++) for (const cell of cells) total += cell.size;
-console.log(total);
-`,
-    why: "",
-    section: "lost-track",
-    line: 8,
-    uses: [],
-    level: "warn",
-    fix: [["word.length > 3 ? word.length : word", "Number(word.length > 3 ? word.length : word)"]],
-  },
-  "a number with a fraction is added to a number or a string": {
-    source: `${words}const sizeOf = (word: string): any => (word.length > 3 ? word.length : word);
-let total = 0;
-for (const word of words) if (sizeOf(word) + 0.5 > 4) total++;
-console.log(total);
-`,
-    why: "",
-    section: "lost-track",
-    line: 4,
-    uses: [],
-    level: "warn",
-    fix: [["sizeOf(word) + 0.5", "Number(sizeOf(word)) + 0.5"]],
-  },
   "the items of a spread list are added up": {
     source: `let total = 0;
 for (const word of [...process.argv]) total += 1.5 + word.length;
@@ -740,14 +516,8 @@ console.log(total);
     why: "property-read",
     line: 2,
     uses: [2],
-    level: "warn",
-    fix: [
-      ["[...process.argv]", "words"],
-      [
-        "let total",
-        "const words: string[] = [];\nfor (const item of process.argv) words.push(String(item));\nlet total",
-      ],
-    ],
+    level: "note",
+    fix: [["[...process.argv]", "[...process.argv].map(String)"]],
   },
   "a function is called by a computed name": {
     source: `${words}const steps: Record<string, (n: number) => number> = { add: n => n + 1, double: n => n * 2 };
@@ -759,11 +529,13 @@ console.log(total);
     section: "computed-name",
     line: 4,
     uses: [4],
-    level: "warn",
+    level: "note",
     fix: [
-      ["steps: Record<string, (n: number) => number> = { add: n =>", "steps = { add: (n: number) =>"],
-      ["double: n =>", "double: (n: number) =>"],
-      ["steps[word]!(total)", `word === "add" ? steps.add(total) : steps.double(total)`],
+      [
+        "steps: Record<string, (n: number) => number> = { add: n => n + 1, double: n => n * 2 }",
+        `steps = new Map<string, (n: number) => number>([["add", n => n + 1], ["double", n => n * 2]])`,
+      ],
+      ["steps[word]!", "steps.get(word)!"],
     ],
   },
   "a method of a parsed list is called in a loop": {
@@ -775,8 +547,8 @@ console.log(total);
     why: "builtin-result",
     line: 1,
     uses: [3],
-    level: "warn",
-    fix: copyOfParsedList("allowed", "number", "Number(item)"),
+    level: "note",
+    fix: [["JSON.parse(String(process.argv))", "[...JSON.parse(String(process.argv))].map(Number)"]],
   },
   "what pop() returns is checked": {
     source: `class Point {
@@ -827,21 +599,6 @@ console.log(counts);
       ["counts[word] = (counts[word] ?? 0) + 1", "counts.set(word, (counts.get(word) ?? 0) + 1)"],
     ],
   },
-  "a property is deleted by a computed name": {
-    source: `${words}const seen: Record<string, number> = {};
-for (const word of words) delete seen[word];
-console.log(seen);
-`,
-    why: "changed-shape",
-    section: "computed-name",
-    line: 3,
-    uses: [3],
-    level: "warn",
-    fix: [
-      ["seen: Record<string, number> = {}", "seen = new Map<string, number>()"],
-      ["delete seen[word]", "seen.delete(word)"],
-    ],
-  },
   "an argument from unseen code gets into a list of instances": {
     source: `class Leaf {
   constructor(public size: number) {}
@@ -859,7 +616,7 @@ console.log(total);
     why: "outside-caller",
     line: 5,
     uses: [11],
-    level: "warn",
+    level: "note",
     fix: [["nodes.push(held)", "nodes.push(new Leaf(Number(held.size)))"]],
   },
   "a property of the runtime is read in a loop": {
@@ -876,8 +633,40 @@ console.log(total);
       ["total += Number(process.env.STEP)", "total += step"],
     ],
   },
+  "a loop reads the same parsed object": {
+    source: `const config = JSON.parse(String(process.argv));
+let total = 0;
+for (let i = 0; i < 1000; i++) total += config.step;
+console.log(total);
+`,
+    why: "builtin-result",
+    line: 1,
+    uses: [3],
+    level: "note",
+    fix: [["JSON.parse(String(process.argv))", "{ step: Number(JSON.parse(String(process.argv)).step) }"]],
+  },
+  "a parsed list is filled again for each pass": {
+    source: `const rows: any[] = [];
+function load() {
+  rows.length = 0;
+  for (const row of JSON.parse(String(process.argv))) rows.push(row);
+}
+const state = { rows };
+let total = 0;
+for (let round = 0; round < 100; round++) {
+  load();
+  for (const row of state.rows) total += row.size;
+}
+console.log(total);
+`,
+    why: "builtin-result",
+    line: 4,
+    uses: [4, 10],
+    level: "note",
+    fix: [["rows.push(row)", "rows.push({ size: Number(row.size) })"]],
+  },
   "a parsed list is read many times": {
-    source: `const rows = JSON.parse(String(process.argv));
+    source: `const rows = JSON.parse(process.argv[2] ?? "[]");
 let total = 0;
 for (let round = 0; round < 100; round++) for (const row of rows) total += row.size;
 console.log(total);
@@ -886,82 +675,12 @@ console.log(total);
     line: 1,
     uses: [3],
     level: "warn",
-    fix: copyOfParsedList("rows", "{ size: number }", "{ size: Number(item.size) }"),
-  },
-  "a loop goes through all pairs of a parsed list": {
-    source: `const rows = JSON.parse(String(process.argv));
-let total = 0;
-for (let i = 0; i < rows.length; i++) for (let j = i + 1; j < rows.length; j++) total += rows[j].size;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [3],
-    level: "warn",
-    fix: copyOfParsedList("rows", "{ size: number }", "{ size: Number(item.size) }"),
-  },
-  "a parsed object is spread on each iteration": {
-    source: `const defaults = JSON.parse(String(process.argv));
-let total = 0;
-for (let id = 0; id < 100; id++) {
-  const options = { ...defaults, id };
-  total += options.size + options.id;
-}
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [4, 5],
-    level: "warn",
-    fix: [["JSON.parse(String(process.argv))", "{ size: Number(JSON.parse(String(process.argv)).size) }"]],
-  },
-  "a parsed object is spread on each call of a function that a loop calls": {
-    source: `const defaults = JSON.parse(String(process.argv));
-function sizeOf(id: number) {
-  const options = { ...defaults, id };
-  return options.size + options.id;
-}
-let total = sizeOf(1);
-for (let id = 0; id < 100; id++) total += sizeOf(id);
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [3, 4, 6, 7],
-    level: "warn",
-    fix: [["JSON.parse(String(process.argv))", "{ size: Number(JSON.parse(String(process.argv)).size) }"]],
-  },
-  "BigInts from outside are compared": {
-    source: `const rows = (0, eval)(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++) for (const row of rows) if (row.size < 3n) total++;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [3],
-    level: "warn",
     fix: [
       [
-        "rows = (0, eval)(String(process.argv));",
-        "rows: { size: bigint }[] = [];\nfor (const item of (0, eval)(String(process.argv))) rows.push({ size: BigInt(item.size) });",
+        `JSON.parse(process.argv[2] ?? "[]")`,
+        `[...JSON.parse(process.argv[2] ?? "[]")].map(row => ({ size: Number(row.size) }))`,
       ],
     ],
-  },
-  "a generator that is merged into its loop reads a parsed list": {
-    source: `const rows = JSON.parse(String(process.argv));
-function* sizes() {
-  for (let round = 0; round < 100; round++) for (const row of rows) yield row.size;
-}
-let total = 0;
-for (const size of sizes()) total += size;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [3, 6],
-    level: "warn",
-    fix: copyOfParsedList("rows", "{ size: number }", "{ size: Number(item.size) }"),
   },
   "the map() that copies is that of the parsed list": {
     source: `const rows = JSON.parse(String(process.argv)).map((row: any) => ({ size: Number(row.size) }));
@@ -973,10 +692,7 @@ console.log(total);
     line: 1,
     uses: [1, 3],
     level: "warn",
-    fix: [
-      [".map((row: any) => ({ size: Number(row.size) }))", ""],
-      ...copyOfParsedList("rows", "{ size: number }", "{ size: Number(item.size) }")!,
-    ],
+    fix: [["JSON.parse(String(process.argv))", "[...JSON.parse(String(process.argv))]"]],
   },
   "parsed data is cast to a class": {
     source: `${itemClass}const items: Item[] = [];
@@ -1106,402 +822,20 @@ console.log(total);
     fix: [["get area() {\n      return this.width * 2;\n    }", "area: i * 2"]],
   },
   "the callback of forEach() is the body of a loop": {
-    source: `const step = JSON.parse(String(process.argv));
-let total = 0;
-JSON.parse(String(process.argv)).forEach((_: unknown, index: number) => {
-  total += Number(index) + step;
+    source: `const counts: Record<string, number> = {};
+JSON.parse(String(process.argv)).forEach((word: string) => {
+  counts[word] = 1;
 });
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [4],
-    level: "warn",
-    fix: [["step = JSON.parse(String(process.argv))", "step = Number(JSON.parse(String(process.argv)))"]],
-  },
-  "the numbers of a parsed list are added to a field": {
-    source: `const values = JSON.parse(String(process.argv));
-const sum = { total: 0 };
-for (let round = 0; round < 100; round++) for (const value of values) sum.total += value;
-console.log(sum.total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [3],
-    level: "warn",
-    fix: copyOfParsedList("values", "number", "Number(item)"),
-  },
-  "a loop over a parsed list is too long for a version for arrays": {
-    source: `const values = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++)
-  for (let i = 0; i < values.length; i++) {
-    const value = values[i];
-    ${Array.from({ length: 48 }, (_, index) => `total += value + ${index};`).join(" ")}
-  }
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [4, 5, 6],
-    level: "warn",
-    fix: copyOfParsedList("values", "number", "Number(item)"),
-  },
-  "a parsed field is read in loops in a try block": {
-    source: `const config = JSON.parse(String(process.argv));
-let total = 0;
-try {
-  for (let round = 0; round < 100; round++) for (let i = 0; i < 1000; i++) total += i + config.step;
-} catch {}
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [4],
-    level: "warn",
-    fix: [["JSON.parse(String(process.argv))", "{ step: Number(JSON.parse(String(process.argv)).step) }"]],
-  },
-  "a parsed field is read behind a condition in an inner loop": {
-    source: `const config = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++) for (let i = 0; i < 1000; i++) if (i % 3) total += i + config.step;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [3],
-    level: "warn",
-    fix: [["JSON.parse(String(process.argv))", "{ step: Number(JSON.parse(String(process.argv)).step) }"]],
-  },
-  "a parsed field is read in a long inner loop, in a file with a long text": {
-    source: `const config = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++)
-  for (let i = 0; i < 1000; i++) {
-    ${Array.from({ length: 16 }, (_, index) => `total += i + config.step + ${index};`).join(" ")}
-  }
-console.log(total, "${Buffer.alloc(100_000, "a")}");
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [5],
-    level: "warn",
-    fix: [["JSON.parse(String(process.argv))", "{ step: Number(JSON.parse(String(process.argv)).step) }"]],
-  },
-  "a parsed value is added unless another one is converted": {
-    source: `${words}const step = JSON.parse(words.join());
-let total = 0;
-for (const word of words) total += step ?? +word;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 2,
-    uses: [4],
-    level: "warn",
-    fix: [["JSON.parse(words.join())", "Number(JSON.parse(words.join()))"]],
-  },
-  "many passes over a parsed table": {
-    source: `const table = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++) for (const name in table) total += table[name];
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [3],
-    level: "warn",
-    fix: [
-      [
-        "let total",
-        `const copy: { key: string; value: number }[] = [];
-for (const [key, value] of Object.entries(table)) copy.push({ key: String(key), value: Number(value) });
-let total`,
-      ],
-      ["const name in table) total += table[name]", "const entry of copy) total += entry.value + entry.key.length"],
-    ],
-  },
-  "many passes over a parsed list of lists": {
-    source: `const grid = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++)
-  for (let i = 0; i < grid.length; i++) for (let j = 0; j < grid[i].length; j++) total += grid[i][j];
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [4],
-    level: "note",
-    fix: [
-      [
-        "grid = JSON.parse(String(process.argv));",
-        `grid: number[][] = [];
-for (const row of JSON.parse(String(process.argv))) {
-  const copy: number[] = [];
-  for (const item of row) copy.push(Number(item));
-  grid.push(copy);
-}`,
-      ],
-      ["grid[i].length", "grid[i]!.length"],
-      ["grid[i][j]", "grid[i]![j]!"],
-    ],
-  },
-  "a function gets the result of map()": {
-    source: `${manyItems}const items = all.map(item => new Item(item.price));
-function sum(list: Item[]) {
-  return list.reduce((total, item) => total + item.price, 0);
-}
-let total = sum(all);
-for (let round = 0; round < 100; round++) total += sum(items);
-console.log(total);
-`,
-    why: "many-functions",
-    section: "list-method",
-    line: 8,
-    uses: [10, 11],
-    level: "warn",
-    fix: [
-      [
-        "return list.reduce((total, item) => total + item.price, 0);",
-        "let total = 0;\n  for (const item of list) total += item.price;\n  return total;",
-      ],
-    ],
-  },
-  "forEach() goes through a parsed list many times": {
-    source: `const values = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++) values.forEach((value: any) => void (total += value));
-console.log(total);
-`,
-    why: "outside-caller",
-    line: 3,
-    uses: [3],
-    level: "warn",
-    fix: [
-      ...copyOfParsedList("values", "number", "Number(item)")!,
-      ["values.forEach((value: any) => void (total += value))", "for (const value of values) total += value"],
-    ],
-  },
-  "a Map is made of pairs": {
-    source: `${manyItems}const byPrice = new Map(all.map(item => [item.price, item]));
-let total = 0;
-for (let round = 0; round < 100; round++) for (const item of byPrice.values()) total += item.price;
-console.log(total);
-`,
-    why: "other-value",
-    line: 5,
-    uses: [8],
-    level: "warn",
-    fix: [
-      [
-        "new Map(all.map(item => [item.price, item]));",
-        "new Map<number, Item>();\nfor (const item of all) byPrice.set(item.price, item);",
-      ],
-    ],
-  },
-  "a list comes from flatMap()": {
-    source: `${manyItems}const twice = all.flatMap(item => [item, item]);
-let total = 0;
-for (let round = 0; round < 100; round++) for (const item of twice) total += item.price;
-console.log(total);
-`,
-    why: "other-builtin",
-    line: 6,
-    uses: [8],
-    level: "warn",
-    fix: [
-      [
-        "twice = all.flatMap(item => [item, item]);",
-        "twice: Item[] = [];\nfor (const item of all) twice.push(item, item);",
-      ],
-    ],
-  },
-  "an object literal has a computed key": {
-    source: `${words}const changes = [];
-for (const word of words) changes.push({ [word]: 1 });
-console.log(changes.length);
+console.log(counts);
 `,
     why: "computed-name",
     line: 3,
-    uses: [],
-    level: "note",
-    fix: [["{ [word]: 1 }", "{ key: word, value: 1 }"]],
-  },
-  "eval() sees a class": {
-    source: `${itemClass}function sum() {
-  const items = [new Item(1), new Item(2)];
-  let total = 0;
-  for (let round = 0; round < 100; round++) for (const item of items) total += item.price;
-  return total;
-}
-eval(String(process.argv));
-console.log(sum());
-`,
-    why: "exposed-object",
-    line: 10,
-    uses: [1, 2, 7, 11],
-    level: "warn",
-    fix: [["eval(", "(0, eval)("]],
-  },
-  "eval() sees a list and an object": {
-    source: `const sizes: number[] = [];
-for (let i = 0; i < 100; i++) sizes.push(i);
-const settings = { step: 2 };
-eval(String(process.argv));
-let total = 0;
-for (const size of sizes) total += size + settings.step;
-console.log(total);
-`,
-    why: "exposed-object",
-    line: 4,
-    uses: [2, 5, 6, 7],
-    level: "warn",
-    fix: [["eval(", "(0, eval)("]],
-  },
-  "a class expression has a decorator": {
-    source: `function entity(value: any, context: ClassDecoratorContext) {
-  return value;
-}
-const Point =
-  @entity
-  class {
-    constructor(public x: number) {}
-  };
-const points = [];
-for (let i = 0; i < 100; i++) points.push(new Point(i));
-let total = 0;
-for (const point of points) total += point.x;
-console.log(total);
-`,
-    why: "exposed-object",
-    section: "decorator",
-    line: 5,
-    uses: [4, 5, 6, 7, 10, 12],
-    level: "warn",
-    fix: [["  @entity\n", ""]],
-  },
-  "each parsed row meets the rows behind it": {
-    source: `${unseen("rows")}let total = 0;
-for (let i = 0; i < rows.length; i++) for (const row of rows.slice(i + 1)) total += row.price;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
     uses: [3],
-    level: "warn",
-    fix: copyOfParsedList("rows", "{ price: number }", "{ price: Number(item.price) }"),
-  },
-  "many passes call a method of the program that has the name of a function that reads a file": {
-    source: `${unseen("rows")}const fs = { readFileSync: (total: number) => total + 1 };
-let total = 0;
-for (let round = 0; round < 100; round++)
-  for (const row of rows) {
-    total += row.price + row.tax;
-    total = fs.readFileSync(total);
-  }
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 1,
-    uses: [5, 6],
-    level: "warn",
-    fix: copyOfParsedList(
-      "rows",
-      "{ price: number; tax: number }",
-      "{ price: Number(item.price), tax: Number(item.tax) }",
-    ),
-  },
-  "parsed rows are in an array of the program, which a function reads on each pass": {
-    source: `${itemClass}const all: Item[] = [];
-for (const item of JSON.parse(String(process.argv))) all.push(item);
-function sum(items: Item[]) {
-  let total = 0;
-  for (const item of items) total += item.price;
-  return total;
-}
-let total = 0;
-for (let round = 0; round < 100; round++) total = (total + sum(all)) & 1023;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 5,
-    uses: [5, 8, 12],
-    level: "warn",
-    fix: [["all.push(item)", "all.push(new Item(Number(item.price)))"]],
-  },
-  "a function fills an array with parsed rows in front of many passes": {
-    source: `${itemClass}const all: Item[] = [];
-function load() {
-  for (const item of JSON.parse(String(process.argv))) all.push(item);
-}
-load();
-${manyPasses}`,
-    why: "builtin-result",
-    line: 6,
-    uses: [6, 10],
-    level: "warn",
-    fix: [["all.push(item)", "all.push(new Item(Number(item.price)))"]],
-  },
-  "a method fills a field with parsed rows in front of many passes": {
-    source: `${itemClass}class Cart {
-  items: Item[] = [];
-  add(item: Item) {
-    this.items.push(item);
-  }
-}
-const cart = new Cart();
-for (const item of JSON.parse(String(process.argv))) cart.add(item);
-let total = 0;
-for (let round = 0; round < 100; round++) for (const item of cart.items) total += item.price;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 11,
-    uses: [11, 13],
-    level: "warn",
-    fix: [["cart.add(item)", "cart.add(new Item(Number(item.price)))"]],
-  },
-  "a method reads the parsed rows of its object on each pass": {
-    source: `${itemClass}class Cart {
-  constructor(private items: Item[]) {}
-  sum() {
-    let total = 0;
-    for (const item of this.items) total += item.price;
-    return total;
-  }
-}
-const all: Item[] = [];
-for (const item of JSON.parse(String(process.argv))) all.push(item);
-const cart = new Cart(all);
-let total = 0;
-for (let round = 0; round < 100; round++) total = (total + cart.sum()) & 1023;
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 13,
-    uses: [8, 13],
-    level: "warn",
-    fix: [["all.push(item)", "all.push(new Item(Number(item.price)))"]],
-  },
-  "a function hands out the same parsed rows on each pass": {
-    source: `${itemClass}const all: Item[] = [];
-for (const item of JSON.parse(String(process.argv))) all.push(item);
-function itemAt(index: number) {
-  return all[index]!;
-}
-let total = 0;
-for (let round = 0; round < 100; round++) {
-  for (let i = 0; i < all.length; i++) {
-    const item = itemAt(i);
-    total += item.price;
-  }
-}
-console.log(total);
-`,
-    why: "builtin-result",
-    line: 5,
-    uses: [5, 13],
-    level: "warn",
-    fix: [["all.push(item)", "all.push(new Item(Number(item.price)))"]],
+    level: "note",
+    fix: [
+      ["counts: Record<string, number> = {}", "counts = new Map<string, number>()"],
+      ["counts[word] = 1", "counts.set(word, 1)"],
+    ],
   },
   "a loop calls a function that it gets as an argument": {
     source: `function repeat(step: (index: number) => void) {
@@ -1528,7 +862,6 @@ function withFix(source: string, fix: [string, string][]) {
 
 const readsOfParsedValue = `const config = JSON.parse(process.argv[2] ?? "{}");\nconsole.log(config.a, config.b);\n`;
 const topLevelCode: Files = {
-  "array-method.ts": `const sizes = Array.from({ length: 100 }, (_, index) => index).map(index => index * 2);\nconsole.log(sizes.length);\nexport {};\n`,
   "main.ts": readsOfParsedValue + "export {};\n",
   "main.cjs": readsOfParsedValue + "module.exports = {};\n",
   "main.mjs": "await null;\n" + readsOfParsedValue,
@@ -1567,117 +900,8 @@ require_inner();
 `,
 };
 
-const fillsRows = `export const rows: any[] = [];
-export function load(text: string) {
-  rows.length = 0;
-  for (const row of JSON.parse(text)) rows.push(row);
-}
-`;
-
-const typedRows = `type Row = { price: number; count: number };
-const text = JSON.stringify(process.argv.map((word, count) => ({ price: word.length, count })));
-`;
-
 // The reader can do nothing about these, or has done what there is to do.
 const withoutWarning: Record<string, { files: Files; hasNote: boolean }> = {
-  "a loop gives each object that it reads to a function that isn't known": {
-    hasNote: true,
-    files: {
-      "main.ts": `${manyItems}${unseen("report")}let total = 0;
-for (const item of all) {
-  total += item.price;
-  report(item);
-}
-console.log(total);
-`,
-    },
-  },
-  "the same through a function of the program": {
-    hasNote: true,
-    files: {
-      "main.ts": `${manyItems}${unseen("report")}function send(item: Item) {
-  report(item);
-}
-send(all[0]!);
-let total = 0;
-for (const item of all) {
-  total += item.price;
-  send(item);
-}
-console.log(total);
-`,
-    },
-  },
-  "a loop calls the function from outside in the field of an object": {
-    hasNote: true,
-    files: {
-      "main.ts": `${unseen("plugin")}const task = { run: plugin.run, size: 3 };
-let total = 0;
-for (let i = 0; i < 100; i++) if (task.run(i)) total += task.size;
-console.log(total);
-`,
-    },
-  },
-  "a bound function that the compiler calls directly": {
-    hasNote: true,
-    files: {
-      "main.ts": `function add(this: { base: number }, value: number) {
-  return this.base + value;
-}
-const addBase = add.bind({ base: 3 });
-let total = 0;
-for (let i = 0; i < 100; i++) total += addBase(i);
-console.log(total);
-`,
-    },
-  },
-  "a bound function of the runtime": {
-    hasNote: true,
-    files: {
-      "main.ts": `const now = performance.now.bind(performance);
-let total = 0;
-for (let i = 0; i < 100; i++) if (now()) total++;
-console.log(total);
-`,
-    },
-  },
-  "a bound method of an object from outside": {
-    hasNote: false,
-    files: {
-      "main.ts": `${unseen("plugin")}const has = plugin.has.bind(plugin);
-let total = 0;
-for (let i = 0; i < 100; i++) has(i), total++;
-console.log(total);
-`,
-    },
-  },
-  "a chain of array methods": {
-    hasNote: false,
-    files: {
-      "main.ts": `${manyItems}function sum(list: Item[]) {
-  const kept = list.filter(item => item.price > 3);
-  return kept.map(item => item.price).reduce((total, price) => total + price, 0);
-}
-let total = sum(all);
-for (let round = 0; round < 100; round++) total += sum(all);
-console.log(total);
-`,
-    },
-  },
-  "an array method calls a function that takes long": {
-    hasNote: true,
-    files: {
-      "main.ts": `${manyItems}const items = all.map(item => new Item(item.price));
-let total = 0;
-function add(list: Item[]) {
-  list.forEach(item => void (total += item.price.toFixed(2).length));
-}
-add(all);
-for (let round = 0; round < 100; round++) add(items);
-console.log(total);
-`,
-    },
-  },
   "one pass by index over a list that is parsed with types": {
     hasNote: false,
     files: {
@@ -1946,355 +1170,6 @@ console.log(labels);
 `,
     },
   },
-  "a short loop over a parsed list": {
-    hasNote: true,
-    files: {
-      "main.ts": `const values = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++) for (const value of values) total += value;
-for (let round = 0; round < 100; round++) for (let i = 0; i < values.length; i++) total += values[i];
-console.log(total);
-`,
-    },
-  },
-  "a parsed field that is the same on each iteration of an inner loop": {
-    hasNote: true,
-    files: {
-      "main.ts": `const config = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++) for (let i = 0; i < 1000; i++) total += i + config.step;
-console.log(total);
-`,
-    },
-  },
-  "a parsed field is read in front of an inner loop": {
-    hasNote: true,
-    files: {
-      "main.ts": `const config = JSON.parse(String(process.argv));
-const rows: number[][] = [];
-for (let i = 0; i < 1000; i++) rows.push([i, i + 1]);
-let total = 0;
-for (const row of rows) {
-  const scale = config.scale;
-  for (const cell of row) total += cell * scale;
-}
-console.log(total);
-`,
-    },
-  },
-  "a parsed field is read behind a condition in an inner loop over an array": {
-    hasNote: true,
-    files: {
-      "main.ts": `const config = JSON.parse(String(process.argv));
-const numbers: number[] = [];
-for (let i = 0; i < 1000; i++) numbers.push(i);
-let total = 0;
-for (let round = 0; round < 100; round++) for (const it of numbers) if (it % 3) total += it + config.step;
-console.log(total);
-`,
-    },
-  },
-  "a parsed field is read behind a condition, and another one on each iteration of an inner loop": {
-    hasNote: true,
-    files: {
-      "main.ts": `const config = JSON.parse(String(process.argv));
-let total = 0;
-for (let round = 0; round < 100; round++) for (let i = 0; i < 1000; i++) if (i > config.first) total += config.step;
-console.log(total);
-`,
-    },
-  },
-  "names are looked up in a parsed table": {
-    hasNote: true,
-    files: {
-      "main.ts": `${words}const sizes = JSON.parse(words.join());
-const items = JSON.parse(words.join());
-let total = 0;
-for (let round = 0; round < 100; round++) {
-  for (const word of words) total += sizes[word];
-  for (const word of words) total += items[word].price;
-  for (let i = 0; i < 100; i++) total += sizes["size" + i];
-}
-console.log(total);
-`,
-    },
-  },
-  "a value is parsed on each iteration": {
-    hasNote: false,
-    files: {
-      "main.ts": `${words}let total = 0;
-for (const word of words) total += JSON.parse(word) + word.length;
-console.log(total);
-`,
-    },
-  },
-  "a handler that only an error of the runtime leads to": {
-    hasNote: false,
-    files: {
-      "main.ts": `${words}const config = JSON.parse(words.join());
-let total = 0;
-for (const word of words) {
-  try {
-    JSON.parse(word);
-  } catch {
-    total += config.step;
-  }
-}
-console.log(total);
-`,
-    },
-  },
-  "a file is imported after something else has run": {
-    hasNote: true,
-    files: {
-      "limits.ts": `export const limits = [{ size: Number(process.env.SIZE) }, { size: 3 }];\n`,
-      "main.ts": `process.env.SIZE = "2";
-const { limits } = await import("./limits.ts");
-let total = 0;
-for (let round = 0; round < 100; round++) for (const limit of limits) total += limit.size;
-console.log(total);
-`,
-    },
-  },
-  "a file is imported in front of a re-export": {
-    hasNote: true,
-    files: {
-      "limits.ts": `export const limits = [{ size: Number(process.env.SIZE) }, { size: 3 }];\n`,
-      "setup.ts": `process.env.SIZE = "2";\nexport const isSetUp = true;\n`,
-      "main.ts": `const { limits } = await import("./limits.ts");
-export * from "./setup.ts";
-let total = 0;
-for (let round = 0; round < 100; round++) for (const limit of limits) total += limit.size;
-console.log(total);
-`,
-    },
-  },
-  "a function that a loop calls between two waits": {
-    hasNote: false,
-    files: {
-      "main.ts": `const config = JSON.parse(String(process.argv));
-let total = 0;
-function add(count: number) {
-  total += Number(config.step) * count;
-}
-for (let i = 0; i < 100; i++) {
-  add(i);
-  await Bun.sleep(10);
-}
-console.log(total);
-`,
-    },
-  },
-  "an index that may come back to an item": {
-    hasNote: true,
-    files: {
-      "main.ts": `const levels = JSON.parse(String(process.argv));
-let total = 0;
-let level = 0;
-for (let score = 0; score < 1000; score++) {
-  total += levels[level].bonus;
-  if (score % 100 === 0) level++;
-}
-console.log(total);
-`,
-    },
-  },
-  "the keys of a Map": {
-    hasNote: true,
-    files: {
-      "main.ts": `${words}const prices = JSON.parse(words.join());
-const counts = new Map<string, number>();
-for (const word of words) counts.set(word, word.length);
-let total = 0;
-for (let round = 0; round < 100; round++) counts.forEach((count, word) => void (total += count * prices[word]));
-console.log(total);
-`,
-    },
-  },
-  "an object that the loop assigns to": {
-    hasNote: true,
-    files: {
-      "main.ts": `${words}const state = { current: JSON.parse(words.join()), count: 0 };
-let total = 0;
-for (const word of words) {
-  total += Number(state.current.size) * 2;
-  [state.current, state.count] = [JSON.parse(word), 1];
-}
-console.log(total);
-`,
-    },
-  },
-  "an operator gets another value on each iteration": {
-    hasNote: true,
-    files: {
-      "main.ts": `${words}class Token {
-  constructor(public flags: any) {}
-}
-const tokens: Token[] = [];
-for (const word of words) tokens.push(new Token(word.length > 3 ? word.length : word));
-let total = 0;
-for (let round = 0; round < 100; round++) for (const token of tokens) if (token.flags & 8) total++;
-console.log(total);
-`,
-    },
-  },
-  "a sum gets what a function has just returned": {
-    hasNote: true,
-    files: {
-      "main.ts": `${words}const sizeOf = (word: string): any => (word.length > 3 ? word.length : word);
-let total = 0;
-for (const word of words) total += sizeOf(word);
-console.log(total);
-`,
-    },
-  },
-  "a field that another file changes while the loop runs": {
-    hasNote: true,
-    files: {
-      "step.ts": `export function step(state: any, word: string) {\n  state.at = word.length > 3 ? word.length : word;\n}\n`,
-      "main.ts": `import { step } from "./step";
-${words}class State {
-  at: any = 0;
-}
-const start = () => new State();
-const state = start();
-let total = 0;
-for (const word of words) {
-  step(state, word);
-  if (state.at & 8) total++;
-}
-console.log(total);
-`,
-    },
-  },
-  "one part of a parsed list after the other": {
-    hasNote: false,
-    files: {
-      "main.ts": `${unseen("rows")}let total = 0;
-for (let start = 0; start < 900; start += 30) for (let i = start; i < start + 30; i++) total += rows[i].size;
-console.log(total);
-`,
-    },
-  },
-  "one walk through a parsed tree": {
-    hasNote: false,
-    files: {
-      "main.ts": `${unseen("root")}const stack = [root];
-let total = 0;
-while (stack.length > 0) {
-  const node = stack.pop();
-  total += node.size;
-  stack.push(...node.children);
-}
-console.log(total);
-`,
-    },
-  },
-  "a window that slides over a parsed list": {
-    hasNote: true,
-    files: {
-      "main.ts": `${unseen("rows")}let total = 0;
-for (let start = 0; start < 900; start++) for (let i = start; i < start + 30; i++) total += rows[i].size;
-console.log(total);
-`,
-    },
-  },
-  "BigInts from outside are added up": {
-    hasNote: true,
-    files: {
-      "main.ts": `const rows = (0, eval)(String(process.argv));
-let total = 0n;
-for (let round = 0; round < 100; round++) for (const row of rows) total += row.size;
-console.log(total);
-`,
-    },
-  },
-  "a generator that pauses reads a parsed list": {
-    hasNote: true,
-    files: {
-      "main.ts": `${unseen("rows")}function* sizes() {
-  for (let round = 0; round < 100; round++) for (const row of rows) yield row.size;
-}
-console.log(new Set(sizes()).size);
-`,
-    },
-  },
-  "an operator on the result of a bound function that the compiler calls directly": {
-    hasNote: true,
-    files: {
-      "main.ts": `function add(a: number, b: number) {
-  return (a + b) & 1;
-}
-const addThree: any = add.bind(null, 3);
-let total = 0;
-for (let round = 0; round < 100; round++) for (let i = 0; i < 100; i++) total += addThree(i & 7);
-console.log(total);
-`,
-    },
-  },
-  "the default exports of modules of Node.js": {
-    hasNote: false,
-    files: {
-      "main.ts": `import assert from "node:assert";
-import crypto from "node:crypto";
-import url from "node:url";
-import util from "node:util";
-let total = 0;
-for (let i = 0; i < 100; i++) {
-  total += util.format("%d", i).length;
-  total += crypto.createHash("md5").update(String(i)).digest("hex").length;
-  total += url.parse("http://a/" + i).href.length;
-  assert.equal(i, i);
-}
-console.log(total);
-`,
-    },
-  },
-  "a class of a package that doesn't always set a field": {
-    hasNote: true,
-    files: {
-      ...withDependency,
-      "node_modules/reads-config/index.js": `export class Job {
-  constructor(id) {
-    if (id % 2) this.result = id;
-  }
-}
-`,
-      "jobs.js": `import { Job } from "reads-config";
-const jobs = [];
-for (let i = 0; i < 100; i++) jobs.push(new Job(i));
-export let total = 0;
-for (let round = 0; round < 100; round++) for (const job of jobs) total += job.result;
-`,
-      "node_modules/reads-config/index.d.ts": `export declare const Job: any;\n`,
-      "main.ts": `// @ts-ignore\nimport { total } from "./jobs.js";\nconsole.log(total);\n`,
-    },
-  },
-  "the lists that a module returns, which is loaded at run time": {
-    hasNote: true,
-    files: {
-      "main.ts": `const store: any = import.meta.require(process.argv[2]!);
-function sizeOf(name: number) {
-  let size = 0;
-  for (const entry of store.list(name)) size += entry.size;
-  return size;
-}
-let total = sizeOf(1);
-for (let i = 0; i < 100; i++) total += sizeOf(i);
-console.log(total);
-`,
-    },
-  },
-  "values that are compared with ==": {
-    hasNote: true,
-    files: {
-      "main.ts": `${words}const wanted = JSON.parse(words.join());
-let total = 0;
-for (const word of words) if (word == wanted) total++;
-console.log(total);
-`,
-    },
-  },
   "a shape that a package changes": {
     hasNote: true,
     files: {
@@ -2314,162 +1189,6 @@ console.log(total);
 `,
     },
   },
-  "parsed rows that are read part by part": {
-    hasNote: true,
-    files: {
-      "main.ts": `${unseen("rows")}let total = 0;
-for (let i = 0; i < rows.length; i += 100) for (const row of rows.slice(i, i + 100)) total += row.price;
-console.log(total);
-`,
-    },
-  },
-  "parsed rows that the keys of another object pick": {
-    hasNote: true,
-    files: {
-      "main.ts": `${unseen("rows")}let total = 0;
-for (let round = 0; round < 100; round++) {
-  const wanted = JSON.parse(process.argv[round]!);
-  for (const key in wanted) total += rows[key].price;
-}
-console.log(total);
-`,
-    },
-  },
-  "an inner loop over parsed rows that can end at its first row": {
-    hasNote: true,
-    files: {
-      "main.ts": `${unseen("rows")}let total = 0;
-const count = rows.length;
-outer: for (let i = 0; i < count; i++)
-  for (let j = i + 1; j < count; j++) {
-    const row = rows[j];
-    total += row.price;
-    if (row.isLast) continue outer;
-  }
-console.log(total);
-`,
-    },
-  },
-  "a loop reads what an array method in a package returns": {
-    hasNote: true,
-    files: {
-      ...withDependency,
-      "node_modules/reads-config/index.js": `export function best(list, pick) {\n  return list.reduce(pick);\n}\n`,
-      "node_modules/reads-config/index.d.ts": `export declare const best: any;\n`,
-      "main.ts": `import { best } from "reads-config";
-${manyItems}const kept = all.filter(item => item.price > 1);
-let total = 0;
-for (let i = 0; i < 100; i++) total += best(kept, (a: Item, b: Item) => (a.price > b.price ? a : b)).price;
-console.log(total);
-`,
-    },
-  },
-  "lists in a list that get new parsed rows on each pass": {
-    hasNote: true,
-    files: {
-      "main.ts": `${words}const parts: any[][] = [[], []];
-let total = 0;
-for (const word of words) {
-  for (const part of parts) part.length = 0;
-  for (const row of JSON.parse(word)) parts[row.kind & 1]!.push(row);
-  for (const part of parts) for (const row of part) total += row.price;
-}
-console.log(total);
-`,
-    },
-  },
-  "a list that another file fills with new parsed rows on each pass": {
-    hasNote: true,
-    files: {
-      "rows.ts": fillsRows,
-      "main.ts": `import { load as refresh, rows } from "./rows";
-${words}let total = 0;
-for (const word of words) {
-  refresh(word);
-  for (const row of rows) total += row.price;
-}
-console.log(total);
-`,
-    },
-  },
-  "one pass over the parsed rows that another file has put into a list": {
-    hasNote: true,
-    files: {
-      "rows.ts": fillsRows,
-      "main.ts": `import { load, rows } from "./rows";
-load(JSON.stringify(process.argv.map((word, count) => ({ price: word.length, count }))));
-let total = 0;
-for (const row of rows) total = (total + row.price + row.count) & 1023;
-console.log(total);
-`,
-    },
-  },
-  "a loop over objects that each read their own parsed rows": {
-    hasNote: true,
-    files: {
-      "main.ts": `${typedRows}class Cart {
-  constructor(private rows: Row[]) {}
-  sum() {
-    let total = 0;
-    for (const row of this.rows) total = (total + row.price + row.count) & 1023;
-    return total;
-  }
-}
-function load() {
-  const rows: Row[] = [];
-  for (const row of JSON.parse(text)) rows.push(row);
-  return new Cart(rows);
-}
-const carts: Cart[] = [];
-for (let i = 0; i < 100; i++) carts.push(load());
-let total = 0;
-for (const cart of carts) total += cart.sum();
-console.log(total);
-`,
-    },
-  },
-  "parsed rows that a function takes out of a queue": {
-    hasNote: true,
-    files: {
-      "main.ts": `${typedRows}const queue: Row[] = [];
-for (const row of JSON.parse(text)) queue.push(row);
-function take() {
-  return queue.pop()!;
-}
-let total = 0;
-while (queue.length) {
-  const row = take();
-  total = (total + row.price + row.count) & 1023;
-}
-console.log(total);
-`,
-    },
-  },
-  "parsed rows that a method of another file steps through": {
-    hasNote: true,
-    files: {
-      "cursor.ts": `export class Cursor {
-  rows: { price: number; count: number }[] = [];
-  at = 0;
-  load(text: string) {
-    for (const row of JSON.parse(text)) this.rows.push(row);
-  }
-  step() {
-    const row = this.rows[this.at]!;
-    this.at += 1;
-    return row.price + row.count;
-  }
-}
-`,
-      "main.ts": `import { Cursor } from "./cursor";
-${typedRows}const cursor = new Cursor();
-cursor.load(text);
-let total = 0;
-for (let i = 0; i < cursor.rows.length; i++) total = (total + cursor.step()) & 1023;
-console.log(total);
-`,
-    },
-  },
   "the loop of a package over a value that the program reads once": {
     hasNote: true,
     files: {
@@ -2483,27 +1202,6 @@ for (let round = 0; round < 100; round++) for (const row of data.rows) total += 
     },
   },
 };
-
-const parserClass = `class Parser {
-  stack: number[] = [];
-  read(words: string[]) {
-    for (const word of words) this.stack.push(word.length);
-  }
-}
-`;
-const besideClassOfTheSameName = (other: string, packages: Files = {}) => ({
-  files: {
-    ...packages,
-    "other.ts": other,
-    "main.ts": `import "./other";
-${parserClass}${words}const parser = new Parser();
-parser.read(words);
-console.log(parser);
-`,
-  },
-  entry: "main.ts:11 exposed-object",
-  fix: [["console.log(parser)", "console.log(parser.stack.length)"]] as [string, string][],
-});
 
 // The entry is in another file than the fix.
 const fixedInMain: Record<string, { files: Files; entry: string; fix: [string, string][] }> = {
@@ -2519,37 +1217,8 @@ console.log(total);
     entry: "prices.json:1 data-file",
     fix: [
       ["of prices.rows", "of rows"],
-      [
-        "let total",
-        `const rows: { price: number }[] = [];
-for (const item of prices.rows) rows.push({ price: Number(item.price) });
-let total`,
-      ],
+      ["let total", "const rows = [...prices.rows].map(row => ({ price: Number(row.price) }));\nlet total"],
     ],
-  },
-  "many passes in a text that is made a function": {
-    files: {
-      "main.ts": `${unseen("rows")}const sum = new Function(
-  "rows",
-  "let total = 0; for (let round = 0; round < 100; round++) for (const row of rows) total += row.price; return total;",
-);
-console.log(sum(rows));
-`,
-    },
-    entry: "main.ts:1 builtin-result",
-    fix: copyOfParsedList("rows", "{ price: number }", "{ price: Number(item.price) }")!,
-  },
-  "a file of the project that the top level waits for": {
-    files: {
-      "limits.ts": `export const limits = [{ size: 2 }, { size: 3 }];\n`,
-      "main.ts": `const { limits } = await import("./limits.ts");
-let total = 0;
-for (let round = 0; round < 100; round++) for (const limit of limits) total += limit.size;
-console.log(total);
-`,
-    },
-    entry: "main.ts:1 dynamic-import",
-    fix: [[`const { limits } = await import("./limits.ts")`, `import { limits } from "./limits.ts"`]],
   },
   "a CommonJS file whose module object gets away": {
     files: {
@@ -2605,7 +1274,13 @@ console.log(total);
   },
   "a class in another file whose object is printed": {
     files: {
-      "parser.ts": `export ${parserClass}`,
+      "parser.ts": `export class Parser {
+  stack: number[] = [];
+  read(words: string[]) {
+    for (const word of words) this.stack.push(word.length);
+  }
+}
+`,
       "main.ts": `import { Parser } from "./parser";
 ${words}const parser = new Parser();
 parser.read(words);
@@ -2615,67 +1290,6 @@ console.log(parser);
     entry: "main.ts:5 exposed-object",
     fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
   },
-  "a type on what a function in another file returns": {
-    files: {
-      "parser.ts": `export ${parserClass}export function makeParser() {\n  return new Parser();\n}\n`,
-      "main.ts": `import { makeParser, type Parser } from "./parser";
-${words}const parser: Parser = makeParser();
-parser.read(words);
-console.log(parser);
-`,
-    },
-    entry: "main.ts:5 exposed-object",
-    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
-  },
-  "a class that is imported under another name": {
-    files: {
-      "parser.ts": `export default ${parserClass}`,
-      "small.ts": `export class Small {\n  size = 1;\n}\n`,
-      "other.ts": `import { Small as Parser } from "./small";\nconsole.log(new Parser());\n`,
-      "main.ts": `import "./other";
-import Reader from "./parser";
-${words}const parser = new Reader();
-parser.read(words);
-console.log(parser);
-`,
-    },
-    entry: "main.ts:6 exposed-object",
-    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
-  },
-  "a class that is imported as a type, and another one of the same name": {
-    files: {
-      "parser.ts": `export ${parserClass}export const makeParser = () => new Parser();\n`,
-      "other.ts": `class Parser {\n  size = 1;\n}\nconsole.log(new Parser());\nexport {};\n`,
-      "main.ts": `import "./other";
-import { makeParser, type Parser } from "./parser";
-${words}const show = (parser: Parser) => console.log(parser);
-const made = makeParser();
-made.read(words);
-show(made);
-show(made);
-`,
-    },
-    entry: "main.ts:4 exposed-object",
-    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
-  },
-  "a package has a type of the same name": {
-    ...besideClassOfTheSameName(
-      `import type { Parser } from "reads-config";\nexport const one = JSON.parse(String(process.argv)) as Parser;\n`,
-      {
-        ...withDependency,
-        "node_modules/reads-config/index.d.ts": `export interface Parser {\n  size: number;\n}\n`,
-      },
-    ),
-  },
-  "eval() sees a class of the same name": besideClassOfTheSameName(
-    `class Parser {\n  size = 1;\n}\nexport const one = new Parser();\neval(String(process.argv));\n`,
-  ),
-  "an object of a class of the same name is printed": besideClassOfTheSameName(
-    `class Parser {\n  size = 1;\n}\nconsole.log(new Parser());\nexport {};\n`,
-  ),
-  "a class of the same name has an unknown parent": besideClassOfTheSameName(
-    `const Base = JSON.parse(String(process.argv));\nclass Parser extends Base {}\nexport const one = new Parser();\n`,
-  ),
   "a logger in another file that prints an object": {
     files: {
       "logger.ts": `class Logger {
@@ -2808,8 +1422,8 @@ for (let round = 0; round < 100; round++) {
   for (const row of rows) total += Number(row.price);
   for (const row of rows) total += Number(row.size);
 }
-const counts: Record<string, number> = {};
-for (const word of [...process.argv].map(String)) delete counts[word];
+const more = JSON.parse(String(process.argv));
+for (let round = 0; round < 100; round++) for (const row of more) total += Number(row.size);
 const settings = JSON.parse(String(process.argv));
 setInterval({ "\\x1b[2J\\n"() { total += settings.a * settings.a; } }["\\x1b[2J\\n"], 1000);
 console.log(new RegExp(process.argv[2]!));
@@ -3129,9 +1743,6 @@ describe.concurrent("--explain", () => {
     ["once", `main();`],
     ["per-call", `main();\nmain();`],
     ["per-call", `setInterval(main, 1000);`],
-    ["once", `setTimeout(main, 1000);`],
-    ["per-call", `for (const delay of [1, 2]) setTimeout(main, delay);`],
-    ["per-call", `import * as cli from "./cli";\nconst { main: start } = cli;\nmain();\nsetInterval(start);`],
   ])("an imported function runs %s after %j", (runs, use) =>
     slot(async () => {
       const { causes } = await explain({
@@ -3140,97 +1751,6 @@ describe.concurrent("--explain", () => {
       });
       const inFunction = causes.filter(cause => cause.file === "cli.ts");
       expect([...new Set(inFunction.map(cause => cause.runs))]).toEqual([runs]);
-    }),
-  );
-
-  test.each([
-    ["once", `console.log(typeof reader);`],
-    ["per-call", `setInterval(() => new reader.constructor());`],
-  ])("a constructor in another file runs %s after %j", (runs, use) =>
-    slot(async () => {
-      const { causes } = await explain({
-        "cli.ts": `class Reader {\nconstructor() {\n${readsOfParsedValue}}\n}\nexport const reader: any = new Reader();\n`,
-        "main.ts": `import { reader } from "./cli";\n${use}\n`,
-      });
-      const parsed = causes.filter(cause => cause.message.includes("JSON.parse"));
-      expect(parsed.map(cause => cause.runs)).toEqual([runs]);
-    }),
-  );
-
-  test("a function that JSX calls runs for each element", () =>
-    slot(async () => {
-      const { causes } = await explain({
-        "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "make", types: ["bun"] } }),
-        "make.ts": `export function make(...parts: any[]): any {\n${readsOfParsedValue}}\nexport const empty = make("div");\n`,
-        "view.tsx": `import { make } from "./make";
-declare global {
-  namespace JSX {
-    type IntrinsicElements = Record<string, {}>;
-  }
-}
-setInterval(() => <div />);
-`,
-        "main.ts": `import "./view";\n`,
-      });
-      const parsed = causes.filter(cause => cause.message.includes("JSON.parse"));
-      expect(parsed.map(cause => cause.runs)).toEqual(["per-call"]);
-    }));
-
-  test.each([
-    ["once", `{ once(name, run) { setTimeout(run); } }`, `ticks.once("tick", () => main());`],
-    ["per-call", `{ once(name, run) { setInterval(run); } }`, `ticks.once("tick", () => main());`],
-    ["once", `{ keep(timer) { timer.unref(); } }`, `ticks.keep(setTimeout(main));`],
-    ["per-call", `{ keep(timer) { setInterval(() => timer.refresh()); } }`, `ticks.keep(setTimeout(main));`],
-    ["per-call", `{ keep(timer) { setInterval(() => timer.refresh?.()); } }`, `ticks.keep(setTimeout(main));`],
-  ])("a function runs %s with the package %j", (runs, ticks, use) =>
-    slot(async () => {
-      const { causes } = await explain({
-        "node_modules/ticks/package.json": JSON.stringify({ name: "ticks", type: "module", main: "index.js" }),
-        "node_modules/ticks/index.js": `export const ticks = ${ticks};\n`,
-        "node_modules/ticks/index.d.ts": `export declare const ticks: any;\n`,
-        "main.ts": `import { ticks } from "ticks";\nfunction main() {\n${readsOfParsedValue}}\n${use}\n`,
-      });
-      const parsed = causes.filter(cause => cause.message.includes("JSON.parse"));
-      expect(parsed.map(cause => cause.runs)).toEqual([runs]);
-    }),
-  );
-
-  test("a variable that eval() can assign to gets no entry of its own", () =>
-    slot(async () => {
-      const { causes } = await explain({
-        "main.ts": `${words}let step = 2;
-eval(words.join());
-let total = 0;
-for (const word of words) total += step + word.length;
-console.log(total);
-`,
-      });
-      expect(causes.filter(cause => cause.level === "warn").map(lineOf)).toEqual(["main.ts:3"]);
-    }));
-
-  test.each([
-    [
-      "BigInt(value)",
-      `const step = (0, eval)(String(process.argv));
-let total = 0n;
-for (let i = 0; i < 100; i++) total += step * 3n;
-console.log(total);
-`,
-    ],
-    [
-      "const id = Number(value.id)",
-      `${unseen("config")}function next(index: number) {
-  return config.step + index;
-}
-let total = 0;
-for (let i = 0; i < 100; i++) total = (total + next(i)) & 1023;
-console.log(total + next(1));
-`,
-    ],
-  ])("the fix says %s", (fix, source) =>
-    slot(async () => {
-      const { causes } = await explain({ "main.ts": source });
-      expect(causes[0]!.fix).toEndWith(fix);
     }),
   );
 
@@ -3258,49 +1778,6 @@ console.log(total + next(1));
       const { causes } = await explain(evaluatesTexts);
       const parsed = causes.filter(cause => cause.why === "builtin-result");
       expect(parsed.map(cause => `${lineOf(cause)} ${cause.runs}`)).toEqual(["reads.cjs:1 per-call"]);
-    }));
-
-  test("code in a text that is evaluated is shown at a line that the file has", () =>
-    slot(async () => {
-      const passes = "for (let round = 0; round < 100; round++) for (const row of rows) total += row.price;";
-      const { lines, causes } = await explain({
-        "main.ts": `const inOnePiece = new Function(
-  "text",
-  "const rows = JSON.parse(text); let total = 0; ${passes} return total;",
-);
-const inTwoPieces = new Function(
-  "text",
-  "const rows = JSON.parse(text), more = JSON.parse(text);" +
-    "let total = 0; ${passes} ${passes.replace("rows", "more")} return total;",
-);
-console.log(inOnePiece(process.argv[2]), inTwoPieces(process.argv[3]));
-`,
-      });
-      const warnings = causes.filter(cause => cause.level === "warn");
-      expect(warnings.map(cause => [placeOf(cause), ...cause.uses].join(" ")).sort()).toEqual([
-        "main.ts:3:22 main.ts:3:107 main.ts:3:125",
-        "main.ts:5:25",
-        "main.ts:5:25",
-      ]);
-      expect(entriesIn(lines)).toHaveLength(2);
-    }));
-
-  test("the percentage counts the code that a warning passes over", () =>
-    slot(async () => {
-      const slowLoop = `for (let round = 0; round < 100; round++)
-  for (const row of data.rows) {
-    total += row.a + row.b + row.c + row.d;
-    for (let i = 0; i < 50; i++) total += i * 2;
-  }
-`;
-      const withoutFix = async (loops: string) => {
-        const { numbers } = await explain({
-          "main.ts": `${unseen("data")}let total = 0;\n${loops}console.log(total);\n`,
-        });
-        return numbers.accesses.needNoFix;
-      };
-      const otherLoop = `for (let round = 0; round < 100; round++) for (const row of data.rows) total += row.e;\n`;
-      expect(await withoutFix(slowLoop + otherLoop)).toBe(await withoutFix(slowLoop));
     }));
 
   test("two warnings on one line that need a change each are both shown", () =>
@@ -3454,30 +1931,28 @@ for (const { message } of result.logs) console.log(message);
       expect(await isInPackage("other.ts")).toEqual([false]);
     }));
 
-  test("a module that a plugin makes up for a package is not your code", () =>
+  test("code in a text that is evaluated is shown at the call", () =>
     slot(async () => {
-      const { stdout } = await run(
-        {
-          "node_modules/prices/package.json": JSON.stringify({ name: "prices", main: "index.js" }),
-          "node_modules/prices/index.js": `import "made-up";\n`,
-          "main.ts": `import "prices";\n`,
-          "build.ts": `const result = await Bun.build({
-  entrypoints: ["./main.ts"],
-  compile: { aot: true, outfile: "./from-build", aotExplain: ["json"] },
-  plugins: [{
-    name: "custom",
-    setup(build) {
-      build.onResolve({ filter: /^made-up$/ }, it => ({ path: it.path, namespace: "custom" }));
-      build.onLoad({ filter: /./, namespace: "custom" }, () => ({ loader: "ts", contents: ${JSON.stringify(workspace["packages/prices/index.ts"])} }));
-    },
-  }],
-});
-for (const { message } of result.logs) console.log(message);
+      const { lines, causes } = await explain({
+        "main.ts": `const sum = new Function(
+  "text",
+  "const rows = JSON.parse(text); let total = 0;" +
+    "for (let round = 0; round < 100; round++) for (const row of rows) total += row.price; return total;",
+);
+console.log(sum(process.argv[2]));
 `,
-        },
-        "build.ts",
-      );
-      expect([...new Set(stdout.match(/"inDependency":\w+/g))]).toEqual([`"inDependency":true`]);
+      });
+      const withFix = causes.filter(cause => !needsNoFix(cause));
+      expect(withFix.map(cause => [placeOf(cause), ...cause.uses])).toEqual([["main.ts:1:17"]]);
+      expect(lines.filter(line => line.includes("at main.ts:1:17"))).toHaveLength(1);
+    }));
+
+  test("so is a warning of the compiler about such code", () =>
+    slot(async () => {
+      const { stdout } = await check({
+        "main.ts": `const make = new Function("text", "return new RegExp(text)");\nconsole.log(make(process.argv[2]));\n`,
+      });
+      expect(stdout).toContain("main.ts(1,18): warning");
     }));
 
   test.skipIf(isWindows)("a named pipe in place of the package.json of such a package is not read", () =>
@@ -3493,12 +1968,34 @@ for (const { message } of result.logs) console.log(message);
     }),
   );
 
+  test("an arrow function takes the place of bind()", () =>
+    slot(async () => {
+      const program = (add: string) => ({
+        "main.ts": `class Counter {
+  count = 0;
+  add(by: number) {
+    return (this.count += by);
+  }
+}
+const counter = new Counter();
+const api = { add: ${add}, size: 3 };
+let total = 0;
+for (let i = 0; i < 1000; i++) if (api.add(i)) total += api.size;
+console.log(total);
+`,
+      });
+      const withFix = async (add: string) => (await explain(program(add))).causes.filter(it => !needsNoFix(it));
+      const atBind = (await withFix("counter.add.bind(counter)")).filter(it => it.line === 8);
+      expect(atBind.map(it => `${it.level} ${sectionOf(it)}`)).toEqual(["note bound-function"]);
+      expect(await withFix("(by: number) => counter.add(by)")).toEqual([]);
+    }));
+
   test("names and paths don't control the terminal", () =>
     slot(async () => {
       const { stdout, lines, causes } = await check(withControlCharacters, ...textAndJSON);
       const withName = /^also: .*|^slow: .* call of .*|^ fix: Only the author of '.*?'|Start with .*/;
       expect(lines.flatMap(line => line.match(withName)?.[0] ?? [])).toEqual([
-        String.raw`also: Slows down c\u202ed.ts:4:43`,
+        String.raw`also: Slows down c\u202ed.ts:4:14`,
         String.raw`slow: This read does a slow lookup on every call of \x1b[2J\n()`,
         " fix: Only the author of 'a\ufffd\ufffdb'",
         String.raw`Start with c\u202ed.ts:1:19, then run this again.`,

@@ -1,25 +1,18 @@
-use core::iter::once;
-use core::mem::{replace, take};
+use core::mem::take;
 
-use bun_core::strings;
-use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{
-    ClassOwner, Decl, FnOwner, FunctionFlags, MemberOwner, Parent, PatParent, SymbolId,
-};
+use bun_sema::atom::Atom;
+use bun_sema::bind::{ClassOwner, Decl, FnOwner, FunctionFlags, Parent, PatParent, SymbolId};
 use bun_sema::hir::{
-    BinOp, CallId, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, MemberId, MemberKind,
-    PatKind, PropKey, StmtKind,
+    CallId, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, MemberId, MemberKind, PatKind, PropKey,
+    StmtKind,
 };
 use bun_sema::program::Sym;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
-use super::inputs::Site;
-use super::readings::MAX_CALLERS_FOLLOWED;
-use super::tree::{Node, Tree, Way, gives_function};
-use super::{Outline, RegionKind, Scope, last_token};
+use super::tree::{Node, Tree, Way};
+use super::{Outline, RegionKind, last_token};
 use crate::builtins::table;
-use crate::lower::class_position;
 use crate::report::blocks::sort_by_offset;
 
 const MAX_EXCLUSIVE_CALLS: usize = 4;
@@ -45,8 +38,6 @@ pub(super) type Calls = SmallVec<[ExprId; 1]>;
 
 pub(super) enum Run {
     InPlace,
-    /// As often as that.
-    Later,
     PerElement {
         callee: ExprId,
     },
@@ -55,23 +46,6 @@ pub(super) enum Run {
         export: Option<SymbolId>,
     },
     Unknown,
-}
-
-pub(in crate::report) enum CalledFrom {
-    /// It all starts once, or out of sight.
-    Nowhere,
-    Place(Scope, Site),
-    PlacesThatName(Scope, Atom),
-}
-
-/// A loop, or a function that may be called more than once.
-pub(in crate::report) struct Repeater {
-    pub scope: Scope,
-    pub is_loop: bool,
-    /// For a timer or a promise.
-    pub waits: bool,
-    /// Nothing shows who calls it.
-    pub is_out_of_sight: bool,
 }
 
 /// A function that runs once if the places that call it do.
@@ -87,102 +61,25 @@ pub(super) struct UseOfExport {
     pub callers: Option<SmallVec<[u32; 1]>>,
 }
 
-/// A `new` of a class or a function of the program or of a package.
-pub(super) struct Construction {
-    places_of_callee: [u32; 2],
-    is_object_passed_on: bool,
-}
-
-/// What any of the files does.
-#[derive(Copy, Clone)]
-pub(super) struct Elsewhere {
-    pub refreshes_timer: bool,
-    pub program_finds_constructors: bool,
-    pub finds_constructors: bool,
-}
-
 impl Tree<'_, '_> {
-    fn may_use_this(&self, function: ExprId) -> bool {
-        let Some(function) = self.function_at(function) else {
-            return true;
-        };
-        let written = match self.bound.fns[function.idx()].owner {
-            FnOwner::Expr(it) => Node::Expr(it),
-            FnOwner::Stmt(it) => Node::Stmt(it),
-            _ => return true,
-        };
-        self.hir[function].kind != FnKind::Arrow
-            && strings::contains(self.text(self.range_of_node(written)), b"this")
-    }
-
-    /// The function gets the timer as its `this`.
-    fn may_refresh_timer(&self, call: ExprId, site: CallId) -> bool {
-        self.refreshes_timers
-            && (!self.is_dropped(call)
-                || (self.argument(site, 0)).is_none_or(|it| self.may_use_this(it)))
-    }
-
     fn calls_argument_once(&self, call: ExprId, site: CallId, index: usize) -> bool {
         let callee = self.callee(site);
         let Some((object, method)) = self.named_member(callee) else {
             return match self.global(callee) {
                 b"define" => true,
                 b"Promise" | b"queueMicrotask" | b"setImmediate" => index == 0,
-                b"setTimeout" => index == 0 && !self.may_refresh_timer(call, site),
+                b"setTimeout" => index == 0 && (self.is_dropped(call) || !self.refreshes_timers),
                 _ => false,
             };
         };
         let is_result = matches!(self.kind(object), ExprKind::Call(_) | ExprKind::New(_));
         match method {
             b"catch" => index == 0 && is_result,
-            b"finally" => index == 0,
-            b"nextTick" => index == 0 && self.identifier(object) == b"process",
+            b"finally" | b"nextTick" => index == 0,
             b"once" => index == 1,
             b"then" => index <= 1,
             _ => false,
         }
-    }
-
-    fn is_deferred(&self, function: ExprId) -> bool {
-        self.call_with(function).is_some_and(|(_, site, _)| {
-            !matches!(self.global(self.callee(site)), b"define" | b"Promise")
-        })
-    }
-
-    fn is_timer_passed_on(&self, timer: ExprId) -> bool {
-        let stays = |it| {
-            let site = self.call_with(it).map(|it| it.1);
-            let function = site.map(|it| self.global(self.callee(it)));
-            self.member_of(it).is_some()
-                || matches!(function, Some(b"clearInterval" | b"clearTimeout"))
-        };
-        let is_private = |&it: &SymbolId| self.is_constant(it) && !self.is_exported(it);
-        let variable = self.variable_set_to(timer).filter(is_private);
-        !self.is_dropped(timer)
-            && !stays(timer)
-            && !variable.is_some_and(|it| self.references_to(it).all(stays))
-    }
-
-    pub(super) fn find_names_of_repeaters(&self) -> Vec<Atom> {
-        let repeated_by = |site: CallId| {
-            let callee = self.callee(site);
-            match self.name_of_method(callee) {
-                b"addEventListener" | b"addListener" | b"on" if self.hir[site].args.len() == 2 => {
-                    self.argument(site, 1)
-                }
-                b"" if self.global(callee) == b"setInterval" => self.argument(site, 0),
-                _ => None,
-            }
-        };
-        let sites = self.expressions().filter_map(|it| match self.kind(it) {
-            ExprKind::Call(site) => Some(site),
-            _ => None,
-        });
-        let functions = (sites.filter_map(repeated_by))
-            .filter_map(|it| self.function_with_parameter(self.hir.skip_type_assertions(it)));
-        functions
-            .filter_map(|it| self.name_of_function(it))
-            .collect()
     }
 
     /// The list that the call loops over, and the name of the method.
@@ -204,10 +101,6 @@ impl Tree<'_, '_> {
         }
     }
 
-    pub(super) fn has_list_method(&self, site: CallId) -> bool {
-        self.list_looped_over(site, 0).is_some()
-    }
-
     fn is_call(&self, function: ExprId) -> bool {
         let is_callee = |it| self.call_of(it).is_some();
         let calls_object = |member| {
@@ -226,8 +119,7 @@ impl Tree<'_, '_> {
         };
         matches!(
             (way_from_common_node(a, b), way_from_common_node(b, a)),
-            (Some((node, Way::Branch(a))), Some((other, Way::Branch(b))))
-                if node == other && a != b && !self.falls_through(node, a, b)
+            (Some((node, Way::Branch(a))), Some((other, Way::Branch(b)))) if node == other && a != b
         )
     }
 
@@ -245,22 +137,22 @@ impl Tree<'_, '_> {
         Some(calls)
     }
 
-    /// In the function that gets `argument`, if it calls that once.
-    fn calls_as_parameter(&self, argument: ExprId) -> Option<Calls> {
-        let (_, site, index) = self.call_with(argument)?;
-        let function = self.function_at(self.callee(site))?;
-        let name = self.hir[self.hir[function].params.iter().nth(index)?].pat;
-        let symbol = self.bound.declared_symbol(Decl::Param(name)).some()?;
+    fn calls_parameter_once(&self, function: FnId, index: usize) -> bool {
+        let Some(parameter) = self.hir[function].params.iter().nth(index) else {
+            return false;
+        };
+        let name = self.hir[parameter].pat;
+        let symbol = self.bound.declared_symbol(Decl::Param(name));
         let is_in_body = |&call: &ExprId| {
-            self.function_around(Node::Expr(call)) == Some(function)
+            self.function_around(call) == Some(function)
                 && (self.ways_above(Node::Expr(call))).all(|(_, way)| way != Way::Repeatedly)
         };
-        let is_followed = matches!(self.hir[name].kind, PatKind::Ident(_))
-            && self.argument(site, index).is_some()
+        matches!(self.hir[name].kind, PatKind::Ident(_))
+            && symbol.is_some()
             && self.is_constant(symbol)
-            && !(self.bound.function_flags(function)).contains(FunctionFlags::USES_ARGUMENTS);
-        let calls = is_followed.then(|| self.as_calls(self.references_to(symbol)))??;
-        calls.iter().all(is_in_body).then_some(calls)
+            && !(self.bound.function_flags(function)).contains(FunctionFlags::USES_ARGUMENTS)
+            && (self.as_calls(self.references_to(symbol)))
+                .is_some_and(|calls| calls.iter().all(is_in_body))
     }
 
     fn run_through(&self, symbol: SymbolId) -> Run {
@@ -288,43 +180,27 @@ impl Tree<'_, '_> {
     }
 
     pub(super) fn run_of_expression(&self, expression: ExprId, function: FnId) -> Run {
-        let run = self.run_where_it_stands(expression, function);
-        let Some((call, evaluation)) = self.evaluation_of(expression) else {
-            return run;
-        };
-        // The text isn't in the scopes around the call.
-        let from = |callee| Run::From {
-            calls: smallvec![callee],
-            export: None,
-        };
-        match run {
-            _ if !gives_function(evaluation) => from(self.callee(evaluation.call)),
-            Run::InPlace | Run::Later => from(call),
-            Run::PerElement { .. } => Run::Unknown,
-            run => run,
-        }
-    }
-
-    fn run_where_it_stands(&self, expression: ExprId, function: FnId) -> Run {
         if (self.bound.function_flags(function)).contains(FunctionFlags::MENTIONS_OWN_NAME)
             || self.may_use_arguments_callee(function)
         {
             return Run::Unknown;
         }
-        let once = |calls: &[ExprId]| match calls.iter().any(|&it| self.is_deferred(it)) {
-            true => Run::Later,
-            false => Run::InPlace,
-        };
         if self.is_call(expression) {
-            return once(&[expression]);
+            return Run::InPlace;
         }
         if let Some((_, site, index)) = self.call_with(expression) {
-            if self.list_looped_over(site, index).is_some() {
-                let callee = self.callee(site);
-                return Run::PerElement { callee };
-            }
-            let calls = self.calls_as_parameter(expression);
-            return calls.map_or(Run::Unknown, |it| once(&it));
+            let callee = self.function_at(self.callee(site));
+            return if self.list_looped_over(site, index).is_some() {
+                Run::PerElement {
+                    callee: self.callee(site),
+                }
+            } else if callee.is_some_and(|it| self.calls_parameter_once(it, index))
+                && self.argument(site, index).is_some()
+            {
+                Run::InPlace
+            } else {
+                Run::Unknown
+            };
         }
         self.variable_set_to(expression)
             .map_or(Run::Unknown, |variable| self.run_through(variable))
@@ -340,7 +216,7 @@ impl Tree<'_, '_> {
         }
     }
 
-    pub(super) fn name_of_method(&self, callee: ExprId) -> &[u8] {
+    fn name_of_method(&self, callee: ExprId) -> &[u8] {
         self.named_member(callee).map_or(b"", |it| it.1)
     }
 
@@ -354,51 +230,16 @@ impl Tree<'_, '_> {
             .and_then(SymbolId::some)
     }
 
-    pub(super) fn name_of_class_expression(&self, expression: ExprId, class: ClassId) -> u32 {
-        let variable = self.variable_set_to(expression);
-        let declaration = variable.and_then(|it| self.bound.symbol(it).decls.first());
-        match declaration {
-            Some(&Decl::Var(name)) if self.hir[class].name.is_none() => self.hir[name].pos,
-            _ => class_position(&self.hir[class]),
-        }
-    }
-
-    pub(super) fn variable_for(&self, function: FnId) -> Option<SymbolId> {
-        match self.bound.fns[function.idx()].owner {
+    /// Those that name a variable of the file.
+    pub(super) fn calls_of_function(&self, function: FnId) -> impl Iterator<Item = CallId> {
+        let symbol = match self.bound.fns[function.idx()].owner {
             FnOwner::Stmt(_) => self.bound.declared_symbol(Decl::Fn(function)).some(),
             FnOwner::Expr(written) => self.variable_set_to(written),
             _ => None,
-        }
-    }
-
-    fn constant_for(&self, function: FnId) -> Option<SymbolId> {
-        (self.variable_for(function)).filter(|&it| self.is_constant(it))
-    }
-
-    /// Those that name a variable of the file.
-    pub(super) fn calls_of_function(&self, function: FnId) -> impl Iterator<Item = CallId> {
-        let symbol = self.constant_for(function);
+        };
+        let symbol = symbol.filter(|&it| self.is_constant(it));
         let references = symbol.into_iter().flat_map(|it| self.references_to(it));
         references.filter_map(|it| self.call_of(it))
-    }
-
-    /// The callees, if nothing else gets hold of the function.
-    pub(super) fn all_calls_of(
-        &self,
-        function: FnId,
-        limit: usize,
-    ) -> Option<SmallVec<[ExprId; 2]>> {
-        let flags = self.bound.function_flags(function);
-        let symbol = (self.constant_for(function)).filter(|&it| !self.is_exported(it))?;
-        let uses = self.references_to(symbol);
-        let is_expression = matches!(self.bound.fns[function.idx()].owner, FnOwner::Expr(_));
-        if uses.len() > limit
-            || self.may_use_arguments_callee(function)
-            || is_expression && flags.contains(FunctionFlags::MENTIONS_OWN_NAME)
-        {
-            return None;
-        }
-        uses.map(|it| self.call_of(it).map(|_| it)).collect()
     }
 
     /// The name that it's called by.
@@ -431,53 +272,7 @@ impl Tree<'_, '_> {
         }
     }
 
-    /// As the file that declares it calls it.
-    pub(super) fn declared_name_of(&self, value: ExprId) -> Option<Atom> {
-        let value = self.hir.skip_type_assertions(value);
-        let declarations = self.symbol_of(value).map(|it| self.bound.symbol(it).decls);
-        match (self.kind(value), declarations) {
-            (_, Some(&[Decl::ImportSpec(it), ..])) => Some(self.hir[it].imported),
-            (ExprKind::Ident(name) | ExprKind::Dot { name, .. }, _) => Some(name),
-            _ => None,
-        }
-    }
-
-    pub(super) fn name_of_function_or_class(&self, function: FnId) -> Option<Atom> {
-        if let FnOwner::Member(member) = self.bound.fns[function.idx()].owner
-            && let MemberOwner::Class(class) = self.bound.member_owner[member.idx()]
-            && self.hir[function].kind == FnKind::Constructor
-        {
-            return self.name_of_class_or_variable(class);
-        }
-        let is_declared = matches!(self.bound.fns[function.idx()].owner, FnOwner::Stmt(_));
-        (self.name_of_function(function)).or_else(|| is_declared.then_some(known::default))
-    }
-
-    pub(super) fn name_of_class_or_variable(&self, class: ClassId) -> Option<Atom> {
-        let variable = match self.bound.class_owner[class.idx()] {
-            ClassOwner::Expr(it) => self.variable_set_to(it),
-            ClassOwner::Stmt(_) => None,
-        };
-        match variable.and_then(|it| self.bound.symbol(it).decls.first()) {
-            Some(&Decl::Var(name)) => match self.hir[name].kind {
-                PatKind::Ident(name) => Some(name),
-                _ => None,
-            },
-            _ => Some(self.hir[class].name).filter(|it| it.is_some()),
-        }
-    }
-
-    /// Unless a built-in method has it too.
-    pub(super) fn own_name_of(&self, callee: ExprId) -> Option<Atom> {
-        match self.kind(callee) {
-            ExprKind::Ident(name) | ExprKind::Dot { name, .. } => {
-                (table::find_name(self.name_of_method(callee)).is_none()).then_some(name)
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn is_dropped(&self, value: ExprId) -> bool {
+    fn is_dropped(&self, value: ExprId) -> bool {
         match self.bound.parent_of_expr(value) {
             Parent::Stmt(statement) => matches!(self.hir[statement].kind, StmtKind::Expr(_)),
             _ => false,
@@ -545,47 +340,6 @@ impl Tree<'_, '_> {
         Some((constructions, accesses.unwrap_or_default()))
     }
 
-    /// For more than a test or a look at a member.
-    pub(super) fn is_kept(&self, mut value: ExprId) -> bool {
-        use BinOp::{And, Comma, Nullish, Or};
-        loop {
-            let (outer, user) = self.user_of(value);
-            let Some(user) = user else {
-                return match self.bound.parent_of_expr(outer) {
-                    Parent::Stmt(it) => matches!(self.hir[it].kind, StmtKind::Return(_)),
-                    parent => !matches!(parent, Parent::Case(_)),
-                };
-            };
-            value = match self.kind(user) {
-                ExprKind::Dot { .. } | ExprKind::Index { .. } => {
-                    return matches!(self.name_of_method(user), b"apply" | b"bind" | b"call");
-                }
-                ExprKind::Binary {
-                    op: Nullish | Or, ..
-                } => user,
-                ExprKind::Binary {
-                    op: And | Comma,
-                    right,
-                    ..
-                } if right == outer => user,
-                ExprKind::Cond { test, .. } if test != outer => user,
-                ExprKind::Assign { target, .. } => return target != outer,
-                ExprKind::Binary { .. } | ExprKind::Cond { .. } => return false,
-                ExprKind::Template { .. } | ExprKind::Unary { .. } => return false,
-                _ => return true,
-            };
-        }
-    }
-
-    /// To a function that is no global.
-    pub(super) fn is_handed_over(&self, argument: ExprId) -> bool {
-        self.call_with(argument).is_some_and(|(_, site, _)| {
-            let callee = self.callee(site);
-            let object = self.named_member(callee).map_or(callee, |it| it.0);
-            self.global(object).is_empty()
-        })
-    }
-
     /// For the members that only the code in sight runs.
     pub(super) fn calls_of_members(&self) -> FxHashMap<MemberId, Calls> {
         let hir = self.hir;
@@ -643,236 +397,14 @@ impl Outline {
                 continue;
             };
             let callee = tree.callee(site);
+            let (ExprKind::Ident(name) | ExprKind::Dot { name, .. }) = tree.kind(callee) else {
+                continue;
+            };
             match tree.function_with_parameter(callee) {
                 Some(function) if tree.is_handed_on(function) => {}
                 Some(_) => self.own_calls.push(hir[callee].pos),
-                None => (self.calls_by_name).extend(
-                    tree.own_name_of(callee)
-                        .map(|it| (last_token(hir, callee), it)),
-                ),
-            }
-        }
-    }
-
-    pub(super) fn scopes_of_functions(
-        &self,
-        tree: &Tree<'_, '_>,
-    ) -> impl Iterator<Item = (u32, FnId)> {
-        let hir = tree.hir;
-        (0..hir.fns.len() as u32).map(FnId).filter_map(|function| {
-            let end = match tree.bound.fns[function.idx()].owner {
-                FnOwner::Expr(it) => hir[it].end,
-                FnOwner::Stmt(it) => hir[it].loc.end,
-                FnOwner::Member(it) => hir[it].loc.end,
-                FnOwner::None | FnOwner::Type(_) => return None,
-            };
-            let scope = self.scope_of(hir[function].anchor)?.0;
-            let has_body = !matches!(hir[function].body, FnBody::None);
-            (has_body && self.regions[scope as usize].range.end == end).then_some((scope, function))
-        })
-    }
-
-    pub(in crate::report) fn names_called(&self) -> &[(Site, Atom)] {
-        &self.names_called
-    }
-
-    /// Nor does it run any other code.
-    pub(super) fn calls_none_of(&self, names: &FxHashSet<Atom>, scope: Scope) -> bool {
-        let region = &self.regions[scope.0 as usize];
-        let first = (self.names_called).partition_point(|it| it.0.at < region.range.start);
-        let inside = self.names_called[first..].iter();
-        let mut inside = inside.take_while(|it| it.0.at < region.range.end);
-        !region.may_run_other_code && !inside.any(|it| names.contains(&it.1))
-    }
-
-    /// Up to the function that is called from somewhere else.
-    pub(in crate::report) fn add_scopes_that_repeat(
-        &self,
-        offset: u32,
-        mut add: impl FnMut(Repeater) -> bool,
-    ) -> CalledFrom {
-        let mut runs_later = false;
-        for (index, kind) in self.scopes_around(offset) {
-            let (scope, region) = (Scope(index), &self.regions[index as usize]);
-            let is_loop = kind != RegionKind::Function;
-            let name = (!is_loop).then(|| self.name_of_scope(scope)).flatten();
-            runs_later |= region.runs_later;
-            let repeater = Repeater {
-                scope,
-                is_loop,
-                waits: runs_later || region.awaits,
-                is_out_of_sight: !is_loop && name.is_none(),
-            };
-            match (kind, region.only_call) {
-                (RegionKind::FunctionRunInPlace, _) => {}
-                _ if region.runs_once => break,
-                (RegionKind::Function, Some(call)) => return CalledFrom::Place(scope, call.site),
-                _ if !add(repeater) => break,
-                (RegionKind::Function, None) => {
-                    if let Some(name) = name {
-                        return CalledFrom::PlacesThatName(scope, name);
-                    }
-                    if let Some(site) = self.site_of_callback(scope) {
-                        return CalledFrom::Place(scope, site);
-                    }
-                }
-                _ => {}
-            }
-        }
-        CalledFrom::Nowhere
-    }
-
-    pub(super) fn add_arguments_called_once(&mut self, tree: &Tree<'_, '_>) {
-        let hir = tree.hir;
-        let mut add = |(call, site, index): (ExprId, CallId, usize), function: ExprId| {
-            if !tree.calls_argument_once(call, site, index) {
-                return;
-            }
-            let (callee, places) = (
-                tree.callee(site),
-                [hir[function].pos, last_token(hir, function)],
-            );
-            match tree.kind(callee) {
-                ExprKind::Dot { obj, name, .. } if tree.global(obj).is_empty() => {
-                    (self.arguments_called_once).extend(places.map(|it| (name, it)));
-                }
-                _ if tree.global(callee) == b"setTimeout" && tree.is_timer_passed_on(call) => {
-                    self.functions_of_timers_passed_on.extend(places);
-                }
-                _ => {}
-            }
-        };
-        for expression in tree.expressions() {
-            let (ExprKind::Call(site) | ExprKind::New(site)) = tree.kind(expression) else {
-                continue;
-            };
-            for (index, argument) in hir.ids(hir[site].args).enumerate() {
-                let argument = hir.skip_type_assertions(argument);
-                if index < 2 {
-                    add((expression, site, index), argument);
-                }
-                if matches!(tree.kind(argument), ExprKind::Fn(_)) {
-                    let calls = tree.calls_as_parameter(argument).unwrap_or_default();
-                    let calls = calls.iter().filter_map(|&it| tree.call_with(it));
-                    calls.for_each(|it| add(it, argument));
-                }
-            }
-        }
-    }
-
-    /// A class and its heirs have the `this.constructor` in sight.
-    fn reads_constructor(&self, tree: &Tree<'_, '_>, expression: ExprId) -> bool {
-        let object = match tree.kind(expression) {
-            ExprKind::NewTarget(_) => return true,
-            ExprKind::Dot {
-                obj,
-                name: known::constructor,
-                ..
-            } => obj,
-            ExprKind::Index { obj, index, .. }
-                if matches!(tree.kind(index), ExprKind::String(known::constructor)) =>
-            {
-                obj
-            }
-            _ => return false,
-        };
-        let object = tree.hir.skip_type_assertions(object);
-        match tree.kind(object) {
-            ExprKind::This => self.class_of(tree.hir[object].pos).is_none(),
-            _ => tree.name_of_method(object) != b"prototype",
-        }
-    }
-
-    pub(super) fn add_constructions(&mut self, tree: &Tree<'_, '_>) {
-        let (hir, bound) = (tree.hir, tree.bound);
-        let mut passing_on_this = FxHashSet::default();
-        for it in tree.expressions() {
-            if matches!(tree.kind(it), ExprKind::This) && tree.is_handed_over(it) {
-                passing_on_this.extend(self.name_of_class_at(hir[it].pos));
-            }
-            self.finds_constructors |= self.reads_constructor(tree, it) && tree.is_kept(it);
-        }
-        let key = PropKey::Name(known::constructor);
-        let owners = (hir.props.iter().zip(&bound.prop_owner[..])).filter(|it| it.0.key == key);
-        self.finds_constructors |= hir.pat_props.iter().any(|it| it.key == key)
-            || (owners.filter_map(|it| it.1.some())).any(|it| bound.is_stored_to(hir, it));
-        for object in tree.expressions() {
-            if let ExprKind::New(site) = tree.kind(object)
-                && let callee = tree.callee(site)
-                && tree.global(callee).is_empty()
-            {
-                let declarations = tree.symbol_of(callee).map(|it| bound.symbol(it).decls);
-                let passes_itself_on = matches!(
-                    declarations,
-                    Some(&[Decl::Class(it), ..]) if passing_on_this.contains(&class_position(&hir[it]))
-                );
-                let variable = tree.variable_set_to(object).into_iter();
-                let mut holders =
-                    once(object).chain(variable.flat_map(|it| tree.references_to(it)));
-                self.constructions.push(Construction {
-                    places_of_callee: [hir[callee].pos, last_token(hir, callee)],
-                    is_object_passed_on: passes_itself_on
-                        || holders.any(|it| tree.is_handed_over(it)),
-                });
-            }
-        }
-    }
-
-    /// A method of the program can do anything with a function, whatever its name.
-    pub(super) fn distrust_callers(
-        &mut self,
-        own_names: &FxHashSet<Atom>,
-        repeaters: &FxHashSet<Atom>,
-        elsewhere: Elsewhere,
-    ) {
-        let methods = take(&mut self.arguments_called_once).into_iter();
-        let methods = methods.filter(|it| {
-            repeaters.contains(&it.0) || self.is_in_program && own_names.contains(&it.0)
-        });
-        let of_timers = take(&mut self.functions_of_timers_passed_on).into_iter();
-        let of_timers = of_timers.filter(|_| elsewhere.refreshes_timer);
-        let constructors = take(&mut self.constructions).into_iter().filter(|it| {
-            self.finds_constructors
-                || elsewhere.program_finds_constructors
-                || elsewhere.finds_constructors && it.is_object_passed_on
-        });
-        let arguments: FxHashSet<u32> = (methods.map(|it| it.1).chain(of_timers))
-            .chain(constructors.flat_map(|it| it.places_of_callee))
-            .collect();
-        if arguments.is_empty() {
-            return;
-        }
-        let has_one = |callers: &[u32]| callers.iter().any(|it| arguments.contains(it));
-        self.callees.retain(|it| !has_one(&it.callers));
-        for it in &mut self.uses_of_exports {
-            it.callers.take_if(|it| has_one(it));
-        }
-        let mut distrusted = FxHashSet::default();
-        for index in 0..self.regions.len() {
-            let region = &mut self.regions[index];
-            let written_at = match (region.kind, region.only_call) {
-                (RegionKind::FunctionRunInPlace, _) => region.range.start,
-                (RegionKind::Function, Some(call)) => call.at,
-                _ => continue,
-            };
-            if arguments.contains(&written_at) {
-                (region.kind, region.only_call) = (RegionKind::Function, None);
-                distrusted.insert(index as u32);
-            }
-        }
-        for _ in 0..MAX_CALLERS_FOLLOWED {
-            if distrusted.is_empty() {
-                break;
-            }
-            let is_distrusted = |at| (self.scopes_around(at)).any(|it| distrusted.contains(&it.0));
-            let functions = (0..).zip(&self.regions);
-            let called = functions.filter(|it| {
-                it.1.kind == RegionKind::Function
-                    && (it.1.only_call).is_some_and(|call| is_distrusted(call.at))
-            });
-            let called = called.map(|it| it.0).collect();
-            for index in replace(&mut distrusted, called) {
-                self.forget_paces_in(self.regions[index as usize].range.clone());
+                None if table::find_name(tree.name_of_method(callee)).is_some() => {}
+                None => self.calls_by_name.push((last_token(hir, callee), name)),
             }
         }
     }

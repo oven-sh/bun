@@ -72,7 +72,6 @@ pub(crate) use self::context::{FileLowering, FunctionLowering};
 pub(crate) use self::convert::FamilyFacts;
 #[cfg(test)]
 pub(crate) use self::fragment::FragmentBuilder;
-pub(crate) use self::layouts::class_position;
 pub(crate) use self::module::{KeptBetweenWays, find_file_that_asks_mock};
 pub(crate) use self::positions::last_token_position;
 pub(crate) use self::tables::TaskState;

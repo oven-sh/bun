@@ -134,11 +134,6 @@ fn path_on_disk(path: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// Its path says nothing about who wrote it.
-pub(crate) fn is_made_by_plugin(path: &[u8]) -> bool {
-    path_given_by_plugin(path).is_some_and(|given| !bun_paths::is_absolute(&given))
-}
-
 /// In `node_modules`, or in a scope there, but in no package.
 pub(crate) fn is_loose_in_node_modules(path: &[u8]) -> bool {
     let path = path_on_disk(path);

@@ -176,6 +176,21 @@ describe.skipIf(!isWindows)("Bun.write(destination, bytes)", () => {
     }).toEqual({ readOnly: 0o444, noBits: 0o444, writable: 0o666, default: 0o666 });
   });
 
+  test("a file descriptor keeps its file writable whatever the mode option is", async () => {
+    using dir = tempDir("bun-write-mode-fd", { source: "x", string: "", blob: "", file: "" });
+    const tempPath = (name: string) => join(String(dir), name);
+    const inputs: Record<string, any> = { string: "x", blob: new Blob(["x"]), file: Bun.file(tempPath("source")) };
+    const result: Record<string, number> = {};
+    for (const [name, input] of Object.entries(inputs)) {
+      {
+        using destination = openFile(tempPath(name), "w");
+        await Bun.write(destination.fd, input, { mode: 0o444 });
+      }
+      result[name] = fs.statSync(tempPath(name)).mode & 0o777;
+    }
+    expect(result).toEqual({ string: 0o666, blob: 0o666, file: 0o666 });
+  });
+
   test("writes to a path longer than MAX_PATH", async () => {
     using dir = tempDir("bun-write-long-path", {});
     const longName = Buffer.alloc(200, "a").toString();

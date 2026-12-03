@@ -148,10 +148,10 @@ impl CopyFile {
             }
         };
 
-        // open() sets the mode of a new file only.
+        // open() sets the mode of a new file only. A descriptor of the caller keeps its mode.
         let set_mode = || match self.new_mode {
-            Some(mode) => bun_sys::fchmod(destination.fd(), mode),
-            None => Ok(()),
+            Some(mode) if self.opens_destination() => bun_sys::fchmod(destination.fd(), mode),
+            _ => Ok(()),
         };
         let stat = match known_stat.map_or_else(|| bun_sys::fstat(source.fd()), Ok) {
             Ok(stat) => stat,

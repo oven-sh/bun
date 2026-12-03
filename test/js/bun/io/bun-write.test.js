@@ -2155,9 +2155,15 @@ describe.skipIf(isWindows).concurrent("Bun.write(destination, input, { mode })",
   });
 
   it("a file descriptor keeps the mode of its file", async () => {
-    using dir = tempDir("bun-write-mode", { string: "", blob: "", stream: "" });
+    using dir = tempDir("bun-write-mode", { source: "x", string: "", blob: "", stream: "", file: "", fileBody: "" });
     const at = name => join(String(dir), name);
-    const inputs = { string: "x", blob: new Blob(["x"]), stream: stream() };
+    const inputs = {
+      string: "x",
+      blob: new Blob(["x"]),
+      stream: stream(),
+      file: Bun.file(at("source")),
+      fileBody: new Response(Bun.file(at("source"))),
+    };
     const result = {};
     for (const [name, input] of Object.entries(inputs)) {
       fs.chmodSync(at(name), 0o644);
@@ -2169,7 +2175,7 @@ describe.skipIf(isWindows).concurrent("Bun.write(destination, input, { mode })",
       }
       result[name] = permissions(at(name));
     }
-    expect(result).toEqual({ string: "644", blob: "644", stream: "644" });
+    expect(result).toEqual({ string: "644", blob: "644", stream: "644", file: "644", fileBody: "644" });
   });
 
   // The umask is a property of the process.

@@ -65,6 +65,32 @@ export function f(...x) {}
     },
     ["main.js(3,4) TS1014", "main.js(8,4) TS1047", "main.js(8,4) TS2370", "main.js(17,4) TS1014"],
   ],
+  [
+    "what a callback that is never used returns",
+    {},
+    {
+      "main.js": `/**
+ * @callback Unused
+ * @returns {Missing=}
+ */
+/**
+ * @callback AlsoUnused
+ * @returns {...Missing}
+ */
+/**
+ * @callback Checked
+ * @returns {Missing}
+ */
+/**
+ * @callback Used
+ * @returns {Array=}
+ */
+/** @type {Used} */
+export let used = () => 1;
+`,
+    },
+    ["main.js(11,14) TS2304", "main.js(15,14) TS2314", "main.js(18,25) TS2322"],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

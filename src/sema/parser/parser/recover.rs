@@ -247,7 +247,6 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let before = self.checkpoint();
         let had_plain_await = self.has_plain_top_level_await;
         let reparsed_rest = self.reparses_rest_of_file;
-        self.used_list_of_file = false;
         let statement = self.statement();
         if self.has_await_identifier
             && self.options.is_module_or_script
@@ -258,14 +257,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         {
             return statement;
         }
-        let is_different_in_reparse = self.has_await_in_name || self.used_list_of_file;
-        if !(is_different_in_reparse && self.has_await_identifier) || self.has_failed() {
+        if !(self.has_await_in_name && self.has_await_identifier) || self.has_failed() {
             return statement;
         }
         self.rollback(&before);
-        (self.is_in_reparse, self.names_are_in_await_context) = (true, self.has_await_in_name);
+        self.names_are_in_await_context = true;
         let statement = self.statement();
-        (self.is_in_reparse, self.names_are_in_await_context) = (false, false);
+        self.names_are_in_await_context = false;
         statement
     }
 
@@ -731,7 +729,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// ends the list. Returns true if the list ends because an enclosing list can use the token.
     fn abort_list_or_skip(&mut self, kind: ListKind) -> bool {
         self.parsing_context_error(kind);
-        if self.is_in_some_parsing_context(kind) {
+        if self.is_in_some_parsing_context() {
             return true;
         }
         self.next();
@@ -739,44 +737,26 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         false
     }
 
-    /// `isInSomeParsingContext`, at a token that doesn't start an element of the `kind` list.
-    fn is_in_some_parsing_context(&mut self, kind: ListKind) -> bool {
+    /// `isInSomeParsingContext`
+    fn is_in_some_parsing_context(&mut self) -> bool {
         let mut open = self.lists;
-        // `reparseTopLevelAwait` reparses a top-level statement that has an `await` as a name, and
-        // no statement list is open during that reparse. The first parse used this one as a name
-        // if a name starts an element.
+        // `reparseTopLevelAwait` reparses a top-level statement that has an `await`, and no
+        // statement list is open during that reparse.
         if self.token() == T::Await
             && self.has_context(ctx::TOP_LEVEL)
             && self.has_context(ctx::AWAIT)
         {
-            let saved = self.enter_context(0, ctx::AWAIT);
-            let was_element = self.is_list_element(kind, false);
-            self.context = saved;
-            if was_element || self.options.dialect.oxc {
-                self.note_await();
-                self.has_await_identifier = true;
-                self.recovery_hit_await = true;
-            }
+            self.note_await();
+            self.has_await_identifier = true;
+            self.recovery_hit_await = true;
         }
-        let is_closed = match self.options.dialect.oxc {
-            true => self.has_await_in_statement,
-            false => self.has_await_identifier || self.is_in_reparse,
-        };
-        if is_closed {
+        if self.has_await_in_statement {
             open &= !(1 << ListKind::SourceElements as u32);
         }
-        let is_in_some = ALL_LISTS[1..].iter().any(|&kind| {
+        let is_in_some = ALL_LISTS.iter().any(|&kind| {
             open & 1 << kind as u32 != 0
                 && (self.is_list_element(kind, true) || self.is_list_terminator(kind))
         });
-        let file = ListKind::SourceElements;
-        if !is_in_some
-            && open & 1 << file as u32 != 0
-            && (self.is_list_element(file, true) || self.is_list_terminator(file))
-        {
-            self.used_list_of_file = !self.options.dialect.oxc;
-            return true;
-        }
         // The first parse ended its statement at this token.
         if !is_in_some
             && open != self.lists

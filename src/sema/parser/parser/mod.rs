@@ -273,17 +273,13 @@ pub(crate) struct Parser<'a, const GENERAL: bool, const COMMENTS: bool> {
     pub(crate) has_plain_top_level_await: bool,
     /// True if `await` is a name somewhere outside every function, as in `var await`.
     pub(crate) names_await_at_top_level: bool,
-    /// True if the current top-level statement has an `await` outside functions.
+    /// `statementHasAwaitIdentifier`, as error recovery uses it. See `is_in_some_parsing_context`.
     pub(crate) has_await_in_statement: bool,
     /// True if the current top-level statement has an `await` that was parsed outside the await context, either in a
     /// computed name or as the first parameter of an arrow function.
     pub(crate) has_await_in_name: bool,
     /// `statementHasAwaitIdentifier`: a top-level `await` is a name unless the context makes it a keyword.
     pub(crate) has_await_identifier: bool,
-    /// True if error recovery in this top-level statement ended a list because the file's list of statements continues.
-    pub(crate) used_list_of_file: bool,
-    /// True while a top-level statement is parsed without that list, as in `reparseTopLevelAwait`.
-    pub(crate) is_in_reparse: bool,
     /// True if property names are parsed in the await context too, as when `reparseTopLevelAwait` reparses a statement.
     pub(crate) names_are_in_await_context: bool,
     /// True if error recovery hit an `await` in this statement where a name isn't allowed.
@@ -743,8 +739,6 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             has_await_in_statement: false,
             has_await_in_name: false,
             has_await_identifier: false,
-            used_list_of_file: false,
-            is_in_reparse: false,
             names_are_in_await_context: false,
             recovery_hit_await: false,
             reparses_rest_of_file: false,

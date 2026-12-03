@@ -1079,6 +1079,13 @@ bool isRecordedProcessEnv(JSObject* object)
     return globalObject && globalObject->m_processEnvObject.get() == object && TestInputRecorder::recordsEnv(globalObject->bunVM());
 }
 
+extern "C" void Bun__TestInputRecorder__willReadTargetOf(JSC::EncodedJSValue proxy)
+{
+    JSObject* object = asObject(JSValue::decode(proxy));
+    if (isRecordedProcessEnv(object))
+        Bun__TestInputRecorder__env(uncheckedDowncast<Zig::GlobalObject>(object->globalObject())->bunVM(), nullptr, false);
+}
+
 JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
 {
     VM& vm = globalObject->vm();

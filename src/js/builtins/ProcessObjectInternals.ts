@@ -520,6 +520,8 @@ export function recordedEnv(env: object, record: RecordEnv) {
       return defined;
     },
   });
+  // For util.inspect(), which reads the target of a Proxy without its traps.
+  $putByIdDirectPrivate($getProxyInternalField(proxy, $proxyFieldHandler), "recordEnv", record);
   return proxy;
 }
 

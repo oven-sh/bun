@@ -5652,6 +5652,15 @@ static NEVER_INLINE SUPPRESS_ASAN void clearStackBelowCaller()
         dead[i] = 0;
 }
 
+// The argument lies in the frame of the caller, which is scanned. A store to a small member replaces only the low bytes
+// of the word that is there, and that can turn a pointer to a live cell into one to a dead cell next to it.
+static JSC::GCRequest fullCollectionWithoutPadding()
+{
+    JSC::GCRequest request(JSC::CollectionScope::Full);
+    __builtin_clear_padding(&request);
+    return request;
+}
+
 size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {
     JSC::JSLockHolder lock(vm);
@@ -5668,19 +5677,17 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
     vm->sourceProviderCacheMap.clear();
 
     if (sync) {
-        // A compilation keeps the values of the call that started it until it is installed, which can be much later.
-        vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
-        // What the calls above left on the stack must not be scanned by the collection below; see the helper's comment.
+        // What the call above left on the stack must not be scanned by the collection below; see the helper's comment.
         clearStackBelowCaller();
-        vm->heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+        vm->heap.collectNow(JSC::Sync, fullCollectionWithoutPadding());
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
         malloc_zone_pressure_relief(nullptr, 0);
 #endif
     } else {
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::DeleteAllCodeIfNotCollecting);
         clearStackBelowCaller();
-        vm->heap.collectSync(JSC::CollectionScope::Full);
+        vm->heap.collectSync(fullCollectionWithoutPadding());
     }
 
     vm->finalizeSynchronousJSExecution();

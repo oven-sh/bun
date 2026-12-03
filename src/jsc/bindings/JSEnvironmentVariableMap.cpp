@@ -1073,10 +1073,16 @@ JSObject* recordedEnvironmentVariables(Zig::GlobalObject* globalObject, JSObject
 
 bool isRecordedProcessEnv(JSObject* object)
 {
+#if OS(WINDOWS)
+    // There process.env is a Proxy without the recorder too, and structuredClone() refuses it.
+    UNUSED_PARAM(object);
+    return false;
+#else
     if (object->type() != JSC::ProxyObjectType || !TestInputRecorder::enabled())
         return false;
     auto* globalObject = dynamicDowncast<Zig::GlobalObject>(object->globalObject());
     return globalObject && globalObject->m_processEnvObject.get() == object && TestInputRecorder::recordsEnv(globalObject->bunVM());
+#endif
 }
 
 JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)

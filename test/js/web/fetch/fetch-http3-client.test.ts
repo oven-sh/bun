@@ -165,16 +165,13 @@ const serve = () =>
     fetch: () => new Response("not found", { status: 404 }),
   });
 
-// Gate the suite: TCP must be refused.
+// Gate the suite: TCP must be refused. Another program has some of the ports, the server would have all of them.
 beforeAll(async () => {
   for (let i = 0; i < 32; i++) {
     server = serve();
-    const port = server.port!;
-    base = `https://127.0.0.1:${port}`;
-    if (await isRefused(port)) return;
-    await server.stop(true);
-    // What still accepts is another program.
-    if (await isRefused(port)) break;
+    base = `https://127.0.0.1:${server.port}`;
+    if (await isRefused(server.port!)) return;
+    server.stop(true);
   }
   throw new Error("server accepted TCP; http1:false not honoured — suite would not prove HTTP/3");
 });

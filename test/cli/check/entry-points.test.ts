@@ -489,7 +489,7 @@ test("doesn't deadlock with more files in a bundle, or more concurrent builds, t
   ]);
 }, 60_000);
 
-test.skipIf(process.platform !== "linux")(
+test.skipIf(process.platform !== "linux" || availableParallelism() <= 8)(
   "a check of a few small files doesn't start a thread per processor",
   async () => {
     const names = Array.from({ length: 7 }, (_, i) => `f${i}`);
@@ -500,7 +500,8 @@ test.skipIf(process.platform !== "linux")(
       "build.mjs": `
       import { readdirSync, readFileSync } from "node:fs";
       const { success } = await Bun.build({ entrypoints: ["index.ts"], check: true });
-      const threads = readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+      const nameOf = id => { try { return readFileSync("/proc/self/task/" + id + "/comm", "utf8"); } catch { return "ended"; } };
+      const threads = readdirSync("/proc/self/task").map(nameOf);
       console.log(JSON.stringify({ success, threads: threads.filter(name => name.startsWith("Bun Check")).length }));
     `,
     });
@@ -513,3 +514,48 @@ test.skipIf(process.platform !== "linux")(
     expect(threads).toBeLessThanOrEqual(8);
   },
 );
+
+test("builds that check the same projects at the same time report the same errors as alone", async () => {
+  const projects = Array.from({ length: 4 }, (_, i) => `p${i}`);
+  const names = Array.from({ length: 12 }, (_, i) => `f${i}`);
+  const files: Record<string, string> = {
+    "tsconfig.json": config(
+      { noEmit: true },
+      { files: ["index.ts"], references: projects.map(path => ({ path: `./${path}` })) },
+    ),
+    "index.ts": projects.map(project => `export * as ${project} from "./${project}/f0";\n`).join(""),
+    "build.mjs": `
+      const entries = ${JSON.stringify(projects.flatMap(project => names.map(name => `./${project}/${name}.ts`)))};
+      const build = entrypoints => Bun.build({ entrypoints, throw: false, check: true });
+      const show = ({ success, logs }) =>
+        [success, logs.map(({ position, message }) => [position.file.replaceAll("\\\\", "/").split("/").slice(-2).join("/"), position.line, position.column, message].join(" ")).sort()];
+      const alone = show(await build(entries));
+      const together = await Promise.all([build(entries), build(entries), build(["./index.ts"]), build(entries.slice(0, 1))]);
+      console.log(JSON.stringify({ alone, together: together.map(show) }));
+    `,
+  };
+  for (const project of projects) {
+    files[`${project}/tsconfig.json`] = config({ composite: true, outDir: "out" }, { include: ["*.ts"] });
+    for (const name of names) {
+      files[`${project}/${name}.ts`] =
+        `type Letters = "a" | "b" | "c" | "d";\ntype Words = \`\${Letters}\${Letters}\${Letters}\`;\n` +
+        `export type Lengths = { [Word in Words]: Word extends \`\${infer First}a\${infer Rest}\` ? [First, Rest] : Word };\n` +
+        `export const wrong: string = 1;\n`;
+    }
+  }
+  using dir = tempDir("bun-check", files);
+  await using proc = spawn({ cmd: [bunExe(), "build.mjs"], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect([stderr, exitCode]).toEqual(["", 0]);
+  const { alone, together } = JSON.parse(stdout);
+  const errorIn = (project: string, name: string) =>
+    `${project}/${name}.ts 4 14 TS2322: Type 'number' is not assignable to type 'string'.`;
+  const all = projects.flatMap(project => names.map(name => errorIn(project, name))).sort();
+  expect(alone).toEqual([false, all]);
+  expect(together).toEqual([
+    [false, all],
+    [false, all],
+    [true, []],
+    [false, [errorIn("p0", "f0")]],
+  ]);
+});

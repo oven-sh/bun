@@ -10,6 +10,7 @@ use bun_core::String as BunString;
 use bun_core::ZStr;
 use bun_core::ip_address::IpText;
 use bun_dns_client::Error;
+use bun_errno::uv;
 // `bun_wyhash` exports `Wyhash11` (iterative init/update/final_ surface).
 // Hash is in-memory dedupe only — algorithm identity is not load-bearing.
 use bun_wyhash::Wyhash11 as Wyhash;
@@ -116,6 +117,9 @@ mod eai {
     // `libc` lacks these.
     pub(crate) const ADDRFAMILY: c_int = if cfg!(target_os = "linux") { -9 } else { 1 };
     pub(crate) const NODATA: c_int = if cfg!(target_os = "linux") { -5 } else { 7 };
+    // Linux has neither, and no status above 0.
+    pub(crate) const BADHINTS: c_int = 12;
+    pub(crate) const PROTOCOL: c_int = 13;
     #[cfg(target_env = "gnu")]
     pub(crate) const IDN_ENCODE: c_int = -105;
 }
@@ -124,6 +128,7 @@ mod eai {
     pub(crate) use bun_windows_sys::ws2_32::{
         EAI_AGAIN as AGAIN, EAI_FAIL as FAIL, EAI_NONAME as NONAME,
     };
+    pub(crate) const NODATA: core::ffi::c_int = bun_windows_sys::Win32Error::WSANO_DATA.0 as _;
 }
 
 /// `status` is an `EAI_*`, or 0.
@@ -163,6 +168,138 @@ pub fn getaddrinfo_error(status: c_int) -> Option<Error> {
         ws2_32::WSA_E_CANCELLED => Error::ECANCELLED,
         _ => Error::ENOTFOUND,
     })
+}
+
+/// Reads `errno`. https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/unix/getaddrinfo.c#L39-L92
+#[cfg(unix)]
+fn to_uv_error(status: c_int) -> c_int {
+    match status {
+        eai::ADDRFAMILY => uv::UV_EAI_ADDRFAMILY,
+        eai::AGAIN => uv::UV_EAI_AGAIN,
+        libc::EAI_BADFLAGS => uv::UV_EAI_BADFLAGS,
+        libc::EAI_FAMILY => uv::UV_EAI_FAMILY,
+        libc::EAI_MEMORY => uv::UV_EAI_MEMORY,
+        eai::NODATA => uv::UV_EAI_NODATA,
+        eai::NONAME => uv::UV_EAI_NONAME,
+        libc::EAI_OVERFLOW => uv::UV_EAI_OVERFLOW,
+        libc::EAI_SERVICE => uv::UV_EAI_SERVICE,
+        libc::EAI_SOCKTYPE => uv::UV_EAI_SOCKTYPE,
+        eai::BADHINTS => uv::UV_EAI_BADHINTS,
+        eai::PROTOCOL => uv::UV_EAI_PROTOCOL,
+        libc::EAI_SYSTEM if bun_sys::last_errno() != 0 => -bun_sys::last_errno(),
+        _ => uv::UV_EAI_FAIL,
+    }
+}
+
+/// https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/win/getaddrinfo.c#L35-L48
+#[cfg(windows)]
+fn to_uv_error(status: c_int) -> c_int {
+    use bun_windows_sys::ws2_32;
+    match status {
+        eai::AGAIN => uv::UV_EAI_AGAIN,
+        ws2_32::EAI_BADFLAGS => uv::UV_EAI_BADFLAGS,
+        eai::FAIL => uv::UV_EAI_FAIL,
+        ws2_32::EAI_FAMILY => uv::UV_EAI_FAMILY,
+        ws2_32::EAI_MEMORY => uv::UV_EAI_MEMORY,
+        // libuv has `UV_ENOENT`.
+        eai::NODATA => uv::UV_EAI_NODATA,
+        eai::NONAME => uv::UV_EAI_NONAME,
+        ws2_32::EAI_SERVICE => uv::UV_EAI_SERVICE,
+        ws2_32::EAI_SOCKTYPE => uv::UV_EAI_SOCKTYPE,
+        ws2_32::WSA_E_CANCELLED => uv::UV_EAI_CANCELED,
+        _ => match bun_errno::uv_translate_sys_error(status) {
+            // As `getaddrinfo_error`.
+            uv::UV_UNKNOWN => uv::UV_EAI_NONAME,
+            error => error,
+        },
+    }
+}
+
+/// Why the system's resolver gave no address.
+#[derive(Clone, Copy)]
+pub struct AddrInfoError {
+    pub error: Error,
+    /// The `UV_E*` that Node.js has for it.
+    pub uv: c_int,
+}
+
+impl AddrInfoError {
+    pub const NOT_FOUND: Self = Self {
+        error: Error::ENOTFOUND,
+        uv: uv::UV_EAI_NONAME,
+    };
+
+    /// As [`getaddrinfo_error`]. Reads `errno`.
+    pub fn new(status: c_int) -> Option<Self> {
+        Some(Self {
+            error: getaddrinfo_error(status)?,
+            uv: to_uv_error(status),
+        })
+    }
+}
+
+/// As the system gives them. UTF-8 on Windows.
+pub struct NameInfo {
+    pub host: Vec<u8>,
+    pub service: Vec<u8>,
+}
+
+impl NameInfo {
+    const NI_MAXHOST: usize = 1025;
+    const NI_MAXSERV: usize = 32;
+
+    /// Blocks. `Err` is a `UV_E*`.
+    #[cfg(unix)]
+    pub fn lookup(address: &Address) -> Result<Self, c_int> {
+        let address = address.as_bytes();
+        let (mut host, mut service) = ([0u8; Self::NI_MAXHOST], [0u8; Self::NI_MAXSERV]);
+        // SAFETY: each buffer is passed with its length.
+        let status = unsafe {
+            sock::getnameinfo(
+                address.as_ptr().cast(),
+                address.len() as _,
+                host.as_mut_ptr().cast(),
+                host.len() as _,
+                service.as_mut_ptr().cast(),
+                service.len() as _,
+                libc::NI_NAMEREQD,
+            )
+        };
+        if status != 0 {
+            return Err(to_uv_error(status));
+        }
+        let [host, service] = [&host[..], &service].map(|it| bun_core::slice_to_nul(it).to_vec());
+        Ok(Self { host, service })
+    }
+
+    /// Blocks. `Err` is a `UV_E*`.
+    #[cfg(windows)]
+    pub fn lookup(address: &Address) -> Result<Self, c_int> {
+        use bun_core::strings::{index_of_scalar, to_utf8_alloc};
+        use bun_windows_sys::ws2_32::{GetNameInfoW, NI_NAMEREQD, ensure_started};
+
+        ensure_started();
+        let address = address.as_bytes();
+        let (mut host, mut service) = ([0u16; Self::NI_MAXHOST], [0u16; Self::NI_MAXSERV]);
+        // SAFETY: each buffer is passed with its length.
+        let status = unsafe {
+            GetNameInfoW(
+                address.as_ptr().cast(),
+                address.len() as _,
+                host.as_mut_ptr(),
+                host.len() as _,
+                service.as_mut_ptr(),
+                service.len() as _,
+                NI_NAMEREQD,
+            )
+        };
+        if status != 0 {
+            return Err(to_uv_error(status));
+        }
+        let [host, service] = [&host[..], &service]
+            .map(|it| to_utf8_alloc(&it[..index_of_scalar(it, 0).unwrap_or(it.len())]));
+        Ok(Self { host, service })
+    }
 }
 
 /// What [`getaddrinfo_error`] takes for the `EAI_*` called `name`.

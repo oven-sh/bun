@@ -106,4 +106,11 @@ JSObject* NodeVMRunTermination::errorForEnclosingRunCutShort() const
     return createError(m_realm, ErrorCode::ERR_SCRIPT_EXECUTION_INTERRUPTED, "Script execution was interrupted by `SIGINT`"_s);
 }
 
+extern "C" bool JSC__VM__isTerminatingScript(JSC::VM* vm)
+{
+    if (!vm->isEntered() || vm->traps().isDeferringTermination())
+        return false;
+    return vm->traps().needHandling(JSC::VMTraps::NeedTermination) || vm->hasPendingTerminationException();
+}
+
 } // namespace Bun

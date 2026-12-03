@@ -19,14 +19,13 @@ use crate::package_manager::{self, INBOX};
 use crate::resolution::{Resolution, Tag as ResolutionTag};
 use crate::{DependencyID, PackageID, PackageManager, lockfile::Package};
 
-// The directory handles on `PatchTask`/`ApplyPatch` are *borrowed views* of the
-// process-wide cache/temp directory descriptors. Store the raw `Fd`
+// The directory handle on `ApplyPatch` is a *borrowed view* of the
+// process-wide cache directory descriptor. Store the raw `Fd`
 // so the task's drop never closes a descriptor it doesn't own. Use
 // `Dir::borrow(&fd)` where a `&Dir` is needed.
 
 pub struct PatchTask {
-    /// Borrowed view of the process-wide temp directory fd (see comment at top of file).
-    pub(crate) tempdir: Fd,
+    pub(crate) tempdir: &'static TemporaryDirectory,
     pub(crate) project_dir: &'static [u8],
     pub(crate) callback: Callback,
     pub(crate) task: ThreadPoolTask,
@@ -417,14 +416,17 @@ impl PatchTask {
                 Err(_no_space_left) => unreachable!(),
             };
 
-        let system_tmpdir = self.tempdir;
+        let system_tmpdir = self.tempdir.handle.fd();
         let staging = StagedEntry::new(system_tmpdir, tempdir_name);
 
         // 3. copy the unpatched files into temp dir
         let unpatched: &ZStr = patch.cache_dir_subpath_without_patch_hash.as_zstr();
         let mut files = PackageFiles {
             cache_dir: patch.cache_dir,
+            cache_dir_path: &self.tempdir.cache.path,
             cache_dir_subpath: unpatched,
+            #[cfg(windows)]
+            destination_dir_path: &self.tempdir.path,
             destination_dir_subpath: tempdir_name,
         };
         let copied = files.install(
@@ -594,7 +596,7 @@ impl PatchTask {
             Box::from(patchdep.path.slice(&manager.lockfile.buffers.string_bytes));
 
         let result = (manager.pending_patch_commit).patch_hash(name_and_version_hash);
-        let tempdir = manager.get_temporary_directory().handle.fd();
+        let tempdir = manager.get_temporary_directory();
         Box::new(PatchTask {
             tempdir,
             callback: Callback::CalcHash(CalcPatchHash {
@@ -661,7 +663,7 @@ impl PatchTask {
             ZBox::from_bytes(&cache_dir_subpath_bytes[..patch_hash_idx]);
         let cache_dir = stuff.cache_dir;
 
-        let tempdir = pkg_manager.get_temporary_directory().handle.fd();
+        let tempdir = pkg_manager.get_temporary_directory();
         Box::new(PatchTask {
             tempdir,
             callback: Callback::Apply(ApplyPatch {
@@ -688,4 +690,5 @@ impl PatchTask {
 use crate::PreinstallState;
 use crate::package_install::{InstallResult, Method as InstallMethod, PackageFiles};
 use crate::package_manager::Options::LogLevel;
+use crate::package_manager::directories::TemporaryDirectory;
 use crate::package_manager_task::Id as TaskId;

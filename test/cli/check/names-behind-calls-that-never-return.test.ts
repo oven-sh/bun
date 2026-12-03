@@ -111,12 +111,121 @@ export function run(text: string) {
 `,
     ["(8,3) TS18046"],
   ],
+  [
+    "behind a return, read in a method",
+    `declare const other: any;
+export function run() {
+  return;
+  let value = 1;
+  class Reader {
+    read() {
+      other.call();
+      value;
+    }
+  }
+}
+`,
+    [],
+  ],
+  [
+    "behind a return, read in a field",
+    `declare const other: any;
+export function run() {
+  return;
+  let value = 1;
+  class Reader {
+    field = (other.call(), value);
+  }
+}
+`,
+    [],
+  ],
+  [
+    "behind a return, read in a static field",
+    `declare const other: any;
+export function run() {
+  return;
+  let value = 1;
+  class Reader {
+    static field = (other.call(), value);
+  }
+}
+`,
+    [],
+  ],
+  [
+    "behind a return, read in a method of an object",
+    `declare const other: any;
+export function run() {
+  return;
+  let value = 1;
+  return {
+    read() {
+      other.call();
+      return value;
+    },
+  };
+}
+`,
+    [],
+  ],
+  [
+    "behind a return, read in a getter of an object",
+    `declare const other: any;
+export function run() {
+  return;
+  const value: any = 1;
+  const reader = {
+    get read() {
+      other.call();
+      return value;
+    },
+  };
+}
+`,
+    [],
+  ],
+  [
+    "behind a throw, read in a method",
+    `declare const other: any;
+export function run() {
+  throw new Error();
+  const value: any = 1;
+  class Reader {
+    read() {
+      other.call();
+      value;
+    }
+  }
+}
+`,
+    [],
+  ],
+  [
+    "behind an endless loop, read in a method",
+    `declare const other: any;
+export function run() {
+  while (true);
+  const value: any = 1;
+  class Reader {
+    read() {
+      other.call();
+      value;
+    }
+  }
+}
+`,
+    [],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-names-behind-calls-that-never-return", { "tsconfig.json": tsconfig, "main.ts": program });
-  const { stdout, stderr } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
     ...bunEnv,
     NO_COLOR: "1",
   });
   const told = (stdout + stderr).matchAll(/^main\.ts(\(\d+,\d+\)): error (TS\d+)/gm);
-  expect([...told].map(([, at, code]) => `${at} ${code}`)).toEqual(errors);
+  expect({ told: [...told].map(([, at, code]) => `${at} ${code}`), exitCode }).toEqual({
+    told: errors,
+    exitCode: errors.length > 0 ? 1 : 0,
+  });
 });

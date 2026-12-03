@@ -41,10 +41,13 @@ export class Derived extends Base { run() { this.of(); this["of"]; } }
   ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-suggested-static-members", { "tsconfig.json": tsconfig, "main.ts": program });
-  const { stdout, stderr } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
     ...bunEnv,
     NO_COLOR: "1",
   });
   const told = (stdout + stderr).matchAll(/^main\.ts(\(\d+,\d+\)): error (TS\d+)/gm);
-  expect([...told].map(([, at, code]) => `${at} ${code}`)).toEqual(errors);
+  expect({ told: [...told].map(([, at, code]) => `${at} ${code}`), exitCode }).toEqual({
+    told: errors,
+    exitCode: errors.length > 0 ? 1 : 0,
+  });
 });

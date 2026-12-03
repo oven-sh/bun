@@ -43,10 +43,13 @@ export const run = () => [call(function item(n) { return item.id + ""; }, 1)];
   ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-named-functions-that-read-themselves", { "tsconfig.json": tsconfig, "main.ts": program });
-  const { stdout, stderr } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
     ...bunEnv,
     NO_COLOR: "1",
   });
   const told = (stdout + stderr).matchAll(/^main\.ts(\(\d+,\d+\)): error (TS\d+)/gm);
-  expect([...told].map(([, at, code]) => `${at} ${code}`)).toEqual(errors);
+  expect({ told: [...told].map(([, at, code]) => `${at} ${code}`), exitCode }).toEqual({
+    told: errors,
+    exitCode: errors.length > 0 ? 1 : 0,
+  });
 });

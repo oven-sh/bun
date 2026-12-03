@@ -56,10 +56,13 @@ export {};
   ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-fields-beside-setters", { "tsconfig.json": tsconfig, "main.ts": program });
-  const { stdout, stderr } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
     ...bunEnv,
     NO_COLOR: "1",
   });
   const told = (stdout + stderr).matchAll(/^main\.ts(\(\d+,\d+\)): error (TS\d+)/gm);
-  expect([...told].map(([, at, code]) => `${at} ${code}`)).toEqual(errors);
+  expect({ told: [...told].map(([, at, code]) => `${at} ${code}`), exitCode }).toEqual({
+    told: errors,
+    exitCode: errors.length > 0 ? 1 : 0,
+  });
 });

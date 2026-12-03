@@ -1,7 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isGlibc, isLinux, libcPathForDlopen, readElf64ProgramHeaders, tempDir } from "harness";
 import { chmodSync, copyFileSync, readFileSync } from "node:fs";
-import { release } from "node:os";
 import { join } from "node:path";
 import { findImage, imageHeader } from "./cli/compiled-image";
 import { refusesExecuteOnlyStart } from "./execute-only-start";
@@ -35,6 +34,10 @@ const instructions = [
   [load, 0, 0, architecture], [jumpIfEqual, 1, 0, thisArchitecture], [answer, 0, 0, allow],
   [load, 0, 0, systemCall],
   ...(process.argv[3] === "refuse-mremap" ? [[jumpIfEqual, 0, 1, mremap], [answer, 0, 0, permissionDenied]] : []),
+  // MREMAP_DONTUNMAP, which Linux before 5.13 refuses for the pages of a file.
+  ...(process.argv[3] === "refuse-dontunmap"
+    ? [[jumpIfEqual, 0, 4, mremap], [load, 0, 0, flags], [jumpIfAnyBitSet, 0, 1, 4], [answer, 0, 0, 0x00050000 | 22], [load, 0, 0, systemCall]]
+    : []),
   [jumpIfEqual, 0, 5, mmap],
   [load, 0, 0, protection], [jumpIfAnyBitSet, 0, 8, executable],
   [load, 0, 0, flags], [jumpIfAnyBitSet, 6, 0, denyWrite], [answer, 0, 0, permissionDenied],
@@ -469,9 +472,7 @@ test.skipIf(!isLinux)(
   120_000,
 );
 
-const [kernelMajor, kernelMinor] = release().split(".").map(Number);
-const canMoveFileMappings =
-  isLinux && !refusesExecuteOnlyStart && (kernelMajor > 5 || (kernelMajor === 5 && kernelMinor >= 13));
+const canMoveFileMappings = isLinux && !refusesExecuteOnlyStart;
 
 async function placesOfCode(executable: string, codeOffset: number, cmd: string[]) {
   return await Promise.all(
@@ -512,6 +513,21 @@ test.skipIf(!isLinux || !isGlibc)(
     if (canMoveFileMappings) expectCodeAtAnotherAddressEachTime(places);
   },
   120_000,
+);
+
+test.skipIf(!canMoveFileMappings || !isGlibc)(
+  "moves the segment the loader mapped on a kernel without MREMAP_DONTUNMAP",
+  async () => {
+    const { executable: readable, codeOffset, launcher } = await buildServer();
+    const unreadable = readable + "-unreadable-without-dontunmap";
+    copyFileSync(readable, unreadable);
+    chmodSync(unreadable, 0o111);
+    for (const executable of [readable, unreadable]) {
+      const places = await placesOfCode(executable, codeOffset, [bunExe(), launcher, executable, "refuse-dontunmap"]);
+      expectCodeAtAnotherAddressEachTime(places);
+      expect(places.map(mappings => mappings.length)).toEqual(places.map(() => 1));
+    }
+  },
 );
 
 test.skipIf(!isLinux || !isGlibc)(
@@ -664,19 +680,20 @@ test.skipIf(!isLinux || isHardened)(
 console.log(readFileSync("/proc/self/maps", "utf8"));
 `,
     });
-    const starts: number[][] = [];
-    for (let turn = 0; turn < 3; turn++) {
+    // The kernel maps the data below a boundary of 2 MB, and on arm64 it draws from a few hundred of them: two runs can meet by chance.
+    const seen = new Set<number>();
+    let runsApart = 0;
+    for (let turn = 0; turn < 6 && runsApart < 3; turn++) {
       const { stdout, exitCode } = await run([bunExe(), "run", "--debug-aot", join(String(dir), "program.ts")]);
       expect(exitCode).toBe(0);
-      starts.push(
-        mappingsOf(stdout)
-          .filter(mapping => mapping.path.includes("bun-compiled-program"))
-          .map(mapping => mapping.start),
-      );
+      const starts = mappingsOf(stdout)
+        .filter(mapping => mapping.path.includes("bun-compiled-program"))
+        .map(mapping => mapping.start);
+      expect(starts).not.toBeEmpty();
+      if (!starts.some(start => seen.has(start))) runsApart++;
+      for (const start of starts) seen.add(start);
     }
-    expect(starts.map(ofRun => ofRun.length > 0)).toEqual([true, true, true]);
-    const seen = starts.flat();
-    expect(new Set(seen).size).toBe(seen.length);
+    expect(runsApart).toBe(3);
   },
   120_000,
 );

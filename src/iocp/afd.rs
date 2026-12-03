@@ -3,11 +3,12 @@
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
-use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
+use std::os::windows::io::{AsRawSocket as _, OwnedHandle, OwnedSocket};
 use std::rc::Rc;
 
 use bun_core::time::{NS_PER_MS, NS_PER_S};
 use bun_sys::windows::StatusBlock;
+use bun_windows_sys::ws2_32::WSAPROTOCOL_INFOW;
 use bun_windows_sys::{HANDLE, NT_ERROR, NTSTATUS, ULONG, Win32Error};
 
 use crate::port::{Event, Port, key, now_ns};
@@ -95,6 +96,7 @@ struct SocketState {
     requests: [PollRequest; 2],
     current_request: Cell<usize>,
     base_socket: Cell<usize>,
+    provider: Cell<usize>,
     poll_group: Cell<usize>,
     is_shared: Cell<bool>,
     interest: Cell<Readiness>,
@@ -126,25 +128,32 @@ impl SocketState {
     }
 }
 
-/// The time to cancel a poll grows with the number of polls on its AFD handle.
+/// The time to cancel a poll grows with the number of polls on its peer socket.
 const MAX_POLL_GROUP_SIZE: usize = 32;
 
 struct PollGroup {
-    device: Option<OwnedHandle>,
+    /// An unused socket that carries the polls. Sandboxes refuse an AFD handle that Winsock did not open.
+    peer_socket: Option<OwnedSocket>,
     socket_count: usize,
 }
 
+/// For the sockets of one service provider.
 struct PollGroups {
+    provider_id: [u32; 4],
     groups: Vec<PollGroup>,
     /// Indices of the groups that are not full. Has capacity for every group, so `release` does not allocate.
     available: Vec<usize>,
 }
 
 impl PollGroups {
-    fn acquire(&mut self, port: &OwnedHandle) -> Result<usize, Win32Error> {
+    fn acquire(
+        &mut self,
+        port: &OwnedHandle,
+        protocol_info: &WSAPROTOCOL_INFOW,
+    ) -> Result<usize, Win32Error> {
         if self.available.is_empty() {
             self.groups.push(PollGroup {
-                device: None,
+                peer_socket: None,
                 socket_count: 0,
             });
             self.available.reserve(self.groups.len());
@@ -152,14 +161,15 @@ impl PollGroups {
         }
         let index = self.available[self.available.len() - 1];
         let group = &mut self.groups[index];
-        if group.device.is_none() {
-            let device = sys::open_afd_device()?;
-            sys::bind_file(port, device.as_raw_handle(), key::SOCKET)?;
+        if group.peer_socket.is_none() {
+            let peer_socket = sys::create_socket(protocol_info)?;
+            let handle = peer_socket.as_raw_socket() as HANDLE;
+            sys::bind_file(port, handle, key::SOCKET)?;
             sys::set_notification_modes(
-                device.as_raw_handle(),
+                handle,
                 sys::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | sys::FILE_SKIP_SET_EVENT_ON_HANDLE,
             )?;
-            group.device = Some(device);
+            group.peer_socket = Some(peer_socket);
         }
         group.socket_count += 1;
         if group.socket_count == MAX_POLL_GROUP_SIZE {
@@ -175,21 +185,21 @@ impl PollGroups {
         }
         group.socket_count -= 1;
         if group.socket_count == 0 && self.available.last() != Some(&index) {
-            group.device = None;
+            group.peer_socket = None;
         }
     }
 
-    fn device(&self, index: usize) -> HANDLE {
-        let device = self.groups[index].device.as_ref();
-        device
-            .expect("a non-empty poll group has an open device")
-            .as_raw_handle()
+    fn peer_socket(&self, index: usize) -> HANDLE {
+        let peer_socket = self.groups[index].peer_socket.as_ref();
+        peer_socket
+            .expect("a non-empty poll group has a peer socket")
+            .as_raw_socket() as HANDLE
     }
 }
 
 pub(crate) struct Sockets {
     slab: RefCell<Slab<SocketState>>,
-    poll_groups: RefCell<PollGroups>,
+    providers: RefCell<Vec<PollGroups>>,
     update_queue: RefCell<Vec<Token>>,
     callback_count: Cell<usize>,
 }
@@ -198,10 +208,7 @@ impl Sockets {
     pub(crate) const fn new() -> Sockets {
         Sockets {
             slab: RefCell::new(Slab::new()),
-            poll_groups: RefCell::new(PollGroups {
-                groups: Vec::new(),
-                available: Vec::new(),
-            }),
+            providers: RefCell::new(Vec::new()),
             update_queue: RefCell::new(Vec::new()),
             callback_count: Cell::new(0),
         }
@@ -218,6 +225,33 @@ impl Sockets {
 
     fn get(&self, token: Token) -> Option<Rc<SocketState>> {
         self.slab.borrow().get(token).cloned()
+    }
+
+    /// Returns the indices of the provider and of the group.
+    fn acquire_poll_group(
+        &self,
+        port: &OwnedHandle,
+        base_socket: usize,
+    ) -> Result<(usize, usize), Win32Error> {
+        let protocol_info = sys::get_protocol_info(base_socket)?;
+        let provider_id = protocol_info.ProviderId;
+        let mut providers = self.providers.borrow_mut();
+        let known = providers
+            .iter()
+            .position(|it| it.provider_id == provider_id);
+        let provider = known.unwrap_or_else(|| {
+            providers.push(PollGroups {
+                provider_id,
+                groups: Vec::new(),
+                available: Vec::new(),
+            });
+            providers.len() - 1
+        });
+        Ok((provider, providers[provider].acquire(port, &protocol_info)?))
+    }
+
+    fn peer_socket(&self, state: &SocketState) -> HANDLE {
+        self.providers.borrow()[state.provider.get()].peer_socket(state.poll_group.get())
     }
 
     fn queue_update(&self, token: Token, state: &SocketState) {
@@ -238,9 +272,7 @@ impl Sockets {
     fn maybe_release(&self, token: Token, state: &SocketState) {
         if !state.requests.iter().any(|req| req.is_in_flight.get()) {
             state.poll_status.set(PollStatus::Idle);
-            self.poll_groups
-                .borrow_mut()
-                .release(state.poll_group.get());
+            self.providers.borrow_mut()[state.provider.get()].release(state.poll_group.get());
             self.slab.borrow_mut().release(token);
         }
     }
@@ -265,7 +297,7 @@ impl Sockets {
                 status: 0,
             });
             sys::NtDeviceIoControlFile(
-                self.poll_groups.borrow().device(state.poll_group.get()),
+                self.peer_socket(state),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 encode_context(token, index),
@@ -286,10 +318,7 @@ impl Sockets {
     }
 
     fn cancel_poll(&self, state: &SocketState, request: &PollRequest) {
-        sys::cancel_io(
-            self.poll_groups.borrow().device(state.poll_group.get()),
-            &request.status,
-        );
+        sys::cancel_io(self.peer_socket(state), &request.status);
     }
 
     /// Returns `false` if the request it needs is still in flight; retry once its packet is dequeued.
@@ -471,15 +500,14 @@ impl SocketRegistration {
         }
         let sockets = &port.sockets;
         let base_socket = sys::find_base_socket(socket)?;
-        let poll_group = sockets
-            .poll_groups
-            .borrow_mut()
-            .acquire(&port.shared.handle)?;
+        let (provider, poll_group) =
+            sockets.acquire_poll_group(&port.shared.handle, base_socket)?;
         let (token, state) = sockets.slab.borrow_mut().acquire();
         if let ReadinessHandler::Callback(_) = handler {
             sockets.callback_count.update(|count| count + 1);
         }
         state.base_socket.set(base_socket);
+        state.provider.set(provider);
         state.poll_group.set(poll_group);
         state.is_shared.set(false);
         state.interest.take();

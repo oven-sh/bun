@@ -19,9 +19,9 @@ async function build(env: Record<string, string>) {
   });
   const [stderr, exitCode] = await Promise.all([child.stderr.text(), child.exited]);
   expect(exitCode).toBe(0);
-  // A label with a colon is a part of another line.
+  // A label with a colon is a part of another line. A line of Bun's can begin in the middle of one that a thread of the engine is writing.
   const lines = stderr.matchAll(
-    /^AOT phase times: ((?:front end|ReadAndVerify) \| [^|:]+) \| wall ([0-9.]+) ms(?:.* \| since the process began ([0-9.]+) ms)?/gm,
+    /AOT phase times: ((?:front end|ReadAndVerify) \| [^|:]+) \| wall ([0-9.]+) ms(?:.* \| since the process began ([0-9.]+) ms)?/gm,
   );
   return {
     stderr,
@@ -50,7 +50,7 @@ test("what no stage covers has a line, with the stage log and only with it", asy
   expect(stderr).toContain("AOT phase times: front end | the engine: outside its stages | wall ");
   // What follows the engine is told part by part, and the parts add up to its line.
   const parts = Array.from(
-    stderr.matchAll(/^AOT phase times: front end \| behind the engine: ([^|]+) \| wall ([0-9.]+) ms/gm),
+    stderr.matchAll(/AOT phase times: front end \| behind the engine: ([^|]+) \| wall ([0-9.]+) ms/gm),
     ([, name, wall]) => ({ name, wall: Number(wall) }),
   );
   expect(parts.map(part => part.name).filter(name => !partsOfSomeWriters.includes(name))).toEqual([

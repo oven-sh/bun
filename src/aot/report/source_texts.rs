@@ -2,12 +2,14 @@ use bun_core::strings;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::messages::Category;
 use bun_sema_driver::{self as driver, TextLocator};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::outline::Outline;
 use crate::diagnostics::{SourcePosition, new_driver_diagnostic};
 use crate::engine::Position;
 use crate::ir::StringTable;
-use crate::ir::ids::{Id, ModuleId};
+use crate::ir::ids::{FunctionId, Id, LayoutId, ModuleId};
+use crate::ir::parallel::InParallel;
 use crate::load::read_file_bytes;
 use std::cell::UnsafeCell;
 use std::ops::Range;
@@ -64,6 +66,7 @@ pub struct ModuleSource {
     erased_type_ranges: Option<PackedTypeRanges>,
     function_source: Option<(Arc<FunctionSources>, Range<usize>)>,
     origin: ModuleOrigin,
+    package_name: Option<Box<[u8]>>,
 }
 
 impl ModuleSource {
@@ -74,6 +77,7 @@ impl ModuleSource {
             erased_type_ranges: None,
             function_source: None,
             origin: ModuleOrigin::Program,
+            package_name: None,
         }
     }
 
@@ -111,6 +115,13 @@ impl ModuleSource {
 
     pub fn with_origin(self, origin: ModuleOrigin) -> Self {
         ModuleSource { origin, ..self }
+    }
+
+    pub fn with_package_name(self, package_name: Option<Box<[u8]>>) -> Self {
+        ModuleSource {
+            package_name,
+            ..self
+        }
     }
 
     pub fn origin(&self) -> ModuleOrigin {
@@ -193,6 +204,11 @@ pub struct SourceTexts {
     modules: Vec<Option<ModuleSource>>,
     function_sources: Arc<FunctionSources>,
     written_names: Vec<u8>,
+    module_bodies: Vec<FunctionId>,
+    outlines: Vec<Option<Outline>>,
+    layout_origins: Vec<Option<ModuleOrigin>>,
+    class_origins: FxHashMap<Box<[u8]>, Option<ModuleOrigin>>,
+    field_names: FxHashSet<Box<[u8]>>,
 }
 
 impl SourceTexts {
@@ -201,6 +217,11 @@ impl SourceTexts {
             modules,
             function_sources: Arc::default(),
             written_names: Vec::new(),
+            module_bodies: Vec::new(),
+            outlines: Vec::new(),
+            layout_origins: Vec::new(),
+            class_origins: FxHashMap::default(),
+            field_names: FxHashSet::default(),
         }
     }
 
@@ -228,6 +249,67 @@ impl SourceTexts {
         core::iter::from_fn(|| Some((parts.next()?, parts.next()?))).collect()
     }
 
+    pub fn set_module_bodies(&mut self, bodies: Vec<FunctionId>) {
+        debug_assert!(bodies.is_sorted());
+        self.module_bodies = bodies;
+    }
+
+    pub fn is_module_body(&self, function: FunctionId) -> bool {
+        self.module_bodies.binary_search(&function).is_ok()
+    }
+
+    /// One for each module.
+    pub fn set_outlines(
+        &mut self,
+        mut outlines: Vec<Option<Outline>>,
+        in_parallel: InParallel<'_>,
+    ) {
+        Outline::link(&mut outlines, in_parallel);
+        self.outlines = outlines;
+    }
+
+    pub(super) fn outline(&self, module: ModuleId) -> Option<&Outline> {
+        self.outlines.get(module.index())?.as_ref()
+    }
+
+    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
+        let outlines = self.outlines.iter().enumerate();
+        let outlines = outlines.filter_map(|it| Some((ModuleId::new(it.0), it.1.as_ref()?)));
+        outlines.filter(|it| self.origin(it.0) == ModuleOrigin::Program)
+    }
+
+    /// The layouts come in the order of their ids.
+    pub fn add_layout<'a>(
+        &mut self,
+        name: &[u8],
+        module: Option<ModuleId>,
+        fields: impl Iterator<Item = &'a [u8]>,
+    ) {
+        let origin = module.map(|module| self.origin(module));
+        self.layout_origins.push(origin);
+        if !name.is_empty() {
+            let shared = self.class_origins.entry(name.into()).or_insert(origin);
+            *shared = shared.filter(|_| *shared == origin);
+        }
+        if origin.is_some_and(|origin| origin != ModuleOrigin::Runtime) {
+            self.field_names.extend(fields.map(Box::from));
+        }
+    }
+
+    pub fn layout_origin(&self, layout: LayoutId) -> Option<ModuleOrigin> {
+        *self.layout_origins.get(layout.index())?
+    }
+
+    /// Where all the classes of that name come from.
+    pub fn class_origin(&self, name: &[u8]) -> Option<ModuleOrigin> {
+        *self.class_origins.get(name)?
+    }
+
+    /// An object of the program or of a package has a field of that name.
+    pub fn is_field_name(&self, name: &[u8]) -> bool {
+        self.field_names.contains(name)
+    }
+
     pub fn get(&self, module: ModuleId) -> Option<&ModuleSource> {
         self.modules.get(module.index())?.as_ref()
     }
@@ -248,6 +330,10 @@ impl SourceTexts {
             Some(source) => &source.path,
             None => &[],
         }
+    }
+
+    pub fn package_name(&self, module: ModuleId) -> Option<&[u8]> {
+        self.get(module)?.package_name.as_deref()
     }
 }
 
@@ -288,6 +374,10 @@ impl<'t> ModuleLocator<'t> {
     pub fn has_text(&self, module: ModuleId) -> bool {
         let source = self.texts.get(module);
         source.and_then(ModuleSource::text).is_some()
+    }
+
+    pub fn line(&mut self, position: Position) -> Option<u32> {
+        Some(self.locator_of(position.module)?.line(position.offset))
     }
 
     pub fn line_and_column(&mut self, position: Position) -> Option<(u32, u32)> {

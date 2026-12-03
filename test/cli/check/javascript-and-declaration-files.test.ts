@@ -91,6 +91,27 @@ export let used = () => 1;
     },
     ["main.js(11,14) TS2304", "main.js(15,14) TS2314", "main.js(18,25) TS2322"],
   ],
+  [
+    "a parameter of a const assertion",
+    {},
+    {
+      "main.js": `/** @param {number} n */
+function take(n) {}
+take(/** @type {const} */ ([1]));
+/** @type {string[]} */
+export const list = [/** @type {const} */ (["a"]), /** @type {const} */ ((["a"])), ((/** @type {const} */ ([])))];
+/** @type {{ a: string }} */
+export const object = { a: /** @type {const} */ ({ b: 1 }) };
+`,
+    },
+    [
+      "main.js(3,27) TS2345",
+      "main.js(5,43) TS2322",
+      "main.js(5,73) TS2322",
+      "main.js(5,107) TS2322",
+      "main.js(7,25) TS2322",
+    ],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

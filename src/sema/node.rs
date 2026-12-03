@@ -1726,6 +1726,14 @@ impl<'s> File<'s> {
         self[e].pos < open_parenthesis(self, operand).unwrap_or(self[operand].pos)
     }
 
+    /// True if the const assertion `e` was made from a `@type {const}` tag (`makeNewCast`), so nothing of it but its
+    /// operand is in the source.
+    pub(crate) fn is_reparsed_const_assertion(&self, e: ExprId, operand: ExprId) -> bool {
+        let last = parentheses_around(self, operand).last();
+        let (pos, end) = last.map_or((self[operand].pos, self[operand].end), |p| (p.1, p.2));
+        (self[e].pos, self[e].end) == (pos, end)
+    }
+
     /// Returns the position of the `:` of the `JsxNamespacedName` that starts at `pos`, or `None` if the name there is
     /// a plain identifier.
     fn colon_of_jsx_name(&self, pos: u32) -> Option<u32> {

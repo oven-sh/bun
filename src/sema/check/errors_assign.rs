@@ -1114,11 +1114,11 @@ impl Checker<'_, '_> {
     ) -> Option<(u32, u32)> {
         let hir = self.hir(file);
         match hir[e].kind {
-            ExprKind::As { ty, .. } if hir.is_in_jsdoc(hir[ty].pos) => {
-                hir::parentheses_around(hir, e).first().map(|p| (p.1, p.2))
-            }
-            _ => None,
+            ExprKind::As { ty, .. } if hir.is_in_jsdoc(hir[ty].pos) => {}
+            ExprKind::AsConst(operand) if hir.is_reparsed_const_assertion(e, operand) => {}
+            _ => return None,
         }
+        hir::parentheses_around(hir, e).first().map(|p| (p.1, p.2))
     }
 
     /// `GetErrorRangeForNode` for `e`, the result of `getEffectiveCheckNode`. Its enclosing parentheses aren't part of

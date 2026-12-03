@@ -767,13 +767,13 @@ function errorsInComments(files: Record<string, string>) {
   return errors;
 }
 
-test("a test narrows the name of a type query where TypeScript narrows it", async () => {
+test.concurrent("a test narrows the name of a type query where TypeScript narrows it", async () => {
   using dir = tempDir("check-narrowing-of-type-queries", { "tsconfig.json": queriesConfig, ...queries });
   expect(await errorsByFile(String(dir))).toEqual({ errors: errorsInComments(queries), exitCode: 1 });
 });
 
 // `bun check --aot` reports the errors of the TypeScript files as a compile build finds them.
-test("a compile build narrows the name of a type query as a check does", async () => {
+test.concurrent("a compile build narrows the name of a type query as a check does", async () => {
   using dir = tempDir("check-narrowing-of-type-queries-aot", { "tsconfig.json": queriesConfig, ...queries });
   const { "checked.js": _, ...typed } = queries;
   expect(await errorsByFile(String(dir), "--aot", ...Object.keys(typed))).toEqual({
@@ -783,7 +783,7 @@ test("a compile build narrows the name of a type query as a check does", async (
 });
 
 // TypeScript is the oracle where it is installed, also under the options that change what a test leaves of a type.
-test
+test.concurrent
   .skipIf(!tsc)
   .each([
     {},
@@ -810,7 +810,7 @@ test
 // Above a loop the walk for a name does not look up what it found below. In a function this long it then nests more
 // than the 2,000 calls at which TypeScript reports TS2563, where the walk for the expression nests 1,000. It is made
 // again as that walk, and has its type: tsc says '{ kind: "a"; n: number; } | undefined' here.
-test("a type query reports no TS2563 in a function where the expression reports none", async () => {
+test.concurrent("a type query reports no TS2563 in a function where the expression reports none", async () => {
   const rows = (count: number) => Array.from({ length: count }, () => "if (more()) v = 1;").join("\n");
   const source = `type W = { kind: "a"; n: number } | { kind: "b"; s: string };
 declare function more(): boolean;
@@ -831,8 +831,10 @@ ${rows(1000)}
 });
 
 // Places where `bun check` does not follow tsc. The comments say what tsc 7.0.2 and 7.1.0-beta report.
-test("a type query has the type of the expression at a loop, and `typeof this` is narrowed as the keyword", async () => {
-  const source = `type W = { kind: "a"; n: number } | { kind: "b"; s: string };
+test.concurrent(
+  "a type query has the type of the expression at a loop, and `typeof this` is narrowed as the keyword",
+  async () => {
+    const source = `type W = { kind: "a"; n: number } | { kind: "b"; s: string };
 type Box = { w?: W };
 declare function next(): W | undefined;
 declare function log(x: unknown): void;
@@ -916,9 +918,9 @@ export class C {
   }
 }
 `;
-  // For tsc the name in the query is no read of the property, so the value does not refer to what it is assigned to, and
-  // tsc also reports "TS7022: 'p' implicitly has type 'any'" at the assignment.
-  const checked = `export class D {
+    // For tsc the name in the query is no read of the property, so the value does not refer to what it is assigned
+    // to, and tsc also reports "TS7022: 'p' implicitly has type 'any'" at the assignment.
+    const checked = `export class D {
   m() {
     this.p = /** @type {typeof this.p} */ (/** @type {any} */ (1));
   }
@@ -928,7 +930,8 @@ export class C {
   }
 }
 `;
-  const files = { "a.ts": source, "checked.js": checked };
-  using dir = tempDir("check-type-queries-unlike-tsc", { "tsconfig.json": queriesConfig, ...files });
-  expect(await errorsByFile(String(dir))).toEqual({ errors: errorsInComments(files), exitCode: 1 });
-});
+    const files = { "a.ts": source, "checked.js": checked };
+    using dir = tempDir("check-type-queries-unlike-tsc", { "tsconfig.json": queriesConfig, ...files });
+    expect(await errorsByFile(String(dir))).toEqual({ errors: errorsInComments(files), exitCode: 1 });
+  },
+);

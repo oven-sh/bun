@@ -7165,7 +7165,10 @@ impl<'p, 's> Checker<'p, 's> {
         let mut evolved = self.flow_type(walk, flow);
         if walk.too_deep && walk.may_be_too_deep {
             cold_path();
-            if !self.reads_types_alone {
+            // The walk for the name of a type query can be too deep with its two tables instead
+            // (below), so it doesn't tell that the short cuts are the cause.
+            let is_name = walk.reference.kind.get() == ReferenceKind::NameOfTypeQuery;
+            if !self.reads_types_alone && !is_name {
                 self.flow_memo.far_short_cuts_get_too_deep_in = Some(file);
             }
             walk.start_over();

@@ -119,6 +119,35 @@ do { class C { p = await } } while = ({() {
 `,
     ["(2,36) TS1005", "(2,40) TS1136", "(2,41) TS1136", "(2,43) TS1136", "(3,1) TS1005"],
   ],
+  [
+    "in the type parameters of an arrow function",
+    `export {};
+const q = <T, await>(x: T) => x;
+`,
+    ["(2,13) TS1005", "(2,20) TS1005", "(2,21) TS1134", "(2,26) TS1005", "(2,28) TS1005"],
+  ],
+  [
+    "in the type parameters of an arrow function that is a statement",
+    `export {};
+<T, await>(x: T) => x;
+`,
+    ["(2,5) TS1139"],
+  ],
+  [
+    "in the type parameters of two arguments",
+    `export {};
+f(<T, await>(x: T) => x, <U, await>(y: U) => y);
+let t = 1;
+`,
+    ["(2,5) TS1005", "(2,12) TS1109", "(2,15) TS1005", "(2,20) TS1005", "(2,30) TS1139", "(2,47) TS1005"],
+  ],
+  [
+    "in the type parameters of an exported arrow function",
+    `export {};
+export default <T, await>(x: T) => x;
+`,
+    ["(2,18) TS1005", "(2,25) TS1109", "(2,28) TS1005", "(2,30) TS1434", "(2,31) TS1128", "(2,33) TS1128"],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {

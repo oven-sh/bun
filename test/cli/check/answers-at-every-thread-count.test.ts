@@ -171,6 +171,22 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "m1.ts(1,9): error TS2339: Property 'v0' does not exist on type '(async: any) => typeof (Anonymous class)'.",
     ],
   },
+  "an alias that two files first need from different places of its own cycle": {
+    files: {
+      "c22_0.ts":
+        "export type G23<T> = T extends import('./c22_3').M29<string[]> ? { v: T; n: import('./c22_3').M29<string[]> } : [T, import('./c22_3').M29<string[]>];\n",
+      "c22_1.ts":
+        "import type { M29 } from './c22_3';\nexport type G26<T> = T extends M29<1> ? { v: T } : [T, M29<1>];\n",
+      "c22_3.ts":
+        "export type M29<T> = { readonly [K in keyof T]?: import('./c22_0').G23<symbol> } & { o: import('./c22_0').G23<symbol> };\n",
+    },
+    options: { lib: ["esnext", "dom"], skipLibCheck: true },
+    errors: [
+      "c22_0.ts(1,13): error TS2456: Type alias 'G23' circularly references itself.",
+      "c22_3.ts(1,50): error TS2315: Type 'G23' is not generic.",
+      "c22_3.ts(1,89): error TS2315: Type 'G23' is not generic.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

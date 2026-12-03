@@ -3307,8 +3307,12 @@ it.concurrent("bun create <template>@<version> runs that version of create-<temp
   );
   using box = sandbox(registry);
 
-  expect(await box.run(["thing@1", "app", "--template", "solid-ts"], { bunx: [bunExe(), "create"] })).toMatchObject({
+  expect(await box.run(["thing@1", "app", "--template", "solid-ts"], { bunx: [bunExe(), "create"] })).toEqual({
     stdout: "create-thing 1.0.0 app --template solid-ts\n",
+    // The install of create-thing prints its progress here. Any other line is a warning or an error.
+    stderr: expect.stringMatching(
+      /^(?:(?:Resolving dependencies|Resolved, downloaded and extracted \[\d+\]|Saved lockfile)\r?\n)*$/,
+    ),
     exitCode: 0,
     requests: ["/create-thing", "/create-thing/-/create-thing-1.0.0.tgz"],
   });

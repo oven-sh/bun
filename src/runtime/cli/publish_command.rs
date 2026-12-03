@@ -630,6 +630,7 @@ impl PublishCommand {
                 abs_workspace_path,
                 script_env,
                 manager.options.log_level == LogLevel::Silent,
+                Output::Destination::Stdout,
             ) {
                 if matches!(e, crate::Error::MissingShell) {
                     Output::err_generic(

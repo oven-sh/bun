@@ -44,6 +44,7 @@ const RECORD_SIZE: u64 = 10240;
 const USTAR_MTIME_MAX: i64 = (1 << 33) - 1;
 const USTAR_SIZE_END: u64 = 1 << 33;
 const MODE_DIGITS: usize = 6;
+const MODE_MASK: u32 = 0o7777;
 const SIZE_DIGITS: usize = 11;
 const MTIME_DIGITS: usize = 11;
 /// As many as always fit in an `i64`.
@@ -101,6 +102,14 @@ impl<O: Output> Writer<O> {
 
     /// Starts an entry, after finishing the one before it.
     pub fn header(&mut self, file: &File<'_>) -> Result<()> {
+        self.header_with_entry(file, |_| {})
+    }
+
+    pub fn header_with_entry(
+        &mut self,
+        file: &File<'_>,
+        on_entry: impl FnOnce(File<'_>),
+    ) -> Result<()> {
         self.finish_entry()?;
 
         let given = slice_to_nul(file.path);
@@ -209,6 +218,11 @@ impl<O: Output> Writer<O> {
         self.put(&block)?;
         self.remaining = file.size;
         self.padding = padding_for(file.size);
+        on_entry(File {
+            path,
+            perm: file.perm & MODE_MASK,
+            ..*file
+        });
         Ok(())
     }
 
@@ -463,7 +477,7 @@ fn format_header(fields: &Fields<'_>) -> Block {
         );
     }
     format_number(
-        i64::from(fields.perm & 0o7777),
+        i64::from(fields.perm & MODE_MASK),
         &mut h[MODE],
         MODE_DIGITS,
         fields.strict,

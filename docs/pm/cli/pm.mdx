@@ -50,6 +50,7 @@ bun pm pack --destination ./dist
 - `--ignore-scripts`: Skip running pre/postpack and prepare scripts.
 - `--gzip-level <0-9>`: Set the gzip compression level, from 0 to 9 (default 9).
 - `--quiet`: Print only the tarball filename, suppressing the rest of the output. Useful in scripts.
+- `--json`: Print package and tarball metadata as JSON.
 
 > **Note:** `--filename` and `--destination` cannot be used at the same time.
 
@@ -84,6 +85,20 @@ bun pm pack --quiet
 ```txt
 my-package-1.0.0.tgz
 ```
+
+**JSON output**
+
+```bash terminal icon="terminal"
+bun pm pack --dry-run --json
+```
+
+Bun writes one JSON object to stdout, keyed by package name. Each package report includes its `id`, `name`, `version`, tarball `filename`, compressed `size`, `unpackedSize`, SHA-1 `shasum`, and SHA-512 `integrity`. Sizes are in bytes.
+
+`files` lists the entries in archive order, including bundled files. Each entry has a package-relative `path`, byte `size`, and numeric permission `mode`. Invalid UTF-8 bytes in paths appear as replacement characters. `entryCount` counts the entries, and `bundled` lists the top-level bundled dependency names.
+
+With `--dry-run --json`, Bun computes the same metadata without writing a tarball. Lifecycle script output goes to stderr, and `--quiet` and `--silent` still allow the JSON document on stdout.
+
+For package, archive, and lifecycle errors that return a nonzero exit code, Bun writes an `error` object with `summary` and `detail` to stdout. Diagnostics go to stderr. In a real run, a failing `postpack` script can leave the tarball on disk.
 
 ## bin
 

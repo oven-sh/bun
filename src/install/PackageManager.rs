@@ -133,7 +133,8 @@ impl PackageManagerCommand {
   <d>├<r> <cyan>--filename<r>                the name of the tarball
   <d>├<r> <cyan>--ignore-scripts<r>          don't run pre/postpack and prepare scripts
   <d>├<r> <cyan>--gzip-level<r>              specify a custom compression level for gzip (0-9, default is 9)
-  <d>└<r> <cyan>--quiet<r>                   only output the tarball filename
+  <d>├<r> <cyan>--quiet<r>                   only output the tarball filename
+  <d>└<r> <cyan>--json<r>                    output pack metadata in JSON format
   <b><green>bun pm<r> <blue>bin<r>                  print the path to bin folder
   <d>└<r> <cyan>-g<r>                        print the <b>global<r> path to bin folder
   <b><green>bun pm<r> <blue>ls<r>                   list the tree of installed dependencies

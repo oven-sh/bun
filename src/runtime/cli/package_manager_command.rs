@@ -235,7 +235,14 @@ impl PackageManagerCommand {
             .get(1)
             .is_some_and(|arg| strings::eql_comptime(arg.as_bytes(), b"whoami"));
 
-        let cli = CommandLineArguments::parse(Subcommand::Pm)?;
+        let mut cli = CommandLineArguments::parse(Subcommand::Pm)?;
+        let mut positionals = cli.positionals;
+        if cli.json_output && Self::get_subcommand(&mut positionals) == b"pack" {
+            PackCommand::begin_json_output();
+            if cli.log_level != LogLevel::Silent {
+                cli.log_level = LogLevel::Quiet;
+            }
+        }
         let licenses_flags = LicensesFlags {
             dev_only: cli.dev_only,
             long: cli.long,
@@ -268,8 +275,10 @@ impl PackageManagerCommand {
                         }
                     }
                     bun_core::note!("Run \"bun init\" to initialize a project");
+                    PackCommand::report_json_error("No package.json was found", b"");
                     Global::exit(1);
                 }
+                PackCommand::report_json_error("Failed to initialize pack", err.name().as_bytes());
                 return Err(err.into());
             }
         };

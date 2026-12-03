@@ -3468,7 +3468,7 @@ describe.concurrent("without a package.json", () => {
 });
 
 describe.concurrent("bun pm refuses a flag that only other subcommands take", () => {
-  const json = "`bun pm diff`, `bun pm licenses`, `bun pm pkg`, `bun pm view`";
+  const json = "`bun pm diff`, `bun pm licenses`, `bun pm pack`, `bun pm pkg`, `bun pm view`";
   test.each([
     ["pm why x --json", "--json", json],
     ["pm ls --json", "--json", json],
@@ -3476,7 +3476,6 @@ describe.concurrent("bun pm refuses a flag that only other subcommands take", ()
     ["pm untrusted --json", "--json", json],
     ["pm hash --json", "--json", json],
     ["pm bin --json", "--json", json],
-    ["pm pack --dry-run --json", "--json", json],
     ["pm version patch --dry-run --json", "--json", json],
     ["pm default-trusted --json", "--json", json],
     ["pm hash --all", "--all", "`bun pm ls`, `bun pm trust`"],

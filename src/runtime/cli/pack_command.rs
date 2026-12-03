@@ -1,6 +1,9 @@
 use bun_collections::VecExt;
+use core::cell::Cell;
 use core::fmt;
+use core::fmt::Write as _;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use crate::cli::publish_command as Publish;
 use crate::cli::run_command::{ConfigureEnvOptions, RunCommand};
@@ -34,6 +37,27 @@ fn pm_workspace_cache<'a>(
 }
 
 pub(crate) struct PackCommand;
+
+#[derive(Clone, Copy)]
+enum PackJsonOutput {
+    Finished,
+    Packing,
+    Script(&'static [u8]),
+}
+
+thread_local! {
+    static PACK_JSON_OUTPUT: Cell<PackJsonOutput> = const { Cell::new(PackJsonOutput::Finished) };
+}
+
+extern "C" fn report_unfinished_pack() {
+    match PACK_JSON_OUTPUT.get() {
+        PackJsonOutput::Finished => {}
+        PackJsonOutput::Packing => PackCommand::report_json_error("Failed to pack package", b""),
+        PackJsonOutput::Script(name) => {
+            PackCommand::report_json_error("Lifecycle script failed", name)
+        }
+    }
+}
 
 pub(crate) struct Context<'a> {
     pub(crate) manager: &'a mut PackageManager,
@@ -108,6 +132,24 @@ pub(crate) struct BundledDep {
 }
 
 impl PackCommand {
+    pub(crate) fn begin_json_output() {
+        PACK_JSON_OUTPUT.set(PackJsonOutput::Packing);
+        Global::add_exit_callback(report_unfinished_pack);
+    }
+
+    pub(crate) fn report_json_error(summary: &str, detail: &[u8]) {
+        if !matches!(
+            PACK_JSON_OUTPUT.replace(PackJsonOutput::Finished),
+            PackJsonOutput::Finished
+        ) {
+            Output::println(format_args!(
+                "{{\"error\":{{\"summary\":{},\"detail\":{}}}}}",
+                json_string(summary.as_bytes()),
+                json_string(detail),
+            ));
+        }
+    }
+
     pub(crate) fn exec_with_manager(
         ctx: Command::Context<'_>,
         manager: &mut PackageManager,
@@ -132,6 +174,7 @@ impl PackCommand {
                     bstr::BStr::new(without_trailing_sep(options.pack_destination)),
                 ),
             );
+            Self::report_json_error("Cannot use both --filename and --destination", b"");
             Global::crash();
         }
         // The path is relative to `original_cwd`, and `PackageManager::init` has changed the
@@ -152,6 +195,7 @@ impl PackCommand {
                     "archive {} too long: \"{}\"",
                     (what, bstr::BStr::new(without_trailing_sep(*option))),
                 );
+                Self::report_json_error("Archive path is too long", option);
                 Global::crash();
             };
             *option = crate::cli::cli_dupe(&abs);
@@ -171,17 +215,16 @@ impl PackCommand {
             match err {
                 PackError::OutOfMemory => bun_core::out_of_memory(),
                 PackError::MissingPackageName | PackError::MissingPackageVersion => {
-                    Output::err_generic(
-                        "package.json must have `name` and `version` fields",
-                        format_args!(""),
-                    );
+                    let message = "package.json must have `name` and `version` fields";
+                    Output::err_generic(message, ());
+                    Self::report_json_error(message, b"");
                     Global::crash();
                 }
                 PackError::InvalidPackageName | PackError::InvalidPackageVersion => {
-                    Output::err_generic(
-                        "package.json `name` and `version` fields must be non-empty strings",
-                        format_args!(""),
-                    );
+                    let message =
+                        "package.json `name` and `version` fields must be non-empty strings";
+                    Output::err_generic(message, ());
+                    Self::report_json_error(message, b"");
                     Global::crash();
                 }
                 // `pack` returns these only for a publish.
@@ -189,6 +232,83 @@ impl PackCommand {
             }
         }
         Ok(())
+    }
+}
+
+fn json_string(value: &[u8]) -> bun_fmt::JSONFormatterUTF8<'_> {
+    bun_fmt::format_json_string_utf8(value, Default::default())
+}
+
+#[derive(Default)]
+struct PackJsonEntries {
+    files: String,
+    bundled: BTreeSet<Vec<u8>>,
+}
+
+impl PackJsonEntries {
+    fn add(&mut self, path: &[u8], size: u64, mode: u32) {
+        if !self.files.is_empty() {
+            self.files.push(',');
+        }
+        let _ = write!(
+            self.files,
+            "{{\"path\":{},\"size\":{},\"mode\":{}}}",
+            json_string(path),
+            size,
+            mode,
+        );
+        if let Some(path) = path.strip_prefix(b"node_modules/")
+            && let Some((first, rest)) = strings::split_once_char(path, b'/')
+        {
+            let name = if first.starts_with(b"@") {
+                let part = strings::split_once_char(rest, b'/').map_or(rest, |(part, _)| part);
+                &path[..first.len() + 1 + part.len()]
+            } else {
+                first
+            };
+            if !self.bundled.contains(name) {
+                self.bundled.insert(name.to_vec());
+            }
+        }
+    }
+
+    fn write(
+        &self,
+        name: &[u8],
+        version: &[u8],
+        filename: &[u8],
+        stats: Stats,
+        shasum: &[u8; sha::SHA1::DIGEST],
+        integrity: [u8; sha::SHA512::DIGEST],
+    ) -> bun_sys::Result<()> {
+        let id = [name, b"@", version].concat();
+        let stdout = Fd::stdout();
+        PACK_JSON_OUTPUT.set(PackJsonOutput::Finished);
+        let mut metadata = format!(
+            "{{{}:{{\"id\":{},\"name\":{},\"version\":{},\"filename\":{},\"size\":{},\"unpackedSize\":{},\"shasum\":\"{}\",\"integrity\":\"{}\",\"entryCount\":{},\"files\":[",
+            json_string(name),
+            json_string(&id),
+            json_string(name),
+            json_string(version),
+            json_string(filename),
+            stats.packed_size,
+            stats.unpacked_size,
+            bun_fmt::bytes_to_hex_lower_string(shasum),
+            bun_fmt::integrity::<false>(integrity),
+            stats.total_files,
+        );
+        bun_sys::write_all_to_stdio(stdout, metadata.as_bytes())?;
+        bun_sys::write_all_to_stdio(stdout, self.files.as_bytes())?;
+        metadata.clear();
+        metadata.push_str("],\"bundled\":[");
+        for (index, name) in self.bundled.iter().enumerate() {
+            if index != 0 {
+                metadata.push(',');
+            }
+            let _ = write!(metadata, "{}", json_string(name));
+        }
+        metadata.push_str("]}}\n");
+        bun_sys::write_all_to_stdio(stdout, metadata.as_bytes())
     }
 }
 
@@ -1518,6 +1638,10 @@ pub(crate) fn package_json_entry<'a>(
                 "failed to read package.json: {}",
                 format_args!("{}", bstr::BStr::new(abs_package_json_path.as_bytes())),
             );
+            PackCommand::report_json_error(
+                "Failed to read package.json",
+                abs_package_json_path.as_bytes(),
+            );
             Global::crash();
         }
         WorkspacePackageJSONCache::GetResult::ParseErr(err) => {
@@ -1527,6 +1651,10 @@ pub(crate) fn package_json_entry<'a>(
                 format_args!("{}", bstr::BStr::new(abs_package_json_path.as_bytes())),
             );
             let _ = log.print(Output::error_writer());
+            PackCommand::report_json_error(
+                "Failed to parse package.json",
+                abs_package_json_path.as_bytes(),
+            );
             Global::crash();
         }
         WorkspacePackageJSONCache::GetResult::Entry(entry) => {
@@ -1627,6 +1755,7 @@ pub(crate) fn pack(
     for_publish: bool,
 ) -> Result<Option<Publish::Context>, PackError> {
     let log_level = ctx.manager.options.log_level;
+    let json_output = !for_publish && ctx.manager.options.json_output;
     let bump = cli_arena();
     let mut json = package_json_entry(ctx.manager, abs_package_json_path);
 
@@ -1674,7 +1803,7 @@ pub(crate) fn pack(
         && matches!(scripts.data, ExprData::EObject(_))
     {
         let script = |name: &[u8]| scripts.get(name).and_then(|script| script.as_string(bump));
-        let before_pack: &[&[u8]] = if for_publish {
+        let before_pack: &[&'static [u8]] = if for_publish {
             &[b"prepublishOnly", b"prepack", b"prepare"]
         } else {
             &[b"prepack", b"prepare"]
@@ -1774,7 +1903,8 @@ pub(crate) fn pack(
     let bare_filename =
         fmt_tarball_filename(package_name, package_version, TarballNameStyle::Normalize);
 
-    if ctx.manager.options.dry_run {
+    let dry_run = ctx.manager.options.dry_run;
+    if dry_run && !json_output {
         // don't create the tarball, but run scripts if they exist
 
         print_archived_files_and_packages(
@@ -1830,6 +1960,7 @@ pub(crate) fn pack(
                 "compression level must be between 0 and 9, received {}",
                 format_args!("{}", bstr::BStr::new(level)),
             );
+            PackCommand::report_json_error("Compression level must be between 0 and 9", level);
             Global::crash();
         }
     };
@@ -1844,14 +1975,28 @@ pub(crate) fn pack(
             abs_workspace_path,
             bare_filename,
         );
-        // create the directory if it doesn't exist
-        let _ = Dir::cwd().make_path(&abs_tarball_dest.as_bytes()[..abs_tarball_dest_dir_end]);
+        if json_output
+            && let Ok(dest) = bun_sys::stat(&abs_tarball_dest)
+            && let Ok(stdout) = bun_sys::fstat(Fd::stdout())
+            && dest.st_ino != 0
+            && (dest.st_dev, dest.st_ino) == (stdout.st_dev, stdout.st_ino)
+        {
+            let message = "Cannot write the tarball to stdout with --json";
+            Output::err_generic(message, ());
+            PackCommand::report_json_error(message, abs_tarball_dest.as_bytes());
+            Global::crash();
+        }
+        if !dry_run {
+            // create the directory if it doesn't exist
+            let _ = Dir::cwd().make_path(&abs_tarball_dest.as_bytes()[..abs_tarball_dest_dir_end]);
+        }
         Some(abs_tarball_dest)
     };
     let abs_tarball_dest: Option<&ZStr> = abs_tarball_dest.as_deref();
+    let archive_dest = abs_tarball_dest.filter(|_| !dry_run);
     let is_typed_filename = !ctx.manager.options.pack_filename.is_empty();
     let tarball_file =
-        abs_tarball_dest.and_then(|dest| Some((open_tarball(dest, is_typed_filename)?, dest)));
+        archive_dest.and_then(|dest| Some((open_tarball(dest, is_typed_filename)?, dest)));
 
     let mut tarball_bytes: Vec<u8> = Vec::new();
     let mut packed_size: usize = 0;
@@ -1862,7 +2007,9 @@ pub(crate) fn pack(
         sha1.update(bytes);
         sha512.update(bytes);
         let Some((fd, dest)) = &tarball_file else {
-            tarball_bytes.extend_from_slice(bytes);
+            if !dry_run {
+                tarball_bytes.extend_from_slice(bytes);
+            }
             return;
         };
         if let Err(err) = File::borrow(fd).write_all(bytes) {
@@ -1880,6 +2027,7 @@ pub(crate) fn pack(
 
     // append removed items from `pack_queue` with their file size
     let mut pack_list: PackList = Vec::new();
+    let mut json_entries = json_output.then(PackJsonEntries::default);
 
     let mut read_buf = vec![0u8; 512 * 1024];
 
@@ -1892,7 +2040,13 @@ pub(crate) fn pack(
             progress.root().unit.set(Progress::Unit::Files);
         }
 
-        archive_package_json(&mut ctx, &mut writer, &root_dir, &edited_package_json);
+        archive_package_json(
+            &mut ctx,
+            &mut writer,
+            &root_dir,
+            &edited_package_json,
+            json_entries.as_mut(),
+        );
         if show_progress {
             progress.complete_one(Progress::NodeId::Root);
         }
@@ -1910,10 +2064,12 @@ pub(crate) fn pack(
 
             let stat = bun_sys::fstat(file.fd()).unwrap_or_else(|err| fail_file(err, "stat", path));
 
-            pack_list.push(PackListEntry {
-                subpath: ZBox::from_bytes(path),
-                size: usize::try_from(stat.st_size).expect("int cast"),
-            });
+            if !json_output {
+                pack_list.push(PackListEntry {
+                    subpath: ZBox::from_bytes(path),
+                    size: usize::try_from(stat.st_size).expect("int cast"),
+                });
+            }
 
             add_archive_entry(
                 &mut ctx,
@@ -1924,6 +2080,7 @@ pub(crate) fn pack(
                 &mut writer,
                 &bins,
                 None,
+                json_entries.as_mut(),
             );
 
             if show_progress {
@@ -1948,6 +2105,7 @@ pub(crate) fn pack(
                 &mut writer,
                 &bins,
                 item.edited.as_deref(),
+                json_entries.as_mut(),
             );
 
             if show_progress {
@@ -1973,7 +2131,7 @@ pub(crate) fn pack(
 
     ctx.stats.packed_size = packed_size;
 
-    match (tarball_file, abs_tarball_dest) {
+    match (tarball_file, archive_dest) {
         (Some((_, dest)), _) => finish_tarball(dest, is_typed_filename),
         (None, Some(dest)) => write_tarball_in_place(dest, &tarball_bytes, is_typed_filename),
         (None, None) => {}
@@ -1998,34 +2156,56 @@ pub(crate) fn pack(
         Box::default()
     };
 
-    print_archived_files_and_packages(
-        &mut ctx,
-        &root_dir,
-        PackListOrQueue::List(&pack_list, edited_package_json.len()),
-    );
+    if !json_output {
+        print_archived_files_and_packages(
+            &mut ctx,
+            &root_dir,
+            PackListOrQueue::List(&pack_list, edited_package_json.len()),
+        );
 
-    if let Some(abs_tarball_dest) = abs_tarball_dest {
-        if prints_bare_filename {
-            Context::print_tarball_path(bare_filename, log_level);
-        } else {
-            Context::print_tarball_path(bstr::BStr::new(abs_tarball_dest.as_bytes()), log_level);
+        if let Some(abs_tarball_dest) = abs_tarball_dest {
+            if prints_bare_filename {
+                Context::print_tarball_path(bare_filename, log_level);
+            } else {
+                Context::print_tarball_path(
+                    bstr::BStr::new(abs_tarball_dest.as_bytes()),
+                    log_level,
+                );
+            }
+        }
+
+        Context::print_summary(ctx.stats, Some(&shasum), Some(&integrity), log_level);
+
+        if for_publish {
+            Output::flush();
         }
     }
 
-    Context::print_summary(ctx.stats, Some(&shasum), Some(&integrity), log_level);
-
-    if for_publish {
-        Output::flush();
-    }
-
     if let Some(postpack_script_str) = &postpack_script {
-        bun_core::pretty!("\n");
+        if !json_output {
+            bun_core::pretty!("\n");
+        }
         run_lifecycle_script(
             &mut ctx,
             postpack_script_str,
             b"postpack",
             abs_workspace_path,
         )?;
+    }
+
+    if let Some(entries) = json_entries {
+        let dest = abs_tarball_dest.expect("pack destination");
+        if let Err(err) = entries.write(
+            package_name,
+            package_version,
+            path::basename(dest.as_bytes()),
+            ctx.stats,
+            &shasum,
+            integrity,
+        ) {
+            Output::err(err, "failed to write pack JSON", ());
+            Global::crash();
+        }
     }
 
     Ok(for_publish.then(|| Publish::Context {
@@ -2041,9 +2221,13 @@ pub(crate) fn pack(
 fn run_lifecycle_script(
     ctx: &mut Context<'_>,
     script: &[u8],
-    name: &[u8],
+    name: &'static [u8],
     abs_workspace_path: &[u8],
 ) -> Result<(), PackError> {
+    let json_output = !matches!(PACK_JSON_OUTPUT.get(), PackJsonOutput::Finished);
+    if json_output {
+        PACK_JSON_OUTPUT.set(PackJsonOutput::Script(name));
+    }
     match RunCommand::run_lifecycle_script_foreground(
         ctx.command_ctx,
         script,
@@ -2051,18 +2235,30 @@ fn run_lifecycle_script(
         abs_workspace_path,
         ctx.manager.env_mut(),
         ctx.manager.options.log_level == LogLevel::Silent,
+        if json_output {
+            Output::Destination::Stderr
+        } else {
+            Output::Destination::Stdout
+        },
     ) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if json_output {
+                PACK_JSON_OUTPUT.set(PackJsonOutput::Packing);
+            }
+            Ok(())
+        }
         Err(crate::Error::MissingShell) => {
             Output::err_generic(
                 "failed to find shell executable to run {} script",
                 format_args!("{}", bstr::BStr::new(name)),
             );
+            PackCommand::report_json_error("Failed to find a shell for lifecycle script", name);
             Global::crash();
         }
         Err(crate::Error::Alloc(_)) => Err(PackError::OutOfMemory),
         Err(err) => {
             Output::err(err, "failed to run {} script", (bstr::BStr::new(name),));
+            PackCommand::report_json_error("Failed to run lifecycle script", name);
             Global::crash();
         }
     }
@@ -2231,6 +2427,7 @@ fn fail_write_tarball(err: bun_sys::Error, abs_tarball_dest: &ZStr) -> ! {
         "failed to write tarball \"{}\"",
         format_args!("{}", bstr::BStr::new(abs_tarball_dest.as_bytes())),
     );
+    PackCommand::report_json_error("Failed to write tarball", abs_tarball_dest.as_bytes());
     Global::crash();
 }
 
@@ -2251,6 +2448,10 @@ fn write_tarball_in_place(abs_tarball_dest: &ZStr, tarball_bytes: &[u8], is_type
             err,
             "failed to open tarball file destination: \"{}\"",
             format_args!("{}", bstr::BStr::new(abs_tarball_dest.as_bytes())),
+        );
+        PackCommand::report_json_error(
+            "Failed to open tarball destination",
+            abs_tarball_dest.as_bytes(),
         );
         Global::crash();
     });
@@ -2294,19 +2495,22 @@ fn archive_package_json(
     writer: &mut TarballWriter<'_>,
     root_dir: &Dir,
     edited_package_json: &[u8],
+    json_entries: Option<&mut PackJsonEntries>,
 ) {
     let stat = stat_package_json(root_dir);
 
-    writer
-        .header(&tar::writer::File {
+    write_pack_header(
+        writer,
+        tar::writer::File {
             path: b"package/package.json",
             size: edited_package_json.len() as u64,
             perm: stat.st_mode as u32,
             // '1985-10-26T08:15:00.000Z'
             // https://github.com/npm/cli/blob/ec105f400281a5bfd17885de1ea3d54d0c231b27/node_modules/pacote/lib/util/tar-create-options.js#L28
             mtime: 499162500,
-        })
-        .unwrap_or_else(|err| archive_write_failed(err));
+        },
+        json_entries,
+    );
 
     ctx.stats.unpacked_size += write_archive_data(writer, edited_package_json);
 }
@@ -2321,6 +2525,7 @@ fn add_archive_entry(
     bins: &[BinInfo],
     // If set, these bytes are archived instead of the contents of `file`.
     edited: Option<&[u8]>,
+    json_entries: Option<&mut PackJsonEntries>,
 ) {
     let pathname = [b"package/".as_slice(), filename.as_bytes()].concat();
 
@@ -2330,16 +2535,18 @@ fn add_archive_entry(
         perm |= 0o111;
     }
 
-    writer
-        .header(&tar::writer::File {
+    write_pack_header(
+        writer,
+        tar::writer::File {
             path: &pathname,
             size: edited.map_or(stat.st_size as u64, |edited| edited.len() as u64),
             perm,
             // '1985-10-26T08:15:00.000Z'
             // https://github.com/npm/cli/blob/ec105f400281a5bfd17885de1ea3d54d0c231b27/node_modules/pacote/lib/util/tar-create-options.js#L28
             mtime: 499162500,
-        })
-        .unwrap_or_else(|err| archive_write_failed(err));
+        },
+        json_entries,
+    );
 
     if let Some(edited) = edited {
         ctx.stats.unpacked_size += write_archive_data(writer, edited);
@@ -2369,6 +2576,24 @@ fn add_archive_entry(
         );
         Global::crash();
     }
+}
+
+fn write_pack_header(
+    writer: &mut TarballWriter<'_>,
+    entry: tar::writer::File<'_>,
+    json_entries: Option<&mut PackJsonEntries>,
+) {
+    writer
+        .header_with_entry(&entry, |entry| {
+            if let Some(entries) = json_entries {
+                let path = entry
+                    .path
+                    .strip_prefix(b"package/")
+                    .expect("pack entry prefix");
+                entries.add(path, entry.size, entry.perm);
+            }
+        })
+        .unwrap_or_else(|err| archive_write_failed(err));
 }
 
 /// What replaces a `workspace:` or `catalog:` specifier in the tarball's package.json.

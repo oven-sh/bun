@@ -1564,21 +1564,27 @@ pub(crate) extern "C" fn release_unless_scripts_run() {
     }
 }
 
-fn this_project() -> Option<String> {
-    let folder = sys::fstatat(Fd::cwd(), &Path::from_top_level_dir()).ok()?;
-    Some(format!("<{}:{}>", folder.st_dev, folder.st_ino))
+fn this_project() -> String {
+    let path = Path::from_top_level_dir();
+    // Not every volume numbers its files.
+    (sys::fstatat(Fd::cwd(), &path).ok())
+        .filter(|folder| !matches!(folder.st_ino, 0 | u64::MAX))
+        .map_or_else(
+            || format!("<{}>", bun_wyhash::hash(&path)),
+            |folder| format!("<{}:{}>", folder.st_dev, folder.st_ino),
+        )
 }
 
 /// For the script of a dependency: this one, and those whose scripts have started this command.
 pub(crate) fn installing_projects() -> Vec<u8> {
     let callers = BUN_INTERNAL_INSTALLING_PROJECTS.get().unwrap_or_default();
-    [callers, this_project().unwrap_or_default().as_bytes()].concat()
+    [callers, this_project().as_bytes()].concat()
 }
 
 /// Before a command looks at `node_modules`.
 pub fn release_for_others(lockfile: &Lockfile) {
     if let Some(callers) = BUN_INTERNAL_INSTALLING_PROJECTS.get()
-        && this_project().is_some_and(|it| strings::contains(callers, it.as_bytes()))
+        && strings::contains(callers, this_project().as_bytes())
     {
         Output::err_generic(
             "the script of a dependency cannot change the node_modules of the project that installs it",

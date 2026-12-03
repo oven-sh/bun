@@ -494,14 +494,15 @@ describe.skipIf(!shimDir)("leftovers of a killed install in a staging directory"
   }
 });
 
-// The lock is never waited for, or a lifecycle script that runs `bun install` in the
-// project being installed would wait for the install that waits for it. The script
-// removes a package that is installed already, so that its install has one to link.
-const installsInTheSameProject = [
+// The lock is never waited for, or an install that a lifecycle script waits for would
+// wait for the install that waits for the script. The script removes a package that is
+// installed already, so that the second install has one to link.
+const waitsForAnotherInstall = [
   `until [ -e "$STAGING_TEST_OTHER/package.json" ]; do :; done`,
   `rm -rf "$STAGING_TEST_OTHER"`,
   `cd "$STAGING_TEST_ROOT"`,
-  `"$STAGING_TEST_BUN" install --ignore-scripts`,
+  `: > script-is-waiting`,
+  `until [ -e second-install-is-done ]; do :; done`,
   `: > script-is-done`,
 ].join(" && ");
 
@@ -513,9 +514,9 @@ const otherPackageDirs = {
 // The script is POSIX sh; on Windows lifecycle scripts run in bun's own shell.
 for (const [linker, otherPackageDir] of Object.entries(otherPackageDirs)) {
   test.concurrent.skipIf(isWindows)(
-    `${linker} linker: a lifecycle script can run bun install in the project being installed`,
+    `${linker} linker: a lifecycle script can wait for another bun install in the project being installed`,
     async () => {
-      const scripts = { install: installsInTheSameProject };
+      const scripts = { install: waitsForAnotherInstall };
       const pack = (packageJson: object) =>
         new Bun.Archive({ "package/package.json": JSON.stringify(packageJson) }, { compress: "gzip" }).bytes();
       using registry = serveRegistry({
@@ -534,14 +535,17 @@ for (const [linker, otherPackageDir] of Object.entries(otherPackageDirs)) {
       const root = String(dir);
       const other = join(root, otherPackageDir);
 
-      const { stderr, exitCode } = await install(root, [], {
-        ...installEnv,
-        STAGING_TEST_BUN: bunExe(),
-        STAGING_TEST_ROOT: root,
-        STAGING_TEST_OTHER: other,
-      });
-      expect(stderr).not.toContain("error");
-      expect(exitCode).toBe(0);
+      let hasEnded = false;
+      const first = install(root, [], { ...installEnv, STAGING_TEST_ROOT: root, STAGING_TEST_OTHER: other }).finally(
+        () => (hasEnded = true),
+      );
+      while (!hasEnded && !existsSync(join(root, "script-is-waiting"))) await Bun.sleep(1);
+      const second = await install(root, ["--ignore-scripts"]);
+      writeFileSync(join(root, "second-install-is-done"), "");
+      for (const { stderr, exitCode } of [second, await first]) {
+        expect(stderr).not.toContain("error");
+        expect(exitCode).toBe(0);
+      }
       expect({
         scriptIsDone: existsSync(join(root, "script-is-done")),
         other: readdirSync(other),

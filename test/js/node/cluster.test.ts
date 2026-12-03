@@ -1572,7 +1572,6 @@ test.concurrent("require('cluster') does not throw when NODE_UNIQUE_ID is set af
 // The test writes the wire format of a POSIX socket to the channel. Windows frames what goes through its pipe.
 test.concurrent.skipIf(isWindows)("the channel closes while a worker replays the messages it queued", async () => {
   using dir = tempDir("cluster-close-in-replay", {
-    "empty.js": "",
     "index.js": `
       process.on("message", () => {
         process.on("internalMessage", ({ act }) => {
@@ -1580,8 +1579,7 @@ test.concurrent.skipIf(isWindows)("the channel closes while a worker replays the
           if (act !== "second") return;
           const { promise, resolve } = Promise.withResolvers();
           process.once("disconnect", resolve);
-          // Bun.build() runs the event loop until the setup() of a plugin has settled.
-          Bun.build({ entrypoints: ["./empty.js"], plugins: [{ name: "wait", setup: () => promise }] });
+          require("bun:internal-for-testing").runEventLoopUntil(promise);
         });
         require("node:cluster");
         console.log("replayed");

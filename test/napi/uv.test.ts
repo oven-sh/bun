@@ -439,8 +439,8 @@ describe("uv stubs", () => {
       });
       start();
       start();
-      globalThis.wait = () =>
-        Bun.build({ entrypoints: ["missing.js"], plugins: [{ name: "wait", setup: () => new Promise(() => {}) }] });
+      const { runEventLoopUntil } = require("bun:internal-for-testing");
+      globalThis.wait = () => runEventLoopUntil(new Promise(() => {}));
       try {
         require("node:vm").runInThisContext("wait()", { timeout: 200 });
       } catch (error) {

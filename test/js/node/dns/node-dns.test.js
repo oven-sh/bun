@@ -552,20 +552,11 @@ test("dns.Resolver: a query's promise reaction can re-enter the event loop", asy
     const resolver = new dns.promises.Resolver({ timeout: 5000, tries: 1 });
     resolver.setServers(["127.0.0.1:" + server.port]);
 
-    // Bun.build() spins the event loop until the promise returned by a plugin's setup() settles.
     let reentries = 0;
-    const builds = [];
     function reenterEventLoop() {
       const before = reentries;
-      builds.push(Bun.build({
-        entrypoints: ["/entry.js"],
-        files: { "/entry.js": "" },
-        plugins: [{
-          name: "spin",
-          setup: () => new Promise(resolve => setImmediate(() => { reentries++; resolve(); })),
-        }],
-      }));
-      if (reentries !== before + 1) throw new Error("Bun.build() returned without spinning the event loop");
+      require("bun:internal-for-testing").runEventLoopUntil(new Promise(resolve => setImmediate(() => { reentries++; resolve(); })));
+      if (reentries !== before + 1) throw new Error("returned without spinning the event loop");
     }
 
     // Each round uses a new name, because the resolver answers a repeated name from its cache without opening a socket.
@@ -576,7 +567,6 @@ test("dns.Resolver: a query's promise reaction can re-enter the event loop", asy
       });
       if (addresses[0] !== "127.0.0.1") throw new Error("unexpected answer: " + addresses);
     }
-    await Promise.all(builds);
     server.close();
     console.log("reentries=" + reentries);
   `;
@@ -1767,12 +1757,7 @@ describe("resolve record types", () => {
     );
   });
 
-  // Bun.build() returns once the promise of setup() has settled.
-  const turnEventLoopUntil = `promise => Bun.build({
-    entrypoints: ["/a.js"],
-    files: { "/a.js": "" },
-    plugins: [{ name: "wait", setup: () => promise }],
-  })`;
+  const turnEventLoopUntil = `require("bun:internal-for-testing").runEventLoopUntil`;
 
   describe.concurrent.each([
     `dns.lookup("localhost", first), dns.lookup("localhost", second)`,
@@ -1821,7 +1806,7 @@ describe("resolve record types", () => {
     });
   });
 
-  const turnEventLoopForever = JSON.stringify(`(${turnEventLoopUntil})(new Promise(() => {}))`);
+  const turnEventLoopForever = `(globalThis.turn = ${turnEventLoopUntil}, "turn(new Promise(() => {}))")`;
 
   test.concurrent("a callback that a timeout of node:vm ends does not keep the others from running", async () => {
     const script = `

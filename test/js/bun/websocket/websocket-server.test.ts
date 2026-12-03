@@ -1,5 +1,6 @@
 import type { Server, ServerWebSocket, Subprocess, WebSocketHandler } from "bun";
 import { serve, spawn } from "bun";
+import { runEventLoopUntil } from "bun:internal-for-testing";
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { afterEach, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, forceGuardMalloc, isASAN, isDebug, isWindows, tempDir, tls as tlsCert } from "harness";
@@ -3950,12 +3951,7 @@ describe("a message that arrives while a handler runs the event loop", () => {
       seen.push(String(message));
       if (seen.length > 1) return second.resolve();
       client.text("second");
-      // It runs the event loop until an async setup() settles.
-      Bun.build({
-        entrypoints: ["/a.js"],
-        files: { "/a.js": "" },
-        plugins: [{ name: "wait", setup: () => second.promise }],
-      });
+      runEventLoopUntil(second.promise);
       ws.send("returned");
     }
     using server = serve({
@@ -4006,11 +4002,7 @@ describe("a message that arrives while a handler runs the event loop", () => {
           // Or the client would read the answer.
           client.socket.pause();
           client.write(bytes);
-          Bun.build({
-            entrypoints: ["/a.js"],
-            files: { "/a.js": "" },
-            plugins: [{ name: "wait", setup: () => arrived.promise }],
-          });
+          runEventLoopUntil(arrived.promise);
           setImmediate(returned.resolve);
         },
         ping: () => see("ping"),
@@ -4033,8 +4025,7 @@ describe.skipIf(!isASAN)("a handler closes a socket, then runs the event loop", 
     const script = `
       const all = [];
       const tick = () => new Promise(resolve => setImmediate(resolve));
-      const runLoop = () =>
-        Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "" }, plugins: [{ name: "wait", setup: () => fetch(server.url + "x").catch(() => {}) }] });
+      const runLoop = () => require("bun:internal-for-testing").runEventLoopUntil(fetch(server.url + "x").catch(() => {}));
       const server = Bun.serve({
         port: 0,
         async fetch(req, server) {

@@ -1492,10 +1492,8 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
         origin,
         `const body = new ReadableStream({
            start: controller => controller.enqueue(new Uint8Array(1)),
-           // Bun.build() runs the event loop until setup() has settled.
            cancel() {
-             const setup = async () => report(await read((await response).body));
-             Bun.build({ entrypoints: ["/x.js"], files: { "/x.js": "" }, plugins: [{ name: "wait", setup }] });
+             require("bun:internal-for-testing").runEventLoopUntil((async () => report(await read((await response).body)))());
            },
          });
          const response = get("whole", { method: "POST", body, duplex: "half" });

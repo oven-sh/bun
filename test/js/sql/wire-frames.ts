@@ -40,13 +40,10 @@ export async function loopbackFence(): Promise<void> {
   server.close();
 }
 
-/** Bun.build() runs the event loop until an async setup() settles. Without a timer, that loop sleeps up to 1 s per fence. */
+/** Without a timer, the loop sleeps up to 1 s per fence. */
 export function runEventLoopUntil(settled: () => Promise<void>) {
-  const setup = () => {
-    const wake = setInterval(() => {}, 1);
-    return settled().finally(() => clearInterval(wake));
-  };
-  return Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "" }, plugins: [{ name: "wait", setup }] });
+  const wake = setInterval(() => {}, 1);
+  require("bun:internal-for-testing").runEventLoopUntil(settled().finally(() => clearInterval(wake)));
 }
 
 const heldPorts: net.Socket[] = [];

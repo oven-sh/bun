@@ -316,15 +316,15 @@ it("stop(true) between ticks closes every socket when a close handler ticks the 
             close() {
               events.push("close");
               if (events.length === 1) {
-                // Bun.build() waits for an async setup() by ticking the loop. "timer" before "ticked" proves that it did.
-                const setup = () =>
+                // "timer" before "ticked" proves that the loop ticked.
+                const start = () =>
                   new Promise(resolve =>
                     setTimeout(() => {
                       events.push("timer");
                       resolve();
                     }),
                   );
-                Bun.build({ entrypoints: ["missing.js"], plugins: [{ name: "waits for a timer", setup }] }).catch(() => {});
+                require("bun:internal-for-testing").runEventLoopUntil(start());
                 events.push("ticked");
               }
             },

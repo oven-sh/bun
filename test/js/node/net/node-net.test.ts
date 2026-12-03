@@ -4283,8 +4283,7 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
            require("fs").closeSync(firstClientFd);
            k32.CloseHandle(handle);
            createPipe(PIPE_ACCESS_DUPLEX);
-           const setup = () => once(clients[1], "connect").then(() => {});
-           Bun.build({ entrypoints: ["missing.js"], plugins: [{ name: "wait", setup }] }).catch(() => {});
+           require("bun:internal-for-testing").runEventLoopUntil(once(clients[1], "connect"));
            console.log(clients[1].connecting);
            clients.forEach(client => client.destroy());
          });`,

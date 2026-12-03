@@ -189,7 +189,12 @@ impl HotReloadTask {
         // get another hot reload request while we're reloading, we'll
         // still enqueue it.
         while PENDING_RELOADS.swap(0, Ordering::Relaxed) > 0 {
-            vm.reload();
+            // A reload waits for the preloads it runs, so the run loop starts it after this task.
+            if vm.hot_reload.get() == HotReload::Hot && !vm.preload.get().is_empty() {
+                vm.hot_reload_deferred.set(true);
+            } else {
+                vm.reload();
+            }
         }
     }
 }

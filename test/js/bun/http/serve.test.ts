@@ -5759,7 +5759,7 @@ it.concurrent.each(["before", "inside", "after"])(
     const script = `
       import { connect } from "node:net";
       const seen = { upgraded: false, body: "", message: "" };
-      const built = Promise.withResolvers();
+      const ran = Promise.withResolvers();
       let outer;
       const server = Bun.serve({
         port: 0,
@@ -5772,11 +5772,10 @@ it.concurrent.each(["before", "inside", "after"])(
           if (!req.headers.has("upgrade")) return new Response("ready");
           outer = req;
           if ("${when}" === "before") seen.upgraded = server.upgrade(req);
-          // It runs the event loop until an async setup() settles.
-          const setup = async () => {
+          require("bun:internal-for-testing").runEventLoopUntil((async () => {
             seen.body = await (await fetch(server.url, { method: "POST", body: "body" })).text();
-          };
-          built.resolve(Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "" }, plugins: [{ name: "wait", setup }] }));
+          })());
+          ran.resolve();
           if ("${when}" === "after") seen.upgraded = server.upgrade(req);
         },
         websocket: {
@@ -5796,7 +5795,7 @@ it.concurrent.each(["before", "inside", "after"])(
       socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\nGET / HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\n");
       socket.once("data", async () => {
         socket.write("Connection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n");
-        await built.promise;
+        await ran.promise;
         socket.write(Buffer.from([0x81, 0x82, 0, 0, 0, 0, 0x68, 0x69]));
       });
     `;

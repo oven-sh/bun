@@ -674,7 +674,7 @@ extern "C" JSC::EncodedJSValue JSBundlerPlugin__runSetupFunction(
     Bun::JSBundlerPlugin* plugin,
     JSC::EncodedJSValue encodedSetupFunction,
     JSC::EncodedJSValue encodedConfig,
-    JSC::EncodedJSValue encodedOnstartPromisesArray,
+    JSC::EncodedJSValue encodedPrevious,
     JSC::EncodedJSValue encodedIsLast,
     JSC::EncodedJSValue encodedIsBake)
 {
@@ -692,7 +692,7 @@ extern "C" JSC::EncodedJSValue JSBundlerPlugin__runSetupFunction(
     MarkedArgumentBuffer arguments;
     arguments.append(JSValue::decode(encodedSetupFunction));
     arguments.append(JSValue::decode(encodedConfig));
-    arguments.append(JSValue::decode(encodedOnstartPromisesArray));
+    arguments.append(JSValue::decode(encodedPrevious));
     arguments.append(JSValue::decode(encodedIsLast));
     arguments.append(JSValue::decode(encodedIsBake));
     // setup() can be any callable, and a callable Proxy isn't a JSFunction.

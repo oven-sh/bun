@@ -2000,6 +2000,9 @@ impl VirtualMachine {
                 if !self.script_allowed() {
                     return;
                 }
+                if self.hot_reload_deferred.get() {
+                    self.report_exception_in_hot_reloaded_module_if_needed();
+                }
                 self.auto_tick_active();
                 dispatch = true;
             }

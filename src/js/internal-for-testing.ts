@@ -1011,6 +1011,12 @@ export const getEventLoopStats: () => {
   iteration: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 
+/** Runs the event loop inside the call until `promise` settles. */
+export const runEventLoopUntil: (promise: Promise<unknown>) => void = $bindgen(
+  "event_loop.bind.ts",
+  "runEventLoopUntil",
+);
+
 export const hostedGitInfo = {
   parseUrl: $bindgen("hosted_git_info_jsc.bind.ts", "parseUrl"),
   fromUrl: $bindgen("hosted_git_info_jsc.bind.ts", "fromUrl"),

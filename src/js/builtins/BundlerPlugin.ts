@@ -149,20 +149,19 @@ export function runOnEndCallbacks(
  * The `setup` function may define `onLoad`, `onResolve`, `onBeforeParse`, `onStart` callbacks.
  * Those callbacks will be added to the `BundlerPlugin` via cpp functions like `.addFilter()` (see JSBundlerPlugin.cpp)
  *
- * Any `onStart()` callbacks are invoked here and their promises appended to the `promises` array parameter.
- * The `promises` parameter remains undefined if no `onStart()` callbacks are defined.
+ * Any `onStart()` callbacks are invoked here and their promises appended to the array that is handed from one
+ * plugin to the next. `previous` is that array, or a promise of it: then `setup` runs once it resolves.
  */
 export function runSetupFunction(
   this: $Node.BundlerPlugin,
   setup: $Node.BundlerPlugin.Setup,
   config: $Node.BundlerPlugin.Config,
-  promises: Promise<unknown>[] | undefined,
+  previous: Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined,
   is_last: boolean,
   isBake: boolean,
 ): Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined {
   type OnLoadCallback = $Node.BundlerPlugin.OnLoadCallback;
   type OnResolveCallback = $Node.BundlerPlugin.OnResolveCallback;
-  this.promises = promises;
   var onLoadPlugins = new Map<string, [filter: RegExp, callback: OnLoadCallback][]>();
   var onResolvePlugins = new Map<string, [filter: RegExp, OnResolveCallback][]>();
   var onBeforeParsePlugins = new Map<
@@ -353,64 +352,69 @@ export function runSetupFunction(
     return this.promises;
   };
 
-  var setupResult = setup({
-    config: config,
-    onDispose: () => {
-      throw new TypeError(
-        "On-dispose callbacks is not implemented yet. See https://github.com/oven-sh/bun/issues/2771",
-      );
-    },
-    onEnd,
-    onLoad,
-    onResolve,
-    onBeforeParse,
-    onStart,
-    resolve: () => {
-      throw new TypeError("build.resolve() is not implemented yet. See https://github.com/oven-sh/bun/issues/2771");
-    },
-    module: () => {
-      throw new TypeError("module() is not supported in Bun.build() yet. Only via Bun.plugin() at runtime");
-    },
-    addPreload: () => {
-      throw new TypeError("addPreload() is not supported in Bun.build() yet.");
-    },
-    // esbuild's options argument is different, we provide some interop
-    initialOptions: {
-      ...config,
-      bundle: true,
-      entryPoints: config.entrypoints ?? config.entryPoints ?? [],
-      minify: typeof config.minify === "boolean" ? config.minify : false,
-      minifyIdentifiers: config.minify === true || (config.minify as MinifyObj)?.identifiers,
-      minifyWhitespace: config.minify === true || (config.minify as MinifyObj)?.whitespace,
-      minifySyntax: config.minify === true || (config.minify as MinifyObj)?.syntax,
-      outbase: config.root,
-      platform: config.target === "bun" ? "node" : config.target,
-    },
-    esbuild: {},
-  } as PluginBuilderExt);
+  const runSetup = (promises: Promise<unknown>[] | undefined) => {
+    this.promises = promises;
+    var setupResult = setup({
+      config: config,
+      onDispose: () => {
+        throw new TypeError(
+          "On-dispose callbacks is not implemented yet. See https://github.com/oven-sh/bun/issues/2771",
+        );
+      },
+      onEnd,
+      onLoad,
+      onResolve,
+      onBeforeParse,
+      onStart,
+      resolve: () => {
+        throw new TypeError("build.resolve() is not implemented yet. See https://github.com/oven-sh/bun/issues/2771");
+      },
+      module: () => {
+        throw new TypeError("module() is not supported in Bun.build() yet. Only via Bun.plugin() at runtime");
+      },
+      addPreload: () => {
+        throw new TypeError("addPreload() is not supported in Bun.build() yet.");
+      },
+      // esbuild's options argument is different, we provide some interop
+      initialOptions: {
+        ...config,
+        bundle: true,
+        entryPoints: config.entrypoints ?? config.entryPoints ?? [],
+        minify: typeof config.minify === "boolean" ? config.minify : false,
+        minifyIdentifiers: config.minify === true || (config.minify as MinifyObj)?.identifiers,
+        minifyWhitespace: config.minify === true || (config.minify as MinifyObj)?.whitespace,
+        minifySyntax: config.minify === true || (config.minify as MinifyObj)?.syntax,
+        outbase: config.root,
+        platform: config.target === "bun" ? "node" : config.target,
+      },
+      esbuild: {},
+    } as PluginBuilderExt);
 
-  if (setupResult && $isPromise(setupResult)) {
-    if ($peekPromiseStatus(setupResult) === 1) {
-      setupResult = $peekPromiseSettledValue(setupResult);
-    } else {
-      return setupResult.$then(() => {
-        let selfPromises;
-        if (is_last && (selfPromises = self.promises) !== undefined && selfPromises.length > 0) {
-          const awaitAll = Promise.all(selfPromises);
-          return awaitAll.$then(processSetupResult);
-        }
-        return processSetupResult();
-      });
+    if (setupResult && $isPromise(setupResult)) {
+      if ($peekPromiseStatus(setupResult) === 1) {
+        setupResult = $peekPromiseSettledValue(setupResult);
+      } else {
+        return setupResult.$then(() => {
+          let selfPromises;
+          if (is_last && (selfPromises = self.promises) !== undefined && selfPromises.length > 0) {
+            const awaitAll = Promise.all(selfPromises);
+            return awaitAll.$then(processSetupResult);
+          }
+          return processSetupResult();
+        });
+      }
     }
-  }
 
-  let pendingPromises;
-  if (is_last && (pendingPromises = this.promises) !== undefined && pendingPromises.length > 0) {
-    const awaitAll = Promise.all(pendingPromises);
-    return awaitAll.$then(processSetupResult);
-  }
+    let pendingPromises;
+    if (is_last && (pendingPromises = this.promises) !== undefined && pendingPromises.length > 0) {
+      const awaitAll = Promise.all(pendingPromises);
+      return awaitAll.$then(processSetupResult);
+    }
 
-  return processSetupResult();
+    return processSetupResult();
+  };
+
+  return $isPromise(previous) ? previous.$then(runSetup) : runSetup(previous);
 }
 
 export function runOnResolvePlugins(

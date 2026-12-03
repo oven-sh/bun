@@ -302,5 +302,39 @@ plugin({
       writeFileSync(join(String(dir), "main.js"), `console.log("main ran");`);
       expect(await stdout("main ran\n")).toContain("first ran\nsecond ran\nmain ran\n");
     });
+
+    // A nested turn of the event loop skips the microtask checkpoint after each immediate.
+    test("does not wait for the preloads of a reload inside a turn of the event loop", async () => {
+      using dir = tempDir("preload-hot", {
+        "first.js": `throw new Error("from first.js");`,
+        "second.js": `
+          setImmediate(() => queueMicrotask(() => console.log("microtask")));
+          await new Promise(resolve => setImmediate(() => (console.log("immediate"), resolve())));
+        `,
+        "main.js": `console.log("main ran");`,
+      });
+      const { proc, stdout, stderr } = spawnHot(dir);
+      await using _ = proc;
+      expect(await stderr("error: from first.js")).toContain("error: from first.js");
+      writeFileSync(join(String(dir), "first.js"), "");
+      expect(await stdout("main ran\n")).toStartWith("microtask\nimmediate\nmain ran\n");
+    });
+
+    test("reloads after a failed preload while a beforeExit listener keeps the process busy", async () => {
+      using dir = tempDir("preload-hot", {
+        "first.js": `
+          process.on("uncaughtException", () => {});
+          process.once("beforeExit", () => (setInterval(() => {}, 1000), console.log("busy")));
+          throw new Error("from first.js");
+        `,
+        "second.js": "",
+        "main.js": `console.log("main ran");`,
+      });
+      const { proc, stdout } = spawnHot(dir);
+      await using _ = proc;
+      await stdout("busy\n");
+      writeFileSync(join(String(dir), "first.js"), "");
+      expect(await stdout("main ran\n")).toStartWith("busy\nmain ran\n");
+    });
   });
 });

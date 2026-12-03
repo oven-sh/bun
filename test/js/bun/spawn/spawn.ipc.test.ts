@@ -887,11 +887,10 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
            ipc(message) {
              events.push(message);
              if (message !== 1) return;
-             const setup = async () => {
+             require("bun:internal-for-testing").runEventLoopUntil((async () => {
                await child.stdout.getReader().read();
                for (let i = 0; i < 20; i++) await new Promise(setImmediate);
-             };
-             Bun.build({ entrypoints: ["missing"], throw: false, plugins: [{ name: "wait", setup }] });
+             })());
            },
            onDisconnect() {
              console.log(events.join("") + "D");
@@ -925,8 +924,7 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
            ipc([message], child) {
              received.push(message);
              if (message !== ${at}) return;
-             const setup = () => child.exited.then(() => new Promise(setImmediate));
-             Bun.build({ entrypoints: ["missing"], throw: false, plugins: [{ name: "wait", setup }] });
+             require("bun:internal-for-testing").runEventLoopUntil(child.exited.then(() => new Promise(setImmediate)));
            },
          });
          process.on("exit", () => console.log(received.join()));`,
@@ -1103,14 +1101,11 @@ async function runPair(parent: string, child: string, env: Record<string, string
       });
     const turn = () => new Promise(resolve => setImmediate(resolve));
     const openFds = () => fs.readdirSync("/proc/self/fd").length;
-    // Bun.build() runs the event loop until the setup() of a plugin has settled.
-    const runEventLoopUntil = promise =>
-      void Bun.build({ entrypoints: ["./empty.js"], plugins: [{ name: "wait", setup: () => promise.then(() => {}) }] });
+    const { runEventLoopUntil } = require("bun:internal-for-testing");
   `;
   using dir = tempDir("ipc-pair", {
     "parent.js": prelude + helpers + parent,
     "child.js": helpers + child,
-    "empty.js": "",
   });
   await using proc = Bun.spawn({
     cmd: [bunExe(), "--no-orphans", "parent.js"],

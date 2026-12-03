@@ -1840,17 +1840,19 @@ test("an import() call that has settled does not keep its store alive", async ()
         for (let i = 0; i < nodes.length; i += 7) names.set(nodes[i], nodeClassNames[nodes[i + 2]]), addresses.set(nodes[i], nodes[i + 5]);
         for (let i = 0; i < edges.length; i += 4) holders.set(edges[i + 1], [...(holders.get(edges[i + 1]) ?? []), edges[i]]);
         for (let i = 0; i < roots.length; i += 3) reasons.set(roots[i], labels[roots[i + 1]]);
+        const cells = [];
+        for (let i = 0; i < nodes.length; i += 7) cells.push([Number(nodes[i + 5]), nodes[i + 1], nodeClassNames[nodes[i + 2]]]);
         const ways = [...names].filter(([, name]) => name === className).map(([id]) => [id]);
         const seen = new Set(ways.flat());
         for (const way of ways) {
           const above = (holders.get(way.at(-1)) ?? []).filter(id => names.get(id) !== "WeakRef" && !seen.has(id) && seen.add(id));
           if (reasons.has(way.at(-1)) || !above.length) {
             console.log(way.map(id => names.get(id)).join(" <- "), "|", reasons.get(way.at(-1)) ?? "no root", "| held by", (holders.get(way.at(-1)) ?? []).map(id => names.get(id)).join());
-            if (!reasons.has(way.at(-1)) && process.platform === "linux") printWordsOnStack(way.map(id => BigInt(addresses.get(id))));
+            if (!reasons.has(way.at(-1)) && process.platform === "linux") printWordsOnStack(BigInt(addresses.get(way.at(-1))), cells);
           } else if (way.length < 12) ways.push(...above.map(id => [...way, id]));
         }
       }
-      function printWordsOnStack(cells) {
+      function printWordsOnStack(cell, cells) {
         const maps = readFileSync("/proc/self/maps", "utf8").split("\\n");
         const rangeOf = line => line.split(" ")[0].split("-").map(hex => BigInt("0x" + hex));
         const [low, high] = rangeOf(maps.find(line => line.endsWith("[stack]")));
@@ -1878,7 +1880,32 @@ test("an import() call that has settled does not keep its store alive", async ()
           if (isRecord(i) && (next === undefined ? isRecord(Number(words[i] - start) / 8) : words[i] === next)) chain.push(i), (next = start + BigInt(i * 8));
         }
         console.log("frames:", chain.map(i => (words.length - i) * 8 + " " + nameOf(words[i + 1])).join("\\n"));
-        words.forEach((word, i) => cells.includes(word) && console.log("word", (words.length - i) * 8, "holds cell", cells.indexOf(word)));
+        const size = BigInt(cells.find(([address]) => address === Number(cell))[1]);
+        console.log("cell", cell.toString(16), "size", size);
+        words.forEach((word, i) => {
+          const low48 = word & 0xffffffffffffn;
+          if (low48 >= cell - 256n && low48 <= cell + 256n) console.log("word", (words.length - i) * 8, word.toString(16), "cell +", low48 - cell);
+        });
+        const memory = openSync("/proc/self/mem", "r"), pagemap = openSync("/proc/self/pagemap", "r");
+        const pageSize = ofImage.every(([from, to]) => (from | to) % 65536n === 0n) ? 65536n : ofImage.every(([from, to]) => (from | to) % 16384n === 0n) ? 16384n : 4096n;
+        const page = new BigUint64Array(Number(pageSize) / 8), entries = new BigUint64Array(4096), present = new Uint32Array(entries.buffer);
+        const halves = new Uint32Array(page.buffer), cellHigh = Number(cell >> 32n), cellLow = Number(cell & 0xffffffffn), cellSize = Number(size);
+        let hits = 0;
+        for (const line of maps.filter(line => / rw/.test(line) && !line.endsWith("[stack]"))) {
+          const [from, to] = rangeOf(line);
+          for (let first = from; first < to && to - from <= 1n << 34n; first += pageSize * 4096n) {
+            const count = readSync(pagemap, entries, 0, entries.byteLength, (first / pageSize) * 8n) / 8;
+            for (let i = 0, at = first; i < count && at < to; i++, at += pageSize) {
+              if (!(present[i * 2 + 1] >>> 31)) continue;
+              readSync(memory, page, 0, page.byteLength, at);
+              for (let j = 0; j < page.length; j++) {
+                if (halves[j * 2 + 1] !== cellHigh || halves[j * 2] < cellLow || halves[j * 2] > cellLow + cellSize + 8 || hits++ > 24) continue;
+                const address = Number(at) + j * 8;
+                console.log("memory", address.toString(16), "cell +", page[j] - cell, "in", cells.find(([start, bytes]) => address >= start && address < start + bytes)?.[2], line.slice(0, 26), line.slice(73));
+              }
+            }
+          }
+        }
       }
     `,
     "es.mjs": `export {};`,

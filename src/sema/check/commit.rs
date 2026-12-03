@@ -70,6 +70,12 @@
 //! - **A task that finds an error while it prints a message is only trusted if it's first**
 //!   (`Checker::discard_task_unless_first`). tsc drops what it finds two messages deep. The check of an earlier file may
 //!   get there in more messages or in fewer, but not if it finds what the later task has stored.
+//! - **What's only checked if a query gets there is checked by a task that's first** (`Checker::keep_until_checked`).
+//!   `checkSourceFile` skips some nodes, for example the body of a `with` statement. Only the query that evaluates such a
+//!   node reports its errors, and a task that finds a result that follows from the node doesn't evaluate it. So a task
+//!   that does is only trusted if it's first, and publishes nothing until the end of the file. Whether the errors of such
+//!   a node are kept depends on what earlier files' checks have evaluated, so a file that has any is checked without what
+//!   later files' checks have stored under it (`Checker::discard_task_unless_it_sees_earlier_visits`).
 //! - **What a task stores about an expression of the file it visits never leaves the task**
 //!   (`crate::table::Location::KEEPS_VISITED_FILE_LOCAL`). That's most of what a check stores, and other tasks rarely
 //!   look it up. It's neither logged nor counted as a `Task::hold_back`.
@@ -85,7 +91,8 @@
 //!   comparisons that follow from either (`Checker::constraints_of_this_task`, `relations_of_this_task`). In a shared
 //!   table the first such result would stick for every task. They stay for the rest of the task, because its other
 //!   tables keep what was derived from them for that long.
-//! - Variances don't wait for a commit either, unless a query closed a cycle through their measurement. See `Claims`.
+//! - Variances don't wait for a commit either, unless a query closed a cycle through their measurement, or the task only
+//!   commits between files. See `Claims`.
 
 use super::task::{Task, tables_of, tables_written_immediately};
 use super::{Checker, Program, Query, Spare};
@@ -337,6 +344,7 @@ impl<'s> Commits<'s> {
             file_snapshots: vec![Cell::new(0); files].into_boxed_slice(),
             touched: RefCell::default(),
             pinned: Cell::new(NO_FILE),
+            has_hidden_since_pinned: Cell::new(false),
             last_idle_commit: Cell::new(self.numbers.stored.load(Ordering::Acquire)),
             compared_with_pinned: Cell::new(0),
             own: RefCell::default(),
@@ -450,6 +458,8 @@ pub(crate) struct View<'s> {
     touched: RefCell<Vec<u32>>,
     /// The file that the task is visiting, or `NO_FILE`.
     pinned: Cell<u32>,
+    /// True if the task has hidden the commits of later files in `pinned` since its visit began.
+    has_hidden_since_pinned: Cell<bool>,
     /// The number of the last commit that had stored everything when `forget` was last called.
     last_idle_commit: Cell<u32>,
     /// Commits up to this number haven't stored anything under `pinned` that the task doesn't see.
@@ -529,6 +539,8 @@ impl View<'_> {
     pub(super) fn pin(&self, file: FileId) {
         self.pinned.set(NO_FILE);
         self.forget();
+        self.has_hidden_since_pinned
+            .set(self.may_hide_commits(file));
         let snapshot = self.snapshot_of(file);
         self.pinned.set(file.0);
         self.rank
@@ -569,6 +581,18 @@ impl View<'_> {
                 .lock()
                 .get(commit as usize)
                 .is_some_and(|&it| it > rank)
+    }
+
+    /// Call where what the visit reports depends on what the checks of earlier files have stored under `file`, the file it
+    /// visits. From now on, tasks hide there what the tasks of later files stored, see `hides`. Returns true if this visit
+    /// may have found some of that.
+    fn hide_commits_of_later_files(&self, file: FileId) -> bool {
+        if let Some(word) = self.with_errors.get(file.idx() / 32) {
+            word.fetch_or(1 << (file.0 % 32), Ordering::Relaxed);
+        }
+        let ranks = self.numbers.ranks.lock();
+        let seen = ranks.iter().take(self.snapshot_of(file) as usize + 1);
+        !self.has_hidden_since_pinned.get() && seen.max() > Some(&self.rank.get())
     }
 
     /// See `Task::overlaps_a_cycle_commit`.
@@ -866,6 +890,24 @@ impl<'s> Checker<'_, 's> {
     pub(super) fn begin_probe(&mut self) {
         let files = self.p.files.modules.len();
         self.task.see_commits(self.p.commits.view(files), false, 0);
+    }
+
+    /// Call where what `check_file` reports in `file` depends on which of its nodes the checks of earlier files have
+    /// evaluated. The task is discarded unless it finds all of that and nothing that a later file's check has evaluated.
+    pub(super) fn discard_task_unless_it_sees_earlier_visits(&mut self, file: FileId) {
+        if let Some(view) = self.task.view()
+            && view.hide_commits_of_later_files(file)
+        {
+            self.task.discard_until_recheck();
+        }
+        self.discard_task_unless_first();
+    }
+
+    /// Call where the check of a file only reports something if it's evaluated at that point. A task that finds a result that
+    /// follows from it has no reason to evaluate it, and the checks of earlier files may have left such a result.
+    pub(super) fn keep_until_checked(&self) {
+        self.task.commit_only_between_files();
+        self.discard_task_unless_first();
     }
 
     /// For a task that sees commits, returns a greater number than last time if a commit may have added to the tables
@@ -1269,6 +1311,9 @@ impl<'s> Checker<'_, 's> {
             if let Some(word) = p.commits.with_errors.get(file.idx() / 32) {
                 word.fetch_or(1 << (file.0 % 32), Ordering::Relaxed);
             }
+        }
+        if !self.names_met_in_later_files.is_empty() {
+            p.note_names_met_in_later_files(&mut self.names_met_in_later_files);
         }
         p.commits.numbers.ranks.lock().push(rank);
         p.commits

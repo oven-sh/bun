@@ -285,6 +285,9 @@ pub struct Program<'s> {
     /// file doesn't see what other tasks have marked, so `finish_file` retracts what that task reported.
     /// Being a union, it doesn't depend on task order. Tasks write to this set directly.
     properties_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
+    /// The unresolved identifiers that the check of an earlier file than theirs got to first, by file and position: that
+    /// file's rank, and true if the error was discarded.
+    names_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
     /// `autoArrayType`
     auto_array_type: TypeId,
     /// See `Services::file_info`. Built on first use.
@@ -469,7 +472,8 @@ pub struct Program<'s> {
     /// `ResolvedCall::ret` of the entry in `calls`. It's a separate table because a cell has 32 bits.
     call_return_types:
         ByNode<(FileId, ExprId), TypeId, buffered!(call_return_types, of expressions), &'s Session>,
-    /// `links.deferredNodes` for a file that the task wasn't checking at the time. See `check_node_deferred`.
+    /// `links.deferredNodes` for a file that the task wasn't checking at the time. See `check_node_deferred`. Also the
+    /// unresolved identifiers that it got to in the body of that file's `with` statements.
     deferred_nodes: ByNode<(FileId, ExprId), (), buffered!(deferred_nodes), &'s Session>,
     /// `links.jsxFragmentType` of a source file.
     jsx_fragment_types: ByKey<FileId, TypeId, buffered!(jsx_fragment_types), &'s Session>,
@@ -697,6 +701,7 @@ impl<'s> Program<'s> {
             commits: commit::Commits::new_in(session.arena())
                 .for_files(files.ranks(), session.arena()),
             properties_referenced_before: Default::default(),
+            names_met_by_earlier_files: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
             exporting_modules: Default::default(),
@@ -1205,6 +1210,7 @@ impl<'s> Program<'s> {
             unknown_symbols: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
+            names_met_in_later_files: Default::default(),
             work_at_last_error: 0,
             alias_targets_reported: Default::default(),
             alias_targets_in_progress: Vec::new(),
@@ -2204,6 +2210,8 @@ pub struct Checker<'p, 's> {
     unknown_symbols: FxHashMap<ExprId, bool>,
     /// The files in which this task has found an error since its last commit. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
+    /// What the task adds to `Program::names_met_by_earlier_files` when it commits.
+    names_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
     /// `work` at the last error since the last commit. `files_with_errors` has the files of the frames in progress then.
     work_at_last_error: u64,
     /// The aliases that `check_target_of_alias_symbol` has reported on since `check_file` began:

@@ -498,6 +498,11 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => {}
         }
+        // `checkWithStatement` doesn't check the body.
+        if hir.is_in_with(hir[e].pos) {
+            cold_path();
+            self.keep_until_checked();
+        }
         let (ty, stored, may_be_nested) = match self.type_of_plain_literal(hir, kind) {
             Some(ty) => (ty, Some(Stored::new()), true),
             None => {

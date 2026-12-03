@@ -44,6 +44,19 @@ fn is_same_symbol<'p>(a: &Option<SymbolAtLocation<'p>>, b: &Option<SymbolAtLocat
 }
 
 impl<'p> Checker<'p, '_> {
+    /// True if `checkSourceFile` doesn't visit the declaration of `pat` because it's in the body of a `with` statement. A
+    /// query for the type of `pat` doesn't visit it either, unlike a function around it.
+    fn is_skipped_by_with_statement(&self, file: FileId, pat: PatId) -> bool {
+        let hir = self.hir(file);
+        if !hir.is_in_with(hir[pat].pos) {
+            return false;
+        }
+        let node = hir.node(pat);
+        let with = hir.find_ancestor(node, |n| hir.kind(n) == Kind::WithStatement);
+        let container = hir.get_containing_function_or_class_static_block(node);
+        with.is_some() && (container.is_none() || hir.start(container) < hir.start(with))
+    }
+
     /// `checkVarDeclaredNamesNotShadowed`: 2481. A `var` can't be hoisted past a `let` or a `const` of the same name.
     fn check_vars_not_shadowed(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -51,6 +64,9 @@ impl<'p> Checker<'p, '_> {
             let PatKind::Ident(name) = hir[pat].kind else {
                 continue;
             };
+            if self.is_skipped_by_with_statement(file, pat) {
+                continue;
+            }
             let own = bound.pat_symbol[pat.idx()];
             let mut scope = written_in;
             // `namesShareScope`: in the body of a function, a module or a file.

@@ -7845,6 +7845,9 @@ impl<'p, 's> Checker<'p, 's> {
                 None if is_in_flight => self.constraints_marked_circular.push(ty),
                 _ => {}
             }
+            // The flag waits for the commit. A result that follows from it must too: a task that finds the result has no reason
+            // to evaluate the constraint, so it wouldn't come around to it.
+            self.task.stop_writing_immediately();
             // The value of an inner evaluation above a `resolution_start` barrier stays, if one was stored. It gets the flag.
             let known = self.known_constraint(ty);
             let known = known.and_then(|(known, _)| known);

@@ -3305,6 +3305,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// - The task has recorded nothing that wasn't shared, or it's the first in program order. The commit of any other task
     ///   can be discarded for what it recorded, with the errors it reported. A thread that takes the result then doesn't
     ///   evaluate the code that reported them.
+    /// - Nothing that the task stores is published before the file ends (`Checker::keep_until_checked`).
     ///
     /// A value that isn't shared is recorded (`OrderDependent`) as if every variance in it had been used.
     /// The next commit compares it with the entry in `serial_variances` at that point, and registers it
@@ -3341,6 +3342,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ if now.2 != before.2
                 || is_decided_elsewhere
                 || self.has_uncommitted_measurement_cycle
+                || self.task.commits_only_between_files()
                 || self.task.overlaps_a_cycle_commit()
                 || self.task.was_discarded() =>
             {

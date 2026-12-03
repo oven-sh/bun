@@ -111,6 +111,8 @@ pub(super) struct Reported {
     /// `checkUnusedIdentifiers` for the container of a declaration, `resolveAlias` for a reference.
     /// It's kept even in a range that `checkSourceFile` never visits.
     pub(super) by_another_node: bool,
+    /// `onFailedToResolveSymbol` reported it for an identifier. See `Program::names_met_by_earlier_files`.
+    pub(super) is_for_unresolved_name: bool,
     /// Set for an `addDeferredDiagnostic` callback that hasn't been called yet. `args` is then
     /// empty.
     pub(super) deferred: Option<TypeNotIterable>,
@@ -152,6 +154,7 @@ impl Reported {
             was_bare: false,
             by_emit: false,
             by_another_node: false,
+            is_for_unresolved_name: false,
             deferred: None,
         }
     }

@@ -58,11 +58,32 @@ impl Checked {
 }
 
 impl Program<'_> {
+    /// Call when a task commits. The first file in program order that got to a name decides.
+    pub(super) fn note_names_met_in_later_files(
+        &self,
+        names: &mut FxHashMap<(FileId, u32), (u32, bool)>,
+    ) {
+        let mut met = self.names_met_by_earlier_files.lock();
+        for (name, by) in names.drain() {
+            let first = met.entry(name).or_insert(by);
+            if by.0 < first.0 {
+                *first = by;
+            }
+        }
+    }
+
     /// Returns the errors of `file`. Call it after the last task has ended. It doesn't run queries or read the HIR.
     pub fn finish_file(&self, file: FileId, checked: Checked) -> Vec<Explained> {
         let mut out = Vec::new();
         if let Some(semantic) = checked.semantic {
             out = semantic;
+            let met = self.names_met_by_earlier_files.lock();
+            if !met.is_empty() {
+                out.retain(|d| {
+                    !d.is_for_unresolved_name || !met.get(&(file, d.start)).is_some_and(|it| it.1)
+                });
+            }
+            drop(met);
             // Diagnostics for nodes `checkSourceFile` never reaches aren't reported, whichever task evaluated them.
             let is_checked = |d: &Reported| {
                 let mut never_checked = checked.never_checked.iter();
@@ -1459,15 +1480,36 @@ impl Checker<'_, '_> {
 
     /// `getResolvedSymbol`, where `resolveName` finds nothing for the identifier `e`. The error is created on the first
     /// call, so that call's state determines whether `addDiagnostic` discards it. For an identifier in another file
-    /// that would depend on the file order, so that file's `check_file` decides.
+    /// that would depend on the order of the checks, so that file's `check_file` decides, unless the check of an earlier file
+    /// got to it first and discarded it (`Program::names_met_by_earlier_files`).
     pub(super) fn note_unresolved_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
+        // `checkExportAssignment` doesn't check the expression if the statement is misplaced.
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        if let Parent::Stmt(s) = bound.parent_of_expr(e)
+            && matches!(
+                hir[s].kind,
+                StmtKind::ExportAssign(_) | StmtKind::ExportDefault(_)
+            )
+            && !matches!(bound.parent_of_stmt(s), Parent::File)
+        {
+            self.keep_until_checked();
+        }
         if self.task.file == Some(file) {
             let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
+            let key = (file, hir[e].pos);
+            let is_discarded = is_discarded || self.was_discarded_by_earlier_file(key);
             if *self.unknown_symbols.entry(e).or_insert(is_discarded) {
+                // The check of an earlier file may have printed this type, and then this one doesn't get here.
+                self.discard_task_unless_first();
                 return;
             }
         } else {
             self.note_error_in(file);
+            self.note_name_met_in_later_file(file, hir[e].pos);
+            // `checkWithStatement` doesn't check the body, so that file's `check_file` only evaluates `e` if it's told.
+            if hir.is_in_with(hir[e].pos) {
+                (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
+            }
         }
         self.unresolved_identifiers.push((file, e, name));
         self.resolve_aliases_in_reach(file, e, name);
@@ -1534,6 +1576,32 @@ impl Checker<'_, '_> {
         self.reporting_nonexistent.truncate(outer);
     }
 
+    /// True if the check of an earlier file got to an unresolved identifier first, and discarded the error.
+    #[cold]
+    fn was_discarded_by_earlier_file(&self, name: (FileId, u32)) -> bool {
+        let met = self.p.names_met_by_earlier_files.lock().get(&name).copied();
+        met.or_else(|| self.names_met_in_later_files.get(&name).copied())
+            .is_some_and(|it| it.1)
+    }
+
+    /// Records how the check of an earlier file gets to the unresolved identifier at `pos` in `file`. tsc drops the error if it
+    /// gets there two messages deep, and the check of `file` then doesn't report it.
+    #[cold]
+    fn note_name_met_in_later_file(&mut self, file: FileId, pos: u32) {
+        let ranks = |f: FileId| self.p.files.rank_of_file(f);
+        let Some(rank) = self.task.file.map(ranks).filter(|&rank| rank < ranks(file)) else {
+            return;
+        };
+        let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
+        if self.names_met_in_later_files.contains_key(&(file, pos)) {
+            return;
+        }
+        if is_discarded {
+            self.discard_task_unless_first();
+        }
+        (self.names_met_in_later_files).insert((file, pos), (rank, is_discarded));
+    }
+
     /// `addLazyDiagnostic`, which wraps `onFailedToResolveSymbol` in checker.ts. Choosing the message queries class
     /// members, which would close a cycle with a query in flight. So it's reported when no query is in flight.
     ///
@@ -1554,7 +1622,12 @@ impl Checker<'_, '_> {
 
     /// `getResolvedSymbol`, where `resolveName` finds nothing: `name`, the identifier `e`, doesn't resolve to a value.
     fn report_unresolved_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let from = self.reported.len();
         self.report_unresolved_identifier_if(file, e, name, true);
+        let at = (file, self.hir(file)[e].pos);
+        for diagnostic in self.reported.iter_mut().skip(from) {
+            diagnostic.is_for_unresolved_name = (diagnostic.file, diagnostic.start) == at;
+        }
     }
 
     /// `is_checked` selects which identifiers are reported: those that `checkSourceFile` resolves if true, those that

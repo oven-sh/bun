@@ -137,6 +137,12 @@ impl<'s> Checker<'_, 's> {
     /// `checkAndAggregateYieldOperandTypes`). Any that no query has reached by the end of
     /// `checkSourceFile` is never checked.
     fn check_exprs_visited_by_queries(&mut self, file: FileId) {
+        if !self.unvisited_exprs.is_empty() || !self.hir(file).with_bodies.is_empty() {
+            self.discard_task_unless_it_sees_earlier_visits(file);
+            if self.task.was_discarded() {
+                return;
+            }
+        }
         let mut unvisited = Vec::new();
         loop {
             // `onFailedToResolveSymbol` is part of the walk: `getSpellingSuggestionForName` resolves
@@ -146,6 +152,7 @@ impl<'s> Checker<'_, 's> {
             let (visited, rest): (Vec<_>, Vec<_>) = unvisited.into_iter().partition(|&(_, e)| {
                 self.cached_type_of_expr(file, e).is_some()
                     || self.checked_with_contextual_type.contains(&(file, e))
+                    || (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some()
             });
             unvisited = rest;
             if visited.is_empty() {

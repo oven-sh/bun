@@ -656,6 +656,7 @@ impl Checker<'_, '_> {
         if is_checked || self.is_stack_low() || !self.alias_targets_reported.insert(sym) {
             return;
         }
+        self.keep_until_checked();
         self.alias_targets_in_progress.push(sym);
         let from = self.reported.len();
         self.get_target_of_alias_declaration(file, sym, decl, statement);

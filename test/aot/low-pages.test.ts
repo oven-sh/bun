@@ -15,7 +15,8 @@ const program = `
     try { console.log(read(point)); } catch (error) { console.log((error as Error).name); }
   }
 `;
-const refusal = "it needs the lowest pages of the address space to be unmapped, and this system maps them";
+const refusal =
+  "it needs the lowest pages of the address space to be unmapped, and this system maps them or doesn't let a program ask";
 
 const start = [
   "known",

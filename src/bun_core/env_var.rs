@@ -115,6 +115,8 @@ new!(pub BUN_DEBUG_TEST_AOT_PROGRAM_FILE: string, "BUN_DEBUG_TEST_AOT_PROGRAM_FI
 new!(pub BUN_DEBUG_TEST_CHECK_PROGRESS_DELAY_MS: unsigned, "BUN_DEBUG_TEST_CHECK_PROGRESS_DELAY_MS", {});
 // How long a client waits for a busy Windows named pipe, so a test does not take half a minute.
 new!(pub BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS: unsigned, "BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS", { default: 30_000 });
+// The bytes of memory that `bun pm diff` takes to be available.
+new!(pub BUN_DEBUG_TEST_PM_DIFF_MEMORY: unsigned, "BUN_DEBUG_TEST_PM_DIFF_MEMORY", {});
 new!(pub BUN_DEV_SERVER_TEST_RUNNER: string, "BUN_DEV_SERVER_TEST_RUNNER", {});
 // Debug-only: when set, `NumberRenamer` dumps the symbol table before
 // renaming (`src/js_printer/renamer.rs`). Presence-checked, value ignored.

@@ -1410,15 +1410,20 @@ impl Threads {
         /// One more thread per this much work. With less, starting it costs more than it saves.
         const WORK_PER_THREAD: usize = 64 << 10;
         /// More take more memory, and no less time on real packages.
-        const MAX_THREADS: usize = 8;
+        const MAX_THREADS: usize = 16;
+        /// More than half of them are only started if this much is available for each.
+        const MEMORY_PER_THREAD: usize = 1 << 30;
 
         let work: usize = (changes.iter())
             .filter(|change| change.semantic != Semantic::ModeOnly)
             .map(|change| change.work(flags, style))
             .sum();
-        let threads = (1 + work / WORK_PER_THREAD)
-            .min(usize::from(bun_core::get_thread_count()))
-            .min(MAX_THREADS);
+        let mut threads =
+            (1 + work / WORK_PER_THREAD).min(usize::from(bun_core::get_thread_count()));
+        if threads > MAX_THREADS / 2 {
+            let with_room = available_memory() / MEMORY_PER_THREAD;
+            threads = threads.min(with_room.clamp(MAX_THREADS / 2, MAX_THREADS));
+        }
         ThreadPool::init(thread_pool::Config {
             max_threads: threads as u32,
             stack_size: u32::try_from(self.stack_size).unwrap_or(u32::MAX),
@@ -1463,6 +1468,11 @@ impl Threads {
     }
 }
 
+fn available_memory() -> usize {
+    bun_core::env_var::BUN_DEBUG_TEST_PM_DIFF_MEMORY::get()
+        .map_or_else(super::lint_js::available_memory, |bytes| bytes as usize)
+}
+
 /// Files that one thread compares one after the other. Its memory is that of the largest.
 type Part<'c, 'a> = &'c mut [&'c mut FileChange<'a>];
 
@@ -1498,6 +1508,8 @@ fn compare_all(
     /// compared at the same time, within these limits. A token takes some 100 bytes of memory.
     const MIN_BESIDE: usize = 128 << 10;
     const MAX_BESIDE: usize = 4 << 20;
+    /// Or one token for each of these, if that is more. The densest code takes an eighth of it.
+    const AVAILABLE_BYTES_PER_TOKEN: usize = 1600;
     /// A part ends with the file that brings it to this much work, so small files do not take a turn each.
     const WORK_PER_PART: usize = 16 << 10;
 
@@ -1535,7 +1547,8 @@ fn compare_all(
     let largest = parts.iter().map(|(memory, _)| memory.likely).max();
     let shared = Guarded::new(Queue {
         running: Vec::with_capacity(workers),
-        beside_largest: largest.unwrap_or(0).clamp(MIN_BESIDE, MAX_BESIDE),
+        beside_largest: (largest.unwrap_or(0).clamp(MIN_BESIDE, MAX_BESIDE))
+            .max(available_memory() / AVAILABLE_BYTES_PER_TOKEN),
         parts: (parts.into_iter().enumerate())
             .map(|(at, (memory, part))| ((memory.at_most, at), part))
             .collect(),

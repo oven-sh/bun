@@ -58,7 +58,7 @@ pub mod task_tag {
         BundleV2PluginLoadDeferred, // bun.bundle_v2.Load (`.defer()` notice to the bundle's loop)
         BundleV2ParseTaskResult,  // bun.bundle_v2.ParseTask.Result
         ChromePipeEvent,
-        DnsErrorDeferred,
+        DnsAnswers,
         ShellYesTask,             // shell.Interpreter.Builtin.Yes.YesTask
         CppTask,
         UpgradedDuplex,

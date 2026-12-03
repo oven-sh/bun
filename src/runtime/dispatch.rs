@@ -369,11 +369,11 @@ pub(crate) fn run_task(
             [Test],
             |run: crate::test_runner::bun_test::RunTestsTask| -> JsResult<()> { run.call() }
         )?,
-        task_tag::DnsErrorDeferred => task_arm!(
-            task,
-            [Dns],
-            |error: crate::dns_jsc::answer_jsc::ErrorDeferredTask| -> JsResult<()> { error.run() }
-        )?,
+        task_tag::DnsAnswers => {
+            task_arm!(task, [Dns], |answers: crate::dns_jsc::DeferredAnswers| {
+                answers.run()
+            })
+        }
         task_tag::HandledPromise => {
             payload!(task, bun_jsc::virtual_machine_exports::HandledPromiseTask).run();
         }
@@ -1449,9 +1449,7 @@ fn __bun_release_task_unrun(task: bun_event_loop::Task) {
             )
         }
         task_tag::RunTestsTask => release_in!([Test], crate::test_runner::bun_test::RunTestsTask),
-        task_tag::DnsErrorDeferred => {
-            release_in!([Dns], crate::dns_jsc::answer_jsc::ErrorDeferredTask)
-        }
+        task_tag::DnsAnswers => release_in!([Dns], crate::dns_jsc::DeferredAnswers),
         task_tag::HandledPromise => release!(bun_jsc::virtual_machine_exports::HandledPromiseTask),
         task_tag::GraphContextStopAgain => release!(GraphContextStopAgain),
         task_tag::DeadContextStopAgain => release!(DeadContextStopAgain),

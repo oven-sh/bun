@@ -4,6 +4,12 @@ declare module "stream/web" {
   // The global `ReadableStream` interface (globals.d.ts) extends this same
   // interface.
   interface ReadableStream extends Bun.__internal.BunReadableStreamConsumerMethods {}
+
+  // @types/node 22 and 24 declare this interface without `signal`. The global
+  // interface (globals.d.ts) has it, and the two are one class at runtime.
+  interface WritableStreamDefaultController {
+    readonly signal: AbortSignal;
+  }
 }
 
 declare module "buffer" {
@@ -317,7 +323,16 @@ declare global {
   }
 }
 
+// @types/node declares a builtin that has both names under one of them and
+// re-exports it under the other; which is which flipped in @types/node 25. A
+// name that is new to the module is declared under both, so that it reaches
+// `"x"` and `"node:x"` on either layout. The `node:` block comes first: with
+// @types/node >= 25, TypeScript 5.9 and 6.0 lose a new name of `"x"` when a
+// project augments `"x"` too, unless `"node:x"` already has that name.
 declare module "node:fs/promises" {
+  function exists(path: Bun.PathLike): Promise<boolean>;
+}
+declare module "fs/promises" {
   function exists(path: Bun.PathLike): Promise<boolean>;
 }
 
@@ -337,50 +352,55 @@ declare module "node:fs" {
   }
 }
 
-declare module "node:tls" {
-  interface BunConnectionOptions extends Omit<ConnectionOptions, "key" | "ca" | "tls" | "cert"> {
-    /**
-     * Override the trusted CA certificates. The default is the list of
-     * well-known CAs curated by Mozilla; setting this option replaces
-     * that list entirely.
-     */
-    ca?: string | Buffer | NodeJS.TypedArray | Bun.BunFile | Array<string | Buffer | Bun.BunFile> | undefined;
-    /**
-     * Cert chains in PEM format. Provide one cert chain per private key.
-     * Each chain consists of the PEM certificate for its private key,
-     * followed by the PEM intermediate certificates (if any) in order,
-     * not including the root CA (the root CA must be pre-known to the
-     * peer, see `ca`). Multiple cert chains do not have to be in the
-     * same order as their private keys in `key`. Without the
-     * intermediate certificates, the peer cannot validate the
-     * certificate and the handshake fails.
-     */
-    cert?:
-      | string
-      | Buffer
-      | NodeJS.TypedArray
-      | Bun.BunFile
-      | Array<string | Buffer | NodeJS.TypedArray | Bun.BunFile>
-      | undefined;
-    /**
-     * Private keys in PEM format. PEM keys may be encrypted. Multiple
-     * keys using different algorithms can be provided either as an array
-     * of unencrypted key strings or buffers, or as an array of objects in
-     * the form `{pem: <string|buffer>[, passphrase: <string>]}`. The
-     * object form can only occur in an array, and `object.passphrase` is
-     * optional. Encrypted keys are decrypted with `object.passphrase` if
-     * provided, otherwise with `options.passphrase`.
-     */
-    key?:
-      | string
-      | Buffer
-      | Bun.BunFile
-      | NodeJS.TypedArray
-      | Array<string | Buffer | Bun.BunFile | NodeJS.TypedArray | KeyObject>
-      | undefined;
-  }
+interface BunTLSConnectionOptions extends Omit<import("node:tls").ConnectionOptions, "key" | "ca" | "tls" | "cert"> {
+  /**
+   * Override the trusted CA certificates. The default is the list of
+   * well-known CAs curated by Mozilla; setting this option replaces
+   * that list entirely.
+   */
+  ca?: string | Buffer | NodeJS.TypedArray | Bun.BunFile | Array<string | Buffer | Bun.BunFile> | undefined;
+  /**
+   * Cert chains in PEM format. Provide one cert chain per private key.
+   * Each chain consists of the PEM certificate for its private key,
+   * followed by the PEM intermediate certificates (if any) in order,
+   * not including the root CA (the root CA must be pre-known to the
+   * peer, see `ca`). Multiple cert chains do not have to be in the
+   * same order as their private keys in `key`. Without the
+   * intermediate certificates, the peer cannot validate the
+   * certificate and the handshake fails.
+   */
+  cert?:
+    | string
+    | Buffer
+    | NodeJS.TypedArray
+    | Bun.BunFile
+    | Array<string | Buffer | NodeJS.TypedArray | Bun.BunFile>
+    | undefined;
+  /**
+   * Private keys in PEM format. PEM keys may be encrypted. Multiple
+   * keys using different algorithms can be provided either as an array
+   * of unencrypted key strings or buffers, or as an array of objects in
+   * the form `{pem: <string|buffer>[, passphrase: <string>]}`. The
+   * object form can only occur in an array, and `object.passphrase` is
+   * optional. Encrypted keys are decrypted with `object.passphrase` if
+   * provided, otherwise with `options.passphrase`.
+   */
+  key?:
+    | string
+    | Buffer
+    | Bun.BunFile
+    | NodeJS.TypedArray
+    | Array<string | Buffer | Bun.BunFile | NodeJS.TypedArray | import("node:tls").KeyObject>
+    | undefined;
+}
 
-  function connect(options: BunConnectionOptions, secureConnectListener?: () => void): TLSSocket;
+declare module "node:tls" {
+  interface BunConnectionOptions extends BunTLSConnectionOptions {}
+
+  function connect(options: BunConnectionOptions, secureConnectListener?: () => void): import("node:tls").TLSSocket;
+}
+declare module "tls" {
+  interface BunConnectionOptions extends BunTLSConnectionOptions {}
 }
 
 declare module "console" {

@@ -105,6 +105,15 @@ expectType(new ReadableStream({ type: "bytes" })).is<ReadableStream<Uint8Array<A
 expectType(new ReadableStream<Uint8Array>({ type: "bytes" })).is<ReadableStream<Uint8Array>>();
 expectType(new ReadableStream<string>({} as any)).is<ReadableStream<string>>();
 
+// The controller of a `node:stream/web` stream is the global one, also with @types/node 22 and 24.
+import { WritableStream as NodeStreamWritableStream } from "node:stream/web";
+new NodeStreamWritableStream({
+  start(controller) {
+    expectType(controller.signal).is<AbortSignal>();
+    expectType(controller).extends<WritableStreamDefaultController>();
+  },
+});
+
 // https://github.com/oven-sh/bun/issues/29401
 declare const plainStream: ReadableStream;
 expectType(plainStream.text()).is<Promise<string>>();

@@ -2,7 +2,7 @@ import { $ as Shell, fileURLToPath } from "bun";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, makeTree } from "harness";
 import { existsSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 
@@ -1118,6 +1118,82 @@ describe("@types/bun integration test", () => {
       expect(bunTypesRealDir).toStartWith(await realpath(join(cacheDir, "links")));
       expect(existsSync(join(dirname(bunTypesRealDir), "undici-types", "package.json"))).toBe(true);
     });
+  });
+
+  // @types/node declares each builtin under one specifier and re-exports it
+  // under the other: `"tls"` was the declaration and `"node:tls"` the re-export
+  // until @types/node 25 swapped them. An augmentation in overrides.d.ts that
+  // names only one of the two reaches only one layout, so the whole fixture is
+  // also checked against the last two majors of the older layout.
+  describe.each(["22", "24"])("with @types/node@%s", major => {
+    test.skipIf(isDebug)("checks without lib.dom.d.ts", async () => {
+      const checkDir = join(TEMP_DIR, `types-node-${major}-fixture`);
+      await cp(BASE_FIXTURE_DIR, checkDir, {
+        recursive: true,
+        filter: source => basename(source) !== "node_modules" && basename(source) !== "bun.lock",
+      });
+      await Bun.write(join(checkDir, "package.json"), JSON.stringify({ name: "fixture", private: true }));
+      await $`cd ${checkDir} && bun add @types/node@${major}`.quiet();
+      for (const pkg of ["bun-types", join("@types", "bun")]) {
+        await cp(join(BASE_FIXTURE_DIR, "node_modules", pkg), join(checkDir, "node_modules", pkg), {
+          recursive: true,
+        });
+      }
+
+      // Guard against resolution drift silently checking the wrong major.
+      const nodeTypesPkg = await Bun.file(join(checkDir, "node_modules", "@types", "node", "package.json")).json();
+      expect(nodeTypesPkg.version).toStartWith(`${major}.`);
+
+      const { diagnostics } = await diagnose(checkDir);
+      // @types/node <= 24 does not export the `StreamOptions` of "fs", so the
+      // "node:fs" augmentation that declares `windowsHandle` cannot reach it.
+      expect(diagnostics).toEqual([
+        {
+          code: 2353,
+          line: "fs.ts:31:27",
+          message:
+            "Object literal may only specify known properties, and 'windowsHandle' does not exist in type 'ReadStreamOptions'.",
+        },
+        {
+          code: 2353,
+          line: "fs.ts:32:28",
+          message:
+            "Object literal may only specify known properties, and 'windowsHandle' does not exist in type 'WriteStreamOptions'.",
+        },
+      ]);
+    });
+  });
+
+  // With @types/node >= 25 the bare specifiers are the re-exports. TypeScript 5.9 and 6.0 lose a name that
+  // bun-types adds to `"x"` when the project augments `"x"` too, unless `"node:x"` has the name already.
+  // The file is the only root file: one that is added to the fixture is loaded after bun-types.
+  test.skipIf(isDebug)("a project that augments a module keeps what bun-types adds to it", async () => {
+    const checkDir = join(TEMP_DIR, "augmented-modules");
+    await mkdir(checkDir, { recursive: true });
+    await makeTree(checkDir, {
+      "index.ts": `
+        import { exists } from "fs/promises";
+        import type { BunConnectionOptions } from "tls";
+
+        declare module "fs/promises" {
+          interface FileHandle {
+            tag?: string;
+          }
+        }
+        declare module "tls" {
+          interface TLSSocket {
+            tag?: string;
+          }
+        }
+
+        exists("/etc/passwd") satisfies Promise<boolean>;
+        ({ host: "localhost", ca: Bun.file("ca.pem") }) satisfies BunConnectionOptions;
+      `,
+    });
+    await symlink(join(BASE_FIXTURE_DIR, "node_modules"), join(checkDir, "node_modules"), "junction");
+
+    const { diagnostics } = await diagnose(checkDir);
+    expect(diagnostics).toEqual([]);
   });
 
   describe("Test Globals", () => {

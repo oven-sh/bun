@@ -27,7 +27,8 @@ declare module "bun" {
     interface FallbackBody {
       arrayBuffer(): ReturnType<UndiciBody["arrayBuffer"]>;
       blob(): ReturnType<UndiciBody["blob"]>;
-      bytes(): ReturnType<UndiciBody["bytes"]>;
+      // undici-types 6, which @types/node 22 depends on, has no `bytes` on `BodyMixin`.
+      bytes(): UndiciBody extends { bytes(): infer Bytes } ? Bytes : Promise<Uint8Array>;
       formData(): ReturnType<UndiciBody["formData"]>;
       json(): ReturnType<UndiciBody["json"]>;
       text(): ReturnType<UndiciBody["text"]>;

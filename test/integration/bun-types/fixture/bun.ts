@@ -126,3 +126,27 @@ tsd.expectType(webview.goForward()).is<Promise<void>>();
   // @ts-expect-error - {rgba} has no alias, only {rgb} has one
   Bun.color("red", "{r,g,b,a}");
 }
+
+{
+  const cookie = new Bun.Cookie("name", "value");
+  new Bun.Cookie("name", "value", { path: "/", httpOnly: true });
+  new Bun.Cookie("name=value; Path=/");
+  new Bun.Cookie({ name: "name", value: "value" });
+  new Bun.Cookie(cookie);
+  new Bun.Cookie(cookie.toJSON());
+
+  // A value annotated `Bun.CookieInit` is a valid only argument, although `name` is optional in that type.
+  const init: Bun.CookieInit = { name: "name", value: "value" };
+  new Bun.Cookie(init);
+
+  const cookies = new Bun.CookieMap();
+  cookies.set("name", "value", { path: "/" });
+  cookies.set(init);
+  cookies.set(cookie);
+  cookies.set(cookie.toJSON());
+
+  // @ts-expect-error - throws "Not enough arguments" at runtime
+  new Bun.Cookie();
+  // @ts-expect-error - throws "Not enough arguments" at runtime
+  new Bun.Cookie(undefined);
+}

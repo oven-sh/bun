@@ -494,13 +494,19 @@ impl<'p, 's> Checker<'p, 's> {
         // the guard.
         if in_progress_at.is_some_and(|at| {
             self.flow_loop_pushed_since(at).is_some()
-                || self.stack[at..].iter().any(|&q| self.is_resolution(q))
+                || self.first_resolution_from(at) < self.stack.len()
         }) {
             self.resolution_start = self.stack.len();
         }
         let entered = self.enter(Query::Call(file, call));
         self.resolution_start = resolution_start;
         entered.then_some(in_progress_at.is_some())
+    }
+
+    fn forget_signature_resolved_within(&mut self, file: FileId, call: ExprId) {
+        if !self.signatures_resolved_within.is_empty() {
+            self.signatures_resolved_within.remove(&(file, call));
+        }
     }
 
     pub fn resolved_signature(&mut self, file: FileId, call: ExprId) -> ResolvedCall {
@@ -544,8 +550,7 @@ impl<'p, 's> Checker<'p, 's> {
         let serial = self.work;
         if !is_in_progress {
             // Drop what a resolution inside `re_resolve_signature` left behind.
-            self.signatures_resolved_within
-                .retain(|r| !(r.0 == file && r.1 == call));
+            self.forget_signature_resolved_within(file, call);
         }
         let outer_errors = self.call_resolution_errors.take();
         let is_re_resolved = std::mem::replace(&mut self.is_call_re_resolved, is_in_progress);
@@ -558,13 +563,10 @@ impl<'p, 's> Checker<'p, 's> {
         self.pop_resolved_meanwhile();
         // `getResolvedSignature`: `links.resolvedSignature != c.resolvingSignature`, "this inner
         // resolution sets the resolvedSignature first", and `result = links.resolvedSignature`.
-        let assigned_within = (self.signatures_resolved_within.iter())
-            .find(|r| r.0 == file && r.1 == call)
-            .map(|r| r.2);
+        let assigned_within = (self.signatures_resolved_within.get(&(file, call))).copied();
         let resolved = assigned_within.unwrap_or(resolved);
         if !is_in_progress {
-            self.signatures_resolved_within
-                .retain(|r| !(r.0 == file && r.1 == call));
+            self.forget_signature_resolved_within(file, call);
             self.store_errors_of_nested_resolutions(file, call);
         }
         // tsgo stores `links.resolvedSignature` even while `contextualBindingPatterns` is
@@ -610,7 +612,9 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.rejected_at < serial
                 && !self.is_in_flow_loop()
             {
-                self.signatures_resolved_within.push((file, call, resolved));
+                (self.signatures_resolved_within)
+                    .entry((file, call))
+                    .or_insert(resolved);
             }
         } else if let Some(stored) = stored
             && !self.is_in_flow_loop()

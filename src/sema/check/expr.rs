@@ -4576,7 +4576,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let name = (file, self.hir(file)[f.this_param].pat);
                 (self.p.pat_types).insert(&self.task, name, (this, false), Stored::new());
             }
-        } else if let Some(at) = self.frames.iter().position(|frame| frame.marks.tainted()) {
+        } else if let Some(at) = self.fully_marked.outermost_tainted(&self.frames) {
             let serial = self.frames[at].serial;
             let under = (at, serial, (file, func), assigned, assigned_this);
             self.context_checked_under.push(under);

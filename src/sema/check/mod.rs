@@ -890,6 +890,7 @@ impl<'s> Program<'s> {
             auto_array_type: self.auto_array_type,
             stack: Vec::new(),
             nearest_resolutions: Default::default(),
+            stack_index: Default::default(),
             in_progress: vec![0; 1024],
             in_progress_shift: 54,
             frames: Vec::new(),
@@ -1230,7 +1231,7 @@ impl<'s> Program<'s> {
             fully_marked: FullyMarked::default(),
             resolutions_marked_circular: Default::default(),
             frames_with_result: Default::default(),
-            signatures_resolved_within: Vec::new(),
+            signatures_resolved_within: Default::default(),
             errors_of_nested_resolutions: Vec::new(),
             restrictive_instantiations: Default::default(),
             unresolved_renamed_params: Default::default(),
@@ -1605,6 +1606,8 @@ mod marks {
     pub(super) struct FullyMarked {
         with_both_marks: RangesInProgress,
         tainted_by_incomplete_flow: RangesInProgress,
+        /// No frame below this position is tainted.
+        lowest_tainted: usize,
     }
 
     impl Marks {
@@ -1632,10 +1635,6 @@ mod marks {
         #[inline]
         pub(super) fn drops_reported(self) -> bool {
             self.drops_reported
-        }
-
-        pub(super) fn taint(&mut self) {
-            self.tainted = true;
         }
 
         pub(super) fn drop_reported(&mut self) {
@@ -1666,6 +1665,7 @@ mod marks {
                     frame.marks = Marks::both();
                 }
             }
+            self.lowest_tainted = self.lowest_tainted.min(from);
         }
 
         pub(super) fn taint_by_incomplete_flow_from(
@@ -1677,14 +1677,79 @@ mod marks {
             (self.tainted_by_incomplete_flow).add_from(frames, from, |new| unmarked.push(new));
             for new in unmarked {
                 for frame in &mut frames[new] {
-                    frame.marks.taint();
+                    frame.marks.tainted = true;
                     frame.incomplete_flow = true;
                 }
             }
+            self.lowest_tainted = self.lowest_tainted.min(from);
+        }
+
+        pub(super) fn taint(&mut self, frames: &mut [QueryFrame], at: usize) {
+            frames[at].marks.tainted = true;
+            self.lowest_tainted = self.lowest_tainted.min(at);
+        }
+
+        /// Returns the position of the outermost tainted frame. A frame that's pushed as tainted is above a tainted one.
+        pub(super) fn outermost_tainted(&mut self, frames: &[QueryFrame]) -> Option<usize> {
+            let above = frames.get(self.lowest_tainted..).unwrap_or_default();
+            let tainted = above.iter().position(|frame| frame.marks.tainted);
+            self.lowest_tainted = tainted.map_or_else(
+                || self.lowest_tainted.max(frames.len()),
+                |at| self.lowest_tainted + at,
+            );
+            tainted.map(|_| self.lowest_tainted)
         }
     }
 }
 use marks::{FullyMarked, Marks};
+
+/// How many entries of `Checker::stack` are searched before `StackIndex` is brought up to date.
+const FRAMES_BEFORE_INDEX: usize = 64;
+
+/// Positions on `Checker::stack`, in ascending order, for searches that would go through most of it.
+#[derive(Default)]
+struct StackIndex {
+    /// `is_resolution`
+    resolutions: Vec<usize>,
+    /// `has_members_in_place_before_result`
+    with_members_in_place: Vec<usize>,
+    /// How many entries were on the stack when it was last brought up to date.
+    len: usize,
+    /// `QueryFrame::serial` of the innermost query at that time. A query pushed since has a higher one.
+    innermost: u64,
+}
+
+impl StackIndex {
+    /// Looks at the entries that were pushed since the last time.
+    fn bring_up_to_date(
+        &mut self,
+        frames: &[QueryFrame],
+        is_resolution: impl Fn(usize) -> bool,
+        has_members_in_place: impl Fn(usize) -> bool,
+    ) {
+        let bottom = &frames[..self.len.min(frames.len())];
+        let kept = bottom.partition_point(|frame| frame.serial <= self.innermost);
+        for positions in [&mut self.resolutions, &mut self.with_members_in_place] {
+            positions.truncate(positions.partition_point(|&at| at < kept));
+        }
+        self.resolutions
+            .extend((kept..frames.len()).filter(|&at| is_resolution(at)));
+        (self.with_members_in_place)
+            .extend((kept..frames.len()).filter(|&at| has_members_in_place(at)));
+        self.len = frames.len();
+        self.innermost = frames.last().map_or(0, |frame| frame.serial);
+    }
+
+    fn first_resolution_from(&self, from: usize, height: usize) -> usize {
+        let at = self.resolutions.partition_point(|&at| at < from);
+        self.resolutions.get(at).copied().unwrap_or(height)
+    }
+
+    fn has_members_in_place(&self, positions: std::ops::Range<usize>) -> bool {
+        let at = (self.with_members_in_place).partition_point(|&at| at < positions.start);
+        (self.with_members_in_place.get(at)).is_some_and(|at| *at < positions.end)
+    }
+}
 
 /// Metadata for an entry of `Checker::stack`.
 #[derive(Copy, Clone)]
@@ -2371,6 +2436,7 @@ pub struct Checker<'p, 's> {
     recent_unreduced_unions: instantiate::Recent,
     stack: Vec<Query>,
     nearest_resolutions: std::cell::RefCell<Vec<(u64, u32)>>,
+    stack_index: std::cell::RefCell<StackIndex>,
     /// One per entry of `stack`.
     frames: Vec<QueryFrame>,
     /// The patterns whose implied type is being computed as the contextual type of their
@@ -2700,7 +2766,7 @@ pub struct Checker<'p, 's> {
     /// `links.resolvedSignature` of a call that's being resolved, assigned by the first resolution
     /// nested in the outermost one that returns, if `Program::calls` doesn't accept that result.
     /// `getResolvedSignature` returns it instead of the result of each enclosing resolution.
-    signatures_resolved_within: Vec<(FileId, ExprId, call::ResolvedCall)>,
+    signatures_resolved_within: FxHashMap<(FileId, ExprId), call::ResolvedCall>,
     /// The file, start and end of the expressions in which a query was rejected for lack of native
     /// stack. See `reject_for_lack_of_stack`.
     rejected_expressions: Vec<(FileId, u32, u32)>,
@@ -3771,7 +3837,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// one of the resolutions in between, it would have reported a circular reference there instead.
     pub(super) fn close_cycle_above(&self, height: usize) {
         self.task.hold_back();
-        if self.stack[height..].iter().any(|&q| self.is_resolution(q)) {
+        if self.first_resolution_from(height) < self.stack.len() {
             self.close_cycle(height);
         }
     }
@@ -3975,23 +4041,23 @@ impl<'p, 's> Checker<'p, 's> {
     /// True if the first resolution on the path from `stack[i]` is a return type that
     /// `getNonCircularReturnTypeOfSignature` or `getContextualReturnType` has requested.
     fn ends_at_non_circular_return(&self, i: usize) -> bool {
-        !self.non_circular_returns.is_empty()
-            && (self.stack[i..].iter().position(|&q| self.is_resolution(q))).is_some_and(|above| {
-                matches!(
-                    self.stack[i + above],
-                    Query::Return(..) | Query::ReturnOfSignature(_)
-                ) && self.non_circular_returns.contains(&(i + above))
-            })
+        !self.non_circular_returns.is_empty() && {
+            let at = self.first_resolution_from(i);
+            matches!(
+                self.stack.get(at),
+                Some(Query::Return(..) | Query::ReturnOfSignature(_))
+            ) && self.non_circular_returns.contains(&at)
+        }
     }
 
     /// True if the first resolution on the path from `stack[i]` is a base constraint that `instantiateMappedType`
     /// has requested. It doesn't request one that `findResolutionCycleStartIndex` finds.
     fn ends_at_array_or_tuple_constraint(&self, i: usize) -> bool {
-        !self.array_or_tuple_constraint_requests.is_empty()
-            && (self.stack[i..].iter().position(|&q| self.is_resolution(q))).is_some_and(|above| {
-                matches!(self.stack[i + above], Query::Constraint(_))
-                    && (self.array_or_tuple_constraint_requests).contains(&(i + above))
-            })
+        !self.array_or_tuple_constraint_requests.is_empty() && {
+            let at = self.first_resolution_from(i);
+            matches!(self.stack.get(at), Some(Query::Constraint(_)))
+                && (self.array_or_tuple_constraint_requests).contains(&at)
+        }
     }
 
     /// True if repeating the path from `stack[i]` ends before it reaches a resolution, at an
@@ -4020,9 +4086,31 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Returns the index in `stack` of the first resolution from `stack[i]` up, or `stack.len()` if there is none.
     fn first_resolution_from(&self, i: usize) -> usize {
-        let mut from_here = self.stack[i..].iter();
-        let resolution = from_here.position(|&q| self.is_resolution(q));
-        resolution.map_or(self.stack.len(), |at| i + at)
+        let near = self.stack.len().min(i + FRAMES_BEFORE_INDEX);
+        let resolution = (i..near).find(|&at| self.is_resolution(self.stack[at]));
+        resolution.unwrap_or_else(|| match near == self.stack.len() {
+            true => near,
+            false => self
+                .indexed_stack()
+                .first_resolution_from(near, self.stack.len()),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn indexed_stack(&self) -> std::cell::RefMut<'_, StackIndex> {
+        debug_assert!(self.frames.len() == self.stack.len());
+        let mut index = self.stack_index.borrow_mut();
+        index.bring_up_to_date(
+            &self.frames,
+            |at| self.is_resolution(self.stack[at]),
+            |at| self.has_members_in_place_before_result(self.stack[at]),
+        );
+        index
+    }
+
+    fn has_members_in_place_before_result(&self, q: Query) -> bool {
+        self.has_members_in_place(q) || matches!(q, Query::Enum(..))
     }
 
     /// True if repeating the path from `stack[i]` ends before it reaches a resolution, at a type
@@ -4073,18 +4161,19 @@ impl<'p, 's> Checker<'p, 's> {
     /// True if repeating the path from `stack[i]` ends before it reaches a resolution, at members
     /// that are already installed or at the values of an enum declaration that are being computed.
     fn ends_at_members_in_place(&self, i: usize) -> bool {
-        let before_first_resolution = self.stack[i..]
-            .iter()
-            .take_while(|&&q| !self.is_resolution(q));
-        before_first_resolution.enumerate().any(|(above, &q)| {
-            // `resolveDeclaredMembers` has them in place while it resolves the index signatures,
-            // and `getResolvedMembersOrExportsOfSymbol` has the early-bound ones in place while it
-            // binds the rest. `computeEnumMemberValues` has set `NodeCheckFlagsEnumValuesComputed`.
-            self.has_members_in_place(q)
-                || matches!(q, Query::Enum(..))
-                || (self.declared_index_infos_in_progress.iter()).any(|it| it.0 == i + above + 1)
-                || self.late_binding.iter().any(|it| it.0 == i + above + 1)
-        })
+        let resolution = self.first_resolution_from(i);
+        // `resolveDeclaredMembers` has them in place while it resolves the index signatures,
+        // and `getResolvedMembersOrExportsOfSymbol` has the early-bound ones in place while it
+        // binds the rest. `computeEnumMemberValues` has set `NodeCheckFlagsEnumValuesComputed`.
+        let is_before_resolution = |height: usize| height > i && height <= resolution;
+        let mut members = self.declared_index_infos_in_progress.iter();
+        members.any(|it| is_before_resolution(it.0))
+            || (self.late_binding.iter()).any(|it| is_before_resolution(it.0))
+            || match resolution - i > FRAMES_BEFORE_INDEX {
+                true => self.indexed_stack().has_members_in_place(i..resolution),
+                false => (self.stack[i..resolution].iter())
+                    .any(|&q| self.has_members_in_place_before_result(q)),
+            }
     }
 
     /// True if re-entering `stack[i]` is a recursion that tsgo doesn't detect. `getTypeFromTypeNode`,
@@ -4406,9 +4495,9 @@ impl<'p, 's> Checker<'p, 's> {
         self.lowest_taint = self.lowest_taint.min(from);
         self.note_taint_event(from);
         self.note_state_was_read();
-        for frame in &mut self.frames[from..] {
-            frame.marks.taint();
-            frame.has_read_unassigned_type = true;
+        for at in from..self.frames.len() {
+            self.fully_marked.taint(&mut self.frames, at);
+            self.frames[at].has_read_unassigned_type = true;
         }
     }
 
@@ -5223,7 +5312,7 @@ impl<'p, 's> Checker<'p, 's> {
             (outermost.zip(innermost_loop))
                 .map(|(outermost, innermost_loop)| outermost.max(innermost_loop))
         } else {
-            self.frames.iter().position(|frame| frame.marks.tainted())
+            self.fully_marked.outermost_tainted(&self.frames)
         };
         // An event from the frame's own index up hasn't tainted a caller.
         let from = self.lowest_taint_since(frame.serial);
@@ -5464,9 +5553,8 @@ impl<'p, 's> Checker<'p, 's> {
                 if at < quick_to && self.is_resolution(self.stack[at]) {
                     continue;
                 }
-                let frame = &mut self.frames[at];
-                frame.marks.taint();
-                frame.incomplete_flow = true;
+                self.fully_marked.taint(&mut self.frames, at);
+                self.frames[at].incomplete_flow = true;
             }
         }
         self.taints += 1;

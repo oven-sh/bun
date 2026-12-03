@@ -1495,6 +1495,84 @@ fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
 }
 
 #[test]
+fn stack_index_finds_what_a_search_of_the_stack_finds() {
+    let mut seed = 7;
+    let mut next = |below: usize| {
+        seed = seed * 48_271 % 2_147_483_647;
+        seed % below
+    };
+    let (mut frames, mut kinds) = (Vec::new(), Vec::new());
+    let mut index = crate::check::StackIndex::default();
+    let (mut serial, mut found) = (0, 0);
+    for _ in 0..50_000 {
+        match next(5) {
+            0..=2 => {
+                serial += 1;
+                frames.push(QueryFrame::for_test(serial));
+                kinds.push(next(12));
+            }
+            3 => {
+                let kept = frames.len().saturating_sub(next(8));
+                frames.truncate(kept);
+                kinds.truncate(kept);
+            }
+            _ => {
+                let from = next(frames.len() + 1);
+                let height = frames.len();
+                index.bring_up_to_date(&frames, |at| kinds[at] == 0, |at| kinds[at] == 1);
+                let resolution = (from..height).find(|&at| kinds[at] == 0);
+                found += usize::from(resolution.is_some());
+                let resolution = resolution.unwrap_or(height);
+                assert_eq!(index.first_resolution_from(from, height), resolution);
+                let has_members = kinds[from..resolution].contains(&1);
+                assert_eq!(index.has_members_in_place(from..resolution), has_members);
+            }
+        }
+    }
+    assert!(found > 3_000);
+}
+
+#[test]
+fn outermost_tainted_frame_is_found() {
+    let mut seed = 11;
+    let mut next = |below: usize| {
+        seed = seed * 48_271 % 2_147_483_647;
+        seed % below
+    };
+    let mut frames: Vec<QueryFrame> = Vec::new();
+    let mut marked = crate::check::FullyMarked::default();
+    let (mut serial, mut found) = (0, 0);
+    for _ in 0..50_000 {
+        let height = frames.len();
+        match next(16) {
+            0..=7 => {
+                serial += 1;
+                let mut frame = QueryFrame::for_test(serial);
+                if next(4) == 0
+                    && let Some(below) = frames.last()
+                {
+                    frame.marks = below.marks;
+                }
+                frames.push(frame);
+            }
+            8..=10 => frames.truncate(height.saturating_sub(next(8))),
+            11 => marked.mark_from(&mut frames, height - next(height.min(4) + 1)),
+            12 => {
+                marked.taint_by_incomplete_flow_from(&mut frames, height - next(height.min(4) + 1));
+            }
+            13 if height > 0 => marked.taint(&mut frames, next(height)),
+            14 if height > 0 => frames[next(height)].marks.clear_tainted(&mut marked),
+            _ => {
+                let outermost = frames.iter().position(|frame| frame.marks.tainted());
+                found += usize::from(outermost.is_some());
+                assert_eq!(marked.outermost_tainted(&frames), outermost);
+            }
+        }
+    }
+    assert!(found > 1_000);
+}
+
+#[test]
 #[cfg_attr(miri, ignore)]
 fn cycle_members_taken_are_added_again_by_the_next_cycle() {
     let session = Session::new();

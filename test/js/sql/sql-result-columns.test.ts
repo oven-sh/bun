@@ -1,8 +1,9 @@
 // The expected values are what postgres.js 3.4.9 (`result.columns`, `result.statement`) and mysql2 3.24.6 (`fields`) report, but for
 // `number` of a system column (postgres.js reads it unsigned, 65535) and the type of a MariaDB JSON column (mysql2 says 252).
 import { SQL, randomUUIDv7 } from "bun";
+import { jscDescribe } from "bun:jsc";
 import { beforeAll, describe, expect, test } from "bun:test";
-import { describeWithContainer } from "harness";
+import { Heap, describeWithContainer } from "harness";
 import { pgCommandComplete, pgDataRow, pgMockServer, pgReadyForQuery, pgRowDescription } from "./wire-frames";
 
 const randomName = () => "rc_" + randomUUIDv7("hex").replaceAll("-", "");
@@ -13,18 +14,24 @@ async function columnsOnReserved(sql: SQL, text: string) {
   return await columnsOf(reserved.unsafe(text));
 }
 
-/** The indices of those of 8 objects that are collected. No collection is sure to free one of them. */
-async function collected(make: (i: number) => Promise<WeakRef<object>>) {
-  const refs: WeakRef<object>[] = [];
-  for (let i = 0; i < 8; i++) refs.push(await make(i));
-  for (let i = 0; i < 50 && refs.some(ref => ref.deref()); i++) {
-    // What deref() returned stays alive until the end of the job.
-    await new Promise<void>(resolve => setImmediate(resolve));
-    Bun.gc(true);
+/** The indices of those of 8 objects that are collected: most are, and nothing holds the others. */
+async function collected(make: (i: number) => Promise<object>) {
+  const made: { ref: WeakRef<object>; address: bigint }[] = [];
+  const add = (object: object) =>
+    made.push({ ref: new WeakRef(object), address: BigInt(/0x[0-9a-f]+/i.exec(jscDescribe(object))![0]) });
+  for (let i = 0; i < 8; i++) await make(i).then(add);
+  // What a WeakRef was given or has returned stays alive until the end of the job.
+  const nextJob = () => new Promise<void>(resolve => setImmediate(resolve));
+  await nextJob();
+  Bun.gc(true);
+  const left = made.filter(({ ref }) => ref.deref());
+  if (left.length) {
+    await nextJob();
+    const heap = new Heap();
+    expect(left.flatMap(({ address }) => heap.pathTo(address) ?? [])).toEqual([]);
   }
-  const indices = [...refs.keys()].filter(i => !refs[i].deref());
-  expect(indices.length).toBeGreaterThan(refs.length / 2);
-  return indices;
+  expect(left.length).toBeLessThan(made.length / 2);
+  return [...made.keys()].filter(i => !left.includes(made[i]));
 }
 
 describeWithContainer("postgres", { image: "postgres_plain", concurrent: true }, container => {
@@ -182,7 +189,7 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
     expect((await query()).statement).toBe(first.statement);
 
     const other = (i: number) => sql`select ${1}::int4 as ${sql("other" + i)}`;
-    for (const i of await collected(async i => new WeakRef((await other(i)).statement))) {
+    for (const i of await collected(async i => (await other(i)).statement)) {
       expect(await columnsOf(other(i))).toEqual([{ name: "other" + i, type: 23, table: 0, number: 0 }]);
     }
   });
@@ -431,7 +438,7 @@ for (const [dialect, image] of [
       expect(longer.statement === first.statement).toBe(dialect === "mysql");
 
       const other = (i: number) => sql`select ${1} as ${sql("other" + i)}`;
-      for (const i of await collected(async i => new WeakRef((await other(i)).statement))) {
+      for (const i of await collected(async i => (await other(i)).statement)) {
         expect(namesOf(await other(i))).toEqual(["other" + i]);
       }
     });

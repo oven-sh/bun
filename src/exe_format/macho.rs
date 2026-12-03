@@ -550,9 +550,8 @@ impl MachoFile {
     }
 
     fn should_sign(&self) -> bool {
-        let signs_architecture = self.header.cputype == macho::CPU_TYPE_ARM64
-            && feature_flag::BUN_NO_CODESIGN_MACHO_BINARY.get() != Some(true);
-        signs_architecture || self.has_blank_signature()
+        feature_flag::BUN_NO_CODESIGN_MACHO_BINARY.get() != Some(true)
+            && (self.header.cputype == macho::CPU_TYPE_ARM64 || self.has_blank_signature())
     }
 
     fn has_blank_signature(&self) -> bool {

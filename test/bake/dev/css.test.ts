@@ -1,5 +1,6 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
+import { isLinux } from "harness";
 import assert from "node:assert";
 import { devTest, emptyHtmlFile, imageFixtures } from "../bake-harness";
 
@@ -421,10 +422,12 @@ devTest("editing a stylesheet that a route imports with the css loader from a fi
     await dev.write("theme.txt", `h1 { color: green; }`);
     expect(await route()).toEqual({ page: "second", styles: [expect.stringContaining("color: green")] });
 
-    // The stylesheet comes back as a stylesheet.
-    await dev.delete("theme.txt", { errors: null });
-    await dev.write("theme.txt", `h2 { color: green; }`, { errors: null });
-    expect(await route()).toEqual({ page: "second", styles: [expect.stringContaining("h2")] });
+    // The stylesheet comes back as a stylesheet. Only the Linux watcher names a file that is created.
+    if (isLinux) {
+      await dev.delete("theme.txt", { errors: null });
+      await dev.write("theme.txt", `h2 { color: green; }`, { errors: null });
+      expect(await route()).toEqual({ page: "second", styles: [expect.stringContaining("h2")] });
+    }
   },
 });
 // The code of a file that imports a stylesheet is not the code for an import of a module. An import that asks for a
@@ -477,7 +480,239 @@ for (const [file, asText, asStylesheet] of [
       await c.style("h1").color.expect.toBe("#00f");
     },
   });
+  // The save of the file bundles every module that imports it, so the batch has what all of them ask for now.
+  devTest(`the last import of the text of ${file} asks for a stylesheet in the batch that saves the file`, {
+    files: {
+      "index.html": emptyHtmlFile({
+        scripts: ["index.ts"],
+        body: `<h1>hello world</h1>`,
+      }),
+      "index.ts": `
+        import "./a.ts";
+        import "./b.ts";
+      `,
+      "a.ts": text("a"),
+      "b.ts": text("b"),
+      [file]: `h1 { color: red; }`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("a:string", "b:string");
+      await c.expectReload(async () => {
+        await dev.write("a.ts", stylesheet("a"));
+      });
+      await c.expectMessage("a:stylesheet", "b:string");
+      await c.style("h1").notFound();
+
+      await c.expectReload(async () => {
+        await using batch = await dev.batchChanges();
+        await dev.write("b.ts", stylesheet("b"));
+        await dev.write(file, `h1 { color: blue; }`);
+      });
+      await c.expectMessage("a:stylesheet", "b:stylesheet");
+      await c.style("h1").color.expect.toBe("#00f");
+    },
+  });
 }
+// The file has the path of a stylesheet, and stays the text module that its import asks for.
+devTest("a stylesheet file that a script imports as text is saved in a batch with the script", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `<h1>hello world</h1>`,
+    }),
+    "index.ts": `
+      import text from "./styles.css" with { type: "text" };
+      console.log("first:" + text);
+    `,
+    "styles.css": `h1 { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("first:h1 { color: red; }");
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write("styles.css", `h1 { color: blue; }`);
+      await dev.patch("index.ts", { find: "first:", replace: "second:" });
+    });
+    await c.expectMessage("second:h1 { color: blue; }");
+    await c.style("h1").notFound();
+  },
+});
+// The import of theme.txt asked for a stylesheet, so that is what the file would be bundled as by its path. While
+// the file waits, an import must not take it for a stylesheet: the code for an import() of a stylesheet is not the
+// code for an import() of a module.
+for (const file of ["theme.txt", "data.json"]) {
+  devTest(`an import() of ${file} replaces the import that asked for a stylesheet, in the batch that saves the file`, {
+    files: {
+      "index.html": emptyHtmlFile({
+        scripts: ["index.ts"],
+        body: `<h1>hello world</h1>`,
+      }),
+      "index.ts": `
+        import value from "./${file}";
+        console.log("first:" + typeof value);
+      `,
+      [file]: `{"color":"red"}`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(file === "data.json" ? "first:object" : "first:string");
+      await c.expectReload(async () => {
+        await dev.write("index.ts", `import "./${file}" with { type: "css" };\nconsole.log("asks for a stylesheet");`);
+      });
+      await c.expectMessage("asks for a stylesheet");
+      await c.expectReload(async () => {
+        await using batch = await dev.batchChanges();
+        await dev.write(
+          "index.ts",
+          `
+            const module = await import("./${file}");
+            console.log("second:" + typeof module + ":" + typeof module.default);
+          `,
+        );
+        await dev.write(file, `{"color":"blue"}`);
+      });
+      await c.expectMessage(file === "data.json" ? "second:object:object" : "second:object:string");
+    },
+  });
+}
+// The import that asked for a stylesheet goes away in the batch that saves the file. No import asks for the file
+// then, so its module stays the text that it was.
+devTest("a text module whose only import asked for a stylesheet stays a text module when that import goes away", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `<h1>hello world</h1>`,
+    }),
+    "index.ts": `
+      import text from "./theme.txt";
+      console.log("first:" + text);
+    `,
+    "theme.txt": `h1 { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("first:h1 { color: red; }");
+    await c.expectReload(async () => {
+      await dev.write("index.ts", `import "./theme.txt" with { type: "css" };\nconsole.log("asks css");`);
+    });
+    await c.expectMessage("asks css");
+
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write("index.ts", `console.log("no import");`);
+      await dev.write("theme.txt", `h1 { color: blue; }`);
+    });
+    await c.expectMessage("no import");
+    await c.expectReload(async () => {
+      await dev.write("index.ts", `import text from "./theme.txt";\nconsole.log("second:" + text);`);
+    });
+    await c.expectMessage("second:h1 { color: blue; }");
+    await c.style("h1").notFound();
+  },
+});
+// A stylesheet that references the file asks for the loader of its path, and the script for its text.
+devTest("a stylesheet gets a url() of a file in the batch that saves the file and the script that imports its text", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: ["styles.css"],
+      scripts: ["index.ts"],
+      body: `<h1>hello world</h1>`,
+    }),
+    "index.ts": `
+      import text from "./logo.svg" with { type: "text" };
+      console.log(typeof text);
+    `,
+    "styles.css": `h1 { color: red; }`,
+    "logo.svg": `<svg><!-- first --></svg>`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("string");
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write("logo.svg", `<svg><!-- second --></svg>`);
+      await dev.patch("index.ts", { find: "console.log(typeof text)", replace: "console.log(typeof text + ' saved')" });
+      await dev.write("styles.css", `h1 { color: red; background-image: url(./logo.svg); }`);
+    });
+    await c.expectMessage("string saved");
+    // The url has the file as an image, not as text.
+    await c
+      .style("h1")
+      .backgroundImage.expect.toBe(
+        `url("data:image/svg+xml;base64,${Buffer.from("<svg><!-- second --></svg>").toString("base64")}")`,
+      );
+  },
+});
+// The imports of the batch ask for two loaders, so the file takes the loader of its path, as on main: the modules
+// that import the text lose their binding.
+devTest("a stylesheet that one module imports and two import as text is saved in a batch with one of them", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `<h1>hello world</h1>`,
+    }),
+    "index.ts": `
+      import "./a.ts";
+      import "./b.ts";
+      import "./c.ts";
+    `,
+    "a.ts": `import text from "./styles.css" with { type: "text" }; globalThis.a = () => text; console.log("a 1");`,
+    "b.ts": `import text from "./styles.css" with { type: "text" }; globalThis.b = () => text; console.log("b 1");`,
+    "c.ts": `import text from "./styles.css" with { type: "text" }; globalThis.c = () => text; console.log("c 1");`,
+    "styles.css": `h1 { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a 1", "b 1", "c 1");
+    await c.expectReload(async () => {
+      await dev.write("a.ts", `import "./styles.css"; console.log("a 2");`);
+    });
+    await c.expectMessage("a 2", "b 1", "c 1");
+
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write("styles.css", `h1 { color: blue; }`);
+      await dev.patch("b.ts", { find: "b 1", replace: "b 2" });
+    });
+    await c.expectMessage("a 2", "b 2", "c 1");
+    await c.style("h1").color.expect.toBe("#00f");
+  },
+});
+// The batch has every module that imports the file, so its import records say what the file is.
+devTest("a stylesheet that was a text module is a stylesheet in the batch that drops the type and saves the file", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `<h1>hello world</h1>`,
+    }),
+    "index.ts": `
+      import text from "./styles.css" with { type: "text" };
+      console.log(typeof text);
+    `,
+    "styles.css": `h1 { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("string");
+    await c.style("h1").notFound();
+
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write("styles.css", `h1 { color: blue; }`);
+      await dev.write(
+        "index.ts",
+        `
+          import "./styles.css";
+          console.log("stylesheet");
+        `,
+      );
+    });
+    await c.expectMessage("stylesheet");
+    await c.style("h1").color.expect.toBe("#00f");
+  },
+});
 devTest("a text module that becomes a stylesheet in a hot update is a stylesheet of the page", {
   files: {
     "index.html": emptyHtmlFile({
@@ -597,6 +832,48 @@ devTest("a text module that becomes a stylesheet recovers from a failed CSS prin
       await dev.write("theme.txt", `h1 { color: blue; }`, { errors: null });
     });
     await c.expectMessage("stylesheet");
+    await c.style("h1").color.expect.toBe("#00f");
+  },
+});
+// The page stays open: the chunk that fails to print is what makes the file a stylesheet of the page.
+devTest("a text module that becomes a stylesheet with a failed CSS print reaches an open page", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `<h1>hello world</h1>`,
+    }),
+    "index.ts": `
+      import text from "./theme.txt";
+      console.log(typeof text);
+      import.meta.hot.accept();
+    `,
+    "theme.txt": `h1 { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("string");
+    await dev.write(
+      "index.ts",
+      `
+        import "./theme.txt" with { type: "css" };
+        console.log("stylesheet");
+        import.meta.hot.accept();
+      `,
+    );
+    await c.expectMessage("stylesheet");
+
+    // This save makes the stylesheet, and the stylesheet fails to print. The save bundles index.ts too.
+    await dev.write(
+      "theme.txt",
+      Array.from({ length: 30 }, (_, i) => `.x${i}:fullscreen {`).join("\n") +
+        "\ncolor: red;\n" +
+        Buffer.alloc(30, "}").toString() +
+        "\n",
+      { dedent: false, errors: null },
+    );
+    await c.expectErrorOverlay(["theme.txt: error: Failed to generate CSS for this file (PrintError)"]);
+    await c.expectMessage("stylesheet");
+    await dev.write("theme.txt", `h1 { color: blue; }`);
     await c.style("h1").color.expect.toBe("#00f");
   },
 });
@@ -721,6 +998,46 @@ devTest("an image that a stylesheet of a route references and browser code impor
       expect(url.slice(0, 16)).not.toBe("data:text/plain;");
       await dev.fetch(url).expectFile(image);
     }
+  },
+});
+// The server graphs have no stylesheet, so a file with the css extension does not wait there for what the imports
+// of a batch ask for. Two imports that ask for two loaders would give it the loader of its path.
+devTest("a css file that two routes import as text keeps its text module when a batch gives one import another type", {
+  framework: {
+    fileSystemRouterTypes: [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }],
+  },
+  files: {
+    "server.ts": `
+      export function render(request, meta) {
+        return new Response(meta.pageModule.default());
+      }
+    `,
+    "routes/index.ts": `
+      import text from "../styles.css" with { type: "text" };
+      export default () => "index first " + text;
+    `,
+    "routes/other.ts": `
+      import text from "../styles.css" with { type: "text" };
+      export default () => "other " + text;
+    `,
+    "styles.css": `h1 { color: red; }`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("index first h1 { color: red; }");
+    await dev.fetch("/other").equals("other h1 { color: red; }");
+    {
+      await using batch = await dev.batchChanges();
+      await dev.write("styles.css", `h1 { color: blue; }`);
+      await dev.write(
+        "routes/index.ts",
+        `
+          import text from "../styles.css" with { type: "file" };
+          export default () => "index second " + text;
+        `,
+      );
+    }
+    await dev.fetch("/").equals("index second h1 { color: blue; }");
+    await dev.fetch("/other").equals("other h1 { color: blue; }");
   },
 });
 devTest("syntax error crash", {

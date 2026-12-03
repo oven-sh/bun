@@ -218,6 +218,15 @@ devTest("a json file that one page links and a script of another page imports st
       });
       await c.expectMessage("name:" + name);
     }
+
+    // The same in a batch that saves the page and the script with the file.
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write("manifest.json", JSON.stringify({ name: "sixth" }));
+      await dev.patch("linked.html", { find: "<body>", replace: "<body><p>saved</p>" });
+      await dev.patch("imported.ts", { find: `"name:"`, replace: `"saved name:"` });
+    });
+    await c.expectMessage("saved name:sixth");
   },
 });
 const pageWithHead = (head: string) => `
@@ -253,12 +262,35 @@ devTest("a link to a file that a script imports as text does not serve an older 
     await dev.write("logo.svg", `<svg><!-- second --></svg>`);
 
     // The link asks for a copy of the file. The dev server keeps one module for the file, which is its text, and
-    // the copy of the first bundle is still there. The page has no link, or a link to the file as it is now.
+    // the copy of the first bundle is still there. The page leaves the link out.
     await dev.write("index.html", pageWithHead(`<link rel="icon" href="./logo.svg">`));
-    expect(["no link", `<svg><!-- second --></svg>`]).toContain(await icon());
+    expect(await icon()).toBe("no link");
     // The two imports ask for two loaders, so a save of the file takes the loader of its extension.
     await dev.write("logo.svg", `<svg><!-- third --></svg>`);
     expect(await icon()).toBe(`<svg><!-- third --></svg>`);
+  },
+});
+devTest("a page gets a link to a file in the batch that saves the file and the script that imports its text", {
+  files: {
+    "index.html": pageWithHead(""),
+    "index.ts": `
+      import text from "./logo.svg" with { type: "text" };
+      console.log(text);
+    `,
+    "logo.svg": `<svg><!-- first --></svg>`,
+  },
+  async test(dev) {
+    await dev.fetch("/").expect.toInclude("<script");
+    {
+      await using batch = await dev.batchChanges();
+      await dev.write("logo.svg", `<svg><!-- second --></svg>`);
+      await dev.patch("index.ts", { find: "console.log(text)", replace: "console.log(text, 1)" });
+      await dev.write("index.html", pageWithHead(`<link rel="icon" href="./logo.svg">`));
+    }
+    // The link and the script ask for two loaders, so the file takes the loader of its path: a copy of the file.
+    const html = await (await dev.fetch("/")).text();
+    const href = html.match(/<link rel="icon" href="([^"]*)">/)?.[1];
+    expect(href && (await (await dev.fetch(href)).text())).toBe(`<svg><!-- second --></svg>`);
   },
 });
 devTest("import then create", {

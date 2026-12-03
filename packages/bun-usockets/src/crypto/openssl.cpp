@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 // clang-format off
-#if (defined(LIBUS_USE_OPENSSL) || defined(LIBUS_USE_WOLFSSL))
 
 #include "internal/internal.h"
 #include "internal/fault_inject.h"
@@ -29,20 +28,12 @@
 #include <pthread.h>
 #endif
 
-#ifdef LIBUS_USE_OPENSSL
 #include <openssl/bio.h>
 #include <openssl/dh.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/pkcs12.h>
 #include <openssl/pool.h>
-#elif LIBUS_USE_WOLFSSL
-#include <wolfssl/openssl/bio.h>
-#include <wolfssl/openssl/dh.h>
-#include <wolfssl/openssl/err.h>
-#include <wolfssl/openssl/ssl.h>
-#include <wolfssl/options.h>
-#endif
 
 #include "./root_certs_header.h"
 #include "./default_ciphers.h"
@@ -1014,14 +1005,14 @@ static us_ssl_credential_ptr us_ssl_ctx_copy_legacy_identity(SSL_CTX *ctx) {
 }
 
 /* One identity per key type, as in OpenSSL: the last certificate of a type wins, with whichever key fits it. */
-static int us_ssl_ctx_use_identities(SSL_CTX *ctx, const char *const *cert, unsigned int cert_count,
-                                     const char *const *key, unsigned int key_count) {
+static int us_ssl_ctx_use_identities(SSL_CTX *ctx, const char *const *cert, size_t cert_count,
+                                     const char *const *key, size_t key_count) {
   /* In OpenSSL's order of preference: BoringSSL serves the first usable credential. */
   enum { TYPE_ECDSA, TYPE_EDDSA, TYPE_RSA, KEY_TYPES };
   const char *leaf[KEY_TYPES] = {NULL};
   us_ssl_credential_ptr identity[KEY_TYPES];
   int ok = 1;
-  for (unsigned int i = 0; i < cert_count; i++) {
+  for (size_t i = 0; i < cert_count; i++) {
     if (us_ssl_ctx_use_certificate_chain(ctx, cert[i]) != 1) return 0;
     int id = EVP_PKEY_id(X509_get0_pubkey(SSL_CTX_get0_certificate(ctx)));
     leaf[id == EVP_PKEY_EC ? TYPE_ECDSA : id == EVP_PKEY_ED25519 ? TYPE_EDDSA : TYPE_RSA] = cert[i];
@@ -1031,7 +1022,7 @@ static int us_ssl_ctx_use_identities(SSL_CTX *ctx, const char *const *cert, unsi
     if (leaf[type] == NULL) continue;
     ok = us_ssl_ctx_use_certificate_chain(ctx, leaf[type]) == 1;
     int has_key = 0, mismatched = 0;
-    for (unsigned int i = 0; ok && i < key_count; i++) {
+    for (size_t i = 0; ok && i < key_count; i++) {
       if (us_ssl_ctx_use_privatekey_content(ctx, key[i], SSL_FILETYPE_PEM) == 1) {
         has_key = 1;
         continue;
@@ -1328,7 +1319,7 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
         return NULL;
       }
     } else if (options.cert && options.cert_count > 0) {
-      for (unsigned int i = 0; i < options.cert_count; i++) {
+      for (size_t i = 0; i < options.cert_count; i++) {
         if (us_ssl_ctx_use_certificate_chain(ssl_context.get(), options.cert[i]) != 1) {
           return NULL;
         }
@@ -1340,7 +1331,7 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
         return NULL;
       }
     } else if (options.key && options.key_count > 0) {
-      for (unsigned int i = 0; i < options.key_count; i++) {
+      for (size_t i = 0; i < options.key_count; i++) {
         if (us_ssl_ctx_use_privatekey_content(ssl_context.get(), options.key[i], SSL_FILETYPE_PEM) != 1) {
           return NULL;
         }
@@ -1373,7 +1364,7 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
      * any client certificate that chains to a public root. */
     X509_STORE *cert_store = SSL_CTX_get_cert_store(ssl_context.get());
     us_crypto_buffer_stack_ptr ca_certs{sk_CRYPTO_BUFFER_new_null()};
-    for (unsigned int i = 0; ca_certs != NULL && i < options.ca_count; i++) {
+    for (size_t i = 0; ca_certs != NULL && i < options.ca_count; i++) {
       if (us_collect_ca_pem(ssl_context.get(), options.ca[i], ca_certs.get()) < 0) ca_certs = NULL;
     }
     if (ca_certs == NULL || !us_install_ca_buffers(ssl_context.get(), cert_store, ca_certs.get())) {
@@ -1447,7 +1438,7 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
       *err = CREATE_BUN_SOCKET_ERROR_INVALID_CRL;
       return NULL;
     }
-    for (unsigned int i = 0; i < options.crl_count; i++) {
+    for (size_t i = 0; i < options.crl_count; i++) {
       us_bio_ptr crl_bio{BIO_new_mem_buf(options.crl[i], -1)};
       if (!crl_bio) {
         *err = CREATE_BUN_SOCKET_ERROR_INVALID_CRL;
@@ -2351,7 +2342,7 @@ struct us_socket_t *us_internal_ssl_on_end(struct us_socket_t *s) {
        * shutdown. With SENT_SHUTDOWN both directions are closed; fall
        * through so a deferred graceful close completes (mirrors the
        * ZERO_RETURN path; loop.c raw-closes this case first on the
-       * epoll/kqueue backend, the libuv one reaches here). */
+       * epoll/kqueue backend, the IOCP one reaches here). */
       return s;
     }
   }
@@ -2935,7 +2926,8 @@ int us_internal_ssl_fatal_write_error(struct us_socket_t *s) {
   }
   if (!s->ssl_fatal_error) return 0;
 #ifdef _WIN32
-  return -UV_EPROTO;
+  /* -UV_EPROTO: Winsock has no EPROTO. */
+  return 4046;
 #else
   return EPROTO;
 #endif
@@ -3399,7 +3391,7 @@ struct ssl_ctx_st *us_listen_socket_find_server_name_ctx(struct us_listen_socket
 
 void us_listen_socket_set_default_ssl_ctx(struct us_listen_socket_t *ls,
                                           SSL_CTX *ctx) {
-  if (ls->ssl_ctx == ctx) return;
+  if (!ls->ssl_ctx || ls->ssl_ctx == ctx) return;
   SSL_CTX_up_ref(ctx);
   /* Carry over the listener-level callbacks registered on the old default. */
   struct us_server_names_t *names = ls->server_names;
@@ -3409,9 +3401,7 @@ void us_listen_socket_set_default_ssl_ctx(struct us_listen_socket_t *ls,
   if (names && names->on_server_name) {
     SSL_CTX_set_select_certificate_cb(ctx, us_select_cert_cb);
   }
-  if (ls->ssl_ctx) {
-    us_internal_ssl_ctx_unref(ls->ssl_ctx);
-  }
+  us_internal_ssl_ctx_unref(ls->ssl_ctx);
   ls->ssl_ctx = ctx;
 }
 
@@ -3459,5 +3449,3 @@ void us_internal_listen_socket_ssl_free(struct us_listen_socket_t *ls) {
 }
 
 }
-
-#endif

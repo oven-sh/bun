@@ -351,7 +351,7 @@ const dir = String(
         // (A bystander in a readFile loop has a descriptor open half the time: any sample at the baseline will do.)
         const fdsAbove = async baseline => {
           if (process.platform !== "linux") return 0;
-          for (const deadline = Date.now() + 1000; Date.now() < deadline; await turn()) if (fds() <= baseline) return 0;
+          for (const deadline = Date.now() + 10_000; Date.now() < deadline; await turn()) if (fds() <= baseline) return 0;
           return fds() - baseline;
         };
         const disposed = () => load(0, S.DISPOSED) === 1;

@@ -1,24 +1,18 @@
-#[cfg(not(windows))]
 use core::cell::Cell;
 use core::ffi::{c_char, c_void};
 use std::rc::Rc;
 
-#[cfg(unix)]
 use crate::api::bun::process::SpawnResultExt as _;
-#[cfg(windows)]
-use crate::api::bun::process::WindowsOptions;
 use crate::api::bun::process::{self as bun_process, SpawnOptions, Status};
 use crate::api::bun::subprocess as JscSubprocess;
 use crate::shell::interpreter::{Interpreter, NodeId};
 use crate::shell::io_writer::{self, IOWriter};
 use crate::shell::{self as sh, Yield};
-use crate::webcore::{self, FileSink};
 use bun_alloc::Arena;
 use bun_collections::VecExt;
 use bun_core::{CStrList, CStrRef};
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult, ReadState};
 use bun_jsc::{self as jsc, EventLoopHandle};
-use bun_ptr::RefPtr;
 use bun_spawn::subprocess::PipeState;
 use bun_sys::{self, SystemError};
 use enumset::EnumSet;
@@ -97,8 +91,6 @@ pub(crate) struct ShellIO {
 // ───────────────────────────────────────────────────────────────────────────
 
 pub(crate) type Subprocess = ShellSubprocess;
-
-pub(crate) const DEFAULT_MAX_BUFFER_SIZE: u32 = 1024 * 1024 * 4;
 
 /// Backref from a heap-allocated [`ShellSubprocess`] to its owning `Cmd`.
 /// Spec stores `cmd_parent: *ShellCmd` directly. In the NodeId-arena port the
@@ -278,106 +270,56 @@ impl ShellSubprocess {
         self.close_io(StdioKind::Stderr);
     }
 
-    /// A stdout/stderr `PipeReader` finished: swap it out of its slot for its
-    /// buffered bytes.
+    /// A stdout/stderr `PipeReader` finished: take it out of its slot.
     pub(crate) fn on_close_io(&mut self, kind: StdioKind) {
         let out: &mut Readable = match kind {
             StdioKind::Stdout => &mut self.stdout,
             StdioKind::Stderr => &mut self.stderr,
             StdioKind::Stdin => unreachable!("stdin closes through on_stdin_state"),
         };
-        if let Readable::Pipe(pipe) = core::mem::replace(out, Readable::Ignore) {
-            let pp = Rc::as_ptr(&pipe).cast_mut();
-            // SAFETY: `pp` projects from the Rc allocation's NonNull;
-            // raw place read of the discriminant + raw-ptr write
-            // through `take_done_buffer` (see its doc).
-            let buf = unsafe {
-                if matches!(&(*pp).state, PipeReaderState::Done(_)) {
-                    Some(PipeReader::take_done_buffer(pp))
-                } else {
-                    None
-                }
-            };
-            *out = if buf.is_some() {
-                Readable::Buffer
-            } else {
-                Readable::Ignore
-            };
-            drop(pipe); // deref
-        }
+        *out = Readable::Ignore;
     }
 
     /// Tear down a subprocess whose stdin writer start() failed. Ends the child, marks pending pipe
     /// readers as errored so PipeReader.deinit's done-assert passes, drops the exit handler so
     /// a later onProcessExit doesn't touch the freed Subprocess, then deinits.
-    ///
-    /// Windows: leaks the subprocess, because dropping a `PipeReader` asserts that it has closed.
     fn abort_after_failed_start(this: *mut Self) {
-        #[cfg(windows)]
-        {
-            // SAFETY: `this` is the live allocation; it is deliberately leaked below,
-            // so release the Ctrl+C accounting by hand.
-            unsafe {
-                let _ = (*this).try_kill(SignalCode::SIGKILL as i32);
-                (*this).ctrl_c_child = None;
-            }
-            return;
-        }
-        #[cfg(not(windows))]
-        {
-            // SAFETY: `this` was created via `heap::alloc` in `spawn` and is
-            // uniquely owned here; reclaim and tear down.
-            let mut subproc = unsafe { bun_core::heap::take(this) };
-            for r in [&mut subproc.stdout, &mut subproc.stderr] {
-                if let Readable::Pipe(pipe) = r {
-                    // `start()` failed before any reader callback registered,
-                    // so the `Rc` is expected to be uniquely held. Write
-                    // unconditionally rather than via
-                    // `Rc::get_mut`, which would silently skip the state
-                    // transition if a future change bumped the strong count.
-                    debug_assert_eq!(Rc::strong_count(pipe), 1);
-                    let p = rc_as_mut_ptr(pipe);
-                    // SAFETY: see `rc_as_mut_ptr` — single-threaded shell; no
-                    // other borrow live. Accesses scoped to this statement.
-                    unsafe {
-                        if matches!((*p).state, PipeReaderState::Pending) {
-                            (*p).state = PipeReaderState::Err(None);
-                        }
-                    }
+        // SAFETY: `this` was created via `heap::alloc` in `spawn` and is
+        // uniquely owned here; reclaim and tear down.
+        let subproc = unsafe { bun_core::heap::take(this) };
+        for r in [&subproc.stdout, &subproc.stderr] {
+            if let Readable::Pipe(pipe) = r {
+                // `start()` failed before any reader callback registered.
+                debug_assert_eq!(Rc::strong_count(pipe), 1);
+                if pipe.state.get() == PipeReaderState::Pending {
+                    pipe.state.set(PipeReaderState::Err);
                 }
             }
-            // Nothing reports its exit from here on, so nothing would reap it either.
-            let _ = subproc
-                .proc()
-                .kill_and_reap(&mut bun_core::ffi::zeroed::<bun_spawn::Rusage>());
-            subproc.proc().set_exit_handler_default();
-            // Dropping `subproc` runs `ShellSubprocess::drop` → `finalize_sync`.
         }
+        // Nothing reports its exit from here on, so nothing would reap it either.
+        let _ = subproc
+            .proc()
+            .kill_and_reap(&mut bun_core::ffi::zeroed::<bun_spawn::Rusage>());
+        subproc.proc().set_exit_handler_default();
+        // Dropping `subproc` runs `ShellSubprocess::drop` → `finalize_sync`.
     }
 
     /// Stop stdio still active because the `Cmd` is deinited mid-flight (VM
     /// shutdown); a no-op after a normal close. Readers stop without firing
     /// `on_reader_done`, queued capture chunks are cancelled (the `IOWriter`
-    /// queue holds a raw pointer into the freed `PipeReader`). POSIX-only, same tradeoff as
-    /// [`Self::abort_after_failed_start`].
-    #[cfg(not(windows))]
+    /// queue holds a raw pointer into the freed `PipeReader`).
     pub(crate) fn deinit_in_flight_io(&mut self) {
         for slot in [&self.stdout, &self.stderr] {
-            let pipe: *mut PipeReader = match slot {
-                Readable::Pipe(pipe) => rc_as_mut_ptr(pipe),
-                _ => continue,
-            };
+            let Readable::Pipe(pipe) = slot else { continue };
+            if pipe.state.get() == PipeReaderState::Pending {
+                // Closes without `on_reader_done`; `Err` satisfies the drop's done-assert.
+                pipe.reader.deinit();
+                pipe.state.set(PipeReaderState::Err);
+            }
             // SAFETY: see `rc_as_mut_ptr` — single-threaded shell, no other
-            // borrow of the `PipeReader` is live; neither `reader.deinit()`
-            // nor `cancel_chunks` fires a callback.
+            // borrow of the `PipeReader` is live; `cancel_chunks` fires no callback.
             unsafe {
-                if matches!((*pipe).state, PipeReaderState::Pending) {
-                    // Deregisters the poll and closes the fd without
-                    // `on_reader_done`; `Err` satisfies the drop's done-assert.
-                    (*pipe).reader.deinit();
-                    (*pipe).state = PipeReaderState::Err(None);
-                }
-                let captured: *mut CapturedWriter = &raw mut (*pipe).captured_writer;
+                let captured: *mut CapturedWriter = &raw mut (*rc_as_mut_ptr(pipe)).captured_writer;
                 if let Some(writer) = (*captured).writer.take() {
                     writer.cancel_chunks(io_writer::ChildPtr::subproc_capture(
                         captured.cast::<c_void>(),
@@ -395,7 +337,6 @@ impl ShellSubprocess {
     ///
     /// VM-shutdown finalizer only (on a live heap this would leak the pin and
     /// GC root).
-    #[cfg(not(windows))]
     pub(crate) fn defuse_array_buffer_unpins(&mut self) {
         for slot in [&self.stdout, &self.stderr] {
             let pipe: *mut PipeReader = match slot {
@@ -478,11 +419,7 @@ impl ShellSubprocess {
             #[cfg(unix)]
             no_sigpipe,
             #[cfg(windows)]
-            windows: WindowsOptions {
-                hide_window: true,
-                loop_: event_loop,
-                ..Default::default()
-            },
+            inherits_all_handles: matches!(event_loop, EventLoopHandle::Mini(_)),
             ..Default::default()
         };
 
@@ -516,7 +453,7 @@ impl ShellSubprocess {
         // Two-phase init: allocate the Subprocess slot first so the stable
         // `*mut Subprocess` is available to `Writable::init` / `Readable::init`
         // (as the owner of the StaticPipeWriter, and a backref of the PipeReader). Freed via
-        // `heap::take` in `abort_after_failed_start` (POSIX) / Cmd teardown.
+        // `heap::take` in `abort_after_failed_start` / Cmd teardown.
         let subprocess: *mut Subprocess =
             bun_core::heap::into_raw(Box::<Subprocess>::new_uninit()).cast();
         // SAFETY: `out_subproc` points at the `SubprocExec.child` slot inside
@@ -528,15 +465,7 @@ impl ShellSubprocess {
         unsafe { *out_subproc = subprocess };
 
         // SAFETY: written to `subprocess` below.
-        let stdin = unsafe {
-            Writable::init(
-                stdio0,
-                #[cfg(windows)]
-                event_loop,
-                subprocess,
-                spawn_stdin,
-            )
-        };
+        let stdin = unsafe { Writable::init(stdio0, subprocess, spawn_stdin) };
         let stdout = Readable::init(
             OutKind::Stdout,
             &spawn_args.stdio[1],
@@ -546,8 +475,6 @@ impl ShellSubprocess {
             subprocess,
             spawn_stdout,
             interp,
-            DEFAULT_MAX_BUFFER_SIZE,
-            true,
         );
         let stderr = Readable::init(
             OutKind::Stderr,
@@ -558,8 +485,6 @@ impl ShellSubprocess {
             subprocess,
             spawn_stderr,
             interp,
-            DEFAULT_MAX_BUFFER_SIZE,
-            true,
         );
 
         // SAFETY: `subprocess` points to uninitialised memory of the right
@@ -591,37 +516,6 @@ impl ShellSubprocess {
             if let Some(context) = jsc::virtual_machine::VirtualMachine::get().graph_context(id) {
                 // SAFETY: `subprocess` is the live heap allocation; its handle is disarmed on drop.
                 unsafe { jsc::AbortHandle::arm_owner(subprocess, context) };
-            }
-        }
-
-        // Wire the FileSink's close-signal back to the enclosing `Writable` so
-        // `Writable::on_close` (drops the `RefPtr<FileSink>`) runs when the sink
-        // finishes. `stdin` lives inside the Box-allocated `Subprocess` at a
-        // stable address, so the self-referential raw pointer is sound for the
-        // life of the subprocess. Only reachable on Windows (POSIX
-        // `Writable::init` never returns `Pipe` for shell stdio).
-        {
-            // Derive `stdin_ptr` from the raw heap pointer (`subprocess`), not
-            // the local `subproc: &mut` reborrow — the pointer is stored
-            // long-term in `FileSink::source` and dereferenced from
-            // `Writable::on_close` after this frame returns. Under Stacked
-            // Borrows a child of `subproc`'s tag would be invalidated when
-            // that borrow ends; rooting in the allocation's provenance keeps
-            // it valid for the box's lifetime.
-            // SAFETY: `subprocess` is the live, fully-initialised heap alloc.
-            let stdin_ptr: *mut Writable = unsafe { &raw mut (*subprocess).stdin };
-            // SAFETY: reborrow as a child of `stdin_ptr` so it does not
-            // invalidate the sibling we store in `source`.
-            if let Writable::Pipe(pipe) = unsafe { &mut *stdin_ptr } {
-                // SAFETY: shell is single-threaded; the FileSink allocation is
-                // disjoint from `*stdin_ptr`. `stdin_ptr` outlives the sink —
-                // the Subprocess owns both and `Writable::on_close` is the only
-                // path that drops it.
-                pipe.source
-                    .set(webcore::streams::SourceHandle::ShellWritable(
-                        // SAFETY: `stdin_ptr` is the live `&raw mut` writable (write provenance).
-                        unsafe { bun_ptr::BackRef::from_raw_mut(stdin_ptr) },
-                    ));
             }
         }
 
@@ -713,8 +607,7 @@ impl ShellSubprocess {
 // Writable
 // ───────────────────────────────────────────────────────────────────────────
 
-pub enum Writable {
-    Pipe(RefPtr<FileSink>),
+pub(crate) enum Writable {
     Fd,
     Buffer(StaticPipeWriter),
     Inherit,
@@ -722,89 +615,36 @@ pub enum Writable {
 }
 
 impl Writable {
-    // When the stream has closed we need to be notified to prevent a use-after-free
-    // We can test for this use-after-free by enabling hot module reloading on a file and then saving it twice
-    pub fn on_close(&mut self, _: Option<bun_sys::Error>) {
-        *self = Writable::Ignore;
-    }
-}
-
-impl Writable {
     /// # Safety
     /// The result becomes the `stdin` of `subprocess`.
-    unsafe fn init(
-        stdio: Stdio,
-        #[cfg(windows)] event_loop: EventLoopHandle,
-        subprocess: *mut Subprocess,
-        result: StdioResult,
-    ) -> Writable {
+    unsafe fn init(stdio: Stdio, subprocess: *mut Subprocess, result: StdioResult) -> Writable {
         let owner = Owner::new(PollTag::ShellStdinWriter, subprocess.cast());
         // SAFETY: fn contract.
         let create_writer = |result, blob| unsafe { StaticPipeWriter::create(owner, result, blob) };
-        #[cfg(windows)]
-        {
-            match stdio {
-                Stdio::Pipe | Stdio::ReadableStream(_) => {
-                    if let StdioResult::Buffer(buf) = result {
-                        let pipe = FileSink::create_with_pipe(event_loop, buf);
-
-                        // TODO: uncoment this when is ready, commented because was not compiling
-                        // subprocess.weak_file_sink_stdin_ptr = pipe;
-                        // subprocess.flags.has_stdin_destructor_called = false;
-
-                        return Writable::Pipe(pipe);
-                    }
-                    return Writable::Inherit;
-                }
-
-                Stdio::Blob(blob) => {
-                    return Writable::Buffer(create_writer(result, blob));
-                }
-                Stdio::Fd(_) | Stdio::Dup2(_) => {
-                    return Writable::Fd;
-                }
-                Stdio::Inherit => {
-                    return Writable::Inherit;
-                }
-                Stdio::Path(_) | Stdio::Ignore => {
-                    return Writable::Ignore;
-                }
-                Stdio::Ipc | Stdio::Capture => {
-                    return Writable::Ignore;
-                }
-                Stdio::SocketFd => {
-                    // The shell never uses this; rejected at i < 3 anyway.
-                    panic!("Unimplemented stdin socket-fd");
-                }
+        match stdio {
+            Stdio::Dup2(_) => {
+                // The shell never uses this
+                panic!("Unimplemented stdin dup2");
             }
-        }
-        #[cfg(not(windows))]
-        {
-            match stdio {
-                Stdio::Dup2(_) => {
-                    // The shell never uses this
-                    panic!("Unimplemented stdin dup2");
-                }
-                Stdio::Pipe => {
-                    // The shell never uses this
-                    panic!("Unimplemented stdin pipe");
-                }
+            Stdio::Pipe => {
+                // The shell never uses this
+                panic!("Unimplemented stdin pipe");
+            }
 
-                Stdio::Blob(blob) => Writable::Buffer(create_writer(result, blob)),
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                Stdio::Memfd(_) => unreachable!("the shell makes no memfd"),
-                Stdio::Fd(_) => Writable::Fd,
-                Stdio::Inherit => Writable::Inherit,
-                Stdio::Path(_) | Stdio::Ignore => Writable::Ignore,
-                Stdio::Ipc | Stdio::Capture => Writable::Ignore,
-                Stdio::ReadableStream(_) => {
-                    // The shell never uses this
-                    panic!("Unimplemented stdin readable_stream");
-                }
-                Stdio::SocketFd => {
-                    // The shell never uses this; rejected at i < 3 anyway.
-                    panic!("Unimplemented stdin socket-fd");
-                }
+            Stdio::Blob(blob) => Writable::Buffer(create_writer(result, blob)),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Stdio::Memfd(_) => unreachable!("the shell makes no memfd"),
+            Stdio::Fd(_) => Writable::Fd,
+            Stdio::Inherit => Writable::Inherit,
+            Stdio::Path(_) | Stdio::Ignore => Writable::Ignore,
+            Stdio::Ipc | Stdio::Capture => Writable::Ignore,
+            Stdio::ReadableStream(_) => {
+                // The shell never uses this
+                panic!("Unimplemented stdin readable_stream");
+            }
+            Stdio::SocketFd => {
+                // The shell never uses this; rejected at i < 3 anyway.
+                panic!("Unimplemented stdin socket-fd");
             }
         }
     }
@@ -812,9 +652,9 @@ impl Writable {
     // Note: there is intentionally no `Writable::toJS` here — the shell never
     // exposes its stdin Writable to JS.
 
-    pub fn finalize(&mut self) {
+    pub(crate) fn finalize(&mut self) {
         match self {
-            Writable::Pipe(_) | Writable::Buffer(_) => *self = Writable::Ignore,
+            Writable::Buffer(_) => *self = Writable::Ignore,
             Writable::Ignore => {}
             Writable::Fd | Writable::Inherit => {}
         }
@@ -831,7 +671,6 @@ pub(crate) enum Readable {
     Inherit,
     Ignore,
     Closed,
-    Buffer,
 }
 
 impl Readable {
@@ -877,82 +716,43 @@ impl Readable {
         process: *mut ShellSubprocess,
         result: StdioResult,
         interp: bun_ptr::ParentRef<Interpreter>,
-        _max_size: u32,
-        _is_sync: bool,
     ) -> Readable {
         debug_assert!(redirect_buf.is_none() || matches!(stdio, Stdio::Pipe | Stdio::Capture));
         let buffered_output = match redirect_buf {
             Some(buf) => BufferedOutput::ArrayBuffer { buf, i: 0 },
             None => BufferedOutput::default(),
         };
-        #[cfg(windows)]
-        {
-            return match stdio {
-                Stdio::Inherit => Readable::Inherit,
-                Stdio::Ipc | Stdio::Dup2(_) | Stdio::Ignore => Readable::Ignore,
-                Stdio::Path(_) => Readable::Ignore,
-                Stdio::Fd(_) => Readable::Fd,
-                // blobs are immutable, so we should only ever get the case
-                // where the user passed in a Blob with an fd
-                Stdio::Blob(_) => Readable::Ignore,
-                Stdio::Pipe => Readable::Pipe(PipeReader::create(
-                    event_loop,
-                    process,
-                    result,
-                    None,
-                    buffered_output,
-                    out_type,
-                    interp,
-                )),
-                Stdio::Capture => Readable::Pipe(PipeReader::create(
-                    event_loop,
-                    process,
-                    result,
-                    shellio,
-                    buffered_output,
-                    out_type,
-                    interp,
-                )),
-                Stdio::ReadableStream(_) => Readable::Ignore, // Shell doesn't use readable_stream
-                // The shell never uses this; rejected at i < 3 anyway.
-                Stdio::SocketFd => Readable::Ignore,
-            };
-        }
-
-        #[cfg(not(windows))]
-        {
-            match stdio {
-                Stdio::Inherit => Readable::Inherit,
-                Stdio::Ipc | Stdio::Dup2(_) | Stdio::Ignore => Readable::Ignore,
-                Stdio::Path(_) => Readable::Ignore,
-                Stdio::Fd(_) => Readable::Fd,
-                // blobs are immutable, so we should only ever get the case
-                // where the user passed in a Blob with an fd
-                Stdio::Blob(_) => Readable::Ignore,
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                Stdio::Memfd(_) => unreachable!("the shell makes no memfd"),
-                Stdio::Pipe => Readable::Pipe(PipeReader::create(
-                    event_loop,
-                    process,
-                    result,
-                    None,
-                    buffered_output,
-                    out_type,
-                    interp,
-                )),
-                Stdio::Capture => Readable::Pipe(PipeReader::create(
-                    event_loop,
-                    process,
-                    result,
-                    shellio,
-                    buffered_output,
-                    out_type,
-                    interp,
-                )),
-                Stdio::ReadableStream(_) => Readable::Ignore, // Shell doesn't use readable_stream
-                // The shell never uses this; rejected at i < 3 anyway.
-                Stdio::SocketFd => Readable::Ignore,
-            }
+        match stdio {
+            Stdio::Inherit => Readable::Inherit,
+            Stdio::Ipc | Stdio::Dup2(_) | Stdio::Ignore => Readable::Ignore,
+            Stdio::Path(_) => Readable::Ignore,
+            Stdio::Fd(_) => Readable::Fd,
+            // blobs are immutable, so we should only ever get the case
+            // where the user passed in a Blob with an fd
+            Stdio::Blob(_) => Readable::Ignore,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Stdio::Memfd(_) => unreachable!("the shell makes no memfd"),
+            Stdio::Pipe => Readable::Pipe(PipeReader::create(
+                event_loop,
+                process,
+                result,
+                None,
+                buffered_output,
+                out_type,
+                interp,
+            )),
+            Stdio::Capture => Readable::Pipe(PipeReader::create(
+                event_loop,
+                process,
+                result,
+                shellio,
+                buffered_output,
+                out_type,
+                interp,
+            )),
+            Stdio::ReadableStream(_) => Readable::Ignore, // Shell doesn't use readable_stream
+            // The shell never uses this; rejected at i < 3 anyway.
+            Stdio::SocketFd => Readable::Ignore,
         }
     }
 
@@ -1088,18 +888,21 @@ impl<'a> SpawnArgs<'a> {
 // PipeReader
 // ───────────────────────────────────────────────────────────────────────────
 
-pub enum PipeReaderState {
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+enum PipeReaderState {
     Pending,
-    Done(Box<[u8]>),
-    Err(Option<Box<SystemError>>),
+    Done,
+    Err,
 }
 
 pub(crate) struct PipeReader {
     pub(crate) reader: BufferedReader,
-    pub(crate) process: Option<*mut ShellSubprocess>,
+    process: Cell<Option<*mut ShellSubprocess>>,
     pub(crate) event_loop: EventLoopHandle,
-    pub(crate) state: PipeReaderState,
-    #[cfg(not(windows))]
+    state: Cell<PipeReaderState>,
+    /// The read error, until `take_captured_error` takes it.
+    err: Cell<Option<Box<SystemError>>>,
     stdio_result: Cell<StdioResult>,
     pub(crate) out_type: OutKind,
     pub(crate) captured_writer: CapturedWriter,
@@ -1108,8 +911,7 @@ pub(crate) struct PipeReader {
     /// `IOWriter::interp` / `IOReader::interp` for the same pattern. Wired
     /// from `CmdHandle::interp` at `PipeReader::create` time.
     pub(crate) interp: bun_ptr::ParentRef<Interpreter>,
-    // ref_count: handled by Rc<PipeReader>; mutation through shared handles
-    // goes via the `rc_as_mut_ptr` interior-mutability helper below.
+    // `captured_writer` and `buffered_output` are written through `rc_as_mut_ptr`.
 }
 
 pub(crate) enum BufferedOutput {
@@ -1227,7 +1029,7 @@ impl CapturedWriter {
             parent.buffered_output.len()
         );
         let all_written = written >= parent.buffered_output.len()
-            && !matches!(parent.state, PipeReaderState::Pending);
+            && parent.state.get() != PipeReaderState::Pending;
         self.written = written;
         if let Some(e) = err {
             log!(
@@ -1263,14 +1065,14 @@ impl PipeReader {
             std::ptr::from_ref(cw) as usize,
             out_kind_str(self.out_type),
             cw.err.is_some(),
-            <&'static str>::from(&self.state),
+            <&'static str>::from(self.state.get()),
             cw.written,
             self.buffered_output.len()
         );
         if cw.dead || cw.err.is_some() {
             return true;
         }
-        if matches!(self.state, PipeReaderState::Pending) {
+        if self.state.get() == PipeReaderState::Pending {
             return false;
         }
         cw.written + just_written >= self.buffered_output.len()
@@ -1286,10 +1088,8 @@ impl PipeReader {
         );
         // Clear the backref so any
         // late `on_reader_done`/`on_reader_error` after the Subprocess is freed
-        // can't follow it. Rc only yields `&Self`; write through the
-        // allocation pointer (single-threaded shell, no live `&`/`&mut` here).
-        // SAFETY: see `rc_as_mut_ptr` rationale; field is a plain `Option<*mut _>`.
-        unsafe { (*rc_as_mut_ptr(&self)).process = None };
+        // can't follow it.
+        self.process.set(None);
         // Dropping `self` releases the strong ref.
     }
 
@@ -1298,10 +1098,10 @@ impl PipeReader {
             "PipeReader(0x{:x}, {}) isDone() state={} captured_writer_done={}",
             std::ptr::from_ref(self) as usize,
             out_kind_str(self.out_type),
-            <&'static str>::from(&self.state),
+            <&'static str>::from(self.state.get()),
             self.captured_writer_done(0)
         );
-        if matches!(self.state, PipeReaderState::Pending) {
+        if self.state.get() == PipeReaderState::Pending {
             return false;
         }
         self.captured_writer_done(0)
@@ -1337,13 +1137,13 @@ impl PipeReader {
         }
 
         let rc = Rc::new(PipeReader {
-            process: Some(process),
+            process: Cell::new(Some(process)),
             reader: BufferedReader::init(),
             event_loop,
-            #[cfg(not(windows))]
             stdio_result: Cell::new(result),
             out_type,
-            state: PipeReaderState::Pending,
+            state: Cell::new(PipeReaderState::Pending),
+            err: Cell::new(None),
             captured_writer,
             buffered_output,
             interp,
@@ -1357,32 +1157,14 @@ impl PipeReader {
         let owner = Owner::new(PollTag::ShellPipeReader, this_ptr.cast());
         // SAFETY: `owner` points to the heap allocation that holds this reader.
         unsafe { rc.reader.set_owner(owner) };
-        // `start()` goes through `start_with_current_pipe`.
-        #[cfg(windows)]
-        rc.reader.set_source(match result {
-            StdioResult::Buffer(buf) => bun_io::Source::Pipe(buf),
-            StdioResult::BufferFd(fd) => {
-                let file = bun_sys::File::from_fd(fd).into();
-                bun_io::Source::File(bun_io::Source::open_file(event_loop.loop_(), file))
-            }
-            StdioResult::UnownedFd(_) | StdioResult::Unavailable => panic!("Shouldn't happen."),
-        });
-
         rc
     }
 
     fn start(self: &Rc<Self>, eager: bool) {
-        #[cfg(windows)]
+        let pipe = self.stdio_result.take().unwrap();
         let started = self
             .reader
-            .start_with_current_pipe()
-            .map(|()| ReadResult::Pending);
-        #[cfg(not(windows))]
-        let started = self.reader.start(
-            self.event_loop.as_event_loop_ctx(),
-            self.stdio_result.take().unwrap().into(),
-            true,
-        );
+            .start_exclusive_pipe(self.event_loop.as_event_loop_ctx(), pipe);
         match started {
             Ok(ReadResult::Pending) => {}
             Ok(result) => return self.on_read_result(result),
@@ -1393,9 +1175,8 @@ impl PipeReader {
             }
         }
         // TODO: are these flags correct
-        #[cfg(unix)]
         self.reader
-            .update_flags(|f| f.insert(bun_io::PosixFlags::SOCKET));
+            .update_flags(|f| f.insert(bun_io::ReaderFlags::SOCKET));
         if eager {
             self.read(None);
         }
@@ -1403,6 +1184,11 @@ impl PipeReader {
 
     /// The `Cmd` may drop every other `Rc`.
     pub(crate) fn read(self: &Rc<Self>, event: Option<IoEvent>) {
+        // See `IOReader::on_io`.
+        #[cfg(windows)]
+        if let Some(IoEvent::Read(bun_io::pipe_reader::ReadEvent::VmTeardown)) = event {
+            return self.reader.deinit();
+        }
         let event_loop = self.event_loop.as_event_loop_ctx();
         let result = self.reader.read_chunks(event_loop, event, |chunk, state| {
             self.on_read_chunk(&chunk, state)
@@ -1447,11 +1233,6 @@ impl PipeReader {
     /// drained before `on_close_io` drops the `Readable::Pipe` Rc.
     fn finish_after_state_set(guard: &Rc<Self>) {
         let me = rc_as_mut_ptr(guard);
-        // Snapshot `interp` *before* the Cmd call: `try_signal_done_to_cmd`
-        // → `Cmd::buffered_output_close` → `close_io` may overwrite the
-        // `Readable::Pipe` slot, and the trampoline must not re-read `*me`.
-        // SAFETY: see `rc_as_mut_ptr`; raw read, no borrow held.
-        let interp = unsafe { (*me).interp };
         // SAFETY: see `rc_as_mut_ptr` + `try_signal_done_to_cmd` contract —
         // raw `*mut`, no `&mut PipeReader` protector across the Cmd re-entry.
         let y = unsafe { Self::try_signal_done_to_cmd(me) };
@@ -1460,14 +1241,12 @@ impl PipeReader {
         // rather than with `guard`: `y` can settle the shell promise, and its
         // microtask checkpoint must not see a `> ${arraybuffer}` target that
         // is still pinned.
-        // SAFETY: see `rc_as_mut_ptr`; raw accesses, no borrow held.
-        unsafe {
-            if (*me).process.is_none() {
-                (*me).buffered_output = BufferedOutput::default();
-            }
+        if guard.process.get().is_none() {
+            // SAFETY: see `rc_as_mut_ptr`; raw access, no borrow held.
+            unsafe { (*me).buffered_output = BufferedOutput::default() };
         }
-        Self::run_yield_with(interp, y);
-        if let Some(process) = guard.process {
+        Self::run_yield_with(guard.interp, y);
+        if let Some(process) = guard.process.get() {
             // SAFETY: `process` is the heap-allocated `ShellSubprocess` (stable
             // address), freed only by `Cmd::deinit` after every PipeReader has
             // signalled done (this call). Shared borrow scoped to `kind`.
@@ -1480,18 +1259,14 @@ impl PipeReader {
     }
 
     fn on_reader_done(self: &Rc<Self>) {
-        let me = rc_as_mut_ptr(self);
         log!(
             "onReaderDone(0x{:x}, {})",
-            me as usize,
+            Rc::as_ptr(self) as usize,
             out_kind_str(self.out_type)
         );
-        // SAFETY: see `rc_as_mut_ptr`; each access is scoped, and none
-        // survive into `finish_after_state_set`'s re-entry below.
-        unsafe {
-            let owned = (*me).to_owned_slice();
-            (*me).state = PipeReaderState::Done(owned);
-        }
+        drop(self.reader.take_buffer());
+        self.err.set(None);
+        self.state.set(PipeReaderState::Done);
         if self.is_done() {
             Self::finish_after_state_set(self);
         }
@@ -1514,7 +1289,7 @@ impl PipeReader {
             // SAFETY: caller contract — short-lived shared borrow for the
             // read-only `is_done()` / log; no Cmd re-entry yet.
             let me = unsafe { &*this };
-            (me.is_done(), me.out_type, me.process)
+            (me.is_done(), me.out_type, me.process.get())
         };
         if !done {
             return Yield::Suspended;
@@ -1547,28 +1322,13 @@ impl PipeReader {
     }
 
     fn take_captured_error(&mut self) -> Option<SystemError> {
-        if let Some(e) = self.captured_writer.err.take() {
-            match core::mem::replace(&mut self.state, PipeReaderState::Pending) {
-                PipeReaderState::Done(buf) => {
-                    drop(buf);
-                    self.state = PipeReaderState::Err(Some(Box::new(e)));
-                }
-                old @ PipeReaderState::Err(_) => {
-                    self.state = old;
-                }
-                PipeReaderState::Pending => {
-                    self.state = PipeReaderState::Err(Some(Box::new(e)));
-                }
-            }
+        // The write error counts only if the state is not `Err` yet.
+        if let Some(e) = self.captured_writer.err.take()
+            && self.state.replace(PipeReaderState::Err) != PipeReaderState::Err
+        {
+            return Some(e);
         }
-        // `bun_sys::SystemError` isn't ref-counted nor `Clone`.
-        // Move it out (the only reader of
-        // `state.Err` after this point is `Drop`, which tolerates `None`).
-        if let PipeReaderState::Err(slot) = &mut self.state {
-            slot.take().map(|b| *b)
-        } else {
-            None
-        }
+        self.err.take().map(|b| *b)
     }
 
     pub(crate) fn kind(&self, process: &ShellSubprocess) -> StdioKind {
@@ -1591,56 +1351,17 @@ impl PipeReader {
         self.buffered_output.slice()
     }
 
-    pub(crate) fn to_owned_slice(&mut self) -> Box<[u8]> {
-        if let PipeReaderState::Done(buf) = &mut self.state {
-            return core::mem::take(buf);
-        }
-        // we do not use .toOwnedSlice() because we don't want to reallocate memory.
-        let out = self.reader.take_buffer();
-
-        if out.capacity() > 0 && out.is_empty() {
-            drop(out);
-            return Box::default();
-        }
-        out.into_boxed_slice()
-        // PERF: into_boxed_slice may realloc to shrink. Profile if hot.
-    }
-
     fn on_reader_error(self: &Rc<Self>, err: &bun_sys::Error) {
-        let me = rc_as_mut_ptr(self);
-        log!("PipeReader(0x{:x}) onReaderError {:?}", me as usize, err);
-        // SAFETY: see `rc_as_mut_ptr`; scoped to the `state`
-        // write, ending before `finish_after_state_set` re-enters.
-        unsafe { (*me).state = PipeReaderState::Err(Some(Box::new(err.to_system_error()))) };
+        log!(
+            "PipeReader(0x{:x}) onReaderError {:?}",
+            Rc::as_ptr(self) as usize,
+            err
+        );
+        self.err.set(Some(Box::new(err.to_system_error())));
+        self.state.set(PipeReaderState::Err);
         if self.is_done() {
             Self::finish_after_state_set(self);
         }
-    }
-
-    // Helper accessor used above to paper over Rc<PipeReader> interior mutability.
-    //
-    // Takes `*mut Self` (not `&self`) because `Rc<PipeReader>` only yields
-    // `&Self`, and casting `&Self as *const Self as *mut Self` to write through is
-    // immediate UB — shared-ref provenance is read-only. Callers obtain the pointer
-    // via `Rc::as_ptr(&rc).cast_mut()`, which projects from the Rc allocation's
-    // original `NonNull` without materializing a `&Self`.
-    // The JS-thread single-mutator invariant means no live `&`/`&mut` to these
-    // fields exists when this runs.
-    unsafe fn take_done_buffer(this: *mut Self) -> Box<[u8]> {
-        // SAFETY: see block comment above. Swaps the done buffer out, leaving
-        // an empty one in its place.
-        // `ptr::replace` reads/writes through the raw field pointer without
-        // materializing a `&mut Self`.
-        let old = unsafe {
-            core::ptr::replace(
-                core::ptr::addr_of_mut!((*this).state),
-                PipeReaderState::Done(Box::default()),
-            )
-        };
-        if let PipeReaderState::Done(buf) = old {
-            return buf;
-        }
-        Box::default()
     }
 }
 
@@ -1651,20 +1372,10 @@ impl Drop for PipeReader {
             std::ptr::from_mut(self) as usize,
             out_kind_str(self.out_type)
         );
-        #[cfg(unix)]
-        debug_assert!(self.reader.is_done() || matches!(self.state, PipeReaderState::Err(_)));
-
-        #[cfg(windows)]
-        debug_assert!(!self.reader.has_open_source());
-
-        // PipeReaderState::Done(Box<[u8]>) drops its buffer automatically.
+        debug_assert!(self.reader.is_done() || self.state.get() == PipeReaderState::Err);
 
         if !self.captured_writer.dead {
             // CapturedWriter::drop handles err.deref() and writer Rc drop.
-        }
-
-        if let PipeReaderState::Err(slot) = &mut self.state {
-            *slot = None;
         }
 
         // buffered_output drops automatically.
@@ -1681,15 +1392,4 @@ unsafe extern "C" {
     // `_PATH_DEFPATH` string literal emitted from C; immutable, load-time
     // initialized, never null. Reading the pointer value has no precondition.
     pub(crate) safe static BUN_DEFAULT_PATH_FOR_SPAWN: *const c_char;
-}
-
-// IntoStaticStr for PipeReaderState (used in logs as the variant name).
-impl From<&PipeReaderState> for &'static str {
-    fn from(s: &PipeReaderState) -> &'static str {
-        match s {
-            PipeReaderState::Pending => "pending",
-            PipeReaderState::Done(_) => "done",
-            PipeReaderState::Err(_) => "err",
-        }
-    }
 }

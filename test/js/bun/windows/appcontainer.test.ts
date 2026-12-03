@@ -246,15 +246,12 @@ const r = {};
 async function main() {
   r.tempRewritten = /\\\\AC\\\\Temp/i.test(process.env.TEMP || "");
 
-  // stdin must be inherit here: the NUL device ACL denies AppContainers
-  // ("ignore" opens NUL), and a piped fd 0 currently also fails uv_spawn
-  // inside a container.
+  // The NUL device ACL denies AppContainers ("ignore" opens NUL).
   const s = Bun.spawnSync({ cmd: [process.execPath, "-e", "console.log('SPAWN_OK')"], stdio: ["inherit", "pipe", "pipe"] });
   r.spawnPiped = s.exitCode === 0 && s.stdout.toString().includes("SPAWN_OK");
 
-  // User-facing fs.realpath stays Node-parity: the component walk lstats the
-  // drive root (denied), and uv_fs_realpath's mount-manager query is denied.
-  // Bun internals go through get_fd_path, not these.
+  // realpathSync lstats the drive root (denied). realpathSync.native falls back
+  // to the NT path when the mount manager query is denied.
   r.realpath = (() => {
     const errno = fn => { try { fn(); return "OK"; } catch (e) { return e.code || e.name; } };
     return { sync: errno(() => fs.realpathSync(".")), native: errno(() => fs.realpathSync.native(".")) };
@@ -275,6 +272,39 @@ async function main() {
     srv.listen("\\\\\\\\.\\\\pipe\\\\LOCAL\\\\bun-test-ac-" + process.pid, () => {
       srv.close();
       resolve("LISTENED");
+    });
+  });
+
+  // The free instance itself ends the wait: a retry would need a timer, not just turns of the loop.
+  r.pipeWake = await new Promise(async resolve => {
+    const { CreateNamedPipeW } = require("bun:ffi").dlopen("kernel32.dll", {
+      CreateNamedPipeW: { args: ["ptr", "u32", "u32", "u32", "u32", "u32", "u32", "ptr"], returns: "i64" },
+    }).symbols;
+    const name = "\\\\\\\\.\\\\pipe\\\\LOCAL\\\\bun-test-ac-wake-" + process.pid;
+    const create = () => CreateNamedPipeW(Buffer.from(name + "\\0", "utf16le"), 3, 0, 2, 0, 0, 0, null);
+    const turns = async () => {
+      for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+    };
+    create();
+    fs.openSync(name, "r+");
+    net.connect(name, () => resolve("connected")).on("error", e => resolve(e.code));
+    await turns();
+    create();
+    await turns();
+    resolve("still waiting");
+  });
+
+  // More clients at once than the server has free instances. The case of the prefix does not matter.
+  r.pipeBusy = await new Promise(resolve => {
+    const name = prefix => "\\\\\\\\.\\\\pipe\\\\" + prefix + "\\\\bun-test-ac-busy-" + process.pid;
+    let connected = 0;
+    const timer = setTimeout(() => resolve(connected), 15000);
+    const onConnect = () => {
+      if (++connected === 100) { clearTimeout(timer); resolve(connected); }
+    };
+    const onError = e => resolve(e.code);
+    net.createServer(() => {}).on("error", onError).listen(name("LOCAL"), () => {
+      for (let i = 0; i < 100; i++) net.connect(name(i % 2 ? "LOCAL" : "local"), onConnect).on("error", onError);
     });
   });
 
@@ -318,7 +348,7 @@ async function main() {
   })();
 
   // In an AppContainer, any call on a closed handle kills the process (exit 0xC0000008). When a socket
-  // is closed in its own data() handler, its libuv poll has to be closed before the socket.
+  // is closed in its own data() handler, its poll has to be closed before the socket.
   r.closeInHandler = await (async () => {
     let server;
     try {
@@ -367,12 +397,12 @@ main().then(
       // AppContainer children to the package's AC\Temp.
       expect(r.tempRewritten).toBe(true);
       expect(r.spawnPiped).toBe(true);
-      expect(r.realpath).toEqual({ sync: "EPERM", native: "EPERM" });
-      // Namespace denial vs name collision both surface as ERROR_ACCESS_DENIED;
-      // stock uv_pipe_bind2 maps that to EADDRINUSE. Tighten to EACCES once
-      // the disambiguation probe lands on the libuv side.
+      expect(r.realpath).toEqual({ sync: "EPERM", native: "OK" });
+      // Namespace denial vs name collision both surface as ERROR_ACCESS_DENIED,
+      // which maps to EADDRINUSE as in Node.js.
       expect(["EACCES", "EADDRINUSE"]).toContain(r.pipeNonLocal);
       expect(r.pipeLocal).toBe("LISTENED");
+      expect({ wake: r.pipeWake, busy: r.pipeBusy }).toEqual({ wake: "connected", busy: 100 });
       expect(r.forkIpc).toBe("OK");
       // No network capability + no loopback exemption: the probe records a
       // classified outcome; this guards only an unset key, an unclassified

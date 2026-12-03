@@ -11,7 +11,7 @@ use crate::bind::{
     ScopeKind, SymbolId,
 };
 use crate::program::SymbolTable;
-use crate::util::SharedSort;
+use crate::util::{FxHashSet, SharedSort};
 
 /// The meanings a name was resolved with.
 const VALUE: u8 = 1;
@@ -521,12 +521,13 @@ impl Checker<'_, '_> {
                 self.note_qualified_name(file, u, key);
             }
         }
+        let mut evaluated = FxHashSet::default();
         // `checkTemplateExpression`
         for &e in index.of(ExprTag::Template) {
             let is_tagged = matches!(bound.parent_of_expr(e), Parent::Expr(parent)
                 if matches!(hir[parent].kind, ExprKind::TaggedTemplate(call) if hir.template_of(call) == e));
             if !is_tagged && is_checked(u, e) {
-                self.note_evaluated(file, u, e, Location::Expr(file, e));
+                self.note_evaluated(file, u, &mut evaluated, e, Location::Expr(file, e));
             }
         }
         // `checkBinaryLikeExpression`: the right operand of a shift.
@@ -545,14 +546,15 @@ impl Checker<'_, '_> {
                 continue;
             };
             if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) && is_checked(u, e) {
-                self.note_evaluated(file, u, right, Location::Expr(file, right));
+                let location = Location::Expr(file, right);
+                self.note_evaluated(file, u, &mut evaluated, right, location);
             }
         }
         // `computeConstantEnumMemberValue`
         for (i, member) in hir.enum_members.iter().enumerate() {
             if member.init.is_some() {
                 let location = Location::Member(file, EnumMemberId(i as u32));
-                self.note_evaluated(file, u, member.init, location);
+                self.note_evaluated(file, u, &mut evaluated, member.init, location);
             }
         }
     }
@@ -569,14 +571,28 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The names that `evaluate(e, location)` resolves. It visits what `evaluate` visits, except that a constant's
-    /// initializer is only visited once.
-    fn note_evaluated(&mut self, file: FileId, u: &mut Unused, e: ExprId, location: Location) {
+    /// The names that `evaluate(e, location)` resolves. It visits what `evaluate` visits, except what is in `evaluated`,
+    /// and adds that. An expression is there with the declaration that it is evaluated for, if any. An operand of
+    /// another evaluated expression has the same declarations before it as that one.
+    fn note_evaluated(
+        &mut self,
+        file: FileId,
+        u: &mut Unused,
+        evaluated: &mut FxHashSet<(ExprId, Option<Node>)>,
+        e: ExprId,
+        location: Location,
+    ) {
         let hir = self.hir(file);
-        let mut constants = smallvec::SmallVec::<[VarDeclId; 4]>::new();
         let mut operands = smallvec::SmallVec::<[(ExprId, Location); 8]>::new();
         operands.push((e, location));
         while let Some((e, location)) = operands.pop() {
+            let declaration = match location {
+                Location::Expr(..) => None,
+                Location::Member(..) | Location::Variable(..) => Some(location.node(hir)),
+            };
+            if !evaluated.insert((e, declaration)) {
+                continue;
+            }
             match hir.checked_kind(e) {
                 ExprKind::Unary {
                     op:
@@ -621,9 +637,7 @@ impl Checker<'_, '_> {
                         self.resolve_entity_name_expression(file, e, SymFlags::VALUE)
                         && let Some((of, d)) = self.constant_variable_declaration(symbol, location)
                         && of == file
-                        && !constants.contains(&d)
                     {
-                        constants.push(d);
                         operands.push((hir[d].init, Location::Variable(of, d)));
                     }
                 }
@@ -750,7 +764,7 @@ impl Checker<'_, '_> {
             .params
             .iter()
             .filter(|p| p.flags.contains(Flags::PRIVATE));
-        let names: crate::util::FxHashSet<Atom> = private
+        let names: FxHashSet<Atom> = private
             .filter_map(|m| m.key.name())
             .chain(parameters.filter_map(|p| match hir[p.pat].kind {
                 PatKind::Ident(name) => Some(name),

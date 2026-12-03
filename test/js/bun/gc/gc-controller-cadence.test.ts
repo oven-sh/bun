@@ -571,8 +571,11 @@ test.skipIf(!isLinux || isASAN)(
         "-e",
         `
           const rss = () => process.memoryUsage.rss() / 1048576;
-          // The allocator starts its purge thread the first time a thread blocks.
-          await Bun.sleep(1);
+          // The allocator starts its purge thread the first time a thread blocks, which a timer that is due doesn't make it do.
+          const { readdirSync, readFileSync } = require("node:fs");
+          const threads = () => readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+          do await Bun.sleep(1);
+          while (!threads().includes("mi-scavenger\\n"));
           const rounds = [];
           for (let round = 0; round < 3; round++) {
             const arrays = [];

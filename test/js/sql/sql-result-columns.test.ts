@@ -13,13 +13,18 @@ async function columnsOnReserved(sql: SQL, text: string) {
   return await columnsOf(reserved.unsafe(text));
 }
 
-async function collected(ref: WeakRef<object>) {
-  for (let i = 0; i < 50 && ref.deref() !== undefined; i++) {
+/** The indices of those of 8 objects that are collected. No collection is sure to free one of them. */
+async function collected(make: (i: number) => Promise<WeakRef<object>>) {
+  const refs: WeakRef<object>[] = [];
+  for (let i = 0; i < 8; i++) refs.push(await make(i));
+  for (let i = 0; i < 50 && refs.some(ref => ref.deref()); i++) {
     // What deref() returned stays alive until the end of the job.
     await new Promise<void>(resolve => setImmediate(resolve));
     Bun.gc(true);
   }
-  return ref.deref() === undefined;
+  const indices = [...refs.keys()].filter(i => !refs[i].deref());
+  expect(indices.length).toBeGreaterThan(refs.length / 2);
+  return indices;
 }
 
 describeWithContainer("postgres", { image: "postgres_plain", concurrent: true }, container => {
@@ -176,12 +181,10 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
     Bun.gc(true);
     expect((await query()).statement).toBe(first.statement);
 
-    // in a function, so that no result is left in this frame
-    const other = async () => new WeakRef((await sql`select ${1}::int4 as other`).statement);
-    expect(await collected(await other())).toBe(true);
-    expect(await columnsOf(sql`select ${1}::int4 as other`)).toEqual([
-      { name: "other", type: 23, table: 0, number: 0 },
-    ]);
+    const other = (i: number) => sql`select ${1}::int4 as ${sql("other" + i)}`;
+    for (const i of await collected(async i => new WeakRef((await other(i)).statement))) {
+      expect(await columnsOf(other(i))).toEqual([{ name: "other" + i, type: 23, table: 0, number: 0 }]);
+    }
   });
 
   test("more columns than a row shape caches", async () => {
@@ -427,10 +430,10 @@ for (const [dialect, image] of [
       );
       expect(longer.statement === first.statement).toBe(dialect === "mysql");
 
-      // in a function, so that no result is left in this frame
-      const other = async () => new WeakRef((await sql`select ${1} as other`).statement);
-      expect(await collected(await other())).toBe(true);
-      expect(namesOf(await sql`select ${1} as other`)).toEqual(["other"]);
+      const other = (i: number) => sql`select ${1} as ${sql("other" + i)}`;
+      for (const i of await collected(async i => new WeakRef((await other(i)).statement))) {
+        expect(namesOf(await other(i))).toEqual(["other" + i]);
+      }
     });
 
     test("more columns than a row shape caches", async () => {

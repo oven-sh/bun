@@ -309,6 +309,7 @@ impl Listing {
 /// for entries that don't exist.
 pub struct Disk {
     pub threads: usize,
+    pub(crate) fitted: Option<Arc<crate::FittedThreads>>,
     /// `Some` while several programs are read through it at the same time.
     pub(crate) shares: bun_threading::Guarded<Option<Arc<crate::Shares>>>,
     pub(crate) caches: crate::ThreadCaches,
@@ -585,11 +586,35 @@ impl Disk {
         self
     }
 
+    fn did_read(&self, bytes: usize) {
+        crate::did_read_source(bytes);
+        if let Some(fitted) = &self.fitted {
+            fitted.did_read(bytes);
+        }
+    }
+
+    fn on_threads(
+        &self,
+        count: usize,
+        run: usize,
+        work: &(dyn Fn(usize) + Sync),
+        meanwhile: &mut dyn FnMut(),
+    ) {
+        let (caches, threads) = (&self.caches, self.threads);
+        match &self.fitted {
+            Some(fitted) => {
+                crate::for_each_fitted(caches, fitted, threads, count, run, work, meanwhile);
+            }
+            None => crate::for_each_parallel_while(caches, threads, count, run, work, meanwhile),
+        }
+    }
+
     /// `project`: a path in the project, in the checker's path format.
     pub fn with_already_read(threads: usize, already_read: AlreadyRead, project: &[u8]) -> Self {
         let case_sensitive = is_file_system_case_sensitive(project);
         Disk {
             threads,
+            fitted: None,
             shares: bun_threading::Guarded::new(None),
             in_memory: InMemory::by_directory(&already_read, case_sensitive),
             already_read: match case_sensitive {
@@ -1487,7 +1512,7 @@ impl Host for Disk {
         if !self.already_read.is_empty()
             && let Some(text) = (self.already_read).get(&*to_path(path, self.case_sensitive))
         {
-            crate::did_read_source(text.len());
+            self.did_read(text.len());
             return Some(Cow::Owned(text.clone()));
         }
         if is_bundled(path) {
@@ -1502,7 +1527,7 @@ impl Host for Disk {
         // Config files and `package.json` are read as JSON, so they never keep the mark.
         let keeps_mark = self.keeps_byte_order_marks && ScriptKind::from_file_name(path).is_some();
         if name.is_empty() || Self::is_never_listed(parent) {
-            return read_at(path, keeps_mark).inspect(|text| crate::did_read_source(text.len()));
+            return read_at(path, keeps_mark).inspect(|text| self.did_read(text.len()));
         }
         let _turn = self.reader_limit.as_ref().map(ReadSlot::wait_for);
         let mut reader = self.take_reader(parent);
@@ -1531,7 +1556,7 @@ impl Host for Disk {
         self.return_reader(reader);
         self.return_buffer(buffer);
         read.map(|bytes| {
-            crate::did_read_source(bytes.len());
+            self.did_read(bytes.len());
             decoded(bytes, keeps_mark)
         })
     }
@@ -1695,7 +1720,7 @@ impl Host for Disk {
         let shares = self.shares.lock().clone();
         match shares {
             Some(shares) => crate::for_each_with_share(&self.caches, &shares, count, run, work),
-            None => crate::for_each_parallel_in_runs(&self.caches, self.threads, count, run, work),
+            None => self.on_threads(count, run, work, &mut || ()),
         }
     }
     fn parallel_while(
@@ -1710,7 +1735,7 @@ impl Host for Disk {
             return meanwhile();
         }
         let run = chunk_len_for(count);
-        crate::for_each_parallel_while(&self.caches, self.threads, count, run, work, meanwhile);
+        self.on_threads(count, run, work, meanwhile);
     }
     fn run_regions_inline(&self, work: &mut dyn FnMut()) {
         crate::run_regions_inline_during(work);

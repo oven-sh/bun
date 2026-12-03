@@ -126,6 +126,108 @@ mod tests {
         });
     }
 
+    fn threads_of_fitted_region(
+        in_run: &(dyn Fn(&crate::FittedThreads, &AtomicUsize) + Sync),
+    ) -> usize {
+        set_up_output();
+        crate::use_dedicated_pool("Bun Compile");
+        let (caches, fitted) = (ThreadCaches::default(), crate::FittedThreads::new(None));
+        let begun = AtomicUsize::new(0);
+        let threads = Guarded::new(Vec::new());
+        crate::for_each_fitted(
+            &caches,
+            &fitted,
+            64,
+            64,
+            1,
+            &|_| {
+                let thread = std::thread::current().id();
+                let mut threads = threads.lock();
+                if !threads.contains(&thread) {
+                    threads.push(thread);
+                }
+                drop(threads);
+                begun.fetch_add(1, Ordering::SeqCst);
+                in_run(&fitted, &begun);
+            },
+            &mut || {},
+        );
+        assert_eq!(begun.into_inner(), 64);
+        threads.lock().len()
+    }
+
+    #[test]
+    fn small_checks_start_few_threads() {
+        set_up_output();
+        const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;
+        let pool = pool_of_at_most(64);
+        let checks: &'static crate::PoolOfChecks =
+            Box::leak(Box::new(crate::PoolOfChecks::new(pool)));
+        crate::POOL_OF_TEST.set(Some(pool));
+        let caches = ThreadCaches::default();
+        let check = |runs: usize, work: &(dyn Fn(usize) + Sync)| {
+            let fitted = crate::FittedThreads::new(Some(checks));
+            fitted.did_read(crate::FittedThreads::SOURCE_BYTES_PER_THREAD - 1);
+            for _ in 0..50 {
+                crate::for_each_fitted(&caches, &fitted, 64, runs, 1, work, &mut || {});
+            }
+            assert_eq!(pool.allowed_threads(), FOR_ANY);
+        };
+        for _ in 0..20 {
+            check(1, &|_| {});
+            check(64, &|_| std::thread::yield_now());
+            assert!(pool.started_threads() <= FOR_ANY);
+        }
+        crate::POOL_OF_TEST.set(None);
+    }
+
+    #[test]
+    fn checks_that_run_at_once_add_up_their_threads() {
+        set_up_output();
+        const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;
+        let pool = pool_of_at_most(64);
+        let checks: &'static crate::PoolOfChecks =
+            Box::leak(Box::new(crate::PoolOfChecks::new(pool)));
+        let first = crate::FittedThreads::new(Some(checks));
+        assert_eq!(pool.allowed_threads(), FOR_ANY);
+        let second = crate::AllowedThreads::new(Some(checks), 2);
+        assert_eq!(pool.allowed_threads(), FOR_ANY + 2);
+        first.did_read(3 * crate::FittedThreads::SOURCE_BYTES_PER_THREAD);
+        assert_eq!(pool.allowed_threads(), FOR_ANY + 5);
+        drop(first);
+        assert_eq!(pool.allowed_threads(), 2);
+        drop(second);
+        assert_eq!(pool.allowed_threads(), pool.max_threads());
+    }
+
+    #[test]
+    fn threads_join_a_region_as_its_check_reads_more() {
+        const MORE: usize = 5;
+        let wanted = crate::FittedThreads::FOR_ANY_CHECK + MORE;
+        let threads = threads_of_fitted_region(&|fitted, begun| {
+            if begun.load(Ordering::SeqCst) == crate::FittedThreads::FOR_ANY_CHECK {
+                fitted.did_read(MORE * crate::FittedThreads::SOURCE_BYTES_PER_THREAD);
+            }
+            wait_until(|| begun.load(Ordering::SeqCst) >= wanted, "nobody joined");
+        });
+        assert!(threads >= wanted, "{threads}");
+    }
+
+    #[test]
+    fn threads_join_a_region_that_takes_long() {
+        let wanted = crate::FittedThreads::FOR_ANY_CHECK + 1;
+        let threads = threads_of_fitted_region(&|_, begun| {
+            wait_until(
+                || {
+                    crate::ask_idle_threads_to_join();
+                    begun.load(Ordering::SeqCst) >= wanted
+                },
+                "nobody joined",
+            );
+        });
+        assert!(threads >= wanted, "{threads}");
+    }
+
     #[cfg(target_os = "linux")]
     fn size_of_the_stack_of_this_thread() -> usize {
         let probe = 0u8;
@@ -352,8 +454,12 @@ mod tests {
     }
 
     fn pool_without_spare_threads() -> &'static bun_threading::ThreadPool {
+        pool_of_at_most(8)
+    }
+
+    fn pool_of_at_most(max_threads: u32) -> &'static bun_threading::ThreadPool {
         let config = bun_threading::thread_pool::Config {
-            max_threads: 8,
+            max_threads,
             ..Default::default()
         };
         let pool = bun_threading::ThreadPool::init(config).named("Test");

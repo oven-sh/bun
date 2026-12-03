@@ -104,6 +104,7 @@ impl ThreadCaches {
         if HAS_ITS_SET.replace(true) {
             return Lent(None);
         }
+        HAS_FREE_PAGES.set(true);
         let thread = std::thread::current().id();
         let mut idle = self.idle.lock();
         let own = idle.iter().position(|set| set.0 == thread);
@@ -130,20 +131,32 @@ impl ThreadCaches {
 
 /// The allocator retains a thread's free pages for that thread, and only that thread can release them. Each thread of
 /// `pool` does so when it's next idle, like the bundler's `ThreadPool::drop`.
-fn release_free_pages_of(pool: &bun_threading::ThreadPool) {
+fn release_free_pages_of(pool: &bun_threading::ThreadPool, is_region_pool: bool) {
     use bun_threading::work_pool::{Batch, OwnedTask, Task};
-    #[derive(Default)]
     struct Release {
         task: Task,
+        is_region_pool: bool,
     }
     bun_threading::intrusive_work_task!(Release, task);
     impl OwnedTask for Release {
         fn run(self: Box<Self>) {
+            let is_needed = !self.is_region_pool || HAS_FREE_PAGES.replace(false);
             drop(self);
-            bun_core::Global::mimalloc_cleanup(true);
+            if is_needed {
+                bun_core::Global::mimalloc_cleanup(true);
+            }
         }
     }
-    pool.push_idle_task_to_each_thread(|| Batch::from_owned(Box::<Release>::default()));
+    pool.push_idle_task_to_each_thread(|| {
+        Batch::from_owned(Box::new(Release {
+            task: Task::default(),
+            is_region_pool,
+        }))
+    });
+}
+
+thread_local! {
+    static HAS_FREE_PAGES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The buffers of the parser and the binder
@@ -219,6 +232,51 @@ pub(crate) fn for_each_parallel_while(
             region.panic.catch(meanwhile);
         },
     );
+    region.panic.resume();
+}
+
+pub(crate) fn for_each_fitted(
+    caches: &ThreadCaches,
+    fitted: &Arc<FittedThreads>,
+    threads: usize,
+    count: usize,
+    run: usize,
+    work: &(dyn Fn(usize) + Sync),
+    meanwhile: &mut dyn FnMut(),
+) {
+    let most = threads.clamp(1, count.div_ceil(run).max(1));
+    let first = fitted.threads().min(most);
+    if first == most || runs_regions_inline() || is_pool_thread() {
+        return for_each_parallel_while(caches, first, count, run, work, meanwhile);
+    }
+    let region = Region::new(caches, count, run, work);
+    let joinable = Arc::new(JoinableRegion {
+        region: std::ptr::from_ref(&region).cast::<Region<'static>>(),
+        state: AtomicU32::new(0),
+        helpers: Helpers::Fitted {
+            fitted: Arc::clone(fitted),
+            began: Instant::now(),
+            asked: AtomicUsize::new(first),
+            most,
+        },
+    });
+    fitted.regions.lock().push(Arc::clone(&joinable));
+    // SAFETY: this thread started the region.
+    unsafe { joinable.ask_for_threads(fitted.threads()) };
+    region_pool().each_while(
+        (),
+        // SAFETY: this thread started the region.
+        |(), (), _| region.work_off_asking(&mut |own| unsafe { joinable.ask(own) }),
+        &vec![(); first],
+        || {
+            region.panic.catch(meanwhile);
+        },
+    );
+    fitted
+        .regions
+        .lock()
+        .retain(|it| !Arc::ptr_eq(it, &joinable));
+    joinable.close_and_wait_for_helpers();
     region.panic.resume();
 }
 
@@ -598,6 +656,118 @@ pub fn did_read_source(bytes: usize) {
     }
 }
 
+pub(crate) struct PoolOfChecks {
+    pool: &'static bun_threading::ThreadPool,
+    allowed: Guarded<usize>,
+}
+
+impl PoolOfChecks {
+    pub(crate) fn new(pool: &'static bun_threading::ThreadPool) -> PoolOfChecks {
+        PoolOfChecks {
+            pool,
+            allowed: Guarded::new(0),
+        }
+    }
+
+    fn get() -> Option<&'static PoolOfChecks> {
+        static POOL: OnceLock<Option<PoolOfChecks>> = OnceLock::new();
+        let pool = POOL.get_or_init(|| {
+            let is_new = dedicated_pool().is_none();
+            use_dedicated_pool("Bun Check");
+            let pool = DEDICATED_POOL.get().filter(|_| is_new && !cfg!(test))?;
+            Some(PoolOfChecks::new(pool))
+        });
+        pool.as_ref()
+    }
+}
+
+pub(crate) struct AllowedThreads {
+    pool: Option<&'static PoolOfChecks>,
+    threads: AtomicUsize,
+}
+
+impl AllowedThreads {
+    pub(crate) fn new(pool: Option<&'static PoolOfChecks>, threads: usize) -> AllowedThreads {
+        if let Some(pool) = pool {
+            let mut allowed = pool.allowed.lock();
+            *allowed += threads;
+            match *allowed == threads {
+                true => pool.pool.limit_threads(threads),
+                false => pool.pool.allow_threads(*allowed),
+            }
+        }
+        AllowedThreads {
+            pool,
+            threads: AtomicUsize::new(threads),
+        }
+    }
+
+    fn raise_to(&self, threads: usize) {
+        let Some(pool) = self.pool else {
+            return;
+        };
+        if self.threads.load(Ordering::Relaxed) >= threads {
+            return;
+        }
+        let mut allowed = pool.allowed.lock();
+        let before = self.threads.fetch_max(threads, Ordering::Relaxed);
+        *allowed += threads.saturating_sub(before);
+        pool.pool.allow_threads(*allowed);
+    }
+}
+
+impl Drop for AllowedThreads {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool else {
+            return;
+        };
+        let mut allowed = pool.allowed.lock();
+        *allowed -= self.threads.load(Ordering::Relaxed);
+        match *allowed == 0 {
+            true => pool.pool.allow_threads(usize::MAX),
+            false => pool.pool.limit_threads(*allowed),
+        }
+    }
+}
+
+pub(crate) struct FittedThreads {
+    source_bytes: AtomicUsize,
+    regions: Guarded<Vec<Arc<JoinableRegion>>>,
+    allowed: AllowedThreads,
+}
+
+impl FittedThreads {
+    pub(crate) const FOR_ANY_CHECK: usize = 8;
+    pub(crate) const SOURCE_BYTES_PER_THREAD: usize = 1 << 20;
+
+    pub(crate) fn new(pool: Option<&'static PoolOfChecks>) -> Arc<FittedThreads> {
+        Arc::new(FittedThreads {
+            source_bytes: AtomicUsize::new(0),
+            regions: Guarded::new(Vec::new()),
+            allowed: AllowedThreads::new(pool, FittedThreads::FOR_ANY_CHECK),
+        })
+    }
+
+    fn threads(&self) -> usize {
+        FittedThreads::FOR_ANY_CHECK
+            + self.source_bytes.load(Ordering::Relaxed) / FittedThreads::SOURCE_BYTES_PER_THREAD
+    }
+
+    pub(crate) fn did_read(&self, bytes: usize) {
+        let before = self.source_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let extra = |bytes: usize| bytes / FittedThreads::SOURCE_BYTES_PER_THREAD;
+        if extra(before) == extra(before + bytes) {
+            return;
+        }
+        let threads = self.threads();
+        self.allowed.raise_to(threads);
+        for region in self.regions.lock().iter() {
+            // SAFETY: a region in the list has not ended, and can't until the lock is released.
+            unsafe { region.ask_for_threads(threads) };
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static POOL_OF_TEST: Cell<Option<&'static bun_threading::ThreadPool>> =
@@ -681,8 +851,19 @@ struct JoinableRegion {
     region: *const Region<'static>,
     /// `JoinableRegion::IS_CLOSED`, plus `JoinableRegion::ONE_HELPER` for each helper that is at work.
     state: AtomicU32,
-    /// How many more helpers may be asked for.
-    helpers_left: AtomicUsize,
+    helpers: Helpers,
+}
+
+enum Helpers {
+    Idle {
+        left: AtomicUsize,
+    },
+    Fitted {
+        fitted: Arc<FittedThreads>,
+        began: Instant,
+        asked: AtomicUsize,
+        most: usize,
+    },
 }
 
 // SAFETY: `region` is only read, by `help`, and a `Region` is shared between threads by design.
@@ -694,12 +875,71 @@ impl JoinableRegion {
     const IS_CLOSED: u32 = 1;
     const ONE_HELPER: u32 = 2;
 
-    /// Asks the pool threads that have nothing to do right now to help, as far as there is a run for each, and the next `own`
-    /// for this thread.
+    /// Asks for helpers, as far as there is a run for each, and the next `own` for this thread.
     ///
     /// # Safety
     /// `region` is valid: the caller started the region, or `state` counts it.
-    unsafe fn ask_idle_threads(self: &Arc<JoinableRegion>, own: usize) {
+    unsafe fn ask(self: &Arc<JoinableRegion>, own: usize) {
+        match &self.helpers {
+            // SAFETY: the caller's.
+            Helpers::Idle { left } => unsafe { self.ask_idle_threads(left, own) },
+            Helpers::Fitted { .. } if own != 0 => {}
+            Helpers::Fitted { fitted, began, .. } => {
+                let for_time = began.elapsed().as_millis() as usize;
+                // SAFETY: the caller's.
+                unsafe { self.ask_for_threads(fitted.threads() + for_time) };
+            }
+        }
+    }
+
+    /// # Safety
+    /// As for `ask`, or the caller holds the lock of the list that the region is in.
+    unsafe fn ask_for_threads(self: &Arc<JoinableRegion>, threads: usize) {
+        let Helpers::Fitted {
+            fitted,
+            asked,
+            most,
+            ..
+        } = &self.helpers
+        else {
+            return;
+        };
+        // SAFETY: the caller's.
+        let runs_left = unsafe { (*self.region).runs_left() };
+        let missing = |asked: usize| {
+            let missing = threads.min(*most).saturating_sub(asked);
+            missing.min(runs_left)
+        };
+        let before = asked.try_update(Ordering::Relaxed, Ordering::Relaxed, |asked| {
+            (missing(asked) != 0).then(|| asked + missing(asked))
+        });
+        if let Ok(asked) = before {
+            fitted.allowed.raise_to(asked + missing(asked));
+            self.schedule_helpers(missing(asked));
+        }
+    }
+
+    /// # Safety
+    /// As for `ask`.
+    unsafe fn ask_idle_threads(self: &Arc<JoinableRegion>, helpers_left: &AtomicUsize, own: usize) {
+        if helpers_left.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let pool = region_pool();
+        // SAFETY: the caller's.
+        let runs_left = unsafe { (*self.region).runs_left() };
+        let wanted = pool.available_threads().min(runs_left.saturating_sub(own));
+        if wanted == 0 {
+            return;
+        }
+        let take = |left: usize| Some(left - wanted.min(left));
+        let left = helpers_left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
+            .unwrap_or(0);
+        self.schedule_helpers(wanted.min(left));
+    }
+
+    fn schedule_helpers(self: &Arc<JoinableRegion>, helpers: usize) {
         use bun_threading::thread_pool::{Batch, Task};
         #[repr(C)]
         struct Helper {
@@ -712,22 +952,6 @@ impl JoinableRegion {
                 self.region.help();
             }
         }
-        if self.helpers_left.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-        let pool = region_pool();
-        // SAFETY: the caller's.
-        let runs_left = unsafe { (*self.region).runs_left() };
-        let wanted = pool.available_threads().min(runs_left.saturating_sub(own));
-        if wanted == 0 {
-            return;
-        }
-        let take = |left: usize| Some(left - wanted.min(left));
-        let left = self
-            .helpers_left
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
-            .unwrap_or(0);
-        let helpers = wanted.min(left);
         if helpers == 0 {
             return;
         }
@@ -738,7 +962,7 @@ impl JoinableRegion {
                 region: Arc::clone(self),
             })));
         }
-        pool.schedule_all_at_once(batch);
+        region_pool().schedule_all_at_once(batch);
     }
 
     fn help(self: &Arc<JoinableRegion>) {
@@ -752,7 +976,7 @@ impl JoinableRegion {
             return;
         }
         // SAFETY: `state` counts this thread.
-        unsafe { (*self.region).work_off_asking(&mut |own| self.ask_idle_threads(own)) };
+        unsafe { (*self.region).work_off_asking(&mut |own| self.ask(own)) };
         self.state
             .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
         let before = self
@@ -808,11 +1032,13 @@ impl<'a> Region<'a> {
                 Arc::new(JoinableRegion {
                     region: std::ptr::from_ref(self).cast::<Region<'static>>(),
                     state: AtomicU32::new(0),
-                    helpers_left: AtomicUsize::new(helpers),
+                    helpers: Helpers::Idle {
+                        left: AtomicUsize::new(helpers),
+                    },
                 })
             });
             // SAFETY: this thread started the region.
-            unsafe { joinable.ask_idle_threads(own) };
+            unsafe { joinable.ask(own) };
         });
         if let Some(joinable) = joinable {
             joinable.close_and_wait_for_helpers();
@@ -1881,6 +2107,23 @@ fn line_text(text: &[u8], starts: &[u32], line: u32) -> Vec<u8> {
     line[..line.len().min(end.unwrap_or(line.len()))].to_vec()
 }
 
+static CHECKS_NOW: AtomicUsize = AtomicUsize::new(0);
+
+struct RunsNow;
+
+impl RunsNow {
+    fn begin() -> RunsNow {
+        CHECKS_NOW.fetch_add(1, Ordering::AcqRel);
+        RunsNow
+    }
+}
+
+impl Drop for RunsNow {
+    fn drop(&mut self) {
+        CHECKS_NOW.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Runs the check that `request` describes. Each program is freed with its `Session` as soon as it has been checked.
 /// After `then` returns, the threads' caches are dropped too, and the free memory is returned to the system.
 pub fn check_then<R>(request: &Request, then: impl FnOnce(Report) -> R) -> R {
@@ -1894,8 +2137,8 @@ pub fn check_provided_then<R>(
     provided: host::Provided,
     then: impl FnOnce(Report) -> R,
 ) -> R {
-    // A no-op if `bun lint` or `bun fmt` already created a pool.
-    use_dedicated_pool("Bun Check");
+    // It's somebody else's if `bun lint` or `bun fmt` already created a pool.
+    let pool = PoolOfChecks::get();
     let threads = match request.threads {
         0 => usize::from(bun_core::get_thread_count()),
         n => n,
@@ -1914,6 +2157,15 @@ pub fn check_provided_then<R>(
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
+    let _allowed = match (provided.ends_the_process, request.threads) {
+        (true, _) => None,
+        (false, 0) => {
+            disk.fitted = Some(FittedThreads::new(pool));
+            None
+        }
+        (false, _) => Some(AllowedThreads::new(pool, threads)),
+    };
+    let runs_now = RunsNow::begin();
     if let Libs::Bundled(libs) = request.libs {
         disk.bundled_libs = Some(libs);
     }
@@ -1958,9 +2210,12 @@ pub fn check_provided_then<R>(
     drop(lent);
     disk.caches.idle.lock().clear();
     // The process continues, so the free pages are returned to the system.
-    release_free_pages_of(region_pool());
-    if let Some(io_pool) = disk.io_pool() {
-        release_free_pages_of(io_pool);
+    drop(runs_now);
+    if CHECKS_NOW.load(Ordering::Acquire) == 0 {
+        release_free_pages_of(region_pool(), true);
+        if let Some(io_pool) = disk.io_pool() {
+            release_free_pages_of(io_pool, false);
+        }
     }
     bun_core::Global::mimalloc_cleanup(true);
     result
@@ -2659,6 +2914,9 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     let shared_bytes = || run.as_ref().map_or(0, Run::bytes);
     let shares =
         (max_concurrent > 1).then(|| Arc::new(Shares::new(disk.threads(), by_project.len())));
+    if let (Some(fitted), true) = (&disk.fitted, shares.is_some()) {
+        fitted.allowed.raise_to(disk.threads());
+    }
     (*disk.shares.lock()).clone_from(&shares);
     let room = Room {
         bytes: (request.plan_options.memory / 4).max(1 << 30),
@@ -5469,7 +5727,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             TaskSize::OneFile => 1,
             TaskSize::Unlimited => usize::MAX,
         };
-        let workers = if is_last_round { 1 } else { threads };
+        let workers = if is_last_round {
+            1
+        } else {
+            threads.min(files.len()).max(1)
+        };
         // The heavy files go first, largest first, so that no thread starts one when the others are nearly done. Then
         // the others in program order, because neighbors use the same types. A single thread takes them all in program
         // order.

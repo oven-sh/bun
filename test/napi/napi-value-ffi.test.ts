@@ -38,9 +38,9 @@ beforeAll(() => {
   if (isFFIUnavailable) return;
 
   if (needsInstall()) {
-    // build gyp
+    // Only the headers: the install script builds every addon.
     const install = spawnSync({
-      cmd: [bunExe(), "install", "--verbose"],
+      cmd: [bunExe(), "install", "--ignore-scripts"],
       cwd: join(__dirname, "napi-app"),
       stderr: "inherit",
       env: bunEnv,
@@ -48,7 +48,7 @@ beforeAll(() => {
       stdin: "inherit",
     });
     if (!install.success) {
-      throw new Error("build failed");
+      throw new Error("install failed");
     }
   }
   cc1 = cc({ source, symbols, flags: `-I${nodeApiHeadersInclude}` }).symbols;

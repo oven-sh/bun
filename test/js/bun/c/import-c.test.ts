@@ -335,6 +335,48 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("point to what is wrong", async () => {
+    const sources = [
+      "int f(void) {\n  return missing\n  ;\n}",
+      "int x = 1 $y;",
+      "#define T 1\nint a[] = { T\n  T };",
+      "#define F(a) a\nint x =\n  F(1, 2);",
+      "#define F(1) a\n\nint x = F(1);",
+      "#define F(a) 1\nint x = F(\n#",
+      "int x;\n#include <nothing/here.h>",
+      "int x;\n#if 1 +\n#endif",
+      "int f(void) {\n  return 1;\n",
+      "int x;\n#define 1",
+      '#include "/dev/zero"',
+    ];
+    const { stdout, exitCode } = await run(
+      {
+        ...Object.fromEntries(sources.map((source, i) => [`${i}.c`, source])),
+        "index.js": `
+          for (let i = 0; i < ${sources.length}; i++)
+            try { require("./" + i + ".c"); } catch ({ message, position: { line, column } }) {
+              console.log(line + ":" + column, message);
+            }
+        `,
+      },
+      "index.js",
+    );
+    expect(stdout).toMatchInlineSnapshot(`
+      "2:10 missing is not declared
+      1:11 ';' expected
+      3:3 '}' expected
+      3:3 too many macro arguments
+      3:9 bad macro parameter
+      2:9 unterminated macro call
+      2:26 could not find "nothing/here.h"
+      2:8 bad #if
+      3:1 '}' expected
+      2:10 macro name expected
+      1:21 could not find "/dev/zero""
+    `);
+    expect(exitCode).toBe(0);
+  });
+
   test.each([
     ["syntax", "int f( { }", "')' expected"],
     ["missing header", "#include <nothing/here.h>", 'could not find "nothing/here.h"'],
@@ -345,12 +387,17 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["deep expression", `int x = ${Buffer.alloc(200_000, "(")}1;`, "nesting is too deep"],
     ["deep blocks", `void f(void) ${Buffer.alloc(200_000, "{")}`, "nesting is too deep"],
     ["deep declarator", `int ${Buffer.alloc(200_000, "(")}x;`, "nesting is too deep"],
+    ["long sum", `int f(int x) { return x${Buffer.alloc(100_000, "+x")}; }`, "nested too deeply"],
+    ["alias of itself", 'void a(void) __attribute__((alias("a"))); int main(void) { a(); }', "alias of itself"],
     ["unterminated attribute", "int x __attribute__((", "identifier expected"],
     ["unterminated __label__", "void f(void) { __label__ a,", "identifier expected"],
     ["unterminated character", "int c = 'a", "unterminated character constant"],
     ["unterminated string", 'char *s = "abc', "unterminated string"],
     ["unterminated #if", "#if 0\nint x;\n#", "unterminated #if"],
     ["void variable", "int main(void) { void x = 0; }", "incomplete type"],
+    ["incomplete static", "int main(void) { static struct s x; }", "incomplete type"],
+    ["unordered integers", "int f(int x) { return __builtin_isunordered(x, x); }", "floating point number required"],
+    ["cleanup by a variable", "void f(void) { int x __attribute__((cleanup(x))); }", "cleanup takes a function"],
     ["shift of a struct", "struct s { int a; } v; int main(void) { v >>= 1; }", "invalid operands"],
     ["huge designator", "int a[] = { [200000000] = 1 };", "object is too large"],
     ["huge local", "int main(void) { char a[1l << 40]; }", "local variables are too large"],
@@ -384,19 +431,28 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     },
   );
 
-  test("exit() flushes and runs handlers once", async () => {
+  test.each([
+    ["return 3", "first last"],
+    ["exit(3)", "first last"],
+    [`errx(3, "")`, "first last"],
+    ["quick_exit(3)", "quick"],
+    ["_Exit(3)", ""],
+  ])("%s runs the handlers that it should", async (end, expected) => {
     const { stdout, exitCode } = await run(
       {
         "main.c": `
+          #include <err.h>
           #include <stdio.h>
           #include <stdlib.h>
+          #include <unistd.h>
           static void last(void) { printf("last"); }
-          int main(void) { atexit(last); printf("first "); exit(3); }
+          static void quick(void) { write(1, "quick", 5); }
+          int main(void) { atexit(last); at_quick_exit(quick); printf("first "); ${end}; }
         `,
       },
       "main.c",
     );
-    expect(stdout).toBe("first last");
+    expect(stdout).toBe(expected);
     expect(exitCode).toBe(3);
   });
 
@@ -422,6 +478,39 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     const [c, js] = await Promise.all(["main.c", "main.js"].map(main => run(files, "--preload=./preload.js", main)));
     expect(c.stdout).toContain("SigIgn");
     expect(c).toEqual(js);
+  });
+
+  test.each([
+    ["a byte order mark", `\ufeff#define A 3\nint main(void) { return A; }`],
+    ["CRLF", `#define A 1 + \\\r\n 2\r\nint ma\\\r\nin(void) { // \\\r\n return 1;\r\n return A; }\r\n`],
+    ["blanks behind a backslash", `#define A 1 + \\ \t\n 2\nint main(void) { return A; }`],
+    ["DEL", `int main(void) { /* \x7f */ return "a\x7f"[1] - 124; }`],
+  ])("the text may have %s", async (_, source) => {
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test("tokens may lie far apart", async () => {
+    const far = (fill: string) => Buffer.alloc(70_000, fill);
+    const source = `#include <stdio.h>
+      #include <string.h>
+      #define LINE(unused) __LINE__
+      int ${far("a")} = 1;
+      int string(void) { return strlen("${far("{a")}"); }
+      int name(void) { return ${far("a")}; }
+      int number(void) { return 2.${far("0")}; }
+      int spaces(void) { int x = 3; ${far(" ")} return x; }
+      int comments(void) { int x = 4; ${far("/* { */")} ${far("// { \\\n{\n\n")} return x; }
+      int lines(void) { int x = __LINE__ - LINE(
+        ); ${far("\n")} return x; }
+      int main(void) {
+        for (int i = 0; i < 20000; i++) string(), name(), number(), spaces(), comments(), lines();
+        printf("%d %d %d %d %d %d", string(), name(), number(), spaces(), comments(), lines());
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({
+      stdout: "70000 1 2 3 4 -1",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("a large file is compiled function by function", async () => {

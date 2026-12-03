@@ -28,27 +28,27 @@ impl Tu {
         let (lo, hi) = (self.load(I64, a, vol), self.load(I64, b, vol));
         self.stashed(lo, hi, e.ty)
     }
-    pub(crate) extern "C" fn store_wide(&mut self, l: Ex, r: Ex) -> Ex {
+    pub(crate) extern "C" fn store_wide(&mut self, l: Ex, r: Ex) -> Res<Ex> {
         let a = if self.is_simple(l.n) {
             l.n
         } else {
             self.stash(l.n)
         };
-        let r = self.to_wide(r, l.ty);
+        let r = self.to_wide(r, l.ty)?;
         let b = self.add_off(a, 8);
         for (at, v) in [(a, r.n), (b, r.aux)] {
             let s = self.store(I64, at, v, l.ty & Q_VOL != 0);
             self.eval(s);
         }
-        r
+        Ok(r)
     }
     /// One node that converts a value and puts it into two variables.
-    pub(crate) extern "C" fn set_pair(&mut self, lo: u32, hi: u32, e: Ex) -> u32 {
+    pub(crate) extern "C" fn set_pair(&mut self, lo: u32, hi: u32, e: Ex) -> Res<u32> {
         if e.k == E_PAIR {
             let (a, b) = (self.set_var(lo, e.n), self.set_var(hi, e.aux));
-            return self.comma(a, b);
+            return Ok(self.comma(a, b));
         }
-        let v = self.conv(e, T_LONG);
+        let v = self.conv(e, T_LONG)?;
         let a = self.set_var(lo, v);
         let top = if self.is_unsigned(e.ty) {
             self.iconst(I64, 0)
@@ -57,25 +57,25 @@ impl Tu {
             self.bin(SAR, I64, x, s)
         };
         let b = self.set_var(hi, top);
-        self.comma(a, b)
+        Ok(self.comma(a, b))
     }
-    pub(crate) extern "C" fn to_wide(&mut self, e: Ex, to: Ty) -> Ex {
-        let e = self.rv(e);
+    pub(crate) extern "C" fn to_wide(&mut self, e: Ex, to: Ty) -> Res<Ex> {
+        let e = self.rv(e)?;
         if e.k == E_PAIR {
-            return pair(e.n, e.aux, to);
+            return Ok(pair(e.n, e.aux, to));
         }
         if self.is_float(e.ty) {
-            let x = self.conv(e, T_LDOUBLE);
-            return self.wide_call("__bun_cc_long_double_to_int128", &[x], to);
+            let x = self.conv(e, T_LDOUBLE)?;
+            return Ok(self.wide_call("__bun_cc_long_double_to_int128", &[x], to));
         }
-        let lo = self.conv(e, T_LONG);
+        let lo = self.conv(e, T_LONG)?;
         let lo = self.stash(lo);
         if self.is_unsigned(e.ty) {
-            return pair(lo, self.iconst(I64, 0), to);
+            return Ok(pair(lo, self.iconst(I64, 0), to));
         }
         let s = self.iconst(I32, 63);
         let hi = self.bin(SAR, I64, lo, s);
-        pair(lo, hi, to)
+        Ok(pair(lo, hi, to))
     }
     fn wide_call(&mut self, name: &str, args: &[u32], ty: Ty) -> Ex {
         let v = self.temp_agg(T_U128);
@@ -84,10 +84,10 @@ impl Tu {
         self.eval(c);
         self.load_wide(memx(a, ty))
     }
-    pub(crate) extern "C" fn wide_to_float(&mut self, e: Ex, to: Ty) -> u32 {
+    pub(crate) extern "C" fn wide_to_float(&mut self, e: Ex, to: Ty) -> Res<u32> {
         let u = self.iconst(I32, self.is_unsigned(e.ty) as i64);
         if self.kind(to) == KFLOAT {
-            return self.call_runtime("__bun_cc_int128_to_float", F32, &[e.n, e.aux, u]);
+            return Ok(self.call_runtime("__bun_cc_int128_to_float", F32, &[e.n, e.aux, u]));
         }
         let d = self.call_runtime("__bun_cc_int128_to_double", F64, &[e.n, e.aux, u]);
         self.conv(rvx(d, T_DOUBLE), to)
@@ -143,8 +143,8 @@ impl Tu {
         }
         self.stashed(lo, hi, l.ty)
     }
-    pub(crate) extern "C" fn wide_binop(&mut self, k: u8, l: Ex, r: Ex, ty: Ty) -> Ex {
-        let (l, r) = (self.to_wide(l, ty), self.to_wide(r, ty));
+    pub(crate) extern "C" fn wide_binop(&mut self, k: u8, l: Ex, r: Ex, ty: Ty) -> Res<Ex> {
+        let (l, r) = (self.to_wide(l, ty)?, self.to_wide(r, ty)?);
         let u = self.is_unsigned(ty);
         let (lo, hi);
         match k {
@@ -161,7 +161,7 @@ impl Tu {
                 let x = self.bin(op, I64, l.aux, r.aux);
                 hi = self.bin(op, I64, x, carry);
                 let hi = self.stash(hi);
-                return pair(lo, hi, ty);
+                return Ok(pair(lo, hi, ty));
             }
             STAR => {
                 lo = self.bin(MUL, I64, l.n, r.n);
@@ -185,14 +185,14 @@ impl Tu {
                         (false, true) => (a as u128 % b as u128) as i128,
                         _ => a % b,
                     };
-                    return pair(
+                    return Ok(pair(
                         self.iconst(I64, q as i64),
                         self.iconst(I64, (q >> 64) as i64),
                         ty,
-                    );
+                    ));
                 }
                 let o = self.iconst(I32, (k == PERCENT) as i64 * 2 + u as i64);
-                return self.wide_call("__bun_cc_divide128", &[l.n, l.aux, r.n, r.aux, o], ty);
+                return Ok(self.wide_call("__bun_cc_divide128", &[l.n, l.aux, r.n, r.aux, o], ty));
             }
             AMP | CARET | BAR => {
                 let op = if k == AMP {
@@ -210,7 +210,10 @@ impl Tu {
                     self.bin(XOR, I64, l.aux, r.aux),
                 );
                 let (x, z) = (self.bin(OR, I64, a, b), self.iconst(I64, 0));
-                return rvx(self.cmp(if k == EQ { C_EQ } else { C_NE }, x, z), T_INT);
+                return Ok(rvx(
+                    self.cmp(if k == EQ { C_EQ } else { C_NE }, x, z),
+                    T_INT,
+                ));
             }
             _ => {
                 let strict = if k == LT || k == LE {
@@ -226,9 +229,9 @@ impl Tu {
                     self.cmp([C_B, C_A, C_BE, C_AE][(k - LT) as usize], l.n, r.n),
                 );
                 let x = self.bin(AND, I32, e, b);
-                return rvx(self.bin(OR, I32, a, x), T_INT);
+                return Ok(rvx(self.bin(OR, I32, a, x), T_INT));
             }
         }
-        self.stashed(lo, hi, ty)
+        Ok(self.stashed(lo, hi, ty))
     }
 }

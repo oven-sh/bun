@@ -1,13 +1,12 @@
 //! What C code has for each thread, and the count of the threads that it has started.
-use crate::os::{Region, Undisturbed};
+use crate::os::Undisturbed;
 use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_void};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error};
 
 const MOST_VARIABLES: usize = 1 << 16;
-/// Also the room ahead of a copy, where its size is kept.
-const ALIGNMENT: usize = 64;
+const TABLE: Layout = Layout::new::<[usize; MOST_VARIABLES]>();
 /// `PTHREAD_DESTRUCTOR_ITERATIONS`
 const ROUNDS_OF_DESTRUCTORS: usize = 4;
 const IS_COUNTED: usize = 1 << 8;
@@ -18,8 +17,10 @@ static RUNNING: AtomicU32 = AtomicU32::new(0);
 // Without a destructor, for those run ahead of the handlers of `atexit` and `pthread_key_create`.
 thread_local! { static COPIES: Cell<*mut *mut u8> = const { Cell::new(core::ptr::null_mut()) }; }
 
-fn layout(size: usize) -> Layout {
-    Layout::from_size_align(ALIGNMENT + size, ALIGNMENT).expect("sizes have 32 bits")
+/// Of a copy that is aligned as the initial value is. The layout is kept right ahead of the copy, in room as large as the alignment.
+fn layout_for(initial: *const u8, size: usize) -> Layout {
+    let alignment = 1 << initial.addr().trailing_zeros().clamp(4, 12);
+    Layout::from_size_align(alignment + size, alignment).expect("sizes have 32 bits")
 }
 
 fn futex(operation: c_int, value: u32) {
@@ -71,14 +72,12 @@ unsafe extern "C" fn at_end_of_thread(state: *mut c_void) {
             for index in 1..NEXT_VARIABLE.load(SeqCst).min(MOST_VARIABLES) {
                 let copy = *copies.add(index);
                 if !copy.is_null() {
-                    let start = copy.sub(ALIGNMENT);
-                    dealloc(start, layout(*start.cast::<usize>()));
+                    let kept = copy.sub(size_of::<Layout>());
+                    let layout = kept.cast::<Layout>().read_unaligned();
+                    dealloc(copy.sub(layout.align()), layout);
                 }
             }
-            drop(Region::from_raw(
-                copies.cast(),
-                MOST_VARIABLES * size_of::<usize>(),
-            ));
+            dealloc(copies.cast(), TABLE);
         }
     }
     if state & IS_COUNTED != 0 && RUNNING.fetch_sub(1, SeqCst) == 1 {
@@ -97,22 +96,26 @@ unsafe fn first_access(initial: *const u8, number: &AtomicUsize, size: usize) ->
     // SAFETY: the table has room for `index`, and `initial` has `size` bytes.
     unsafe {
         if COPIES.get().is_null() {
-            let bytes = MOST_VARIABLES * size_of::<usize>();
-            let table = Region::new(bytes).unwrap_or_else(|| handle_alloc_error(layout(bytes)));
-            COPIES.set(table.into_raw().cast());
+            let table = alloc_zeroed(TABLE);
+            if table.is_null() {
+                handle_alloc_error(TABLE);
+            }
+            COPIES.set(table.cast());
             if libc::pthread_getspecific(key()).is_null() {
                 libc::pthread_setspecific(key(), core::ptr::without_provenance(1));
             }
         }
         let place = COPIES.get().add(index);
         if (*place).is_null() {
-            let start = alloc(layout(size));
+            let layout = layout_for(initial, size);
+            let start = alloc(layout);
             if start.is_null() {
-                handle_alloc_error(layout(size));
+                handle_alloc_error(layout);
             }
-            *start.cast::<usize>() = size;
-            core::ptr::copy_nonoverlapping(initial, start.add(ALIGNMENT), size);
-            *place = start.add(ALIGNMENT);
+            *place = start.add(layout.align());
+            let kept = (*place).sub(size_of::<Layout>());
+            kept.cast::<Layout>().write_unaligned(layout);
+            core::ptr::copy_nonoverlapping(initial, *place, size);
         }
         *place
     }
@@ -211,7 +214,7 @@ unsafe extern "C" fn thrd_exit(result: c_int) -> ! {
     unsafe { pthread_exit(result as usize) }
 }
 
-pub(crate) fn replacement_of(host: &dyn crate::Host, name: &[u8]) -> *const () {
+pub(crate) fn replacement_of(symbol: crate::support::Lookup<'_>, name: &[u8]) -> *const () {
     let (original, kept, replacement): (&CStr, _, _) = match name {
         b"pthread_create" => (
             c"pthread_create",
@@ -223,7 +226,7 @@ pub(crate) fn replacement_of(host: &dyn crate::Host, name: &[u8]) -> *const () {
         b"thrd_exit" => (c"pthread_exit", &PTHREAD_EXIT, thrd_exit as *const ()),
         _ => return core::ptr::null(),
     };
-    match host.symbol(original) as usize {
+    match symbol(original) as usize {
         0 => core::ptr::null(),
         address => {
             kept.store(address, SeqCst);

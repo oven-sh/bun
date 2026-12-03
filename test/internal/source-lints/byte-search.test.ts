@@ -136,8 +136,6 @@ const BANNED: { name: string; re: RegExp; hint: string }[] = [
 // Documented, ratcheted exceptions: `file: count`. Prefer converting over
 // adding an entry here.
 const ALLOW: Record<string, number> = {
-  // TODO: a kernel that classifies a block of text. One call for each token costs more than the vectors save.
-  "src/cc/lex.rs": 1,
   // `#[cfg(test)]` unit test built only by `cargo test -p bun_collections`,
   // which does not link the highway objects.
   "src/collections/linear_fifo.rs": 1,

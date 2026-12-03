@@ -9,8 +9,6 @@ path = "lib.rs"
 [lints]
 workspace = true
 
-# Files and symbols come from the `Host`, so that the bundler and the runtime each bring their own.
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+[dependencies]
 bstr.workspace = true
 bun_highway.workspace = true
-libc.workspace = true

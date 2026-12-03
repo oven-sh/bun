@@ -36,7 +36,15 @@ static u64 atomics(void) {
   return mix(h, c + s + (unsigned)i + l + expected);
 }
 
+static int order; static _Alignas(256) _Thread_local char aligned;
+__attribute__((constructor)) static void third(void);
+__attribute__((constructor)) static void third(void) { order = order * 10 + 3; }
+__attribute__((constructor(200))) static void second(void) { order = order * 10 + 2; }
+__attribute__((constructor(101))) static void first(void) { order = order * 10 + 1; }
+__attribute__((constructor)) void sync(void);
+
 int main(void) {
+  printf("%d %ld\n", order, (long)&aligned & 255);
   pthread_attr_t small; pthread_attr_init(&small); pthread_attr_setstacksize(&small, 1 << 17);
   pthread_t threads[4];
   for (long i = 0; i < 4; i++) pthread_create(&threads[i], &small, work, (void *)i);
@@ -53,7 +61,7 @@ int main(void) {
   REPEAT(keeps_errno); REPEAT(atomics);
   fflush(stdout);
   pid_t child = fork();
-  if (!child) { REPEAT(in_child); return 9; }
+  if (!child) { REPEAT(in_child); fflush(stdout); _exit(9); }
   int status; waitpid(child, &status, 0);
   printf("%d\n", WEXITSTATUS(status));
 

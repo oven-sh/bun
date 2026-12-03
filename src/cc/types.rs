@@ -1,5 +1,5 @@
-use crate::Tu;
 use crate::ir::*;
+use crate::{Res, Tu};
 
 /// Index << 2 | qualifiers.
 pub(crate) type Ty = u32;
@@ -55,6 +55,18 @@ pub(crate) const CL_SSE: u8 = 2;
 pub(crate) const ABI_MEM: u8 = 0x40;
 pub(crate) const ABI_X87: u8 = 0x41;
 const ABI_KNOWN: u8 = 0x80;
+
+/// A few lines of `typedef` make a type of any depth, or one with more parts than can be visited.
+struct Steps(u32);
+impl Steps {
+    fn new() -> Steps {
+        Steps(20_000)
+    }
+    fn take(&mut self) -> bool {
+        self.0 = self.0.saturating_sub(1);
+        self.0 != 0
+    }
+}
 
 impl Tu {
     #[inline(always)]
@@ -113,7 +125,8 @@ impl Tu {
         }
         self.t_voidp = self.ptr_to(T_VOID);
         let tag = self.new_type(KSTRUCT, AGG, 24, 8, 0);
-        self.t_valist = self.array_of(tag, 1);
+        self.t_valist = self.new_type(KARRAY, AGG, 24, 8, tag);
+        self.tm(self.t_valist).len = 1;
     }
     #[inline(always)]
     pub(crate) fn ptr_to(&mut self, ty: Ty) -> Ty {
@@ -126,19 +139,19 @@ impl Tu {
         self.tm(ty).ptr[(ty & 3) as usize] = p;
         p
     }
-    pub(crate) fn array_of(&mut self, base: Ty, len: i64) -> Ty {
+    pub(crate) fn array_of(&mut self, base: Ty, len: i64) -> Res<Ty> {
         let b = *self.t(base);
         if b.kind == KVOID || b.kind == KFUNC {
-            self.err("bad type of array elements");
+            return self.err("bad type of array elements");
         }
         if b.kind == KVLA {
             let size = self.size_node(base);
             let n = self.iconst(I64, len);
             let n = self.bin(MUL, I64, size, n);
-            return self.vla_of(base, n);
+            return Ok(self.vla_of(base, n));
         }
         let Some(size) = b.size.checked_mul(len) else {
-            self.err("type is too large")
+            return self.err("type is too large");
         };
         let t = self.new_type(
             KARRAY,
@@ -148,22 +161,23 @@ impl Tu {
             base,
         );
         self.tm(t).len = len;
-        t
+        Ok(t)
     }
-    pub(crate) fn require_object_type(&mut self, ty: Ty) {
+    pub(crate) fn require_object_type(&mut self, ty: Ty) -> Res {
         let t = self.t(ty);
         if t.size < 0 || t.kind == KVOID || t.kind == KFUNC {
-            self.err("incomplete type");
+            return self.err("incomplete type");
         }
+        Ok(())
     }
     /// An array of unknown size is completed by its initializer.
-    pub(crate) fn require_initializable_type(&mut self, ty: Ty) {
+    pub(crate) fn require_initializable_type(&mut self, ty: Ty) -> Res {
         let t = self.t(ty);
         self.require_object_type(if t.kind == KARRAY && t.len < 0 {
             t.base
         } else {
             ty
-        });
+        })
     }
     pub(crate) fn vla_of(&mut self, base: Ty, bytes: u32) -> Ty {
         let align = self.t(base).align;
@@ -211,49 +225,56 @@ impl Tu {
         matches!(self.kind(ty), KSTRUCT | KUNION)
     }
     #[inline(always)]
-    pub(crate) fn find_member(&mut self, ty: Ty, name: u32) -> Member {
+    pub(crate) fn find_member(&mut self, ty: Ty, name: u32) -> Res<Member> {
         let t = self.t(ty);
         let (first, n) = (t.first, t.nall);
         let names = &self.member_names.all()[first as usize..][..n as usize];
         if let Some(at) = names.iter().position(|&it| it == name) {
-            return self.members[first + at as u32];
+            return Ok(self.members[first + at as u32]);
         }
         self.err(&format!(
             "no member named {}",
             crate::util::lossy(self.name(name))
         ))
     }
+    #[inline]
     pub(crate) fn compatible(&self, a: Ty, b: Ty) -> bool {
+        a == b || self.alike(a, b, &mut Steps::new())
+    }
+    fn alike(&self, a: Ty, b: Ty, steps: &mut Steps) -> bool {
         if a == b {
             return true;
         }
         let (x, y) = (self.t(a), self.t(b));
-        if a & 3 != b & 3 || x.kind != y.kind {
+        if a & 3 != b & 3 || x.kind != y.kind || !steps.take() {
             return false;
         }
         match x.kind {
-            KPTR => self.compatible(x.base, y.base),
-            KARRAY => (x.len < 0 || y.len < 0 || x.len == y.len) && self.compatible(x.base, y.base),
-            KVLA => self.compatible(x.base, y.base),
+            KPTR | KVLA => self.alike(x.base, y.base, steps),
+            KARRAY => {
+                (x.len < 0 || y.len < 0 || x.len == y.len) && self.alike(x.base, y.base, steps)
+            }
             KSTRUCT | KUNION => x.origin == y.origin,
             KFUNC => {
-                self.compatible(x.base & !3, y.base & !3)
+                self.alike(x.base & !3, y.base & !3, steps)
                     && ((x.fl | y.fl) & TF_OLD != 0
                         || (x.n == y.n
                             && x.fl == y.fl
                             && (0..x.n).all(|i| {
-                                self.compatible(
-                                    self.params[x.first + i].ty & !3,
-                                    self.params[y.first + i].ty & !3,
-                                )
+                                let (p, q) = (self.params[x.first + i], self.params[y.first + i]);
+                                self.alike(p.ty & !3, q.ty & !3, steps)
                             })))
             }
             _ => x.fl & y.fl & TF_ENUM == 0 || x.origin == y.origin,
         }
     }
-    fn classify_into(&self, ty: Ty, off: u32, cl: &mut [u8; 2]) -> bool {
+    fn classify_into(&self, ty: Ty, off: u32, cl: &mut [u8; 2], steps: &mut Steps) -> bool {
         let t = self.t(ty);
+        if !steps.take() {
+            return false;
+        }
         match t.kind {
+            KARRAY if t.size <= 0 => true,
             KSTRUCT | KUNION => (0..t.n).all(|i| {
                 let m = self.members[t.first + i];
                 if m.is_bf {
@@ -264,10 +285,11 @@ impl Tu {
                     }
                     return true;
                 }
-                self.classify_into(m.ty, off + m.off, cl)
+                self.classify_into(m.ty, off + m.off, cl, steps)
             }),
-            KARRAY => (0..t.len.max(0) as u32)
-                .all(|i| self.classify_into(t.base, off + i * self.t(t.base).size as u32, cl)),
+            KARRAY => (0..t.len as u32).all(|i| {
+                self.classify_into(t.base, off + i * self.t(t.base).size as u32, cl, steps)
+            }),
             KLDOUBLE => false,
             KI128 | KU128 => {
                 *cl = [CL_INT; 2];
@@ -287,16 +309,17 @@ impl Tu {
             }
         }
     }
-    fn is_lone_ldouble(&self, ty: Ty) -> bool {
+    fn is_lone_ldouble(&self, ty: Ty, steps: &mut Steps) -> bool {
         let t = self.t(ty);
         match t.kind {
+            _ if !steps.take() => false,
             KLDOUBLE => true,
             KSTRUCT | KUNION => {
                 t.n > 0
-                    && (0..t.n).all(|i| self.is_lone_ldouble(self.members[t.first + i].ty))
                     && t.size == 16
+                    && (0..t.n).all(|i| self.is_lone_ldouble(self.members[t.first + i].ty, steps))
             }
-            KARRAY => t.len == 1 && self.is_lone_ldouble(t.base),
+            KARRAY => t.len == 1 && self.is_lone_ldouble(t.base, steps),
             _ => false,
         }
     }
@@ -309,12 +332,12 @@ impl Tu {
         let mut cl = [CL_NONE; 2];
         let abi = if t.size > 16 {
             ABI_MEM
-        } else if self.classify_into(ty, 0, &mut cl) {
+        } else if self.classify_into(ty, 0, &mut cl, &mut Steps::new()) {
             if t.size > 8 && cl[0] == CL_NONE {
                 cl[0] = CL_SSE;
             }
             cl[0] | cl[1] << 2
-        } else if self.is_lone_ldouble(ty) {
+        } else if self.is_lone_ldouble(ty, &mut Steps::new()) {
             ABI_X87
         } else {
             ABI_MEM

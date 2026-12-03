@@ -1,3 +1,4 @@
+line_behind_an_inlined_call 834 same
 loop_with_two_entries 60000000a32 same
 switches c2100aeb6594a62a same
 jumps f same

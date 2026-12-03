@@ -1,20 +1,56 @@
-use crate::program::{G, Sink, fail_with};
-use crate::unit::{MOST_IDENTIFIERS, Tu};
-use core::arch::x86_64::*;
+use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
+use crate::util::{chunk, chunk_mut};
+use bun_highway::{ByteSet, classify_c};
 
-#[derive(Copy, Clone, PartialEq)]
-#[repr(C, align(8))]
-pub(crate) struct Tok {
-    pub(crate) k: u8,
-    pub(crate) fl: u8,
-    pub(crate) aux: u16,
-    pub(crate) v: u32,
-}
+/// One word, for one store of the whole lets any later load be forwarded.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) struct Tok(u64);
 impl Tok {
-    /// One store of the whole lets any later load be forwarded.
+    /// Ends every run of tokens.
+    pub(crate) const END: Tok = Tok(0);
     #[inline(always)]
-    pub(crate) fn bits(self) -> u64 {
-        self.k as u64 | (self.fl as u64) << 8 | (self.aux as u64) << 16 | (self.v as u64) << 32
+    pub(crate) const fn new(k: u8, fl: u8, v: u32) -> Tok {
+        Tok(k as u64 | (fl as u64) << 8 | (v as u64) << 32)
+    }
+    #[inline(always)]
+    pub(crate) fn k(self) -> u8 {
+        self.0 as u8
+    }
+    #[inline(always)]
+    pub(crate) fn fl(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+    #[inline(always)]
+    pub(crate) fn aux(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+    #[inline(always)]
+    pub(crate) fn v(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+    #[inline(always)]
+    pub(crate) fn has(self, fl: u8) -> bool {
+        self.0 & (fl as u64) << 8 != 0
+    }
+    #[inline(always)]
+    pub(crate) fn with_k(self, k: u8) -> Tok {
+        Tok(self.0 & !0xff | k as u64)
+    }
+    #[inline(always)]
+    pub(crate) fn with_fl(self, fl: u8) -> Tok {
+        Tok(self.0 & !0xff00 | (fl as u64) << 8)
+    }
+    #[inline(always)]
+    pub(crate) fn with_aux(self, aux: u16) -> Tok {
+        Tok(self.0 & !0xffff_0000 | (aux as u64) << 16)
+    }
+    #[inline(always)]
+    pub(crate) fn with_v(self, v: u32) -> Tok {
+        Tok(self.0 & 0xffff_ffff | (v as u64) << 32)
+    }
+    #[inline(always)]
+    pub(crate) fn plus(self, fl: u8) -> Tok {
+        Tok(self.0 | (fl as u64) << 8)
     }
 }
 pub(crate) const SPACE: u8 = 1;
@@ -27,7 +63,7 @@ pub(crate) const STOP: u8 = 32;
 
 macro_rules! kinds { ($($n:ident = $v:expr_2021),* $(,)?) => { $(pub(crate) const $n: u8 = $v;)* } }
 kinds! {
-    EOF = 0, IDENT = 1, NUM = 2, CHR = 3, STR = 4, EOL = 5, PARAM = 6, PLACE = 7, OTHER = 8, ENDARG = 9, PASTE = 10, STRINGIZE = 11, VAOPT = 12, SMALL = 13,
+    EOF = 0, IDENT = 1, NUM = 2, CHR = 3, STR = 4, EOL = 5, PARAM = 6, PLACE = 7, OTHER = 8, ENDARG = 9, PASTE = 10, STRINGIZE = 11, VAOPT = 12, SMALL = 13, PACK = 14,
     LP = 16, RP = 17, LB = 18, RB = 19, LC = 20, RC = 21, SEMI = 22, COMMA = 23, DOT = 24, ARROW = 25, INC = 26, DEC = 27, TILDE = 28, NOT = 29,
     QUEST = 30, COLON = 31, ELLIPSIS = 32, HASH = 33, HASHHASH = 34,
     STAR = 36, SLASH = 37, PERCENT = 38, PLUS = 39, MINUS = 40, SHL = 41, SHR = 42, AMP = 43, CARET = 44, BAR = 45,
@@ -151,19 +187,47 @@ pub(crate) static ALIASES: &[(&str, u8)] = &[
 #[derive(Copy, Clone)]
 #[repr(C, align(32))]
 pub(crate) struct Ident {
-    pub(crate) pre: [u64; 2], // up to 15 bytes, or else a hash, the place and the length
+    pre: [u8; 16], // up to 15 bytes, or else a hash, the place and the length
     pub(crate) mac: u32,
     pub(crate) sym: u32,
-    pub(crate) tag: [u8; 3],
+    tag: [u8; 3],
     pub(crate) special: u8,
     pub(crate) label: u16,
-    pub(crate) kind: u8, // of the token
-    pub(crate) fl: u8,   // of the token
+    token: u16, // the kind and the flags
 }
 impl Ident {
+    pub(crate) const FREE: Ident = Ident {
+        pre: [0; 16],
+        mac: 0,
+        sym: 0,
+        tag: [0; 3],
+        special: 0,
+        label: 0,
+        token: 0,
+    };
+    pub(crate) const RESERVED: Ident = Ident {
+        pre: (1 << 127 | u64::MAX as u128).to_le_bytes(),
+        ..Ident::FREE
+    };
     #[inline(always)]
-    fn token_bits(&self) -> u16 {
-        unsafe { *(&raw const self.kind).cast::<u16>() }
+    fn key(&self) -> u128 {
+        u128::from_le_bytes(self.pre)
+    }
+    #[inline(always)]
+    pub(crate) fn kind(&self) -> u8 {
+        self.token as u8
+    }
+    pub(crate) fn set_kind(&mut self, kind: u8) {
+        self.token = self.token & 0xff00 | kind as u16;
+    }
+    /// Returns those that it has had.
+    pub(crate) fn set_fl(&mut self, fl: u8) -> u8 {
+        let before = (self.token >> 8) as u8;
+        self.token = self.token & 0xff | (fl as u16) << 8;
+        before
+    }
+    pub(crate) fn stop_batch(&mut self) {
+        self.token |= (STOP as u16) << 8;
     }
     pub(crate) fn tag(&self) -> u32 {
         u32::from_le_bytes([self.tag[0], self.tag[1], self.tag[2], 0])
@@ -171,65 +235,117 @@ impl Ident {
     pub(crate) fn set_tag(&mut self, s: u32) {
         self.tag.copy_from_slice(&s.to_le_bytes()[..3]);
     }
-}
-
-/// The text of the program that is being compiled.
-pub(crate) static mut SRC: *mut u8 = std::ptr::null_mut();
-
-#[inline(always)]
-pub(crate) fn src(off: u32) -> *const u8 {
-    unsafe { SRC.add(off as usize) }
-}
-#[inline(always)]
-pub(crate) fn off_of(p: *const u8) -> u32 {
-    unsafe { p.offset_from(SRC) as u32 }
-}
-/// Copies text into the source space, followed by zeros.
-pub(crate) fn add_text(s: &[u8]) -> u32 {
-    let g = G();
-    if !g.has_room_for_text(s.len()) {
-        fail_with("the program is too large".into());
+    #[inline]
+    pub(crate) fn name<'a>(&'a self, long_names: &'a [u8]) -> &'a [u8] {
+        let key = self.key();
+        if key >> 127 != 0 {
+            return &long_names[(key >> 64) as u32 as usize..]
+                [..(key >> 96) as usize & 0x7fff_ffff];
+        }
+        &self.pre[..16 - key.leading_zeros() as usize / 8]
     }
-    let at = g.text_end;
-    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), SRC.add(at as usize), s.len()) };
-    g.text_end += s.len() as u32 + 1;
-    at
 }
-struct EndOfText;
-impl Sink for EndOfText {
-    fn room(&mut self, bytes: usize) -> Option<&mut [u8]> {
-        let g = G();
-        if !g.has_room_for_text(bytes) {
+
+/// Zeros around the text, so that a look ahead or back finds something.
+const MARGIN: usize = 160;
+
+/// All that the program is read from.
+#[derive(Default)]
+pub(crate) struct Text(Vec<u8>);
+impl core::ops::Deref for Text {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl Text {
+    pub(crate) fn new() -> Text {
+        let mut text = Vec::with_capacity(1 << 15);
+        text.resize(2 * MARGIN, 0);
+        Text(text)
+    }
+    /// A zero follows.
+    pub(crate) fn add(&mut self, parts: &[&[u8]]) -> u32 {
+        let at = self.0.len() - MARGIN;
+        self.0.truncate(at);
+        parts.iter().for_each(|part| self.0.extend_from_slice(part));
+        self.0.extend_from_slice(&[0; 1 + MARGIN]);
+        at as u32
+    }
+    /// A newline lies ahead of a file. Returns where it starts and its length.
+    pub(crate) fn add_file(
+        &mut self,
+        fill: impl FnOnce(&mut Vec<u8>) -> bool,
+    ) -> Option<(u32, u32)> {
+        let before = self.0.len() - MARGIN;
+        self.0.truncate(before);
+        self.0.push(b'\n');
+        if !fill(&mut self.0) || self.0.len() > 2 * MOST_BYTES_OF_TEXT {
+            self.0.truncate(before);
+            self.0.extend_from_slice(&[0; MARGIN]);
             return None;
         }
-        if bytes >= 1 << 16 {
-            g.text.populate(g.text_end as usize, bytes);
-        }
-        Some(unsafe { std::slice::from_raw_parts_mut(SRC.add(g.text_end as usize), bytes) })
-    }
-    fn advance(&mut self, bytes: usize) {
-        G().text_end += bytes as u32;
+        tidy(&mut self.0, before + 1);
+        let len = self.0.len() - before - 1;
+        self.0.extend_from_slice(&[0; 64 + MARGIN]);
+        Some((before as u32 + 1, len as u32))
     }
 }
-/// A copy, for bodies are read again when the file may have changed. A newline lies ahead of it and zeros behind it.
-pub(crate) fn load_file(fill: impl FnOnce(&mut dyn Sink) -> bool) -> Option<(u32, u32)> {
-    let before = G().text_end;
-    G().text_end += 1;
-    if !fill(&mut EndOfText) {
-        unsafe {
-            std::ptr::write_bytes(
-                SRC.add(before as usize),
-                0,
-                (G().text_end - before) as usize,
-            )
-        };
-        G().text_end = before;
-        return None;
+
+/// Whether `next` may go on with what `before` ends in.
+fn belongs_to(before: &[u8], next: u8) -> bool {
+    let is_word = |c| is_id(c) || c == b'.';
+    let is_operator = |c| b"!#%&*+-./:<=>^|".contains(&c);
+    match *before {
+        [.., b'\\'] => next != b'\n',
+        [.., b'e' | b'E' | b'p' | b'P'] if matches!(next, b'+' | b'-') => true,
+        [.., b'e' | b'E' | b'p' | b'P', b'+' | b'-'] if next.is_ascii_digit() => true,
+        [.., last] if is_word(last) && (is_word(next) || b"\"'(".contains(&next)) => true,
+        [.., last] => is_operator(last) && is_operator(next),
+        [] => false,
     }
-    unsafe { *SRC.add(before as usize) = b'\n' };
-    let len = G().text_end - before - 1;
-    G().text_end += 64;
-    Some((before + 1, len))
+}
+/// Where a line splice ends that starts at `p`.
+fn end_of_splice(text: &[u8], p: usize) -> Option<usize> {
+    let rest = text[p..].strip_prefix(b"\\")?;
+    let blanks = rest.iter().take_while(|c| b" \t\r".contains(c)).count();
+    (rest.get(blanks) == Some(&b'\n')).then_some(p + blanks + 2)
+}
+/// Drops the byte order mark of a file, and leaves no line splice but of two bytes, and none in an identifier, a number, a punctuator or an escape sequence.
+pub(crate) fn tidy(text: &mut Vec<u8>, start: usize) {
+    let has_mark = text[start..].starts_with(b"\xef\xbb\xbf");
+    let (mut from, mut to) = (start + 3 * has_mark as usize, start);
+    let mut seen = from;
+    while let Some(distance) = bun_highway::index_of_char(&text[seen..], b'\\') {
+        let at = seen + distance;
+        seen = at + 1;
+        if end_of_splice(text, at).is_none() {
+            continue;
+        }
+        if from != to {
+            text.copy_within(from..at, to);
+        }
+        (from, to) = (at, to + at - from);
+        let mut splices = 0;
+        while from < text.len() {
+            if let Some(end) = end_of_splice(text, from) {
+                splices += 1;
+                from = end;
+            } else if belongs_to(&text[start..to], text[from]) {
+                text[to] = text[from];
+                (from, to) = (from + 1, to + 1);
+            } else {
+                break;
+            }
+        }
+        for _ in 0..splices {
+            *chunk_mut(text, to) = *b"\\\n";
+            to += 2;
+        }
+        seen = from;
+    }
+    text.drain(to..from);
 }
 
 const C_OTHER: u8 = 0;
@@ -249,7 +365,7 @@ const fn classes() -> ([u8; 256], [u8; 256]) {
         let b = i as u8;
         c[i] = match b {
             b'L' | b'u' | b'U' => C_PFX,
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 128..=255 => C_ID,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 127..=255 => C_ID,
             b'0'..=b'9' => C_DIGIT,
             b' ' | b'\t' | b'\r' | 11 | 12 => C_SPACE,
             b'\n' => C_NL,
@@ -277,443 +393,354 @@ const fn classes() -> ([u8; 256], [u8; 256]) {
 }
 static CLASS: [u8; 256] = classes().0;
 static SINGLE: [u8; 256] = classes().1;
-static MASKS: [u8; 32] = [
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+/// At `8 + n` the mask of the first `n` bytes of a word.
+static FIRST_BYTES: [u64; 25] = {
+    let mut t = [u64::MAX; 25];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = if i < 8 { 0 } else { (1 << ((i - 8) * 8)) - 1 };
+        i += 1;
+    }
+    t
+};
 
 #[inline(always)]
 pub(crate) fn is_id(c: u8) -> bool {
     matches!(CLASS[c as usize], C_ID | C_DIGIT | C_PFX)
 }
-#[inline(always)]
-unsafe fn ld(p: *const u8) -> __m128i {
-    unsafe { _mm_loadu_si128(p.cast::<__m128i>()) }
-}
-#[inline(always)]
-unsafe fn eq(x: __m128i, c: u8) -> __m128i {
-    unsafe { _mm_cmpeq_epi8(x, _mm_set1_epi8(c as i8)) }
-}
-/// Bit i: byte i is not part of an identifier.
-#[inline(always)]
-unsafe fn non_id_mask(x: __m128i) -> u32 {
-    unsafe {
-        let lo = _mm_setr_epi8(
-            13, 15, 15, 15, 31, 15, 15, 15, 15, 15, 14, 10, 10, 10, 10, 42,
-        );
-        let hi = _mm_setr_epi8(0, 0, 16, 1, 2, 36, 2, 4, 8, 8, 8, 8, 8, 8, 8, 8);
-        let m = _mm_set1_epi8(15);
-        let a = _mm_shuffle_epi8(lo, _mm_and_si128(x, m));
-        let b = _mm_shuffle_epi8(hi, _mm_and_si128(_mm_srli_epi16(x, 4), m));
-        _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(a, b), _mm_setzero_si128())) as u32
-    }
-}
 #[repr(C)]
 struct Found {
     bits: u64,
-    end: *const u8,
+    end: usize,
 }
-pub(crate) const BATCH: usize = 192;
-static UNUSUAL: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let s = b"\0\"'#\\./$@`";
-    let mut i = 0;
-    while i < s.len() {
-        t[s[i] as usize] = 16;
-        i += 1;
-    }
-    t
-};
-/// Of 64 bytes, those that are not white space and those that go on with the token of the byte ahead of them.
-#[inline(always)]
-unsafe fn classify(p: *const u8) -> (u64, u64) {
-    unsafe {
-        // 1: digits, 2 and 4: letters, 8, 32 and 128: operators that may be doubled, 16 and 64: other operators.
-        let lo = _mm_setr_epi8(
-            5,
-            23,
-            7,
-            7,
-            7,
-            23,
-            15,
-            7,
-            7,
-            7,
-            22,
-            10,
-            (2 + 32 + 128u8) as i8,
-            42,
-            2 + 8 + 32 + 64,
-            14,
-        );
-        let hi = _mm_setr_epi8(
-            0,
-            0,
-            24,
-            33,
-            2,
-            68,
-            2,
-            (4 + 128u8) as i8,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        );
-        let (nibble, zero) = (_mm_set1_epi8(15), _mm_setzero_si128());
-        let (mut other, mut space, mut second) = (0u64, 0u64, 0u64);
-        let mut before = zero;
-        for i in 0..4 {
-            let x = ld(p.add(i * 16));
-            let w = ld(p.add(i * 16).sub(1));
-            let t = _mm_and_si128(
-                _mm_shuffle_epi8(lo, _mm_and_si128(x, nibble)),
-                _mm_shuffle_epi8(hi, _mm_and_si128(_mm_srli_epi16(x, 4), nibble)),
-            );
-            other |= (_mm_movemask_epi8(_mm_andnot_si128(
-                x,
-                _mm_cmpeq_epi8(_mm_and_si128(t, _mm_set1_epi8(7)), zero),
-            )) as u64)
-                << (i * 16);
-            let y = _mm_sub_epi8(x, _mm_set1_epi8(1));
-            space |= (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(y, _mm_set1_epi8(31)), y))
-                as u64)
-                << (i * 16);
-            let no_op = _mm_cmpeq_epi8(_mm_and_si128(t, _mm_set1_epi8(-8)), zero);
-            let assigns = _mm_andnot_si128(_mm_alignr_epi8(no_op, before, 15), eq(x, b'='));
-            before = no_op;
-            let doubles = _mm_andnot_si128(
-                _mm_cmpeq_epi8(
-                    _mm_and_si128(t, _mm_set1_epi8((8 + 32 + 128u8) as i8)),
-                    zero,
-                ),
-                _mm_cmpeq_epi8(x, w),
-            );
-            let arrow = _mm_or_si128(
-                _mm_and_si128(eq(x, b'>'), eq(w, b'-')),
-                _mm_and_si128(eq(x, b'*'), eq(w, b'/')),
-            );
-            second |= (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(assigns, doubles), arrow))
-                as u64)
-                << (i * 16);
-        }
-        (!space, !(other | other << 1) | second)
-    }
-}
-#[inline(always)]
-unsafe fn hash16(y: __m128i) -> u32 {
-    unsafe {
-        _mm_crc32_u64(
-            _mm_crc32_u64(0, _mm_cvtsi128_si64(y) as u64),
-            _mm_extract_epi64(y, 1) as u64,
-        ) as u32
-    }
-}
+/// A token has 16 bits of its place, which have to do until the next batch but one.
+const BYTES_OF_BATCH: usize = 30_000;
+/// The tokens of one `refill`, and room to spare.
+pub(crate) const BATCH: usize = 256;
+/// A block has 48 at most.
+const ENOUGH: u8 = 200;
 #[inline(always)]
 fn mix(a: u64, b: u64) -> u64 {
     let r = (a as u128) * (b as u128);
     (r as u64) ^ (r >> 64) as u64
 }
-/// The first byte at or after `p` that is one of the given ones or zero.
-macro_rules! find { ($p:expr_2021, $($c:expr_2021),+) => {{
-    let mut q: *const u8 = $p;
-    loop {
-        let x = ld(q);
-        let mut m = _mm_cmpeq_epi8(x, _mm_setzero_si128());
-        $(m = _mm_or_si128(m, eq(x, $c));)+
-        let bits = _mm_movemask_epi8(m) as u32;
-        if bits != 0 { break q.add(bits.trailing_zeros() as usize); }
-        q = q.add(16);
+#[inline(always)]
+fn hash16(key: u128) -> u64 {
+    mix(
+        key as u64 ^ 0x9e3779b97f4a7c15,
+        (key >> 64) as u64 ^ 0xc2b2ae3d27d4eb4f,
+    )
+}
+#[inline(always)]
+fn hash_of_short(key: u128) -> u32 {
+    let folded = key as u64 ^ ((key >> 64) as u64).rotate_left(3);
+    folded.wrapping_mul(0x9e3779b97f4a7c15).swap_bytes() as u32
+}
+#[inline(always)]
+fn first_bytes(bytes: &[u8; 16], n: usize) -> u128 {
+    let [low, high] = [0, 8].map(|at| u64::from_le_bytes(*chunk(bytes, at)));
+    (low & FIRST_BYTES[8 + n]) as u128 | ((high & FIRST_BYTES[n]) as u128) << 64
+}
+
+/// `sorted` starts with zero.
+const fn all_but<const N: usize>(sorted: [u8; N]) -> ByteSet {
+    let mut ranges = [const { 1..=1 }; N];
+    let mut i = 0;
+    while i < N {
+        ranges[i] = sorted[i] + 1..=if i + 1 < N { sorted[i + 1] - 1 } else { 255 };
+        i += 1;
     }
-}} }
+    ByteSet::new(&ranges)
+}
+static ID: ByteSet = ByteSet::new(&[
+    b'a'..=b'z',
+    b'A'..=b'Z',
+    b'0'..=b'9',
+    b'_'..=b'_',
+    b'$'..=b'$',
+    127..=255,
+]);
+static UP_TO_SLASH: ByteSet = all_but(*b"\0/");
+static UP_TO_NEWLINE: ByteSet = all_but(*b"\0\n");
+static IN_STRING: ByteSet = all_but(*b"\0\n\"\\");
+static IN_CHARACTER: ByteSet = all_but(*b"\0\n'\\");
+static IN_DIRECTIVE: ByteSet = all_but(*b"\0\n\"'/{}");
+static SWITCHED_OFF: ByteSet = all_but(*b"\0\"#'/");
+static IN_BRACES: ByteSet = all_but(*b"\0\"#'/{}");
+static IN_PARENTHESES: ByteSet = all_but(*b"\0\"#'()/");
+
+#[inline(always)]
+fn behind(set: &ByteSet, s: &[u8], p: usize) -> usize {
+    p + set.prefix_len(&s[p..])
+}
 
 /// `p` is behind the opening of a comment.
 #[inline(always)]
-pub(crate) unsafe fn skip_block_comment(mut p: *const u8) -> *const u8 {
-    unsafe {
-        p = p.add(1);
-        if *p.sub(1) == 0 {
-            return p.sub(1);
+fn skip_block_comment(s: &[u8], mut p: usize) -> usize {
+    if s[p] == 0 {
+        return p;
+    }
+    loop {
+        p = behind(&UP_TO_SLASH, s, p + 1);
+        if s[p] == 0 {
+            return p;
         }
-        loop {
-            p = find!(p, b'/');
-            if *p == 0 {
-                return p;
-            }
-            if *p.sub(1) == b'*' {
-                return p.add(1);
-            }
-            p = p.add(1);
+        if s[p - 1] == b'*' {
+            return p + 1;
         }
     }
 }
 #[inline(always)]
-unsafe fn is_spliced(nl: *const u8) -> bool {
-    unsafe { *nl.sub(1) == b'\\' || (*nl.sub(1) == b'\r' && *nl.sub(2) == b'\\') }
+fn is_spliced(s: &[u8], nl: usize) -> bool {
+    s[nl - 1] == b'\\'
 }
 /// To the newline that ends a line comment.
-pub(crate) unsafe fn skip_line_comment(mut p: *const u8) -> *const u8 {
-    unsafe {
-        loop {
-            p = find!(p, b'\n');
-            if *p == 0 || !is_spliced(p) {
-                return p;
-            }
-            p = p.add(1);
+fn skip_line_comment(s: &[u8], mut p: usize) -> usize {
+    loop {
+        p = behind(&UP_TO_NEWLINE, s, p);
+        if s[p] == 0 || !is_spliced(s, p) {
+            return p;
         }
+        p += 1;
     }
 }
 /// `p` is behind the opening quote. Stops behind the closing one, or at the end of the line.
 #[inline(always)]
-pub(crate) unsafe fn skip_quoted(mut p: *const u8, q: u8) -> *const u8 {
-    unsafe {
-        loop {
-            p = find!(p, q, b'\\', b'\n');
-            let c = *p;
-            if c == q {
-                return p.add(1);
-            }
-            if c != b'\\' {
-                return p;
-            }
-            p = p.add(if *p.add(1) == b'\r' && *p.add(2) == b'\n' {
-                3
-            } else if *p.add(1) == 0 {
-                1
-            } else {
-                2
-            });
+fn skip_quoted(s: &[u8], mut p: usize, q: u8) -> usize {
+    let inside = if q == b'"' { &IN_STRING } else { &IN_CHARACTER };
+    loop {
+        p = behind(inside, s, p);
+        let &[c, d] = chunk(s, p);
+        if c == q {
+            return p + 1;
         }
+        if c != b'\\' {
+            return p;
+        }
+        p += if d == 0 { 1 } else { 2 };
     }
 }
 /// To the newline that ends a directive. Also reports whether its braces fail to pair up.
-pub(crate) unsafe fn skip_directive(mut p: *const u8, unbalanced: &mut bool) -> *const u8 {
-    unsafe {
-        let mut depth = 0;
-        loop {
-            p = find!(p, b'\n', b'/', b'"', b'\'', b'{', b'}');
-            match *p {
-                b'\n' => {
-                    if !is_spliced(p) {
-                        break;
-                    }
-                    p = p.add(1);
+pub(crate) fn skip_directive(s: &[u8], mut p: usize, unbalanced: &mut bool) -> usize {
+    let mut depth = 0;
+    loop {
+        p = behind(&IN_DIRECTIVE, s, p);
+        match s[p] {
+            b'\n' => {
+                if !is_spliced(s, p) {
+                    break;
                 }
-                0 => break,
-                b'/' => {
-                    p = match *p.add(1) {
-                        b'*' => skip_block_comment(p.add(2)),
-                        b'/' => skip_line_comment(p),
-                        _ => p.add(1),
-                    }
-                }
-                b'{' => {
-                    depth += 1;
-                    p = p.add(1);
-                }
-                b'}' => {
-                    depth -= 1;
-                    *unbalanced |= depth < 0;
-                    p = p.add(1);
-                }
-                q => p = skip_quoted(p.add(1), q),
+                p += 1;
             }
+            0 => break,
+            b'/' => {
+                p = match s[p + 1] {
+                    b'*' => skip_block_comment(s, p + 2),
+                    b'/' => skip_line_comment(s, p),
+                    _ => p + 1,
+                }
+            }
+            b'{' => {
+                depth += 1;
+                p += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                *unbalanced |= depth < 0;
+                p += 1;
+            }
+            q => p = skip_quoted(s, p + 1, q),
         }
-        *unbalanced |= depth != 0;
-        p
     }
+    *unbalanced |= depth != 0;
+    p
 }
 #[inline(always)]
-unsafe fn starts_line(hash: *const u8, after_comment: *const u8) -> bool {
-    unsafe {
-        let mut q = hash;
-        loop {
-            if q == after_comment {
-                return true;
-            }
-            q = q.sub(1);
-            match *q {
-                b'\n' => return !is_spliced(q),
-                b' ' | b'\t' => {}
-                _ => return false,
-            }
+fn starts_line(s: &[u8], hash: usize, after_comment: usize) -> bool {
+    let mut q = hash;
+    loop {
+        if q == after_comment {
+            return true;
+        }
+        q -= 1;
+        match s[q] {
+            b'\n' => return !is_spliced(s, q),
+            b' ' | b'\t' => {}
+            _ => return false,
         }
     }
 }
 /// In text that an #if has switched off: to behind the next `#` that starts a directive, or to the end.
-pub(crate) unsafe fn skip_to_directive(mut p: *const u8) -> *const u8 {
-    unsafe {
-        let mut after_comment = std::ptr::null();
-        loop {
-            p = find!(p, b'#', b'/', b'"', b'\'');
-            match *p {
-                0 => return p,
-                b'#' => {
-                    if starts_line(p, after_comment) {
-                        return p.add(1);
-                    }
-                    p = p.add(1);
+pub(crate) fn skip_to_directive(s: &[u8], mut p: usize) -> usize {
+    let mut after_comment = 0;
+    loop {
+        p = behind(&SWITCHED_OFF, s, p);
+        match s[p] {
+            0 => return p,
+            b'#' => {
+                if starts_line(s, p, after_comment) {
+                    return p + 1;
                 }
-                b'/' => {
-                    p = match *p.add(1) {
-                        b'*' => {
-                            let first = starts_line(p, after_comment);
-                            let e = skip_block_comment(p.add(2));
-                            if first {
-                                after_comment = e;
-                            }
-                            e
-                        }
-                        b'/' => skip_line_comment(p),
-                        _ => p.add(1),
-                    }
-                }
-                q => p = skip_quoted(p.add(1), q),
+                p += 1;
             }
+            b'/' => {
+                p = match s[p + 1] {
+                    b'*' => {
+                        let first = starts_line(s, p, after_comment);
+                        let e = skip_block_comment(s, p + 2);
+                        if first {
+                            after_comment = e;
+                        }
+                        e
+                    }
+                    b'/' => skip_line_comment(s, p),
+                    _ => p + 1,
+                }
+            }
+            q => p = skip_quoted(s, p + 1, q),
         }
     }
 }
 /// Pairs up brackets without making tokens. Stops behind the closing one (depth 0), behind the `#` of a directive, or at the end.
 #[inline(always)]
-pub(crate) unsafe fn skip_nested(
-    mut p: *const u8,
-    open: u8,
-    close: u8,
-    depth: &mut i32,
-) -> *const u8 {
-    unsafe {
-        let mut after_comment = std::ptr::null();
-        loop {
-            p = find!(p, open, close, b'#', b'/', b'"', b'\'');
-            let c = *p;
-            if c == open {
-                *depth += 1;
-                p = p.add(1);
-            } else if c == close {
-                *depth -= 1;
-                p = p.add(1);
-                if *depth == 0 {
-                    return p;
-                }
-            } else if c == b'/' {
-                p = match *p.add(1) {
-                    b'*' => {
-                        let e = skip_block_comment(p.add(2));
-                        if *e != b'\n' && starts_line(p, after_comment) {
-                            after_comment = e;
-                        }
-                        e
+pub(crate) fn skip_nested(s: &[u8], mut p: usize, open: u8, close: u8, depth: &mut i32) -> usize {
+    let inside = if open == b'{' {
+        &IN_BRACES
+    } else {
+        &IN_PARENTHESES
+    };
+    let mut after_comment = 0;
+    loop {
+        p = behind(inside, s, p);
+        let c = s[p];
+        if c == open {
+            *depth += 1;
+            p += 1;
+        } else if c == close {
+            *depth -= 1;
+            p += 1;
+            if *depth == 0 {
+                return p;
+            }
+        } else if c == b'/' {
+            p = match s[p + 1] {
+                b'*' => {
+                    let e = skip_block_comment(s, p + 2);
+                    if s[e] != b'\n' && starts_line(s, p, after_comment) {
+                        after_comment = e;
                     }
-                    b'/' => skip_line_comment(p),
-                    _ => p.add(1),
+                    e
                 }
-            } else if c == b'#' {
-                p = p.add(1);
-                if starts_line(p.sub(1), after_comment) {
-                    return p;
-                }
-            } else if c == 0 {
-                return p;
-            } else {
-                p = skip_quoted(p.add(1), c);
+                b'/' => skip_line_comment(s, p),
+                _ => p + 1,
             }
+        } else if c == b'#' {
+            p += 1;
+            if starts_line(s, p - 1, after_comment) {
+                return p;
+            }
+        } else if c == 0 {
+            return p;
+        } else {
+            p = skip_quoted(s, p + 1, c);
         }
     }
 }
-pub(crate) unsafe fn count_lines(mut p: *const u8, end: *const u8) -> u32 {
-    unsafe {
-        let mut n = 0;
-        while p.add(1024) <= end {
-            let mut sum = _mm_setzero_si128();
-            for i in 0..64 {
-                sum = _mm_sub_epi8(sum, eq(ld(p.add(i * 16)), b'\n'));
-            }
-            let s = _mm_sad_epu8(sum, _mm_setzero_si128());
-            n += (_mm_cvtsi128_si32(s) + _mm_extract_epi16(s, 4)) as u32;
-            p = p.add(1024);
+pub(crate) fn num_end(s: &[u8], mut p: usize) -> usize {
+    loop {
+        let c = s[p];
+        if !is_id(c)
+            && c != b'.'
+            && !((c == b'+' || c == b'-') && matches!(s[p - 1] | 32, b'e' | b'p'))
+        {
+            return p;
         }
-        while p.add(16) <= end {
-            n += (_mm_movemask_epi8(eq(ld(p), b'\n')) as u32).count_ones();
-            p = p.add(16);
-        }
-        while p < end {
-            n += (*p == b'\n') as u32;
-            p = p.add(1);
-        }
-        n
+        p += 1;
     }
 }
-pub(crate) unsafe fn num_end(mut p: *const u8) -> *const u8 {
-    unsafe {
-        loop {
-            let c = *p;
-            if !is_id(c)
-                && c != b'.'
-                && !((c == b'+' || c == b'-') && matches!(*p.sub(1) | 32, b'e' | b'p'))
-            {
-                return p;
+
+/// Up to 16.
+#[inline(always)]
+fn length_at(i: usize, goes_on: u64) -> usize {
+    (!(goes_on >> i) & !1 | 1 << 16).trailing_zeros() as usize
+}
+/// 48 bytes in which tokens start, and what follows them.
+struct Block<'a> {
+    bytes: &'a [u8; 80],
+    at: usize,
+    goes_on: u64,
+    /// Shifted to where the flag is.
+    spaced: u64,
+}
+impl Block<'_> {
+    #[inline(always)]
+    fn place(&self, i: usize) -> u64 {
+        (((self.at + i) as u32) << 16) as u64 | self.spaced >> i & (SPACE as u64) << 8
+    }
+    /// Takes tokens for as long as they are where their hash points. Returns the starts that are left.
+    #[inline(never)]
+    fn known_tokens(
+        &self,
+        mut starts: u64,
+        table: &[Ident],
+        batch: &mut [Tok; BATCH],
+        out: &mut u8,
+    ) -> u64 {
+        let (mask, mut next) = (table.len().checked_sub(1).expect("is not empty"), *out);
+        while starts != 0 {
+            let i = starts.trailing_zeros() as usize;
+            let key = first_bytes(chunk(self.bytes, i), length_at(i, self.goes_on));
+            let first = (hash_of_short(key) << 1) as usize & mask;
+            let id = (first + (table[first].key() != key) as usize) & mask;
+            if table[id].key() != key {
+                break;
             }
-            p = p.add(1);
+            let t = Tok(table[id].token as u64 | self.place(i) | (id as u64) << 32);
+            batch[next as usize] = t;
+            next += 1;
+            starts &= starts - 1;
+            if t.has(STOP) {
+                break;
+            }
         }
+        *out = next;
+        starts
     }
 }
 
 impl Tu {
-    pub(crate) fn name(&self, id: u32) -> &'static [u8] {
-        let [a, b] = self.idents[id].pre;
-        unsafe {
-            if b >> 63 != 0 {
-                return std::slice::from_raw_parts(src(b as u32), (b >> 32) as usize & 0xffff);
-            }
-            std::slice::from_raw_parts(
-                self.idents.ptr.add(id as usize) as *const u8,
-                16 - ((b as u128) << 64 | a as u128).leading_zeros() as usize / 8,
-            )
-        }
+    pub(crate) fn name(&self, id: u32) -> &[u8] {
+        self.idents[id].name(&self.long_names)
     }
     pub(crate) fn intern_str(&mut self, s: &[u8]) -> u32 {
-        let at = add_text(s);
-        unsafe { self.lex_ident(src(at)).0 }
+        let at = self.g.text.add(&[s]);
+        self.lex_ident(at as usize).0
     }
     /// A table that is full stays where it is, and a larger one follows it.
     #[inline(always)]
-    unsafe fn find(&mut self, h: u32, pre: [u64; 2], same: impl Fn(&Ident) -> bool) -> u32 {
+    fn find(&mut self, h: u32, key: u128, same: impl Fn(&Self, &Ident) -> bool) -> u32 {
         let (mut start, mut mask) = (0, self.table_mask);
         loop {
-            let mut i = h & mask & !1;
+            let mut i = h << 1 & mask;
             loop {
                 let d = &self.idents[start + i];
-                if same(d) {
+                if same(self, d) {
                     return start + i;
                 }
-                if d.pre[0] == 0 {
+                if d.key() as u64 == 0 {
                     break;
                 }
                 i = (i + 1) & mask;
             }
             if start == self.last_table {
                 self.idents[start + i] = Ident {
-                    pre,
-                    mac: 0,
-                    sym: 0,
-                    tag: [0; 3],
-                    label: 0,
-                    kind: IDENT,
-                    special: 0,
-                    fl: DONE,
+                    pre: key.to_le_bytes(),
+                    token: IDENT as u16 | (DONE as u16) << 8,
+                    ..Ident::FREE
                 };
                 self.room -= 1;
                 if self.room == 0 {
-                    self.last_table = start + mask + 1;
-                    self.room = (mask + 1) * 5 / 2;
-                    if self.last_table + (mask + 1) * 4 > MOST_IDENTIFIERS {
-                        self.err("too many identifiers");
-                    }
+                    self.add_table(start + mask + 1, (mask + 1) * 4);
                 }
                 return start + i;
             }
@@ -721,597 +748,437 @@ impl Tu {
             mask = mask * 4 + 3;
         }
     }
+    #[cold]
+    fn add_table(&mut self, start: u32, entries: u32) {
+        self.last_table = start;
+        self.room = entries / 8 * 5;
+        self.idents.resize(start + entries, Ident::FREE);
+    }
     #[inline(never)]
-    unsafe fn lex_long_ident(&mut self, p: *const u8) -> (u32, *const u8) {
-        unsafe {
-            let mut h = mix(
-                p.cast::<u64>().read_unaligned() ^ 0x9e3779b97f4a7c15,
-                p.add(8).cast::<u64>().read_unaligned() ^ 0xc2b2ae3d27d4eb4f,
-            );
-            let mut q = p.add(16);
-            loop {
-                let x = ld(q);
-                let n = (non_id_mask(x) | 0x10000).trailing_zeros() as usize;
-                let y = _mm_and_si128(x, ld(MASKS.as_ptr().add(16 - n)));
-                h = mix(
-                    h ^ _mm_cvtsi128_si64(y) as u64,
-                    _mm_extract_epi64(y, 1) as u64 ^ 0xc2b2ae3d27d4eb4f,
-                );
-                q = q.add(n);
-                if n < 16 {
-                    break;
-                }
-            }
-            let len = q.offset_from(p) as usize;
-            let pre = [h | 1, off_of(p) as u64 | (len as u64) << 32 | 1 << 63];
-            let same = |d: &Ident| {
-                if d.pre[0] != pre[0] || d.pre[1] >> 32 != pre[1] >> 32 {
-                    return false;
-                }
-                let o = src(d.pre[1] as u32);
-                let mut i = 0;
-                while i + 16 < len {
-                    if _mm_movemask_epi8(_mm_cmpeq_epi8(ld(o.add(i)), ld(p.add(i)))) != 0xffff {
-                        return false;
-                    }
-                    i += 16;
-                }
-                _mm_movemask_epi8(_mm_cmpeq_epi8(ld(o.add(len - 16)), ld(p.add(len - 16))))
-                    == 0xffff
-            };
-            let v = self.find((h >> 32) as u32, pre, same);
-            if self.idents[v].pre[1] == pre[1] {
-                if len > 0xffff || !G().has_room_for_name(len) {
-                    self.err("identifier is too long");
-                }
-                let names = &mut G().names;
-                for i in (0..len).step_by(16) {
-                    _mm_storeu_si128(SRC.add(*names as usize + i).cast::<__m128i>(), ld(p.add(i)));
-                }
-                self.idents[v].pre[1] = pre[1] >> 32 << 32 | *names as u64;
-                *names += len as u32;
-            }
-            (v, q)
+    fn lex_long_ident(&mut self, p: usize) -> (u32, usize) {
+        let s = &*self.g.text;
+        let end = behind(&ID, s, p + 16);
+        let len = end - p;
+        let mut h = hash16(u128::from_le_bytes(*chunk(s, p)));
+        let mut q = p + 16;
+        while q + 16 < end {
+            h = hash16(u128::from_le_bytes(*chunk(s, q)) ^ h as u128);
+            q += 16;
         }
+        h = hash16(u128::from_le_bytes(*chunk(s, end - 16)) ^ h as u128);
+        let key = (h | 1) as u128
+            | (self.long_names.len() as u128) << 64
+            | (len as u128) << 96
+            | 1 << 127;
+        const PLACE: u128 = 0xffff_ffff << 64;
+        let v = self.find((h >> 32) as u32, key, |s, d| {
+            (d.key() ^ key) & !PLACE == 0 && *d.name(&s.long_names) == s.g.text[p..end]
+        });
+        if self.idents[v].key() == key {
+            self.long_names.extend_from_slice(&self.g.text[p..end]);
+        }
+        (v, end)
     }
     #[inline(always)]
-    pub(crate) unsafe fn lex_ident(&mut self, p: *const u8) -> (u32, *const u8) {
-        unsafe {
-            let x = ld(p);
-            let m = non_id_mask(x);
-            if m == 0 {
-                return self.lex_long_ident(p);
-            }
-            let n = m.trailing_zeros() as usize;
-            (self.intern_short(x, n), p.add(n))
+    pub(crate) fn lex_ident(&mut self, p: usize) -> (u32, usize) {
+        let bytes = chunk(&self.g.text, p);
+        let n = ID.prefix_len(bytes);
+        if n >= 16 {
+            return self.lex_long_ident(p);
         }
+        (self.intern_short(first_bytes(bytes, n)), p + n)
     }
     #[inline(always)]
-    unsafe fn intern_short(&mut self, x: __m128i, n: usize) -> u32 {
-        unsafe {
-            let y = _mm_and_si128(x, ld(MASKS.as_ptr().add(16 - n)));
-            let pre = [_mm_cvtsi128_si64(y) as u64, _mm_extract_epi64(y, 1) as u64];
-            self.find(hash16(y), pre, |d| d.pre == pre)
-        }
+    fn intern_short(&mut self, key: u128) -> u32 {
+        self.find(hash_of_short(key), key, |_, d| d.key() == key)
     }
     pub(crate) fn intern_punctuators(&mut self) {
         for k in LP..=OREQ {
             let mut text = [0u8; 16];
             let s = SPELL[k as usize].as_bytes();
-            if !s.is_empty() && k != HASH && k != HASHHASH {
+            if !s.is_empty() && !matches!(k, HASH | HASHHASH | DOT | ELLIPSIS) {
                 text[..s.len()].copy_from_slice(s);
-                let id = unsafe { self.intern_short(ld(text.as_ptr()), s.len()) };
-                self.idents[id].kind = k;
+                let id = self.intern_short(u128::from_le_bytes(text));
+                self.idents[id].set_kind(k);
                 if k == LC {
                     self.id_brace = id;
                 }
             }
         }
     }
-    /// A token that a line splice cuts in two is put together in a copy.
-    #[cold]
-    #[inline(never)]
-    unsafe fn lex_spliced(&mut self, start: *const u8, fl: u8) -> Tok {
-        unsafe {
-            let mut text = Vec::new();
-            let mut p = start;
-            loop {
-                if *p == b'\\' && (*p.add(1) == b'\n' || *p.add(1) == b'\r') {
-                    p = p.add(if *p.add(1) == b'\r' { 3 } else { 2 });
-                } else if is_id(*p) || (*p == b'.' && start.read().is_ascii_digit()) {
-                    text.push(*p);
-                    p = p.add(1);
-                } else {
-                    break;
-                }
-            }
-            let at = add_text(&text);
-            self.p = p;
-            if start.read().is_ascii_digit() {
-                return Tok {
-                    k: NUM,
-                    fl,
-                    aux: 0,
-                    v: at,
-                };
-            }
-            Tok {
-                k: IDENT,
-                fl,
-                aux: 0,
-                v: self.lex_ident(src(at)).0,
-            }
-        }
-    }
     #[inline(always)]
-    unsafe fn continues(q: *const u8) -> bool {
-        unsafe {
-            *q == b'\\'
-                && ((*q.add(1) == b'\n' && is_id(*q.add(2)))
-                    || (*q.add(1) == b'\r' && is_id(*q.add(3))))
-        }
+    fn identifier_at(&mut self, p: usize, fl: u8) -> Tok {
+        let v;
+        (v, self.p) = self.lex_ident(p);
+        Tok::new(IDENT, fl, v)
     }
 
     /// The next token of the text. In a directive the end of the line is a token.
     #[inline(always)]
     pub(crate) fn lex<const DIRECTIVE: bool>(&mut self) -> Tok {
-        unsafe {
-            let mut p = self.p;
-            let mut fl = 0u8;
-            loop {
-                let c = *p;
-                match CLASS[c as usize] {
-                    C_ID => {
-                        let (v, q) = self.lex_ident(p);
-                        if Self::continues(q) {
-                            return self.lex_spliced(p, fl);
-                        }
-                        self.p = q;
-                        return Tok {
-                            k: IDENT,
-                            fl,
-                            aux: 0,
-                            v,
-                        };
-                    }
-                    C_SINGLE => {
-                        self.p = p.add(1);
-                        return Tok {
-                            k: SINGLE[c as usize],
-                            fl,
-                            aux: 0,
-                            v: 0,
-                        };
-                    }
-                    C_SPACE => {
-                        fl |= SPACE;
-                        p = p.add(1);
-                    }
-                    C_NL => {
-                        if DIRECTIVE {
-                            self.p = p;
-                            return Tok {
-                                k: EOL,
-                                fl,
-                                aux: 0,
-                                v: 0,
-                            };
-                        }
-                        fl |= SPACE | BOL;
-                        let m = !(_mm_movemask_epi8(eq(ld(p.add(1)), b' ')) as u32);
-                        p = p.add(1 + m.trailing_zeros() as usize);
-                    }
-                    C_DIGIT => {
-                        let q = num_end(p.add(1));
-                        if Self::continues(q) {
-                            return self.lex_spliced(p, fl);
-                        }
-                        self.p = q;
-                        return Tok {
-                            k: NUM,
-                            fl,
-                            aux: 0,
-                            v: off_of(p),
-                        };
-                    }
-                    C_PFX => {
-                        let q = if c == b'u' && *p.add(1) == b'8' {
-                            p.add(2)
-                        } else {
-                            p.add(1)
-                        };
-                        if *q == b'"' || *q == b'\'' {
-                            self.p = skip_quoted(q.add(1), *q);
-                            return Tok {
-                                k: if *q == b'"' { STR } else { CHR },
-                                fl,
-                                aux: 0,
-                                v: off_of(p),
-                            };
-                        }
-                        let (v, q) = self.lex_ident(p);
-                        if Self::continues(q) {
-                            return self.lex_spliced(p, fl);
-                        }
-                        self.p = q;
-                        return Tok {
-                            k: IDENT,
-                            fl,
-                            aux: 0,
-                            v,
-                        };
-                    }
-                    C_NUL => {
+        let s = &*self.g.text;
+        let mut p = self.p;
+        let mut fl = 0u8;
+        let t = loop {
+            let &[c, d, e] = chunk(s, p);
+            match CLASS[c as usize] {
+                C_ID => {
+                    break self.identifier_at(p, fl);
+                }
+                C_SINGLE => {
+                    self.p = p + 1;
+                    break Tok::new(SINGLE[c as usize], fl, 0);
+                }
+                C_SPACE => {
+                    fl |= SPACE;
+                    p += 1;
+                }
+                C_NL => {
+                    if DIRECTIVE {
                         self.p = p;
-                        return Tok {
-                            k: if DIRECTIVE { EOL } else { EOF },
-                            fl,
-                            aux: 0,
-                            v: 0,
-                        };
+                        break Tok::new(EOL, fl, 0);
                     }
-                    _ => {
-                        let d = *p.add(1);
-                        let (k, n) = match c {
-                            b'=' => {
-                                if d == b'=' {
-                                    (EQ, 2)
-                                } else {
-                                    (ASSIGN, 1)
-                                }
+                    fl |= SPACE | BOL;
+                    let others = u64::from_le_bytes(*chunk(s, p + 1)) ^ 0x2020_2020_2020_2020;
+                    p += 1 + others.trailing_zeros() as usize / 8;
+                }
+                C_DIGIT => {
+                    self.p = num_end(s, p + 1);
+                    break Tok::new(NUM, fl, p as u32);
+                }
+                C_PFX => {
+                    let q = if c == b'u' && d == b'8' { p + 2 } else { p + 1 };
+                    if s[q] == b'"' || s[q] == b'\'' {
+                        self.p = skip_quoted(s, q + 1, s[q]);
+                        break Tok::new(if s[q] == b'"' { STR } else { CHR }, fl, p as u32);
+                    }
+                    break self.identifier_at(p, fl);
+                }
+                C_NUL => {
+                    self.p = p;
+                    break Tok::new(if DIRECTIVE { EOL } else { EOF }, fl, 0);
+                }
+                _ => {
+                    let (k, n) = match c {
+                        b'=' => {
+                            if d == b'=' {
+                                (EQ, 2)
+                            } else {
+                                (ASSIGN, 1)
                             }
-                            b'-' => match d {
-                                b'>' => (ARROW, 2),
-                                b'-' => (DEC, 2),
-                                b'=' => (SUBEQ, 2),
-                                _ => (MINUS, 1),
-                            },
+                        }
+                        b'-' => match d {
+                            b'>' => (ARROW, 2),
+                            b'-' => (DEC, 2),
+                            b'=' => (SUBEQ, 2),
+                            _ => (MINUS, 1),
+                        },
+                        b'*' => {
+                            if d == b'=' {
+                                (MULEQ, 2)
+                            } else {
+                                (STAR, 1)
+                            }
+                        }
+                        b'/' => match d {
                             b'*' => {
-                                if d == b'=' {
-                                    (MULEQ, 2)
-                                } else {
-                                    (STAR, 1)
-                                }
-                            }
-                            b'/' => match d {
-                                b'*' => {
-                                    p = skip_block_comment(p.add(2));
-                                    fl |= SPACE;
-                                    continue;
-                                }
-                                b'/' => {
-                                    p = skip_line_comment(p);
-                                    fl |= SPACE;
-                                    continue;
-                                }
-                                b'=' => (DIVEQ, 2),
-                                _ => (SLASH, 1),
-                            },
-                            b'&' => match d {
-                                b'&' => (ANDAND, 2),
-                                b'=' => (ANDEQ, 2),
-                                _ => (AMP, 1),
-                            },
-                            b'|' => match d {
-                                b'|' => (OROR, 2),
-                                b'=' => (OREQ, 2),
-                                _ => (BAR, 1),
-                            },
-                            b'+' => match d {
-                                b'+' => (INC, 2),
-                                b'=' => (ADDEQ, 2),
-                                _ => (PLUS, 1),
-                            },
-                            b'!' => {
-                                if d == b'=' {
-                                    (NE, 2)
-                                } else {
-                                    (NOT, 1)
-                                }
-                            }
-                            b'<' => match d {
-                                b'=' => (LE, 2),
-                                b'<' => {
-                                    if *p.add(2) == b'=' {
-                                        (SHLEQ, 3)
-                                    } else {
-                                        (SHL, 2)
-                                    }
-                                }
-                                _ => (LT, 1),
-                            },
-                            b'>' => match d {
-                                b'=' => (GE, 2),
-                                b'>' => {
-                                    if *p.add(2) == b'=' {
-                                        (SHREQ, 3)
-                                    } else {
-                                        (SHR, 2)
-                                    }
-                                }
-                                _ => (GT, 1),
-                            },
-                            b'.' => {
-                                if d.is_ascii_digit() {
-                                    self.p = num_end(p.add(1));
-                                    return Tok {
-                                        k: NUM,
-                                        fl,
-                                        aux: 0,
-                                        v: off_of(p),
-                                    };
-                                }
-                                if d == b'.' && *p.add(2) == b'.' {
-                                    (ELLIPSIS, 3)
-                                } else {
-                                    (DOT, 1)
-                                }
-                            }
-                            b'"' | b'\'' => {
-                                self.p = skip_quoted(p.add(1), c);
-                                return Tok {
-                                    k: if c == b'"' { STR } else { CHR },
-                                    fl,
-                                    aux: 0,
-                                    v: off_of(p),
-                                };
-                            }
-                            b'%' => {
-                                if d == b'=' {
-                                    (MODEQ, 2)
-                                } else {
-                                    (PERCENT, 1)
-                                }
-                            }
-                            b'^' => {
-                                if d == b'=' {
-                                    (XOREQ, 2)
-                                } else {
-                                    (CARET, 1)
-                                }
-                            }
-                            b'#' => {
-                                if d == b'#' {
-                                    (HASHHASH, 2)
-                                } else {
-                                    (HASH, 1)
-                                }
-                            }
-                            b'\\' if d == b'\n' || d == b'\r' => {
-                                p = p.add(if d == b'\r' && *p.add(2) == b'\n' {
-                                    3
-                                } else {
-                                    2
-                                });
+                                p = skip_block_comment(s, p + 2);
+                                fl |= SPACE;
                                 continue;
                             }
-                            _ => {
-                                self.p = p.add(1);
-                                return Tok {
-                                    k: OTHER,
-                                    fl,
-                                    aux: 0,
-                                    v: off_of(p),
-                                };
+                            b'/' => {
+                                p = skip_line_comment(s, p);
+                                fl |= SPACE;
+                                continue;
                             }
-                        };
-                        self.p = p.add(n);
-                        return Tok {
-                            k,
-                            fl,
-                            aux: 0,
-                            v: 0,
-                        };
-                    }
+                            b'=' => (DIVEQ, 2),
+                            _ => (SLASH, 1),
+                        },
+                        b'&' => match d {
+                            b'&' => (ANDAND, 2),
+                            b'=' => (ANDEQ, 2),
+                            _ => (AMP, 1),
+                        },
+                        b'|' => match d {
+                            b'|' => (OROR, 2),
+                            b'=' => (OREQ, 2),
+                            _ => (BAR, 1),
+                        },
+                        b'+' => match d {
+                            b'+' => (INC, 2),
+                            b'=' => (ADDEQ, 2),
+                            _ => (PLUS, 1),
+                        },
+                        b'!' => {
+                            if d == b'=' {
+                                (NE, 2)
+                            } else {
+                                (NOT, 1)
+                            }
+                        }
+                        b'<' => match d {
+                            b'=' => (LE, 2),
+                            b'<' => {
+                                if e == b'=' {
+                                    (SHLEQ, 3)
+                                } else {
+                                    (SHL, 2)
+                                }
+                            }
+                            _ => (LT, 1),
+                        },
+                        b'>' => match d {
+                            b'=' => (GE, 2),
+                            b'>' => {
+                                if e == b'=' {
+                                    (SHREQ, 3)
+                                } else {
+                                    (SHR, 2)
+                                }
+                            }
+                            _ => (GT, 1),
+                        },
+                        b'.' => {
+                            if d.is_ascii_digit() {
+                                self.p = num_end(s, p + 1);
+                                break Tok::new(NUM, fl, p as u32);
+                            }
+                            if d == b'.' && e == b'.' {
+                                (ELLIPSIS, 3)
+                            } else {
+                                (DOT, 1)
+                            }
+                        }
+                        b'"' | b'\'' => {
+                            self.p = skip_quoted(s, p + 1, c);
+                            break Tok::new(if c == b'"' { STR } else { CHR }, fl, p as u32);
+                        }
+                        b'%' => {
+                            if d == b'=' {
+                                (MODEQ, 2)
+                            } else {
+                                (PERCENT, 1)
+                            }
+                        }
+                        b'^' => {
+                            if d == b'=' {
+                                (XOREQ, 2)
+                            } else {
+                                (CARET, 1)
+                            }
+                        }
+                        b'#' => {
+                            if d == b'#' {
+                                (HASHHASH, 2)
+                            } else {
+                                (HASH, 1)
+                            }
+                        }
+                        b'\\' if d == b'\n' => {
+                            p += 2;
+                            continue;
+                        }
+                        _ => {
+                            self.p = p + 1;
+                            break Tok::new(OTHER, fl, p as u32);
+                        }
+                    };
+                    self.p = p + n;
+                    break Tok::new(k, fl, 0);
                 }
             }
-        }
+        };
+        t.with_aux(p as u16)
     }
     /// A token that is not where its hash points. Zero bits: it is for `lex`.
     #[inline(never)]
-    unsafe extern "C" fn misplaced(&mut self, q: *const u8, n: usize) -> Found {
-        unsafe {
-            let c = *q;
-            if c.is_ascii_digit() {
-                let end = num_end(q.add(1));
-                let (value, fl) = if end == q.add(n) && n <= 6 {
-                    self.parse_int(off_of(q))
-                } else {
-                    (0, 8)
-                };
-                if fl & 11 != 0 {
-                    return Found {
-                        bits: NUM as u64 | (DONE as u64) << 8 | (off_of(q) as u64) << 32,
-                        end,
-                    };
-                }
-                let v = self.intern_short(ld(q), n);
-                (self.idents[v].kind, self.idents[v].sym) = (SMALL, value as u32);
+    extern "C" fn misplaced(&mut self, q: usize, n: usize) -> Found {
+        let bytes = *chunk(&self.g.text, q);
+        let c = bytes[0];
+        if c.is_ascii_digit() {
+            let end = num_end(&self.g.text, q + 1);
+            let (value, fl) = if end == q + n && n <= 6 {
+                self.parse_int(q as u32)
+            } else {
+                (0, 8)
+            };
+            if fl & 11 != 0 {
                 return Found {
-                    bits: SMALL as u64 | (DONE as u64) << 8 | (v as u64) << 32,
+                    bits: Tok::new(NUM, DONE, q as u32).0,
                     end,
                 };
             }
-            if !is_id(c) || c == b'$' {
-                return Found { bits: 0, end: q };
-            }
-            let (v, end) = if n < 16 {
-                (self.intern_short(ld(q), n), q.add(n))
-            } else {
-                self.lex_long_ident(q)
-            };
-            Found {
-                bits: self.idents[v].token_bits() as u64 | (v as u64) << 32,
+            let v = self.intern_short(first_bytes(&bytes, n));
+            self.idents[v].set_kind(SMALL);
+            self.idents[v].sym = value as u32;
+            return Found {
+                bits: Tok::new(SMALL, DONE, v).0,
                 end,
-            }
+            };
+        }
+        if !is_id(c) {
+            return Found { bits: 0, end: q };
+        }
+        let (v, end) = if n < 16 {
+            (self.intern_short(first_bytes(&bytes, n)), q + n)
+        } else {
+            self.lex_long_ident(q)
+        };
+        Found {
+            bits: self.idents[v].token as u64 | (v as u64) << 32,
+            end,
         }
     }
     /// Makes tokens up to the next directive. False: the next token is for `lex`.
     /// Identifiers, keywords, punctuators and small numbers are all found in the same table.
     #[inline(never)]
     pub(crate) fn refill(&mut self) -> bool {
-        unsafe {
-            const SEEN: u64 = (1 << 48) - 1;
-            let mut out = self.batch;
-            let mut end = self.p;
-            let mut glued = end;
-            let (table, mask) = (self.idents.ptr, self.table_mask & !1);
-            let mut block = self.block;
-            let mut goes_on = self.block_goes_on;
-            'blocks: loop {
-                let mut from = (end as usize).wrapping_sub(block as usize);
-                if from >= 48 {
-                    block = end;
-                    from = 0;
-                    (self.block_solid, goes_on) = classify(block);
-                }
-                let mut starts = self.block_solid & (!goes_on | 1 << from) & SEEN >> from << from;
-                loop {
-                    while starts == 0 {
-                        if out >= self.batch.add(BATCH - 64) {
-                            break 'blocks;
-                        }
-                        block = block.add(48).max(end);
-                        (self.block_solid, goes_on) = classify(block);
-                        starts = self.block_solid & (!goes_on | 1) & SEEN;
-                    }
-                    let i = starts.trailing_zeros() as usize;
-                    starts &= starts - 1;
-                    let q = block.add(i);
-                    let n = (!(goes_on >> i) & !1 | 1 << 16).trailing_zeros() as usize;
-                    let at = (q as u64 & 0xffff) << 16 | ((q != glued) as u64) << 8;
-                    if (UNUSUAL[*q as usize] as usize | n) < 16 {
-                        let y = _mm_and_si128(ld(q), ld(MASKS.as_ptr().add(16 - n)));
-                        let pair = hash16(y) & mask;
-                        let v = pair
-                            + (_mm_movemask_epi8(_mm_cmpeq_epi8(
-                                y,
-                                _mm_load_si128(table.add(pair as usize) as *const __m128i),
-                            )) != 0xffff) as u32;
-                        if _mm_movemask_epi8(_mm_cmpeq_epi8(
-                            y,
-                            _mm_load_si128(table.add(v as usize) as *const __m128i),
-                        )) == 0xffff
-                        {
-                            end = q.add(n);
-                            glued = end;
-                            let bits = (*table.add(v as usize)).token_bits();
-                            *out = bits as u64 | at | (v as u64) << 32;
-                            out = out.add(1);
-                            if bits & (STOP as u16) << 8 != 0 {
-                                break 'blocks;
-                            }
-                            continue;
-                        }
-                    } else {
-                        let (c, d) = (*q, *q.add(1));
-                        if c == b'/' && d == b'*' {
-                            let e = skip_block_comment(q.add(2));
-                            // The `#` of a directive is known by what is ahead of it on its line.
-                            if e.offset_from(self.p) > 32768
-                                || (*e != b'\n' && starts_line(q, std::ptr::null()))
-                            {
-                                break 'blocks;
-                            }
-                            end = e;
-                            continue 'blocks;
-                        }
-                        if c == b'.'
-                            && d != b'.'
-                            && !d.is_ascii_digit()
-                            && !(*q.sub(1)).is_ascii_digit()
-                            || c == b'/' && n == 1
-                        {
-                            *out = if c == b'.' { DOT } else { SLASH } as u64
-                                | at
-                                | (DONE as u64) << 8;
-                            out = out.add(1);
-                            end = q.add(1);
-                            glued = end;
-                            continue;
-                        }
-                        if c == b'/' && d == b'/' {
-                            end = skip_line_comment(q);
-                            continue 'blocks;
-                        }
-                        if (c == b'"' || c == b'\'') && !is_id(*q.sub(1)) {
-                            *out = if c == b'"' { STR } else { CHR } as u64
-                                | at
-                                | (DONE as u64) << 8
-                                | (off_of(q) as u64) << 32;
-                            out = out.add(1);
-                            end = skip_quoted(q.add(1), c);
-                            glued = end;
-                            if out >= self.batch.add(BATCH - 64) {
-                                break 'blocks;
-                            }
-                            continue 'blocks;
-                        }
-                    }
-                    let f = self.misplaced(q, n);
-                    if f.bits == 0 {
-                        break 'blocks;
-                    }
-                    *out = f.bits | at;
-                    out = out.add(1);
-                    end = f.end;
+        const SEEN: u64 = (1 << 48) - 1;
+        let mut out = 0u8;
+        let mut end = self.p;
+        let too_far = end + BYTES_OF_BATCH;
+        let mut glued = end;
+        let mut block = self.block;
+        let mut goes_on = self.block_goes_on;
+        'blocks: while out < ENOUGH {
+            let s = &*self.g.text;
+            let table = self.idents.slice(0, self.table_mask + 1);
+            let batch: &mut [Tok; BATCH] = self.toks.all_mut()[self.batch as usize..]
+                .first_chunk_mut()
+                .expect("has BATCH tokens");
+            let mut from = end.wrapping_sub(block);
+            if from >= 48 {
+                block = end;
+                from = 0;
+                (self.block_solid, goes_on) = classify_c(chunk(s, block - 1));
+            }
+            let mut starts = self.block_solid & (!goes_on | 1 << from) & SEEN >> from << from;
+            loop {
+                let here = Block {
+                    bytes: chunk(s, block),
+                    at: block,
+                    goes_on,
+                    spaced: (!self.block_solid << 1 | ((glued != block + from) as u64) << from)
+                        << 8,
+                };
+                let left = here.known_tokens(starts, table, batch, &mut out);
+                if left != starts {
+                    let last = 63 - (left ^ starts).leading_zeros() as usize;
+                    end = block + last + length_at(last, goes_on);
                     glued = end;
-                    if f.bits & (STOP as u64) << 8 != 0 || out >= self.batch.add(BATCH - 64) {
+                    if batch[out as usize - 1].has(STOP) {
                         break 'blocks;
                     }
+                }
+                starts = left;
+                if starts == 0 {
+                    if out >= ENOUGH || block > too_far {
+                        break 'blocks;
+                    }
+                    block = (block + 48).max(end);
+                    from = 0;
+                    (self.block_solid, goes_on) = classify_c(chunk(s, block - 1));
+                    starts = self.block_solid & (!goes_on | 1) & SEEN;
+                    continue;
+                }
+                let i = starts.trailing_zeros() as usize;
+                let (q, n, at) = (block + i, length_at(i, goes_on), here.place(i));
+                let (c, d) = (here.bytes[i], here.bytes[i + 1]);
+                if c == b'/' && d == b'*' {
+                    let e = skip_block_comment(s, q + 2);
+                    // The `#` of a directive is known by what is ahead of it on its line.
+                    if e > too_far || (s[e] != b'\n' && starts_line(s, q, 0)) {
+                        break 'blocks;
+                    }
+                    end = e;
                     continue 'blocks;
                 }
+                if c == b'.'
+                    && d != b'.'
+                    && !d.is_ascii_digit()
+                    && !(out != 0 && glued == q && batch[out as usize - 1].k() == SMALL)
+                {
+                    batch[out as usize] = Tok(Tok::new(DOT, DONE, 0).0 | at);
+                    out += 1;
+                    end = q + 1;
+                    glued = end;
+                    from = i + 1;
+                    starts &= starts - 1;
+                    continue;
+                }
+                if c == b'/' && d == b'/' {
+                    let e = skip_line_comment(s, q);
+                    if e > too_far {
+                        break 'blocks;
+                    }
+                    end = e;
+                    continue 'blocks;
+                }
+                if (c == b'"' || c == b'\'') && !is_id(s[q - 1]) {
+                    let e = skip_quoted(s, q + 1, c);
+                    if e > too_far {
+                        break 'blocks;
+                    }
+                    let k = if c == b'"' { STR } else { CHR };
+                    batch[out as usize] = Tok(Tok::new(k, DONE, q as u32).0 | at);
+                    out += 1;
+                    end = e;
+                    glued = end;
+                    continue 'blocks;
+                }
+                let f = self.misplaced(q, n);
+                if f.bits == 0 || f.end > too_far {
+                    break 'blocks;
+                }
+                self.toks[self.batch + out as u32] = Tok(f.bits | at);
+                out += 1;
+                end = f.end;
+                glued = end;
+                if Tok(f.bits).has(STOP) {
+                    break 'blocks;
+                }
+                continue 'blocks;
             }
-            // What is glued to the last token is read together with it.
-            if matches!(*end, b'\\' | b'"' | b'\'' | b'$' | b'.')
-                && out != self.batch
-                && glued == end
-                && is_id(*end.sub(1))
-            {
-                out = out.sub(1);
-                end = end.sub((end as usize).wrapping_sub((*out >> 16) as usize) & 0xffff);
-                // The space ahead of the token is for `lex` to see.
-                end = end.sub((*end.sub(1) <= b' ') as usize);
-            }
-            (self.block, self.block_goes_on) = (block, goes_on);
-            self.p = end;
-            self.cp = self.batch as *const Tok;
-            self.ce = out as *const Tok;
-            out != self.batch
         }
+        let s = &*self.g.text;
+        // What is glued to the last token is read together with it.
+        if matches!(s[end], b'"' | b'\'' | b'.') && out != 0 && glued == end && is_id(s[end - 1]) {
+            out -= 1;
+            end -= end.wrapping_sub(self.toks[self.batch + out as u32].aux() as usize) & 0xffff;
+            // The space ahead of the token is for `lex` to see.
+            end -= (s[end - 1] <= b' ') as usize;
+        }
+        (self.block, self.block_goes_on) = (block, goes_on);
+        self.p = end;
+        self.cp = self.batch;
+        self.ce = self.batch + out as u32;
+        self.toks[self.ce] = Tok::END;
+        out != 0
     }
     /// Where a token that has just been read from the text lies.
     #[inline(always)]
-    pub(crate) fn place_of(&self, t: Tok) -> *const u8 {
-        if self.cp == self.ce {
-            return self.p;
-        }
-        unsafe {
-            self.p
-                .sub((self.p as usize).wrapping_sub(t.aux as usize) & 0xffff)
-        }
+    pub(crate) fn place_of(&self, t: Tok) -> usize {
+        self.p
+            .saturating_sub(self.p.wrapping_sub(t.aux() as usize) & 0xffff)
     }
     #[inline(never)]
     pub(crate) fn lex_d(&mut self) -> Tok {
         self.lex::<true>()
     }
-    pub(crate) fn spell(&self, t: Tok) -> &'static [u8] {
-        unsafe {
-            let p = src(t.v);
-            let range = |e: *const u8| std::slice::from_raw_parts(p, e.offset_from(p) as usize);
-            match t.k {
-                NUM => range(num_end(p.add(1))),
-                STR | CHR => {
-                    let mut q = p;
-                    while *q != b'"' && *q != b'\'' {
-                        q = q.add(1);
-                    }
-                    range(skip_quoted(q.add(1), *q))
+    pub(crate) fn spell(&self, t: Tok) -> &[u8] {
+        let (s, p) = (&*self.g.text, t.v() as usize);
+        match t.k() {
+            NUM => &s[p..num_end(s, p + 1)],
+            STR | CHR => {
+                let mut q = p;
+                while s[q] != b'"' && s[q] != b'\'' {
+                    q += 1;
                 }
-                OTHER => range(p.add(1)),
-                k if k == IDENT || k >= KW0 || k == SMALL => self.name(t.v),
-                k => SPELL[k as usize].as_bytes(),
+                &s[p..skip_quoted(s, q + 1, s[q])]
             }
+            OTHER => &s[p..p + 1],
+            k if k == IDENT || k >= KW0 || k == SMALL => self.name(t.v()),
+            k => SPELL[k as usize].as_bytes(),
         }
     }
 }

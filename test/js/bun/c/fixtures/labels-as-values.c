@@ -39,13 +39,22 @@ b: return 20;
 c: return 30;
 }
 
+NOINLINE long ranges(int i) {
+  static void *const table[8] = { [0 ... 7] = &&other, [1] = &&one, [5 ... 6] = &&high };
+  goto *table[i];
+other: return 1;
+one: return 2;
+high: return 3;
+}
+
 static struct instruction program[] = { { (void *)0, 4 }, { (void *)1, 3 }, { (void *)0, 2 }, { (void *)2, 0 } };
 static u64 run_threaded(void) { return threaded(program, 0); }
 static u64 run_patched(void) { return patched((unsigned char[]){ 0, 1, 0, 2 }, 0); }
 static u64 run_relative(void) { return relative(0) + relative(1) * 100 + relative(2) * 10000; }
+static u64 run_ranges(void) { u64 h = 0; for (int i = 0; i < 8; i++) h = h * 16 + ranges(i); return h; }
 
 int main(void) {
   for (int i = 0; i < 2; i++) printf("%ld\n", through_table((unsigned char[]){ 0, 1, 0, 2, 3 }, 200000));
   threaded(program, 4); patched((unsigned char[]){ 2 }, 1);
-  REPEAT(run_threaded); REPEAT(run_patched); REPEAT(run_relative);
+  REPEAT(run_threaded); REPEAT(run_patched); REPEAT(run_relative); REPEAT(run_ranges);
 }

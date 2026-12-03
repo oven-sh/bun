@@ -213,6 +213,8 @@ unsafe extern "C" {
 
     fn highway_byte_set_prefix_length(text: *const u8, len: usize, set: &ByteSet) -> usize;
 
+    safe fn highway_classify_c(text: &[u8; 65], solid: &mut u64, goes_on: &mut u64);
+
     fn highway_png_unfilter(
         filter_type: u8,
         bpp: usize,
@@ -648,6 +650,30 @@ pub fn index_of_interesting_character_in_multiline_comment(slice: &[u8]) -> Opti
     }
 
     Some(result)
+}
+
+/// Of the 64 bytes of C that follow the first: those that are not white space, and those that go on with the token of the byte ahead of them.
+#[inline(always)]
+pub fn classify_c(text: &[u8; 65]) -> (u64, u64) {
+    let (mut solid, mut goes_on) = (0, 0);
+    highway_classify_c(text, &mut solid, &mut goes_on);
+    debug_assert_eq!((solid, goes_on), scalar_classify_c(text));
+    (solid, goes_on)
+}
+
+pub fn scalar_classify_c(text: &[u8; 65]) -> (u64, u64) {
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 127..);
+    let (mut solid, mut goes_on) = (0, 0);
+    for (i, &[ahead, byte]) in text.array_windows().enumerate() {
+        let may_be_doubled = |byte| b"&+-./<=>|".contains(&byte);
+        let is_operator = may_be_doubled(ahead) || b"!%*^".contains(&ahead);
+        let is_second = (byte == b'=' && (is_operator || i == 0))
+            || (byte == ahead && may_be_doubled(byte))
+            || matches!([ahead, byte], [b'-', b'>'] | [b'/', b'*']);
+        solid |= u64::from(!matches!(byte, 1..=32)) << i;
+        goes_on |= u64::from(is_second || (is_word(byte) && (is_word(ahead) || i == 0))) << i;
+    }
+    (solid, goes_on)
 }
 
 /// A set of bytes, to be built at compile time.

@@ -227,10 +227,10 @@ mod tests {
 
     #[test]
     fn host_loader_kind_rejects_unassigned_numbers() {
-        let xml = HostLoaderKind::Loader(Loader::Xml);
+        let c = HostLoaderKind::Loader(Loader::C);
         assert_eq!(host_loader_kind(BY_NAME), Some(HostLoaderKind::ByName));
-        assert_eq!(host_loader_kind(HostLoader(22)), Some(xml));
-        for number in 23..=u8::MAX {
+        assert_eq!(host_loader_kind(HostLoader(23)), Some(c));
+        for number in 24..=u8::MAX {
             assert_eq!(host_loader_kind(HostLoader(number)), None);
         }
     }

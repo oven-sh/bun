@@ -1,11 +1,40 @@
-use crate::backend::{Backend, Input};
+use crate::inline::each_child;
 use crate::ir::*;
 use crate::link::*;
-use crate::os::now_ms;
-use crate::program::enter_late;
-use crate::runtime::Interrupted;
 use crate::*;
-use core::ffi::{CStr, c_char};
+
+/// The IR of a function.
+pub struct Function<'a> {
+    pub nodes: &'a [Node],
+    pub stmts: &'a [Stmt],
+    pub vars: &'a [Var],
+    pub scopes: &'a [Scope],
+    pub extra: &'a [u32],
+    pub alias: &'a [u32],
+    pub header: FnIr,
+    pub labels: &'a [u32],
+    pub addresses_of_labels: &'a mut [u64],
+    pub frame_that_is_left: u32,
+    pub validates: bool,
+}
+
+/// An optimizing code generator.
+pub trait Backend: Send {
+    /// The address of the code, or zero if it refuses.
+    fn compile(&mut self, function: Function<'_>, link: &mut Link) -> u64;
+}
+
+/// What the code at `Machine::counter_ran_out` has on the stack.
+#[repr(C)]
+pub struct Interrupted {
+    pub gprs: [u64; 16],
+    pub resume_at: u64,
+    pub function: u64,
+    pub place: u64,
+}
+
+/// Some passes of the back end take more than linear time.
+const MOST_NODES_OPTIMIZED: u32 = 300_000;
 
 /// Places in a function, beside its entry (0) and the numbers of its loops.
 pub(crate) const NOWHERE: u32 = 0x7f_ffff;
@@ -37,38 +66,23 @@ pub(crate) struct State {
     pub(crate) is_optimizing: bool,
 }
 
-extern "C" fn address_of(g: u32) -> u64 {
-    G().link.final_address(g)
-}
-unsafe extern "C" fn callee_of(mut g: u32, is_final: *mut bool) -> u64 {
-    let l = &mut G().link;
-    while l.syms[g].alias != 0 {
-        g = l.syms[g].alias;
+impl Link {
+    /// The address of the code if it is final, or else of the word that holds it.
+    pub fn callee_of(&mut self, g: u32) -> (u64, bool) {
+        let g = self.aliased(g);
+        if self.syms[g].fl & G_OPTIMIZED != 0 {
+            (self.syms[g].addr, true)
+        } else {
+            (self.base + self.call_slot(g) as u64, false)
+        }
     }
-    let optimized = l.syms[g].fl & G_OPTIMIZED != 0;
-    unsafe { *is_final = optimized };
-    if optimized {
-        l.syms[g].addr
-    } else {
-        l.base as u64 + l.call_slot(g) as u64
-    }
-}
-unsafe extern "C" fn symbol_named(name: *const c_char) -> u32 {
-    G().link
-        .global(unsafe { CStr::from_ptr(name) }.to_bytes(), true)
-}
-extern "C" fn allocate_code(size: u32) -> *mut u8 {
-    let at = G().link.bump(CODE, size as u64, 32);
-    G().link.at(at)
 }
 
 impl Tu {
     fn names_table_of_labels(&self, n: u32) -> bool {
         let d = self.nd(n);
-        let mut found = d.op == GADDR && G().link.syms[d.a].fl & G_LABELS != 0;
-        crate::inline::children(d, self.ir.extra.ptr, |child| {
-            found |= self.names_table_of_labels(child)
-        });
+        let mut found = d.op == GADDR && self.g.link.syms[d.a].fl & G_LABELS != 0;
+        each_child!(d, self.ir.extra, |c| found |= self.names_table_of_labels(c));
         found
     }
     /// Each compilation has tables of its own, so an address may only go from a table straight to `goto`.
@@ -89,7 +103,7 @@ impl Tu {
         })
     }
     pub(crate) fn note_homes(&mut self, f: &FnIr, body: u32) {
-        let (s, b) = (&mut G().tier, &mut G().bodies[body]);
+        let (s, b) = (&mut self.g.tier, &mut self.g.bodies[body]);
         b.flags = f.flags;
         if body == 0 || f.flags & (FN_LOOPS | FN_LABELADDR) == 0 {
             return;
@@ -129,14 +143,12 @@ impl Tu {
         }
         b.homes[1] = s.homes.len() as u32;
         b.labels[0] = s.labels.len() as u32;
-        s.labels.extend(
-            self.user_labels
-                .all()
-                .iter()
-                .map(|&l| G().link.base as u64 + crate::x64::place_of(l) as u64),
-        );
+        let place_of = |l| self.g.generator.place_of(&self.ir, l);
+        let labels = self.user_labels.all().iter();
+        s.labels
+            .extend(labels.map(|&l| self.g.link.base + place_of(l) as u64));
         b.labels[1] = s.labels.len() as u32;
-        b.exit = crate::x64::place_of(0);
+        b.exit = place_of(0);
     }
     /// Turns the function into one that takes the registers and the frame of the baseline and starts at `place`.
     fn enter_at(
@@ -145,7 +157,7 @@ impl Tu {
         body: u32,
         place: u32,
     ) -> Option<(u32, Vec<(u32, u32, i32)>)> {
-        let b = G().bodies[body];
+        let b = self.g.bodies[body];
         let head = if place == DISPATCH {
             0
         } else {
@@ -170,7 +182,8 @@ impl Tu {
         let [gprs, fprs, frame] = vars.map(|v| self.var_node(v));
         let old = self.ir.stmts.n();
         let mut shared = Vec::new();
-        for h in &G().tier.homes[b.homes[0] as usize..b.homes[1] as usize] {
+        for i in b.homes[0]..b.homes[1] {
+            let h = self.g.tier.homes[i as usize];
             let v = self.named[self.named_base + h.named];
             let d = self.ir.vars[v];
             let from = if h.reg == NOREG {
@@ -209,90 +222,84 @@ impl Tu {
         f.flags &= !FN_VARARG;
         Some((vars[2], shared))
     }
+    fn read_and_optimize(&mut self, g: u32, body: u32, place: u32) -> Res<(u64, u32)> {
+        let b = self.g.bodies[body];
+        self.begin_toplevel();
+        let mut f = self.function_body(b.sym, b.ty, body)?;
+        if f.flags & FN_TOO_DEEP != 0 || f.node1 + f.stmt1 > MOST_NODES_OPTIMIZED {
+            return Ok((0, 0));
+        }
+        f.func = g;
+        let (mut frame, mut shared) = (0, Vec::new());
+        if place != 0 {
+            let Some(e) = self.enter_at(&mut f, body, place) else {
+                return Ok((0, 0));
+            };
+            (frame, shared) = e;
+        }
+        self.split(&mut f, true);
+        // What may be pointed to stays where it is.
+        for (v, at, off) in shared {
+            if self.ir.vars[v].fl & (V_ADDR | V_VOLATILE) != 0 {
+                self.ir.vars[v].fl |= V_SAME;
+                self.ir.vars[v].off = off;
+                self.ir.stmts[at].op = S_NOP;
+            }
+        }
+        (f.var1, f.label1) = (self.ir.vars.n(), self.ir.alias.n());
+        self.finish_linking()?;
+        let (l, labels) = (&mut self.g.link, &mut self.g.tier.labels);
+        let first = labels.len();
+        labels.resize(first + self.user_labels.len(), 0);
+        let function = Function {
+            nodes: self.ir.nodes.all(),
+            stmts: self.ir.stmts.all(),
+            vars: self.ir.vars.all(),
+            scopes: self.ir.scopes.all(),
+            extra: self.ir.extra.all(),
+            alias: self.ir.alias.all(),
+            header: f,
+            labels: self.user_labels.all(),
+            addresses_of_labels: &mut labels[first..],
+            frame_that_is_left: frame,
+            validates: self.g.options.tuning.validates,
+        };
+        let backend = self.g.backend.as_mut();
+        let code = backend.map_or(0, |it| it.compile(function, l));
+        let of = |label: u32| {
+            let at = self.user_labels.all().iter().position(|&x| x == label);
+            at.map_or(0, |i| labels[first + i])
+        };
+        for i in 0..l.labels.n() {
+            let [at, label, other] = l.labels[i];
+            if other == 0 {
+                l.write(at, &of(label).to_le_bytes());
+            } else {
+                let distance = of(label).wrapping_sub(of(other & 0xff_ffff));
+                l.write(at, &distance.to_le_bytes()[..(other >> 24) as usize]);
+            }
+        }
+        Ok((code, first as u32))
+    }
     /// Returns the code and the first of its labels.
-    fn optimize(&mut self, backend: Backend, g: u32, body: u32, place: u32) -> (u64, u32) {
-        let (b, s, o) = (G().bodies[body], &mut G().tier, &mut G().options.tuning);
+    fn optimize(&mut self, g: u32, place: u32) -> Res<(u64, u32)> {
+        let body = self.g.link.syms[g].body;
+        let b = self.g.bodies[body];
+        self.turn_into(b.tu);
+        let o = &mut self.g.options.tuning;
         let kept = (o.inline, o.inline_always, o.threshold);
         (o.inline, o.inline_always, o.threshold) =
             (o.inline_when_optimizing, o.inline_always_when_optimizing, 0);
-        s.is_optimizing = true;
-        let r = self.read_late(&b, |me| {
-            me.begin_toplevel();
-            let mut f = me.function_body(b.sym, b.ty, body);
-            f.func = g;
-            let (mut frame, mut shared) = (0, Vec::new());
-            if place != 0 {
-                let Some(e) = me.enter_at(&mut f, body, place) else {
-                    return (0, 0);
-                };
-                (frame, shared) = e;
-            }
-            me.split(&mut f, true);
-            // What may be pointed to stays where it is.
-            for (v, at, off) in shared {
-                if me.ir.vars[v].fl & (V_ADDR | V_VOLATILE) != 0 {
-                    me.ir.vars[v].fl |= V_SAME;
-                    me.ir.vars[v].off = off;
-                    me.ir.stmts[at].op = S_NOP;
-                }
-            }
-            (f.var1, f.label1) = (me.ir.vars.n(), me.ir.alias.n());
-            let first = s.labels.len();
-            s.labels.resize(first + me.user_labels.len, 0);
-            let input = Input {
-                nodes: me.ir.nodes.ptr,
-                stmts: me.ir.stmts.ptr,
-                vars: me.ir.vars.ptr,
-                scopes: me.ir.scopes.ptr,
-                extra: me.ir.extra.ptr,
-                alias: me.ir.alias.ptr,
-                f,
-                labels: me.user_labels.ptr,
-                addresses_of_labels: s.labels[first..].as_mut_ptr(),
-                nlabels: me.user_labels.n(),
-                frame_that_is_left: frame,
-                address_of,
-                callee_of,
-                symbol_named,
-                allocate_code,
-                validates: o.validates,
-            };
-            let start = now_ms();
-            let code = backend.compile(&input);
-            G().statistics.ms_in_backend += now_ms() - start;
-            let l = &mut G().link;
-            let of = |label: u32| {
-                me.user_labels
-                    .all()
-                    .iter()
-                    .position(|&x| x == label)
-                    .map_or(0, |i| s.labels[first + i])
-            };
-            for &[at, label, other] in l.labels.all() {
-                let v = if other == 0 {
-                    of(label)
-                } else {
-                    of(label).wrapping_sub(of(other & 0xff_ffff))
-                };
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        v.to_le_bytes().as_ptr(),
-                        l.at(at),
-                        if other == 0 {
-                            8
-                        } else {
-                            (other >> 24) as usize
-                        },
-                    )
-                };
-            }
-            l.labels.len = 0;
-            (code, first as u32)
-        });
-        s.is_optimizing = false;
+        self.g.tier.is_optimizing = true;
+        let outer = self.begin_late(&b)?;
+        let r = self.read_and_optimize(g, body, place)?;
+        self.g.link.labels.clear();
+        self.end_late(outer);
+        self.g.tier.is_optimizing = false;
+        let o = &mut self.g.options.tuning;
         (o.inline, o.inline_always, o.threshold) = kept;
-        G().link.finish();
-        let counts = &mut G().statistics;
+        self.finish_linking()?;
+        let counts = &mut self.g.statistics;
         *(if r.0 == 0 {
             &mut counts.refused_by_backend
         } else if place == 0 {
@@ -300,99 +307,86 @@ impl Tu {
         } else {
             &mut counts.entered_in_loop
         }) += 1;
-        r
+        Ok(r)
     }
-}
-fn optimize(backend: Backend, g: u32, place: u32) -> (u64, u32) {
-    let body = G().link.syms[g].body;
-    let tu = unsafe { &mut *G().tus[G().bodies[body].tu as usize] };
-    tu.enter();
-    let r = tu.optimize(backend, g, body, place);
-    tu.leave();
-    r
-}
-fn replace(backend: Backend, g: u32) -> bool {
-    let code = optimize(backend, g, 0).0;
-    if code != 0 {
-        let l = &mut G().link;
-        l.syms[g].fl |= G_OPTIMIZED;
-        l.syms[g].addr = code;
-        l.publish(g, code);
+    fn replace(&mut self, g: u32) -> Res<bool> {
+        let code = self.optimize(g, 0)?.0;
+        if code != 0 {
+            let l = &mut self.g.link;
+            l.syms[g].fl |= G_OPTIMIZED;
+            l.syms[g].addr = code;
+            l.publish(g, code);
+        }
+        Ok(code != 0)
     }
-    code != 0
-}
-pub(crate) fn optimize_all() {
-    let Some(backend) = G().options.backend else {
-        return;
-    };
-    for i in 0..G().link.stubbed.n() {
-        let g = G().link.stubbed[i];
-        let s = G().link.syms[g];
-        if s.body != 0
-            && s.fl & G_DEFINED != 0
-            && G().bodies[s.body].flags & (FN_TWICE | FN_NO_TIER) == 0
+    pub(crate) fn optimize_all(&mut self) -> Res {
+        if self.g.backend.is_none() {
+            return Ok(());
+        }
+        for i in 0..self.g.link.stubbed.n() {
+            let g = self.g.link.stubbed[i];
+            let s = self.g.link.syms[g];
+            if s.body != 0
+                && s.fl & G_DEFINED != 0
+                && self.g.bodies[s.body].flags & (FN_TWICE | FN_NO_TIER) == 0
+            {
+                self.replace(g)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn heat(&mut self, at: &mut Interrupted) -> Res<u64> {
+        let (g, place) = (at.function as u32, at.place as u32);
+        let sym = self.g.link.syms[g];
+        let counter = sym.slot + 8;
+        self.g.link.store(counter, i32::MAX as u64);
+        if sym.body == 0 {
+            return Ok(0);
+        }
+        let b = self.g.bodies[sym.body];
+        if place == 0
+            || place == NOWHERE
+            || !self.g.options.tuning.enters_loops
+            || b.flags & FN_VLA != 0
         {
-            replace(backend, g);
+            if sym.fl & G_OPTIMIZED == 0 && !self.replace(g)? {
+                return Ok(0);
+            }
+            if place == 0 {
+                at.resume_at = self.g.link.syms[g].addr;
+            }
+            return Ok(0);
         }
-    }
-}
-fn heat(at: &mut Interrupted) -> u64 {
-    let (g, place) = (at.function as u32, at.place as u32);
-    let (l, s) = (&mut G().link, &mut G().tier);
-    let sym = l.syms[g];
-    let counter = l.at(sym.slot + 8).cast::<i32>();
-    unsafe { *counter = i32::MAX };
-    let Some(backend) = G().options.backend.filter(|_| sym.body != 0) else {
-        return 0;
-    };
-    let b = G().bodies[sym.body];
-    if place == 0 || place == NOWHERE || !G().options.tuning.enters_loops || b.flags & FN_VLA != 0 {
-        if sym.fl & G_OPTIMIZED == 0 && !replace(backend, g) {
-            return 0;
-        }
-        if place == 0 {
-            at.resume_at = l.syms[g].addr;
-        }
-        return 0;
-    }
-    let known = s
-        .entries
-        .iter()
-        .find(|e| e.func == g && e.place == place)
-        .copied();
-    let entry = known.unwrap_or_else(|| {
-        let (code, labels) = optimize(backend, g, place);
-        s.entries.push(Entry {
-            func: g,
-            place,
-            code,
-            labels,
-        });
-        Entry {
-            func: g,
-            place,
-            code,
-            labels,
-        }
-    });
-    if entry.code == 0 {
-        return 0;
-    }
-    if place == DISPATCH {
-        let Some(i) = s.labels[b.labels[0] as usize..b.labels[1] as usize]
-            .iter()
-            .position(|&a| a == at.gprs[0])
-        else {
-            return 0;
+        let mut entries = self.g.tier.entries.iter();
+        let entry = if let Some(&known) = entries.find(|e| e.func == g && e.place == place) {
+            known
+        } else {
+            let (code, labels) = self.optimize(g, place)?;
+            let entry = Entry {
+                func: g,
+                place,
+                code,
+                labels,
+            };
+            self.g.tier.entries.push(entry);
+            entry
         };
-        at.gprs[0] = s.labels[entry.labels as usize + i];
+        if entry.code == 0 {
+            return Ok(0);
+        }
+        if place == DISPATCH {
+            let labels = &self.g.tier.labels;
+            let Some(i) = labels[b.labels[0] as usize..b.labels[1] as usize]
+                .iter()
+                .position(|&a| a == at.gprs[0])
+            else {
+                return Ok(0);
+            };
+            at.gprs[0] = labels[entry.labels as usize + i];
+        }
+        // The next to come by, be it at the entry or in a loop, is sent on at once.
+        self.g.link.store(counter, 0);
+        at.resume_at = self.g.link.base + b.exit as u64;
+        Ok(entry.code)
     }
-    // The next to come by, be it at the entry or in a loop, is sent on at once.
-    unsafe { *counter = 0 };
-    at.resume_at = l.base as u64 + b.exit as u64;
-    entry.code
-}
-/// Returns the code that runs the rest of the call, if any.
-pub(crate) extern "C" fn hot(at: &mut Interrupted) -> u64 {
-    enter_late(at.program(), || heat(at))
 }

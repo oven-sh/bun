@@ -3,6 +3,7 @@ use crate::expr::*;
 use crate::ir::*;
 use crate::lex::*;
 use crate::link::*;
+use crate::pp::At;
 use crate::types::*;
 use crate::util::*;
 use crate::*;
@@ -42,6 +43,8 @@ pub(crate) struct FnState {
     pub(crate) choice: [u32; 3], // the variable that the last `?:` sets, where it does so first, and where it ends
     pub(crate) loops: u32,
     pub(crate) nested: u32,
+    /// How often what is no constant expression may have come to a constant, as by inlining.
+    pub(crate) folds: u32,
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Mark {
@@ -49,6 +52,7 @@ pub(crate) struct Mark {
     scope: u32,
     expr_scope: u32,
     expr_marker: u32,
+    folds: u32,
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Label {
@@ -68,15 +72,15 @@ pub(crate) struct Body {
     pub(crate) tu: u32,
     pub(crate) sym: u32,
     pub(crate) ty: Ty,
-    pub(crate) p: *const u8,
-    pub(crate) toks: *const Tok,
+    pub(crate) p: usize,
+    pub(crate) toks: u32,
     pub(crate) ntoks: u32,
     pub(crate) file: u32,
     pub(crate) dir: i32,
     pub(crate) macros: u32,
     pub(crate) syms: u32,
     pub(crate) once: u32,
-    pub(crate) line_delta: i32,
+    pub(crate) presumed: pp::Presumed,
     pub(crate) pack: u8,
     pub(crate) state: u8,
     pub(crate) bytes: u32,
@@ -94,15 +98,18 @@ impl Body {
         tu: 0,
         sym: 0,
         ty: 0,
-        p: std::ptr::null(),
-        toks: std::ptr::null(),
+        p: 0,
+        toks: 0,
         ntoks: 0,
         file: 0,
         dir: 0,
         macros: 0,
         syms: 0,
         once: 0,
-        line_delta: 0,
+        presumed: pp::Presumed {
+            lines_more: 0,
+            name: 0,
+        },
         pack: 0,
         state: 0,
         bytes: 0,
@@ -116,7 +123,20 @@ impl Body {
         flags: 0,
     };
 }
+/// What has been interrupted in order to read a body.
+pub(crate) struct Reading {
+    places: (usize, usize),
+    tokens: (u32, u32, u32, u32, u32, Tok),
+    limits: (u32, u32, u32, [u32; 2]),
+    file: (u32, i32, u32, pp::Presumed),
+    pragmas: (UVec<u8>, Vec<[u32; 2]>),
+    counts: (u32, u32, u32, u32, u32, u32, u16),
+    bytes: (u8, u8, u8),
+    f: FnState,
+    stacks: Option<(UVec<pp::Ctx>, UVec<u8>, UVec<pp::Frame>)>,
+}
 const WEIGHT: u32 = 16;
+const MOST_LEVELS_OF_OPERANDS: u32 = if cfg!(debug_assertions) { 2000 } else { 20_000 };
 
 impl Tu {
     #[inline(always)]
@@ -126,6 +146,7 @@ impl Tu {
             scope: self.f.scope,
             expr_scope: self.f.expr_scope,
             expr_marker: self.f.expr_marker,
+            folds: self.f.folds,
         }
     }
     #[inline(always)]
@@ -133,6 +154,7 @@ impl Tu {
         self.ir.stmts.truncate(m.stmts);
         (self.f.scope, self.f.expr_scope, self.f.expr_marker) =
             (m.scope, m.expr_scope, m.expr_marker);
+        self.f.folds = m.folds;
     }
     #[inline(always)]
     pub(crate) fn stmt(&mut self, op: u8, x: u8, a: u32, b: u32) -> u32 {
@@ -261,33 +283,37 @@ impl Tu {
             base2: 0,
         });
     }
-    fn check_number_of_labels(&mut self) {
+    fn check_number_of_labels(&mut self) -> Res {
         if self.labels.n() >= u16::MAX as u32 {
-            self.err("too many labels in one function");
+            return self.err("too many labels in one function");
         }
+        Ok(())
     }
-    fn label_entry(&mut self, id: u32) -> u32 {
+    fn label_entry(&mut self, id: u32) -> Res<u32> {
         let e = self.idents[id].label as u32;
         if e > self.f.label_base {
-            return e - 1;
+            return Ok(e - 1);
         }
         let label = self.label();
-        self.check_number_of_labels();
+        self.check_number_of_labels()?;
         self.idents[id].label = self.labels.n() as u16 + 1;
-        self.labels.add(Label {
+        Ok(self.labels.add(Label {
             ident: id,
             prev: e,
             label,
             depth: u32::MAX,
-        })
+        }))
     }
-    pub(crate) fn user_label(&mut self, id: u32) -> u32 {
-        let e = self.label_entry(id);
+    pub(crate) fn user_label(&mut self, id: u32) -> Res<u32> {
+        let e = self.label_entry(id)?;
         self.ir.back[self.labels[e].label] |= 2;
-        self.labels[e].label
+        Ok(self.labels[e].label)
     }
     fn unwind_to(&mut self, depth: u32) {
-        for i in (depth..self.unwind.n()).rev() {
+        self.unwind_between(depth, self.unwind.n());
+    }
+    fn unwind_between(&mut self, depth: u32, from: u32) {
+        for i in (depth..from).rev() {
             let u = self.unwind[i];
             let n = if u.func == 0 {
                 let v = self.var_node(u.what);
@@ -309,12 +335,16 @@ impl Tu {
         self.eval(n);
         self.unwind.push(Unwind { func: 0, what: v });
     }
-    pub(crate) extern "C" fn add_cleanup(&mut self, name: u32, l: Ex) {
+    pub(crate) extern "C" fn add_cleanup(&mut self, name: u32, l: Ex) -> Res {
         let s = self.lookup(name);
+        if self.syms[s].kind != SY_GLOBAL || self.kind(self.syms[s].ty) != KFUNC {
+            return self.err("cleanup takes a function");
+        }
         let g = self.gsym_of(s);
         let func = self.gaddr(g, 0);
-        let what = self.address_of(l).n;
+        let what = self.address_of(l)?.n;
         self.unwind.push(Unwind { func, what });
+        Ok(())
     }
     /// A jump to a label that is yet to come passes through what the blocks that it leaves have to do.
     #[cold]
@@ -336,10 +366,7 @@ impl Tu {
                 self.jmp(skip);
             }
             self.place(from);
-            let all = self.unwind.n();
-            self.unwind.truncate(at);
-            self.unwind_to(depth);
-            self.unwind.len = all as usize;
+            self.unwind_between(depth, at);
             let to = if depth > self.f.unwind_base {
                 self.label()
             } else {
@@ -357,30 +384,32 @@ impl Tu {
     }
 
     /// The items of a block, up to its `}`. With `value` the last expression is kept.
-    fn block(&mut self, value: bool) -> Option<Ex> {
+    fn block(&mut self, value: bool) -> Res<Option<Ex>> {
         let (syms, nlabels, unwind) = (self.syms.n(), self.f.nlabels, self.unwind.n());
         let outer = self.f.scope;
         let (mut scoped, mut local_labels) = (false, u32::MAX);
         let mut last = None;
         self.depth += 1;
-        self.next();
-        while self.tok.k != RC {
-            let k = self.tok.k;
-            if k == K_EXTENSION {
-                self.next();
-            } else if self.starts_type(self.tok) && !(k == IDENT && self.peek().k == COLON) {
+        self.next()?;
+        while self.tok.k() != RC {
+            let k = self.tok.k();
+            if k == EOF {
+                self.expect(RC)?;
+            } else if k == K_EXTENSION {
+                self.next()?;
+            } else if self.starts_type(self.tok) && !(k == IDENT && self.peek()?.k() == COLON) {
                 if !scoped && nlabels == self.f.nlabels {
                     self.open_scope(false);
                     scoped = true;
                 }
-                self.local_declaration();
+                self.local_declaration()?;
             } else if k == K_LABEL {
                 local_labels = local_labels.min(self.labels.n());
-                while self.tok.k != SEMI {
-                    self.next();
+                while self.tok.k() != SEMI {
+                    self.next()?;
                     let label = self.label();
-                    let id = self.identifier();
-                    self.check_number_of_labels();
+                    let id = self.identifier()?;
+                    self.check_number_of_labels()?;
                     let prev =
                         std::mem::replace(&mut self.idents[id].label, self.labels.n() as u16 + 1)
                             as u32;
@@ -391,33 +420,33 @@ impl Tu {
                         depth: u32::MAX,
                     });
                     self.local_labels.push(self.labels.n() - 1);
-                    self.next();
+                    self.next()?;
                 }
-                self.next();
+                self.next()?;
             } else if value
                 && (k < K_IF || k > K_RETURN)
                 && k != LC
                 && k != K_ASM
                 && k != SEMI
                 && k != K_STATIC_ASSERT
-                && !(k == IDENT && self.peek().k == COLON)
+                && !(k == IDENT && self.peek()?.k() == COLON)
             {
-                let e = self.expr();
-                self.expect(SEMI);
-                if self.tok.k == RC {
-                    last = Some(self.keep(e, outer));
+                let e = self.expr()?;
+                self.expect(SEMI)?;
+                if self.tok.k() == RC {
+                    last = Some(self.keep(e, outer)?);
                 } else {
-                    self.discard(e);
+                    self.discard(e)?;
                 }
                 self.end_expr();
             } else {
-                self.statement();
+                self.statement()?;
             }
         }
         if self.unwind.n() != unwind {
             self.leave_block(unwind);
         }
-        while self.local_labels.len != 0 && *self.local_labels.last() >= local_labels {
+        while !self.local_labels.is_empty() && *self.local_labels.last() >= local_labels {
             let l = self.labels[self.local_labels.pop()];
             self.idents[l.ident].label = l.prev as u16;
         }
@@ -426,15 +455,15 @@ impl Tu {
         }
         self.depth -= 1;
         self.pop_syms(syms);
-        last
+        Ok(last)
     }
     /// The value of an expression in a variable of an outer scope.
-    extern "C" fn keep(&mut self, e: Ex, scope: u32) -> Ex {
-        let e = self.rv(e);
+    extern "C" fn keep(&mut self, e: Ex, scope: u32) -> Res<Ex> {
+        let e = self.rv(e)?;
         let t = *self.t(e.ty);
         if t.mt == VOID {
-            self.discard(e);
-            return rvx(0, T_VOID);
+            self.discard(e)?;
+            return Ok(rvx(0, T_VOID));
         }
         let var = |s: &mut Self, mt: u8, size: u32, align: u32| {
             let v = s.new_var(mt, size, align);
@@ -443,13 +472,13 @@ impl Tu {
         };
         if e.k == E_PAIR {
             let (lo, hi) = (var(self, I64, 8, 8), var(self, I64, 8, 8));
-            let s = self.set_pair(lo, hi, e);
+            let s = self.set_pair(lo, hi, e)?;
             self.eval(s);
-            return Ex {
+            return Ok(Ex {
                 n: self.var_node(lo),
                 aux: self.var_node(hi),
                 ..e
-            };
+            });
         }
         if t.mt == AGG {
             let v = var(
@@ -461,13 +490,13 @@ impl Tu {
             let a = self.laddr(v, 0);
             let c = self.copy(a, e.n, t.size);
             self.eval(c);
-            return Ex {
+            return Ok(Ex {
                 fl: X_TEMP,
                 ..memx(a, e.ty)
-            };
+            });
         }
         if self.is_const(e.n) {
-            return e;
+            return Ok(e);
         }
         let vt = vt_of(t.mt);
         let v = var(
@@ -478,36 +507,36 @@ impl Tu {
         );
         let s = self.set_var(v, e.n);
         self.eval(s);
-        Ex {
+        Ok(Ex {
             n: self.var_node(v),
             ..e
-        }
+        })
     }
-    pub(crate) extern "C" fn stmt_expr(&mut self) -> Ex {
+    pub(crate) extern "C" fn stmt_expr(&mut self) -> Res<Ex> {
         self.expr_scope();
         let (scope, marker) = (self.f.expr_scope, self.f.expr_marker);
         self.f.expr_scope = 0;
         self.f.expr_calls = false;
         self.f.nested += 1;
-        let e = self.block(true);
+        let e = self.block(true)?;
         self.f.nested -= 1;
         self.f.short = 0;
         (self.f.expr_scope, self.f.expr_marker) = (scope, marker);
-        self.next();
-        self.expect(RP);
-        e.unwrap_or_else(|| rvx(0, T_VOID))
+        self.next()?;
+        self.expect(RP)?;
+        Ok(e.unwrap_or_else(|| rvx(0, T_VOID)))
     }
-    fn condition(&mut self, want: bool, to: u32) -> Option<bool> {
-        let e = self.expr();
+    fn condition(&mut self, want: bool, to: u32) -> Res<Option<bool>> {
+        let e = self.expr()?;
         let known = if e.k == E_RV && self.is_const(e.n) {
             Some(self.nd(e.n).imm() != 0)
         } else {
             None
         };
         // The other way out of the condition lies behind the end of its scope.
-        self.jump_if(e, want, to);
+        self.jump_if(e, want, to)?;
         self.end_expr();
-        known
+        Ok(known)
     }
     fn hold_from(&mut self, at: u32) -> u32 {
         let base = self.held.n();
@@ -519,13 +548,14 @@ impl Tu {
         self.ir.stmts.extend(self.held.slice(base, self.held.n()));
         self.held.truncate(base);
     }
-    fn loop_body(&mut self, brk: u32, cont: u32) {
+    fn loop_body(&mut self, brk: u32, cont: u32) -> Res {
         let f = self.f;
         (self.f.brk, self.f.cont, self.f.brk_depth, self.f.cont_depth) =
             (brk, cont, self.unwind.n(), self.unwind.n());
-        self.statement();
+        self.statement()?;
         (self.f.brk, self.f.cont, self.f.brk_depth, self.f.cont_depth) =
             (f.brk, f.cont, f.brk_depth, f.cont_depth);
+        Ok(())
     }
     /// Loops are numbered, for the function may be entered there.
     fn loop_head(&mut self, top: u32, entry: u32) -> u32 {
@@ -535,28 +565,28 @@ impl Tu {
         s
     }
     /// The test of a loop goes behind its body.
-    fn tested_loop(&mut self, is_for: bool) {
+    fn tested_loop(&mut self, is_for: bool) -> Res {
         let (top, cont, end) = (self.label(), self.label(), self.label());
         let weight = self.f.weight;
         self.f.weight = (weight * 8).min(60000);
         let at = self.ir.stmts.n();
-        if is_for && self.tok.k == SEMI {
+        if is_for && self.tok.k() == SEMI {
             self.jmp(top);
         } else {
-            self.condition(true, top);
+            self.condition(true, top)?;
         }
         let test = self.hold_from(at);
         let mut step = self.held.n();
         if is_for {
-            self.expect(SEMI);
-            if self.tok.k != RP {
-                let e = self.expr();
-                self.discard(e);
+            self.expect(SEMI)?;
+            if self.tok.k() != RP {
+                let e = self.expr()?;
+                self.discard(e)?;
                 self.end_expr();
                 step = self.hold_from(at);
             }
         }
-        self.expect(RP);
+        self.expect(RP)?;
         let mut entry = 0;
         let only = if step == test + 1 {
             self.held[test]
@@ -580,7 +610,7 @@ impl Tu {
         self.loop_head(top, entry);
         self.f.flags |= FN_LOOPS;
         let nlabels = self.f.nlabels;
-        self.loop_body(end, cont);
+        self.loop_body(end, cont)?;
         self.ir.back[top] = (nlabels != self.f.nlabels) as u8;
         self.place(cont);
         self.release_from(step);
@@ -588,19 +618,20 @@ impl Tu {
         self.release_from(test);
         self.place(end);
         self.f.weight = weight;
+        Ok(())
     }
-    fn switch(&mut self) {
-        self.next();
-        self.expect(LP);
-        let e = self.expr();
-        let mut e = self.promote(e);
+    fn switch(&mut self) -> Res {
+        self.next()?;
+        self.expect(LP)?;
+        let e = self.expr()?;
+        let mut e = self.promote(e)?;
         if self.kind(e.ty) > KU128 {
-            self.err("integer required");
+            return self.err("integer required");
         }
         if e.k == E_PAIR {
-            e = self.cast(e, T_LONG);
+            e = self.cast(e, T_LONG)?;
         }
-        self.expect(RP);
+        self.expect(RP)?;
         let slot = self.stmt(S_SWITCH, self.is_unsigned(e.ty) as u8, e.n, 0);
         self.end_expr();
         let f = self.f;
@@ -612,7 +643,7 @@ impl Tu {
             self.f.switch_ty,
         ) = (end, self.unwind.n(), 0, e.ty);
         self.f.weight = (f.weight / 2).max(1);
-        self.statement();
+        self.statement()?;
         let default = if self.f.default != 0 {
             self.f.default
         } else {
@@ -627,13 +658,13 @@ impl Tu {
         ) = (f.brk, f.brk_depth, f.default, f.switch_ty, f.weight);
         // The labels of the cases are out of reach for jumps from elsewhere.
         self.f.nlabels -= self.cases.n() - base + (default != end) as u32;
+        let is_unsigned = self.is_unsigned(e.ty);
         let cases = self.cases.slice_mut(base, self.cases.n());
-        if self.is_unsigned(e.ty) {
+        if is_unsigned {
             cases.sort_unstable_by_key(|c| c[0] as u64)
         } else {
             cases.sort_unstable_by_key(|c| c[0])
         }
-        let is_unsigned = self.is_unsigned(e.ty);
         if cases.array_windows().any(|[a, b]| {
             if is_unsigned {
                 a[1] as u64 >= b[0] as u64
@@ -641,7 +672,7 @@ impl Tu {
                 a[1] >= b[0]
             }
         }) {
-            self.err("duplicate case value");
+            return self.err("duplicate case value");
         }
         let at = self.ir.extra.add(cases.len() as u32);
         for c in cases.iter() {
@@ -656,29 +687,30 @@ impl Tu {
         self.cases.truncate(base);
         (self.ir.stmts[slot].b, self.ir.stmts[slot].c) = (at, default);
         self.place(end);
+        Ok(())
     }
-    fn case_value(&mut self) -> i64 {
-        let v = self.const_int();
+    fn case_value(&mut self) -> Res<i64> {
+        let v = self.const_int()?;
         let t = self.t(self.f.switch_ty);
-        if t.mt != I32 {
+        Ok(if t.mt != I32 {
             v
         } else if t.fl & TF_UNSIGNED != 0 {
             v as u32 as i64
         } else {
             v as i32 as i64
-        }
+        })
     }
-    fn return_statement(&mut self) {
-        self.next();
+    fn return_statement(&mut self) -> Res {
+        self.next()?;
         let ret = self.f.ret;
         let t = *self.t(ret);
         let (mut a, mut b) = (0, 0);
-        if self.tok.k != SEMI {
-            let e = self.expr();
+        if self.tok.k() != SEMI {
+            let e = self.expr()?;
             if t.mt == VOID {
-                self.discard(e);
+                self.discard(e)?;
             } else if t.mt < AGG {
-                a = self.conv(e, ret);
+                a = self.conv(e, ret)?;
                 // Both sides of a choice return on their own.
                 let ([v, slot, end], d) = (self.f.choice, *self.nd(a));
                 if d.op == VAR
@@ -700,12 +732,12 @@ impl Tu {
                 }
             } else if self.f.ret_ptr != 0 {
                 let to = memx(self.var_node(self.f.ret_ptr), ret & !3);
-                let e = self.rv(e);
-                let s = self.assign(to, e);
-                self.discard(s);
+                let e = self.rv(e)?;
+                let s = self.assign(to, e)?;
+                self.discard(s)?;
                 a = if self.f.template { 0 } else { to.n };
             } else {
-                let e = self.cast(e, ret);
+                let e = self.cast(e, ret)?;
                 if e.k == E_PAIR {
                     (a, b) = (e.n, e.aux);
                 } else {
@@ -713,7 +745,7 @@ impl Tu {
                     if abi == ABI_X87 {
                         a = self.load(F80, e.n, false);
                     } else if t.size == 0 {
-                        self.discard(e);
+                        self.discard(e)?;
                     } else {
                         let at = if t.size <= 8 && matches!(t.size, 1 | 2 | 4 | 8) {
                             e.n
@@ -739,49 +771,49 @@ impl Tu {
         }
         self.stmt(if b != 0 { S_RET2 } else { S_RET }, 0, a, b);
         self.end_expr();
-        self.expect(SEMI);
+        self.expect(SEMI)
     }
-    fn labelled(&mut self) {
-        self.attributes(&mut Attr::default());
-        if self.tok.k == RC {
-            return;
+    fn labelled(&mut self) -> Res {
+        self.attributes(&mut Attr::default())?;
+        if self.tok.k() == RC {
+            return Ok(());
         }
-        if self.starts_type(self.tok) && !(self.tok.k == IDENT && self.peek().k == COLON) {
+        if self.starts_type(self.tok) && !(self.tok.k() == IDENT && self.peek()?.k() == COLON) {
             return self.local_declaration();
         }
-        self.statement();
+        self.statement()
     }
-    pub(crate) fn statement(&mut self) {
-        self.check_depth();
-        let k = self.tok.k;
+    pub(crate) fn statement(&mut self) -> Res {
+        self.check_depth()?;
+        let k = self.tok.k();
         match k {
             LC => {
-                self.block(false);
-                self.next();
+                self.block(false)?;
+                self.next()?;
             }
             K_IF => {
-                self.next();
-                self.expect(LP);
+                self.next()?;
+                self.expect(LP)?;
                 let other = self.label();
-                let known = self.condition(false, other);
+                let known = self.condition(false, other)?;
                 let (mark, weight) = (self.mark(), self.f.weight);
-                self.expect(RP);
+                self.expect(RP)?;
                 let nlabels = self.f.nlabels;
                 self.f.weight = (weight * 3 / 4).max(1);
-                self.statement();
+                self.statement()?;
                 let dropped = known == Some(false) && nlabels == self.f.nlabels;
                 if dropped {
                     self.rewind(mark);
                     self.place(other);
                 }
-                if self.eat(K_ELSE) {
+                if self.eat(K_ELSE)? {
                     let (mark, nlabels) = (self.mark(), self.f.nlabels);
                     let end = self.label();
                     if !dropped {
                         self.jmp(end);
                         self.place(other);
                     }
-                    self.statement();
+                    self.statement()?;
                     if known == Some(true) && nlabels == self.f.nlabels {
                         self.rewind(mark);
                     }
@@ -791,76 +823,77 @@ impl Tu {
                 }
                 self.f.weight = weight;
             }
-            K_RETURN => self.return_statement(),
+            K_RETURN => self.return_statement()?,
             K_WHILE => {
-                self.next();
-                self.expect(LP);
-                self.tested_loop(false);
+                self.next()?;
+                self.expect(LP)?;
+                self.tested_loop(false)?;
             }
             K_FOR => {
-                self.next();
-                self.expect(LP);
-                while self.eat(K_EXTENSION) {}
+                self.next()?;
+                self.expect(LP)?;
+                while self.eat(K_EXTENSION)? {}
                 if self.starts_type(self.tok) {
                     let (syms, unwind) = (self.syms.n(), self.unwind.n());
                     self.depth += 1;
                     self.open_scope(false);
-                    self.local_declaration();
-                    self.tested_loop(true);
+                    self.local_declaration()?;
+                    self.tested_loop(true)?;
                     if self.unwind.n() != unwind {
                         self.leave_block(unwind);
                     }
                     self.close_scope();
                     self.depth -= 1;
-                    return self.pop_syms(syms);
+                    self.pop_syms(syms);
+                    return Ok(());
                 }
-                if self.tok.k != SEMI {
-                    let e = self.expr();
-                    self.discard(e);
+                if self.tok.k() != SEMI {
+                    let e = self.expr()?;
+                    self.discard(e)?;
                     self.end_expr();
                 }
-                self.expect(SEMI);
-                self.tested_loop(true);
+                self.expect(SEMI)?;
+                self.tested_loop(true)?;
             }
             K_DO => {
-                self.next();
+                self.next()?;
                 let (top, cont, end) = (self.label(), self.label(), self.label());
                 let weight = self.f.weight;
                 let slot = self.loop_head(top, 0);
                 // Macros wrap their statements in loops that do not loop, so the weight is a guess.
-                self.f.weight = if self.ctxs.len != 0 {
+                self.f.weight = if !self.ctxs.is_empty() {
                     weight
                 } else {
                     (weight * 8).min(60000)
                 };
                 let nlabels = self.f.nlabels;
-                self.loop_body(end, cont);
+                self.loop_body(end, cont)?;
                 self.ir.back[top] = (nlabels != self.f.nlabels) as u8;
                 self.place(cont);
-                self.expect(K_WHILE);
-                self.expect(LP);
-                if self.condition(true, top) == Some(false) {
+                self.expect(K_WHILE)?;
+                self.expect(LP)?;
+                if self.condition(true, top)? == Some(false) {
                     self.ir.stmts[slot].op = S_NOP;
                 } else {
                     self.f.flags |= FN_LOOPS;
                 }
                 self.f.weight = weight;
-                self.expect(RP);
-                self.expect(SEMI);
+                self.expect(RP)?;
+                self.expect(SEMI)?;
                 self.place(end);
             }
-            K_SWITCH => self.switch(),
+            K_SWITCH => self.switch()?,
             K_CASE => {
                 // A run of cases shares a label.
                 let l = self.label();
-                while self.eat(K_CASE) {
-                    let lo = self.case_value();
-                    let hi = if self.eat(ELLIPSIS) {
-                        self.case_value()
+                while self.eat(K_CASE)? {
+                    let lo = self.case_value()?;
+                    let hi = if self.eat(ELLIPSIS)? {
+                        self.case_value()?
                     } else {
                         lo
                     };
-                    self.expect(COLON);
+                    self.expect(COLON)?;
                     if lo == hi
                         || if self.is_unsigned(self.f.switch_ty) {
                             (lo as u64) < hi as u64
@@ -873,15 +906,15 @@ impl Tu {
                     self.f.nlabels += 1;
                 }
                 self.place(l);
-                self.labelled();
+                self.labelled()?;
             }
             K_DEFAULT => {
-                self.next();
-                self.expect(COLON);
+                self.next()?;
+                self.expect(COLON)?;
                 self.f.default = self.label();
                 self.f.nlabels += 1;
                 self.place(self.f.default);
-                self.labelled();
+                self.labelled()?;
             }
             k @ (K_BREAK | K_CONTINUE) => {
                 let (to, depth) = if k == K_BREAK {
@@ -890,24 +923,24 @@ impl Tu {
                     (self.f.cont, self.f.cont_depth)
                 };
                 if to == 0 {
-                    self.err("nothing to break or continue");
+                    return self.err("nothing to break or continue");
                 }
                 self.unwind_to(depth);
                 self.jmp(to);
-                self.next();
-                self.expect(SEMI);
+                self.next()?;
+                self.expect(SEMI)?;
             }
             K_GOTO => {
-                self.next();
-                if self.eat(STAR) {
-                    let e = self.expr();
-                    let n = self.conv(e, T_ULONG);
+                self.next()?;
+                if self.eat(STAR)? {
+                    let e = self.expr()?;
+                    let n = self.conv(e, T_ULONG)?;
                     self.f.flags |= FN_LABELADDR;
                     self.stmt(S_IJMP, 0, n, 0);
                     self.end_expr();
                 } else {
-                    let e = self.identifier();
-                    let e = self.label_entry(e);
+                    let e = self.identifier()?;
+                    let e = self.label_entry(e)?;
                     let l = self.labels[e];
                     self.ir.back[l.label] |= (l.depth != u32::MAX) as u8;
                     if self.unwind.n() == self.f.unwind_base {
@@ -920,47 +953,48 @@ impl Tu {
                         self.gotos.push([e, from, self.unwind.n()]);
                         self.jmp(from);
                     }
-                    self.next();
+                    self.next()?;
                 }
-                self.expect(SEMI);
+                self.expect(SEMI)?;
             }
-            SEMI => self.next(),
-            K_ASM => self.asm_statement(),
-            K_STATIC_ASSERT => self.static_assert(),
+            SEMI => self.next()?,
+            K_ASM => self.asm_statement()?,
+            K_STATIC_ASSERT => self.static_assert()?,
             K_ATTRIBUTE => {
-                self.attributes(&mut Attr::default());
-                self.statement();
+                self.attributes(&mut Attr::default())?;
+                self.statement()?;
             }
-            IDENT if self.peek().k == COLON => {
-                let e = self.label_entry(self.tok.v);
+            IDENT if self.peek()?.k() == COLON => {
+                let e = self.label_entry(self.tok.v())?;
                 if self.labels[e].depth != u32::MAX {
-                    self.err("duplicate label");
+                    return self.err("duplicate label");
                 }
                 self.labels[e].depth = self.unwind.n();
                 self.stmt(S_LABEL, 2, self.labels[e].label, 0);
                 self.f.nlabels += 1;
-                self.next();
-                self.next();
-                self.labelled();
+                self.next()?;
+                self.next()?;
+                self.labelled()?;
             }
             _ => {
                 // The statement starts with the call, so nothing uses what it returns.
                 self.f.at_statement = k == IDENT
-                    && (self.idents[self.tok.v].special >= crate::builtin::LIBC0
-                        || self.syms[self.idents[self.tok.v].sym].kind == 0);
-                let e = self.expr();
+                    && (self.idents[self.tok.v()].special >= crate::builtin::LIBC0
+                        || self.syms[self.idents[self.tok.v()].sym].kind == 0);
+                let e = self.expr()?;
                 self.f.at_statement = false;
-                self.discard(e);
+                self.discard(e)?;
                 self.end_expr();
-                self.expect(SEMI);
+                self.expect(SEMI)?;
             }
         }
+        Ok(())
     }
 
     // ---- functions
     /// From the `{` of a body to its `}`.
-    pub(crate) fn function_body(&mut self, sym: u32, ty: Ty, body: u32) -> FnIr {
-        (self.f.body, self.f.next_static) = (body, G().bodies[body].statics);
+    pub(crate) fn function_body(&mut self, sym: u32, ty: Ty, body: u32) -> Res<FnIr> {
+        (self.f.body, self.f.next_static) = (body, self.g.bodies[body].statics);
         let ft = *self.t(ty);
         self.end_expr();
         let scope0 = self.f.scope;
@@ -991,7 +1025,7 @@ impl Tu {
                         ..rvx(p.var, p.ty)
                     }
                 } else {
-                    self.declare_local(p.name, p.ty, 0)
+                    self.declare_local(p.name, p.ty, 0)?
                 };
                 let (mut v, mut mt) = (self.ir.vars.n() - 1, t.mt);
                 if p.var != 0 {
@@ -1006,8 +1040,8 @@ impl Tu {
                             k: E_VAR,
                             ..rvx(v, T_DOUBLE)
                         },
-                    );
-                    self.discard(s);
+                    )?;
+                    self.discard(s)?;
                 }
                 let place = if mt <= I64 && gpr < 6 {
                     gpr += 1;
@@ -1024,7 +1058,7 @@ impl Tu {
                 continue;
             }
             if t.size < 0 {
-                self.err("parameter has incomplete type");
+                return self.err("parameter has incomplete type");
             }
             let size = align_up(t.size as u64, 8) as u32;
             let v = self.named_var(AGG, size, t.align.clamp(8, 16));
@@ -1070,7 +1104,7 @@ impl Tu {
         self.end_expr();
         self.f.nlabels = 1 << 30;
         self.depth -= 1;
-        self.body_block();
+        self.body_block()?;
         let zero = if self.name(self.f.name) == b"main" {
             self.iconst(I32, 0)
         } else if self.f.ret_ptr != 0 && !template {
@@ -1086,21 +1120,27 @@ impl Tu {
             }
         }
         self.gotos.truncate(gotos);
-        self.user_labels.len = 0;
+        if self.ir.alias.n() > 4096 {
+            self.ir.shorten_chains_of_labels();
+        }
+        if self.ir.is_deeper_than(MOST_LEVELS_OF_OPERANDS) {
+            self.f.flags |= FN_TOO_DEEP;
+        }
+        self.user_labels.clear();
         if self.f.flags & FN_LABELADDR != 0 {
             for l in self.labels.slice(self.f.label_base, self.labels.n()) {
                 if self.ir.back[l.label] & 2 != 0 {
                     self.user_labels.push(l.label);
                 }
             }
-            if !self.keeps_labels_in_tables() {
+            if self.f.flags & FN_TOO_DEEP != 0 || !self.keeps_labels_in_tables() {
                 self.f.flags |= FN_NO_TIER;
             }
         }
         while self.labels.n() > self.f.label_base {
             let l = self.labels.pop();
             if l.depth == u32::MAX {
-                self.err(&format!(
+                return self.err(&format!(
                     "label {} is not defined",
                     lossy(self.name(l.ident))
                 ));
@@ -1114,20 +1154,21 @@ impl Tu {
             self.ir.alias.n(),
             self.ir.nodes.n(),
         );
-        G().bodies[body].state |= crate::inline::B_READ;
+        self.g.bodies[body].state |= crate::inline::B_READ;
         fir.flags = self.f.flags;
         fir.out = self.f.out;
-        fir
+        Ok(fir)
     }
-    fn body_block(&mut self) {
-        self.block(false);
+    fn body_block(&mut self) -> Res {
+        self.block(false)?;
+        Ok(())
     }
-    pub(crate) fn function_definition(&mut self, sym: u32, ty: Ty, storage: u8, at: &Attr) {
+    pub(crate) fn function_definition(&mut self, sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
         let s = self.syms[sym];
         let inline = at.fl & A_INLINE != 0;
-        let o = &G().options;
+        let (o, gnu89) = (self.g.options.tuning, self.g.options.gnu89_inline);
         // What other translation units cannot see is compiled if it is used.
-        let gnu = at.fl & A_GNU_INLINE != 0 || o.gnu89_inline;
+        let gnu = at.fl & A_GNU_INLINE != 0 || gnu89;
         if inline
             && s.fl & SF_STATIC == 0
             && if gnu {
@@ -1137,49 +1178,45 @@ impl Tu {
             }
         {
             if gnu && s.fl & SF_ALWAYS_INLINE == 0 {
-                self.skip_body(sym, ty);
-                G().bodies.len -= 1;
+                self.skip_body(sym, ty)?;
+                self.g.bodies.pop();
                 return self.next();
             }
             self.syms[sym].fl |= SF_INLINE_ONLY;
         }
         if self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) == 0 {
             let g = self.gsym_of(sym);
-            G().exported.push([g, self.index, ty]);
+            self.g.exported.push([g, self.index, ty]);
         }
         let on_demand = (inline
             && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
             && at.fl & A_USED == 0)
-            || G().lazy;
+            || self.g.lazy;
         if on_demand && self.ir.vars.n() == 1 {
-            let b = self.skip_body(sym, ty);
+            let b = self.skip_body(sym, ty)?;
             self.syms[sym].body = b;
             if s.v != 0 || self.syms[sym].fl & SF_STATIC == 0 {
                 let g = self.gsym_of(sym);
-                G().link
+                self.g
+                    .link
                     .set_body(g, b, self.syms[sym].fl & SF_INLINE_ONLY != 0);
             }
-        } else if (o.tuning.inline_always != 0 || o.tuning.threshold != 0)
+        } else if (o.inline_always != 0 || o.threshold != 0)
             && self.ir.vars.n() == 1
-            && self.ctxs.len == 0
-            && self.tok.v == self.id_brace
+            && self.ctxs.is_empty()
+            && self.tok.v() == self.id_brace
         {
             // It is read again by those who inline it, and when it has become hot.
             let mut b = self.body_here(sym, ty);
-            b.p = if self.cp == self.ce {
-                self.p
-            } else {
-                unsafe { self.place_of(self.tok).add(1) }
-            };
-            let body = G().bodies.add(b);
-            self.compile(sym, ty, body);
-            G().bodies[body].bytes =
-                (self.place_of(self.tok) as usize).wrapping_sub(b.p as usize) as u32;
-            G().link.syms[self.syms[sym].v].body = body;
+            b.p = self.place_of(self.tok) + 1;
+            let body = self.g.bodies.add(b);
+            self.compile(sym, ty, body)?;
+            self.g.bodies[body].bytes = self.place_of(self.tok).wrapping_sub(b.p) as u32;
+            self.g.link.syms[self.syms[sym].v].body = body;
         } else {
-            self.compile(sym, ty, 0);
+            self.compile(sym, ty, 0)?;
         }
-        self.next();
+        self.next()
     }
     fn body_here(&self, sym: u32, ty: Ty) -> Body {
         Body {
@@ -1187,221 +1224,205 @@ impl Tu {
             sym,
             ty,
             p: self.p,
-            toks: self.mtop,
-            ntoks: 0,
             file: self.file,
             dir: self.dir,
             macros: self.macros.n() - 1,
             syms: self.syms.n(),
             once: self.once.n(),
-            line_delta: self.line_delta,
+            presumed: self.presumed,
             pack: self.pack,
             counter: self.counter,
             ..Body::NONE
         }
     }
-    fn compile(&mut self, sym: u32, ty: Ty, body: u32) {
-        let mut fir = self.function_body(sym, ty, body);
+    fn compile(&mut self, sym: u32, ty: Ty, body: u32) -> Res {
+        let mut fir = self.function_body(sym, ty, body)?;
+        if fir.flags & FN_TOO_DEEP != 0 {
+            return self.err("an expression in this function is nested too deeply");
+        }
         fir.func = self.gsym_of(sym);
-        G().link.syms[fir.func].fl |= G_DEFINED;
-        G().bodies[body].size = self.ir.nodes.n() + self.ir.stmts.n();
-        if G().options.tuning.splits_aggregates {
+        self.g.link.syms[fir.func].fl |= G_DEFINED;
+        self.g.bodies[body].size = self.ir.nodes.n() + self.ir.stmts.n();
+        if self.g.options.tuning.splits_aggregates {
             let all = fir.flags & FN_INLINED != 0;
             self.split(&mut fir, all);
         }
-        if G().options.mode != Mode::CheckSyntax {
-            crate::x64::generate(&mut self.ir, &fir);
-            if G().options.tuning.threshold != 0 {
+        if self.g.options.mode != Mode::CheckSyntax {
+            self.check_linking()?;
+            let g = &mut self.g;
+            g.generator
+                .generate(&mut self.ir, &fir, &mut g.link, &g.options.tuning);
+            g.statistics.functions_compiled += 1;
+            self.check_linking()?;
+            if self.g.options.tuning.threshold != 0 {
                 self.note_homes(&fir, body);
             }
         }
+        Ok(())
     }
     /// Remembers where a body starts and moves on to its `}`.
-    fn skip_body(&mut self, sym: u32, ty: Ty) -> u32 {
+    fn skip_body(&mut self, sym: u32, ty: Ty) -> Res<u32> {
         // A brace that a macro stands for has no place in the text.
-        let from_text = self.ctxs.len == 0 && (self.cp == self.ce || self.tok.v == self.id_brace);
+        let from_text =
+            self.ctxs.is_empty() && (self.cp == self.ce || self.tok.v() == self.id_brace);
         if from_text && self.cp != self.ce {
-            self.p = unsafe { self.place_of(self.tok).add(1) };
+            self.p = self.place_of(self.tok) + 1;
             self.cp = self.ce;
         }
         let mut b = self.body_here(sym, ty);
         let mut depth = 1;
-        if from_text && self.unbalanced.len == 0 && !G().options.tuning.captures_bodies {
+        if from_text && self.unbalanced.is_empty() && !self.g.options.tuning.captures_bodies {
             let frames = self.frames.n();
             loop {
-                self.p = unsafe { skip_nested(self.p, b'{', b'}', &mut depth) };
+                self.p = skip_nested(&self.g.text, self.p, b'{', b'}', &mut depth);
                 if depth == 0 {
                     break;
                 }
-                if unsafe { *self.p.sub(1) } == b'#' {
-                    self.directive();
-                } else if self.frames.n() <= frames || !self.pop_file() {
-                    self.err("unexpected end");
+                if self.g.text[self.p] != 0 {
+                    self.directive()?;
+                } else if self.frames.n() <= frames || !self.pop_file()? {
+                    return self.err_at(At::Text, "unexpected end");
                 }
             }
-            b.bytes = unsafe { self.p.offset_from(b.p) } as u32;
+            b.bytes = self.p.wrapping_sub(b.p) as u32;
         } else {
             let base = self.captured.n();
             while depth != 0 {
-                let mut t = self.next_x();
-                depth += (t.k == LC) as i32 - (t.k == RC) as i32;
-                if t.k == EOF {
-                    self.err("unexpected end");
+                self.check_sizes()?;
+                let pack = self.pack;
+                let t = self.next_x()?;
+                if pack != self.pack {
+                    self.captured.push(Tok::new(PACK, 0, self.pack as u32));
                 }
-                t.fl |= NOEXP;
-                self.captured.push(t);
+                depth += (t.k() == LC) as i32 - (t.k() == RC) as i32;
+                if t.k() == EOF {
+                    return self.err_at(At::Text, "unexpected end");
+                }
+                self.captured.push(t.plus(NOEXP));
             }
-            b.toks = base as usize as *const Tok;
+            b.toks = base;
             b.ntoks = self.captured.n() - base;
             b.bytes = b.ntoks * 4;
         }
-        self.tok.k = RC;
-        G().bodies.add(b)
+        self.tok = self.tok.with_k(RC);
+        Ok(self.g.bodies.add(b))
     }
-    /// Reads a body that has been skipped, whatever is being read at the moment.
-    pub(crate) fn read_late<R>(&mut self, b: &Body, parse: impl FnOnce(&mut Self) -> R) -> R {
-        let saved = (
-            self.p,
-            self.cp,
-            self.ce,
-            self.tok,
-            self.peeked,
-            self.sp,
-            self.pack,
-            self.mac_limit,
-            self.hide0,
-            self.hide_n,
-        );
-        let saved2 = (
-            self.sbase,
-            self.stop,
-            self.collecting,
-            self.file,
-            self.dir,
-            self.guard,
-            self.line_delta,
-            self.once.len,
-            self.depth,
-            self.f,
-            self.init_depth,
-        );
-        let nested = self.ctxs.len != 0 || self.conds.len != 0 || self.frames.len != 0;
+    /// Turns to a body that has been skipped, whatever is being read at the moment.
+    pub(crate) fn begin_late(&mut self, b: &Body) -> Res<Reading> {
+        use std::mem::{replace, take};
+        self.check_depth()?;
         let mut stacks = None;
-        if nested {
+        if !self.ctxs.is_empty() || !self.conds.is_empty() || !self.frames.is_empty() {
             for c in self.ctxs.all() {
                 self.macros[c.mac].busy = false;
             }
             stacks = Some((
-                std::mem::replace(&mut self.ctxs, UVec::new(8)),
-                std::mem::replace(&mut self.conds, UVec::new(8)),
-                std::mem::replace(&mut self.frames, UVec::new(4)),
+                take(&mut self.ctxs),
+                take(&mut self.conds),
+                take(&mut self.frames),
             ));
         }
-        (
-            self.p,
-            self.cp,
-            self.ce,
-            self.sp,
-            self.pack,
-            self.mac_limit,
-            self.hide0,
-            self.hide_n,
-        ) = (
-            b.p,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            b.pack,
-            b.macros,
-            b.syms,
-            self.syms.n() - b.syms,
-        );
-        (
-            self.sbase,
-            self.collecting,
-            self.file,
-            self.dir,
-            self.guard,
-            self.line_delta,
-            self.once.len,
-            self.depth,
-        ) = (
-            self.stop,
-            0,
-            b.file,
-            b.dir,
-            0,
-            b.line_delta,
-            b.once as usize,
-            0,
-        );
-        let (batch, stop) = (
-            self.batch,
-            std::mem::replace(&mut self.idents[self.id_brace].fl, DONE),
-        );
-        self.batch = unsafe { batch.add(BATCH + 8) };
-        if self.batch.wrapping_add(BATCH + 8) > crate::program::workspace().end_of_batches() {
-            self.err("nesting is too deep");
-        }
-        self.tok.k = LC;
+        let (top, brace) = (self.toks.n(), self.tok.with_k(LC));
+        self.toks.resize(top + BATCH as u32, Tok::END);
+        let outer = Reading {
+            places: (replace(&mut self.p, b.p), replace(&mut self.macro_at, b.p)),
+            tokens: (
+                take(&mut self.cp),
+                take(&mut self.ce),
+                replace(&mut self.batch, top),
+                replace(&mut self.sbase, top + BATCH as u32),
+                take(&mut self.collecting),
+                replace(&mut self.tok, brace),
+            ),
+            limits: (
+                replace(&mut self.mac_limit, b.macros),
+                replace(&mut self.hide0, b.syms),
+                replace(&mut self.hide_n, self.syms.n() - b.syms),
+                replace(&mut self.once_hidden, [b.once, self.once.n()]),
+            ),
+            file: (
+                replace(&mut self.file, b.file),
+                replace(&mut self.dir, b.dir),
+                take(&mut self.guard),
+                replace(&mut self.presumed, b.presumed),
+            ),
+            pragmas: (take(&mut self.packs), take(&mut self.pushed)),
+            counts: (
+                replace(&mut self.named_base, self.named.n()),
+                replace(&mut self.counter, b.counter),
+                take(&mut self.ends_seen),
+                take(&mut self.expansions),
+                self.init_depth,
+                self.in_static,
+                take(&mut self.depth),
+            ),
+            bytes: (
+                take(&mut self.sp),
+                replace(&mut self.pack, b.pack),
+                self.idents[self.id_brace].set_fl(DONE),
+            ),
+            f: self.f,
+            stacks,
+        };
         if b.ntoks != 0 {
-            let t = unsafe { self.captured.ptr.add(b.toks as usize) };
-            self.push_ctx(t, unsafe { t.add(b.ntoks as usize) }, 0);
+            let start = self.toks.n();
+            self.toks
+                .extend(self.captured.slice(b.toks, b.toks + b.ntoks));
+            self.read_top(start, start, 0);
         }
-        let named = std::mem::replace(&mut self.named_base, self.named.n());
-        let counter = std::mem::replace(&mut self.counter, b.counter);
-        let r = parse(self);
-        self.counter = counter;
-        self.named.truncate(self.named_base);
-        self.named_base = named;
+        Ok(outer)
+    }
+    pub(crate) fn end_late(&mut self, outer: Reading) {
         self.drop_ctxs();
-        (self.batch, self.idents[self.id_brace].fl) = (batch, stop);
-        self.conds.len = 0;
-        if let Some((a, b, c)) = stacks {
-            (self.ctxs, self.conds, self.frames) = (a, b, c);
+        self.conds.clear();
+        self.frames.clear();
+        (self.packs, self.pushed) = outer.pragmas;
+        self.named.truncate(self.named_base);
+        self.once.truncate(self.once_hidden[1]);
+        self.toks.truncate(self.batch);
+        if let Some(stacks) = outer.stacks {
+            (self.ctxs, self.conds, self.frames) = stacks;
             for c in self.ctxs.all() {
                 self.macros[c.mac].busy = c.mac != 0;
             }
         }
+        (self.p, self.macro_at) = outer.places;
         (
-            self.p,
             self.cp,
             self.ce,
-            self.tok,
-            self.peeked,
-            self.sp,
-            self.pack,
-            self.mac_limit,
-            self.hide0,
-            self.hide_n,
-        ) = saved;
-        (
+            self.batch,
             self.sbase,
-            self.stop,
             self.collecting,
-            self.file,
-            self.dir,
-            self.guard,
-            self.line_delta,
-            self.once.len,
-            self.depth,
-            self.f,
+            self.tok,
+        ) = outer.tokens;
+        (self.mac_limit, self.hide0, self.hide_n, self.once_hidden) = outer.limits;
+        (self.file, self.dir, self.guard, self.presumed) = outer.file;
+        (
+            self.named_base,
+            self.counter,
+            self.ends_seen,
+            self.expansions,
             self.init_depth,
-        ) = saved2;
-        r
+            self.in_static,
+            self.depth,
+        ) = outer.counts;
+        (self.sp, self.pack) = (outer.bytes.0, outer.bytes.1);
+        self.idents[self.id_brace].set_fl(outer.bytes.2);
+        self.f = outer.f;
     }
-    pub(crate) fn compile_late(&mut self, body: u32) {
-        let b = G().bodies[body];
-        self.read_late(&b, |s| {
-            s.begin_toplevel();
-            s.compile(b.sym, b.ty, body);
-        });
+    pub(crate) fn compile_late(&mut self, body: u32) -> Res {
+        let b = self.g.bodies[body];
+        let outer = self.begin_late(&b)?;
+        self.begin_toplevel();
+        self.compile(b.sym, b.ty, body)?;
+        self.end_late(outer);
+        Ok(())
     }
-    pub(crate) fn translation_unit(&mut self) {
-        self.next();
-        while self.tok.k != EOF {
-            self.external_declaration();
+    pub(crate) fn translation_unit(&mut self) -> Res {
+        self.next()?;
+        while self.tok.k() != EOF {
+            self.external_declaration()?;
         }
-        self.finish_tentative();
+        self.finish_tentative()
     }
 }

@@ -1,7 +1,7 @@
 use crate::lex::*;
-use crate::program::{Diagnostic, fail};
+use crate::program::{Diagnostic, Failed, Global, Res, Sink};
 use crate::util::*;
-use crate::{G, Tu};
+use crate::{MOST_BYTES_OF_TEXT, MOST_TOKENS, Tu};
 
 pub(crate) const M_UNDEF: u8 = 0;
 pub(crate) const M_OBJ: u8 = 1;
@@ -13,7 +13,7 @@ const RAWARG: u8 = 8;
 pub(crate) struct Macro {
     pub(crate) prev: u32,
     pub(crate) src: u32,
-    pub(crate) body: *const Tok,
+    pub(crate) body: u32,
     pub(crate) nbody: u32,
     pub(crate) nparams: u16,
     pub(crate) kind: u8,
@@ -25,23 +25,33 @@ pub(crate) struct Macro {
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Ctx {
-    cp: *const Tok,
-    ce: *const Tok,
+    cp: u32,
+    ce: u32,
     pub(crate) mac: u32,
+    /// What lies in `toks` from here on is not needed once it has been read.
+    spent: u32,
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Frame {
-    pub(crate) p: *const u8,
+    pub(crate) p: usize,
     pub(crate) file: u32,
     pub(crate) dir: i32,
     pub(crate) guard: u32,
     pub(crate) guard_depth: u32,
     pub(crate) conds: u32,
+    presumed: Presumed,
+}
+/// What `#line` has said.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct Presumed {
+    pub(crate) lines_more: i32,
+    /// The place of a string literal, or zero.
+    pub(crate) name: u32,
 }
 #[derive(Copy, Clone)]
 struct Arg {
-    start: *const Tok,
-    end: *const Tok,
+    start: u32,
+    end: u32,
     xstart: u32,
     xend: u32,
     state: u8, // 0: holds no macro, 1: to be expanded, 2: expanded
@@ -54,8 +64,8 @@ pub(crate) struct File {
     pub(crate) lines: Vec<u32>,
 }
 impl File {
-    pub(crate) fn text(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(src(self.start), self.len as usize) }
+    pub(crate) fn text<'a>(&self, all: &'a [u8]) -> &'a [u8] {
+        &all[self.start as usize..][..self.len as usize]
     }
 }
 
@@ -77,51 +87,115 @@ macro_rules! own { ($($name:literal),*) => { static OWN: &[(&[u8], &[u8])] = &[$
 own! { "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdnoreturn.h" }
 const MOST_NESTED_INCLUDES: usize = 200;
 
+impl Global {
+    pub(crate) fn open_file(&mut self, path: &[u8]) -> Option<u32> {
+        let hash = crate::link::hash(path);
+        if let Some(known) = self
+            .file_index
+            .iter()
+            .find(|known| known.0 == hash && known.2 == path)
+        {
+            return (known.1 != u32::MAX).then_some(known.1);
+        }
+        let own = path
+            .strip_prefix(OWN_HEADERS)
+            .map(|name| OWN.iter().find(|header| header.0 == name));
+        let loaded = self.text.add_file(|text| match own {
+            None => self.link.host.read_file(path, Sink(text)),
+            Some(None) => false,
+            Some(Some(header)) => {
+                text.extend_from_slice(header.1);
+                true
+            }
+        });
+        let f = loaded.map(|(start, len)| {
+            self.statistics.bytes_read += len as u64;
+            let file = File {
+                path: path.to_vec(),
+                start,
+                len,
+                guard: 0,
+                lines: Vec::new(),
+            };
+            // It counts in the order of the text.
+            self.options.tuning.captures_bodies |=
+                bun_highway::memmem(file.text(&self.text), b"__COUNTER__").is_some();
+            self.files.push(file);
+            self.files.len() as u32 - 1
+        });
+        self.file_index
+            .push((hash, f.unwrap_or(u32::MAX), path.to_vec()));
+        f
+    }
+}
+
 #[derive(Copy, Clone)]
 struct PpVal {
     v: i64,
     u: bool,
 }
 
+/// What an error points to.
+#[derive(Copy, Clone)]
+pub(crate) enum At {
+    Token,
+    Previous(Tok),
+    Macro,
+    Text,
+}
+
 impl Tu {
-    pub(crate) fn line_at(&mut self, file: u32, p: *const u8) -> u32 {
-        const STEP: u32 = 2048;
-        let f = &mut G().files[file as usize];
-        let off = off_of(p).saturating_sub(f.start).min(f.len);
-        while (f.lines.len() as u32) <= off / STEP {
-            let i = f.lines.len() as u32;
+    pub(crate) fn line_at(&mut self, file: u32, p: usize) -> u32 {
+        const STEP: usize = 2048;
+        let f = &mut self.g.files[file as usize];
+        let text = f.text(&self.g.text);
+        let count = |from, to| bun_highway::count_char(&text[from..to], b'\n') as u32;
+        let off = p.saturating_sub(f.start as usize).min(text.len());
+        while f.lines.len() <= off / STEP {
+            let i = f.lines.len();
             let n = if i == 0 {
                 1
             } else {
-                f.lines[i as usize - 1]
-                    + unsafe { count_lines(src(f.start + (i - 1) * STEP), src(f.start + i * STEP)) }
+                f.lines[i - 1] + count((i - 1) * STEP, i * STEP)
             };
             f.lines.push(n);
         }
-        f.lines[(off / STEP) as usize]
-            + unsafe { count_lines(src(f.start + off / STEP * STEP), src(f.start + off)) }
+        f.lines[off / STEP] + count(off / STEP * STEP, off)
+    }
+    #[inline(always)]
+    pub(crate) fn err<T>(&mut self, msg: &str) -> Res<T> {
+        self.err_at(At::Token, msg)
+    }
+    #[inline(always)]
+    pub(crate) fn err_at<T>(&mut self, at: At, msg: &str) -> Res<T> {
+        self.note_error(at, msg);
+        Err(Failed)
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn err(&mut self, msg: &str) -> ! {
-        let at = if self.ctxs.len == 0 {
-            self.place_of(self.tok)
-        } else {
-            self.macro_at
+    fn note_error(&mut self, at: At, msg: &str) {
+        let at = match at {
+            At::Previous(t) if self.g.text[self.place_of(t)..].starts_with(self.spell(t)) => {
+                self.place_of(t)
+            }
+            At::Macro => self.macro_at,
+            _ if !self.ctxs.is_empty() => self.macro_at,
+            At::Token | At::Previous(_) if !self.in_directive => self.place_of(self.tok),
+            _ => self.p,
         };
         let line = self.line_at(self.file, at);
-        let f = &G().files[self.file as usize];
-        let text = f.text();
-        let off = (off_of(at).saturating_sub(f.start) as usize).min(text.len());
+        let f = &self.g.files[self.file as usize];
+        let text = f.text(&self.g.text);
+        let off = at.saturating_sub(f.start as usize).min(text.len());
         let start = bun_highway::last_index_of_char(&text[..off], b'\n').map_or(0, |i| i + 1);
         let end = bun_highway::index_of_char(&text[off..], b'\n').map_or(text.len(), |i| off + i);
-        fail(Diagnostic {
+        self.g.error = Diagnostic {
             message: msg.into(),
             path: f.path.clone(),
             line,
             column: (off - start) as u32 + 1,
             line_text: text[start..end].to_vec(),
-        })
+        };
     }
     #[inline(always)]
     pub(crate) fn mac_of(&self, mut m: u32) -> u32 {
@@ -142,7 +216,7 @@ impl Tu {
         let m = self.macros.add(Macro {
             prev,
             src: at,
-            body: std::ptr::null(),
+            body: 0,
             nbody: 0,
             nparams: 0,
             kind,
@@ -153,57 +227,55 @@ impl Tu {
             pastes: false,
         });
         self.idents[id].mac = m;
-        self.idents[id].fl = 0;
+        self.idents[id].set_fl(0);
     }
     #[inline(always)]
-    fn scratch_push(&mut self, t: Tok) {
-        if self.stop == self.scratch_end {
-            self.err("macro expansion is too large");
-        }
-        unsafe {
-            *self.stop.cast::<u64>() = t.bits();
-            self.stop = self.stop.add(1);
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn push_ctx(&mut self, cp: *const Tok, ce: *const Tok, mac: u32) {
+    fn push_ctx(&mut self, cp: u32, ce: u32, mac: u32, spent: u32) {
         self.ctxs.push(Ctx {
             cp: self.cp,
             ce: self.ce,
             mac,
+            spent,
         });
         self.cp = cp;
         self.ce = ce;
+    }
+    /// The tokens from `start` to the top of the stack are next.
+    #[inline(always)]
+    pub(crate) fn read_top(&mut self, start: u32, spent: u32, mac: u32) {
+        let end = self.toks.add(Tok::END);
+        self.push_ctx(start, end, mac, spent);
     }
     #[inline(always)]
     fn pop_ctx(&mut self) {
         let c = self.ctxs.pop();
         self.macros[c.mac].busy = false;
+        if self.collecting == 0 {
+            if self.ctxs.is_empty() {
+                self.toks.truncate(self.sbase);
+            } else if self.ce + 1 == self.toks.n() {
+                self.toks.truncate(c.spent);
+            }
+        }
         self.cp = c.cp;
         self.ce = c.ce;
-        if self.ctxs.len == 0 && self.collecting == 0 {
-            self.stop = self.sbase;
-        }
     }
     pub(crate) fn drop_ctxs(&mut self) {
-        while self.ctxs.len != 0 {
+        while !self.ctxs.is_empty() {
             self.pop_ctx();
         }
     }
 
     /// The next token with macros replaced. For the parser, keywords have kinds of their own.
     #[inline(always)]
-    pub(crate) fn pp_next<const PARSER: bool>(&mut self) -> Tok {
+    pub(crate) fn pp_next<const PARSER: bool>(&mut self) -> Res<Tok> {
         loop {
             let mut t;
             if self.cp != self.ce {
-                unsafe {
-                    t = *self.cp;
-                    self.cp = self.cp.add(1);
-                }
-                t.fl |= self.sp;
+                t = self.toks[self.cp].plus(self.sp);
+                self.cp += 1;
                 self.sp = 0;
-            } else if self.ctxs.len != 0 {
+            } else if !self.ctxs.is_empty() {
                 self.pop_ctx();
                 continue;
             } else if !PARSER && self.in_directive {
@@ -212,84 +284,86 @@ impl Tu {
                 continue;
             } else {
                 t = self.lex_n();
-                if t.k == HASH {
-                    if t.fl & BOL != 0 {
-                        self.directive();
+                if t.k() == HASH {
+                    if t.fl() & BOL != 0 {
+                        self.directive()?;
                         continue;
                     }
-                } else if t.k == EOF && self.pop_file() {
+                } else if t.k() == EOF && self.pop_file()? {
                     continue;
                 }
             }
-            if t.fl & DONE == 0 && (t.k == IDENT || t.k >= KW0) {
-                let d = &self.idents[t.v];
-                let (m, kind) = (d.mac, d.kind);
-                if m != 0 && t.fl & NOEXP == 0 {
-                    t = self.expand_tok(t, m);
-                    if t.k == 255 {
+            if t.fl() & DONE == 0 && (t.k() == IDENT || t.k() >= KW0) {
+                let d = &self.idents[t.v()];
+                let (m, kind) = (d.mac, d.kind());
+                if m != 0 && t.fl() & NOEXP == 0 {
+                    t = self.expand_tok(t, m)?;
+                    if t.k() == 255 {
                         continue;
                     }
                 }
-                if PARSER && t.k == IDENT {
-                    t.k = kind;
+                if PARSER && t.k() == IDENT {
+                    t = t.with_k(kind);
                 }
+            } else if PARSER && t.k() == PACK {
+                self.pack = t.v() as u8;
+                continue;
             }
-            return t;
+            return Ok(t);
         }
     }
     #[inline(never)]
-    pub(crate) fn next_x(&mut self) -> Tok {
+    pub(crate) fn next_x(&mut self) -> Res<Tok> {
         self.pp_next::<false>()
     }
     #[inline(always)]
-    fn raw(&mut self) -> Tok {
+    fn raw(&mut self) -> Res<Tok> {
         loop {
             if self.cp != self.ce {
-                unsafe {
-                    let t = *self.cp;
-                    self.cp = self.cp.add(1);
-                    return t;
-                }
+                self.cp += 1;
+                return Ok(self.toks[self.cp - 1]);
             }
-            if self.ctxs.len != 0 {
+            if !self.ctxs.is_empty() {
                 self.pop_ctx();
                 continue;
             }
             if self.in_directive {
-                return self.lex_d();
+                return Ok(self.lex_d());
             }
             if self.refill() {
                 continue;
             }
             let t = self.lex_n();
-            if t.k == HASH && t.fl & BOL != 0 {
-                self.directive();
+            if t.k() == HASH && t.has(BOL) {
+                let arguments = self.toks.n();
+                self.directive()?;
+                self.toks.truncate(arguments);
                 continue;
             }
-            return t;
+            return Ok(t);
         }
     }
     #[inline(never)]
-    fn raw_x(&mut self) -> Tok {
+    fn raw_x(&mut self) -> Res<Tok> {
         self.raw()
     }
     fn eat_lparen(&mut self) -> bool {
         loop {
             if self.cp != self.ce {
-                if unsafe { (*self.cp).k } != LP {
+                if self.toks[self.cp].k() != LP {
                     return false;
                 }
-                self.cp = unsafe { self.cp.add(1) };
+                self.cp += 1;
                 return true;
             }
-            if self.ctxs.len == 0 {
+            if self.ctxs.is_empty() {
                 break;
             }
             self.pop_ctx();
         }
         let p = self.p;
-        if unsafe { *p } == b'(' {
-            self.p = unsafe { p.add(1) };
+        if self.g.text[p] == b'(' {
+            self.p = p + 1;
             return true;
         }
         let t = if self.in_directive {
@@ -297,10 +371,10 @@ impl Tu {
         } else {
             self.lex_n()
         };
-        if t.k != LP {
+        if t.k() != LP {
             self.p = p;
         }
-        t.k == LP
+        t.k() == LP
     }
     #[inline(never)]
     pub(crate) fn lex_n(&mut self) -> Tok {
@@ -309,9 +383,9 @@ impl Tu {
 
     /// The body of a macro becomes tokens when the macro is first used.
     #[inline(never)]
-    fn prepare(&mut self, m: u32) {
+    fn prepare(&mut self, m: u32) -> Res {
         let saved = self.p;
-        self.p = src(self.macros[m].src);
+        self.p = self.macros[m].src as usize;
         let mut params = [0u32; 128];
         let mut n = 0usize;
         let mut variadic = false;
@@ -320,197 +394,190 @@ impl Tu {
             self.lex_d();
             loop {
                 let mut t = self.lex_d();
-                if t.k == RP {
+                if t.k() == RP {
                     break;
                 }
                 if n == params.len() {
-                    self.err("too many macro parameters");
+                    return self.err_at(At::Macro, "too many macro parameters");
                 }
-                if t.k == ELLIPSIS {
+                if t.k() == ELLIPSIS {
                     variadic = true;
                     params[n] = self.id_va_args;
-                } else if t.k == IDENT {
-                    params[n] = t.v;
+                } else if t.k() == IDENT {
+                    params[n] = t.v();
                 } else {
-                    self.err("bad macro parameter");
+                    return self.err_at(At::Macro, "bad macro parameter");
                 }
                 n += 1;
                 t = self.lex_d();
-                if t.k == ELLIPSIS {
+                if t.k() == ELLIPSIS {
                     variadic = true;
                     t = self.lex_d();
                 }
-                if t.k == RP {
+                if t.k() == RP {
                     break;
                 }
             }
         }
-        let (start, end) = (self.mtop, G().end_of_macros());
+        let start = self.macro_toks.n();
         let (mut uses, mut pastes) = (false, false);
-        unsafe {
-            loop {
-                let mut t = self.lex_d();
-                if t.k == EOL {
-                    break;
-                }
-                if t.k == HASHHASH {
-                    t.k = PASTE;
-                    pastes = true;
-                    if self.mtop != start {
-                        (*self.mtop.sub(1)).fl |= RAWARG;
-                    }
-                } else if is_fn && t.k == IDENT {
-                    if let Some(i) = params[..n].iter().position(|&x| x == t.v) {
-                        t.k = PARAM;
-                        t.aux = i as u16;
-                        uses = true;
-                        if self.mtop != start {
-                            let last = &mut *self.mtop.sub(1);
-                            if last.k == HASH {
-                                last.k = STRINGIZE;
-                                last.aux = i as u16;
-                                continue;
-                            }
-                            if last.k == PASTE {
-                                t.fl |= RAWARG;
-                            }
-                        }
-                    } else if variadic && self.idents[t.v].special == S_VA_OPT {
-                        t.k = VAOPT;
-                        uses = true;
-                    }
-                }
-                if self.mtop == start {
-                    t.fl &= !SPACE;
-                }
-                if t.k != IDENT {
-                    t.fl |= DONE;
-                }
-                if self.mtop == end {
-                    self.err("the program is too large");
-                }
-                *self.mtop = t;
-                self.mtop = self.mtop.add(1);
+        loop {
+            let mut t = self.lex_d();
+            if t.k() == EOL {
+                break;
             }
-            let d = &mut self.macros[m];
-            d.body = start;
-            d.nbody = self.mtop.offset_from(start) as u32;
-            d.nparams = n as u16;
-            d.variadic = variadic;
-            d.uses_args = uses;
-            d.pastes = pastes;
-            d.ready = true;
+            let last = self.macro_toks.all_mut()[start as usize..].last_mut();
+            let is_first = last.is_none();
+            if t.k() == HASHHASH {
+                t = t.with_k(PASTE);
+                pastes = true;
+                if let Some(last) = last {
+                    *last = last.plus(RAWARG);
+                }
+            } else if is_fn && t.k() == IDENT {
+                if let Some(i) = params[..n].iter().position(|&x| x == t.v()) {
+                    t = t.with_k(PARAM).with_aux(i as u16);
+                    uses = true;
+                    if let Some(last) = last {
+                        if last.k() == HASH {
+                            *last = last.with_k(STRINGIZE).with_aux(i as u16);
+                            continue;
+                        }
+                        if last.k() == PASTE {
+                            t = t.plus(RAWARG);
+                        }
+                    }
+                } else if variadic && self.idents[t.v()].special == S_VA_OPT {
+                    t = t.with_k(VAOPT);
+                    uses = true;
+                }
+            }
+            if is_first {
+                t = t.with_fl(t.fl() & !SPACE);
+            }
+            if t.k() != IDENT {
+                t = t.plus(DONE);
+            }
+            self.macro_toks.push(t);
         }
+        let d = &mut self.macros[m];
+        d.body = start;
+        d.nbody = self.macro_toks.n() - start;
+        d.nparams = n as u16;
+        d.variadic = variadic;
+        d.uses_args = uses;
+        d.pastes = pastes;
+        d.ready = true;
         self.p = saved;
+        Ok(())
     }
 
     #[inline(never)]
-    fn expand_tok(&mut self, mut t: Tok, m: u32) -> Tok {
-        if self.expand(&mut t, m) {
-            return Tok {
-                k: 255,
-                fl: 0,
-                aux: 0,
-                v: 0,
-            };
+    fn expand_tok(&mut self, mut t: Tok, m: u32) -> Res<Tok> {
+        if self.expand(&mut t, m)? {
+            return Ok(Tok::new(255, 0, 0));
         }
-        t
+        Ok(t)
     }
     /// True: the macro has been replaced, read on. False: `t` is the next token.
     #[inline(always)]
-    fn expand(&mut self, t: &mut Tok, m: u32) -> bool {
+    fn expand(&mut self, t: &mut Tok, m: u32) -> Res<bool> {
         let m = self.mac_of(m);
         let d = self.macros[m];
-        if self.ctxs.len == 0 {
+        if self.ctxs.is_empty() {
             self.macro_at = self.place_of(*t);
         }
         if d.busy {
-            t.fl |= NOEXP;
-            return false;
+            *t = t.plus(NOEXP);
+            return Ok(false);
         }
         match d.kind {
-            M_UNDEF => return false,
+            M_UNDEF => return Ok(false),
             M_BUILTIN => {
                 let mut copy = *t;
-                let r = self.expand_builtin(&mut copy);
+                let r = self.expand_builtin(&mut copy)?;
                 *t = copy;
-                return r;
+                return Ok(r);
             }
-            M_FN if !self.eat_lparen() => return false,
+            M_FN if !self.eat_lparen() => {
+                *t = t.with_aux(self.macro_at as u16);
+                return Ok(false);
+            }
             _ => {}
         }
+        self.count_expansion()?;
         if !d.ready {
-            self.prepare(m);
+            self.prepare(m)?;
         }
         let d = self.macros[m];
         if d.kind == M_FN {
             if d.uses_args {
-                self.expand_fn(m, t.fl & SPACE);
-                return true;
+                self.expand_fn(m, t.fl() & SPACE)?;
+                return Ok(true);
             }
-            self.idents[t.v].fl |= STOP;
-            self.skip_args();
+            self.idents[t.v()].stop_batch();
+            self.skip_args()?;
         }
+        let start = self.toks.n();
         if d.pastes {
-            let start = self.stop;
-            self.substitute(
-                d.body,
-                unsafe { d.body.add(d.nbody as usize) },
-                &mut [],
-                false,
-            );
-            self.push_ctx(start, self.stop, m);
+            self.substitute(d.body, d.body + d.nbody, &mut [], false)?;
         } else if d.nbody == 0 {
-            return true;
-        } else if d.nbody == 1 && unsafe { (*d.body).k } != IDENT {
-            let fl = t.fl & SPACE | DONE;
-            *t = unsafe { *d.body };
-            t.fl = fl;
-            return false;
+            return Ok(true);
+        } else if d.nbody == 1 && self.macro_toks[d.body].k() != IDENT {
+            let only = self.macro_toks[d.body].with_aux(t.aux());
+            *t = only.with_fl(t.fl() & SPACE | DONE);
+            return Ok(false);
         } else {
-            self.push_ctx(d.body, unsafe { d.body.add(d.nbody as usize) }, m);
+            self.toks
+                .extend(self.macro_toks.slice(d.body, d.body + d.nbody));
         }
+        self.read_top(start, start, m);
         self.macros[m].busy = true;
-        self.sp = t.fl & SPACE;
-        true
+        self.sp = t.fl() & SPACE;
+        Ok(true)
     }
-    fn skip_args(&mut self) {
+    fn skip_args(&mut self) -> Res {
         let mut depth = 1;
-        while self.ctxs.len != 0 || self.in_directive || self.cp != self.ce {
-            if self.cp == self.ce && self.ctxs.len != 0 {
+        while !self.ctxs.is_empty() || self.in_directive || self.cp != self.ce {
+            if self.cp == self.ce && !self.ctxs.is_empty() {
                 self.pop_ctx();
                 continue;
             }
-            match self.raw_x().k {
+            let t = self.raw_x()?;
+            match t.k() {
                 LP => depth += 1,
                 RP => {
                     depth -= 1;
                     if depth == 0 {
-                        return;
+                        if self.ctxs.is_empty() {
+                            self.macro_at = self.place_of(t);
+                        }
+                        return Ok(());
                     }
                 }
-                EOL | ENDARG | EOF => self.err("unterminated macro call"),
+                EOL | ENDARG | EOF => return self.err_at(At::Macro, "unterminated macro call"),
                 _ => {}
             }
         }
         loop {
-            self.p = unsafe { skip_nested(self.p, b'(', b')', &mut depth) };
+            self.p = skip_nested(&self.g.text, self.p, b'(', b')', &mut depth);
             if depth == 0 {
-                return;
+                self.macro_at = self.p - 1;
+                return Ok(());
             }
-            if unsafe { *self.p.sub(1) } != b'#' {
-                self.err("unterminated macro call");
+            if self.g.text[self.p] == 0 {
+                return self.err_at(At::Macro, "unterminated macro call");
             }
-            self.directive();
+            self.directive()?;
         }
     }
-    fn expand_fn(&mut self, m: u32, space: u8) {
-        self.check_depth();
+    fn expand_fn(&mut self, m: u32, space: u8) -> Res {
+        self.check_depth()?;
         let d = self.macros[m];
         let np = d.nparams as usize;
         let mut small = [Arg {
-            start: std::ptr::null(),
-            end: std::ptr::null(),
+            start: 0,
+            end: 0,
             xstart: 0,
             xend: 0,
             state: 0,
@@ -525,34 +592,34 @@ impl Tu {
         self.collecting += 1;
         self.sp = 0;
         let (mut depth, mut i) = (0, 0usize);
-        args[0].start = self.stop;
+        args[0].start = self.toks.n();
         loop {
-            let mut t = self.raw();
-            match t.k {
-                k if t.fl & DONE == 0 && (k == IDENT || k >= KW0) => {
-                    let (mm, kind) = (self.idents[t.v].mac, self.idents[t.v].kind);
+            let mut t = self.raw()?;
+            match t.k() {
+                k if t.fl() & DONE == 0 && (k == IDENT || k >= KW0) => {
+                    let (mm, kind) = (self.idents[t.v()].mac, self.idents[t.v()].kind());
                     if mm == 0 {
                         if self.in_directive {
-                            self.scratch_push(t);
+                            self.toks.push(t);
                             continue;
                         }
-                        t.k = kind;
+                        t = t.with_k(kind);
                     } else {
-                        if t.fl & NOEXP == 0 {
+                        if t.fl() & NOEXP == 0 {
                             if self.macros[self.mac_of(mm)].busy {
-                                t.fl |= NOEXP;
+                                t = t.plus(NOEXP);
                             } else {
                                 args[i].state = 1;
                             }
                         }
-                        self.scratch_push(t);
+                        self.toks.push(t);
                         continue;
                     }
                 }
                 LP => depth += 1,
                 RP => {
                     if depth == 0 {
-                        if self.ctxs.len == 0 {
+                        if self.ctxs.is_empty() {
                             self.macro_at = self.place_of(t);
                         }
                         break;
@@ -560,54 +627,44 @@ impl Tu {
                     depth -= 1;
                 }
                 COMMA if depth == 0 && !(d.variadic && i + 1 == np) => {
-                    args[i].end = self.stop;
-                    self.scratch_push(Tok {
-                        k: ENDARG,
-                        fl: 0,
-                        aux: 0,
-                        v: 0,
-                    });
+                    args[i].end = self.toks.n();
+                    self.toks.push(Tok::new(ENDARG, 0, 0));
                     i += 1;
                     if i >= np {
-                        self.err("too many macro arguments");
+                        return self.err_at(At::Macro, "too many macro arguments");
                     }
-                    args[i].start = self.stop;
+                    args[i].start = self.toks.n();
                     continue;
                 }
-                EOF | EOL | ENDARG => self.err("unterminated macro call"),
+                EOF | EOL | ENDARG => return self.err_at(At::Macro, "unterminated macro call"),
                 _ => {}
             }
-            t.fl |= DONE;
-            self.scratch_push(t);
+            self.toks.push(t.plus(DONE));
         }
-        args[i].end = self.stop;
-        self.scratch_push(Tok {
-            k: ENDARG,
-            fl: 0,
-            aux: 0,
-            v: 0,
-        });
+        args[i].end = self.toks.n();
+        self.toks.push(Tok::new(ENDARG, 0, 0));
         if i + 1 < np {
             if !(d.variadic && i + 2 == np) {
-                self.err("too few macro arguments");
+                return self.err_at(At::Macro, "too few macro arguments");
             }
-            args[i + 1].start = self.stop;
-            args[i + 1].end = self.stop;
+            args[i + 1].start = self.toks.n();
+            args[i + 1].end = self.toks.n();
         }
         let mark = self.xout.n();
-        let (body, end) = (d.body, unsafe { d.body.add(d.nbody as usize) });
-        let mut p = body;
-        while p != end {
-            let b = unsafe { *p };
-            p = unsafe { p.add(1) };
-            if b.k == PARAM && b.fl & RAWARG == 0 && args[b.aux as usize].state == 1 {
-                let a = &mut args[b.aux as usize];
-                self.push_ctx(a.start, unsafe { a.end.add(1) }, 0);
+        let (body, end) = (d.body, d.body + d.nbody);
+        for p in body..end {
+            let b = self.macro_toks[p];
+            if b.k() == PARAM && b.fl() & RAWARG == 0 && args[b.aux() as usize].state == 1 {
+                let a = &mut args[b.aux() as usize];
+                self.push_ctx(a.start, a.end + 1, 0, 0);
                 a.xstart = self.xout.n();
                 loop {
-                    let t = self.next_x();
-                    if t.k == ENDARG {
+                    let t = self.next_x()?;
+                    if t.k() == ENDARG {
                         break;
+                    }
+                    if t.k() == EOF || t.k() == EOL {
+                        return self.err_at(At::Macro, "unterminated macro call");
                     }
                     self.xout.push(t);
                 }
@@ -616,164 +673,173 @@ impl Tu {
                 a.state = 2;
             }
         }
-        let start = self.stop;
-        self.substitute(body, end, args, d.variadic);
+        let start = self.toks.n();
+        self.substitute(body, end, args, d.variadic)?;
         self.xout.truncate(mark);
         self.collecting -= 1;
-        self.push_ctx(start, self.stop, m);
+        self.read_top(start, args[0].start, m);
         self.macros[m].busy = true;
         self.sp = space;
+        Ok(())
     }
     #[inline(always)]
-    fn substitute(&mut self, mut p: *const Tok, end: *const Tok, args: &mut [Arg], variadic: bool) {
-        unsafe {
-            let mut paste = false;
-            let mut opt_end: *const Tok = std::ptr::null();
-            while p != end {
-                let b = *p;
-                p = p.add(1);
-                let at = self.stop;
-                match b.k {
-                    PARAM => {
-                        let a = args[b.aux as usize];
-                        let (s, n) = if a.state == 2 && b.fl & RAWARG == 0 {
-                            (
-                                self.xout.ptr.add(a.xstart as usize).cast_const(),
-                                (a.xend - a.xstart) as usize,
-                            )
-                        } else {
-                            (a.start, a.end.offset_from(a.start) as usize)
-                        };
-                        if paste
-                            && variadic
-                            && b.aux as usize + 1 == args.len()
-                            && (*at.sub(1)).k == COMMA
-                        {
-                            paste = false;
-                            if n == 0 {
-                                self.stop = at.sub(1);
-                                continue;
-                            }
-                        }
+    fn substitute(&mut self, mut p: u32, end: u32, args: &mut [Arg], variadic: bool) -> Res {
+        let start = self.toks.n();
+        let mut paste = false;
+        let mut opt_end = u32::MAX;
+        while p != end {
+            let b = self.macro_toks[p];
+            p += 1;
+            let at = self.toks.n();
+            match b.k() {
+                PARAM => {
+                    let a = args[b.aux() as usize];
+                    let is_expanded = a.state == 2 && !b.has(RAWARG);
+                    let n = if is_expanded {
+                        a.xend - a.xstart
+                    } else {
+                        a.end - a.start
+                    };
+                    if paste
+                        && variadic
+                        && b.aux() as usize + 1 == args.len()
+                        && self.toks[at - 1].k() == COMMA
+                    {
+                        paste = false;
                         if n == 0 {
-                            if b.fl & RAWARG != 0 && !paste {
-                                self.scratch_push(Tok {
-                                    k: PLACE,
-                                    fl: b.fl & SPACE,
-                                    aux: 0,
-                                    v: 0,
-                                });
-                            }
-                            paste = false;
-                            if !(p != end && (*p).k == PASTE)
-                                && b.fl & RAWARG != 0
-                                && (*self.stop.sub(1)).k == PLACE
-                            {
-                                self.stop = self.stop.sub(1);
-                            }
+                            self.toks.pop();
                             continue;
                         }
-                        for i in 0..n {
-                            *at.add(i) = *s.add(i);
+                    }
+                    if n == 0 {
+                        if b.has(RAWARG) && !paste {
+                            self.toks.push(Tok::new(PLACE, b.fl() & SPACE, 0));
                         }
-                        (*at).fl = (*at).fl & !SPACE | b.fl & SPACE;
-                        self.stop = at.add(n);
-                    }
-                    PASTE => {
-                        paste = true;
-                        continue;
-                    }
-                    STRINGIZE => {
-                        let a = args[b.aux as usize];
-                        let t = self.stringize(a.start, a.end, b.fl & SPACE);
-                        self.scratch_push(t);
-                    }
-                    VAOPT => {
-                        let mut depth = 0;
-                        let mut q = p;
-                        loop {
-                            depth += ((*q).k == LP) as i32 - ((*q).k == RP) as i32;
-                            if depth == 0 {
-                                break;
-                            }
-                            q = q.add(1);
-                        }
-                        let a = args[args.len() - 1];
-                        if (a.state == 2 && a.xstart == a.xend) || a.start == a.end {
-                            p = q.add(1);
-                            paste = false;
-                        } else {
-                            p = p.add(1);
-                            opt_end = q;
+                        paste = false;
+                        if !(p != end && self.macro_toks[p].k() == PASTE)
+                            && b.has(RAWARG)
+                            && self.toks.last().k() == PLACE
+                        {
+                            self.toks.pop();
                         }
                         continue;
                     }
-                    RP if p.sub(1) == opt_end => continue,
-                    _ => self.scratch_push(b),
-                }
-                if paste {
-                    paste = false;
-                    let (l, r) = (*at.sub(1), *at);
-                    *at.sub(1) = if l.k == PLACE {
-                        Tok {
-                            fl: r.fl & !SPACE | l.fl,
-                            ..r
-                        }
+                    if (at + n) as usize > MOST_TOKENS {
+                        return self.err_at(At::Macro, "macro expansion is too large");
+                    }
+                    if is_expanded {
+                        self.toks.extend(self.xout.slice(a.xstart, a.xend));
                     } else {
-                        self.paste(l, r)
-                    };
-                    let n = self.stop.offset_from(at) as usize - 1;
-                    std::ptr::copy(at.add(1), at, n);
-                    self.stop = self.stop.sub(1);
+                        self.toks.extend_from_within(a.start, a.end);
+                    }
+                    let first = self.toks[at];
+                    self.toks[at] = first.with_fl(first.fl() & !SPACE | b.fl() & SPACE);
                 }
+                PASTE => {
+                    paste = at != start;
+                    continue;
+                }
+                STRINGIZE => {
+                    let a = args[b.aux() as usize];
+                    let t = self.stringize(a.start, a.end, b.fl() & SPACE)?;
+                    self.toks.push(t);
+                }
+                VAOPT => {
+                    let mut depth = 0;
+                    let mut q = p;
+                    loop {
+                        if q == end {
+                            return self.err_at(At::Macro, "unterminated __VA_OPT__");
+                        }
+                        let k = self.macro_toks[q].k();
+                        depth += (k == LP) as i32 - (k == RP) as i32;
+                        if depth <= 0 {
+                            break;
+                        }
+                        q += 1;
+                    }
+                    let a = args[args.len() - 1];
+                    if (a.state == 2 && a.xstart == a.xend) || a.start == a.end {
+                        p = q + 1;
+                        let pastes = p != end && self.macro_toks[p].k() == PASTE;
+                        if pastes && !paste {
+                            self.toks.push(Tok::new(PLACE, b.fl() & SPACE, 0));
+                        } else if paste && !pastes && self.toks.last().k() == PLACE {
+                            self.toks.pop();
+                        }
+                        paste = false;
+                    } else {
+                        p += 1;
+                        opt_end = q;
+                    }
+                    continue;
+                }
+                RP if p - 1 == opt_end => continue,
+                _ => self.toks.push(b),
+            }
+            if paste {
+                paste = false;
+                let (l, r) = (self.toks[at - 1], self.toks[at]);
+                self.toks[at - 1] = if l.k() == PLACE {
+                    r.with_fl(r.fl() & !SPACE | l.fl())
+                } else {
+                    self.paste(l, r)?
+                };
+                self.toks
+                    .all_mut()
+                    .copy_within(at as usize + 1.., at as usize);
+                self.toks.pop();
             }
         }
+        Ok(())
     }
     #[inline(never)]
-    fn paste(&mut self, l: Tok, r: Tok) -> Tok {
-        let mut buf = [0u8; 512];
+    fn paste(&mut self, l: Tok, r: Tok) -> Res<Tok> {
+        self.check_sizes()?;
+        let mut buf = [0u8; 256];
         let (a, b) = (self.spell(l), self.spell(r));
-        let at = if a.len() + b.len() <= buf.len() {
+        let len = a.len() + b.len();
+        let at = if len <= buf.len() {
             buf[..a.len()].copy_from_slice(a);
-            buf[a.len()..a.len() + b.len()].copy_from_slice(b);
-            add_text(&buf[..a.len() + b.len()])
+            buf[a.len()..len].copy_from_slice(b);
+            self.g.text.add(&[&buf[..len]])
         } else {
-            add_text(&[a, b].concat())
+            let both = [a, b].concat();
+            self.g.text.add(&[&both])
         };
-        let saved = self.p;
-        self.p = src(at);
-        let mut t = self.lex_d();
-        if unsafe { *self.p } != 0 {
-            self.p = saved;
-            self.err("pasting does not give a token");
+        let saved = std::mem::replace(&mut self.p, at as usize);
+        let t = self.lex_d();
+        let end = std::mem::replace(&mut self.p, saved);
+        if self.g.text[end] != 0 {
+            return self.err_at(At::Macro, "pasting does not give a token");
         }
-        self.p = saved;
-        t.fl = l.fl & SPACE;
-        t
+        Ok(t.with_fl(l.fl() & SPACE))
     }
     #[inline(never)]
-    fn stringize(&mut self, mut p: *const Tok, end: *const Tok, fl: u8) -> Tok {
+    fn stringize(&mut self, start: u32, end: u32, fl: u8) -> Res<Tok> {
+        self.check_sizes()?;
         let mut s = vec![b'"'];
-        while p != end {
-            let t = unsafe { *p };
-            p = unsafe { p.add(1) };
-            if t.fl & SPACE != 0 && s.len() > 1 {
+        for &t in self.toks.slice(start, end) {
+            if s.len() > MOST_BYTES_OF_TEXT {
+                return self.err_at(At::Macro, "macro expansion is too large");
+            }
+            if t.has(SPACE) && s.len() > 1 {
                 s.push(b' ');
             }
             for &c in self.spell(t) {
-                if (t.k == STR || t.k == CHR) && (c == b'"' || c == b'\\') {
+                if c == b'\n' {
+                    // A splice, whose backslash has been doubled.
+                    s.truncate(s.len() - 2);
+                    continue;
+                }
+                if (t.k() == STR || t.k() == CHR) && (c == b'"' || c == b'\\') {
                     s.push(b'\\');
                 }
                 s.push(c);
             }
         }
         s.push(b'"');
-        Tok {
-            k: STR,
-            fl,
-            aux: 0,
-            v: add_text(&s),
-        }
+        Ok(Tok::new(STR, fl, self.g.text.add(&[&s])))
     }
     fn num_tok(&mut self, n: u32, t: &mut Tok) -> bool {
         let mut buf = [0u8; 12];
@@ -786,166 +852,171 @@ impl Tu {
                 break;
             }
         }
-        t.k = NUM;
-        t.v = add_text(&buf[i..]);
+        *t = t.with_k(NUM).with_v(self.g.text.add(&[&buf[i..]]));
         false
     }
     #[inline(never)]
-    fn expand_builtin(&mut self, t: &mut Tok) -> bool {
-        let sp = self.idents[t.v].special;
-        match sp {
+    fn expand_builtin(&mut self, t: &mut Tok) -> Res<bool> {
+        let sp = self.idents[t.v()].special;
+        Ok(match sp {
             B_LINE => {
-                let n =
-                    (self.line_at(self.file, self.macro_at) as i32).wrapping_add(self.line_delta);
-                self.num_tok(n as u32, t)
+                let line = self.line_at(self.file, self.macro_at);
+                self.num_tok(line.wrapping_add_signed(self.presumed.lines_more), t)
             }
             B_COUNTER => {
                 self.counter += 1;
                 self.num_tok(self.counter - 1, t)
             }
             B_INCLUDE_LEVEL => self.num_tok(self.frames.n(), t),
-            B_FILE | B_BASE_FILE => {
-                let s = [b"\"", &G().files[self.file as usize].path[..], b"\""].concat();
-                t.k = STR;
-                t.v = add_text(&s);
+            B_FILE if self.presumed.name != 0 => {
+                *t = t.with_k(STR).with_v(self.presumed.name);
                 false
             }
-            B_PRAGMA => {
-                if self.eat_lparen() {
-                    self.skip_args();
+            B_FILE | B_BASE_FILE => {
+                let file = if sp == B_FILE { self.file } else { self.main };
+                let mut literal = vec![b'"'];
+                for &c in &self.g.files[file as usize].path {
+                    match c {
+                        b'"' | b'\\' => literal.extend([b'\\', c]),
+                        b'\n' => literal.extend(b"\\n"),
+                        _ => literal.push(c),
+                    }
                 }
+                *t = t.with_k(STR).with_v(self.g.text.add(&[&literal, b"\""]));
+                false
+            }
+            // In an argument of a macro it waits for what becomes of the argument.
+            B_PRAGMA if self.collecting != 0 => false,
+            B_PRAGMA => {
+                self.pragma_operator()?;
                 true
             }
             B_HAS_INCLUDE | B_HAS_INCLUDE_NEXT => {
                 if !self.eat_lparen() {
-                    return false;
+                    return Ok(false);
                 }
-                let (name, quoted) = self.header_name();
+                let (name, quoted) = self.header_name()?;
                 let found = self
                     .find_include(&name, quoted, sp == B_HAS_INCLUDE_NEXT)
                     .is_some();
-                self.raw_x();
+                self.raw_x()?;
                 self.num_tok(found as u32, t)
             }
             _ => {
                 if !self.eat_lparen() {
-                    return false;
+                    return Ok(false);
                 }
-                let a = self.raw_x();
-                self.skip_args();
-                let yes = a.k == IDENT
+                let a = self.raw_x()?;
+                self.skip_args()?;
+                let yes = a.k() == IDENT
                     && match sp {
-                        B_HAS_BUILTIN => self.is_builtin(a.v),
-                        B_HAS_ATTRIBUTE => self.knows_attribute(a.v),
+                        B_HAS_BUILTIN => self.is_builtin(a.v()),
+                        B_HAS_ATTRIBUTE => self.knows_attribute(a.v()),
                         _ => false,
                     };
                 self.num_tok(yes as u32, t)
             }
+        })
+    }
+
+    fn pragma_operator(&mut self) -> Res {
+        let operand = if self.eat_lparen() {
+            self.next_x()?
+        } else {
+            Tok::END
+        };
+        if operand.k() != STR || self.raw_x()?.k() != RP {
+            return self.err_at(At::Macro, "_Pragma takes a string in parentheses");
+        }
+        let mut literal = self.spell(operand).iter().skip_while(|&&c| c != b'"');
+        let mut text = Vec::new();
+        literal.next();
+        while let Some(&c) = literal.next().filter(|&&c| c != b'"') {
+            text.extend(if c == b'\\' { literal.next() } else { Some(&c) });
+        }
+        let macros = (self.macros.n(), self.pushed.len(), self.mac_limit);
+        let at = self.g.text.add(&[&text]);
+        let saved = std::mem::replace(&mut self.p, at as usize);
+        let result = self.pragma();
+        self.p = saved;
+        result?;
+        if macros != (self.macros.n(), self.pushed.len(), self.mac_limit) {
+            if self.depth != 0 {
+                return self.err_at(At::Macro, "unsupported: this _Pragma in a function");
+            }
+            self.forget_batch();
+        }
+        Ok(())
+    }
+    /// What has been read ahead may hold the name of a new macro.
+    fn forget_batch(&mut self) {
+        let (cp, ce) = match self.ctxs.all_mut().first_mut() {
+            Some(outermost) => (&mut outermost.cp, outermost.ce),
+            None => (&mut self.cp, self.ce),
+        };
+        let next = std::mem::replace(cp, ce);
+        if next != ce {
+            let t = self.toks[next];
+            self.p = self.place_of(t) - t.has(SPACE) as usize;
         }
     }
 
     // ---- files
-    pub(crate) fn open_file(path: &[u8]) -> Option<u32> {
-        let g = G();
-        let hash = crate::link::hash(path);
-        if let Some(known) = g
-            .file_index
-            .iter()
-            .find(|known| known.0 == hash && known.2 == path)
-        {
-            return if known.1 == u32::MAX {
-                None
-            } else {
-                Some(known.1)
-            };
-        }
-        let own = path
-            .strip_prefix(OWN_HEADERS)
-            .map(|name| OWN.iter().find(|header| header.0 == name));
-        let loaded = load_file(|sink| match own {
-            None => G().host.read_file(path, sink),
-            Some(None) => false,
-            Some(Some(&(_, text))) => sink.append(text),
-        });
-        let f = loaded.map(|(start, len)| {
-            g.statistics.bytes_read += len as u64;
-            let file = File {
-                path: path.to_vec(),
-                start,
-                len,
-                guard: 0,
-                lines: Vec::new(),
-            };
-            // It counts in the order of the text.
-            g.options.tuning.captures_bodies |=
-                bun_highway::memmem(file.text(), b"__COUNTER__").is_some();
-            g.files.push(file);
-            g.files.len() as u32 - 1
-        });
-        g.file_index
-            .push((hash, f.unwrap_or(u32::MAX), path.to_vec()));
-        f
-    }
     fn find_include(&mut self, name: &[u8], quoted: bool, next: bool) -> Option<(u32, i32)> {
+        let g = &mut self.g;
         if name.starts_with(b"/") {
-            return Self::open_file(name).map(|f| (f, -1));
+            return g.open_file(name).map(|f| (f, -1));
         }
         let mut path = Vec::with_capacity(128);
-        let mut open_in = |dir: &[u8]| {
-            path.clear();
-            path.extend_from_slice(dir);
-            path.extend_from_slice(name);
-            Self::open_file(&path)
-        };
         if quoted && !next {
-            let cur = &G().files[self.file as usize].path;
-            if let Some(f) =
-                open_in(&cur[..bun_highway::last_index_of_char(cur, b'/').map_or(0, |i| i + 1)])
-            {
+            let cur = &g.files[self.file as usize].path;
+            path.extend_from_slice(
+                &cur[..bun_highway::last_index_of_char(cur, b'/').map_or(0, |i| i + 1)],
+            );
+            path.extend_from_slice(name);
+            if let Some(f) = g.open_file(&path) {
                 return Some((f, -1));
             }
         }
         let first = if next { self.dir + 1 } else { 0 };
-        (first..G().include_dirs.len() as i32)
-            .find_map(|i| open_in(&G().include_dirs[i as usize]).map(|f| (f, i)))
+        (first..g.include_dirs.len() as i32).find_map(|i| {
+            path.clear();
+            path.extend_from_slice(&g.include_dirs[i as usize]);
+            path.extend_from_slice(name);
+            g.open_file(&path).map(|f| (f, i))
+        })
     }
-    fn header_name(&mut self) -> (Vec<u8>, bool) {
-        unsafe {
-            if self.ctxs.len == 0 {
-                let mut p = self.p;
-                while *p == b' ' || *p == b'\t' {
-                    p = p.add(1);
+    fn header_name(&mut self) -> Res<(Vec<u8>, bool)> {
+        if self.ctxs.is_empty() {
+            let (s, mut p) = (&*self.g.text, self.p);
+            while s[p] == b' ' || s[p] == b'\t' {
+                p += 1;
+            }
+            if s[p] == b'<' || s[p] == b'"' {
+                let close = if s[p] == b'<' { b'>' } else { b'"' };
+                let mut q = p + 1;
+                while s[q] != close && s[q] != b'\n' && s[q] != 0 {
+                    q += 1;
                 }
-                if *p == b'<' || *p == b'"' {
-                    let close = if *p == b'<' { b'>' } else { b'"' };
-                    let mut q = p.add(1);
-                    while *q != close && *q != b'\n' && *q != 0 {
-                        q = q.add(1);
-                    }
-                    self.p = q.add((*q == close) as usize);
-                    return (
-                        std::slice::from_raw_parts(p.add(1), q.offset_from(p) as usize - 1)
-                            .to_vec(),
-                        close == b'"',
-                    );
-                }
+                self.p = q + (s[q] == close) as usize;
+                return Ok((s[p + 1..q].to_vec(), close == b'"'));
             }
         }
-        let t = self.next_x();
-        if t.k == STR {
+        let t = self.next_x()?;
+        if t.k() == STR {
             let s = self.spell(t);
-            return (s[1..s.len().max(2) - 1].to_vec(), true);
+            return Ok((s[1..s.len().max(2) - 1].to_vec(), true));
         }
         let mut name = Vec::new();
         loop {
-            let t = self.next_x();
-            if t.k == GT || t.k == EOL || t.k == EOF {
-                return (name, false);
+            let t = self.next_x()?;
+            if t.k() == GT || t.k() == EOL || t.k() == EOF {
+                return Ok((name, false));
             }
             name.extend_from_slice(self.spell(t));
         }
     }
-    pub(crate) fn enter_file(&mut self, f: u32, dir: i32) {
+    pub(crate) fn enter_file(&mut self, f: u32, dir: i32) -> Res {
         self.frames.push(Frame {
             p: self.p,
             file: self.file,
@@ -953,30 +1024,28 @@ impl Tu {
             guard: self.guard,
             guard_depth: self.guard_depth,
             conds: self.conds.n(),
+            presumed: std::mem::take(&mut self.presumed),
         });
         self.file = f;
         self.dir = dir;
         self.guard = 0;
-        self.p = src(G().files[f as usize].start - 1);
+        self.p = self.g.files[f as usize].start as usize - 1;
         let t = self.lex_n();
-        self.at_file_start = if t.k == HASH {
+        self.at_file_start = if t.k() == HASH { self.p } else { 0 };
+        self.p = if t.k() == HASH {
             self.p
         } else {
-            std::ptr::null()
+            self.g.files[f as usize].start as usize - 1
         };
-        self.p = if t.k == HASH {
-            self.p
-        } else {
-            src(G().files[f as usize].start - 1)
-        };
-        if t.k == HASH {
-            self.directive();
+        if t.k() == HASH {
+            self.directive()?;
         }
+        Ok(())
     }
     pub(crate) fn start_main(&mut self, f: u32) {
-        self.file = f;
+        (self.main, self.file) = (f, f);
         self.dir = -1;
-        self.p = src(G().files[f as usize].start - 1);
+        self.p = self.g.files[f as usize].start as usize - 1;
         self.frames.push(Frame {
             p: self.p,
             file: f,
@@ -984,88 +1053,98 @@ impl Tu {
             guard: 0,
             guard_depth: 0,
             conds: 0,
+            presumed: Presumed::default(),
         });
-        self.p = src(G().prelude);
+        self.p = self.g.prelude as usize;
     }
     #[inline(never)]
-    pub(crate) fn pop_file(&mut self) -> bool {
-        if self.frames.len == 0 {
-            return false;
+    pub(crate) fn pop_file(&mut self) -> Res<bool> {
+        if self.frames.is_empty() {
+            return Ok(false);
         }
         let f = self.frames.pop();
         if self.conds.n() != f.conds {
-            self.err("unterminated #if");
+            return self.err_at(At::Text, "unterminated #if");
         }
         self.p = f.p;
         self.file = f.file;
         self.dir = f.dir;
         self.guard = f.guard;
         self.guard_depth = f.guard_depth;
-        true
+        self.presumed = f.presumed;
+        Ok(true)
     }
     fn end_line(&mut self) {
         let mut x = false;
-        self.p = unsafe { skip_directive(self.p, &mut x) };
+        self.p = skip_directive(&self.g.text, self.p, &mut x);
     }
-    fn include(&mut self, next: bool) {
-        let (name, quoted) = self.header_name();
+    fn include(&mut self, next: bool) -> Res {
+        let (name, quoted) = self.header_name()?;
         self.drop_ctxs();
         self.end_line();
         self.in_directive = false;
         let Some((f, dir)) = self.find_include(&name, quoted, next) else {
-            self.err(&format!("could not find \"{}\"", lossy(&name)))
+            return self.err_at(At::Text, &format!("could not find \"{}\"", lossy(&name)));
         };
-        if self.frames.len > MOST_NESTED_INCLUDES {
-            self.err("#include is nested too deeply");
+        if self.frames.len() > MOST_NESTED_INCLUDES {
+            return self.err_at(At::Text, "#include is nested too deeply");
         }
-        let guard = G().files[f as usize].guard;
+        let guard = self.g.files[f as usize].guard;
         if guard != 0 {
-            let id = unsafe { self.lex_ident(src(guard)).0 };
+            let id = self.lex_ident(guard as usize).0;
             if self.is_defined(id) {
-                return;
+                return Ok(());
             }
         }
-        if self.once.all().contains(&f) {
-            return;
+        let [from, to] = self.once_hidden;
+        if self.once.slice(0, from).contains(&f) || self.once.slice(to, self.once.n()).contains(&f)
+        {
+            return Ok(());
         }
+        self.check_sizes()?;
         self.includes += 1;
-        self.enter_file(f, dir);
+        self.enter_file(f, dir)
     }
 
     // ---- directives
     /// `p` is behind the `#`. Leaves it at the end of a line.
     #[inline(never)]
-    pub(crate) fn directive(&mut self) {
+    pub(crate) fn directive(&mut self) -> Res {
         let first = self.p == self.at_file_start;
         let t = self.lex_d();
-        if t.k != IDENT {
-            return self.end_line();
+        if t.k() == NUM {
+            self.in_directive = true;
+            return self.line(t);
         }
-        match self.idents[t.v].special {
+        if t.k() != IDENT {
+            self.end_line();
+            return Ok(());
+        }
+        match self.idents[t.v()].special {
             D_DEFINE => {
-                let n = self.macro_name();
-                let is_fn = unsafe { *self.p } == b'(';
-                let at = off_of(self.p);
+                let n = self.macro_name()?;
+                let is_fn = self.g.text[self.p] == b'(';
+                let at = self.p as u32;
                 let mut unbalanced = false;
-                self.p = unsafe { skip_directive(self.p, &mut unbalanced) };
-                if unbalanced && self.dir < G().first_system_dir && self.mac_limit == u32::MAX {
-                    self.unbalanced.push(n.v);
+                self.p = skip_directive(&self.g.text, self.p, &mut unbalanced);
+                if unbalanced && self.dir < self.g.first_system_dir && self.mac_limit == u32::MAX {
+                    self.unbalanced.push(n.v());
                 }
-                self.add_macro(n.v, if is_fn { M_FN } else { M_OBJ }, at);
+                self.add_macro(n.v(), if is_fn { M_FN } else { M_OBJ }, at);
             }
             D_UNDEF => {
-                let n = self.macro_name();
-                self.add_macro(n.v, M_UNDEF, 0);
+                let n = self.macro_name()?;
+                self.add_macro(n.v(), M_UNDEF, 0);
                 self.end_line();
             }
             d @ (D_IFDEF | D_IFNDEF) => {
-                let n = self.macro_name();
+                let n = self.macro_name()?;
                 let name_at = if first {
-                    off_of(self.p) - self.name(n.v).len() as u32
+                    (self.p - self.name(n.v()).len()) as u32
                 } else {
                     0
                 };
-                let yes = self.is_defined(n.v) == (d == D_IFDEF);
+                let yes = self.is_defined(n.v()) == (d == D_IFDEF);
                 self.end_line();
                 if first && d == D_IFNDEF {
                     self.guard = name_at;
@@ -1073,92 +1152,100 @@ impl Tu {
                 }
                 self.conds.push(yes as u8);
                 if !yes {
-                    self.skip_group();
+                    self.skip_group()?;
                 }
             }
             D_IF => {
-                let yes = self.eval_if();
+                let yes = self.eval_if()?;
                 self.conds.push(yes as u8);
                 if !yes {
-                    self.skip_group();
+                    self.skip_group()?;
                 }
             }
             D_ELIF | D_ELSE | D_ELIFDEF | D_ELIFNDEF => {
-                if self.conds.len == 0 {
+                if self.conds.is_empty() {
                     // A body that is read late may start inside of a group.
                     self.conds.push(1);
                 }
                 if self.guard_depth + 1 == self.conds.n() {
                     self.guard = 0;
                 }
-                self.skip_group();
+                self.skip_group()?;
             }
             D_ENDIF => self.endif(),
             D_INCLUDE => {
                 self.in_directive = true;
-                self.include(false)
+                self.include(false)?
             }
             D_INCLUDE_NEXT => {
                 self.in_directive = true;
-                self.include(true)
+                self.include(true)?
             }
             D_ERROR => {
-                let text = unsafe {
-                    std::slice::from_raw_parts(
-                        self.p,
-                        skip_directive(self.p, &mut false).offset_from(self.p) as usize,
-                    )
-                };
-                self.err(&format!("#error {}", lossy(text.trim_ascii())))
+                let text = &self.g.text[self.p..skip_directive(&self.g.text, self.p, &mut false)];
+                return self.err_at(At::Text, &format!("#error {}", lossy(text.trim_ascii())));
             }
-            D_PRAGMA => self.pragma(),
+            D_PRAGMA => self.pragma()?,
             D_LINE => {
                 self.in_directive = true;
-                let n = self.next_x();
-                self.drop_ctxs();
-                self.in_directive = false;
-                self.end_line();
-                if n.k != NUM {
-                    self.err("bad #line");
-                }
-                let want = self.parse_int(n.v).0 as i32 & i32::MAX;
-                self.line_delta = want - self.line_at(self.file, self.p) as i32 - 1;
+                let number = self.next_x()?;
+                self.line(number)?;
             }
             _ => self.end_line(),
         }
+        Ok(())
+    }
+    fn line(&mut self, number: Tok) -> Res {
+        if number.k() != NUM {
+            return self.err("bad #line");
+        }
+        let name = self.next_x()?;
+        self.drop_ctxs();
+        self.in_directive = false;
+        self.end_line();
+        if name.k() == STR {
+            self.presumed.name = name.v();
+        }
+        let digits = self.spell(number).iter().take_while(|c| c.is_ascii_digit());
+        let next = digits.fold(0, |n: i32, c| {
+            n.saturating_mul(10).saturating_add((c - b'0') as i32)
+        });
+        self.presumed.lines_more = next - self.line_at(self.file, self.p) as i32 - 1;
+        Ok(())
     }
     fn endif(&mut self) {
         self.end_line();
-        if self.conds.len == 0 {
+        if self.conds.is_empty() {
             return;
         }
         self.conds.pop();
         if self.guard != 0 && self.guard_depth == self.conds.n() {
             let p = self.p;
-            if self.lex_n().k == EOF {
-                G().files[self.file as usize].guard = self.guard;
+            if self.lex_n().k() == EOF {
+                self.g.files[self.file as usize].guard = self.guard;
             }
             self.p = p;
             self.guard = 0;
         }
     }
     /// Skips to the next group that is switched on, or past the #endif.
-    fn skip_group(&mut self) {
+    fn skip_group(&mut self) -> Res {
         let mut depth = 0;
         loop {
-            self.p = unsafe { skip_to_directive(self.p) };
-            if unsafe { *self.p } == 0 {
-                self.err("unterminated #if");
+            self.p = skip_to_directive(&self.g.text, self.p);
+            if self.g.text[self.p] == 0 {
+                return self.err_at(At::Text, "unterminated #if");
             }
             let t = self.lex_d();
-            if t.k != IDENT {
+            if t.k() != IDENT {
                 continue;
             }
-            match self.idents[t.v].special {
+            match self.idents[t.v()].special {
                 D_IF | D_IFDEF | D_IFNDEF => depth += 1,
                 D_ENDIF => {
                     if depth == 0 {
-                        return self.endif();
+                        self.endif();
+                        return Ok(());
                     }
                     depth -= 1;
                 }
@@ -1170,45 +1257,49 @@ impl Tu {
                         continue;
                     }
                     let yes = match d {
-                        D_ELIF => self.eval_if(),
+                        D_ELIF => self.eval_if()?,
                         D_ELSE => true,
                         _ => {
-                            let n = self.macro_name();
-                            self.is_defined(n.v) == (d == D_ELIFDEF)
+                            let n = self.macro_name()?;
+                            self.is_defined(n.v()) == (d == D_ELIFDEF)
                         }
                     };
                     if yes {
                         *self.conds.last() = 1;
-                        return self.end_line();
+                        self.end_line();
+                        return Ok(());
                     }
                 }
                 _ => {}
             }
         }
     }
-    fn macro_name(&mut self) -> Tok {
+    fn macro_name(&mut self) -> Res<Tok> {
         let t = self.lex_d();
-        if t.k != IDENT {
-            self.err("macro name expected");
+        if t.k() != IDENT {
+            return self.err_at(At::Text, "macro name expected");
         }
-        t
+        Ok(t)
     }
-    fn pragma(&mut self) {
+    fn pragma(&mut self) -> Res {
         let t = self.lex_d();
-        if t.k == IDENT {
-            match self.idents[t.v].special {
+        if t.k() == IDENT {
+            match self.idents[t.v()].special {
                 S_ONCE => self.once.push(self.file),
                 sp @ (S_PUSH_MACRO | S_POP_MACRO) => {
                     self.lex_d();
                     let name = self.lex_d();
-                    if name.k != STR {
-                        self.err("string expected");
+                    if name.k() != STR {
+                        return self.err_at(At::Text, "string expected");
                     }
-                    let id = unsafe { self.lex_ident(src(name.v + 1)).0 };
+                    let id = self.lex_ident(name.v() as usize + 1).0;
+                    let now = self.mac_of(self.idents[id].mac);
                     if sp == S_PUSH_MACRO {
-                        self.pushed.push([id, self.mac_of(self.idents[id].mac)]);
-                    } else if let Some(i) = self.pushed.iter().rposition(|x| x[0] == id) {
-                        let m = self.macros[self.pushed.remove(i)[1]];
+                        self.pushed.push([id, now]);
+                    } else {
+                        // Always, so that a later reading counts right, which may not see the push.
+                        let pushed = self.pushed.iter().rposition(|x| x[0] == id);
+                        let m = self.macros[pushed.map_or(now, |i| self.pushed.remove(i)[1])];
                         self.add_macro(id, m.kind, m.src);
                     }
                 }
@@ -1216,18 +1307,18 @@ impl Tu {
                     self.lex_d();
                     let mut t = self.lex_d();
                     let (mut n, mut set) = (0, true);
-                    while t.k != RP && t.k != EOL {
-                        if t.k == NUM {
-                            n = self.parse_int(t.v).0 as u8;
+                    while t.k() != RP && t.k() != EOL {
+                        if t.k() == NUM {
+                            n = self.parse_int(t.v()).0 as u8;
                             if n & n.wrapping_sub(1) != 0 {
-                                self.err("alignment is not a power of two");
+                                return self.err_at(At::Text, "alignment is not a power of two");
                             }
                             set = true;
-                        } else if t.k == IDENT && self.idents[t.v].special == S_PUSH {
+                        } else if t.k() == IDENT && self.idents[t.v()].special == S_PUSH {
                             self.packs.push(self.pack);
                             set = false;
-                        } else if t.k == IDENT && self.idents[t.v].special == S_POP {
-                            self.pack = if self.packs.len != 0 {
+                        } else if t.k() == IDENT && self.idents[t.v()].special == S_POP {
+                            self.pack = if !self.packs.is_empty() {
                                 self.packs.pop()
                             } else {
                                 0
@@ -1244,44 +1335,45 @@ impl Tu {
             }
         }
         self.end_line();
+        Ok(())
     }
 
-    fn eval_if(&mut self) -> bool {
+    fn eval_if(&mut self) -> Res<bool> {
         self.in_directive = true;
         let saved = self.ptok;
-        self.ptok = self.next_x();
-        let v = self.pp_cond();
-        if self.ptok.k != EOL {
-            self.err("bad #if");
+        self.ptok = self.next_x()?;
+        let v = self.pp_cond()?;
+        if self.ptok.k() != EOL {
+            return self.err("bad #if");
         }
         self.ptok = saved;
         self.in_directive = false;
-        v.v != 0
+        Ok(v.v != 0)
     }
-    fn pp_cond(&mut self) -> PpVal {
-        let c = self.pp_binary(1);
-        if self.ptok.k != QUEST {
-            return c;
+    fn pp_cond(&mut self) -> Res<PpVal> {
+        let c = self.pp_binary(1)?;
+        if self.ptok.k() != QUEST {
+            return Ok(c);
         }
-        self.ptok = self.next_x();
-        let a = self.pp_cond();
-        self.ptok = self.next_x();
-        let b = self.pp_cond();
-        PpVal {
+        self.ptok = self.next_x()?;
+        let a = self.pp_cond()?;
+        self.ptok = self.next_x()?;
+        let b = self.pp_cond()?;
+        Ok(PpVal {
             v: if c.v != 0 { a.v } else { b.v },
             u: a.u || b.u,
-        }
+        })
     }
-    fn pp_binary(&mut self, min: u8) -> PpVal {
-        let mut l = self.pp_unary();
+    fn pp_binary(&mut self, min: u8) -> Res<PpVal> {
+        let mut l = self.pp_unary()?;
         loop {
-            let k = self.ptok.k;
+            let k = self.ptok.k();
             let prec = crate::expr::prec(k);
             if prec < min {
-                return l;
+                return Ok(l);
             }
-            self.ptok = self.next_x();
-            let r = self.pp_binary(prec + 1);
+            self.ptok = self.next_x()?;
+            let r = self.pp_binary(prec + 1)?;
             let u = l.u || r.u;
             let (a, b) = (l.v, r.v);
             let flag = |x: bool| PpVal {
@@ -1344,220 +1436,210 @@ impl Tu {
             };
         }
     }
-    fn pp_unary(&mut self) -> PpVal {
-        self.check_depth();
+    fn pp_unary(&mut self) -> Res<PpVal> {
+        self.check_depth()?;
         let t = self.ptok;
-        if t.k == IDENT && self.idents[t.v].special == S_DEFINED {
-            let mut n = self.raw_x();
-            let paren = n.k == LP;
+        if t.k() == IDENT && self.idents[t.v()].special == S_DEFINED {
+            let mut n = self.raw_x()?;
+            let paren = n.k() == LP;
             if paren {
-                n = self.raw_x();
+                n = self.raw_x()?;
             }
-            if n.k != IDENT && n.k < KW0 {
-                self.err("macro name expected");
+            if n.k() != IDENT && n.k() < KW0 {
+                return self.err("macro name expected");
             }
-            let yes = self.is_defined(n.v);
+            let yes = self.is_defined(n.v());
             if paren {
-                self.raw_x();
+                self.raw_x()?;
             }
-            self.ptok = self.next_x();
-            return PpVal {
+            self.ptok = self.next_x()?;
+            return Ok(PpVal {
                 v: yes as i64,
                 u: false,
-            };
+            });
         }
-        self.ptok = self.next_x();
-        match t.k {
+        self.ptok = self.next_x()?;
+        match t.k() {
             NUM => {
-                let (v, fl) = self.parse_int(t.v);
-                PpVal {
+                let (v, fl) = self.parse_int(t.v());
+                Ok(PpVal {
                     v: v as i64,
                     u: fl & 1 != 0 || (v as i64) < 0,
-                }
+                })
             }
-            CHR => PpVal {
-                v: self.parse_char(t.v).0,
+            CHR => Ok(PpVal {
+                v: self.parse_char(t.v())?.0,
                 u: false,
-            },
-            IDENT => PpVal { v: 0, u: false },
+            }),
+            IDENT => Ok(PpVal { v: 0, u: false }),
             LP => {
-                let mut v = self.pp_cond();
-                while self.ptok.k == COMMA {
-                    self.ptok = self.next_x();
-                    v = self.pp_cond();
+                let mut v = self.pp_cond()?;
+                while self.ptok.k() == COMMA {
+                    self.ptok = self.next_x()?;
+                    v = self.pp_cond()?;
                 }
-                if self.ptok.k != RP {
-                    self.err("bad #if");
+                if self.ptok.k() != RP {
+                    return self.err("bad #if");
                 }
-                self.ptok = self.next_x();
-                v
+                self.ptok = self.next_x()?;
+                Ok(v)
             }
             PLUS => self.pp_unary(),
             MINUS => {
-                let v = self.pp_unary();
-                PpVal {
+                let v = self.pp_unary()?;
+                Ok(PpVal {
                     v: v.v.wrapping_neg(),
                     u: v.u,
-                }
+                })
             }
             TILDE => {
-                let v = self.pp_unary();
-                PpVal { v: !v.v, u: v.u }
+                let v = self.pp_unary()?;
+                Ok(PpVal { v: !v.v, u: v.u })
             }
-            NOT => PpVal {
-                v: (self.pp_unary().v == 0) as i64,
+            NOT => Ok(PpVal {
+                v: (self.pp_unary()?.v == 0) as i64,
                 u: false,
-            },
+            }),
             _ => self.err("bad #if"),
         }
     }
 
     /// Value and flags: 1 unsigned, 2 long, 4 decimal, 8 not an integer.
     #[inline]
-    pub(crate) fn parse_int(&mut self, at: u32) -> (u64, u32) {
-        unsafe {
-            let mut p = src(at);
-            let mut v = 0u64;
-            let mut fl = 0;
-            if *p != b'0' {
-                fl = 4;
-                while (*p).is_ascii_digit() {
-                    v = v.wrapping_mul(10).wrapping_add((*p - b'0') as u64);
-                    p = p.add(1);
-                }
-            } else if *p.add(1) | 32 == b'x' {
-                p = p.add(2);
-                while (*p).is_ascii_hexdigit() {
-                    v = v << 4 | ((*p & 15) + 9 * (*p >> 6)) as u64;
-                    p = p.add(1);
-                }
-            } else if *p.add(1) | 32 == b'b' {
-                p = p.add(2);
-                while *p == b'0' || *p == b'1' {
-                    v = v << 1 | (*p - b'0') as u64;
-                    p = p.add(1);
-                }
-            } else {
-                while (*p).is_ascii_digit() {
-                    v = v << 3 | (*p - b'0') as u64;
-                    p = p.add(1);
-                }
+    pub(crate) fn parse_int(&self, at: u32) -> (u64, u32) {
+        let (s, mut p) = (&*self.g.text, at as usize);
+        let mut v = 0u64;
+        let mut fl = 0;
+        if s[p] != b'0' {
+            fl = 4;
+            while s[p].is_ascii_digit() {
+                v = v.wrapping_mul(10).wrapping_add((s[p] - b'0') as u64);
+                p += 1;
             }
-            loop {
-                match *p {
-                    b'u' | b'U' => fl |= 1,
-                    b'l' | b'L' => fl |= 2,
-                    b'.' | b'e' | b'E' | b'p' | b'P' => return (0, 8),
-                    c if is_id(c) => return (0, 8),
-                    _ => return (v, fl),
-                }
-                p = p.add(1);
+        } else if s[p + 1] | 32 == b'x' {
+            p += 2;
+            while s[p].is_ascii_hexdigit() {
+                v = v << 4 | ((s[p] & 15) + 9 * (s[p] >> 6)) as u64;
+                p += 1;
             }
+        } else if s[p + 1] | 32 == b'b' {
+            p += 2;
+            while s[p] == b'0' || s[p] == b'1' {
+                v = v << 1 | (s[p] - b'0') as u64;
+                p += 1;
+            }
+        } else {
+            while s[p].is_ascii_digit() {
+                v = v << 3 | (s[p] - b'0') as u64;
+                p += 1;
+            }
+        }
+        loop {
+            match s[p] {
+                b'u' | b'U' => fl |= 1,
+                b'l' | b'L' => fl |= 2,
+                b'.' | b'e' | b'E' | b'p' | b'P' => return (0, 8),
+                c if is_id(c) => return (0, 8),
+                _ => return (v, fl),
+            }
+            p += 1;
         }
     }
     /// One character of a literal; `wide` decodes UTF-8. None for a line splice.
-    pub(crate) unsafe fn unescape(p: &mut *const u8, wide: bool, is_ucn: &mut bool) -> Option<u32> {
-        unsafe {
-            let c = **p;
-            *p = p.add(1);
-            if c != b'\\' {
-                if wide && c >= 0xc0 {
-                    let n = c.leading_ones();
-                    let mut v = (c as u32) & (0x7fu32 >> n);
-                    for _ in 1..n {
-                        if **p & 0xc0 != 0x80 {
-                            break;
-                        }
-                        v = v << 6 | (**p & 0x3f) as u32;
-                        *p = p.add(1);
+    pub(crate) fn unescape(s: &[u8], p: &mut usize, wide: bool, is_ucn: &mut bool) -> Option<u32> {
+        let c = s[*p];
+        *p += 1;
+        if c != b'\\' {
+            if wide && c >= 0xc0 {
+                let n = c.leading_ones();
+                let mut v = (c as u32) & (0x7fu32 >> n);
+                for _ in 1..n {
+                    if s[*p] & 0xc0 != 0x80 {
+                        break;
                     }
-                    return Some(v);
+                    v = v << 6 | (s[*p] & 0x3f) as u32;
+                    *p += 1;
                 }
-                return Some(c as u32);
+                return Some(v);
             }
-            let c = **p;
-            *p = p.add((c != 0) as usize);
-            Some(match c {
-                b'n' => 10,
-                b't' => 9,
-                b'r' => 13,
-                b'a' => 7,
-                b'b' => 8,
-                b'f' => 12,
-                b'v' => 11,
-                b'e' | b'E' => 27,
-                b'\n' => return None,
-                b'\r' => {
-                    *p = p.add((**p == b'\n') as usize);
-                    return None;
-                }
-                b'0'..=b'7' => {
-                    let mut v = (c - b'0') as u32;
-                    for _ in 0..2 {
-                        if !(b'0'..=b'7').contains(&**p) {
-                            break;
-                        }
-                        v = v << 3 | (**p - b'0') as u32;
-                        *p = p.add(1);
-                    }
-                    v
-                }
-                b'x' | b'u' | b'U' => {
-                    let (mut v, mut left) = (
-                        0u32,
-                        if c == b'x' {
-                            99
-                        } else if c == b'u' {
-                            4
-                        } else {
-                            8
-                        },
-                    );
-                    while left > 0 && (**p).is_ascii_hexdigit() {
-                        v = v << 4 | ((**p & 15) + 9 * (**p >> 6)) as u32;
-                        *p = p.add(1);
-                        left -= 1;
-                    }
-                    *is_ucn = c != b'x';
-                    v
-                }
-                c => c as u32,
-            })
+            return Some(c as u32);
         }
+        let c = s[*p];
+        *p += (c != 0) as usize;
+        Some(match c {
+            b'n' => 10,
+            b't' => 9,
+            b'r' => 13,
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'e' | b'E' => 27,
+            b'\n' => return None,
+            b'0'..=b'7' => {
+                let mut v = (c - b'0') as u32;
+                for _ in 0..2 {
+                    if !(b'0'..=b'7').contains(&s[*p]) {
+                        break;
+                    }
+                    v = v << 3 | (s[*p] - b'0') as u32;
+                    *p += 1;
+                }
+                v
+            }
+            b'x' | b'u' | b'U' => {
+                let (mut v, mut left) = (
+                    0u32,
+                    if c == b'x' {
+                        99
+                    } else if c == b'u' {
+                        4
+                    } else {
+                        8
+                    },
+                );
+                while left > 0 && s[*p].is_ascii_hexdigit() {
+                    v = v << 4 | ((s[*p] & 15) + 9 * (s[*p] >> 6)) as u32;
+                    *p += 1;
+                    left -= 1;
+                }
+                *is_ucn = c != b'x';
+                v
+            }
+            c => c as u32,
+        })
     }
     /// Value and prefix.
-    pub(crate) fn parse_char(&mut self, at: u32) -> (i64, u8) {
-        unsafe {
-            let mut p = src(at);
-            let pfx = if *p == b'\'' { 0 } else { *p };
-            while *p != b'\'' {
-                p = p.add(1);
-            }
-            p = p.add(1);
-            let (mut v, mut n) = (0i32, 0);
-            while *p != b'\'' {
-                if *p == b'\n' || *p == 0 {
-                    self.err("unterminated character constant");
-                }
-                if let Some(c) = Self::unescape(&mut p, pfx != 0, &mut false) {
-                    v = if pfx != 0 {
-                        c as i32
-                    } else {
-                        v << 8 | (c & 255) as i32
-                    };
-                    n += 1;
-                }
-            }
-            (
-                if pfx == 0 && n == 1 {
-                    v as i8 as i64
-                } else if pfx == b'U' {
-                    v as u32 as i64
-                } else {
-                    v as i64
-                },
-                pfx,
-            )
+    pub(crate) fn parse_char(&mut self, at: u32) -> Res<(i64, u8)> {
+        let (s, mut p) = (&*self.g.text, at as usize);
+        let pfx = if s[p] == b'\'' { 0 } else { s[p] };
+        while s[p] != b'\'' {
+            p += 1;
         }
+        p += 1;
+        let (mut v, mut n) = (0i32, 0);
+        while s[p] != b'\'' {
+            if s[p] == b'\n' || s[p] == 0 {
+                return self.err("unterminated character constant");
+            }
+            if let Some(c) = Self::unescape(s, &mut p, pfx != 0, &mut false) {
+                v = if pfx != 0 {
+                    c as i32
+                } else {
+                    v << 8 | (c & 255) as i32
+                };
+                n += 1;
+            }
+        }
+        Ok((
+            if pfx == 0 && n == 1 {
+                v as i8 as i64
+            } else if pfx == b'U' {
+                v as u32 as i64
+            } else {
+                v as i64
+            },
+            pfx,
+        ))
     }
 }

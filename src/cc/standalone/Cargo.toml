@@ -12,6 +12,8 @@ path = "main.rs"
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 bun_cc.workspace = true
+bun_cc_runtime.workspace = true
+bun_highway.workspace = true
 libc.workspace = true
 
 [lints]

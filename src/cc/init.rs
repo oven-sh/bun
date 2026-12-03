@@ -1,4 +1,5 @@
 use crate::expr::*;
+use crate::float::F80 as LongDouble;
 use crate::ir::*;
 use crate::lex::{self, *};
 use crate::link::*;
@@ -12,19 +13,20 @@ pub(crate) struct Level {
     i: i64,
 }
 struct Dest {
-    at: *mut u8, // of an object that lives as long as the program
-    base: u32,   // or the node with the address
+    at: u32,   // of an object that lives as long as the program
+    base: u32, // or the node with the address
     covered: i64,
     end: i64,
     room: i64,
     high: i64,
     revisits: bool,
     constants: u32,
+    noted: Noted,
 }
 
 impl Tu {
     pub(crate) fn literal(&mut self, bytes: &[u8], align: u64) -> u32 {
-        G().link.literal(bytes, align)
+        self.g.link.literal(bytes, align)
     }
     /// The symbol and the offset that a node stands for.
     fn static_value(&self, n: u32) -> Option<(u32, i64)> {
@@ -36,125 +38,104 @@ impl Tu {
             _ => None,
         }
     }
-    unsafe fn write_static(&mut self, p: *mut u8, mt: u8, n: u32) {
-        unsafe {
-            let d = *self.nd(n);
-            match d.op {
-                CONST => {
-                    let v = d.imm();
-                    match mt {
-                        I8 | U8 => *p = v as u8,
-                        I16 | U16 => p.cast::<u16>().write_unaligned(v as u16),
-                        I32 => p.cast::<u32>().write_unaligned(v as u32),
-                        _ => p.cast::<i64>().write_unaligned(v),
-                    }
+    fn write_static(&mut self, p: u32, mt: u8, n: u32) -> Res {
+        let d = *self.nd(n);
+        let l = &mut self.g.link;
+        match d.op {
+            CONST => {
+                let v = d.imm();
+                match mt {
+                    I8 | U8 => l.write(p, &[v as u8]),
+                    I16 | U16 => l.write(p, &(v as u16).to_le_bytes()),
+                    I32 => l.write(p, &(v as u32).to_le_bytes()),
+                    _ => l.write(p, &v.to_le_bytes()),
                 }
-                GADDR if mt == I64 => {
-                    if G().link.syms[d.a].fl & G_LABELS != 0 {
-                        self.f.flags |= FN_NO_TIER;
-                    }
-                    G().link.pointer(p, d.a, d.imm())
-                }
-                FCONST => {
-                    let v = self.fval(n);
-                    match mt {
-                        F32 => p.cast::<f32>().write_unaligned(v as f32),
-                        F64 => p.cast::<f64>().write_unaligned(v),
-                        _ => f64_as_f80(v, p),
-                    }
-                }
-                LABELADDR => G().link.labels.push([G().link.off(p), d.a, 0]),
-                _ => self.write_rare(p, mt, n),
             }
+            GADDR if mt == I64 => {
+                if l.syms[d.a].fl & G_LABELS != 0 {
+                    self.f.flags |= FN_NO_TIER;
+                }
+                l.pointer(p, d.a, d.imm())
+            }
+            FCONST => {
+                let v = f64::from_bits(d.imm() as u64);
+                match mt {
+                    F32 => l.write(p, &(v as f32).to_le_bytes()),
+                    F64 => l.write(p, &v.to_le_bytes()),
+                    _ => l.write(p, &LongDouble::from_f64(v).to_bytes()),
+                }
+            }
+            LABELADDR => l.labels.push([p, d.a, 0]),
+            _ => self.write_rare(p, mt, n)?,
         }
+        Ok(())
     }
     #[cold]
-    unsafe fn write_rare(&mut self, p: *mut u8, mt: u8, n: u32) {
-        unsafe {
-            let mut d = *self.nd(n);
-            if mt == F80 || d.op == F2F {
-                let mut b = [0u8; 16];
-                if !self.eval_f80(if d.op == F2F { d.a } else { n }, &mut b) {
-                    self.err("initializer is not constant");
-                }
-                return match mt {
-                    F80 => std::ptr::copy_nonoverlapping(b.as_ptr(), p, 10),
-                    F64 => p
-                        .cast::<f64>()
-                        .write_unaligned(f80_op(b'd', &mut b, &[0; 16])),
-                    _ => p
-                        .cast::<f32>()
-                        .write_unaligned(f80_op(b'f', &mut b, &[0; 16]) as f32),
-                };
-            }
-            while matches!(d.op, TRUNC | EXT | SEXT) {
-                d = *self.nd(d.a);
-            }
-            if d.op == SUB && self.nd(d.a).op == LABELADDR && self.nd(d.b).op == LABELADDR {
-                return G().link.labels.push([
-                    G().link.off(p),
-                    self.nd(d.a).a,
-                    self.nd(d.b).a | (MT_SIZE[mt as usize] as u32) << 24,
-                ]);
-            }
-            match self.static_value(n) {
-                Some((g, off)) if mt == I64 && g != u32::MAX => G().link.pointer(p, g, off),
-                _ => self.err("initializer is not constant"),
-            }
+    fn write_rare(&mut self, p: u32, mt: u8, n: u32) -> Res {
+        let mut d = *self.nd(n);
+        if mt == F80 || d.op == F2F {
+            let Some(v) = self.eval_f80(if d.op == F2F { d.a } else { n }) else {
+                return self.err("initializer is not constant");
+            };
+            match mt {
+                F80 => self.g.link.write(p, &v.to_bytes()),
+                F64 => self.g.link.write(p, &v.to_f64().to_le_bytes()),
+                _ => self.g.link.write(p, &v.to_f32().to_le_bytes()),
+            };
+            return Ok(());
         }
+        while matches!(d.op, TRUNC | EXT | SEXT) {
+            d = *self.nd(d.a);
+        }
+        if d.op == SUB && self.nd(d.a).op == LABELADDR && self.nd(d.b).op == LABELADDR {
+            let (label, other) = (self.nd(d.a).a, self.nd(d.b).a);
+            let size = MT_SIZE[mt as usize] as u32;
+            self.g.link.labels.push([p, label, other | size << 24]);
+            return Ok(());
+        }
+        match self.static_value(n) {
+            Some((g, off)) if mt == I64 && g != u32::MAX => self.g.link.pointer(p, g, off),
+            _ => return self.err("initializer is not constant"),
+        }
+        Ok(())
     }
-    unsafe fn eval_f80(&mut self, n: u32, out: &mut [u8; 16]) -> bool {
-        unsafe {
-            let d = *self.nd(n);
-            match d.op {
-                FCONST => f64_as_f80(self.fval(n), out.as_mut_ptr()),
-                LOAD if self.nd(d.a).op == GADDR && self.nd(d.a).a == 0 => {
-                    std::ptr::copy_nonoverlapping(
-                        G().link.base.add(self.nd(d.a).imm() as usize),
-                        out.as_mut_ptr(),
-                        10,
-                    )
-                }
-                NEG => {
-                    if !self.eval_f80(d.a, out) {
-                        return false;
-                    }
-                    out[9] ^= 0x80;
-                }
-                I2F | U2F if self.is_const(d.a) => {
-                    let v = self.nd(d.a).imm();
-                    let m = if d.op == U2F {
-                        v as u64
-                    } else {
-                        v.unsigned_abs()
-                    };
-                    out[..8].copy_from_slice(&(m << m.leading_zeros()).to_le_bytes());
-                    out[8..10].copy_from_slice(
-                        &((16383 + 63 - m.leading_zeros()) as u16
-                            | if d.op == I2F && v < 0 { 0x8000 } else { 0 })
-                        .to_le_bytes(),
-                    );
-                }
-                ADD | SUB | MUL | DIV => {
-                    let mut r = [0u8; 16];
-                    if !self.eval_f80(d.a, out) || !self.eval_f80(d.b, &mut r) {
-                        return false;
-                    }
-                    f80_op(
-                        match d.op {
-                            ADD => b'+',
-                            SUB => b'-',
-                            MUL => b'*',
-                            _ => b'/',
-                        },
-                        out,
-                        &r,
-                    );
-                }
-                _ => return false,
-            }
-            true
+    fn eval_f80(&mut self, n: u32) -> Option<LongDouble> {
+        if self.stack_is_exhausted() {
+            return None;
         }
+        let d = *self.nd(n);
+        Some(match d.op {
+            FCONST => LongDouble::from_f64(self.fval(n)),
+            LOAD if self.nd(d.a).op == GADDR && self.nd(d.a).a == 0 => {
+                let at = self.literal_at(d.a, 10)?;
+                LongDouble::from_bytes(self.g.link.read_array(at))
+            }
+            NEG => self.eval_f80(d.a)?.neg(),
+            I2F | U2F if self.is_const(d.a) => {
+                let v = self.nd(d.a).imm();
+                if d.op == U2F {
+                    LongDouble::from_integer(false, v as u64)
+                } else {
+                    LongDouble::from_integer(v < 0, v.unsigned_abs())
+                }
+            }
+            ADD | SUB | MUL | DIV => {
+                let (a, b) = (self.eval_f80(d.a)?, self.eval_f80(d.b)?);
+                match d.op {
+                    ADD => a.add(b),
+                    SUB => a.sub(b),
+                    MUL => a.mul(b),
+                    _ => a.div(b),
+                }
+            }
+            _ => return None,
+        })
+    }
+    /// The place that an address of a literal stands for, unless arithmetic has led it astray.
+    pub(crate) fn literal_at(&self, address: u32, size: u32) -> Option<u32> {
+        let at = u32::try_from(self.nd(address).imm()).ok()?;
+        let literals = AREAS[LITERALS]..=self.g.link.top[LITERALS].checked_sub(size)?;
+        literals.contains(&at).then_some(at)
     }
     extern "C" fn is_char_array(&self, ty: Ty, e: Ex) -> bool {
         e.fl & X_STRING != 0
@@ -163,13 +144,21 @@ impl Tu {
             && self.t(self.t(ty).base).size == self.t(self.t(e.ty).base).size
     }
     #[inline(always)]
-    fn check_room(&mut self, d: &Dest, off: i64, size: i64) {
+    fn check_room(&mut self, d: &Dest, off: i64, size: i64) -> Res {
         if off + size > d.room {
-            self.err("object is too large");
+            return self.err("object is too large");
         }
+        Ok(())
     }
     /// Returns the length of an array.
-    extern "C" fn init_store(&mut self, d: &mut Dest, ty: Ty, off: i64, m: Member, e: Ex) -> i64 {
+    extern "C" fn init_store(
+        &mut self,
+        d: &mut Dest,
+        ty: Ty,
+        off: i64,
+        m: Member,
+        e: Ex,
+    ) -> Res<i64> {
         let t = *self.t(ty);
         self.check_room(
             d,
@@ -179,10 +168,10 @@ impl Tu {
             } else {
                 t.size
             },
-        );
+        )?;
         if off < d.high {
             d.revisits = true;
-            if !m.is_bf && t.size > 0 && (!d.at.is_null() || t.mt == AGG) {
+            if !m.is_bf && t.size > 0 && (d.at != 0 || t.mt == AGG) {
                 self.clear(d, off, t.size);
             }
         }
@@ -191,26 +180,20 @@ impl Tu {
             let n = if t.size < 0 { have } else { have.min(t.size) };
             d.end = d.end.max(off + n);
             d.high = d.high.max(off + n);
-            if !d.at.is_null() {
+            if d.at != 0 {
                 let from = self.nd(e.n).imm() as u32;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        G().link.base.add(from as usize),
-                        d.at.add(off as usize),
-                        n as usize,
-                    )
-                };
-                G().link.drop_string(from, have as u32);
+                self.g.link.copy(from, d.at + off as u32, n as usize);
+                self.g.link.drop_string(from, have as u32);
             } else {
                 let to = self.add_off(d.base, off);
                 let c = self.copy(to, e.n, n);
                 self.eval(c);
                 d.covered += n;
             }
-            return self.t(e.ty).len;
+            return Ok(self.t(e.ty).len);
         }
         d.high = d.high.max(off + if m.is_bf { 0 } else { t.size });
-        if d.at.is_null() {
+        if d.at == 0 {
             let l = Ex {
                 n: self.add_off(d.base, off),
                 ty: ty & !Q_CONST,
@@ -220,60 +203,55 @@ impl Tu {
                 bfo: m.bfo,
                 bfw: m.bfw,
             };
-            let e = self.rv(e);
+            let e = self.rv(e)?;
             if !m.is_bf {
                 d.covered += t.size;
                 d.constants += (e.k == E_RV && self.is_const(e.n)) as u32;
             }
-            let s = self.assign(l, e);
-            self.discard(s);
-            return 0;
+            let s = self.assign(l, e)?;
+            self.discard(s)?;
+            return Ok(0);
         }
-        unsafe {
-            let p = d.at.add(off as usize);
-            if t.mt < AGG {
-                let n = self.conv(e, ty);
-                if !m.is_bf {
-                    self.write_static(p, t.mt, n);
-                } else if self.is_const(n) {
-                    let mask = (u64::MAX >> (64 - m.bfw)) << m.bfo;
-                    let (v, mut old) = ((self.nd(n).imm() as u64) << m.bfo, [0u8; 8]);
-                    let size = if m.unit >= 16 {
-                        m.unit - 16
-                    } else {
-                        MT_SIZE[m.unit as usize]
-                    } as usize;
-                    std::ptr::copy_nonoverlapping(p, old.as_mut_ptr(), size);
-                    std::ptr::copy_nonoverlapping(
-                        (u64::from_le_bytes(old) & !mask | v & mask)
-                            .to_le_bytes()
-                            .as_ptr(),
-                        p,
-                        size,
-                    );
+        let p = d.at + off as u32;
+        if t.mt < AGG {
+            let n = self.conv(e, ty)?;
+            if !m.is_bf {
+                self.write_static(p, t.mt, n)?;
+            } else if self.is_const(n) {
+                let mask = (u64::MAX >> (64 - m.bfw)) << m.bfo;
+                let (v, mut old) = ((self.nd(n).imm() as u64) << m.bfo, [0u8; 8]);
+                let size = if m.unit >= 16 {
+                    m.unit - 16
                 } else {
-                    self.err("initializer is not constant");
-                }
-            } else if self.is_wide(ty) {
-                let w = self.to_wide(e, ty);
-                self.write_static(p, I64, w.n);
-                self.write_static(p.add(8), I64, w.aux);
-            } else if self.nd(e.n).op == GADDR && G().link.address(self.nd(e.n).a) != 0 {
-                let from =
-                    (G().link.address(self.nd(e.n).a) as i64).wrapping_add(self.nd(e.n).imm());
-                if e.k != E_MEM
-                    || !self.compatible(e.ty & !3, ty & !3)
-                    || (from as u64).wrapping_sub(G().link.base as u64)
-                        > (BYTES_OF_PROGRAM as i64 - t.size) as u64
-                {
-                    self.err("bad initializer");
-                }
-                G().link.replicate(from as *const u8, p, t.size as usize);
+                    MT_SIZE[m.unit as usize]
+                } as usize;
+                self.g.link.read(p, &mut old[..size]);
+                let new = u64::from_le_bytes(old) & !mask | v & mask;
+                self.g.link.write(p, &new.to_le_bytes()[..size]);
             } else {
-                self.err("initializer is not constant");
+                return self.err("initializer is not constant");
             }
+        } else if self.is_wide(ty) {
+            let w = self.to_wide(e, ty)?;
+            self.write_static(p, I64, w.n)?;
+            self.write_static(p + 8, I64, w.aux)?;
+        } else if self.nd(e.n).op == GADDR && self.g.link.address(self.nd(e.n).a) != 0 {
+            let from = (self.g.link.address(self.nd(e.n).a))
+                .wrapping_add_signed(self.nd(e.n).imm())
+                .wrapping_sub(self.g.link.base);
+            if e.k != E_MEM
+                || t.size < 0
+                || !self.compatible(e.ty & !3, ty & !3)
+                || from >= (BYTES_OF_PROGRAM as i64 - t.size) as u64
+            {
+                return self.err("bad initializer");
+            }
+            let l = &mut self.g.link;
+            l.replicate(from as u32, p, t.size as usize, Noted::default());
+        } else {
+            return self.err("initializer is not constant");
         }
-        0
+        Ok(0)
     }
     fn element(&mut self, l: Level) -> (Ty, i64, Member) {
         let t = self.t(l.ty);
@@ -335,80 +313,80 @@ impl Tu {
     }
     /// Returns how many more elements the last designator names.
     #[inline(never)]
-    fn designation(&mut self) -> i64 {
+    fn designation(&mut self) -> Res<i64> {
         let mut more = 0;
         loop {
-            if self.eat(LB) {
-                let i = self.const_int();
-                more = if self.eat(ELLIPSIS) {
-                    self.const_int().saturating_sub(i)
+            if self.eat(LB)? {
+                let i = self.const_int()?;
+                more = if self.eat(ELLIPSIS)? {
+                    self.const_int()?.saturating_sub(i)
                 } else {
                     0
                 };
-                self.expect(RB);
+                self.expect(RB)?;
                 let t = self.t(self.levels[self.levels.n() - 1].ty);
                 if t.kind != KARRAY
                     || i < 0
                     || more < 0
                     || i.saturating_add(more) >= if t.len >= 0 { t.len } else { 1 << 28 }
                 {
-                    self.err("bad array designator");
+                    return self.err("bad array designator");
                 }
                 self.levels.last().i = i;
             } else {
-                let old = !self.eat(DOT);
+                let old = !self.eat(DOT)?;
                 if !self.is_record(self.levels[self.levels.n() - 1].ty)
-                    || self.tok.k != IDENT
-                    || !self.designate_member(self.tok.v)
+                    || self.tok.k() != IDENT
+                    || !self.designate_member(self.tok.v())
                 {
-                    self.err("bad member designator");
+                    return self.err("bad member designator");
                 }
-                self.next();
+                self.next()?;
                 if old {
-                    self.expect(COLON);
-                    return 0;
+                    self.expect(COLON)?;
+                    return Ok(0);
                 }
             }
-            if self.tok.k != LB && self.tok.k != DOT {
-                self.eat(ASSIGN);
-                return more;
+            if self.tok.k() != LB && self.tok.k() != DOT {
+                self.eat(ASSIGN)?;
+                return Ok(more);
             }
             if more != 0 {
-                self.err("unsupported: range ahead of a designator");
+                return self.err("unsupported: range ahead of a designator");
             }
             let (ty, off, _) = self.element(self.levels[self.levels.n() - 1]);
             self.levels.push(Level { ty, off, i: 0 });
         }
     }
     fn clear(&mut self, d: &mut Dest, off: i64, size: i64) {
-        if d.at.is_null() {
+        if d.at == 0 {
             let a = self.add_off(d.base, off);
             let z = self.zero(a, size);
             self.eval(z);
         } else {
-            unsafe { G().link.clear(d.at.add(off as usize), size as usize) };
+            self.g.link.clear(d.at + off as u32, size as usize, d.noted);
         }
     }
-    fn initializer(&mut self, d: &mut Dest, ty: Ty, off: i64, m: Member) -> i64 {
-        self.check_depth();
-        if self.tok.k != LC {
-            let e = self.assignment();
+    fn initializer(&mut self, d: &mut Dest, ty: Ty, off: i64, m: Member) -> Res<i64> {
+        self.check_depth()?;
+        if self.tok.k() != LC {
+            let e = self.assignment()?;
             return self.init_store(d, ty, off, m, e);
         }
-        self.next();
+        self.next()?;
         let t = *self.t(ty);
         if t.mt < AGG || self.is_wide(ty) {
-            if self.tok.k == RC {
+            if self.tok.k() == RC {
                 let z = rvx(self.iconst(I32, 0), T_INT);
-                self.init_store(d, ty, off, m, z);
+                self.init_store(d, ty, off, m, z)?;
             } else {
-                self.initializer(d, ty, off, m);
+                self.initializer(d, ty, off, m)?;
             }
-            while self.eat(lex::COMMA) && self.tok.k != RC {
-                self.assignment();
+            while self.eat(lex::COMMA)? && self.tok.k() != RC {
+                self.assignment()?;
             }
-            self.expect(RC);
-            return 0;
+            self.expect(RC)?;
+            return Ok(0);
         }
         if off < d.high && t.size > 0 {
             d.revisits = true;
@@ -416,15 +394,15 @@ impl Tu {
         }
         let base = self.levels.add(Level { ty, off, i: 0 });
         let mut len = 0;
-        while self.tok.k != RC {
+        while self.tok.k() != RC {
             let mut more = 0;
             let nodes = self.ir.nodes.n();
-            if self.tok.k == DOT
-                || self.tok.k == LB
-                || (self.tok.k == IDENT && t.kind != KARRAY && self.peek().k == COLON)
+            if self.tok.k() == DOT
+                || self.tok.k() == LB
+                || (self.tok.k() == IDENT && t.kind != KARRAY && self.peek()?.k() == COLON)
             {
                 self.levels.truncate(base + 1);
-                more = self.designation();
+                more = self.designation()?;
             } else {
                 let mut room = self.has_element();
                 while !room && self.levels.n() > base + 1 {
@@ -435,13 +413,13 @@ impl Tu {
                 if !room {
                     // Excess elements are dropped.
                     let mark = self.mark();
-                    if self.tok.k == LC {
-                        self.skip_braces()
+                    if self.tok.k() == LC {
+                        self.skip_braces()?
                     } else {
-                        self.assignment();
+                        self.assignment()?;
                     }
                     self.rewind(mark);
-                    if !self.eat(lex::COMMA) {
+                    if !self.eat(lex::COMMA)? {
                         break;
                     }
                     continue;
@@ -450,13 +428,13 @@ impl Tu {
             let level = self.levels.n() - 1;
             let (mut ety, mut eoff, mut em) = self.element(self.levels[level]);
             let (first_ty, first_off) = (ety, eoff);
-            if self.tok.k == LC {
-                self.initializer(d, ety, eoff, em);
+            if self.tok.k() == LC {
+                self.initializer(d, ety, eoff, em)?;
             } else {
-                let e = self.assignment();
+                let e = self.assignment()?;
                 if level == base && self.levels[base].i == 0 && self.is_char_array(ty, e) {
-                    len = self.init_store(d, ty, off, m, e);
-                    self.eat(lex::COMMA);
+                    len = self.init_store(d, ty, off, m, e)?;
+                    self.eat(lex::COMMA)?;
                     break;
                 }
                 loop {
@@ -473,17 +451,17 @@ impl Tu {
                         i: 0,
                     });
                     if !self.has_element() {
-                        self.err("unsupported: empty aggregate without braces");
+                        return self.err("unsupported: empty aggregate without braces");
                     }
                     (ety, eoff, em) = self.element(self.levels[self.levels.n() - 1]);
                 }
-                self.init_store(d, ety, eoff, em, e);
+                self.init_store(d, ety, eoff, em, e)?;
             }
             if more != 0 {
                 let size = self.t(first_ty).size;
-                self.check_room(d, first_off, size.saturating_mul(more + 1).min(1 << 40));
+                self.check_room(d, first_off, size.saturating_mul(more + 1).min(1 << 40))?;
                 for i in 1..=more {
-                    if d.at.is_null() {
+                    if d.at == 0 {
                         let (to, from) = (
                             self.add_off(d.base, first_off + i * size),
                             self.add_off(d.base, first_off),
@@ -492,13 +470,9 @@ impl Tu {
                         self.eval(c);
                     } else {
                         self.clear(d, first_off + i * size, size);
-                        unsafe {
-                            G().link.replicate(
-                                d.at.add(first_off as usize),
-                                d.at.add((first_off + i * size) as usize),
-                                size as usize,
-                            )
-                        };
+                        let from = d.at + first_off as u32;
+                        let to = from + (i * size) as u32;
+                        self.g.link.replicate(from, to, size as usize, d.noted);
                     }
                 }
                 d.revisits = true;
@@ -507,30 +481,30 @@ impl Tu {
             }
             len = len.max(self.levels[base].i + 1);
             self.advance();
-            if !d.at.is_null() && self.depth == 0 {
+            if d.at != 0 && self.depth == 0 {
                 self.ir.nodes.truncate(nodes);
             }
-            if !self.eat(lex::COMMA) {
+            if !self.eat(lex::COMMA)? {
                 break;
             }
         }
-        self.expect(RC);
+        self.expect(RC)?;
         self.levels.truncate(base);
         if t.kind == KARRAY && t.len < 0 {
             d.end = d
                 .end
                 .max(off + len.saturating_mul(self.t(t.base).size).min(1 << 40));
-            self.check_room(d, d.end, 0);
+            self.check_room(d, d.end, 0)?;
         }
-        len
+        Ok(len)
     }
-    fn skip_braces(&mut self) {
+    fn skip_braces(&mut self) -> Res {
         let mut depth = 0;
         loop {
-            depth += (self.tok.k == LC) as i32 - (self.tok.k == RC) as i32;
-            self.next();
+            depth += (self.tok.k() == LC) as i32 - (self.tok.k() == RC) as i32;
+            self.next()?;
             if depth == 0 {
-                return;
+                return Ok(());
             }
         }
     }
@@ -539,11 +513,11 @@ impl Tu {
         t.kind == KSTRUCT && t.n != 0 && self.t(self.members[t.first + t.n - 1].ty).size < 0
     }
     /// Returns the type, which is complete by now.
-    pub(crate) fn static_init(&mut self, g: u32, ty: Ty, align: u32) -> Ty {
-        self.require_initializable_type(ty);
-        let l = &mut G().link;
+    pub(crate) fn static_init(&mut self, g: u32, ty: Ty, align: u32) -> Res<Ty> {
+        self.require_initializable_type(ty)?;
         let t = *self.t(ty);
         let open = t.size < 0 || self.has_flexible_member(ty);
+        let l = &mut self.g.link;
         if open || l.syms[g].fl & G_DEFINED == 0 || (l.syms[g].size as i64) < t.size {
             l.place(
                 g,
@@ -552,8 +526,10 @@ impl Tu {
                 self.init_depth,
             );
         }
+        let at = (l.syms[g].addr - l.base) as u32;
+        l.back(at, l.syms[g].size);
         let mut d = Dest {
-            at: l.syms[g].addr as *mut u8,
+            at,
             base: 0,
             covered: 0,
             end: t.size,
@@ -561,47 +537,48 @@ impl Tu {
             high: 0,
             revisits: false,
             constants: 0,
+            noted: l.noted(),
         };
         let mark = self.mark();
         self.init_depth += open as u32;
         self.in_static += 1;
-        let len = self.initializer(&mut d, ty, 0, NO_MEMBER);
+        let len = self.initializer(&mut d, ty, 0, NO_MEMBER)?;
         self.in_static -= 1;
         self.init_depth -= open as u32;
         self.rewind(mark);
         if open {
-            l.extend(g, d.end as u64, self.init_depth);
+            self.g.link.extend(g, d.end as u64, self.init_depth);
         }
-        if t.size < 0 {
-            self.array_of(t.base, len) | ty & 3
+        Ok(if t.size < 0 {
+            self.array_of(t.base, len)? | ty & 3
         } else {
             ty
-        }
+        })
     }
-    pub(crate) extern "C" fn local_init(&mut self, l: Ex) -> Ty {
+    pub(crate) extern "C" fn local_init(&mut self, l: Ex) -> Res<Ty> {
         let t = *self.t(l.ty);
         if l.k == E_VAR {
             let mut depth = 0;
-            while self.eat(LC) {
+            while self.eat(LC)? {
                 depth += 1;
             }
-            let e = if self.tok.k == RC {
+            let e = if self.tok.k() == RC {
                 rvx(self.iconst(I32, 0), T_INT)
             } else {
-                self.assignment()
+                self.assignment()?
             };
-            let s = self.assign(l, e);
-            self.discard(s);
+            let s = self.assign(l, e)?;
+            self.discard(s)?;
             for _ in 0..depth {
-                self.eat(lex::COMMA);
-                self.expect(RC);
+                self.eat(lex::COMMA)?;
+                self.expect(RC)?;
             }
-            return l.ty;
+            return Ok(l.ty);
         }
         let slot = self.stmt(S_NOP, 0, 0, 0);
         let marker = self.f.expr_marker;
         let mut d = Dest {
-            at: std::ptr::null_mut(),
+            at: 0,
             base: l.n,
             covered: 0,
             end: t.size,
@@ -609,23 +586,24 @@ impl Tu {
             high: 0,
             revisits: false,
             constants: 0,
+            noted: Noted::default(),
         };
-        let len = self.initializer(&mut d, l.ty, 0, NO_MEMBER);
+        let len = self.initializer(&mut d, l.ty, 0, NO_MEMBER)?;
         debug_assert!(marker <= slot || self.f.expr_marker > slot);
         let mut ty = l.ty;
         let base = *self.nd(l.n);
         if t.size < 0 {
-            ty = self.array_of(t.base, len) | l.ty & 3;
+            ty = self.array_of(t.base, len)? | l.ty & 3;
             self.ir.vars[base.a].size = d.end as u32;
         }
         let size = d.end;
         if size == 0 || (d.covered == size && d.constants <= 12 && !d.revisits) {
-            return ty;
+            return Ok(ty);
         }
         let many = d.constants > 12 && !d.revisits && base.op == LADDR;
         let mut template = 0;
         if many {
-            template = G().link.literal_space(size as u64, 16);
+            template = self.g.link.literal_space(size as u64, 16);
         }
         if !d.revisits && base.op == LADDR {
             for i in slot + 1..self.ir.stmts.n() {
@@ -637,13 +615,7 @@ impl Tu {
                 let a = *self.nd(n.a);
                 if a.op == LADDR && a.a == base.a && (many || self.nd(n.b).imm() == 0) {
                     if many {
-                        unsafe {
-                            self.write_static(
-                                G().link.base.add((template + a.b - base.b) as usize),
-                                n.x,
-                                n.b,
-                            )
-                        };
+                        self.write_static(template + a.b - base.b, n.x, n.b)?;
                     }
                     self.ir.stmts[i].op = S_NOP;
                 }
@@ -663,21 +635,21 @@ impl Tu {
             b: 0,
             c: 0,
         };
-        ty
+        Ok(ty)
     }
-    pub(crate) extern "C" fn compound_literal(&mut self, ty: Ty) -> Ex {
+    pub(crate) extern "C" fn compound_literal(&mut self, ty: Ty) -> Res<Ex> {
         let t = *self.t(ty);
         if self.depth == 0 || self.in_static != 0 {
-            let g = G().link.local(b"", false);
-            let ty = self.static_init(g, ty, t.align);
-            return memx(self.gaddr(g, 0), ty);
+            let g = self.g.link.local(b"", false);
+            let ty = self.static_init(g, ty, t.align)?;
+            return Ok(memx(self.gaddr(g, 0), ty));
         }
-        self.require_initializable_type(ty);
-        self.take_from_frame(t.size);
+        self.require_initializable_type(ty)?;
+        self.take_from_frame(t.size)?;
         let v = self.block_var(AGG, t.size.max(0) as u32, t.align.min(16));
         let l = memx(self.laddr(v, 0), ty);
-        let ty = self.local_init(l);
-        Ex { ty, ..l }
+        let ty = self.local_init(l)?;
+        Ok(Ex { ty, ..l })
     }
     /// A variable that outlives the expression that makes it.
     pub(crate) fn block_var(&mut self, mt: u8, size: u32, align: u32) -> u32 {

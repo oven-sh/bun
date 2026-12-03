@@ -6980,8 +6980,8 @@ pub mod bv2_impl {
                     // into `result.source`; move it back for `process_files_to_copy`.
                     if result.loader == Loader::C {
                         // What is copied is the compiled code, which may have constructors.
-                        this.graph.input_files.items_side_effects_mut()[result_source_index] =
-                            result.side_effects;
+                        let side_effects = this.graph.input_files.items_side_effects_mut();
+                        side_effects[result_source_index] = result.side_effects;
                     } else if matches!(result.source.contents, std::borrow::Cow::Owned(_)) {
                         core::mem::swap(
                             &mut this.graph.input_files.items_source_mut()[result_source_index]

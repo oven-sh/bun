@@ -94,4 +94,9 @@ static u64 addresses_of_literals(void) {
   return (first[0] == literal()) * 100 + (first[1] == name()) * 10 + !strcmp(copy, literal());
 }
 
-int main(void) { REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(addresses_of_literals); }
+#define NEXT(x) ((x) + 1)
+#define WITH_LINE(x) (inlined(x) * 1000 + __LINE__)
+static int inlined(int x) { return NEXT(x); }
+static u64 line_behind_an_inlined_call(void) { return WITH_LINE(1); }
+
+int main(void) { REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(addresses_of_literals); }

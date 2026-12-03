@@ -52,8 +52,10 @@ pub mod compiler {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod compiler {
     use bun_ast::{Location, Msg};
-    use bun_cc::{Diagnostic, Host, Image, Mode, Options, Program, Sink};
+    use bun_cc::{Diagnostic, Mode, Options, Sink, image::is_image};
+    use bun_cc_runtime::{Backend, Program, System};
     use core::ffi::{CStr, c_void};
+    use std::sync::Arc;
 
     /// The file system, but for a file whose contents are at hand.
     pub struct Files {
@@ -67,32 +69,21 @@ pub mod compiler {
             .map_or(core::ptr::null(), <*mut c_void>::cast_const)
     }
 
-    impl Host for Files {
-        fn read_file(&self, path: &[u8], into: &mut dyn Sink) -> bool {
+    impl System for Files {
+        fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool {
             if let Some((_, contents)) = self.at_hand.as_ref().filter(|file| *file.0 == *path) {
-                return into.append(contents);
+                let text = into.with_room(contents.len());
+                return text.map(|it| it.extend_from_slice(contents)).is_some();
             }
-            let Ok(file) = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0)
-            else {
-                return false;
+            let read = || {
+                let file =
+                    bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0).ok()?;
+                Some(match file.get_end_pos().ok()? {
+                    0 => into.fill(|piece| file.read(piece).ok()),
+                    size => file.read_to_end_into(into.with_room(size)?).is_ok(),
+                })
             };
-            // Most headers fit, and need no `fstat`.
-            const FEW: usize = (1 << 16) - 1;
-            let mut bytes = FEW;
-            loop {
-                let Some(Ok(read)) = into.room(bytes).map(|room| file.read(room)) else {
-                    return false;
-                };
-                if read == 0 {
-                    return true;
-                }
-                into.advance(read);
-                bytes = if read == FEW {
-                    FEW.max(file.get_end_pos().unwrap_or(0))
-                } else {
-                    FEW
-                };
-            }
+            read() == Some(true)
         }
 
         fn symbol(&self, name: &CStr) -> *const c_void {
@@ -123,7 +114,21 @@ pub mod compiler {
         message
     }
 
-    pub fn options(mode: Mode) -> Options {
+    pub fn compiler_was_removed() -> Diagnostic {
+        String::from("This executable was built without the JIT, which it takes to compile C")
+            .into()
+    }
+
+    pub fn compile(
+        files: Files,
+        mode: Mode,
+        backend: Option<Backend>,
+        path: &[u8],
+    ) -> Result<Program, Diagnostic> {
+        Program::compile(Arc::new(files), options(mode), backend, &[path])
+    }
+
+    fn options(mode: Mode) -> Options {
         let mut options = Options::new(mode);
         options.system_include_dirs = [
             "/usr/local/include",
@@ -145,14 +150,33 @@ pub mod compiler {
         is_entry_point: bool,
         headers: &mut Vec<Vec<u8>>,
     ) -> Result<Vec<u8>, Box<Msg>> {
-        if Image::is_image(contents) {
+        if is_image(contents) {
             return Ok(contents.to_vec());
         }
+        bun_removable_features::call_removable_or!(
+            Jit,
+            Throw,
+            { Err(message_of(&compiler_was_removed())) },
+            compile_text_to_image,
+            path,
+            contents,
+            is_entry_point,
+            headers
+        )
+    }
+
+    #[inline(never)]
+    fn compile_text_to_image(
+        path: &[u8],
+        contents: &[u8],
+        is_entry_point: bool,
+        headers: &mut Vec<Vec<u8>>,
+    ) -> Result<Vec<u8>, Box<Msg>> {
         let files = Files {
             at_hand: Some((path.into(), contents.into())),
             symbol: symbol_of_process,
         };
-        match Program::compile(Box::new(files), options(Mode::Image), &[path]) {
+        match compile(files, Mode::Image, None, path) {
             Ok(program) => {
                 headers.extend(program.files().into_iter().skip(1));
                 Ok(program.into_image(is_entry_point))

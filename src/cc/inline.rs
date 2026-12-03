@@ -3,8 +3,8 @@ use crate::ir::{self, *};
 use crate::lex::{self, *};
 use crate::link::G_DEFINED;
 use crate::types::*;
-use crate::util::*;
 use crate::*;
+use std::sync::Arc;
 
 /// The IR of a function, kept to be copied into its callers.
 pub(crate) struct Template {
@@ -17,38 +17,65 @@ pub(crate) struct Template {
 const ONCE: u8 = 1; // read once, ahead of anything that has an effect
 const READ: u8 = 2;
 const WRITTEN: u8 = 4;
+const MOST_TEMPLATES_BEING_READ: u32 = 64;
 pub(crate) const B_BUSY: u8 = 1;
 pub(crate) const B_REFUSED: u8 = 2;
 pub(crate) const B_READ: u8 = 4;
 
-fn copy_of<T: Copy + 'static>(v: &UVec<T>) -> UVec<T> {
-    let mut c = UVec::new(v.len);
-    c.extend(v.all());
-    c
-}
-/// The operands in the order of their evaluation.
-#[inline(always)]
-pub(crate) fn children(d: &Node, extra: *const u32, mut f: impl FnMut(u32)) {
-    match d.op {
-        NOP..=LABELADDR | SPSAVE | FRAMEADDR | FENCE | TRAP => {}
-        SETVAR | POSTSET => f(d.b),
-        CALL => {
-            if d.x & CALL_DIRECT == 0 {
-                f(d.a);
+/// For the operands in the order of their evaluation. The body may change all but `$d`.
+macro_rules! each_child {
+    ($d:expr, $extra:expr, |$child:ident| $body:expr) => {
+        match $d.op {
+            NOP..=LABELADDR | SPSAVE | FRAMEADDR | FENCE | TRAP => {}
+            SETVAR | POSTSET => {
+                let $child = $d.b;
+                $body
             }
-            (0..d.c).for_each(|i| f(unsafe { *extra.add((d.b + 4 + i * 2) as usize) }));
+            CALL => {
+                for i in ($d.x & CALL_DIRECT != 0) as u32..=$d.c {
+                    let $child = if i == 0 {
+                        $d.a
+                    } else {
+                        $extra[$d.b + 2 + i * 2]
+                    };
+                    $body
+                }
+            }
+            SELECT | CMPXCHG => {
+                for $child in [$d.a, $d.b, $d.c] {
+                    $body
+                }
+            }
+            STORE | RMW | ADD..=UMULHI | CMP | crate::ir::COMMA | COPY | ATOMIC | OPAQUE => {
+                for $child in [$d.a, $d.b] {
+                    $body
+                }
+            }
+            _ => {
+                let $child = $d.a;
+                $body
+            }
         }
-        SELECT | CMPXCHG => [d.a, d.b, d.c].into_iter().for_each(f),
-        STORE | RMW | ADD..=UMULHI | CMP | ir::COMMA | COPY | ATOMIC | OPAQUE => {
-            [d.a, d.b].into_iter().for_each(f)
+    };
+}
+pub(crate) use each_child;
+
+impl Ir {
+    /// Operands lie ahead of what is done with them.
+    pub(crate) fn is_deeper_than(&self, limit: u32) -> bool {
+        if self.nodes.n() <= limit {
+            return false;
         }
-        _ => f(d.a),
+        let mut depths = vec![0; self.nodes.len()];
+        self.nodes.all().iter().enumerate().any(|(n, d)| {
+            let mut depth = 1;
+            each_child!(d, self.extra, |c| depth = depth.max(depths[c as usize] + 1));
+            depths[n] = depth;
+            depth > limit
+        })
     }
 }
 impl Template {
-    fn children(&self, d: &Node, f: impl FnMut(u32)) {
-        children(d, self.ir.extra.ptr, f)
-    }
     fn survey(&self, uses: &mut [u8], n: u32, early: bool, reads: bool) {
         let d = self.ir.nodes[n];
         match d.op {
@@ -70,11 +97,11 @@ impl Template {
             SETVAR | POSTSET => uses[d.a as usize] |= WRITTEN,
             _ => {}
         }
-        let mut i = 0;
-        self.children(&d, |c| {
-            let reads = d.op == LOAD || (d.op == COPY && i == 1) || (d.op == OPAQUE && i == 0);
-            self.survey(uses, c, early && !(d.op == SELECT && i != 0), reads);
-            i += 1;
+        let mut is_first = true;
+        each_child!(d, self.ir.extra, |c| {
+            let is_first = core::mem::take(&mut is_first);
+            let reads = d.op == LOAD || d.op == if is_first { OPAQUE } else { COPY };
+            self.survey(uses, c, early && (d.op != SELECT || is_first), reads);
         });
     }
 }
@@ -82,31 +109,35 @@ impl Template {
 impl Tu {
     /// Reads the function if that has not been done yet.
     #[inline(never)]
-    pub(crate) fn template_of(&mut self, body: u32) -> Option<&'static Template> {
-        let b = G().bodies[body];
+    pub(crate) fn template_of(&mut self, body: u32) -> Res<Option<Arc<Template>>> {
+        let b = self.g.bodies[body];
         if b.state & (B_BUSY | B_REFUSED) != 0 {
-            return None;
+            return Ok(None);
         }
         if b.template == 0 {
-            G().bodies[body].state |= B_BUSY;
-            let (me, tu) = (std::ptr::from_mut::<Tu>(self), G().tus[b.tu as usize]);
-            let t = unsafe {
-                let kept = ((*tu).stop, (*tu).batch);
-                ((*tu).stop, (*tu).batch, (*tu).mtop) = ((*me).stop, (*me).batch, (*me).mtop);
-                let t = (*tu).read_template(body);
-                ((*tu).stop, (*tu).batch) = kept;
-                (*me).mtop = (*tu).mtop;
-                t
-            };
-            G().bodies[body].state &= !B_BUSY;
-            if t.f.flags & (FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_FRAME) != 0 {
-                G().bodies[body].state |= B_REFUSED;
-                return None;
+            if self.g.templates_being_read == MOST_TEMPLATES_BEING_READ {
+                return Ok(None);
             }
-            G().templates.push(Box::into_raw(Box::new(t)));
-            G().bodies[body].template = G().templates.len() as u32;
+            self.g.bodies[body].state |= B_BUSY;
+            self.g.templates_being_read += 1;
+            let me = self.turn_into(b.tu);
+            let t = self.read_template(body)?;
+            self.turn_into(me);
+            self.g.templates_being_read -= 1;
+            self.g.bodies[body].state &= !B_BUSY;
+            if t.f.flags
+                & (FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_FRAME | FN_TOO_DEEP)
+                != 0
+            {
+                self.g.bodies[body].state |= B_REFUSED;
+                return Ok(None);
+            }
+            self.g.templates.push(Arc::new(t));
+            self.g.bodies[body].template = self.g.templates.len() as u32;
         }
-        Some(unsafe { &*G().templates[G().bodies[body].template as usize - 1] })
+        Ok(Some(Arc::clone(
+            &self.g.templates[self.g.bodies[body].template as usize - 1],
+        )))
     }
     /// A declaration may disagree with the definition, above all in another translation unit.
     fn shape_of(&self, function: Ty) -> impl Iterator<Item = (u8, bool, i64)> {
@@ -123,70 +154,65 @@ impl Tu {
         self.shape_of(function).eq(t.shape.iter().copied())
     }
     #[inline(never)]
-    fn read_template(&mut self, body: u32) -> Template {
-        let b = G().bodies[body];
-        let outer = std::mem::replace(&mut self.ir, G().spare.pop().unwrap_or_else(Ir::new));
-        let labels = G().link.labels.len;
-        let f = self.read_late(&b, |s| {
-            s.begin_toplevel();
-            s.f.template = true;
-            s.function_body(b.sym, b.ty, body)
-        });
-        G().link.labels.len = labels;
+    fn read_template(&mut self, body: u32) -> Res<Template> {
+        let b = self.g.bodies[body];
+        let outer = std::mem::replace(
+            &mut self.ir,
+            self.g.spare.pop().unwrap_or_else(Ir::with_room),
+        );
+        let labels = self.g.link.labels.n();
+        let state = self.begin_late(&b)?;
+        self.begin_toplevel();
+        self.f.template = true;
+        let f = self.function_body(b.sym, b.ty, body)?;
+        self.end_late(state);
+        self.g.link.labels.truncate(labels);
         let ir = std::mem::replace(&mut self.ir, outer);
         let mut t = Template {
-            ir: Ir {
-                nodes: copy_of(&ir.nodes),
-                stmts: copy_of(&ir.stmts),
-                vars: copy_of(&ir.vars),
-                scopes: copy_of(&ir.scopes),
-                extra: copy_of(&ir.extra),
-                alias: copy_of(&ir.alias),
-                back: copy_of(&ir.back),
-            },
+            ir: ir.clone(),
             f,
             size: ir.nodes.n() + ir.stmts.n(),
             uses: Vec::new(),
             shape: self.shape_of(b.ty).collect(),
         };
-        G().spare.push(ir);
-        let mut uses = vec![0; t.ir.vars.len];
+        self.g.spare.push(ir);
+        let mut uses = vec![0; t.ir.vars.len()];
         let mut early = true;
         for s in t.ir.stmts.all() {
-            if matches!(s.op, S_NOP | S_SCOPE) {
+            if matches!(s.op, S_NOP | S_SCOPE) || f.flags & FN_TOO_DEEP != 0 {
                 continue;
             }
             if s.op != S_LABEL && s.op != S_JMP {
-                t.children(&t.ir.nodes[s.a], |c| {
-                    early &= t.ir.nodes[c].fl & F_SIDE == 0
-                });
+                let d = &t.ir.nodes[s.a];
+                each_child!(d, t.ir.extra, |c| early &= t.ir.nodes[c].fl & F_SIDE == 0);
                 t.survey(&mut uses, s.a, early, false);
             }
             early = false;
         }
         t.uses = uses;
-        t
+        Ok(t)
     }
     #[inline(always)]
-    pub(crate) fn inline_candidate(&mut self, callee: Ex) -> Option<&'static Template> {
+    pub(crate) fn inline_candidate(&mut self, callee: Ex) -> Res<Option<Arc<Template>>> {
         let d = self.nd(callee.n);
         if d.op != GADDR {
-            return None;
+            return Ok(None);
         }
-        let s = &G().link.syms[d.a];
+        let s = &self.g.link.syms[d.a];
         if s.body == 0 {
-            return None;
+            return Ok(None);
         }
         // What has never run may have errors, which are not to end the program.
-        if G().tier.is_optimizing && s.fl & G_DEFINED == 0 && G().bodies[s.body].template == 0 {
-            return None;
+        if self.g.tier.is_optimizing && s.fl & G_DEFINED == 0 && self.g.bodies[s.body].template == 0
+        {
+            return Ok(None);
         }
         self.worth_inlining(s.body)
     }
     #[inline(never)]
-    fn worth_inlining(&mut self, body: u32) -> Option<&'static Template> {
-        let (b, o) = (&G().bodies[body], &G().options.tuning);
-        let fl = unsafe { (&*G().tus[b.tu as usize]).syms[b.sym].fl };
+    fn worth_inlining(&mut self, body: u32) -> Res<Option<Arc<Template>>> {
+        let (b, o) = (self.g.bodies[body], self.g.options.tuning);
+        let fl = self.unit(b.tu).syms[b.sym].fl;
         let limit = if fl & SF_ALWAYS_INLINE != 0 {
             o.inline_always
         } else {
@@ -199,12 +225,13 @@ impl Tu {
             || self.in_static != 0
             || self.ir.nodes.n() > 200_000
         {
-            return None;
+            return Ok(None);
         }
-        self.template_of(body)
-            .filter(|t| t.size <= limit && !(o.threshold != 0 && t.f.flags & FN_LOOPS != 0))
+        Ok(self
+            .template_of(body)?
+            .filter(|t| t.size <= limit && !(o.threshold != 0 && t.f.flags & FN_LOOPS != 0)))
     }
-    pub(crate) extern "C" fn inline_call(&mut self, t: &'static Template, fty: Ty) -> Ex {
+    pub(crate) extern "C" fn inline_call(&mut self, t: &Template, fty: Ty) -> Res<Ex> {
         let ft = *self.t(fty);
         let ret = ft.base & !3;
         let rmt = self.t(ret).mt;
@@ -255,14 +282,14 @@ impl Tu {
             self.subst[map + t.ir.extra[param]] = self.laddr(result, 0);
             param += 4;
         }
-        self.next();
+        self.next()?;
         let (end_of_params, mut i) = (t.f.params + t.f.nparams * 4, 0);
         let mut slots = [u32::MAX; 16];
-        while self.tok.k != RP {
-            let a = self.assignment();
-            let a = self.rv(a);
+        while self.tok.k() != RP {
+            let a = self.assignment()?;
+            let a = self.rv(a)?;
             if i >= ft.n || param >= end_of_params {
-                self.err("too many arguments");
+                return self.err("too many arguments");
             }
             let pty = self.params[ft.first + i].ty;
             let v = t.ir.extra[param];
@@ -270,7 +297,7 @@ impl Tu {
             // The parameters live while the arguments that follow them are evaluated.
             self.ir.vars[new].scope = outer;
             if self.t(pty).mt < AGG {
-                let n = self.conv(a, pty);
+                let n = self.conv(a, pty)?;
                 let d = *self.nd(n);
                 let fixed = uses & WRITTEN == 0 && self.ir.vars[new].fl & V_VOLATILE == 0;
                 if fixed
@@ -290,25 +317,25 @@ impl Tu {
                     self.eval(s);
                 }
             } else {
-                let a = self.cast(a, pty);
+                let a = self.cast(a, pty)?;
                 let to = self.laddr(new, 0);
                 let d = *self.nd(a.n);
                 if a.k == E_MEM && uses & WRITTEN == 0 && d.op == LADDR {
                     (self.ir.vars[new].same, self.ir.vars[new].off) = (d.a, d.b as i32);
                 }
-                let s = self.assign(memx(to, pty & !3), a);
-                self.discard(s);
+                let s = self.assign(memx(to, pty & !3), a)?;
+                self.discard(s)?;
             }
             param += 4;
             i += 1;
-            if !self.eat(lex::COMMA) {
+            if !self.eat(lex::COMMA)? {
                 break;
             }
         }
         if param != end_of_params {
-            self.err("too few arguments");
+            return self.err("too few arguments");
         }
-        self.expect(RP);
+        self.expect(RP)?;
         // What has an effect is put off until it is used only if nothing has come in between.
         for i in (0..i.min(16)).rev() {
             let v = t.ir.extra[end_of_params - (ft.n - i) * 4];
@@ -355,30 +382,31 @@ impl Tu {
             if rmt < AGG { self.var_node(result) } else { 0 }
         };
         self.f.flags |= t.f.flags & FN_LOOPS | FN_INLINED;
+        self.f.folds += 1;
         self.subst.truncate(map);
         if rmt == AGG {
             let e = Ex {
                 fl: X_TEMP,
                 ..memx(self.laddr(result, 0), ret)
             };
-            return if self.is_wide(ret) {
+            return Ok(if self.is_wide(ret) {
                 self.load_wide(e)
             } else {
                 e
-            };
+            });
         }
         if value == 0 && rmt < AGG {
             let vt = vt_of(rmt);
-            return rvx(
+            return Ok(rvx(
                 if vt <= I64 {
                     self.iconst(vt, 0)
                 } else {
                     self.fconst(vt, 0.0)
                 },
                 ret,
-            );
+            ));
         }
-        rvx(value, ret)
+        Ok(rvx(value, ret))
     }
     fn clone_stmts(&mut self, c: &Cloner, scope0: u32, result: u32) {
         let (t, weight, end) = (c.t, self.f.weight, self.label());
@@ -598,8 +626,8 @@ impl Tu {
         }
     }
 }
-struct Cloner {
-    t: &'static Template,
+struct Cloner<'a> {
+    t: &'a Template,
     map: u32,
     var0: u32,
     label0: u32,

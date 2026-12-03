@@ -1,29 +1,24 @@
 //! A C compiler. See README.md.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![allow(improper_ctypes_definitions, non_snake_case, static_mut_refs)]
+#![forbid(unsafe_code)]
 #![allow(
-    clippy::cast_ptr_alignment,
-    clippy::undocumented_unsafe_blocks,
-    reason = "TODO: see \"Debt\" in README.md"
+    improper_ctypes_definitions,
+    reason = "the C ABI returns 16 bytes in registers"
 )]
 
-mod backend;
 mod builtin;
 mod decl;
 mod expr;
-mod image;
+mod float;
+pub mod image;
 mod init;
 mod inline;
 mod ir;
 mod lex;
 mod link;
-mod os;
 mod pp;
 mod program;
-mod runtime;
 mod sroa;
 mod stmt;
-mod threads;
 mod tier;
 mod types;
 mod unit;
@@ -31,12 +26,13 @@ mod util;
 mod wide;
 mod x64;
 
-pub use backend::Backend;
-pub use image::Image;
+pub use ir::{FnIr, Node, Scope, Stmt, Var, hash_of_declarations};
+pub use link::{BYTES_OF_PROGRAM, EXECUTABLE, Link};
 pub use program::{
-    Diagnostic, Export, Host, Mode, Options, Program, Signature, Sink, Statistics, Tuning,
-    ValueType,
+    Compiler, Diagnostic, Export, Host, Interface, Machine, Memory, Mode, Options, Signature, Sink,
+    Statistics, Tuning, ValueType,
 };
+pub use tier::{Backend, Function, Interrupted};
 
-use program::G;
+use program::Res;
 use unit::*;

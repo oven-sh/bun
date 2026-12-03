@@ -2,13 +2,22 @@
 
 `import { f } from "./file.c"`, `bun file.c` and `bun build --compile` use it. It is C17 with the GNU extensions that real code and the system's headers need. So far it runs on, and compiles for, Linux x64.
 
+## Crates
+
+|                     |               |                                                                                                                          |
+| ------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `bun_cc`            | `.`           | The compiler. It forbids `unsafe`, and reaches files, memory and the back end through `Host`, `Memory` and `Backend`.    |
+| `bun_cc_runtime`    | `runtime/`    | What runs code: it maps memory, is called by the code that has been compiled, and has the functions that the code needs. |
+| `bun_cc_standalone` | `standalone/` | `bun-cc`, see [Testing](#testing).                                                                                       |
+
 ## How a file becomes code
 
 ```
 text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of one function ─┬─ x64.rs ── baseline code
-                                                                                   └─ backend.rs ── optimized code
+                                                                                   └─ runtime/backend.rs ── optimized code
 ```
 
+- **Tokens come in batches.** A Highway kernel (`highway_c.cpp`) finds where the tokens of 64 bytes start and end. One table has the identifiers, keywords, punctuators and small numbers.
 - **One pass, no syntax tree.** The parser checks types and writes the IR (`ir.rs`): a list of statements, whose expressions are trees, and variables that know their scope and how often they are used. The IR of a function is dropped once its code is written.
 - **The baseline** (`x64.rs`) gives the most used variables registers, scope by scope, and selects instructions over the trees.
 - **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`.
@@ -18,15 +27,17 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
   - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with inlining, and handed to the back end of JavaScriptCore's ahead-of-time compiler (`aot/c` and `aot/machine` in oven-sh/WebKit). A running loop is taken over at its head, an interpreter at its computed `goto`.
 - **An image** (`image.rs`) is the baseline code of a whole program, with inlining, and the list of pointers to adjust. The bundler makes it, and loading it compiles nothing.
 
-`program.rs` is the interface. One thread at a time is in the compiler, on a stack of the compiler's. An error leaves that stack at once.
+Everything is an index: a token holds a place in the one buffer that has the text of all files, a node the number of another. `Tu` is a translation unit, and `Tu::g` what they share, which the unit holds whose turn it is.
+
+One thread at a time is in the compiler, on a stack that the runtime gives it. What calls itself for nested text looks at how much of the stack is left. What walks the IR does not have to, since `function_body` has looked at the depth.
 
 ## What stays in the baseline
 
-Functions that call `setjmp`, compute with `long double`, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
+Functions that call `setjmp`, compute with `long double`, are very large, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
 
 ## What is missing
 
-- `_Complex`, vector types and intrinsics, inline assembly beyond a few idioms, nested functions, `_Pragma`, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
+- `_Complex`, vector types and intrinsics, inline assembly beyond a few idioms, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
 - ARM64, macOS, Windows, and compiling for another platform than the one that runs the compiler.
 - More than one file, defines and libraries. `Options` has the first two, and only `bun-cc` sets them.
 - Optimized code in images, optimizing in the background, unwind and debug information.
@@ -34,9 +45,8 @@ Functions that call `setjmp`, compute with `long double`, pass a structure of mo
 
 ## Debt
 
-- `G()` hands out `&'static mut` to one object many times over, which Rust's rules of aliasing do not allow.
-- Most `unsafe` blocks have no `SAFETY` comment, and `UVec` checks indices only with debug assertions.
-- The lexer uses SSE intrinsics, not Highway.
+- The back end reads the IR in place and trusts it. A mistake in `bun_cc` cannot damage memory there, but it can in the back end, as it can in the code that comes out.
+- An index that is out of bounds is a panic, which ends the process.
 - A signal handler that is compiled or optimized while it runs has the compiler allocate memory, which the code that was interrupted may be doing too.
 - A program reserves about 3 GB of address space, which fails where overcommit is off, and its code is writable.
 

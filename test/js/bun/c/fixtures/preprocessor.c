@@ -64,6 +64,10 @@ static inline int used(void) { return __COUNTER__; }
 enum { counted = __COUNTER__ };
 static int again(void) { return __COUNTER__ * 10 + __COUNTER__; }
 
+#define TWO (1 + 1)
+#define IS_MANY(x) ((x) > 1)
+#define SUM(a, b) ((a) + (b))
+
 int main(void) {
   int same = 0;
   for (int i = 0; i < 3000; i++) same += again() == 34;
@@ -76,6 +80,13 @@ int main(void) {
   LOG("none"); LOG("%d %s", 1, "two");
   int XCAT(v, __COUNTER__) = 5, XCAT(v, __COUNTER__) = 6;
   printf("%d %d %zu %zu %d %d %d %d %d %d\n", FIRST, SECOND, sizeof(struct tight), sizeof(struct loose), inner, KEPT, v5 + v6, before(), after(), __LINE__);
+  printf("%d\n", SUM(1,
+#if TWO && IS_MANY(TWO)
+    2
+#else
+    3
+#endif
+  ));
 #line 500
   printf("%d %s %ld %zu %zu %zu\n", __LINE__, __func__, __STDC_VERSION__ / 100000, sizeof L"ab", sizeof u"\U0001F600", sizeof u8"é" "x");
   pr\

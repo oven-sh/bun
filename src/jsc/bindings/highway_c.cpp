@@ -1,0 +1,52 @@
+// The kernel of the lexer in src/cc. It is called for 64 bytes at a time, so it has no dispatch to pay for.
+
+#include <hwy/highway.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+HWY_BEFORE_NAMESPACE();
+namespace bun {
+namespace HWY_NAMESPACE {
+
+namespace hn = hwy::HWY_NAMESPACE;
+
+static HWY_INLINE void ClassifyCImpl(const uint8_t* text, uint64_t* solid, uint64_t* goesOn)
+{
+    const hn::FixedTag<uint8_t, 16> d;
+    const hn::RebindToSigned<decltype(d)> di;
+    // 1: digits, 2 and 4: letters, the underscore and DEL, 8, 32 and 128: operators that may be doubled, 16 and 64: other operators.
+    const auto columns = hn::Dup128VecFromValues(d, 5, 23, 7, 7, 7, 23, 15, 7, 7, 7, 22, 10, 2 + 32 + 128, 42, 2 + 8 + 32 + 64, 14);
+    const auto rows = hn::Dup128VecFromValues(d, 0, 0, 24, 33, 2, 68, 2, 4 + 128, 0, 0, 0, 0, 0, 0, 0, 0);
+    const auto is = [&](auto bytes, uint8_t byte) { return hn::Eq(bytes, hn::Set(d, byte)); };
+    const auto lacks = [&](auto classes, uint8_t bits) { return is(hn::And(classes, hn::Set(d, bits)), 0); };
+
+    uint64_t other = 0, space = 0, second = 0;
+    auto before = hn::Zero(d);
+    for (size_t at = 0; at < 64; at += 16) {
+        const auto ahead = hn::LoadU(d, text + at);
+        const auto bytes = hn::LoadU(d, text + at + 1);
+        const auto classes = hn::And(hn::TableLookupBytes(columns, hn::And(bytes, hn::Set(d, 15))), hn::TableLookupBytes(rows, hn::ShiftRight<4>(bytes)));
+        const auto isAscii = hn::RebindMask(d, hn::Not(hn::IsNegative(hn::BitCast(di, bytes))));
+        other |= hn::BitsFromMask(d, hn::AndNot(is(bytes, '$'), hn::And(isAscii, lacks(classes, 7)))) << at;
+        space |= hn::BitsFromMask(d, hn::Le(hn::Sub(bytes, hn::Set(d, 1)), hn::Set(d, 31))) << at;
+        const auto noOperator = hn::VecFromMask(d, lacks(classes, 0xf8));
+        const auto assigns = hn::AndNot(hn::MaskFromVec(hn::CombineShiftRightBytes<15>(d, noOperator, before)), is(bytes, '='));
+        before = noOperator;
+        const auto doubles = hn::AndNot(lacks(classes, 8 + 32 + 128), hn::Eq(bytes, ahead));
+        const auto pairs = hn::Or(hn::And(is(bytes, '>'), is(ahead, '-')), hn::And(is(bytes, '*'), is(ahead, '/')));
+        second |= hn::BitsFromMask(d, hn::Or(hn::Or(assigns, doubles), pairs)) << at;
+    }
+    *solid = ~space;
+    *goesOn = ~(other | other << 1) | second;
+}
+
+} // namespace HWY_NAMESPACE
+} // namespace bun
+HWY_AFTER_NAMESPACE();
+
+// `text` has 65 bytes, the first of which lies ahead of those that are classified.
+extern "C" __attribute__((always_inline)) void highway_classify_c(const uint8_t* text, uint64_t* solid, uint64_t* goesOn)
+{
+    bun::HWY_STATIC_DISPATCH(ClassifyCImpl)(text, solid, goesOn);
+}

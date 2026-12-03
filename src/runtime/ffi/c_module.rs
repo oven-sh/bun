@@ -1,9 +1,11 @@
 //! `import { f } from "./file.c"` and `bun file.c`.
 
+use crate::removed_feature::throw_for_removed_feature;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, host_fn};
+use bun_removable_features::Feature;
 
-pub(crate) use platform::{load, run};
+pub(crate) use platform::run;
 
 unsafe extern "C" {
     /// Defined in `JSCFFIBridge.cpp`.
@@ -14,6 +16,28 @@ fn report(log: &mut bun_ast::Log, error: bun_ast::Msg) -> crate::Error {
     log.errors += 1;
     log.add_msg(error);
     crate::Error::ParseError
+}
+
+pub(crate) fn load(
+    global: &JSGlobalObject,
+    path: &[u8],
+    contents: Option<&[u8]>,
+    is_main: bool,
+    watch: &mut dyn FnMut(&[u8]),
+    log: &mut bun_ast::Log,
+) -> crate::Result<JSValue> {
+    bun_removable_features::call_removable_or!(
+        Ffi,
+        Throw,
+        { Err(throw_for_removed_feature(global, Feature::Ffi).into()) },
+        platform::load,
+        global,
+        path,
+        contents,
+        is_main,
+        watch,
+        log
+    )
 }
 
 pub(crate) fn refuse_call(cx: &mut JsScope<'_>, callee: JsLocal<'_>) -> JsResult<()> {
@@ -31,7 +55,8 @@ mod platform {
     use super::*;
     use bun_bundler::c::compiler::unsupported_platform;
 
-    pub(crate) fn load(
+    #[inline(never)]
+    pub(super) fn load(
         _: &JSGlobalObject,
         _: &[u8],
         _: Option<&[u8]>,
@@ -55,11 +80,15 @@ mod platform {
         Bun__CreateJSCFFIFunction, Bun__FFI__replaceSignalFunction,
         throw_if_code_cannot_be_written, throw_if_compiler_is_disabled, throw_if_disabled,
     };
-    use bun_bundler::c::compiler::{Files, message_of, options, symbol_of_process};
+    use bun_bundler::c::compiler::{
+        Files, compile, compiler_was_removed, message_of, symbol_of_process,
+    };
     use bun_bundler::c::message;
-    use bun_cc::{Backend, Export, Image, Mode, Program, ValueType};
+    use bun_cc::{Diagnostic, Export, Interface, Mode, ValueType, image::is_image};
+    use bun_cc_runtime::{Backend, Image, Program};
     use bun_core::{EncodedSlice, Mutex};
     use core::ffi::{CStr, c_char, c_int, c_void};
+    use std::sync::Once;
 
     unsafe extern "C" {
         fn Bun__C__optimize(input: *const c_void) -> *mut c_void;
@@ -74,71 +103,107 @@ mod platform {
     }
 
     impl Code {
-        fn exports(&self) -> &[Export] {
+        fn interface(&self) -> &Interface {
             match self {
-                Code::Program(program) => program.exports(),
-                Code::Image(image, _) => image.exports(),
-            }
-        }
-
-        fn constructors_and_destructors(&self) -> (&[usize], &[usize]) {
-            match self {
-                Code::Program(program) => (program.constructors(), program.destructors()),
-                Code::Image(image, _) => (image.constructors(), image.destructors()),
+                Code::Program(program) => program.interface(),
+                Code::Image(image, _) => image.interface(),
             }
         }
 
         fn main(&self) -> Option<&Export> {
-            self.exports().iter().find(|export| export.name == b"main")
+            let mut exports = self.interface().exports.iter();
+            exports.find(|export| export.name == b"main")
         }
     }
 
     /// Like a shared library, a file is loaded once for all threads and stays: its code may have left pointers anywhere.
     static LOADED: Mutex<Vec<(Box<[u8]>, &'static Code)>> = Mutex::new(Vec::new());
     static AT_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static AT_QUICK_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
     fn call(function: usize) {
         // SAFETY: the address of a C function without parameters, whose code is never freed.
         unsafe { core::mem::transmute::<usize, extern "C" fn()>(function)() }
     }
 
-    /// Bun leaves by `quick_exit`, which neither runs what `atexit` has registered nor flushes streams.
+    fn call_last_first(functions: &Mutex<Vec<usize>>) {
+        loop {
+            let Some(function) = functions.lock().pop() else {
+                break;
+            };
+            call(function);
+        }
+    }
+
+    extern "C" fn before_exit() {
+        call_last_first(&AT_EXIT);
+        // SAFETY: null stands for all streams.
+        unsafe { libc::fflush(core::ptr::null_mut()) };
+    }
+
+    /// C leaves by `exit`, and Bun by `quick_exit`, which neither runs what `atexit` has registered nor flushes streams.
+    fn run_handlers_at_exit() {
+        static REGISTERED: Once = Once::new();
+        REGISTERED.call_once(|| {
+            bun_core::Global::add_exit_callback(before_exit);
+            // SAFETY: a function without parameters.
+            unsafe { libc::atexit(before_exit) };
+        });
+    }
+
     extern "C" fn at_exit(function: usize) -> c_int {
         AT_EXIT.lock().push(function);
         0
     }
 
-    extern "C" fn before_exit() {
-        loop {
-            let Some(function) = AT_EXIT.lock().pop() else {
-                break;
-            };
-            call(function);
-        }
-        // SAFETY: null stands for all streams.
-        unsafe { libc::fflush(core::ptr::null_mut()) };
+    extern "C" fn at_quick_exit(function: usize) -> c_int {
+        AT_QUICK_EXIT.lock().push(function);
+        0
+    }
+
+    extern "C" fn quick_exit(status: c_int) -> ! {
+        call_last_first(&AT_QUICK_EXIT);
+        // SAFETY: ends the process.
+        unsafe { libc::_exit(status) }
     }
 
     fn symbol(name: &CStr) -> *const c_void {
-        if name == c"atexit" {
-            return at_exit as *const c_void;
+        match name.to_bytes() {
+            b"atexit" => at_exit as *const c_void,
+            b"at_quick_exit" => at_quick_exit as *const c_void,
+            b"quick_exit" => quick_exit as *const c_void,
+            _ => Bun__FFI__replaceSignalFunction(symbol_of_process(name).cast_mut()),
         }
-        Bun__FFI__replaceSignalFunction(symbol_of_process(name).cast_mut())
     }
 
-    type Optimize = unsafe extern "C" fn(*const c_void) -> *mut c_void;
-
     unsafe extern "C" fn initialize_and_optimize(input: *const c_void) -> *mut c_void {
-        static INITIALIZED: std::sync::Once = std::sync::Once::new();
+        static INITIALIZED: Once = Once::new();
         INITIALIZED.call_once(|| bun_jsc::initialize(Default::default()));
         // SAFETY: passed on from the compiler.
         unsafe { Bun__C__optimize(input) }
     }
 
+    #[derive(Copy, Clone)]
+    enum Engine {
+        Runs,
+        StartsWhenNeeded,
+    }
+
+    #[inline(never)]
+    fn compile_to_run(files: Files, path: &[u8], engine: Engine) -> Result<Program, Diagnostic> {
+        let optimize = match engine {
+            Engine::Runs => Bun__C__optimize,
+            Engine::StartsWhenNeeded => initialize_and_optimize,
+        };
+        // SAFETY: these are the two functions of `JSC::AOT::C`.
+        let backend = unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) };
+        compile(files, Mode::RunBySize, backend, path)
+    }
+
     fn find_or_compile(
         path: &[u8],
         contents: Option<&[u8]>,
-        optimize: Optimize,
+        engine: Engine,
         watch: &mut dyn FnMut(&[u8]),
     ) -> Result<&'static Code, Box<bun_ast::Msg>> {
         let read;
@@ -152,20 +217,19 @@ mod platform {
                 &read
             }
         };
-        let is_image = Image::is_image(contents);
+        let is_image = is_image(contents);
         let files = Files {
             at_hand: (!is_image).then(|| (path.into(), contents.into())),
             symbol,
         };
 
         let mut loaded = LOADED.lock();
-        let known = loaded.iter().position(|entry| *entry.0 == *path);
-        if let Some(code) = known
-            .map(|index| loaded[index].1)
-            .filter(|code| match code {
+        let latest = loaded.iter().rfind(|entry| *entry.0 == *path);
+        if let Some(&(_, code)) = latest
+            && match code {
                 Code::Program(program) => !is_image && program.has_been_made_of_files_of(&files),
                 Code::Image(_, bytes) => **bytes == *contents,
-            })
+            }
         {
             return Ok(code);
         }
@@ -173,10 +237,16 @@ mod platform {
         let code = if is_image {
             Image::load(&files, contents).map(|image| Code::Image(image, contents.into()))
         } else {
-            let mut options = options(Mode::RunBySize);
-            // SAFETY: these are the two functions of `JSC::AOT::C`.
-            options.backend = unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) };
-            Program::compile(Box::new(files), options, &[path]).map(Code::Program)
+            bun_removable_features::call_removable_or!(
+                Jit,
+                Throw,
+                { Err(compiler_was_removed()) },
+                compile_to_run,
+                files,
+                path,
+                engine
+            )
+            .map(Code::Program)
         };
         let code: &'static Code = Box::leak(Box::new(code.map_err(|error| {
             watch(&error.path);
@@ -185,15 +255,12 @@ mod platform {
         if let Code::Program(program) = code {
             program.files().iter().skip(1).for_each(|file| watch(file));
         }
-        match known {
-            Some(index) => loaded[index].1 = code,
-            None => loaded.push((path.into(), code)),
-        }
+        loaded.push((path.into(), code));
 
-        bun_core::Global::add_exit_callback(before_exit);
-        let (constructors, destructors) = code.constructors_and_destructors();
-        AT_EXIT.lock().extend_from_slice(destructors);
-        constructors.iter().copied().for_each(call);
+        run_handlers_at_exit();
+        let interface = code.interface();
+        AT_EXIT.lock().extend_from_slice(&interface.destructors);
+        interface.constructors.iter().copied().for_each(call);
         Ok(code)
     }
 
@@ -291,6 +358,8 @@ mod platform {
             .collect();
         let argc = argv.len() as c_int;
         argv.push(core::ptr::null_mut());
+        let argv = argv.leak().as_mut_ptr();
+        bun_core::asan::ignore_object(argv.cast());
         let buffer = vec![0u8; libc::BUFSIZ as usize].leak();
         let _signals: Vec<_> = bun_core::CRASH_HANDLER_SIGNALS
             .into_iter()
@@ -308,7 +377,7 @@ mod platform {
             core::mem::transmute::<
                 usize,
                 extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
-            >(main.address)(argc, argv.leak().as_mut_ptr(), environ)
+            >(main.address)(argc, argv, environ)
         };
         before_exit();
         if main.signature.result == ValueType::Void {
@@ -318,7 +387,8 @@ mod platform {
         }
     }
 
-    pub(crate) fn load(
+    #[inline(never)]
+    pub(super) fn load(
         global: &JSGlobalObject,
         path: &[u8],
         contents: Option<&[u8]>,
@@ -329,7 +399,7 @@ mod platform {
         throw_if_disabled(global)?;
         throw_if_compiler_is_disabled(global)?;
         throw_if_code_cannot_be_written(global)?;
-        let code = find_or_compile(path, contents, Bun__C__optimize, watch)
+        let code = find_or_compile(path, contents, Engine::Runs, watch)
             .map_err(|error| report(log, *error))?;
 
         let is_program = is_main || matches!(code, Code::Image(image, _) if image.is_entry_point());
@@ -347,8 +417,8 @@ mod platform {
                 .set(call_main(main, name, vm.argv));
         }
 
-        let exports = JSValue::create_empty_object(global, code.exports().len());
-        for export in code.exports() {
+        let exports = JSValue::create_empty_object(global, code.interface().exports.len());
+        for export in &code.interface().exports {
             let function = function_for(global, export)?;
             exports.put(global, EncodedSlice::utf8(&export.name), function);
         }
@@ -361,7 +431,7 @@ mod platform {
         arguments: &[Box<[u8]>],
         log: &mut bun_ast::Log,
     ) -> crate::Result<u8> {
-        let code = find_or_compile(path, None, initialize_and_optimize, &mut |_| {})
+        let code = find_or_compile(path, None, Engine::StartsWhenNeeded, &mut |_| {})
             .map_err(|error| report(log, *error))?;
         let Some(main) = code.main() else {
             let error = message([b"\"", path, b"\" has no main()"].concat());

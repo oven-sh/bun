@@ -1,4 +1,4 @@
-use crate::inline::children;
+use crate::inline::each_child;
 use crate::ir::*;
 use crate::types::ABI_X87;
 use crate::*;
@@ -111,10 +111,8 @@ impl Tu {
             }
             _ => {}
         }
-        children(&d, self.ir.extra.ptr, |c| {
-            if c != skip[0] && c != skip[1] {
-                self.survey_cuts(c)
-            }
+        each_child!(d, self.ir.extra, |c| if c != skip[0] && c != skip[1] {
+            self.survey_cuts(c)
         });
     }
     fn plan(&mut self, c: u32) {
@@ -232,7 +230,8 @@ impl Tu {
     fn read(&mut self, c: u32, off: u32, mt: u8) -> u32 {
         let (cut, size) = (self.cuts[c], MT_SIZE[mt as usize] as u32);
         let mut sum = 0;
-        for &p in self.pieces.slice(cut.first, cut.first + cut.count) {
+        for i in cut.first..cut.first + cut.count {
+            let p = self.pieces[i];
             let v = self.ir.vars[p.var];
             if p.off >= off + size || p.off + v.size <= off {
                 continue;
@@ -309,7 +308,8 @@ impl Tu {
     ) -> u32 {
         let cut = self.cuts[c];
         let mut all = 0;
-        for &p in self.pieces.slice(cut.first, cut.first + cut.count) {
+        for i in cut.first..cut.first + cut.count {
+            let p = self.pieces[i];
             let v = self.ir.vars[p.var];
             let (mut at, end) = (p.off.max(off), (p.off + v.size).min(off + size));
             while at < end {
@@ -338,7 +338,7 @@ impl Tu {
     }
     fn rewrite(&mut self, n: u32) {
         let d = *self.nd(n);
-        children(&d, self.ir.extra.ptr, |c| self.rewrite(c));
+        each_child!(d, self.ir.extra, |c| self.rewrite(c));
         let mut new = u32::MAX;
         match d.op {
             LOAD | STORE | RMW => {
@@ -415,7 +415,7 @@ impl Tu {
             self.ir.nodes[n] = self.ir.nodes[new];
         } else {
             let (mut most, mut twice) = (0, false);
-            children(&d, self.ir.extra.ptr, |c| {
+            each_child!(d, self.ir.extra, |c| {
                 let k = self.nd(c).fl >> 4;
                 twice = k == most || (twice && k < most);
                 most = most.max(k);
@@ -439,7 +439,8 @@ impl Tu {
     }
     /// A variable in memory that is only accessed directly becomes a number of scalars.
     pub(crate) fn split(&mut self, f: &mut FnIr, all: bool) {
-        (self.cuts.len, self.pieces.len) = (0, 0);
+        self.cuts.clear();
+        self.pieces.clear();
         for v in 1..f.var1 {
             let d = &mut self.ir.vars[v];
             d.addrs = 0;
@@ -463,11 +464,11 @@ impl Tu {
                 }) + 1;
             }
         }
-        if self.cuts.len == 0 || f.flags & FN_TWICE != 0 {
+        if self.cuts.is_empty() || f.flags & FN_TWICE != 0 {
             return;
         }
         for i in 0..f.nparams {
-            let p = self.ir.extra.slice(f.params + i * 4, f.params + i * 4 + 4);
+            let p = [0, 1, 2, 3].map(|k| self.ir.extra[f.params + i * 4 + k]);
             let c = self.ir.vars[p[0]].addrs;
             if c != 0 && self.ir.vars[p[0]].mt == AGG {
                 if p[1] >= A_STACK {
@@ -477,7 +478,8 @@ impl Tu {
                 }
             }
         }
-        for s in self.ir.stmts.slice(0, f.stmt1) {
+        for i in 0..f.stmt1 {
+            let s = self.ir.stmts[i];
             match s.op {
                 S_NOP | S_LABEL | S_JMP | S_SCOPE => {}
                 S_RET2 => [s.a, s.b].into_iter().for_each(|n| self.survey_cuts(n)),
@@ -504,7 +506,8 @@ impl Tu {
             }
         }
         self.f.scope = f.scope0;
-        for s in self.ir.stmts.slice(0, f.stmt1) {
+        for i in 0..f.stmt1 {
+            let s = self.ir.stmts[i];
             self.f.weight = s.pad as u32;
             match s.op {
                 S_NOP | S_LABEL | S_JMP => {}

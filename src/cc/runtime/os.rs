@@ -1,10 +1,17 @@
 use core::ffi::c_int;
+use core::ops::Range;
+use core::sync::atomic::{AtomicU64, Ordering::Release};
 
 /// Address space that reads as zeros and takes memory only where it is touched.
 pub(crate) struct Region {
-    pub(crate) ptr: *mut u8,
+    ptr: *mut u8,
     len: usize,
 }
+
+// SAFETY: it owns the mapping, and what takes `&self` is a system call or a read.
+unsafe impl Send for Region {}
+// SAFETY: as above.
+unsafe impl Sync for Region {}
 
 impl Region {
     pub(crate) fn new(len: usize) -> Option<Region> {
@@ -20,49 +27,65 @@ impl Region {
         })
     }
 
-    pub(crate) fn into_raw(self) -> *mut u8 {
-        core::mem::ManuallyDrop::new(self).ptr
+    pub(crate) fn as_ptr(&self) -> *mut u8 {
+        self.ptr
     }
 
-    /// # Safety
-    /// `into_raw` has returned `ptr` for a region of this size.
-    pub(crate) unsafe fn from_raw(ptr: *mut u8, len: usize) -> Region {
-        Region { ptr, len }
+    fn part(&self, at: usize, len: usize) -> *mut u8 {
+        assert!(at <= self.len && len <= self.len - at);
+        self.ptr.wrapping_add(at)
     }
 
-    fn protect(&self, at: usize, len: usize, protection: c_int) -> bool {
-        debug_assert!(at + len <= self.len);
-        // SAFETY: the range lies in this region.
-        unsafe { libc::mprotect(self.ptr.add(at).cast(), len, protection) == 0 }
+    fn protect(&self, part: Range<usize>, protection: c_int) -> bool {
+        let start = self.part(part.start, part.len());
+        // SAFETY: the range lies in this region, into which there are no references.
+        unsafe { libc::mprotect(start.cast(), part.len(), protection) == 0 }
     }
 
-    pub(crate) fn allow_execution(&self, at: usize, len: usize) -> bool {
-        self.protect(
-            at,
-            len,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-        )
+    pub(crate) fn allow_execution(&self, part: Range<usize>) -> bool {
+        self.protect(part, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC)
     }
 
-    pub(crate) fn seal_as_code(&self, at: usize, len: usize) -> bool {
-        self.protect(at, len, libc::PROT_READ | libc::PROT_EXEC)
+    pub(crate) fn seal_as_code(&self, part: Range<usize>) -> bool {
+        self.protect(part, libc::PROT_READ | libc::PROT_EXEC)
     }
 
-    pub(crate) fn forbid_access(&self, at: usize, len: usize) -> bool {
-        self.protect(at, len, libc::PROT_NONE)
+    pub(crate) fn forbid_access(&self, part: Range<usize>) -> bool {
+        self.protect(part, libc::PROT_NONE)
     }
 
     /// One call in place of a page fault for each page. Kernels before 5.14 refuse, and then the pages come by fault.
-    pub(crate) fn populate(&self, at: usize, len: usize) {
-        let start = at & !4095;
+    fn populate(&self, at: usize, len: usize) {
+        let (start, len) = (at & !4095, len + (at & 4095));
         // SAFETY: the range lies in this region, and its contents stay.
-        unsafe {
-            libc::madvise(
-                self.ptr.add(start).cast(),
-                at + len - start,
-                libc::MADV_POPULATE_WRITE,
-            )
-        };
+        unsafe { libc::madvise(self.part(start, len).cast(), len, libc::MADV_POPULATE_WRITE) };
+    }
+}
+
+impl bun_cc::Memory for Region {
+    fn base(&self) -> u64 {
+        self.ptr as u64
+    }
+
+    fn read(&self, at: u32, into: &mut [u8]) {
+        let from = self.part(at as usize, into.len());
+        // SAFETY: the range lies in this region, which can be read.
+        unsafe { from.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
+    }
+
+    fn write(&mut self, at: u32, bytes: &[u8]) {
+        if bytes.len() >= 4 * 4096 {
+            self.populate(at as usize, bytes.len());
+        }
+        let to = self.part(at as usize, bytes.len());
+        // SAFETY: the range lies in this region, which can be written for as long as the compiler has it.
+        unsafe { to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    }
+
+    fn store(&mut self, at: u32, word: u64) {
+        assert!(at.is_multiple_of(8));
+        // SAFETY: as above, and the word is aligned.
+        unsafe { AtomicU64::from_ptr(self.part(at as usize, 8).cast()) }.store(word, Release);
     }
 }
 
@@ -83,16 +106,14 @@ pub(crate) fn now_ms() -> f64 {
     time.tv_sec as f64 * 1e3 + time.tv_nsec as f64 / 1e6
 }
 
-/// Holds back the signals whose handler could be C code that has yet to be compiled, has `strtod` ignore `setlocale`, and leaves `errno` as it was.
+/// Holds back the signals whose handler could be C code that has yet to be compiled, and leaves `errno` as it was.
 pub(crate) struct Undisturbed {
     errno: c_int,
-    locale: libc::locale_t,
     mask: core::mem::MaybeUninit<libc::sigset_t>,
 }
 
 impl Undisturbed {
     pub(crate) fn begin() -> Undisturbed {
-        static C_LOCALE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let (mut all, mut mask) = (
             core::mem::MaybeUninit::uninit(),
             core::mem::MaybeUninit::uninit(),
@@ -112,15 +133,7 @@ impl Undisturbed {
                 libc::sigdelset(all.as_mut_ptr(), fault);
             }
             libc::pthread_sigmask(libc::SIG_BLOCK, all.as_ptr(), mask.as_mut_ptr());
-            let c = *C_LOCALE.get_or_init(|| {
-                libc::newlocale(libc::LC_NUMERIC_MASK, c"C".as_ptr(), core::ptr::null_mut())
-                    as usize
-            });
-            Undisturbed {
-                errno,
-                locale: libc::uselocale(c as libc::locale_t),
-                mask,
-            }
+            Undisturbed { errno, mask }
         }
     }
 }
@@ -129,7 +142,6 @@ impl Drop for Undisturbed {
     fn drop(&mut self) {
         // SAFETY: `begin` initialized `mask`.
         unsafe {
-            libc::uselocale(self.locale);
             libc::pthread_sigmask(libc::SIG_SETMASK, self.mask.as_ptr(), core::ptr::null_mut());
             *libc::__errno_location() = self.errno;
         }

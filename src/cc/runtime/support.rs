@@ -1,40 +1,28 @@
 //! What compiled code calls, and the way from compiled code into the compiler and back.
-use crate::program::Global;
 use crate::threads;
 use core::arch::{asm, naked_asm};
 use core::ffi::{CStr, c_void};
 
-/// Calls `f(arg)` on another stack. Leaves in `*back` what `escape` needs.
+/// Calls `f(arg)` on another stack.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn call_on_stack(
-    f: extern "C" fn(*mut c_void),
+    f: unsafe extern "C" fn(*mut c_void),
     arg: *mut c_void,
     top: *mut u8,
-    back: *mut usize,
 ) {
     naked_asm!(
-        "push rbp", "mov rbp, rsp", "push rbx", "push r12", "push r13", "push r14", "push r15",
-        "mov [rcx], rsp", "mov rbx, rsp", "mov rsp, rdx", "mov rax, rdi", "mov rdi, rsi", "call rax", "mov rdi, rbx", "jmp {escape}",
-        escape = sym escape,
-    )
-}
-
-/// Returns from `call_on_stack`. Nothing on the stack that is left gets dropped.
-#[unsafe(naked)]
-pub(crate) unsafe extern "C" fn escape(back: usize) -> ! {
-    naked_asm!(
-        "mov rsp, rdi",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbx",
-        "pop rbp",
+        "push rbp",
+        "mov rbp, rsp",
+        "mov rsp, rdx",
+        "mov rax, rdi",
+        "mov rdi, rsi",
+        "call rax",
+        "leave",
         "ret"
     )
 }
 
-/// The first call of a function. On the stack: the function. In r11: the program.
+/// The first call of a function. On the stack: the function. In r11: the context.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn first_call() {
     naked_asm!(
@@ -49,22 +37,7 @@ pub(crate) unsafe extern "C" fn first_call() {
     )
 }
 
-/// What `counter_ran_out` has on the stack.
-#[repr(C)]
-pub(crate) struct Interrupted {
-    pub(crate) gprs: [u64; 16],
-    pub(crate) resume_at: u64,
-    pub(crate) function: u64,
-    pub(crate) place: u64,
-}
-
-impl Interrupted {
-    pub(crate) fn program(&self) -> *mut Global {
-        self.gprs[11] as *mut Global
-    }
-}
-
-/// On the stack: the return address, the function, the place in it. In r11: the program.
+/// On the stack: the return address, the function, the place in it. In r11: the context.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn counter_ran_out() {
     naked_asm!(
@@ -75,7 +48,7 @@ pub(crate) unsafe extern "C" fn counter_ran_out() {
         "movups [rsp+64], xmm4", "movups [rsp+80], xmm5", "movups [rsp+96], xmm6", "movups [rsp+112], xmm7",
         "movups [rsp+128], xmm8", "movups [rsp+144], xmm9", "movups [rsp+160], xmm10", "movups [rsp+176], xmm11",
         "movups [rsp+192], xmm12", "movups [rsp+208], xmm13", "movups [rsp+224], xmm14",
-        "mov rdi, rbx", "call {hot}", "test rax, rax", "jz 2f",
+        "mov rdi, r11", "mov rsi, rbx", "call {hot}", "test rax, rax", "jz 2f",
         // Optimized code runs the rest of the call, and the epilogue of the baseline returns.
         "mov rdi, rbx", "mov rsi, rsp", "mov rdx, rbp", "call rax", "mov r11, [rbx+128]", "mov rbx, [rbx+24]", "jmp r11",
         "2:",
@@ -85,7 +58,7 @@ pub(crate) unsafe extern "C" fn counter_ran_out() {
         "movups xmm12, [rsp+192]", "movups xmm13, [rsp+208]", "movups xmm14, [rsp+224]",
         "mov rsp, rbx", "pop rax", "pop rcx", "pop rdx", "pop rbx", "add rsp, 8", "pop rbp", "pop rsi", "pop rdi",
         "pop r8", "pop r9", "pop r10", "pop r11", "pop r12", "pop r13", "pop r14", "pop r15", "ret 16",
-        hot = sym crate::tier::hot,
+        hot = sym crate::program::compile_what_is_hot,
     )
 }
 
@@ -243,7 +216,9 @@ fn linked_statically(name: &[u8]) -> *const () {
     core::ptr::null()
 }
 
-pub(crate) fn resolve(host: &dyn crate::Host, name: &[u8]) -> u64 {
+pub(crate) type Lookup<'a> = &'a dyn Fn(&CStr) -> *const c_void;
+
+pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
     let own = match name {
         b"__bun_cc_thread_local" => threads::thread_local as *const (),
         b"__bun_cc_setjmp" => builtin_setjmp as *const (),
@@ -254,7 +229,7 @@ pub(crate) fn resolve(host: &dyn crate::Host, name: &[u8]) -> u64 {
         b"__bun_cc_int128_to_double" => int128_to_double as *const (),
         b"__bun_cc_int128_to_float" => int128_to_float as *const (),
         b"__bun_cc_long_double_to_int128" => long_double_to_int128 as *const (),
-        _ => threads::replacement_of(host, name),
+        _ => threads::replacement_of(symbol, name),
     };
     if !own.is_null() {
         return own as u64;
@@ -273,7 +248,7 @@ pub(crate) fn resolve(host: &dyn crate::Host, name: &[u8]) -> u64 {
     } else {
         &large
     };
-    match CStr::from_bytes_with_nul(terminated).map_or(0, |name| host.symbol(name) as u64) {
+    match CStr::from_bytes_with_nul(terminated).map_or(0, |name| symbol(name) as u64) {
         0 => linked_statically(name) as u64,
         address => address,
     }

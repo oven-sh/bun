@@ -64,6 +64,7 @@ bun_hash.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 bun_cc.workspace = true
+bun_cc_runtime.workspace = true
 
 [dev-dependencies]
 # The native symbols that Bun's C and C++ side provides to `bun_core`.

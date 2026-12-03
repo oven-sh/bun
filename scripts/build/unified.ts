@@ -155,6 +155,8 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/highway_png.cpp",
   // Eighth highway TU (byte sets) — same reason.
   "src/jsc/bindings/highway_byte_set.cpp",
+  // It would follow a TU that leaves HWY_NAMESPACE at another target.
+  "src/jsc/bindings/highway_c.cpp",
   // Ninth highway TU (JPEG transforms and color conversion) — same reason.
   "src/jsc/bindings/highway_jpeg.cpp",
   // The highway TUs of the WebP codec — same reason.

@@ -32,7 +32,7 @@ pub(crate) const INHERITED: u8 = 7;
 
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub(crate) struct Node {
+pub struct Node {
     pub(crate) op: u8,
     pub(crate) ty: u8,
     pub(crate) fl: u8, // the upper half: how many registers it takes
@@ -53,7 +53,7 @@ impl Node {
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub(crate) struct Stmt {
+pub struct Stmt {
     pub(crate) op: u8,
     pub(crate) x: u8, // branch: 1 likely taken, 2 unlikely; label: 1 heads a loop
     pub(crate) pad: u16,
@@ -72,7 +72,7 @@ pub(crate) const V_SHORT: u8 = 128; // does not live across a call
 pub(crate) const NOREG: u8 = 255;
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub(crate) struct Var {
+pub struct Var {
     pub(crate) mt: u8,
     pub(crate) fl: u8,
     pub(crate) reg: u8,
@@ -87,7 +87,7 @@ pub(crate) struct Var {
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub(crate) struct Scope {
+pub struct Scope {
     pub(crate) parent: u32,
     pub(crate) calls: u32,
     pub(crate) own: u32,
@@ -120,10 +120,11 @@ pub(crate) const FN_SAVE_ALL: u32 = 64;
 pub(crate) const FN_INLINED: u32 = 128;
 pub(crate) const FN_NO_TIER: u32 = 256;
 pub(crate) const FN_VLA: u32 = 512;
+pub(crate) const FN_TOO_DEEP: u32 = 1024; // for the stack of what walks its trees
 
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
-pub(crate) struct FnIr {
+pub struct FnIr {
     pub(crate) stmt1: u32,
     pub(crate) var1: u32,
     pub(crate) scope0: u32,
@@ -140,7 +141,7 @@ pub(crate) struct FnIr {
 }
 
 /// As `JSC::AOT::C::hashOfDeclarations()` computes it.
-pub(crate) fn hash_of_declarations(size_of_input: usize) -> u32 {
+pub fn hash_of_declarations(size_of_input: usize) -> u32 {
     let lists = [
         (Mt::NAMES, 0),
         (Op::NAMES, 0),
@@ -185,6 +186,7 @@ pub(crate) fn hash_of_declarations(size_of_input: usize) -> u32 {
         })
 }
 
+#[derive(Default, Clone)]
 pub(crate) struct Ir {
     pub(crate) nodes: UVec<Node>,
     pub(crate) stmts: UVec<Stmt>,
@@ -195,7 +197,7 @@ pub(crate) struct Ir {
     pub(crate) back: UVec<u8>,   // by label: it may be jumped to from behind
 }
 impl Ir {
-    pub(crate) fn new() -> Ir {
+    pub(crate) fn with_room() -> Ir {
         let mut ir = Ir {
             nodes: UVec::new(4096),
             stmts: UVec::new(1024),
@@ -208,20 +210,21 @@ impl Ir {
         ir.reset();
         ir
     }
-    /// What a translation unit holds while it is not being read.
-    pub(crate) fn small() -> Ir {
-        Ir {
-            nodes: UVec::new(0),
-            stmts: UVec::new(0),
-            vars: UVec::new(0),
-            scopes: UVec::new(0),
-            extra: UVec::new(0),
-            alias: UVec::new(0),
-            back: UVec::new(0),
+    /// Each `&&` of a chain adds a link.
+    pub(crate) fn shorten_chains_of_labels(&mut self) {
+        for first in 1..self.alias.n() {
+            let mut last = first;
+            while self.alias[last] != 0 {
+                last = self.alias[last];
+            }
+            let mut l = first;
+            while l != last {
+                l = core::mem::replace(&mut self.alias[l], last);
+            }
         }
     }
     pub(crate) fn reset(&mut self) {
-        self.nodes.len = 0;
+        self.nodes.clear();
         self.nodes.push(Node {
             op: NOP,
             ty: VOID,
@@ -231,8 +234,8 @@ impl Ir {
             b: 0,
             c: 0,
         });
-        self.stmts.len = 0;
-        self.vars.len = 0;
+        self.stmts.clear();
+        self.vars.clear();
         self.vars.push(Var {
             mt: AGG,
             fl: 0,
@@ -246,7 +249,7 @@ impl Ir {
             same: 0,
             addrs: 0,
         });
-        self.scopes.len = 0;
+        self.scopes.clear();
         self.scopes.push(Scope {
             parent: 0,
             calls: 0,
@@ -257,10 +260,10 @@ impl Ir {
             size2: 0,
             base2: 0,
         });
-        self.extra.len = 0;
-        self.alias.len = 0;
+        self.extra.clear();
+        self.alias.clear();
         self.alias.push(0);
-        self.back.len = 0;
+        self.back.clear();
         self.back.push(0);
     }
 }

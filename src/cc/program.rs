@@ -1,57 +1,70 @@
-use crate::backend::{self, Backend};
 use crate::ir::Ir;
-use crate::lex::{self, BOL, EOF, Tok, add_text};
-use crate::link::{self, AREAS, CODE, G_DEFINED, Link, STUBS};
-use crate::os::{Region, Undisturbed, now_ms};
+use crate::lex::{BOL, EOF, Text, tidy};
+use crate::link::{AREAS, CODE, Link, STUBS};
 use crate::pp::{File, OWN_HEADERS};
-use crate::runtime::{self, DefaultRounding};
+use crate::tier::{Backend, Interrupted};
 use crate::types::*;
-use crate::unit::Tu;
+use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
 use crate::util::{UVec, lossy};
 use crate::{inline, stmt, tier, x64};
-use core::ffi::{CStr, c_void};
+use std::sync::Arc;
 
-/// Where the text of a file goes.
-pub trait Sink {
-    /// Room for `bytes` more, or none if the program is too large.
-    fn room(&mut self, bytes: usize) -> Option<&mut [u8]>;
-    /// The first `bytes` of what `room` has returned belong to the file, and the others have not been written.
-    fn advance(&mut self, bytes: usize);
+/// Where the text of a file is appended.
+pub struct Sink<'a>(pub(crate) &'a mut Vec<u8>);
 
-    fn append(&mut self, text: &[u8]) -> bool {
-        let Some(room) = self.room(text.len()) else {
-            return false;
-        };
-        room.copy_from_slice(text);
-        self.advance(text.len());
-        true
+impl<'a> Sink<'a> {
+    /// None if the file is too large. Leaves room for what follows it, for whose sake the text is not to move.
+    pub fn with_room(self, bytes: usize) -> Option<&'a mut Vec<u8>> {
+        if bytes > MOST_BYTES_OF_TEXT {
+            return None;
+        }
+        if self.0.capacity() - self.0.len() < bytes + 4096 {
+            self.0.try_reserve(bytes + bytes / 4 + (1 << 20)).ok()?;
+        }
+        Some(self.0)
+    }
+
+    /// For a file that does not tell its size. `read` returns zero at the end. False if it fails, or does not come to an end.
+    pub fn fill(self, mut read: impl FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        let (mut piece, most) = ([0; 1 << 14], self.0.len() + MOST_BYTES_OF_TEXT);
+        while self.0.len() <= most
+            && let Some(n) = read(&mut piece)
+        {
+            if n == 0 {
+                return true;
+            }
+            self.0.extend_from_slice(&piece[..n]);
+        }
+        false
     }
 }
 
-#[derive(Default)]
-struct Copied {
-    text: Vec<u8>,
-    len: usize,
-}
-
-impl Sink for Copied {
-    fn room(&mut self, bytes: usize) -> Option<&mut [u8]> {
-        self.text.resize(self.len + bytes, 0);
-        Some(&mut self.text[self.len..])
-    }
-    fn advance(&mut self, bytes: usize) {
-        self.len += bytes;
-    }
-}
-
-/// Called from any thread, by one at a time.
-pub trait Host: Send + Sync {
+pub trait Host: Send {
     /// False if there is no such file.
-    fn read_file(&self, path: &[u8], into: &mut dyn Sink) -> bool;
-    /// Null if there is no such symbol.
-    fn symbol(&self, name: &CStr) -> *const c_void;
-    /// An error in a function that is compiled at its first call, where no caller can be told.
-    fn fail(&self, error: &Diagnostic) -> !;
+    fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool;
+    /// The address, or zero.
+    fn symbol(&self, name: &[u8]) -> u64;
+}
+
+/// `BYTES_OF_PROGRAM` bytes in which the program runs. They are zero at first.
+pub trait Memory: Send {
+    fn base(&self) -> u64;
+    fn read(&self, at: u32, into: &mut [u8]);
+    fn write(&mut self, at: u32, bytes: &[u8]);
+    /// All at once, and after all that has been written.
+    fn store(&mut self, at: u32, word: u64);
+}
+
+/// What a program needs that runs where it is compiled.
+pub struct Machine {
+    pub memory: Box<dyn Memory>,
+    pub backend: Option<Box<dyn Backend>>,
+    /// The address of code that calls `Compiler::first_call`.
+    pub first_call: u64,
+    /// The address of code that calls `Compiler::counter_ran_out`.
+    pub counter_ran_out: u64,
+    /// Both find it in r11.
+    pub context: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -64,7 +77,7 @@ pub struct Diagnostic {
     pub line_text: Vec<u8>,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Default)]
 pub enum Mode {
     /// Compiles everything before it returns, and again what becomes hot.
     Run,
@@ -72,13 +85,14 @@ pub enum Mode {
     RunLazily,
     /// `Run` up to `Tuning::most_bytes_compiled_at_once`, `RunLazily` above.
     RunBySize,
-    /// For `Program::into_image`.
+    /// For `Compiler::image`.
     Image,
+    #[default]
     CheckSyntax,
     Preprocess,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Tuning {
     pub most_bytes_compiled_at_once: u32,
     /// The largest function that is inlined, in nodes and statements.
@@ -122,10 +136,10 @@ impl Tuning {
     }
 }
 
+#[derive(Default)]
 pub struct Options {
     pub mode: Mode,
     pub tuning: Tuning,
-    pub backend: Option<Backend>,
     pub include_dirs: Vec<Vec<u8>>,
     /// Searched after the compiler's own headers.
     pub system_include_dirs: Vec<Vec<u8>>,
@@ -141,13 +155,7 @@ impl Options {
         Options {
             mode,
             tuning: Tuning::for_mode(mode),
-            backend: None,
-            include_dirs: Vec::new(),
-            system_include_dirs: Vec::new(),
-            prelude: Vec::new(),
-            gnu89_inline: false,
-            no_builtin: false,
-            no_math_errno: false,
+            ..Options::default()
         }
     }
 }
@@ -189,6 +197,16 @@ pub struct Export {
     pub signature: Signature,
 }
 
+/// What the host may call.
+#[derive(Default)]
+pub struct Interface {
+    pub exports: Vec<Export>,
+    /// `__attribute__((constructor))`, in the order in which they are to run.
+    pub constructors: Vec<usize>,
+    /// `__attribute__((destructor))`, the last to run first.
+    pub destructors: Vec<usize>,
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Statistics {
     pub bytes_read: u64,
@@ -197,301 +215,61 @@ pub struct Statistics {
     pub optimized: u32,
     pub entered_in_loop: u32,
     pub refused_by_backend: u32,
-    pub ms_after_start: f64,
-    pub ms_in_backend: f64,
 }
 
-const BYTES_OF_TEXT: usize = 1 << 30;
-const START_OF_NAMES: u32 = 3 << 28;
-const BYTES_OF_MACROS: usize = 1 << 28;
-const BYTES_OF_SCRATCH: usize = 1 << 28;
-const BYTES_OF_BATCHES: usize = 1 << 22;
-const BYTES_OF_STACK: usize = 64 << 20;
-/// What the deepest parse leaves to the passes that walk its trees.
-const BYTES_OF_STACK_KEPT_FREE: usize = 48 << 20;
-
+/// What all translation units share.
+#[derive(Default)]
 pub(crate) struct Global {
-    pub(crate) host: Box<dyn Host>,
     pub(crate) options: Options,
+    pub(crate) backend: Option<Box<dyn Backend>>,
     pub(crate) lazy: bool,
-    pub(crate) text: Region,
-    pub(crate) text_end: u32,
-    pub(crate) names: u32,
+    pub(crate) stack_limit: usize,
+    pub(crate) text: Text,
     pub(crate) known_names: u32,
     pub(crate) prelude: u32,
     pub(crate) files: Vec<File>,
     pub(crate) file_index: Vec<(u32, u32, Vec<u8>)>,
     pub(crate) include_dirs: Vec<Vec<u8>>,
     pub(crate) first_system_dir: i32,
-    pub(crate) tus: Vec<*mut Tu>,
-    macros: Region,
-    pub(crate) mtop: *mut Tok,
+    /// All but the one that is being read.
+    pub(crate) tus: Vec<Option<Box<Tu>>>,
     pub(crate) link: Link,
-    pub(crate) ir: Ir,
     pub(crate) bodies: UVec<stmt::Body>,
-    pub(crate) templates: Vec<*mut inline::Template>,
+    pub(crate) templates: Vec<Arc<inline::Template>>,
+    pub(crate) templates_being_read: u32,
     pub(crate) spare: Vec<Ir>,
     pub(crate) statics: UVec<[u32; 3]>,
     /// The symbol, the translation unit, the type.
     pub(crate) exported: UVec<[u32; 3]>,
-    pub(crate) generator: Box<x64::Gen>,
+    pub(crate) generator: x64::Generator,
     pub(crate) tier: tier::State,
     pub(crate) statistics: Statistics,
-    error: Option<Diagnostic>,
+    pub(crate) error: Diagnostic,
 }
 
-impl Global {
-    pub(crate) fn has_room_for_text(&self, bytes: usize) -> bool {
-        self.text_end as usize + bytes + 4096 < START_OF_NAMES as usize
-    }
-    pub(crate) fn has_room_for_name(&self, bytes: usize) -> bool {
-        self.names as usize + bytes + 64 < BYTES_OF_TEXT
-    }
-    pub(crate) fn end_of_macros(&self) -> *mut Tok {
-        self.macros.ptr.wrapping_add(BYTES_OF_MACROS).cast()
-    }
-}
+/// The error is in `Global::error`.
+pub(crate) struct Failed;
+pub(crate) type Res<T = ()> = Result<T, Failed>;
 
-impl Drop for Global {
-    fn drop(&mut self) {
-        // SAFETY: both were made by `Box::into_raw`, and nothing is being compiled.
-        unsafe {
-            self.tus.iter().for_each(|&tu| drop(Box::from_raw(tu)));
-            self.templates
-                .iter()
-                .for_each(|&template| drop(Box::from_raw(template)));
+impl From<String> for Diagnostic {
+    fn from(message: String) -> Diagnostic {
+        Diagnostic {
+            message,
+            ..Diagnostic::default()
         }
     }
 }
 
-/// What holds nothing between two entries into the compiler.
-pub(crate) struct Workspace {
-    stack: Region,
-    scratch: Region,
-    batches: Region,
-}
-
-impl Workspace {
-    pub(crate) fn scratch(&self) -> *mut Tok {
-        self.scratch.ptr.cast()
+impl Link {
+    /// `movabs r11, context; jmp [rip]`
+    fn way_into_compiler(&mut self, context: u64, to: u64) -> u32 {
+        let at = self.bump(STUBS, 24, 16);
+        self.write(at, &[0x49, 0xbb]);
+        self.write(at + 2, &context.to_le_bytes());
+        self.write(at + 10, &[0xff, 0x25, 0, 0, 0, 0]);
+        self.write(at + 16, &to.to_le_bytes());
+        at
     }
-    pub(crate) fn end_of_scratch(&self) -> *mut Tok {
-        self.scratch.ptr.wrapping_add(BYTES_OF_SCRATCH).cast()
-    }
-    pub(crate) fn batches(&self) -> *mut u64 {
-        self.batches.ptr.cast()
-    }
-    pub(crate) fn end_of_batches(&self) -> *mut u64 {
-        self.batches.ptr.wrapping_add(BYTES_OF_BATCHES).cast()
-    }
-}
-
-// The statics below belong to the holder of this lock.
-#[allow(
-    clippy::disallowed_types,
-    reason = "bun_threading would bring Bun's C++ into bun-cc"
-)]
-static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static mut HELD_ACROSS_FORK: Option<std::sync::MutexGuard<'static, ()>> = None;
-static mut CURRENT: *mut Global = core::ptr::null_mut();
-static mut WORKSPACE: Option<Workspace> = None;
-static mut WAY_BACK: usize = 0;
-static mut STACK_LIMIT: usize = 0;
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-extern "C" fn before_fork() {
-    let held = lock();
-    // SAFETY: the lock is held.
-    unsafe { HELD_ACROSS_FORK = Some(held) };
-}
-
-extern "C" fn after_fork_in_parent() {
-    // SAFETY: as above.
-    drop(unsafe { HELD_ACROSS_FORK.take() });
-}
-
-extern "C" fn after_fork_in_child() {
-    // SAFETY: as above.
-    unsafe { backend::start_in_this_process() };
-    after_fork_in_parent();
-}
-
-/// The program that is being compiled.
-#[inline(always)]
-pub(crate) fn G() -> &'static mut Global {
-    // SAFETY: only what `enter` calls gets here.
-    unsafe { &mut *CURRENT }
-}
-
-pub(crate) fn workspace() -> &'static Workspace {
-    // SAFETY: `enter` has made it.
-    unsafe { WORKSPACE.as_ref().unwrap_unchecked() }
-}
-
-#[inline(always)]
-pub(crate) fn stack_is_exhausted() -> bool {
-    let sp: usize;
-    // SAFETY: reads a register, and a static under the lock.
-    unsafe {
-        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
-        sp < STACK_LIMIT
-    }
-}
-
-#[cfg(bun_asan)]
-unsafe extern "C" {
-    fn __sanitizer_start_switch_fiber(
-        fake_stack: *mut *mut c_void,
-        bottom: *const c_void,
-        size: usize,
-    );
-    fn __sanitizer_finish_switch_fiber(
-        fake_stack: *mut c_void,
-        old_bottom: *mut *const c_void,
-        old_size: *mut usize,
-    );
-    safe fn __asan_handle_no_return();
-}
-#[cfg(bun_asan)]
-static mut STACK_OF_CALLER: (*const c_void, usize) = (core::ptr::null(), 0);
-
-fn tell_sanitizer_of_return() {
-    #[cfg(bun_asan)]
-    // SAFETY: `trampoline` has noted the stack.
-    unsafe {
-        __sanitizer_start_switch_fiber(core::ptr::null_mut(), STACK_OF_CALLER.0, STACK_OF_CALLER.1);
-    }
-}
-
-/// Ends what `enter` has started. What the frames in between own is lost, so they keep little.
-#[cold]
-pub(crate) fn fail(error: Diagnostic) -> ! {
-    if backend::is_current_thread() {
-        G().host.fail(&error);
-    }
-    G().error = Some(error);
-    #[cfg(bun_asan)]
-    __asan_handle_no_return();
-    tell_sanitizer_of_return();
-    // SAFETY: `call_on_stack` has written it and has not returned.
-    unsafe { runtime::escape(WAY_BACK) }
-}
-
-#[cold]
-pub(crate) fn fail_with(message: String) -> ! {
-    fail(Diagnostic {
-        message,
-        ..Diagnostic::default()
-    })
-}
-
-fn no_address_space() -> Diagnostic {
-    Diagnostic {
-        message: "could not reserve address space for the C compiler".into(),
-        ..Diagnostic::default()
-    }
-}
-
-/// The compiler has a stack of its own, because compiled code may run on a small one.
-pub(crate) fn enter<R>(program: *mut Global, work: impl FnOnce() -> R) -> Result<R, Diagnostic> {
-    extern "C" fn trampoline(work: *mut c_void) {
-        // SAFETY: `enter` passes this type.
-        unsafe {
-            #[cfg(bun_asan)]
-            __sanitizer_finish_switch_fiber(
-                core::ptr::null_mut(),
-                &raw mut STACK_OF_CALLER.0,
-                &raw mut STACK_OF_CALLER.1,
-            );
-            (*work.cast::<&mut dyn FnMut()>())();
-        }
-        tell_sanitizer_of_return();
-    }
-    let _undisturbed = Undisturbed::begin();
-    let _lock = lock();
-    let _rounding = DefaultRounding::begin();
-    let (mut work, mut result) = (Some(work), None);
-    let mut run = || result = work.take().map(|work| work());
-    let mut run: &mut dyn FnMut() = &mut run;
-    // SAFETY: the lock is held, and `program` lives as long as its code runs.
-    unsafe {
-        if WORKSPACE.is_none() {
-            let (Some(stack), Some(scratch), Some(batches)) = (
-                Region::new(BYTES_OF_STACK),
-                Region::new(BYTES_OF_SCRATCH),
-                Region::new(BYTES_OF_BATCHES),
-            ) else {
-                return Err(no_address_space());
-            };
-            if !stack.forbid_access(0, 4096) {
-                return Err(no_address_space());
-            }
-            STACK_LIMIT = stack.ptr as usize + BYTES_OF_STACK_KEPT_FREE;
-            WORKSPACE = Some(Workspace {
-                stack,
-                scratch,
-                batches,
-            });
-            backend::start_in_this_process();
-            libc::pthread_atfork(
-                Some(before_fork),
-                Some(after_fork_in_parent),
-                Some(after_fork_in_child),
-            );
-        }
-        CURRENT = program;
-        lex::SRC = (*program).text.ptr;
-        let bottom = workspace().stack.ptr;
-        #[cfg(bun_asan)]
-        let mut fake_stack = core::ptr::null_mut();
-        #[cfg(bun_asan)]
-        __sanitizer_start_switch_fiber(&raw mut fake_stack, bottom.cast(), BYTES_OF_STACK);
-        runtime::call_on_stack(
-            trampoline,
-            (&raw mut run).cast(),
-            bottom.add(BYTES_OF_STACK),
-            &raw mut WAY_BACK,
-        );
-        #[cfg(bun_asan)]
-        __sanitizer_finish_switch_fiber(fake_stack, core::ptr::null_mut(), core::ptr::null_mut());
-        result.ok_or_else(|| (*program).error.take().unwrap_or_default())
-    }
-}
-
-/// `enter` for compiled code.
-pub(crate) fn enter_late<R>(program: *mut Global, work: impl FnOnce() -> R) -> R {
-    let result = enter(program, || {
-        let start = now_ms();
-        let result = work();
-        G().statistics.ms_after_start += now_ms() - start;
-        result
-    });
-    // SAFETY: `program` lives as long as its code runs.
-    result.unwrap_or_else(|error| unsafe { (*program).host.fail(&error) })
-}
-
-pub(crate) extern "C" fn compile_for_first_call(program: *mut Global, function: u32) -> u64 {
-    enter_late(program, || link::settle(function))
-}
-
-/// `movabs r11, program; jmp [rip]`
-fn way_into_compiler(to: unsafe extern "C" fn()) -> u32 {
-    let g = G();
-    let at = g.link.bump(STUBS, 24, 16);
-    let code = [
-        &[0x49, 0xbb][..],
-        &(core::ptr::from_mut(g) as u64).to_le_bytes(),
-        &[0xff, 0x25, 0, 0, 0, 0],
-        &(to as usize as u64).to_le_bytes(),
-    ]
-    .concat();
-    // SAFETY: `bump` has given this many bytes.
-    unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), g.link.at(at), code.len()) };
-    at
 }
 
 impl Tu {
@@ -536,96 +314,53 @@ impl Tu {
             is_variadic: t.fl & TF_VARIADIC != 0,
         }
     }
-    fn preprocess(&mut self, out: &mut Vec<u8>) {
+    fn preprocess(&mut self, out: &mut Vec<u8>) -> Res {
         loop {
-            let t = self.next_x();
-            if t.k == EOF {
-                return;
+            let t = self.next_x()?;
+            if t.k() == EOF {
+                return Ok(());
             }
-            out.push(if t.fl & BOL != 0 { b'\n' } else { b' ' });
+            out.push(if t.has(BOL) { b'\n' } else { b' ' });
             out.extend_from_slice(self.spell(t));
         }
     }
 }
 
-/// Its code may run for as long as it lives.
-pub struct Program {
-    global: *mut Global,
-    exports: Vec<Export>,
-    constructors: Vec<usize>,
-    destructors: Vec<usize>,
+/// A program, and what it takes to go on compiling it while it runs.
+///
+/// `stack_limit` is the address below which the stack is not to grow while C is parsed. Three times as much has to lie below it as above.
+pub struct Compiler {
+    tu: Box<Tu>,
+    interface: Interface,
     preprocessed: Vec<u8>,
 }
 
-// SAFETY: `global` is only used under `LOCK`.
-unsafe impl Send for Program {}
-// SAFETY: as above.
-unsafe impl Sync for Program {}
-
-impl Drop for Program {
-    fn drop(&mut self) {
-        // SAFETY: made by `Box::into_raw` in `compile`.
-        drop(unsafe { Box::from_raw(self.global) });
-    }
-}
-
-impl Program {
+impl Compiler {
     pub fn compile(
         host: Box<dyn Host>,
         options: Options,
-        files: &[&[u8]],
-    ) -> Result<Program, Diagnostic> {
-        let (Some(text), Some(macros), Some(link)) = (
-            Region::new(BYTES_OF_TEXT),
-            Region::new(BYTES_OF_MACROS),
-            Link::new(),
-        ) else {
-            return Err(no_address_space());
-        };
-        let global = Box::into_raw(Box::new(Global {
-            host,
+        machine: Option<Machine>,
+        paths: &[&[u8]],
+        stack_limit: usize,
+    ) -> Result<Compiler, Diagnostic> {
+        let (mut memory, mut backend, mut ways) = (None, None, None);
+        if let Some(it) = machine {
+            (memory, backend) = (Some(it.memory), it.backend);
+            ways = Some((it.context, it.first_call, it.counter_ran_out));
+        }
+        let mut g = Global {
             options,
-            lazy: false,
-            text,
-            text_end: 4096,
-            names: START_OF_NAMES,
-            known_names: 0,
-            prelude: 0,
-            files: Vec::new(),
-            file_index: Vec::new(),
-            include_dirs: Vec::new(),
-            first_system_dir: 0,
-            tus: Vec::new(),
-            mtop: macros.ptr.cast(),
-            macros,
-            generator: x64::Gen::new(link.base),
-            link,
-            ir: Ir::new(),
+            backend,
+            stack_limit,
+            text: Text::new(),
+            link: Link::new(host, memory),
             bodies: UVec::with_first(256, stmt::Body::NONE),
-            templates: Vec::new(),
-            spare: Vec::new(),
             statics: UVec::with_first(64, [0; 3]),
-            exported: UVec::new(64),
-            tier: tier::State::default(),
-            statistics: Statistics::default(),
-            error: None,
-        }));
-        let mut program = Program {
-            global,
-            exports: Vec::new(),
-            constructors: Vec::new(),
-            destructors: Vec::new(),
-            preprocessed: Vec::new(),
+            ..Global::default()
         };
-        enter(global, || program.read(files))?;
-        Ok(program)
-    }
-
-    fn read(&mut self, files: &[&[u8]]) {
-        let g = G();
         let o = &mut g.options;
         o.tuning.inline_always = o.tuning.inline_always.max(o.tuning.inline);
-        if o.backend.is_none() {
+        if g.backend.is_none() {
             o.tuning.threshold = 0;
         }
         let inline: &[u8] = if o.gnu89_inline {
@@ -633,15 +368,9 @@ impl Program {
         } else {
             b"#define __GNUC_STDC_INLINE__ 1\n"
         };
-        g.prelude = add_text(
-            &[
-                b"\n",
-                &include_bytes!("predefined.h")[..],
-                inline,
-                &o.prelude,
-            ]
-            .concat(),
-        );
+        g.prelude = g
+            .text
+            .add(&[b"\n", include_bytes!("predefined.h"), inline, &o.prelude]);
         g.first_system_dir = o.include_dirs.len() as i32;
         let own = [OWN_HEADERS.to_vec()];
         for dir in o
@@ -655,142 +384,167 @@ impl Program {
         }
         g.generator.place_constants(&mut g.link);
 
-        let files: Vec<u32> = files
-            .iter()
-            .map(|path| {
-                Tu::open_file(path)
-                    .unwrap_or_else(|| fail_with(format!("could not read \"{}\"", lossy(path))))
-            })
-            .collect();
-        g.lazy = o.mode == Mode::RunLazily
-            || (o.mode == Mode::RunBySize
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let file = g.open_file(path);
+            files.push(file.ok_or_else(|| format!("could not read \"{}\"", lossy(path)))?);
+        }
+        let o = &mut g.options;
+        let mode = o.mode;
+        g.lazy = mode == Mode::RunLazily
+            || (mode == Mode::RunBySize
                 && g.statistics.bytes_read > o.tuning.most_bytes_compiled_at_once as u64);
-        if g.lazy || (matches!(o.mode, Mode::Run | Mode::RunBySize) && o.tuning.threshold != 0) {
+        if let Some((context, first_call, counter_ran_out)) = ways
+            && (g.lazy || (matches!(mode, Mode::Run | Mode::RunBySize) && o.tuning.threshold != 0))
+        {
             g.link.indirect = true;
-            g.link.first_call = way_into_compiler(runtime::first_call);
-            g.link.counter_ran_out = way_into_compiler(runtime::counter_ran_out);
+            g.link.first_call = g.link.way_into_compiler(context, first_call);
+            g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out);
         } else {
-            o.tuning.threshold = 0;
+            (g.lazy, o.tuning.threshold) = (false, 0);
         }
 
-        for file in files {
-            let tu = Tu::new(g.files[file as usize].len);
-            tu.enter();
+        let size_of = |g: &Global, file: u32| g.files[file as usize].len;
+        let bytes = files.first().map_or(0, |&file| size_of(&g, file));
+        let mut compiler = Compiler {
+            tu: Tu::new(g, Ir::with_room(), bytes),
+            interface: Interface::default(),
+            preprocessed: Vec::new(),
+        };
+        for (i, file) in files.into_iter().enumerate() {
+            let tu = &mut compiler.tu;
+            if i != 0 {
+                let (g, ir) = (core::mem::take(&mut tu.g), core::mem::take(&mut tu.ir));
+                let bytes = size_of(&g, file);
+                let before = core::mem::replace(tu, Tu::new(g, ir, bytes));
+                tu.g.tus[i - 1] = Some(before);
+            }
             tu.start_main(file);
-            if o.mode == Mode::Preprocess {
-                tu.preprocess(&mut self.preprocessed)
+            let result = if mode == Mode::Preprocess {
+                tu.preprocess(&mut compiler.preprocessed)
             } else {
                 tu.translation_unit()
-            }
-            tu.leave();
+            };
+            tu.report(result)?;
         }
-        if matches!(o.mode, Mode::CheckSyntax | Mode::Preprocess) {
-            return;
+        if !matches!(mode, Mode::CheckSyntax | Mode::Preprocess) {
+            let result = compiler.tu.link_program();
+            compiler.interface = compiler.tu.report(result)?;
         }
+        Ok(compiler)
+    }
 
-        let l = &mut g.link;
-        l.ctors
-            .clone()
-            .into_iter()
-            .chain(l.dtors.clone())
-            .for_each(|f| l.want(f));
-        if !g.lazy {
-            link::compile_what_is_used();
+    /// Returns the address of the function.
+    pub fn first_call(&mut self, function: u32, stack_limit: usize) -> Result<u64, Diagnostic> {
+        self.tu.g.stack_limit = stack_limit;
+        let result = self.tu.settle(function);
+        self.tu.report(result)
+    }
+
+    /// Returns the address of the code that runs the rest of the call, or zero.
+    pub fn counter_ran_out(
+        &mut self,
+        at: &mut Interrupted,
+        stack_limit: usize,
+    ) -> Result<u64, Diagnostic> {
+        self.tu.g.stack_limit = stack_limit;
+        let result = self.tu.heat(at);
+        self.tu.report(result)
+    }
+
+    pub fn take_interface(&mut self) -> Interface {
+        core::mem::take(&mut self.interface)
+    }
+
+    pub fn take_preprocessed(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.preprocessed)
+    }
+
+    /// The paths of all that has been read from the host.
+    pub fn files(&self) -> Vec<Vec<u8>> {
+        let files = self.tu.g.files.iter();
+        files
+            .filter(|file| !file.path.starts_with(OWN_HEADERS))
+            .map(|file| file.path.clone())
+            .collect()
+    }
+
+    /// Whether `host` has the same files, and lacks the same.
+    pub fn has_been_made_of_files_of(&self, host: &dyn Host) -> bool {
+        let (g, mut now) = (&self.tu.g, Vec::new());
+        g.file_index
+            .iter()
+            .filter(|known| !known.2.starts_with(OWN_HEADERS))
+            .all(|(_, file, path)| {
+                now.clear();
+                let exists = host.read_file(path, Sink(&mut now));
+                tidy(&mut now, 0);
+                g.files.get(*file as usize).map(|file| file.text(&g.text))
+                    == exists.then_some(&now[..])
+            })
+    }
+
+    pub fn statistics(&self) -> Statistics {
+        Statistics {
+            bytes_of_code: self.tu.g.link.top[CODE] - AREAS[CODE],
+            ..self.tu.g.statistics
         }
-        l.finish();
-        if o.tuning.optimizes_at_once {
-            tier::optimize_all();
+    }
+
+    /// Of a program that has been compiled with `Mode::Image`.
+    pub fn into_image(self, is_entry_point: bool) -> Vec<u8> {
+        crate::image::write(self.tu.g.link, is_entry_point, &self.interface)
+    }
+}
+
+impl Tu {
+    fn report<T>(&mut self, result: Res<T>) -> Result<T, Diagnostic> {
+        result.map_err(|Failed| core::mem::take(&mut self.g.error))
+    }
+    fn link_program(&mut self) -> Res<Interface> {
+        let l = &mut self.g.link;
+        let [constructors, destructors] = [&l.ctors, &l.dtors].map(|noted| {
+            let mut noted = noted.clone();
+            noted.sort_by_key(|&(priority, _)| priority);
+            let functions = noted.into_iter().map(|(_, f)| f);
+            functions.filter(|&f| l.defines(f)).collect::<Vec<_>>()
+        });
+        constructors
+            .iter()
+            .chain(&destructors)
+            .for_each(|&f| l.want(f));
+        if !self.g.lazy {
+            self.compile_what_is_used()?;
         }
-        self.constructors = l
-            .ctors
-            .clone()
-            .into_iter()
-            .map(|f| l.final_address(f) as usize)
-            .collect();
-        self.destructors = l
-            .dtors
-            .clone()
-            .into_iter()
-            .map(|f| l.final_address(f) as usize)
-            .collect();
-        for &[f, tu, ty] in g.exported.all() {
-            debug_assert!(l.syms[f].fl & G_DEFINED != 0 || l.syms[f].body != 0);
-            // SAFETY: a translation unit lives as long as the program.
-            let signature = unsafe { (*g.tus[tu as usize]).signature_for_export(ty) };
-            self.exports.push(Export {
+        self.finish_linking()?;
+        if self.g.options.tuning.optimizes_at_once {
+            self.optimize_all()?;
+        }
+        let mut addresses = |functions: Vec<u32>| {
+            let functions = functions.into_iter();
+            functions
+                .map(|f| self.g.link.final_address(f) as usize)
+                .collect()
+        };
+        let mut interface = Interface {
+            constructors: addresses(constructors),
+            destructors: addresses(destructors),
+            exports: Vec::with_capacity(self.g.exported.len()),
+        };
+        for i in 0..self.g.exported.n() {
+            let [f, tu, ty] = self.g.exported[i];
+            let signature = self.unit(tu).signature_for_export(ty);
+            let l = &mut self.g.link;
+            if !l.defines(f) {
+                l.fail(format!("\"{}\" is defined, and an alias", lossy(l.name(f))));
+            }
+            interface.exports.push(Export {
                 name: l.name(f).to_vec(),
                 address: l.final_address(f) as usize,
                 signature,
             });
         }
-    }
-
-    pub fn exports(&self) -> &[Export] {
-        &self.exports
-    }
-
-    /// `__attribute__((constructor))`, in the order in which they are to run.
-    pub fn constructors(&self) -> &[usize] {
-        &self.constructors
-    }
-
-    /// `__attribute__((destructor))`, the last to run first.
-    pub fn destructors(&self) -> &[usize] {
-        &self.destructors
-    }
-
-    /// The paths of all that has been read from the host.
-    pub fn files(&self) -> Vec<Vec<u8>> {
-        enter(self.global, || {
-            G().files
-                .iter()
-                .filter(|file| !file.path.starts_with(OWN_HEADERS))
-                .map(|file| file.path.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-    }
-
-    /// Whether `host` has the same files, and lacks the same.
-    pub fn has_been_made_of_files_of(&self, host: &dyn Host) -> bool {
-        enter(self.global, || {
-            G().file_index
-                .iter()
-                .filter(|known| !known.2.starts_with(OWN_HEADERS))
-                .all(|(_, file, path)| {
-                    let mut now = Copied::default();
-                    let exists = host.read_file(path, &mut now);
-                    G().files.get(*file as usize).map(File::text)
-                        == exists.then_some(&now.text[..now.len])
-                })
-        })
-        .unwrap_or(false)
-    }
-
-    pub fn preprocessed(&self) -> &[u8] {
-        &self.preprocessed
-    }
-
-    pub fn statistics(&self) -> Statistics {
-        enter(self.global, || {
-            let g = G();
-            Statistics {
-                bytes_of_code: g.link.top[CODE] - AREAS[CODE],
-                ..g.statistics
-            }
-        })
-        .unwrap_or_default()
-    }
-
-    /// Of a program that has been compiled with `Mode::Image`.
-    pub fn into_image(self, is_entry_point: bool) -> Vec<u8> {
-        // SAFETY: nothing else has the program, for none of its code leads to the compiler.
-        crate::image::write(
-            unsafe { &mut (*self.global).link },
-            is_entry_point,
-            &self.exports,
-            &self.constructors,
-            &self.destructors,
-        )
+        self.finish_linking()?;
+        Ok(interface)
     }
 }

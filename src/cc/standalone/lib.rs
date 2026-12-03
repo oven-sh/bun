@@ -7,13 +7,12 @@
     reason = "links none of Bun's C++"
 )]
 
-mod native;
-
-use bun_cc::{Backend, Diagnostic, Export, Host, Image, Mode, Options, Program, Sink, Tuning};
+use bun_cc::{Diagnostic, Interface, Mode, Options, Sink, Tuning};
+use bun_cc_runtime::{Backend, Image, Program, System};
 use core::ffi::{CStr, c_char, c_int, c_void};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const USAGE: &str = "usage: bun-cc [options] <file.c>... [-o <image>] [-- <argv>...]
        bun-cc --image <image> <argument>...
@@ -21,35 +20,18 @@ const USAGE: &str = "usage: bun-cc [options] <file.c>... [-o <image>] [-- <argv>
   --lazy --syntax --time --exact --no-regs --no-split --no-osr --optimize-all --validate
   --inline=<n> --always=<n> --inline2=<n> --always2=<n> --hot=<n> --call-cost=<n>";
 
-struct System;
+struct Process;
 
-impl Host for System {
-    fn read_file(&self, path: &[u8], into: &mut dyn Sink) -> bool {
-        use std::os::fd::AsRawFd;
-        let Ok(file) = std::fs::File::open(std::ffi::OsStr::from_bytes(path)) else {
-            return false;
+impl System for Process {
+    fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool {
+        let read = || {
+            let mut file = std::fs::File::open(std::ffi::OsStr::from_bytes(path)).ok()?;
+            Some(match file.metadata().ok()?.len() {
+                0 => into.fill(|piece| file.read(piece).ok()),
+                size => file.read_to_end(into.with_room(size as usize)?).is_ok(),
+            })
         };
-        const FEW: usize = (1 << 16) - 1;
-        let mut bytes = FEW;
-        loop {
-            let Some(room) = into.room(bytes) else {
-                return false;
-            };
-            // SAFETY: `room` has `bytes` bytes.
-            let n = unsafe { libc::read(file.as_raw_fd(), room.as_mut_ptr().cast(), bytes) };
-            if n < 0 {
-                return false;
-            }
-            if n == 0 {
-                return true;
-            }
-            into.advance(n as usize);
-            bytes = if n as usize == FEW {
-                file.metadata().map_or(FEW, |it| FEW.max(it.len() as usize))
-            } else {
-                FEW
-            };
-        }
+        read() == Some(true)
     }
 
     fn symbol(&self, name: &CStr) -> *const c_void {
@@ -100,13 +82,13 @@ extern "C" fn run_destructors() {
 }
 
 extern "C" fn report_at_exit() {
-    let Some(s) = PROGRAM.get().map(Program::statistics) else {
+    let Some((s, times)) = PROGRAM.get().map(Program::statistics) else {
         return;
     };
     eprintln!(
         "{{\"lateMs\":{:.2},\"backendMs\":{:.2},\"compiled\":{},\"text\":{},\"optimized\":{},\"osr\":{},\"refused\":{}}}",
-        s.ms_after_start,
-        s.ms_in_backend,
+        times.ms_after_start,
+        times.ms_in_backend,
         s.functions_compiled,
         s.bytes_of_code,
         s.optimized,
@@ -115,16 +97,15 @@ extern "C" fn report_at_exit() {
     );
 }
 
-fn run(
-    exports: &[Export],
-    constructors: &[usize],
-    destructors: &[usize],
-    arguments: &[Vec<u8>],
-) -> ! {
+fn run(interface: &Interface, arguments: &[Vec<u8>]) -> ! {
     unsafe extern "C" {
         static environ: *mut *mut c_char;
     }
-    let Some(main) = exports.iter().find(|export| export.name == b"main") else {
+    let Some(main) = interface
+        .exports
+        .iter()
+        .find(|export| export.name == b"main")
+    else {
         fail(&Diagnostic {
             message: "there is no main()".into(),
             ..Diagnostic::default()
@@ -135,11 +116,11 @@ fn run(
         .map(|it| [it, &b"\0"[..]].concat().leak().as_mut_ptr().cast())
         .collect();
     argv.push(core::ptr::null_mut());
-    DESTRUCTORS.get_or_init(|| destructors.to_vec());
+    DESTRUCTORS.get_or_init(|| interface.destructors.clone());
     // SAFETY: `main` has at most these parameters.
     unsafe {
         libc::atexit(run_destructors);
-        constructors.iter().copied().for_each(call);
+        interface.constructors.iter().copied().for_each(call);
         let main = core::mem::transmute::<
             usize,
             extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
@@ -160,16 +141,11 @@ pub fn main(backend: Option<Backend>) -> ! {
         let bytes =
             std::fs::read(std::ffi::OsStr::from_bytes(path)).expect("the image can be read");
         let image = Image::load(
-            &System,
+            &Process,
             &bytes[bytes.iter().position(|&c| c < b' ').map_or(0, |i| i + 1)..],
         )
         .unwrap_or_else(|error| fail(&error));
-        run(
-            image.exports(),
-            image.constructors(),
-            image.destructors(),
-            &arguments[1..],
-        );
+        run(image.interface(), &arguments[1..]);
     }
 
     let has = |flag: &str| {
@@ -196,7 +172,6 @@ pub fn main(backend: Option<Backend>) -> ! {
         threshold: 0,
         ..options.tuning
     };
-    options.backend = backend;
     options.system_include_dirs = vec![
         b"/usr/include/x86_64-linux-gnu".to_vec(),
         b"/usr/include".to_vec(),
@@ -257,12 +232,12 @@ pub fn main(backend: Option<Backend>) -> ! {
         std::process::exit(2);
     }
 
-    let program =
-        Program::compile(Box::new(System), options, &files).unwrap_or_else(|error| fail(&error));
+    let program = Program::compile(Arc::new(Process), options, backend, &files)
+        .unwrap_or_else(|error| fail(&error));
     std::io::stdout()
-        .write_all(program.preprocessed())
+        .write_all(&program.take_preprocessed())
         .expect("stdout can be written");
-    let s = program.statistics();
+    let (s, _) = program.statistics();
     let report = || {
         if has("--time") {
             let ms = start.elapsed().as_secs_f64() * 1e3;
@@ -295,12 +270,7 @@ pub fn main(backend: Option<Backend>) -> ! {
             // SAFETY: a function without parameters.
             unsafe { libc::atexit(report_at_exit) };
         }
-        run(
-            program.exports(),
-            program.constructors(),
-            program.destructors(),
-            argv,
-        );
+        run(program.interface(), argv);
     }
     std::process::exit(0)
 }

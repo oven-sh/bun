@@ -103,3 +103,26 @@ tsd.expectType(Bun.mmap("./data.bin", { size: 1024 })).is<Uint8Array<ArrayBuffer
 declare const webview: Bun.WebView;
 tsd.expectType(webview.goBack()).is<Promise<void>>();
 tsd.expectType(webview.goForward()).is<Promise<void>>();
+
+{
+  // Every spelling of src/css_jsc/color_js.bind.ts that is an alias, next to the format it names.
+  tsd.expectType(Bun.color("red", "ansi-16")).is<string | null>();
+  tsd.expectType(Bun.color("red", "ansi_16")).is<string | null>();
+  tsd.expectType(Bun.color("red", "ansi-16m")).is<string | null>();
+  tsd.expectType(Bun.color("red", "ansi_16m")).is<string | null>();
+  tsd.expectType(Bun.color("red", "ansi-24bit")).is<string | null>();
+  tsd.expectType(Bun.color("red", "ansi-truecolor")).is<string | null>();
+  tsd.expectType(Bun.color("red", "ansi-256")).is<string | null>();
+  tsd.expectType(Bun.color("red", "ansi_256")).is<string | null>();
+  tsd.expectType(Bun.color("red", "ansi256")).is<string | null>();
+  tsd.expectType(Bun.color("red", "[rgba]")).is<[number, number, number, number] | null>();
+  tsd.expectType(Bun.color("red", "[r,g,b,a]")).is<[number, number, number, number] | null>();
+  tsd.expectType(Bun.color("red", "{rgb}")).is<{ r: number; g: number; b: number } | null>();
+  tsd.expectType(Bun.color("red", "{r,g,b}")).is<{ r: number; g: number; b: number } | null>();
+  // @ts-expect-error - the runtime throws: outputFormat must be one of ...
+  Bun.color("red", "ansi-128");
+  // @ts-expect-error - [rgb] has no alias, only [rgba] has one
+  Bun.color("red", "[r,g,b]");
+  // @ts-expect-error - {rgba} has no alias, only {rgb} has one
+  Bun.color("red", "{r,g,b,a}");
+}

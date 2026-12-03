@@ -137,6 +137,41 @@ describe("Gzip: reset() in an open member", () => {
     await assert.rejects(done, { code: "ERR_ZLIB_INCOMPLETE_FRAME" });
   });
 
+  test("inside a 'data' listener, when a long finish write has one more chunk to give", async () => {
+    // The 5,000 bytes wait for the first write. So they are the last chunk, and one native write takes them with
+    // Z_FINISH. At level 0 that write fills the output buffer of 64 bytes about 80 times.
+    async function run(resetAt: number) {
+      const stream = quiet(zlib.createGzip({ level: 0, chunkSize: 64 }));
+      const done = finished(stream);
+      let chunks = 0;
+      let destroyed: boolean | undefined;
+      stream.on("data", () => {
+        if (++chunks === resetAt) {
+          stream.reset();
+          destroyed = stream.destroyed;
+        }
+      });
+      stream.write("a");
+      stream.end(Buffer.alloc(5000, "a"));
+      const error = await done.then(
+        () => undefined,
+        (error: NodeJS.ErrnoException) => error,
+      );
+      return { chunks, destroyed, code: error?.code };
+    }
+    const whole = await run(0);
+    assert.deepStrictEqual(
+      { ...whole, chunks: whole.chunks > 70 },
+      { chunks: true, destroyed: undefined, code: undefined },
+    );
+    // At the chunk before the last one, the end of the member is not out yet.
+    assert.deepStrictEqual(await run(whole.chunks - 1), {
+      chunks: whole.chunks - 1,
+      destroyed: true,
+      code: "ERR_ZLIB_INCOMPLETE_FRAME",
+    });
+  });
+
   test("after a synchronous _processChunk()", async () => {
     const stream = quiet(zlib.createGzip());
     const handle = stream._handle;

@@ -479,9 +479,10 @@ impl CompressionContext for Context {
         (self.state, self.dictionary) = (None, Vec::new());
     }
 
-    fn reset(&mut self, _: Unseen) -> Result<(), Error> {
+    fn reset(&mut self, dropped: Unseen) -> Result<(), Error> {
         // https://github.com/nodejs/node/blob/v26.12.1/src/node_zlib.cc#L1282-L1294
-        if self.has_emitted_part_of_member {
+        // Output that was made ahead is the rest of a member that the stream has a part of.
+        if self.has_emitted_part_of_member || (dropped.output && self.mode == NodeMode::GZIP) {
             return Err(Error::init(
                 c"Cannot reset a gzip stream with an incomplete member; end the stream or start a new gzip compressor",
                 Z_STREAM_ERROR,

@@ -1533,6 +1533,35 @@ fn stack_index_finds_what_a_search_of_the_stack_finds() {
 }
 
 #[test]
+fn outermost_ranges_contain_what_is_inside_of_an_added_range() {
+    let mut seed = 5;
+    let mut next = |below: u32| {
+        seed = seed * 48_271 % 2_147_483_647;
+        (seed % u64::from(below)) as u32
+    };
+    let mut found = 0;
+    for _ in 0..200 {
+        let mut ranges = crate::check::OutermostRanges::default();
+        let mut added: Vec<(FileId, u32, u32)> = Vec::new();
+        for _ in 0..200 {
+            let start = next(1_000);
+            let range = (FileId(next(2)), start, start + next(60));
+            let contains = |outer: &(FileId, u32, u32)| {
+                outer.0 == range.0 && outer.1 <= range.1 && range.2 <= outer.2
+            };
+            let is_inside = added.iter().any(contains);
+            found += u32::from(is_inside);
+            assert_eq!(ranges.contains(range), is_inside);
+            if next(2) == 0 {
+                ranges.add(range);
+                added.push(range);
+            }
+        }
+    }
+    assert!(found > 3_000);
+}
+
+#[test]
 fn outermost_tainted_frame_is_found() {
     let mut seed = 11;
     let mut next = |below: usize| {

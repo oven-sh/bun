@@ -1248,7 +1248,7 @@ impl<'s> Program<'s> {
             copies_of_types_by_spread: Default::default(),
             scopes_begun: 0,
             work_trap: WORK_TRAP_DISARMED,
-            rejected_expressions: Vec::new(),
+            rejected_expressions: OutermostRanges::default(),
             aot_answers: spare.aot_answers,
             spare_of_probes: spare.spare_of_probes,
             side_effect_free: Default::default(),
@@ -1748,6 +1748,45 @@ impl StackIndex {
     fn has_members_in_place(&self, positions: std::ops::Range<usize>) -> bool {
         let at = (self.with_members_in_place).partition_point(|&at| at < positions.start);
         (self.with_members_in_place.get(at)).is_some_and(|at| *at < positions.end)
+    }
+}
+
+/// Ranges of source text, none of which is inside another one. In ascending order of their starts, and so of their ends.
+#[derive(Default)]
+struct OutermostRanges(Vec<(FileId, u32, u32)>);
+
+impl OutermostRanges {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Returns how many of the ranges `is_before` is true of.
+    fn count_before(&self, is_before: impl Fn((FileId, u32)) -> bool) -> usize {
+        (self.0).partition_point(|&(file, start, _)| is_before((file, start)))
+    }
+
+    /// True if the range of text from `start` to `end` is inside one of the ranges.
+    fn contains(&self, (file, start, end): (FileId, u32, u32)) -> bool {
+        // Of the ranges that don't start behind `start`, the last one ends last.
+        let outer = self.0[..self.count_before(|it| it <= (file, start))].last();
+        outer.is_some_and(|outer| outer.0 == file && end <= outer.2)
+    }
+
+    fn add(&mut self, range: (FileId, u32, u32)) {
+        if self.contains(range) {
+            return;
+        }
+        let (file, start, end) = range;
+        let at = self.count_before(|it| it < (file, start));
+        let mut from_here = self.0[at..].iter();
+        let behind = from_here.position(|it| it.0 != file || end < it.2);
+        let inside = behind.unwrap_or(self.0.len() - at);
+        self.0.drain(at..at + inside);
+        self.0.insert(at, range);
     }
 }
 
@@ -2769,7 +2808,7 @@ pub struct Checker<'p, 's> {
     signatures_resolved_within: FxHashMap<(FileId, ExprId), call::ResolvedCall>,
     /// The file, start and end of the expressions in which a query was rejected for lack of native
     /// stack. See `reject_for_lack_of_stack`.
-    rejected_expressions: Vec<(FileId, u32, u32)>,
+    rejected_expressions: OutermostRanges,
     /// The tuple type that `contextual_element_at` looked at last, and its `fixed_length`.
     fixed_length_asked_last: Option<(TypeId, usize)>,
     fully_marked: FullyMarked,
@@ -3374,7 +3413,11 @@ impl<'p, 's> Checker<'p, 's> {
             self.unwind_to = usize::MAX;
             self.forget_restart();
         }
-        if self.is_stack_low() || self.is_rejected(q) {
+        let is_low = self.is_stack_low();
+        if is_low || self.is_rejected(q) {
+            if !is_low {
+                self.reject_types_in_flight();
+            }
             self.reject_all_in_flight(q);
             self.last_enter = EnterOutcome::Rejected;
             self.bailed_out();
@@ -3401,6 +3444,22 @@ impl<'p, 's> Checker<'p, 's> {
         self.forget_restart();
     }
 
+    /// Every type and every call in flight depends on a query that's rejected from any stack height until the end of
+    /// `check_file`. In a ring of n functions each one would otherwise go around to the same rejected query again.
+    #[cold]
+    fn reject_types_in_flight(&mut self) {
+        for at in 0..self.stack.len() {
+            let q = self.stack[at];
+            let is_about_one_declaration =
+                matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_));
+            if matches!(q, Query::Call(..))
+                || is_about_one_declaration && !self.has_context_in_progress(q)
+            {
+                self.deeper_than_stack.insert(q);
+            }
+        }
+    }
+
     /// Call when the queries that `starts_over_from_lower` unwound last don't start over.
     fn forget_restart(&mut self) {
         if let Some((_, unwound)) = self.restart_with.take() {
@@ -3425,10 +3484,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn is_in_rejected_expression(&self, (file, start, end): (FileId, u32, u32)) -> bool {
-        let contains =
-            |outer: &(FileId, u32, u32)| outer.0 == file && outer.1 <= start && end <= outer.2;
-        self.rejected_expressions.iter().any(contains)
+    fn is_in_rejected_expression(&self, span: (FileId, u32, u32)) -> bool {
+        self.rejected_expressions.contains(span)
     }
 
     /// True if `q` is about part of one of the `rejected_expressions`, or is `deeper_than_stack`.
@@ -3449,7 +3506,7 @@ impl<'p, 's> Checker<'p, 's> {
                 Query::TypeNode(..) => self.enclosing_statement_span(span),
                 _ => span,
             };
-            self.rejected_expressions.push(span);
+            self.rejected_expressions.add(span);
         }
     }
 

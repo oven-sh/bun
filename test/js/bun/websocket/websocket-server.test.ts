@@ -2122,6 +2122,8 @@ it("server.publish() keeps the topic alive while converting the message", async 
 // publish() fans out to N subscribers and must report backpressure/drops the
 // same way ws.send() does for a single socket.
 describe.concurrent("publish() return value reflects subscriber backpressure", () => {
+  const backpressureLimit = 64 * 1024;
+
   // One paused raw-TCP subscriber; the server-side handle is captured so the
   // test can compare publish() to send() on the same socket.
   async function withSlowSubscriber(
@@ -2132,7 +2134,7 @@ describe.concurrent("publish() return value reflects subscriber backpressure", (
     await using server = serve<string>({
       port: 0,
       websocket: {
-        backpressureLimit: 64 * 1024,
+        backpressureLimit,
         idleTimeout: 0,
         open(ws) {
           sockets[ws.data] = ws;
@@ -2202,18 +2204,15 @@ describe.concurrent("publish() return value reflects subscriber backpressure", (
     }
   }
 
-  function histogram(results: number[]) {
-    let positive = 0;
-    let dropped = 0;
-    let backpressure = 0;
-    let other = 0;
-    for (const r of results) {
-      if (r > 0) positive++;
-      else if (r === 0) dropped++;
-      else if (r === -1) backpressure++;
-      else other++;
-    }
-    return { positive, dropped, backpressure, other };
+  function expectDropsOverTheLimit(slow: ServerWebSocket<string>, publish: () => number) {
+    // The kernel takes megabytes first, and how many differs from run to run.
+    const results: number[] = [];
+    while (slow.getBufferedAmount() <= backpressureLimit && results.length < 20_000) results.push(publish());
+    expect({
+      undocumented: results.filter(result => !(result >= -1)),
+      publish: Array.from({ length: 100 }, publish).filter(result => result !== 0),
+      send: slow.send("probe"),
+    }).toEqual({ undocumented: [], publish: [], send: 0 });
   }
 
   it("returns 0 when the topic has no subscribers", async () => {
@@ -2243,37 +2242,14 @@ describe.concurrent("publish() return value reflects subscriber backpressure", (
     it(`server.publish() ${label} reports dropped / backpressure`, async () => {
       await withSlowSubscriber(({ server, slow }) => {
         const payload = Buffer.alloc(size, "x").toString();
-        // Enough iterations to blow well past backpressureLimit regardless of
-        // how much the kernel accepts before blocking.
-        const N = 1000;
-        const results: number[] = [];
-        for (let i = 0; i < N; i++) results.push(server.publish("t", payload));
-        const h = histogram(results);
-        // ws.send() on the same over-limit socket agrees the data is dropped;
-        // publish() must have reported the same for the majority of calls.
-        expect({ sendProbe: slow.send("probe"), histogram: h }).toEqual({
-          sendProbe: 0,
-          histogram: { ...h, other: 0 },
-        });
-        expect(h.dropped).toBeGreaterThan(0);
-        // Every call returned one of the documented values.
-        expect(h.positive + h.backpressure + h.dropped).toBe(N);
+        expectDropsOverTheLimit(slow, () => server.publish("t", payload));
       });
     });
 
     it(`ws.publish() ${label} reports dropped / backpressure`, async () => {
       await withSlowSubscriber(({ slow, sender }) => {
         const payload = Buffer.alloc(size, "x").toString();
-        const N = 1000;
-        const results: number[] = [];
-        for (let i = 0; i < N; i++) results.push(sender.publish("t", payload));
-        const h = histogram(results);
-        expect({ sendProbe: slow.send("probe"), histogram: h }).toEqual({
-          sendProbe: 0,
-          histogram: { ...h, other: 0 },
-        });
-        expect(h.dropped).toBeGreaterThan(0);
-        expect(h.positive + h.backpressure + h.dropped).toBe(N);
+        expectDropsOverTheLimit(slow, () => sender.publish("t", payload));
       });
     });
   }

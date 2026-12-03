@@ -802,6 +802,7 @@ impl PackageManagerCommand {
                 migration::detect_and_load_other_lockfile(
                     &mut *lockfile,
                     Fd::cwd(),
+                    bun_core::top_level_dir(),
                     &mut *pm_raw,
                     &mut *log,
                 )

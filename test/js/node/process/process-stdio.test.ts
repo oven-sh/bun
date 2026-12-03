@@ -714,15 +714,18 @@ test.concurrent.skipIf(!isWindows).each([0, 1])(
 );
 
 describe.concurrent.skipIf(!isWindows)("TCP socket as stdio", () => {
-  async function run(stdioIndex: number, script: string, overlapped = 0) {
+  async function run(stdioIndex: number, script: string, overlapped = 0, peer: "ends" | "replies" = "ends") {
     const { promise: received, resolve } = Promise.withResolvers<number>();
     let byteCount = 0;
     using server = Bun.listen({
       hostname: "127.0.0.1",
       port: 0,
       socket: {
-        open: socket => void (stdioIndex === 0 && socket.end("from the peer")),
-        data: (_, data) => void (byteCount += data.length),
+        open: socket => void (stdioIndex === 0 && peer === "ends" && socket.end("from the peer")),
+        data(socket, data) {
+          byteCount += data.length;
+          if (peer === "replies") socket.end("reply");
+        },
         close: () => resolve(byteCount),
       },
     });
@@ -755,12 +758,37 @@ describe.concurrent.skipIf(!isWindows)("TCP socket as stdio", () => {
     return { stdout, exitCode, received: await received };
   }
 
-  test.each([0, 1])("is read by Bun.stdin.text() (WSA_FLAG_OVERLAPPED: %d)", async overlapped => {
-    expect(await run(0, `console.log(await Bun.stdin.text());`, overlapped)).toEqual({
-      stdout: "from the peer\n",
-      exitCode: 0,
-      received: 0,
+  describe.each([0, 1])("WSA_FLAG_OVERLAPPED: %d", overlapped => {
+    test.each([
+      ["Bun.stdin.text()", `console.log(await Bun.stdin.text());`],
+      ["Bun.stdin.stream()", `console.log(Buffer.concat(await Array.fromAsync(Bun.stdin.stream())).toString());`],
+      [
+        "process.stdin",
+        `let text = ""; process.stdin.on("data", c => (text += c)).on("end", () => console.log(text));`,
+      ],
+    ])("is read by %s", async (_, script) => {
+      expect(await run(0, script, overlapped)).toEqual({ stdout: "from the peer\n", exitCode: 0, received: 0 });
     });
+
+    test("process.stdin.unref() lets the process exit", async () => {
+      const script = `process.stdin.resume(); setImmediate(() => process.stdin.unref());`;
+      expect(await run(0, script, overlapped, "replies")).toEqual({ stdout: "", exitCode: 0, received: 0 });
+    });
+  });
+
+  test("process.stdin.pause() leaves the data to the next reader", async () => {
+    const script = `
+      const fs = require("fs");
+      process.stdin.resume();
+      setImmediate(() => {
+        process.stdin.pause();
+        setImmediate(() => {
+          fs.writeSync(0, "x");
+          console.log(fs.readFileSync(0, "utf8"));
+        });
+      });
+    `;
+    expect(await run(0, script, 0, "replies")).toEqual({ stdout: "reply\n", exitCode: 0, received: 1 });
   });
 
   test("delivers process.stdout writes to the peer", async () => {
@@ -769,6 +797,71 @@ describe.concurrent.skipIf(!isWindows)("TCP socket as stdio", () => {
       exitCode: 0,
       received: 300000,
     });
+  });
+});
+
+describe.concurrent.skipIf(!isWindows).each([0, 1])("unreadable stdin (overlapped: %d)", overlapped => {
+  test.each([
+    ["a write-only pipe", "ENOTCONN", `openPipe(GENERIC_WRITE).client`],
+    ["a disconnected pipe", "EPIPE", `disconnect(openPipe(GENERIC_READ | GENERIC_WRITE))`],
+    ["a disconnected pipe that was written to", "EPIPE", `disconnect(write(openPipe(GENERIC_READ | GENERIC_WRITE)))`],
+    ["an unconnected socket", "ENOTCONN", `openSocket()`],
+    ["a bound socket", "ENOTCONN", `bind(openSocket())`],
+  ])("%s emits %s", async (_, code, handle) => {
+    const script = `
+      const { dlopen } = require("bun:ffi");
+      const k32 = dlopen("kernel32.dll", {
+        CreateNamedPipeW: { args: ["ptr", "u32", "u32", "u32", "u32", "u32", "u32", "ptr"], returns: "i64" },
+        CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
+        CreateEventW: { args: ["ptr", "i32", "i32", "ptr"], returns: "i64" },
+        WriteFile: { args: ["i64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+        DisconnectNamedPipe: { args: ["i64"], returns: "i32" },
+      }).symbols;
+      const ws2 = dlopen("ws2_32.dll", {
+        WSAStartup: { args: ["u16", "ptr"], returns: "i32" },
+        WSASocketW: { args: ["i32", "i32", "i32", "ptr", "u32", "u32"], returns: "i64" },
+        bind: { args: ["i64", "ptr", "i32"], returns: "i32" },
+      }).symbols;
+      const PIPE_ACCESS_DUPLEX = 3;
+      const GENERIC_READ = 0x80000000;
+      const GENERIC_WRITE = 0x40000000;
+      const OPEN_EXISTING = 3;
+      const AF_INET = 2;
+      const SOCK_STREAM = 1;
+      const IPPROTO_TCP = 6;
+      function openPipe(access) {
+        const name = Buffer.from("\\\\\\\\.\\\\pipe\\\\bun-test-" + crypto.randomUUID() + "\\0", "utf16le");
+        const server = k32.CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, 0, 1, 4096, 4096, 0, null);
+        return { server, client: k32.CreateFileW(name, access >>> 0, 0, null, OPEN_EXISTING, ${overlapped} << 30 /* FILE_FLAG_OVERLAPPED */, null) };
+      }
+      // A request with its own event leaves an overlapped handle unsignaled.
+      function write(pipe) {
+        const request = Buffer.alloc(32);
+        request.writeBigInt64LE(k32.CreateEventW(null, 1, 0, null), 24);
+        if (!k32.WriteFile(pipe.client, Buffer.from("x"), 1, null, request)) throw new Error("WriteFile");
+        return pipe;
+      }
+      function disconnect(pipe) {
+        k32.DisconnectNamedPipe(pipe.server);
+        return pipe.client;
+      }
+      function openSocket() {
+        ws2.WSAStartup(0x202, Buffer.alloc(512));
+        return ws2.WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, ${overlapped});
+      }
+      function bind(socket) {
+        ws2.bind(socket, Buffer.from([AF_INET, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]), 16);
+        return socket;
+      }
+      const { fd } = fs.createReadStream(null, { windowsHandle: ${handle}, autoClose: false });
+      process.exitCode = await Bun.spawn(
+        [process.execPath, "-e", "process.stdin.on('error', err => console.log(err.code)).on('data', () => {})"],
+        { stdio: [fd, "inherit", "inherit"] },
+      ).exited;
+    `;
+    await using proc = spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: code + "\n", stderr: "", exitCode: 0 });
   });
 });
 

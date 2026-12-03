@@ -2445,7 +2445,11 @@ const ballast: unknown[] = new Array(200_000).fill(null);
 for (let i = 0; i < ballast.length; i++) ballast[i] = { at: i };
 ballast.fill(null);
 Bun.gc(true);
-for (const kib of [262144, 16384, 1024, 64]) for (;;) { try { hold.push(new ArrayBuffer(kib * 1024)); } catch { break; } }
+for (const kib of [262144, 16384, 1024, 64]) {
+  // A collection falls due at 3072 MB, about what fits under 4 GB beside the executable. Among the keys it finds no memory for its mark stack. This one puts it off.
+  if (kib === 1024) Bun.gc(true);
+  for (;;) { try { hold.push(new ArrayBuffer(kib * 1024)); } catch { break; } }
+}
 console.log("address space used up");
 try {
   // However much room the buffers have left, this uses it up.

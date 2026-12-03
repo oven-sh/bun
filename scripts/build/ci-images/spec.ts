@@ -429,13 +429,12 @@ export const pins = {
     sha256: "dd65d65d805ce646148d7ba18a9fcd1a1e8402f9e3822981252a6544136aad22",
   },
   windowsSystem: {
-    // Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant, Superfetch, the Edge updater's two.
-    disabledServices: [
-      ...["WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"],
-      ...["edgeupdate", "edgeupdatem"],
-    ],
-    /** The Edge updater's, which run it whatever its services are set to. */
-    disabledTasks: "MicrosoftEdgeUpdateTask*",
+    disabledServices: ["WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"],
+    /**
+     * Disabled on Windows 11, where the Edge that it installs turns Windows Update back on. Its scheduled tasks run it
+     * whatever its two services are set to. Windows Server 2019 runs it too, and its image is left as it is.
+     */
+    edgeUpdater: { services: ["edgeupdate", "edgeupdatem"], tasks: "MicrosoftEdgeUpdateTask*" },
   },
 } as const;
 
@@ -1788,6 +1787,7 @@ function noSshServer(image: LinuxImage): Tool {
 // ---- Windows only
 
 function windowsSystem(image: WindowsImage): Tool {
+  const windows11 = image.release === "11";
   return {
     name: "windows-system",
     identity: configuration,
@@ -1809,20 +1809,27 @@ function windowsSystem(image: WindowsImage): Tool {
         { onlyIfKeyExists: true },
       ),
       comment(
-        "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant, Superfetch and the Edge\n" +
-          "updater: disabled, not stopped. The image is restarted before anything runs on it. A Windows edition that\n" +
-          "lacks one has nothing to disable." +
-          (image.release === "11"
-            ? "\nWindows 11 sets two of them back. Sysprep sets Superfetch to automatic start, and the bake's last step\n" +
+        windows11
+          ? "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant, Superfetch and the Edge\n" +
+              "updater: disabled, not stopped. The image is restarted before anything runs on it. A Windows edition that\n" +
+              "lacks one has nothing to disable.\n" +
+              "Windows 11 sets two of them back. Sysprep sets Superfetch to automatic start, and the bake's last step\n" +
               "disables it again. A machine's first boot sets WAP push to demand start."
-            : ""),
+          : "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant and Superfetch,\n" +
+              "off from the image's first boot. A Windows edition that lacks one has nothing to disable.",
       ),
-      ...pins.windowsSystem.disabledServices.map(name => serviceStartup(name, "Disabled", { onlyIfExists: true })),
-      comment("The updater's scheduled tasks run it whatever its services are set to."),
-      ifSucceeds(
-        cmdlet("Get-Service", { ErrorAction: "SilentlyContinue" }, "edgeupdate"),
-        scheduledTasksDisabled(pins.windowsSystem.disabledTasks),
+      ...[...pins.windowsSystem.disabledServices, ...(windows11 ? pins.windowsSystem.edgeUpdater.services : [])].map(
+        name => serviceStartup(name, "Disabled", { onlyIfExists: true }),
       ),
+      ...(windows11
+        ? [
+            comment("The updater's scheduled tasks run it whatever its services are set to."),
+            ifSucceeds(
+              cmdlet("Get-Service", { ErrorAction: "SilentlyContinue" }, "edgeupdate"),
+              scheduledTasksDisabled(pins.windowsSystem.edgeUpdater.tasks),
+            ),
+          ]
+        : []),
       comment(`The "High performance" power plan, and nothing ever sleeps.`),
       run("powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"),
       ...["monitor", "standby", "hibernate"].flatMap(what =>
@@ -2076,7 +2083,10 @@ function intelSde(): Tool {
   };
 }
 
-/** Windows Server can remove Defender altogether; it takes effect at the restart that ends the bake. Windows 11 cannot, and keeps it disabled. */
+/**
+ * Windows Server can remove Defender altogether; it takes effect at the restart that ends the bake. Windows 11 cannot,
+ * and its real-time protection stays on: tamper protection refuses the write of the `windows-system` tool.
+ */
 function uninstallDefender(): Tool {
   return {
     name: "uninstall-defender",
@@ -3185,7 +3195,8 @@ export const packerVariables = [
 
 /**
  * Sysprep generalizes the disk so every VM created from it gets its own identity. It must be the last thing that runs,
- * but for what it undoes: on Windows 11 it sets SysMain back to automatic start.
+ * but for what it undoes: on Windows 11 it sets SysMain back to automatic start. `&` does not wait for Sysprep.exe.
+ * The loop after it does, so what Sysprep undoes is written after that loop.
  */
 const sysprep = (image: WindowsImage): string =>
   String.raw`

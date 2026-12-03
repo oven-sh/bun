@@ -868,7 +868,7 @@ const machineSample = {
    * file that never ends. The job passes whatever the runner's exit code is.
    */
   watch: (runner: string) =>
-    `pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 20 -Arms (Get-Command node).Source (Get-Command bun).Source" ${runner ? "" : ""}`.trim(),
+    `pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 900 -Arms (Get-Command node).Source (Get-Command bun).Source" ${runner ? "" : ""}`.trim(),
 };
 
 function getTestBunStep(platform: Platform, options: PipelineOptions, testOptions: TestOptions = {}): CommandStep {
@@ -1837,7 +1837,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     .filter(({ tests }) => !tests || !options.testFiles?.length)
     .concat(darwinTestsEnabled ? [] : prDarwinTestPlatforms)
     .concat(darwinTestsEnabled ? [] : betaDarwinTestPlatforms)
-    .filter(({ os }) => os === "windows");
+    .filter(({ os, arch }) => os === "windows" && arch === "aarch64");
   {
     const { skipTests } = options;
     const testFiles = machineSample.tests;

@@ -1815,6 +1815,7 @@ test("an import() call that has settled does not keep its store alive", async ()
   using dir = tempDir("als-import-gc", {
     "main.mjs": `
       import { AsyncLocalStorage } from "node:async_hooks";
+      import { printHoldersOf } from "./holders.mjs";
       const als = new AsyncLocalStorage();
       const stores = new Map();
       class Store {}
@@ -1828,24 +1829,56 @@ test("an import() call that has settled does not keep its store alive", async ()
       Bun.gc(true);
       const alive = [...stores.keys()].filter(file => stores.get(file).deref());
       console.log(JSON.stringify(alive));
-      if (alive.length) (await import("./holders.mjs")).printHoldersOf("Store");
+      if (alive.length) printHoldersOf("Store");
     `,
     "holders.mjs": `
       import { generateHeapSnapshotForDebugging } from "bun:jsc";
+      import { existsSync, openSync, readFileSync, readSync } from "node:fs";
       export function printHoldersOf(className) {
         const { nodes, nodeClassNames, edges, roots, labels } = generateHeapSnapshotForDebugging();
-        const names = new Map(), holders = new Map(), reasons = new Map();
-        for (let i = 0; i < nodes.length; i += 7) names.set(nodes[i], nodeClassNames[nodes[i + 2]]);
+        const names = new Map(), addresses = new Map(), holders = new Map(), reasons = new Map();
+        for (let i = 0; i < nodes.length; i += 7) names.set(nodes[i], nodeClassNames[nodes[i + 2]]), addresses.set(nodes[i], nodes[i + 5]);
         for (let i = 0; i < edges.length; i += 4) holders.set(edges[i + 1], [...(holders.get(edges[i + 1]) ?? []), edges[i]]);
         for (let i = 0; i < roots.length; i += 3) reasons.set(roots[i], labels[roots[i + 1]]);
         const ways = [...names].filter(([, name]) => name === className).map(([id]) => [id]);
         const seen = new Set(ways.flat());
         for (const way of ways) {
-          const above = (holders.get(way.at(-1)) ?? []).filter(id => !seen.has(id) && seen.add(id));
-          if (reasons.has(way.at(-1)) || !holders.has(way.at(-1)))
-            console.log(way.map(id => names.get(id)).join(" <- "), "|", reasons.get(way.at(-1)) ?? "no holder, no root");
-          else if (way.length < 12) ways.push(...above.map(id => [...way, id]));
+          const above = (holders.get(way.at(-1)) ?? []).filter(id => names.get(id) !== "WeakRef" && !seen.has(id) && seen.add(id));
+          if (reasons.has(way.at(-1)) || !above.length) {
+            console.log(way.map(id => names.get(id)).join(" <- "), "|", reasons.get(way.at(-1)) ?? "no root", "| held by", (holders.get(way.at(-1)) ?? []).map(id => names.get(id)).join());
+            if (!reasons.has(way.at(-1)) && process.platform === "linux") printWordsOnStack(way.map(id => BigInt(addresses.get(id))));
+          } else if (way.length < 12) ways.push(...above.map(id => [...way, id]));
         }
+      }
+      function printWordsOnStack(cells) {
+        const maps = readFileSync("/proc/self/maps", "utf8").split("\\n");
+        const rangeOf = line => line.split(" ")[0].split("-").map(hex => BigInt("0x" + hex));
+        const [low, high] = rangeOf(maps.find(line => line.endsWith("[stack]")));
+        const start = high - low > 1n << 20n ? high - (1n << 20n) : low;
+        const words = new BigUint64Array(Number(high - start) / 8);
+        readSync(openSync("/proc/self/mem", "r"), words, 0, words.byteLength, start);
+        const ofImage = maps.filter(line => line.endsWith(process.execPath)).map(rangeOf);
+        const withSymbols = process.execPath.replace(/[^/]+$/, "bun-profile");
+        const elf = readFileSync(existsSync(withSymbols) ? withSymbols : process.execPath), u64 = at => elf.readBigUInt64LE(at);
+        const bias = elf.readUInt16LE(16) === 3 ? ofImage[0][0] : 0n;
+        const sections = Array.from({ length: elf.readUInt16LE(60) }, (_, i) => Number(u64(40)) + i * 64);
+        const symtab = sections.find(at => elf.readUInt32LE(at + 4) === 2);
+        const nameOf = pc => {
+          for (let at = symtab ? Number(u64(symtab + 24)) : 0, end = symtab ? at + Number(u64(symtab + 32)) : 0; at < end; at += 24) {
+            if (pc - bias < u64(at + 8) || pc - bias >= u64(at + 8) + u64(at + 16)) continue;
+            const name = Number(u64(sections[elf.readUInt32LE(symtab + 40)] + 24)) + elf.readUInt32LE(at);
+            return elf.toString("latin1", name, Math.min(elf.indexOf(0, name), name + 70)) + "+" + (pc - bias - u64(at + 8));
+          }
+          return "0x" + (pc - bias).toString(16);
+        };
+        // A record of a frame: the address of the next record, and where the call returns to.
+        const isRecord = i => words[i] > start + BigInt(i * 8) && words[i] < high && ofImage.some(([from, to]) => words[i + 1] >= from && words[i + 1] < to);
+        const chain = [];
+        for (let i = words.length - 2, next; i >= 0; i--) {
+          if (isRecord(i) && (next === undefined ? isRecord(Number(words[i] - start) / 8) : words[i] === next)) chain.push(i), (next = start + BigInt(i * 8));
+        }
+        console.log("frames:", chain.map(i => (words.length - i) * 8 + " " + nameOf(words[i + 1])).join("\\n"));
+        words.forEach((word, i) => cells.includes(word) && console.log("word", (words.length - i) * 8, "holds cell", cells.indexOf(word)));
       }
     `,
     "es.mjs": `export {};`,

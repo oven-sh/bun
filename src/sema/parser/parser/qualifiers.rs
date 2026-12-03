@@ -7,6 +7,17 @@ use crate::Rejection;
 use crate::token::T;
 use bun_sema::hir::*;
 
+fn kind_at(text: &[u8], start: u32, end: u32) -> Option<QualifierKind> {
+    Some(match text.get(start as usize..end as usize)? {
+        b"by" => QualifierKind::By,
+        b"throws" => QualifierKind::Throws,
+        b"needs" => QualifierKind::Needs,
+        b"gives" => QualifierKind::Gives,
+        b"when" => QualifierKind::When,
+        _ => return None,
+    })
+}
+
 impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[inline]
     pub(super) fn has_qualifiers(&self) -> bool {
@@ -22,18 +33,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.token() != T::Identifier || self.newline_before() || self.lx.has_escape {
             return None;
         }
-        let word = self
-            .lx
-            .src
-            .get(self.lx.start as usize..self.lx.end as usize);
-        Some(match word? {
-            b"by" => QualifierKind::By,
-            b"throws" => QualifierKind::Throws,
-            b"needs" => QualifierKind::Needs,
-            b"gives" => QualifierKind::Gives,
-            b"when" => QualifierKind::When,
-            _ => return None,
-        })
+        kind_at(self.lx.src, self.lx.start, self.lx.end)
     }
 
     /// Call after a type, at an identifier on the line where the type ends.

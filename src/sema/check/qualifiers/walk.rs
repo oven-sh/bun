@@ -83,6 +83,16 @@ struct Use {
     is_called: bool,
 }
 
+/// What `Walk` goes back to after the code of a function.
+struct Outer {
+    is_called: bool,
+    state: State,
+    frame: Frame,
+    is_top_level: bool,
+    needs: Vec<Need>,
+    decisions: Vec<Decision>,
+}
+
 /// What a name refers to: a variable and a path of properties.
 type Reference = (Sym, Vec<Atom>);
 
@@ -252,21 +262,22 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
-    /// Walks code that runs at some other time: what it needs isn't needed here, and what it does isn't done yet. Returns
-    /// where it ends up, and what it needs if it's called at once and nothing calls the code around it.
-    fn run_later(
-        &mut self,
-        is_called: bool,
-        sees_this: bool,
-        run: impl FnOnce(&mut Self),
-    ) -> (Frame, Vec<Need>) {
+    /// Starts code that runs at some other time: what it needs isn't needed here, and what it does isn't done yet.
+    fn enter(&mut self, is_called: bool) -> Outer {
         let inside = self.state.inside(!is_called);
-        let state = std::mem::replace(&mut self.state, inside);
-        let frame = std::mem::take(&mut self.frame);
-        let is_top_level = std::mem::replace(&mut self.is_top_level, false);
-        let (needs, decisions) = (self.summary.needs.clone(), self.summary.decisions.clone());
-        run(self);
-        let mut ends = std::mem::replace(&mut self.state, state);
+        Outer {
+            is_called,
+            state: std::mem::replace(&mut self.state, inside),
+            frame: std::mem::take(&mut self.frame),
+            is_top_level: std::mem::replace(&mut self.is_top_level, false),
+            needs: self.summary.needs.clone(),
+            decisions: self.summary.decisions.clone(),
+        }
+    }
+
+    /// Returns where that code ends up, and what it needs if it's called at once and nothing calls the code around it.
+    fn exit(&mut self, outer: Outer, sees_this: bool) -> (Frame, Vec<Need>) {
+        let mut ends = std::mem::replace(&mut self.state, outer.state);
         for exit in std::mem::take(&mut self.frame.exits) {
             ends.merge(exit);
         }
@@ -280,16 +291,16 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 self.state.set(symbol, variable);
             }
         }
-        self.is_top_level = is_top_level;
+        self.is_top_level = outer.is_top_level;
         let mut needed = Vec::new();
-        if !is_called || is_top_level {
-            needed = std::mem::replace(&mut self.summary.needs, needs);
+        if !outer.is_called || outer.is_top_level {
+            needed = std::mem::replace(&mut self.summary.needs, outer.needs);
         }
-        if !is_called {
+        if !outer.is_called {
             needed.clear();
-            self.summary.decisions = decisions;
+            self.summary.decisions = outer.decisions;
         }
-        (std::mem::replace(&mut self.frame, frame), needed)
+        (std::mem::replace(&mut self.frame, outer.frame), needed)
     }
 
     /// A function in the code being walked. It sees the variables around it.
@@ -301,26 +312,26 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             let signature = self.c.contextual_signature(self.file, function)?;
             self.c.sig_decl(signature).map(|it| (it.0, it.1))
         });
-        let (frame, needed) =
-            self.run_later(how.is_called, hir[function].kind == FnKind::Arrow, |w| {
-                if hir[function].kind != FnKind::Arrow {
-                    w.state.set(w.this(), Variable::default());
-                }
-                if let Some((file, of)) = expected {
-                    let ret = w.c.hir(file)[of].ret;
-                    w.frame.throws_never = w.c.says_never(file, ret);
-                    w.frame.expected_ret = ret.some().map(|ret| (file, ret));
-                }
-                for (index, param) in hir[function].params.iter().enumerate() {
-                    let expected = expected.and_then(|(file, of)| {
-                        let hir = w.c.hir(file);
-                        let param = hir[of].params.iter().nth(index)?;
-                        hir[param].ty.some().map(|ty| (file, ty))
-                    });
-                    w.param(param, how.passed.clone(), expected);
-                }
-                w.function_body(function);
+        let outer = self.enter(how.is_called);
+        let is_arrow = hir[function].kind == FnKind::Arrow;
+        if !is_arrow {
+            self.state.set(self.this(), Variable::default());
+        }
+        if let Some((file, of)) = expected {
+            let ret = self.c.hir(file)[of].ret;
+            self.frame.throws_never = self.c.says_never(file, ret);
+            self.frame.expected_ret = ret.some().map(|ret| (file, ret));
+        }
+        for (index, param) in hir[function].params.iter().enumerate() {
+            let expected = expected.and_then(|(file, of)| {
+                let hir = self.c.hir(file);
+                let param = hir[of].params.iter().nth(index)?;
+                hir[param].ty.some().map(|ty| (file, ty))
             });
+            self.param(param, how.passed.clone(), expected);
+        }
+        self.function_body(function);
+        let (frame, needed) = self.exit(outer, is_arrow);
         for (fact, through) in needed {
             if !self.state.has_fact(&fact) {
                 self.report_need(start, &fact, &through);
@@ -362,6 +373,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 }
             }
             PatKind::Object(props) => {
+                let parent = pat;
                 self.touch(&value, (hir[pat].pos, hir[pat].end), "a property read");
                 for prop in props.iter() {
                     let PatProp {
@@ -374,8 +386,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     let mut part = match key.name() {
                         _ if is_rest => value.clone(),
                         Some(name) if !value.knows_property(name) => {
-                            let ty =
-                                (self.c).type_for_binding_element_parent(self.file, part_pat, pat);
+                            let ty = (self.c)
+                                .type_for_binding_element_parent(self.file, part_pat, parent);
                             let place = self.place_of_property_of_type(ty, name);
                             let declared = place.and_then(|it| self.declared_value(it));
                             declared.unwrap_or_else(|| value.property(Some(name)))
@@ -892,7 +904,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             if hir[member].init.is_some() && is_static {
                 self.field(member);
             } else if hir[member].init.is_some() {
-                self.run_later(false, false, |w| w.field(member));
+                let outer = self.enter(false);
+                self.field(member);
+                self.exit(outer, false);
             }
             let Some(func) = hir[member].func.some() else {
                 continue;

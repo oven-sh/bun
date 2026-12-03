@@ -29,13 +29,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         value
     }
 
-    fn unchanged_value(&mut self, found: Sym, symbol: Sym) -> Value {
-        if symbol.id.is_none() {
+    fn unchanged_value(&mut self, variable: Sym, resolved: Sym) -> Value {
+        if resolved.id.is_none() {
             return Value::default();
         }
-        match self.constants.get(&found) {
+        match self.constants.get(&variable) {
             Some(value) => value.clone(),
-            None => self.summary_of(Subject::Variable(symbol)).result.clone(),
+            None => self.summary_of(Subject::Variable(resolved)).result.clone(),
         }
     }
 

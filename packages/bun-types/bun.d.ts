@@ -4170,10 +4170,9 @@ declare module "bun" {
     /**
      * With `aot`: reports to add to `BuildOutput.logs`, at level `"verbose"`.
      *
-     * - `"text"`: the code that compiled to a slow path, one entry per cause with a fix, worst first
-     * - `"json"`: the same, one JSON object per line
-     * - `"guards"`: every type guard that can fail at run time, why the compiler couldn't remove it,
-     *   and how to fix it
+     * - `"text"`: the lines that slow the compiled program down, worst first, with a fix for each
+     * - `"json"`: the same, one JSON object per line, including the lines that the text leaves out
+     * - `"guards"`: every type guard that can fail at run time, and what its failure costs
      * - `"guards-json"`: the same, one JSON object per line
      * - `"trim"`: which Bun and Node.js APIs the program uses, and why `trim` kept or removed each feature
      * - `"allocations"`: where each object is allocated (stack, heap or removed), and why

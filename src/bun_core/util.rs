@@ -855,13 +855,6 @@ impl Fd {
         if self.is_valid() { Some(self) } else { None }
     }
 
-    /// Deprecated: renamed to `native` because it is unclear what `cast` would cast to.
-    #[deprecated = "use native()"]
-    #[inline]
-    pub fn cast(self) -> FdNative {
-        self.native()
-    }
-
     pub fn stdio_tag(self) -> Option<Stdio> {
         #[cfg(not(windows))]
         {

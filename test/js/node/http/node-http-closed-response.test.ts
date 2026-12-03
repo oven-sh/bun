@@ -43,10 +43,10 @@ async function run(level: string, moment: string) {
     cmd: [bunExe(), "-e", script],
     env: { ...bunEnv, LEVEL: level, MOMENT: moment },
     stdout: "pipe",
-    stderr: "inherit",
+    stderr: "pipe",
   });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(exitCode).toBe(0);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(exitCode, stdout + stderr).toBe(0);
   return stdout.trim().split("\n");
 }
 

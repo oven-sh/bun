@@ -1,7 +1,7 @@
 use bun_sema::util::SharedSort;
 
 use super::ReportInput;
-use super::format::PathPrinter;
+use super::format::{PathPrinter, write_printable};
 use super::json::JsonWriter;
 use super::names::Names;
 use super::source_texts::{ModuleLocator, ModuleOrigin};
@@ -109,13 +109,16 @@ pub(super) fn resolve_ascending<T: Clone>(
     resolved
 }
 
-pub(super) fn write_shown_position(out: &mut Vec<u8>, position: Option<&SourcePosition>) {
+pub(super) fn text_of_position(position: Option<&SourcePosition>) -> Vec<u8> {
     let Some(position) = position else {
-        out.extend_from_slice(b"(no location)");
-        return;
+        return b"(no location)".to_vec();
     };
-    out.extend_from_slice(&position.path);
-    out.extend_from_slice(format!(":{}:{}", position.line, position.column).as_bytes());
+    let numbers = format!(":{}:{}", position.line, position.column);
+    [&position.path, numbers.as_bytes()].concat()
+}
+
+pub(super) fn write_shown_position(out: &mut Vec<u8>, position: Option<&SourcePosition>) {
+    write_printable(out, &text_of_position(position));
 }
 
 pub(super) fn write_position_members(
@@ -180,6 +183,20 @@ mod tests {
         let mut out = Vec::new();
         write_shown_position(&mut out, Some(&position));
         assert_eq!(BString::from(out), "src/a.ts:1204:37");
+    }
+
+    #[test]
+    fn shown_position_controls_no_terminal() {
+        let position = SourcePosition {
+            path: "a\n\x1b\u{202e}.ts".into(),
+            line: 1,
+            column: 2,
+        };
+        let mut out = Vec::new();
+        write_shown_position(&mut out, Some(&position));
+        assert_eq!(BString::from(out), r"a\n\x1b\u202e.ts:1:2");
+        let text = text_of_position(Some(&position));
+        assert_eq!(BString::from(text), "a\n\x1b\u{202e}.ts:1:2");
     }
 
     #[test]

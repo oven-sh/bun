@@ -1218,6 +1218,22 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  describe("BunFile.write options", () => {
+    typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "bunfile-write-options.ts": `
+          declare const settings: { createPath?: boolean; type?: string };
+          Bun.file("out.txt").write("data", { createPath: settings.createPath, type: settings.type });
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("bunfile-write-options.ts"))).toEqual([]);
+      },
+    });
+  });
+
   describe("bun:bundle feature()", () => {
     typeTest("Registry augmentation restricts feature() to known flags", {
       files: {
@@ -1459,7 +1475,7 @@ describe("@types/bun integration test", () => {
         },
         {
           code: 2353,
-          line: "globals.ts:309:5",
+          line: "globals.ts:317:5",
           message: "Object literal may only specify known properties, and 'headers' does not exist in type 'string[]'.",
         },
         {

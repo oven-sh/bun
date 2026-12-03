@@ -1,4 +1,4 @@
-// Runs in Bun and in Node.js. Each row changes one member of the first algorithm from script that the same call runs.
+// Runs in Bun and in Node.js.
 const { subtle } = crypto;
 const bytes = length => new Uint8Array(length).fill(1);
 const hex = async key => Buffer.from(await subtle.exportKey("raw", key)).toString("hex");
@@ -83,6 +83,7 @@ const changes = {
   detached: view => view.byteLength && view.buffer.transfer(),
 };
 
+// Script that the same call runs changes one member of the first algorithm.
 const results = {};
 for (const { method, name, member, members } of rows) {
   const row = (results[`${method.name} ${name} ${member}[${members()[member].length}]`] = {});

@@ -355,7 +355,7 @@ describe.each([
   // The oldest release that was checked.
   { runtime: "node", exe: nodeExeAtLeast("24.20.0") },
 ])("$runtime", ({ runtime, exe }) => {
-  it.skipIf(!exe)("copies the members of an algorithm before it runs more script", async () => {
+  it.skipIf(!exe)("deriveKey, wrapKey and unwrapKey while other script runs", async () => {
     await using proc = Bun.spawn({
       cmd: [exe!, join(import.meta.dir, "copied-members-fixture.mjs")],
       env: bunEnv,

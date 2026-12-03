@@ -444,7 +444,7 @@ String convertDictionaryToJSON(const JsonWebKey& dictionary)
     string("x"_s, dictionary.x);
     string("y"_s, dictionary.y);
     json.append('}');
-    return json.hasOverflowed() ? String() : json.toString();
+    return json.hasOverflowed() ? String() : json.toStringPreserveCapacity();
 }
 
 #endif

@@ -6913,8 +6913,10 @@ impl<'p, 's> Checker<'p, 's> {
             && self.p.files.options.strict_null_checks
         {
             let unsettled = self.highest_unsettled_call(file, flow);
+            let declaration = self.flow_memo.narrowing.declaration_node[s.idx()];
+            // Behind a loop, `unreachableNeverType` at the declaration is `neverType`.
             return matches!(unsettled, 0 | NEVER_RETURNS)
-                || unsettled < self.flow_memo.narrowing.declaration_node[s.idx()];
+                || unsettled < declaration && self.is_reachable(file, FlowId(declaration));
         }
         matches!(self.first_unsettled_call(file, flow), 0 | NEVER_RETURNS)
     }

@@ -573,11 +573,12 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let statics = self.type_of_symbol(target);
-        // `prototype`, and the exports of a namespace merged with the class, aren't declared `static`.
+        // `IsStatic(prop.ValueDeclaration)`. `prototype`, the exports of a namespace merged with the class, and the
+        // members of an interface that the class inherits from, aren't declared `static`.
         self.prop_ref(statics, name).is_some_and(|(prop, _)| {
             matches!(
                 self.value_declaration_of_prop(prop),
-                Some((_, Decl::Member(_)))
+                Some((file, Decl::Member(m))) if self.hir(file)[m].flags.contains(Flags::STATIC)
             )
         })
     }

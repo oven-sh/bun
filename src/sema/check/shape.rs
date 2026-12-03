@@ -2339,10 +2339,22 @@ impl<'p, 's> Checker<'p, 's> {
                         if symbol.is_none() {
                             continue;
                         }
+                        let source = PropSource::Symbol(self.files().sym(file, symbol));
+                        // `ValueDeclaration` is the first of several declarations. A later one adds its `?`.
+                        if let Some(i) = b.position(name)
+                            && b.shape.props[i].source == source
+                        {
+                            let optional =
+                                flags & (PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY);
+                            if !b.shape.props[i].flags.contains(PropFlags::OPTIONAL) {
+                                b.shape.props[i].flags |= optional;
+                            }
+                            continue;
+                        }
                         b.add(Prop {
                             name,
                             flags,
-                            source: PropSource::Symbol(self.files().sym(file, symbol)),
+                            source,
                             mapper: MapperId::IDENTITY,
                             name_type: TypeId::UNRESOLVED,
                         });
@@ -2509,7 +2521,7 @@ impl<'p, 's> Checker<'p, 's> {
                 flags |= PropFlags::WITHOUT_OPTIONALITY;
             }
         }
-        if list.iter().all(|d| kind(d) == MemberKind::Setter) {
+        if symbol_flags & SymFlags::ACCESSOR == SymFlags::SET_ACCESSOR {
             flags |= PropFlags::WRITE_ONLY;
         }
         // `isReadonlySymbol`
@@ -2745,7 +2757,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if matches!(prop.source, PropSource::Symbol(_))
-            && !(prop.flags).intersects(PropFlags::METHOD | PropFlags::ACCESSOR)
+            && !(prop.flags)
+                .intersects(PropFlags::METHOD | PropFlags::ACCESSOR | PropFlags::WRITE_ONLY)
             && !matches!(self.atoms().bytes(prop.name), [b'#' | 0xFE, ..])
         {
             return true;
@@ -2755,8 +2768,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `createUnionOrIntersectionProperty`: a property that several members of an intersection
         // have is never a method.
         let kinds = match prop.source {
-            PropSource::Intersected(..) => PropFlags::ACCESSOR,
-            _ => PropFlags::METHOD | PropFlags::ACCESSOR,
+            PropSource::Intersected(..) => PropFlags::ACCESSOR | PropFlags::WRITE_ONLY,
+            _ => PropFlags::METHOD | PropFlags::ACCESSOR | PropFlags::WRITE_ONLY,
         };
         !in_class || !is_private && !prop.flags.intersects(kinds)
     }
@@ -3753,9 +3766,14 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        // `resolveBaseTypesOfInterface`
+        // `resolveBaseTypesOfInterface`. The local symbol of an exported interface doesn't have its flag, but has its
+        // declaration.
+        let is_interface = self.files().flags(sym).contains(SymFlags::INTERFACE);
         for (file, decl) in self.files().decls_of(sym) {
             let Decl::Interface(i) = decl else { continue };
+            if !is_interface {
+                continue;
+            }
             let hir = self.hir(file);
             for node in hir.ids(hir[i].extends) {
                 // A base that isn't of the form `A.B<C>` has the error type (2499), which is

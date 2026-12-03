@@ -645,11 +645,13 @@ impl<'p, 's> Checker<'p, 's> {
         // before it checks the body. In a full check these return types are in progress when the
         // access is first checked, and printing re-enters them, which reports 7023. When the access
         // is queried first, as here, it closes no circularity and the functions keep their inferred
-        // return types.
+        // return types. `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` has already called
+        // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature.
         for i in visible..self.stack.len() {
             if let Query::Return(f, func) = self.stack[i]
                 && self.hir(f)[func].ret.is_none()
                 && !self.stack[..depth].contains(&self.stack[i])
+                && self.contextual_signature(f, func).is_none()
             {
                 (self.p.circular_returns).insert(&self.task, (f, func), (), Stored::new());
                 self.report_circular_return_type(Some(Query::Return(f, func)), f, func);

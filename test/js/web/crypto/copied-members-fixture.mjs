@@ -49,7 +49,7 @@ async function wrapKey(name, members, change) {
   const secret = await subtle.importKey("raw", new Uint8Array(16).fill(5), "AES-GCM", true, ["encrypt"]);
   const algorithm = { name, ...members() };
   let wrapped;
-  Object.prototype.toJSON = function () {
+  Object.prototype.toJSON = Array.prototype.toJSON = function () {
     change(algorithm);
     return this;
   };
@@ -57,6 +57,7 @@ async function wrapKey(name, members, change) {
     wrapped = await subtle.wrapKey("jwk", secret, wrapper, algorithm);
   } finally {
     delete Object.prototype.toJSON;
+    delete Array.prototype.toJSON;
   }
   return subtle.unwrapKey("jwk", wrapped, unwrapper, { name, ...members() }, "AES-GCM", true, ["encrypt"]);
 }
@@ -93,8 +94,7 @@ for (const { method, name, member, members } of rows) {
       changes[how](algorithm[member]);
     };
     row[how] = await method(name, members, change).then(hex, error => error.name);
-    // Node.js has no script to run in some rows.
-    if (process.versions.bun && !changed) row[how] = "not changed";
+    if (!changed) row[how] += ", no script";
   }
 }
 

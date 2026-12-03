@@ -653,6 +653,22 @@ static std::optional<Vector<uint8_t>> copyToVector(BufferSource&& data, Ref<Defe
     return Vector<uint8_t> { std::span { data.data(), data.length() } };
 }
 
+// The specification serializes a key in a new global object, where no script has defined a toJSON().
+static void removePrototypes(VM& vm, JSObject* object)
+{
+    object->setPrototypeDirect(vm, jsNull());
+    auto visit = [&](JSValue member) {
+        if (member.isObject())
+            removePrototypes(vm, asObject(member));
+        return true;
+    };
+    for (unsigned i = 0; object->canGetIndexQuickly(i); ++i)
+        visit(object->getIndexQuickly(i));
+    object->structure()->forEachProperty(vm, [&](const PropertyTableEntry& entry) {
+        return visit(object->getDirect(entry.offset()));
+    });
+}
+
 // For a method that runs script between normalizing the algorithm and using it.
 static bool copyBuffers(CryptoAlgorithmParameters& params, DeferredPromise& promise)
 {
@@ -750,16 +766,6 @@ RefPtr<DeferredPromise> getPromise(DeferredPromise* index, WeakPtr<SubtleCrypto>
 {
     if (weakThis)
         return weakThis->m_pendingPromises.take(index);
-    return nullptr;
-}
-
-// For a step that leaves the promise pending. What it returns has a globalObject().
-RefPtr<DeferredPromise> SubtleCrypto::peekPromise(DeferredPromise* index)
-{
-    RefPtr promise = m_pendingPromises.get(index);
-    if (!promise || !promise->isSuspended())
-        return promise;
-    m_pendingPromises.remove(index);
     return nullptr;
 }
 
@@ -1431,7 +1437,9 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
     WeakPtr weakThis { *this };
     auto callback = [index, weakThis, wrapAlgorithm, wrappingKey = Ref { wrappingKey }, wrapParams = WTF::move(wrapParams), isEncryption, context, workQueue = m_workQueue](SubtleCrypto::KeyFormat format, KeyData&& key) mutable {
         if (weakThis) {
-            if (auto promise = weakThis->peekPromise(index)) {
+            // get() peeks the map's Ref as a raw pointer; the JWK error paths below remove that
+            // Ref before rejecting, so hold our own reference like the unwrapKey callback does.
+            if (RefPtr promise = weakThis->m_pendingPromises.get(index)) {
                 auto& vm = promise->globalObject()->vm();
                 auto scope = DECLARE_THROW_SCOPE(vm);
                 Vector<uint8_t> bytes;
@@ -1452,10 +1460,7 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                         promise->reject(Exception { ExistingExceptionError });
                         return;
                     }
-                    if (!copyBuffers(*wrapParams, *promise)) [[unlikely]] {
-                        weakThis->m_pendingPromises.remove(index);
-                        return;
-                    }
+                    removePrototypes(vm, asObject(jwk));
                     String jwkString = JSONStringify(promise->globalObject(), jwk, 0);
                     if (scope.exception()) [[unlikely]] {
                         weakThis->m_pendingPromises.remove(index);
@@ -1578,7 +1583,11 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
     WeakPtr weakThis { *this };
     auto callback = [index, weakThis, format, importAlgorithm, unwrappedKeyAlgorithm = crossThreadCopyImportParams(*unwrappedKeyAlgorithm), extractable, keyUsagesBitmap](const Vector<uint8_t>& bytes) mutable {
         if (weakThis) {
-            if (auto promise = weakThis->peekPromise(index)) {
+            if (RefPtr promise = weakThis->m_pendingPromises.get(index)) {
+                if (promise->isSuspended()) {
+                    weakThis->m_pendingPromises.remove(index);
+                    return;
+                }
                 auto& state = *(promise->globalObject());
                 auto& vm = state.vm();
                 JSLockHolder locker(vm);

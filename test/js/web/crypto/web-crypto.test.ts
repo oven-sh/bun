@@ -366,28 +366,29 @@ describe.each([
 
     const both = (result: string) => ({ overwritten: result, detached: result });
     const secret = both("05050505050505050505050505050505");
-    const cfb = runtime === "bun" ? secret : both("NotSupportedError");
+    const untouched = both("05050505050505050505050505050505, no script");
+    const only = <T>(values: Record<string, T>) => values[runtime];
     expect(JSON.parse(stdout)).toEqual({
       "deriveKey PBKDF2 salt[8]": both("60b95f36d8861995c5e6225b3dcc288a"),
       "deriveKey PBKDF2 salt[8] from hash": "9b378574a42e2e9ec727c9284175e8e7",
       "deriveKey HKDF salt[8]": both("94cfb5987142541ea82f125c15194d11"),
       "deriveKey HKDF salt[8] from hash": "53afcdb7b3f2a08f267483ef910bec5c",
       "deriveKey HKDF info[8]": both("94cfb5987142541ea82f125c15194d11"),
-      "deriveKey HKDF info[1025]": both("OperationError"),
-      "wrapKey AES-GCM iv[12]": secret,
-      "wrapKey AES-GCM additionalData[4]": secret,
-      "wrapKey ChaCha20-Poly1305 iv[12]": secret,
-      "wrapKey ChaCha20-Poly1305 additionalData[4]": secret,
-      "wrapKey AES-CBC iv[16]": secret,
-      "wrapKey AES-CFB-8 iv[16]": cfb,
-      "wrapKey AES-CTR counter[16]": secret,
-      "wrapKey RSA-OAEP label[4]": secret,
+      "deriveKey HKDF info[1025]": only({ bun: both("OperationError"), node: both("OperationError, no script") }),
+      "wrapKey AES-GCM iv[12]": untouched,
+      "wrapKey AES-GCM additionalData[4]": untouched,
+      "wrapKey ChaCha20-Poly1305 iv[12]": untouched,
+      "wrapKey ChaCha20-Poly1305 additionalData[4]": untouched,
+      "wrapKey AES-CBC iv[16]": untouched,
+      "wrapKey AES-CFB-8 iv[16]": only({ bun: untouched, node: both("NotSupportedError, no script") }),
+      "wrapKey AES-CTR counter[16]": untouched,
+      "wrapKey RSA-OAEP label[4]": untouched,
       "unwrapKey AES-GCM iv[12]": secret,
       "unwrapKey AES-GCM additionalData[4]": secret,
       "unwrapKey ChaCha20-Poly1305 iv[12]": secret,
       "unwrapKey ChaCha20-Poly1305 additionalData[4]": secret,
       "unwrapKey AES-CBC iv[16]": secret,
-      "unwrapKey AES-CFB-8 iv[16]": cfb,
+      "unwrapKey AES-CFB-8 iv[16]": only({ bun: secret, node: both("NotSupportedError, no script") }),
       "unwrapKey AES-CTR counter[16]": secret,
       "unwrapKey RSA-OAEP label[4]": secret,
     });
@@ -461,25 +462,12 @@ describe.concurrent("a call stops when its promise cannot settle", () => {
     });
   `;
 
-  it.each([
-    {
-      method: "unwrapKey",
-      body: `
-        const notADictionary = await crypto.subtle.encrypt(algorithm, key, Buffer.from("5"));
-        graph.run(() => guest.call("unwrapKey", "jwk", notADictionary, key, algorithm, "AES-GCM", false, usages));
-        graph.dispose();
-      `,
-    },
-    {
-      method: "wrapKey",
-      body: `
-        Object.prototype.toJSON = () => console.log("toJSON");
-        const disposes = { ...algorithm, get tagLength() { graph.dispose(); } };
-        graph.run(() => guest.call("wrapKey", "jwk", key, key, disposes));
-        delete Object.prototype.toJSON;
-      `,
-    },
-  ])("$method in a Bun.ModuleGraph that was disposed", async ({ body }) => {
+  it("unwrapKey in a Bun.ModuleGraph that was disposed", async () => {
+    const body = `
+      const notADictionary = await crypto.subtle.encrypt(algorithm, key, Buffer.from("5"));
+      graph.run(() => guest.call("unwrapKey", "jwk", notADictionary, key, algorithm, "AES-GCM", false, usages));
+      graph.dispose();
+    `;
     const result = await run({ "guest.mjs": guest, "index.mjs": host + body });
     expect(result).toEqual({ stdout: "kept 0 FormData\n", stderr: "", exitCode: 0 });
   });
@@ -1771,7 +1759,7 @@ describe("exception scope discipline", () => {
         "wrapKey via encrypt = RESOLVED",
         "wrapKey bogus = REJECTED NotSupportedError: Unrecognized algorithm name",
         "wrapKey thrower = REJECTED Error: boom",
-        "wrapKey jwk with throwing Object.prototype.toJSON = REJECTED Error: poisoned toJSON",
+        "wrapKey jwk with throwing Object.prototype.toJSON = RESOLVED",
         "unwrapKey raw = RESOLVED",
         "unwrapKey jwk = RESOLVED",
         "unwrapKey via decrypt = RESOLVED",

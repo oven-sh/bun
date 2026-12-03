@@ -3,7 +3,8 @@ import net from "node:net";
 function connect(port: number, host: string): Promise<string | undefined> {
   const { promise, resolve } = Promise.withResolvers<string | undefined>();
   const socket = net.connect(port, host);
-  socket.on("connect", () => resolve("a connection"));
+  // A socket that got this very port for its own end connects to itself.
+  socket.on("connect", () => resolve(socket.localPort === port ? "ECONNREFUSED" : "a connection"));
   socket.on("error", (error: NodeJS.ErrnoException) => resolve(error.code));
   return promise.finally(() => socket.destroy());
 }

@@ -67,7 +67,11 @@ mod platform {
         Err(report(log, *unsupported_platform()))
     }
 
-    pub(crate) fn run(_: &[u8], _: &[Box<[u8]>], log: &mut bun_ast::Log) -> crate::Result<u8> {
+    pub(crate) fn run(
+        _: &[u8],
+        _: &[Box<[u8]>],
+        log: &mut bun_ast::Log,
+    ) -> crate::Result<Option<u8>> {
         Err(report(log, *unsupported_platform()))
     }
 }
@@ -88,9 +92,10 @@ mod platform {
     use bun_cc::{Diagnostic, Export, Interface, Signature, Source, Target, ValueType};
     use bun_cc_runtime::{Backend, Image, Program, Purpose};
     use bun_core::{EncodedSlice, Mutex};
-    use core::cell::OnceCell;
+    use core::cell::{Cell, OnceCell};
     use core::ffi::{CStr, c_char, c_int, c_void};
-    use std::sync::Once;
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::sync::{Once, OnceLock};
 
     unsafe extern "C" {
         fn Bun__C__optimize(input: *const c_void) -> *mut c_void;
@@ -151,13 +156,31 @@ mod platform {
 
     struct Loaded {
         code: Code,
-        /// By its constructors.
-        registered: Vec<NapiModule>,
+        /// By its constructors, once they have run.
+        registered: OnceLock<Vec<NapiModule>>,
+        /// The number of hot reloads ahead of the last call of `main`.
+        main_ran_after: AtomicU32,
+    }
+
+    thread_local! {
+        static REGISTERED: Cell<Vec<NapiModule>> = const { Cell::new(Vec::new()) };
+    }
+
+    impl Loaded {
+        fn start(&self) -> &[NapiModule] {
+            self.registered.get_or_init(|| {
+                run_handlers_at_exit();
+                let interface = self.code.interface();
+                AT_EXIT.lock().extend_from_slice(&interface.destructors);
+                let outer = REGISTERED.take();
+                interface.constructors.iter().copied().for_each(call);
+                REGISTERED.replace(outer)
+            })
+        }
     }
 
     /// Like a shared library, a file is loaded once for all threads and stays: its code may have left pointers anywhere.
     static LOADED: Mutex<Vec<(Box<[u8]>, &'static Loaded)>> = Mutex::new(Vec::new());
-    static REGISTERED: Mutex<Vec<NapiModule>> = Mutex::new(Vec::new());
     static AT_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static AT_QUICK_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -208,7 +231,9 @@ mod platform {
     }
 
     extern "C" fn napi_module_register(module: Option<&NapiModule>) {
-        REGISTERED.lock().push(module.copied().unwrap_or_default());
+        let mut registered = REGISTERED.take();
+        registered.push(module.copied().unwrap_or_default());
+        REGISTERED.set(registered);
     }
 
     fn symbol(name: &CStr) -> *const c_void {
@@ -306,14 +331,11 @@ mod platform {
         if let Code::Program(program) = &code {
             program.files().iter().skip(1).for_each(|file| watch(file));
         }
-
-        run_handlers_at_exit();
-        let interface = code.interface();
-        AT_EXIT.lock().extend_from_slice(&interface.destructors);
-        REGISTERED.lock().clear();
-        interface.constructors.iter().copied().for_each(call);
-        let registered = core::mem::take(&mut *REGISTERED.lock());
-        let latest: &'static Loaded = Box::leak(Box::new(Loaded { code, registered }));
+        let latest: &'static Loaded = Box::leak(Box::new(Loaded {
+            code,
+            registered: OnceLock::new(),
+            main_ran_after: AtomicU32::new(u32::MAX),
+        }));
         loaded.push((path.into(), latest));
         Ok(latest)
     }
@@ -509,8 +531,14 @@ mod platform {
         }
     }
 
+    type Strings = *mut *mut c_char;
+
     /// In the state in which a C program expects to find its process.
-    fn call_main(main: &Export, name: &[u8], arguments: &[Box<[u8]>]) -> u8 {
+    fn as_program<R>(
+        name: &[u8],
+        arguments: &[Box<[u8]>],
+        main: impl FnOnce(c_int, Strings, Strings) -> R,
+    ) -> R {
         let mut argv: Vec<*mut c_char> = core::iter::once(name)
             .chain(arguments.iter().map(|argument| &**argument))
             .map(|argument| [argument, b"\0"].concat().leak().as_mut_ptr().cast())
@@ -525,25 +553,49 @@ mod platform {
             .chain([libc::SIGPIPE, libc::SIGXFSZ])
             .map(DefaultAction::set)
             .collect();
-        // SAFETY: the buffer and the arguments are never freed, and `main` takes at most these parameters.
-        let status = unsafe {
+        // SAFETY: the buffer is never freed.
+        let result = unsafe {
             let mode = if bun_sys::isatty(bun_sys::Fd::stdout()) {
                 libc::_IOLBF
             } else {
                 libc::_IOFBF
             };
             libc::setvbuf(stdout, buffer.as_mut_ptr().cast(), mode, buffer.len());
-            core::mem::transmute::<
-                usize,
-                extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
-            >(main.address)(argc, argv, environ)
+            main(argc, argv, environ)
         };
         before_exit();
+        result
+    }
+
+    fn call_main(main: &Export, name: &[u8], arguments: &[Box<[u8]>]) -> u8 {
+        type Main = extern "C" fn(c_int, Strings, Strings) -> c_int;
+        // SAFETY: it takes at most these parameters.
+        let function = unsafe { core::mem::transmute::<usize, Main>(main.address) };
+        let status = as_program(name, arguments, function);
         if main.signature.result == ValueType::Void {
             0
         } else {
             status as u8
         }
+    }
+
+    fn call_main_from_js(
+        global: &JSGlobalObject,
+        main: JSValue,
+        name: &[u8],
+        arguments: &[Box<[u8]>],
+    ) -> JsResult<u8> {
+        let status = as_program(name, arguments, |argc, argv, environment| {
+            let pointer = |it: Strings| JSValue::from_ptr_address(it.expose_provenance());
+            let argc = JSValue::js_number_from_int32(argc);
+            let arguments = [argc, pointer(argv), pointer(environment)];
+            main.call(global, JSValue::UNDEFINED, &arguments)
+        })?;
+        Ok(if status.is_int32() {
+            status.as_int32() as u8
+        } else {
+            0
+        })
     }
 
     #[inline(never)]
@@ -560,34 +612,41 @@ mod platform {
         throw_if_code_cannot_be_written(global)?;
         let loaded = find_or_compile(path, contents, Engine::Runs, watch)
             .map_err(|error| report(log, *error))?;
-        let code = &loaded.code;
+        let (code, registered) = (&loaded.code, loaded.start());
+        let made = OnceCell::new();
+        let env = NapiEnv { code, path, made };
 
         let is_program = is_main || matches!(code, Code::Image(image, _) if image.is_entry_point());
         let vm = global.bun_vm();
-        if let Some(main) = code
-            .export(b"main")
-            .filter(|_| is_program && vm.is_main_thread.get())
+        let reloads = vm.hot_reload_counter.get();
+        if let Some(main) = code.export(b"main")
+            && is_program
+            && vm.is_main_thread.get()
+            && loaded.main_ran_after.swap(reloads, Relaxed) != reloads
         {
             let name = match bun_core::util::argv().get(0) {
                 Some(executable) if !is_main => executable.as_bytes(),
                 _ => path,
             };
-            vm.exit_handler
-                .exit_code
-                .set(call_main(main, name, vm.argv));
+            let exit_code = if uses_napi(&main.signature) {
+                call_main_from_js(global, function_for(global, main, &env)?, name, vm.argv)?
+            } else {
+                call_main(main, name, vm.argv)
+            };
+            if exit_code != 0 {
+                vm.exit_handler.exit_code.set(exit_code);
+            }
         }
 
-        let made = OnceCell::new();
-        let env = NapiEnv { code, path, made };
         let initialize = code.export(b"napi_register_module_v1");
-        if initialize.is_some() || !loaded.registered.is_empty() {
+        if initialize.is_some() || !registered.is_empty() {
             return Ok(bun_removable_features::call_removable_or!(
                 NativeAddons,
                 Throw,
                 { Err(throw_for_removed_feature(global, Feature::NativeAddons)) },
                 initialize_addon,
                 global,
-                &loaded.registered,
+                registered,
                 initialize,
                 &env
             )?);
@@ -601,18 +660,22 @@ mod platform {
         Ok(exports)
     }
 
-    /// Returns the exit code.
+    /// Returns the exit code, or None if the program needs the engine, which has to start ahead of its code.
     pub(crate) fn run(
         path: &[u8],
         arguments: &[Box<[u8]>],
         log: &mut bun_ast::Log,
-    ) -> crate::Result<u8> {
+    ) -> crate::Result<Option<u8>> {
         let loaded = find_or_compile(path, None, Engine::StartsWhenNeeded, &mut |_| {})
             .map_err(|error| report(log, *error))?;
         let Some(main) = loaded.code.export(b"main") else {
             let error = message([b"\"", path, b"\" has no main()"].concat());
             return Err(report(log, *error));
         };
-        Ok(call_main(main, path, arguments))
+        if uses_napi(&main.signature) {
+            return Ok(None);
+        }
+        loaded.start();
+        Ok(Some(call_main(main, path, arguments)))
     }
 }

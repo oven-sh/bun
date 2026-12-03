@@ -840,12 +840,12 @@ impl<'a> Gen<'a> {
         }
         if !Self::is_leaf(x) && (x.fl & F_CALL != 0 || (y.fl & F_CALL == 0 && x.need() >= y.need()))
         {
-            return self.one_after_another(a, b, ahint, bhint);
+            return self.one_after_another((a, ahint), (b, bhint));
         }
-        let (r, l) = self.one_after_another(b, a, bhint, ahint);
+        let (r, l) = self.one_after_another((b, bhint), (a, ahint));
         (l, r)
     }
-    fn one_after_another(&mut self, a: u32, b: u32, ahint: u8, bhint: u8) -> (u8, u8) {
+    fn one_after_another(&mut self, (a, ahint): (u32, u8), (b, bhint): (u32, u8)) -> (u8, u8) {
         let l = self.val(a, ahint);
         if !self.crowds(self.n(b), l) {
             return (l, self.val(b, bhint));
@@ -1013,7 +1013,7 @@ impl<'a> Gen<'a> {
             return Access { m, v };
         }
         if x.fl & F_CALL != 0 {
-            let (p, v) = self.one_after_another(a, b, NONE, NONE);
+            let (p, v) = self.one_after_another((a, NONE), (b, NONE));
             return Access { m: mem(p, 0), v };
         }
         let v = self.val(b, NONE);
@@ -1174,12 +1174,12 @@ impl<'a> Gen<'a> {
         }
     }
     /// The factors, and the instruction that adds their product to something.
-    fn product(&self, d: &Node) -> (u32, u32, u32) {
+    fn product(&self, d: &Node) -> ([u32; 2], u32) {
         let (x, y) = (self.n(d.a), self.n(d.b));
         if x.op == SEXT || x.op == ZEXT {
             let ins = if x.op == SEXT { SMADDL } else { UMADDL };
             if y.op == x.op {
-                return (self.low(x.a), self.low(y.a), ins);
+                return ([self.low(x.a), self.low(y.a)], ins);
             }
             let fits = |c: i64| {
                 c == if x.op == SEXT {
@@ -1189,10 +1189,10 @@ impl<'a> Gen<'a> {
                 }
             };
             if self.constant(d.b).is_some_and(fits) {
-                return (self.low(x.a), d.b, ins);
+                return ([self.low(x.a), d.b], ins);
             }
         }
-        (self.low(d.a), self.low(d.b), wide(d.ty) | MADD)
+        ([self.low(d.a), self.low(d.b)], wide(d.ty) | MADD)
     }
     fn multiply(&mut self, d: &Node, hint: u8) -> u8 {
         if let Some(c @ 3..) = self.constant(d.b)
@@ -1211,11 +1211,11 @@ impl<'a> Gen<'a> {
             }
             return r;
         }
-        let (p, q, ins) = self.product(d);
+        let ([p, q], ins) = self.product(d);
         self.binary(ins | (ZR as u32) << 10, d.ty, p, q, hint)
     }
     fn add_product(&mut self, d: &Node, a: u32, product: &Node, hint: u8) -> Option<u8> {
-        let (p, q, ins) = self.product(product);
+        let ([p, q], ins) = self.product(product);
         let (l, x, y);
         if Self::is_leaf(self.n(a)) {
             (x, y) = self.two(p, q);

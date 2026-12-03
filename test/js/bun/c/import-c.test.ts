@@ -422,6 +422,68 @@ TypeError undefined This C function cannot be called from JavaScript yet, becaus
     expect(await spawn([bunExe(), "out/" + entry], String(dir))).toMatchObject({ stdout, stderr: "", exitCode: 0 });
   });
 
+  const program = (parameters: string, body: string) => `
+    #include <node_api.h>
+    #include <stdio.h>
+    static volatile int turns;
+    __attribute__((constructor)) static void becomes_hot(void) { while (turns < 1000000) turns++; }
+    static napi_status run(napi_env env, const char *text) {
+      napi_value script, result;
+      napi_create_string_utf8(env, text, NAPI_AUTO_LENGTH, &script);
+      return napi_run_script(env, script, &result);
+    }
+    int main(${parameters}) { ${body} }`;
+
+  test.each([
+    ["napi_env env", `return run(env, "console.log(1 + 1)") + 3;`, "2"],
+    ["int argc, char **argv, napi_env env", `return run(env, argv[argc - 1]) + 3;`, "argument"],
+    ["napi_env env, int argc, char **argv", `return run(env, argv[argc - 1]) + 3;`, "argument"],
+    ["int argc, char **argv, char **envp, napi_env env", `return run(env, argv[1]) + (*envp ? 3 : 0);`, "argument"],
+  ])("main(%s)", async (parameters, body, stdout) => {
+    const result = await run({ "main.c": program(parameters, body) }, "main.c", `console.log("argument")`);
+    expect(result).toMatchObject({ stdout, stderr: "", exitCode: 3 });
+  });
+
+  test("the event loop runs once main() has returned", async () => {
+    const body = `run(env, "setTimeout(() => console.log('timer')); Promise.resolve().then(() => console.log('promise'))"); return 3;`;
+    expect(await run({ "main.c": program("napi_env env", body) }, "main.c")).toMatchObject({
+      stdout: "promise\ntimer",
+      stderr: "",
+      exitCode: 3,
+    });
+  });
+
+  test("what main() leaves pending is thrown", async () => {
+    const body = `napi_throw_error(env, NULL, "left behind"); return 3;`;
+    const { stderr, exitCode } = await run({ "main.c": program("napi_env env", body) }, "main.c");
+    expect(stderr).toContain("left behind");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["", `require("./main.c");`, `import "./main.c";`])("main() runs once: %j", async preload => {
+    const body = `return run(env, "process.getBuiltinModule('module').createRequire(Bun.main)(Bun.main); console.log(1)");`;
+    const files = { "main.c": program("napi_env env", body), "preload.js": preload };
+    expect(await run(files, "--preload=./preload.js", "main.c")).toMatchObject({
+      stdout: "1",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("main() that returns zero leaves process.exitCode alone", async () => {
+    const files = { "main.c": program("napi_env env", `return run(env, "process.exitCode = 9");`) };
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 9 });
+  });
+
+  test("--compile of a program that takes a napi_env", async () => {
+    using dir = tempDir("napi-main-c", {
+      "main.c": program("napi_env env", `return run(env, "console.log(1 + 1)") + 3;`),
+    });
+    const built = await spawn([bunExe(), "build", "--compile", "main.c", "--outfile=out"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await spawn(["./out"], String(dir))).toMatchObject({ stdout: "2", stderr: "", exitCode: 3 });
+  });
+
   test("a program may include the headers", async () => {
     expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 10 });
   });

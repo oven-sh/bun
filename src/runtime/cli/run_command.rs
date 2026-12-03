@@ -953,7 +953,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             let mut log = bun_ast::Log::init();
             let exit_code = crate::ffi::c_module::run(entry_path, &ctx.passthrough, &mut log);
             let _ = log.print(Output::error_writer());
-            Global::exit(exit_code.unwrap_or(1) as u32);
+            if let Some(exit_code) = exit_code.unwrap_or(Some(1)) {
+                Global::exit(exit_code as u32);
+            }
         }
 
         // The code of the REPL is not the user's.

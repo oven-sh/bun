@@ -54,6 +54,7 @@ pub(crate) extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu:
     context.enter(|compiler, stack_limit| compiler.counter_ran_out(at, stack_limit))
 }
 
+#[derive(Copy, Clone)]
 pub enum Purpose {
     Run(Option<Backend>),
     Image,

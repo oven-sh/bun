@@ -62,6 +62,18 @@ console.log(greet("world")); // { hello: "world" }
 
 A function with the signature of a `napi_callback` is called as one. A file that uses `NAPI_MODULE_INIT` or `NAPI_MODULE` is loaded like a `.node` addon: it exports what that function returns, and nothing else.
 
+`main` may take a `napi_env` too, in any position. Once it has returned, the event loop runs until it has nothing left to do, and the process exits with the value that `main` has returned.
+
+```c main.c
+#include <node_api.h>
+
+int main(int argc, char **argv, napi_env env) {
+  napi_value script, result;
+  napi_create_string_utf8(env, "console.log(Bun.version)", NAPI_AUTO_LENGTH, &script);
+  return napi_run_script(env, script, &result);
+}
+```
+
 `napi.h`, of the package `node-addon-api`, is C++ and cannot be included.
 
 ### When the code is compiled

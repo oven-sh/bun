@@ -190,6 +190,83 @@ export {};
       "main.ts(4,3): TS1258: A default export must be at the top level of a file or module declaration.",
     ],
   ],
+  [
+    "an arrow function",
+    {},
+    `export {};
+const f = () => {
+  export = absent;
+};
+`,
+    [
+      "main.ts(3,3): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(3,12): TS2304: Cannot find name 'absent'.",
+    ],
+  ],
+  [
+    "a function expression that is returned",
+    {},
+    `export {};
+function f() {
+  return function () {
+    export default absent;
+  };
+}
+`,
+    [
+      "main.ts(4,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(4,20): TS2304: Cannot find name 'absent'.",
+    ],
+  ],
+  [
+    "a method of an object literal",
+    {},
+    `export {};
+const o = {
+  m() {
+    export = absent;
+  },
+};
+`,
+    [
+      "main.ts(4,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(4,14): TS2304: Cannot find name 'absent'.",
+    ],
+  ],
+  [
+    "an argument",
+    {},
+    `export {};
+declare function g(f: any): void;
+g(x => {
+  export = absent;
+});
+`,
+    [
+      "main.ts(3,3): TS7006: Parameter 'x' implicitly has an 'any' type.",
+      "main.ts(4,3): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(4,12): TS2304: Cannot find name 'absent'.",
+    ],
+  ],
+  [
+    "a return in a namespace beside an arrow function",
+    {},
+    `export {};
+function f() {
+  namespace N {
+    return;
+  }
+  return () => {
+    export = absent;
+  };
+}
+`,
+    [
+      "main.ts(3,3): TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
+      "main.ts(7,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(7,14): TS2304: Cannot find name 'absent'.",
+    ],
+  ],
 ])("%s", async (_, options, program, errors) => {
   using dir = tempDir("check-misplaced-exports", {
     "main.ts": program,

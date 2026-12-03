@@ -152,28 +152,41 @@ describe.skipIf(!isWindows)("Bun.write(destination, bytes)", () => {
   });
 
   // Of a mode, Windows keeps whether the owner can write.
-  test.each<[string, () => any]>([
-    ["a string", () => "x"],
-    ["an empty string", () => ""],
-    ["a 300 KiB string", () => Buffer.alloc(300 * 1024, "x").toString()],
-    ["a Blob", () => new Blob(["x"])],
-    ["an empty Blob", () => new Blob([])],
-    ["a Response", () => new Response("x")],
-    ["a ReadableStream", () => new Blob(["x"]).stream()],
-  ])("a mode without the write bit makes a new file read-only (%s)", async (_, input) => {
-    using dir = tempDir("bun-write-mode", {});
+  test.each<[string, () => any, number]>([
+    ["a string", () => "x", 1],
+    ["an empty string", () => "", 0],
+    ["a 300 KiB string", () => Buffer.alloc(300 * 1024, "x").toString(), 300 * 1024],
+    ["a Blob", () => new Blob(["x"]), 1],
+    ["an empty Blob", () => new Blob([]), 0],
+    ["a Response", () => new Response("x"), 1],
+    ["a ReadableStream", () => new Blob(["x"]).stream(), 1],
+  ])("a mode without the write bit makes a new file read-only (%s)", async (_, input, size) => {
+    using dir = tempDir("bun-write-mode", { existing: "longer than one byte" });
     const tempPath = (name: string) => join(String(dir), name);
-    const permissions = (name: string) => fs.statSync(tempPath(name)).mode & 0o777;
+    const stat = (name: string) => {
+      const { mode, size } = fs.statSync(tempPath(name));
+      return { mode: mode & 0o777, size };
+    };
     await Bun.write(tempPath("read-only"), input(), { mode: 0o444 });
     await Bun.write(tempPath("no-bits"), input(), { mode: 0 });
     await Bun.write(tempPath("writable"), input(), { mode: 0o644 });
     await Bun.write(tempPath("default"), input());
+    // A file that exists keeps its attributes, so the second write can open it too.
+    await Bun.write(tempPath("existing"), input(), { mode: 0o444 });
+    await Bun.write(tempPath("existing"), input(), { mode: 0o444 });
     expect({
-      readOnly: permissions("read-only"),
-      noBits: permissions("no-bits"),
-      writable: permissions("writable"),
-      default: permissions("default"),
-    }).toEqual({ readOnly: 0o444, noBits: 0o444, writable: 0o666, default: 0o666 });
+      readOnly: stat("read-only"),
+      noBits: stat("no-bits"),
+      writable: stat("writable"),
+      default: stat("default"),
+      existing: stat("existing"),
+    }).toEqual({
+      readOnly: { mode: 0o444, size },
+      noBits: { mode: 0o444, size },
+      writable: { mode: 0o666, size },
+      default: { mode: 0o666, size },
+      existing: { mode: 0o666, size },
+    });
   });
 
   test("a file descriptor keeps its file writable whatever the mode option is", async () => {

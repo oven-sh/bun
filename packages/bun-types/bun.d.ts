@@ -2179,9 +2179,8 @@ declare module "bun" {
        * `Bun.file()`, the rule is different: a destination path gets exactly
        * this mode, also when the file exists.
        *
-       * On Windows, `mode` only decides whether the file is read-only, which
-       * it is when the owner's write bit is not set. It is not specified
-       * whether a write gives that attribute to a file that exists.
+       * On Windows, `mode` only decides whether a new file is read-only,
+       * which it is when the owner's write bit is not set.
        *
        * @throws {RangeError} If `mode` is not an integer from 0 to 0o777.
        *
@@ -2228,9 +2227,8 @@ declare module "bun" {
        * `Bun.file()`, the rule is different: a destination path gets exactly
        * this mode, also when the file exists.
        *
-       * On Windows, `mode` only decides whether the file is read-only, which
-       * it is when the owner's write bit is not set. It is not specified
-       * whether a write gives that attribute to a file that exists.
+       * On Windows, `mode` only decides whether a new file is read-only,
+       * which it is when the owner's write bit is not set.
        *
        * @throws {RangeError} If `mode` is not an integer from 0 to 0o777.
        *
@@ -2275,9 +2273,8 @@ declare module "bun" {
        * `Bun.file()`, the rule is different: a destination path gets exactly
        * this mode, also when the file exists.
        *
-       * On Windows, `mode` only decides whether the file is read-only, which
-       * it is when the owner's write bit is not set. It is not specified
-       * whether a write gives that attribute to a file that exists.
+       * On Windows, `mode` only decides whether a new file is read-only,
+       * which it is when the owner's write bit is not set.
        *
        * @throws {RangeError} If `mode` is not an integer from 0 to 0o777.
        *

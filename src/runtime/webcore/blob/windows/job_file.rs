@@ -6,7 +6,7 @@ use bun_sys::{self as sys, E, Fd, File, FileKind, Mode, O, Tag};
 
 use super::blocking::BlockingIo;
 use crate::node::types::PathLikeExt as _;
-use crate::webcore::blob::mkdirp;
+use crate::webcore::blob::{mkdirp, open_destination_path};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
 /// What a job opens.
@@ -107,7 +107,7 @@ impl JobFile {
             } => return Err(err.with_path(original_path)),
         };
         loop {
-            match File::open(path, O::WRONLY | O::CREAT | extra_flags, mode) {
+            match open_destination_path(path, O::WRONLY | O::CREAT | extra_flags, mode) {
                 Ok(file) => return Ok(Self::Opened(file)),
                 Err(err) if err.get_errno() == E::ENOENT && core::mem::take(&mut should_mkdirp) => {
                     create_parent_dirs(path, original_path)?;

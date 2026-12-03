@@ -3146,6 +3146,26 @@ fn start_file_sink(
     Ok(sink)
 }
 
+/// Opens a destination by path. `flags` has `O::CREAT`, and `mode` is for a file that the open creates.
+///
+/// With `O::TRUNC` the open replaces a file that exists, attributes included, and that file would take the
+/// read-only attribute of `mode`. So for such a `mode` the file that exists is opened without `O::CREAT` first.
+#[cfg(windows)]
+pub(crate) fn open_destination_path(
+    path: &bun_core::ZStr,
+    flags: i32,
+    mode: bun_sys::Mode,
+) -> bun_sys::Result<bun_sys::File> {
+    use bun_sys::{E, File, O};
+    if flags & O::TRUNC != 0 && mode & 0o200 == 0 {
+        match File::open(path, flags & !O::CREAT, 0) {
+            Err(err) if err.get_errno() == E::ENOENT => {}
+            opened => return opened,
+        }
+    }
+    File::open(path, flags, mode)
+}
+
 /// Resolves a path like `node:fs`, and borrows a descriptor instead of duplicating it.
 #[cfg(windows)]
 fn start_file_sink(
@@ -3175,7 +3195,7 @@ fn start_file_sink(
     let mut buf = bun_paths::Path::new();
     let path_z = path.slice_z(&mut buf);
     let open =
-        || bun_sys::File::open(path_z, flags, mode).map_err(|err| err.with_path(path.slice()));
+        || open_destination_path(path_z, flags, mode).map_err(|err| err.with_path(path.slice()));
     let file = match open() {
         Err(err) if err.get_errno() == bun_sys::E::ENOENT && mkdirp => {
             let parent = bun_paths::dirname(path.slice()).unwrap_or_else(|| path.slice());

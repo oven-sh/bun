@@ -400,8 +400,22 @@ impl Checker<'_, '_> {
                 None => self.early_grammar_error_at(at, 1108, &[]),
             };
         }
-        if let StmtKind::Return(e) = hir[s].kind {
-            self.leave_unvisited(file, e);
+        if let StmtKind::Return(e) = hir[s].kind
+            && e.is_some()
+        {
+            // `checkAndAggregateReturnExpressionTypes` skips the `await`, so a query can visit the
+            // operand alone.
+            let operand = match hir[e].kind {
+                ExprKind::Await(operand)
+                    if (self.enclosing_fn(file, Parent::Stmt(s)))
+                        .is_some_and(|func| hir[func].flags.contains(Flags::ASYNC)) =>
+                {
+                    self.never_check(self.start_of(file, e), self.start_of(file, operand));
+                    operand
+                }
+                _ => e,
+            };
+            self.leave_unvisited(file, operand);
         }
         None
     }

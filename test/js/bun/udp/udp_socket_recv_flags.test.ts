@@ -64,7 +64,7 @@ describe("udpSocket() receive flags", () => {
       // Send to a closed port on localhost. The kernel replies with ICMP
       // port unreachable; with IP_RECVERR the next recv surfaces ECONNREFUSED.
       // Once: a second send() before that recv would throw the error.
-      sender.send("dead", 1, "127.0.0.1");
+      expect(sender.send("dead", 1, "127.0.0.1")).toBe(true);
 
       try {
         const err = await errPromise;

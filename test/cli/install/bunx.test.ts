@@ -2324,7 +2324,7 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
 
   describe("when the registry cannot be reached", () => {
     // Nothing listens on port 1.
-    const unreachable = "http://127.0.0.1:1";
+    const unreachable = "http://localhost:1";
 
     it.concurrent("a day-old tree is used, with a warning, and isn't changed", async () => {
       using registry = await localRegistry(...toolWithDep());

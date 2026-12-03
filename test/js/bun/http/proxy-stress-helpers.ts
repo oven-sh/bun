@@ -735,11 +735,7 @@ export async function deadPort(): Promise<DeadPort> {
   });
   sink.listen(0, "127.0.0.1");
   await once(sink, "listening");
-  const holder = net.connect({
-    host: "127.0.0.1",
-    port: (sink.address() as net.AddressInfo).port,
-    localAddress: "127.0.0.1",
-  });
+  const holder = net.connect({ host: "127.0.0.1", port: (sink.address() as net.AddressInfo).port });
   holder.on("error", () => {});
   await once(holder, "connect");
   const port = (holder.address() as net.AddressInfo).port;

@@ -3,10 +3,10 @@ import { describe, expect, test } from "bun:test";
 import { isWindows, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { errorMonitor, EventEmitter, on, once } from "node:events";
-import net from "node:net";
 import path from "node:path";
 import type { WebSocket as WsSocket } from "ws";
 import {
+  closedPort,
   createPeer,
   implementations,
   nextEvent,
@@ -63,27 +63,6 @@ async function openBareClient(implementation: WsModule) {
   const conn = await client.peer.connection();
   await opened;
   return { ...client, conn, [Symbol.asyncDispose]: client[Symbol.asyncDispose] };
-}
-
-/**
- * A URL that refuses connections. Its port is in use as the local port of an open client connection, so unlike a port
- * that was just closed, the OS can't assign it to a server in a test that runs concurrently. With `localAddress`,
- * Linux does not assign it to the client that dials it either, which would connect to itself.
- */
-async function refusingUrl() {
-  const accepted: net.Socket[] = [];
-  const server = net.createServer(socket => accepted.push(socket)).listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const { port } = server.address() as net.AddressInfo;
-  const socket = net.connect({ port, host: "127.0.0.1", localAddress: "127.0.0.1" });
-  await once(socket, "connect");
-  return {
-    url: "ws://127.0.0.1:" + socket.localPort,
-    async [Symbol.asyncDispose]() {
-      for (const connection of [socket, ...accepted]) connection.destroy();
-      await new Promise(resolve => server.close(resolve));
-    },
-  };
 }
 
 describe.each(implementations)("ws client events ($name)", ({ ws: implementation, builtin, specifier }) => {
@@ -677,8 +656,7 @@ describe.each(implementations)("ws client events ($name)", ({ ws: implementation
     ] as { name: string; listen(ws: WsSocket, listener: (event: any) => void): unknown }[])(
       "$name alone is enough to handle a refused connection",
       async ({ listen }) => {
-        await using target = await refusingUrl();
-        const ws = new WebSocket(target.url);
+        const ws = new WebSocket("ws://127.0.0.1:" + (await closedPort()));
         const seen: string[] = [];
         listen(ws, event => seen.push(`${event.constructor.name} ${showError(event.error)}`));
         await nextEvent(ws, "close");
@@ -730,8 +708,7 @@ describe.each(implementations)("ws client events ($name)", ({ ws: implementation
   // nothing listens on. `lines` is the child's stdout followed by `exit <code>`.
   async function runChild(script: string, target: PeerOptions | "refuses", drive?: (conn: RawSocket) => unknown) {
     await using peer = target === "refuses" ? undefined : await createPeer(target);
-    await using refusing = peer ? undefined : await refusingUrl();
-    const result = runScript({ specifier }, script, { WS_URL: (peer ?? refusing)!.url });
+    const result = runScript({ specifier }, script, { WS_URL: peer?.url ?? "ws://127.0.0.1:" + (await closedPort()) });
     if (drive) await drive(await peer!.connection());
     const { lines, stderr, exitCode } = await result;
     return { lines: [...lines, "exit " + exitCode], stderr, handshakes: peer?.connections.length };

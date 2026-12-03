@@ -111,4 +111,20 @@ for (const name of ["PBKDF2", "HKDF"]) {
   results[`deriveKey ${name} salt[8] from hash`] = await hex(await deriveKey(name, members, () => {}));
 }
 
+// A wrapped key has only its own members.
+for (const [member, value, jwk] of [
+  ["k", "BQUFBQUFBQUFBQUFBQUFBQ", { kty: "oct" }],
+  ["use", "sig", { kty: "oct", k: "BQUFBQUFBQUFBQUFBQUFBQ" }],
+]) {
+  const algorithm = { name: "AES-GCM", iv: bytes(12) };
+  const key = await subtle.importKey("raw", bytes(16), "AES-GCM", false, ["encrypt", "unwrapKey"]);
+  const wrapped = await subtle.encrypt(algorithm, key, Buffer.from(JSON.stringify(jwk)));
+  Object.prototype[member] = value;
+  const unwrapped = await subtle
+    .unwrapKey("jwk", wrapped, key, algorithm, "AES-GCM", true, ["encrypt"])
+    .then(hex, error => error.name);
+  delete Object.prototype[member];
+  results[`unwrapKey with Object.prototype.${member}`] = unwrapped;
+}
+
 console.log(JSON.stringify(results));

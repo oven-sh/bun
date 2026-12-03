@@ -391,6 +391,8 @@ describe.each([
       "unwrapKey AES-CFB-8 iv[16]": only({ bun: secret, node: both("NotSupportedError, no script") }),
       "unwrapKey AES-CTR counter[16]": secret,
       "unwrapKey RSA-OAEP label[4]": secret,
+      "unwrapKey with Object.prototype.k": "DataError",
+      "unwrapKey with Object.prototype.use": "05050505050505050505050505050505",
     });
     expect(exitCode).toBe(0);
   });

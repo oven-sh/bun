@@ -1616,6 +1616,9 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
                         promise->reject(DataError, "WrappedKey cannot be converted to a JSON object"_s);
                         return;
                     }
+                    // It has no member that script has defined on a prototype. Its arrays need their iterator.
+                    if (auto* object = jwkObject.getObject())
+                        object->setPrototypeDirect(vm, jsNull());
                     auto jwk = convert<IDLDictionary<JsonWebKey>>(state, jwkObject);
                     if (scope.exception()) [[unlikely]] {
                         weakThis->m_pendingPromises.remove(index);

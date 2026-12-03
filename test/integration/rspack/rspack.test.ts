@@ -3,8 +3,12 @@ import { bunEnv, bunExe, isASAN, tempDir } from "harness";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
+// bunEnv makes the retries of a failed request immediate, for tests that let a request fail.
+// This install downloads from the npm registry, so it keeps the default wait between them.
+const env = { ...bunEnv, BUN_CONFIG_HTTP_RETRY_BACKOFF: undefined };
+
 async function run(cmd: string[], cwd: string) {
-  await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stdio: ["ignore", "inherit", "inherit"] });
+  await using proc = Bun.spawn({ cmd, cwd, env, stdio: ["ignore", "inherit", "inherit"] });
   await proc.exited;
   return { exitCode: proc.exitCode, signalCode: proc.signalCode };
 }

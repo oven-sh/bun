@@ -9868,55 +9868,97 @@ impl<'s> Files<'s> {
     }
 
     /// The type parameter lists of the declarations of a class, an interface or an alias.
-    pub(crate) fn type_param_lists(&self, sym: Sym) -> SmallVec<[(FileId, Span<TypeParamId>); 16]> {
-        let lists = self.type_param_lists_and_owners(sym);
-        lists.iter().map(|list| (list.0, list.1)).collect()
+    pub(crate) fn type_param_lists(
+        &self,
+        sym: Sym,
+    ) -> SmallVec<[(FileId, Span<TypeParamId>, ()); 16]> {
+        self.type_param_lists_with(sym, |_, _| ())
     }
 
-    /// Each with its owner. Type parameters with the same name are one symbol if they have the same
-    /// owner: those of the class and interface declarations of one symbol, not those of an exported
-    /// declaration and a local one, and not those of an alias.
+    /// Each with its owner, see `type_param_owner`.
     pub(crate) fn type_param_lists_and_owners(
         &self,
         sym: Sym,
     ) -> SmallVec<[(FileId, Span<TypeParamId>, (bool, u32)); 16]> {
+        self.type_param_lists_with(sym, |file, decl| self.type_param_owner(sym, file, decl))
+    }
+
+    #[inline(always)]
+    fn type_param_lists_with<O>(
+        &self,
+        sym: Sym,
+        owner: impl Fn(FileId, Decl) -> O,
+    ) -> SmallVec<[(FileId, Span<TypeParamId>, O); 16]> {
         let mut lists = SmallVec::new();
-        let flags = self.flags(sym);
-        if !flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE | SymFlags::TYPE_ALIAS) {
+        let generic = SymFlags::CLASS | SymFlags::INTERFACE | SymFlags::TYPE_ALIAS;
+        if !self.flags(sym).intersects(generic) {
             return lists;
         }
-        let is_merged = flags.contains(SymFlags::MERGED);
         for &(file, decl) in self.decls_of(sym).iter() {
-            let (hir, bound) = (self.hir(file), self.bound(file));
-            let (type_params, own) = match decl {
-                Decl::Class(c) => (hir[c].type_params, Some(bound.class_symbol[c.idx()])),
-                Decl::Interface(i) => (hir[i].type_params, Some(bound.interface_symbol[i.idx()])),
-                Decl::Alias(a) => (hir[a].type_params, None),
+            let type_params = match decl {
+                Decl::Class(c) => self.hir(file)[c].type_params,
+                Decl::Interface(i) => self.hir(file)[i].type_params,
+                Decl::Alias(a) => self.hir(file)[a].type_params,
                 _ => continue,
             };
-            let owner = match (own, decl) {
-                _ if is_merged => (false, 0),
-                (Some(own), _) if own.is_none() || own == sym.id => (false, 0),
-                (Some(own), _) => (false, 1 + own.0),
-                (None, Decl::Alias(a)) => (true, a.idx() as u32),
-                (None, _) => (false, 0),
-            };
-            lists.push((file, type_params, owner));
+            lists.push((file, type_params, owner(file, decl)));
         }
         lists
+    }
+
+    /// Whether the declarations that `lists` are of, all of `sym`, can own their type parameters
+    /// separately. Those of a merged symbol, whose lists can be in several files, don't.
+    #[inline(always)]
+    pub(crate) fn can_have_several_type_param_owners(
+        &self,
+        sym: Sym,
+        lists: &[(FileId, Span<TypeParamId>, ())],
+    ) -> bool {
+        lists.len() > 1
+            && lists.iter().all(|list| list.0 == sym.file)
+            && lists.iter().any(|list| !list.1.is_empty())
+            && !self.flags(sym).contains(SymFlags::MERGED)
+    }
+
+    /// Type parameters with the same name are one symbol if they have the same owner: those of the
+    /// class and interface declarations of one symbol, not those of an exported declaration and a
+    /// local one, and not those of an alias.
+    fn type_param_owner(&self, sym: Sym, file: FileId, decl: Decl) -> (bool, u32) {
+        let bound = self.bound(file);
+        let own = match decl {
+            Decl::Class(c) => bound.class_symbol[c.idx()],
+            Decl::Interface(i) => bound.interface_symbol[i.idx()],
+            Decl::Alias(a) => return (true, a.idx() as u32),
+            _ => return (false, 0),
+        };
+        if own.is_none() || own == sym.id {
+            return (false, 0);
+        }
+        (false, 1 + own.0)
     }
 
     /// The minimum and maximum number of type arguments of a reference to `sym`.
     pub(crate) fn type_argument_arity(&self, sym: Sym) -> (usize, usize) {
         match self.only_type_param_list(sym) {
-            Some((file, params)) => self.arity_of_type_param_lists(&[(file, params, (false, 0))]),
-            None => self.arity_of_type_param_lists(&self.type_param_lists_and_owners(sym)),
+            Some((file, params)) => self.arity_of_type_param_lists(&[(file, params, ())]),
+            None => {
+                let lists = self.type_param_lists(sym);
+                if self.can_have_several_type_param_owners(sym, &lists) {
+                    return self.type_argument_arity_by_owners(sym);
+                }
+                self.arity_of_type_param_lists(&lists)
+            }
         }
     }
 
-    fn arity_of_type_param_lists(
+    #[inline(never)]
+    fn type_argument_arity_by_owners(&self, sym: Sym) -> (usize, usize) {
+        self.arity_of_type_param_lists(&self.type_param_lists_and_owners(sym))
+    }
+
+    fn arity_of_type_param_lists<O: Copy + PartialEq>(
         &self,
-        lists: &[(FileId, Span<TypeParamId>, (bool, u32))],
+        lists: &[(FileId, Span<TypeParamId>, O)],
     ) -> (usize, usize) {
         if lists.iter().all(|list| list.1.is_empty()) {
             return (0, 0);
@@ -9926,15 +9968,14 @@ impl<'s> Files<'s> {
         // `appendTypeParameters`, `getMinTypeArgumentCount`, `hasTypeParameterDefault`: type
         // parameters with the same name and owner are one symbol, even within one list (`<T, T>`),
         // and it has a default if any of its declarations has one.
-        let mut all: SmallVec<[(Atom, (bool, u32), bool); 4]> = SmallVec::new();
+        let mut all: SmallVec<[(Atom, O, bool); 4]> = SmallVec::new();
         for &(file, params, owner) in lists {
             let hir = self.hir(file);
             for tp in params.iter() {
                 let (name, has_default) = (hir[tp].name, hir[tp].default.is_some());
                 let is_named = !is_single_list || (name != Atom::NONE && name != known::empty);
-                let is_seen = |seen: &&mut (Atom, (bool, u32), bool)| {
-                    is_named && seen.0 == name && seen.1 == owner
-                };
+                let is_seen =
+                    |seen: &&mut (Atom, O, bool)| is_named && seen.0 == name && seen.1 == owner;
                 match all.iter_mut().find(is_seen) {
                     Some(seen) => seen.2 |= has_default,
                     None => all.push((name, owner, has_default)),

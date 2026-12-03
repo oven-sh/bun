@@ -1689,16 +1689,33 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn local_type_params_of_several_declarations(&self, sym: Sym) -> SmallVec<[TypeId; 4]> {
-        let lists = self.files().type_param_lists_and_owners(sym);
-        if let [(file, params, _)] = lists[..] {
+        let files = self.files();
+        let lists = files.type_param_lists(sym);
+        if files.can_have_several_type_param_owners(sym, &lists) {
+            return self.local_type_params_by_owners(sym);
+        }
+        self.local_type_params_of_lists(&lists)
+    }
+
+    #[inline(never)]
+    fn local_type_params_by_owners(&self, sym: Sym) -> SmallVec<[TypeId; 4]> {
+        self.local_type_params_of_lists(&self.files().type_param_lists_and_owners(sym))
+    }
+
+    #[inline(always)]
+    fn local_type_params_of_lists<O: Copy + PartialEq>(
+        &self,
+        lists: &[(FileId, Span<TypeParamId>, O)],
+    ) -> SmallVec<[TypeId; 4]> {
+        if let [(file, params, _)] = *lists {
             return self.types_of_distinct_type_params(file, params);
         }
         // Each declaration has its own type parameters here. They're taken from a single
         // declaration as far as it has them, so that whatever a constraint or a default references
         // is among them. That's the declaration with the most type parameters, and among those the
         // first that specifies defaults.
-        let mut best: Option<(FileId, Span<TypeParamId>, (bool, u32), bool)> = None;
-        for &(file, params, owner) in &lists {
+        let mut best: Option<(FileId, Span<TypeParamId>, O, bool)> = None;
+        for &(file, params, owner) in lists {
             let hir = self.hir(file);
             let has_defaults = params.iter().any(|tp| hir[tp].default.is_some());
             if best.is_none_or(|(_, most, _, with_defaults)| {
@@ -1711,8 +1728,8 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((best_file, best, best_owner, _)) = best else {
             return SmallVec::new();
         };
-        let mut all: SmallVec<[(Atom, (bool, u32), TypeId); 4]> = SmallVec::new();
-        for &(file, params, owner) in &lists {
+        let mut all: SmallVec<[(Atom, O, TypeId); 4]> = SmallVec::new();
+        for &(file, params, owner) in lists {
             for tp in params.iter() {
                 let name = self.hir(file)[tp].name;
                 if all.iter().any(|known| known.0 == name && known.1 == owner) {

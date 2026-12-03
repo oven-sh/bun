@@ -158,6 +158,69 @@ q.a = 1;
     },
     ["base.ts(5,1) TS2412", "base.ts(6,1) TS2412", "main.js(4,27) TS7008"],
   ],
+  [
+    "names of an augmentation that can't merge with the module's",
+    {},
+    {
+      "main.js": `export {};
+`,
+      "lib.ts": `export const key: unique symbol = Symbol();
+export interface Options { mode?: typeof key }
+export const other = "s";
+`,
+      "a.ts": `import "./lib";
+declare module "./lib" {
+  const key: unique symbol;
+  interface Options { mode?: typeof key }
+  function other(): void;
+  let kind: typeof other;
+  namespace N { let kind: typeof other; }
+}
+`,
+      "b.ts": `import { kind, N } from "./lib";
+export const s: string = kind;
+export const t: string = N.kind;
+`,
+    },
+    [
+      "a.ts(3,9) TS2451",
+      "a.ts(4,23) TS2717",
+      "a.ts(5,12) TS2451",
+      "b.ts(2,14) TS2322",
+      "b.ts(3,14) TS2322",
+      "lib.ts(1,14) TS2451",
+      "lib.ts(3,14) TS2451",
+    ],
+  ],
+  [
+    "names that an augmentation finds in the module",
+    {},
+    {
+      "main.js": `export {};
+`,
+      "lib.ts": `export function value() { return 1; }
+export namespace N { export function f() { return 1; } }
+export class K {}
+`,
+      "a.ts": `import * as value from "./lib";
+declare module "./lib" { interface K { a: ReturnType<typeof value>; } }
+export const a: string = new value.K().a;
+`,
+      "b.ts": `import "./lib";
+function f() { return "s"; }
+declare module "./lib" { namespace N { let g: ReturnType<typeof f>; } }
+f();
+`,
+      "c.ts": `import { N } from "./lib";
+export const c: boolean = N.g;
+`,
+      "d.ts": `const other = "s";
+declare global { namespace G { let g: typeof other; } }
+export { other };
+`,
+    },
+    ["a.ts(3,14) TS2322", "c.ts(2,14) TS2322"],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

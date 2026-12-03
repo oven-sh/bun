@@ -2453,6 +2453,9 @@ impl<'p, 's> Checker<'p, 's> {
         let local = bound.symbol_of_expr(e);
         if local.is_some() {
             let sym = files.sym(file, local);
+            if let Some(export) = self.value_in_reach_of_augmentation(file, e, name, sym) {
+                return Ok(Some(export));
+            }
             // `getSymbol`: an alias that doesn't resolve to a value doesn't match the value
             // meaning, and the search continues in outer scopes. If that finds nothing it is an
             // error, and the alias is the only symbol available.
@@ -2485,6 +2488,35 @@ impl<'p, 's> Checker<'p, 's> {
                 .map_err(|error| error.0),
             Err(_) => Ok(files.global(name, SymFlags::VALUE)),
         }
+    }
+
+    /// What `e` resolves to instead of `local`, which the binder found in `e`'s own file: in an augmentation, the
+    /// exports of the module, namespace or enum it's merged with come before the names declared around it.
+    fn value_in_reach_of_augmentation(
+        &self,
+        file: FileId,
+        e: ExprId,
+        name: Atom,
+        local: Sym,
+    ) -> Option<Sym> {
+        let hir = self.hir(file);
+        let pos = hir[e].pos;
+        let is_in_augmentation = hir.modules.iter().any(|module| {
+            let loc = hir[module.stmt].loc;
+            !matches!(module.name, crate::hir::ModuleName::Ident(_))
+                && loc.pos <= pos
+                && pos < loc.end
+        });
+        if !is_in_augmentation {
+            return None;
+        }
+        let scope = self.enclosing_scope_of_expr(file, e);
+        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+        let files = self.files();
+        // An export of the block itself is among its locals, also if it can't merge with the module's.
+        let found = files.resolve_name(file, scope, name, meaning)?;
+        let found = files.export_symbol_of_value_symbol_if_exported(found);
+        (found.file != file && found != local).then_some(found)
     }
 
     /// `getSymbol` for `found`, the symbol `resolve_identifier` returned for `e`, this time using

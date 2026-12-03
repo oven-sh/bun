@@ -12,10 +12,10 @@ const MAX_DEPTH: u8 = 4;
 const MAX_SIZE: u32 = 64;
 
 /// The sources after these aren't followed.
-const MAX_SOURCES: usize = 32;
+const MAX_SOURCES: usize = 12;
 
 /// How deep the properties of a parameter are told apart.
-const MAX_PATH: usize = 6;
+const MAX_PATH: usize = 5;
 
 /// Steps of a path that aren't properties: an element, and what a promise leads to.
 pub(super) const ELEMENT: Atom = Atom(u32::MAX);

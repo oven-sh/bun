@@ -431,6 +431,18 @@ const aotTestsThatAskAlpine = [
   "aot/perf/",
   "aot/load/unsupported-options",
 ];
+// Alpine on x64 as well, and on no other lane: what runs there for the count of instructions alone. The driver of the programs
+// passes a `// Grows: linear` program unjudged where no counter opens (test/aot/run-parallel.ts), and none opens on Ubuntu, where
+// perf_event_open answers errno 13, or on the Alpine arm64 lane, where it answers errno 2: the list above would build and run
+// the programs there for nothing. The programs that say `// Grows: the build` are not listed: the peak of their builds is judged
+// wherever they run, and that judge fails a program by a megabyte now and then. The last entry is the table of what each lane
+// can. Here it holds that this lane counts. It runs on Debian too, and the lines of the other lanes are held by nothing.
+const aotTestsThatAskForACount = [
+  "aot/parallel/what-grows-with-its-data/",
+  "aot/what-a-program-takes-grows-with-its-data",
+  "aot/many-modules-in-place",
+  "aot/what-this-lane-can",
+];
 // Windows as well: there the compiler is built by another toolchain, which the listings hold against the others, and the library
 // holds other code.
 const aotTestsThatAskWindows = [
@@ -503,7 +515,8 @@ function runsOnThisLane(testPath: string, execPath: string) {
     linuxDistro === distroOfAotTest(path) ||
     (!sharesAotTests && beginsWithOneOf(aotTestsThatAskTheSystem)) ||
     (isWindows && beginsWithOneOf(aotTestsThatAskWindows)) ||
-    (isMusl && beginsWithOneOf(aotTestsThatAskAlpine))
+    (isMusl && beginsWithOneOf(aotTestsThatAskAlpine)) ||
+    (isMusl && isX64 && beginsWithOneOf(aotTestsThatAskForACount))
   );
 }
 // A file says so where it judges by a clock, or by the memory that is held or left.

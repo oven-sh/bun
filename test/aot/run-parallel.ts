@@ -98,6 +98,10 @@
 //                                      t is a count of instructions: under --instructions, and without it wherever Linux lets this process open a counter of its own (in CI:
 //                                      Alpine on x64). Elsewhere the executable is run at each size all the same and held to end as the program ends, and what the clock
 //                                      read is said and not judged. So a square that only the code for one platform has shows only where that platform counts.
+//                                      A run that is counted has a collector that starts by what was allocated, never by the clock, and runs on the thread of the
+//                                      program (withSteadyCollections): the counter follows every thread, and what the collector's do goes by how busy the machine is.
+//                                      A count sees bytes as the C library handles them. That of Alpine takes 0.4 instructions to copy a byte, 5 to move one within
+//                                      its buffer, and one to fill any number: a square of fills does not show there. glibc takes at most 0.05 a byte for each of the three.
 //                                      All three lines or none. Not asked under --more-flags or ASAN.
 //                                      Whoever writes one: the passes make some 200 M instructions at the smallest size; what it keeps alive stays small (past some 30,000
 //                                      cells a unit costs twice as much, once, in plain Bun too: three sizes cannot tell that step from a square); plain Bun is linear in it
@@ -1013,6 +1017,18 @@ const withoutCollections = {
   BUN_JSC_smallHeapSize: "2000000000",
   BUN_JSC_largeHeapSize: "2000000000",
 };
+// For the runs whose instructions are counted for `// Grows: linear`. The counter follows every thread of a run, and what the collector's threads do goes by
+// how they are scheduled. On a busy machine, with the C library of the lane that counts, the growth of 24 of the 109 programs of parallel/what-grows-with-its-data
+// moved by more than 0.1 in 24 runs, and one that reads 5.1 read over its bound of 6 in 7 of 500. With these a collection starts when enough has been allocated,
+// never on a timer, and runs on the thread of the program: one of the 109 still moves by more than 0.1, and what read over 6 read 5.09 in each of 500.
+// test/aot/perf/twins.ts counts under the same.
+const withSteadyCollections = {
+  BUN_GC_TIMER_DISABLE: "1",
+  BUN_JSC_percentCPUPerMBForEdenTimer: "0",
+  BUN_JSC_percentCPUPerMBForFullTimer: "0",
+  BUN_JSC_useConcurrentGC: "0",
+  BUN_JSC_numberOfGCMarkers: "1",
+};
 
 function unmetBounds(file: string, counted: Map<string, number>, bounds: Bound[], who: "build" | "executable") {
   return bounds.flatMap(({ name, relation, bound, todo }) => {
@@ -1036,20 +1052,30 @@ const mostThatIsLinear = 6;
  * The clock is no count: on one kind of machine two programs that counted read 3.92 and 4.08 read 10.15 and 9.66 by it, the second by the least of seven runs at each size.
  */
 async function measureGrowth(
-  { growth, exitCode }: Program,
+  { growth, exitCode, envOfExecutable }: Program,
   executable: string,
   cwd: string,
   env: Record<string, string | undefined>,
 ): Promise<{ growth: number; measured?: string; message?: string; output?: Output }> {
   const { sizes } = growth!;
   const isCounted = countsInstructions || opensCounterOfItsOwn();
-  // A count has no noise to speak of, and an eighth of the work says the same.
+  // Under steady collections a count has no noise to speak of, and an eighth of the work says the same.
   const passes = isCounted ? Math.max(1, Math.round(growth!.passes / 8)) : growth!.passes;
   const counted = `${executable}.instructions`;
   const take = async (size: number): Promise<{ output: Output; taken: number }> => {
-    const sized = { ...env, SIZE: String(size), PASSES: String(passes) };
+    // What the program says of its own environment stands, as in its other runs.
+    const sized = {
+      ...env,
+      ...(isCounted && withSteadyCollections),
+      ...envOfExecutable,
+      SIZE: String(size),
+      PASSES: String(passes),
+    };
     if (isCounted && !countsInstructions) {
-      const run = await withSlot(() => measureHere(cwd, [executable], timeLimit([executable]) * 1000, sized));
+      // As what start() runs, it writes no core where a signal ends it: the runner lays a new core at the door of whatever it is running then.
+      const run = await withSlot(() =>
+        measureHere(cwd, withoutCoreDump([executable]), timeLimit([executable]) * 1000, sized),
+      );
       const output = {
         exitCode: run.signalCode ? null : run.exitCode,
         signal: run.signalCode,
@@ -1408,7 +1434,7 @@ async function run(program: Program): Promise<void> {
           ? await measureGrowthOfBuild(program, executable, cwd, envOfRuns, (entry, outfile) =>
               command(1, entry, outfile),
             )
-          : await measureGrowth(program, executable, cwd, { ...envOfRuns, ...program.envOfExecutable })
+          : await measureGrowth(program, executable, cwd, envOfRuns)
         : undefined;
     if (grown?.message) return fail(program, "growth", grown.message, grown.output ?? compiled.output);
     const passes = {

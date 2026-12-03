@@ -1,7 +1,7 @@
 // Runs one command as a child of this process and counts what it costs. ./measure-check.ts calls it, and also runs this file as a program of its own, so
 // it imports nothing of the tests' harness.
 import { dlopen, FFIType, ptr, read as readMemory } from "bun:ffi";
-import { readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { endAtMemoryLimit } from "../harness/memory-limit";
 
 /**
@@ -33,8 +33,11 @@ export function openInstructionCounter(pid: number) {
   attr[5] = disabled | inherit | exclude_kernel | exclude_hv | enable_on_exec;
   const counter = Number(syscall(SYS_perf_event_open, ptr(attr), pid, -1, -1, 0));
   if (counter < 0) {
+    const errno = readMemory.i32(__errno_location()!, 0);
+    // Errno 13 refuses whoever asks before the kernel looks for a counter, so the line also says what the kernel could count with.
     sayOnce(
-      `${notCounted}: perf_event_open fails with errno ${readMemory.i32(__errno_location()!, 0)}, kernel.perf_event_paranoid is ${readFileSync("/proc/sys/kernel/perf_event_paranoid", "utf8").trim()}`,
+      `${notCounted}: perf_event_open fails with errno ${errno}, kernel.perf_event_paranoid is ${readFileSync("/proc/sys/kernel/perf_event_paranoid", "utf8").trim()}, ` +
+        `/sys/bus/event_source/devices has ${eventSources()}`,
     );
     return undefined;
   }
@@ -51,6 +54,14 @@ export function openInstructionCounter(pid: number) {
 }
 
 export const notCounted = "instructions are not counted here";
+/** `cpu` (x64) or `armv8_pmuv3..` (arm64) is the processor's own counters. */
+function eventSources() {
+  try {
+    return readdirSync("/sys/bus/event_source/devices").sort().join(" ") || "nothing";
+  } catch {
+    return "nothing that can be read";
+  }
+}
 const said = new Set<string>();
 /** Once a process. */
 export function sayOnce(line: string) {

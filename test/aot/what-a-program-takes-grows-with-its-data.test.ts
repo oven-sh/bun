@@ -29,6 +29,23 @@ const square =
   "function seek(list) { let at = -1; for (let i = 0; i < list.length; i++) if (list[i] === -1) at = i; return at; }\n" +
   "function once() { const list = []; let sum = 0; for (let i = 0; i < size; i++) { list.push(i); sum = (sum + weigh(i) + seek(list)) | 0; } return sum + list.length; }\n" +
   runsItsPasses;
+// A run that is counted is handed a collector that is held still: `withSteadyCollections` of run-parallel.ts. This program is the square above unless it is handed that,
+// so where its runs are counted it passes only as long as they are.
+const steady = [
+  "BUN_GC_TIMER_DISABLE=1",
+  "BUN_JSC_percentCPUPerMBForEdenTimer=0",
+  "BUN_JSC_percentCPUPerMBForFullTimer=0",
+  "BUN_JSC_useConcurrentGC=0",
+  "BUN_JSC_numberOfGCMarkers=1",
+];
+const squareUnlessSteady =
+  `const steady = ${JSON.stringify(steady)}.every(said => process.env[said.split("=")[0]] === said.split("=")[1]);\n` +
+  square.replace("seek(list)) | 0", "(steady ? 0 : seek(list))) | 0");
+// A run that is counted may write no core where a signal ends it, as every other run that the driver starts: scripts/runner.node.ts lays a new core at the door of
+// whatever it is running then. This program is the square unless the most that it may write of a core is a byte.
+const squareUnlessNoCore =
+  'const noCore = /^Max core file size +[01] /m.test(require("node:fs").readFileSync("/proc/self/limits", "utf8"));\n' +
+  square.replace("seek(list)) | 0", "(noCore ? 0 : seek(list))) | 0");
 const notRead =
   "read: not of the form `// Sizes: <n> <4n> <16n>`, `// Passes: <n>`, `// Grows: linear`, each once" +
   ", or three rising sizes and `// Grows: the build, linear` or `the build, a square`";
@@ -124,6 +141,8 @@ async function expectBuildsAreJudged(...flags: string[]) {
     "says-a-square-and-writes-one.js": "pass",
     "linear.js": "pass",
     "a-square.js": "growth: what it takes grows faster than its data",
+    "a-square-unless-its-collector-is-held-still.js": "pass",
+    "a-square-unless-it-may-write-no-core.js": "pass",
   };
   using dir = tempDir("what-a-build-takes-grows-with-its-program", {
     "tsconfig.json": "{}",
@@ -132,6 +151,8 @@ async function expectBuildsAreJudged(...flags: string[]) {
     "says-a-square-and-writes-one.js": headOfLarger.replace("linear", "a square") + writer("size * size"),
     "linear.js": head + linear,
     "a-square.js": head + square,
+    "a-square-unless-its-collector-is-held-still.js": head + squareUnlessSteady,
+    "a-square-unless-it-may-write-no-core.js": head + squareUnlessNoCore,
   });
   const root = String(dir);
   const files = Object.keys(expected).map(name => join(root, name));

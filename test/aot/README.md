@@ -97,6 +97,7 @@ A test that does not pass today is a `test.todo(..)` with its body.
 ## CI
 
 - A test file that asks the operating system something (processes, files, sockets, memory, native code) runs on every platform only if `aotTestsThatAskTheSystem` in `scripts/runner.node.ts` lists it. Everything else runs on Linux alone, because the compiler is deterministic.
+- A program that says `// Grows: linear` is judged by a count of instructions on Alpine x64 alone, where a counter opens. It runs there only if `aotTestsThatAskForACount` in `scripts/runner.node.ts` lists its folder. A test file that opens a counter is in that list, in `aotTestsThatAskAlpine` or in `aotTestsThatAskTheSystem`. `tests-outside-the-folders-of-the-compiler-run-on-every-lane.test.ts` holds both.
 - A platform or a sanitizer that cannot run a program has a line for it in `test/expectations.txt`, with the reason.
 - On the lane with a sanitizer, a file that neither `aotTestsThatAskTheSystem` nor `test/parallel-allowlist.json` takes in runs with `AOT_PROGRAMS_ALONE=1`: its builds write the program without a copy of Bun around it. A file that looks into the executable, or builds over one, imports `harness/real-executables.ts`.
 - A script that only writes the input of a test is started with `bunOfScripts` of `harness/bun-of-scripts.ts`.

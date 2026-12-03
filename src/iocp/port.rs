@@ -447,17 +447,23 @@ impl Port {
     fn take_due_hangup(&self) -> Option<Packet> {
         /// Enough to drain what a pipe holds. An unrelated pipe may never run out of data.
         const MAX_WAIT_ROUNDS: u64 = 4;
+        /// The read behind the data fails a round later, and then that waits.
+        const MAX_SIGNAL_WAIT_ROUNDS: u64 = 2 * (MAX_WAIT_ROUNDS + 1);
         let mut pending = self.pending_hangups.borrow_mut();
-        let waited_rounds = self.deferred_round.get() - pending.front()?.1;
-        let is_failed_io = |&(packet, _): &(Packet, u64)| !self.requests.is_signal(packet);
-        let index = if self.deferred_read_count.get() > 0 {
-            (waited_rounds > MAX_WAIT_ROUNDS).then_some(0)
-        } else {
-            // A process has closed its pipes when it is signaled. The read behind the data fails a round later.
-            pending.iter().position(is_failed_io).or_else(|| {
-                (waited_rounds > MAX_WAIT_ROUNDS + 1 || !self.may_dispatch_hangup()).then_some(0)
-            })
-        };
+        if pending.is_empty() {
+            return None;
+        }
+        // A process has closed its pipes when it is signaled.
+        let is_failed_io_ahead =
+            !pending.iter().all(|it| self.requests.is_signal(it.0)) || self.may_dispatch_hangup();
+        let index = pending.iter().position(|&(packet, queued_round)| {
+            let waited_rounds = self.deferred_round.get() - queued_round;
+            if is_failed_io_ahead && self.requests.is_signal(packet) {
+                waited_rounds > MAX_SIGNAL_WAIT_ROUNDS
+            } else {
+                self.deferred_read_count.get() == 0 || waited_rounds > MAX_WAIT_ROUNDS
+            }
+        });
         pending.remove(index?).map(|(packet, _)| packet)
     }
 

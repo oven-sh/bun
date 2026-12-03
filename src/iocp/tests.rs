@@ -379,9 +379,20 @@ fn signal_is_dispatched_after_deferred_hangup() {
     if !has_wait_packets() {
         return;
     }
-    for data in ["a", "abc", "abcdef"] {
+    for (data, is_other_pipe_busy) in ["a", "abc", "abcdef"]
+        .into_iter()
+        .flat_map(|data| [(data, false), (data, true)])
+    {
         let port = Port::new().unwrap();
         let log = Rc::<RefCell<String>>::default();
+        let (other, other_writer) = create_pipe(&port, OverlappedFile::new_exclusive);
+        let other_writer = Rc::new(other_writer);
+        let other_writer_clone = Rc::clone(&other_writer);
+        let refill = move || other_writer_clone.write_all(b".").unwrap();
+        start_read_loop(Rc::new(other), Rc::default(), Rc::new(refill));
+        if is_other_pipe_busy {
+            other_writer.write_all(b".").unwrap();
+        }
         let (input, writer) = create_pipe(&port, OverlappedFile::new_exclusive);
         read_to_end(Rc::clone(&port), Rc::new(input), Rc::clone(&log));
         let event = w::CreateEventW().unwrap();
@@ -393,6 +404,7 @@ fn signal_is_dispatched_after_deferred_hangup() {
         w::set_event(&event);
         run_until(&port, || log.borrow().len() == data.len() + 2);
         assert_eq!(*log.borrow(), format!("{data}ES"));
+        port.shutdown();
     }
 }
 

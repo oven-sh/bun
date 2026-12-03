@@ -2,11 +2,10 @@
 #include_next <stdint.h>
 #elif !defined _STDINT_H
 #define _STDINT_H
-#define __bun_cc_types(n) \
-  typedef __INT##n##_TYPE__ int##n##_t, int_least##n##_t, int_fast##n##_t; \
-  typedef __UINT##n##_TYPE__ uint##n##_t, uint_least##n##_t, uint_fast##n##_t;
-__bun_cc_types(8) __bun_cc_types(16) __bun_cc_types(32) __bun_cc_types(64)
-typedef __INTPTR_TYPE__ intptr_t;
+#define __bun_cc_types(n)                                                    \
+    typedef __INT##n##_TYPE__ int##n##_t, int_least##n##_t, int_fast##n##_t; \
+    typedef __UINT##n##_TYPE__ uint##n##_t, uint_least##n##_t, uint_fast##n##_t;
+__bun_cc_types(8) __bun_cc_types(16) __bun_cc_types(32) __bun_cc_types(64) typedef __INTPTR_TYPE__ intptr_t;
 typedef __UINTPTR_TYPE__ uintptr_t;
 typedef __INTMAX_TYPE__ intmax_t;
 typedef __UINTMAX_TYPE__ uintmax_t;

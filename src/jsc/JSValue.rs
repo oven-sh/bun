@@ -897,6 +897,15 @@ impl JSValue {
     pub fn attach_async_stack_from_promise(self, global: &JSGlobalObject, promise: &JSPromise) {
         Bun__attachAsyncStackFromPromise(global, self, Some(promise))
     }
+    /// As [`attach_async_stack_from_promise`](Self::attach_async_stack_from_promise), but replaces
+    /// the frames that the error has. Returns whether it did.
+    pub fn prefer_async_stack_from_promise(
+        self,
+        global: &JSGlobalObject,
+        promise: &JSPromise,
+    ) -> bool {
+        Bun__preferAsyncStackFromPromise(global, self, promise)
+    }
     pub fn get_unix_timestamp(self) -> f64 {
         JSC__JSValue__getUnixTimestamp(self)
     }
@@ -1505,6 +1514,20 @@ impl JSValue {
         AsyncContextFrame__withAsyncContextIfNeeded(global, self)
     }
 
+    /// As [`with_async_context_if_needed`](Self::with_async_context_if_needed), but none is a context
+    /// too: for a callback that may be called with no microtask checkpoint before or after it.
+    /// Only [`call`](Self::call) takes the result.
+    #[inline]
+    pub fn with_async_context(self, global: &JSGlobalObject) -> JSValue {
+        unsafe extern "C" {
+            safe fn AsyncContextFrame__withAsyncContext(
+                global: &JSGlobalObject,
+                callback: JSValue,
+            ) -> JSValue;
+        }
+        AsyncContextFrame__withAsyncContext(global, self)
+    }
+
     /// For a handler script sets on something long-lived whose events arrive from the event loop: it
     /// continues the `Bun.ModuleGraph` whose script set it, without the `AsyncLocalStorage` stores of
     /// that moment. Outside any graph, `self` unchanged.
@@ -1992,6 +2015,11 @@ unsafe extern "C" {
     ) -> bool;
     /// 0 = nothing to pin, 1 = pinned an ArrayBuffer (unpin later), 2 = held a bufferless view (nothing to unpin).
     safe fn JSC__JSValue__pinArrayBuffer(this: JSValue) -> u8;
+    safe fn Bun__preferAsyncStackFromPromise(
+        global: &JSGlobalObject,
+        err: JSValue,
+        promise: &JSPromise,
+    ) -> bool;
     safe fn Bun__attachAsyncStackFromPromise(
         global: &JSGlobalObject,
         err: JSValue,

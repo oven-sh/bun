@@ -30,6 +30,7 @@ pub struct PackageInstall<'a> {
     /// the `CacheDirectory`, the cwd sentinel, or a
     /// short-lived `Dir` held by the caller — `PackageInstall` never closes it.
     pub(crate) cache_dir: Fd,
+    pub(crate) cache_dir_path: &'a [u8],
     pub(crate) cache_dir_subpath: &'a ZStr,
     pub(crate) destination_dir_subpath: &'a ZStr,
 
@@ -45,7 +46,11 @@ pub struct PackageInstall<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct PackageFiles<'a> {
     pub(crate) cache_dir: Fd,
+    pub(crate) cache_dir_path: &'a [u8],
     pub(crate) cache_dir_subpath: &'a ZStr,
+    /// The path of the `destination_dir` that `install` gets.
+    #[cfg(windows)]
+    pub(crate) destination_dir_path: &'a [u8],
     pub(crate) destination_dir_subpath: &'a ZStr,
 }
 
@@ -344,14 +349,11 @@ fn mkdir_recursive_os_path(path: &[u16]) -> sys::Maybe<()> {
     })
 }
 
-/// With the `\\?\` prefix.
 #[cfg(windows)]
-fn long_path_of(dir: Fd) -> Result<OSPath, bun_errno::SystemErrno> {
-    use bun_sys::windows::{self, Win32ErrorExt as _};
-    let mut buf = bun_paths::w_path_buffer_pool::get();
-    let len = windows::GetFinalPathNameByHandleW(dir.native(), &mut buf[..], 0)
-        .map_err(|err| err.to_e())?;
-    Ok(OSPath::from(&buf[..len]))
+fn long_os_path(parts: &[&[u8]]) -> OSPath {
+    let mut path = OSPath::from_parts(parts);
+    path.make_long_path();
+    path
 }
 
 /// Open a directory handle relative to `dir`.
@@ -839,7 +841,9 @@ pub(crate) struct LinkJob {
     pub(crate) dependency_id: DependencyID,
     /// The `node_modules` to install into. The creator of the batch keeps it open.
     pub(crate) tree_dir: Fd,
-    pub(crate) cache_dir: Fd,
+    #[cfg(windows)]
+    pub(crate) tree_path: Box<[u8]>,
+    pub(crate) cache: &'static crate::package_manager::directories::CacheDirectory,
     pub(crate) cache_dir_subpath: bun_core::ZBox,
     pub(crate) destination_dir_subpath: bun_core::ZBox,
     /// See `PackageInstaller::copy_trees`.
@@ -878,8 +882,11 @@ impl LinkBatch {
             move_aside(tree_dir, &job.destination_dir_subpath, job.random)
         };
         let result = PackageFiles {
-            cache_dir: job.cache_dir,
+            cache_dir: job.cache.handle.fd(),
+            cache_dir_path: &job.cache.path,
             cache_dir_subpath: &job.cache_dir_subpath,
+            #[cfg(windows)]
+            destination_dir_path: &job.tree_path,
             destination_dir_subpath: &job.destination_dir_subpath,
         }
         .install(
@@ -1331,6 +1338,10 @@ impl PackageFiles<'_> {
         }
     }
 
+    fn source_path(&self) -> path::Path {
+        path::Path::resolve_as_os(self.cache_dir_path, self.cache_dir_subpath)
+    }
+
     fn init_install_dir(
         &mut self,
         destination_dir: &Dir,
@@ -1339,19 +1350,18 @@ impl PackageFiles<'_> {
     ) -> Result<InstallDirState, Box<Failure>> {
         let destbase = destination_dir;
         let destpath = self.destination_dir_subpath;
+        #[cfg(windows)]
+        let src = self.source_path();
 
         let cached_package_dir = match {
             #[cfg(windows)]
             {
                 if method == Method::Symlink {
-                    bun_sys::open_dir_no_renaming_or_deleting_windows(
-                        self.cache_dir,
-                        self.cache_dir_subpath.as_bytes(),
-                    )
-                    .map(Dir::from_fd)
-                    .map_err(Into::into)
+                    bun_sys::open_dir_no_renaming_or_deleting_windows(self.cache_dir, &src)
+                        .map(Dir::from_fd)
+                        .map_err(Into::into)
                 } else {
-                    open_dir(self.cache_dir, self.cache_dir_subpath)
+                    open_dir(self.cache_dir, &src)
                 }
             }
             #[cfg(not(windows))]
@@ -1382,9 +1392,7 @@ impl PackageFiles<'_> {
 
         #[cfg(windows)]
         {
-            let mut dest = long_path_of(destbase.fd())
-                .map_err(|err| Failure::boxed(err.into(), Step::OpeningDestDir))?;
-            dest.push(destpath);
+            let dest = long_os_path(&[self.destination_dir_path, destpath]);
 
             if let Err(err) = sys::mkdir_w(&dest) {
                 // Like `make_open_real_dir`, replace a symlink at the destination, never follow it.
@@ -1397,8 +1405,7 @@ impl PackageFiles<'_> {
                 let _ = mkdir_recursive_os_path(&dest);
             }
 
-            let src = long_path_of(walker.root())
-                .map_err(|err| Failure::boxed(err.into(), Step::CopyingFiles))?;
+            let src = long_os_path(&[&src]);
             Ok(InstallDirState { walker, dest, src })
         }
     }
@@ -1662,11 +1669,7 @@ impl PackageFiles<'_> {
             Ok(())
         });
         #[cfg(not(windows))]
-        let result = {
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let mut source_dir = path::Path::from(sys::get_fd_path(state.walker.root(), &mut buf)?);
-            copy(&state.subdir, &mut state.walker, &mut source_dir)
-        };
+        let result = copy(&state.subdir, &mut state.walker, &mut self.source_path());
 
         Ok(match result {
             Ok(()) => InstallResult::Success,
@@ -1807,11 +1810,7 @@ impl<'a> PackageInstall<'a> {
         // When we're linking on Windows, we want to avoid keeping the source directory handle open
         #[cfg(windows)]
         {
-            let mut dest_wide = match long_path_of(destination_dir.fd()) {
-                Ok(wide) => wide,
-                Err(err) => return InstallResult::fail(err.into(), Step::LinkingDependency),
-            };
-            dest_wide.push(dest_path);
+            let dest_wide = long_os_path(&[&self.node_modules.path, dest_path]);
             if subdir.is_some() {
                 let _ = mkdir_recursive_os_path(dest_wide.dirname().unwrap_or_default());
             }
@@ -1964,7 +1963,10 @@ impl<'a> PackageInstall<'a> {
 
         PackageFiles {
             cache_dir: self.cache_dir,
+            cache_dir_path: self.cache_dir_path,
             cache_dir_subpath: self.cache_dir_subpath,
+            #[cfg(windows)]
+            destination_dir_path: &self.node_modules.path,
             destination_dir_subpath: self.destination_dir_subpath,
         }
         .install(

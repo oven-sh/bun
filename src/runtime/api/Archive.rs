@@ -25,7 +25,7 @@ pub(crate) enum Compression {
 #[derive(Clone, Copy)]
 pub(crate) struct GzipOptions {
     /// Compression level: 1 (fastest) to 12 (maximum compression). Default is 6.
-    pub level: bun_deflate::Level,
+    pub level: bun_zlib::one_shot::Level,
 }
 
 pub(crate) struct Archive {
@@ -196,7 +196,7 @@ fn parse_compression_options(
         }
 
         // Parse level option (1-12, default 6)
-        let mut level = bun_deflate::Level::DEFAULT;
+        let mut level = bun_zlib::one_shot::Level::DEFAULT;
         if let Some(level_val) = options_arg.get_truthy(global, "level")? {
             if !level_val.is_number() {
                 return Err(
@@ -206,7 +206,7 @@ fn parse_compression_options(
             let level_num = i32::try_from(level_val.to_int64()).ok();
             let Some(valid) = level_num
                 .filter(|&level| level >= 1)
-                .and_then(bun_deflate::Level::new)
+                .and_then(bun_zlib::one_shot::Level::new)
             else {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "Archive: level must be between 1 and 12"
@@ -1089,10 +1089,11 @@ impl CompressError {
     }
 }
 
-fn compress_gzip(data: &[u8], level: bun_deflate::Level) -> Result<Vec<u8>, CompressError> {
-    use bun_deflate::{Error, Format};
+fn compress_gzip(data: &[u8], level: bun_zlib::one_shot::Level) -> Result<Vec<u8>, CompressError> {
+    use bun_zlib::deflate::Container;
+    use bun_zlib::one_shot::{Error, compress_to_vec};
 
-    bun_deflate::compress_to_vec(data, Format::Gzip, level).map_err(|err| match err {
+    compress_to_vec(data, Container::Gzip, level).map_err(|err| match err {
         Error::Alloc(_) => CompressError::OutOfMemory,
         _ => CompressError::GzipCompressFailed,
     })

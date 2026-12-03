@@ -2347,19 +2347,17 @@ static CREATE_COMPILER_RT_DIR_ONCE: Once = Once::new();
 
 impl CompilerRT {
     fn create_compiler_rt_dir() {
-        // `bun_resolver::fs::FileSystem` (the inline canonical surface) doesn't
-        // yet expose an inherent `tmpdir()`; reuse the crate-local
-        // `FileSystemTmpdirExt` shim already in service for `jsc_hooks`.
-        use crate::cli::upgrade_command::FileSystemTmpdirExt as _;
-        let Ok(tmpdir) = Fs::FileSystem::get().tmpdir() else {
+        let mut path =
+            bun_paths::Path::resolve_as_os(bun_core::top_level_dir(), Fs::RealFS::tmpdir_path());
+        let Ok(tmpdir) = bun_sys::Dir::open(&path) else {
             return;
         };
 
         // Prefer the reusable per-user directory; if it cannot be safely
         // populated, fall back to a freshly created, randomly named one.
         #[cfg(unix)]
-        if let Some(bun_cc) = Self::open_owned_compiler_rt_dir(&tmpdir)
-            && Self::populate_compiler_rt_dir(&bun_cc)
+        if let Some((bun_cc, name)) = Self::open_owned_compiler_rt_dir(&tmpdir)
+            && Self::populate_compiler_rt_dir(&bun_cc, &path.push_scoped(&name))
         {
             return;
         }
@@ -2376,7 +2374,8 @@ impl CompilerRT {
             let Ok(dir) = tmpdir.open_at_with(name.as_bytes(), dir_flags) else {
                 return;
             };
-            let _ = Self::populate_compiler_rt_dir(&dir);
+            path.push(name.as_bytes());
+            let _ = Self::populate_compiler_rt_dir(&dir, &path);
             return;
         }
     }
@@ -2409,7 +2408,7 @@ impl CompilerRT {
     /// Stage every header into `bun_cc` and publish its path; returns false
     /// (leaving nothing published) if any entry could not be written -- e.g.
     /// a pre-planted symlinked entry refused by the no-follow write.
-    fn populate_compiler_rt_dir(bun_cc: &bun_sys::Dir) -> bool {
+    fn populate_compiler_rt_dir(bun_cc: &bun_sys::Dir, path: &ZStr) -> bool {
         for (name, source) in CompilerRtSources::SOURCES {
             if !Self::write_compiler_rt_file(bun_cc, name.as_bytes(), source) {
                 return false;
@@ -2425,18 +2424,8 @@ impl CompilerRT {
             }
         }
 
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let Ok(path) = bun_sys::get_fd_path(bun_cc.fd(), &mut path_buf) else {
-            return false;
-        };
-        // `ZBox::from_bytes` panics on OOM.
-        let path = ZBox::from_bytes(&*path);
-        let Ok(node_path) = bun_sys::get_fd_path(node_dir.fd(), &mut path_buf) else {
-            return false;
-        };
-        let node_path = ZBox::from_bytes(&*node_path);
-        let _ = COMPILER_RT_DIR.set(path);
-        let _ = COMPILER_RT_NODE_DIR.set(node_path);
+        let _ = COMPILER_RT_DIR.set(path.to_zbox());
+        let _ = COMPILER_RT_NODE_DIR.set(bun_paths::Path::from_parts(&[path, b"node"]).to_zbox());
         true
     }
 
@@ -2470,7 +2459,7 @@ impl CompilerRT {
     /// group or others, so a pre-planted or shared entry is never used to
     /// stage compiler headers.
     #[cfg(unix)]
-    fn open_owned_compiler_rt_dir(tmpdir: &bun_sys::Dir) -> Option<bun_sys::Dir> {
+    fn open_owned_compiler_rt_dir(tmpdir: &bun_sys::Dir) -> Option<(bun_sys::Dir, Vec<u8>)> {
         let uid = bun_sys::c::getuid();
         let mut dir_name = Vec::new();
         write!(&mut dir_name, "bun-cc-{uid}").ok()?;
@@ -2492,7 +2481,7 @@ impl CompilerRT {
         if st.st_uid != uid || (st.st_mode & (libc::S_IWGRP | libc::S_IWOTH)) != 0 {
             return None;
         }
-        Some(dir)
+        Some((dir, dir_name))
     }
 
     pub(crate) fn dir() -> Option<&'static ZStr> {

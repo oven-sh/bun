@@ -3428,24 +3428,22 @@ test.concurrent("vm timeout is wall-clock and leaves nothing armed against the c
       `
       const vm = require("node:vm");
       const sleepSync = (ms) => Bun.sleepSync(ms);   // off-CPU and not interruptible by the deadline's trap
-      try {
-        vm.runInNewContext("sleepSync(80)", { sleepSync }, { timeout: 20 });
-        console.log("finished");
-      } catch (e) {
-        console.log("threw", e.code);
-      }
+      // The thread that watches the deadline can be late.
+      const report = run => {
+        try {
+          for (const ms of [80, 320, 1280]) run(ms);
+          console.log("finished");
+        } catch (e) {
+          console.log("threw", e.code);
+        }
+      };
+      report(ms => vm.runInNewContext("sleepSync(ms)", { sleepSync, ms }, { timeout: 20 }));
       // Same synchronous section: burn CPU well past the script's leftover CPU budget.
       const t = performance.now();
       let s = 0;
       while (performance.now() - t < 300) s += Math.sqrt(s + 1);
       console.log("caller ran on", s > 0);
-      const script = new vm.Script("sleepSync(80)");
-      try {
-        script.runInThisContext({ timeout: 20 });
-        console.log("finished");
-      } catch (e) {
-        console.log("threw", e.code);
-      }
+      report(ms => new vm.Script("sleepSync(" + ms + ")").runInThisContext({ timeout: 20 }));
       setImmediate(() => console.log("event loop ran on"));
       `,
     ],

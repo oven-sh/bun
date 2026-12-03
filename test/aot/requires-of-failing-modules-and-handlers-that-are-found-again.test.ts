@@ -69,7 +69,7 @@ console.log(log.length, log.join("|").length, deep);
 console.log(log.filter((_, k) => k % 11 === 0).join("\\n"));
 `;
 
-test("require() of failing graphs and handlers found again answer as without compiled code", async () => {
+test("failing require() calls and repeated throws behave as in bun run", async () => {
   using dir = tempDir("aot-requires-of-failing-modules", files);
   for (const entry of ["entry.cjs", "handlers.cjs"]) {
     const plain = await run([bunExe(), "./" + entry], String(dir), { ...bunEnv, NO_COLOR: "1" });

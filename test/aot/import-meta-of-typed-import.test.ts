@@ -48,7 +48,7 @@ test("answers", async () => {
 `,
 };
 
-test("import.meta of a file that is loaded under a type names the file", async () => {
+test("import.meta of a typed import names the file", async () => {
   using dir = tempDir("aot-import-meta-of-typed-import", files);
   const directory = String(dir);
   const expected = {
@@ -70,7 +70,7 @@ test("import.meta of a file that is loaded under a type names the file", async (
   expect(compiled.exitCode).toBe(0);
 }, 180_000);
 
-test("import.meta of a file that is loaded under a type in a test run", async () => {
+test("import.meta of a typed import in a test run", async () => {
   using dir = tempDir("aot-import-meta-of-typed-import-test", files);
   const directory = String(dir);
   for (const words of [[], ["--aot"]]) {

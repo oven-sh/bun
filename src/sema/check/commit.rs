@@ -1011,8 +1011,8 @@ impl<'s> Checker<'_, 's> {
 
     /// True if the visit of the last file measured variances that it didn't share because another file decides them. See
     /// `Task::decides_variances`.
-    pub fn has_left_variances_undecided(&self) -> bool {
-        self.task.has_left_variances_undecided()
+    pub fn has_unshared_variances(&self) -> bool {
+        self.task.has_unshared_variances()
     }
 
     /// Returns the symbols whose variances got this task discarded, because it measured them in a cycle before the first
@@ -1177,8 +1177,8 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// Call after `set_first_in_order`. See `Task::decides_variances`.
-    pub fn set_first_before_last_round(&self, is_first: bool) {
-        self.task.set_first_before_last_round(is_first);
+    pub fn set_first_in_round(&self, is_first: bool) {
+        self.task.set_first_in_round(is_first);
     }
 
     /// Call after `check_file` and any later queries about the file. `is_last` means the task ends with this file.

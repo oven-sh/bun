@@ -1,5 +1,6 @@
 pub(crate) mod asked_by_test_runner;
 pub(crate) mod builtin_uses;
+mod bun_run_parser;
 pub(crate) mod bundled_commonjs;
 pub(crate) mod compiler_declarations;
 pub(crate) mod contents;
@@ -25,7 +26,6 @@ pub(crate) mod manual_mocks;
 pub(crate) mod module_paths;
 pub(crate) mod modules_with_queries;
 pub(crate) mod objects_created_below;
-mod parser_of_bun_run;
 pub(crate) mod plugin_modules;
 pub mod project;
 pub(crate) mod react_compiler;

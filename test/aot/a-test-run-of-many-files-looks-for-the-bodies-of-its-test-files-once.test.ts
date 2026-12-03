@@ -8,21 +8,21 @@ import { test } from "./supported";
 
 const upTo = (count: number, line: (index: number) => string) =>
   Array.from({ length: count }, (_, index) => line(index));
-const functionsOfFile = 100;
+const functionCountPerFile = 100;
 
 function writeTestFile(file: number) {
-  const names = upTo(functionsOfFile, index => `f${file}_${index}`);
+  const names = upTo(functionCountPerFile, index => `f${file}_${index}`);
   return [
     `import { expect, test } from "bun:test";`,
     ...(file ? [] : [`import evaluates from "../evaluates.cjs";`]),
     ...names.map((name, index) => `function ${name}(x) { return x + ${index}; }`),
     `const all = [${names.join(", ")}];`,
-    `test("it runs", () => { expect(all.length).toBe(${functionsOfFile}); ${file ? "" : `expect(evaluates.run("2")).toBe(3); `}});`,
+    `test("it runs", () => { expect(all.length).toBe(${functionCountPerFile}); ${file ? "" : `expect(evaluates.run("2")).toBe(3); `}});`,
     "",
   ].join("\n");
 }
 
-async function millionsOutsideLoops(files: number) {
+async function measureInstructions(files: number) {
   using dir = tempDir("aot-many-test-files", {
     "package.json": `{ "name": "p", "type": "module" }\n`,
     "evaluates.cjs": "exports.run = function (text) { var own = 1; return eval(text) + own; };\n",
@@ -55,10 +55,10 @@ async function millionsOutsideLoops(files: number) {
 }
 
 test.skipIf(!isLinux || isDebug || isASAN || !!without("a counter of instructions"))(
-  "twice as many test files of a hundred functions take about twice the instructions",
+  "instructions grow linearly with the number of test files",
   async () => {
-    const few = await millionsOutsideLoops(300);
-    const many = await millionsOutsideLoops(600);
+    const few = await measureInstructions(300);
+    const many = await measureInstructions(600);
     console.error(`SCALING: 300 files: ${few} M instructions | 600: ${many} M | ${(many / few).toFixed(2)} times`);
     expect(many / few).toBeLessThan(2.1);
   },

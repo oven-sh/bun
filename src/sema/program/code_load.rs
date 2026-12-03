@@ -331,7 +331,7 @@ pub(super) struct CodeTarget<'r> {
     pub(super) is_loaded_with_importer: bool,
     pub(super) has_shared_type: bool,
     pub(super) has_type_of_shared_kind: bool,
-    pub(super) is_export_of_code: bool,
+    pub(super) is_code_export: bool,
     /// The load does not spell the name. The build has followed it through values.
     pub(super) is_name_followed: bool,
 }
@@ -348,7 +348,7 @@ impl<'r> CodeTarget<'r> {
             is_loaded_with_importer: false,
             has_shared_type: false,
             has_type_of_shared_kind: false,
-            is_export_of_code: false,
+            is_code_export: false,
             is_name_followed: false,
         }
     }

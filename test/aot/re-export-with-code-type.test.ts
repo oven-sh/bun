@@ -33,7 +33,7 @@ const expected = types
   .map(name => `${name} runs\n${name} console.log( named,value value named\n`)
   .join("");
 
-test("a re-export with a type of code, of a file that is also imported as text", async () => {
+test("re-export a file as code and import it as text", async () => {
   using dir = tempDir("aot-re-export-with-code-type", files);
   const plain = await run([bunExe(), "main.mjs"], String(dir), bunEnv);
   expect(plain.stdout).toBe(expected);

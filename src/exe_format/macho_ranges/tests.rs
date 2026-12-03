@@ -707,7 +707,7 @@ fn cut_files_are_signed_on_both_architectures() {
 }
 
 #[test]
-fn signature_of_cut_file_covers_payload_bigger_than_template() {
+fn cut_file_signature_covers_large_payload() {
     for architecture in [Architecture::X86_64, Architecture::Aarch64] {
         let mut template = toy_macho(architecture);
         remove_ranges(&mut template, &[cut(3, 5)]).unwrap();
@@ -724,7 +724,7 @@ fn signature_of_cut_file_covers_payload_bigger_than_template() {
 }
 
 #[test]
-fn whole_x86_64_file_keeps_signature_of_template() {
+fn uncut_x86_64_file_keeps_template_signature() {
     let template = toy_macho(Architecture::X86_64);
     for has_code in [false, true] {
         let written = write_payload(&template, &PAYLOAD, has_code);

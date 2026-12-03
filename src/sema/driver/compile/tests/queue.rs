@@ -661,7 +661,7 @@ fn task_numbers_differ_between_passes() {
 }
 
 /// Returns what the check with little stack says about the stack, and the codes that the check of the whole program reports.
-fn check_chain_with_little_stack(step: &str) -> (bool, Vec<u32>) {
+fn check_chain_with_small_stack(step: &str) -> (bool, Vec<u32>) {
     use std::fmt::Write;
     let length = 400;
     let mut chain = "import { run } from \"./run\";\n".to_owned();
@@ -702,25 +702,25 @@ fn check_chain_with_little_stack(step: &str) -> (bool, Vec<u32>) {
 }
 
 #[test]
-fn a_chain_of_functions_that_call_the_next_in_an_argument_starts_over_from_lower() {
+fn deep_call_chain_in_arguments_fits_small_stack() {
     for step in [
         "return run(x, (y) => next(y));",
         "return run(x, (y) => { const result = next(y); return result; });",
         "return run(x, () => run(x, (y) => next(y)));",
         "return run(next(x), (y) => y);",
     ] {
-        let checked = check_chain_with_little_stack(step);
+        let checked = check_chain_with_small_stack(step);
         assert_eq!(checked, (false, vec![2322]), "{step}");
     }
 }
 
 #[test]
-fn a_chain_of_functions_that_call_the_next_in_a_loop_starts_over_from_lower() {
+fn deep_call_chain_in_loops_fits_small_stack() {
     for step in [
         "let result; for (;;) { if (result) return result; result = next(x); }",
         "let result; while (!result) { result = run(x, (y) => next(y)); } return result;",
     ] {
-        let checked = check_chain_with_little_stack(step);
+        let checked = check_chain_with_small_stack(step);
         assert_eq!(checked, (false, vec![2322]), "{step}");
     }
 }

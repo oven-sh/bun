@@ -24,7 +24,7 @@ use crate::ir::{
 use crate::load::sources::parsed_source;
 use crate::load::{PerProject, ProgramFile, ProjectId, SourceKind};
 use crate::lower::{KeptBetweenWays, find_file_that_asks_mock};
-use crate::module_keys::{is_path_of_form, type_attribute_of};
+use crate::module_keys::{has_form_suffix, type_attribute_of};
 use crate::modules::{
     self, ExportBinding, ExportLookup, ImportBinding, Interop, ModuleFailureKind, ModuleGraph,
     ModuleKind, ModuleRef, Shape, Spelling, SyntheticExportRule, compare_code_units,
@@ -1244,7 +1244,7 @@ impl RecordBuilder<'_, '_, '_> {
                 let query = parsed_source(files, file.file)
                     .and_then(|it| it.file_with_query.as_ref())
                     .map_or(&b""[..], |it| &*it.query);
-                if is_path_of_form(sources.public_path(file.file), file_name, query, loader) {
+                if has_form_suffix(sources.public_path(file.file), file_name, query, loader) {
                     let attribute = type_attribute_of(loader).as_bytes();
                     record.type_attribute = Some(self.strings.intern(attribute));
                 }

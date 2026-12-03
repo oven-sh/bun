@@ -28,7 +28,7 @@ console.log(JSON.stringify({ ends, runs, same: (typedLater as unknown) === typed
 `,
 };
 
-test("a file that is imported plainly, with a type and with the same word as a query", async () => {
+test("import one file plainly, with a type and with the type as a query", async () => {
   using dir = tempDir("aot-typed-import-beside-query", files);
   const directory = String(dir);
   const expected = {

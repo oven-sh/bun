@@ -15,7 +15,7 @@ use crate::load::loaders::{
 };
 use crate::load::plugin_modules::ENTRY_TEXT_NAMESPACE;
 use crate::load::sources::{ModulePaths, PluginModuleName, SourceKind, parsed_source};
-use crate::module_keys::{path_of_form, path_of_form_beside_queries};
+use crate::module_keys::{path_of_form, path_of_form_with_prefixes};
 use crate::options::PathOptions;
 use crate::statistics::Stage;
 
@@ -174,16 +174,16 @@ pub(super) fn compute_public_path(context: &PathContext<'_>, input: &PathInput<'
     if !matches!(loader, Loader::Js | Loader::Jsx | Loader::Ts | Loader::Tsx) {
         return path_of_form(&path, loader).into();
     }
-    let path_of_file = [input.file_name, input.query].concat();
-    let is_path_with_query = |marks| {
-        let form = path_of_form_beside_queries(&path_of_file, loader, marks);
+    let file_path = [input.file_name, input.query].concat();
+    let collides_with_query = |prefix_count| {
+        let form = path_of_form_with_prefixes(&file_path, loader, prefix_count);
         maps.paths_with_queries.contains(&form)
     };
-    let mut marks = 0;
-    while is_path_with_query(marks) {
-        marks += 1;
+    let mut prefix_count = 0;
+    while collides_with_query(prefix_count) {
+        prefix_count += 1;
     }
-    path_of_form_beside_queries(&path, loader, marks).into()
+    path_of_form_with_prefixes(&path, loader, prefix_count).into()
 }
 
 pub(super) fn compute_name_of_third_party_file(

@@ -13,7 +13,7 @@ const program = `
 `;
 
 test.skipIf(!isLinux || isASAN || !!without("a C compiler"))(
-  "a compiled program starts where a drawn address is taken",
+  "a compiled program starts when the address it picks is in use",
   async () => {
     using dir = tempDir("aot-place-code", { "main.ts": program });
     const folder = String(dir);

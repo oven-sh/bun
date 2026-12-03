@@ -3,7 +3,7 @@ use bun_js_parser::{Define, Parser, ParserOptions};
 use bun_options_types::jsx;
 use bun_sema::session::Arena;
 
-pub(crate) fn is_taken_by_bun_run(path: &[u8], text: &[u8], loader: Loader) -> bool {
+pub(crate) fn parses_in_bun_run(path: &[u8], text: &[u8], loader: Loader) -> bool {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
     let _scope = store.enter();

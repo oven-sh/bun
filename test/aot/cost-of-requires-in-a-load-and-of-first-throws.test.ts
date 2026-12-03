@@ -11,7 +11,7 @@ const runs = 5;
 
 const programs: Record<string, { size: number; files: (size: number) => Record<string, string> }> = {
   // require() inside a load asks whether the graph it loads leads back to a CommonJS file that runs.
-  "a require() inside a load of a graph that other requires have asked about": {
+  "a nested require() of a graph that was already searched": {
     size: 1_200,
     files: size => {
       const numbers = Array.from({ length: size }, (_, k) => k);

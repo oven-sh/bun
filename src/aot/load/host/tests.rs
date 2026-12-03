@@ -1384,7 +1384,7 @@ fn query_string_import_in_test_run_is_left_to_run_time() {
 }
 
 #[test]
-fn test_file_that_typescript_alone_refuses_keeps_its_tree() {
+fn test_file_only_typescript_rejects_is_still_parsed() {
     let refused = "export const h = 3;\nexport const k = h << (h > (1) ? h : 4);";
     let files = [("main.ts", refused), ("both.ts", "export const h = ;")];
     with_test_run_host(&files, |fixture| {

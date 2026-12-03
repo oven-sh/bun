@@ -636,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn payload_writer_signs_symbols_where_signature_is_blank() {
+    fn payload_writer_replaces_blank_signature() {
         let mut template = toy_macho();
         let mut header: mach_header_64 = read_at(&template, 0);
         header.cputype = CPU_TYPE_X86_64;

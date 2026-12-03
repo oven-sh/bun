@@ -66,7 +66,7 @@ impl<'p> Checker<'p, '_> {
     }
 
     /// Leaves out what `other` does.
-    pub(in crate::check) fn set_left_out_as_in(&mut self, other: &Self) {
+    pub(in crate::check) fn copy_left_out_from(&mut self, other: &Self) {
         self.left_out.bodies = other.left_out.bodies;
         self.left_out.files_of_loader = other.left_out.files_of_loader;
     }

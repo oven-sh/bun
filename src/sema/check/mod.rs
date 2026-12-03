@@ -1250,9 +1250,9 @@ impl<'s> Program<'s> {
             context_sensitivity_visits: Default::default(),
             unwind_to: usize::MAX,
             lowest_to_start_over: 0,
-            none_starts_over_below: NoneStartsOver::default(),
+            failed_restart_search: FailedRestartSearch::default(),
             unwound: Vec::new(),
-            is_unwound: Default::default(),
+            unwound_set: Default::default(),
             deeper_than_stack: Default::default(),
             unwind_work: 0,
             restart_with: None,
@@ -2283,11 +2283,11 @@ pub struct Checker<'p, 's> {
     /// The height of `stack` above the innermost query that waits in `retry_too_deep_query`. What starts over is
     /// looked for from here up.
     lowest_to_start_over: usize,
-    none_starts_over_below: NoneStartsOver,
+    failed_restart_search: FailedRestartSearch,
     /// The queries that the waiting ones in `retry_too_deep_query` unwound.
     unwound: Vec<Query>,
     /// The same. A query that gets back to one of them from a full stack is part of a ring that needs more stack than there is.
-    is_unwound: crate::util::FxHashSet<Query>,
+    unwound_set: crate::util::FxHashSet<Query>,
     /// Those whose retry failed. They're rejected until the end of `check_file`, like the `rejected_expressions`.
     deeper_than_stack: crate::util::FxHashSet<Query>,
     /// `work` of the next `enter` while unwinding. That `enter` takes the slow path (`work_trap`).
@@ -2815,7 +2815,7 @@ fn stack_pointer() -> usize {
 /// `starts_over_from_lower` has looked at `stack` up to `height`, while the frame below that had this serial, and found no
 /// two queries that start over. Without it, every query made in the last quarter of the stack would look at the whole `stack`.
 #[derive(Clone, Copy, Default)]
-struct NoneStartsOver {
+struct FailedRestartSearch {
     height: usize,
     serial: u64,
     /// True if nothing above `height` starts over either.
@@ -3403,11 +3403,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let starts_over = |q: &Query| {
             matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_))
-                && !self.is_declared_in_inference_context(*q)
+                && !self.has_context_in_progress(*q)
                 && (self.flow_loops.is_empty() || self.is_resolution(*q))
         };
         let floor = self.lowest_to_start_over.min(self.stack.len());
-        let known = self.none_starts_over_below;
+        let known = self.failed_restart_search;
         let frame = known
             .height
             .checked_sub(1)
@@ -3434,7 +3434,7 @@ impl<'p, 's> Checker<'p, 's> {
             (floor..self.stack.len()).find(starts_over_at)
         });
         let is_deeper =
-            |q: &Query| self.is_unwound.contains(q) || self.deeper_than_stack.contains(q);
+            |q: &Query| self.unwound_set.contains(q) || self.deeper_than_stack.contains(q);
         let has_come_around = innermost.is_some_and(|innermost| {
             is_deeper(&innermost) || self.stack[floor..].iter().any(is_deeper)
         });
@@ -3445,7 +3445,7 @@ impl<'p, 's> Checker<'p, 's> {
                 (at, innermost, between.collect::<Vec<_>>())
             }
             _ => {
-                self.none_starts_over_below = NoneStartsOver {
+                self.failed_restart_search = FailedRestartSearch {
                     height: self.stack.len(),
                     serial: self.frames.last().map_or(0, |frame| frame.serial),
                     is_final: has_come_around,
@@ -3454,7 +3454,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         let unwound = self.unwound.len();
-        self.is_unwound.extend(&between);
+        self.unwound_set.extend(&between);
         self.unwound.extend(between);
         bun_core::scoped_log!(
             SemaCycles,
@@ -3480,7 +3480,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// True if what `q` is about is declared in one of the expressions being checked as arguments, or in a function whose
     /// first check is in progress or isn't published yet.
-    fn is_declared_in_inference_context(&self, q: Query) -> bool {
+    fn has_context_in_progress(&self, q: Query) -> bool {
         if self.inference_contexts.is_empty()
             && self.context_checking.is_empty()
             && self.context_checked_under.is_empty()
@@ -3561,7 +3561,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let unwound = restart_with.map_or(0, |it| it.1);
         for q in self.unwound.drain(unwound..) {
-            self.is_unwound.remove(&q);
+            self.unwound_set.remove(&q);
             if !is_resolved {
                 self.deeper_than_stack.insert(q);
             }

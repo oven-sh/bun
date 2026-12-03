@@ -3301,7 +3301,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// - No variances were read while they were being measured, or no symbol's measurement depended on that of another that
     ///   was in progress (`measurements_crossed`). The results of a cycle of several symbols can depend on where it was
     ///   entered, and then the first task in program order decides them (`Program::is_invalid`). That task can share them,
-    ///   and any task can if they're the same from everywhere (`is_measured_alike_from_everywhere`).
+    ///   and any task can if they're the same from everywhere (`are_variances_order_independent`).
     /// - The task has recorded nothing that wasn't shared, or it's the first in program order. The commit of any other task
     ///   can be discarded for what it recorded, with the errors it reported. A thread that takes the result then doesn't
     ///   evaluate the code that reported them.
@@ -3333,8 +3333,8 @@ impl<'p, 's> Checker<'p, 's> {
         let has_notes = !self.task.order_dependent_variances.is_empty();
         let depends_on_entry = !decides
             && !self.task.was_discarded()
-            && (now.2 != before.2 && self.task.has_variances_that_depend_on_entry()
-                || has_crossed && (is_open || !self.is_measured_alike_from_everywhere()));
+            && (now.2 != before.2 && self.task.has_entry_dependent_variances()
+                || has_crossed && (is_open || !self.are_variances_order_independent()));
         let is_decided_elsewhere = depends_on_entry || has_notes && !decides;
         let reason = match () {
             _ if (now.0, now.1) != (before.0, before.1) => Some(NotShared::Diagnostic),
@@ -3349,7 +3349,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ => None,
         };
         if is_decided_elsewhere && reason == Some(NotShared::Notes) && !self.task.was_discarded() {
-            self.task.note_undecided_variances();
+            self.task.note_unshared_variances();
         }
         if reason == Some(NotShared::Notes) && self.has_uncommitted_measurement_cycle {
             self.note_variances_awaiting_commit();
@@ -3385,7 +3385,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// dropped with everything it stored and reported.
     ///
     /// That's as many symbols as there are in the cycle, from each of them. For a large cycle a thrown-away visit is cheaper.
-    fn is_measured_alike_from_everywhere(&self) -> bool {
+    fn are_variances_order_independent(&self) -> bool {
         const LARGEST_CYCLE: usize = 16;
         let measured = &self.variances_measured;
         if measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
@@ -3394,7 +3394,7 @@ impl<'p, 's> Checker<'p, 's> {
         measured.iter().all(|&(first, _)| {
             let mut checker = Box::new(self.p.checker_reusing(None));
             checker.set_requested(self.expected);
-            checker.set_left_out_as_in(self);
+            checker.copy_left_out_from(self);
             checker.stack_base = self.stack_base;
             checker.stack_limit = self.stack_limit;
             checker.begin_task(u32::MAX, 0);

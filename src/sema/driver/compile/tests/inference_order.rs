@@ -559,7 +559,7 @@ fn types_in_a_circle_across_files_do_not_depend_on_the_threads() {
 }
 
 #[test]
-fn a_cycle_is_not_measured_again_while_a_class_in_it_reads_as_empty() {
+fn cycle_with_empty_variances_is_not_remeasured() {
     let text = "export class N2<T> { m0!: <U extends T>(x: U) => N3<() => T>; }\n\
              export class N3<T> { m0!: N0<N3<T>>; }\n\
              export class N0<T> { m2!: (x: N1<T extends string ? T : number>) => void; }\n\
@@ -573,7 +573,7 @@ fn a_cycle_is_not_measured_again_while_a_class_in_it_reads_as_empty() {
 }
 
 #[test]
-fn variances_in_a_cycle_do_not_depend_on_the_threads() {
+fn cyclic_variances_do_not_depend_on_threads() {
     let globals = "interface Array<T> { length: number; [n: number]: T; at(index: number): T | undefined }\n\
                    interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
                    interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
@@ -629,7 +629,7 @@ fn variances_in_a_cycle_do_not_depend_on_the_threads() {
 }
 
 #[test]
-fn a_file_that_takes_long_still_decides_the_variances_of_a_cycle() {
+fn slow_first_file_decides_cyclic_variances() {
     let globals = "interface Array<T> { length: number; [n: number]: T; map<U>(f: (x: T) => U): U[] }\n\
                    interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
                    interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
@@ -678,7 +678,7 @@ fn a_file_that_takes_long_still_decides_the_variances_of_a_cycle() {
 }
 
 #[test]
-fn a_marker_type_of_a_symbol_that_is_being_measured_closes_a_cycle() {
+fn marker_type_of_symbol_in_progress_closes_cycle() {
     let globals = "interface Array<T> { length: number; [n: number]: T }\n\
                    interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
                    interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
@@ -733,7 +733,7 @@ fn a_marker_type_of_a_symbol_that_is_being_measured_closes_a_cycle() {
 }
 
 #[test]
-fn an_error_reported_while_variances_are_measured_is_not_lost() {
+fn error_during_variance_measurement_is_reported() {
     let globals = "interface Array<T> { length: number; [n: number]: T }\n\
                    interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
                    interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
@@ -765,7 +765,7 @@ fn an_error_reported_while_variances_are_measured_is_not_lost() {
 }
 
 #[test]
-fn a_file_behind_one_that_waits_for_the_last_round_decides_variances_in_a_cycle() {
+fn file_after_deferred_file_decides_cyclic_variances() {
     let globals = "interface Array<T> { length: number; [n: number]: T }\n\
                    interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
                    interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
@@ -798,7 +798,7 @@ fn a_file_behind_one_that_waits_for_the_last_round_decides_variances_in_a_cycle(
 }
 
 #[test]
-fn two_files_that_wait_for_the_last_round_decide_variances_in_program_order() {
+fn deferred_files_decide_variances_in_program_order() {
     let globals = "interface Array<T> { length: number; [n: number]: T }\n\
                    interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
                    interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\

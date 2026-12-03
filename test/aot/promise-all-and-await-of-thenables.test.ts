@@ -11,7 +11,7 @@ raiseDefaultTimeout(120_000);
 const modes = [{}, { BUN_JSC_slowPathAllocsBetweenGCs: "53" }];
 
 for (const name of ["promise-all", "thenables"]) {
-  test.concurrent(`${name}: the same jobs in the same order as under bun run`, async () => {
+  test.concurrent(`${name}: jobs run in the same order as in bun run`, async () => {
     using dir = tempDir("promise-all-and-await-of-thenables", {
       "package.json": `{ "type": "module" }`,
       "main.ts": await Bun.file(

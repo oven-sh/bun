@@ -141,23 +141,23 @@ pub fn path_of_form(path: &[u8], loader: Loader) -> Vec<u8> {
     [path, b"?", loader_name(loader).as_bytes()].concat()
 }
 
-pub fn path_of_form_beside_queries(path: &[u8], loader: Loader, marks: usize) -> Vec<u8> {
-    let marks = MARK_BESIDE_QUERIES.repeat(marks);
-    [path, b"?", &marks, loader_name(loader).as_bytes()].concat()
+pub fn path_of_form_with_prefixes(path: &[u8], loader: Loader, prefix_count: usize) -> Vec<u8> {
+    let prefixes = TYPE_PREFIX.repeat(prefix_count);
+    [path, b"?", &prefixes, loader_name(loader).as_bytes()].concat()
 }
 
-const MARK_BESIDE_QUERIES: &[u8] = b"type=";
+const TYPE_PREFIX: &[u8] = b"type=";
 
 pub fn path_without_form(path: &[u8]) -> Option<&[u8]> {
     let mark = bun_core::strings::last_index_of_char(path, b'?')?;
     Some(&path[..mark])
 }
 
-pub fn is_path_of_form(path: &[u8], file_name: &[u8], query: &[u8], loader: Loader) -> bool {
+pub fn has_form_suffix(path: &[u8], file_name: &[u8], query: &[u8], loader: Loader) -> bool {
     path_without_form(path).is_some_and(|file| {
         let suffix = &path[file.len()..];
         let mut word = &suffix[1..];
-        while let Some(rest) = word.strip_prefix(MARK_BESIDE_QUERIES) {
+        while let Some(rest) = word.strip_prefix(TYPE_PREFIX) {
             word = rest;
         }
         *word == *loader_name(loader).as_bytes()

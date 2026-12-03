@@ -776,8 +776,8 @@ fn is_like_new(task: &mut Task) -> bool {
         can_recheck_early,
         is_first_in_order,
         is_first_in_component,
-        is_first_before_last_round,
-        has_left_variances_undecided,
+        is_first_in_round,
+        has_unshared_variances,
         cycle_members,
         members_in_progress,
         cycle_members_added,
@@ -808,8 +808,8 @@ fn is_like_new(task: &mut Task) -> bool {
         && !can_recheck_early.get()
         && !is_first_in_order.get()
         && !is_first_in_component.get()
-        && !is_first_before_last_round.get()
-        && !has_left_variances_undecided.get()
+        && !is_first_in_round.get()
+        && !has_unshared_variances.get()
         && cycle_members.get_mut().is_empty()
         && members_in_progress.get_mut().is_like_new()
         && cycle_members_added.get() == 0
@@ -882,8 +882,8 @@ fn ended_task_is_like_new() {
     check(&|task| task.can_recheck_early.set(true));
     check(&|task| task.set_first_in_order(true, false));
     check(&|task| task.set_first_in_order(false, true));
-    check(&|task| task.set_first_before_last_round(true));
-    check(&|task| task.note_undecided_variances());
+    check(&|task| task.set_first_in_round(true));
+    check(&|task| task.note_unshared_variances());
     check(&|task| task.cycle_members.get_mut().push(1));
     check(&|task| (task.members_in_progress.get_mut()).add(0..1, 0, 1, |_| {}));
     check(&|task| task.cycle_members_added.set(1));

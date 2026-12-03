@@ -913,7 +913,7 @@ fn add_target<'r>(
         loader,
     };
     let index = targets.len() as u32;
-    let is_export_of_code = is_export && host.loads_as_code(file.path, loader) && {
+    let is_code_export = is_export && host.loads_as_code(file.path, loader) && {
         let untyped = resolver.loader_request(file.path, kind, None, None);
         host.loads_as_code(file.path, host.loader_of(&untyped))
     };
@@ -929,7 +929,7 @@ fn add_target<'r>(
         is_loaded_with_importer: is_statement,
         has_shared_type: is_statement && has_type_of_shared_kind,
         has_type_of_shared_kind,
-        is_export_of_code,
+        is_code_export,
         is_name_followed,
     });
     index

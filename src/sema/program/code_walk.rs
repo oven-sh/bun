@@ -2235,37 +2235,37 @@ fn share_modules_among_types<'r>(
 
 #[derive(Default)]
 struct FirstForms<'r> {
-    of_imports: FxHashMap<&'r [u8], u32>,
-    of_exports_of_code: FxHashMap<&'r [u8], u32>,
+    imports: FxHashMap<&'r [u8], u32>,
+    code_exports: FxHashMap<&'r [u8], u32>,
 }
 
 impl<'r> FirstForms<'r> {
-    fn form_of_import(
+    fn import_form(
         &mut self,
         host: &dyn CodeHost,
         LoadKey { path, loader }: LoadKey<'r>,
         asked_for: u32,
     ) -> u32 {
         let exported = match host.loads_as_code(path, loader) {
-            true => self.of_exports_of_code.get(path).copied(),
+            true => self.code_exports.get(path).copied(),
             false => None,
         };
         let first = exported.unwrap_or(asked_for);
-        *self.of_imports.entry(path).or_insert(first)
+        *self.imports.entry(path).or_insert(first)
     }
 
-    fn form_of_export_of_code(
+    fn code_export_form(
         &mut self,
         host: &dyn CodeHost,
         files: &[WalkedFile<'_, 'r>],
         path: &'r [u8],
         asked_for: u32,
     ) -> u32 {
-        let imported = self.of_imports.get(path).copied().filter(|&it| {
+        let imported = self.imports.get(path).copied().filter(|&it| {
             let LoadKey { path, loader } = files[it as usize].target.key;
             host.loads_as_code(path, loader)
         });
-        imported.unwrap_or_else(|| *self.of_exports_of_code.entry(path).or_insert(asked_for))
+        imported.unwrap_or_else(|| *self.code_exports.entry(path).or_insert(asked_for))
     }
 }
 
@@ -2286,15 +2286,15 @@ fn share_form<'r>(
     };
     let CodeTarget {
         key,
-        is_export_of_code,
+        is_code_export,
         ..
     } = file.code_targets()[next];
-    if !first_forms.of_imports.contains_key(path) && cannot_be_read() {
+    if !first_forms.imports.contains_key(path) && cannot_be_read() {
         return;
     }
-    let reached = match is_export_of_code {
-        true => first_forms.form_of_export_of_code(host, files, path, asked_for),
-        false => first_forms.form_of_import(host, key, asked_for),
+    let reached = match is_code_export {
+        true => first_forms.code_export_form(host, files, path, asked_for),
+        false => first_forms.import_form(host, key, asked_for),
     };
     retarget_load(files, index, next, reached);
 }

@@ -35,6 +35,36 @@ export let d: Lib.A;
     },
     ["lib.d.ts(3,24) TS2686", "lib.d.ts(4,22) TS2686", "other.d.ts(1,24) TS2686"],
   ],
+  [
+    "rest parameters of callbacks and overloads",
+    {},
+    {
+      "main.js": `/**
+ * @callback First
+ * @param {...number[]} x
+ * @param {number} y
+ */
+/**
+ * @callback Optional
+ * @param {...number[]} [y]
+ */
+/**
+ * @callback Last
+ * @param {number} x
+ * @param {...number[]} y
+ */
+/**
+ * @overload
+ * @param {...number[]} x
+ * @param {number} y
+ * @returns {void}
+ */
+/** @param {...any} x */
+export function f(...x) {}
+`,
+    },
+    ["main.js(3,4) TS1014", "main.js(8,4) TS1047", "main.js(8,4) TS2370", "main.js(17,4) TS1014"],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

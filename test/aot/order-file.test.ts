@@ -100,30 +100,33 @@ function codeOfStart(path: string) {
 const buildProgram = (directory: string, order?: string, flags?: string[]) =>
   build(directory, "program", order, flags, directory);
 
-// What several cases ask for is made once, by the case that asks first, and stays until the last case has ended.
+// What several cases ask for is made once, by the case that asks first.
 const once = <T extends {}>(make: () => T) => {
   let made: T | undefined;
   return () => (made ??= make());
 };
-const kept: Disposable[] = [];
-afterAll(() => {
-  for (const folder of kept) folder[Symbol.dispose]();
-});
-function keep(folder: Disposable) {
-  kept.push(folder);
-  return String(folder);
-}
 
+// The unordered and the ordered executable are removed once they have been read and run: with a sanitizer each is hundreds of megabytes.
 const unorderedProgram = once(async () => {
-  const dir = keep(tempDir("aot-order-file-unordered", { "program.ts": program, "helper.ts": helper }));
-  const { executable } = await buildProgram(dir);
-  return { executable, bytes: bytesOf(executable) };
+  using dir = tempDir("aot-order-file-unordered", { "program.ts": program, "helper.ts": helper });
+  const { executable } = await buildProgram(String(dir));
+  const bytes = bytesOf(executable);
+  const ran = await run([executable]);
+  // It has no recorder: told where to record, it writes no file.
+  const order = join(String(dir), "recorded");
+  const toldToRecord = { ...(await run([executable], { BUN_AOT_ORDER_OUT: order })), recorded: existsSync(order) };
+  return { bytes, ran, toldToRecord };
 });
 
 // Where a file was recorded doesn't matter: the recorder is built in a folder of its own and from another working directory, so its
 // file names the program by another path than any build that the file orders.
+// It stays until the last case has ended: one case runs it once more, and another builds its files again.
+let folderOfRecorder: Disposable | undefined;
+afterAll(() => folderOfRecorder?.[Symbol.dispose]());
 const recorderOfProgram = once(async () => {
-  const sources = keep(tempDir("aot-order-file-recording", { "program.ts": program, "helper.ts": helper }));
+  const dir = tempDir("aot-order-file-recording", { "program.ts": program, "helper.ts": helper });
+  folderOfRecorder = dir;
+  const sources = String(dir);
   const { executable } = await build(sources, "recorder", undefined, ["--aot-record-order"]);
   // Read now, from memory. The one case that compares the bytes comes late, when the system may have let go of the file.
   return { sources, executable, bytes: bytesOf(executable) };
@@ -136,9 +139,9 @@ const recordingOfProgram = once(async () => {
 
 const orderedProgram = once(async () => {
   const recorded = await recordingOfProgram();
-  const dir = keep(tempDir("aot-order-file-ordered", { "program.ts": program, "helper.ts": helper, recorded }));
-  const { executable, warnings } = await buildProgram(dir, "recorded");
-  return { executable, warnings, bytes: bytesOf(executable), start: codeOfStart(executable) };
+  using dir = tempDir("aot-order-file-ordered", { "program.ts": program, "helper.ts": helper, recorded });
+  const { executable, warnings } = await buildProgram(String(dir), "recorded");
+  return { warnings, bytes: bytesOf(executable), start: codeOfStart(executable), ran: await run([executable]) };
 });
 
 // With a sanitizer a number above 270_000 stands as it is written, and the runner gives a file that runs beside two others more than that (harness/default-timeout.ts).
@@ -151,13 +154,11 @@ test.skipIf(!isSupported)(
   async () => {
     using dir = tempDir("aot-order-file", { "program.ts": program, "helper.ts": helper });
     const unordered = await unorderedProgram();
-    expect(await run([unordered.executable])).toEqual(printed);
+    expect(unordered.ran).toEqual(printed);
+    expect(unordered.toldToRecord).toEqual({ ...printed, recorded: false });
 
-    const order = join(String(dir), "recorded");
-    expect(await run([unordered.executable], { BUN_AOT_ORDER_OUT: order })).toEqual(printed);
-    expect(existsSync(order)).toBe(false);
     const recorded = await recordingOfProgram();
-    writeFileSync(order, recorded);
+    writeFileSync(join(String(dir), "recorded"), recorded);
     const lines = recorded.split("\n");
     expect(lines[0]).toBe("aot-order v1");
     expect(lines.at(-1)).toBe("");
@@ -168,7 +169,7 @@ test.skipIf(!isSupported)(
 
     const ordered = await orderedProgram();
     expect(ordered.warnings).toEqual([]);
-    expect(await run([ordered.executable])).toEqual(printed);
+    expect(ordered.ran).toEqual(printed);
     expect(ordered.start.size).toBeGreaterThan(0);
     expect(ordered.start.size).toBeLessThan(ordered.start.executableSize);
     expect(ordered.bytes).not.toBe(unordered.bytes);

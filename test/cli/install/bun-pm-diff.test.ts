@@ -1320,6 +1320,27 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["guard.sh", "false && \\\n  run\n", "false && \\\r\n  run\n", ["- false && \\", "+ false && \\^M"]],
+    ["install", "exit\nrun\n", "exit\r\nrun\r\n", ["- exit", "- run", "+ exit^M", "+ run^M"]],
+    ["here.txt", "#!/bin/sh\ncat <<E\nE\r\nrun\nE\n", "#!/bin/sh\ncat <<E\nE\nrun\nE\n", ["- E^M", "+ E"]],
+    ["edit.bash", "exit\na\n", "exit\r\nb", ["- exit", "- a", "+ exit^M", "+ b"]],
+    ["new.zsh", undefined, "exit\r\n", ["+ exit^M"]],
+    ["here.pl", "print <<E;\nE\nrun();\nE\n", "print <<E;\nE\r\nrun();\nE\n", ["- E", "+ E^M"]],
+    ["UP.SH", "exit\n", "exit\r\n", ["- exit", "+ exit^M"]],
+    ["INDEX.HTML", "a\nb\n", "a\r\nb\r\n", []],
+    ["cli.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\nf();\r\n", []],
+    ["run.cmd", "a\nb\n", "a\r\nb\r\n", []],
+    ["LICENSE", "a\nb\n", "a\r\nb\r\n", []],
+    ["end.sh", "a\nb\n", "a\nb", []],
+  ])("a CR that ends a line is shown unless it is known to change nothing: %s", async (name, a, b, lines) => {
+    const old = a === undefined ? { "a/same": "", "b/same": "" } : { [`a/${name}`]: a };
+    const { text, exitCode } = await pretty({ ...old, [`b/${name}`]: b });
+    expect(changedLines(text).map(line => line.split("│")[1])).toEqual(lines);
+    expect(text.includes("line endings only")).toBe(lines.length === 0);
+    expect(exitCode).toBe(0);
+  });
+
   test("package.json text in the summary is shown literally, angle brackets and all", async () => {
     const { text } = await pretty({
       "a/package.json": JSON.stringify({ name: "x", version: "1.0.0", dependencies: { y: "^1.0.0" } }),
@@ -2341,7 +2362,7 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
     }
   });
 
-  test("-w shows whitespace that changes what runs", async () => {
+  test.each([[[]], [["--raw"]]])("-w shows whitespace that changes what runs %j", async flags => {
     const { text, exitCode } = await pretty(
       {
         "a/after-backslash.sh": "echo \\\nrun\n",
@@ -2363,7 +2384,7 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
         "a/lf.js": "// note run()\n",
         "b/lf.js": "// note\nrun()\n",
       },
-      ["-w", "--stat"],
+      ["-w", "--stat", ...flags],
     );
     expect(text.match(/^ \S+ +│.*$/gm)!.map(line => line.split(/ +/).join(" "))).toEqual([
       " after-backslash.sh │ 2 +-",
@@ -2377,6 +2398,33 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
       " lf.js │ 3 ++-",
     ]);
     expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["dedent.py", "if ok:\n    check()\n    run()\n", "if ok:\n    check()\nrun()\n", "2 +-"],
+    ["nesting.yml", "a:\n  b: 1\n  c: 2\n", "a:\n  b: 1\nc: 2\n", "2 +-"],
+    ["Makefile", "all:\n\tx = 1\n", "all:\nx = 1\n", "2 +-"],
+    ["here.sh", "cat <<E\nE \nrun\nE\n", "cat <<E\nE\nrun\nE\n", "2 +-"],
+    ["script.txt", "#!/usr/bin/python\nif a:\n b()\n c()\n", "#!/usr/bin/python\nif a:\n b()\nc()\n", "2 +-"],
+    ["string.js", `f("a b");\n`, `f("a  b");\n`, "2 +-"],
+    ["template.js", "f(`\n a`);\n", "f(`\na`);\n", "2 +-"],
+    ["string.json", `{ "a": "b c" }\n`, `{ "a": "b  c" }\n`, "2 +-"],
+    ["string.css", `a { content: "b c" }\n`, `a { content: "b  c" }\n`, "2 +-"],
+    ["CMakeLists.txt", `set(A "b c")\n`, `set(A "b  c")\n`, "2 +-"],
+    ["inline.html", `<script>f("a b")</script>\n`, `<script>f("a  b")</script>\n`, "2 +-"],
+    ["broken.js", `f("a b"\n`, `f("a  b"\n`, "2 +-"],
+    ["indent.js", "if (a) {\n  f(); // b c\n}\n", "if (a) {\n\tf(); // b  c\n}\n", "whitespace only"],
+    ["indent.json", `{\n  "a": 1\n}\n`, `{\n\t"a": 1\n}\n`, "whitespace only"],
+    ["indent.d.ts", "interface A {\n  b: 1;\n}\n", "interface A {\n\tb: 1;\n}\n", "whitespace only"],
+    ["indent.md", "a\n  b\n", "a\n\nb \n", "whitespace only"],
+    ["README.MD", "a\n  b\n", "a\nb\n", "whitespace only"],
+    ["LICENSE", "a\n  b\n", "a\nb\n", "whitespace only"],
+  ])("-w hides spacing only where it is layout: %s", async (name, a, b, shown) => {
+    const runs = await Promise.all(
+      [[], ["--raw"]].map(flags => pretty({ [`a/${name}`]: a, [`b/${name}`]: b }, ["-w", "--stat", ...flags])),
+    );
+    expect(runs.map(({ text }) => text.match(/│ +(.*)/)![1])).toEqual([shown, "whitespace only"]);
+    expect(runs.map(({ exitCode }) => exitCode)).toEqual([0, 0]);
   });
 
   test("a package.json name that is not an npm name is never printed or looked up", async () => {

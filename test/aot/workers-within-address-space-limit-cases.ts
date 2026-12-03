@@ -1,8 +1,9 @@
-import { afterAll, describe as describeAnywhere, expect, test } from "bun:test";
+import { describe as describeAnywhere, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { hasGuardedPages, locksEnvironment } from "./hardened";
 import { without } from "./harness/capabilities";
 import { unsupported } from "./harness/compiler";
+import { afterAll, test } from "./harness/default-timeout";
 import { run } from "./harness/run";
 import { inTurn } from "./harness/shared-builds";
 

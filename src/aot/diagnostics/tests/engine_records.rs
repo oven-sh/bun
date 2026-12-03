@@ -38,7 +38,8 @@ fn texts() -> SourceTexts {
             "/p/node_modules/b/b.js",
             "dependency;\n",
             ModuleOrigin::Dependency,
-        ),
+        )
+        .map(|source| source.with_package_name(Some(Box::from(*b"b")))),
         source("node:http", "runtime;\n", ModuleOrigin::Runtime),
     ])
 }
@@ -162,27 +163,6 @@ fn slow_code_is_counted_only_in_packages() {
     assert_eq!(package_of(slow, NO_LOCATION), None);
     assert_eq!(package_of(WARNING, at(DEPENDENCY, 0)), None);
     assert_eq!(package_of(ERROR, at(DEPENDENCY, 0)), None);
-}
-
-#[test]
-fn package_is_named_by_its_innermost_folder() {
-    let package_at = |path: &str| {
-        let texts = SourceTexts::new(vec![source(path, "x;\n", ModuleOrigin::Dependency)]);
-        let record = user_diagnostic(UserDiagnosticKind::RegExpPatternNotConstant, at(0, 0));
-        package_with_slow_code(&record, &texts)
-            .map(|name| String::from_utf8_lossy(name).into_owned())
-    };
-    assert_eq!(package_at("node_modules/b/b.js").as_deref(), Some("b"));
-    assert_eq!(
-        package_at("/p/node_modules/@scope/name/dist/x.js").as_deref(),
-        Some("@scope/name")
-    );
-    assert_eq!(
-        package_at("/p/node_modules/a/node_modules/b/i.js").as_deref(),
-        Some("b")
-    );
-    assert_eq!(package_at("/p/packages/linked/i.js"), None);
-    assert_eq!(package_at("/p/node_modules/file.js"), None);
 }
 
 #[test]

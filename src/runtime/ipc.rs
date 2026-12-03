@@ -1276,16 +1276,30 @@ impl SendQueue {
         self.close_socket_next_tick(true);
     }
 
-    /// User disconnect(): reports disconnected now but, like node, closes only once a handle awaiting its ack and the queue behind it have gone out.
+    /// User disconnect(): reports disconnected now but, like node, closes only once the handles are acked. What is queued behind goes out first.
+    /// A cluster channel waits only for a handle that is written.
     pub(crate) fn disconnect(&self) {
         if self.socket_is_open()
             && !self.pending_close.get()
-            && self.waiting_for_ack.get().is_some()
+            && (self.waiting_for_ack.get().is_some()
+                || (self.has_queued_handle() && !self.is_cluster_channel()))
         {
             self.close_after_flush.set(true);
             return;
         }
         self.close_socket_next_tick(true);
+    }
+
+    fn has_queued_handle(&self) -> bool {
+        self.queue.get().iter().any(|item| item.handle.is_some())
+    }
+
+    /// A worker can take a connection while a close waits. The primary gets no answer, and gives it to a second worker.
+    fn is_cluster_channel(&self) -> bool {
+        self.owner.get().is_some_and(|owner| match owner {
+            SendQueueOwner::Subprocess(_) => self.internal_msg_queue.get().is_ready(),
+            SendQueueOwner::Instance => crate::node::node_cluster_binding::is_child_listening(),
+        })
     }
 
     fn start_message(

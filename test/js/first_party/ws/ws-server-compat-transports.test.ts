@@ -577,9 +577,12 @@ describe.each(implementations)("ws server transports ($name)", ({ ws: implementa
       });
       const triggerClient = net.connect(trigger.port, "127.0.0.1");
       try {
-        await accepted.promise;
+        await Promise.all([accepted.promise, once(triggerClient, "connect")]);
         client.end();
+        await once(client.socket, "finish");
         triggerClient.write("now");
+        // macOS delivers both on another thread, and the same poll has to find them.
+        Bun.sleepSync(20);
         await Promise.all([socketClosed, client.closed]);
         expect({ events, clients: wss.clients.size }).toEqual({ events: ["close 1006 Buffer() rs=3"], clients: 0 });
       } finally {

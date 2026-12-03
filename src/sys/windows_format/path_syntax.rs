@@ -76,12 +76,6 @@ pub(crate) fn to_console_path(nt_name: &[u16]) -> Option<&'static WStr> {
     find_console_device(nt_name.strip_prefix(w!("\\??\\"))?)
 }
 
-pub(crate) fn is_console_path(full_path: &[u16]) -> bool {
-    full_path
-        .strip_prefix(w!("\\\\.\\"))
-        .is_some_and(|device| find_console_device(device).is_some())
-}
-
 fn find_console_device(device: &[u16]) -> Option<&'static WStr> {
     let devices = [
         (&b"CON"[..], wstr!("\\\\.\\CON")),
@@ -93,11 +87,12 @@ fn find_console_device(device: &[u16]) -> Option<&'static WStr> {
         .find_map(|(name, path)| eql_case_insensitive_t(device, name).then_some(path))
 }
 
-/// Whether the Win32 path starts with `\\.\` or `\\?\`, or has no directory and no extension.
+/// Whether the Win32 path starts with `\\.\`, `\\?\` or `\??\`, or has no directory and no extension.
 #[cfg(windows)]
 pub(crate) fn is_device_path_or_stem(path: &[u8]) -> bool {
     match *path {
         [a, b, b'.' | b'?', c, ..] if [a, b, c].into_iter().all(is_sep) => true,
+        [b'\\', b'?', b'?', b'\\', ..] => true,
         _ => !bun_core::strings::contains_any(path, b"\\/."),
     }
 }
@@ -109,17 +104,6 @@ pub(crate) fn strip_verbatim_prefix(path: &mut [u16]) -> Option<&[u16]> {
         return Some(&path[6..]);
     }
     path.strip_prefix(w!("\\\\?\\"))
-}
-
-/// Returns a prefix and a remainder that concatenate to the verbatim form of `full_path`.
-pub(crate) fn to_verbatim_parts(full_path: &[u8]) -> [&[u8]; 2] {
-    match full_path {
-        [b'\\', b'\\', b'.' | b'?', b'\\', rest @ ..] | [b'\\', b'?', b'?', b'\\', rest @ ..] => {
-            [b"\\\\?\\", rest]
-        }
-        [b'\\', b'\\', rest @ ..] => [b"\\\\?\\UNC\\", rest],
-        rest => [b"\\\\?\\", rest],
-    }
 }
 
 /// Includes the trailing separator.
@@ -162,26 +146,10 @@ mod tests {
 
     #[test]
     fn detects_console_paths() {
-        assert!(is_console_path(&to_wide("\\\\.\\con")));
-        assert!(is_console_path(&to_wide("\\\\.\\CONOUT$")));
-        assert!(!is_console_path(&to_wide("\\\\.\\NUL")));
-        assert!(!is_console_path(&to_wide("C:\\con")));
-    }
-
-    #[test]
-    fn adds_verbatim_prefix() {
-        for (path, expected) in [
-            ("C:\\a", "\\\\?\\C:\\a"),
-            ("\\\\s\\t\\a", "\\\\?\\UNC\\s\\t\\a"),
-            ("\\\\.\\NUL", "\\\\?\\NUL"),
-            ("\\\\?\\C:\\a.", "\\\\?\\C:\\a."),
-            ("\\??\\C:\\a", "\\\\?\\C:\\a"),
-        ] {
-            assert_eq!(
-                to_verbatim_parts(path.as_bytes()).concat(),
-                expected.as_bytes()
-            );
-        }
+        assert!(to_console_path(&to_wide("\\??\\con")).is_some());
+        assert!(to_console_path(&to_wide("\\??\\CONOUT$")).is_some());
+        assert!(to_console_path(&to_wide("\\??\\NUL")).is_none());
+        assert!(to_console_path(&to_wide("\\??\\C:\\con")).is_none());
     }
 
     #[test]

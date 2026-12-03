@@ -27,6 +27,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { Duplex } from "node:stream";
 import { createSecureContext, connect as tlsConnect, createServer as tlsCreateServer, type TlsOptions } from "node:tls";
+import { untilRefused } from "../../../_util/until-refused";
 describe.concurrent("socket", () => {
   it("should throw when a socket from a file descriptor has a bad file descriptor", async () => {
     const open = jest.fn();
@@ -211,7 +212,7 @@ describe.concurrent("socket", () => {
     connect({
       data,
       hostname: "localhost",
-      port: 55555,
+      port: 1,
       socket: {
         connectError(socket, error) {
           expect(socket).toBeDefined();
@@ -261,7 +262,7 @@ describe.concurrent("socket", () => {
       for (let i = 0; i < quantity; i++) {
         promises[i] = connect({
           hostname: "localhost",
-          port: 55555,
+          port: 1,
           socket: {
             connectError(socket, error) {},
             data() {},
@@ -286,7 +287,7 @@ describe.concurrent("socket", () => {
     connect({
       data,
       hostname: "localhost",
-      port: 55555,
+      port: 1,
       socket: {
         connectError(socket, error) {
           expect(socket).toBeDefined();
@@ -514,16 +515,14 @@ describe.concurrent("socket", () => {
   });
 
   it("should not call open if the connection had an error", async () => {
-    using server = Bun.listen({
-      port: 0,
-      hostname: "0.0.0.0",
-      socket: {
-        open(socket) {
-          socket.end();
-        },
-        data(socket, data) {},
-      },
-    });
+    // The accepted end of a connection keeps the port from other servers.
+    const accepted = Promise.withResolvers<Socket>();
+    using server = Bun.listen({ port: 0, hostname: "127.0.0.1", socket: { open: accepted.resolve, data() {} } });
+    const { port } = server;
+    using holder = await Bun.connect({ port, hostname: "127.0.0.1", socket: { data() {} } });
+    using peer = await accepted.promise;
+    server.stop();
+    await untilRefused(port);
 
     const { resolve, reject, promise } = Promise.withResolvers();
 
@@ -531,8 +530,8 @@ describe.concurrent("socket", () => {
     let hadError = false;
     try {
       client = await Bun.connect({
-        port: server.port,
-        hostname: "::1",
+        port,
+        hostname: "127.0.0.1",
         socket: {
           open(socket) {
             expect().fail("open should not be called, the connection should fail");
@@ -6329,12 +6328,17 @@ describe.concurrent("close() error after the peer resets the connection", () => 
 describe.concurrent("a socket closed by data() while its peer's reset is being dispatched", () => {
   it("does not consume the connect error of a socket opened from close()", async () => {
     const source = `
+      import { once } from "node:events";
       import { closeSync, openSync } from "node:fs";
+      import net from "node:net";
 
       // A port nothing listens on. The established connection keeps it bound, so no
-      // listener can take it while the test runs.
+      // listener can take it while the test runs. localAddress has bind() choose it: a port
+      // that connect() chose, Linux may also choose for the client that dials it, which then
+      // connects to itself.
       const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const holder = await Bun.connect({ hostname: "127.0.0.1", port: sink.port, socket: { data() {} } });
+      const holder = net.connect({ port: sink.port, host: "127.0.0.1", localAddress: "127.0.0.1" });
+      await once(holder, "connect");
       const refusedPort = holder.localPort;
 
       const outcome = Promise.withResolvers();
@@ -6373,7 +6377,7 @@ describe.concurrent("a socket closed by data() while its peer's reset is being d
       peer.terminate();
 
       console.log(await outcome.promise);
-      holder.terminate();
+      holder.destroy();
       sink.stop(true);
       server.stop(true);
     `;
@@ -6929,4 +6933,72 @@ describe.concurrent("a handler that closes its socket and then waits for a promi
       stderr: "",
     });
   });
+});
+
+// Sandboxes allow only the names under \Device\Afd that they know, which are those that Winsock opens.
+it.skipIf(!isWindows)("sockets work if only Winsock may open the socket driver", async () => {
+  using dir = tempDir("socket-driver-refused", {
+    "hook.c": String.raw`
+      typedef struct { unsigned short length, capacity; unsigned short *text; } Name;
+      typedef struct { unsigned size; void *root; Name *name; } Attributes;
+      static int (*original)(void *, unsigned, Attributes *, void *, void *, unsigned, unsigned, unsigned, unsigned, void *, unsigned);
+      static int hook(void *a, unsigned b, Attributes *c, void *d, void *e, unsigned f, unsigned g, unsigned h, unsigned i, void *j, unsigned k) {
+        const char *refused = "\\Device\\Afd";
+        int at = 0;
+        while (refused[at] && at < c->name->length / 2 && c->name->text[at] == refused[at]) at++;
+        return refused[at] ? original(a, b, c, d, e, f, g, h, i, j, k) : 0xC0000022; /* STATUS_ACCESS_DENIED */
+      }
+      void install(void **slot) {
+        original = *slot;
+        *slot = hook;
+      }
+    `,
+    "main.js": `
+      const { cc, dlopen, read, CString } = require("bun:ffi");
+      const { GetModuleHandleW, VirtualProtect } = dlopen("kernel32.dll", {
+        GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+        VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+      }).symbols;
+      const { install } = cc({ source: "hook.c", symbols: { install: { args: ["ptr"] } } }).symbols;
+      const image = GetModuleHandleW(null);
+      let isHooked = false;
+      for (let library = image + read.u32(image + read.u32(image, 0x3c) + 144); read.u32(library, 16); library += 20) {
+        for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+          if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "NtCreateFile") continue;
+          const slot = image + read.u32(library, 16) + i;
+          VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+          install(slot);
+          isHooked = true;
+        }
+      }
+      async function http(options) {
+        using server = Bun.serve({ ...options, fetch: () => new Response("served") });
+        return await (await fetch(server.url.href.replace("unix:", "http://localhost"), options)).text();
+      }
+      async function udp(hostname) {
+        const { promise, resolve } = Promise.withResolvers();
+        const socket = await Bun.udpSocket({ hostname, socket: { data: (_, data) => resolve(String(data)) } });
+        socket.send("received", socket.port, hostname);
+        return await promise.finally(() => socket.close());
+      }
+      const ways = [
+        http({ port: 0, hostname: "127.0.0.1" }),
+        http({ port: 0, hostname: "::1" }),
+        http({ unix: "server.sock" }),
+        udp("127.0.0.1"),
+        udp("::1"),
+      ];
+      Promise.all(ways.map(way => way.catch(error => error.code))).then(results => console.log(isHooked, ...results));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("true served served served received received\n");
+  expect(exitCode).toBe(0);
 });

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 // Coverage for the WebKit 0c44a1d1ab sync. The first case pins a rule of upstream that Bun turns off. The next four
@@ -7,7 +7,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 // code that the sync rewrote and that Bun's fork changes: the shortcuts of await and of the promise combinators, the
 // fast path of queueMicrotask(), unshift() of one element, for-in over objects whose names are not all enumerable
 // strings, JSON.stringify() and JSON.parse(), Intl.ListFormat, array literals of constants, objects with several
-// hundred properties, the searches of typed arrays, and memory.fill and memory.copy of WebAssembly.
+// hundred properties, the searches of typed arrays, the helper threads of the collector and the compilers, and
+// memory.fill and memory.copy of WebAssembly.
 
 // What depends on the compiler runs in two children: one with the interpreter alone, one in which every tier of
 // JavaScript and of WebAssembly compiles after a few calls, on the thread that asks.
@@ -734,6 +735,68 @@ describe.concurrent("WebKit 0c44a1d1ab upgrade", () => {
         negativeZeros: [true, true],
       }),
     );
+  });
+
+  // Upstream runs the marking helpers of the collector, the JIT compilers and the WebAssembly compilers on one pool
+  // of threads (a3610f18d8). The names of the threads say so.
+  test("collections and compiles beside workers run on one pool of helper threads", async () => {
+    const source = `
+      const { Worker, isMainThread, parentPort } = require("node:worker_threads");
+      const { readdirSync, readFileSync } = require("node:fs");
+      function work(rounds) {
+        let kept = [];
+        let sum = 0;
+        for (let round = 0; round < rounds; round++) {
+          const made = [];
+          for (let i = 0; i < 2000; i++) made.push({ i, text: "t" + i, list: [i, i + 0.5] });
+          kept = made.filter(item => item.i % 64 === 0);
+          for (const item of made) sum += item.list[1] - item.i;
+          Bun.gc(round % 2 === 0);
+        }
+        const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 7, 1, 96, 2, 127, 127, 1, 127, 3, 2, 1, 0, 7, 7, 1, 3, 97, 100, 100, 0, 0, 10, 9, 1, 7, 0, 32, 0, 32, 1, 106, 11]);
+        const add = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.add;
+        for (let i = 0; i < 20000; i++) sum += add(i, 1) - i - 1;
+        return sum + kept.length;
+      }
+      function threadNames() {
+        const names = new Set();
+        for (const id of readdirSync("/proc/self/task")) {
+          try { names.add(readFileSync("/proc/self/task/" + id + "/comm", "utf8").trim()); } catch {}
+        }
+        return names;
+      }
+      if (isMainThread) {
+        const workers = [0, 1].map(() => new Worker(__filename));
+        const answers = workers.map(worker => new Promise((resolve, reject) => { worker.once("message", resolve); worker.once("error", reject); }));
+        const own = work(4);
+        Promise.all(answers).then(async all => {
+          const names = ${isLinux} ? threadNames() : new Set();
+          await Promise.all(workers.map(worker => worker.terminate()));
+          console.log(JSON.stringify({ answers: [own, ...all], sharedPool: names.has("HelperThread"), ownThreads: names.has("HeapHelper") || names.has("JITWorker") }));
+        });
+      } else {
+        parentPort.postMessage(work(4));
+      }
+    `;
+    using dir = tempDir("webkit-upgrade-helper-threads", { "main.cjs": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const answer = 4 * 2000 * 0.5 + 32;
+    expect({ stdout: stdout.trim(), stderr: stderr.trim() }).toEqual({
+      stdout: JSON.stringify({
+        answers: [answer, answer, answer],
+        sharedPool: isLinux,
+        ownThreads: false,
+      }),
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
   });
 
   // B3 has a MemoryFill for each width of value, and lowers fills and moves by itself (8d8fd0bb8c, 3b07118688).

@@ -487,6 +487,127 @@ describe("zlib", () => {
       isDebug ? 60_000 : undefined,
     );
   });
+
+  describe("maxOutputLength", () => {
+    const tooLarge = limit =>
+      expect.objectContaining({
+        name: "RangeError",
+        code: "ERR_BUFFER_TOO_LARGE",
+        message: `Cannot create a Buffer larger than ${limit} bytes`,
+      });
+    const libraries = [undefined, "zlib", "libdeflate"];
+    const text = Buffer.from(Array.from({ length: 900 }, (_, i) => Math.imul(i, 2654435761).toString(36)).join(" "));
+    const containers = [
+      ["raw deflate", inflateSync, input => deflateSync(input), {}, libraries],
+      // libdeflate reads only raw deflate from inflateSync().
+      ["zlib", inflateSync, input => zlib.deflateSync(input), { windowBits: 15 }, [undefined, "zlib"]],
+      ["gzip", gunzipSync, input => gzipSync(input), {}, libraries],
+    ];
+
+    it.each(libraries)("library %p: output that is longer than the limit is not returned", library => {
+      const raw = Buffer.alloc(2 * 1024 * 1024);
+      const limit = 64 * 1024;
+      expect(() => inflateSync(zlib.deflateRawSync(raw), { library, maxOutputLength: limit })).toThrow(tooLarge(limit));
+      expect(() => gunzipSync(gzipSync(raw), { library, maxOutputLength: limit })).toThrow(tooLarge(limit));
+    });
+
+    for (const [container, decompress, compress, options, libraries] of containers) {
+      it.each(libraries)(`${container}, library %p: output as long as the limit is returned`, library => {
+        for (const input of [text, Buffer.alloc(70_000, "a"), Buffer.alloc(1)]) {
+          const compressed = compress(input);
+          const at = maxOutputLength => decompress(compressed, { ...options, library, maxOutputLength });
+          expect(Buffer.from(at(input.length + 1))).toEqual(input);
+          expect(Buffer.from(at(input.length))).toEqual(input);
+          if (input.length > 1) expect(() => at(input.length - 1)).toThrow(tooLarge(input.length - 1));
+        }
+        expect(decompress(compress(Buffer.alloc(0)), { ...options, library, maxOutputLength: 1 })).toHaveLength(0);
+      });
+    }
+
+    it("a short input does not get the room that an earlier call left", () => {
+      const long = Buffer.alloc(60_000, "a");
+      const compressed = deflateSync(long);
+      expect(compressed.length).toBeLessThanOrEqual(512);
+      expect(inflateSync(compressed)).toHaveLength(long.length);
+      expect(() => inflateSync(compressed, { maxOutputLength: 1000 })).toThrow(tooLarge(1000));
+      expect(inflateSync(compressed, { maxOutputLength: long.length })).toHaveLength(long.length);
+    });
+
+    it("the default is 2 ** 32", () => {
+      const compressed = deflateSync(text);
+      for (const options of [{ maxOutputLength: undefined }, { maxOutputLength: 2 ** 32 }, [], undefined]) {
+        expect(Buffer.from(inflateSync(compressed, options))).toEqual(text);
+      }
+    });
+
+    for (const decompress of [inflateSync, gunzipSync]) {
+      it.each([
+        [0, "ERR_OUT_OF_RANGE"],
+        [-1, "ERR_OUT_OF_RANGE"],
+        [1.5, "ERR_OUT_OF_RANGE"],
+        [NaN, "ERR_OUT_OF_RANGE"],
+        [Infinity, "ERR_OUT_OF_RANGE"],
+        [2 ** 32 + 1, "ERR_OUT_OF_RANGE"],
+        [null, "ERR_INVALID_ARG_TYPE"],
+        ["1", "ERR_INVALID_ARG_TYPE"],
+        [1n, "ERR_INVALID_ARG_TYPE"],
+        [{ valueOf: () => 1 }, "ERR_INVALID_ARG_TYPE"],
+      ])(`${decompress.name}: %p is refused before the input is read`, (maxOutputLength, code) => {
+        // Not a stream of either kind, so a call that decodes fails with another error.
+        const invalid = Buffer.from("Hello World!");
+        expect(() => decompress(invalid, { maxOutputLength })).toThrow(expect.objectContaining({ code }));
+      });
+
+      it(`${decompress.name}: reads the option once, after the others`, () => {
+        const compressed = decompress === gunzipSync ? gzipSync(text) : deflateSync(text);
+        const keys = [];
+        const options = new Proxy(
+          {},
+          {
+            get(target, key) {
+              keys.push(key);
+              return key === "maxOutputLength" ? text.length - 1 : undefined;
+            },
+          },
+        );
+        expect(() => decompress(compressed, options)).toThrow(tooLarge(text.length - 1));
+        expect(keys).toEqual(["windowBits", "level", "memLevel", "strategy", "library", "maxOutputLength"]);
+
+        const thrown = new Error("from the getter");
+        expect(() =>
+          decompress(compressed, {
+            get maxOutputLength() {
+              throw thrown;
+            },
+          }),
+        ).toThrow(thrown);
+      });
+    }
+
+    it("the compressors do not have it", () => {
+      for (const compress of [deflateSync, gzipSync]) {
+        expect(compress(text, { maxOutputLength: 1 })).toEqual(compress(text));
+      }
+    });
+
+    it.each(libraries)("library %p: limits the one gzip member that gunzipSync() reads", library => {
+      const first = Buffer.alloc(3000, "a");
+      const second = Buffer.alloc(5000, "b");
+      const members = Buffer.concat([gzipSync(first), gzipSync(second)]);
+      expect(Buffer.from(gunzipSync(members, { library }))).toEqual(first);
+      expect(Buffer.from(gunzipSync(members, { library, maxOutputLength: first.length }))).toEqual(first);
+      expect(() => gunzipSync(members, { library, maxOutputLength: first.length - 1 })).toThrow(
+        tooLarge(first.length - 1),
+      );
+    });
+
+    it("a stream that ends early and is longer than the limit is too long", () => {
+      const compressed = deflateSync(text);
+      const cut = compressed.subarray(0, compressed.length - 8);
+      expect(() => inflateSync(cut)).toThrow(new Error("Zlib returned an error"));
+      expect(() => inflateSync(cut, { maxOutputLength: 100 })).toThrow(tooLarge(100));
+    });
+  });
 });
 
 function* window(buffer, size, advance = size) {

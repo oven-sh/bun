@@ -36,6 +36,20 @@ expectType<Uint8Array>(Bun.gzipSync(new Uint8Array(128), { level: 9, memLevel: 6
 expectType<Uint8Array>(Bun.inflateSync(new Uint8Array(64))); // Pretend this is DEFLATE compressed data
 expectType<Uint8Array>(Bun.gunzipSync(new Uint8Array(64))); // Pretend this is GZIP compressed data
 expectAssignable<Bun.ZlibCompressionOptions>({ windowBits: -11 });
+expectType<Uint8Array>(Bun.inflateSync(new Uint8Array(64), { maxOutputLength: 1024 }));
+expectType<Uint8Array>(Bun.inflateSync(new Uint8Array(64), { library: "libdeflate", maxOutputLength: 1024 }));
+expectType<Uint8Array>(Bun.gunzipSync(new Uint8Array(64), { library: "zlib", windowBits: 31, maxOutputLength: 1024 }));
+// What these took before they had options of their own.
+expectType<Uint8Array>(Bun.inflateSync(new Uint8Array(64), { level: 6, memLevel: 8, strategy: 0, windowBits: -15 }));
+expectType<Uint8Array>(Bun.gunzipSync(new Uint8Array(64), { level: 12, library: "libdeflate" }));
+declare const compressionOptions: Bun.ZlibCompressionOptions | Bun.LibdeflateCompressionOptions;
+expectType<Uint8Array>(Bun.inflateSync(new Uint8Array(64), compressionOptions));
+expectAssignable<Bun.ZlibDecompressionOptions>({ windowBits: -11, maxOutputLength: 1 });
+expectAssignable<Bun.LibdeflateDecompressionOptions>({ library: "libdeflate", maxOutputLength: 1 });
+// @ts-expect-error
+Bun.gzipSync(new Uint8Array(64), { maxOutputLength: 1024 });
+// @ts-expect-error
+Bun.deflateSync(new Uint8Array(64), { maxOutputLength: 1024 });
 
 // Other
 expectType<Promise<number>>(Bun.write("test.json", "lol"));

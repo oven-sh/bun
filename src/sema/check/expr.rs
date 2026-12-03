@@ -4697,8 +4697,10 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         // While a loop is analyzed, the check assigns from the types that the loop has by now, and
-        // nothing assigns again. The check of an earlier file may get here with other types.
-        let is_in_flow_loop = !self.flow_loops.is_empty();
+        // nothing assigns again. The check of an earlier file may get here with other types. A
+        // resolution entered since the loop began hides the loop: `resolve_call` stores the
+        // signature of the call then, and the check is like one outside a loop.
+        let is_in_flow_loop = self.is_in_flow_loop();
         if is_in_flow_loop {
             self.discard_task_unless_first();
         }

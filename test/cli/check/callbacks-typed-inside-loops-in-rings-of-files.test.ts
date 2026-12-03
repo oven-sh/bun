@@ -144,7 +144,7 @@ export const value2 = f2();
         ),
       },
       errors: toldOnce(12, 19, "(e: A | B | undefined) => unknown"),
-      threads: [2, 2, 2, 4],
+      threads: [2, 2],
     },
     // `z.ts` comes after `x.ts` and is checked first. The check of `x.ts` itself is the one that leaves aside what it found.
     "later-file-first": {
@@ -158,7 +158,7 @@ export const value2 = f2();
         "s.ts": types("2", 300, 12) + padding("sp", 100),
       },
       errors: toldOnce(11, 17, mapCallback),
-      threads: [2, 2, 2, 4],
+      threads: [2, 2],
     },
     // No declarations are asked for here. The error is under the line that expects the one in `helper`.
     "expected-error": {
@@ -166,7 +166,7 @@ export const value2 = f2();
       roots: ["x.ts", "q.ts"],
       files: expected(""),
       errors: [`h.ts(20,14): error TS2322: Type 'A | undefined' is not assignable to type 'string'.`],
-      threads: [2, 2, 2, 3, 8, 8, 8],
+      threads: [8, 8, 12],
     },
     "two-expected-errors": {
       options,
@@ -253,7 +253,7 @@ export const value = f();
         `x.ts(15,51): error TS2339: Property 'zzz' does not exist on type 'A | B'.`,
         `x.ts(16,74): error TS2339: Property 'zzz' does not exist on type 'number'.`,
       ],
-      threads: [2, 2, 2, 8],
+      threads: [2, 2],
     },
     // No loop: the rule does not apply, and the check of `w.ts` gives `e` its type for its own inference.
     "callback-outside-a-loop": {

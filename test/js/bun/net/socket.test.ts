@@ -33,6 +33,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { Duplex } from "node:stream";
 import { createSecureContext, connect as tlsConnect, createServer as tlsCreateServer, type TlsOptions } from "node:tls";
+import { untilRefused } from "../../../_util/until-refused";
 
 type ErrorShape = { name: string; code: string | undefined; message: string };
 const errorShape = (error: unknown): ErrorShape => {
@@ -758,21 +759,19 @@ describe.concurrent("socket", () => {
   });
 
   it("should not call open if the connection had an error", async () => {
-    using server = Bun.listen({
-      port: 0,
-      hostname: "0.0.0.0",
-      socket: {
-        open(socket) {
-          socket.end();
-        },
-        data(socket, data) {},
-      },
-    });
+    // The accepted end of a connection keeps the port from other servers.
+    const accepted = Promise.withResolvers<Socket>();
+    using server = Bun.listen({ port: 0, hostname: "127.0.0.1", socket: { open: accepted.resolve, data() {} } });
+    const { port } = server;
+    using holder = await Bun.connect({ port, hostname: "127.0.0.1", socket: { data() {} } });
+    using peer = await accepted.promise;
+    server.stop();
+    await untilRefused(port);
 
     const events: string[] = [];
     const rejection = await Bun.connect({
-      port: server.port,
-      hostname: "::1",
+      port,
+      hostname: "127.0.0.1",
       socket: {
         open(socket) {
           events.push("open");
@@ -790,11 +789,7 @@ describe.concurrent("socket", () => {
       error => errorShape(error),
     );
 
-    // Don't pin the code. A host without IPv6 fails this connect with a different errno.
-    expect({ events, rejection }).toMatchObject({
-      events: ["connectError"],
-      rejection: { name: "Error", message: "Failed to connect" },
-    });
+    expect({ events, rejection }).toEqual({ events: ["connectError"], rejection: refusedShape });
   });
 
   it("should connect directly when using an ip address", async () => {

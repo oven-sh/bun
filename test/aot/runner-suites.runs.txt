@@ -39,8 +39,25 @@ test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > w
 # The next one: under --rerun-each the second run runs k.js again compiled, not in plain. Every test passes.
 test/js/bun/test/mock/mock-module.test.ts: the next --rerun-each run gets the original after a factory resets modules while patching a loaded one
 # The next one never ends compiled: two factories run at one time, each with vi.importActual() of a file of one import cycle.
-test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wait for its own mock > while another running factory imports a module that waits for this one's mock
 # The next one never ends compiled: an import cycle is first loaded by vi.importActual() of the mocked module, whose factory takes importOriginal.
 test/js/bun/test/mock/mock-module.test.ts: import cycles through a mocked module > the cycle is first loaded by vi.importActual() of the mocked module
 # This one: a require() gives up on a mock whose factory has not settled, and the mock is removed or replaced. Every test of the fixture passes. Plain runs what the require() had begun to load once more.
 test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wait for its own mock > after it has removed its mock, or all of them
+# These: every test of the fixture passes. Plain runs a file again that only import() or a static import linked to the original, or compiled runs the original beside its copy.
+test/js/bun/test/mock/mock-module.test.ts: a module that is linked, but not evaluated yet, when it is mocked > evicting modules stays fast while many loads are pending
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate"] > a factory that outlives the require() that called it may wait for such an import()
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate=modules"] > a factory that outlives the require() that called it may wait for such an import()
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock [] > a factory that outlives the require() that called it may wait for such an import()
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate"] > the importers of the mock stay, though a file below the original w.cjs runs again
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate=modules"] > the importers of the mock stay, though a file below the original w.cjs runs again
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock [] > the importers of the mock stay, though a file below the original w.cjs runs again
+# These: every test of the fixture passes. An importer of the mock runs at another place: compiled has no file to read, and calls the factory inside the require() that plain refuses.
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate"] > import("./e.mjs") in a CommonJS file gets the mock, though the factory has run the file for the load
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate=modules"] > import("./e.mjs") in a CommonJS file gets the mock, though the factory has run the file for the load
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock [] > import("./e.mjs") in a CommonJS file gets the mock, though the factory has run the file for the load
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate"] > the load gets the mock, though such a file below the original w.cjs does not catch the refusal
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate=modules"] > the load gets the mock, though such a file below the original w.cjs does not catch the refusal
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock [] > the load gets the mock, though such a file below the original w.cjs does not catch the refusal
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate"] > the load gets the mock, though such a file below the original w.mjs does not catch the refusal
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock ["--isolate=modules"] > the load gets the mock, though such a file below the original w.mjs does not catch the refusal
+test/js/bun/test/mock/mock-module.test.ts: what runs, and when, in a load that comes to a mock [] > the load gets the mock, though such a file below the original w.mjs does not catch the refusal

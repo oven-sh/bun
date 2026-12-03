@@ -1817,15 +1817,36 @@ test("an import() call that has settled does not keep its store alive", async ()
       import { AsyncLocalStorage } from "node:async_hooks";
       const als = new AsyncLocalStorage();
       const stores = new Map();
+      class Store {}
       async function load(file) {
-        const store = {};
+        const store = new Store();
         stores.set(file, new WeakRef(store));
         await als.run(store, () => import(file).catch(() => {}));
       }
       for (const file of process.argv.slice(2)) await load(file);
       await new Promise(setImmediate);
       Bun.gc(true);
-      console.log(JSON.stringify([...stores.keys()].filter(file => stores.get(file).deref())));
+      const alive = [...stores.keys()].filter(file => stores.get(file).deref());
+      console.log(JSON.stringify(alive));
+      if (alive.length) (await import("./holders.mjs")).printHoldersOf("Store");
+    `,
+    "holders.mjs": `
+      import { generateHeapSnapshotForDebugging } from "bun:jsc";
+      export function printHoldersOf(className) {
+        const { nodes, nodeClassNames, edges, roots, labels } = generateHeapSnapshotForDebugging();
+        const names = new Map(), holders = new Map(), reasons = new Map();
+        for (let i = 0; i < nodes.length; i += 7) names.set(nodes[i], nodeClassNames[nodes[i + 2]]);
+        for (let i = 0; i < edges.length; i += 4) holders.set(edges[i + 1], [...(holders.get(edges[i + 1]) ?? []), edges[i]]);
+        for (let i = 0; i < roots.length; i += 3) reasons.set(roots[i], labels[roots[i + 1]]);
+        const ways = [...names].filter(([, name]) => name === className).map(([id]) => [id]);
+        const seen = new Set(ways.flat());
+        for (const way of ways) {
+          const above = (holders.get(way.at(-1)) ?? []).filter(id => !seen.has(id) && seen.add(id));
+          if (reasons.has(way.at(-1)) || !holders.has(way.at(-1)))
+            console.log(way.map(id => names.get(id)).join(" <- "), "|", reasons.get(way.at(-1)) ?? "no holder, no root");
+          else if (way.length < 12) ways.push(...above.map(id => [...way, id]));
+        }
+      }
     `,
     "es.mjs": `export {};`,
     "common.cjs": `exports.x = 1;`,

@@ -1459,6 +1459,15 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockDidLoadBeforeOriginal, (JSC::JSGlob
 }
 
 #if ENABLE(AOT)
+// In `bun test` the module of the mock was linked to the file while it ran, and keeps what it has exported.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionExportsOfOriginalThatThrew, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
+    JSValue exports = uncheckedDowncast<Bun::JSCommonJSModule>(callframe->argument(1))->exportsObject();
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, JSValue::encode(esmExportsOfCommonJSExports(defaultGlobalObject(lexicalGlobalObject), exports)));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionOriginalTurnDidEnd, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -1905,7 +1914,9 @@ __attribute__((minsize)) static JSC::JSPromise* importOriginalModule(Zig::Global
     if (globalObject->aotInstance() && !isBuiltinModuleKey(specifier)) {
         JSC::JSPromise* loading = importModuleKey(globalObject, key);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        RELEASE_AND_RETURN(scope, thenWithContext(globalObject, loading, jsFunctionOriginalWithoutUninitializedExports, nullptr, jsUndefined()));
+        JSValue unfinished = isOriginalRunning ? Bun::testFileRequireMap(globalObject)->get(globalObject, jsString(vm, originalModuleKey(specifier))) : jsUndefined();
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        RELEASE_AND_RETURN(scope, thenWithContext(globalObject, loading, jsFunctionOriginalWithoutUninitializedExports, dynamicDowncast<Bun::JSCommonJSModule>(unfinished) ? jsFunctionExportsOfOriginalThatThrew : nullptr, unfinished));
     }
 #endif
     RELEASE_AND_RETURN(scope, importModuleKey(globalObject, key));
@@ -9996,7 +10007,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionMockModuleFactoryResolve, (JSC::JSGlobalObjec
     else if (loaded.compiledModule && JSC::AOT::isReleased(globalObject, *loaded.compiledModule)) [[unlikely]] {
         auto released = *std::exchange(loaded.compiledModule, std::nullopt);
         // As evictFileThatCoversMock() does.
-        if (JSC::AOT::isReloadedUnderPatch(globalObject, released) && Zig::deferCompiledPatchToNextLoad(globalObject, released, false))
+        if (!scope.exception() && JSC::AOT::isReloadedUnderPatch(globalObject, released) && Zig::deferCompiledPatchToNextLoad(globalObject, released, false))
             JSC::AOT::forgetMockRegisteredAfter(globalObject, released, 0);
     }
     globalObject->onLoadPlugins.pendingCompiledMocks.removeAllMatching([&](const auto& waiting) { return waiting.second.get() == mock && !JSC::AOT::isOriginalOwedToLoad(globalObject, JSC::AOT::ModuleID(waiting.first)) && ((loaded.compiledModule && waiting.first == loaded.compiledModule->index()) || (fileBesideVariant && waiting.first == fileBesideVariant->index())); });

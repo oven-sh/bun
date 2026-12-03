@@ -107,8 +107,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         let first = usize::from(matches!(hir[e].kind, ExprKind::TaggedTemplate(_)));
         let mut passed: SmallVec<[Passed; 4]> = SmallVec::new();
         let mut is_behind_spread = false;
-        for (index, argument) in hir.ids(args).enumerate() {
-            let index = index + first;
+        let mut index = first;
+        for argument in hir.ids(args) {
             if matches!(hir[argument].kind, ExprKind::Spread(_)) {
                 let value = self.expr(argument);
                 self.pass_spread(
@@ -118,7 +118,10 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     (index, is_behind_spread),
                     target,
                 );
-                is_behind_spread = true;
+                match self.length_of_spread(argument) {
+                    Some(length) => index += length,
+                    None => is_behind_spread = true,
+                }
                 continue;
             }
             let value = match hir[argument].kind {
@@ -132,6 +135,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 outcome: None,
                 param: param.filter(|it| !is_behind_spread || self.is_last_param(target, *it)),
             });
+            index += 1;
         }
         let mut arguments = receiver.whole();
         passed
@@ -204,9 +208,25 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             .unwrap_or(value)
     }
 
+    /// The number of elements, if the type says it.
+    fn length_of_spread(&mut self, argument: ExprId) -> Option<usize> {
+        let ExprKind::Spread(inner) = self.hir()[argument].kind else {
+            return None;
+        };
+        let ty = self.c.type_of_expr(self.file, inner);
+        match self.c.data(ty) {
+            TypeData::Tuple { flags, .. }
+                if flags.iter().all(|it| it.contains(ElemFlags::REQUIRED)) =>
+            {
+                Some(flags.len())
+            }
+            _ => None,
+        }
+    }
+
     /// `f(...value)` passes an element to each parameter from there on.
     fn pass_spread(
-        &self,
+        &mut self,
         passed: &mut SmallVec<[Passed; 4]>,
         argument: ExprId,
         value: &Value,
@@ -215,7 +235,10 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     ) {
         let count = target.map_or(0, |(file, of)| self.c.hir(file)[of].params.len());
         let start = passed.len();
-        for param in index.min(count.saturating_sub(1))..count {
+        let length = self.length_of_spread(argument).unwrap_or(usize::MAX);
+        let first = index.min(count.saturating_sub(1));
+        let end = index.saturating_add(length).max(first + 1).min(count);
+        for param in first..end {
             let is_last = param + 1 == count;
             let mut part = match is_behind_spread {
                 true => value.property(None),
@@ -288,10 +311,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 .iter()
                 .filter(|it| it.source.param as usize == index)
             {
-                let part = match sink.source.property() {
-                    Some(name) => value.property(Some(name)),
-                    None => value.clone(),
-                };
+                let part = sink.source.part_of(value);
                 self.require(&part.whole(), at, sink.least, &sink.name);
             }
         }
@@ -503,9 +523,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             return (received.clone(), None);
         };
         let summary = self.summary_of(Subject::Function(file, of));
-        let from = |source: Source| match (source.param, source.property()) {
-            (0, None) => received.clone(),
-            (0, name) => received.property(name),
+        let from = |source: Source| match source.param {
+            0 => source.part_of(received),
             _ => Value::default(),
         };
         let mut result = summary.result.with_passed(&from);
@@ -625,10 +644,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 .iter()
                 .filter(|it| it.param == Some(source.param as usize))
             {
-                all.join(&match source.property() {
-                    Some(name) => it.value.property(Some(name)),
-                    None => it.value.clone(),
-                });
+                all.join(&source.part_of(&it.value));
             }
             all
         };
@@ -645,19 +661,23 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 }
             }
             for source in summary.touched.iter().filter(own) {
-                match source.property() {
-                    Some(name) => {
-                        let part = it.value.property(Some(name));
+                match source.path().next() {
+                    Some(_) => {
+                        let part = source.part_of(&it.value);
                         self.touch(&part, at, "a call that converts it");
                     }
                     None => self.touch_expr(&it.value, it.argument, "a call that converts it"),
                 }
             }
             for sink in summary.sinks.iter().filter(|it| own(&&it.source)) {
-                let value = match sink.source.property() {
+                let mut path = sink.source.path();
+                let mut value = match path.next() {
                     Some(name) => self.property_of(it.argument, &it.value, name),
                     None => it.value.clone(),
                 };
+                for name in path {
+                    value = value.property(Some(name));
+                }
                 self.require(&value.whole(), at, sink.least, &sink.name);
             }
         }

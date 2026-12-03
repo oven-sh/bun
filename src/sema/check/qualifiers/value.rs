@@ -11,20 +11,36 @@ const MAX_DEPTH: u8 = 4;
 /// The same for the number of values in one.
 const MAX_SIZE: u32 = 64;
 
-/// Above this many sources, a parameter's properties aren't told apart.
+/// The sources after these aren't followed.
 const MAX_SOURCES: usize = 8;
+
+/// How deep the properties of a parameter are told apart.
+const MAX_PATH: usize = 3;
 
 /// A parameter of the function being summarized, or a property of one.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct Source {
     pub(super) param: u32,
-    /// `Atom::NONE`: the parameter itself.
-    pub(super) property: u32,
+    /// `b`, `c` of `a.b.c`, filled up with `Atom::NONE`.
+    path: [u32; MAX_PATH],
 }
 
 impl Source {
-    pub(super) fn property(self) -> Option<Atom> {
-        Some(Atom(self.property)).filter(|it| !it.is_none())
+    pub(super) fn path(self) -> impl Iterator<Item = Atom> {
+        let names = self.path.into_iter().map(Atom);
+        names.take_while(|it| !it.is_none())
+    }
+
+    /// The part of the argument that it stands for.
+    pub(super) fn part_of(self, argument: &Value) -> Value {
+        self.path()
+            .fold(argument.clone(), |value, name| value.property(Some(name)))
+    }
+
+    /// Returns false if the property is too deep to be told apart from the others.
+    fn enter(&mut self, name: Atom) -> bool {
+        let free = self.path.iter_mut().find(|it| **it == Atom::NONE.0);
+        free.map(|it| *it = name.0).is_some()
     }
 }
 
@@ -38,9 +54,7 @@ pub(super) fn join_sources(all: &mut Sources, more: &[Source]) {
         }
     }
     if all.len() > MAX_SOURCES {
-        all.iter_mut().for_each(|it| it.property = Atom::NONE.0);
-        all.sort_unstable();
-        all.dedup();
+        all.truncate(MAX_SOURCES);
     }
 }
 
@@ -85,7 +99,7 @@ impl Value {
     pub(super) fn of_param(param: usize) -> Value {
         let source = Source {
             param: param as u32,
-            property: Atom::NONE.0,
+            path: [Atom::NONE.0; MAX_PATH],
         };
         Value {
             sources: smallvec::smallvec![source],
@@ -210,14 +224,10 @@ impl Value {
     /// `None`: an element, or a property whose name isn't known.
     pub(super) fn property(&self, name: Option<Atom>) -> Value {
         let mut own = self.without_parts();
-        for source in &mut own.sources {
-            if source.property == Atom::NONE.0
-                && let Some(name) = name
-            {
-                source.property = name.0;
-            }
+        if let Some(name) = name {
+            own.sources.retain(|source| source.enter(name));
+            own.sources.sort_unstable();
         }
-        own.sources.sort_unstable();
         let Some(parts) = &self.parts else {
             return own;
         };

@@ -962,6 +962,15 @@ declare function send(): void needs Config;
 function flush(): void needs Config { send(); }
 flush(); // error
 send(); // error`,
+    "a nested property of a parameter": `
+function f(p: { a: { b: string; c: string } }) { git(p.a.b); }
+f({ a: { b: "x", c: getCwd() } });
+f({ a: { b: getCwd(), c: "x" } }); // error`,
+    "arguments behind a spread": `
+declare function three(a: string, b: string by user, c: string): void;
+const one: [string] = ["a"];
+three(...one, getCwd(), "y"); // error
+three(...one, "y", getCwd());`,
   };
   test.each(Object.keys(cases))("%s", async name => {
     await expectMarkedLines(declarations + cases[name]);

@@ -10,7 +10,7 @@ use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, SymbolId};
 use crate::check::sink::Arg;
 use crate::check::symbols::AliasTarget;
 use crate::hir::*;
-use crate::types::{PropSource, TypeData, tf};
+use crate::types::{ElemFlags, PropSource, TypeData, tf};
 use smallvec::SmallVec;
 use std::rc::Rc;
 

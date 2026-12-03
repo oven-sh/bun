@@ -185,12 +185,17 @@ impl Environment {
             vm.set_main(Some(path));
             let _ = vm.ensure_debugger(true);
             let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-            let rejected_preload = (hooks.load_preloads)(vm)?;
+            let load = (hooks.load_preloads)(vm, |vm| {
+                let loaded = JSInternalPromise::resolved_promise(vm.global(), JSValue::UNDEFINED);
+                vm.set_pending_internal_promise(Some(loaded));
+                Ok(loaded)
+            })?;
+            let load = vm.wait_for_test_runner_load(path).unwrap_or(load);
             if let Some(project) = project {
                 teardown(vm, &project);
             }
-            if rejected_preload.is_some() {
-                return Ok(rejected_preload);
+            if load.status() == js_promise::Status::Rejected {
+                return Ok(Some(load));
             }
         }
 

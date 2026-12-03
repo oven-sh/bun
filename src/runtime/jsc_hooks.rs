@@ -19,19 +19,19 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
 
+use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags, TranspileArgs, TranspileExtra};
 use bun_jsc::resolved_source::Bytecode;
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::{
-    CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
+    AfterPreloads, CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
     RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine,
     WorkerExecArgvFlags,
 };
 use bun_jsc::{
-    AnyPromise, ErrorableResolvedSource, JSGlobalObject, JSInternalPromise, JSModuleLoader,
-    JSValue, JsCell, JsResult, ResolvedSource, StringJsc as _,
+    ErrorableResolvedSource, JSGlobalObject, JSInternalPromise, JSModuleLoader, JSValue, JsCell,
+    JsResult, ResolvedSource, StringJsc as _,
 };
 
 use bun_ast::ImportKind;
@@ -43,6 +43,7 @@ use bun_resolver::node_fallbacks;
 use bun_resolver::{GlobalCache, ResultUnion as ResolveResultUnion};
 
 use crate::cli::upgrade_command::FileSystemTmpdirExt as _;
+use crate::generated_bindgen::jsc_hooks::{Bun__onRejectPreload, Bun__onResolvePreload};
 use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
 use crate::timer;
 use crate::webcore::blob::BlobExt as _;
@@ -528,22 +529,18 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     bun_ast::stmt::data::Store::deinit();
 }
 
-/// `loadPreloads()` — runs `--preload` scripts. Returns the first rejected
-/// preload promise if any.
-///
-/// Error mapping: resolver `Failure` returns the resolver error,
-/// `NotFound` returns `error.ModuleNotFound`,
-/// `JSModuleLoader.import` throwing returns a rejected promise.
-fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<Option<&JSInternalPromise>> {
-    // ── is_in_preload guard ─────────────────────────────────────────────
+/// Imports each `--preload` script once the one before has loaded, and calls `then` after the last. The promise
+/// rejects like the first script that fails, or else settles like the promise of `then`.
+fn load_preloads(
+    vm: &VirtualMachine,
+    then: AfterPreloads,
+) -> bun_jsc::CrateResult<&JSInternalPromise> {
     let global = vm.global();
     vm.is_in_preload.set(true);
     bun_jsc::compiled_program::will_run_preloads(global);
-    scopeguard::defer! {
-        vm.is_in_preload.set(false);
-        bun_jsc::compiled_program::did_run_preloads(global);
-    }
-    let kept_for_this_run = vm.preloads_kept_for_reload.take();
+    vm.preload_index.set(0);
+    vm.preload_dir.set(Fs::FileSystem::get().top_level_dir());
+    vm.after_preloads.set(then);
 
     let options = &vm.transpiler.get().options;
     if options.rewrite_jest_for_tests && options.vitest_globals {
@@ -553,121 +550,35 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<Option<&JSInternal
             crate::test_runner::jest::Jest::define_vitest_globals,
             global
         )
+        .inspect_err(|_| _ = vm.end_preloads())
         .map_err(|_| bun_jsc::CrateError::JSError)?;
     }
-    let transpiler = vm.transpiler.as_ptr();
-    let top_level_dir = Fs::FileSystem::get().top_level_dir();
-    let global_cache = if vm.standalone_module_graph.is_none() {
-        GlobalCache::read_only
-    } else {
-        GlobalCache::disable
-    };
 
-    // Nothing writes `vm.preload` meanwhile: `reload()` defers while `is_in_preload`.
-    for preload_slice in vm.preload.get() {
-        // Strip "file://".
-        let normalized: &[u8] = preload_slice
-            .strip_prefix(b"file://".as_slice())
-            .unwrap_or(preload_slice);
+    let load = JSInternalPromise::create(global);
+    // The caller reports the error, so don't also report it as an unhandled rejection.
+    load.set_handled();
+    continue_load(vm, load)
+}
 
-        // node: builtin specifiers bypass the file resolver — JSModuleLoader
-        // resolves them internally, so `bun --import node:*` works like Node's.
-        let module_name = if normalized.starts_with(b"node:") {
-            bun_core::StringView::from_bytes(normalized)
-        } else {
-            // ── resolve ─────────────────────────────────────────────────────
-            // SAFETY: nothing up the stack borrows the resolver.
-            let mut result = match unsafe {
-                (*transpiler).resolver.resolve_and_auto_install(
-                    top_level_dir,
-                    normalized,
-                    ImportKind::Stmt,
-                    global_cache,
-                )
-            } {
-                ResolveResultUnion::Success(r) => r,
-                ResolveResultUnion::Failure(e) => {
-                    if let Some(log) = vm.log.get() {
-                        // SAFETY: `log` outlives what the VM runs.
-                        let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "{} resolving preload {}",
-                                e.name(),
-                                bun_core::fmt::format_json_string_latin1(preload_slice),
-                            ),
-                        );
-                    }
-                    return Err(e.into());
-                }
-                ResolveResultUnion::NotFound => {
-                    if let Some(log) = vm.log.get() {
-                        // SAFETY: `log` outlives what the VM runs.
-                        let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "preload not found {}",
-                                bun_core::fmt::format_json_string_latin1(preload_slice),
-                            ),
-                        );
-                    }
-                    return Err(bun_jsc::CrateError::ModuleNotFound);
-                }
-            };
-
-            // ── import ──────────────────────────────────────────────────────
-            let path_text = result
-                .path()
-                .expect("resolver Success result has a primary path")
-                .text;
-            vm.preload_hash
-                .set(bun_watcher::Watcher::get_hash(path_text));
-            let imports_vitest =
-                crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
-            // SAFETY: nothing up the stack borrows the options.
-            unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
-            bun_core::StringView::from_bytes(path_text)
-        };
-        let promise = match JSModuleLoader::import(global, &module_name) {
-            Ok(p) => p,
-            // Report a preload that fails to resolve the same way as one that fails to load.
-            Err(err) => {
-                let rejected =
-                    JSInternalPromise::rejected_promise_with_caught_exception(global, err)?;
-                // The caller reports the error, so don't also report it as an unhandled rejection.
-                rejected.set_handled();
-                return Ok(Some(rejected));
-            }
-        };
-
-        vm.set_pending_internal_promise(Some(promise));
-        let _protected = promise.to_js().protected();
-
-        // ── wait ────────────────────────────────────────────────────────
-        if crate::test_runner::jest::Jest::runner().is_some() {
-            let never_loads = vm.wait_for_test_runner_load(format_args!(
-                "preload {}",
-                bun_core::fmt::format_json_string_latin1(preload_slice),
-            ));
-            if let Some(rejected) = never_loads {
-                return Ok(Some(rejected));
-            }
-        } else {
-            let _ = vm.wait_for_promise(AnyPromise(promise));
-        }
-
-        if promise.status() == PromiseStatus::Rejected {
-            return Ok(Some(promise));
-        }
-        // A stop was requested (worker terminate()/exit) while it loaded: the
-        // caller checks the same and shuts down; load nothing more.
-        if !vm.script_allowed() {
-            return Ok(None);
-        }
-        // `_protected` drops here → unprotect.
+/// Returns `load` if there is a preload left, or else the promise of what comes after them.
+fn continue_load<'a>(
+    vm: &'a VirtualMachine,
+    load: &'a JSInternalPromise,
+) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
+    let global = vm.global();
+    if let Some(preload) = vm.preload.get().get(vm.preload_index.get()) {
+        let promise = import_preload(vm, preload).inspect_err(|_| _ = vm.end_preloads())?;
+        vm.set_pending_internal_promise(Some(load));
+        promise.to_js().then_with_value(
+            global,
+            load.to_js(),
+            Bun__onResolvePreload,
+            Bun__onRejectPreload,
+        );
+        return Ok(load);
     }
+    let kept_for_this_run = vm.end_preloads();
+    let transpiler = vm.transpiler.as_ptr();
 
     // Under --isolate each test file gets
     // a fresh global, so preloads must re-execute for every file. Otherwise,
@@ -692,7 +603,128 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<Option<&JSInternal
         }
     }
 
-    Ok(None)
+    vm.after_preloads.get()(vm)
+}
+
+/// `None` if `bun test` gave up on it.
+fn current_load(vm: &VirtualMachine, load: JSValue) -> Option<&JSInternalPromise> {
+    (vm.pending_internal_promise()).filter(|current| current.to_js() == load)
+}
+
+pub(crate) fn on_resolve_preload(
+    cx: &mut JsScope<'_>,
+    _: JsLocal<'_>,
+    load: JsLocal<'_>,
+) -> JsResult<()> {
+    let vm = cx.global().bun_vm();
+    let Some(load) = current_load(vm, load.to_js()) else {
+        return Ok(());
+    };
+    vm.preload_index.update(|index| index + 1);
+    let next = continue_load(vm, load).or_else(|err| vm.reject_failed_load(err))?;
+    if !ptr::eq(next, load) {
+        load.pipe_from(vm.global(), next);
+    }
+    Ok(())
+}
+
+pub(crate) fn on_reject_preload(
+    cx: &mut JsScope<'_>,
+    error: JsLocal<'_>,
+    load: JsLocal<'_>,
+) -> JsResult<()> {
+    let vm = cx.global().bun_vm();
+    let Some(load) = current_load(vm, load.to_js()) else {
+        return Ok(());
+    };
+    vm.end_preloads();
+    load.reject(vm.global(), Ok(error.to_js()))
+}
+
+/// Error mapping: resolver `Failure` returns the resolver error,
+/// `NotFound` returns `error.ModuleNotFound`,
+/// `JSModuleLoader.import` throwing returns a rejected promise.
+fn import_preload<'a>(
+    vm: &'a VirtualMachine,
+    preload_slice: &[u8],
+) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
+    let global = vm.global();
+    let transpiler = vm.transpiler.as_ptr();
+    let top_level_dir = vm.preload_dir.get();
+    let global_cache = if vm.standalone_module_graph.is_none() {
+        GlobalCache::read_only
+    } else {
+        GlobalCache::disable
+    };
+
+    // Strip "file://".
+    let normalized: &[u8] = preload_slice
+        .strip_prefix(b"file://".as_slice())
+        .unwrap_or(preload_slice);
+
+    // node: builtin specifiers bypass the file resolver — JSModuleLoader
+    // resolves them internally, so `bun --import node:*` works like Node's.
+    let module_name = if normalized.starts_with(b"node:") {
+        bun_core::StringView::from_bytes(normalized)
+    } else {
+        // ── resolve ─────────────────────────────────────────────────────
+        // SAFETY: nothing up the stack borrows the resolver.
+        let mut result = match unsafe {
+            (*transpiler).resolver.resolve_and_auto_install(
+                top_level_dir,
+                normalized,
+                ImportKind::Stmt,
+                global_cache,
+            )
+        } {
+            ResolveResultUnion::Success(r) => r,
+            ResolveResultUnion::Failure(e) => {
+                if let Some(log) = vm.log.get() {
+                    // SAFETY: `log` outlives what the VM runs.
+                    let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "{} resolving preload {}",
+                            e.name(),
+                            bun_core::fmt::format_json_string_latin1(preload_slice),
+                        ),
+                    );
+                }
+                return Err(e.into());
+            }
+            ResolveResultUnion::NotFound => {
+                if let Some(log) = vm.log.get() {
+                    // SAFETY: `log` outlives what the VM runs.
+                    let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "preload not found {}",
+                            bun_core::fmt::format_json_string_latin1(preload_slice),
+                        ),
+                    );
+                }
+                return Err(bun_jsc::CrateError::ModuleNotFound);
+            }
+        };
+
+        // ── import ──────────────────────────────────────────────────────
+        let path_text = result
+            .path()
+            .expect("resolver Success result has a primary path")
+            .text;
+        vm.preload_hash
+            .set(bun_watcher::Watcher::get_hash(path_text));
+        let imports_vitest =
+            crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
+        // SAFETY: nothing up the stack borrows the options.
+        unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+        bun_core::StringView::from_bytes(path_text)
+    };
+    // Report a preload that fails to resolve the same way as one that fails to load.
+    Ok(JSModuleLoader::import(global, &module_name)
+        .or_else(|err| JSInternalPromise::rejected_promise_with_caught_exception(global, err))?)
 }
 
 /// `ensureDebugger(block_until_connected)` — no-op when no debugger.

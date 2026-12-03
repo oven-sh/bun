@@ -297,6 +297,11 @@ pub struct VirtualMachine {
 
     /// Used by bun:test to set global hooks for beforeAll, beforeEach, etc.
     pub is_in_preload: Cell<bool>,
+    /// Which of `preload` is loading.
+    pub preload_index: Cell<usize>,
+    /// What `preload` is relative to. A preload can change the working directory.
+    pub preload_dir: Cell<&'static [u8]>,
+    pub after_preloads: Cell<AfterPreloads>,
     /// `Watcher::get_hash()` of the preload script currently loading.
     pub preload_hash: Cell<u32>,
     /// True if `load_preloads` kept the preload list for a reload that was deferred while it ran.
@@ -789,7 +794,7 @@ impl ExitHandler {
 
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__VM__noteEntryEvaluationStarted(vm: &VirtualMachine) {
-        vm.entry_evaluation_started.set(true);
+        vm.entry_evaluation_started.set(!vm.is_in_preload.get());
     }
 
     /// Only a worker's start waits on this (`wait_for_worker_entry_evaluation`);
@@ -2557,6 +2562,9 @@ pub enum CancelHotRunTimers {
     All,
 }
 
+/// What to load once the preloads have loaded.
+pub type AfterPreloads = fn(&VirtualMachine) -> crate::CrateResult<&JSInternalPromise>;
+
 pub struct RuntimeHooks {
     /// `bun.api.Timer.All.init()` + `Body.Value.HiveAllocator.init()` +
     /// `configureDebugger()` — everything `init()` does that names a
@@ -2564,10 +2572,9 @@ pub struct RuntimeHooks {
     pub init_runtime_state: fn(vm: &VirtualMachine, opts: &InitOptions) -> RuntimeState,
     /// Frees what `init_runtime_state` returned and clears the high tier's thread-local.
     pub deinit_runtime_state: unsafe fn(state: RuntimeState),
-    /// `loadPreloads()` — runs `--preload` scripts. Returns the first rejected
-    /// preload promise if any. Errors propagate
-    /// (resolver failures / `ModuleNotFound`).
-    pub load_preloads: fn(vm: &VirtualMachine) -> crate::CrateResult<Option<&JSInternalPromise>>,
+    /// Starts the `--preload` scripts. The promise covers them and `then`.
+    pub load_preloads:
+        fn(vm: &VirtualMachine, then: AfterPreloads) -> crate::CrateResult<&JSInternalPromise>,
     /// `ensureDebugger(block_until_connected)` — no-op when no debugger.
     pub ensure_debugger: fn(vm: &VirtualMachine, block_until_connected: bool),
     /// `eventLoop().autoTick()` — needs `Timer::All` for the timeout calc.
@@ -2948,6 +2955,9 @@ impl VirtualMachine {
             is_from_devserver: false,
             has_enabled_macro_mode: Cell::new(false),
             is_in_preload: Cell::new(false),
+            preload_index: Cell::new(0),
+            preload_dir: Cell::new(b""),
+            after_preloads: Cell::new(Self::load_main),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
             has_patched_run_main: Cell::new(false),
@@ -3252,74 +3262,69 @@ impl VirtualMachine {
                 .map_err(|_| crate::CrateError::ServerEntryPointGenerate)?;
         }
 
-        if !self.transpiler.get().options.disable_transpilation {
-            if !self.preload.get().is_empty() {
-                if let Some(hooks) = hooks {
-                    if let Some(p) = (hooks.load_preloads)(self)? {
-                        self.set_pending_internal_promise(Some(p));
-                        return Ok(p);
-                    }
-                }
-
-                // Check if Module.runMain was patched.
-                if self.has_patched_run_main.get()
-                    && matches!(
-                        self.main_entry_point.get(),
-                        MainEntryPoint::File
-                            | MainEntryPoint::Compiled
-                            | MainEntryPoint::OutsideExecutable
-                    )
-                {
-                    bun_core::hint::cold();
-                    self.set_pending_internal_promise(None);
-                    let global_ref = self.global();
-                    let run_main_path = match (self.main_entry_point.get(), self.main()) {
-                        (MainEntryPoint::File, _) | (_, None) => MAIN_FILE_NAME,
-                        (_, Some(main)) => main,
-                    };
-                    let argv1 = bun_string_jsc::create_utf8_for_js(global_ref, run_main_path)?;
-                    let promise: &JSInternalPromise =
-                        match jsc::from_js_host_call_generic(global_ref, || {
-                            NodeModuleModule__callOverriddenRunMain(global_ref, argv1)
-                        }) {
-                            Ok(ret) => {
-                                // If the override stored a promise itself, use that; otherwise
-                                // wrap its return value.
-                                if let Some(stored) = self.pending_internal_promise() {
-                                    return Ok(stored);
-                                }
-                                // `Promise.resolve(ret)` reads `ret.constructor` / `ret.then`,
-                                // which may throw.
-                                jsc::call_check_slow(global_ref, || {
-                                    JSC__JSInternalPromise__resolvedPromise(global_ref, ret)
-                                })?
-                                .ok_or(crate::CrateError::JSError)?
-                            }
-                            Err(err) => {
-                                let rejected =
-                                    crate::JSPromise::rejected_promise_with_caught_exception(
-                                        global_ref, err,
-                                    )?;
-                                // Nobody else looks at a promise the override stored, so that stays
-                                // the entry point's, and this one is left to the rejection tracker.
-                                if let Some(stored) = self.pending_internal_promise() {
-                                    return Ok(stored);
-                                }
-                                // Whoever loads the entry point reports its promise, so, like the
-                                // loader's, it is not for the rejection tracker as well.
-                                rejected.set_handled();
-                                rejected
-                            }
-                        };
-                    self.set_pending_internal_promise(Some(promise));
-                    return Ok(promise);
-                }
+        if !self.transpiler.get().options.disable_transpilation && !self.preload.get().is_empty() {
+            if let Some(hooks) = hooks {
+                return (hooks.load_preloads)(self, Self::load_main_after_preloads);
             }
         }
+        self.load_main()
+    }
 
-        // Preloads (evaluated above, synchronously) are not the entry: only
-        // module evaluations from here on mark the entry graph as executing.
-        self.entry_evaluation_started.set(false);
+    fn load_main_after_preloads(&self) -> crate::CrateResult<&JSInternalPromise> {
+        // Check if Module.runMain was patched.
+        if self.has_patched_run_main.get()
+            && matches!(
+                self.main_entry_point.get(),
+                MainEntryPoint::File | MainEntryPoint::Compiled | MainEntryPoint::OutsideExecutable
+            )
+        {
+            bun_core::hint::cold();
+            self.set_pending_internal_promise(None);
+            let global_ref = self.global();
+            let run_main_path = match (self.main_entry_point.get(), self.main()) {
+                (MainEntryPoint::File, _) | (_, None) => MAIN_FILE_NAME,
+                (_, Some(main)) => main,
+            };
+            let argv1 = bun_string_jsc::create_utf8_for_js(global_ref, run_main_path)?;
+            let promise: &JSInternalPromise =
+                match jsc::from_js_host_call_generic(global_ref, || {
+                    NodeModuleModule__callOverriddenRunMain(global_ref, argv1)
+                }) {
+                    Ok(ret) => {
+                        // If the override stored a promise itself, use that; otherwise
+                        // wrap its return value.
+                        if let Some(stored) = self.pending_internal_promise() {
+                            return Ok(stored);
+                        }
+                        // `Promise.resolve(ret)` reads `ret.constructor` / `ret.then`,
+                        // which may throw.
+                        jsc::call_check_slow(global_ref, || {
+                            JSC__JSInternalPromise__resolvedPromise(global_ref, ret)
+                        })?
+                        .ok_or(crate::CrateError::JSError)?
+                    }
+                    Err(err) => {
+                        let rejected = crate::JSPromise::rejected_promise_with_caught_exception(
+                            global_ref, err,
+                        )?;
+                        // Nobody else looks at a promise the override stored, so that stays
+                        // the entry point's, and this one is left to the rejection tracker.
+                        if let Some(stored) = self.pending_internal_promise() {
+                            return Ok(stored);
+                        }
+                        // Whoever loads the entry point reports its promise, so, like the
+                        // loader's, it is not for the rejection tracker as well.
+                        rejected.set_handled();
+                        rejected
+                    }
+                };
+            self.set_pending_internal_promise(Some(promise));
+            return Ok(promise);
+        }
+        self.load_main()
+    }
+
+    fn load_main(&self) -> crate::CrateResult<&JSInternalPromise> {
         let builtin = match self.main_entry_point.get() {
             MainEntryPoint::File | MainEntryPoint::Compiled | MainEntryPoint::OutsideExecutable => {
                 None
@@ -4190,12 +4195,6 @@ impl VirtualMachine {
             unreachable!("reload_process returns only when may_return is true");
         }
 
-        // Reloading while `load_preloads` ticks would clear the list it's iterating.
-        if self.is_in_preload.get() {
-            self.hot_reload_deferred.set(true);
-            return;
-        }
-
         if let Some(p) = self.pending_internal_promise() {
             match p.status() {
                 crate::js_promise::Status::Pending => {
@@ -4253,19 +4252,19 @@ impl VirtualMachine {
         self.hot_reload_counter.update(|n| n + 1);
         // reload_entry_point() stores into pending_internal_promise whenever it returns a promise.
         if let Err(err) = self.reload_entry_point(self.main()) {
-            self.reject_failed_reload(err);
+            let _ = self.reject_failed_load(err);
         }
     }
 
-    /// Sets the entry promise to a rejected promise when `reload_entry_point` fails without returning one.
+    /// Sets the entry promise to a rejected promise when a load fails without returning one.
     #[cold]
-    fn reject_failed_reload(&self, err: crate::CrateError) {
+    pub fn reject_failed_load(&self, err: crate::CrateError) -> JsResult<&JSInternalPromise> {
         use crate::LogJsc as _;
         let global = self.global();
         let reason = if global.has_exception() {
             Err(jsc::JsError::Thrown)
         } else if let Some(log) = self.log_mut().filter(|log| log.has_errors()) {
-            let reason = log.to_js(global, format_args!("Failed to reload"));
+            let reason = log.to_js(global, format_args!("Failed to load"));
             log.reset();
             reason
         } else {
@@ -4278,11 +4277,18 @@ impl VirtualMachine {
             Ok(reason) => Ok(crate::JSPromise::rejected_promise(global, reason)),
             Err(thrown) => crate::JSPromise::rejected_promise_with_caught_exception(global, thrown),
         };
-        if let Ok(rejected) = rejected {
-            // The run loop reports the entry promise's rejection, so keep it out of the unhandled rejection tracker.
-            rejected.set_handled();
-            self.set_pending_internal_promise(Some(rejected));
-        }
+        let rejected = rejected?;
+        // The run loop reports the entry promise's rejection, so keep it out of the unhandled rejection tracker.
+        rejected.set_handled();
+        self.set_pending_internal_promise(Some(rejected));
+        Ok(rejected)
+    }
+
+    /// Returns whether the list had been kept for this run.
+    pub fn end_preloads(&self) -> bool {
+        self.is_in_preload.set(false);
+        crate::compiled_program::did_run_preloads(self.global());
+        self.preloads_kept_for_reload.take()
     }
 
     /// Returns the next debugger async-task id, or 0 when no debugger is attached.
@@ -5207,13 +5213,13 @@ impl VirtualMachine {
 
         if !self.transpiler.get().options.disable_transpilation {
             if let Some(hooks) = runtime_hooks() {
-                if let Some(p) = (hooks.load_preloads)(self)? {
-                    self.set_pending_internal_promise(Some(p));
-                    return Ok(p);
-                }
+                return (hooks.load_preloads)(self, Self::load_test_file);
             }
         }
+        self.load_test_file()
+    }
 
+    fn load_test_file(&self) -> crate::CrateResult<&JSInternalPromise> {
         // After the preloads, so the modules they loaded still count as loaded by a preload.
         crate::cpp::JSMock__didBeginTestFile(self.global());
 
@@ -5258,10 +5264,7 @@ impl VirtualMachine {
     }
 
     /// Waits for `pending_internal_promise` to settle. If it never can, replaces it with a rejected promise and returns that.
-    pub fn wait_for_test_runner_load(
-        &self,
-        module: core::fmt::Arguments<'_>,
-    ) -> Option<&JSInternalPromise> {
+    pub fn wait_for_test_runner_load(&self, file: &[u8]) -> Option<&JSInternalPromise> {
         // pending_internal_promise can change if hot module reloading is enabled
         let waited = self.event_loop().wait_at_top_level(|| {
             self.pending_internal_promise()
@@ -5271,6 +5274,16 @@ impl VirtualMachine {
             return None;
         };
         let global = self.global();
+        let module = if self.is_in_preload.get() {
+            self.end_preloads();
+            let preload = &self.preload.get()[self.preload_index.get()];
+            format!(
+                "preload {}",
+                bun_core::fmt::format_json_string_latin1(preload)
+            )
+        } else {
+            bun_core::fmt::quote(file).to_string()
+        };
         let notes = crate::cpp::Bun__evictUnfinishedModules(global);
         let rejected = crate::JSPromise::rejected_promise(
             global,
@@ -5294,9 +5307,7 @@ impl VirtualMachine {
         if !self.is_watcher_enabled() && promise.status() == crate::js_promise::Status::Rejected {
             return Ok(promise);
         }
-        if let Some(rejected) =
-            self.wait_for_test_runner_load(format_args!("{}", bun_core::fmt::quote(entry_path)))
-        {
+        if let Some(rejected) = self.wait_for_test_runner_load(entry_path) {
             return Ok(rejected);
         }
 

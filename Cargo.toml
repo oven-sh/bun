@@ -6,6 +6,8 @@ members = [
   "src/analytics",
   "src/base64",
   "src/bundler",
+  "src/cc",
+  "src/cc/standalone",
   "src/collections",
   "src/css",
   "src/errno",
@@ -393,6 +395,7 @@ bun_pod = { path = "src/pod" }
 bun_analytics = { path = "src/analytics" }
 bun_base64 = { path = "src/base64" }
 bun_bundler = { path = "src/bundler" }
+bun_cc = { path = "src/cc" }
 bun_collections = { path = "src/collections" }
 bun_css = { path = "src/css" }
 bun_errno = { path = "src/errno" }

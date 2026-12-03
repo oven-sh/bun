@@ -1,0 +1,234 @@
+use crate::expr::*;
+use crate::ir::{self, *};
+use crate::lex::{self, *};
+use crate::types::*;
+use crate::*;
+
+fn pair(lo: u32, hi: u32, ty: Ty) -> Ex {
+    Ex {
+        k: E_PAIR,
+        aux: hi,
+        ..rvx(lo, ty & !3)
+    }
+}
+impl Tu {
+    extern "C" fn stashed(&mut self, lo: u32, hi: u32, ty: Ty) -> Ex {
+        let lo = self.stash(lo);
+        let hi = self.stash(hi);
+        pair(lo, hi, ty)
+    }
+    pub(crate) extern "C" fn load_wide(&mut self, e: Ex) -> Ex {
+        let a = if self.is_simple(e.n) {
+            e.n
+        } else {
+            self.stash(e.n)
+        };
+        let b = self.add_off(a, 8);
+        let vol = e.ty & Q_VOL != 0;
+        let (lo, hi) = (self.load(I64, a, vol), self.load(I64, b, vol));
+        self.stashed(lo, hi, e.ty)
+    }
+    pub(crate) extern "C" fn store_wide(&mut self, l: Ex, r: Ex) -> Ex {
+        let a = if self.is_simple(l.n) {
+            l.n
+        } else {
+            self.stash(l.n)
+        };
+        let r = self.to_wide(r, l.ty);
+        let b = self.add_off(a, 8);
+        for (at, v) in [(a, r.n), (b, r.aux)] {
+            let s = self.store(I64, at, v, l.ty & Q_VOL != 0);
+            self.eval(s);
+        }
+        r
+    }
+    /// One node that converts a value and puts it into two variables.
+    pub(crate) extern "C" fn set_pair(&mut self, lo: u32, hi: u32, e: Ex) -> u32 {
+        if e.k == E_PAIR {
+            let (a, b) = (self.set_var(lo, e.n), self.set_var(hi, e.aux));
+            return self.comma(a, b);
+        }
+        let v = self.conv(e, T_LONG);
+        let a = self.set_var(lo, v);
+        let top = if self.is_unsigned(e.ty) {
+            self.iconst(I64, 0)
+        } else {
+            let (x, s) = (self.var_node(lo), self.iconst(I32, 63));
+            self.bin(SAR, I64, x, s)
+        };
+        let b = self.set_var(hi, top);
+        self.comma(a, b)
+    }
+    pub(crate) extern "C" fn to_wide(&mut self, e: Ex, to: Ty) -> Ex {
+        let e = self.rv(e);
+        if e.k == E_PAIR {
+            return pair(e.n, e.aux, to);
+        }
+        if self.is_float(e.ty) {
+            let x = self.conv(e, T_LDOUBLE);
+            return self.wide_call("__bun_cc_long_double_to_int128", &[x], to);
+        }
+        let lo = self.conv(e, T_LONG);
+        let lo = self.stash(lo);
+        if self.is_unsigned(e.ty) {
+            return pair(lo, self.iconst(I64, 0), to);
+        }
+        let s = self.iconst(I32, 63);
+        let hi = self.bin(SAR, I64, lo, s);
+        pair(lo, hi, to)
+    }
+    fn wide_call(&mut self, name: &str, args: &[u32], ty: Ty) -> Ex {
+        let v = self.temp_agg(T_U128);
+        let a = self.laddr(v, 0);
+        let c = self.call_runtime(name, VOID, &[&[a], args].concat());
+        self.eval(c);
+        self.load_wide(memx(a, ty))
+    }
+    pub(crate) extern "C" fn wide_to_float(&mut self, e: Ex, to: Ty) -> u32 {
+        let u = self.iconst(I32, self.is_unsigned(e.ty) as i64);
+        if self.kind(to) == KFLOAT {
+            return self.call_runtime("__bun_cc_int128_to_float", F32, &[e.n, e.aux, u]);
+        }
+        let d = self.call_runtime("__bun_cc_int128_to_double", F64, &[e.n, e.aux, u]);
+        self.conv(rvx(d, T_DOUBLE), to)
+    }
+    pub(crate) extern "C" fn wide_shift(&mut self, k: u8, l: Ex, s: u32) -> Ex {
+        let op = if k == lex::SHL {
+            ir::SHL
+        } else if self.is_unsigned(l.ty) {
+            ir::SHR
+        } else {
+            SAR
+        };
+        if !self.is_const(s) {
+            let o = self.iconst(I32, (op - ir::SHL) as i64);
+            return self.wide_call("__bun_cc_shift128", &[l.n, l.aux, s, o], l.ty);
+        }
+        let c = self.nd(s).imm() & 127;
+        if c == 0 {
+            return l;
+        }
+        let (near, far, zero) = (
+            self.iconst(I32, c & 63),
+            self.iconst(I32, 64 - (c & 63)),
+            self.iconst(I64, 0),
+        );
+        let (lo, hi);
+        if op == ir::SHL {
+            if c >= 64 {
+                (lo, hi) = (zero, self.bin(op, I64, l.n, near));
+            } else {
+                let (a, b) = (
+                    self.bin(op, I64, l.aux, near),
+                    self.bin(ir::SHR, I64, l.n, far),
+                );
+                (lo, hi) = (self.bin(op, I64, l.n, near), self.bin(OR, I64, a, b));
+            }
+        } else if c >= 64 {
+            let s = self.iconst(I32, 63);
+            (lo, hi) = (
+                self.bin(op, I64, l.aux, near),
+                if op == SAR {
+                    self.bin(SAR, I64, l.aux, s)
+                } else {
+                    zero
+                },
+            );
+        } else {
+            let (a, b) = (
+                self.bin(ir::SHR, I64, l.n, near),
+                self.bin(ir::SHL, I64, l.aux, far),
+            );
+            (lo, hi) = (self.bin(OR, I64, a, b), self.bin(op, I64, l.aux, near));
+        }
+        self.stashed(lo, hi, l.ty)
+    }
+    pub(crate) extern "C" fn wide_binop(&mut self, k: u8, l: Ex, r: Ex, ty: Ty) -> Ex {
+        let (l, r) = (self.to_wide(l, ty), self.to_wide(r, ty));
+        let u = self.is_unsigned(ty);
+        let (lo, hi);
+        match k {
+            PLUS | MINUS => {
+                let op = if k == PLUS { ADD } else { SUB };
+                let x = self.bin(op, I64, l.n, r.n);
+                lo = self.stash(x);
+                let carry = if k == PLUS {
+                    self.cmp(C_B, lo, l.n)
+                } else {
+                    self.cmp(C_B, l.n, r.n)
+                };
+                let carry = self.widen(carry, true);
+                let x = self.bin(op, I64, l.aux, r.aux);
+                hi = self.bin(op, I64, x, carry);
+                let hi = self.stash(hi);
+                return pair(lo, hi, ty);
+            }
+            STAR => {
+                lo = self.bin(MUL, I64, l.n, r.n);
+                let (a, b, c) = (
+                    self.bin(UMULHI, I64, l.n, r.n),
+                    self.bin(MUL, I64, l.n, r.aux),
+                    self.bin(MUL, I64, l.aux, r.n),
+                );
+                let x = self.bin(ADD, I64, a, b);
+                hi = self.bin(ADD, I64, x, c);
+            }
+            SLASH | PERCENT => {
+                if [l.n, l.aux, r.n, r.aux].iter().all(|&n| self.is_const(n)) {
+                    let v = |e: Ex| {
+                        (self.nd(e.aux).imm() as i128) << 64 | self.nd(e.n).imm() as u64 as i128
+                    };
+                    let (a, b) = (v(l), v(r));
+                    let q = match (k == SLASH, u) {
+                        (true, true) => (a as u128 / b as u128) as i128,
+                        (true, false) => a / b,
+                        (false, true) => (a as u128 % b as u128) as i128,
+                        _ => a % b,
+                    };
+                    return pair(
+                        self.iconst(I64, q as i64),
+                        self.iconst(I64, (q >> 64) as i64),
+                        ty,
+                    );
+                }
+                let o = self.iconst(I32, (k == PERCENT) as i64 * 2 + u as i64);
+                return self.wide_call("__bun_cc_divide128", &[l.n, l.aux, r.n, r.aux, o], ty);
+            }
+            AMP | CARET | BAR => {
+                let op = if k == AMP {
+                    AND
+                } else if k == BAR {
+                    OR
+                } else {
+                    XOR
+                };
+                (lo, hi) = (self.bin(op, I64, l.n, r.n), self.bin(op, I64, l.aux, r.aux));
+            }
+            EQ | NE => {
+                let (a, b) = (
+                    self.bin(XOR, I64, l.n, r.n),
+                    self.bin(XOR, I64, l.aux, r.aux),
+                );
+                let (x, z) = (self.bin(OR, I64, a, b), self.iconst(I64, 0));
+                return rvx(self.cmp(if k == EQ { C_EQ } else { C_NE }, x, z), T_INT);
+            }
+            _ => {
+                let strict = if k == LT || k == LE {
+                    if u { C_B } else { C_LT }
+                } else if u {
+                    C_A
+                } else {
+                    C_GT
+                };
+                let (a, e, b) = (
+                    self.cmp(strict, l.aux, r.aux),
+                    self.cmp(C_EQ, l.aux, r.aux),
+                    self.cmp([C_B, C_A, C_BE, C_AE][(k - LT) as usize], l.n, r.n),
+                );
+                let x = self.bin(AND, I32, e, b);
+                return rvx(self.bin(OR, I32, a, x), T_INT);
+            }
+        }
+        self.stashed(lo, hi, ty)
+    }
+}

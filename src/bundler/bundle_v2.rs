@@ -6247,6 +6247,9 @@ pub mod bv2_impl {
                     {
                         break 'brk Loader::File;
                     }
+                    if resolved_loader == Loader::C && import_record.kind == ImportKind::Url {
+                        break 'brk Loader::File;
+                    }
                     break 'brk resolved_loader;
                 };
                 import_record.loader = Some(import_record_loader);
@@ -6906,6 +6909,12 @@ pub mod bv2_impl {
 
             // To minimize contention, watchers are appended on the bundle thread.
             if let Some(bun_watcher) = &this.bun_watcher {
+                // The dev server cannot tell which module depends on them.
+                if this.dev_server.is_none() {
+                    for header in &parse_result.headers_to_watch {
+                        let _ = bun_watcher.add_file_by_path_slow(header);
+                    }
+                }
                 if let Some(file) = parse_result.file_to_watch.take() {
                     let source_index = parse_result.value.source_index();
                     // borrowck — read the source path before
@@ -6969,7 +6978,11 @@ pub mod bv2_impl {
                     // as `Cow::Owned` directly in this slot and gives the ParseTask
                     // a borrowed alias. The full-Source swap just moved that owner
                     // into `result.source`; move it back for `process_files_to_copy`.
-                    if matches!(result.source.contents, std::borrow::Cow::Owned(_)) {
+                    if result.loader == Loader::C {
+                        // What is copied is the compiled code, which may have constructors.
+                        this.graph.input_files.items_side_effects_mut()[result_source_index] =
+                            result.side_effects;
+                    } else if matches!(result.source.contents, std::borrow::Cow::Owned(_)) {
                         core::mem::swap(
                             &mut this.graph.input_files.items_source_mut()[result_source_index]
                                 .contents,

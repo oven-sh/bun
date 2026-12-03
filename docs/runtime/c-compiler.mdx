@@ -3,7 +3,43 @@ title: C Compiler
 description: Compile and run C from JavaScript with low overhead
 ---
 
-`bun:ffi` has experimental support for compiling and running C from JavaScript with low overhead.
+Bun has experimental support for compiling and running C from JavaScript with low overhead.
+
+---
+
+## Importing a `.c` file
+
+<Note>Only on Linux x64 for now. The headers of the C library, such as `stdio.h`, come from `/usr/include`.</Note>
+
+Every function that is not `static` is an export. Its C signature says how values are converted.
+
+```c math.c
+int add(int a, int b) {
+  return a + b;
+}
+```
+
+```ts index.ts icon="file-code"
+import { add } from "./math.c";
+
+console.log(add(1, 2)); // 3
+```
+
+| C type                                    | JavaScript argument                                          | JavaScript result            |
+| ----------------------------------------- | ------------------------------------------------------------ | ---------------------------- |
+| `_Bool`                                   | `boolean`                                                    | `boolean`                    |
+| integers up to 32 bits, `float`, `double` | `number`                                                     | `number`                     |
+| 64-bit integers                           | `number` or `bigint`                                         | `number`, `bigint` if larger |
+| `const char *`                            | `string`, typed array, pointer or `null`                     | `string` or `null`           |
+| other pointers                            | typed array, [`JSCallback`](/runtime/ffi), pointer or `null` | pointer or `null`            |
+
+A function that is variadic, or that takes or returns a struct, a union, a `long double` or a 128-bit integer, throws when JavaScript calls it.
+
+Bun compiles the file when it is imported, and optimizes the functions that turn out to be hot while they run. The functions of a file of more than 1 MB are compiled when they are first called. An error in such a function ends the process at that time.
+
+`--no-ffi-cc` and `--no-addons` turn this off.
+
+`bun main.c` runs the `main` function of a file. `bun build --compile` compiles imported C files ahead of time, so the executable needs neither the source nor the headers.
 
 ---
 

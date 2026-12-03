@@ -336,6 +336,7 @@ dependencies = [
  "bun_aot_interface",
  "bun_ast",
  "bun_base64",
+ "bun_cc",
  "bun_collections",
  "bun_core",
  "bun_css",
@@ -412,6 +413,23 @@ dependencies = [
  "bun_sys",
  "enum-map",
  "thiserror",
+]
+
+[[package]]
+name = "bun_cc"
+version = "0.0.0"
+dependencies = [
+ "bstr",
+ "bun_highway",
+ "libc",
+]
+
+[[package]]
+name = "bun_cc_standalone"
+version = "0.0.0"
+dependencies = [
+ "bun_cc",
+ "libc",
 ]
 
 [[package]]
@@ -1655,6 +1673,7 @@ dependencies = [
  "bun_bundler",
  "bun_bundler_jsc",
  "bun_bunfig",
+ "bun_cc",
  "bun_clap",
  "bun_collections",
  "bun_core",

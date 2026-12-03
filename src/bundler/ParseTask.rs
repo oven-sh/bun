@@ -120,6 +120,8 @@ pub struct Result<'a> {
     pub(crate) ctx: bun_ptr::ParentRef<BundleV2<'static>, bun_ptr::Mut>,
     pub(crate) value: ResultValue<'a>,
     pub(crate) file_to_watch: Option<bun_sys::MaybeOwnedFile>,
+    /// What a C file includes.
+    pub(crate) headers_to_watch: Vec<Vec<u8>>,
     /// This is used for native onBeforeParsePlugins to store
     /// a function pointer and context pointer to free the
     /// returned source code by the plugin. After `value`, which may borrow it.
@@ -702,9 +704,34 @@ pub mod parse_worker {
         unique_key
     }
 
+    /// `{ type: "<name>" }`
+    fn type_attribute(name: &'static [u8]) -> Expr {
+        let string = |data: &'static [u8]| {
+            Some(Expr::init(
+                E::String {
+                    data: data.into(),
+                    ..Default::default()
+                },
+                Loc { start: 0 },
+            ))
+        };
+        Expr::init(
+            E::Object {
+                properties: G::PropertyList::init_one(G::Property {
+                    key: string(b"type"),
+                    value: string(name),
+                    ..Default::default()
+                }),
+                is_single_line: true,
+                ..Default::default()
+            },
+            Loc { start: 0 },
+        )
+    }
+
     /// `require("<unique key>")`. Unlike `import.meta.require`, the call target
     /// prints per output format, so `--bytecode` (CommonJS) can compile it.
-    fn require_embedded_asset(unique_key: &[u8]) -> Expr {
+    fn require_embedded_asset(unique_key: &[u8], options: Option<Expr>) -> Expr {
         let import_path = Expr::init(
             E::String {
                 data: unique_key.into(),
@@ -718,7 +745,12 @@ pub mod parse_worker {
                     data: ast::ExprData::ERequireCallTarget,
                     loc: Loc { start: 0 },
                 },
-                args: bun_ast::ExprNodeList::from_arena_slice(&[import_path]),
+                args: match options {
+                    Some(options) => {
+                        bun_ast::ExprNodeList::from_arena_slice(&[import_path, options])
+                    }
+                    None => bun_ast::ExprNodeList::from_arena_slice(&[import_path]),
+                },
                 ..Default::default()
             },
             Loc { start: 0 },
@@ -970,12 +1002,15 @@ pub mod parse_worker {
                 // module becomes `export default require("<bunfs path>")`.
                 // Browser chunks cannot reach the embedded graph.
                 let root = if topts.compile_mode.is_executable() && topts.target.is_bun() {
-                    require_embedded_asset(register_embedded_asset(
-                        bump,
-                        source,
-                        unique_key_prefix,
-                        unique_key_for_additional_file,
-                    ))
+                    require_embedded_asset(
+                        register_embedded_asset(
+                            bump,
+                            source,
+                            unique_key_prefix,
+                            unique_key_for_additional_file,
+                        ),
+                        None,
+                    )
                 } else {
                     Expr::init(
                         E::String {
@@ -1092,31 +1127,7 @@ pub mod parse_worker {
                     },
                     Loc { start: 0 },
                 );
-                let object_property = G::Property {
-                    key: Some(Expr::init(
-                        E::String {
-                            data: b"type".into(),
-                            ..Default::default()
-                        },
-                        Loc { start: 0 },
-                    )),
-                    value: Some(Expr::init(
-                        E::String {
-                            data: b"sqlite".into(),
-                            ..Default::default()
-                        },
-                        Loc { start: 0 },
-                    )),
-                    ..Default::default()
-                };
-                let object = Expr::init(
-                    E::Object {
-                        properties: G::PropertyList::init_one(object_property),
-                        is_single_line: true,
-                        ..Default::default()
-                    },
-                    Loc { start: 0 },
-                );
+                let object = type_attribute(b"sqlite");
                 let require_call = Expr::init(
                     E::Call {
                         target: require_property,
@@ -1149,6 +1160,29 @@ pub mod parse_worker {
                     .ok_or(AnyError::ParserError)?,
                 ));
             }
+            Loader::C => {
+                let root = require_embedded_asset(
+                    register_embedded_asset(
+                        bump,
+                        source,
+                        unique_key_prefix,
+                        unique_key_for_additional_file,
+                    ),
+                    Some(type_attribute(b"c")),
+                );
+                let mut ast = js_parser::new_lazy_export_ast(
+                    bump,
+                    &mut topts.define,
+                    opts,
+                    log,
+                    root,
+                    source,
+                    b"",
+                )?
+                .ok_or(AnyError::ParserError)?;
+                ast.exports_kind = ast::ExportsKind::Cjs;
+                return Ok(JSAst::init(ast));
+            }
             Loader::Napi => {
                 // (dap-eval-cb "source.contents.ptr")
                 if topts.target == options::Target::Browser {
@@ -1165,12 +1199,15 @@ pub mod parse_worker {
                 //
                 // require(unique_key)
                 //
-                let root = require_embedded_asset(register_embedded_asset(
-                    bump,
-                    source,
-                    unique_key_prefix,
-                    unique_key_for_additional_file,
-                ));
+                let root = require_embedded_asset(
+                    register_embedded_asset(
+                        bump,
+                        source,
+                        unique_key_prefix,
+                        unique_key_for_additional_file,
+                    ),
+                    None,
+                );
                 return Ok(JSAst::init(
                     js_parser::new_lazy_export_ast(
                         bump,
@@ -1470,6 +1507,7 @@ pub mod parse_worker {
                     Loader::File
                     | Loader::Wasm
                     | Loader::Napi
+                    | Loader::C
                     | Loader::Base64
                     | Loader::Dataurl
                     | Loader::Sqlite
@@ -2096,6 +2134,7 @@ pub mod parse_worker {
         log: &mut Log,
         bump: &'static Bump,
         contents: &'static [u8],
+        headers_to_watch: &mut Vec<Vec<u8>>,
     ) -> core::result::Result<Success<'static>, AnyError> {
         let worker_ctx = this.ctx;
 
@@ -2177,6 +2216,23 @@ pub mod parse_worker {
         // SAFETY: `transpiler` is a live worker-owned `*mut Transpiler` (possibly
         // reassigned above); reborrow only the disjoint `options` field.
         let topts = unsafe { &(*transpiler).options };
+
+        let contents = if loader == Loader::C {
+            let image = crate::c::compile_to_image(
+                topts,
+                file_path.text,
+                contents,
+                task.is_entry_point,
+                headers_to_watch,
+            );
+            &*bump.alloc_slice_copy(&image.map_err(|error| {
+                log.errors += 1;
+                log.add_msg(*error);
+                AnyError::ParserError
+            })?)
+        } else {
+            contents
+        };
 
         // Allocated in the worker arena so `js_parser::new_lazy_export_ast`'s
         // `&'bump Source<'bump>` parameter is satisfied (`bump` is the same arena).
@@ -2526,6 +2582,7 @@ pub mod parse_worker {
         let mut log = Log::init();
         debug_assert!(this.source_index.is_valid()); // forgot to set source_index
 
+        let mut headers_to_watch = Vec::new();
         let mut file_to_watch = match this.contents_or_fd {
             ContentsOrFd::Fd { file, .. } => {
                 file.unwrap_valid().map(bun_sys::MaybeOwnedFile::Borrowed)
@@ -2568,8 +2625,15 @@ pub mod parse_worker {
             file_to_watch = entry.file.filter(|_| ctx.bun_watcher.is_some());
 
             let (bump, contents) = (worker.arena(), entry.contents);
-            match run_with_source_code(&mut this, &mut worker, &mut step, &mut log, bump, contents)
-            {
+            match run_with_source_code(
+                &mut this,
+                &mut worker,
+                &mut step,
+                &mut log,
+                bump,
+                contents,
+                &mut headers_to_watch,
+            ) {
                 Ok(ast) => {
                     // When using HMR, always flag asts with errors as parse failures.
                     // Not done outside of the dev server out of fear of breaking existing code.
@@ -2612,6 +2676,7 @@ pub mod parse_worker {
             // doesn't derive `Copy`, so move it out (task is consumed here).
             external: core::mem::take(&mut this.external_free_function),
             file_to_watch,
+            headers_to_watch,
         });
         // Before the post: the bundle can then finish and free what the task borrows.
         drop(this);

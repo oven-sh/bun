@@ -98,6 +98,7 @@ fn task_callback_wrap(thread_pool_task: *mut ThreadPoolTask) {
         value,
         external: ExternalFreeFunction::NONE,
         file_to_watch: None,
+        headers_to_watch: Vec::new(),
     });
     parse_task::parse_worker::post_result(result);
 }

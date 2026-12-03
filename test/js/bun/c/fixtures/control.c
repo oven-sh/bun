@@ -1,0 +1,97 @@
+#include "repeat.h"
+#include <alloca.h>
+#include <setjmp.h>
+#include <string.h>
+
+int counter;
+NOINLINE int two_entries(int skip, int n) {
+  int s = counter;
+  if (skip) goto second;
+first: n--;
+second: s += counter++;
+  if (n > 0) goto first;
+  return s;
+}
+static u64 loop_with_two_entries(void) { counter = 1; u64 h = two_entries(0, 5); counter = 1; return mix(h, two_entries(1, 5)); }
+
+NOINLINE void duff(char *to, const char *from, int n) {
+  int turns = (n + 3) / 4;
+  switch (n % 4) { case 0: do { *to++ = *from++; case 3: *to++ = *from++; case 2: *to++ = *from++; case 1: *to++ = *from++; } while (--turns > 0); }
+}
+static int classify(unsigned x) {
+  switch (x) { case 0: return 1; case 1 ... 9: return 2; case 50 ... 20: return 9; case 100: x++; case 101: return x; case 0x80000000u: return 5; case 0xfffffff0u ... 0xffffffffu: return 6; default: return 7; }
+}
+static int dense(long long x) { switch (x) { case -2: return 3; case -1: return 1; case 0: return 4; case 1: return 1; case 2: return 5; case 3: return 9; case 1ll << 40: return 2; } return 6; }
+static u64 switches(void) {
+  char to[16] = { 0 }; u64 h = classify(60) + dense(7);
+  for (int n = 1; n < 10; n++) { duff(to, "abcdefghij", n); h = mix(h, strlen(to) + to[n - 1]); }
+  static const unsigned xs[] = { 0, 5, 30, 100, 101, 0x80000000u, 0xfffffff5u, 0x7fffffffu };
+  for (int i = 0; i < 8; i++) h = mix(mix(h, classify(xs[i])), dense(i - 3) + dense((long long)i << 40));
+  return h;
+}
+
+static jmp_buf target;
+NOINLINE static void thrower(int depth) { if (depth) thrower(depth - 1); longjmp(target, 7); }
+static u64 jumps(void) { volatile int stage = 1; if (setjmp(target) != 7) { stage *= 3; thrower(3); } return stage * 5; }
+
+static u64 trace;
+static void note(int *p) { trace = mix(trace, *p); }
+static u64 cleanups(void) {
+  trace = 0;
+  for (int i = 0; i < 4; i++) {
+    __attribute__((cleanup(note))) int a = i;
+    if (i == 1) continue;
+    { __attribute__((cleanup(note))) int b = i + 10; if (i == 2) goto out; b++; }
+  }
+out: ;
+  __attribute__((cleanup(note))) int last = 99;
+  return trace;
+}
+
+NOINLINE static long sum(long a, long b, long c, long d, long e, long f, int *g, int *h, int *i, int *j, int *k, int *l, int *m, int *n, int *o, int *p, int *q, int *r) { return a + b + c + d + e + f + *g + *h + *i + *j + *k + *l + *m + *n + *o + *p + *q + *r; }
+NOINLINE static long matrix(int rows, int columns, int m[rows][columns]) { long s = sizeof m[0]; for (int i = 0; i < rows; i++) s = s * 3 + m[i][columns - 1 - i]; return s; }
+static u64 variable_sizes(void) {
+  u64 h = 0;
+  for (int n = 1; n < 5; n++) {
+    int m[n][n + 1]; char *extra = alloca(n * 8);
+    for (int i = 0; i < n; i++) for (int j = 0; j <= n; j++) m[i][j] = i * 10 + j;
+    memset(extra, n, n * 8);
+    _Alignas(64) char aligned[3] = { n };
+    h = mix(mix(h, matrix(n, n + 1, m) + sizeof m + extra[n * 8 - 1]), (unsigned long)aligned % 64 + aligned[0]);
+  }
+  return h;
+}
+static int globals[6] = { 1, 2, 3, 4, 5, 6 };
+static u64 many_addresses(void) {
+  int l[6] = { 6, 5, 4, 3, 2, 1 }, v[globals[2]];
+  v[0] = 8;
+  return sum(1, 2, 3, 4, 5, v[0], l, l + 1, l + 2, l + 3, l + 4, l + 5, globals, globals + 1, globals + 2, globals + 3, globals + 4, globals + 5);
+}
+
+#define KIND(x) _Generic((x), int: 1, long: 2, char *: 3, const char *: 4, double: 5, default: 6)
+#define MAX(a, b) ({ __typeof__(a) a_ = (a); __typeof__(b) b_ = (b); a_ > b_ ? a_ : b_; })
+extern int nowhere __attribute__((weak));
+static int order;
+static int next(void) { return ++order; }
+static int even(unsigned n), odd(unsigned n);
+static int even(unsigned n) { return n ? odd(n - 1) : 1; }
+static int odd(unsigned n) { return n ? even(n - 1) : 0; }
+static int element(int wanted, long index) { int a[2] = { 1, 2 }; if (wanted) a[index] = 3; return wanted ? a[200000000] : a[1]; }
+static u64 expressions(void) {
+  order = 0;
+  int a = (next(), next()), b = next() ?: 9, c = 0 && next(), d = 1 || next(), e[3] = { 0 }, *p = e;
+  *p++ = MAX(next(), 2); *p++ += ({ int s = 0; for (int i = 0; i < 5; i++) s += i; s; }); p[0] |= 4; --*p;
+  return mix(mix(mix(a * 1000 + b * 100 + c * 10 + d, e[0] * 10000 + e[1] * 100 + e[2]), KIND(1) * 10000 + KIND(1L) * 1000 + KIND("s") * 100 + KIND(1.0) * 10 + KIND(1.0f)),
+    (&nowhere ? nowhere : 7) + element(!globals[0], -100000) + even(31) + order);
+}
+
+NOINLINE static const char *literal(void) { return "literal"; }
+static const char *name(void) { return __func__; }
+static u64 addresses_of_literals(void) {
+  static const char *first[2];
+  static char copy[] = "literal";
+  if (!first[0]) first[0] = literal(), first[1] = name();
+  return (first[0] == literal()) * 100 + (first[1] == name()) * 10 + !strcmp(copy, literal());
+}
+
+int main(void) { REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(addresses_of_literals); }

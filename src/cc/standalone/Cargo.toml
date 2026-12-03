@@ -1,0 +1,18 @@
+[package]
+name = "bun_cc_standalone"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "bun-cc"
+path = "main.rs"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+bun_cc.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true

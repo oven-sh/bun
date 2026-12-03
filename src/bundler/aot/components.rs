@@ -54,7 +54,15 @@ fn parse(context: &BuildContext, file: &ComponentFile<'_>, log: &mut Log) -> boo
         set_main_inlining(&mut worker, false);
         let mut task = create_task(context, file);
         let mut step = Step::Pending;
-        let parsed = run_with_source_code(&mut task, &mut worker, &mut step, log, arena, contents);
+        let parsed = run_with_source_code(
+            &mut task,
+            &mut worker,
+            &mut step,
+            log,
+            arena,
+            contents,
+            &mut Vec::new(),
+        );
         parsed.is_ok_and(|success| !success.log.has_errors())
     })
 }

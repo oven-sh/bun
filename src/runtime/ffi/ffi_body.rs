@@ -85,7 +85,7 @@ unsafe extern "C" {
 // ─── Local extern thin-wrappers (codegen / `bun_jsc` surface not yet wired) ──
 unsafe extern "C" {
     /// `BunSignalActions.cpp`.
-    safe fn Bun__FFI__replaceSignalFunction(function: *mut c_void) -> *mut c_void;
+    pub(super) safe fn Bun__FFI__replaceSignalFunction(function: *mut c_void) -> *mut c_void;
     /// `host_fn::NewRuntimeFunction` — `Bun__CreateFFIFunctionValue`.
     fn Bun__CreateFFIFunctionValue(
         global: *const JSGlobalObject,
@@ -96,7 +96,7 @@ unsafe extern "C" {
         input_function_ptr: *mut c_void,
     ) -> JSValue;
 
-    fn Bun__CreateJSCFFIFunction(
+    pub(super) fn Bun__CreateJSCFFIFunction(
         global: *const JSGlobalObject,
         symbol_name: *const EncodedSlice,
         arg_types: *const u8,
@@ -145,8 +145,34 @@ fn create_jsc_ffi_function(
     })
 }
 
+pub(super) fn throw_if_compiler_is_disabled(global: &JSGlobalObject) -> JsResult<()> {
+    if global.bun_vm().allow_ffi_cc() {
+        return Ok(());
+    }
+    Err(global
+        .err(
+            ErrorCode::FFI_CC_DISABLED,
+            format_args!("Cannot compile C code because the bun:ffi C compiler is disabled."),
+        )
+        .throw())
+}
+
+pub(super) fn throw_if_code_cannot_be_written(global: &JSGlobalObject) -> JsResult<()> {
+    if !bun_jsc::compiled_program::is_write_execute_memory_denied() {
+        return Ok(());
+    }
+    Err(global
+        .err(
+            ErrorCode::FFI_CC_DISABLED,
+            format_args!(
+                "Cannot compile C code because this process can't create executable memory (PR_SET_MDWE). An executable built with bun compile turns that on when it starts."
+            ),
+        )
+        .throw())
+}
+
 /// Throws in a Bun built with `--ffi=off`. Loading a library runs its constructors.
-fn throw_if_disabled(global: &JSGlobalObject) -> JsResult<()> {
+pub(super) fn throw_if_disabled(global: &JSGlobalObject) -> JsResult<()> {
     unsafe extern "C" {
         /// Defined in `JSCFFIBridge.cpp`.
         safe fn Bun__FFI__throwIfDisabled(global: &JSGlobalObject);
@@ -982,31 +1008,13 @@ impl StringArray {
 impl FFI {
     pub(crate) fn cc<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> JsResult<JSValue> {
         let global_this = cx.global();
-        if !global_this.bun_vm().allow_ffi_cc() {
-            return Err(global_this
-                .err(
-                    ErrorCode::FFI_CC_DISABLED,
-                    format_args!(
-                        "Cannot compile C code because the bun:ffi C compiler is disabled."
-                    ),
-                )
-                .throw());
-        }
+        throw_if_compiler_is_disabled(global_this)?;
         if !bun_core::Environment::ENABLE_TINYCC {
             return Err(global_this.throw(format_args!(
                 "bun:ffi cc() is not available in this build (TinyCC is disabled)"
             )));
         }
-        if bun_jsc::compiled_program::is_write_execute_memory_denied() {
-            return Err(global_this
-                .err(
-                    ErrorCode::FFI_CC_DISABLED,
-                    format_args!(
-                        "Cannot compile C code because this process can't create executable memory (PR_SET_MDWE). An executable built with bun compile turns that on when it starts."
-                    ),
-                )
-                .throw());
-        }
+        throw_if_code_cannot_be_written(global_this)?;
         let object = options.to_js();
         if !object.is_object() {
             return Err(global_this.throw_invalid_arguments(format_args!("Expected object")));

@@ -346,6 +346,8 @@ static OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject
                     loader = BunLoaderTypeMD;
                 } else if (loaderString == "xml"_s) {
                     loader = BunLoaderTypeXML;
+                } else if (loaderString == "c"_s) {
+                    loader = BunLoaderTypeC;
                 } else if (loaderString == "text"_s) {
                     loader = BunLoaderTypeText;
                 } else if (loaderString == "css"_s) {

@@ -1,0 +1,63 @@
+#include "repeat.h"
+#include <errno.h>
+#include <fenv.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static atomic_long total; static _Thread_local long own = 5; static long guarded; static atomic_flag lock = ATOMIC_FLAG_INIT;
+NOINLINE static long step(long x) { return x * 3 % 1001; }
+static void *work(void *start) {
+  long x = (long)start;
+  for (int i = 0; i < 20000; i++) {
+    x = step(x + i); own++; atomic_fetch_add(&total, 2); total -= 1;
+    while (atomic_flag_test_and_set(&lock)) sched_yield();
+    guarded++; atomic_flag_clear(&lock);
+  }
+  return (void *)(x + own);
+}
+
+static volatile sig_atomic_t signals;
+static void handler(int number) { signals += number == SIGUSR1; }
+static int descending(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }
+static u64 in_child(void) { return step(77) + 1; }
+static u64 keeps_errno(void) { errno = 33; step(1); return errno; }
+static u64 folded(void) { static const double tenth = 1.0 / 10.0; double literal = 0.1; u64 a, b; memcpy(&a, &tenth, 8); memcpy(&b, &literal, 8); return mix(a, b); }
+static u64 atomics(void) {
+  char c = 1; short s = -2; int i = 3; long l = 4, expected = 9; void *p = 0;
+  u64 h = mix(__atomic_fetch_add(&c, 127, 5), __atomic_sub_fetch(&s, 32767, 5));
+  h = mix(mix(h, __atomic_exchange_n(&i, -1, 5)), __atomic_compare_exchange_n(&l, &expected, 7, 0, 5, 5));
+  h = mix(mix(h, __sync_val_compare_and_swap(&i, -1, -5)), __sync_bool_compare_and_swap(&p, 0, &c) + __sync_fetch_and_xor(&l, 6) + __atomic_or_fetch(&c, 3, 0));
+  return mix(h, c + s + (unsigned)i + l + expected);
+}
+
+int main(void) {
+  pthread_attr_t small; pthread_attr_init(&small); pthread_attr_setstacksize(&small, 1 << 17);
+  pthread_t threads[4];
+  for (long i = 0; i < 4; i++) pthread_create(&threads[i], &small, work, (void *)i);
+  for (int i = 0; i < 4; i++) { void *result; pthread_join(threads[i], &result); printf("%ld ", (long)result); }
+  printf("%ld %ld %ld\n", (long)total, guarded, own);
+
+  signal(SIGUSR1, handler);
+  for (int i = 0; i < 2000; i++) raise(SIGUSR1);
+  int numbers[3000];
+  for (int i = 0; i < 3000; i++) numbers[i] = i * 7919 % 3001;
+  qsort(numbers, 3000, sizeof *numbers, descending);
+  printf("%d %d %d %d\n", signals, numbers[0], numbers[1500], numbers[2999]);
+
+  REPEAT(keeps_errno); REPEAT(atomics);
+  fflush(stdout);
+  pid_t child = fork();
+  if (!child) { REPEAT(in_child); return 9; }
+  int status; waitpid(child, &status, 0);
+  printf("%d\n", WEXITSTATUS(status));
+
+  fesetround(FE_DOWNWARD);
+  REPEAT(folded);
+  printf("%d\n", fegetround() == FE_DOWNWARD);
+}

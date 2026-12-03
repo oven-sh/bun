@@ -1,0 +1,2419 @@
+use crate::ir::{self, *};
+use crate::lex::{self, *};
+use crate::types::*;
+use crate::util::*;
+use crate::*;
+
+pub(crate) const E_RV: u8 = 0;
+pub(crate) const E_MEM: u8 = 1; // n: the address
+pub(crate) const E_VAR: u8 = 2; // n: the variable
+pub(crate) const E_COND: u8 = 3; // n decides what the jumps to `aux` (true) and `ty` (false) have not
+pub(crate) const E_PAIR: u8 = 4; // 128 bits: n and aux, both without effects
+pub(crate) const X_TEMP: u8 = 1;
+pub(crate) const X_LIKELY: u8 = 2;
+pub(crate) const X_UNLIKELY: u8 = 4;
+pub(crate) const X_NORETURN: u8 = 8;
+pub(crate) const X_TWICE: u8 = 16;
+pub(crate) const X_STRING: u8 = 32;
+pub(crate) const X_BITFIELD: u8 = 64;
+
+#[derive(Copy, Clone)]
+#[repr(C, align(8))]
+pub(crate) struct Ex {
+    pub(crate) n: u32,
+    pub(crate) ty: Ty,
+    pub(crate) aux: u32,
+    pub(crate) k: u8,
+    pub(crate) fl: u8,
+    pub(crate) bfo: u8,
+    pub(crate) bfw: u8,
+}
+#[inline(always)]
+pub(crate) fn rvx(n: u32, ty: Ty) -> Ex {
+    Ex {
+        n,
+        ty,
+        aux: 0,
+        k: E_RV,
+        fl: 0,
+        bfo: 0,
+        bfw: 0,
+    }
+}
+#[inline(always)]
+pub(crate) fn memx(n: u32, ty: Ty) -> Ex {
+    Ex {
+        n,
+        ty,
+        aux: 0,
+        k: E_MEM,
+        fl: 0,
+        bfo: 0,
+        bfw: 0,
+    }
+}
+static PREC: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[STAR as usize] = 10;
+    t[SLASH as usize] = 10;
+    t[PERCENT as usize] = 10;
+    t[PLUS as usize] = 9;
+    t[MINUS as usize] = 9;
+    t[lex::SHL as usize] = 8;
+    t[lex::SHR as usize] = 8;
+    t[LT as usize] = 7;
+    t[GT as usize] = 7;
+    t[LE as usize] = 7;
+    t[GE as usize] = 7;
+    t[EQ as usize] = 6;
+    t[NE as usize] = 6;
+    t[AMP as usize] = 5;
+    t[CARET as usize] = 4;
+    t[BAR as usize] = 3;
+    t[ANDAND as usize] = 2;
+    t[OROR as usize] = 1;
+    t
+};
+#[inline(always)]
+pub(crate) fn prec(k: u8) -> u8 {
+    PREC[k as usize]
+}
+pub(crate) fn fold_cmp(cc: u8, ty: u8, a: i64, b: i64) -> bool {
+    let (ua, ub) = if ty == I32 {
+        (a as u32 as u64, b as u32 as u64)
+    } else {
+        (a as u64, b as u64)
+    };
+    match cc {
+        C_EQ => a == b,
+        C_NE => a != b,
+        C_LT => a < b,
+        C_GE => a >= b,
+        C_LE => a <= b,
+        C_GT => a > b,
+        C_B => ua < ub,
+        C_AE => ua >= ub,
+        C_BE => ua <= ub,
+        _ => ua > ub,
+    }
+}
+static SWAPPED: [u8; 12] = [
+    C_EQ, C_NE, C_GT, C_LE, C_GE, C_LT, C_A, C_BE, C_AE, C_B, C_UNORD, C_ORD,
+];
+
+impl Tu {
+    // ---- nodes
+    #[inline(always)]
+    pub(crate) fn nd(&self, n: u32) -> &Node {
+        &self.ir.nodes[n]
+    }
+    #[inline(always)]
+    pub(crate) fn mk(&mut self, op: u8, ty: u8, fl: u8, x: u8, a: u32, b: u32, c: u32) -> u32 {
+        self.ir.nodes.add(Node {
+            op,
+            ty,
+            fl,
+            x,
+            a,
+            b,
+            c,
+        })
+    }
+    #[inline(always)]
+    pub(crate) fn iconst(&mut self, ty: u8, v: i64) -> u32 {
+        let v = if ty == I32 { v as i32 as i64 } else { v };
+        self.mk(CONST, ty, 0, 0, 0, v as u32, (v >> 32) as u32)
+    }
+    pub(crate) fn fconst(&mut self, ty: u8, v: f64) -> u32 {
+        let v = if ty == F32 { v as f32 as f64 } else { v };
+        let b = v.to_bits();
+        self.mk(FCONST, ty, 0x10, 0, 0, b as u32, (b >> 32) as u32)
+    }
+    pub(crate) fn fval(&self, n: u32) -> f64 {
+        f64::from_bits(self.nd(n).imm() as u64)
+    }
+    #[inline(always)]
+    pub(crate) fn is_const(&self, n: u32) -> bool {
+        self.nd(n).op == CONST
+    }
+    #[inline(always)]
+    pub(crate) fn un(&mut self, op: u8, ty: u8, x: u8, a: u32) -> u32 {
+        let fl = self.nd(a).fl;
+        self.mk(op, ty, fl & INHERITED | (fl & 0xf0).max(0x10), x, a, 0, 0)
+    }
+    #[inline(always)]
+    fn fl2(&self, a: u32, b: u32) -> u8 {
+        let (fa, fb) = (self.nd(a).fl, self.nd(b).fl);
+        let (na, nb) = (fa >> 4, fb >> 4);
+        let need = if na == nb {
+            (na + 1).min(15)
+        } else {
+            na.max(nb)
+        };
+        (fa | fb) & INHERITED | need << 4
+    }
+    pub(crate) fn mk2(&mut self, op: u8, ty: u8, fl: u8, x: u8, a: u32, b: u32, c: u32) -> u32 {
+        let fl = self.fl2(a, b) | fl;
+        self.mk(op, ty, fl, x, a, b, c)
+    }
+    #[inline(always)]
+    pub(crate) fn var_node(&mut self, v: u32) -> u32 {
+        let w = self.f.weight;
+        let d = &mut self.ir.vars[v];
+        d.weight += w;
+        let (mt, vol) = (d.mt, d.fl & V_VOLATILE);
+        self.mk(
+            VAR,
+            vt_of(mt),
+            if vol != 0 { F_SIDE } else { 0 },
+            mt,
+            v,
+            0,
+            0,
+        )
+    }
+    #[inline(always)]
+    pub(crate) fn set_var(&mut self, v: u32, val: u32) -> u32 {
+        let w = self.f.weight;
+        self.ir.vars[v].weight += w;
+        let d = *self.nd(val);
+        let mt = self.ir.vars[v].mt;
+        self.mk(
+            SETVAR,
+            d.ty,
+            d.fl & INHERITED | F_SIDE | (d.fl & 0xf0).max(0x10),
+            mt,
+            v,
+            val,
+            0,
+        )
+    }
+    pub(crate) fn laddr(&mut self, v: u32, off: i32) -> u32 {
+        self.ir.vars[v].fl |= V_ADDR;
+        self.ir.vars[v].addrs += 1;
+        self.mk(LADDR, I64, 0, 0, v, off as u32, 0)
+    }
+    #[inline(always)]
+    fn escapes(&mut self, n: u32) {
+        if self.nd(n).op == LADDR {
+            let v = self.nd(n).a;
+            self.ir.vars[v].fl |= V_ESCAPES;
+        }
+    }
+    pub(crate) fn gaddr(&mut self, g: u32, off: i64) -> u32 {
+        self.mk(GADDR, I64, 0, 0, g, off as u32, (off >> 32) as u32)
+    }
+    #[inline(always)]
+    pub(crate) fn load(&mut self, mt: u8, addr: u32, vol: bool) -> u32 {
+        let d = self.nd(addr);
+        let is_there = match d.op {
+            LADDR => d.b < self.ir.vars[d.a].size,
+            GADDR => (d.imm() as u64) < 4096 && !G().link.may_be_null(d.a),
+            _ => false,
+        };
+        let trap = if is_there { 0 } else { F_TRAP };
+        let fl = d.fl & INHERITED
+            | (d.fl & 0xf0).max(0x10)
+            | trap
+            | if vol { F_SIDE | F_VOL } else { 0 };
+        self.mk(LOAD, vt_of(mt), fl, mt, addr, 0, 0)
+    }
+    pub(crate) fn store(&mut self, mt: u8, addr: u32, val: u32, vol: bool) -> u32 {
+        let ty = self.nd(val).ty;
+        self.mk2(
+            STORE,
+            ty,
+            F_SIDE | F_TRAP | if vol { F_VOL } else { 0 },
+            mt,
+            addr,
+            val,
+            0,
+        )
+    }
+    pub(crate) fn comma(&mut self, a: u32, b: u32) -> u32 {
+        if self.nd(a).fl & F_SIDE == 0 {
+            return b;
+        }
+        let (fa, d) = (self.nd(a).fl, *self.nd(b));
+        self.mk(
+            ir::COMMA,
+            d.ty,
+            (fa | d.fl) & INHERITED | (fa & 0xf0).max(d.fl & 0xf0).max(0x10),
+            0,
+            a,
+            b,
+            0,
+        )
+    }
+    #[inline(always)]
+    pub(crate) fn add_off(&mut self, a: u32, off: i64) -> u32 {
+        if off == 0 {
+            return a;
+        }
+        let d = *self.nd(a);
+        match d.op {
+            LADDR if off.wrapping_add(d.b as i32 as i64).unsigned_abs() < 1 << 30 => {
+                self.mk(LADDR, I64, 0, 0, d.a, d.b.wrapping_add(off as u32), 0)
+            }
+            GADDR => self.gaddr(d.a, d.imm().wrapping_add(off)),
+            CONST => self.iconst(d.ty, d.imm().wrapping_add(off)),
+            ADD if self.is_const(d.b) => {
+                let c = self.nd(d.b).imm().wrapping_add(off);
+                self.add_off(d.a, if d.ty == I32 { c as i32 as i64 } else { c })
+            }
+            _ => {
+                let c = self.iconst(d.ty, off);
+                self.mk(
+                    ADD,
+                    d.ty,
+                    d.fl & INHERITED | (d.fl & 0xf0).max(0x10),
+                    0,
+                    a,
+                    c,
+                    0,
+                )
+            }
+        }
+    }
+    #[inline(never)]
+    fn fold(&mut self, op: u8, ty: u8, a: i64, b: i64) -> Option<i64> {
+        let w = ty == I64;
+        let (ua, ub) = if w {
+            (a as u64, b as u64)
+        } else {
+            (a as u32 as u64, b as u32 as u64)
+        };
+        let s = (b & if w { 63 } else { 31 }) as u32;
+        Some(match op {
+            ADD => a.wrapping_add(b),
+            SUB => a.wrapping_sub(b),
+            MUL => a.wrapping_mul(b),
+            AND => a & b,
+            OR => a | b,
+            XOR => a ^ b,
+            DIV | MOD | UDIV | UMOD if b == 0 => return None,
+            DIV => a.wrapping_div(b),
+            MOD => a.wrapping_rem(b),
+            UDIV => (ua / ub) as i64,
+            UMOD => (ua % ub) as i64,
+            ir::SHL => a << s,
+            ir::SHR => (ua >> s) as i64,
+            SAR => a >> s,
+            MULHI => ((a as i128 * b as i128) >> 64) as i64,
+            UMULHI => ((ua as u128 * ub as u128) >> 64) as i64,
+            _ => return None,
+        })
+    }
+    pub(crate) fn bin(&mut self, mut op: u8, ty: u8, mut a: u32, mut b: u32) -> u32 {
+        let (oa, ob) = (self.nd(a).op, self.nd(b).op);
+        if oa == CONST {
+            if ob == CONST {
+                if let Some(v) = self.fold(op, ty, self.nd(a).imm(), self.nd(b).imm()) {
+                    return self.iconst(ty, v);
+                }
+            } else if matches!(op, ADD | MUL | AND | OR | XOR) {
+                std::mem::swap(&mut a, &mut b);
+            }
+        } else if oa == FCONST && ob == FCONST && ty != F80 {
+            let (x, y) = (self.fval(a), self.fval(b));
+            return self.fconst(
+                ty,
+                match op {
+                    ADD => x + y,
+                    SUB => x - y,
+                    MUL => x * y,
+                    _ => x / y,
+                },
+            );
+        } else if op == SUB
+            && oa == ob
+            && (oa == GADDR || oa == LADDR)
+            && self.nd(a).a == self.nd(b).a
+        {
+            let d = if oa == GADDR {
+                self.nd(a).imm().wrapping_sub(self.nd(b).imm())
+            } else {
+                self.nd(a).b as i32 as i64 - self.nd(b).b as i32 as i64
+            };
+            return self.iconst(ty, d);
+        }
+        if self.is_const(b) {
+            let c = self.nd(b).imm();
+            let u = if ty == I32 { c as u32 as u64 } else { c as u64 };
+            match op {
+                ADD => return self.add_off(a, c),
+                SUB => {
+                    return self.add_off(
+                        a,
+                        if ty == I32 {
+                            c.wrapping_neg() as i32 as i64
+                        } else {
+                            c.wrapping_neg()
+                        },
+                    );
+                }
+                MUL | DIV | UDIV if c == 1 => return a,
+                MUL | UDIV if u.is_power_of_two() => {
+                    op = if op == MUL { ir::SHL } else { ir::SHR };
+                    b = self.iconst(I32, u.trailing_zeros() as i64);
+                }
+                UMOD if u.is_power_of_two() => {
+                    op = AND;
+                    b = self.iconst(ty, c.wrapping_sub(1));
+                }
+                OR | XOR | ir::SHL | ir::SHR | SAR if c == 0 => return a,
+                AND if c == -1 => return a,
+                AND | MUL if c == 0 => return self.comma(a, b),
+                _ => {}
+            }
+        } else if op == OR {
+            let (x, y) = (*self.nd(a), *self.nd(b));
+            if (x.op == ir::SHL && y.op == ir::SHR) || (x.op == ir::SHR && y.op == ir::SHL) {
+                let (p, q) = (self.nd(x.a), self.nd(y.a));
+                if p.op == VAR
+                    && q.op == VAR
+                    && p.a == q.a
+                    && p.fl == 0
+                    && self.is_const(x.b)
+                    && self.is_const(y.b)
+                    && self.nd(x.b).b as u64 + self.nd(y.b).b as u64
+                        == if ty == I64 { 64 } else { 32 }
+                {
+                    return self.mk2(
+                        if x.op == ir::SHL { ROL } else { ROR },
+                        ty,
+                        0,
+                        0,
+                        x.a,
+                        x.b,
+                        0,
+                    );
+                }
+            }
+        }
+        let trap = if (DIV..=UMOD).contains(&op) && ty <= I64 {
+            F_TRAP
+        } else {
+            0
+        };
+        let fl = self.fl2(a, b) | trap;
+        self.mk(op, ty, fl, 0, a, b, 0)
+    }
+    pub(crate) fn cmp(&mut self, mut cc: u8, mut a: u32, mut b: u32) -> u32 {
+        let (x, y) = (*self.nd(a), *self.nd(b));
+        if x.op == CONST {
+            if y.op == CONST {
+                return self.iconst(I32, fold_cmp(cc, x.ty, x.imm(), y.imm()) as i64);
+            }
+            std::mem::swap(&mut a, &mut b);
+            cc = SWAPPED[cc as usize];
+        } else if x.op == FCONST && y.op == FCONST {
+            let (p, q) = (self.fval(a), self.fval(b));
+            let r = match cc {
+                C_EQ => p == q,
+                C_NE => p != q,
+                C_LT => p < q,
+                C_GE => p >= q,
+                C_LE => p <= q,
+                C_GT => p > q,
+                C_UNORD => p.is_nan() || q.is_nan(),
+                _ => !(p.is_nan() || q.is_nan()),
+            };
+            return self.iconst(I32, r as i64);
+        } else if x.op == GADDR && y.op == GADDR && x.a == y.a {
+            return self.iconst(I32, fold_cmp(cc, I64, x.imm(), y.imm()) as i64);
+        } else if cc <= C_NE && y.op == CONST && y.imm() == 0 {
+            if x.op == CMP {
+                return if cc == C_NE { a } else { self.negate(a) };
+            }
+            if x.op == LADDR || (x.op == GADDR && !G().link.may_be_null(x.a)) {
+                return self.iconst(I32, cc as i64);
+            }
+        }
+        let fl = self.fl2(a, b);
+        self.mk(CMP, I32, fl, cc, a, b, 0)
+    }
+    /// Not zero exactly where `n` is zero.
+    pub(crate) fn negate(&mut self, n: u32) -> u32 {
+        let d = *self.nd(n);
+        if d.op == CMP {
+            let cc = if self.nd(d.a).ty >= F32 && (C_LT..=C_GT).contains(&(d.x & 15)) {
+                d.x ^ C_NEG
+            } else {
+                d.x ^ 1
+            };
+            return self.mk(CMP, I32, d.fl, cc, d.a, d.b, 0);
+        }
+        let z = self.iconst(d.ty, 0);
+        self.cmp(C_EQ, n, z)
+    }
+    pub(crate) fn copy(&mut self, dst: u32, from: u32, size: i64) -> u32 {
+        let call = if size > 64 { self.note_call() } else { 0 };
+        let fl = self.fl2(dst, from);
+        let fl = fl & 15 | F_SIDE | F_TRAP | call | (fl & 0xf0).max(0x30);
+        self.mk(COPY, VOID, fl, 0, dst, from, size as u32)
+    }
+    pub(crate) fn zero(&mut self, dst: u32, size: i64) -> u32 {
+        let call = if size > 128 { self.note_call() } else { 0 };
+        let fl = self.nd(dst).fl;
+        self.mk(
+            ZERO,
+            VOID,
+            fl & INHERITED | F_SIDE | F_TRAP | call | (fl & 0xf0).max(0x10),
+            0,
+            dst,
+            0,
+            size as u32,
+        )
+    }
+    pub(crate) fn note_call(&mut self) -> u8 {
+        self.ir.scopes[self.f.scope].calls = 1;
+        self.f.expr_calls = true;
+        self.f.short = 0;
+        F_CALL
+    }
+    /// The variable has just been set. It lives across no call if none is pending and none is to come.
+    fn short_lived(&mut self, v: u32, pending: bool) {
+        self.f.short = if pending { 0 } else { v };
+    }
+    pub(crate) fn is_simple(&self, n: u32) -> bool {
+        let d = self.nd(n);
+        match d.op {
+            CONST | LADDR | GADDR => true,
+            VAR => d.fl == 0,
+            ADD => self.is_const(d.b) && self.nd(d.a).op == VAR && d.fl & INHERITED == 0,
+            _ => false,
+        }
+    }
+    /// A node for the first use of a value and one for any later use.
+    pub(crate) fn twice(&mut self, n: u32) -> (u32, u32) {
+        if self.is_simple(n) {
+            return (n, n);
+        }
+        let d = *self.nd(n);
+        if d.op == ADD && self.is_const(d.b) {
+            let (first, again) = self.twice(d.a);
+            let c = self.nd(d.b).imm();
+            return (self.add_off(first, c), self.add_off(again, c));
+        }
+        let t = self.temp(d.ty);
+        (self.set_var(t, n), self.var_node(t))
+    }
+    /// Evaluates now.
+    pub(crate) fn stash(&mut self, n: u32) -> u32 {
+        if matches!(self.nd(n).op, CONST | LADDR | GADDR | FCONST) {
+            return n;
+        }
+        let t = self.temp(self.nd(n).ty);
+        let s = self.set_var(t, n);
+        self.eval(s);
+        self.var_node(t)
+    }
+    pub(crate) fn temp_agg(&mut self, ty: Ty) -> u32 {
+        self.expr_scope();
+        let t = *self.t(ty);
+        self.new_var(
+            AGG,
+            align_up(t.size.max(1) as u64, 8) as u32,
+            t.align.max(8),
+        )
+    }
+
+    // ---- values
+    #[inline(always)]
+    pub(crate) fn rv(&mut self, e: Ex) -> Ex {
+        match e.k {
+            E_RV => e,
+            E_VAR => rvx(self.var_node(e.n), e.ty & !3),
+            _ => self.rv_slow(e),
+        }
+    }
+    #[inline(never)]
+    extern "C" fn rv_slow(&mut self, e: Ex) -> Ex {
+        if e.k == E_MEM {
+            let t = self.t(e.ty);
+            let (mt, kind, base) = (t.mt, t.kind, t.base);
+            if mt < AGG {
+                let vol = e.ty & Q_VOL != 0 || t.fl & TF_ATOMIC != 0;
+                if e.fl & X_BITFIELD != 0 {
+                    let n = self.load_unit(e.aux as u8, e.n, vol);
+                    return self.extract_bits(n, e, e.bfo);
+                }
+                return rvx(self.load(mt, e.n, vol), e.ty & !3);
+            }
+            return match kind {
+                KARRAY | KVLA => {
+                    self.escapes(e.n);
+                    rvx(e.n, self.ptr_to(base | e.ty & 3))
+                }
+                KFUNC => Ex {
+                    fl: e.fl,
+                    ..rvx(e.n, self.ptr_to(e.ty))
+                },
+                KI128 | KU128 => self.load_wide(e),
+                KVOID => {
+                    let z = self.iconst(I32, 0);
+                    rvx(self.comma(e.n, z), T_VOID)
+                }
+                _ => e,
+            };
+        }
+        if e.k == E_COND {
+            let t = self.temp(I32);
+            self.short_lived(
+                t,
+                self.f.expr_calls && (self.nd(e.n).fl & F_CALL == 0 || e.fl & X_TEMP == 0),
+            );
+            let (lf, end) = (self.label(), self.label());
+            self.jump_if(e, false, lf);
+            for (v, l) in [(1, lf), (0, end)] {
+                let c = self.iconst(I32, v);
+                let s = self.set_var(t, c);
+                self.eval(s);
+                if v == 1 {
+                    self.jmp(end);
+                }
+                self.place(l);
+            }
+            return rvx(self.var_node(t), T_INT);
+        }
+        e
+    }
+    extern "C" fn extract_bits(&mut self, n: u32, e: Ex, off: u8) -> Ex {
+        let vt = self.nd(n).ty;
+        let bits = if vt == I64 { 64 } else { 32 };
+        let unsigned = self.is_unsigned(e.ty);
+        let n = if unsigned && e.bfw < 32 {
+            let s = self.iconst(I32, off as i64);
+            let n = self.bin(ir::SHR, vt, n, s);
+            let m = self.iconst(vt, (1i64 << e.bfw) - 1);
+            self.bin(AND, vt, n, m)
+        } else {
+            let s = self.iconst(I32, bits - e.bfw as i64 - off as i64);
+            let n = self.bin(ir::SHL, vt, n, s);
+            let s = self.iconst(I32, bits - e.bfw as i64);
+            self.bin(if unsigned { ir::SHR } else { SAR }, vt, n, s)
+        };
+        if e.bfw <= 32 {
+            let to = if e.bfw == 32 && unsigned {
+                T_UINT
+            } else {
+                T_INT
+            };
+            return rvx(
+                if vt == I64 {
+                    self.un(TRUNC, I32, 0, n)
+                } else {
+                    n
+                },
+                to,
+            );
+        }
+        Ex {
+            fl: X_BITFIELD,
+            bfw: e.bfw,
+            ..rvx(n, e.ty & !3)
+        }
+    }
+    /// A unit of 3, 5, 6 or 7 bytes is read in two halves that may overlap.
+    fn load_unit(&mut self, unit: u8, a: u32, vol: bool) -> u32 {
+        if unit < 16 {
+            return self.load(unit, a, vol);
+        }
+        let a = if self.is_simple(a) { a } else { self.stash(a) };
+        let (mt, at) = if unit == 19 {
+            (U16, 1)
+        } else {
+            (I32, unit as i64 - 20)
+        };
+        let b = self.add_off(a, at);
+        let (lo, hi) = (self.load(mt, a, vol), self.load(mt, b, vol));
+        let (lo, hi, s) = (
+            self.widen(lo, true),
+            self.widen(hi, true),
+            self.iconst(I32, at * 8),
+        );
+        let hi = self.bin(ir::SHL, I64, hi, s);
+        self.bin(OR, I64, lo, hi)
+    }
+    fn store_unit(&mut self, unit: u8, a: u32, v: u32, vol: bool) -> u32 {
+        if unit < 16 {
+            return self.store(unit, a, v, vol);
+        }
+        let (mt, at) = if unit == 19 {
+            (U16, 1)
+        } else {
+            (I32, unit as i64 - 20)
+        };
+        let (first, again) = self.twice(v);
+        let (b, s) = (self.add_off(a, at), self.iconst(I32, at * 8));
+        let hi = self.bin(ir::SHR, I64, again, s);
+        let (lo, hi) = (self.trunc(first), self.trunc(hi));
+        let (x, y) = (self.store(mt, a, lo, vol), self.store(mt, b, hi, vol));
+        self.comma(x, y)
+    }
+    /// An integer in the width of another one, whatever the upper bits become.
+    fn resize(&mut self, n: u32, vt: u8) -> u32 {
+        if self.nd(n).ty == vt {
+            n
+        } else if vt == I32 {
+            self.trunc(n)
+        } else {
+            self.widen(n, true)
+        }
+    }
+    pub(crate) extern "C" fn discard(&mut self, e: Ex) {
+        match e.k {
+            E_COND => {
+                self.eval(e.n);
+                self.place(e.aux);
+                self.place(e.ty);
+            }
+            E_PAIR => {}
+            E_RV => {
+                let n = self.unused(e.n);
+                self.eval(n)
+            }
+            _ if e.ty & Q_VOL != 0 && self.t(e.ty).mt < AGG => {
+                let v = self.rv(e);
+                self.eval(v.n)
+            }
+            E_MEM => {
+                let n = self.unused(e.n);
+                self.eval(n)
+            }
+            _ => {}
+        }
+    }
+    /// An address that was kept for the sake of the value need not be kept if nothing uses the value.
+    #[inline(always)]
+    fn unused(&mut self, n: u32) -> u32 {
+        let d = *self.nd(n);
+        if d.op != ir::COMMA
+            || !matches!(self.nd(d.a).op, COPY | ZERO | STORE)
+            || self.nd(d.b).fl & F_SIDE != 0
+        {
+            return n;
+        }
+        let (first, again) = (*self.nd(self.nd(d.a).a), *self.nd(d.b));
+        if first.op == SETVAR && again.op == VAR && again.a == first.a {
+            self.ir.vars[first.a].weight = 0;
+            self.ir.nodes[d.a].a = first.b;
+        }
+        d.a
+    }
+    /// An integer that is not zero where the value is true.
+    pub(crate) extern "C" fn truth(&mut self, e: Ex) -> u32 {
+        let e = self.rv(e);
+        if e.k == E_PAIR {
+            return self.bin(OR, I64, e.n, e.aux);
+        }
+        let ty = self.nd(e.n).ty;
+        if ty >= F32 {
+            if ty > F80 || e.k != E_RV {
+                self.err("scalar required");
+            }
+            let z = self.fconst(ty, 0.0);
+            return self.cmp(C_NE, e.n, z);
+        }
+        if matches!(self.nd(e.n).op, GADDR | LADDR) {
+            let z = self.iconst(I64, 0);
+            return self.cmp(C_NE, e.n, z);
+        }
+        e.n
+    }
+    pub(crate) extern "C" fn jump_if(&mut self, e: Ex, want: bool, to: u32) {
+        let (n, lt, lf) = if e.k == E_COND {
+            (e.n, e.aux, e.ty)
+        } else {
+            (self.truth(e), 0, 0)
+        };
+        let hint = if e.fl & X_LIKELY != 0 {
+            2 - want as u8
+        } else if e.fl & X_UNLIKELY != 0 {
+            1 + want as u8
+        } else {
+            0
+        };
+        if self.is_const(n) {
+            if (self.nd(n).imm() != 0) == want {
+                self.jmp(to);
+            }
+        } else {
+            self.stmt(if want { S_BRT } else { S_BRF }, hint, n, to);
+        }
+        let (same, other) = if want { (lt, lf) } else { (lf, lt) };
+        if same != 0 {
+            self.ir.alias[same] = to;
+        }
+        if other != 0 {
+            self.place(other);
+        }
+    }
+    pub(crate) fn ext(&mut self, mt: u8, n: u32) -> u32 {
+        let d = *self.nd(n);
+        match d.op {
+            CONST => {
+                let v = d.imm();
+                self.iconst(
+                    I32,
+                    match mt {
+                        I8 => v as i8 as i64,
+                        U8 => v as u8 as i64,
+                        I16 => v as i16 as i64,
+                        _ => v as u16 as i64,
+                    },
+                )
+            }
+            CMP => n,
+            LOAD | VAR if d.x == mt => n,
+            AND if self.is_const(d.b)
+                && (0..[128, 256, 32768, 65536][mt as usize]).contains(&self.nd(d.b).imm()) =>
+            {
+                n
+            }
+            EXT if MT_SIZE[d.x as usize] >= MT_SIZE[mt as usize] => self.un(EXT, I32, mt, d.a),
+            _ => self.un(EXT, I32, mt, n),
+        }
+    }
+    pub(crate) fn widen(&mut self, n: u32, unsigned: bool) -> u32 {
+        let d = self.nd(n);
+        if d.op == CONST {
+            let v = d.imm();
+            return self.iconst(I64, if unsigned { v as u32 as i64 } else { v });
+        }
+        let unsigned = unsigned
+            || (matches!(d.op, LOAD | VAR | EXT) && (d.x == U8 || d.x == U16))
+            || d.op == CMP;
+        if unsigned && d.op == VAR {
+            let v = d.a;
+            self.ir.vars[v].fl |= V_ZEXT;
+        }
+        self.un(if unsigned { ZEXT } else { SEXT }, I64, 0, n)
+    }
+    pub(crate) fn trunc(&mut self, n: u32) -> u32 {
+        let d = *self.nd(n);
+        match d.op {
+            CONST => self.iconst(I32, d.imm()),
+            SEXT | ZEXT => d.a,
+            _ => self.un(TRUNC, I32, 0, n),
+        }
+    }
+    /// The value of a scalar as a node of another scalar type.
+    #[inline(always)]
+    pub(crate) fn conv(&mut self, e: Ex, to: Ty) -> u32 {
+        let e = self.rv(e);
+        if e.ty >> 2 == to >> 2 && e.k == E_RV {
+            return e.n;
+        }
+        self.conv_slow(e, to)
+    }
+    #[inline(never)]
+    extern "C" fn conv_slow(&mut self, e: Ex, to: Ty) -> u32 {
+        let (t, f) = (self.t(to), self.t(e.ty));
+        let (tm, fm, tk, fu, tu) = (
+            t.mt,
+            f.mt,
+            t.kind,
+            f.fl & TF_UNSIGNED != 0,
+            t.fl & TF_UNSIGNED != 0,
+        );
+        if tk == KBOOL {
+            let n = self.truth(e);
+            let z = self.iconst(self.nd(n).ty, 0);
+            return self.cmp(C_NE, n, z);
+        }
+        if e.k == E_PAIR {
+            if tm >= F32 {
+                return self.wide_to_float(e, to);
+            }
+            return self.conv_slow(rvx(e.n, T_ULONG), to);
+        }
+        if tm == fm && tm < AGG {
+            return e.n;
+        }
+        if tm >= AGG || fm >= AGG {
+            self.err("bad conversion");
+        }
+        let n = e.n;
+        if tm <= I64 {
+            let n = if fm >= F32 {
+                let big = tm == I64 || (tm == I32 && tu);
+                let r = if self.nd(n).op == FCONST {
+                    let v = self.fval(n);
+                    self.iconst(
+                        if big { I64 } else { I32 },
+                        if tm == I64 && tu && v >= 0.0 {
+                            v as u64 as i64
+                        } else {
+                            v as i64
+                        },
+                    )
+                } else {
+                    self.un(
+                        if tm == I64 && tu { F2U } else { F2I },
+                        if big { I64 } else { I32 },
+                        0,
+                        n,
+                    )
+                };
+                if tm == I64 {
+                    return r;
+                }
+                if big { self.trunc(r) } else { r }
+            } else if tm == I64 {
+                return self.widen(n, fu);
+            } else if fm == I64 {
+                self.trunc(n)
+            } else {
+                n
+            };
+            if tm == I32 || (fm == U8 && tm >= I16) || (fm == I8 && tm == I16) {
+                return n;
+            }
+            return self.ext(tm, n);
+        }
+        if fm >= F32 {
+            if self.nd(n).op == FCONST {
+                return self.fconst(tm, self.fval(n));
+            }
+            return self.un(F2F, tm, 0, n);
+        }
+        if self.is_const(n) {
+            let v = self.nd(n).imm();
+            let v = if fm == I32 && fu { v as u32 as i64 } else { v };
+            let huge = fu && v < 0;
+            if tm == F32 {
+                return self.fconst(tm, if huge { v as u64 as f32 } else { v as f32 } as f64);
+            }
+            if tm == F64 || (v as f64 as i128 == v as i128 && !huge) {
+                return self.fconst(tm, if huge { v as u64 as f64 } else { v as f64 });
+            }
+        }
+        if fu && fm == I64 {
+            return self.un(U2F, tm, 0, n);
+        }
+        let n = if fu && fm == I32 {
+            self.widen(n, true)
+        } else {
+            n
+        };
+        self.un(I2F, tm, 0, n)
+    }
+    pub(crate) extern "C" fn cast(&mut self, e: Ex, to: Ty) -> Ex {
+        match self.kind(to) {
+            KVOID => {
+                if e.k != E_RV {
+                    self.discard(e);
+                    return rvx(0, T_VOID);
+                }
+                rvx(e.n, T_VOID)
+            }
+            KI128 | KU128 => self.to_wide(e, to),
+            KSTRUCT | KUNION => {
+                let e = self.rv(e);
+                if self.compatible(e.ty & !3, to & !3) {
+                    return e;
+                }
+                let t = *self.t(to);
+                for i in 0..t.n {
+                    let m = self.members[t.first + i];
+                    if t.kind == KUNION
+                        && (self.compatible(m.ty & !3, e.ty & !3)
+                            || (t.fl & TF_TRANSPARENT != 0
+                                && (self.kind(e.ty) == KPTR || self.is_const(e.n))))
+                    {
+                        let v = self.temp_agg(to);
+                        let a = self.laddr(v, 0);
+                        let s = self.assign(memx(a, m.ty & !3), e);
+                        self.discard(s);
+                        return Ex {
+                            fl: X_TEMP,
+                            ..memx(a, to)
+                        };
+                    }
+                }
+                self.err("bad conversion to a struct or union")
+            }
+            _ => rvx(self.conv(e, to), to & !3),
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn promote(&mut self, e: Ex) -> Ex {
+        let mut e = self.rv(e);
+        if self.kind(e.ty) < KINT {
+            if self.kind(e.ty) == KVOID {
+                self.err("arithmetic type required");
+            }
+            e.ty = T_INT;
+        }
+        e
+    }
+    #[inline(always)]
+    pub(crate) fn common_type(&mut self, a: Ty, b: Ty) -> Ty {
+        let (x, y) = (self.kind(a), self.kind(b));
+        if x > KLDOUBLE || y > KLDOUBLE || x == KVOID || y == KVOID {
+            self.err("arithmetic type required");
+        }
+        let (hi, lo) = (x.max(y).max(KINT), x.min(y));
+        (if hi == KLLONG && lo == KULONG {
+            KULLONG
+        } else {
+            hi
+        } as u32)
+            << 2
+    }
+
+    // ---- operators
+    extern "C" fn ptr_add(&mut self, p: Ex, i: Ex, op: u8) -> Ex {
+        let base = self.t(p.ty).base;
+        let i = if self.t(i.ty).mt == I64 {
+            i.n
+        } else {
+            self.conv(i, T_LONG)
+        };
+        let bt = self.t(base);
+        let off = if bt.kind == KVLA || bt.size != 1 && bt.kind != KFUNC {
+            let s = self.size_node(base);
+            self.bin(MUL, I64, i, s)
+        } else {
+            i
+        };
+        rvx(self.bin(op, I64, p.n, off), p.ty)
+    }
+    /// Arithmetic on a bit-field wider than an int wraps at its width.
+    #[cold]
+    extern "C" fn wrap_bits(&mut self, r: Ex, w: u8) -> Ex {
+        self.extract_bits(r.n, Ex { bfw: w, ..r }, 0)
+    }
+    pub(crate) extern "C" fn binop(&mut self, k: u8, l: Ex, r: Ex) -> Ex {
+        let (lk, rk) = (self.kind(l.ty), self.kind(r.ty));
+        if lk == KPTR || rk == KPTR {
+            return match k {
+                PLUS => {
+                    if lk == KPTR {
+                        self.ptr_add(l, r, ADD)
+                    } else {
+                        self.ptr_add(r, l, ADD)
+                    }
+                }
+                MINUS if rk != KPTR => self.ptr_add(l, r, SUB),
+                MINUS if lk == KPTR => {
+                    let d = self.bin(SUB, I64, l.n, r.n);
+                    let base = self.t(l.ty).base;
+                    let s = self.size_node(base);
+                    let size = self.t(base).size;
+                    if self.is_const(s) && size > 1 && (size as u64).is_power_of_two() {
+                        let s = self.iconst(I32, size.trailing_zeros() as i64);
+                        return rvx(self.bin(SAR, I64, d, s), T_LONG);
+                    }
+                    if self.is_const(s) && size > 1 && !self.is_const(d) {
+                        // The division is exact: a shift and a multiplication by the inverse.
+                        let tz = size.trailing_zeros();
+                        let odd = (size >> tz) as u64;
+                        let mut inv = odd;
+                        for _ in 0..5 {
+                            inv = inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv)));
+                        }
+                        let (s, m) = (self.iconst(I32, tz as i64), self.iconst(I64, inv as i64));
+                        let d = self.bin(SAR, I64, d, s);
+                        return rvx(self.bin(MUL, I64, d, m), T_LONG);
+                    }
+                    rvx(
+                        if size <= 1 && self.is_const(s) {
+                            d
+                        } else {
+                            self.bin(DIV, I64, d, s)
+                        },
+                        T_LONG,
+                    )
+                }
+                LT..=NE => {
+                    let (a, b) = (self.conv(l, T_ULONG), self.conv(r, T_ULONG));
+                    rvx(
+                        self.cmp([C_B, C_A, C_BE, C_AE, C_EQ, C_NE][(k - LT) as usize], a, b),
+                        T_INT,
+                    )
+                }
+                _ => self.err("invalid operands"),
+            };
+        }
+        if k == lex::SHL || k == lex::SHR {
+            if lk > KU128 || rk > KU128 || lk == KVOID {
+                self.err("invalid operands");
+            }
+            let l = self.promote(l);
+            let s = self.conv(r, T_INT);
+            if l.k == E_PAIR {
+                return self.wide_shift(k, l, s);
+            }
+            let op = if k == lex::SHL {
+                ir::SHL
+            } else if self.is_unsigned(l.ty) {
+                ir::SHR
+            } else {
+                SAR
+            };
+            let vt = self.nd(l.n).ty;
+            let res = rvx(self.bin(op, vt, l.n, s), l.ty);
+            return if l.fl & X_BITFIELD != 0 {
+                self.wrap_bits(res, l.bfw)
+            } else {
+                res
+            };
+        }
+        let ty = self.common_type(l.ty, r.ty);
+        if ty == T_I128 || ty == T_U128 {
+            return self.wide_binop(k, l, r, ty);
+        }
+        let (a, b) = (self.conv(l, ty), self.conv(r, ty));
+        let t = self.t(ty);
+        let (vt, u) = (t.mt, t.fl & TF_UNSIGNED != 0);
+        if vt >= AGG {
+            self.err("invalid operands");
+        }
+        if k >= LT {
+            let cc = if u {
+                [C_B, C_A, C_BE, C_AE, C_EQ, C_NE]
+            } else {
+                [C_LT, C_GT, C_LE, C_GE, C_EQ, C_NE]
+            }[(k - LT) as usize];
+            return rvx(self.cmp(cc, a, b), T_INT);
+        }
+        let op = match k {
+            PLUS => ADD,
+            MINUS => SUB,
+            STAR => MUL,
+            SLASH => {
+                if u {
+                    UDIV
+                } else {
+                    DIV
+                }
+            }
+            PERCENT => {
+                if u {
+                    UMOD
+                } else {
+                    MOD
+                }
+            }
+            AMP => AND,
+            CARET => XOR,
+            _ => OR,
+        };
+        if vt >= F32 && op >= MOD {
+            self.err("invalid operands");
+        }
+        let res = rvx(self.bin(op, vt, a, b), ty);
+        if (l.fl | r.fl) & X_BITFIELD != 0 && vt == I64 {
+            let w = |e: Ex, s: &Self| {
+                if e.fl & X_BITFIELD != 0 {
+                    e.bfw
+                } else if s.t(e.ty).mt == I64 {
+                    64
+                } else {
+                    0
+                }
+            };
+            let w = w(l, self).max(w(r, self));
+            if w < 64 {
+                return self.wrap_bits(res, w);
+            }
+        }
+        res
+    }
+    /// What has effects is evaluated ahead of the statements that the rest of the expression may need.
+    #[inline(always)]
+    pub(crate) fn hold(&mut self, n: u32) -> u32 {
+        if self.nd(n).fl & F_SIDE == 0 {
+            return u32::MAX;
+        }
+        self.ir.stmts.add(Stmt {
+            op: S_NOP,
+            x: 0,
+            pad: 0,
+            a: 0,
+            b: 0,
+            c: 0,
+        })
+    }
+    #[inline(always)]
+    pub(crate) fn release(&mut self, slot: u32, n: u32) -> u32 {
+        if slot == u32::MAX {
+            return n;
+        }
+        if slot + 1 == self.ir.stmts.n() {
+            self.ir.stmts.len -= 1;
+            return n;
+        }
+        self.release_slow(slot, n)
+    }
+    #[cold]
+    fn release_slow(&mut self, slot: u32, n: u32) -> u32 {
+        let t = self.temp(self.nd(n).ty);
+        let s = self.set_var(t, n);
+        // The scope of the expression has to start ahead of the slot.
+        let at = self.f.expr_marker;
+        if at > slot {
+            let marker = self.ir.stmts[at];
+            self.ir.stmts.push(marker);
+            let n = self.ir.stmts.n();
+            self.ir.stmts.slice_mut(slot, n).rotate_right(1);
+            self.f.expr_marker = slot;
+            self.ir.stmts[slot + 1] = Stmt {
+                op: S_EVAL,
+                x: 0,
+                pad: self.f.weight as u16,
+                a: s,
+                b: 0,
+                c: 0,
+            };
+        } else {
+            self.ir.stmts[slot] = Stmt {
+                op: S_EVAL,
+                x: 0,
+                pad: self.f.weight as u16,
+                a: s,
+                b: 0,
+                c: 0,
+            };
+        }
+        self.var_node(t)
+    }
+    extern "C" fn binary(&mut self, mut l: Ex, min: u8) -> Ex {
+        loop {
+            let k = self.tok.k;
+            let p = prec(k);
+            if p < min {
+                return l;
+            }
+            self.next();
+            if p <= 2 {
+                l = self.logical(l, k == OROR, p);
+                continue;
+            }
+            l = self.rv(l);
+            let slot = self.hold(l.n);
+            let mut r = self.unary();
+            if prec(self.tok.k) > p {
+                r = self.binary(r, p + 1);
+            }
+            r = self.rv(r);
+            l.n = self.release(slot, l.n);
+            l = self.binop(k, l, r);
+        }
+    }
+    extern "C" fn logical(&mut self, l: Ex, is_or: bool, p: u8) -> Ex {
+        let l = if l.k == E_COND {
+            l
+        } else {
+            Ex {
+                fl: l.fl,
+                ..rvx(self.truth(l), T_INT)
+            }
+        };
+        if l.k == E_RV && self.is_const(l.n) {
+            let decided = (self.nd(l.n).imm() != 0) == is_or;
+            let mark = self.mark();
+            let r = self.unary();
+            let r = self.binary(r, p + 1);
+            if decided {
+                self.rewind(mark);
+                return rvx(self.iconst(I32, is_or as i64), T_INT);
+            }
+            return if r.k == E_COND {
+                r
+            } else {
+                rvx(self.conv(r, T_BOOL), T_INT)
+            };
+        }
+        let out = self.label();
+        self.jump_if(l, is_or, out);
+        let r = self.unary();
+        let r = self.binary(r, p + 1);
+        let (n, mut lt, mut lf) = if r.k == E_COND {
+            (r.n, r.aux, r.ty)
+        } else {
+            (self.truth(r), 0, 0)
+        };
+        let same = if is_or { &mut lt } else { &mut lf };
+        if *same != 0 {
+            self.ir.alias[*same] = out;
+        }
+        *same = out;
+        Ex {
+            n,
+            ty: lf,
+            aux: lt,
+            k: E_COND,
+            fl: r.fl & (X_LIKELY | X_UNLIKELY),
+            bfo: 0,
+            bfw: 0,
+        }
+    }
+    extern "C" fn is_null(&self, e: Ex) -> bool {
+        e.k == E_RV
+            && self.is_const(e.n)
+            && self.nd(e.n).imm() == 0
+            && (self.kind(e.ty) != KPTR || self.t(e.ty).base == T_VOID)
+    }
+    extern "C" fn cond_type(&mut self, a: Ex, b: Ex) -> Ty {
+        let (x, y) = (self.kind(a.ty), self.kind(b.ty));
+        if x == KVOID || y == KVOID {
+            T_VOID
+        } else if x == KPTR && y == KPTR {
+            let (p, q) = (self.t(a.ty).base, self.t(b.ty).base);
+            if self.is_null(b) {
+                a.ty
+            } else if self.is_null(a) {
+                b.ty
+            } else {
+                self.ptr_to(
+                    if self.kind(q) == KVOID || self.t(p).size < 0 {
+                        q
+                    } else {
+                        p
+                    } | (p | q) & 3,
+                )
+            }
+        } else if x == KPTR || x >= KSTRUCT {
+            a.ty
+        } else if y == KPTR {
+            b.ty
+        } else {
+            self.common_type(a.ty, b.ty)
+        }
+    }
+    #[inline(never)]
+    extern "C" fn ternary(&mut self, c: Ex) -> Ex {
+        let mut c = c;
+        let mut first = None;
+        if self.tok.k == COLON {
+            c = self.rv(c);
+            if c.k == E_RV {
+                c.n = self.stash(c.n);
+            }
+            first = Some(c);
+        }
+        if c.k != E_COND {
+            c = Ex {
+                fl: c.fl,
+                ..rvx(self.truth(c), T_INT)
+            };
+            if self.is_const(c.n) {
+                let yes = self.nd(c.n).imm() != 0;
+                let mark = self.mark();
+                let a = first.unwrap_or_else(|| self.expr());
+                let a = self.rv(a);
+                if !yes {
+                    self.rewind(mark);
+                }
+                self.expect(COLON);
+                let mark = self.mark();
+                let b = self.conditional();
+                let b = self.rv(b);
+                if yes {
+                    self.rewind(mark);
+                }
+                let ty = self.cond_type(a, b);
+                return self.cast(if yes { a } else { b }, ty);
+            }
+        }
+        let (had_scope, had_calls) = (self.f.expr_scope != 0, self.f.expr_calls);
+        let mark = self.mark();
+        self.expr_scope();
+        let start = self.ir.stmts.n();
+        let (other, end) = (self.label(), self.label());
+        self.jump_if(c, false, other);
+        let a = first.unwrap_or_else(|| self.expr());
+        let a = self.rv(a);
+        let slot = self.ir.stmts.add(Stmt {
+            op: S_NOP,
+            x: 0,
+            pad: 0,
+            a: 0,
+            b: 0,
+            c: 0,
+        });
+        self.jmp(end);
+        self.place(other);
+        self.expect(COLON);
+        let b = self.conditional();
+        let b = self.rv(b);
+        let ty = self.cond_type(a, b);
+        let mt = self.t(ty).mt;
+        let (first, result);
+        if mt == VOID {
+            first = if a.k == E_PAIR { 0 } else { a.n };
+            self.discard(b);
+            result = rvx(0, T_VOID);
+        } else if self.is_wide(ty) {
+            let (lo, hi) = (self.temp(I64), self.temp(I64));
+            first = self.set_pair(lo, hi, a);
+            let s = self.set_pair(lo, hi, b);
+            self.eval(s);
+            result = Ex {
+                k: E_PAIR,
+                aux: self.var_node(hi),
+                ..rvx(self.var_node(lo), ty)
+            };
+        } else if mt == AGG && self.t(ty).size <= 32 {
+            let (t, size) = (self.temp_agg(ty), self.t(ty).size);
+            let to = self.laddr(t, 0);
+            first = self.copy(to, a.n, size);
+            let s = self.copy(to, b.n, size);
+            self.eval(s);
+            result = Ex {
+                fl: X_TEMP,
+                ..memx(to, ty)
+            };
+        } else {
+            let (x, y) = if mt == AGG {
+                (a.n, b.n)
+            } else {
+                (self.conv(a, ty), self.conv(b, ty))
+            };
+            let (fx, fy) = (self.nd(x).fl, self.nd(y).fl);
+            if mt <= I64
+                && c.k != E_COND
+                && self.ir.stmts.n() == start + 4
+                && (fx | fy) & INHERITED == 0
+                && fx.max(fy) < 0x20
+                && c.fl & (X_LIKELY | X_UNLIKELY) == 0
+            {
+                self.rewind(mark);
+                if !had_scope {
+                    self.f.expr_scope = 0;
+                }
+                return rvx(self.select(c.n, x, y), ty);
+            }
+            let t = self.temp(if mt == AGG { I64 } else { vt_of(mt) });
+            first = self.set_var(t, x);
+            let s = self.set_var(t, y);
+            self.eval(s);
+            let n = self.var_node(t);
+            self.short_lived(t, had_calls);
+            self.f.choice = [t, slot, self.ir.stmts.n() + 1];
+            result = if mt == AGG {
+                Ex {
+                    fl: X_TEMP,
+                    ..memx(n, ty)
+                }
+            } else {
+                rvx(n, ty)
+            };
+        }
+        self.ir.stmts[slot] = Stmt {
+            op: S_EVAL,
+            x: 0,
+            pad: self.f.weight as u16,
+            a: first,
+            b: 0,
+            c: 0,
+        };
+        self.place(end);
+        result
+    }
+    #[inline(always)]
+    pub(crate) fn conditional(&mut self) -> Ex {
+        let mut e = self.unary();
+        if prec(self.tok.k) != 0 {
+            e = self.binary(e, 1);
+        }
+        if self.tok.k == QUEST {
+            self.next();
+            return self.ternary(e);
+        }
+        e
+    }
+    pub(crate) extern "C" fn assignment(&mut self) -> Ex {
+        let mut l = self.conditional();
+        let k = self.tok.k;
+        if k < ASSIGN || k > OREQ {
+            return l;
+        }
+        self.next();
+        let slot = if l.k == E_MEM {
+            self.hold(l.n)
+        } else {
+            u32::MAX
+        };
+        let r = self.assignment();
+        let r = self.rv(r);
+        l.n = self.release(slot, l.n);
+        if k == ASSIGN {
+            return self.assign(l, r);
+        }
+        self.assign_op(l, k - MULEQ + STAR, r, false)
+    }
+    pub(crate) extern "C" fn expr(&mut self) -> Ex {
+        let mut e = self.assignment();
+        while self.tok.k == lex::COMMA {
+            self.discard(e);
+            self.next();
+            e = self.assignment();
+            if self.tok.k != lex::COMMA && e.k != E_COND {
+                e = self.rv(e);
+            }
+        }
+        e
+    }
+    extern "C" fn store_bits(&mut self, l: Ex, first: u32, again: u32, val: u32) -> Ex {
+        let mt = l.aux as u8;
+        let vt = if mt >= 16 { I64 } else { vt_of(mt) };
+        let val = self.resize(val, vt);
+        let vol = l.ty & Q_VOL != 0;
+        let mask = if l.bfw == 64 {
+            -1i64
+        } else {
+            (1i64 << l.bfw) - 1
+        };
+        let (v1, v2) = self.twice(val);
+        let m = self.iconst(vt, mask);
+        let bits = self.bin(AND, vt, v2, m);
+        let s = self.iconst(I32, l.bfo as i64);
+        let bits = self.bin(ir::SHL, vt, bits, s);
+        let old = self.load_unit(mt, again, vol);
+        let keep = self.iconst(vt, !(mask << l.bfo));
+        let old = self.bin(AND, vt, old, keep);
+        let new = self.bin(OR, vt, old, bits);
+        let st = self.store_unit(mt, again, new, vol);
+        let mut r = self.extract_bits(v2, l, 0);
+        r.n = self.comma(st, r.n);
+        r.n = self.comma(v1, r.n);
+        r.n = self.comma(first, r.n);
+        r
+    }
+    pub(crate) extern "C" fn assign(&mut self, l: Ex, r: Ex) -> Ex {
+        if l.k == E_VAR {
+            let v = self.conv(r, l.ty);
+            return rvx(self.set_var(l.n, v), l.ty & !3);
+        }
+        if l.k != E_MEM {
+            self.err("lvalue required");
+        }
+        let t = self.t(l.ty);
+        let (mt, size, atomic) = (t.mt, t.size, t.fl & TF_ATOMIC != 0);
+        if mt < AGG {
+            let v = self.conv(r, l.ty);
+            if l.fl & X_BITFIELD != 0 {
+                let (first, again) = self.twice(l.n);
+                return self.store_bits(l, first, again, v);
+            }
+            if atomic {
+                let (v1, v2) = self.twice(v);
+                let s = self.mk2(ATOMIC, vt_of(mt), F_SIDE | 0x30, mt, l.n, v1, NOP as u32);
+                return rvx(self.comma(s, v2), l.ty & !3);
+            }
+            return rvx(self.store(mt, l.n, v, l.ty & Q_VOL != 0), l.ty & !3);
+        }
+        if self.is_wide(l.ty) {
+            return self.store_wide(l, r);
+        }
+        if !self.is_record(l.ty) || size < 0 {
+            self.err("not assignable");
+        }
+        let r = self.cast(r, l.ty);
+        let (first, again) = self.twice(l.n);
+        let c = self.copy(first, r.n, size);
+        Ex {
+            fl: X_TEMP,
+            ..memx(self.comma(c, again), l.ty)
+        }
+    }
+    /// `l op= r`, or with `post` the same that yields the old value.
+    pub(crate) extern "C" fn assign_op(&mut self, l: Ex, k: u8, r: Ex, post: bool) -> Ex {
+        let ty = l.ty & !3;
+        if l.k == E_VAR {
+            let old = self.rv(l);
+            let new = self.binop(k, old, r);
+            let new = self.conv(new, ty);
+            let s = self.set_var(l.n, new);
+            if post {
+                self.ir.nodes[s].op = POSTSET;
+            }
+            return rvx(s, ty);
+        }
+        if l.k != E_MEM {
+            self.err("lvalue required");
+        }
+        let t = *self.t(ty);
+        let vol = l.ty & Q_VOL != 0;
+        if l.fl & X_BITFIELD == 0
+            && (!vol || t.fl & TF_ATOMIC != 0)
+            && t.mt <= I64
+            && t.kind != KBOOL
+            && matches!(k, PLUS | MINUS | AMP | CARET | BAR)
+            && self.t(r.ty).mt <= I64
+        {
+            let vt = vt_of(t.mt);
+            let v = if t.kind == KPTR {
+                let z = self.iconst(I64, 0);
+                self.ptr_add(rvx(z, ty), r, ADD).n
+            } else {
+                self.conv(r, if vt == I64 { T_LONG } else { T_INT })
+            };
+            let op = match k {
+                PLUS => ADD,
+                MINUS => SUB,
+                AMP => AND,
+                CARET => XOR,
+                _ => OR,
+            };
+            if t.fl & TF_ATOMIC != 0 {
+                let (v1, v2) = self.twice(v);
+                let old = self.mk2(ATOMIC, vt, F_SIDE | 0x30, t.mt, l.n, v1, op as u32);
+                return if post {
+                    rvx(old, ty)
+                } else {
+                    rvx(self.bin(op, vt, old, v2), ty)
+                };
+            }
+            return rvx(
+                self.mk2(
+                    RMW,
+                    vt,
+                    F_SIDE | F_TRAP | if post { F_POST } else { 0 },
+                    t.mt,
+                    l.n,
+                    v,
+                    op as u32,
+                ),
+                ty,
+            );
+        }
+        if self.is_wide(ty) || self.is_wide(r.ty) {
+            let a = Ex {
+                n: self.stash(l.n),
+                ..l
+            };
+            let old = self.rv(a);
+            let new = self.binop(k, old, r);
+            let new = self.assign(a, new);
+            return if post { old } else { new };
+        }
+        let (first, again) = self.twice(l.n);
+        let mut old = self.rv(Ex { n: again, ..l });
+        let mut kept = old;
+        if post {
+            let tv = self.temp(self.nd(old.n).ty);
+            old.n = self.set_var(tv, old.n);
+            kept.n = self.var_node(tv);
+        }
+        let new = self.binop(k, old, r);
+        let new = self.conv(new, ty);
+        let mut res = if l.fl & X_BITFIELD != 0 {
+            self.store_bits(l, first, again, new)
+        } else {
+            let s = self.store(t.mt, again, new, vol);
+            rvx(self.comma(first, s), ty)
+        };
+        if post {
+            res = Ex {
+                n: self.comma(res.n, kept.n),
+                ..kept
+            };
+        }
+        res
+    }
+    extern "C" fn deref(&mut self, e: Ex) -> Ex {
+        let t = self.t(e.ty);
+        if t.kind != KPTR {
+            self.err("pointer required");
+        }
+        memx(e.n, t.base)
+    }
+    pub(crate) extern "C" fn address_of(&mut self, e: Ex) -> Ex {
+        match e.k {
+            E_VAR => rvx(self.laddr(e.n, 0), self.ptr_to(e.ty)),
+            E_MEM => {
+                self.escapes(e.n);
+                rvx(e.n, self.ptr_to(e.ty))
+            }
+            _ => self.err("lvalue required"),
+        }
+    }
+    pub(crate) extern "C" fn type_of(&mut self, e: Ex) -> Ty {
+        if e.k == E_COND { T_INT } else { e.ty }
+    }
+    /// The type of an operand that is not evaluated.
+    pub(crate) extern "C" fn unevaluated(&mut self, unary: bool) -> Ex {
+        let mark = self.mark();
+        let e = if unary { self.unary() } else { self.expr() };
+        let ty = self.type_of(e);
+        if self.kind(ty) != KVLA {
+            self.rewind(mark);
+        }
+        Ex { ty, ..e }
+    }
+    extern "C" fn size_or_align(&mut self, is_size: bool) -> Ex {
+        self.next();
+        let ty;
+        if self.tok.k == LP && {
+            let t = self.peek();
+            self.starts_type(t)
+        } {
+            self.next();
+            let t = self.type_name();
+            self.expect(RP);
+            ty = if self.tok.k == LC {
+                let mark = self.mark();
+                let e = self.compound_literal(t);
+                let e = self.postfix(e);
+                self.rewind(mark);
+                e.ty
+            } else {
+                t
+            };
+        } else {
+            let e = self.unevaluated(true);
+            ty = e.ty;
+            if !is_size && e.k == E_VAR {
+                return rvx(self.iconst(I64, self.ir.vars[e.n].align as i64), T_ULONG);
+            }
+            if !is_size && e.k == E_MEM && self.nd(e.n).op == GADDR && self.nd(e.n).imm() == 0 {
+                let a = G().link.syms[self.nd(e.n).a].align.max(self.t(ty).align);
+                return rvx(self.iconst(I64, a as i64), T_ULONG);
+            }
+        }
+        if !is_size {
+            return rvx(self.iconst(I64, self.t(ty).align as i64), T_ULONG);
+        }
+        if self.t(ty).size < 0 {
+            self.err("sizeof an incomplete type");
+        }
+        rvx(self.size_node(ty), T_ULONG)
+    }
+    pub(crate) extern "C" fn unary(&mut self) -> Ex {
+        self.check_depth();
+        let t = self.tok;
+        let e = match t.k {
+            IDENT => self.ident(),
+            SMALL => {
+                self.next();
+                rvx(self.iconst(I32, self.idents[t.v].sym as i64), T_INT)
+            }
+            NUM => self.number(),
+            LP => {
+                self.next();
+                if self.starts_type(self.tok) {
+                    let ty = self.type_name();
+                    self.expect(RP);
+                    if self.tok.k != LC {
+                        let e = self.unary();
+                        return self.cast(e, ty);
+                    }
+                    self.compound_literal(ty)
+                } else if self.tok.k == LC {
+                    self.stmt_expr()
+                } else {
+                    let e = self.expr();
+                    self.expect(RP);
+                    e
+                }
+            }
+            STAR => {
+                self.next();
+                let e = self.unary();
+                let e = self.rv(e);
+                return self.deref(e);
+            }
+            AMP => {
+                self.next();
+                let e = self.unary();
+                return self.address_of(e);
+            }
+            lex::NOT => {
+                self.next();
+                let e = self.unary();
+                let hint = if e.fl & (X_LIKELY | X_UNLIKELY) != 0 {
+                    e.fl & (X_LIKELY | X_UNLIKELY) ^ (X_LIKELY | X_UNLIKELY)
+                } else {
+                    0
+                };
+                if e.k == E_COND {
+                    return Ex {
+                        n: self.negate(e.n),
+                        ty: e.aux,
+                        aux: e.ty,
+                        fl: hint,
+                        ..e
+                    };
+                }
+                let n = self.truth(e);
+                return Ex {
+                    fl: hint,
+                    ..rvx(self.negate(n), T_INT)
+                };
+            }
+            STR => self.string(),
+            CHR => {
+                let (v, pfx) = self.parse_char(t.v);
+                self.next();
+                rvx(
+                    self.iconst(I32, v),
+                    match pfx {
+                        b'u' => T_USHORT,
+                        b'U' => T_UINT,
+                        _ => T_INT,
+                    },
+                )
+            }
+            _ => return self.unary_rare(),
+        };
+        if matches!(self.tok.k, LP | LB | DOT | ARROW | INC | DEC) {
+            self.postfix(e)
+        } else {
+            e
+        }
+    }
+    #[inline(never)]
+    extern "C" fn unary_rare(&mut self) -> Ex {
+        let k = self.tok.k;
+        match k {
+            MINUS | TILDE | PLUS => {
+                self.next();
+                let e = self.unary();
+                let e = self.promote(e);
+                if self.kind(e.ty) > if k == TILDE { KU128 } else { KLDOUBLE } {
+                    self.err("invalid operand");
+                }
+                if k == PLUS {
+                    return e;
+                }
+                if e.k == E_PAIR {
+                    let c = rvx(self.iconst(I32, if k == MINUS { 0 } else { -1 }), T_INT);
+                    return self.wide_binop(if k == MINUS { MINUS } else { CARET }, c, e, e.ty);
+                }
+                let d = *self.nd(e.n);
+                let n = match d.op {
+                    CONST => self.iconst(
+                        d.ty,
+                        if k == MINUS {
+                            d.imm().wrapping_neg()
+                        } else {
+                            !d.imm()
+                        },
+                    ),
+                    FCONST => self.fconst(d.ty, -self.fval(e.n)),
+                    _ => self.un(if k == MINUS { NEG } else { ir::NOT }, d.ty, 0, e.n),
+                };
+                if e.fl & X_BITFIELD != 0 {
+                    self.wrap_bits(rvx(n, e.ty), e.bfw)
+                } else {
+                    rvx(n, e.ty)
+                }
+            }
+            INC | DEC => {
+                self.next();
+                let e = self.unary();
+                let one = rvx(self.iconst(I32, 1), T_INT);
+                self.assign_op(e, if k == INC { PLUS } else { MINUS }, one, false)
+            }
+            K_SIZEOF => self.size_or_align(true),
+            K_ALIGNOF => self.size_or_align(false),
+            K_EXTENSION => {
+                self.next();
+                self.unary()
+            }
+            ANDAND => {
+                self.next();
+                let l = self.identifier();
+                let l = self.user_label(l);
+                self.next();
+                self.f.flags |= FN_LABELADDR;
+                self.f.nlabels += 1;
+                if self.in_static == 0 {
+                    self.f.flags |= FN_NO_TIER;
+                }
+                rvx(self.mk(LABELADDR, I64, 0x10, 0, l, 0, 0), self.t_voidp)
+            }
+            K_FUNC => {
+                self.next();
+                let name = [self.name(self.f.name), b"\0"].concat();
+                let g = G().link.string(&name, 1);
+                let ty = self.array_of(T_CHAR | Q_CONST, name.len() as i64);
+                let e = memx(self.gaddr(0, g as i64), ty);
+                self.postfix(e)
+            }
+            K_GENERIC => {
+                let e = self.generic();
+                self.postfix(e)
+            }
+            K_COMPLEX | K_REAL | K_IMAG => self.err("unsupported: complex numbers"),
+            _ => self.err("expression expected"),
+        }
+    }
+    extern "C" fn generic(&mut self) -> Ex {
+        self.next();
+        self.expect(LP);
+        let mark = self.mark();
+        let c = self.assignment();
+        let ty = self.rv(c).ty & !3;
+        self.rewind(mark);
+        let (mut found, mut exact) = (None, false);
+        while self.eat(lex::COMMA) {
+            let is_default = self.eat(K_DEFAULT);
+            let hit = !is_default && {
+                let t = self.type_name();
+                self.compatible(t, ty)
+            };
+            self.expect(COLON);
+            let here = self.mark();
+            if hit && !exact {
+                self.rewind(mark);
+            }
+            let e = self.assignment();
+            if !exact && (hit || is_default) {
+                found = Some(e);
+                exact = hit;
+            } else {
+                self.rewind(here);
+            }
+        }
+        self.expect(RP);
+        found.unwrap_or_else(|| self.err("no association of _Generic matches"))
+    }
+    #[inline(always)]
+    fn number(&mut self) -> Ex {
+        let at = self.tok.v;
+        let (v, fl) = self.parse_int(at);
+        self.next();
+        if fl & 11 == 0 && v <= i32::MAX as u64 {
+            return rvx(self.iconst(I32, v as i64), T_INT);
+        }
+        if fl & 8 != 0 {
+            return self.float_number(at);
+        }
+        let ty = if fl & 2 == 0 && v <= u32::MAX as u64 && (fl & 1 != 0 || fl & 4 == 0) {
+            T_UINT
+        } else if fl & 1 == 0 && v <= i64::MAX as u64 {
+            T_LONG
+        } else {
+            T_ULONG
+        };
+        let long_long = unsafe {
+            std::slice::from_raw_parts(src(at), num_end(src(at)).offset_from(src(at)) as usize)
+        }
+        .iter()
+        .filter(|&&c| c | 32 == b'l')
+        .count()
+            == 2;
+        rvx(
+            self.iconst(self.t(ty).mt, v as i64),
+            if long_long { ty + 8 } else { ty },
+        )
+    }
+    #[inline(never)]
+    extern "C" fn float_number(&mut self, at: u32) -> Ex {
+        let mut end = std::ptr::null();
+        let v = unsafe { strtod(src(at), &raw mut end) };
+        match unsafe { *end } | 32 {
+            b'f' | b'l' if is_id(unsafe { *end.add(1) }) => {
+                self.err(if matches!(unsafe { *end.add(1) } | 32, b'i' | b'j') {
+                    "unsupported: complex numbers"
+                } else {
+                    "bad number"
+                })
+            }
+            b'f' => rvx(
+                self.fconst(F32, unsafe { strtof(src(at), &raw mut end) } as f64),
+                T_FLOAT,
+            ),
+            b'l' => {
+                let mut b = [0u8; 16];
+                crate::link::parse_f80(src(at), &mut b);
+                if let Some(d) = crate::link::f80_as_f64(&b) {
+                    return rvx(self.fconst(F80, d), T_LDOUBLE);
+                }
+                let g = self.literal(&b, 16);
+                let a = self.gaddr(0, g as i64);
+                rvx(self.load(F80, a, false), T_LDOUBLE)
+            }
+            b'i' | b'j' => self.err("unsupported: complex numbers"),
+            _ if is_id(unsafe { *end }) => self.err("bad number"),
+            _ => rvx(self.fconst(F64, v), T_DOUBLE),
+        }
+    }
+    /// The bytes of adjacent string literals, and the type of an element.
+    pub(crate) fn string_bytes(&mut self, out: &mut Vec<u8>) -> Ty {
+        let mut parts = [0u32; 8];
+        let mut more = Vec::new();
+        let (mut n, mut ty) = (0, T_CHAR);
+        while self.tok.k == STR {
+            if n < 8 {
+                parts[n] = self.tok.v
+            } else {
+                more.push(self.tok.v)
+            }
+            n += 1;
+            match unsafe { (*src(self.tok.v), *src(self.tok.v + 1)) } {
+                (b'L', _) => ty = T_INT,
+                (b'U', _) => ty = T_UINT,
+                (b'u', b'"') => ty = T_USHORT,
+                _ => {}
+            }
+            self.next();
+        }
+        for &at in parts[..n.min(8)].iter().chain(more.iter()) {
+            unsafe {
+                let mut p = src(at);
+                while *p != b'"' {
+                    p = p.add(1);
+                }
+                p = p.add(1);
+                while *p != b'"' {
+                    if *p == b'\n' || *p == 0 {
+                        self.err("unterminated string");
+                    }
+                    if *p != b'\\' && ty == T_CHAR {
+                        out.push(*p);
+                        p = p.add(1);
+                        continue;
+                    }
+                    let mut ucn = false;
+                    let Some(c) = Self::unescape(&mut p, ty != T_CHAR, &mut ucn) else {
+                        continue;
+                    };
+                    if ty == T_CHAR {
+                        if ucn {
+                            out.extend_from_slice(
+                                char::from_u32(c)
+                                    .unwrap_or(char::REPLACEMENT_CHARACTER)
+                                    .encode_utf8(&mut [0; 4])
+                                    .as_bytes(),
+                            )
+                        } else {
+                            out.push(c as u8)
+                        }
+                    } else if ty == T_USHORT {
+                        if c > 0xffff {
+                            out.extend_from_slice(&((0xd7c0 + (c >> 10)) as u16).to_le_bytes());
+                            out.extend_from_slice(&((0xdc00 | c & 0x3ff) as u16).to_le_bytes());
+                        } else {
+                            out.extend_from_slice(&(c as u16).to_le_bytes());
+                        }
+                    } else {
+                        out.extend_from_slice(&c.to_le_bytes());
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&[0; 4][..self.t(ty).size as usize]);
+        ty
+    }
+    extern "C" fn string(&mut self) -> Ex {
+        let mut buf = std::mem::take(&mut G().link.strbuf);
+        buf.clear();
+        let ty = self.string_bytes(&mut buf);
+        let size = self.t(ty).size;
+        let g = G().link.string(&buf, size as u64);
+        let aty = self.array_of(ty, buf.len() as i64 / size);
+        G().link.strbuf = buf;
+        Ex {
+            fl: X_STRING,
+            ..memx(self.gaddr(0, g as i64), aty)
+        }
+    }
+    #[inline(always)]
+    fn ident(&mut self) -> Ex {
+        let id = self.tok.v;
+        let si = self.lookup(id);
+        let s = self.syms[si];
+        self.next();
+        match s.kind {
+            SY_VAR => Ex {
+                k: E_VAR,
+                ..rvx(s.v, s.ty)
+            },
+            SY_AGG => memx(self.mk(LADDR, I64, 0, 0, s.v, 0, 0), s.ty),
+            SY_GLOBAL => {
+                let g = if s.v != 0 { s.v } else { self.gsym_of(si) };
+                let mut e = memx(self.mk(GADDR, I64, 0, 0, g, 0, 0), s.ty);
+                e.fl = (s.fl & (SF_NORETURN | SF_TWICE)) << 2;
+                e.aux = id;
+                e
+            }
+            SY_ENUM => rvx(self.iconst(self.t(s.ty).mt, s.val), s.ty),
+            SY_VLA => memx(self.var_node(s.v), s.ty),
+            SY_BUILTIN => self.builtin(id, s.v),
+            SY_TLS => self.thread_local(si),
+            _ => self.undeclared(id),
+        }
+    }
+    #[cold]
+    pub(crate) extern "C" fn undeclared(&mut self, id: u32) -> Ex {
+        if let Some(e) = self.library_function(id) {
+            return e;
+        }
+        if self.tok.k != LP {
+            self.err(&format!("{} is not declared", lossy(self.name(id))));
+        }
+        let ty = self.new_type(KFUNC, AGG, 1, 1, T_INT);
+        self.tm(ty).fl = TF_OLD;
+        let si = self.declare_global(id, ty, K_EXTERN, 0);
+        let g = self.gsym_of(si);
+        Ex {
+            aux: id,
+            ..memx(self.gaddr(g, 0), ty)
+        }
+    }
+    pub(crate) extern "C" fn postfix(&mut self, mut e: Ex) -> Ex {
+        loop {
+            match self.tok.k {
+                k @ (ARROW | DOT) => {
+                    if k == ARROW {
+                        e = self.rv(e);
+                        e = self.deref(e);
+                    }
+                    self.next();
+                    if !self.is_record(e.ty) || e.k != E_MEM {
+                        self.err("struct or union required");
+                    }
+                    let m = self.identifier();
+                    let m = self.find_member(e.ty, m);
+                    self.next();
+                    e = Ex {
+                        n: self.add_off(e.n, m.off as i64),
+                        ty: m.ty | e.ty & 3,
+                        aux: m.unit as u32,
+                        k: E_MEM,
+                        fl: if m.is_bf { X_BITFIELD } else { 0 },
+                        bfo: m.bfo,
+                        bfw: m.bfw,
+                    };
+                }
+                LP => e = self.call(e),
+                LB => {
+                    e = self.rv(e);
+                    let slot = self.hold(e.n);
+                    self.next();
+                    let i = self.expr();
+                    let i = self.rv(i);
+                    e.n = self.release(slot, e.n);
+                    self.expect(RB);
+                    e = if self.kind(e.ty) == KPTR {
+                        self.ptr_add(e, i, ADD)
+                    } else if self.kind(i.ty) == KPTR {
+                        self.ptr_add(i, e, ADD)
+                    } else {
+                        self.err("pointer required")
+                    };
+                    e = self.deref(e);
+                }
+                k @ (INC | DEC) => {
+                    self.next();
+                    let one = rvx(self.iconst(I32, 1), T_INT);
+                    e = self.assign_op(e, if k == INC { PLUS } else { MINUS }, one, true);
+                }
+                _ => return e,
+            }
+        }
+    }
+    /// An eightbyte of a struct as a value for a register.
+    pub(crate) fn piece(&mut self, addr: u32, i: u32, size: i64, class: u8) -> u32 {
+        let left = (size - i as i64 * 8).min(8);
+        let a = self.add_off(addr, i as i64 * 8);
+        self.load(
+            if class == CL_SSE {
+                if left <= 4 { F32 } else { F64 }
+            } else {
+                match left {
+                    1 => U8,
+                    2 => U16,
+                    4 => I32,
+                    _ => I64,
+                }
+            },
+            a,
+            false,
+        )
+    }
+    /// An address from which every eightbyte can be read whole, for any number of uses.
+    pub(crate) extern "C" fn whole_pieces(&mut self, e: Ex) -> u32 {
+        let size = self.t(e.ty).size;
+        if matches!(size % 8, 0 | 1 | 2 | 4) {
+            return if self.is_simple(e.n) {
+                e.n
+            } else {
+                self.stash(e.n)
+            };
+        }
+        let v = self.temp_agg(e.ty);
+        let a = self.laddr(v, 0);
+        let c = self.copy(a, e.n, size);
+        self.eval(c);
+        a
+    }
+    #[inline(never)]
+    extern "C" fn pass_aggregate(&mut self, a: Ex, gpr: &mut u32, fpr: &mut u32, stack: &mut u32) {
+        if a.k == E_PAIR {
+            for n in [a.n, a.aux] {
+                self.args.push(n);
+                if *gpr + 2 <= 6 || (n == a.aux && self.args[self.args.n() - 2] >> 28 == 0) {
+                    self.args.push(A_GPR | *gpr);
+                    *gpr += 1;
+                } else {
+                    if n == a.n {
+                        *stack = align_up(*stack as u64, 16) as u32;
+                    }
+                    self.args.push(A_STACK | *stack);
+                    *stack += 8;
+                }
+            }
+            return;
+        }
+        let abi = self.classify(a.ty);
+        let t = *self.t(a.ty);
+        if t.size == 0 {
+            return self.discard(a);
+        }
+        let (c0, c1) = (abi & 3, abi >> 2 & 3);
+        let count = |c| (c0 == c) as u32 + (c1 == c) as u32;
+        if abi < ABI_MEM && *gpr + count(CL_INT) <= 6 && *fpr + count(CL_SSE) <= 8 {
+            let addr = self.whole_pieces(a);
+            for (i, c) in [c0, c1].into_iter().enumerate() {
+                if c != CL_NONE {
+                    let n = self.piece(addr, i as u32, t.size, c);
+                    self.args.push(n);
+                    let r = if c == CL_INT { &mut *gpr } else { &mut *fpr };
+                    self.args.push(if c == CL_INT { A_GPR } else { A_FPR } | *r);
+                    *r += 1;
+                }
+            }
+            return;
+        }
+        *stack = align_up(*stack as u64, t.align.clamp(8, 16) as u64) as u32;
+        let size = self.iconst(I64, t.size);
+        let n = self.mk2(OPAQUE, I64, 0, 0, a.n, size, 0);
+        self.args.push(n);
+        self.args.push(A_COPY | *stack);
+        *stack += align_up(t.size as u64, 8) as u32;
+    }
+    extern "C" fn call(&mut self, callee: Ex) -> Ex {
+        let f = self.rv(callee);
+        let fty = self.t(f.ty).base;
+        if self.kind(f.ty) != KPTR || self.kind(fty) != KFUNC {
+            self.err("called object is not a function");
+        }
+        let ft = *self.t(fty);
+        if G().options.tuning.inline_always != 0
+            && ft.fl == 0
+            && !(callee.k == E_MEM && self.idents[callee.aux].special >= crate::builtin::LIBC0)
+        {
+            if let Some(t) = self.inline_candidate(f) {
+                if t.f.nparams == ft.n + (self.t(ft.base).mt == AGG) as u32 && self.fits(t, fty) {
+                    return self.inline_call(t, fty);
+                }
+            }
+        }
+        let base = self.args.n();
+        let (mut gpr, mut fpr, mut stack) = (0u32, 0u32, 0u32);
+        let ret = ft.base & !3;
+        let rmt = self.t(ret).mt;
+        let (mut result, mut abi) = (0, 0);
+        if rmt == AGG {
+            abi = self.classify(ret);
+            result = self.temp_agg(ret);
+            if abi == ABI_MEM {
+                let a = self.laddr(result, 0);
+                self.args.push(a);
+                self.args.push(A_GPR);
+                gpr = 1;
+            }
+        }
+        let mut target = f.n;
+        let mut slot = self.hold(target);
+        let mut held = u32::MAX;
+        self.next();
+        let mut i = 0;
+        while self.tok.k != RP {
+            let a = self.assignment();
+            let mut a = self.rv(a);
+            let pty = if i < ft.n {
+                self.params[ft.first + i].ty
+            } else {
+                if ft.fl & (TF_VARIADIC | TF_OLD) == 0 {
+                    self.err("too many arguments");
+                }
+                a = self.promote(a);
+                if self.kind(a.ty) == KFLOAT {
+                    T_DOUBLE
+                } else {
+                    a.ty
+                }
+            };
+            let mt = self.t(pty).mt;
+            let mut n = 0;
+            if mt < AGG {
+                n = self.conv(a, pty)
+            } else {
+                a = self.cast(a, pty)
+            }
+            if slot != u32::MAX {
+                let p = if held == u32::MAX {
+                    &raw mut target
+                } else {
+                    &raw mut self.args[held]
+                };
+                unsafe { *p = self.release(slot, *p) };
+                slot = u32::MAX;
+            }
+            if mt < AGG {
+                held = self.args.add(n);
+                if mt <= I64 && gpr < 6 {
+                    self.args.push(A_GPR | gpr);
+                    gpr += 1;
+                } else if (mt == F32 || mt == F64) && fpr < 8 {
+                    self.args.push(A_FPR | fpr);
+                    fpr += 1;
+                } else {
+                    if mt == F80 {
+                        stack = align_up(stack as u64, 16) as u32;
+                    }
+                    self.args.push(A_STACK | stack);
+                    stack += if mt == F80 { 16 } else { 8 };
+                }
+                slot = self.hold(n);
+            } else {
+                self.pass_aggregate(a, &mut gpr, &mut fpr, &mut stack);
+            }
+            i += 1;
+            if self.tok.k != lex::COMMA {
+                break;
+            }
+            self.next();
+        }
+        if slot != u32::MAX {
+            self.ir.stmts.len -= 1;
+        }
+        if i < ft.n && ft.fl & TF_OLD == 0 {
+            self.err("too few arguments");
+        }
+        self.expect(RP);
+        if callee.k == E_MEM
+            && self.kind(callee.ty) == KFUNC
+            && callee.aux != 0
+            && self.idents[callee.aux].special >= crate::builtin::LIBC0
+            && rmt != AGG
+        {
+            if let Some(e) = self.libc_call(callee.aux, base) {
+                self.args.truncate(base);
+                return e;
+            }
+        }
+        let mut x = if ft.fl & (TF_VARIADIC | TF_OLD) != 0 {
+            CALL_VARARG
+        } else {
+            0
+        };
+        if f.fl & X_TWICE != 0 {
+            x |= CALL_TWICE;
+            self.f.flags |= FN_TWICE;
+        }
+        if f.fl & X_NORETURN != 0 {
+            x |= CALL_NORETURN;
+        }
+        if rmt == AGG && abi != ABI_MEM {
+            x |= CALL_MULTI;
+        }
+        let n = self.emit_call(
+            target,
+            base,
+            x,
+            if rmt == AGG { VOID } else { vt_of(rmt) },
+            stack,
+            fpr,
+            result,
+            abi,
+        );
+        if rmt == AGG {
+            self.eval(n);
+            let e = Ex {
+                fl: X_TEMP,
+                ..memx(self.laddr(result, 0), ret)
+            };
+            return if self.is_wide(ret) {
+                self.load_wide(e)
+            } else {
+                e
+            };
+        }
+        rvx(
+            if rmt < I32 {
+                self.un(EXT, I32, rmt, n)
+            } else {
+                n
+            },
+            ret,
+        )
+    }
+    /// In `extra`: bytes on the stack, vector registers, result variable, its classes, then the arguments.
+    pub(crate) fn emit_call(
+        &mut self,
+        mut target: u32,
+        base: u32,
+        mut x: u8,
+        ty: u8,
+        stack: u32,
+        fpr: u32,
+        result: u32,
+        abi: u8,
+    ) -> u32 {
+        let at = self.ir.extra.n();
+        self.f.out = self.f.out.max(stack);
+        self.ir.extra.extend(&[stack, fpr, result, abi as u32]);
+        self.ir.extra.extend(self.args.slice(base, self.args.n()));
+        let count = (self.args.n() - base) / 2;
+        self.args.truncate(base);
+        let d = self.nd(target);
+        if d.op == GADDR && d.imm() == 0 && d.a != 0 {
+            x |= CALL_DIRECT;
+            target = d.a;
+        }
+        self.note_call();
+        self.mk(
+            CALL,
+            ty,
+            F_CALL | F_SIDE | F_TRAP | 0x10,
+            x,
+            target,
+            at,
+            count,
+        )
+    }
+    pub(crate) fn call_runtime(&mut self, name: &str, ty: u8, args: &[u32]) -> u32 {
+        let base = self.args.n();
+        let (mut gpr, mut fpr, mut stack) = (0, 0, 0);
+        for &a in args {
+            self.args.push(a);
+            let t = self.nd(a).ty;
+            let (kind, r, step) = if t == F80 {
+                (A_STACK, &mut stack, 16)
+            } else if t >= F32 {
+                (A_FPR, &mut fpr, 1)
+            } else {
+                (A_GPR, &mut gpr, 1)
+            };
+            self.args.push(kind | *r);
+            *r += step;
+        }
+        let g = G().link.global(name.as_bytes(), true);
+        let target = self.gaddr(g, 0);
+        self.emit_call(target, base, 0, ty, stack, fpr, 0, 0)
+    }
+    pub(crate) fn const_int(&mut self) -> i64 {
+        let e = self.conditional();
+        let e = self.rv(e);
+        if !self.is_const(e.n) {
+            self.err("constant expression required");
+        }
+        let v = self.nd(e.n).imm();
+        if self.kind(e.ty) == KUINT {
+            v as u32 as i64
+        } else {
+            v
+        }
+    }
+}

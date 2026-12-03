@@ -937,6 +937,25 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Global::exit(exit_code as u32);
         }
 
+        // Nor does C, unless there is a watcher to start, a script to run first or an error to throw.
+        if let BootMain::File {
+            path: entry_path,
+            loader,
+        } = &main
+            && loader.or_else(|| Self::default_loader_for(entry_path)) == Some(Loader::C)
+            && ctx.debug.hot_reload == cli::command::HotReload::None
+            && ctx.preloads.is_empty()
+            && !crate::cli::run_compiled::is_requested(ctx)
+            && ctx.args.allow_ffi_cc != Some(false)
+            && ctx.args.allow_addons != Some(false)
+            && !crate::ffi::c_module::Bun__FFI__isDisabled()
+        {
+            let mut log = bun_ast::Log::init();
+            let exit_code = crate::ffi::c_module::run(entry_path, &ctx.passthrough, &mut log);
+            let _ = log.print(Output::error_writer());
+            Global::exit(exit_code.unwrap_or(1) as u32);
+        }
+
         // The code of the REPL is not the user's.
         let is_checked =
             ctx.runtime_options.check && ctx.runtime_options.eval.interactive_script.is_none();

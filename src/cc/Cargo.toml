@@ -1,0 +1,16 @@
+[package]
+name = "bun_cc"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+# Files and symbols come from the `Host`, so that the bundler and the runtime each bring their own.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+bstr.workspace = true
+bun_highway.workspace = true
+libc.workspace = true

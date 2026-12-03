@@ -101,6 +101,10 @@ pub(crate) fn parse_data<'s>(
             },
         }),
         Loader::Html => Ok(DataModule::Page),
+        Loader::C => {
+            log_diagnostic(log, Code::UnsupportedOption, &[b"the \"c\" loader"]);
+            Err(DataFailure::Build)
+        }
         Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx => {
             debug_assert!(false, "the host never asks for a script loader as data");
             log_diagnostic(log, Code::UnsupportedOption, &[b"a script loader as data"]);

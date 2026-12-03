@@ -11,6 +11,8 @@
 #[path = "ffi_body.rs"]
 mod ffi_body;
 
+pub(crate) mod c_module;
+
 #[path = "FFIObject.rs"]
 pub(crate) mod ffi_object_draft;
 

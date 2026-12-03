@@ -1,0 +1,51 @@
+# The C compiler
+
+`import { f } from "./file.c"`, `bun file.c` and `bun build --compile` use it. It is C17 with the GNU extensions that real code and the system's headers need. So far it runs on, and compiles for, Linux x64.
+
+## How a file becomes code
+
+```
+text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of one function ─┬─ x64.rs ── baseline code
+                                                                                   └─ backend.rs ── optimized code
+```
+
+- **One pass, no syntax tree.** The parser checks types and writes the IR (`ir.rs`): a list of statements, whose expressions are trees, and variables that know their scope and how often they are used. The IR of a function is dropped once its code is written.
+- **The baseline** (`x64.rs`) gives the most used variables registers, scope by scope, and selects instructions over the trees.
+- **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`.
+- **A body can be read at any time.** `Body` (`stmt.rs`) remembers where a function starts and which macros and declarations are visible there. That is what these three are made of:
+  - _Compiling at the first call._ Above `Tuning::most_bytes_compiled_at_once` a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
+  - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
+  - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with inlining, and handed to the back end of JavaScriptCore's ahead-of-time compiler (`aot/c` and `aot/machine` in oven-sh/WebKit). A running loop is taken over at its head, an interpreter at its computed `goto`.
+- **An image** (`image.rs`) is the baseline code of a whole program, with inlining, and the list of pointers to adjust. The bundler makes it, and loading it compiles nothing.
+
+`program.rs` is the interface. One thread at a time is in the compiler, on a stack of the compiler's. An error leaves that stack at once.
+
+## What stays in the baseline
+
+Functions that call `setjmp`, compute with `long double`, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
+
+## What is missing
+
+- `_Complex`, vector types and intrinsics, inline assembly beyond a few idioms, nested functions, `_Pragma`, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
+- ARM64, macOS, Windows, and compiling for another platform than the one that runs the compiler.
+- More than one file, defines and libraries. `Options` has the first two, and only `bun-cc` sets them.
+- Optimized code in images, optimizing in the background, unwind and debug information.
+- `cc()` of `bun:ffi` still uses TinyCC.
+
+## Debt
+
+- `G()` hands out `&'static mut` to one object many times over, which Rust's rules of aliasing do not allow.
+- Most `unsafe` blocks have no `SAFETY` comment, and `UVec` checks indices only with debug assertions.
+- The lexer uses SSE intrinsics, not Highway.
+- A signal handler that is compiled or optimized while it runs has the compiler allocate memory, which the code that was interrupted may be doing too.
+- A program reserves about 3 GB of address space, which fails where overcommit is off, and its code is writable.
+
+## Testing
+
+`test/js/bun/c` runs with everything else. `bun-cc` (`standalone/`) is the compiler by itself, for test suites and measurements:
+
+```sh
+cargo run --release -p bun_cc_standalone -- --time file.c -- argv0 arguments
+```
+
+It has the optimizing back end only if `bun_cc_standalone::main` is given one by a program that links JavaScriptCore.

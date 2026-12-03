@@ -383,6 +383,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "bake_plugins.bind.ts": null,
   "bindgen_test.bind.ts": null,
   "bun_string_jsc.bind.ts": null,
+  "c_module.bind.ts": null,
   "checker_queries_testing.bind.ts": null,
   "code_resolver_testing.bind.ts": null,
   "color_js.bind.ts": "typeof Bun",

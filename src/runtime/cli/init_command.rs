@@ -375,6 +375,13 @@ impl InitCommand {
         }
 
         if let Some(ifdir) = initialize_in_folder {
+            let mut cwd = bun_paths::path_buffer_pool::get();
+            if let Ok(len) = bun_sys::getcwd(&mut *cwd) {
+                crate::cli::dev_engines::check_project(&bun_paths::Path::resolve(&[
+                    &cwd[..len],
+                    ifdir.as_bytes(),
+                ]));
+            }
             if let Err(err) = bun_sys::Dir::cwd().make_path(ifdir) {
                 bun_core::pretty_errorln!(
                     "Failed to create directory {}: {}",
@@ -394,8 +401,9 @@ impl InitCommand {
                 );
                 Global::exit(1);
             }
+        } else {
+            crate::cli::dev_engines::check_cwd();
         }
-        crate::cli::dev_engines::check_cwd();
 
         let _ = Fs::FileSystem::init(None)?;
         let pathname =

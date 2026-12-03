@@ -2449,6 +2449,7 @@ impl SuggestionLookup for Checker<'_, '_> {
         {
             return None;
         }
+        self.note_name_in_export(candidate);
         // Same as in `get_symbol_flags`: the symbol tables have the target, unless types are needed.
         if let Some(target) = files.resolve_alias(candidate)
             && !files.has_symbol_to_combine(candidate)

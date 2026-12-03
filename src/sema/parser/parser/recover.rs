@@ -248,6 +248,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let had_plain_await = self.has_plain_top_level_await;
         let reparsed_rest = self.reparses_rest_of_file;
         self.used_list_of_file = false;
+        self.not_arrows.clear();
         // A script isn't reparsed: `file_of` parses it without the await context.
         self.is_reparse_possible = self.has_context(ctx::AWAIT) && !self.options.dialect.oxc;
         let statement = self.statement();
@@ -267,6 +268,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         self.rollback(&before);
         self.is_in_reparse = self.is_reparse_possible;
+        self.recovery_hit_await = false;
         self.names_are_in_await_context = self.has_await_in_name;
         let statement = self.statement();
         (self.is_in_reparse, self.names_are_in_await_context) = (false, false);
@@ -765,7 +767,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         let is_closed = match self.options.dialect.oxc {
             true => self.has_await_in_statement,
-            false => self.is_reparse_possible && self.has_await_identifier || self.is_in_reparse,
+            false => self.is_in_reparse,
         };
         if is_closed {
             open &= !(1 << ListKind::SourceElements as u32);

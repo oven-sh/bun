@@ -1813,8 +1813,23 @@ impl<'p, 's> Checker<'p, 's> {
                         list.push(sig);
                     }
                     if let [(file, func)] = decls[..] {
-                        let symbol = c.bound(file).symbol_of_function(c.hir(file), func);
-                        shape = c.with_expandos(shape, file, symbol);
+                        let bound = c.bound(file);
+                        let symbol = bound.symbol_of_function(c.hir(file), func);
+                        // `lateBindMember` creates a symbol without exports.
+                        let is_late_bound = symbol.is_some()
+                            && bound.symbol(symbol).exports.is_some()
+                            && match c.hir(file).data(c.hir(file).node(func)) {
+                                NodeData::Member(m) => c.is_late_bound(file, m),
+                                NodeData::Prop(p) => {
+                                    let key = c.hir(file)[p].key;
+                                    bound.symbol(symbol).name == known::computed
+                                        && c.declared_member_name(file, key).is_some()
+                                }
+                                _ => false,
+                            };
+                        if !is_late_bound {
+                            shape = c.with_expandos(shape, file, symbol);
+                        }
                     }
                     shape
                 });

@@ -140,6 +140,12 @@ impl<'p, 's> Checker<'p, 's> {
     fn type_of_method_declaration(&mut self, file: FileId, m: MemberId) -> TypeId {
         let bound = self.bound(file);
         let func = self.hir(file)[m].func;
+        let symbol = bound.symbol_of_function(self.hir(file), func);
+        // The type of the symbol also has its exports.
+        if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
+            let signature = self.sig_of_declaration(file, func);
+            return self.type_of_signature(signature, false);
+        }
         let parent_scope = bound.scopes[bound.fns[func.idx()].scope.idx()].parent;
         let mapper = self.identity_mapper_for_fns(file, parent_scope, &[(file, func)]);
         self.intern_key(TypeKey::Fns {

@@ -784,8 +784,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             Tristate::Unknown => {
                 // `parsePossibleParenthesizedArrowFunctionExpression`
                 let at = self.pos();
-                // Outside a speculation the parser never goes back, so earlier positions can be dropped.
-                if self.speculations == 0 {
+                // Outside a speculation only `reparseTopLevelAwait` goes back, so earlier positions can be dropped.
+                if self.speculations == 0 && !self.is_reparse_possible {
                     let read = self.not_arrows.partition_point(|&it| it < at);
                     self.not_arrows.drain(..read);
                 }

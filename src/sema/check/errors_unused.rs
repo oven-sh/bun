@@ -85,6 +85,34 @@ enum PropertyRead {
 }
 
 impl Checker<'_, '_> {
+    /// `resolveEntityName` when a query resolves `alias`, an `export { a }`, `export = a` or `export default a`. A
+    /// misplaced one isn't checked, so nothing else references `a`.
+    pub(super) fn note_name_in_export(&mut self, alias: Sym) {
+        let Some((file, decl)) = self.files().declaration_of_alias_symbol(alias) else {
+            return;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let (scope, name) = match decl {
+            Decl::ExportSpec(item) if !hir[hir[item].export].has_module_specifier => {
+                (bound.export_scope[hir[item].export.idx()], hir[item].local)
+            }
+            Decl::ExportExpr(s) => {
+                let (StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e)) = hir[s].kind else {
+                    return;
+                };
+                match (hir[e].kind, bound.expr_scope.get(&e)) {
+                    (ExprKind::Ident(name), Some(&scope)) if !is_parenthesized(hir, e) => {
+                        (scope, name)
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let names = self.tracked_names.entry(file).or_default();
+        names.push((scope, name, SymFlags::all()));
+    }
+
     pub(super) fn check_unused(&mut self, file: FileId) {
         let options = self.module_options(file);
         let (locals, parameters) = (options.no_unused_locals, options.no_unused_parameters);
@@ -143,6 +171,13 @@ impl Checker<'_, '_> {
         let index = self.exprs_by_kind(file);
         self.note_identifiers(file, &index, &mut u);
         u.note_references();
+        // `getExportsOfModule` resolves an `export =`, which can be in a block.
+        let equals = self
+            .files()
+            .export(self.files().file_symbol(file), known::export_equals);
+        if let Some(equals) = equals {
+            self.note_name_in_export(equals);
+        }
         self.note_module_references(file, &mut u);
         self.note_unresolved_type_references(file, &mut u);
         self.note_untyped_signature_parameters(file, &mut u);

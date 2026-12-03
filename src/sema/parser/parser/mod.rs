@@ -178,6 +178,7 @@ pub(crate) struct Checkpoint {
     class_depth: u32,
     has_top_level_await: bool,
     names_await_at_top_level: bool,
+    has_await_identifier: bool,
     declared: declared::Mark,
     jsdoc: jsdoc::Lens,
     comments: comments::CommentCheckpoint,
@@ -1291,6 +1292,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             class_depth: self.class_depth,
             has_top_level_await: self.has_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
+            has_await_identifier: self.has_await_identifier,
             declared: self.declared.mark(),
             jsdoc,
             comments: self.comment_checkpoint(),
@@ -1306,6 +1308,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         self.class_depth = to.class_depth;
         self.has_top_level_await = to.has_top_level_await;
         self.names_await_at_top_level = to.names_await_at_top_level;
+        if !self.options.dialect.oxc {
+            self.has_await_identifier = to.has_await_identifier;
+        }
         self.declared.rollback(to.declared);
         if self.reads_jsdoc() {
             self.rollback_jsdoc(to);

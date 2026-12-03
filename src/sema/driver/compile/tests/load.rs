@@ -1,6 +1,6 @@
 use super::support::{
-    ClaimsNodeFs, DEPENDENCY_MANIFEST, GLOBAL_TYPES, HostScript, PROJECT, ScriptedHost,
-    SlowToQueueAgain, check_whole_files, codes, from_bun_check,
+    CannotRead, ClaimsNodeFs, DEPENDENCY_MANIFEST, GLOBAL_TYPES, HostScript, PROJECT, ScriptedHost,
+    SlowToQueueAgain, check_only, check_whole_files, codes, from_bun_check,
     from_bun_check_without_configuration, load, load_in_place, load_with_host,
     load_with_tsconfig_override, project_disk, with_host, with_program, with_runtime_project,
 };
@@ -186,6 +186,49 @@ fn tsconfig_override_replaces_nearest_configuration() {
                 .all(|it| it.effect == Effect::StopsBuild)
         );
     });
+}
+
+#[test]
+fn unreadable_file_stops_the_build_only_if_code_or_configuration_names_it() {
+    let default = r#"{ "compilerOptions": { "noLib": true, "types": [] } }"#;
+    let included =
+        r#"{ "compilerOptions": { "noLib": true, "types": [] }, "include": ["./*.ts"] }"#;
+    let listed = r#"{ "compilerOptions": { "noLib": true, "types": [] }, "files": ["main.ts", "globals.d.ts", "beside.ts"] }"#;
+    let listed_and_included = r#"{ "compilerOptions": { "noLib": true, "types": [] }, "files": ["./beside.ts"], "include": ["./*.ts"] }"#;
+    let alone = "export const a = 1;\n";
+    for (configuration, main, effect) in [
+        (default, alone, Effect::Warns),
+        (included, alone, Effect::Warns),
+        (listed, alone, Effect::StopsBuild),
+        (listed_and_included, alone, Effect::StopsBuild),
+        (default, "import './beside.ts';\n", Effect::StopsBuild),
+        (
+            default,
+            "import type { B } from './beside.ts';\nexport const b: B[] = [];\n",
+            Effect::StopsBuild,
+        ),
+        (
+            default,
+            "/// <reference path=\"./beside.ts\" />\nexport const a = 1;\n",
+            Effect::StopsBuild,
+        ),
+    ] {
+        let files = [
+            ("tsconfig.json", configuration),
+            ("main.ts", main),
+            ("beside.ts", "export type B = 1;\n"),
+        ];
+        let disk = project_disk(&files, 1);
+        let host = CannotRead::new(&disk, "beside.ts");
+        with_host(&host, PROJECT, "./main.ts", |program| {
+            let checked = check_only(program);
+            let effects: Vec<Effect> = (checked.diagnostics())
+                .filter(|it| it.diagnostic.code == 5083)
+                .map(|it| it.effect)
+                .collect();
+            assert_eq!(effects, [effect], "{configuration} {main}");
+        });
+    }
 }
 
 #[test]

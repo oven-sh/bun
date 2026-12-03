@@ -5,6 +5,7 @@ use super::bindings::{
     AnswerMember, CopiedExports, Holder, ImportBinding, ModuleExport, ModuleRequest,
     SyntheticExportId, list_in_order_of_stars,
 };
+use super::chains_of_imports::{ChainsOfImports, Import};
 use super::commonjs_exports::AliasTarget;
 use super::evaluation_ahead_of_link::EvaluationAheadOfLink;
 use super::failures::ModuleFailureId;
@@ -36,7 +37,7 @@ use bun_sort_by_number::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ModuleRef {
@@ -104,14 +105,62 @@ pub(super) struct StoredSite {
 }
 
 struct LinkedFiles {
-    by_importer: Vec<Vec<(ModuleRef, ImportPhase)>>,
+    by_importer: Vec<Vec<Import>>,
     is_target: Vec<bool>,
     leads_to_target: Vec<bool>,
     is_gone_through: Vec<bool>,
+    do_modules_run_ahead_of_targets: bool,
+    chains: ChainsOfImports,
+}
+
+impl LinkedFiles {
+    /// The targets below the root, depth first in the order of the imports, with the modules of the runtime that stand in front of one
+    /// and the ES modules that run in front of one.
+    fn list_prefix(&self, root: FileId, walk: &mut WalkOfImports) -> Vec<ModuleRef> {
+        let mut prefix = Vec::new();
+        let mut length_at_last_target = 0;
+        let mut modules_of_runtime = FxHashSet::default();
+        walk.begin(root, self.by_importer.len());
+        while let Some(importer) = walk.path.last_mut() {
+            let imports = &self.by_importer[importer.end_of_chain.idx()];
+            let Some(&(imported, phase)) = imports.get(importer.next as usize) else {
+                walk.leave();
+                continue;
+            };
+            importer.next += 1;
+            let ModuleRef::File(file) = imported else {
+                if modules_of_runtime.insert(imported) {
+                    prefix.push(imported);
+                }
+                continue;
+            };
+            let end_of_chain = self.chains.end_of(file);
+            if end_of_chain != file && !walk.take_chain_if_unseen(self.chains.numbers_from(file)) {
+                continue;
+            }
+            let is_unseen = walk.take_if_unseen(end_of_chain);
+            if !self.is_target[file.idx()] {
+                match is_unseen && self.is_gone_through[file.idx()] {
+                    true => walk.enter(file, end_of_chain, phase),
+                    false => walk.pass_without_entering(file, phase),
+                }
+            } else if is_unseen {
+                if self.do_modules_run_ahead_of_targets {
+                    let ahead = walk.evaluation.take_modules_ahead().iter();
+                    prefix.extend(ahead.copied().map(ModuleRef::File));
+                }
+                prefix.push(imported);
+                length_at_last_target = prefix.len();
+            }
+        }
+        prefix.truncate(length_at_last_target);
+        prefix
+    }
 }
 
 struct Importer {
     file: FileId,
+    end_of_chain: FileId,
     next: u32,
     modules_ahead: usize,
     was_below_deferred_import: bool,
@@ -121,6 +170,7 @@ struct Importer {
 struct WalkOfImports {
     root_number: u32,
     last_root_that_came_to: Vec<u32>,
+    entries_into_chains: BTreeSet<u32>,
     path: Vec<Importer>,
     evaluation: EvaluationAheadOfLink,
 }
@@ -129,15 +179,17 @@ impl WalkOfImports {
     fn begin(&mut self, root: FileId, file_count: usize) {
         self.root_number += 1;
         self.last_root_that_came_to.resize(file_count, 0);
+        self.entries_into_chains.clear();
         self.evaluation.begin(file_count);
         self.take_if_unseen(root);
-        self.enter(root, ImportPhase::Evaluation);
+        self.enter(root, root, ImportPhase::Evaluation);
     }
 
-    fn enter(&mut self, file: FileId, phase: ImportPhase) {
+    fn enter(&mut self, file: FileId, end_of_chain: FileId, phase: ImportPhase) {
         let evaluation = &mut self.evaluation;
         self.path.push(Importer {
             file,
+            end_of_chain,
             next: 0,
             modules_ahead: evaluation.count_modules_ahead(),
             was_below_deferred_import: evaluation.is_below_deferred_import,
@@ -149,6 +201,9 @@ impl WalkOfImports {
     fn leave(&mut self) {
         let left = self.path.pop().expect("a file was entered");
         self.evaluation.leave();
+        if left.end_of_chain != left.file {
+            self.evaluation.pass_below_importer(left.end_of_chain);
+        }
         self.evaluation.pass_import(left.file, left.modules_ahead);
         self.evaluation.is_below_deferred_import = left.was_below_deferred_import;
     }
@@ -164,6 +219,12 @@ impl WalkOfImports {
     fn take_if_unseen(&mut self, file: FileId) -> bool {
         let last = &mut self.last_root_that_came_to[file.idx()];
         core::mem::replace(last, self.root_number) != self.root_number
+    }
+
+    fn take_chain_if_unseen(&mut self, numbers: Range<u32>) -> bool {
+        let number = numbers.start;
+        self.entries_into_chains.range(numbers).next().is_none()
+            && self.entries_into_chains.insert(number)
     }
 }
 
@@ -938,6 +999,10 @@ impl ModuleGraph {
                 || is_marked(&self.plan.test_run.may_be_evicted, module))
     }
 
+    pub fn is_test_file(&self, file: FileId) -> bool {
+        is_marked(&self.plan.test_run.is_test_file, ModuleRef::File(file))
+    }
+
     pub fn is_reloadable(&self, file: FileId) -> bool {
         is_marked(&self.plan.test_run.is_reloadable, ModuleRef::File(file))
     }
@@ -1424,53 +1489,6 @@ impl ModuleGraph {
         checks.map_or(&[], |it| &it[..])
     }
 
-    /// The targets below the root, depth first in the order of the imports, with the modules of the runtime that stand in front of one
-    /// and the ES modules that run in front of one.
-    fn collect_prefix(
-        &self,
-        root: FileId,
-        linked: &LinkedFiles,
-        walk: &mut WalkOfImports,
-    ) -> Vec<ModuleRef> {
-        if !linked.leads_to_target[root.idx()] {
-            return Vec::new();
-        }
-        let mut prefix = Vec::new();
-        let mut length_at_last_target = 0;
-        let mut modules_of_runtime = FxHashSet::default();
-        walk.begin(root, linked.by_importer.len());
-        while let Some(importer) = walk.path.last_mut() {
-            let imports = &linked.by_importer[importer.file.idx()];
-            let Some(&(imported, phase)) = imports.get(importer.next as usize) else {
-                walk.leave();
-                continue;
-            };
-            importer.next += 1;
-            let ModuleRef::File(file) = imported else {
-                if modules_of_runtime.insert(imported) {
-                    prefix.push(imported);
-                }
-                continue;
-            };
-            let is_unseen = walk.take_if_unseen(file);
-            if !linked.is_target[file.idx()] {
-                match is_unseen && linked.is_gone_through[file.idx()] {
-                    true => walk.enter(file, phase),
-                    false => walk.pass_without_entering(file, phase),
-                }
-            } else if is_unseen {
-                if self.kind(file) == ModuleKind::CommonJs {
-                    let ahead = walk.evaluation.take_modules_ahead().iter();
-                    prefix.extend(ahead.copied().map(ModuleRef::File));
-                }
-                prefix.push(self.facade(imported).unwrap_or(imported));
-                length_at_last_target = prefix.len();
-            }
-        }
-        prefix.truncate(length_at_last_target);
-        prefix
-    }
-
     fn find_linked_file(&self, request: &ModuleRequest) -> Option<FileId> {
         let ModuleRef::File(target) = request.target else {
             return None;
@@ -1528,11 +1546,14 @@ impl ModuleGraph {
                 });
             }
         }
+        let is_entered = |file: FileId| is_gone_through[file.idx()] && !is_target[file.idx()];
         LinkedFiles {
+            chains: ChainsOfImports::find(&successors, &is_entered),
             by_importer: successors,
             is_target,
             leads_to_target,
             is_gone_through,
+            do_modules_run_ahead_of_targets: kind_of_targets == ModuleKind::CommonJs,
         }
     }
 
@@ -1592,20 +1613,47 @@ impl ModuleGraph {
         in_parallel: InParallel<'_>,
     ) -> Vec<(FileId, Vec<ModuleRef>)> {
         let roots = self.record_files().iter().copied();
-        let mut prefixes: Vec<(FileId, Vec<ModuleRef>)> = roots
+        let roots: Vec<FileId> = roots
             .filter(|&file| self.is_es_module_of_program(file) && self.is_prefix_root(file))
-            .map(|root| (root, Vec::new()))
             .collect();
-        let mut parts: Vec<&mut [(FileId, Vec<ModuleRef>)]> = prefixes.chunks_mut(16).collect();
-        for_each_mut(&mut parts, in_parallel, &|part| {
+        let is_left_to_loader = |root: FileId| self.is_loaded_by_loader(ModuleRef::File(root));
+        self.collect_prefixes_of(&roots, linked_files, &is_left_to_loader, in_parallel)
+    }
+
+    fn collect_prefixes_of(
+        &self,
+        roots: &[FileId],
+        linked: &LinkedFiles,
+        is_without_prefix: &dyn Fn(FileId) -> bool,
+        in_parallel: InParallel<'_>,
+    ) -> Vec<(FileId, Vec<ModuleRef>)> {
+        const MOST_PARTS: usize = 64;
+        let start_of = |&root: &FileId| {
+            let has_prefix = linked.leads_to_target[root.idx()] && !is_without_prefix(root);
+            has_prefix.then(|| linked.chains.end_of(root))
+        };
+        let starts: Vec<Option<FileId>> = roots.iter().map(start_of).collect();
+        let mut walked: Vec<FileId> = starts.iter().flatten().copied().collect();
+        walked.sort_unstable();
+        walked.dedup();
+        let parts: Vec<&[FileId]> = walked
+            .chunks(walked.len().div_ceil(MOST_PARTS).max(16))
+            .collect();
+        let found: Vec<Vec<Vec<ModuleRef>>> = map_each(parts, in_parallel, &|part| {
             let mut walk = WalkOfImports::default();
-            for (root, prefix) in part.iter_mut() {
-                if !self.is_loaded_by_loader(ModuleRef::File(*root)) {
-                    *prefix = self.collect_prefix(*root, linked_files, &mut walk);
-                }
-            }
+            let list = |&start: &FileId| {
+                let prefix = linked.list_prefix(start, &mut walk).into_iter();
+                prefix.map(|it| self.facade(it).unwrap_or(it)).collect()
+            };
+            part.iter().map(list).collect()
         });
-        prefixes
+        let found: Vec<Vec<ModuleRef>> = found.into_iter().flatten().collect();
+        let prefix_from = |start: Option<FileId>| {
+            let place = start.and_then(|start| walked.binary_search(&start).ok());
+            place.map_or_else(Vec::new, |place| found[place].clone())
+        };
+        let prefixes = starts.into_iter().map(prefix_from);
+        roots.iter().copied().zip(prefixes).collect()
     }
 
     fn settle_requests(
@@ -1619,14 +1667,8 @@ impl ModuleGraph {
         let is_es_module = |file: FileId| self.is_es_module_of_program(file);
         let is_prefix_root = |file: FileId| self.is_prefix_root(file);
         let mut prefixes = prefixes.into_iter();
-        let mut data_prefixes: Vec<(FileId, Vec<ModuleRef>)> = self
-            .find_entries_of_cycles(data_files)
-            .into_iter()
-            .map(|entry| (entry, Vec::new()))
-            .collect();
-        for_each_mut(&mut data_prefixes, in_parallel, &|(entry, prefix)| {
-            *prefix = self.collect_prefix(*entry, data_files, &mut WalkOfImports::default());
-        });
+        let entries = self.find_entries_of_cycles(data_files);
+        let data_prefixes = self.collect_prefixes_of(&entries, data_files, &|_| false, in_parallel);
         let mut data_prefixes = data_prefixes.into_iter().peekable();
         for &file in self.record_files() {
             let module = ModuleRef::File(file);

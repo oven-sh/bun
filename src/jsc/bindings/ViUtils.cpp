@@ -300,6 +300,7 @@ void didStartDynamicImport(Zig::GlobalObject* globalObject, JSPromise* import, c
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    didStartLoadOfRoot(globalObject, key, import);
     JSMap* imports = ensureMap(vm, globalObject, globalObject->mockModule.dynamicImports);
     // Sweep only at power-of-two sizes, so a sweep's cost stays proportional to what was added since the last one.
     if (uint32_t size = imports->size(); size >= 16 && hasOneBitSet(size)) {

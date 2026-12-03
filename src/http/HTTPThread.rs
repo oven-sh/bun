@@ -124,7 +124,7 @@ pub struct HttpThread {
     pub(crate) dead_ssl_contexts: Vec<NonNull<NewHttpContext<true>>>,
 
     pub(crate) timer: Instant,
-    pub(crate) lazy_libdeflater: Option<LibdeflateState>,
+    pub(crate) lazy_compressor: Option<CompressorState>,
 
     /// What each `InFlightRequest` owns, for `dealloc_in_flight_for_exit`.
     pub(crate) in_flight: Vec<NonNull<AsyncHttp<'static>>>,
@@ -162,7 +162,7 @@ impl HttpThread {
             has_pending_queued_abort: false,
             dead_ssl_contexts: Vec::new(),
             timer: Instant::now(),
-            lazy_libdeflater: None,
+            lazy_compressor: None,
             in_flight: Vec::new(),
             held_bodies: ArrayHashMap::new(),
         }
@@ -204,11 +204,11 @@ struct CertCheckResumeMessage {
     async_http_id: u32,
 }
 
-pub(crate) const LIBDEFLATE_SHARED_BUFFER_LEN: usize = 512 * 1024;
+pub(crate) const SHARED_BUFFER_LEN: usize = 512 * 1024;
 
-pub struct LibdeflateState {
-    pub(crate) compressor: bun_deflate::Compressor,
-    /// `LIBDEFLATE_SHARED_BUFFER_LEN` bytes of capacity, never reallocated. Not zeroed, so that the pages that nothing is written to stay untouched.
+pub struct CompressorState {
+    pub(crate) compressor: bun_zlib::one_shot::Compressor,
+    /// `SHARED_BUFFER_LEN` bytes of capacity, never reallocated. Not zeroed, so that the pages that nothing is written to stay untouched.
     pub(crate) shared_buffer: Vec<u8>,
 }
 
@@ -277,12 +277,11 @@ impl HttpThread {
         u64::try_from(self.timer.elapsed().as_nanos()).expect("int cast")
     }
 
-    pub(crate) fn deflater(&mut self) -> &mut LibdeflateState {
-        self.lazy_libdeflater
-            .get_or_insert_with(|| LibdeflateState {
-                compressor: Default::default(),
-                shared_buffer: Vec::with_capacity(LIBDEFLATE_SHARED_BUFFER_LEN),
-            })
+    pub(crate) fn deflater(&mut self) -> &mut CompressorState {
+        self.lazy_compressor.get_or_insert_with(|| CompressorState {
+            compressor: Default::default(),
+            shared_buffer: Vec::with_capacity(SHARED_BUFFER_LEN),
+        })
     }
 
     /// One-shot lazy init of the default HTTPS context. See
@@ -1041,14 +1040,7 @@ mod _event_loop_draft {
     impl HttpThread {
         fn process_events(&mut self, loop_: &MiniEventLoop) -> ! {
             let uws_loop = loop_.loop_;
-            #[cfg(unix)]
-            {
-                uws_loop.num_polls.set(uws_loop.num_polls.get().max(2));
-            }
-            #[cfg(windows)]
-            {
-                uws_loop.inc();
-            }
+            uws_loop.num_polls.set(uws_loop.num_polls.get().max(2));
 
             loop {
                 if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {

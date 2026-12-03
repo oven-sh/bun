@@ -226,6 +226,8 @@ At runtime, `contents` can be a string or UTF-8 bytes, and Bun loads it like a f
 
 To skip a module, return `undefined` or a promise that resolves to `undefined`. Bun runs the next matching `onLoad()` callback. If they all skip it, Bun loads the module as if no plugin had matched it.
 
+At runtime, an asynchronous callback shouldn't wait for something that another `import` of the same module graph does when it runs. ES modules run once every callback has settled, and so does a CommonJS module that is imported after an ES module.
+
 For example:
 
 ```ts index.ts icon="/icons/typescript.svg"

@@ -667,6 +667,24 @@ fn a_load_that_leads_to_a_module_that_throws_follows_the_imports_up_to_it() {
 }
 
 #[test]
+fn a_load_that_ends_at_a_throw_evaluates_what_is_ahead_and_checks_no_names() {
+    let above = "import './ahead.js';\nimport { part } from './file.cjs';\nimport './broken.js';\nconsole.log(part);\n";
+    let program = link_test_run(&[
+        ("graph.test.js", "await import('./above.js');\n"),
+        ("above.js", above),
+        ("ahead.js", "console.log(1);\nexport {};\n"),
+        ("file.cjs", "exports.part = 1;\n"),
+        ("broken.js", "export let part = 1;\nlet part = 2;\n"),
+    ]);
+    let requests = &record_named(&program, "above.js").requests;
+    let ahead = module_named(&program, "ahead.js");
+    let phase = requests.iter().find(|it| it.target == ahead);
+    assert_eq!(phase.map(|it| it.phase), Some(ImportPhase::Evaluation));
+    let is_check = |module: &Module| module.flags.contains(ModuleFlags::IS_CHECK_OF_NAMES);
+    assert!(!program.modules.iter().any(is_check));
+}
+
+#[test]
 fn a_mock_in_place_of_a_module_that_throws_lets_the_load_pass() {
     let test = "import { mock } from 'bun:test';\nmock.module('./broken.js', () => ({ part: 1 }));\nawait import('./above.js');\n";
     let mut files = vec![("graph.test.js", test)];

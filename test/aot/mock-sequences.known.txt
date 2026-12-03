@@ -15,7 +15,7 @@
 #   body-awaits            m holds a top-level await
 #   body-throws            the body of m throws behind its exports
 # A `+` behind the fault: the compiler on Bun's main branch prints that line as `bun test` does: it was lost since.
-names-the-original one comment+string+single.cjs.late.throws 2 string names: SILENT | import flag+plain late flag+plain threw No "nobodyExportsThis" export is defined threw No "toJSON" export is defined on the moc top none
+names-the-original one comment+string+single.cjs.late.throws 2 string names: loud | import threw the body throws 1 late flag+plain threw No "nobodyExportsThis" export is defined threw No "toJSON" export is defined on the moc top none
 names-the-original one comment+string+single.cjs.late.throws 2 string values: SILENT | import threw the body throws 1 require string2 late string2,vi.importActual(importOriginal)2,string2 top none
 names-the-original one comment+string+single.cjs.late.throws 3 single held: SILENT | late string2,vi.importActual(importOriginal)2,string2 top none
 names-the-original one comment+string+single.cjs.required.throws 2 string names: SILENT | import flag+plain late flag+plain threw No "nobodyExportsThis" export is defined threw No "toJSON" export is defined on the moc top none

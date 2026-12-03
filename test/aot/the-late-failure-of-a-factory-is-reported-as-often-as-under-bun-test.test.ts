@@ -3,8 +3,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
-// How often the late failure of a factory is reported where requires gave up on it. The stored runs (parallel-test-runs/) hold the two runs to what
-// the tests print, how each test ends and the exit code, and a test that fails by one report fails by two as well: so the reports are counted here.
+// A require that gave up has thrown to its caller, so the late failure of the factory is nobody's to hear, however many have given up.
 const project = (asks: string) => ({
   "package.json": `{ "name": "cell", "private": true, "type": "module" }`,
   "wick.mjs": `export const width = "real";`,
@@ -34,14 +33,13 @@ async function reportsOf(folder: string, ...flags: string[]) {
   return { reports: stderr.split("\n").filter(line => line === "RangeError: wick fails").length, exitCode };
 }
 
-for (const [name, asks, reports] of [
-  ["the second require has made the call, and nobody else asks", ``, 1],
+for (const [name, asks] of [
+  ["the second require has made the call, and nobody else asks", ``],
   [
-    "the second require has made the call, and the load of another file comes to hear it",
+    "the second require has made the call, and the load of another file comes to it",
     `vi.doMock("./oil.mjs", async () => { await never; }); asked("./pair.mjs");`,
-    1,
   ],
-  ["a third require of the same file comes to the call of the second", `asked("./lamp.mjs");`, 2],
+  ["a third require of the same file comes to the call of the second", `asked("./lamp.mjs");`],
 ] as const) {
   test(
     name,
@@ -52,7 +50,7 @@ for (const [name, asks, reports] of [
         reportsOf(String(plainDir)),
         reportsOf(String(compiledDir), "--aot"),
       ]);
-      expect(plain).toEqual({ reports, exitCode: 1 });
+      expect(plain).toEqual({ reports: 0, exitCode: 0 });
       expect(compiled).toEqual(plain);
     },
     60_000,

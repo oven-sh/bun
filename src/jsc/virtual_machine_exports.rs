@@ -7,9 +7,6 @@ use bun_core::String as BunString;
 use bun_sourcemap::SourceProviderMap;
 use bun_sourcemap::parsed_source_map::AnySourceProvider;
 
-// `Bun__ZigGlobalObject__uvLoop` is Windows-only: `#[cfg(windows)]` on the fn
-// definition itself.
-//
 // `#[unsafe(no_mangle)] extern "C"` thunks for everything below are emitted by
 // `src/codegen/generate-host-exports.ts` from the `// HOST_EXPORT(Sym, c)`
 // markers; the bodies here take safe `&VirtualMachine` / `&JSGlobalObject` /
@@ -175,12 +172,6 @@ pub fn handle_handled_promise(global: &JSGlobalObject, promise: &JSPromise) {
         )));
 }
 
-#[cfg(windows)]
-#[unsafe(no_mangle)]
-extern "C" fn Bun__ZigGlobalObject__uvLoop(jsc_vm: &VirtualMachine) -> *mut c_void {
-    jsc_vm.uv_loop().cast()
-}
-
 // HOST_EXPORT(Bun__setTLSRejectUnauthorizedValue, c)
 pub fn set_tls_reject_unauthorized_value(value: i32) {
     VirtualMachine::get()
@@ -222,17 +213,6 @@ pub fn set_verbose_fetch_value(value: i32) {
             2 => HTTPVerboseLevel::Curl as u8,
             _ => HTTPVerboseLevel::None as u8,
         }));
-}
-
-// HOST_EXPORT(Bun__getVerboseFetchValue, c)
-pub fn get_verbose_fetch_value() -> i32 {
-    use bun_http::HTTPVerboseLevel;
-    // SAFETY: VM singleton is process-lifetime.
-    match VirtualMachine::get().get_verbose_fetch() {
-        HTTPVerboseLevel::None => 0,
-        HTTPVerboseLevel::Headers => 1,
-        HTTPVerboseLevel::Curl => 2,
-    }
 }
 
 // `Bun__{add,remove}BakeSourceProviderSourceMap` /

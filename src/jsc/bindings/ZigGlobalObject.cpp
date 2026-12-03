@@ -28,6 +28,7 @@
 #include "JavaScriptCore/GetterSetter.h"
 #include "JavaScriptCore/GlobalObjectMethodTable.h"
 #include "JavaScriptCore/Heap.h"
+#include "JavaScriptCore/HelperThreadPool.h"
 #include "JavaScriptCore/MarkedBlockCage.h"
 #include "JavaScriptCore/DeferGCInlines.h"
 #include "JavaScriptCore/Identifier.h"
@@ -359,6 +360,8 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 }
 #endif
 
+static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
+
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(const char* ptr, size_t length), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
     static std::once_flag jsc_init_flag;
@@ -429,8 +432,6 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             JSC::Options::useWasmMemory64() = false;
             // Node.js defaults Error.stackTraceLimit to 10.
             JSC::Options::defaultErrorStackTraceLimit() = DEFAULT_ERROR_STACK_TRACE_LIMIT;
-            // GC, JIT and Wasm keep their own threads until the shared pool is measured in Bun. WebKit/WebKit@6a719e0b40 removes the choice. BUN_JSC_useSharedHelperThreadPool=1 turns the pool on.
-            JSC::Options::useSharedHelperThreadPool() = false;
             // As in Node, where V8's --js-nonextensible-applies-to-private is off: a frozen object takes a private name. BUN_JSC_useNonExtensibleAppliesToPrivate=1 turns the rule on, but not in a compiled executable.
             JSC::Options::useNonExtensibleAppliesToPrivate() = false;
 #if OS(WINDOWS)
@@ -447,16 +448,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
 #endif
 
             if (oneShotStartup) {
-                // One-shot invocations (`bun -e ...` / `bun --print ...`) run a
-                // trivial amount of JavaScript and then exit; they never reach a
-                // long-running event loop. Creating the JSC worker threads that
-                // VM construction otherwise spawns eagerly — the concurrent JIT
-                // worklist thread and the Heap parallel-marking helpers — is pure
-                // overhead here (clone3 + faulting fresh thread stacks) and none
-                // of those threads do useful work before the process exits. Run
-                // the DFG/FTL on the executing thread and use a single GC marker.
-                // A `BUN_JSC_<option>` environment override below can still flip
-                // either knob back on for debugging.
+                // `bun -e` and `bun --print` exit before a helper thread of JSC would pay for its start.
                 JSC::Options::useConcurrentJIT() = false;
                 JSC::Options::numberOfGCMarkers() = 1;
             }
@@ -1322,6 +1314,8 @@ static JSC::EncodedJSValue loadESModuleSync(Zig::GlobalObject* globalObject, JSC
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto key = JSC::Identifier::fromString(vm, keyString);
+    Bun::willLoadSynchronously(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
 
     auto type = parameters ? parameters->type() : JSC::ScriptFetchParameters::Type::JavaScript;
     const auto registryEntry = [&] { return loader->getRegisteredMayBeNull(key, type); };
@@ -1350,7 +1344,7 @@ static JSC::EncodedJSValue loadESModuleSync(Zig::GlobalObject* globalObject, JSC
     case JSPromise::Status::Rejected: {
         promise->markAsHandled();
         JSValue error = promise->result();
-        Bun::evictModulesThatHaveLoaded(globalObject);
+        Bun::didFailSynchronousLoad(globalObject, keyString);
         RETURN_IF_EXCEPTION(scope, {});
         scope.throwException(globalObject, error);
         return {};
@@ -1631,6 +1625,7 @@ const JSC::GlobalObjectMethodTable& GlobalObject::globalObjectMethodTable()
         &JS2Native::nativeBinding,
         &moduleTypeInRegistry,
         &asyncContextOfImport,
+        &didSettleFetchThatMayBeOutdated,
     };
     return table;
 }
@@ -1673,6 +1668,7 @@ const JSC::GlobalObjectMethodTable& EvalGlobalObject::globalObjectMethodTable()
         &JS2Native::nativeBinding,
         &moduleTypeInRegistry,
         &asyncContextOfImport,
+        &didSettleFetchThatMayBeOutdated,
     };
     return table;
 }
@@ -1715,6 +1711,7 @@ const JSC::GlobalObjectMethodTable& StandaloneGlobalObject::globalObjectMethodTa
         &JS2Native::nativeBinding,
         &moduleTypeInRegistry,
         &asyncContextOfImport,
+        &didSettleFetchThatMayBeOutdated,
         &Bun::compiledModuleHost,
     };
     return table;
@@ -3194,6 +3191,7 @@ void GlobalObject::finishCreation(VM& vm)
         { OBJECT_OFFSETOF(GlobalObject, m_lazyTestModuleObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, Abort, void)
              JSC::JSGlobalObject* globalObject = init.owner;
+             init.vm.importOrderState().tracksLoadsThatAwaitSource = true;
 
              JSValue result = JSValue::decode(Bun__Jest__createTestModuleObject(globalObject));
              JSObject* object = result.isEmpty() ? nullptr : result.getObject();
@@ -4432,8 +4430,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     // Only module mocks need these, and only the end of a test file is sure to clear them.
     if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
         globalObject->onLoadPlugins.keyOfImportCall = resolved;
-        if (globalObject->onLoadPlugins.loadRoots.add(resolved).isNewEntry)
-            globalObject->onLoadPlugins.hasNewLoad = true;
+        Bun::addLoadRoot(globalObject, resolved);
     }
     if (Bun::hasCompiledModules()) [[unlikely]] {
         Bun::willResolveImport(globalObject, resolved, referrer);

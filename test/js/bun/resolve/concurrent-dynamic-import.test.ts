@@ -219,6 +219,52 @@ describe.concurrent("imported CommonJS files run in the order of the imports, wh
       "a,second,a ends,root",
     ],
     [
+      "when an ES module ahead of one requires its importer",
+      {
+        "root.mjs": esm(["first.mjs", "second.mjs"], says("root")),
+        "first.mjs": `order.push("first", require("./second.mjs").x); export {};`,
+        "second.mjs": esm(["third.mjs", "a.cjs"], `order.push("second"); export const x = "x";`),
+        "third.mjs": says("third"),
+        "a.cjs": cjs("a"),
+      },
+      "third,a,second,first,x,root",
+    ],
+    [
+      "when an ES module ahead of one requires a module above its importer",
+      {
+        "root.mjs": esm(["first.mjs", "second.mjs", "b.cjs"], says("root")),
+        "first.mjs": `order.push("first", require("./above.mjs").x); export {};`,
+        "above.mjs": `export { x } from "./third.mjs"; order.push("above");`,
+        "second.mjs": esm(["third.mjs"], says("second")),
+        "third.mjs": `export { x } from "./a.cjs"; order.push("third");`,
+        "a.cjs": cjs("a"),
+        "b.cjs": cjs("b"),
+      },
+      "a,third,above,first,1,second,b,root",
+    ],
+    [
+      "when an ES module ahead of one has caught what its importer threw",
+      {
+        "root.mjs": esm(["first.mjs", "second.mjs", "b.cjs"], says("root")),
+        "first.mjs": `try { require("./second.mjs"); } catch (error) { order.push("caught"); } export {};`,
+        "second.mjs": esm(["a.cjs"], `order.push("second"); throw new Error("threw");`),
+        "a.cjs": cjs("a"),
+        "b.cjs": cjs("b"),
+      },
+      "a,second,caught,threw",
+    ],
+    [
+      "when an ES module ahead of one has caught what a module below its importer threw",
+      {
+        "root.mjs": esm(["first.mjs", "second.mjs"], says("root")),
+        "first.mjs": `try { require("./second.mjs"); } catch (error) { order.push("caught"); } export {};`,
+        "second.mjs": esm(["throws.mjs", "a.cjs"], says("second")),
+        "throws.mjs": `order.push("throws"); throw new Error("threw"); export {};`,
+        "a.cjs": cjs("a"),
+      },
+      "throws,caught,threw",
+    ],
+    [
       "and give the rest of their exports to a module that imported them while they ran",
       {
         "root.mjs": `import * as a from "./a.cjs"; order.push(order.read(), a.x, a.y);`,
@@ -255,6 +301,17 @@ describe.concurrent("imported CommonJS files run in the order of the imports, wh
         "b.cjs": cjs("b"),
       },
       "a,ERR_MODULE_NOT_FOUND",
+    ],
+    [
+      "up to a file that does not parse",
+      {
+        "root.mjs": `import "./first.mjs"; import { x } from "./a.cjs"; import "./bad.mjs"; import "./b.cjs"; order.push(x);`,
+        "first.mjs": says("first"),
+        "bad.mjs": `let a, a;`,
+        "a.cjs": cjs("a", slow),
+        "b.cjs": cjs("b"),
+      },
+      `first,a,"a" has already been declared`,
     ],
     [
       "up to an ES module that throws",
@@ -312,6 +369,17 @@ describe.concurrent("imported CommonJS files run in the order of the imports, wh
         "a.cjs": cjs("a"),
       },
       "begins,a,ends,above,root",
+    ],
+    [
+      "when an ES module ahead of one cannot require its importer, which awaits",
+      {
+        "root.mjs": esm(["first.mjs", "second.mjs"], says("root")),
+        "first.mjs": `try { require("./above.mjs"); } catch (error) { order.push(error.code); } export {};`,
+        "above.mjs": esm(["second.mjs"]),
+        "second.mjs": esm(["a.cjs"], waits),
+        "a.cjs": cjs("a"),
+      },
+      "a,begins,ERR_REQUIRE_ASYNC_MODULE,ends,root",
     ],
     [
       "and the jobs that they queue run behind their importer",

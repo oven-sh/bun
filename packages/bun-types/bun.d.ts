@@ -2603,8 +2603,8 @@ declare module "bun" {
          * On macOS, `"getaddrinfo"` shouldn't be necessary because
          * `"system"` uses the same API underneath (except non-blocking).
          *
-         * On Windows, libuv's non-blocking DNS resolver is used by default, and
-         * when specifying backends "system", "libc", or "getaddrinfo".
+         * On Windows, `GetAddrInfoW` runs in the same thread pool. It is used by
+         * default, and when specifying backends "system", "libc", or "getaddrinfo".
          */
         backend?: "libc" | "c-ares" | "system" | "getaddrinfo";
       },
@@ -4050,10 +4050,9 @@ declare module "bun" {
     /**
      * With `aot`: reports to add to `BuildOutput.logs`, at level `"verbose"`.
      *
-     * - `"text"`: the code that compiled to a slow path, one entry per cause with a fix, worst first
-     * - `"json"`: the same, one JSON object per line
-     * - `"guards"`: every type guard that can fail at run time, why the compiler couldn't remove it,
-     *   and how to fix it
+     * - `"text"`: the lines that slow the compiled program down, worst first, with a fix for each
+     * - `"json"`: the same, one JSON object per line, including the lines that the text leaves out
+     * - `"guards"`: every type guard that can fail at run time, and what its failure costs
      * - `"guards-json"`: the same, one JSON object per line
      * - `"trim"`: which Bun and Node.js APIs the program uses, and why `trim` kept or removed each feature
      * - `"allocations"`: where each object is allocated (stack, heap or removed), and why
@@ -8311,7 +8310,7 @@ declare module "bun" {
        * - POSIX: calls `setsid()` so the child starts a new session and becomes
        *   the process group leader. It can outlive the parent and receive
        *   signals independently of the parent’s terminal/process group.
-       * - Windows: sets `UV_PROCESS_DETACHED`, allowing the child to outlive
+       * - Windows: sets `DETACHED_PROCESS`, allowing the child to outlive
        *   the parent and receive signals independently.
        *
        * Note: stdio may keep the parent process alive. Pass `stdio: ["ignore",

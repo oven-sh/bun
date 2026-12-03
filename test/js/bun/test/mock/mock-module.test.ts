@@ -7862,7 +7862,10 @@ describe.concurrent.each(isolationFlags)("a file that changes what is loaded in 
     );
   });
 
-  test.each(loads)("one mocks a module and one resets the modules under %s", async load => {
+  test.each([
+    [loads[0], "a1,b1,factory,reads mockb1,root a1"],
+    [loads[1], "a1,factory,b1,reads mockb1,root a1"],
+  ])("one mocks a module and one resets the modules under %s", async (load, log) => {
     await expectLog(
       {
         "mocks.cjs": `{ require("bun:test").vi.doMock("./a.mjs", () => (log.push("factory"), { v: "mock" })); }`,
@@ -7876,11 +7879,14 @@ describe.concurrent.each(isolationFlags)("a file that changes what is loaded in 
         `,
       },
       load,
-      "a1,b1,factory,reads mockb1,root a1",
+      log,
     );
   });
 
-  test.each(loads)("one mocks a module and one deletes its importer under %s", async load => {
+  test.each([
+    [loads[0], "b1,factory,reads mockb1"],
+    [loads[1], "factory,b1,reads mockb1"],
+  ])("one mocks a module and one deletes its importer under %s", async (load, log) => {
     await expectLog(
       {
         "mocks.cjs": `{ require("bun:test").vi.doMock("./a.mjs", () => (log.push("factory"), { v: "mock" })); }`,
@@ -7888,7 +7894,7 @@ describe.concurrent.each(isolationFlags)("a file that changes what is loaded in 
         "root.mjs": `import "./mocks.cjs"; import "./deletes.cjs"; import "./reads.mjs";`,
       },
       load,
-      "b1,factory,reads mockb1",
+      log,
     );
   });
 
@@ -7924,6 +7930,1342 @@ describe.concurrent.each(isolationFlags)("a file that changes what is loaded in 
        log.push((await import("${name}")).v);
        await import("./root.mjs")`,
       "ERR_REQUIRE_ASYNC_MODULE,mock,root mock",
+    );
+  });
+});
+
+describe.concurrent.each(isolationFlags)("what runs, and when, in a load that comes to a mock %j", flags => {
+  type Row = [files: Record<string, string>, steps: string, log: string];
+
+  // One test file for each row, beside files of its own.
+  async function expectLogs(rows: Row[]) {
+    const files: Record<string, string> = {};
+    for (const [index, [own, steps, log]] of rows.entries()) {
+      for (const [name, text] of Object.entries(own)) files[`${index}/${name}`] = text;
+      files[`${index}/a.test.mjs`] = `
+        import { expect, jest, mock, test, vi } from "bun:test";
+        test("log", async () => {
+          globalThis.log = [];
+          ${steps};
+          expect(log.join()).toBe(${JSON.stringify(log)});
+        });
+      `;
+    }
+    await expectFixturesToPass(files, rows.length, flags);
+  }
+
+  const files = {
+    "a.mjs": `log.push("a");`,
+    "b.mjs": `log.push("b");`,
+    "s.cjs": `log.push("s"); exports.v = "s";`,
+    "t.cjs": `log.push("t"); exports.v = "t";`,
+    "v.mjs": `log.push("v"); export const v = "real";`,
+    "w.mjs": `log.push("w"); export const v = "real";`,
+  };
+  const rootThatImports = (names: string) =>
+    names.replace(/\S+ ?/g, name => `import "${name.includes(":") ? "" : "./"}${name.trim()}";`) + `log.push("root");`;
+  const imports = `await import("./root.mjs")`;
+  const requires = `require("./root.mjs")`;
+  const spinEventLoop = `for (let turn = 0; turn < 20; turn++) await new Promise(setImmediate)`;
+  const takesLongToRead = Array.from({ length: 2000 }, (_, i) => `function f${i}(a) { return a * ${i}; }`).join("");
+
+  const orders = [
+    ["s.cjs w.mjs", "s,W,root", "s,W,root"],
+    ["w.mjs s.cjs", "s,W,root", "W,s,root"],
+    ["a.mjs w.mjs", "W,a,root", "W,a,root"],
+    ["a.mjs s.cjs w.mjs", "a,s,W,root", "a,s,W,root"],
+    ["a.mjs w.mjs s.cjs", "a,s,W,root", "W,a,s,root"],
+    ["w.mjs a.mjs s.cjs", "W,a,s,root", "W,a,s,root"],
+    ["s.cjs a.mjs t.cjs w.mjs", "s,a,t,W,root", "s,a,t,W,root"],
+    ["v.mjs a.mjs s.cjs w.mjs", "V,a,s,W,root", "V,a,s,W,root"],
+    ["v.mjs s.cjs w.mjs t.cjs", "s,t,V,W,root", "V,s,W,t,root"],
+    ["a.mjs s.cjs w.mjs b.mjs t.cjs", "a,s,W,b,t,root", "a,s,W,b,t,root"],
+    ["root.mjs a.mjs s.cjs w.mjs", "a,s,W,root", "a,s,W,root"],
+    ["node:os s.cjs", "s,OS,root", "OS,s,root"],
+    ["a.mjs s.cjs node:os", "a,s,OS,root", "a,s,OS,root"],
+    ["s.cjs node:os t.cjs", "s,t,OS,root", "s,OS,t,root"],
+  ];
+  test.each([
+    [imports, "", 1],
+    [imports, "async", 1],
+    [requires, "", 2],
+  ])("CommonJS files and factories under %s %s", async (load, kind, column) => {
+    await expectLogs(
+      orders.map(order => [
+        { ...files, "root.mjs": rootThatImports(order[0]) },
+        `vi.doMock("./v.mjs", ${kind} () => (log.push("V"), {}));
+         vi.doMock("./w.mjs", ${kind} () => (log.push("W"), {}));
+         vi.doMock("node:os", ${kind} () => (log.push("OS"), {}));
+         ${load}`,
+        order[column],
+      ]),
+    );
+  });
+
+  test("a factory waits for what a CommonJS file of the load does", async () => {
+    await expectLogs(
+      [
+        ["a.mjs opens.cjs w.mjs", "a,opens,W,root"],
+        ["a.mjs w.mjs opens.cjs", "a,opens,W,root"],
+        ["v.mjs a.mjs opens.cjs w.mjs", "V,a,opens,W,root"],
+        ["a.mjs s.cjs b.mjs opens.cjs w.mjs", "a,s,b,opens,W,root"],
+        ["opens.mjs s.cjs w.mjs", "opens,s,W,root"],
+      ].map(([names, log]) => [
+        {
+          ...files,
+          "opens.cjs": `log.push("opens"); exports.v = gate.resolve();`,
+          "opens.mjs": `log.push("opens"); gate.resolve();`,
+          "root.mjs": rootThatImports(names),
+        },
+        `globalThis.gate = Promise.withResolvers();
+         vi.doMock("./v.mjs", () => (log.push("V"), {}));
+         vi.doMock("./w.mjs", async () => (log.push("W"), await gate.promise, {}));
+         ${imports}`,
+        log,
+      ]),
+    );
+  });
+
+  test.each(["", "original"])(
+    "but not behind an ES module that follows the mock, and async (%s) => {} is reported",
+    async parameter => {
+      using dir = tempDir("mock-module", {
+        ...files,
+        "opens.cjs": `log.push("opens"); exports.v = gate.resolve();`,
+        "root.mjs": rootThatImports("w.mjs a.mjs opens.cjs"),
+        "a.test.mjs": `
+          import { vi } from "bun:test";
+          globalThis.log = { push: console.log };
+          globalThis.gate = Promise.withResolvers();
+          vi.doMock("./w.mjs", async (${parameter}) => (log.push("W"), await gate.promise, {}));
+          ${imports};
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", ...flags],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout.split("\n").slice(1).join()).toBe(parameter ? "w,W," : "W,");
+      expect(stderr).toMatch(/a\.test\.mjs" never finished loading\n(note: .*\n)*note: .*w\.mjs"\n/);
+      expect(exitCode).toBe(1);
+    },
+  );
+
+  test("the files that run ahead of a factory see the store that the rest of the load sees", async () => {
+    // The modules of a module graph run in the async context of the graph.
+    const store = flags.includes("--isolate=modules") ? `seen.at(-1)[1]` : `"A"`;
+    await expectLogs(
+      [
+        ["s.cjs w.mjs", "s,root"],
+        ["a.mjs s.cjs w.mjs", "a,s,root"],
+        ["v.mjs a.mjs s.cjs w.mjs", "a,s,root"],
+      ].map(([names, log]) => [
+        { ...files, "root.mjs": rootThatImports(names) },
+        `const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+         const seen = [];
+         log.push = name => seen.push([name, storage.getStore()]);
+         vi.doMock("./v.mjs", async () => ({}));
+         vi.doMock("./w.mjs", () => ({}));
+         await storage.run("A", () => import("./root.mjs"));
+         globalThis.log = seen.filter(([, store]) => store === ${store}).map(([name]) => name)`,
+        log,
+      ]),
+    );
+  });
+
+  test.each([imports, requires])("a CommonJS file behind an ES module changes the mocks under %s", async load => {
+    await expectLogs(
+      [
+        [`vi.doUnmock("./v.mjs")`, "a,acts,W,v,root real"],
+        [`vi.doMock("./v.mjs", () => (log.push("later V"), { v: "later" }))`, "a,acts,later V,W,root later"],
+        [`vi.resetModules()`, "a,acts,V,W,root mock"],
+      ].map(([act, log]) => [
+        {
+          ...files,
+          "acts.cjs": `log.push("acts"); { const { vi } = require("bun:test"); ${act}; }`,
+          "root.mjs": `
+            import "./a.mjs";
+            import "./acts.cjs";
+            import { v } from "./v.mjs";
+            import "./w.mjs";
+            log.push("root " + v);
+          `,
+        },
+        `vi.doMock("./v.mjs", () => (log.push("V"), { v: "mock" }));
+         vi.doMock("./w.mjs", () => (log.push("W"), {}));
+         ${load}`,
+        log,
+      ]),
+    );
+  });
+
+  test.each([
+    `(await import("./helper.cjs")).default`,
+    `(await import("./through.mjs")).default`,
+    `(await new Promise(setImmediate), await import("./helper.cjs")).default`,
+  ])("a CommonJS file that the load imports runs once, though the factory asks for %s", async helper => {
+    await expectLogs(
+      [
+        [`import { v } from "./reads.mjs"; import helper from "./helper.cjs";`, "helper,reads,true"],
+        [`import { v } from "./reads.mjs"; import helper from "./beside.mjs";`, "helper,reads,true"],
+        [`import { v } from "./w.mjs"; import "./a.mjs"; import helper from "./helper.cjs";`, "helper,a,true"],
+      ].map(([root, log]) => [
+        {
+          ...files,
+          "helper.cjs": `log.push("helper"); exports.v = {};`,
+          "through.mjs": `export { default } from "./helper.cjs";`,
+          "beside.mjs": `export { default } from "./helper.cjs";`,
+          "reads.mjs": `export { v } from "./w.mjs"; log.push("reads");`,
+          "root.mjs": `${root} log.push(v === helper);`,
+        },
+        `vi.doMock("./w.mjs", async () => ({ v: ${helper} })); ${imports}`,
+        log,
+      ]),
+    );
+  });
+
+  test.each([
+    [`require("./w.mjs").v`, "w,reads"],
+    [`(await import("./w.mjs")).v`, "w,reads"],
+    [`require("./e.mjs").v`, "w,e,reads,e"],
+    [`(await import("./e.mjs")).v`, "w,e,reads,e"],
+  ])("so does a file with a function that the factory calls for %s", async (value, ran) => {
+    await expectLogs(
+      ["cjs", "mjs"].flatMap(kind =>
+        [`(await import("./helper.${kind}")).default`, `require("./helper.${kind}").default`].flatMap(helper =>
+          [
+            `import { v } from "./reads.mjs"; import helper from "./helper.${kind}";`,
+            `import helper from "./helper.${kind}"; import { v } from "./reads.mjs";`,
+          ].map((root): Row => [
+            {
+              ...files,
+              "helper.cjs": `log.push("helper"); exports.default = exports; exports.get = async () => ${value};`,
+              "helper.mjs": `log.push("helper"); export default { get: async () => ${value} };`,
+              "e.mjs": `export { v } from "./w.mjs"; log.push("e");`,
+              "reads.mjs": `export { v } from "./w.mjs"; log.push("reads");`,
+              "root.mjs": `${root} log.push(await helper.get(), v, helper === ofFactory);`,
+            },
+            `vi.doMock("./w.mjs", async () => {
+                 globalThis.ofFactory = ${helper};
+                 return { v: "mock of " + (await ofFactory.get()) };
+               });
+               ${imports}`,
+            `helper,${ran},mock of real,mock of real,true`,
+          ]),
+        ),
+      ),
+    );
+  });
+
+  test.each([
+    [`require("./w.mjs").v`, "w"],
+    [`require("./e.mjs").v`, "w,e"],
+    [`require("./y.cjs").v`, "w,y"],
+  ])("a file that may have kept what the factory had it get with %s runs again for later loads", async (value, ran) => {
+    const again = ran.slice("w,".length);
+    await expectLogs(
+      ["cjs", "mjs"].flatMap(kind =>
+        ["", "async"].flatMap(factory =>
+          [
+            [``, `reads,a,s,root`],
+            [
+              `import helper from "./helper.${kind}"; import { required } from "./behind.cjs"; log.push(helper === ofFactory, required === ofFactory);`,
+              `reads,a,s,true,true,root`,
+            ],
+          ].map(([shares, load]): Row => [
+            {
+              ...files,
+              "helper.cjs": `log.push("helper"); let kept; exports.default = exports; exports.get = () => (kept ??= ${value});`,
+              "helper.mjs": `log.push("helper"); let kept; export default { get: () => (kept ??= ${value}) };`,
+              "behind.cjs": `exports.required = require("./helper.${kind}").default;`,
+              "e.mjs": `export { v } from "./w.mjs"; log.push("e");`,
+              "y.cjs": `exports.v = require("./w.mjs").v; log.push("y");`,
+              "reads.mjs": `import "./w.mjs"; log.push("reads");`,
+              "root.mjs": `import "./reads.mjs"; import "./a.mjs"; import "./s.cjs"; ${shares} log.push("root");`,
+            },
+            `vi.doMock("./w.mjs", ${factory} () => {
+               globalThis.ofFactory = require("./helper.${kind}").default;
+               return { v: "mock of " + ofFactory.get() };
+             });
+             ${imports};
+             log.push((await import("./helper.${kind}")).default.get())`,
+            ["helper", ran, load, "helper", again, "mock of real"].filter(Boolean).join(),
+          ]),
+        ),
+      ),
+    );
+  });
+
+  test.each([
+    [`import("./w.mjs")`, ""],
+    [`import("./e.mjs")`, "e,"],
+    [`require("./imports.cjs").promise`, ""],
+    [`require("./imports.mjs").promise`, ""],
+    [`require("./earlier.cjs").get()`, ""],
+  ])("%s in a CommonJS file gets the mock, though the factory has run the file for the load", async (promise, ran) => {
+    await expectLogs(
+      [
+        [`async () => (await import("./helper.cjs")).default`, imports],
+        [`async () => (await import("./through.mjs")).default`, imports],
+        [`async () => { const helper = require("./helper.cjs"); ${spinEventLoop}; return helper; }`, imports],
+        [`() => require("./helper.cjs")`, imports],
+        [`() => require("./helper.cjs")`, requires],
+        [`() => require("./through.mjs").default`, requires],
+      ].flatMap(([helper, load]) =>
+        [
+          [`import "./reads.mjs";`, "reads"],
+          [`import "./w.mjs"; import "./a.mjs";`, "a"],
+        ].map(([ahead, log]): Row => [
+          {
+            ...files,
+            "helper.cjs": `log.push("helper"); exports.promise = ${promise};`,
+            "through.mjs": `export { default } from "./helper.cjs";`,
+            "e.mjs": `export { v } from "./w.mjs"; log.push("e");`,
+            "imports.cjs": `exports.promise = import("./w.mjs");`,
+            "imports.mjs": `export const promise = import("./w.mjs");`,
+            "earlier.cjs": `exports.get = () => import("./w.mjs");`,
+            "reads.mjs": `import "./w.mjs"; globalThis.order.push("reads");`,
+            "a.mjs": `globalThis.order.push("a");`,
+            "s.cjs": `globalThis.order.push("s");`,
+            "root.mjs": `${ahead} import "./s.cjs"; export { default } from "./helper.cjs";`,
+          },
+          `globalThis.order = [];
+           require("./earlier.cjs");
+           vi.doMock("./w.mjs", () => {
+             const helper = (${helper})();
+             const exports = helper => ((globalThis.ofFactory = helper), { v: "mock" });
+             return helper instanceof Promise ? helper.then(exports) : exports(helper);
+           });
+           const { default: helper } = ${load};
+           log.push((await helper.promise).v, helper === ofFactory, (await import("./helper.cjs")).default === helper, ...order)`,
+          `helper,${ran}mock,true,true,${log},s`,
+        ]),
+      ),
+    );
+  });
+
+  test("so does an import() that the file makes later, if the factory has imported the file", async () => {
+    await expectLogs(
+      [`Promise.resolve()`, `new Promise(setImmediate)`].map(first => [
+        {
+          ...files,
+          "helper.cjs": `log.push("helper"); exports.promise = ${first}.then(() => import("./w.mjs"));`,
+          "root.mjs": `import "./w.mjs"; import "./a.mjs"; import "./s.cjs"; export { default } from "./helper.cjs";`,
+        },
+        `vi.doMock("./w.mjs", async () => {
+           await import("./helper.cjs");
+           ${spinEventLoop};
+           return { v: "mock" };
+         });
+         log.push((await (${imports}).default.promise).v)`,
+        "helper,a,s,mock",
+      ]),
+    );
+  });
+
+  test("a factory that outlives the require() that called it may wait for such an import()", async () => {
+    await expectLogs(
+      [`(await import("./helper.cjs")).default`, `require("./helper.cjs")`].map(helper => [
+        {
+          ...files,
+          "helper.cjs": `exports.promise = import("./w.mjs");`,
+          "reads.mjs": `export { v } from "./w.mjs";`,
+          "root.mjs": `export { v } from "./reads.mjs"; import "./a.mjs"; import "./s.cjs"; import "./helper.cjs";`,
+        },
+        `const settled = Promise.withResolvers();
+         vi.doMock("./w.mjs", async () => {
+           const { v } = await ${helper}.promise;
+           setImmediate(settled.resolve);
+           return { v: "mock of " + v };
+         });
+         expect(() => ${requires}).toThrow();
+         await settled.promise;
+         log.push((${imports}).v)`,
+        "w,a,s,mock of real",
+      ]),
+    );
+  });
+
+  test.each([
+    ["w.mjs", `import "./requires.cjs"; log.push("w"); export const v = "real";`, "w,requires"],
+    ["w.cjs", `exports.v = "real"; require("./requires.cjs"); log.push("w");`, "requires,w"],
+  ])("the original %s runs once, though a file below it requires an importer of the mock", async (name, text, ran) => {
+    await expectLogs(
+      [
+        [`async original => ({ ...(await original()), v: "mock" })`, ""],
+        [`original => original().then(exports => ({ ...exports, v: "mock" }))`, ""],
+        [
+          `() => { jest.requireActual("./${name}"); if (!calls++) throw new Error("once"); return { v: "mock" }; }`,
+          "W,",
+        ],
+      ].flatMap(([factory, again]) =>
+        [`"./${name}"`, `"./reads.mjs"`].map((imported): Row => [
+          {
+            [name]: text,
+            "requires.cjs": `try { require("./e.mjs"); } catch { log.push("requires"); }`,
+            "e.mjs": `import "./${name}"; log.push("e");`,
+            "reads.mjs": `export { v } from "./${name}";`,
+            "root.mjs": `import { v } from ${imported}; log.push(v);`,
+          },
+          `let calls = 0;
+           const factory = ${factory};
+           vi.doMock("./${name}", original => (log.push("W"), factory(original)));
+           ${imports}`,
+          `W,${ran},${again}mock`,
+        ]),
+      ),
+    );
+  });
+
+  test.each([
+    ["w.mjs", `import "./helper.cjs"; export const v = "real";`],
+    ["w.cjs", `require("./helper.cjs"); exports.v = "real";`],
+  ])("the importers of the mock stay, though a file below the original %s runs again", async (name, text) => {
+    await expectLogs(
+      [`require("./${name}").v`, `require("./y.cjs").v`].flatMap(value =>
+        [
+          [`"./${name}"`, ""],
+          [`"./reads.mjs"`, "reads,"],
+        ].map(([imported, ran]): Row => [
+          {
+            [name]: text,
+            "helper.cjs": `exports.v = ${value};`,
+            "y.cjs": `exports.v = require("./${name}").v;`,
+            "reads.mjs": `export { v } from "./${name}"; log.push("reads");`,
+            "root.mjs": `import { v } from ${imported}; export { default } from "./helper.cjs"; log.push(v);`,
+          },
+          `const original = ["./w", "${name.slice("w.".length)}"].join(".");
+           vi.doMock("./${name}", () => (jest.requireActual(original), { v: "mock" }));
+           const { default: helper } = ${requires};
+           log.push(helper.v, (${imports}).default === helper)`,
+          `${ran}mock,mock,true`,
+        ]),
+      ),
+    );
+  });
+
+  test.each([
+    ["w.mjs", `import "./requires.cjs"; export const v = "real";`],
+    ["w.cjs", `exports.v = "real"; require("./requires.cjs");`],
+  ])(
+    "the load gets the mock, though such a file below the original %s does not catch the refusal",
+    async (name, text) => {
+      await expectLogs(
+        [
+          `async original => ({ ...(await original()), v: "mock" })`,
+          `original => ({ v: "mock" })`,
+          `() => ({ ...jest.requireActual("./${name}"), v: "mock" })`,
+        ].flatMap(factory =>
+          [name, "reads.mjs"].map((imported): Row => [
+            {
+              [name]: text,
+              "requires.cjs": `exports.e = require("./e.mjs");`,
+              "e.mjs": `export { v } from "./${name}";`,
+              "reads.mjs": `export { v } from "./${name}";`,
+            },
+            `vi.doMock("./${name}", ${factory});
+           log.push((await import("./${imported}")).v, (await import("./${imported}")).v)`,
+            "mock,mock",
+          ]),
+        ),
+      );
+    },
+  );
+
+  test("what precedes a CommonJS file runs, though the file has thrown for another call", async () => {
+    const throws = `await import("./throws.cjs").catch(() => log.push("caught"))`;
+    const fails = `import("./root.mjs").catch(error => log.push(error.message))`;
+    await expectLogs(
+      [
+        `vi.doMock("./w.mjs", async () => (${throws}, {}));
+         await ${fails}`,
+        `const called = Promise.withResolvers(), gate = Promise.withResolvers();
+         vi.doMock("./w.mjs", () => (called.resolve(), gate.promise));
+         const root = ${fails};
+         await called.promise;
+         ${throws};
+         gate.resolve({});
+         await root`,
+      ].map(steps => [
+        {
+          ...files,
+          "throws.cjs": `log.push("throws"); exports.v = 1; throw new Error("thrown");`,
+          "reads.mjs": `import "./w.mjs"; log.push("reads");`,
+          "root.mjs": rootThatImports("reads.mjs throws.cjs"),
+        },
+        `${steps}; await ${fails}`,
+        "throws,caught,reads,thrown,thrown",
+      ]),
+    );
+  });
+
+  test("a factory whose mock has been taken away asks for a mock of the same load", async () => {
+    await expectLogs(
+      [`vi.doUnmock("./v.mjs")`, `vi.doMock("./v.mjs", () => ({ v: "later" }))`, `vi.resetModules()`].flatMap(act =>
+        [
+          ["./w.mjs", ""],
+          ["./x.mjs", "x,"],
+        ].map(([name, ran]): Row => [
+          {
+            ...files,
+            "x.mjs": `import "./w.mjs"; log.push("x");`,
+            "reads.mjs": `import { v } from "./v.mjs"; log.push("reads " + v);`,
+            "root.mjs": rootThatImports("reads.mjs s.cjs w.mjs"),
+          },
+          `const called = Promise.withResolvers(), gate = Promise.withResolvers();
+             vi.doMock("./v.mjs", async original => {
+               log.push("V");
+               called.resolve();
+               await gate.promise;
+               await import("${name}");
+               return { v: "mock" };
+             });
+             vi.doMock("./w.mjs", () => (log.push("W"), {}));
+             const root = import("./root.mjs");
+             await called.promise;
+             ${act};
+             await import("./a.mjs");
+             ${spinEventLoop};
+             gate.resolve();
+             await root`,
+          `v,V,a,W,${ran}reads mock,s,root`,
+        ]),
+      ),
+    );
+  });
+
+  test("a require() that cannot wait comes to the CommonJS files and the failures behind the mock", async () => {
+    const attempt = `try { ${requires}; } catch (error) { log.push(error.code ?? error.message); }`;
+    const neverSettles = `vi.doMock("./w.mjs", () => (log.push("W"), new Promise(() => {})))`;
+    // What the test file itself asks for meanwhile counts as asked for by the factory.
+    const besideImport = `const requires = require("./requires.cjs"), called = Promise.withResolvers();
+      vi.doMock("./w.mjs", () => (log.push("W"), called.resolve(), new Promise(() => {})));
+      import("./w.mjs");
+      await called.promise;
+      try { requires(); } catch (error) { log.push(error.code ?? error.message); }`;
+    await expectLogs(
+      [
+        ["s.cjs w.mjs t.cjs", besideImport, "W,s,t,ERR_REQUIRE_ASYNC_MODULE"],
+        ["s.cjs w.mjs throws.cjs t.cjs", besideImport, "W,s,throws,thrown"],
+        [
+          "w.mjs missing.mjs",
+          `${neverSettles}; ${attempt}; ${spinEventLoop}; ${attempt}`,
+          "W,ERR_MODULE_NOT_FOUND,ERR_MODULE_NOT_FOUND",
+        ],
+        ["throws.cjs w.mjs", `${neverSettles}; ${attempt}; ${spinEventLoop}; ${attempt}`, "throws,W,thrown,thrown"],
+        ["s.cjs mocks.cjs w.mjs t.cjs", `${neverSettles}; ${attempt}`, "s,mocks,W,t,ERR_REQUIRE_ASYNC_MODULE"],
+      ].map(([names, steps, log]) => [
+        {
+          ...files,
+          "throws.cjs": `log.push("throws"); exports.v = 1; throw new Error("thrown");`,
+          "mocks.cjs": `log.push("mocks"); exports.v = require("bun:test").vi.doMock("./s.cjs", () => ({}));`,
+          "requires.cjs": `module.exports = () => ${requires};`,
+          "root.mjs": rootThatImports(names),
+        },
+        steps,
+        log,
+      ]),
+    );
+  });
+
+  test("a require() that cannot wait leaves the factory to the load that has called it", async () => {
+    await expectLogs(
+      ["./w.mjs", "./star.mjs"].flatMap(name =>
+        [
+          [`return { v: "mock" }`, "mock,mock,true"],
+          [`if (!calls++) throw new Error("rejected"); return { v: "mock" }`, "rejected,W,mock,true"],
+        ].map(([ends, log]): Row => [
+          {
+            ...files,
+            "reads.mjs": `export * as w from "./w.mjs";`,
+            "star.mjs": `export * from "./w.mjs";`,
+            "requires.cjs": `module.exports = () => require("${name}");`,
+          },
+          `const requires = require("./requires.cjs");
+             const called = Promise.withResolvers(), gate = Promise.withResolvers();
+             let calls = 0;
+             vi.doMock("./w.mjs", async original => {
+               log.push("W");
+               called.resolve();
+               await gate.promise;
+               ${ends};
+             });
+             const underWay = import("./reads.mjs");
+             await called.promise;
+             try { requires(); } catch (error) { log.push(error.code); }
+             gate.resolve();
+             log.push(await underWay.then(({ w }) => w.v, error => error.message));
+             const { w } = await import("./reads.mjs");
+             log.push((await import("./star.mjs")).v, w === (await import("./w.mjs")))`,
+          "w,W,ERR_REQUIRE_ASYNC_MODULE," + log,
+        ]),
+      ),
+    );
+  });
+
+  test("a CommonJS file of the load requires an importer of a mock that takes the original", async () => {
+    await expectLogs(
+      [
+        ["z.cjs b.mjs", "W,w,e,z mock,b,root"],
+        ["z.cjs w.mjs", "W,w,e,z mock,root"],
+        ["b.mjs z.cjs", "w,W,b,e,z mock,root"],
+        ["w.mjs z.cjs", "w,W,e,z mock,root"],
+        ["c.mjs z.cjs", "w,W,b,c,e,z mock,root"],
+        ["a.mjs z.cjs b.mjs", "a,W,w,e,z mock,b,root"],
+      ].map(([names, log]) => [
+        {
+          ...files,
+          "b.mjs": `export { v } from "./w.mjs"; log.push("b");`,
+          "c.mjs": `export { v } from "./b.mjs"; log.push("c");`,
+          "e.mjs": `export { v } from "./w.mjs"; log.push("e");`,
+          "z.cjs": `log.push("z " + require("./e.mjs").v);`,
+          "root.mjs": rootThatImports(names),
+        },
+        `jest.doMock("./w.mjs", () => (log.push("W"), { ...jest.requireActual("./w.mjs"), v: "mock" })); ${imports}`,
+        log,
+      ]),
+    );
+  });
+
+  describe.each([
+    ["an ES module", "./w.mjs", `log.push("w"); export const v = "real";`, "w"],
+    ["a CommonJS file", "./w.cjs", `log.push("w"); exports.v = "real";`, "w"],
+    [
+      "an ES module with imports",
+      "./w.mjs",
+      `import "./a.mjs"; import "./t.cjs"; log.push("w"); export const v = "real";`,
+      "a,t,w",
+    ],
+  ])("require() of a mock that takes the original, %s", (_, name, text, w) => {
+    const required = `try { log.push("got " + require("${name}").v); } catch (error) { log.push(error.code ?? error.message); }`;
+    const around = {
+      ...files,
+      [name.slice(2)]: text,
+      "z.cjs": `exports.v = 1; ${required}`,
+      "z.mjs": `${required} export {};`,
+      "above.mjs": `import "./z.cjs"; log.push("above");`,
+      "reads.mjs": `export { v } from "${name}"; log.push("reads");`,
+      "throws.cjs": `log.push("throws"); exports.v = 1; throw new Error("thrown");`,
+      "throws.mjs": `log.push("throws"); throw new Error("thrown"); export {};`,
+    };
+    const root = (names: string) => ({ ...around, "root.mjs": rootThatImports(names.replace("W", name.slice(2))) });
+    const atOnce = `vi.doMock("${name}", original => (log.push("W"), { v: "mock" }))`;
+    const awaits = `vi.doMock("${name}", async original => (log.push("W"), { ...(await original()), v: "mock" }))`;
+    const later = `log.push((await import("./reads.mjs")).v); ${required}`;
+    const places = [
+      ["z.cjs W", "", "", "root,reads"],
+      ["z.cjs reads.mjs", "", "", "reads,root"],
+      ["b.mjs z.cjs W", "b,", "", "root,reads"],
+      ["above.mjs W", "", "above,", "root,reads"],
+      ["z.mjs W", "", "", "root,reads"],
+    ];
+
+    test("by a file of a load leaves the original to run in that load", async () => {
+      await expectLogs(
+        places.map(([names, ahead, between, behind]) => [
+          root(names),
+          `${atOnce}; ${imports}; ${later}`,
+          `${ahead}W,got mock,${between}${w},${behind},mock,got mock`,
+        ]),
+      );
+    });
+
+    test("gives the original to a file of a load, if the factory awaits", async () => {
+      await expectLogs(
+        places.map(([names, ahead, between, behind]) => [
+          root(names),
+          `${awaits}; ${imports}; ${later}`,
+          `${ahead}${w},got real,${between}W,${behind},mock,got mock`,
+        ]),
+      );
+    });
+
+    test("gives the original behind a load that failed, if the factory awaits", async () => {
+      await expectLogs(
+        ["throws.cjs W", "throws.mjs W"].map(names => [
+          root(names),
+          `${awaits}; ${imports}.catch(error => log.push(error.message)); ${required}; ${later}`,
+          `throws,thrown,${w},got real,W,reads,mock,got mock`,
+        ]),
+      );
+    });
+
+    test("while the load waits for another factory", async () => {
+      // A CommonJS file that nothing holds up runs ahead of the factories.
+      const [ahead, behind] = name.endsWith(".cjs") ? [w + ",", ""] : ["", w + ","];
+      await expectLogs(
+        [
+          [atOnce, `${ahead}V,W,got mock,opened,${behind}root`],
+          [awaits, `${ahead}V,${behind}got real,opened,W,root`],
+        ].map(([lay, log]) => [
+          root("v.mjs W"),
+          `const called = Promise.withResolvers(), gate = Promise.withResolvers();
+           ${lay};
+           vi.doMock("./v.mjs", async () => {
+             log.push("V");
+             called.resolve();
+             await gate.promise;
+             log.push("opened");
+             return {};
+           });
+           const underWay = import("./root.mjs");
+           await called.promise;
+           ${required};
+           gate.resolve();
+           await underWay;
+           ${later}`,
+          log + ",reads,mock,got mock",
+        ]),
+      );
+    });
+  });
+
+  test("the load gets what becomes of the original of a mock that one of its files has required", async () => {
+    await expectLogs(
+      [
+        ["w.mjs", `log.push("w"); throw new Error("thrown"); export const v = 1;`, "w,thrown"],
+        ["w.cjs", `log.push("w"); exports.v = 1; throw new Error("thrown");`, "w,thrown"],
+        ["w.mjs", `log.push("w"); await 0; log.push("w ends"); export const v = 1;`, "w,w ends,root"],
+      ].map(([name, text, log]) => [
+        {
+          [name]: text,
+          "z.cjs": `exports.v = log.push("got " + require("./${name}").v);`,
+          "root.mjs": rootThatImports("z.cjs " + name),
+        },
+        `vi.doMock("./${name}", original => (log.push("W"), { v: "mock" }));
+         ${imports}.catch(error => log.push(error.message))`,
+        "W,got mock," + log,
+      ]),
+    );
+  });
+
+  test.each([
+    ["w.mjs", `log.push("w"); export default { v: "real" };`],
+    ["w.cjs", `log.push("w"); exports.v = "real";`],
+    ["w.json", `{ "v": "real" }`],
+    ["w.toml", `v = "real"`],
+  ])("a CommonJS file mocks the %s that the load imports behind it, beside another mock", async (name, text) => {
+    await expectLogs(
+      [
+        ["lays.cjs v.mjs W", "lays,V,W,root", "lays,V,W,root"],
+        ["v.mjs lays.cjs W", "lays,V,W,root", "V,lays,W,root"],
+        ["lays.cjs W v.mjs", "lays,W,V,root", "lays,V,W,root"],
+        ["lays.cjs v.mjs reads.mjs", "lays,V,W,reads mock,root", "lays,V,W,reads mock,root"],
+      ].flatMap(([names, imported, required]) =>
+        [
+          [imports, "", imported],
+          [imports, "async", imported],
+          [requires, "", required],
+        ].map(([load, kind, log]): Row => [
+          {
+            ...files,
+            [name]: text,
+            "lays.cjs": `
+              require("bun:test").vi.doMock("./${name}", () => (log.push("W"), { default: { v: "mock" } }));
+              exports.v = log.push("lays");
+            `,
+            "reads.mjs": `import w from "./${name}"; log.push("reads " + w.v);`,
+            "root.mjs": rootThatImports(names.replace("W", name)) + `export { default } from "./${name}";`,
+          },
+          `vi.doMock("./v.mjs", ${kind} () => (log.push("V"), {})); log.push((${load}).default.v)`,
+          log + ",mock",
+        ]),
+      ),
+    );
+  });
+
+  test.each([
+    `vi.doMock("./w.mjs", () => ({})); await import("./w.mjs")`,
+    `vi.doMock("./w.mjs", () => ({})); await import("./w.mjs"); vi.resetModules()`,
+    `vi.doMock("./w.mjs", () => ({})); await import("./reads-w.mjs"); vi.resetModules()`,
+    `vi.doMock("./w.mjs", () => Promise.reject(new Error("rejected"))); await import("./w.mjs").catch(() => {})`,
+  ])("the order of a load is the same behind %s", async before => {
+    await expectLogs(
+      [
+        ["s.cjs w.mjs", "s,W,root"],
+        ["s.cjs reads-w.mjs", "s,W,reads w,root"],
+        ["a.mjs s.cjs reads-w.mjs", "a,s,W,reads w,root"],
+        ["reads-v.mjs w.mjs", "V,W,reads v,root"],
+        ["reads-v.mjs reads-w.mjs", "V,W,reads v,reads w,root"],
+        ["reads-v.mjs s.cjs w.mjs", "V,reads v,s,W,root"],
+      ].map(([names, log]) => [
+        {
+          ...files,
+          "reads-v.mjs": `import "./v.mjs"; log.push("reads v");`,
+          "reads-w.mjs": `import "./w.mjs"; log.push("reads w");`,
+          "root.mjs": rootThatImports(names),
+        },
+        `${before};
+         log.length = 0;
+         vi.doMock("./w.mjs", () => (log.push("W"), {}));
+         vi.doMock("./v.mjs", () => (log.push("V"), {}));
+         ${imports}`,
+        log,
+      ]),
+    );
+  });
+
+  test.each(["reads.mjs", "s.cjs", "above.mjs", "bad.mjs"])(
+    "a load that cannot be parsed says so though a factory fails, if %s takes long to read",
+    async slow => {
+      const around = {
+        ...files,
+        "reads.mjs": `import "./w.mjs"; log.push("reads");`,
+        "above.mjs": `import "./bad.mjs"; log.push("above");`,
+        "bad.mjs": `let a, a;`,
+      };
+      around[slow] += takesLongToRead;
+      const attempt = `${imports}.catch(error => log.push(/declare/.test(error.message) ? "syntax" : error.message))`;
+      await expectLogs(
+        ["", "async"].flatMap(kind =>
+          [
+            ["reads.mjs s.cjs above.mjs", "s"],
+            ["a.mjs s.cjs reads.mjs above.mjs", "a,s"],
+          ].map(([names, ran]): Row => [
+            { ...around, "root.mjs": rootThatImports(names) },
+            `vi.doMock("./w.mjs", ${kind} () => { throw new Error("thrown"); });
+             ${attempt}; ${spinEventLoop}; ${attempt}`,
+            ran + ",syntax,syntax",
+          ]),
+        ),
+      );
+    },
+  );
+
+  test.each(["root.mjs", "cycle.mjs"])(
+    "a load that has failed calls the factories in order, though %s imports its first module",
+    async importer => {
+      const names = ["t", "q", "r", "p"];
+      await expectLogs(
+        names.map(slow => [
+          {
+            ...Object.fromEntries(
+              names.flatMap(name => [
+                [`${name}.mjs`, ``],
+                [`reads-${name}.mjs`, `import "./${name}.mjs";` + (name === slow ? takesLongToRead : "")],
+              ]),
+            ),
+            "cycle.mjs": `import "./root.mjs";`,
+            "root.mjs": rootThatImports(`${importer} ${names.map(name => `reads-${name}.mjs`).join(" ")} missing.mjs`),
+          },
+          `const called = Promise.withResolvers();
+           ${names.toSorted().map(name => `vi.doMock("./${name}.mjs", () => (log.push("${name}") === 4 && called.resolve(), {}))`)};
+           ${imports}.catch(() => {});
+           await called.promise`,
+          names.join(),
+        ]),
+      );
+    },
+  );
+
+  test("a load waits for the factory that an import() of the mock has called", async () => {
+    const fails = `gate.reject(new Error("rejected"))`;
+    const succeeds = `gate.resolve({ v: "mock" })`;
+    await expectLogs(
+      [
+        ["", fails, "W,begins,rejected,rejected"],
+        ["", succeeds, "W,begins,reads mock,s,root"],
+        ["original", fails, "w,W,begins,rejected,W,reads second mock,s,root"],
+        ["original", succeeds, "w,W,begins,reads mock,s,root"],
+      ].map(([parameter, settle, log]) => [
+        {
+          ...files,
+          "begins.cjs": `log.push("begins"); exports.v = begun.resolve();`,
+          "reads.mjs": `import { v } from "./w.mjs"; log.push("reads " + v);`,
+          // What the test file itself asks for meanwhile counts as asked for by the factory.
+          "imports.cjs": `module.exports = () => import("./root.mjs").catch(error => log.push(error.message));`,
+          "root.mjs": rootThatImports("begins.cjs reads.mjs s.cjs"),
+        },
+        `const imports = require("./imports.cjs"), called = Promise.withResolvers(), gate = Promise.withResolvers();
+         globalThis.begun = Promise.withResolvers();
+         let calls = 0;
+         vi.doMock("./w.mjs", (${parameter}) => {
+           log.push("W");
+           called.resolve();
+           return calls++ ? { v: "second mock" } : gate.promise;
+         });
+         import("./w.mjs").catch(() => {});
+         await called.promise;
+         const underWay = imports();
+         await begun.promise;
+         ${settle};
+         await underWay;
+         ${spinEventLoop};
+         await imports()`,
+        log,
+      ]),
+    );
+  });
+
+  test("a CommonJS file of the load lays a mock whose factory fails once", async () => {
+    const attempts = {
+      import: `${imports}.catch(error => log.push(error.message))`,
+      require: `try { ${requires}; } catch (error) { log.push(error.message); }`,
+    };
+    const throws = `throw new Error("failed")`;
+    const rejects = `return new Promise(setImmediate).then(() => Promise.reject(new Error("failed")))`;
+    await expectLogs(
+      [
+        ["", throws, attempts.import, "lays,W,failed,failed"],
+        ["", rejects, attempts.import, "lays,W,failed,failed"],
+        ["", throws, attempts.require, "lays,W,failed,failed"],
+        ["original", throws, attempts.import, "lays,w,W,failed,W,reads mock,s,root"],
+        ["original", rejects, attempts.import, "lays,w,W,failed,W,reads mock,s,root"],
+        ["original", throws, attempts.require, "lays,W,failed,W,reads mock,s,root"],
+      ].map(([parameter, failure, attempt, log]) => [
+        {
+          ...files,
+          "lays.cjs": `
+            let calls = 0;
+            require("bun:test").vi.doMock("./w.mjs", (${parameter}) => {
+              log.push("W");
+              if (calls++) return { v: "mock" };
+              ${failure};
+            });
+            exports.v = log.push("lays");
+          `,
+          "reads.mjs": `import { v } from "./w.mjs"; log.push("reads " + v);`,
+          "root.mjs": rootThatImports("lays.cjs reads.mjs s.cjs"),
+        },
+        `${attempt}; ${spinEventLoop}; ${attempt}`,
+        log,
+      ]),
+    );
+  });
+
+  test("a load keeps the JSON file that a factory has mocked since", async () => {
+    await expectLogs([
+      [
+        {
+          "tax.json": `{ "tax": "tax" }`,
+          "price.mjs": `export const price = "price";`,
+          "order.mjs": `
+            import values from "./tax.json";
+            import { price } from "./price.mjs";
+            export const total = price + " " + values.tax;
+            log.push(total);
+          `,
+          "root.mjs": `export { total } from "./order.mjs";`,
+        },
+        `vi.doMock("./price.mjs", async () => {
+           vi.doMock("./tax.json", () => ({ default: { tax: "mocked tax" } }));
+           await import("./order.mjs");
+           return { price: "mocked price" };
+         });
+         ${imports};
+         await import("./order.mjs")`,
+        "price mocked tax,mocked price tax",
+      ],
+    ]);
+  });
+
+  test.each([
+    ["./w.mjs", "w,"],
+    ["./w.cjs", "w,"],
+    ["./w.json", ""],
+  ])("a mock that is laid while import(%j) is under way is for the loads after it", async (name, ran) => {
+    await expectLogs(
+      [
+        ["mock.module", ""],
+        ["mock.module", "async"],
+        ["vi.doMock", ""],
+        ["vi.doMock", "async"],
+        ["jest.doMock", ""],
+      ].map(([lay, kind]) => [
+        {
+          "w.mjs": `log.push("w"); export default { v: "real" };`,
+          "w.cjs": `log.push("w"); exports.v = "real";`,
+          "w.json": `{ "v": "real" }`,
+          "reads.mjs": `export { default } from "${name}";`,
+        },
+        `const underWay = import("${name}");
+         ${lay}("${name}", ${kind} () => (log.push("W"), { default: { v: "mock" }, v: "mock" }));
+         log.push((await underWay).default.v);
+         log.push((await import("${name}")).default.v);
+         log.push(require("${name}").v);
+         log.push((await import("./reads.mjs")).default.v)`,
+        ran + "real,W,mock,mock,mock",
+      ]),
+    );
+  });
+
+  const mockOfW = (lay: string, name: string, v = "mock") =>
+    `${lay}("${name}", () => (log.push("W"), { default: { v: "${v}" }, v: "${v}" }))`;
+  const forms = {
+    "w.mjs": `log.push("w"); export default { v: "real" };`,
+    "w.cjs": `log.push("w"); exports.v = "real";`,
+    "w.json": `{ "v": "real" }`,
+    "w.toml": `v = "real"`,
+  };
+
+  test("so is one over a JSON file that was required", async () => {
+    await expectLogs(
+      ["mock.module", "vi.doMock"].map(lay => [
+        { ...forms, "user.cjs": `log.push("user"); require("./w.json");` },
+        `const required = require("./w.json"), user = require("./user.cjs");
+         const underWay = import("./w.json");
+         ${lay}("./w.json", () => ({ default: { v: "mock" }, v: "mock" }));
+         log.push((await underWay).default === required);
+         log.push((await import("./w.json")).default.v, require("./w.json").v);
+         log.push(jest.requireActual("./w.json") === required, require("./user.cjs") === user)`,
+        "user,true,mock,mock,true,true",
+      ]),
+    );
+  });
+
+  test.each([
+    ["./w.mjs", "w,"],
+    ["./w.cjs", "w,"],
+    ["./w.json", ""],
+  ])("vi.doMock() leaves the %j that has loaded to the import() that is under way", async (name, ran) => {
+    await expectLogs(
+      [
+        ["", ""],
+        [`${mockOfW("mock.module", name, "first")}; vi.doUnmock("${name}")`, "W,"],
+      ].map(([before, called]) => [
+        forms,
+        `const loaded = await import("${name}");
+         ${before};
+         const underWay = import("${name}");
+         ${mockOfW("vi.doMock", name)};
+         log.push((await underWay) === loaded);
+         log.push((await import("${name}")).default.v, require("${name}").v)`,
+        ran + called + "true,W,mock,mock",
+      ]),
+    );
+  });
+
+  test("a mock is not lost to an import() that was under way", async () => {
+    const later = (name: string) => `log.push((await import("${name}")).default.v, require("${name}").v)`;
+    await expectLogs([
+      ...["mock.module", "vi.doMock"].map((lay): Row => [
+        {
+          ...forms,
+          "throws.cjs": `log.push("throws"); exports.v = 1; throw new Error("thrown");`,
+          "root.mjs": rootThatImports("throws.cjs w.cjs"),
+        },
+        `${imports}.catch(error => log.push(error.message));
+           const underWay = import("./w.cjs");
+           ${mockOfW(lay, "./w.cjs")};
+           log.push((await underWay).default.v);
+           ${later("./w.cjs")}`,
+        "throws,thrown,w,real,W,mock,mock",
+      ]),
+      ...["./w.mjs", "./w.cjs"].map((name): Row => [
+        forms,
+        `${mockOfW("vi.doMock", name, "first")};
+           const underWay = import("${name}");
+           vi.doUnmock("${name}");
+           for (let job = 0; job < 8; job++) await 0;
+           ${mockOfW("vi.doMock", name)};
+           log.push((await underWay).default.v);
+           ${later(name)}`,
+        "w,real,W,mock,mock",
+      ]),
+      [
+        { ...forms, "throws.mjs": `log.push("throws"); throw new Error("thrown");` },
+        `const throws = () => import("./throws.mjs").catch(error => log.push(error.message));
+         await throws();
+         const underWay = import("./w.mjs");
+         ${mockOfW("mock.module", "./w.mjs")};
+         await underWay;
+         ${later("./w.mjs")};
+         await throws()`,
+        "throws,thrown,w,W,mock,mock,thrown",
+      ],
+    ]);
+  });
+
+  test("require() gets a mock that is laid while import() is under way", async () => {
+    await expectLogs(
+      ["mock.module", "vi.doMock"].flatMap(lay =>
+        [
+          ["./w.json", `require("./w.json")`, "real"],
+          ["./w.toml", `require("./w.toml")`, "real"],
+          ["./w.cjs", `require("./w.cjs")`, "mock"],
+          ["./w.json", `require("./reads.mjs").default`, "mock"],
+          ["./w.mjs", `require("./reads.mjs").default`, "mock"],
+          ["./w.cjs", `require("./reads.mjs").default`, "mock"],
+        ].map(([name, required, ofCall]): Row => [
+          { ...forms, "reads.mjs": `export { default } from "${name}";` },
+          `const underWay = import("${name}");
+             ${mockOfW(lay, name)};
+             log.push(${required}.v);
+             log.push((await underWay).default.v);
+             log.push((await import("${name}")).default.v, (await import("./reads.mjs")).default.v)`,
+          `W,mock,${ofCall},mock,mock`,
+        ]),
+      ),
+    );
+  });
+
+  test("a module graph imports the JSON file that it has required, whatever the test file mocks", async () => {
+    await expectLogs([
+      [
+        {
+          ...forms,
+          "graph.cjs": `globalThis.required = require("./w.json"); globalThis.underWay = import("./w.json"); lay();`,
+        },
+        `const ofTestFile = require("./w.json");
+         globalThis.lay = () => mock.module("./w.json", () => ({ default: { v: "mock" } }));
+         await new Bun.ModuleGraph().import(import.meta.dir + "/graph.cjs");
+         const { default: imported } = await underWay;
+         log.push(imported.v, imported === required, imported === ofTestFile)`,
+        "real,true,false",
+      ],
+    ]);
+  });
+
+  test("a factory that takes the original and throws under require() is called again", async () => {
+    await expectLogs(
+      ["./w.mjs", "./w.cjs"].flatMap(name =>
+        [`require("./reads.mjs")`, `(await import("./reads.mjs"))`].map((again): Row => [
+          {
+            ...files,
+            "w.cjs": `log.push("w"); exports.v = "real";`,
+            "reads.mjs": `export { v } from "${name}";`,
+          },
+          `let calls = 0;
+             jest.doMock("${name}", () => {
+               log.push("W");
+               jest.requireActual("${name}");
+               if (!calls++) throw new Error("thrown");
+               return { v: "mock" };
+             });
+             try { require("./reads.mjs"); } catch (error) { log.push(error.message); }
+             log.push(${again}.v)`,
+          "W,w,thrown,W,mock",
+        ]),
+      ),
+    );
+  });
+
+  test("who gets the error of such a factory", async () => {
+    const required = (name: string) =>
+      `try { log.push(require("${name}").v); } catch (error) { log.push(error.message); }`;
+    const settled = (call: string) => `log.push(await ${call}.then(({ v }) => v, error => error.message))`;
+    const reads = required("./reads.mjs");
+    const throwsOnce = `let calls = 0;
+      jest.doMock("./w.mjs", () => {
+        log.push("W");
+        jest.requireActual("./w.mjs");
+        if (!calls++) throw new Error("thrown");
+        return { v: "mock" };
+      })`;
+    await expectLogs(
+      [
+        [
+          `${throwsOnce}; const underWay = import("./w.mjs"); ${reads}; ${settled("underWay")}; ${reads}`,
+          "W,w,thrown,thrown,W,mock",
+        ],
+        [
+          `${throwsOnce}; const underWay = import("./w.mjs"); ${reads}; ${reads}; ${settled("underWay")}`,
+          "W,w,thrown,W,mock,mock",
+        ],
+        [
+          `${throwsOnce}; const underWay = import("./w.mjs"); ${reads}; ${required("./w.mjs")}; ${reads}; await underWay`,
+          "W,w,thrown,W,mock,mock",
+        ],
+        [
+          `${throwsOnce}; const underWay = import("./w.mjs"); ${reads}; ${settled(`import("./w.mjs")`)}; ${reads}`,
+          "W,w,thrown,W,mock,mock",
+        ],
+        [
+          `${throwsOnce}; const underWay = import("./reads.mjs"); ${reads}; ${settled("underWay")}`,
+          "W,w,thrown,W,mock",
+        ],
+        [
+          `${throwsOnce};
+           const caller = require("./caller.cjs");
+           log.push(caller());
+           log.push(caller(), require("./caller.cjs") === caller)`,
+          "caller,W,w,thrown,W,mock,true",
+        ],
+        [
+          `vi.doMock("./w.mjs", () => new Promise(() => {}));
+           import("./w.mjs");
+           ${spinEventLoop};
+           vi.doUnmock("./w.mjs");
+           ${throwsOnce}; ${reads}; ${reads}`,
+          "W,w,thrown,W,mock",
+        ],
+        [
+          `jest.doMock("./throws.mjs", () => (log.push("T"), jest.requireActual("./throws.mjs")));
+           ${required("./above.mjs")}; ${required("./above.mjs")}`,
+          "T,throws,of the original,of the original",
+        ],
+        [
+          `${throwsOnce}; ${required("./w.mjs")};
+           jest.doMock("./w.mjs", () => { log.push("later W"); throw new Error("thrown later"); });
+           ${settled(`import("./reads.mjs")`)}; ${required("./throws.mjs")}; ${settled(`import("./reads.mjs")`)}`,
+          "W,w,thrown,later W,thrown later,throws,of the original,thrown later",
+        ],
+      ].map(([steps, log]) => [
+        {
+          ...files,
+          "reads.mjs": `export { v } from "./w.mjs";`,
+          "caller.cjs": `
+            log.push("caller");
+            module.exports = () => { try { return require("./reads.mjs").v; } catch (error) { return error.message; } };
+          `,
+          "throws.mjs": `log.push("throws"); throw new Error("of the original"); export const v = 1;`,
+          "above.mjs": `export { v } from "./throws.mjs";`,
+        },
+        steps,
+        log,
+      ]),
+    );
+  });
+
+  test.each([
+    ["w.mjs", `log.push("w"); export const one = "one";`, ""],
+    ["w.cjs", `log.push("w"); exports.one = "one";`, "w,"],
+    ["w.json", `{ "one": "one" }`, ""],
+  ])("vi.doMock() of %s reaches the importers that a failed load left unlinked", async (name, text, ran) => {
+    await expectLogs(
+      ["await import", "require"].flatMap(load =>
+        [
+          ["both", "middle", "1"],
+          ["both", "lacks", "4"],
+          ["both", "both", "41"],
+          ["lacks", "lacks", "4"],
+          ["lacks", "both", "41"],
+        ].map(([fails, later, value]): Row => [
+          {
+            [name]: text,
+            "reader.mjs": `export { one as v } from "./${name}";`,
+            "middle.mjs": `export { v } from "./reader.mjs";`,
+            "lacks.mjs": `export { four as v } from "./${name}";`,
+            "both.mjs": `
+                import { v as four } from "./lacks.mjs";
+                import { v as one } from "./middle.mjs";
+                export const v = four + one;
+              `,
+          },
+          `try { ${load}("./${fails}.mjs"); } catch (error) { log.push(error.name); }
+             vi.doMock("./${name}", () => ({ one: "1", four: "4" }));
+             log.push((await import("./${later}.mjs")).v)`,
+          ran + "SyntaxError," + value,
+        ]),
+      ),
+    );
+  });
+
+  test("import() of a cycle that require() could not wait for", async () => {
+    await expectLogs([
+      [
+        {
+          ...files,
+          "cycle.mjs": `import "./root.mjs"; log.push("cycle"); export const now = () => 1;`,
+          "root.mjs": `import { now } from "./cycle.mjs"; import "./w.mjs"; log.push("root " + now());`,
+        },
+        `vi.doMock("./w.mjs", async original => (log.push("W"), await original(), {}));
+         try { ${requires}; } catch (error) { log.push(error.code); }
+         ${imports}`,
+        "W,w,ERR_REQUIRE_ASYNC_MODULE,cycle,root 1",
+      ],
+    ]);
+  });
+
+  test("a factory that rejects behind a require() that could not wait fails no test", async () => {
+    await expectLogs(
+      ["m1.mjs", "m1.mjs m2.mjs", "w.mjs m2.mjs", "m1.mjs s.cjs m2.mjs"].map(names => [
+        {
+          ...files,
+          "m1.mjs": `export { v } from "./w.mjs";`,
+          "m2.mjs": `export { v } from "./w.mjs";`,
+          "root.mjs": rootThatImports(names),
+        },
+        `const gate = Promise.withResolvers();
+         vi.doMock("./w.mjs", () => (log.push("W"), gate.promise));
+         for (let time = 0; time < 2; time++) try { ${requires}; } catch (error) { log.push(error.code); }
+         gate.reject(new Error("rejected"));
+         ${spinEventLoop}`,
+        "W,ERR_REQUIRE_ASYNC_MODULE,ERR_REQUIRE_ASYNC_MODULE",
+      ]),
+    );
+  });
+});
+
+describe.concurrent("a mock is not lost to an import() that was under way, behind an earlier test file", () => {
+  async function expectLog(files: Record<string, string>, earlier: string, steps: string, log: string) {
+    const testFile = (body: string) => `
+      import { expect, jest, mock, test, vi } from "bun:test";
+      test("log", async () => { globalThis.log = []; ${body}; });
+    `;
+    await expectFixturesToPass(
+      {
+        ...files,
+        "a.test.mjs": testFile(earlier),
+        "b.test.mjs": testFile(`${steps}; expect(log.join()).toBe(${JSON.stringify(log)})`),
+      },
+      2,
+      ["./a.test.mjs", "./b.test.mjs"],
+    );
+  }
+
+  const call = `underWay = import("./top.mjs")`;
+  const byModule = `mock.module("./top.mjs", () => ({ top: "mock" }))`;
+  const byJest = `jest.mock("./top.mjs", async original => ({ ...(await original()), top: "mock" }))`;
+  test.each([
+    [call, byModule],
+    [byModule, call],
+    [call, byJest],
+    [byJest, call],
+    [`underWay = vi.importActual("./top.mjs")`, byJest],
+  ])("%s, %s, and a mock of what the module imports", async (first, second) => {
+    await expectLog(
+      {
+        "low.mjs": `export const low = "low";`,
+        "top.mjs": `import { low } from "./low.mjs"; log.push("top"); export const top = "top of " + low;`,
+        "user.mjs": `export { top } from "./top.mjs";`,
+      },
+      `await import("./user.mjs")`,
+      `let underWay;
+       ${first};
+       ${second};
+       mock.module("./low.mjs", () => ({ low: "mocked low" }));
+       log.push((await underWay).top, (await import("./user.mjs")).top, (await import("./top.mjs")).top)`,
+      "top,top of mocked low,mock,mock",
+    );
+  });
+
+  const plugin = `Bun.plugin({
+    name: "gated",
+    setup(build) {
+      build.onLoad({ filter: /\\.gated$/ }, async () => (await gate.promise, { loader: "object", exports: { v: "real" } }));
+    },
+  });
+  globalThis.gate = Promise.withResolvers();
+  import("./w.gated")`;
+
+  test("which left a call that never settles", async () => {
+    await expectLog(
+      { "w.gated": "" },
+      plugin,
+      `globalThis.gate = { promise: Promise.resolve() };
+       const underWay = import("./w.gated");
+       mock.module("./w.gated", () => ({ v: "mock" }));
+       log.push((await underWay).v, (await import("./w.gated")).v)`,
+      "real,mock",
+    );
+  });
+
+  test("which made the call", async () => {
+    await expectLog(
+      { "w.gated": "", "user.cjs": `log.push("user"); require("./w.gated");` },
+      `${plugin}.then(() => loaded.resolve())`,
+      `globalThis.loaded = Promise.withResolvers();
+       mock.module("./w.gated", () => ({ v: "mock" }));
+       const user = require("./user.cjs");
+       gate.resolve();
+       await loaded.promise;
+       log.push((await import("./w.gated")).v, require("./user.cjs") === user)`,
+      "user,mock,true",
     );
   });
 });

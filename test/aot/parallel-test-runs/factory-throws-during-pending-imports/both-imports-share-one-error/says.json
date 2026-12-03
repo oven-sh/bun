@@ -1,0 +1,6 @@
+{
+  "why": "each of the two calls reads the file: with threads `bun test` now and then completes the second one first, and on one thread the first is done before the mock is laid",
+  "printed": ["SAID first threw factory 1 | second threw factory 1 | 1 1", "SAID again threw factory 2 2 1"],
+  "tests": ["(pass) t"],
+  "exitCode": 0
+}

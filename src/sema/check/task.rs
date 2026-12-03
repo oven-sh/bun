@@ -185,6 +185,7 @@ pub struct Task<'s> {
     /// Length of the prefix of `diagnostics` that was logged before `stop_writing_immediately`. `usize::MAX` if it
     /// hasn't been called since the last commit.
     diagnostics_logged_before_stop: Cell<usize>,
+    commits_only_between_files: Cell<bool>,
     /// The types, signatures, mappers and component lists the task has created.
     pub(crate) own: OwnStore<'s>,
     /// Interior-mutable because every table access takes `&Task`, and some happen under `&Checker`. See `Task::buffer`.
@@ -222,6 +223,7 @@ impl<'s> Task<'s> {
             immediate_tables: Cell::new(0),
             immediate_tables_after_commit: 0,
             diagnostics_logged_before_stop: Cell::new(usize::MAX),
+            commits_only_between_files: Cell::new(false),
             own: OwnStore::new_in(arena, types),
             buffer: UnsafeCell::new(Buffer::new()),
             file_local: UnsafeCell::new(FileLocalTables::new()),
@@ -295,6 +297,7 @@ impl<'s> Task<'s> {
     /// Call at the start and after a commit. By then the task's notes are known to be valid and its deferred entries
     /// are published.
     pub(super) fn resume_writing_immediately(&self) {
+        self.commits_only_between_files.set(false);
         if !self.was_discarded() {
             self.immediate_tables
                 .set(self.immediate_tables_after_commit);
@@ -304,6 +307,17 @@ impl<'s> Task<'s> {
             };
             self.diagnostics_logged_before_stop.set(logged);
         }
+    }
+
+    /// Call where the visit reports what only the first evaluation of a type reports. If the visit is discarded later, the
+    /// next one has to evaluate the type again, so nothing of it is published before the file is checked.
+    pub(super) fn commit_only_between_files(&self) {
+        self.commits_only_between_files.set(true);
+        self.stop_writing_immediately();
+    }
+
+    pub(super) fn commits_only_between_files(&self) -> bool {
+        self.commits_only_between_files.get()
     }
 
     /// Length of the prefix of `diagnostics` that was logged while the task wrote immediately.
@@ -417,12 +431,28 @@ impl<'s> Task<'s> {
             self.cycle_members_added
                 .set(self.cycle_members_added.get() + added);
         }
-        if self.is_first_in_order.get()
-            || self.is_trusted
-            || self.is_first_in_component.get() && is_reachable_only_by_importers()
-        {
+        if self.is_first(is_reachable_only_by_importers) {
             self.keep_results_of_cycle(from);
         } else {
+            self.discard_until_recheck();
+        }
+    }
+
+    /// True if no check of an earlier file can still get to where the task is. For `is_reachable_only_by_importers`, see
+    /// `close_cycle`.
+    fn is_first(&self, is_reachable_only_by_importers: impl FnOnce() -> bool) -> bool {
+        self.is_first_in_order.get()
+            || self.is_trusted
+            || self.is_first_in_component.get() && is_reachable_only_by_importers()
+    }
+
+    /// For what is different if the check of an earlier file gets there first. Another task rechecks the file once the
+    /// earlier files are final.
+    pub(super) fn discard_unless_first(
+        &self,
+        is_reachable_only_by_importers: impl FnOnce() -> bool,
+    ) {
+        if !self.was_discarded() && !self.is_first(is_reachable_only_by_importers) {
             self.discard_until_recheck();
         }
     }
@@ -614,6 +644,7 @@ impl<'s> Task<'s> {
             immediate_tables,
             immediate_tables_after_commit,
             diagnostics_logged_before_stop,
+            commits_only_between_files,
             own,
             buffer,
             file_local,
@@ -640,6 +671,7 @@ impl<'s> Task<'s> {
         immediate_tables.set(0);
         *immediate_tables_after_commit = 0;
         diagnostics_logged_before_stop.set(usize::MAX);
+        commits_only_between_files.set(false);
         own.clear();
         buffer.get_mut().clear();
         file_local.get_mut().clear();

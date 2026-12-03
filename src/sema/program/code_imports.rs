@@ -198,10 +198,12 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
                 HostResolution::Path(path) => CodeResolution::File(CodeFile {
                     path: resolver.keep(&path),
                     host_module: None,
+                    required: None,
                 }),
                 HostResolution::ModuleSource { module, path } => CodeResolution::File(CodeFile {
                     path: resolver.keep(&path),
                     host_module: Some(module),
+                    required: None,
                 }),
                 HostResolution::Module(module) => CodeResolution::HostModule(module),
                 _ => continue,
@@ -436,6 +438,7 @@ fn resolve_file_loaded_another_way<'r>(
         false => CodeResolution::File(CodeFile {
             path,
             host_module: None,
+            required: None,
         }),
     }
 }
@@ -462,6 +465,7 @@ fn resolve_data_url<'r>(
     Some(CodeResolution::File(CodeFile {
         path: context.resolver.keep(&path),
         host_module: None,
+        required: None,
     }))
 }
 
@@ -509,6 +513,7 @@ fn resolve_database<'r>(
     Some(CodeResolution::File(CodeFile {
         path: context.resolver.keep(&path),
         host_module: None,
+        required: None,
     }))
 }
 
@@ -694,7 +699,7 @@ enum WrittenMember {
 }
 
 fn written_member(hir: &hir::File<'_>, object: ExprId, name: Atom) -> WrittenMember {
-    let Some(ExprKind::Object(props)) = hir.exprs.get(object.idx()).map(|it| it.kind) else {
+    let ExprKind::Object(props) = hir[hir.skip_type_assertions(object)].kind else {
         return WrittenMember::Unread;
     };
     let mut found = WrittenMember::Absent;
@@ -791,6 +796,7 @@ fn add_target<'r>(
     targets.push(CodeTarget {
         key,
         host_module: file.host_module,
+        required: file.required.filter(|_| key.loader == Default::default()),
         increases_depth,
         has_loader_attribute: type_attribute.is_some(),
     });

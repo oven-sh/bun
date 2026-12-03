@@ -97,12 +97,16 @@ impl<'h> Resolver<'h> {
                         files.insert(self.keep(file));
                     }
                 }
-                if let Some(required) = required.filter(|required| *required != path) {
-                    let (imported, required) = (self.keep(&path), self.keep(&required));
+                let required = required.filter(|required| *required != path);
+                let required = required.map(|required| self.keep(&required));
+                if let Some(required) = required {
                     let mut required_files = self.code_state().required_files.lock();
-                    required_files.entry(imported).or_insert(required);
+                    required_files.insert(required);
                 }
-                return CodeResolution::File(self.code_file(&path, None));
+                return CodeResolution::File(CodeFile {
+                    required,
+                    ..self.code_file(&path, None)
+                });
             }
             FoundCode::External(_) => CodeFailure::ModuleNotFound,
             FoundCode::NotFound(failure) => failure,
@@ -221,6 +225,7 @@ impl<'h> Resolver<'h> {
         CodeFile {
             path: self.keep(path),
             host_module,
+            required: None,
         }
     }
 
@@ -281,6 +286,7 @@ impl<'h> Resolver<'h> {
             CodeResolution::File(CodeFile {
                 path,
                 host_module: None,
+                ..
             }) => match host.add_module_with_query(path, query, request.kind) {
                 Some(path) => CodeResolution::File(self.code_file(&path, None)),
                 None => CodeResolution::NotFound(CodeFailure::QueryString),

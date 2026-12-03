@@ -4042,6 +4042,18 @@ impl CommonJsExports {
         }
     }
 
+    /// The variable that the getter of `name` returns, also where the exports object of `module` is used as a whole.
+    pub fn variable_behind_getter(
+        &self,
+        module: ModuleRef,
+        name: Atom,
+    ) -> Option<SyntheticExportId> {
+        match *self.targets.get(&(module, name))? {
+            Target::Name(owner, owner_name) => self.ids.get(&(owner, owner_name)).copied(),
+            Target::Binding(_) | Target::Nothing => None,
+        }
+    }
+
     pub fn is_left_out_by_capture_of_executable(&self, module: ModuleRef, name: Atom) -> bool {
         self.text_of(module).is_some_and(|text| {
             let hidden = &text.names_hidden_from_loops;

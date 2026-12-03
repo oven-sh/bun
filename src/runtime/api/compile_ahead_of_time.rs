@@ -74,7 +74,8 @@ fn add_compile_logs(
     trim_log_lines: Vec<Vec<u8>>,
     developer_options: &[u8],
 ) {
-    for ReportMessage { mut message, .. } in report_messages {
+    for report_message in report_messages {
+        let mut message = report_message.into_log_message();
         message.kind = Kind::Verbose;
         log.add_msg(message);
     }

@@ -1,4 +1,5 @@
 mod bindings;
+mod chains_of_imports;
 mod commonjs_exports;
 mod deferred_exports;
 mod evaluation_ahead_of_link;
@@ -266,6 +267,7 @@ fn scan_modules(input: &BindInput<'_, '_>, left: StatementsLeft) -> ScannedModul
     modules.reloadable_commonjs_files = test_run_evictions::find_reloadable_commonjs_files(
         input,
         &scans,
+        &absent_modules,
         &is_reloadable,
         &requirers_of_any_file,
     );

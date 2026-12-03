@@ -342,6 +342,7 @@ describe.concurrent("the server as a process", () => {
 
   test.each([
     ["--port", "not-a-port", '"not-a-port" is not a port', "\nUsage: bun cli.ts [options]"],
+    ["--tls-cert", "cert.pem", "--tls-cert and --tls-key go together", "\nUsage: bun cli.ts [options]"],
     ["--bucket", "name@", '"name@" is not <name> or <name>@<region>', "\nUsage: bun cli.ts [options]"],
     // The option has the right form and the server refuses its value. The program prints the error only.
     ["--bucket", "Not_Valid", '"Not_Valid" is not a valid bucket name', ""],

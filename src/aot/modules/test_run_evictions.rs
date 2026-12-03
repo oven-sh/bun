@@ -713,10 +713,12 @@ pub(super) fn find_test_files_that_ask_loader(
 }
 
 /// The CommonJS files that `bun test` may evict with a mocked module: the files that a mock names, and those that import
-/// or require one of them, directly or through other files. The requirer of a mocked built-in module stays loaded.
+/// or require one of them or an absent module that a mock names, directly or through other files. The requirer of a mocked
+/// built-in module stays loaded.
 pub(super) fn find_reloadable_commonjs_files(
     input: &BindInput<'_, '_>,
     scans: &Scans,
+    absent: &[ModuleRef],
     is_reloadable: &[bool],
     requirers_of_any_file: &[FileId],
 ) -> Vec<FileId> {
@@ -724,6 +726,10 @@ pub(super) fn find_reloadable_commonjs_files(
     let mut is_started = vec![false; files.modules.len()];
     for entry_point in input.sources.entry_points() {
         is_started[entry_point.file.idx()] = entry_point.kind != EntryPointKind::LoadedByTestRunner;
+    }
+    let found_by_load = files.entry_points().iter();
+    for file in found_by_load.skip(input.written_entry_point_count) {
+        is_started[file.idx()] = false;
     }
     for file in input.run.preloads.iter().chain(&input.run.test_files) {
         is_started[file.idx()] = true;
@@ -765,7 +771,9 @@ pub(super) fn find_reloadable_commonjs_files(
             match target {
                 _ if !binds_importer_to_module(site.kind) => {}
                 ModuleRef::File(target) => importers.push((target, file)),
-                _ if is_es_module && named.contains(&target) => to_follow.push(file),
+                _ if absent.contains(&target) || (is_es_module && named.contains(&target)) => {
+                    to_follow.push(file);
+                }
                 _ => {}
             }
         }

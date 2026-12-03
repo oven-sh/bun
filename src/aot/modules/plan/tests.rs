@@ -1304,3 +1304,98 @@ fn a_copy_of_what_the_text_does_not_make_is_made_as_written() {
         });
     }
 }
+
+fn link_files(by_importer: Vec<Vec<Import>>, is_target: Vec<bool>) -> LinkedFiles {
+    let (mut targets, mut importers_of_runtime, mut imports) = (Vec::new(), Vec::new(), Vec::new());
+    for (importer, imported) in (0..).map(FileId).zip(&by_importer) {
+        for &(module, _) in imported {
+            match module {
+                ModuleRef::File(file) => imports.push((file, importer)),
+                _ => importers_of_runtime.push(importer),
+            }
+        }
+        if is_target[importer.idx()] {
+            targets.push(importer);
+        }
+    }
+    let leads_to_target = find_files_that_lead_to(targets, &imports, by_importer.len());
+    let leads_to_runtime =
+        find_files_that_lead_to(importers_of_runtime, &imports, by_importer.len());
+    let is_gone_through: Vec<bool> = (leads_to_target.iter().zip(leads_to_runtime))
+        .map(|(&to_target, to_runtime)| to_target || to_runtime)
+        .collect();
+    let is_entered = |file: FileId| is_gone_through[file.idx()] && !is_target[file.idx()];
+    LinkedFiles {
+        chains: ChainsOfImports::find(&by_importer, &is_entered),
+        by_importer,
+        is_target,
+        leads_to_target,
+        is_gone_through,
+        do_modules_run_ahead_of_targets: true,
+    }
+}
+
+#[test]
+fn prefix_is_the_same_where_chains_are_passed_in_one_step() {
+    const TARGETS: u32 = 3;
+    let mut state = 1u64;
+    let mut below = |bound: u32| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 33) as u32 % bound
+    };
+    let mut files_on_chains = 0;
+    for _ in 0..20_000 {
+        let file_count = TARGETS + 2 + below(10);
+        let mut by_importer = vec![Vec::new(); file_count as usize];
+        for importer in TARGETS..file_count {
+            for _ in 0..below(4) {
+                let imported = match below(16) {
+                    0 => ModuleRef::Runtime(RuntimeModule::NodeVm),
+                    1 => ModuleRef::File(FileId(below(file_count))),
+                    2..6 => ModuleRef::File(FileId(below(TARGETS))),
+                    6..12 => ModuleRef::File(FileId(importer - 1)),
+                    _ => ModuleRef::File(FileId(below(importer))),
+                };
+                let phase = match below(200) {
+                    0 => ImportPhase::Defer,
+                    _ => ImportPhase::Evaluation,
+                };
+                by_importer[importer as usize].push((imported, phase));
+            }
+        }
+        let is_target = (0..file_count).map(|file| file < TARGETS).collect();
+        let mut linked = link_files(by_importer, is_target);
+        let mut walk = WalkOfImports::default();
+        let roots = (TARGETS..file_count).map(FileId);
+        let is_on_chain = |&root: &FileId| linked.chains.end_of(root) != root;
+        files_on_chains += roots.clone().filter(is_on_chain).count();
+        let by_chains: Vec<Vec<ModuleRef>> = (roots.clone())
+            .map(|root| linked.list_prefix(linked.chains.end_of(root), &mut walk))
+            .collect();
+        linked.chains = ChainsOfImports::none(file_count as usize);
+        let one_by_one: Vec<Vec<ModuleRef>> = roots
+            .map(|root| linked.list_prefix(root, &mut walk))
+            .collect();
+        assert_eq!(by_chains, one_by_one, "{:?}", linked.by_importer);
+    }
+    assert!(files_on_chains > 10_000, "{files_on_chains}");
+}
+
+#[test]
+fn files_that_import_the_same_beside_the_next_file_are_one_chain() {
+    let import = |file: u32| (ModuleRef::File(FileId(file)), ImportPhase::Evaluation);
+    let shapes: [&dyn Fn(u32) -> Vec<Import>; 4] = [
+        &|next| vec![import(next)],
+        &|next| vec![import(0), import(next)],
+        &|next| vec![import(0), import(next), import(1)],
+        &|next| vec![import(next), import((next - 1).max(2))],
+    ];
+    for imports_with in shapes {
+        let mut by_importer = vec![Vec::new(), Vec::new(), vec![import(0), import(1)]];
+        by_importer.extend((2..9).map(imports_with));
+        let linked = link_files(by_importer, (0..10).map(|file| file < 2).collect());
+        for file in (2..10).map(FileId) {
+            assert_eq!(linked.chains.end_of(file), FileId(2));
+        }
+    }
+}

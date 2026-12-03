@@ -177,7 +177,7 @@ struct WalkState<'s, 'r> {
     has_exported_requires: bool,
     importers_of_requires: ImportersOfRequires,
     has_exported_file_changers: bool,
-    names_looked_up: NamesLookedUp,
+    names_looked_up: NamesLookedUp<'r>,
     unfinished: Vec<u32>,
     askers_of_data_files: Vec<u32>,
     askers_of_other_files: Vec<u32>,
@@ -2078,7 +2078,7 @@ fn erase_sites_nothing_asked_for(state: &mut WalkState<'_, '_>) {
 fn find_files_required_in_place_of_others<'r>(
     context: &CodeLoadContext<'_, '_, 'r>,
     state: &WalkState<'_, 'r>,
-) -> FxHashMap<u32, u32> {
+) -> FxHashMap<&'r [u8], u32> {
     let index_of = |path: &[u8]| {
         let path = to_path(path, context.is_case_sensitive);
         let key = LoadKey {
@@ -2089,17 +2089,39 @@ fn find_files_required_in_place_of_others<'r>(
     };
     let mut replacements = FxHashMap::default();
     let is_of_program = find_files_of_program(context, state);
-    for (imported, required) in context.resolver.files_required_in_place_of_others() {
-        let Some((index, required)) = index_of(imported).zip(index_of(required)) else {
-            continue;
-        };
-        if is_of_program[required as usize]
-            && state.files[index as usize].target.key.path == imported
-        {
-            replacements.insert(index, required);
+    for required in context.resolver.files_required_in_place_of_others() {
+        if let Some(index) = index_of(required).filter(|&it| is_of_program[it as usize]) {
+            replacements.insert(required, index);
         }
     }
     replacements
+}
+
+fn find_first_loads<'r>(
+    context: &CodeLoadContext<'_, '_, 'r>,
+    state: &WalkState<'_, 'r>,
+) -> Vec<Option<CodeTarget<'r>>> {
+    let mut first_loads: Vec<Option<CodeTarget<'r>>> = vec![None; state.files.len()];
+    let mut to_visit = VecDeque::new();
+    for entry_point in context.entry_points() {
+        let key = context.canonical_key(entry_point.key);
+        if let Some(&index) = state.index_of.get(&key)
+            && first_loads[index as usize].is_none()
+        {
+            first_loads[index as usize] = Some(entry_point);
+            to_visit.push_back(index);
+        }
+    }
+    while let Some(index) = to_visit.pop_front() {
+        let file = &state.files[index as usize];
+        for (&loaded, &target) in file.targets.iter().zip(file.code_targets()) {
+            if loaded != NOT_LOADED && first_loads[loaded as usize].is_none() {
+                first_loads[loaded as usize] = Some(target);
+                to_visit.push_back(loaded);
+            }
+        }
+    }
+    first_loads
 }
 
 fn import_what_is_required<'r>(
@@ -2110,9 +2132,17 @@ fn import_what_is_required<'r>(
     if replacements.is_empty() {
         return;
     }
-    let target_of = |file: u32| state.files[file as usize].target;
-    let replacements: FxHashMap<u32, (u32, CodeTarget<'r>)> = (replacements.into_iter())
-        .map(|(imported, required)| (imported, (required, target_of(required))))
+    let first_loads = find_first_loads(context, state);
+    let target_of = |file: u32| {
+        let found = state.files[file as usize].target;
+        CodeTarget {
+            key: found.key,
+            host_module: found.host_module,
+            ..first_loads[file as usize].unwrap_or(found)
+        }
+    };
+    let replacements: FxHashMap<&[u8], (u32, CodeTarget<'r>)> = (replacements.into_iter())
+        .map(|(path, required)| (path, (required, target_of(required))))
         .collect();
     let shares = state.files.chunks_mut(FILES_OF_ONE_SHARE);
     let shares: Vec<Guarded<&mut [WalkedFile<'_, 'r>]>> = shares.map(Guarded::new).collect();
@@ -2122,10 +2152,13 @@ fn import_what_is_required<'r>(
                 continue;
             };
             for (loaded, target) in file.targets.iter_mut().zip(&mut parsed.code.targets) {
-                if let Some(&(required, required_target)) = replacements.get(loaded) {
+                let replacement = (target.required).and_then(|it| replacements.get(it));
+                let replacement = replacement.filter(|_| *loaded != NOT_LOADED);
+                if let Some(&(required, required_target)) = replacement {
                     *loaded = required;
                     *target = CodeTarget {
                         increases_depth: target.increases_depth,
+                        required: None,
                         ..required_target
                     };
                 }

@@ -1,5 +1,6 @@
 #include "ObjectModule.h"
 
+#include "../bindings/BunPlugin.h"
 #include "../bindings/JSCommonJSModule.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSMapInlines.h>
@@ -88,10 +89,11 @@ static JSC::JSObject* generateDataModule(JSC::JSValue source, JSC::JSGlobalObjec
     if (auto* requireMap = dynamicDowncast<JSC::JSMap>(fields->getInternalField(1))) {
         JSValue entry = requireMap->get(globalObject, jsString(vm, moduleKey.string()));
         RETURN_IF_EXCEPTION(scope, nullptr);
-        if (auto* module = dynamicDowncast<Bun::JSCommonJSModule>(entry); module && module->hasEvaluated && !module->isCodeByTypeAlone) {
+        if (Bun::isKeyOfModuleMock(defaultGlobalObject(globalObject), requireMap, moduleKey.string())) [[unlikely]]
+            required = Bun::requiredExportsBehindModuleMock(defaultGlobalObject(globalObject), moduleKey.string());
+        else if (auto* module = dynamicDowncast<Bun::JSCommonJSModule>(entry); module && module->hasEvaluated && !module->isCodeByTypeAlone)
             required = module->exportsObject();
-            RETURN_IF_EXCEPTION(scope, nullptr);
-        }
+        RETURN_IF_EXCEPTION(scope, nullptr);
     }
     JSValue value = required ? required : parsed;
     if (namedExports == NamedExports::No || !parsed.isObject() || JSC::isJSArray(parsed))

@@ -2079,9 +2079,12 @@ describe("Bun.ModuleGraph — graphs share the compiled code of a CommonJS modul
       graphs.push(new ModuleGraphClass({ globals: { TAG: "g" + i } }));
       reads.push((await graphs[i].import(join(dir, "reads.cjs"))).default.read);
       counts.push(0);
-      // In the DFG before the next graph exists.
-      do reads[i](500);
-      while ((counts[i] += 500) < 100_000 && !numberOfDFGCompiles(reads[i]));
+      // In the DFG before the next graph exists. Another thread compiles.
+      for (const deadline = performance.now() + 4000; ; await Bun.sleep(1)) {
+        reads[i](500);
+        counts[i] += 500;
+        if (numberOfDFGCompiles(reads[i]) || performance.now() > deadline) break;
+      }
     }
     expect(numberOfDFGCompiles(reads[0])).toBeGreaterThan(0);
     // The others run what was compiled for the first.

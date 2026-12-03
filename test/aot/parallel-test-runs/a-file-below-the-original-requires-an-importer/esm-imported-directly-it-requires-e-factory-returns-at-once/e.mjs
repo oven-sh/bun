@@ -1,0 +1,2 @@
+export { v } from "./w.mjs";
+console.log("e");

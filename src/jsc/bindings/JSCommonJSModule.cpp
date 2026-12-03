@@ -2090,8 +2090,9 @@ private:
                 break;
             }
         } else {
-            // Superseded: the key has been given to another module, and this is the load that was in flight then.
-            moduleObject = createModule(globalObject, record, requireMap, key, isEntryOtherFormOfFile || record->supersededAt());
+            // The key has been given to another module, and this is the load that was in flight then.
+            bool isSuperseded = record->supersededAt() || isKeyOfModuleMock(globalObject, requireMap, record->moduleKey().string());
+            moduleObject = createModule(globalObject, record, requireMap, key, isEntryOtherFormOfFile || isSuperseded);
             RETURN_IF_EXCEPTION(scope, nullptr);
         }
         moduleObject->ignoreESModuleAnnotation = m_ignoreESModuleAnnotation;

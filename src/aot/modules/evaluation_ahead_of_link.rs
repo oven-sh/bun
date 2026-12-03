@@ -107,6 +107,10 @@ impl EvaluationAheadOfLink {
         self.ahead.push(file);
     }
 
+    pub(super) fn pass_below_importer(&mut self, file: FileId) {
+        self.marks[file.idx()].load_that_passed = self.load;
+    }
+
     /// The modules that run before the CommonJS file that the walk has come to.
     pub(super) fn take_modules_ahead(&mut self) -> &[FileId] {
         let ahead = (self.hold_up.as_ref()).map_or(self.ahead.len(), |hold_up| hold_up.ahead);

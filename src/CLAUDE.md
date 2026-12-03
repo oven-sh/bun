@@ -194,6 +194,9 @@ source lint bans the `core::arch` intrinsics. A new kernel goes in
 `src/jsc/bindings/highway_strings.cpp`, or in a `highway_*.cpp` of its own beside it, which
 `noUnify` in `scripts/build/unified.ts` has to list. Its safe wrapper goes in `src/highway/lib.rs`,
 or in a module of that crate if it brings types or code of its own (`webp.rs`, `checksums.rs`).
+The one exception is the assembly of the Brotli and zstd decoders in that crate: serial loops for
+which the compiler runs out of registers, each behind a CPU check, with a portable fallback. After a
+change to a compression kernel, run its proofs (`scripts/prove-kernels/README.md`).
 
 ```rust
 use bun_core::strings;

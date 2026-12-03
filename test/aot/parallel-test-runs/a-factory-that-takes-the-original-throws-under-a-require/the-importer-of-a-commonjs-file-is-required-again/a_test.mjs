@@ -1,0 +1,12 @@
+import { jest, test } from "bun:test";
+test("t", async () => {
+  let calls = 0;
+  jest.doMock("./w.cjs", () => {
+    console.log("factory");
+    jest.requireActual("./w.cjs");
+    if (!calls++) throw new Error("thrown");
+    return { v: "mock" };
+  });
+  try { require("./reads.mjs"); } catch (error) { console.log(error.message); }
+  console.log(require("./reads.mjs").v);
+});

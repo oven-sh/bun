@@ -44,11 +44,26 @@ import(path.join(__dirname, "plugins", "module.mjs")).then(m => console.log("imp
 };
 
 // A test's timeout also counts the time its commands wait. Only a build keeps a processor busy for seconds, so the other commands do not queue behind builds.
-async function run(cwd: string, cmd: string[], env = bunEnv) {
+// The timeout names no command, so one that takes long names itself.
+async function run(cwd: string, cmd: string[], env = bunEnv, limit?: number) {
   const isBuild = cmd[0] === bunExe() && cmd[1] === "build";
-  const start = () => runCommand(cmd, cwd, env);
-  const { stdout, stderr, exitCode } = await (isBuild ? slot(start) : start());
-  return { stdout, stderr, exitCode };
+  let isWaiting = isBuild;
+  let seconds = 0;
+  const naming = setInterval(() => {
+    seconds += 30;
+    const state = isWaiting ? "still waits for a processor" : "has not ended";
+    console.error(`After ${seconds} s a command ${state}: ${cmd.join(" ")} (in ${cwd})`);
+  }, 30_000);
+  const start = () => {
+    isWaiting = false;
+    return runCommand(cmd, cwd, env, limit);
+  };
+  try {
+    const { stdout, stderr, exitCode } = await (isBuild ? slot(start) : start());
+    return { stdout, stderr, exitCode };
+  } finally {
+    clearInterval(naming);
+  }
 }
 
 const build = (app: string, ...entryPoints: string[]) =>
@@ -771,6 +786,21 @@ console.log(require(path.join(__dirname, "vendor", "addon", ["addon", "node"].jo
 `,
 };
 
+const limitOfTheSystemCompiler = 90_000;
+// A compiler that is killed can leave a child behind that holds its pipes, so this does not wait for them.
+async function runSystemCompiler(folder: string, command: string[]) {
+  const { promise: timeIsUp, reject } = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => reject(new Error(`The C compiler took over ${limitOfTheSystemCompiler / 1000} s: ${command.join(" ")}`)),
+    limitOfTheSystemCompiler,
+  );
+  try {
+    return await Promise.race([run(folder, command, bunEnv, limitOfTheSystemCompiler), timeIsUp]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // addon.node, and vendor/ with an addon that links to a shared library beside it.
 async function compileAddons() {
   const isDarwin = process.platform === "darwin";
@@ -812,7 +842,7 @@ async function compileAddons() {
       ...(isWindows ? [] : [`-Wl,-rpath,${isDarwin ? "@loader_path" : "$ORIGIN"}/../lib`]),
     ],
   ]) {
-    const compiled = await run(folder, command);
+    const compiled = await runSystemCompiler(folder, command);
     expect({ stderr: compiled.exitCode ? compiled.stderr : "", exitCode: compiled.exitCode }).toEqual({
       stderr: "",
       exitCode: 0,

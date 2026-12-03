@@ -404,28 +404,15 @@ pub(super) fn build_module_records(
     }
 }
 
-fn find_es_module_records(input: &RecordInput<'_, '_>, count: usize) -> Vec<bool> {
-    let mut is_es_module = vec![false; count];
-    for (index, module) in input.modules.modules.iter().enumerate() {
-        if let (Some(id), &ProgramModule::File(file)) = (input.numbering.modules[index], module) {
-            let graph = input.projects.get(file.project).graph;
-            let kind = graph.interop(ModuleRef::File(file.file)).kind;
-            is_es_module[id.index()] = kind == ModuleKind::SourceText;
-        }
-    }
-    is_es_module
-}
-
 fn is_statement(request: &generated::ModuleRequest) -> bool {
     request.kind == ModuleRequestKind::Import && !request.is_hoisted
 }
 
-/// Keeps the imports that the load comes to. It evaluates no ES module beside the way to the module that throws, and in a test run it calls the factories of mocks that deferred imports name.
+/// Keeps the imports that the load comes to. In a test run it calls the factories of mocks that deferred imports name.
 fn end_load_at_throw(
     modules: &mut [generated::Module],
     importer: usize,
     next_on_the_way: Option<ModuleId>,
-    is_es_module: &[bool],
     runs_tests: bool,
 ) {
     let written = core::mem::take(&mut modules[importer].requests);
@@ -442,8 +429,6 @@ fn end_load_at_throw(
     for request in &mut kept {
         if Some(request.target) == next_on_the_way {
             request.phase = ImportPhase::Evaluation;
-        } else if is_es_module[request.target.index()] {
-            request.phase = ImportPhase::Defer;
         }
         request.is_dynamic_star_export = false;
         request.star_place = None;
@@ -453,7 +438,8 @@ fn end_load_at_throw(
         let is_listed = |it: &generated::ModuleRequest| {
             it.target == request.target && (is_import || it.kind == ModuleRequestKind::Require)
         };
-        if kept.iter().any(is_listed) {
+        let flags = modules[request.target.index()].flags;
+        if kept.iter().any(is_listed) || flags.contains(ModuleFlags::IS_CHECK_OF_NAMES) {
             continue;
         }
         kept.push(generated::ModuleRequest {
@@ -501,11 +487,10 @@ fn end_loads_at_modules_that_throw(modules: &mut [generated::Module], input: &Re
             }
         }
     }
-    let is_es_module = find_es_module_records(input, modules.len());
     let application = input.projects.get(ProjectId::Application);
     let runs_tests = application.graph.runs_tests();
     for (module, next) in on_the_way {
-        end_load_at_throw(modules, module, next, &is_es_module, runs_tests);
+        end_load_at_throw(modules, module, next, runs_tests);
     }
 }
 
@@ -1243,6 +1228,8 @@ impl RecordBuilder<'_, '_, '_> {
                 let own = ModuleRef::File(file.file);
                 record.flags |= self.planned_flags(file.project, own);
                 record.exposes_global_object = graph.exposes_global_object(own);
+                record.exports_are_read_off_module_object =
+                    graph.commonjs().uses_module_object(own);
                 record.requests = self.build_requests(file.project, own);
                 record.exports_variable = input.exports_variable(ProgramModule::File(file));
             }

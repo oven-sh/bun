@@ -88,7 +88,9 @@ const spots: Record<string, Spot> = {
     ],
   },
   "a-throw": { body: [["weigh(1, 2);"], ["weigh(1, 2);", 'throw new Error("thrown");']] },
-  "a-throw-behind-an-await": { body: [["await spinEventLoop(1);"], ["await spinEventLoop(1);", 'throw new Error("behind an await");']] },
+  "a-throw-behind-an-await": {
+    body: [["await spinEventLoop(1);"], ["await spinEventLoop(1);", 'throw new Error("behind an await");']],
+  },
   "a-rejection-that-is-handed-back": {
     body: [["return Promise.resolve(weigh(1, 2));"], ['return Promise.reject(new Error("handed back"));']],
   },
@@ -100,8 +102,24 @@ const spots: Record<string, Spot> = {
   },
   "a-throw-in-a-timer": {
     body: [
-      ["const timer = Promise.withResolvers();", "setTimeout(() => {", "  timer.resolve();", "  weigh(1, 2);", "}, 5);", "await timer.promise;", "await spinEventLoop();"],
-      ["const timer = Promise.withResolvers();", "setTimeout(() => {", "  timer.resolve();", '  throw new Error("in a timer");', "}, 5);", "await timer.promise;", "await spinEventLoop();"],
+      [
+        "const timer = Promise.withResolvers();",
+        "setTimeout(() => {",
+        "  timer.resolve();",
+        "  weigh(1, 2);",
+        "}, 5);",
+        "await timer.promise;",
+        "await spinEventLoop();",
+      ],
+      [
+        "const timer = Promise.withResolvers();",
+        "setTimeout(() => {",
+        "  timer.resolve();",
+        '  throw new Error("in a timer");',
+        "}, 5);",
+        "await timer.promise;",
+        "await spinEventLoop();",
+      ],
     ],
   },
   "a-throw-in-a-microtask": {
@@ -267,6 +285,7 @@ const spots: Record<string, Spot> = {
         "});",
         'asked(() => require("./rod.mjs"));',
         "await spinEventLoop();",
+        'await import("./rod.mjs");',
       ],
       [
         'vi.doMock("./reel.mjs", async () => {',
@@ -279,6 +298,7 @@ const spots: Record<string, Spot> = {
         "});",
         'asked(() => require("./rod.mjs"));',
         "await spinEventLoop();",
+        'await import("./rod.mjs");',
       ],
     ],
   },

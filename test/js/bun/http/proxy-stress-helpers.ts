@@ -18,6 +18,7 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import { once } from "node:events";
 import { tls as tlsCert } from "harness";
+import { untilRefused } from "../../../_util/until-refused";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Environment hygiene: ambient HTTP_PROXY / NO_PROXY on CI hosts will reroute
@@ -713,8 +714,7 @@ export interface DeadPort {
 }
 
 /**
- * A port on 127.0.0.1 that refuses connections for as long as the returned
- * handle is alive.
+ * A port that refuses connections, on 127.0.0.1 and ::1, for as long as the returned handle is alive.
  *
  * The port is held as the *local* side of a live TCP connection: bound, so
  * the kernel's ephemeral allocator will not hand it to a concurrent
@@ -728,27 +728,26 @@ export interface DeadPort {
  * never picks a port that `bind()` holds.
  */
 export async function deadPort(): Promise<DeadPort> {
-  let accepted: net.Socket | undefined;
-  const sink = net.createServer(s => {
-    accepted = s;
-    s.on("error", () => {});
-  });
-  sink.listen(0, "127.0.0.1");
-  await once(sink, "listening");
-  const holder = net.connect({ host: "127.0.0.1", port: (sink.address() as net.AddressInfo).port });
-  holder.on("error", () => {});
-  await once(holder, "connect");
-  const port = (holder.address() as net.AddressInfo).port;
-  // `sink` has served its purpose (giving `holder` something to connect to);
-  // stop accepting so its listening port can be recycled. The established
-  // connection — and with it `holder`'s local-port binding — survives
-  // server.close().
-  sink.close();
+  // Without a host, the port is free on both address families.
+  const server = net.createServer().listen(0);
+  await once(server, "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const held: net.Socket[] = [];
+  const hosts: string[] = [];
+  for (const host of ["127.0.0.1", "::1"]) {
+    const accepted = once(server, "connection");
+    const holder = net.connect(port, host);
+    if (!(await once(holder, "connect").catch(() => null))) continue; // This machine has no IPv6.
+    const [peer] = await accepted;
+    for (const socket of [holder, peer]) held.push(socket.on("error", () => {}));
+    hosts.push(host);
+  }
+  server.close();
+  for (const host of hosts) await untilRefused(port, host);
   return {
     port,
     [Symbol.dispose]() {
-      holder.destroy();
-      accepted?.destroy();
+      for (const socket of held) socket.destroy();
     },
   };
 }

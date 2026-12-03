@@ -322,24 +322,22 @@ describe.concurrent("WriteStream destroy()", () => {
       }
       (async () => {
         // A debug build opens each builtin module's file on first use, so load them while it still can.
+        const copiesOfStdout = () => fs.readdirSync("/dev/fd").filter(fd => isOpen(+fd) && fs.fstatSync(+fd).ino === fs.fstatSync(1).ino).length;
+        const copies = ${exhaustDescriptors} && copiesOfStdout();
         const warmup = new tty.WriteStream(1);
         warmup.destroy();
         await once(warmup, "close");
+        // Another thread closes the descriptor of the warmup.
+        while (${exhaustDescriptors} && copiesOfStdout() > copies) await Bun.sleep(1);
 
         const held = [];
         let code;
-        const streams = [0, 1, 2].map(fd => {
-          for (let attempt = 0; ; attempt++) {
-            try {
-              while (${exhaustDescriptors}) held.push(fs.openSync(process.execPath, "r"));
-            } catch (e) {
-              code = e.code;
-            }
-            const stream = new Sub(fd);
-            // Another thread closes the descriptor of the warmup, which can be after the last open.
-            if (!code || !hasSink(stream) || attempt === 10) return stream;
-          }
-        });
+        try {
+          while (${exhaustDescriptors}) held.push(fs.openSync(process.execPath, "r"));
+        } catch (e) {
+          code = e.code;
+        }
+        const streams = [0, 1, 2].map(fd => new Sub(fd));
         held.forEach(fd => fs.closeSync(fd));
         await new Promise(resolve => setImmediate(resolve)); // a write before construction ends is only queued
         for (const stream of streams) {

@@ -1,4 +1,4 @@
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 
 const { isWindows } = require("../../node/test/common");
 
@@ -13,7 +13,15 @@ async function toUtf8(out: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<str
 }
 
 describe("yes is killed", () => {
+  // The wall-clock window below includes the child's startup (bunExe() has to
+  // boot before `yes` writes its first byte). On a debug/ASAN build that startup
+  // alone is ~150-250ms, so the release 100ms budget is spent before maxBuffer
+  // has anything to measure. Byte-level promptness is asserted by the "caps the
+  // buffer" tests below; this is the coarse "didn't wait a full tick" sanity check.
+  const killWindow = isDebug || isASAN ? 1000 : 100;
+
   test("Bun.spawn", async () => {
+    const timeStart = Date.now();
     const proc = Bun.spawn([bunExe(), "exec", "yes"], {
       maxBuffer: 256,
       killSignal: isWindows ? "SIGKILL" : "SIGHUP",
@@ -22,6 +30,8 @@ describe("yes is killed", () => {
     await proc.exited;
     expect(proc.exitCode).toBe(null);
     expect(proc.signalCode).toBe(isWindows ? "SIGKILL" : "SIGHUP");
+    const timeEnd = Date.now();
+    expect(timeEnd - timeStart).toBeLessThan(killWindow);
     const result = await toUtf8(proc.stdout);
     expect(result).toStartWith("y\n".repeat(128));
     const stderr = await toUtf8(proc.stderr);
@@ -29,6 +39,7 @@ describe("yes is killed", () => {
   });
 
   test("Bun.spawnSync", () => {
+    const timeStart = Date.now();
     const proc = Bun.spawnSync([bunExe(), "exec", "yes"], {
       maxBuffer: 256,
       killSignal: isWindows ? "SIGKILL" : "SIGHUP",
@@ -37,31 +48,13 @@ describe("yes is killed", () => {
     expect(proc.exitedDueToMaxBuffer).toBe(true);
     expect(proc.exitCode as number | null).toBe(null);
     expect(proc.signalCode).toBe(isWindows ? "SIGKILL" : "SIGHUP");
+    const timeEnd = Date.now();
+    expect(timeEnd - timeStart).toBeLessThan(killWindow);
     const result = proc.stdout.toString("utf-8");
     expect(result).toStartWith("y\n".repeat(128));
     const stderr = proc.stderr.toString("utf-8");
     expect(stderr).toBe("");
   });
-});
-
-// A busy machine is late in some runs, a kill that waits for something else to wake the event loop in all of them.
-test.each([
-  ["Bun.spawn", "maxBuffer", "yes", { maxBuffer: 256 }],
-  ["Bun.spawn", "timeout", "sleep 5", { timeout: 100 }],
-  ["Bun.spawnSync", "maxBuffer", "yes", { maxBuffer: 256 }],
-  ["Bun.spawnSync", "timeout", "sleep 5", { timeout: 100 }],
-])("%s kills at once for %s", async (api, _, command, limit) => {
-  const cmd = [bunExe(), "exec", command];
-  const options = { ...limit, env: bunEnv, killSignal: "SIGKILL", stdout: "pipe", stderr: "pipe" } as const;
-  let fastest = Infinity;
-  for (let run = 0; run < 3 && fastest >= 1000; run++) {
-    const start = performance.now();
-    const proc = api === "Bun.spawn" ? Bun.spawn(cmd, options) : Bun.spawnSync(cmd, options);
-    if ("exited" in proc) await proc.exited;
-    fastest = Math.min(fastest, performance.now() - start);
-    expect(proc.signalCode).toBe("SIGKILL");
-  }
-  expect(fastest).toBeLessThan(1000);
 });
 
 describe("Bun.spawnSync kills a child that it is told to kill before it waits", () => {
@@ -212,6 +205,7 @@ describe("maxBuffer infinity does not limit the number of bytes", () => {
 
 describe("timeout kills the process", () => {
   test("Bun.spawn", async () => {
+    const timeStart = Date.now();
     const proc = Bun.spawn([bunExe(), "exec", "sleep 5"], {
       timeout: 100,
       killSignal: isWindows ? "SIGKILL" : "SIGHUP",
@@ -220,6 +214,8 @@ describe("timeout kills the process", () => {
     await proc.exited;
     expect(proc.exitCode).toBe(null);
     expect(proc.signalCode).toBe(isWindows ? "SIGKILL" : "SIGHUP");
+    const timeEnd = Date.now();
+    expect(timeEnd - timeStart).toBeLessThan(200); // make sure it's terminating early
     const result = await toUtf8(proc.stdout);
     expect(result).toBe("");
     const stderr = await toUtf8(proc.stderr);
@@ -274,6 +270,7 @@ describe("timeout kills the process", () => {
     // time spawnSync returns at least 100ms have elapsed. Date.now() truncates to
     // whole milliseconds, so floor(end) - floor(start) can equal exactly 100.
     expect(timeEnd - timeStart).toBeGreaterThanOrEqual(100); // make sure it actually waits
+    expect(timeEnd - timeStart).toBeLessThan(200); // make sure it's terminating early
     const result = proc.stdout.toString("utf-8");
     expect(result).toBe("");
     const stderr = proc.stderr.toString("utf-8");
@@ -293,6 +290,7 @@ describe("timeout Infinity does not kill the process", () => {
     expect(proc.exitCode).toBe(0);
     const timeEnd = Date.now();
     expect(timeEnd - timeStart).toBeGreaterThan(1000); // make sure it actually waits
+    expect(timeEnd - timeStart).toBeLessThan(1500); // make sure it's terminating early
     const result = await toUtf8(proc.stdout);
     expect(result).toBe("");
     const stderr = await toUtf8(proc.stderr);
@@ -309,6 +307,7 @@ describe("timeout Infinity does not kill the process", () => {
     expect(proc.exitCode).toBe(0);
     const timeEnd = Date.now();
     expect(timeEnd - timeStart).toBeGreaterThan(1000); // make sure it actually waits
+    expect(timeEnd - timeStart).toBeLessThan(1500);
     const result = proc.stdout.toString("utf-8");
     expect(result).toBe("");
     const stderr = proc.stderr.toString("utf-8");

@@ -855,6 +855,7 @@ describe("Date.now() mocking", () => {
   });
 
   test("Date.now() returns to real time when fake timers are disabled", () => {
+    const start = Bun.nanoseconds();
     const realBefore = Date.now();
     vi.useFakeTimers();
     const initialFakeTime = Date.now();
@@ -864,8 +865,8 @@ describe("Date.now() mocking", () => {
     vi.useRealTimers();
 
     const realNow = Date.now();
-    expect(realNow).toBeGreaterThanOrEqual(realBefore);
-    expect(realNow).toBeLessThan(realBefore + 60_000);
+    expect(initialFakeTime).toBeWithin(realBefore, realNow + 1);
+    expect(realNow - realBefore).toBeLessThanOrEqual(Math.ceil((Bun.nanoseconds() - start) / 1e6) + 1);
   });
 
   test("Date.now() advances with advanceTimersToNextTimer", () => {
@@ -1070,6 +1071,7 @@ describe("performance.now() mocking", () => {
   });
 
   test("performance.now() returns to real time when fake timers are disabled", () => {
+    const start = Bun.nanoseconds();
     const initialRealTime = performance.now();
     vi.useFakeTimers();
     const initialFakeTime = performance.now();
@@ -1081,7 +1083,7 @@ describe("performance.now() mocking", () => {
 
     const realNow = performance.now();
     expect(realNow).toBeGreaterThanOrEqual(initialRealTime);
-    expect(realNow).toBeLessThan(initialRealTime + 60_000);
+    expect(realNow - initialRealTime).toBeLessThanOrEqual((Bun.nanoseconds() - start) / 1e6);
   });
 
   test("performance.now() advances with advanceTimersToNextTimer", () => {

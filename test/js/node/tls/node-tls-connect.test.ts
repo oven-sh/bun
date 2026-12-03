@@ -7459,12 +7459,12 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
         return user + system;
       }
 
-      // The best of two to six interleaved runs each, so that a busy machine does not decide the ratio.
-      let small = Infinity;
-      let large = Infinity;
-      for (let run = 0; run < 2 || (run < 6 && large / small >= 4); run++) {
-        small = Math.min(small, await cpuTimeToReceive(64 * 1024));
-        large = Math.min(large, await cpuTimeToReceive(Infinity));
+      // Added up: a run takes about 10 ms, and Linux may count in ticks of 4.
+      let small = 0;
+      let large = 0;
+      for (let run = 0; run < 5; run++) {
+        small += await cpuTimeToReceive(64 * 1024);
+        large += await cpuTimeToReceive(Infinity);
       }
       // About 1 when the cost is linear in the chunk, 16 and up when it is quadratic.
       expect(large / small).toBeLessThan(4);

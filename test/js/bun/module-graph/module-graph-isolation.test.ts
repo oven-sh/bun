@@ -67,10 +67,14 @@ const dir = String(
       // What the graph had already queued runs once; nothing that starts settles, so the loop takes
       // no step after that.
       const before = state.ticks;
-      await hostTurnsPass(100);
-      // The next step of a loop that went on would take about as long as that one.
-      if (state.ticks === before + 1) await hostTurnsPass(2 * hostTurns);
-      const quiet = state.ticks <= before + 1;
+      await hostTurnsPass(50);
+      const soonAfter = state.ticks;
+      await hostTurnsPass(50);
+      // Only an import() that had not finished may still reject, once its file has been read. The next step of a
+      // loop that went on would take about as long as that one.
+      const mayBeLate = name.startsWith("import()");
+      if (mayBeLate && state.ticks === before + 1) await hostTurnsPass(2 * hostTurns);
+      const quiet = state.ticks <= before + 1 && (mayBeLate || state.ticks === soonAfter);
       writeSync(1, quiet ? "stops\\n" : "keeps running\\n");
       process.exit(0);
     `,

@@ -1409,26 +1409,27 @@ it("object property enumeration scales linearly with property count", () => {
     for (let i = 0; i < n; i++) o["p" + i] = i;
     return o;
   }
-  function timeInspect(o, times) {
+  function timeInspect(o) {
     const t0 = performance.now();
-    for (let i = 0; i < times; i++) Bun.inspect(o);
-    return performance.now() - t0;
+    const out = Bun.inspect(o);
+    return { ms: performance.now() - t0, out };
   }
 
   const small = makeWide(3000);
   const large = makeWide(30000);
 
   withoutAggressiveGC(() => {
+    Bun.inspect(small); // warm up
+    const s = timeInspect(small);
+    const l = timeInspect(large);
+
     // Output still lists every property (no behavior change).
-    expect(Bun.inspect(small).includes("p2999")).toBe(true);
-    expect(Bun.inspect(large).includes("p29999")).toBe(true);
+    expect(s.out.includes("p2999")).toBe(true);
+    expect(l.out.includes("p29999")).toBe(true);
 
     // Per-property cost must stay roughly constant as n grows 10x. The previous
     // Vector-based visited-property dedup was O(n^2), giving a ~9x ratio here.
-    // A busy machine gets more rounds.
-    let ratio = Infinity;
-    for (let i = 0; i < 5 && ratio >= 3; i++) ratio = timeInspect(large, 1) / timeInspect(small, 10);
-    expect(ratio).toBeLessThan(3);
+    expect(l.ms / 30000 / (s.ms / 3000)).toBeLessThan(3);
   });
 });
 

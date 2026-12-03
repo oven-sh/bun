@@ -201,7 +201,7 @@ pub(super) struct FlowMemo {
     stopping_calls: Vec<u64>,
     /// The functions whose `type_predicates_from_body` is being computed:
     /// `sig.resolvedTypePredicate = c.noTypePredicate`.
-    type_predicates_in_progress: SmallVec<[(FileId, FnId); 2]>,
+    type_predicates_in_progress: FxHashSet<(FileId, FnId)>,
     /// `flowNodePostSuper`
     flow_node_post_super: FxHashMap<(FileId, FlowId), bool>,
     /// `finalArrayType` of an evolving array type whose element type is a union.
@@ -10835,17 +10835,27 @@ impl<'p, 's> Checker<'p, 's> {
         if (self.flow_memo.type_predicates_in_progress).contains(&(file, func)) {
             return None;
         }
-        self.flow_memo
-            .type_predicates_in_progress
-            .push((file, func));
+        self.resolve_return_type_before_predicate(file, func);
+        (self.flow_memo.type_predicates_in_progress).insert((file, func));
         let (predicate, stored) = self.run_memoizable(|c| {
             c.check_if_expression_refines_any_parameter(file, func, body, before)
         });
-        self.flow_memo.type_predicates_in_progress.pop();
+        (self.flow_memo.type_predicates_in_progress).remove(&(file, func));
         if let Some(stored) = stored {
             (self.p.type_predicates_from_body).insert(&self.task, (file, func), predicate, stored);
         }
         predicate
+    }
+
+    #[inline]
+    fn resolve_return_type_before_predicate(&mut self, file: FileId, func: FnId) {
+        if self.is_half_of_stack_in_use()
+            && self.takes_context(file, func).is_none()
+            && !self.is_in_flight(Query::Return(file, func))
+        {
+            cold_path();
+            self.return_type_of_fn(file, func);
+        }
     }
 
     /// True if every later `inferred_predicate` call for `func` returns the same result without

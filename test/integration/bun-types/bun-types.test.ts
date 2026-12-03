@@ -910,37 +910,69 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  async function checkSource(name: string, lib: string[], source: string, options: Partial<ts.CompilerOptions> = {}) {
+    const checkDir = join(TEMP_DIR, name);
+    const tsconfig = structuredClone(sourceTsconfig);
+    tsconfig.include = ["check.ts"];
+    Object.assign(tsconfig.compilerOptions, options);
+    tsconfig.compilerOptions.lib = lib;
+    tsconfig.compilerOptions.typeRoots = [join(BASE_FIXTURE_DIR, "node_modules", "@types")];
+    await mkdir(checkDir, { recursive: true });
+    await makeTree(checkDir, {
+      "tsconfig.json": JSON.stringify(tsconfig, null, 2),
+      "check.ts": source,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
+      env: bunEnv,
+      cwd: checkDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(stderr.trim()).toBe("");
+    expect(stdout.trim()).toBe("");
+    expect(exitCode).toBe(0);
+  }
+
+  // Runs on debug builds too, same as the Bun.mmap block above. These forms run on Bun,
+  // and lib.dom rejects them, so they cannot go into the fixture that both configurations check.
+  describe("web globals without lib.dom", () => {
+    test("follow the runtime", async () => {
+      await checkSource(
+        "web-globals-no-lib-dom-check",
+        ["ESNext"],
+        `const url = new URL("https://example.com");
+         new Request({ url, method: "POST" });
+         Response.redirect(url, { status: 302 });
+
+         // lib.dom has an empty \`WebAssembly.Tag\`, and no tag among the values that a module imports.
+         declare const compiled: WebAssembly.Module;
+         declare const settings: { trace?: boolean };
+         const tag = new WebAssembly.Tag({ parameters: ["i32"] });
+         const exception = new WebAssembly.Exception(tag, [1], { traceStack: settings.trace });
+         WebAssembly.instantiate(compiled, { env: { thrown: tag, thrownByJavaScript: WebAssembly.JSTag } });
+         // @ts-expect-error - a string is not a value that a module imports
+         WebAssembly.instantiate(compiled, { env: { thrown: "tag" } });
+         // @ts-expect-error - a number is not a tag
+         exception.is(42);
+         // @ts-expect-error - an object is not a tag
+         new WebAssembly.Exception({}, []);
+
+         // @ts-expect-error - the runtime ignores \`endings\` (#11796), so the option is not declared
+         new Blob(["a"], { endings: "native" });`,
+        { exactOptionalPropertyTypes: true },
+      );
+    });
+  });
+
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe("Event and EventTarget", () => {
-    async function checkEventFixture(name: string, lib: string[], source: string) {
-      const checkDir = join(TEMP_DIR, name);
-      const tsconfig = structuredClone(sourceTsconfig);
-      tsconfig.include = ["event-check.ts"];
-      tsconfig.compilerOptions.lib = lib;
-      tsconfig.compilerOptions.typeRoots = [join(BASE_FIXTURE_DIR, "node_modules", "@types")];
-      await mkdir(checkDir, { recursive: true });
-      await makeTree(checkDir, {
-        "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "event-check.ts": source,
-      });
-
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
-        env: bunEnv,
-        cwd: checkDir,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-
-      expect(stderr.trim()).toBe("");
-      expect(stdout.trim()).toBe("");
-      expect(exitCode).toBe(0);
-    }
-
     test("lib.dom's composedPath() declaration wins when lib.dom is loaded", async () => {
-      await checkEventFixture(
+      await checkSource(
         "event-lib-dom-check",
         ["ESNext", "DOM"],
         `// lib.dom declares composedPath(): EventTarget[]. The Node-style tuple
@@ -951,7 +983,7 @@ describe("@types/bun integration test", () => {
     });
 
     test("the Node-style composedPath() tuple applies without lib.dom", async () => {
-      await checkEventFixture(
+      await checkSource(
         "event-no-lib-dom-check",
         ["ESNext"],
         `declare const e: Event;
@@ -964,7 +996,7 @@ describe("@types/bun integration test", () => {
     // so without lib.dom it is declared as `undefined`. With lib.dom the
     // browser declaration applies, like every other UseLibDomIfAvailable global.
     test("EventSource is undefined without lib.dom", async () => {
-      await checkEventFixture(
+      await checkSource(
         "eventsource-no-lib-dom-check",
         ["ESNext"],
         `export const absent: undefined = EventSource;
@@ -974,7 +1006,7 @@ describe("@types/bun integration test", () => {
     });
 
     test("EventSource is lib.dom's when lib.dom is loaded", async () => {
-      await checkEventFixture(
+      await checkSource(
         "eventsource-lib-dom-check",
         ["ESNext", "DOM"],
         `export const es: EventSource = new EventSource("http://localhost");

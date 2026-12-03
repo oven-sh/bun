@@ -3777,6 +3777,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         if most == 0 {
+            if has_no_type_parameters {
+                self.keep_until_checked();
+            }
             self.error_at(at, 2315, &[Arg::Sym(sym)]);
             return None;
         }

@@ -9,15 +9,19 @@ import { join } from "node:path";
 
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
-// For `eai-<key>.test` the shim's getaddrinfo() returns EAI_<KEY>. The values are the error's code and its errno, which is Node's (libuv's UV_EAI_<KEY>).
+// For `eai-<key>.test` the shim's getaddrinfo() returns EAI_<KEY>. The values are the error's code and errno, as in Node.
 const EAI_CASES = {
   noname: ["ENOTFOUND", -3008],
   nodata: ["ENOTFOUND", -3007],
   again: ["EAI_AGAIN", -3001],
-  fail: ["EBADRESP", -3004],
-  memory: ["ENOMEM", -3006],
-  family: ["EBADFAMILY", -3005],
-  addrfamily: ["EBADFAMILY", -3000],
+  fail: ["EAI_FAIL", -3004],
+  memory: ["EAI_MEMORY", -3006],
+  family: ["EAI_FAMILY", -3005],
+  addrfamily: ["EAI_ADDRFAMILY", -3000],
+  overflow: ["EAI_OVERFLOW", -3009],
+  socktype: ["EAI_SOCKTYPE", -3011],
+  // errno names no cause. Node's errno is -3007.
+  system: ["ENOTFOUND", -3008],
 } as const;
 
 // FAIL_EPOLL_ADD=listener: listening TCP sockets (SO_ACCEPTCONN).
@@ -101,6 +105,7 @@ for (const hostname of ${JSON.stringify(Object.keys(EAI_CASES).map(key => `eai-$
       server.listen(0, hostname, () => server.close(() => resolve("listening")));
     });
   }
+  if (hostname !== "eai-system.test") out["dns " + hostname] = await require("node:dns").promises.lookup(hostname).catch(shape);
 }
 console.log(JSON.stringify(out));
 `;
@@ -399,7 +404,7 @@ test.concurrent.skipIf(!isLinux || !cc)(
     const out: Record<string, object> = {};
     for (const [key, [code, errno]] of Object.entries(EAI_CASES)) {
       const hostname = `eai-${key}.test`;
-      for (const api of ["Bun.serve", "Bun.listen", "http", "net"]) {
+      for (const api of ["Bun.serve", "Bun.listen", "http", "net", ...(key === "system" ? [] : ["dns"])]) {
         out[`${api} ${hostname}`] = {
           code,
           errno,

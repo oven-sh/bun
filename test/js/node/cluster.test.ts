@@ -2604,6 +2604,45 @@ test.concurrent.each(["port", "0"])(
   },
 );
 
+test.concurrent.skipIf(isWindows).each([
+  [
+    "listens after dns.lookup() threw for its host",
+    `server.once("error", error => (console.log(error.code), server.listen(0, "127.0.0.1", done)));
+     server.listen(0, "a\\0b");`,
+    "ERR_INVALID_ARG_VALUE\nlistening",
+  ],
+  [
+    "listens by itself after disconnect() dropped the primary's reply",
+    `server.listen(0, "127.0.0.1");
+     cluster.worker.disconnect();
+     process.once("disconnect", () => server.listen({ port: 0, host: "127.0.0.1", exclusive: true }, done));`,
+    "listening",
+  ],
+  [
+    "keeps the bind that an 'error' listener started when another one throws",
+    `require("node:dns").lookup = (host, callback) => callback(new Error("lookup"));
+     server.once("error", () => server.listen(0, "127.0.0.1", done));
+     server.once("error", () => { throw new Error("listener"); });
+     server.listen(0, "name.test");
+     server.once("error", () => {});
+     try { server.listen(0, "127.0.0.1"); } catch (error) { console.log(error.code); }`,
+    "ERR_SERVER_ALREADY_LISTEN\nlistening",
+  ],
+])("a worker's http.Server %s", async (_, script, expected) => {
+  using dir = tempDir("cluster-pending-bind", {
+    "fixture.js": `
+      const cluster = require("node:cluster");
+      if (cluster.isPrimary) cluster.fork();
+      else {
+        const server = require("node:http").createServer();
+        const done = () => (console.log("listening"), process.exit());
+        ${script}
+      }
+    `,
+  });
+  expect(await bunRun(joinP(String(dir), "fixture.js"))).toSpawn(expected);
+});
+
 test.skipIf(isWindows).concurrent.each([
   ["net, SCHED_RR", "SCHED_RR", `require("node:net").createServer().listen(0, "127.0.0.1", onListening)`],
   ["net, SCHED_NONE", "SCHED_NONE", `require("node:net").createServer().listen(0, "127.0.0.1", onListening)`],

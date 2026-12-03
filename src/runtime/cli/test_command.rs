@@ -2774,6 +2774,7 @@ impl TestCommand {
             .set(Some(&reporter.jest));
         // Clone (not take): build_worker_argv reads ctx.preloads to forward --preload.
         vm.preload.set(ctx.preloads.clone());
+        vm.dns_result_order.set(bun_dns::Order::for_connect() as u8);
         if reporter.jest.reports_to_junit {
             vm.on_print_error_zig_exception
                 .set(Some(bun_test::BunTest::record_printed_error));
@@ -3684,6 +3685,7 @@ impl TestCommand {
                                 .bun_test_root
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+                            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
                         }
                     }
                 }

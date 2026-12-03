@@ -1802,20 +1802,23 @@ describe("resolve record types", () => {
     });
   });
 
-  const turnEventLoopForever = JSON.stringify(`(${turnEventLoopUntil})(new Promise(() => {}))`);
+  // Loading the helper would use up the timeout.
+  const loadTurnEventLoop = `globalThis.turnEventLoopUntil = ${turnEventLoopUntil};`;
+  const turnEventLoopForever = JSON.stringify(`turnEventLoopUntil(new Promise(() => {}))`);
 
   test.concurrent("a callback that a timeout of node:vm ends does not keep the others from running", async () => {
     const script = `
-      let timedOut = false;
+      ${loadTurnEventLoop}
+      let timedOut;
       dns.lookup("localhost", () => { while (!timedOut); });
       dns.lookup("localhost", () => console.log("called", timedOut));
       try {
         vm.runInThisContext(${turnEventLoopForever}, { timeout: 100 });
-      } catch {
-        timedOut = true;
+      } catch (error) {
+        timedOut = error.code ?? error;
       }
     `;
-    expect(await bunRun(["-e", script])).toSpawn("called true");
+    expect(await bunRun(["-e", script])).toSpawn("called ERR_SCRIPT_EXECUTION_TIMEOUT");
   });
 
   test.concurrent.each([
@@ -1833,6 +1836,7 @@ describe("resolve record types", () => {
     try {
       const script = `
         import { getEventLoopStats } from "bun:internal-for-testing";
+        ${loadTurnEventLoop}
         const [script, resolver] = [new vm.Script(${turnEventLoopForever}), new dns.Resolver({ timeout: 200, tries: 1 })];
         const ask = () => resolver.resolve4("${NAME}", err => console.log(err.code));
         const block = () => void Promise.resolve(100).then(Bun.sleepSync);
@@ -1841,7 +1845,9 @@ describe("resolve record types", () => {
         ${calls};
         try {
           script.runInThisContext({ timeout: 50 });
-        } catch {}
+        } catch (error) {
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+        }
       `;
       expect(await bunRun(["-e", script])).toSpawn(expected);
     } finally {

@@ -2631,16 +2631,18 @@ impl Resolver {
         Ok(promise)
     }
 
-    pub(crate) fn get_runtime_default_result_order_option() -> bun::String {
+    fn runtime_default_result_order() -> Order {
         // `VirtualMachine.dns_result_order` is stored as a raw `u8` (the jsc
         // crate cannot depend on this crate's `Order`); cast through Order's repr(u8).
-        let raw = VirtualMachine::get().dns_result_order.get();
-        let order = match raw {
+        match VirtualMachine::get().dns_result_order.get() {
             4 => Order::Ipv4first,
             6 => Order::Ipv6first,
             _ => Order::Verbatim,
-        };
-        bun::String::static_(<&'static str>::from(order))
+        }
+    }
+
+    pub(crate) fn get_runtime_default_result_order_option() -> bun::String {
+        bun::String::static_(<&'static str>::from(Self::runtime_default_result_order()))
     }
 
     pub(crate) fn set_connect_result_order(order: &[u8]) {
@@ -2650,6 +2652,13 @@ impl Resolver {
         }
         if let Some(order) = Order::from_string(order) {
             internal::set_connect_order(order);
+        }
+    }
+
+    /// The `node:dns` of a new global starts from the default order.
+    pub(crate) fn reset_for_test_isolation(vm: &VirtualMachine) {
+        if !vm.test_isolation_state.shares_global.get() {
+            internal::set_connect_order(Self::runtime_default_result_order());
         }
     }
 }

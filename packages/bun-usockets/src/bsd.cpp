@@ -1500,6 +1500,10 @@ us_fd_t bsd_create_listen_socket(const char *host, int port, int options, int* e
             *error = errno;
             return {};
         }
+        /* With no cause in errno, Node reports ENOTFOUND. */
+        if (gai == EAI_SYSTEM) {
+            gai = EAI_NONAME;
+        }
 #endif
         if (host && strchr(host, ':')) {
             /* An IPv6 literal needs no lookup. It fails when its %zone names no interface. */

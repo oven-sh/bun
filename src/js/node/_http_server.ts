@@ -827,8 +827,10 @@ Server.prototype.address = function () {
 Server.prototype.listen = function () {
   // Before anything is registered, like net.Server: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2270-L2272
   const pendingBind = this[kClusterPendingBind];
-  if (this[serverSymbol] || (pendingBind !== undefined && pendingBind === this[kClusterListeningId]))
-    throw $ERR_SERVER_ALREADY_LISTEN();
+  // A worker that has left drops the primary's reply.
+  const isBinding =
+    pendingBind !== undefined && pendingBind === this[kClusterListeningId] && !cluster.worker?.exitedAfterDisconnect;
+  if (this[serverSymbol] || isBinding) throw $ERR_SERVER_ALREADY_LISTEN();
   const server = this;
   let port, host;
   let socketPath;
@@ -1050,13 +1052,18 @@ function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
   const addressType = isIP(address);
   if (addressType !== 0) return query(address, port, addressType);
   // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2434-L2452
-  require("node:dns").lookup(address, (err, ip, family) => {
-    if (listeningId !== server[kClusterListeningId]) return;
-    if (!err) return query(ip, port, family === 6 ? 6 : 4);
-    server[kClusterPendingBind] = undefined;
-    publishListenError(server, err);
-    server.emit("error", err);
-  });
+  try {
+    require("node:dns").lookup(address, (err, ip, family) => {
+      if (listeningId !== server[kClusterListeningId]) return;
+      if (!err) return query(ip, port, family === 6 ? 6 : 4);
+      server[kClusterPendingBind] = undefined;
+      publishListenError(server, err);
+      server.emit("error", err);
+    });
+  } catch (err) {
+    if (server[kClusterPendingBind] === listeningId) server[kClusterPendingBind] = undefined;
+    throw err;
+  }
 }
 
 Server.prototype[kRealListen] = function (

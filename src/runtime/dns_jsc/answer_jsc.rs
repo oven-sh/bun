@@ -331,20 +331,29 @@ pub(crate) fn error_to_js_with_syscall_and_hostname(
     name_dns_exception(instance, global_this)
 }
 
-/// The `getaddrinfo <CODE> <hostname>` error for what getaddrinfo(3) returned. `None` for 0.
+/// The error `lookup()` of `node:dns` has for what getaddrinfo(3) returned. `None` for 0.
 pub(crate) fn getaddrinfo_error(status: i32, hostname: &[u8]) -> Option<SystemError> {
-    Some(addr_info_error(AddrInfoError::new(status)?, hostname))
-}
-
-fn addr_info_error(AddrInfoError { error, uv }: AddrInfoError, hostname: &[u8]) -> SystemError {
-    let mut err = system_error_with_syscall_and_hostname(error, b"getaddrinfo", hostname);
-    err.errno = uv;
-    err
+    use bun_errno::uv::{UV_EAI_NODATA, UV_EAI_NONAME};
+    let errno = AddrInfoError::new(status)?.uv;
+    let code = match errno {
+        UV_EAI_NODATA | UV_EAI_NONAME => "ENOTFOUND",
+        _ => bun_sys::UV_E::name(errno).unwrap_or("UNKNOWN"),
+    };
+    let message = format_args!("getaddrinfo {code} {}", BStr::new(hostname));
+    Some(SystemError {
+        errno,
+        code: bstr::String::static_(code),
+        message: bstr::String::create_format(message),
+        syscall: bstr::String::static_("getaddrinfo"),
+        hostname: bstr::String::clone_utf8(hostname),
+        ..Default::default()
+    })
 }
 
 /// Thrown before uSockets' synchronous `getaddrinfo` can block on a name that can never resolve.
 pub(crate) fn not_a_hostname_error(global_this: &JSGlobalObject, hostname: &[u8]) -> JSValue {
-    addr_info_error(AddrInfoError::NOT_FOUND, hostname).to_error_instance(global_this)
+    system_error_with_syscall_and_hostname(Error::ENOTFOUND, b"getaddrinfo", hostname)
+        .to_error_instance(global_this)
 }
 
 /// The address that libuv's `uv_inet_pton` reads, without the zone id of an IPv6 address.

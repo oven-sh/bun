@@ -160,6 +160,37 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    [["--isolate"], "ipv4first", "verbatim", [6, 4]],
+    [["--isolate", "--dns-result-order=ipv4first"], "ipv6first", "ipv4first", [4, 6]],
+    [["--parallel=2", "--dns-result-order=ipv4first"], "ipv6first", "ipv4first", [4, 6]],
+  ])(
+    "with %j, a file's dns.setDefaultResultOrder() is undone before the next file",
+    async (flags, set, order, dialed) => {
+      using dir = tempDir("isolate-dns-order", {
+        "a-order.test.ts": `
+        import { test } from "bun:test";
+        import dns from "node:dns";
+        test("replace the order", () => dns.setDefaultResultOrder("${set}"));
+      `,
+        "b-order.test.ts": `
+        import { test, expect } from "bun:test";
+        import { dnsCacheSeed } from "bun:internal-for-testing";
+        import dns from "node:dns";
+        test("node:dns and fetch() have the order of the command line", () => {
+          expect([dns.getDefaultResultOrder(), dnsCacheSeed("order.test", ["::1", "127.0.0.1"])]).toEqual(${JSON.stringify([order, dialed])});
+        });
+      `,
+      });
+      const { stderr, exitCode } = await runTests(String(dir), flags, ["./a-order.test.ts", "./b-order.test.ts"], {
+        ...bunEnv,
+        BUN_TEST_PARALLEL_SCALE_MS: "60000",
+      });
+      expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
+
   // TZ, NODE_TLS_REJECT_UNAUTHORIZED, BUN_CONFIG_VERBOSE_FETCH and the proxy
   // keys have process.env setters with a native side effect outside the global
   // (the WTF time zone override, per-VM caches, the env map the next

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ccb807faf27d84017f5c1be6b6d10965273c283914ab10e76facefe78f1e5418.
+// Written against that file with the SHA-256 53828f61c1bdb221a5b957762d80ead09f15336c17ca47289b7b6cd14f1d42e9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1261,8 +1261,10 @@ Server.prototype.address = function (this: $Node.HttpServer) {
 Server.prototype.listen = function (this: $Node.HttpServer) {
   // Before anything is registered, like net.Server: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2270-L2272
   const pendingBind = this[kClusterPendingBind];
-  if (this[serverSymbol] || (pendingBind !== undefined && pendingBind === this[kClusterListeningId]))
-    throw $ERR_SERVER_ALREADY_LISTEN();
+  // A worker that has left drops the primary's reply.
+  const isBinding =
+    pendingBind !== undefined && pendingBind === this[kClusterListeningId] && !cluster!.worker?.exitedAfterDisconnect;
+  if (this[serverSymbol] || isBinding) throw $ERR_SERVER_ALREADY_LISTEN();
   const server = this;
   let port: number | string | null | undefined, host: string | undefined;
   let socketPath: string | undefined;
@@ -1509,13 +1511,18 @@ function listenInCluster(
   const addressType = isIP(address);
   if (addressType !== 0) return query(address, port, addressType);
   // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2434-L2452
-  require("node:dns").lookup(address, (err, ip, family) => {
-    if (listeningId !== server[kClusterListeningId]) return;
-    if (!err) return query(ip as string, port, family === 6 ? 6 : 4);
-    server[kClusterPendingBind] = undefined;
-    publishListenError(server, err);
-    server.emit("error", err);
-  });
+  try {
+    require("node:dns").lookup(address, (err, ip, family) => {
+      if (listeningId !== server[kClusterListeningId]) return;
+      if (!err) return query(ip as string, port, family === 6 ? 6 : 4);
+      server[kClusterPendingBind] = undefined;
+      publishListenError(server, err);
+      server.emit("error", err);
+    });
+  } catch (err) {
+    if (server[kClusterPendingBind] === listeningId) server[kClusterPendingBind] = undefined;
+    throw err;
+  }
 }
 
 // By the prototypes alone: a read of a symbol off the server may be seen.

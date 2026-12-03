@@ -1,5 +1,5 @@
 use crate::lex::*;
-use crate::program::{Diagnostic, Failed, Global, Res, Sink};
+use crate::program::{Diagnostic, Failed, Global, Res, Sink, Source};
 use crate::util::*;
 use crate::{MOST_BYTES_OF_TEXT, MOST_TOKENS, Tu};
 
@@ -67,6 +67,9 @@ impl File {
     pub(crate) fn text<'a>(&self, all: &'a [u8]) -> &'a [u8] {
         &all[self.start as usize..][..self.len as usize]
     }
+    fn dir(&self) -> &[u8] {
+        &self.path[..bun_highway::last_index_of_char(&self.path, b'/').map_or(0, |i| i + 1)]
+    }
 }
 
 macro_rules! specials { ($($n:ident $s:literal),* $(,)?) => {
@@ -86,9 +89,40 @@ pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($name:literal),*) => { static OWN: &[(&[u8], &[u8])] = &[$(($name.as_bytes(), include_bytes!(concat!("include/", $name)))),*]; } }
 own! { "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdnoreturn.h" }
 const MOST_NESTED_INCLUDES: usize = 200;
+const MOST_BYTES_OF_LIST_OF_PARTS: u32 = 1 << 16;
 
 impl Global {
-    pub(crate) fn open_file(&mut self, path: &[u8]) -> Option<u32> {
+    fn open_file(&mut self, path: &[u8]) -> Option<u32> {
+        let contents = None;
+        self.open_source(Source { path, contents })
+    }
+    /// A file that includes `.c` files is as large as they are, which is better known from the start.
+    pub(crate) fn open_parts_of(&mut self, file: u32) {
+        const INCLUDE: &[u8] = b"#include \"";
+        let mut lists = file as usize..file as usize + 1;
+        for _ in 0..2 {
+            let mut parts = Vec::new();
+            for f in &self.files[lists] {
+                let mut text = f.text(&self.text);
+                while f.len <= MOST_BYTES_OF_LIST_OF_PARTS
+                    && let Some(at) = bun_highway::memmem(text, INCLUDE)
+                {
+                    text = &text[at + INCLUDE.len()..];
+                    let name = &text[..bun_highway::index_of_char(text, b'"').unwrap_or(0)];
+                    if name.ends_with(b".c") {
+                        let is_relative = !name.starts_with(b"/");
+                        parts.push([if is_relative { f.dir() } else { b"" }, name].concat());
+                    }
+                }
+            }
+            let known = self.files.len();
+            for part in parts {
+                self.open_file(&part);
+            }
+            lists = known..self.files.len();
+        }
+    }
+    pub(crate) fn open_source(&mut self, Source { path, contents }: Source<'_>) -> Option<u32> {
         let hash = crate::link::hash(path);
         if let Some(known) = self
             .file_index
@@ -97,17 +131,17 @@ impl Global {
         {
             return (known.1 != u32::MAX).then_some(known.1);
         }
-        let own = path
-            .strip_prefix(OWN_HEADERS)
-            .map(|name| OWN.iter().find(|header| header.0 == name));
-        let loaded = self.text.add_file(|text| match own {
-            None => self.link.host.read_file(path, Sink(text)),
-            Some(None) => false,
-            Some(Some(header)) => {
-                text.extend_from_slice(header.1);
-                true
-            }
-        });
+        let own = path.strip_prefix(OWN_HEADERS);
+        let own = own.map(|name| Some(OWN.iter().find(|header| header.0 == name)?.1));
+        let loaded = self
+            .text
+            .add_file(|text| match own.or_else(|| contents.map(Some)) {
+                None => self.link.host.read_file(path, Sink(text)),
+                Some(at_hand) => at_hand.is_some_and(|contents| {
+                    let room = Sink(text).with_room(contents.len());
+                    room.map(|it| it.extend_from_slice(contents)).is_some()
+                }),
+            });
         let f = loaded.map(|(start, len)| {
             self.statistics.bytes_read += len as u64;
             let file = File {
@@ -117,9 +151,9 @@ impl Global {
                 guard: 0,
                 lines: Vec::new(),
             };
-            // It counts in the order of the text.
+            // `__COUNTER__` counts in the order of the text. Its end is faster to look for.
             self.options.tuning.captures_bodies |=
-                bun_highway::memmem(file.text(&self.text), b"__COUNTER__").is_some();
+                bun_highway::memmem(file.text(&self.text), b"UNTER__").is_some();
             self.files.push(file);
             self.files.len() as u32 - 1
         });
@@ -969,10 +1003,7 @@ impl Tu {
         }
         let mut path = Vec::with_capacity(128);
         if quoted && !next {
-            let cur = &g.files[self.file as usize].path;
-            path.extend_from_slice(
-                &cur[..bun_highway::last_index_of_char(cur, b'/').map_or(0, |i| i + 1)],
-            );
+            path.extend_from_slice(g.files[self.file as usize].dir());
             path.extend_from_slice(name);
             if let Some(f) = g.open_file(&path) {
                 return Some((f, -1));

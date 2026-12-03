@@ -67,6 +67,8 @@ pub(crate) struct Tu {
     pub(crate) block_goes_on: u64,
     pub(crate) id_brace: u32,
     pub(crate) macro_at: usize,
+    /// Of the body that is read late, behind which nothing is wanted.
+    pub(crate) end_of_body: usize,
     pub(crate) sp: u8,
     pub(crate) in_directive: bool,
     pub(crate) pack: u8,
@@ -141,11 +143,15 @@ pub(crate) struct Tu {
 }
 
 impl Tu {
-    pub(crate) fn new(g: Global, ir: Ir, bytes: u32) -> Box<Tu> {
+    pub(crate) fn new(mut g: Global, ir: Ir, bytes: u32) -> Box<Tu> {
         const BYTES_PER_IDENTIFIER: u32 = 170;
         let entries = (bytes / BYTES_PER_IDENTIFIER + 6000)
             .next_power_of_two()
             .min(MOST_IDENTIFIERS as u32 / 16);
+        // Room that is not used costs nothing, and to grow costs a copy.
+        let one_in = |n: u32| 1024 + (bytes / n) as usize;
+        g.bodies.reserve(one_in(2000));
+        g.link.syms.reserve(one_in(2000));
         let mut tu = Box::new(Tu {
             index: g.tus.len() as u32,
             g,
@@ -160,6 +166,7 @@ impl Tu {
             block_goes_on: 0,
             id_brace: 0,
             macro_at: 0,
+            end_of_body: 0,
             sp: 0,
             in_directive: false,
             pack: 0,
@@ -170,8 +177,8 @@ impl Tu {
             last_table: 0,
             room: entries / 8 * 5,
             idents: UVec::new(entries as usize),
-            long_names: Vec::with_capacity(4096),
-            macros: UVec::new(2048),
+            long_names: Vec::with_capacity(4 * one_in(256)),
+            macros: UVec::new(2 * one_in(3000)),
             macro_toks: UVec::new(1024),
             ctxs: UVec::new(32),
             ends_seen: 0,
@@ -197,14 +204,14 @@ impl Tu {
             counter: 0,
             includes: 0,
             id_va_args: 0,
-            types: UVec::new(1024),
+            types: UVec::new(one_in(400)),
             members: UVec::new(512),
             member_names: UVec::new(512),
             member_stack: UVec::new(128),
-            params: UVec::new(1024),
+            params: UVec::new(one_in(400)),
             param_stack: UVec::new(32),
             ops: UVec::new(16),
-            syms: UVec::new(1024),
+            syms: UVec::new(one_in(1000)),
             t_voidp: 0,
             t_valist: 0,
             depth: 0,

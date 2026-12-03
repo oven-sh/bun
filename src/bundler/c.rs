@@ -52,14 +52,12 @@ pub mod compiler {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod compiler {
     use bun_ast::{Location, Msg};
-    use bun_cc::{Diagnostic, Mode, Options, Sink, image::is_image};
-    use bun_cc_runtime::{Backend, Program, System};
+    use bun_cc::{Diagnostic, Mode, Options, Sink, Source, image::is_image};
+    use bun_cc_runtime::{Backend, Program, System, append_with_huge_pages};
     use core::ffi::{CStr, c_void};
     use std::sync::Arc;
 
-    /// The file system, but for a file whose contents are at hand.
-    pub struct Files {
-        pub at_hand: Option<(Box<[u8]>, Box<[u8]>)>,
+    pub struct Process {
         pub symbol: fn(&CStr) -> *const c_void,
     }
 
@@ -69,18 +67,17 @@ pub mod compiler {
             .map_or(core::ptr::null(), <*mut c_void>::cast_const)
     }
 
-    impl System for Files {
+    impl System for Process {
         fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool {
-            if let Some((_, contents)) = self.at_hand.as_ref().filter(|file| *file.0 == *path) {
-                let text = into.with_room(contents.len());
-                return text.map(|it| it.extend_from_slice(contents)).is_some();
-            }
             let read = || {
                 let file =
                     bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0).ok()?;
                 Some(match file.get_end_pos().ok()? {
                     0 => into.fill(|piece| file.read(piece).ok()),
-                    size => file.read_to_end_into(into.with_room(size)?).is_ok(),
+                    size => {
+                        let append = |text: &mut _| file.read_to_end_into(text);
+                        append_with_huge_pages(into.with_room(size)?, size, append).is_ok()
+                    }
                 })
             };
             read() == Some(true)
@@ -120,12 +117,12 @@ pub mod compiler {
     }
 
     pub fn compile(
-        files: Files,
+        process: Process,
         mode: Mode,
         backend: Option<Backend>,
-        path: &[u8],
+        source: Source<'_>,
     ) -> Result<Program, Diagnostic> {
-        Program::compile(Arc::new(files), options(mode), backend, &[path])
+        Program::compile(Arc::new(process), options(mode), backend, &[source])
     }
 
     fn options(mode: Mode) -> Options {
@@ -172,11 +169,13 @@ pub mod compiler {
         is_entry_point: bool,
         headers: &mut Vec<Vec<u8>>,
     ) -> Result<Vec<u8>, Box<Msg>> {
-        let files = Files {
-            at_hand: Some((path.into(), contents.into())),
-            symbol: symbol_of_process,
-        };
-        match compile(files, Mode::Image, None, path) {
+        let (symbol, contents) = (symbol_of_process, Some(contents));
+        match compile(
+            Process { symbol },
+            Mode::Image,
+            None,
+            Source { path, contents },
+        ) {
             Ok(program) => {
                 headers.extend(program.files().into_iter().skip(1));
                 Ok(program.into_image(is_entry_point))

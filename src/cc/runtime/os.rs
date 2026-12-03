@@ -96,6 +96,29 @@ impl Drop for Region {
     }
 }
 
+/// Spares most of the page faults that it takes to append `bytes` to a vector that has room for them.
+pub fn append_with_huge_pages<R>(
+    vector: &mut Vec<u8>,
+    bytes: usize,
+    append: impl FnOnce(&mut Vec<u8>) -> R,
+) -> R {
+    const HUGE_PAGE: usize = 2 << 20;
+    let spare = vector.spare_capacity_mut();
+    let skipped = spare.as_ptr().addr().wrapping_neg() % HUGE_PAGE;
+    let whole = bytes.min(spare.len()).saturating_sub(skipped) / HUGE_PAGE * HUGE_PAGE;
+    if whole == 0 {
+        return append(vector);
+    }
+    let start = spare[skipped..].as_mut_ptr().cast();
+    // SAFETY: hints, which change no contents.
+    let advise = |how| unsafe { libc::madvise(start, whole, how) };
+    advise(libc::MADV_HUGEPAGE);
+    let result = append(vector);
+    // The allocator does not want them for what it puts here later.
+    advise(libc::MADV_NOHUGEPAGE);
+    result
+}
+
 pub(crate) fn now_ms() -> f64 {
     let mut time = libc::timespec {
         tv_sec: 0,

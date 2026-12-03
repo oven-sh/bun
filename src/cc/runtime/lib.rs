@@ -9,4 +9,5 @@ mod support;
 mod threads;
 
 pub use backend::Backend;
+pub use os::append_with_huge_pages;
 pub use program::{Image, Program, System, Times};

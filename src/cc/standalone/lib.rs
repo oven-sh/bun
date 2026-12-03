@@ -7,8 +7,8 @@
     reason = "links none of Bun's C++"
 )]
 
-use bun_cc::{Diagnostic, Interface, Mode, Options, Sink, Tuning};
-use bun_cc_runtime::{Backend, Image, Program, System};
+use bun_cc::{Diagnostic, Interface, Mode, Options, Sink, Source, Tuning};
+use bun_cc_runtime::{Backend, Image, Program, System, append_with_huge_pages};
 use core::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -28,7 +28,10 @@ impl System for Process {
             let mut file = std::fs::File::open(std::ffi::OsStr::from_bytes(path)).ok()?;
             Some(match file.metadata().ok()?.len() {
                 0 => into.fill(|piece| file.read(piece).ok()),
-                size => file.read_to_end(into.with_room(size as usize)?).is_ok(),
+                size => {
+                    let (size, append) = (size as usize, |text: &mut _| file.read_to_end(text));
+                    append_with_huge_pages(into.with_room(size)?, size, append).is_ok()
+                }
             })
         };
         read() == Some(true)
@@ -224,7 +227,10 @@ pub fn main(backend: Option<Backend>) -> ! {
                 }
             }
             [b'-', ..] => {}
-            file => files.push(file),
+            path => files.push(Source {
+                path,
+                contents: None,
+            }),
         }
     }
     if files.is_empty() {

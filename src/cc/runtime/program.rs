@@ -4,11 +4,14 @@ use crate::stack::{enter, no_address_space};
 use crate::support;
 use bun_cc::{
     BYTES_OF_PROGRAM, Compiler, Diagnostic, EXECUTABLE, Host, Interface, Interrupted, Machine,
-    Mode, Options, Sink, Statistics,
+    Mode, Options, Sink, Source, Statistics,
 };
-use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_void};
-use std::sync::Arc;
+#[allow(
+    clippy::disallowed_types,
+    reason = "bun_threading would bring Bun's C++ into bun-cc"
+)]
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub trait System: Send + Sync {
     /// False if there is no such file.
@@ -39,12 +42,10 @@ pub struct Times {
 /// Compiled code has its address.
 pub(crate) struct Context {
     system: Arc<dyn System>,
-    /// Only for what `enter` runs.
-    state: UnsafeCell<Option<(Compiler, f64)>>,
+    /// Only what `enter` runs takes the lock, so that it is free in the child of a `fork`.
+    #[allow(clippy::disallowed_types, reason = "as above")]
+    state: Mutex<Option<(Compiler, f64)>>,
 }
-
-// SAFETY: `enter` lets one thread in at a time.
-unsafe impl Sync for Context {}
 
 impl Context {
     fn enter<R>(
@@ -52,8 +53,7 @@ impl Context {
         work: impl FnOnce(&mut Compiler, &mut f64, usize) -> Result<R, Diagnostic>,
     ) -> R {
         let result = enter(|stack_limit| {
-            // SAFETY: as above.
-            let state = unsafe { &mut *self.state.get() };
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let (compiler, ms) = state.as_mut().expect("the program has been compiled");
             work(compiler, ms, stack_limit)
         });
@@ -92,12 +92,12 @@ impl Program {
         system: Arc<dyn System>,
         options: Options,
         backend: Option<Backend>,
-        files: &[&[u8]],
+        sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
         let host = Box::new(HostOf(Arc::clone(&system)));
         let context = Arc::new(Context {
             system,
-            state: UnsafeCell::new(None),
+            state: Default::default(),
         });
         let mut machine = None;
         if matches!(options.mode, Mode::Run | Mode::RunLazily | Mode::RunBySize) {
@@ -114,14 +114,13 @@ impl Program {
         }
         let runs = machine.is_some();
         let interface = enter(|stack_limit| {
-            let mut compiler = Compiler::compile(host, options, machine, files, stack_limit)?;
+            let mut compiler = Compiler::compile(host, options, machine, sources, stack_limit)?;
             let interface = if runs {
                 compiler.take_interface()
             } else {
                 Interface::default()
             };
-            // SAFETY: this is what `enter` runs.
-            unsafe { *context.state.get() = Some((compiler, 0.0)) };
+            *context.state.lock().unwrap_or_else(PoisonError::into_inner) = Some((compiler, 0.0));
             Ok(interface)
         })?;
         Ok(Program { context, interface })
@@ -136,10 +135,10 @@ impl Program {
         self.context.enter(|compiler, _, _| Ok(compiler.files()))
     }
 
-    /// Whether `system` has the same files, and lacks the same.
-    pub fn has_been_made_of_files_of(&self, system: &dyn System) -> bool {
+    /// Whether the files are the same, and the same are missing.
+    pub fn has_been_made_of(&self, source: Source<'_>) -> bool {
         self.context
-            .enter(|compiler, _, _| Ok(compiler.has_been_made_of_files_of(&HostOf(system))))
+            .enter(|compiler, _, _| Ok(compiler.has_been_made_of(source)))
     }
 
     pub fn take_preprocessed(&self) -> Vec<u8> {
@@ -159,7 +158,7 @@ impl Program {
 
     /// Of a program that has been compiled with `Mode::Image`.
     pub fn into_image(self, is_entry_point: bool) -> Vec<u8> {
-        let state = Arc::into_inner(self.context).and_then(|it| it.state.into_inner());
+        let state = Arc::into_inner(self.context).and_then(|it| it.state.into_inner().ok()?);
         let (compiler, _) = state.expect("the program has been compiled");
         compiler.into_image(is_entry_point)
     }

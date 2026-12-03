@@ -513,17 +513,18 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     });
   });
 
-  test("a large file is compiled function by function", async () => {
+  test.each(["main.c", "includes.c"])("a large program is compiled function by function: %s", async entry => {
     const filler = Array.from({ length: 30_000 }, (_, i) => `int f${i}(int x) { return x + ${i}; }`).join("\n");
     expect(filler.length).toBeGreaterThan(1 << 20);
-    const source = `#include <stdio.h>\n${filler}
-      int broken(void) { return missing; }
-      int hot(int argc) { return argc > 1 ? broken() : 0; }
-      int main(int argc, char **argv) { printf("%d", f29999(1)); for (int i = 0; i < 10000; i++) hot(argc); }`;
-    const [unused, used] = await Promise.all([
-      run({ "main.c": source }, "main.c"),
-      run({ "main.c": source }, "main.c", "call"),
-    ]);
+    const files = {
+      "main.c": `#include <stdio.h>\n${filler}
+        int broken(void) { return missing; }
+        int hot(int argc) { return argc > 1 ? broken() : 0; }
+        int main(int argc, char **argv) { printf("%d", f29999(1)); for (int i = 0; i < 10000; i++) hot(argc); }`,
+      "includes.c": `#include "./parts/all.c"`,
+      "parts/all.c": `#if 0\n#include "nothing.c"\n#include "./all.c"\n#endif\n#include "../main.c"`,
+    };
+    const [unused, used] = await Promise.all([run(files, entry), run(files, entry, "call")]);
     expect(unused).toMatchObject({ stdout: "30000", stderr: "", exitCode: 0 });
     expect(used.stderr).toContain("missing");
     expect(used).toMatchObject({ stdout: "30000", exitCode: 1 });

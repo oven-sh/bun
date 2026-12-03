@@ -22,7 +22,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **The baseline** (`x64.rs`) gives the most used variables registers, scope by scope, and selects instructions over the trees.
 - **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`.
 - **A body can be read at any time.** `Body` (`stmt.rs`) remembers where a function starts and which macros and declarations are visible there. That is what these three are made of:
-  - _Compiling at the first call._ Above `Tuning::most_bytes_compiled_at_once` a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
+  - _Compiling at the first call._ Above `Tuning::most_bytes_compiled_at_once`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
   - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with inlining, and handed to the back end of JavaScriptCore's ahead-of-time compiler (`aot/c` and `aot/machine` in oven-sh/WebKit). A running loop is taken over at its head, an interpreter at its computed `goto`.
 - **An image** (`image.rs`) is the baseline code of a whole program, with inlining, and the list of pointers to adjust. The bundler makes it, and loading it compiles nothing.

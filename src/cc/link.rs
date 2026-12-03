@@ -179,7 +179,6 @@ impl Link {
                 bytes: Vec::new(),
             }),
             names: Vec::with_capacity(4096),
-            syms: UVec::new(4096),
             absolute: UVec::new(1024),
             strings: UVec::with_first(256, [0; 3]),
             ..Link::default()

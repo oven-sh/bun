@@ -30,7 +30,7 @@ pub use ir::{FnIr, Node, Scope, Stmt, Var, hash_of_declarations};
 pub use link::{BYTES_OF_PROGRAM, EXECUTABLE, Link};
 pub use program::{
     Compiler, Diagnostic, Export, Host, Interface, Machine, Memory, Mode, Options, Signature, Sink,
-    Statistics, Tuning, ValueType,
+    Source, Statistics, Tuning, ValueType,
 };
 pub use tier::{Backend, Function, Interrupted};
 

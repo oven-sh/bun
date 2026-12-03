@@ -125,7 +125,7 @@ impl Body {
 }
 /// What has been interrupted in order to read a body.
 pub(crate) struct Reading {
-    places: (usize, usize),
+    places: (usize, usize, usize),
     tokens: (u32, u32, u32, u32, u32, Tok),
     limits: (u32, u32, u32, [u32; 2]),
     file: (u32, i32, u32, pp::Presumed),
@@ -1325,7 +1325,11 @@ impl Tu {
         let (top, brace) = (self.toks.n(), self.tok.with_k(LC));
         self.toks.resize(top + BATCH as u32, Tok::END);
         let outer = Reading {
-            places: (replace(&mut self.p, b.p), replace(&mut self.macro_at, b.p)),
+            places: (
+                replace(&mut self.p, b.p),
+                replace(&mut self.macro_at, b.p),
+                replace(&mut self.end_of_body, b.p + b.bytes as usize + 1),
+            ),
             tokens: (
                 take(&mut self.cp),
                 take(&mut self.ce),
@@ -1386,7 +1390,7 @@ impl Tu {
                 self.macros[c.mac].busy = c.mac != 0;
             }
         }
-        (self.p, self.macro_at) = outer.places;
+        (self.p, self.macro_at, self.end_of_body) = outer.places;
         (
             self.cp,
             self.ce,

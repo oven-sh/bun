@@ -81,10 +81,10 @@ mod platform {
         throw_if_code_cannot_be_written, throw_if_compiler_is_disabled, throw_if_disabled,
     };
     use bun_bundler::c::compiler::{
-        Files, compile, compiler_was_removed, message_of, symbol_of_process,
+        Process, compile, compiler_was_removed, message_of, symbol_of_process,
     };
     use bun_bundler::c::message;
-    use bun_cc::{Diagnostic, Export, Interface, Mode, ValueType, image::is_image};
+    use bun_cc::{Diagnostic, Export, Interface, Mode, Source, ValueType, image::is_image};
     use bun_cc_runtime::{Backend, Image, Program};
     use bun_core::{EncodedSlice, Mutex};
     use core::ffi::{CStr, c_char, c_int, c_void};
@@ -190,14 +190,23 @@ mod platform {
     }
 
     #[inline(never)]
-    fn compile_to_run(files: Files, path: &[u8], engine: Engine) -> Result<Program, Diagnostic> {
+    fn compile_to_run(source: Source<'_>, engine: Engine) -> Result<Program, Diagnostic> {
         let optimize = match engine {
             Engine::Runs => Bun__C__optimize,
             Engine::StartsWhenNeeded => initialize_and_optimize,
         };
         // SAFETY: these are the two functions of `JSC::AOT::C`.
         let backend = unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) };
-        compile(files, Mode::RunBySize, backend, path)
+        compile(Process { symbol }, Mode::RunBySize, backend, source)
+    }
+
+    /// Text is left to the compiler, which reads it to where it is needed.
+    fn read_if_image(path: &[u8]) -> bun_sys::Maybe<Option<Vec<u8>>> {
+        let file = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0)?;
+        let mut start = [0; 16];
+        let bytes = file.pread_all(&mut start, 0)?;
+        let image = is_image(&start[..bytes]).then(|| file.read_to_end());
+        image.transpose()
     }
 
     fn find_or_compile(
@@ -208,42 +217,38 @@ mod platform {
     ) -> Result<&'static Code, Box<bun_ast::Msg>> {
         let read;
         let contents = match contents {
-            Some(contents) => contents,
+            Some(contents) => Some(contents),
             None => {
                 watch(path);
-                read = bun_sys::File::read_from(bun_sys::Fd::cwd(), path).map_err(|error| {
+                read = read_if_image(path).map_err(|error| {
                     message([error.name(), b" reading \"", path, b"\""].concat())
                 })?;
-                &read
+                read.as_deref()
             }
         };
-        let is_image = is_image(contents);
-        let files = Files {
-            at_hand: (!is_image).then(|| (path.into(), contents.into())),
-            symbol,
-        };
+        let image = contents.filter(|it| is_image(it));
+        let source = Source { path, contents };
 
         let mut loaded = LOADED.lock();
         let latest = loaded.iter().rfind(|entry| *entry.0 == *path);
         if let Some(&(_, code)) = latest
             && match code {
-                Code::Program(program) => !is_image && program.has_been_made_of_files_of(&files),
-                Code::Image(_, bytes) => **bytes == *contents,
+                Code::Program(program) => image.is_none() && program.has_been_made_of(source),
+                Code::Image(_, bytes) => image == Some(bytes),
             }
         {
             return Ok(code);
         }
 
-        let code = if is_image {
-            Image::load(&files, contents).map(|image| Code::Image(image, contents.into()))
+        let code = if let Some(bytes) = image {
+            Image::load(&Process { symbol }, bytes).map(|image| Code::Image(image, bytes.into()))
         } else {
             bun_removable_features::call_removable_or!(
                 Jit,
                 Throw,
                 { Err(compiler_was_removed()) },
                 compile_to_run,
-                files,
-                path,
+                source,
                 engine
             )
             .map(Code::Program)

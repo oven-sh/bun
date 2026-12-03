@@ -1036,7 +1036,7 @@ impl Tu {
         const SEEN: u64 = (1 << 48) - 1;
         let mut out = 0u8;
         let mut end = self.p;
-        let too_far = end + BYTES_OF_BATCH;
+        let too_far = end + self.end_of_body.wrapping_sub(end).min(BYTES_OF_BATCH);
         let mut glued = end;
         let mut block = self.block;
         let mut goes_on = self.block_goes_on;

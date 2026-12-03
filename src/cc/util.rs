@@ -51,6 +51,9 @@ impl<T: Copy> UVec<T> {
         self.0.clear();
         self.0.resize(n, v);
     }
+    pub(crate) fn reserve(&mut self, more: usize) {
+        self.0.reserve(more);
+    }
     pub(crate) fn resize(&mut self, n: u32, v: T) {
         self.0.resize(n as usize, v);
     }

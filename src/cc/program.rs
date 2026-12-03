@@ -39,6 +39,14 @@ impl<'a> Sink<'a> {
     }
 }
 
+/// A translation unit.
+#[derive(Copy, Clone)]
+pub struct Source<'a> {
+    pub path: &'a [u8],
+    /// None: the host has them.
+    pub contents: Option<&'a [u8]>,
+}
+
 pub trait Host: Send {
     /// False if there is no such file.
     fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool;
@@ -340,7 +348,7 @@ impl Compiler {
         host: Box<dyn Host>,
         options: Options,
         machine: Option<Machine>,
-        paths: &[&[u8]],
+        sources: &[Source<'_>],
         stack_limit: usize,
     ) -> Result<Compiler, Diagnostic> {
         let (mut memory, mut backend, mut ways) = (None, None, None);
@@ -354,7 +362,7 @@ impl Compiler {
             stack_limit,
             text: Text::new(),
             link: Link::new(host, memory),
-            bodies: UVec::with_first(256, stmt::Body::NONE),
+            bodies: UVec::with_first(1, stmt::Body::NONE),
             statics: UVec::with_first(64, [0; 3]),
             ..Global::default()
         };
@@ -384,10 +392,13 @@ impl Compiler {
         }
         g.generator.place_constants(&mut g.link);
 
-        let mut files = Vec::with_capacity(paths.len());
-        for path in paths {
-            let file = g.open_file(path);
-            files.push(file.ok_or_else(|| format!("could not read \"{}\"", lossy(path)))?);
+        let mut files = Vec::with_capacity(sources.len());
+        for &source in sources {
+            let before = g.statistics.bytes_read;
+            let file = g.open_source(source);
+            let file = file.ok_or_else(|| format!("could not read \"{}\"", lossy(source.path)))?;
+            g.open_parts_of(file);
+            files.push((file, (g.statistics.bytes_read - before) as u32));
         }
         let o = &mut g.options;
         let mode = o.mode;
@@ -404,18 +415,16 @@ impl Compiler {
             (g.lazy, o.tuning.threshold) = (false, 0);
         }
 
-        let size_of = |g: &Global, file: u32| g.files[file as usize].len;
-        let bytes = files.first().map_or(0, |&file| size_of(&g, file));
+        let bytes = files.first().map_or(0, |it| it.1);
         let mut compiler = Compiler {
             tu: Tu::new(g, Ir::with_room(), bytes),
             interface: Interface::default(),
             preprocessed: Vec::new(),
         };
-        for (i, file) in files.into_iter().enumerate() {
+        for (i, (file, bytes)) in files.into_iter().enumerate() {
             let tu = &mut compiler.tu;
             if i != 0 {
                 let (g, ir) = (core::mem::take(&mut tu.g), core::mem::take(&mut tu.ir));
-                let bytes = size_of(&g, file);
                 let before = core::mem::replace(tu, Tu::new(g, ir, bytes));
                 tu.g.tus[i - 1] = Some(before);
             }
@@ -469,15 +478,21 @@ impl Compiler {
             .collect()
     }
 
-    /// Whether `host` has the same files, and lacks the same.
-    pub fn has_been_made_of_files_of(&self, host: &dyn Host) -> bool {
+    /// Whether the files are the same, and the same are missing.
+    pub fn has_been_made_of(&self, source: Source<'_>) -> bool {
         let (g, mut now) = (&self.tu.g, Vec::new());
         g.file_index
             .iter()
             .filter(|known| !known.2.starts_with(OWN_HEADERS))
             .all(|(_, file, path)| {
                 now.clear();
-                let exists = host.read_file(path, Sink(&mut now));
+                let exists = match source.contents {
+                    Some(contents) if source.path == path => {
+                        now.extend_from_slice(contents);
+                        true
+                    }
+                    _ => g.link.host.read_file(path, Sink(&mut now)),
+                };
                 tidy(&mut now, 0);
                 g.files.get(*file as usize).map(|file| file.text(&g.text))
                     == exists.then_some(&now[..])

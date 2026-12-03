@@ -55,6 +55,8 @@ not_called_by_tests! {
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
     JSBundlerPlugin__anyMatches
+    highway_byte_set_prefix_length
+    highway_classify_c
 }
 
 #[unsafe(no_mangle)]

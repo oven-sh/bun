@@ -1782,7 +1782,8 @@ impl Checker<'_, '_> {
         self.maybe_type_of_kind(source, tf::UNDEFINED) && self.contains_missing_type(target)
     }
 
-    /// True if `getExactOptionalUnassignableProperties` returns any.
+    /// True if `getExactOptionalUnassignableProperties` returns any. That filters all properties of
+    /// `target`, and requests the type of each.
     pub(super) fn has_exact_optional_unassignable_properties(
         &mut self,
         source: TypeId,
@@ -1793,16 +1794,15 @@ impl Checker<'_, '_> {
         {
             return false;
         }
+        let mut has_any = false;
         for prop in self.properties_of_type(target) {
-            if let Some(source_property_type) = self.type_of_property_of_type(source, prop.name)
-                && let Some(target_property_type) = self.type_of_property_of_type(target, prop.name)
-                && self
-                    .is_exact_optional_property_mismatch(source_property_type, target_property_type)
-            {
-                return true;
+            let source_property_type = self.type_of_property_of_type(source, prop.name);
+            let target_property_type = self.type_of_property_of_type(target, prop.name);
+            if let (Some(source), Some(target)) = (source_property_type, target_property_type) {
+                has_any |= self.is_exact_optional_property_mismatch(source, target);
             }
         }
-        false
+        has_any
     }
 
     /// `getBestMatchingType`: the member of the union `target` that `source` is most likely meant for. `is_related_to`

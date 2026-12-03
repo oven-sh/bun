@@ -289,10 +289,9 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> bool {
         let is_outermost = self.begin_comparison(error_node);
         // `isRelatedToEx` calls `getNormalizedType` before any of the rules `isTypeRelatedTo`
-        // starts with, and `getReducedType` resolves property types.
+        // starts with, and it resolves property types and base types.
         if source != target {
-            self.reduced(source);
-            self.reduced(target);
+            self.normalize_for_comparison(source, target);
         }
         let is_trial = error_node.is_some();
         let is_related = self.try_is_type_related_to(source, target, relation, is_trial);
@@ -319,6 +318,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.end_comparison(is_outermost);
         is_related
+    }
+
+    /// The two calls of `getNormalizedType` in `isRelatedToEx`.
+    fn normalize_for_comparison(&mut self, source: TypeId, target: TypeId) {
+        if !self.is_object_type(source) || !self.has_primitive_flag(target) {
+            self.normalized(source, false);
+            self.normalized(target, true);
+        }
     }
 
     /// `isTypeRelatedTo`. Returns `Err(2859)` if the comparison overflowed (`r.overflow`).

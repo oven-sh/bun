@@ -1425,6 +1425,39 @@ describe.concurrent("where a package is placed doesn't depend on the flags of th
     expect(layout(dir, "pk/w1", "pk/w2")).toEqual(all);
   });
 
+  // lib's peer is what takes the root for d@2.0.0. Without it, web's d@1.0.0 would go to the root and d@2.0.0 below t,
+  // and lib would load d@1.0.0.
+  test.each(["--omit=peer", "peer = false"])("%s", async skip => {
+    using server = await serveGraph({
+      d: { "1.0.0": {}, "2.0.0": {} },
+      t: { "1.0.0": { dependencies: { d: "^2.0.0" } } },
+    });
+    using tmp = tempDir("hoist-peer", {
+      "bunfig.toml": bunfig(server),
+      "package.json": JSON.stringify({ name: "root", workspaces: ["pk/*"] }),
+      "pk/lib/package.json": JSON.stringify({ name: "lib", peerDependencies: { d: "*" } }),
+      "pk/web/package.json": JSON.stringify({
+        name: "web",
+        dependencies: { d: "1.0.0" },
+        devDependencies: { t: "1.0.0" },
+      }),
+    });
+    const dir = String(tmp);
+    const all = ["d@2.0.0", "t@1.0.0", "pk/web/d@1.0.0"];
+    const flags = skip.startsWith("--") ? [skip] : [];
+
+    await run(dir, "install");
+    expect(layout(dir, "pk/lib", "pk/web")).toEqual(all);
+    if (!flags.length) await write(join(dir, "bunfig.toml"), `${bunfig(server)}${skip}\n`);
+    await run(dir, "install", "--frozen-lockfile", ...flags);
+    expect(layout(dir, "pk/lib", "pk/web")).toEqual(all);
+
+    await rm(join(dir, "node_modules"), { recursive: true, force: true });
+    await rm(join(dir, "pk", "web", "node_modules"), { recursive: true, force: true });
+    await run(dir, "install", "--frozen-lockfile", ...flags);
+    expect(layout(dir, "pk/lib", "pk/web")).toEqual(all);
+  });
+
   // b finds its d@2.0.0 in the place that the devDependency took.
   test("a package that's skipped in one place and needed in another is kept", async () => {
     using server = await serveGraph({
@@ -1888,6 +1921,7 @@ describe.concurrent("upgrading a node_modules that Bun <= 1.4.3 installed with s
     { title: "--production, below a package", args: ["--production"], leftOut: { devDependencies: { a: "1.0.0" } } },
     { title: "--omit=dev", args: ["--omit=dev"], leftOut: { devDependencies: { b: "^2.0.0" } } },
     { title: "--omit=optional", args: ["--omit=optional"], leftOut: { optionalDependencies: { a: "1.0.0" } } },
+    { title: "--omit=peer", args: ["--omit=peer"], leftOut: { peerDependencies: { b: "^2.0.0" } } },
     { title: "a package for another os", args: [], leftOut: { optionalDependencies: { "a-os": "1.0.0" } } },
     { title: "a package for another cpu", args: [], leftOut: { optionalDependencies: { "a-cpu": "1.0.0" } } },
     { title: "--filter", args: ["--filter", "svc"], leftOut: { dependencies: { b: "^2.0.0" } }, member: true },

@@ -333,7 +333,7 @@ pub(crate) fn set_timer(timer: &OwnedHandle, ticks: i64) -> bool {
     SetWaitableTimer(timer.as_raw_handle(), &-ticks, 0, None, None, 0) != 0
 }
 
-pub(crate) fn wait_for_object(object: &OwnedHandle) {
+pub(crate) fn wait_for_object(object: BorrowedHandle<'_>) {
     bun_sys::windows::kernel32::WaitForSingleObject(object.as_raw_handle(), INFINITE);
 }
 

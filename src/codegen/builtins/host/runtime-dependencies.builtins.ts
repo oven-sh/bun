@@ -722,8 +722,8 @@ const nativeCalls = [
     calls: tickFunctions,
     otherMentions: [
       { file: "src/jsc/JSValue.rs", times: 3 },
-      { file: inBindings("BunProcess.cpp"), times: 15 },
-      { file: inBindings("BunProcess.h"), times: 5 },
+      { file: inBindings("BunProcess.cpp"), times: 13 },
+      { file: inBindings("BunProcess.h"), times: 4 },
       { file: inBindings("webcore/streams/JSDirectStreamController.cpp") },
       { file: "src/runtime/node/node_crypto_binding.rs", times: 4 },
     ],

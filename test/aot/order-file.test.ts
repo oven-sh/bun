@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canTrim, model } from "../bundler/compile-trim-features";
 import { isHardened } from "./hardened";
+import "./harness/real-executables";
 import { run as runCommand } from "./harness/run";
 import { test } from "./supported";
 import { readRemovedFeatures, sayFeaturesAreRemoved } from "./trimmed-against-whole/removed-features";

@@ -1533,12 +1533,15 @@ test.concurrent("serves a page request during a rebuild that fails a linked styl
       };
       await subscribed;
 
+      // One system call. A write that also truncates can start two rebuilds.
+      const save = (path, text) => writeFileSync(path, text, { flag: "r+" });
+
       // This rebuild drops the rendered page, so the next request renders it again.
       const htmlRebuilt = nextMessage("u");
-      writeFileSync("index.html", ${JSON.stringify(page("two"))});
+      save("index.html", ${JSON.stringify(page("two"))});
       await htmlRebuilt;
 
-      writeFileSync("index.css", '@import "./child.css";\\n@import "./missing.css";\\n@import "./parked.css";\\n.a { color: red; }\\n');
+      save("index.css", '@import "./child.css";\\n@import "./missing.css";\\n@import "./parked.css";\\n.a { color: red; }\\n');
       await globalThis.bundleParked.promise;
       const duringRebuild = await fetchPage();
 

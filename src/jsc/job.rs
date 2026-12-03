@@ -1,7 +1,7 @@
 //! Work that leaves the JS thread and comes back.
 //!
-//! A [`Job`] is created on the JS thread, does its heavy part on the
-//! [`WorkPool`], and completes on the JS thread again. It holds a
+//! A [`Job`] is created on the JS thread, does its heavy part on a thread
+//! pool, and completes on the JS thread again. It holds a
 //! [`Ticket`](crate::Ticket) for the whole trip, so its VM is guaranteed to be
 //! alive throughout and its completion is always delivered: `then` runs while
 //! the VM may still run script, and a completion that lands after the VM began
@@ -30,7 +30,8 @@ use bun_event_loop::{Task, Taskable};
 use bun_io::{JsKeepAlive, KeepAlive};
 #[cfg(windows)]
 use bun_iocp::blocking::CancelToken;
-use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
+use bun_threading::ThreadPool;
+use bun_threading::work_pool::{Batch, Task as WorkPoolTask, WorkPool};
 
 use crate::StopReason;
 use crate::debugger::AsyncTaskTracker;
@@ -192,6 +193,11 @@ pub trait JobContext: Sized + 'static {
     /// Whether the job is queued under `ContextId::NONE`: [`then`](Self::then) also runs after the scheduling context stops or `bun test --isolate` moves on.
     const OUTLIVES_SCRIPT: bool = false;
 
+    /// The pool that [`Job::schedule`] hands the job to.
+    fn pool() -> &'static ThreadPool {
+        WorkPool::get()
+    }
+
     /// Pool thread, VM not yet in its final wait when the pool reached the job
     /// (a job reached later is handed back unrun, as Node's environment
     /// cleanup `uv_cancel`s queued work). Return `done` to complete now; keep
@@ -221,6 +227,11 @@ pub trait OwnedJob: Sized + 'static {
     const OUTLIVES_SCRIPT: bool;
     /// Whether [`run`](Self::run) is also called during the VM's final wait.
     const SHOULD_RUN_DURING_TEARDOWN: bool = false;
+
+    /// As [`JobContext::pool`]. [`resume`](Self::resume) runs on the [`WorkPool`].
+    fn pool() -> &'static ThreadPool {
+        WorkPool::get()
+    }
 
     /// Pool thread, or the caller of `Job::run_inline`. See `SHOULD_RUN_DURING_TEARDOWN`.
     fn run(job: Running<Self>);
@@ -286,6 +297,10 @@ impl<C: JobContext> OwnedJob for C {
     type Shared = ();
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = <C as JobContext>::OUTLIVES_SCRIPT;
+
+    fn pool() -> &'static ThreadPool {
+        <C as JobContext>::pool()
+    }
 
     fn run(job: Running<Self>) {
         // SAFETY: live job, whose `off` is the pool's for this callback. A `Completion` does not reach it.
@@ -410,11 +425,10 @@ impl<C: OwnedJob> Job<C> {
     #[track_caller]
     pub fn schedule(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
         // SAFETY: the pool owns the job now.
-        unsafe { WorkPool::schedule(Self::create(cx, off, js)) };
+        C::pool().schedule(unsafe { Batch::from(Self::create(cx, off, js)) });
     }
 
-    /// Like [`schedule`](Self::schedule), for a `run` that only starts asynchronous work.
-    #[cfg(windows)]
+    /// Like [`schedule`](Self::schedule), for a `run` that takes less time than the way to the pool and back.
     #[track_caller]
     pub fn run_inline(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
         Self::run_on_pool(Self::create(cx, off, js));

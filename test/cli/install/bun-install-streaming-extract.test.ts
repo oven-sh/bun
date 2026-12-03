@@ -900,9 +900,7 @@ test("buffered extract: damaged-block retry resets header state (upstream semant
 // Covers `file:` dependencies, which always take the buffered path.
 // -------------------------------------------------------------------
 test("buffered extract does not hold the decompressed local tarball in memory", async () => {
-  // 256 MiB of zeros: above the 64 MB gzip ISIZE cutoff that gates the
-  // libdeflate fast path, so zlib (not libdeflate) decompresses,
-  // and a multiple of 512 so the tar entry needs no trailing pad block.
+  // 256 MiB of zeros: a multiple of 512 so the tar entry needs no trailing pad block.
   // The old path inflated this into a ~256 MB Vec before extraction,
   // which shows up directly in the child's maxRSS.
   const PAYLOAD_SIZE = 256 * 1024 * 1024;
@@ -1542,11 +1540,11 @@ function readFiles(root: string): Record<string, string> {
 }
 
 // Installs `tgz` as `stream-pkg`, `installs` times with one cache, and returns what each install left.
-// "libdeflate" and "zlib": a `file:` tarball, which the buffered extractor decompresses that way.
+// "file": a `file:` tarball, which goes to the buffered extractor.
 // "buffered" and "streaming": downloaded, from the registry or as a URL dependency, and extracted that way.
 // `files`: also what `readFiles` finds in the installed package.
 // `gzipEncoded`: the server compresses `tgz` and says so with `Content-Encoding: gzip`.
-type ExtractPath = "libdeflate" | "zlib" | "buffered" | "streaming";
+type ExtractPath = "file" | "buffered" | "streaming";
 async function installStreamPkg(
   path: ExtractPath,
   tgz: Buffer,
@@ -1595,7 +1593,6 @@ async function installStreamPkg(
       BUN_TMPDIR: tmp,
       BUN_INSTALL_STREAMING_MIN_SIZE: "1",
       BUN_INSTALL_STREAMING_DRAIN_THRESHOLD: "1",
-      ...(path === "zlib" ? { BUN_FEATURE_FLAG_NO_LIBDEFLATE: "1" } : {}),
       ...(path === "buffered" ? { BUN_FEATURE_FLAG_DISABLE_STREAMING_INSTALL: "1" } : {}),
     });
     results.push({
@@ -1637,7 +1634,7 @@ describe.concurrent("pax size", () => {
       ]),
     );
   };
-  const extractPaths = ["libdeflate", "zlib", "buffered", "streaming"] as const;
+  const extractPaths = ["file", "buffered", "streaming"] as const;
 
   test.each(extractPaths)("allows leading zeros (%s)", async path => {
     const [{ error, exitCode, files }] = await installStreamPkg(path, buildTarballWithSize("0001024"), { files: true });
@@ -1660,10 +1657,8 @@ describe.concurrent("pax size", () => {
 // A gzip member ends with the CRC32 and the length (ISIZE) of its data.
 // Where no integrity is recorded (a `file:` or URL tarball on its first
 // install, a registry without `dist.integrity`, `--no-verify`) that
-// trailer is the only thing that catches a damaged tarball. All three
-// ways to decompress one must check it: libdeflate in memory and
-// bun_tar's gzip decoder in the buffered extractor, and that decoder
-// again in the streaming extractor.
+// trailer is the only thing that catches a damaged tarball. The buffered
+// and the streaming extractor must both check it.
 // -------------------------------------------------------------------
 describe.concurrent("gzip trailer", () => {
   const files = (body: Buffer) =>
@@ -1699,10 +1694,9 @@ describe.concurrent("gzip trailer", () => {
     ],
     ["a wrong CRC32", changed(good, good.length - 8)],
     ["a wrong CRC32 in the second member", Buffer.concat([member1, changed(member2, member2.length - 8)])],
-    // Too long for the attempt in memory.
     ["a wrong ISIZE", changed(good, good.length - 4, (b, i) => b.writeUInt32LE(100 * 1024 * 1024, i))],
   ];
-  const paths = ["libdeflate", "zlib", "streaming"] as const;
+  const paths = ["file", "streaming"] as const;
   const install = async (path: (typeof paths)[number], tgz: Buffer) => (await installStreamPkg(path, tgz))[0];
 
   test.each(paths)("a valid tarball installs (%s)", async path => {
@@ -1929,7 +1923,7 @@ describe.concurrent("a package whose package.json fails the install is not publi
     ["missing", tarball(), 'error: "package.json" for "stream-pkg" failed to open: ENOENT'],
   ] as const;
   const ways = [
-    ["file: tarball", "libdeflate", {}],
+    ["file: tarball", "file", {}],
     ["URL tarball, buffered", "buffered", { url: true }],
     ["URL tarball, streaming", "streaming", { url: true }],
     ["trusted registry package, buffered", "buffered", { trusted: true }],

@@ -13,7 +13,6 @@ workspace = true
 bun_base64.workspace = true
 bun_collections.workspace = true
 bun_core.workspace = true
-bun_deflate.workspace = true
 bun_sha_hmac.workspace = true
 bun_wyhash.workspace = true
 bun_zlib.workspace = true

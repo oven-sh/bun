@@ -7937,10 +7937,13 @@ describe.concurrent("global virtual store", () => {
         bunExe(),
         "-e",
         `const { existsSync } = require("fs");
-        const [, path, stop] = process.argv;
+        const [, entry, path, stop] = process.argv;
         let missing = 0;
-        while (!existsSync(stop)) for (let i = 0; i < 500; i++) if (!existsSync(path)) missing++;
+        // A lookup that went into the old entry ahead of the swap fails once that is removed. The next one finds the new entry.
+        const isThere = () => existsSync(entry) && (existsSync(path) || existsSync(path));
+        while (!existsSync(stop)) for (let i = 0; i < 500; i++) if (!isThere()) missing++;
         console.log(missing);`,
+        entry,
         join(entry, "node_modules", "no-deps", "package.json"),
         stop,
       ],

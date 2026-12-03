@@ -466,9 +466,9 @@ describe("spawn()", () => {
     async function getChildEnv(env: any): Promise<object> {
       const result: string = await new Promise(resolve => {
         const child = spawn(bunExe(), ["-e", "process.stderr.write(JSON.stringify(process.env))"], { env });
-        child.stderr.on("data", data => {
-          resolve(data.toString());
-        });
+        let text = "";
+        child.stderr.setEncoding("utf8").on("data", data => (text += data));
+        child.on("close", () => resolve(text));
       });
       return JSON.parse(result);
     }

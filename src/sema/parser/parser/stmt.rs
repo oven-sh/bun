@@ -164,6 +164,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 self.fail();
                 StmtId::NONE
             }
+            T::Identifier if self.is_origin_declaration() => self.origin_declaration(),
             _ => self.expression_or_labeled_statement(),
         }
     }

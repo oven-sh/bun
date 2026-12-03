@@ -215,6 +215,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.f.bigint_names.shared_sort_unstable_by_key(|it| it.0);
         }
         self.f.bigint_names.dedup_by_key(|it| it.0);
+        if !self.f.qualifiers.is_sorted_by_key(|it| it.ty.0) {
+            self.f.qualifiers.shared_sort_by_key(|it| it.ty.0);
+        }
     }
 
     pub(super) fn text_start_after_modifiers(&self, base: usize) -> u32 {

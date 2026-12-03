@@ -429,6 +429,9 @@ fn check_and_lint_in(
             })
         }));
         let started = context.timing.now();
+        let hir = checker.hir(file);
+        // The rules don't know about qualifiers, so their fixes would remove them.
+        let has_qualifiers = !hir.qualifiers.is_empty() || !hir.origins.is_empty();
         let linted = bun_lint::types::with_file_and_modules(
             checker,
             file,
@@ -453,6 +456,12 @@ fn check_and_lint_in(
                 }
                 if config.language.is_oxlint {
                     crate::lint::unused_directives_as_oxlint(&mut result, false);
+                }
+                if has_qualifiers {
+                    for message in &mut result.messages {
+                        message.fix = None;
+                        message.suggestions.clear();
+                    }
                 }
                 context.promote_suggestions(&mut result);
                 // After the first pass, only files that were fixed are linted.

@@ -3390,7 +3390,11 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `checkIdentifier`'s `declarationContainer`, for a variable or parameter in `file`.
-    fn declaration_container(&self, file: FileId, symbol: SymbolId) -> Option<Container> {
+    pub(super) fn declaration_container(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+    ) -> Option<Container> {
         let bound = self.bound(file);
         let declared_in = match self.root_declaration(file, symbol) {
             PatParent::Param(p) => Parent::ParamDefault(p),
@@ -10643,7 +10647,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `isExhaustiveSwitchStatement`
-    fn is_exhaustive_switch(&mut self, file: FileId, stmt: StmtId) -> bool {
+    pub(super) fn is_exhaustive_switch(&mut self, file: FileId, stmt: StmtId) -> bool {
         let links = self.flow_memo.switch_statement_links.entry((file, stmt));
         let links = links.or_default();
         match links.exhaustive_state {

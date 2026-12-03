@@ -1,0 +1,396 @@
+//! Where a value can come from.
+
+use super::vocabulary::Origins;
+use crate::atom::Atom;
+use smallvec::SmallVec;
+use std::rc::Rc;
+
+/// Parts of parts are kept apart down to this depth. Those below it are one value.
+const MAX_DEPTH: u8 = 4;
+
+/// The same for the number of values in one.
+const MAX_SIZE: u32 = 64;
+
+/// Above this many sources, a parameter's properties aren't told apart.
+const MAX_SOURCES: usize = 8;
+
+/// A parameter of the function being summarized, or a property of one.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) struct Source {
+    pub(super) param: u32,
+    /// `Atom::NONE`: the parameter itself.
+    pub(super) property: u32,
+}
+
+impl Source {
+    pub(super) fn property(self) -> Option<Atom> {
+        Some(Atom(self.property)).filter(|it| !it.is_none())
+    }
+}
+
+/// Sorted.
+pub(super) type Sources = SmallVec<[Source; 1]>;
+
+pub(super) fn join_sources(all: &mut Sources, more: &[Source]) {
+    for &source in more {
+        if let Err(at) = all.binary_search(&source) {
+            all.insert(at, source);
+        }
+    }
+    if all.len() > MAX_SOURCES {
+        all.iter_mut().for_each(|it| it.property = Atom::NONE.0);
+        all.sort_unstable();
+        all.dedup();
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub(super) struct Value {
+    /// Who can have chosen the value itself. Those of what an object of the program's own holds are in `parts`.
+    pub(super) origins: Origins,
+    pub(super) sources: Sources,
+    parts: Option<Rc<Parts>>,
+    pub(super) promise: Option<Rc<Promise>>,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Parts {
+    depth: u8,
+    /// The number of values in it.
+    size: u32,
+    /// Sorted.
+    named: Vec<(u32, Value)>,
+    /// The elements, and the properties that aren't in `named`.
+    rest: Value,
+}
+
+/// What a promise leads to.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub(super) struct Promise {
+    pub(super) value: Value,
+    /// `None`: nothing says that it rejects.
+    pub(super) rejects: Option<Origins>,
+    /// The facts that hold once it's fulfilled. Sorted.
+    pub(super) gives: Vec<Box<[u8]>>,
+}
+
+impl Value {
+    pub(super) fn of(origins: Origins) -> Value {
+        Value {
+            origins,
+            ..Value::default()
+        }
+    }
+
+    pub(super) fn of_param(param: usize) -> Value {
+        let source = Source {
+            param: param as u32,
+            property: Atom::NONE.0,
+        };
+        Value {
+            sources: smallvec::smallvec![source],
+            ..Value::default()
+        }
+    }
+
+    pub(super) fn of_promise(promise: Promise) -> Value {
+        Value {
+            promise: Some(Rc::new(promise)),
+            ..Value::default()
+        }
+    }
+
+    /// An object or an array of the program's own.
+    pub(super) fn of_parts(named: Vec<(Atom, Value)>, rest: Value) -> Value {
+        let mut all = Parts {
+            depth: rest.depth() + 1,
+            rest,
+            ..Parts::default()
+        };
+        for (name, value) in named {
+            all.depth = all.depth.max(value.depth() + 1);
+            match all.named.binary_search_by_key(&name.0, |it| it.0) {
+                Ok(at) => all.named[at].1 = value,
+                Err(at) => all.named.insert(at, (name.0, value)),
+            }
+        }
+        all.into_value(Value::default())
+    }
+
+    fn size(&self) -> u32 {
+        let promised = self.promise.as_ref().map_or(0, |it| it.value.size());
+        1 + promised + self.parts.as_ref().map_or(0, |it| it.size)
+    }
+
+    fn depth(&self) -> u8 {
+        self.parts.as_ref().map_or(0, |it| it.depth)
+    }
+
+    pub(super) fn is_unknown(&self) -> bool {
+        *self == Value::default()
+    }
+
+    pub(super) fn join(&mut self, other: &Value) {
+        if other.is_unknown() || std::ptr::eq(self, other) {
+            return;
+        }
+        self.parts = match (self.parts.take(), &other.parts) {
+            (None, None) => None,
+            (None, Some(theirs)) => theirs.joined_with(&self.without_parts()).bounded(),
+            (Some(ours), None) => ours.joined_with(&other.without_parts()).bounded(),
+            (Some(ours), Some(theirs)) if Rc::ptr_eq(&ours, theirs) => Some(ours),
+            (Some(ours), Some(_)) => ours.joined_with(other).bounded(),
+        };
+        self.promise = match (self.promise.take(), &other.promise) {
+            (Some(ours), Some(theirs)) => {
+                let mut both = (*ours).clone();
+                both.value.join(&theirs.value);
+                both.rejects = match (both.rejects, theirs.rejects) {
+                    (Some(one), Some(two)) => Some(one | two),
+                    (one, two) => one.or(two),
+                };
+                both.gives
+                    .retain(|fact| theirs.gives.binary_search(fact).is_ok());
+                Some(Rc::new(both))
+            }
+            (ours, theirs) => ours.or_else(|| theirs.clone()),
+        };
+        self.origins |= other.origins;
+        join_sources(&mut self.sources, &other.sources);
+    }
+
+    /// The value where two paths meet. A fact that only one of two promises gives doesn't hold.
+    pub(super) fn join_path(&mut self, other: &Value) {
+        let has_both = self.promise.is_some() && other.promise.is_some();
+        self.join(other);
+        if !has_both
+            && let Some(promise) = &mut self.promise
+            && !promise.gives.is_empty()
+        {
+            Rc::make_mut(promise).gives.clear();
+        }
+    }
+
+    fn without_parts(&self) -> Value {
+        Value {
+            origins: self.origins,
+            sources: self.sources.clone(),
+            ..Value::default()
+        }
+    }
+
+    /// The value and everything in it as one.
+    pub(super) fn whole(&self) -> Value {
+        let mut all = self.without_parts();
+        if let Some(parts) = &self.parts {
+            all.join(&parts.rest.whole());
+            parts.named.iter().for_each(|it| all.join(&it.1.whole()));
+        }
+        if let Some(promise) = &self.promise {
+            all.join(&promise.value.whole());
+        }
+        all
+    }
+
+    /// The elements, and the properties that aren't known by name.
+    pub(super) fn unnamed(&self) -> Value {
+        let mut all = self.without_parts();
+        if let Some(parts) = &self.parts {
+            all.join(&parts.rest);
+        }
+        all
+    }
+
+    /// `None`: an element, or a property whose name isn't known.
+    pub(super) fn property(&self, name: Option<Atom>) -> Value {
+        let mut own = self.without_parts();
+        for source in &mut own.sources {
+            if source.property == Atom::NONE.0
+                && let Some(name) = name
+            {
+                source.property = name.0;
+            }
+        }
+        own.sources.sort_unstable();
+        let Some(parts) = &self.parts else {
+            return own;
+        };
+        match name {
+            Some(name) => match parts.named.binary_search_by_key(&name.0, |it| it.0) {
+                // It has been written since.
+                Ok(at) => return parts.named[at].1.clone(),
+                Err(_) => own.join(&parts.rest),
+            },
+            None => {
+                own.join(&parts.rest);
+                parts.named.iter().for_each(|it| own.join(&it.1));
+            }
+        }
+        own
+    }
+
+    /// An array with some of the elements.
+    pub(super) fn elements(&self) -> Value {
+        Value::of_parts(Vec::new(), self.property(None))
+    }
+
+    /// True if `property` knows the property itself.
+    pub(super) fn knows_property(&self, name: Atom) -> bool {
+        let parts = self.parts.as_ref();
+        parts.is_some_and(|it| it.named.binary_search_by_key(&name.0, |it| it.0).is_ok())
+    }
+
+    /// What an annotation says, and for the properties that it says nothing about what `self` has.
+    pub(super) fn declared_as(mut self, declared: Value) -> Value {
+        if declared.origins != 0 || declared.promise.is_some() || declared.parts.is_none() {
+            return declared;
+        }
+        for (name, value) in declared.known_properties() {
+            self.set_property(&[name], value);
+        }
+        if let Some(parts) = &declared.parts
+            && !parts.rest.is_unknown()
+        {
+            self.add_element(&parts.rest);
+        }
+        self
+    }
+
+    pub(super) fn known_properties(&self) -> Vec<(Atom, Value)> {
+        let named = self.parts.iter().flat_map(|it| &it.named);
+        named.map(|it| (Atom(it.0), it.1.clone())).collect()
+    }
+
+    /// Adds a fact that holds once the promise is fulfilled.
+    pub(super) fn give_later(&mut self, fact: &[u8]) {
+        let promise = Rc::make_mut(self.promise.get_or_insert_default());
+        if let Err(at) = promise.gives.binary_search_by(|it| (**it).cmp(fact)) {
+            promise.gives.insert(at, fact.into());
+        }
+    }
+
+    /// Replaces the property at the end of `path`.
+    pub(super) fn set_property(&mut self, path: &[Atom], value: Value) {
+        let Some((&name, rest)) = path.split_first() else {
+            *self = value;
+            return;
+        };
+        let mut property = self.property(Some(name));
+        property.set_property(rest, value);
+        let mut parts = self
+            .parts
+            .take()
+            .map_or_else(Parts::default, |it| (*it).clone());
+        parts.depth = parts.depth.max(property.depth() + 1);
+        match parts.named.binary_search_by_key(&name.0, |it| it.0) {
+            Ok(at) => parts.named[at].1 = property,
+            Err(at) => parts.named.insert(at, (name.0, property)),
+        }
+        *self = parts.into_value(std::mem::take(self));
+    }
+
+    /// Joins an element, or a property whose name isn't known.
+    pub(super) fn add_element(&mut self, value: &Value) {
+        let mut parts = self
+            .parts
+            .take()
+            .map_or_else(Parts::default, |it| (*it).clone());
+        parts.depth = parts.depth.max(value.depth() + 1);
+        parts.rest.join(value);
+        parts.named.iter_mut().for_each(|it| it.1.join(value));
+        *self = parts.into_value(std::mem::take(self));
+    }
+
+    /// What `await` makes of it.
+    pub(super) fn awaited(&self) -> Value {
+        match &self.promise {
+            Some(promise) => {
+                let mut value = self.without_parts();
+                value.join(&promise.value);
+                value
+            }
+            None => self.clone(),
+        }
+    }
+
+    /// With each parameter replaced by what is passed.
+    pub(super) fn with_passed(&self, passed: &dyn Fn(Source) -> Value) -> Value {
+        let mut all = Value {
+            origins: self.origins,
+            ..Value::default()
+        };
+        for &source in &self.sources {
+            all.join(&passed(source));
+        }
+        if let Some(parts) = &self.parts {
+            let named = parts.named.iter();
+            let named = named.map(|it| (Atom(it.0), it.1.with_passed(passed)));
+            all.join(&Value::of_parts(
+                named.collect(),
+                parts.rest.with_passed(passed),
+            ));
+        }
+        if let Some(promise) = &self.promise {
+            all.join(&Value::of_promise(Promise {
+                value: promise.value.with_passed(passed),
+                ..(**promise).clone()
+            }));
+        }
+        all
+    }
+}
+
+impl Parts {
+    fn into_value(self, own: Value) -> Value {
+        let mut parts = self;
+        let sizes = parts.named.iter().map(|it| it.1.size());
+        parts.size = sizes.sum::<u32>() + parts.rest.size();
+        let is_large = parts.depth > MAX_DEPTH || parts.size > MAX_SIZE;
+        let value = Value {
+            parts: Some(Rc::new(parts)),
+            ..own
+        };
+        match is_large {
+            true => {
+                // What it holds is no longer told from the object, which isn't opaque itself.
+                let rest = value.whole();
+                let parts = Parts {
+                    depth: 1,
+                    size: 1,
+                    named: Vec::new(),
+                    rest,
+                };
+                Value {
+                    parts: Some(Rc::new(parts)),
+                    ..value
+                }
+            }
+            false => value,
+        }
+    }
+
+    fn bounded(self) -> Option<Rc<Parts>> {
+        self.into_value(Value::default()).parts
+    }
+
+    fn joined_with(&self, other: &Value) -> Parts {
+        let mut both = self.clone();
+        for (name, value) in &mut both.named {
+            value.join(&other.property(Some(Atom(*name))));
+        }
+        let Some(theirs) = &other.parts else {
+            both.rest.join(other);
+            return both;
+        };
+        for (name, value) in &theirs.named {
+            if let Err(at) = both.named.binary_search_by_key(name, |it| it.0) {
+                let mut value = value.clone();
+                value.join(&self.rest);
+                both.named.insert(at, (*name, value));
+            }
+        }
+        both.rest.join(&theirs.rest);
+        both.depth = both.depth.max(theirs.depth);
+        both
+    }
+}

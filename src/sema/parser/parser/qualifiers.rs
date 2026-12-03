@@ -1,0 +1,211 @@
+//! What can follow a type that TypeScript's grammar has no place for: `T by P`, `T throws E`, `T needs F`, `T gives F`
+//! and `T when C`, and the `origin` declaration. A word on the same line as the end of a type is an error in TypeScript,
+//! so no program that it accepts has one.
+
+use super::Parser;
+use crate::Rejection;
+use crate::token::T;
+use bun_sema::hir::*;
+
+impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+    #[inline]
+    pub(super) fn has_qualifiers(&self) -> bool {
+        let dialect = &self.options.dialect;
+        !self.options.is_javascript
+            && !self.is_flow()
+            && !dialect.oxc
+            && !dialect.babel
+            && !dialect.typescript_5
+    }
+
+    fn qualifier_kind(&self) -> Option<QualifierKind> {
+        if self.token() != T::Identifier || self.newline_before() || self.lx.has_escape {
+            return None;
+        }
+        let word = self
+            .lx
+            .src
+            .get(self.lx.start as usize..self.lx.end as usize);
+        Some(match word? {
+            b"by" => QualifierKind::By,
+            b"throws" => QualifierKind::Throws,
+            b"needs" => QualifierKind::Needs,
+            b"gives" => QualifierKind::Gives,
+            b"when" => QualifierKind::When,
+            _ => return None,
+        })
+    }
+
+    /// Call after a type, at an identifier on the line where the type ends.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn qualifiers(&mut self, ty: TypeNodeId) {
+        while let Some(kind) = self.qualifier_kind() {
+            let is_qualifier = match kind {
+                QualifierKind::Throws => self.thrown_type(ty),
+                _ => self.plain_qualifier(ty, kind),
+            };
+            if !is_qualifier {
+                return;
+            }
+        }
+    }
+
+    fn is_operand_next(&mut self, can_be_any_type: bool) -> bool {
+        self.look_ahead(|p| {
+            p.next();
+            !p.newline_before()
+                && (p.token().is_identifier_or_keyword() || can_be_any_type && p.is_start_of_type())
+        })
+    }
+
+    /// Any but `throws`. Returns false if it isn't one, or is an error.
+    fn plain_qualifier(&mut self, ty: TypeNodeId, kind: QualifierKind) -> bool {
+        if ty.is_none() || !self.is_operand_next(false) {
+            return false;
+        }
+        let pos = self.pos();
+        self.next();
+        let start = self.pos();
+        self.qualifier_operand();
+        self.finish_qualifier(ty, kind, pos, start, TypeNodeId::NONE)
+    }
+
+    /// `throws unknown by guest needs F`: `by` belongs to the thrown type, and the rest to the type before `throws`.
+    fn thrown_type(&mut self, ty: TypeNodeId) -> bool {
+        if ty.is_none() || !self.is_operand_next(true) {
+            return false;
+        }
+        let pos = self.pos();
+        self.next();
+        let start = self.pos();
+        let thrown = self.unqualified_type();
+        while self.qualifier_kind() == Some(QualifierKind::By) {
+            if !self.plain_qualifier(thrown, QualifierKind::By) {
+                return false;
+            }
+        }
+        self.finish_qualifier(ty, QualifierKind::Throws, pos, start, thrown)
+    }
+
+    fn finish_qualifier(
+        &mut self,
+        ty: TypeNodeId,
+        kind: QualifierKind,
+        pos: u32,
+        start: u32,
+        operand_ty: TypeNodeId,
+    ) -> bool {
+        if self.has_failed() {
+            return false;
+        }
+        let end = self.prev_end();
+        if let Some(node) = self.f.types.get_mut(ty.idx()) {
+            node.end = end;
+        }
+        self.f.qualifiers.push(Qualifier {
+            ty,
+            kind,
+            pos,
+            operand: (start, end),
+            operand_ty,
+        });
+        true
+    }
+
+    /// `Promise<T, E>` is a `Promise<T>` that rejects with an `E`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejection_type(&mut self, ty: TypeNodeId, start: u32, args: IdList<TypeNodeId>) {
+        let text = self.lx.src.get(start as usize..).unwrap_or_default();
+        let is_promise = text.strip_prefix(b"Promise");
+        if !is_promise.is_some_and(|rest| matches!(rest.first(), Some(b'<' | b' '))) {
+            return;
+        }
+        let operand_ty = self.f.id_at(args, 1);
+        let Some(thrown) = self.f.types.get(operand_ty.idx()) else {
+            return;
+        };
+        self.f.qualifiers.push(Qualifier {
+            ty,
+            kind: QualifierKind::Rejects,
+            pos: thrown.pos,
+            operand: (thrown.pos, thrown.end),
+            operand_ty,
+        });
+    }
+
+    /// `F`, `F<..>` or `F(..)`
+    fn qualifier_operand(&mut self) {
+        self.identifier_name();
+        let (open, close) = match self.token() {
+            _ if self.newline_before() => return,
+            T::LessThan => (T::LessThan, T::GreaterThan),
+            T::OpenParen => (T::OpenParen, T::CloseParen),
+            _ => return,
+        };
+        let mut depth = 0;
+        loop {
+            let token = self.token();
+            if token == open {
+                depth += 1;
+            } else if token == close {
+                depth -= 1;
+            } else if matches!(token, T::Eof | T::OpenBrace | T::CloseBrace | T::Semicolon) {
+                self.expect(close);
+                return;
+            }
+            self.next();
+            if depth == 0 || self.has_failed() {
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_origin_declaration(&mut self) -> bool {
+        self.token() == T::Identifier
+            && self.is_at(b"origin ")
+            && self.has_qualifiers()
+            && self.look_ahead(|p| {
+                p.next();
+                p.token().is_identifier_or_keyword()
+                    && !p.newline_before()
+                    && !matches!(p.token(), T::In | T::InstanceOf | T::As | T::Satisfies)
+            })
+    }
+
+    #[inline]
+    fn is_at(&self, text: &[u8]) -> bool {
+        let rest = self.lx.src.get(self.lx.start as usize..);
+        rest.is_some_and(|rest| rest.starts_with(text))
+    }
+
+    /// `origin host > user > repo | model`
+    #[cold]
+    #[inline(never)]
+    pub(super) fn origin_declaration(&mut self) -> StmtId {
+        let start = self.start();
+        self.next();
+        let from = self.pos();
+        loop {
+            if !self.token().is_identifier_or_keyword() {
+                self.missing_identifier(0, 0);
+                break;
+            }
+            self.next();
+            if !self.eat(T::GreaterThan) && !self.eat(T::Bar) {
+                break;
+            }
+        }
+        let range = (from, self.prev_end());
+        if self.f.origins.last().is_none_or(|last| last.0 < from) {
+            self.f.origins.push(range);
+        }
+        self.semicolon();
+        if self.has_failed() && !self.recovers() {
+            self.reject(Rejection::Syntax);
+        }
+        self.add_stmt(StmtKind::Empty, start, Span::EMPTY)
+    }
+}

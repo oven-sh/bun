@@ -82,6 +82,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         {
             return word;
         }
+        let ty = self.unqualified_type();
+        if self.token() == T::Identifier && !self.newline_before() && self.has_qualifiers() {
+            self.qualifiers(ty);
+        }
+        ty
+    }
+
+    pub(super) fn unqualified_type(&mut self) -> TypeNodeId {
         let saved = self.enter_context(ctx::TYPE, self.cleared_in_types);
         let ty = self.type_in_context();
         self.context = saved;
@@ -1103,7 +1111,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let start = self.pos();
         let name = self.entity_name();
         let args = self.type_arguments_of_type_reference(true);
-        self.finish_type(TypeNodeKind::Ref { name, args }, start)
+        let ty = self.finish_type(TypeNodeKind::Ref { name, args }, start);
+        if args.len() == 2 && name.len() == 1 && self.has_qualifiers() {
+            self.rejection_type(ty, start, args);
+        }
+        ty
     }
 
     /// `isListElement(PCHeritageClauseElement)`

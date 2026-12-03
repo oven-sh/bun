@@ -33,8 +33,44 @@ pub fn text(bytes: &[u8]) -> String {
     bstr::BStr::new(bytes).to_string()
 }
 
+/// The errors about syntax that TypeScript doesn't have.
+const OWN_MESSAGES: &[(u32, &str)] = &[
+    (100800, "'{0}' is not assignable to '{1}'."),
+    (
+        100801,
+        "The call of '{0}' is decided by a value from '{1}', and it takes '{2}' or more trusted.",
+    ),
+    (100802, "This value is opaque, and {0} can run its code."),
+    (
+        100803,
+        "'{0}' needs '{1}', and nothing gives it before this call: {2}.",
+    ),
+    (
+        100804,
+        "This can throw out of a function that 'throws never'.",
+    ),
+    (100805, "'{0}' only exists when '{1}'."),
+    (100806, "No 'origin' declaration names '{0}'."),
+    (
+        100807,
+        "The origins of a program are declared once, and another declaration comes first.",
+    ),
+    (100808, "A program can have 64 origins."),
+    (
+        100809,
+        "This spread can bring in values of type '{0}', and the index signature takes '{1}'.",
+    ),
+    (
+        100810,
+        "This type is 'any', and nothing that it's made from is.",
+    ),
+];
+
 /// Returns the category and text of message `code`. `{0}`, `{1}`, ... are placeholders for its arguments.
 pub fn message(code: u32) -> Option<(Category, &'static str)> {
+    if let Some(own) = OWN_MESSAGES.iter().find(|it| it.0 == code) {
+        return Some((Category::Error, own.1));
+    }
     static MESSAGES: bun_core::Once<Vec<(u32, Category, &'static str)>> = bun_core::Once::new();
     let messages = MESSAGES.get_or_init(parse);
     let at = messages.binary_search_by_key(&code, |m| m.0).ok()?;

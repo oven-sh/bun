@@ -335,6 +335,8 @@ pub(super) fn lenient_options(program: &Options, package_directory: &[u8]) -> Op
         no_unused_locals: false,
         no_unused_parameters: false,
         no_unchecked_side_effect_imports: false,
+        no_unchecked_spreads: false,
+        no_any_from_conditional_types: false,
         isolated_modules: false,
         isolated_modules_reported: false,
         verbatim_module_syntax: false,

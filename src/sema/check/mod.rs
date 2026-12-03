@@ -36,6 +36,7 @@ mod errors_flow;
 mod errors_grammar;
 mod errors_grammar_modifiers;
 mod errors_heritage;
+mod errors_holes;
 mod errors_implicit;
 mod errors_isolated_declarations;
 mod errors_iteration;
@@ -67,6 +68,7 @@ mod loop_cycles;
 mod mapped;
 mod order;
 mod print;
+mod qualifiers;
 pub(crate) mod regexp_scanner;
 mod relate;
 mod related;
@@ -289,6 +291,8 @@ pub struct Program<'s> {
     auto_array_type: TypeId,
     /// See `Services::file_info`. Built on first use.
     package_names_of_linked_files: std::sync::OnceLock<FxHashMap<FileId, Vec<u8>>>,
+    /// `None`: no file has a qualifier.
+    vocabulary: Option<qualifiers::Vocabulary>,
     /// See `Checker::modules_that_export`. Built on first use.
     exporting_modules: std::sync::OnceLock<errors_declaration_emit::ExportingModules>,
     /// What `exporting_modules` returns to a task that was discarded.
@@ -698,6 +702,7 @@ impl<'s> Program<'s> {
             properties_referenced_before: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
+            vocabulary: qualifiers::Vocabulary::read(files),
             exporting_modules: Default::default(),
             no_exporting_modules: Default::default(),
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -1020,6 +1025,8 @@ impl<'s> Program<'s> {
             reads_types_alone: false,
             recursive_conditionals: Default::default(),
             refused_instantiations_tried: Default::default(),
+            known_about_qualifiers: Default::default(),
+            types_with_origins: Default::default(),
             instantiations_spent_on_refused: 0,
             cycles_entered: Default::default(),
             records_cycles_entered: Default::default(),
@@ -2485,6 +2492,8 @@ pub struct Checker<'p, 's> {
     recursive_conditionals: crate::util::FxHashMap<(FileId, TypeNodeId), bool>,
     /// `compute_refused_instantiations`
     refused_instantiations_tried: crate::util::FxHashSet<(TypeId, MapperId)>,
+    known_about_qualifiers: qualifiers::Known,
+    types_with_origins: qualifiers::TypesWithOrigins,
     /// `compute_refused_instantiations`
     instantiations_spent_on_refused: u64,
     cycles_entered: std::cell::RefCell<Vec<Query>>,

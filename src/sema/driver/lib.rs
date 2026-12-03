@@ -4316,6 +4316,23 @@ fn text_may_declare_a_global(
     if has(b"<reference ") {
         return true;
     }
+    // `origin a > b`, which is for the whole program.
+    let mut from = 0;
+    while let Some(found) = strings::index_of(&text[from..], b"origin ") {
+        from += found + b"origin ".len();
+        let rest = text[from..].trim_ascii_start();
+        let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
+        let name = rest.iter().take_while(|b| is_part(b)).count();
+        let behind = rest[name..].iter().find(|b| !matches!(b, b' ' | b'\t'));
+        if name > 0
+            && matches!(
+                behind,
+                None | Some(b'>' | b'|' | b';' | b'/' | b'\n' | b'\r')
+            )
+        {
+            return true;
+        }
+    }
     // `declare global`, and `declare module "x"`, which in a module adds to the module x.
     for word in [&b"global"[..], b"module"] {
         let mut from = 0;

@@ -1257,6 +1257,11 @@ impl<'s> Checker<'_, 's> {
     /// `checkSourceElementWorker` for a type node.
     pub(super) fn check_type_node_worker(&mut self, file: FileId, node: TypeNodeId) {
         let hir = self.hir(file);
+        for it in hir.qualifiers_of(node) {
+            if it.kind == QualifierKind::Throws {
+                self.check_type_node(file, it.operand_ty);
+            }
+        }
         match hir[node].kind {
             // `checkTypeReferenceNode`
             TypeNodeKind::Ref { args, .. } => {
@@ -1421,7 +1426,14 @@ impl<'s> Checker<'_, 's> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         // `checkGrammarStatementInAmbientContext`, for the statements that continue regardless of
         // its result.
+        let is_origin_declaration = |start: u32| {
+            let declared = hir.origins.partition_point(|it| it.0 < start);
+            hir.origins
+                .get(declared)
+                .is_some_and(|it| it.0 < hir[s].loc.end)
+        };
         if self.has_ambient_context
+            && !(matches!(hir[s].kind, StmtKind::Empty) && is_origin_declaration(hir[s].start))
             && matches!(
                 hir[s].kind,
                 StmtKind::Empty

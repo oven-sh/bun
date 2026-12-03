@@ -8288,6 +8288,7 @@ impl<'s> Files<'s> {
             && bound.pattern_ambient_modules.is_empty()
             && bound.umd_globals.is_empty();
         let adds_no_globals = is_closed
+            && hir.origins.is_empty()
             && matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
             && !hir.is_js
             && hir.has_module_syntax;

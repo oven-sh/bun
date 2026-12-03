@@ -397,6 +397,8 @@ impl Checker<'_, '_> {
         }
         self.produce_type_not_iterable_errors(logged);
         self.report_unresolved_identifiers();
+        self.check_holes(file);
+        self.check_qualifiers(file);
         self.remove_diagnostics_in_dead_code(file, &dead_code);
         self.report_early_errors(file);
         // `GetDeclarationDiagnostics`: no comment directive suppresses these, and plain JavaScript gets them too. A

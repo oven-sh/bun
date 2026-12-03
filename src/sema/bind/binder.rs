@@ -4638,8 +4638,22 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    /// `T throws E`
+    #[cold]
+    fn thrown_types(&mut self, id: TypeNodeId) {
+        let file = self.f;
+        for it in file.qualifiers_of(id) {
+            if it.kind == QualifierKind::Throws {
+                self.ty(it.operand_ty);
+            }
+        }
+    }
+
     #[inline(never)]
     fn ty(&mut self, id: TypeNodeId) {
+        if !self.f.qualifiers.is_empty() {
+            self.thrown_types(id);
+        }
         let has_no_parts = match self.f[id].kind {
             TypeNodeKind::Keyword(Keyword::This) => false,
             TypeNodeKind::Error

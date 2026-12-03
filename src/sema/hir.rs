@@ -2479,6 +2479,37 @@ pub struct TypeNode {
     pub end: u32,
 }
 
+/// The word that starts a [`Qualifier`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum QualifierKind {
+    /// `T by P`: the least trusted origin that can have chosen the value.
+    By,
+    /// `T throws E`, on a return type.
+    Throws,
+    /// `Promise<T, E>`: what the promise rejects with.
+    Rejects,
+    /// `T needs F`, on a return type: `F` has to hold when the function is called.
+    Needs,
+    /// `T gives F`, on a return type: `F` holds once the function has returned.
+    Gives,
+    /// `T when C`: the value exists only where `C` holds.
+    When,
+}
+
+/// A suffix of a type that TypeScript doesn't have. It isn't part of the type: the checker computes the same type
+/// without it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Qualifier {
+    pub ty: TypeNodeId,
+    pub kind: QualifierKind,
+    /// The position of its first word.
+    pub pos: u32,
+    /// What follows the word, as a range of the text.
+    pub operand: (u32, u32),
+    /// The operand of `throws`, and the `E` of `Promise<T, E>`.
+    pub operand_ty: TypeNodeId,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MappedModifier {
     None,
@@ -3224,6 +3255,10 @@ pub struct FileIn<S: Storage> {
     pub export_star_attributes: S::Few<(StmtId, ExprId)>,
     /// The position of each BigInt literal that is the name of a property, a class member or a binding element, and the name of the property at run time: `1` for `1n`, `16` for `0x10n`.
     pub bigint_names: S::Few<(u32, Atom)>,
+    /// What the source says about a type beyond TypeScript's own syntax. Sorted by type.
+    pub qualifiers: S::Few<Qualifier>,
+    /// The `origin` declarations, as ranges of the text, in order.
+    pub origins: S::Few<(u32, u32)>,
     /// The code of the file is strict mode code. `set_strict` and `reset_strict` change it.
     pub is_strict: bool,
     /// The same as far as the file's own syntax says: a `"use strict"` directive or a module declaration.
@@ -3681,6 +3716,18 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
+    /// Those written behind the type `ty`.
+    #[inline]
+    pub fn qualifiers_of(&self, ty: TypeNodeId) -> &[Qualifier] {
+        let all: &[Qualifier] = &self.qualifiers;
+        if all.is_empty() || ty.is_none() {
+            return &[];
+        }
+        let from = all.partition_point(|it| it.ty.0 < ty.0);
+        let len = all[from..].partition_point(|it| it.ty == ty);
+        &all[from..from + len]
+    }
+
     #[inline]
     pub fn ids<T: From<u32>>(
         &self,
@@ -4017,6 +4064,8 @@ macro_rules! file_in_storage {
             jsx_attribute_texts: $few!($this.jsx_attribute_texts),
             export_star_attributes: $few!($this.export_star_attributes),
             bigint_names: $few!($this.bigint_names),
+            qualifiers: $few!($this.qualifiers),
+            origins: $few!($this.origins),
             is_strict: $this.is_strict,
             is_strict_by_syntax: $this.is_strict_by_syntax,
         }
@@ -4171,6 +4220,8 @@ impl FileBuilder {
             jsx_attribute_texts,
             export_star_attributes,
             bigint_names,
+            qualifiers,
+            origins,
             is_strict,
             is_strict_by_syntax,
         } = self;
@@ -4286,6 +4337,8 @@ impl FileBuilder {
         jsx_attribute_texts.clear();
         export_star_attributes.clear();
         bigint_names.clear();
+        qualifiers.clear();
+        origins.clear();
         *is_strict = Default::default();
         *is_strict_by_syntax = Default::default();
     }

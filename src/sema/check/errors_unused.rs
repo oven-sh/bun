@@ -1372,6 +1372,20 @@ impl Unused<'_, '_> {
                 self.note_name(scope, first, meaning, bit);
             }
         }
+        // `T when feature()`
+        for it in hir.qualifiers.iter() {
+            if it.kind != QualifierKind::When {
+                continue;
+            }
+            let text = &hir.text[it.operand.0 as usize..it.operand.1 as usize];
+            let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
+            for name in text.split(|b| !is_part(b)) {
+                if let Some(name) = self.atoms.lookup(name) {
+                    let scope = bound.type_scope[it.ty.idx()];
+                    self.note_name(scope, name, SymFlags::VALUE, ALL);
+                }
+            }
+        }
         for (i, s) in hir.stmts.iter().enumerate() {
             if matches!(bound.parent_of_stmt(StmtId(i as u32)), Parent::None) {
                 continue;

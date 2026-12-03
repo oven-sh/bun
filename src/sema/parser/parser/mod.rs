@@ -15,6 +15,7 @@ mod module;
 mod oxc;
 mod pattern;
 mod pure_calls;
+mod qualifiers;
 mod recover;
 mod reparse;
 mod runtime_syntax;
@@ -162,7 +163,7 @@ file_lists! {
     mentioned, diagnostics, after_skipped, stray_decorators,
     specifier_expressions, exports_from_expressions,
     expr_flags, template_parts, template_part_starts, jsx_attribute_texts, export_star_attributes,
-    bigint_names,
+    bigint_names, qualifiers, origins,
 }
 
 /// The range and code of a syntax error that the checker reports.

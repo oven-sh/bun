@@ -1210,8 +1210,10 @@ impl<'p> Printer<'_, 'p, '_> {
             TypeNodeKind::StringLit(_) | TypeNodeKind::NumberLit(_)
                 if self.is_transformer && !hir.text.is_empty() =>
             {
-                let end = self.c.end_of_type_node(file, node) as usize;
-                Node::simple(&hir.text[(pos as usize).min(end)..end])
+                let qualifier = hir.qualifiers_of(node).iter().map(|it| it.pos).min();
+                let end = qualifier.unwrap_or_else(|| self.c.end_of_type_node(file, node));
+                let end = end as usize;
+                Node::simple(hir.text[(pos as usize).min(end)..end].trim_ascii_end())
             }
             TypeNodeKind::StringLit(value) => {
                 let quote = match hir.text.get(pos as usize) {
@@ -1964,9 +1966,14 @@ impl<'p> Printer<'_, 'p, '_> {
     /// `tryVisitTypeReference`
     fn try_visit_type_reference(&mut self, file: FileId, node: TypeNodeId) -> Option<Node> {
         let (hir, files) = (self.c.hir(file), self.c.files());
-        let TypeNodeKind::Ref { name, args } = hir[node].kind else {
+        let TypeNodeKind::Ref { name, mut args } = hir[node].kind else {
             return None;
         };
+        // `Promise<T, E>`: declaration files have no qualifiers.
+        let rejects = |it: &Qualifier| it.ty == node && it.kind == QualifierKind::Rejects;
+        if args.len() == 2 && self.c.takes_rejections(file) && hir.qualifiers.iter().any(rejects) {
+            args = IdList::new(args.start, 1);
+        }
         let names: Vec<Atom> = hir.texts(name).collect();
         let &first = names.first()?;
         // The node builder replaces a reference whose name is missing. `transformTypeReference`

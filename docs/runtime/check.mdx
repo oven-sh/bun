@@ -462,6 +462,98 @@ It checks each file with the `tsconfig.json` that the build uses for it, so it t
 
 With `--explain`, it also lists [the code that compiled to a slow path](/compiler/explain). `--explain=guards` lists [every type guard that can fail at run time](/compiler/debugging).
 
+## Qualifiers
+
+TypeScript describes what a value is. A qualifier describes where a value comes from, what has to happen first, and what a function can throw. Write qualifiers after a type, on the same line. `bun check` and `bun compile` check them, and `bun compile` removes them from the program.
+
+<Warning>
+  Only `bun check` and `bun compile` read this syntax. `tsc`, your editor, `bun run`, `bun test`, `bun build`, `bun
+  lint`, `bun fmt`, `bun compile --library`, and `bun compile --no-aot` report a syntax error. The declaration files of
+  a referenced project don't have qualifiers.
+</Warning>
+
+| Qualifier  | On                     | Meaning                                                           |
+| ---------- | ---------------------- | ----------------------------------------------------------------- |
+| `by P`     | Any type               | `P` is the least trusted origin that can have chosen the value    |
+| `throws E` | A return type          | The function throws an `E`. `throws never` means it doesn't throw |
+| `needs F`  | A return type          | Something has to give `F` before the call                         |
+| `gives F`  | A return type          | `F` holds once the function has returned                          |
+| `when C`   | The type of a variable | The variable exists only where a condition has established `C`    |
+
+### Origins
+
+Declare the origins of your program once, from the most to the least trusted. Separate origins that are trusted equally with `|`.
+
+```ts app.ts icon="/icons/typescript.svg"
+origin host > user > repo | model | guest
+
+declare function readPath(): string by repo;
+declare function git(options: { cwd: string by user }): void;
+
+git({ cwd: readPath() });
+```
+
+```txt
+app.ts(6,12): error TS100800: 'string by repo' is not assignable to 'string by user'.
+```
+
+Bun follows origins through assignments, templates, methods, and your own functions. A value that is made from several others takes the least trusted origin. Bun doesn't check a value that has no origin. It doesn't follow a value from the method that stores it in a field to the method that reads the field: write the origin in the field's type.
+
+To raise an origin, write a type predicate:
+
+```ts app.ts icon="/icons/typescript.svg"
+declare function isTrusted(path: string by repo): path is string by user;
+
+const cwd = readPath();
+if (isTrusted(cwd)) git({ cwd });
+```
+
+For a function that makes a value safe, write an overload that says so:
+
+```ts app.ts icon="/icons/typescript.svg"
+function redact(url: string by repo): string by user;
+function redact(url: any) {
+  return url.replace(/:[^:@/]*@/, ":***@");
+}
+```
+
+`by` after `void` applies to the call itself. The conditions that decide about the call need that origin too.
+
+A value `by guest` is opaque. Reading a property, spreading, converting, or awaiting it is an error. Comparing it with `===` and passing it to a parameter that is `by guest` are allowed.
+
+### Thrown values
+
+`Promise` takes a second type argument: what the promise rejects with. A `catch` gets the origin of what its `try` block throws.
+
+```ts app.ts icon="/icons/typescript.svg"
+declare function run(code: string): Promise<string, unknown by guest>;
+declare function setTimer(callback: () => void throws never): void;
+```
+
+### Preconditions
+
+A function that calls a function with `needs` has the same need, unless `gives` comes first on every path. Bun reports the needs that reach the top level of a file.
+
+```ts app.ts icon="/icons/typescript.svg"
+declare function configure(): void gives Config;
+declare function send(): void needs Config;
+
+send();
+```
+
+```txt
+app.ts(4,1): error TS100803: 'send' needs 'Config', and nothing gives it before this call: send.
+```
+
+### Two more options
+
+These options work in any project. They are off by default, and `tsc` rejects a `tsconfig.json` that sets them.
+
+| Option                      | Reports                                                                                 |
+| --------------------------- | --------------------------------------------------------------------------------------- |
+| `noUncheckedSpreads`        | A spread of a record into a type with an index signature that doesn't accept its values |
+| `noAnyFromConditionalTypes` | A reference to a conditional type that is `any` although its type arguments aren't      |
+
 ## If `package.json` has a `check` script
 
 Your script wins. `bun check` runs it, like `bun run check`, and passes it your flags. To run the type checker in that project, pass `--no-script`.

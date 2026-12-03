@@ -1,0 +1,194 @@
+// What `bun check` reports must not depend on how many threads check the program. The errors below are TypeScript's.
+// With several threads, the check of a file can begin before the check of an earlier one ends. It's then discarded if what it found depends on that, and
+// the file is checked again. Whatever the discarded check has published stays, and must not keep the next check from finding an error.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { run } from "../../aot/harness/run";
+
+const compilerOptions = {
+  strict: true,
+  noEmit: true,
+  target: "esnext",
+  module: "esnext",
+  moduleResolution: "bundler",
+  types: [],
+};
+
+const programs: Record<string, { files: Record<string, string>; options?: object; errors: string[] }> = {
+  "a circular constraint before an enum that reads its own member": {
+    files: {
+      "a.ts": "export {};\n",
+      "b.ts": "function f<T extends ReturnType<typeof f>>() {}\nenum E { A = A < 1 }\n",
+    },
+    errors: [
+      "b.ts(1,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(2,14): error TS18033: Type 'boolean' is not assignable to type 'number' as required for computed enum member values.",
+      "b.ts(2,14): error TS2565: Property 'A' is used before being assigned.",
+    ],
+  },
+  "a circular constraint and a default that reads the function": {
+    files: {
+      "a.ts": "export {};\n",
+      "b.ts": "function f<T extends Parameters<typeof f> = (typeof f)['a']>(x: T) {}\n",
+    },
+    errors: [
+      "b.ts(1,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(1,45): error TS2716: Type parameter 'T' has a circular default.",
+      "b.ts(1,56): error TS2339: Property 'a' does not exist on type '<T>(x: T) => void'.",
+    ],
+  },
+  "a result in the body of a with statement": {
+    files: {
+      "a.ts": "export {};\n",
+      "b.ts":
+        "class C<T = Error> implements C {\n  m() {\n    with (C) return missing;\n  }\n}\nenum E { A = A < 1 }\n",
+    },
+    errors: [
+      "b.ts(3,21): error TS2304: Cannot find name 'missing'.",
+      "b.ts(3,5): error TS1101: 'with' statements are not allowed in strict mode.",
+      "b.ts(3,5): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "b.ts(6,14): error TS18033: Type 'boolean' is not assignable to type 'number' as required for computed enum member values.",
+      "b.ts(6,14): error TS2565: Property 'A' is used before being assigned.",
+    ],
+  },
+  "a misplaced export of a missing name": {
+    files: {
+      "a.ts": "export {};\n",
+      "b.mts":
+        "class C {\n  static {\n    for (;;) class D<T = Parameters> implements D {\n      m() {\n        try {\n          for (;;) import x = a;\n        } catch {}\n        export = missing;\n      }\n    }\n    if (y) enum E { A = z }\n  }\n}\n",
+      "c.tsx": "function z() {\n  return function () {\n    try {\n      return super.m;\n    } catch {}\n  };\n}\n",
+    },
+    errors: [
+      "b.mts(11,25): error TS18033: Type '() => () => any' is not assignable to type 'number' as required for computed enum member values.",
+      "b.mts(11,9): error TS2304: Cannot find name 'y'.",
+      "b.mts(3,26): error TS2314: Generic type 'Parameters' requires 1 type argument(s).",
+      "b.mts(6,20): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "b.mts(6,31): error TS2503: Cannot find namespace 'a'.",
+      "b.mts(8,18): error TS2304: Cannot find name 'missing'.",
+      "b.mts(8,9): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "c.tsx(4,14): error TS2660: 'super' can only be referenced in members of derived classes or object literal expressions.",
+    ],
+  },
+  "an implicit any in the body of a later file's with statement": {
+    files: {
+      "a.ts": "function f() {\n  v;\n}\n",
+      "b.ts": "with (x) try {\n  var v;\n} catch {}\n",
+    },
+    errors: [
+      "a.ts(2,3): error TS7005: Variable 'v' implicitly has an 'any' type.",
+      "b.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "b.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "b.ts(1,7): error TS2304: Cannot find name 'x'.",
+      "b.ts(2,7): error TS7034: Variable 'v' implicitly has type 'any' in some locations where its type cannot be determined.",
+    ],
+  },
+  "an assignment in the body of a later file's with statement": {
+    files: {
+      "h.d.ts": "declare const o: any;\n",
+      "a.ts": "@v class {}\n",
+      "b.ts": "with (o) {\n  enum E {}\n  for (var v in `${(o = o)}`) {}\n}\n",
+    },
+    errors: [
+      "a.ts(1,1): error TS1211: A class declaration without the 'default' modifier must have a name.",
+      "a.ts(1,2): error TS1238: Unable to resolve signature of class decorator when called as an expression.",
+      "b.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "b.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "b.ts(3,21): error TS2588: Cannot assign to 'o' because it is a constant.",
+    ],
+  },
+  "a missing name in the body of a with statement that an earlier file needs": {
+    files: {
+      "h.d.ts": "declare const o: any;\n",
+      "b.ts": "q;\n",
+      "a.ts": "with (o) for (var v in x) ;\nvar q = v;\n",
+    },
+    options: { strict: false },
+    errors: [
+      "a.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "a.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "a.ts(1,24): error TS2304: Cannot find name 'x'.",
+    ],
+  },
+  "a missing name in the body of a with statement that only an earlier file needs": {
+    files: {
+      "h.d.ts": "declare const o: any;\n",
+      "b.ts": "v;\n",
+      "a.ts": "with (o) { var v = x; }\n",
+    },
+    options: { strict: false },
+    errors: [
+      "a.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "a.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "a.ts(1,20): error TS2304: Cannot find name 'x'.",
+    ],
+  },
+  "a missing name in the body of a with statement that no file needs": {
+    files: {
+      "h.d.ts": "declare const o: any;\n",
+      "b.ts": "export {};\n",
+      "a.ts": "with (o) { var v = x; }\n",
+    },
+    options: { strict: false },
+    errors: [
+      "a.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "a.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  },
+  "a var that shadows a const, in the body of a with statement, needed by an earlier file": {
+    files: {
+      "h.d.ts": "declare const o: any;\n",
+      "b.ts": "v;\n",
+      "a.ts": "for (const v of [1]) with (o) { var v = 1; }\n",
+    },
+    options: { strict: false },
+    errors: [
+      "a.ts(1,22): error TS1101: 'with' statements are not allowed in strict mode.",
+      "a.ts(1,22): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  },
+  "a var that shadows a const, in a static block in the body of a with statement": {
+    files: {
+      "h.d.ts": "declare const o: any;\n",
+      "a.ts": "with (o) { var C = class { static { const v = 1; { var v = 1; } } }; }\nC;\n",
+    },
+    options: { strict: false },
+    errors: [
+      "a.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "a.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "a.ts(1,43): error TS2451: Cannot redeclare block-scoped variable 'v'.",
+      "a.ts(1,56): error TS2451: Cannot redeclare block-scoped variable 'v'.",
+      "a.ts(1,56): error TS2481: Cannot initialize outer scoped variable 'v' in the same scope as block scoped declaration 'v'.",
+    ],
+  },
+  "a missing name that an earlier file first needs inside two messages": {
+    files: {
+      "a.mts": "let z: typeof v0;\n",
+      "m1.ts": "const { v0 } = (async => (class extends function* () { yield v24 } {}));\n",
+    },
+    errors: [
+      "m1.ts(1,17): error TS7006: Parameter 'async' implicitly has an 'any' type.",
+      "m1.ts(1,41): error TS2507: Type '() => Generator<any, void, unknown>' is not a constructor function type.",
+      "m1.ts(1,9): error TS2339: Property 'v0' does not exist on type '(async: any) => typeof (Anonymous class)'.",
+    ],
+  },
+};
+
+test.concurrent.each(Object.keys(programs))("%s", async name => {
+  const { files, options, errors } = programs[name];
+  using dir = tempDir("check-answers-at-every-thread-count", {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, files: Object.keys(files) }),
+    ...files,
+  });
+  const check = async (threads: number) => {
+    const command = [bunExe(), "check", "--no-pretty", `--threads=${threads}`, "-p", "."];
+    const { stdout, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+    return {
+      errors: stdout
+        .split("\n")
+        .filter(line => line.includes("error TS"))
+        .sort(),
+      exitCode,
+    };
+  };
+  for (const threads of [1, 2, 4, 8, 2, 4, 8]) expect(await check(threads)).toEqual({ errors, exitCode: 1 });
+});

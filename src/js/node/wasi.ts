@@ -660,7 +660,7 @@ class WASI {
           inheriting: RIGHTS_DIRECTORY_INHERITING,
         },
         fakePath: k,
-        path: require("node:util/types").isStringObject(v) ? String(v) : v,
+        path: v,
       });
     }
     const getiovs = (iovs: number, iovsLen: number) => {

@@ -312,32 +312,42 @@ fn normalize<'a, const WIN32: bool>(heap: &JsHeap<'a>, path: JsStr<'a>) -> StrRe
 }
 
 #[inline(always)]
-fn try_join<'a, const WIN32: bool>(
+fn join_normalized<'a, const WIN32: bool>(
     heap: &JsHeap<'a>,
-    paths: &[JsStr<'a>],
-) -> bindgen::Result<'a, Option<JsStr<'a>>> {
+    paths: &[impl Arg<'a>],
+) -> Result<Option<JsStr<'a>>, ArgError<'a>> {
     let mut buffer = StackBuffer::new();
-    let output = fast_path::join::<WIN32, _>(Args { heap, paths }, &mut buffer);
-    if let Some(output) = output.map_err(|error| error.into_js_error(heap))? {
-        return to_js_string(heap, paths, output).map(Some);
+    if let Some(output) = fast_path::join::<WIN32, _>(Args { heap, paths }, &mut buffer)? {
+        return Ok(Some(to_js_string(heap, paths, output)?));
     }
     out_of_line(|| {
         let mut scratch = Scratch::new();
-        platform_call!(WIN32, join(Args { heap, paths }, &mut scratch))
-            .map_err(|error| error.into_js_error(heap))?
+        let output = platform_call!(WIN32, join(Args { heap, paths }, &mut scratch))?;
+        Ok(output
             .map(|output| to_js_string(heap, paths, output))
-            .transpose()
+            .transpose()?)
     })
+}
+
+#[inline(always)]
+fn try_join<'a, const WIN32: bool>(heap: &JsHeap<'a>, paths: &[JsLocal<'a>]) -> ValueResult<'a> {
+    match join_normalized::<WIN32>(heap, paths) {
+        Ok(joined) => Ok(joined.map_or(JsLocal::UNDEFINED, JsLocal::as_value)),
+        Err(ArgError::NotAString { .. }) => Ok(JsLocal::NULL),
+        Err(error) => Err(error.into_js_error(heap)),
+    }
 }
 
 #[cold]
 fn join_unnormalized<'a, const WIN32: bool>(
     heap: &JsHeap<'a>,
     paths: &[JsStr<'a>],
-) -> StrResult<'a> {
+) -> bindgen::Result<'a, Option<JsStr<'a>>> {
     let mut scratch = Scratch::new();
-    let output = platform_call!(WIN32, join_unnormalized(Args { heap, paths }, &mut scratch));
-    to_js_string(heap, paths, output.map_err(|it| it.into_js_error(heap))?)
+    platform_call!(WIN32, join_unnormalized(Args { heap, paths }, &mut scratch))
+        .map_err(|error| error.into_js_error(heap))?
+        .map(|output| to_js_string(heap, paths, output))
+        .transpose()
 }
 
 #[inline(always)]
@@ -350,13 +360,15 @@ fn join<'a, const WIN32: bool>(cx: &mut JsScope<'a>, paths: &[JsStr<'a>]) -> Val
     {
         return normalize_posix(&cx.heap, path).map(JsLocal::as_value);
     }
-    match try_join::<WIN32>(&cx.heap, paths)? {
+    let joined = if is_original {
+        join_normalized::<WIN32>(&cx.heap, paths).map_err(|error| error.into_js_error(&cx.heap))?
+    } else {
+        join_unnormalized::<WIN32>(&cx.heap, paths)?
+    };
+    match joined {
         Some(joined) if is_original => Ok(joined.as_value()),
-        Some(_) => {
-            let joined = join_unnormalized::<WIN32>(&cx.heap, paths)?;
-            path_ffi::call_method(cx, platform, Method::Normalize, joined)
-        }
-        None => join_unnormalized::<WIN32>(&cx.heap, paths).map(JsLocal::as_value),
+        Some(joined) => path_ffi::call_method(cx, platform, Method::Normalize, joined),
+        None => Ok(cx.heap.create_latin1_string(b".").as_value()),
     }
 }
 
@@ -518,6 +530,15 @@ fn resolve_step<'a, const WIN32: bool>(
 
 #[inline(always)]
 fn try_resolve<'a, const WIN32: bool>(heap: &JsHeap<'a>, paths: &[JsLocal<'a>]) -> ValueResult<'a> {
+    // The last one is always loaded.
+    if let [skippable @ .., _] = paths
+        && let Some(index) = skippable
+            .iter()
+            .position(|path| path.to_js().js_type().is_string_object_like())
+    {
+        core::hint::cold_path();
+        return to_js::i32(heap, index as i32);
+    }
     match resolve_step::<WIN32>(heap, paths) {
         Ok(ResolveStep::Done(resolved)) => Ok(resolved.as_value()),
         Ok(ResolveStep::NeedsCwd) => to_js::i32(heap, !0),
@@ -636,7 +657,8 @@ pub(crate) fn join_with_original_normalize<'a>(
     heap: &JsHeap<'a>,
     paths: &[JsStr<'a>],
 ) -> StrResult<'a> {
-    let joined = try_join::<HOST_IS_WIN32>(heap, paths)?;
+    let joined = join_normalized::<HOST_IS_WIN32>(heap, paths);
+    let joined = joined.map_err(|error| error.into_js_error(heap))?;
     Ok(joined.unwrap_or_else(|| heap.create_latin1_string(b".")))
 }
 
@@ -674,6 +696,13 @@ pub(crate) fn resolve_with_real_cwd<'a>(
         None => heap.create_utf8_string(utf8::real_cwd())?,
     };
     resolve_with_cwd::<HOST_IS_WIN32>(heap, cwd, paths)
+}
+
+pub(crate) fn string_of<'a>(
+    _: &JsHeap<'a>,
+    value: JsLocal<'a>,
+) -> bindgen::Result<'a, Option<JsStr<'a>>> {
+    Ok(value.as_string())
 }
 
 pub(crate) fn to_foreign_cwd<'a>(heap: &JsHeap<'a>, cwd: JsStr<'a>) -> StrResult<'a> {
@@ -714,14 +743,14 @@ on_both_platforms! {
     extname_posix, extname_win32 = extname(heap: &JsHeap<'a>, path: JsStr<'a>) -> StrResult<'a>;
     is_absolute_posix, is_absolute_win32 = is_absolute(path: JsStr<'a>) -> bool;
     join_posix, join_win32 = join(cx: &mut JsScope<'a>, paths: &[JsStr<'a>]) -> ValueResult<'a>;
-    join_unnormalized_posix, join_unnormalized_win32 = join_unnormalized(heap: &JsHeap<'a>, paths: &[JsStr<'a>]) -> StrResult<'a>;
+    join_unnormalized_posix, join_unnormalized_win32 = join_unnormalized(heap: &JsHeap<'a>, paths: &[JsStr<'a>]) -> bindgen::Result<'a, Option<JsStr<'a>>>;
     normalize_posix, normalize_win32 = normalize(heap: &JsHeap<'a>, path: JsStr<'a>) -> StrResult<'a>;
     parse_posix, parse_win32 = parse(heap: &JsHeap<'a>, path: JsStr<'a>) -> bindgen::Result<'a, ParsedPath<'a>>;
     relative_posix, relative_win32 = relative(cx: &mut JsScope<'a>, from: JsStr<'a>, to: JsStr<'a>) -> StrResult<'a>;
     relative_of_resolved_posix, relative_of_resolved_win32 = relative_of_resolved(heap: &JsHeap<'a>, from: JsStr<'a>, to: JsStr<'a>) -> StrResult<'a>;
     resolve_posix, resolve_win32 = resolve(cx: &mut JsScope<'a>, paths: &[JsLocal<'a>]) -> ValueResult<'a>;
     resolve_with_cwd_posix, resolve_with_cwd_win32 = resolve_with_cwd(heap: &JsHeap<'a>, cwd: JsStr<'a>, paths: &[JsLocal<'a>]) -> StrResult<'a>;
-    try_join_posix, try_join_win32 = try_join(heap: &JsHeap<'a>, paths: &[JsStr<'a>]) -> bindgen::Result<'a, Option<JsStr<'a>>>;
+    try_join_posix, try_join_win32 = try_join(heap: &JsHeap<'a>, paths: &[JsLocal<'a>]) -> ValueResult<'a>;
     try_relative_posix, try_relative_win32 = try_relative(heap: &JsHeap<'a>, from: JsStr<'a>, to: JsStr<'a>) -> bindgen::Result<'a, Option<JsStr<'a>>>;
     try_resolve_posix, try_resolve_win32 = try_resolve(heap: &JsHeap<'a>, paths: &[JsLocal<'a>]) -> ValueResult<'a>;
 }

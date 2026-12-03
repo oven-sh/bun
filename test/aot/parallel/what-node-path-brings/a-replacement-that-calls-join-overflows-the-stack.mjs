@@ -2,7 +2,7 @@
 import path from "node:path";
 for (const platform of [path.posix, path.win32]) {
   const { normalize } = platform;
-  for (const replacement of [text => platform.join(text), text => platform.join(text, ""), platform.join]) {
+  for (const replacement of [text => platform.join(text), text => platform.join(text, ""), platform.join, text => platform.join(new String(text))]) {
     platform.normalize = replacement;
     try {
       platform.join("a", "b");

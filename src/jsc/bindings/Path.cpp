@@ -1,8 +1,8 @@
 #include "Path.h"
+#include "Bindgen/IDLConvert.h"
 #include "BunClientData.h"
 #include "ErrorCode.h"
 #include "ZigGlobalObject.h"
-#include <JavaScriptCore/StringObject.h>
 
 #if OS(WINDOWS)
 #define PATH_FUNCTION(name) Bun__Bindgen__NodePath__##name##Win32
@@ -20,10 +20,8 @@ JSC::JSValue pathDirname(JSC::JSGlobalObject* globalObject, JSC::JSValue path)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (path.inherits<JSC::StringObject>()) [[unlikely]] {
-        path = path.toString(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
-    }
+    path = Bindgen::stringOfStringObject(*globalObject, path);
+    RETURN_IF_EXCEPTION(scope, {});
     if (!path.isString()) [[unlikely]] {
         ERR::INVALID_ARG_TYPE(scope, globalObject, "path"_s, "string"_s, path);
         return {};

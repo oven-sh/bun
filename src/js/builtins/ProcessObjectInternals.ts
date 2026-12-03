@@ -750,7 +750,7 @@ export function createOnWarning(
             : $bindgen("node_path.bind.ts", "basenamePosix")
         )(argv0);
       } else {
-        // Throws unless the program replaced basename(). In Node process.argv0 is read-only, so this cannot throw there.
+        // In Node process.argv0 is read-only, so this cannot throw there.
         try {
           program = require("node:path").basename(argv0);
         } catch {}

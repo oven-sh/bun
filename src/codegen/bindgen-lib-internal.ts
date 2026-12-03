@@ -528,6 +528,10 @@ export abstract class Type {
   cppConvert(value: string, ctx: string): string {
     return `Bun::convertIDL<${this.idlType}>(*globalObject, ${value}, ${ctx})`;
   }
+  /** A C++ expression for what is converted in place of the argument `value`. Those of all arguments are evaluated first, in the order of the arguments. */
+  cppPrepare(value: string): string | null {
+    return null;
+  }
   /** C++ lines for once every argument is converted. They read into `target`, converted from `value`, what converting a later argument could have changed. */
   cppReadLast(target: string, value: string): string[] {
     return [];
@@ -1018,8 +1022,8 @@ export class StringType extends Type {
   }
   /** The JS string itself, a `JsLocal<'a, JSString>`: nothing is resolved, counted or copied. */
   get local(): LocalStringType {
-    assert(this.valueKinds !== "any" && !this.valueKinds.includes("stringObject"), ".local follows b.string");
-    return new LocalStringType();
+    assert(this.valueKinds !== "any", ".local follows b.string or b.string.allowStringObject");
+    return new LocalStringType(this.valueKinds.includes("stringObject"));
   }
   get nullRepresentation() {
     return "pointer" as const;
@@ -1190,12 +1194,19 @@ export class OwnedUtf8Type extends StringType {
   }
 }
 
+const cppStringOfStringObject = (value: string) => `Bun::Bindgen::stringOfStringObject(*globalObject, ${value})`;
+
 /** The `JSString` cell. */
 export class LocalStringType extends Type {
   readonly idlType = "Bun::Bindgen::IDLRawString";
   readonly tsType = "string";
+  readonly #allowStringObject: boolean;
+  constructor(allowStringObject: boolean) {
+    super();
+    this.#allowStringObject = allowStringObject;
+  }
   get valueKinds(): ValueKinds {
-    return ["string"];
+    return this.#allowStringObject ? ["string", "stringObject"] : ["string"];
   }
   get parameterType(): ParameterType {
     return stringParameterType(this.valueKinds);
@@ -1214,6 +1225,9 @@ export class LocalStringType extends Type {
   }
   get nullRepresentation() {
     return "pointer" as const;
+  }
+  cppPrepare(value: string): string | null {
+    return this.#allowStringObject ? cppStringOfStringObject(value) : null;
   }
   layout(): Layout {
     return { size: 8, align: 8 };
@@ -1628,16 +1642,22 @@ export const urlType = new (class extends LocalType {
 export class AnyType extends Type {
   readonly idlType = "Bun::Bindgen::IDLRawAny";
   readonly tsType = "any";
+  readonly #stringObjectAsString: boolean;
   readonly #orAbsent: boolean;
   readonly #declared: readonly DeclaredResult[] | null;
-  constructor(orAbsent = false, declared: readonly DeclaredResult[] | null = null) {
+  constructor(stringObjectAsString = false, orAbsent = false, declared: readonly DeclaredResult[] | null = null) {
     super();
+    this.#stringObjectAsString = stringObjectAsString;
     this.#orAbsent = orAbsent;
     this.#declared = declared;
   }
   /** This argument and every one after it. Only for the last argument. */
   get variadic(): VariadicType {
     return new VariadicType();
+  }
+  /** A `String` object arrives as what `ToString` gives for it, for a body that tells a string from anything else itself. */
+  get stringObjectAsString(): AnyType {
+    return new AnyType(true, this.#orAbsent, this.#declared);
   }
   /** For a result that the body makes itself: what it is. */
   returning(...alternatives: readonly DeclaredResult[]): AnyType {
@@ -1647,7 +1667,7 @@ export class AnyType extends Type {
       "of .returning",
     );
     for (const alternative of alternatives) if (typeof alternative === "string") parseDeclaredAlternative(alternative);
-    return new AnyType(this.#orAbsent, alternatives);
+    return new AnyType(this.#stringObjectAsString, this.#orAbsent, alternatives);
   }
   /** The words of `.returning`, if it was given words alone: what the generated C++ holds the result to. */
   get checkedResult(): readonly string[] | null {
@@ -1663,14 +1683,17 @@ export class AnyType extends Type {
   }
   /** An `Option<JsLocal<'a>>`, for an argument that a caller may leave out. */
   get orAbsent(): AnyType {
-    return new AnyType(true, this.#declared);
+    return new AnyType(this.#stringObjectAsString, true, this.#declared);
+  }
+  cppPrepare(value: string): string | null {
+    return this.#stringObjectAsString ? cppStringOfStringObject(value) : null;
   }
   get parameterType(): ParameterType {
     return { ...strictType({ type: "Anything" }), mode: this.#orAbsent ? "Optional" : "Required" };
   }
   get directForm(): DirectForm {
-    const value = this.#orAbsent ? "ValueOrEmpty" : "Value";
-    return { value, cppType: "JSC::EncodedJSValue", type: { type: "Anything" } };
+    const type: TypeSpec = this.#stringObjectAsString ? stringType : { type: "Anything" };
+    return { value: this.#orAbsent ? "ValueOrEmpty" : "Value", cppType: "JSC::EncodedJSValue", type };
   }
   get isOptional(): boolean {
     return this.#orAbsent;
@@ -1965,6 +1988,9 @@ export class OptionalType extends Type {
   get passesValue(): boolean {
     return this.inner.passesValue;
   }
+  cppPrepare(value: string): string | null {
+    return this.inner.cppPrepare(value);
+  }
   cppReadLast(target: string, value: string): string[] {
     return this.inner.cppReadLast(target, value);
   }
@@ -2180,6 +2206,9 @@ export class DefaultType extends Type {
     if (this.inner.valueKinds === "any") return "any";
     return [...this.inner.valueKinds, "undefined", ...(this.onNull ? (["null"] as const) : [])];
   }
+  cppPrepare(value: string): string | null {
+    return this.inner.cppPrepare(value);
+  }
   private cppIsAbsent(value: string): string {
     return `${value}.${this.onNull ? "isUndefinedOrNull" : "isUndefined"}()`;
   }
@@ -2216,10 +2245,13 @@ ${indent(this.inner.cppConvertInto(target, value, ctx, name, failure), 4)}
 
 /** Every argument from its position on: `&'a [T]`, where they are in the frame of the caller. */
 export class RestType extends Type {
-  readonly element: LocalStringType;
+  readonly element: LocalStringType | AnyType;
   constructor(element: Type) {
     super();
-    assert(element instanceof LocalStringType, "b.rest takes b.string.local. For any value, use b.any.variadic");
+    assert(
+      element instanceof LocalStringType || element instanceof AnyType,
+      "b.rest takes what is passed as the JS value itself: b.any or b.string.local",
+    );
     this.element = element;
   }
   get idlType(): string {
@@ -2256,7 +2288,8 @@ export class RestType extends Type {
     return `&'a [${this.element.rustType()}]`;
   }
   rustFromExtern(expr: string): string {
-    return `bindgen::rest_from_extern::<bun_jsc::JSString>(${expr}, ${expr}_count, heap)`;
+    const known = this.element instanceof LocalStringType ? "bun_jsc::JSString" : "JSValue";
+    return `bindgen::rest_from_extern::<${known}>(${expr}, ${expr}_count, heap)`;
   }
 }
 

@@ -3474,9 +3474,12 @@ describe("default 'warning' listener is registered at startup", () => {
     expect(exitCode).toBe(0);
   });
 
-  it.concurrent.each(["5", 'new String("/a/b")'])("the first warning is printed if argv0 is %s", async argv0 => {
+  it.concurrent.each([
+    ["5", "node"],
+    ['new String("/a/b")', "b"],
+  ])("the first warning is printed if argv0 is %s", async (argv0, program) => {
     const { stderr, exitCode } = await run(["-e", `process.argv0 = ${argv0}; process.emitWarning("made up");`]);
-    expect(stderr).toMatch(/^\(node:\d+\) Warning: made up\n\(Use `node --trace-warnings/);
+    expect(stderr).toContain(`) Warning: made up\n(Use \`${program} --trace-warnings`);
     expect(exitCode).toBe(0);
   });
 

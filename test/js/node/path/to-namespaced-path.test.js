@@ -63,6 +63,9 @@ describe("path.toNamespacedPath", () => {
     assert.strictEqual(path.win32.toNamespacedPath("\\\\?\\foo\\"), "\\\\?\\foo");
     assert.strictEqual(path.win32.toNamespacedPath("\\\\?\\foo"), "\\\\?\\foo");
     assert.strictEqual(path.win32.toNamespacedPath("\\\\?\\c:\\Windows/System"), "\\\\?\\c:\\Windows\\System");
+    assert.strictEqual(path.win32.toNamespacedPath(new String("C:/foo")), "\\\\?\\C:\\foo");
+    const emptyString = new String("");
+    assert.strictEqual(path.win32.toNamespacedPath(emptyString), emptyString);
     assert.strictEqual(path.win32.toNamespacedPath(null), null);
     assert.strictEqual(path.win32.toNamespacedPath(true), true);
     assert.strictEqual(path.win32.toNamespacedPath(1), 1);
@@ -78,5 +81,7 @@ describe("path.toNamespacedPath", () => {
     assert.strictEqual(path.posix.toNamespacedPath(1), 1);
     assert.strictEqual(path.posix.toNamespacedPath(), undefined);
     assert.strictEqual(path.posix.toNamespacedPath(emptyObj), emptyObj);
+    const boxed = Object.assign(new String("foo"), { toString: assert.fail });
+    assert.strictEqual(path.posix.toNamespacedPath(boxed), boxed);
   });
 });

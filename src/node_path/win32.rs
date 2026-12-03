@@ -335,16 +335,16 @@ pub fn join<'s, P: PathArgs>(
 pub fn join_unnormalized<'s, P: PathArgs>(
     paths: P,
     scratch: &'s mut Scratch,
-) -> Result<Output<'s>, P::Error> {
+) -> Result<Option<Output<'s>>, P::Error> {
     let size = JoinedSize::of_non_empty(paths)?;
     Ok(if size.len == 0 {
-        Output::DOT
+        None
     } else if size.is_16bit {
         let joined = concat_args(paths, size, scratch)?;
-        Output::Built(CodeUnits::U16(joined.into_path()))
+        Some(Output::Built(CodeUnits::U16(joined.into_path())))
     } else {
         let joined = concat_args(paths, size, scratch)?;
-        Output::Built(CodeUnits::U8(joined.into_path()))
+        Some(Output::Built(CodeUnits::U8(joined.into_path())))
     })
 }
 

@@ -34,6 +34,7 @@ const forms: Record<string, (text: string) => any> = {
   substring: text => flat("<<" + text + ">>>").slice(2, -3),
   substringOfWhatBecame16Bit: text => substringOfKey("[[" + text + "]]]", copy, narrowCopy),
   substringOfWhatBecame8Bit: text => substringOfKey("((" + text + ")))", narrowCopy, copy),
+  stringObject: text => new String(text),
 };
 
 function createRandom(seed: number) {
@@ -280,9 +281,31 @@ describe.each(Object.entries(platforms))("path.%s", (_, p) => {
     expect(() => p.resolve("a", null as any, "b", "c", "d")).toThrow(message("paths[1]", "null"));
     expect(p.toNamespacedPath(5 as any)).toBe(5 as any);
   });
+
+  test("String objects are converted first, in the order of the operands", () => {
+    const log: string[] = [];
+    const noisy = (name: string, text: string): any =>
+      Object.assign(new String(text), { toString: () => (log.push(name), text) });
+    const ran = (run: () => unknown) => {
+      log.length = 0;
+      try {
+        run();
+      } catch {}
+      return log.join();
+    };
+    expect(ran(() => p.basename(noisy("path", "a.b"), noisy("ext", ".b")))).toBe("path,ext");
+    expect(ran(() => p.basename(5 as any, noisy("ext", ".b")))).toBe("ext");
+    expect(ran(() => p.relative(noisy("from", "a"), noisy("to", "b")))).toBe("from,to");
+    expect(ran(() => p.join(5 as any, noisy("second", "b"), noisy("third", "c")))).toBe("second,third");
+    expect(ran(() => p.resolve(noisy("first", "a"), noisy("second", "/b"), noisy("third", "c")))).toBe(
+      "first,second,third",
+    );
+  });
 });
 
-test.each(Object.entries(forms))("node:url reads a %s as the same characters in 16-bit storage", (_, form) => {
+const { stringObject, ...formsOfStrings } = forms;
+
+test.each(Object.entries(formsOfStrings))("node:url reads a %s as the same characters in 16-bit storage", (_, form) => {
   const { different, compare } = createComparison();
   const answerOf = (run: () => unknown) => {
     try {

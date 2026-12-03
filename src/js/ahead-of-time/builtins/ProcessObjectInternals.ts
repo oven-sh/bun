@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f8807778f67bde85a17f2eb62f456595ab4684afd2e6267f44c13c43d503abdd.
+// Written against that file with the SHA-256 c754902745950dc4b126d368fb2efcb339e6fd4d0027797dc86d700d34b823c7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -764,17 +764,25 @@ export function createOnWarning(
       traceWarningHelperShown = true;
       const argv0: unknown = processObject.argv0 || "node";
       let program = "node";
+      const basename =
+        process.platform === "win32"
+          ? $bindgen("node_path.bind.ts", "basenameWin32")
+          : $bindgen("node_path.bind.ts", "basenamePosix");
       // A string goes to the native path.basename(), so a path.basename() that the program replaced is not called.
       if (typeof argv0 === "string") {
-        program = (
-          process.platform === "win32"
-            ? $bindgen("node_path.bind.ts", "basenameWin32")
-            : $bindgen("node_path.bind.ts", "basenamePosix")
-        )(argv0);
+        program = basename(argv0);
       } else if (CAN_LOAD_NODE_PATH) {
-        // Throws unless the program replaced basename(). In Node process.argv0 is read-only, so this cannot throw there.
+        // In Node process.argv0 is read-only, so this cannot throw there.
         try {
           program = require("node:path").basename(argv0);
+        } catch {}
+      } else {
+        // Nothing can have replaced basename(), so the module stays out of the executable. Object lists a member from when it is first read,
+        // and node:path reads these three when it loads.
+        const { freeze: _ObjectFreeze, create: _ObjectCreate, defineProperty: _ObjectDefineProperty } = Object;
+        try {
+          const string = $bindgen("node_path.bind.ts", "stringOf")(argv0);
+          if (string !== undefined) program = basename(string);
         } catch {}
       }
       msg += `\n(Use \`${program} --trace-warnings ...\` to show where the warning was created)`;

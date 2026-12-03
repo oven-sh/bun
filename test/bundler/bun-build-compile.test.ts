@@ -2162,11 +2162,11 @@ export function inOther() {
 
     expect(() =>
       Bun.build({
-        entrypoints: [join(String(dir), "index.js")],
+        entrypoints: [join(dir, "index.js")],
         compile: {
           // @ts-expect-error
           target: "bun-invalid-platform",
-          outfile: join(String(dir), "invalid-app"),
+          outfile: join(dir, "invalid-app"),
         },
       }),
     ).toThrowErrorMatchingInlineSnapshot(`"Unknown compile target: bun-invalid-platform"`);

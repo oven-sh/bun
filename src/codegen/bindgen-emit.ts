@@ -717,12 +717,29 @@ const isPassedByPointer = (type: Type) => type.layout().size > 16;
 
 type Argument = Signature["args"][number];
 
+/** A converted `String` object is in no frame but this one. */
+const cppHeldArgument = (type: Type, i: number) =>
+  type.cppPrepare("") === null
+    ? cppHeldValue(type, `argument${i}`)
+    : { holder: "JSC::EnsureStillAliveScope", value: `argument${i}.value()` };
+
 /** Lines that declare `argument${i}`, which holds what is converted. `fromParameters`: as for `cppCallBody`. */
 function cppDeclareArgument({ type }: Argument, i: number, fromParameters?: { failure: string }): string[] {
   if (type instanceof VariadicType) return [];
-  if (type instanceof RestType) return [`Bun::Bindgen::RestArguments argument${i} { *callFrame, ${i} };`];
+  if (type instanceof RestType) {
+    return [
+      `Bun::Bindgen::RestArguments argument${i} { *callFrame, ${i} };`,
+      ...(type.element.cppPrepare("") === null
+        ? []
+        : [`argument${i}.convertStringObjects(*globalObject);`, "RETURN_IF_EXCEPTION(scope, {});"]),
+    ];
+  }
   const passed = fromParameters ? `parameter${i}` : `callFrame->argument(${i})`;
-  const { holder } = cppHeldValue(type, `argument${i}`);
+  const prepared = type.cppPrepare(passed);
+  const { holder } = cppHeldArgument(type, i);
+  if (prepared !== null) {
+    return [`${holder} argument${i} = ${prepared};`, `RETURN_IF_EXCEPTION(scope, ${fromParameters?.failure ?? "{}"});`];
+  }
   return [
     !fromParameters && isIfPassed(type)
       ? `${holder} argument${i} = callFrame->argumentCount() > ${i} ? callFrame->uncheckedArgument(${i}) : JSC::JSValue();`
@@ -836,6 +853,7 @@ function cppCallBody(
     if (type instanceof VariadicType) return [`auto converted${i} = Bun::Bindgen::variadicArguments(callFrame, ${i});`];
     const lines: string[] = [];
     if (type instanceof RestType) {
+      if (!(type.element instanceof LocalStringType)) return [];
       const ctx = cppContext(lines, i, name, expected, `argument${i}.at(index)`);
       return [
         ...lines,
@@ -847,7 +865,7 @@ function cppCallBody(
         "}",
       ];
     }
-    const { value } = cppHeldValue(type, `argument${i}`);
+    const { value } = cppHeldArgument(type, i);
     const ctx = cppContext(lines, i, name, expected, value);
     readLast.push(...type.cppReadLast(`converted${i}`, value));
     return [...lines, ...cppDeclareConverted(type, `converted${i}`, value, ctx, name, fromParameters?.failure ?? "{}")];
@@ -1742,6 +1760,26 @@ function cppThrowIfArgumentsMissing(signature: Signature): string {
 `;
 }
 
+/** The C++ test that the argument is a string, and what is passed for it then. Null if its type has more to convert. */
+function cppStringInFrame({ type }: Argument, i: number): { test: string; passed: string } | null {
+  if (type instanceof RestType) {
+    const rest = `Bun::Bindgen::RestArguments { *callFrame, ${i} }`;
+    return { test: `${rest}.areStrings()`, passed: `${rest}.data(), ${rest}.size()` };
+  }
+  const value = `callFrame->argument(${i})`;
+  if (type instanceof LocalStringType) return { test: `${value}.isString()`, passed: `JSC::asString(${value})` };
+  if (type instanceof OptionalType && type.modifier === "optional" && type.inner instanceof LocalStringType) {
+    return {
+      test: `(${value}.isUndefined() || ${value}.isString())`,
+      passed: `${value}.isUndefined() ? nullptr : JSC::asString(${value})`,
+    };
+  }
+  return null;
+}
+
+const takesStringObject = ({ type }: Argument) =>
+  (type instanceof RestType ? type.element : type).cppPrepare("") !== null;
+
 /** Defines the host function `name`. `takeThis` declares `thisObject`, which is then the thunks' first argument, before `afterThis`. */
 function cppHostFunction(
   name: string,
@@ -1764,6 +1802,24 @@ ${record}${cppPrologue}
     if (scope.exception()) [[unlikely]]
         return JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
     return result;
+}`;
+  }
+  const [signature, ...overloads] = fn.signatures;
+  const strings = signature.args.flatMap((argument, i) => cppStringInFrame(argument, i) ?? []);
+  if (
+    hasThunk(signature) &&
+    signature.args.some(takesStringObject) &&
+    strings.length === signature.args.length &&
+    overloads.length + leading.length + signature.requiredArguments === 0
+  ) {
+    // What holds a converted `String` object costs every call a frame. Without one this ends in a jump.
+    const converting = `${name}Converting`;
+    return `${cppHostFunctionBody(`static NEVER_INLINE SYSV_ABI JSC::EncodedJSValue ${converting}(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)`, converting, fn, body, takeThis, "")}
+${defineHostFunction}
+{
+${record}    if (${strings.map(({ test }) => test).join(" && ")}) [[likely]]
+        return ${symbol(signature)}(${["globalObject", ...strings.map(({ passed }) => passed)].join(", ")});
+    return ${converting}(globalObject, callFrame);
 }`;
   }
   return cppHostFunctionBody(defineHostFunction, name, fn, body, takeThis, record);

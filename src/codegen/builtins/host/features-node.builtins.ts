@@ -200,6 +200,7 @@ export default b.declarations(
       "joinWithOriginalNormalize",
       "registerModule",
       "resolveWithRealCwd",
+      "stringOf",
       "toForeignCwd",
       "removedInitialCwd",
     ),

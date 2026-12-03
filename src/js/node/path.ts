@@ -37,6 +37,8 @@ declare global {
 // when it loads: whoever imports this module finds them read, in this order.
 const { freeze: _ObjectFreeze, create: _ObjectCreate, defineProperty: _ObjectDefineProperty } = Object;
 
+const stringOf = $bindgen("node_path.bind.ts", "stringOf");
+
 const CHAR_DOT = 46;
 const CHAR_COLON = 58;
 const CHAR_QUESTION_MARK = 63;
@@ -101,9 +103,10 @@ const win32 = {
   join: $bindgen("node_path.bind.ts", "joinWin32"),
   relative: $bindgen("node_path.bind.ts", "relativeWin32"),
   toNamespacedPath(path: any) {
-    if (typeof path !== "string" || path.length === 0) return path;
-    const resolvedPath = win32.resolve(path);
-    if (resolvedPath.length <= 2) return path;
+    const string = typeof path === "string" ? path : stringOf(path);
+    if (!string) return path;
+    const resolvedPath = win32.resolve(string);
+    if (resolvedPath.length <= 2) return string;
     const text = `${resolvedPath}`;
     const code = text.$charCodeAt(0);
     if (code === CHAR_BACKWARD_SLASH) {

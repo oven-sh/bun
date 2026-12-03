@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/path.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9c73c0f678bade8e64fb2056937dea00f66098d4f890fddea07ebc5a7410c40b.
+// Written against that file with the SHA-256 d9d6007eedc865500799acbb1587c9dcd42a3581e5b6a376e6cc7b3948c88f8b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:path"
@@ -62,6 +62,7 @@ const tryRelativeWin32 = $bindgen("node_path.bind.ts", "tryRelativeWin32");
 const tryResolveWin32 = $bindgen("node_path.bind.ts", "tryResolveWin32");
 const driveCwd = $bindgen("node_path.bind.ts", "driveCwd");
 const removedInitialCwd = $bindgen("node_path.bind.ts", "removedInitialCwd");
+const stringOf = $bindgen("node_path.bind.ts", "stringOf");
 const toForeignCwd = $bindgen("node_path.bind.ts", "toForeignCwd");
 // On Windows `process.env` is a proxy, which slows down every compiled program whose library code names it.
 const getEnvUnlessOfProcess = $newCppFunction("BunProcess.cpp", "jsFunctionGetEnvUnlessOfProcess", 1);
@@ -78,12 +79,6 @@ const CHAR_BACKWARD_SLASH = 92;
 const CHAR_LOWERCASE_A = 97;
 const CHAR_LOWERCASE_Z = 122;
 
-function isWindowsDeviceRoot(code: number) {
-  return (
-    (code >= CHAR_UPPERCASE_A && code <= CHAR_UPPERCASE_Z) || (code >= CHAR_LOWERCASE_A && code <= CHAR_LOWERCASE_Z)
-  );
-}
-
 function prepend(first: string, rest: string[]): [string, ...string[]] {
   const all = $newArrayWithSize<string>(rest.length + 1);
   $putByValDirect(all, 0, first);
@@ -97,6 +92,21 @@ function coerceToString(value: any): string {
   return `${value}`;
 }
 
+/** Whether `paths` held a `String` object. */
+function convertStringObjects(paths: unknown[]): boolean {
+  ("has no frames");
+  let hasConverted = false;
+  for (let i = 0; i < paths.length; i++) {
+    const path = paths[i];
+    if (typeof path === "string") continue;
+    const string = stringOf(path);
+    if (string === undefined) continue;
+    $putByValDirect(paths, i, string);
+    hasConverted = true;
+  }
+  return hasConverted;
+}
+
 function processCwd() {
   // The name is in the message if `cwd` is no function.
   const process = $process;
@@ -105,10 +115,6 @@ function processCwd() {
 
 function meansCwd(paths: string[]): boolean {
   return paths.length === 0 || (paths.length === 1 && (paths[0] === "" || paths[0] === "."));
-}
-
-function formatExt(ext: any) {
-  return ext ? `${ext[0] === "." ? "" : "."}${ext}` : "";
 }
 
 const ObjectPrototype = $getPrototypeOf({})!;
@@ -145,12 +151,35 @@ function _format(sep: string, pathObject: any) {
     };
   }
   const dir = pathObject.dir || pathObject.root;
-  const base = pathObject.base || `${pathObject.name || ""}${formatExt(pathObject.ext)}`;
+  let base = pathObject.base;
+  if (!base) {
+    base = `${pathObject.name || ""}`;
+    const ext = pathObject.ext;
+    if (ext) base += `${ext[0] === "." ? "" : "."}${ext}`;
+  }
   if (!dir) return `${base}`;
   return dir === pathObject.root ? `${dir}${base}` : `${dir}${sep}${base}`;
 }
 
-function resolveWin32WithProcessCwd(paths: string[]): string {
+// A script can replace String.fromCharCode.
+const ASCII_FROM_UPPERCASE_A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz";
+
+/** `this` is the number that `tryResolveWin32` returned. */
+function finishResolveWin32(this: number, ...paths: any[]): string {
+  if (this >= 0) {
+    if (convertStringObjects(paths)) return originalResolveWin32.$apply(undefined, paths);
+    throw $ERR_INVALID_ARG_TYPE(`paths[${this}]`, "string", paths[this]);
+  }
+  const letter = ~this;
+  if (letter !== 0) {
+    const device = `${ASCII_FROM_UPPERCASE_A[letter - CHAR_UPPERCASE_A]}:`;
+    const fromEnv = getEnvUnlessOfProcess(`=${device}`);
+    const cwd = (fromEnv === undefined ? driveCwd(letter) : fromEnv) ?? processCwd();
+    return resolveWithCwdWin32.$apply(
+      undefined,
+      prepend(cwd === undefined ? `${device}\\` : coerceToString(cwd), paths),
+    );
+  }
   const cwd = processCwd();
   if (isWindows && paths.length === 0) return cwd;
   const cwdString = coerceToString(cwd);
@@ -162,21 +191,12 @@ function resolveWin32WithProcessCwd(paths: string[]): string {
   return isWindows ? cwd : toForeignCwd(cwdString);
 }
 
-// A script can replace String.fromCharCode.
-const ASCII_FROM_UPPERCASE_A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz";
-
-function resolveWin32WithDriveCwd(paths: string[], letter: number): string {
-  const device = `${ASCII_FROM_UPPERCASE_A[letter - CHAR_UPPERCASE_A]}:`;
-  const fromEnv = getEnvUnlessOfProcess(`=${device}`);
-  const cwd = (fromEnv === undefined ? driveCwd(letter) : fromEnv) ?? processCwd();
-  return resolveWithCwdWin32.$apply(undefined, prepend(cwd === undefined ? `${device}\\` : coerceToString(cwd), paths));
-}
-
-/** `this` is the number that `tryResolveWin32` returned. */
-function finishResolveWin32(this: number, ...paths: any[]): string {
-  if (this >= 0) throw $ERR_INVALID_ARG_TYPE(`paths[${this}]`, "string", paths[this]);
-  const letter = ~this;
-  return letter === 0 ? resolveWin32WithProcessCwd(paths) : resolveWin32WithDriveCwd(paths, letter);
+function joinConvertingWin32() {
+  ("has no frames");
+  let result = joinUnnormalizedWin32.$apply(undefined, arguments as any);
+  if (result === undefined) return ".";
+  result = win32.normalize(result);
+  return result;
 }
 
 const win32 = {
@@ -204,6 +224,7 @@ const win32 = {
           ? tryJoinWin32($argument(0), $argument(1), $argument(2))
           : tryJoinWin32.$apply(undefined, arguments as any);
     if (result === undefined) return ".";
+    if (result === null) return joinConvertingWin32.$apply(undefined, arguments as any);
     const normalize = win32.normalize;
     if (normalize !== normalizeWin32) {
       result = normalize.$call(win32, joinUnnormalizedWin32.$apply(undefined, arguments as any));
@@ -211,6 +232,8 @@ const win32 = {
     return result;
   },
   relative(from: any, to: any) {
+    if (typeof from !== "string") from = stringOf(from) ?? from;
+    if (typeof to !== "string") to = stringOf(to) ?? to;
     const result = tryRelativeWin32(from, to);
     if (!result && from === to) return "";
     const resolve = win32.resolve;
@@ -226,9 +249,10 @@ const win32 = {
     return from === to ? "" : relativeOfResolvedWin32(coerceToString(from), coerceToString(to));
   },
   toNamespacedPath(path: any) {
-    if (typeof path !== "string" || path.length === 0) return path;
-    const resolvedPath = win32.resolve(path);
-    if (resolvedPath.length <= 2) return path;
+    const string = typeof path === "string" ? path : stringOf(path);
+    if (!string) return path;
+    const resolvedPath = win32.resolve(string);
+    if (resolvedPath.length <= 2) return string;
     const text = `${resolvedPath}`;
     const code = text.$charCodeAt(0);
     if (code === CHAR_BACKWARD_SLASH) {
@@ -237,7 +261,8 @@ const win32 = {
         if (next !== CHAR_QUESTION_MARK && next !== CHAR_DOT) return `\\\\?\\UNC\\${text.$substr(2)}`;
       }
     } else if (
-      isWindowsDeviceRoot(code) &&
+      ((code >= CHAR_UPPERCASE_A && code <= CHAR_UPPERCASE_Z) ||
+        (code >= CHAR_LOWERCASE_A && code <= CHAR_LOWERCASE_Z)) &&
       text.$charCodeAt(1) === CHAR_COLON &&
       text.$charCodeAt(2) === CHAR_BACKWARD_SLASH
     ) {
@@ -264,12 +289,23 @@ function posixCwd() {
 
 /** `this` is the number that `tryResolvePosix` returned. */
 function finishResolvePosix(this: number, ...paths: any[]): string {
-  if (this >= 0) throw $ERR_INVALID_ARG_TYPE(`paths[${this}]`, "string", paths[this]);
+  if (this >= 0) {
+    if (convertStringObjects(paths)) return originalResolvePosix.$apply(undefined, paths);
+    throw $ERR_INVALID_ARG_TYPE(`paths[${this}]`, "string", paths[this]);
+  }
   if (meansCwd(paths)) {
     const cwd = posixCwd();
     if (coerceToString(cwd).$charCodeAt(0) === CHAR_FORWARD_SLASH) return cwd;
   }
   return resolveWithCwdPosix.$apply(undefined, prepend(coerceToString(posixCwd()), paths));
+}
+
+function joinConvertingPosix() {
+  ("has no frames");
+  let result = joinUnnormalizedPosix.$apply(undefined, arguments as any);
+  if (result === undefined) return ".";
+  result = posix.normalize(result);
+  return result;
 }
 
 const posix = {
@@ -304,6 +340,7 @@ const posix = {
           ? tryJoinPosix($argument(0), $argument(1), $argument(2))
           : tryJoinPosix.$apply(undefined, arguments as any);
     if (result === undefined) return ".";
+    if (result === null) return joinConvertingPosix.$apply(undefined, arguments as any);
     const normalize = posix.normalize;
     if (normalize !== normalizePosix) {
       result = normalize.$call(posix, joinUnnormalizedPosix.$apply(undefined, arguments as any));
@@ -311,6 +348,8 @@ const posix = {
     return result;
   },
   relative(from: any, to: any) {
+    if (typeof from !== "string") from = stringOf(from) ?? from;
+    if (typeof to !== "string") to = stringOf(to) ?? to;
     const result = tryRelativePosix(from, to);
     if (!result && from === to) return "";
     const resolve = posix.resolve;

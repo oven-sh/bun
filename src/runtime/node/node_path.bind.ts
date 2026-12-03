@@ -5,6 +5,7 @@ import * as table from "../../codegen/builtins/lib.ts";
 export default b.module({ rustPath: "crate::node::path" });
 
 const string = b.string.local;
+const stringOrObject = b.string.allowStringObject.local;
 
 /** ERR_INVALID_ARG_TYPE describes the value that it received. */
 const describedInError = [table.printedByFormatter("constructor")];
@@ -26,19 +27,20 @@ const runsJs = { capability: "js", throws: true } as const;
 export const ParsedPath = b.dictionary({ root: string, dir: string, base: string, ext: string, name: string });
 
 const ofPath = (name: string, returns: b.Type) =>
-  b.fn({ name, ...stringArgs({ path: string }), returns, ...allocates });
+  b.fn({ name, ...stringArgs({ path: stringOrObject }), returns, ...allocates });
 
 const basename = () =>
   b.fn({
     name: "basename",
     length: 2,
-    ...stringArgs({ path: string, suffix: string.optional }),
+    ...stringArgs({ path: stringOrObject, suffix: stringOrObject.optional }),
     convertedFirst: ["suffix"],
     returns: string,
     ...allocates,
   });
 
-const isAbsolute = () => b.fn({ name: "isAbsolute", ...stringArgs({ path: string }), returns: b.bool, ...pure });
+const isAbsolute = () =>
+  b.fn({ name: "isAbsolute", ...stringArgs({ path: stringOrObject }), returns: b.bool, ...pure });
 
 export const basenamePosix = basename();
 export const dirnamePosix = ofPath("dirname", string);
@@ -55,13 +57,13 @@ export const normalizeWin32 = ofPath("normalize", string);
 export const parseWin32 = ofPath("parse", ParsedPath);
 
 // For src/js/node/path.ts. These call `process.cwd`, `normalize` and `resolve` if a script has replaced them.
-const join = () => b.fn({ name: "join", ...stringArgs({ path: b.rest(string) }), returns: b.any, ...runsJs });
+const join = () => b.fn({ name: "join", ...stringArgs({ path: b.rest(stringOrObject) }), returns: b.any, ...runsJs });
 const relative = () =>
-  b.fn({ name: "relative", ...stringArgs({ from: string, to: string }), returns: string, ...runsJs });
+  b.fn({ name: "relative", ...stringArgs({ from: stringOrObject, to: stringOrObject }), returns: string, ...runsJs });
 const resolve = () =>
   b.fn({
     name: "resolve",
-    args: { paths: b.any.variadic },
+    args: { paths: b.rest(b.any.stringObjectAsString) },
     uses: { paths: describedInError },
     returns: b.any,
     ...runsJs,
@@ -80,18 +82,34 @@ export const registerModule = b.fn({
   capability: "js",
 });
 
+/** `undefined` for what is neither a string nor a `String` object. */
+export const stringOf = b.fn({
+  args: { value: b.any.stringObjectAsString },
+  uses: { value: table.inspected },
+  returns: string.optional,
+  ...allocates,
+});
+
 // For src/js/ahead-of-time/node/path.ts, which makes those calls itself so that the compiler sees them.
 
-/** `undefined` if every path is empty: the result is ".", and `normalize` is not called. */
+/** `undefined` if every path is empty: the result is ".", and `normalize` is not called. `null` if one is not a string: converting it here would not be the only time. */
 const tryJoin = () =>
-  b.fn({ name: "join", ...stringArgs({ path: b.rest(string) }), returns: string.optional, ...allocates });
-const joinUnnormalized = () => b.fn({ name: "join", args: { paths: b.rest(string) }, returns: string, ...allocates });
+  b.fn({
+    name: "join",
+    args: { paths: b.any.variadic },
+    uses: { paths: table.inspected },
+    returns: b.any.returning("string", "undefined", "null"),
+    ...allocates,
+  });
+/** `undefined` if every path is empty. */
+const joinUnnormalized = () =>
+  b.fn({ name: "join", ...stringArgs({ path: b.rest(stringOrObject) }), returns: string.optional, ...allocates });
 /** `undefined` if it needs a cwd. */
 const tryRelative = () =>
   b.fn({ name: "relative", ...stringArgs({ from: string, to: string }), returns: string.optional, ...allocates });
 const relativeOfResolved = () =>
   b.fn({ name: "relative", args: { from: string, to: string }, returns: string, ...allocates });
-/** A number `n >= 0`: `paths[n]` is not a string. Otherwise it needs the cwd of the drive letter `~n`, or of the process if that is 0. */
+/** A number `n >= 0`: `paths[n]` is not a string, which includes any `String` object. Otherwise it needs the cwd of the drive letter `~n`, or of the process if that is 0. */
 const tryResolve = () =>
   b.fn({
     name: "resolve",
@@ -138,14 +156,14 @@ export const driveCwd = b.fn({
 
 /** `path.join` for a path that goes to the file system. */
 export const joinWithOriginalNormalize = b.fn({
-  ...stringArgs({ path: b.rest(string) }),
+  ...stringArgs({ path: b.rest(stringOrObject) }),
   returns: string,
   ...allocates,
 });
 
 /** `path.resolve` for a path that goes to the file system, which ignores a replaced `process.cwd`. */
 export const resolveWithRealCwd = b.fn({
-  args: { paths: b.any.variadic },
+  args: { paths: b.rest(b.any.stringObjectAsString) },
   uses: { paths: describedInError },
   returns: string,
   ...runsJs,

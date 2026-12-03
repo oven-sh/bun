@@ -165,7 +165,7 @@ describe.each(["posix", "win32"])("path.%s calls the functions that a script has
       return () => Object.defineProperty(holder, name, original);
     });
     try {
-      return [run(), ...log];
+      return [run(log), ...log];
     } finally {
       for (const undo of restore) undo();
     }
@@ -270,6 +270,60 @@ describe.each(["posix", "win32"])("path.%s calls the functions that a script has
     expect(observe(() => toNamespacedPath("a"), { resolve: () => "E:\\b" })).toEqual(
       platform === "posix" ? ["a"] : ["\\\\?\\E:\\b", "resolve", "resolve(a)"],
     );
+  });
+
+  test("a String object is converted once, and first", () => {
+    const boxed = (log, text) => Object.assign(new String(), { toString: () => (log.push(`<${text}>`), text) });
+    const joined = ["a", "b", ".."].join(p.sep);
+    expect(observe(log => join(boxed(log, "a"), "b", boxed(log, "..")), { normalize: text => `[${text}]` })).toEqual([
+      `[${joined}]`,
+      "<a>",
+      "<..>",
+      "normalize",
+      `normalize(${joined})`,
+    ]);
+    expect(observe(log => join(boxed(log, "a")))).toEqual(["a", "<a>", "normalize"]);
+    expect(observe(log => join(boxed(log, ""), ""))).toEqual([".", "<>"]);
+    expect(observe(log => resolve(boxed(log, "a"), boxed(log, "b")), { cwd: () => root + "x" })).toEqual([
+      root + ["x", "a", "b"].join(p.sep),
+      "<a>",
+      "<b>",
+      "cwd",
+      "cwd()",
+    ]);
+    expect(observe(log => relative(boxed(log, "a"), boxed(log, "b")), { resolve: text => root + text })).toEqual([
+      `..${p.sep}b`,
+      "<a>",
+      "<b>",
+      "resolve",
+      "resolve(a)",
+      "resolve",
+      "resolve(b)",
+    ]);
+    expect(observe(log => relative(boxed(log, "a"), boxed(log, "a")))).toEqual(["", "<a>", "<a>"]);
+    if (p === path.win32) {
+      expect(observe(log => toNamespacedPath(boxed(log, "a")), { resolve: () => "E:\\b" })).toEqual([
+        "\\\\?\\E:\\b",
+        "<a>",
+        "resolve",
+        "resolve(a)",
+      ]);
+      expect(observe(log => toNamespacedPath(boxed(log, "a")), { resolve: () => "b" })[0]).toBe("a");
+    }
+  });
+
+  test.each([
+    ["normalize", p, it => join(it, "b"), `${root}replaced`],
+    ["resolve", p, it => relative(it, "b"), ""],
+    ["cwd", process, it => resolve(it), `${root}replaced${p.sep}a`],
+  ])("the conversion of a String object can replace %s", (name, holder, call, expected) => {
+    const original = holder[name];
+    const toString = () => ((holder[name] = () => root + "replaced"), "a");
+    try {
+      expect(call(Object.assign(new String(), { toString }))).toBe(expected);
+    } finally {
+      holder[name] = original;
+    }
   });
 
   test("format() reads its argument in the order of Node.js", () => {
@@ -558,11 +612,85 @@ for (const p of [posix, win32]) {
   expect(exitCode).toBe(0);
 });
 
+test.concurrent("a String object whose conversion recurses without end throws a RangeError", async () => {
+  const script = `
+const { posix, win32 } = require("path");
+for (const p of [posix, win32]) {
+  for (const name of ["basename", "dirname", "extname", "isAbsolute", "join", "normalize", "parse", "relative", "resolve"]) {
+    const text = Object.assign(new String(), { toString: () => p[name](...Array(9).fill(text)) });
+    try {
+      text.toString();
+    } catch (error) {
+      console.log(error.name);
+    }
+  }
+}`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: Array(18).fill("RangeError\n").join(""), stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
 test("a ShadowRealm has its own module", async () => {
   const realm = new ShadowRealm();
   const posix = `process.getBuiltinModule("node:path").posix`;
   realm.evaluate(`${posix}.normalize = () => "of the realm"; 0`);
   expect([realm.evaluate(`${posix}.join("a", "b")`), path.posix.join("a", "b")]).toEqual(["of the realm", "a/b"]);
+});
+
+test("String-object arguments whose toPrimitive triggers GC do not corrupt earlier arguments", async () => {
+  // Converting argument N+1 runs user JS that GCs; the string produced for
+  // argument N must still be intact when the native side reads it.
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const path = require("node:path");
+const long = "/dir/" + Buffer.alloc(16000, "seg_").toString();
+const first = () => Object.assign(new String("x"), {
+  [Symbol.toPrimitive]() { return long.slice(1).padStart(long.length, "/"); },
+});
+const second = value => Object.assign(new String("y"), {
+  [Symbol.toPrimitive]() {
+    Bun.gc(true);
+    const keep = [];
+    for (let i = 0; i < 200; i++) keep.push(Buffer.alloc(50000 + i, "Q").toString());
+    globalThis.keep = keep;
+    Bun.gc(true);
+    return value;
+  },
+});
+const results = [];
+for (const ns of ["posix", "win32"]) {
+  const p = path[ns];
+  const cases = {
+    join: () => [p.join(first(), second("tail")), p.join(long, "tail")],
+    resolve: () => [p.resolve(first(), second("tail")), p.resolve(long, "tail")],
+    relative: () => [p.relative(first(), second(long + "/x")), p.relative(long, long + "/x")],
+    basename: () => [p.basename(first(), second("_")), p.basename(long, "_")],
+  };
+  for (const [name, fn] of Object.entries(cases)) {
+    for (let r = 0; r < 3; r++) {
+      const [got, want] = fn();
+      results.push(ns + "." + name + "[" + r + "]=" + (got === want ? "OK" : "MISMATCH"));
+    }
+  }
+}
+console.log(results.join("\\n"));`,
+    ],
+    // Malloc=1 lets ASan builds see the freed JSC string; bmalloc has no SystemHeap on Windows.
+    env: isWindows ? bunEnv : { ...bunEnv, Malloc: "1", ASAN_OPTIONS: "detect_leaks=0" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const expected = [];
+  for (const ns of ["posix", "win32"])
+    for (const name of ["join", "resolve", "relative", "basename"])
+      for (let r = 0; r < 3; r++) expected.push(`${ns}.${name}[${r}]=OK`);
+  expect({ lines: stdout.trim().split("\n"), stderr }).toEqual({ lines: expected, stderr: "" });
+  expect(exitCode).toBe(0);
 });
 
 test.concurrent("arguments stay intact when process.cwd() runs the GC", async () => {
@@ -573,6 +701,7 @@ test.concurrent("arguments stay intact when process.cwd() runs the GC", async ()
       `const path = require("node:path");
 const long = "dir/" + Buffer.alloc(16000, "seg_").toString();
 const fresh = () => ("<" + long.slice(1).padStart(long.length, "d") + ">").slice(1, -1);
+const boxed = () => Object.assign(new String(), { toString: fresh });
 let collects = false;
 process.cwd = () => {
   if (collects) {
@@ -591,6 +720,8 @@ for (const ns of ["posix", "win32"]) {
     resolve3: () => p.resolve(fresh(), fresh(), fresh()),
     resolve5: () => p.resolve(fresh(), fresh(), fresh(), fresh(), fresh()),
     relative: () => p.relative(fresh(), fresh() + "/" + fresh()),
+    boxed1: () => p.resolve(boxed()),
+    boxed12: () => p.resolve(...Array.from({ length: 12 }, boxed)),
   };
   for (const [name, run] of Object.entries(cases)) {
     collects = false;
@@ -610,7 +741,8 @@ console.log(results.join("\\n"));`,
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const expected = [];
   for (const ns of ["posix", "win32"])
-    for (const name of ["resolve1", "resolve2", "resolve3", "resolve5", "relative"]) expected.push(`${ns}.${name}=OK`);
+    for (const name of ["resolve1", "resolve2", "resolve3", "resolve5", "relative", "boxed1", "boxed12"])
+      expected.push(`${ns}.${name}=OK`);
   expect({ lines: stdout.trim().split("\n"), stderr }).toEqual({ lines: expected, stderr: "" });
   expect(exitCode).toBe(0);
 });

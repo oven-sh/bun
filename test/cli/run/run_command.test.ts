@@ -636,6 +636,43 @@ describe.concurrent("devEngines", () => {
       expect(stderr).not.toContain("devEngines");
       expect(exitCode).toBe(0);
     });
+
+    test("bunx add, which bunx runs to install into its own folder", async () => {
+      using dir = tempDir("run-dev-engines-bunx-add", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+        "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "add", "file:./dep"],
+        argv0: "bunx",
+        cwd: String(dir),
+        env: { ...bunEnv, BUN_INTERNAL_BUNX_INSTALL: String(dir) },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).not.toContain("devEngines");
+      expect(existsSync(join(String(dir), "node_modules", "dep", "package.json"))).toBe(true);
+      expect(exitCode).toBe(0);
+    });
+
+    test("bunx exec --no-env-file, which runs a lifecycle script without a shell", async () => {
+      using dir = tempDir("run-dev-engines-bunx-exec", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "exec", "--no-env-file", "echo ran"],
+        argv0: "bunx",
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).toBe("ran\n");
+      expect(stderr).not.toContain("devEngines");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe.concurrent("in a workspace", () => {

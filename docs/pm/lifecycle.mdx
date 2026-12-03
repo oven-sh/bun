@@ -62,7 +62,7 @@ While the scripts of dependencies run, a name in `node_modules` leads to one of 
 
 A command in `node_modules/.bin` has the full name of its package, or belongs to a workspace, a folder, a linked package, a trusted package, or a dependency of a trusted package. A script that runs inside a package that is not trusted does not find the files of that package, what is bundled inside it, or the packages in its scope.
 
-Bun moves everything else to `node_modules/.bun-held`, and puts it back before the scripts of your project and its workspaces run. If a script needs such a package or command, add the package that installs it, or that the script runs inside of, to `trustedDependencies`.
+Bun moves everything else to `node_modules/.bun-held`, and puts it back before the scripts of your project and its workspaces run. If a script needs such a package or command, add the package that installs it, or that the script runs inside of, to `trustedDependencies`. `bun install` fails in your project if the script of a dependency runs it.
 
 ### Behavior of the `trustedDependencies` field
 

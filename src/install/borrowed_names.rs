@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bun_collections::{DynamicBitSet, HashMap, StringArrayHashMap, StringHashMap};
-use bun_core::env_var::feature_flag;
+use bun_core::env_var::BUN_INTERNAL_INSTALLING_PROJECTS;
 use bun_core::{Global, Output, UnwrapOrOom as _, ZBox, strings};
 use bun_paths::Path;
 use bun_spawn::ctrl_c;
@@ -1236,10 +1236,8 @@ pub(crate) fn is_held() -> bool {
 }
 
 /// Of a file that exists for as long as any `HELD_FOLDER` does.
-enum Lock {
-    Own(File),
-    /// A script of the command that has it has started this one.
-    OfCaller,
+struct Lock {
+    _file: File,
 }
 
 impl Lock {
@@ -1262,10 +1260,8 @@ impl Lock {
                 // The command that had it deletes it. Not every file system has both numbers.
                 let own = sys::fstat(file.fd())?;
                 if sys::lstat(&path).is_ok_and(|it| it.st_ino == own.st_ino || own.st_nlink > 0) {
-                    return Ok(Lock::Own(file));
+                    return Ok(Lock { _file: file });
                 }
-            } else if (feature_flag::BUN_INTERNAL_SCRIPT_OF_DEPENDENCY.get()).unwrap_or(false) {
-                return Ok(Lock::OfCaller);
             } else {
                 bun_core::note!("waiting for the scripts of another install in this project");
                 Output::flush();
@@ -1274,13 +1270,9 @@ impl Lock {
         }
     }
 
-    fn put_back_and_unlock(self, bases: &[Path]) -> sys::Result<()> {
-        put_back(bases, BinLinks::Leave)?;
-        if let Lock::Own(file) = self {
-            let _ = sys::unlink(&Lock::path());
-            drop(file);
-        }
-        Ok(())
+    /// Once everything is back.
+    fn remove(self) {
+        let _ = sys::unlink(&Lock::path());
     }
 }
 
@@ -1425,14 +1417,21 @@ impl Held {
         })
     }
 
-    fn put_back(self) -> crate::Result<()> {
-        (self.lock.put_back_and_unlock(&self.bases))
+    fn put_back(&mut self) -> crate::Result<()> {
+        put_back(&self.bases, BinLinks::Leave)
             .inspect_err(|err| Output::err(err, "failed to restore node_modules", ()))?;
-        for node_modules in self.lost_packages {
+        self.names.clear();
+        for node_modules in self.lost_packages.drain(..) {
             if let Ok(node_modules) = Dir::open(&node_modules) {
                 crate::prune::prune_bins(&node_modules);
             }
         }
+        Ok(())
+    }
+
+    fn release(mut self) -> crate::Result<()> {
+        self.put_back()?;
+        self.lock.remove();
         Ok(())
     }
 }
@@ -1509,11 +1508,19 @@ pub fn hold_in_whole_store(manager: &PackageManager, names: Names) -> crate::Res
     hold_in_store(&manager.lockfile, names, &store, None, false).map(drop)
 }
 
+/// Other commands go on waiting.
+pub fn put_back_between_rounds() -> crate::Result<()> {
+    let mut held = HELD.lock().take();
+    held.as_mut().map_or(Ok(()), Held::put_back)?;
+    *HELD.lock() = held;
+    Ok(())
+}
+
 pub fn release() -> crate::Result<()> {
     let Some(held) = HELD.lock().take() else {
         return Ok(());
     };
-    let result = held.put_back();
+    let result = held.release();
     if ctrl_c::take_received() {
         ctrl_c::exit_like_child();
     }
@@ -1550,18 +1557,39 @@ fn scripts_run() -> bool {
 pub(crate) extern "C" fn release_unless_scripts_run() {
     if !scripts_run() {
         let held = HELD.lock().take();
-        let _ = held.map(Held::put_back);
+        let _ = held.map(Held::release);
     } else if is_held() {
         bun_core::note!("node_modules is incomplete until the next bun install");
         Output::flush();
     }
 }
 
+fn this_project() -> Option<String> {
+    let folder = sys::fstatat(Fd::cwd(), &Path::from_top_level_dir()).ok()?;
+    Some(format!("<{}:{}>", folder.st_dev, folder.st_ino))
+}
+
+/// For the script of a dependency: this one, and those whose scripts have started this command.
+pub(crate) fn installing_projects() -> Vec<u8> {
+    let callers = BUN_INTERNAL_INSTALLING_PROJECTS.get().unwrap_or_default();
+    [callers, this_project().unwrap_or_default().as_bytes()].concat()
+}
+
 /// Before a command looks at `node_modules`.
 pub fn release_for_others(lockfile: &Lockfile) {
+    if let Some(callers) = BUN_INTERNAL_INSTALLING_PROJECTS.get()
+        && this_project().is_some_and(|it| strings::contains(callers, it.as_bytes()))
+    {
+        Output::err_generic(
+            "the script of a dependency cannot change the node_modules of the project that installs it",
+            (),
+        );
+        Global::exit(1);
+    }
     if is_incomplete()
-        && let Err(err) = Lock::acquire()
-            .and_then(|lock| lock.put_back_and_unlock(&all_own_node_modules(lockfile)))
+        && let Err(err) = Lock::acquire().and_then(|lock| {
+            put_back(&all_own_node_modules(lockfile), BinLinks::Leave).map(|()| lock.remove())
+        })
     {
         bun_core::warn!("failed to restore node_modules: {}", err);
     }

@@ -343,7 +343,8 @@ impl PackageManager {
         let mut env_path = EnvPath::init_capacity(original_path.len())?;
         if list.is_dependency {
             append_path_without_ancestor_bins(&mut env_path, &original_path, cwd, &self.lockfile)?;
-            script_env.put(b"BUN_INTERNAL_SCRIPT_OF_DEPENDENCY", b"1")?;
+            let projects = crate::borrowed_names::installing_projects();
+            script_env.put(b"BUN_INTERNAL_INSTALLING_PROJECTS", &projects)?;
         }
         crate::bin::link_conflicting_bins(
             &self.lockfile,

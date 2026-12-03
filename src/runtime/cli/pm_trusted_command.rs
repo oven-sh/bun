@@ -572,7 +572,7 @@ impl TrustCommand {
                 let places: Vec<_> = (together.iter())
                     .filter_map(|(_, info)| Some((info.tree_id?, info.dep_id)))
                     .collect();
-                borrowed_names::release()?;
+                borrowed_names::put_back_between_rounds()?;
                 borrowed_names::hold_in_install_tree(pm, names, &places)?;
             }
 

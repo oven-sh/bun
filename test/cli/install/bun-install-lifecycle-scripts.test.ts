@@ -5652,7 +5652,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
 
     test.skipIf(!hoisted || isWindows).each([
       { postinstall: "rm ../.bin/addon && echo new > ../.bin/addon", left: ["new\n"] },
-      { postinstall: "cd $INIT_CWD && $npm_execpath install --ignore-scripts", left: [cli] },
+      { postinstall: "exit 0", left: [cli] },
       { postinstall: "exit 1", left: [] },
     ])("has the command of a package inside another one after $postinstall", async ({ postinstall, left }) => {
       using ctx = await setup(
@@ -5846,6 +5846,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
           "look.js": `try { for (let signal = 2; ; signal = 0) process.kill(+process.env.INSTALL, signal); } catch {} ${look}`,
         },
       });
+      delete ctx.env.BUN_FEATURE_FLAG_NO_ORPHANS;
       const { err, signal } = await interrupted(ctx, "install");
       expect(err).toContain("note: node_modules is incomplete until the next bun install");
       expect(signal).toBe("SIGINT");
@@ -5961,18 +5962,77 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
       expect(ctx.layout().filter(path => path.includes(".bun-held"))).toEqual([]);
     });
 
-    test("is whole if a script runs bun install", async () => {
-      const postinstall = "cd $INIT_CWD && $npm_execpath install --ignore-scripts && ls node_modules/.bun-held.lock";
-      using ctx = await installed({ scripts: { postinstall } });
-      const edited = join(
-        realpathSync(ctx.installed(...(hoisted ? [] : [".bun", "node_modules"]), "peer")),
-        "index.js",
-      );
-      await rm(edited);
-      await write(edited, "edited");
+    const refused = "error: the script of a dependency cannot change the node_modules of the project that installs it";
+
+    test.each(restoring)("stays as it is for a script that runs bun %j", async args => {
+      using ctx = await installed({
+        ...looksFor({ packages: ["peer"], commands: ["of-host"] }),
+        scripts: {
+          install: `cd $INIT_CWD && $npm_execpath ${args.join(" ")} 2> nested.txt || exit 0`,
+          postinstall: "bun --no-install look.js",
+        },
+      });
+      await ctx.ok("install", "--lockfile-only");
       await ctx.ok("install");
+      expect(readFileSync(join(ctx.packageDir, "nested.txt"), "utf8")).toContain(refused);
+      expect(ctx.found()).toEqual([{}]);
       expect(ctx.changes()).toEqual([]);
-      expect(readFileSync(edited, "utf8")).toBe("edited");
+    });
+
+    test.skipIf(isWindows)("stays as it is for a script that runs bun install after a kill", async () => {
+      const look = looksFor({ packages: ["peer"] }, touch("looked")).files["look.js"];
+      using ctx = await installed({
+        scripts: { postinstall: "INSTALL=$PPID bun --no-install look.js; true" },
+        files: {
+          "look.js": `try { for (;;) process.kill(+process.env.INSTALL, "SIGKILL"); } catch {}
+            const { INIT_CWD: cwd, npm_execpath } = process.env;
+            Bun.spawnSync({ cmd: [npm_execpath, "install"], cwd, stderr: Bun.file(cwd + "/nested.txt") });
+            ${look}`,
+        },
+      });
+      delete ctx.env.BUN_FEATURE_FLAG_NO_ORPHANS;
+      expect((await ctx.bun("install")).exitCode).toBe(137);
+      await ctx.until("looked", 60_000);
+      expect(readFileSync(join(ctx.packageDir, "nested.txt"), "utf8")).toContain(refused);
+      expect(ctx.found()).toEqual([{}]);
+      await ctx.ok("install", "--ignore-scripts");
+      expect(ctx.changes()).toEqual([]);
+    });
+
+    test("a script cannot run bun install if nothing is moved", async () => {
+      using ctx = await setup(
+        { addon: { scripts: { postinstall: "cd $INIT_CWD && $npm_execpath install --ignore-scripts" } } },
+        { dependencies: { addon: "1.0.0" } },
+      );
+      const { err, exitCode } = await ctx.bun("install");
+      expect(err).toContain(refused);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a script runs bun install in another project, where an install was killed", async () => {
+      using ctx = await installed({ scripts: { postinstall: "cd $INIT_CWD/taken && $npm_execpath install" } });
+      await write(join(ctx.packageDir, "taken", "package.json"), `{ "dependencies": { "one": "file:../taken" } }`);
+      await write(join(ctx.packageDir, "taken", "node_modules", ".bun-held.lock"), "");
+      await write(join(ctx.packageDir, "taken", "node_modules", ".bun-held", "back", "index.js"), "");
+      await ctx.ok("install");
+      expect(existsSync(join(ctx.packageDir, "taken", "node_modules", "back", "index.js"))).toBeTrue();
+      expect(ctx.changes()).toEqual([]);
+    });
+
+    test("a script in another project cannot run bun install in the first one", async () => {
+      using ctx = await installed({
+        scripts: { postinstall: "cd $INIT_CWD/taken && $npm_execpath install" },
+      });
+      // $INIT_CWD is inherited.
+      const inner = { scripts: { postinstall: "cd $INIT_CWD && $npm_execpath install --ignore-scripts" } };
+      await write(join(ctx.packageDir, "inner", "package.json"), JSON.stringify({ name: "inner", ...inner }));
+      await write(
+        join(ctx.packageDir, "taken", "package.json"),
+        JSON.stringify({ dependencies: { inner: "file:../inner" }, trustedDependencies: ["inner"] }),
+      );
+      const { err, exitCode } = await ctx.bun("install");
+      expect(err).toContain(refused);
+      expect(exitCode).toBe(1);
     });
 
     test("is whole for another install, which waits", async () => {
@@ -5998,6 +6058,22 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("what the script of a
       expect(ctx.found()).toEqual([{}]);
       expect(await second.exited).toBe(0);
       expect(ctx.changes()).toEqual([]);
+    });
+
+    test.skipIf(!hoisted || isWindows).each([
+      { args: ["install"], trustedDependencies: ["addon", "first"] },
+      { args: ["pm", "trust", "--all"], trustedDependencies: [] },
+    ])("has one lock for scripts that bun $args runs in turn", async ({ args, trustedDependencies }) => {
+      const lock = "node_modules/.bun-held.lock";
+      const scripts = { postinstall: `cd $INIT_CWD; ln ${lock} same || (test ${lock} -ef same && echo > kept)` };
+      using ctx = await setup(
+        { host: { dependencies: { addon: "1.0.0", peer: "npm:other@1.0.0" } }, addon: { scripts }, first: { scripts } },
+        { dependencies: { host: "1.0.0", addon: "file:taken", first: "1.0.0" }, trustedDependencies },
+      );
+      if (args[0] === "pm") await ctx.ok("install");
+      await ctx.ok(...args);
+      expect(existsSync(join(ctx.packageDir, "kept"))).toBeTrue();
+      expect(ctx.layout().filter(path => path.includes(".bun-held"))).toEqual([]);
     });
 
     test("gets what is in .bun-held, and nothing else does", async () => {

@@ -1027,7 +1027,13 @@ impl<'a> PackageInstaller<'a> {
             {
                 return false;
             }
-            self.summary.fail += u32::from(borrowed_names::release().is_err());
+            let restored = match next {
+                Round::Project => borrowed_names::release(),
+                Round::First | Round::InStrangers | Round::Alone(..) => {
+                    borrowed_names::put_back_between_rounds()
+                }
+            };
+            self.summary.fail += u32::from(restored.is_err());
             *round = next;
             held_trees.set_all(false);
         }

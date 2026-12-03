@@ -90,7 +90,7 @@ function isForHandleAlone(opts: ZlibOptions | undefined) {
         return false;
     }
   }
-  return opts.flush === undefined && opts.finishFlush === undefined;
+  return opts.flush === undefined && opts.finishFlush === undefined && opts.rejectGarbageAfterEnd === undefined;
 }
 
 // What is wrong with a larger one shows when it is used.

@@ -1,4 +1,9 @@
 #include <stdio.h>
+#ifdef _WIN32
+#include <malloc.h>
+#else
+#include <alloca.h>
+#endif
 
 /* Often enough for `f` to be optimized on the way. The result has to stay what it was at first. */
 #define REPEAT(f) do { \

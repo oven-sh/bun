@@ -1,4 +1,7 @@
-#ifndef _STDDEF_H
+#if defined _WIN32 && __has_include_next(<stddef.h>)
+#include_next <stddef.h>
+typedef double max_align_t;
+#elif !defined _STDDEF_H
 #define _STDDEF_H
 typedef __SIZE_TYPE__ size_t;
 typedef __PTRDIFF_TYPE__ ptrdiff_t;

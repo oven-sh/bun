@@ -1,6 +1,6 @@
 # The C compiler
 
-`import { f } from "./file.c"`, `bun file.c` and `bun build --compile` use it. It is C17 with the GNU extensions that real code and the system's headers need. So far it runs on, and compiles for, Linux and macOS, on x64 and ARM64.
+`import { f } from "./file.c"`, `bun file.c` and `bun build --compile` use it. It is C17 with the GNU extensions that real code and the system's headers need. It runs on, and compiles for, Linux, macOS and Windows, on x64 and ARM64.
 
 ## Crates
 
@@ -31,17 +31,24 @@ Everything is an index: a token holds a place in the one buffer that has the tex
 
 One thread at a time is in the compiler, on a stack that the runtime gives it. What calls itself for nested text looks at how much of the stack is left. What walks the IR does not have to, since `function_body` has looked at the depth.
 
+## Windows
+
+- **The dialect is Microsoft's**, see `Target::follows_microsoft` and `predefined.h`. `include/windows` has the headers that come with Visual Studio rather than with the SDK.
+- **The C library is `ucrtbase.dll`**, not the copy that is linked into Bun. `runtime/ucrt.rs` has what a program gets from the static libraries and the code that starts it.
+- **Each function that has a frame is described to the system** (`describe_frame`), which `__try`, `longjmp` and the exceptions of C++ go by.
+- **The filters of `__except` and the blocks of `__finally` lie within their function**, which keeps its variables in memory and saves all registers. They are called like functions, and put the frame pointer back.
+
 ## What stays in the baseline
 
-Functions that call `setjmp`, compute with a `long double` that is wider than `double`, are very large, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
+Everything on Windows. Functions that call `setjmp`, compute with a `long double` that is wider than `double`, are very large, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
 
 ## What is missing
 
 - `_Complex`, vector types and intrinsics, inline assembly beyond a few idioms, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
 - `_Float16` but for declarations, blocks and frameworks on macOS, and atomic structures, which are read and written like any other.
-- Windows, FreeBSD and Android.
-- More than one file, defines and libraries. `Options` has the first two, for `cc()`, and nothing sets them yet.
-- Optimized code in images, optimizing in the background, unwind and debug information.
+- FreeBSD and Android.
+- More than one file and defines, which `Options` has for `cc()` and nothing sets yet. Static libraries, such as the one with the GUIDs of Windows.
+- Optimized code in images, optimizing in the background, debug information, and unwind information but on Windows.
 - `cc()` of `bun:ffi` still uses TinyCC.
 
 ## Debt

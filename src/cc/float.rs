@@ -215,6 +215,12 @@ impl LongDouble {
             ..self
         }
     }
+    pub(crate) fn abs(self) -> LongDouble {
+        LongDouble {
+            top: self.top & 0x7fff,
+            ..self
+        }
+    }
     pub(crate) fn sub(self, other: LongDouble) -> LongDouble {
         self.nan_of(other).unwrap_or_else(|| self.add(other.neg()))
     }

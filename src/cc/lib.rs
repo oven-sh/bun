@@ -36,7 +36,7 @@ pub use program::{
     Compiler, Diagnostic, Export, Host, Interface, Machine, Memory, Options, Signature, Sink,
     Source, ValueType,
 };
-pub use target::{Arch, System, Target};
+pub use target::{Arch, Installed, System, Target};
 pub use tier::{Backend, Function, Interrupted};
 
 use program::Res;

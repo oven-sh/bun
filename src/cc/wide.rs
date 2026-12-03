@@ -48,7 +48,7 @@ impl Tu {
             let (a, b) = (self.set_var(lo, e.n), self.set_var(hi, e.aux));
             return Ok(self.comma(a, b));
         }
-        let v = self.conv(e, T_LONG)?;
+        let v = self.conv(e, T_LLONG)?;
         let a = self.set_var(lo, v);
         let top = if self.is_unsigned(e.ty) {
             self.iconst(I64, 0)
@@ -77,7 +77,7 @@ impl Tu {
             let halves = [bits.n, bits.aux];
             return Ok(self.wide_call("__bun_cc_long_double_to_int128", &halves, to));
         }
-        let lo = self.conv(e, T_LONG)?;
+        let lo = self.conv(e, T_LLONG)?;
         let lo = self.stash(lo);
         if self.is_unsigned(e.ty) {
             return Ok(pair(lo, self.iconst(I64, 0), to));
@@ -97,8 +97,8 @@ impl Tu {
         let is_unsigned = self.is_unsigned(e.ty);
         if self.t(to).mt == F80 {
             // All is exact but the sum.
-            let high = rvx(e.aux, if is_unsigned { T_ULONG } else { T_LONG });
-            let (low, high) = (self.conv(rvx(e.n, T_ULONG), to)?, self.conv(high, to)?);
+            let high = rvx(e.aux, if is_unsigned { T_ULLONG } else { T_LLONG });
+            let (low, high) = (self.conv(rvx(e.n, T_ULLONG), to)?, self.conv(high, to)?);
             let weight = self.fconst(F80, 18446744073709551616.0);
             let high = self.bin(MUL, F80, high, weight);
             return Ok(self.bin(ADD, F80, high, low));

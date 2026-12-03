@@ -39,7 +39,7 @@ static u64 passed(void) {
 static void print(const char *format, ...) { va_list list; va_start(list, format); vprintf(format, list); va_end(list); }
 
 static const long double folded[] = {
-  1.0L / 3, 0.1L + 0.2L, 1e4000L * 1e-4000L, 0x1p-16445L, 0x1.8p-16446L, 0x1p-16382L / 3, 1e4932L + 1e4932L, 0.0L - 0.0L, -0.0L + -0.0L,
+  1.0L / 3, 0.1L + 0.2L, __builtin_fabsl(1e4000L * 1e-4000L), 0x1p-16445L, 0x1.8p-16446L, 0x1p-16382L / 3, 1e4932L + 1e4932L, 0.0L - 0.0L, -0.0L + -0.0L,
   18446744073709551615ull, -9223372036854775807ll - 1, 0, 3.64519953188247460253e-4951L, 18446744073709551617.0000000000000000000000001L,
 };
 

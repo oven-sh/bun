@@ -14,7 +14,7 @@ struct huge { char a[300]; };
 struct wide { long double x; };
 union pun { float f; unsigned u; unsigned char b[4]; };
 struct bits { unsigned a : 3; int b : 5; unsigned : 0; unsigned long long c : 40; _Bool d : 1; signed char e : 2; };
-struct __attribute__((packed)) packed { char a; int b; short c; long d; };
+struct __attribute__((packed)) packed { char a; int b; short c; long long d; };
 struct flexible { int n; short tail[]; };
 struct nested { struct { int x; union { short s; char c[3]; }; }; struct ff p[2]; };
 
@@ -57,7 +57,7 @@ static u64 bit_fields(void) {
   u64 h = mix(mix(s.a, s.b), s.c + s.d + s.e);
   s.a++; s.b--; s.c += 2; s.d = 4; s.e ^= 1;
   h = mix(mix(mix(h, s.a), s.b), mix(s.c, s.d * 8 + s.e));
-  struct packed p = { 1, 0x01020304, -2, 1l << 40 };
+  struct packed p = { 1, 0x01020304, -2, 1ll << 40 };
   p.b >>= 8; p.d += p.c;
   union pun u = { .f = 1.0f }; u.b[0] = 1;
   return mix(mix(mix(h, p.b + p.d), u.u), sizeof s * 1000000 + sizeof p * 1000 + offsetof(struct packed, d));
@@ -89,4 +89,11 @@ static u64 overlapping_moves(void) {
   return h;
 }
 
-int main(void) { REPEAT(overlapping_moves); REPEAT(calls); REPEAT(in_memory); REPEAT(bit_fields); REPEAT(initializers); }
+struct declares { struct inner { int x; }; int y; };
+static u64 tag_without_member(void) { return sizeof(struct declares); }
+
+static const int count = 3, table[] = { 5, 7, count }; static const struct { char c; float f; unsigned long long u; } record = { -2, 1.5f, -1ull };
+static int sized[count], derived = table[1] * count + record.c; static double half = record.f / count;
+extern const int later; static u64 constant_objects(void) { switch (derived) { case count: return 0; } return mix(mix(sizeof sized + derived, half * 4), record.u + later); } const int later = 9;
+
+int main(void) { REPEAT(tag_without_member); REPEAT(constant_objects); REPEAT(overlapping_moves); REPEAT(calls); REPEAT(in_memory); REPEAT(bit_fields); REPEAT(initializers); }

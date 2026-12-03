@@ -170,6 +170,7 @@ pub(crate) static ALIASES: &[(&str, u8)] = &[
     ("__typeof__", K_TYPEOF),
     ("__typeof", K_TYPEOF),
     ("__attribute", K_ATTRIBUTE),
+    ("__declspec", K_ATTRIBUTE),
     ("asm", K_ASM),
     ("__asm", K_ASM),
     ("__alignof__", K_ALIGNOF),

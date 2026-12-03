@@ -1,5 +1,4 @@
 #include "repeat.h"
-#include <alloca.h>
 #include <setjmp.h>
 #include <string.h>
 

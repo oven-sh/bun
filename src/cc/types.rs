@@ -7,7 +7,7 @@ pub(crate) const Q_CONST: u32 = 1;
 pub(crate) const Q_VOL: u32 = 2;
 macro_rules! tys { ($($k:ident $($t:ident)? $i:literal),*) => { $(pub(crate) const $k: u8 = $i; $(pub(crate) const $t: Ty = $i << 2;)?)* } }
 tys! { KVOID T_VOID 0, KBOOL T_BOOL 1, KCHAR T_CHAR 2, KSCHAR T_SCHAR 3, KUCHAR T_UCHAR 4, KSHORT T_SHORT 5, KUSHORT T_USHORT 6, KINT T_INT 7, KUINT T_UINT 8,
-KLONG T_LONG 9, KULONG T_ULONG 10, KLLONG T_LLONG 11, KULLONG 12, KI128 T_I128 13, KU128 T_U128 14, KFLOAT T_FLOAT 15, KDOUBLE T_DOUBLE 16, KLDOUBLE T_LDOUBLE 17 }
+KLONG T_LONG 9, KULONG T_ULONG 10, KLLONG T_LLONG 11, KULLONG T_ULLONG 12, KI128 T_I128 13, KU128 T_U128 14, KFLOAT T_FLOAT 15, KDOUBLE T_DOUBLE 16, KLDOUBLE T_LDOUBLE 17 }
 pub(crate) const KPTR: u8 = 18;
 pub(crate) const KARRAY: u8 = 19;
 pub(crate) const KVLA: u8 = 20;
@@ -37,6 +37,8 @@ pub(crate) struct Type {
     pub(crate) origin: u32,
     /// Whatever the type itself asks for. No more than 16.
     pub(crate) align_of_members: u8,
+    /// The logarithm of the alignment that an attribute asks for, which Microsoft's packing does not take away.
+    pub(crate) insists_on: u8,
     pub(crate) len: i64, // of an array; the tag of a structure; the arguments that a call drops
     pub(crate) ptr: [u32; 4],
 }
@@ -91,6 +93,7 @@ impl Tu {
             nall: 0,
             origin,
             align_of_members: align.min(16) as u8,
+            insists_on: 0,
             len: 0,
             ptr: [0; 4],
         }) << 2
@@ -103,6 +106,7 @@ impl Tu {
             (I8, 0)
         };
         let long_double = target.long_double().map_or(F64, |_| F80);
+        let long = if target.follows_microsoft() { I32 } else { I64 };
         for (k, mt, size, u) in [
             (KVOID, VOID, 1, 0),
             (KBOOL, U8, 1, 1),
@@ -113,8 +117,8 @@ impl Tu {
             (KUSHORT, U16, 2, 1),
             (KINT, I32, 4, 0),
             (KUINT, I32, 4, 1),
-            (KLONG, I64, 8, 0),
-            (KULONG, I64, 8, 1),
+            (KLONG, long, MT_SIZE[long as usize] as i64, 0),
+            (KULONG, long, MT_SIZE[long as usize] as i64, 1),
             (KLLONG, I64, 8, 0),
             (KULLONG, I64, 8, 1),
             (KI128, AGG, 16, 0),
@@ -134,6 +138,11 @@ impl Tu {
         self.t_voidp = self.ptr_to(T_VOID);
         self.t_valist = self.type_of_unnamed_arguments();
         self.t_wchar = if is_unsigned != 0 { T_UINT } else { T_INT };
+        (self.t_ptrdiff, self.as_large_as_next) = (T_LONG, KULONG);
+        if target.follows_microsoft() {
+            (self.t_wchar, self.t_ptrdiff, self.as_large_as_next) = (T_USHORT, T_LLONG, KUINT);
+        }
+        self.t_size = self.t_ptrdiff + 4;
     }
     #[inline(always)]
     pub(crate) fn ptr_to(&mut self, ty: Ty) -> Ty {
@@ -167,7 +176,7 @@ impl Tu {
             b.align,
             base,
         );
-        self.tm(t).len = len;
+        (self.tm(t).len, self.tm(t).insists_on) = (len, b.insists_on);
         Ok(t)
     }
     pub(crate) fn require_object_type(&mut self, ty: Ty) -> Res {

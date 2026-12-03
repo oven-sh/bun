@@ -1,12 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isMusl, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isMusl, isWindows, normalizeBunSnapshot, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
-import { appendFileSync, cpSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
-const isSupported = isLinux || isMacOS;
-const otherProcessor = process.platform + (isArm64 ? "-x64" : "-arm64") + (isMusl ? "-musl" : "");
+const isSupported = isLinux || isMacOS || isWindows;
+const otherProcessor =
+  (isWindows ? "windows" : process.platform) + (isArm64 ? "-x64" : "-arm64") + (isMusl ? "-musl" : "");
+const executable = isWindows ? "./out.exe" : "./out";
 
 async function spawn(cmd: string[], cwd: string, env = {}) {
   await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, ...env }, stdout: "pipe", stderr: "pipe" });
@@ -255,7 +257,7 @@ describe.skipIf(!isSupported).concurrent("import", () => {
     expect(exitCode).toBe(1);
   });
 
-  test("a header may come in pieces", async () => {
+  test.skipIf(isWindows)("a header may come in pieces", async () => {
     using dir = tempDir("c-from-pipe", { "main.c": `#include "pipe.h"` });
     mkfifo(join(String(dir), "pipe.h"));
     // More than the pipe holds, so that no read returns all of it.
@@ -411,9 +413,12 @@ TypeError undefined This C function cannot be called from JavaScript yet, becaus
     ["others.js", "7 3\nnot today"],
   ];
 
-  test.each([...cases, ["again.js", "file://<dir>/addon.c 1 2\nfile:/// 3 false"]])("%s", async (entry, stdout) => {
-    expect(await run(files, entry)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
-  });
+  test.each([...cases, ["again.js", `file://${isWindows ? "/" : ""}<dir>/addon.c 1 2\nfile:/// 3 false`]])(
+    "%s",
+    async (entry, stdout) => {
+      expect(await run(files, entry)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+    },
+  );
 
   test.each(cases)("%s, bundled", async (entry, stdout) => {
     using dir = tempDir("napi-c", files);
@@ -480,13 +485,26 @@ TypeError undefined This C function cannot be called from JavaScript yet, becaus
     expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 9 });
   });
 
+  test("the process stays as JavaScript needs it", async () => {
+    // (func (export "f") (result i32) (i32.load (i32.const -4))) (memory 1)
+    const wasm = "0061736d010000000105016000017f030201000503010001070501016600000a09010700417c2802000b";
+    const trap = `try { new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('${wasm}', 'hex'))).exports.f() } catch (e) { console.log(e.name) }`;
+    const body = `atexit(last); puts("first"); run(env, "${trap}"); return run(env, "setTimeout(() => console.log('timer'))");`;
+    const last = `#include <stdio.h>\n#include <stdlib.h>\nstatic void last(void) { puts("last"); }`;
+    expect(await run({ "main.c": last + program("napi_env env", body) }, "main.c")).toMatchObject({
+      stdout: "first\nRuntimeError\ntimer\nlast",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("--compile of a program that takes a napi_env", async () => {
     using dir = tempDir("napi-main-c", {
       "main.c": program("napi_env env", `return run(env, "console.log(1 + 1)") + 3;`),
     });
     const built = await spawn([bunExe(), "build", "--compile", "main.c", "--outfile=out"], String(dir));
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
-    expect(await spawn(["./out"], String(dir))).toMatchObject({ stdout: "2", stderr: "", exitCode: 3 });
+    expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "2", stderr: "", exitCode: 3 });
   });
 
   test("a program may include the headers", async () => {
@@ -572,6 +590,11 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["inline function defined twice", "static inline void f(void) {} static inline void f(void) {}", "redefinition"],
     ["#error", "#error stop here", "error: #error stop here"],
     ["undefined symbol", "int nowhere(void); int main(void) { return nowhere(); }", 'undefined symbol "nowhere"'],
+    [
+      "missing library",
+      '#pragma comment(lib, "nothing")\nint nowhere(void); int main(void) { return nowhere(); }',
+      'undefined symbol "nowhere"; could not load the library "nothing"',
+    ],
     ["duplicate case", "int f(int x) { switch (x) { case 1: case 0 ... 2: return 1; } }", "duplicate case value"],
     ["recursive include", '#include "main.c"', "nested too deeply"],
     ["deep expression", `int x = ${Buffer.alloc(200_000, "(")}1;`, "nesting is too deep"],
@@ -596,7 +619,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["fence and more", 'void f(void) { asm("dmb ish; nop"); }', "unsupported: asm"],
     ["cpuid to memory", 'void f(int x) { asm("cpuid" : "=m"(x)); }', "unsupported: asm"],
     ["huge designator", "int a[] = { [200000000] = 1 };", "object is too large"],
-    ["huge local", "int main(void) { char a[1l << 40]; }", "local variables are too large"],
+    ["huge local", "int main(void) { char a[1ll << 40]; }", "local variables are too large"],
     ["no main", add, "has no main()"],
   ])("%s", async (_, source, message) => {
     const { stderr, exitCode, signalCode } = await run({ "main.c": source }, "main.c");
@@ -613,34 +636,64 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     int main(int argc, char **argv) {
       for (int i = 0; i < argc; i++) printf("%s|", argv[i]);
       printf("%d %d", argv[argc] == NULL, getenv("PATH") != NULL);
-      return 256 + 7;
+      return 7;
     }
   `;
 
   test.each([[["main.c"]], [["run", "main.c"]], [["./main.c"]], [["--preload=./empty.js", "main.c"]]])(
     "%j",
     async args => {
-      const { stdout, stderr, exitCode } = await run({ "main.c": echo, "empty.js": "" }, ...args, "a", "--b", "c d");
+      const { stdout, stderr, exitCode } = await run({ "main.c": echo, "empty.js": "" }, ...args, "a", "--b", 'c "d');
       expect(stderr).toBe("");
-      expect(stdout).toBe("<dir>/main.c|a|--b|c d|1 1");
+      expect(stdout).toBe('<dir>/main.c|a|--b|c "d|1 1');
       expect(exitCode).toBe(7);
     },
   );
 
+  test("the exit code is as wide as the system allows", async () => {
+    // Bun.spawn tells of eight bits only.
+    const shell = isWindows
+      ? ["cmd", "/v:on", "/c", `"${bunExe()}" main.c & echo !errorlevel!`]
+      : ["sh", "-c", `"$0" main.c; echo $?`, bunExe()];
+    using dir = tempDir("c-exit-code", { "main.c": "int main(void) { return 256 + 7; }" });
+    await using proc = Bun.spawn({ cmd: shell, cwd: String(dir), env: bunEnv, windowsVerbatimArguments: true });
+    expect((await proc.stdout.text()).trim()).toBe(isWindows ? "263" : "7");
+  });
+
+  test.skipIf(isWindows)("the C library knows the name of the program", async () => {
+    const source = `#include <err.h>\nint main(void) { errx(3, "message"); }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "main.c: message", exitCode: 3 });
+  });
+
+  test.skipIf(!isWindows).each([
+    ["int wmain(int argc, wchar_t **argv, wchar_t **envp)", `argc == 3 && !wcscmp(argv[2], L"\\u4e2d b") && *envp`],
+    [
+      "int WINAPI WinMain(HINSTANCE self, HINSTANCE none, LPSTR line, int show)",
+      `self && !none && !strncmp(line, "a \\"", 3)`,
+    ],
+    [
+      "int WINAPI wWinMain(HINSTANCE self, HINSTANCE none, LPWSTR line, int show)",
+      `!wcscmp(line, L"a \\"\\u4e2d b\\"")`,
+    ],
+  ])("%s", async (entry, condition) => {
+    const source = `#include <windows.h>\n#include <string.h>\n#include <wchar.h>\n${entry} { return ${condition} ? 3 : 1; }`;
+    expect(await run({ "main.c": source }, "main.c", "a", "\u4e2d b")).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
   test.each([
     ["return 3", "first last"],
     ["exit(3)", "first last"],
-    [`errx(3, "")`, "first last"],
-    ["quick_exit(3)", "quick"],
-    ["_Exit(3)", ""],
+    ...(isWindows ? [] : [[`errx(3, "")`, "first last"]]),
+    // The C library of Windows flushes its streams when it is unloaded.
+    ["quick_exit(3)", isWindows ? "quickfirst" : "quick"],
+    ["_Exit(3)", isWindows ? "first" : ""],
   ])("%s runs the handlers that it should", async (end, expected) => {
     const { stdout, exitCode } = await run(
       {
         "main.c": `
-          #include <err.h>
+          ${isWindows ? "#include <io.h>" : "#include <err.h>\n#include <unistd.h>"}
           #include <stdio.h>
           #include <stdlib.h>
-          #include <unistd.h>
           static void last(void) { printf("last"); }
           static void quick(void) { write(1, "quick", 5); }
           int main(void) { atexit(last); at_quick_exit(quick); printf("first "); ${end}; }
@@ -657,24 +710,85 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       "main.c": `#include <errno.h>\nint main(void) { return OWN; }`,
       "headers/errno.h": "#define OWN 7",
     });
-    expect(await spawn([bunExe(), "main.c"], String(dir), { C_INCLUDE_PATH: "nowhere::headers" })).toMatchObject({
+    const C_INCLUDE_PATH = ["nowhere", "", "headers"].join(delimiter);
+    expect(await spawn([bunExe(), "main.c"], String(dir), { C_INCLUDE_PATH })).toMatchObject({
       stderr: "",
       exitCode: 7,
     });
   });
 
-  test("what is hot is compiled again", async () => {
+  test.each([[["main.c"]], [["out/main.js"]]])("#pragma comment(lib) links with a library: %j", async args => {
+    const [library, declaration, call] = isWindows
+      ? ["crypt32.lib", "int CertCloseStore(void *, unsigned long);", "CertCloseStore(0, 0)"]
+      : ["z", "const char *zlibVersion(void);", "zlibVersion()[0] == '1'"];
+    using dir = tempDir("c-library", {
+      "main.c": `${declaration}\nint main(void) { return ${call} ? 3 : 1; }\n#pragma comment(lib, "unused")\n#pragma comment(lib, "${library}")`,
+    });
+    if (args[0] !== "main.c") await spawn([bunExe(), "build", "--target=bun", "main.c", "--outdir=out"], String(dir));
+    expect(await spawn([bunExe(), ...args], String(dir))).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test("the handler that a constructor gives a signal stays", async () => {
+    const source = `
+      #include <signal.h>
+      #include <stdlib.h>
+      static void handle(int signal) { _Exit(9); }
+      __attribute__((constructor)) static void first(void) { signal(SIGSEGV, handle); }
+      int main(void) { return *(volatile int *)8; }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 9 });
+  });
+
+  test("#pragma once goes by the file, not by its path or text", async () => {
+    const once = `#pragma once\n#include "value.h"\n`;
+    const files = {
+      "a/once.h": once,
+      "a/value.h": "+ 1",
+      "b/once.h": once,
+      "b/value.h": "+ 10",
+      "main.c": `int main(void) { return 0\n#include "a/once.h"\n#include "b/../a/once.h"\n#include "b/once.h"\n; }`,
+    };
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 11 });
+  });
+
+  test.skipIf(isWindows)("the functions in .init_array and .fini_array are called", async () => {
+    const source = `
+      #include <stdio.h>
+      static void a(void) { printf("a"); } static void b(void) { printf("b"); } static void c(void) { printf("c"); }
+      __attribute__((section(".init_array"), used)) static void (*last[])(void) = { b, 0, c };
+      __attribute__((section(".init_array.00200"), used)) static void (*first)(void) = a;
+      __attribute__((section(".fini_array"), used)) static void (*at_end[])(void) = { a, b };
+      __attribute__((section(".elsewhere"), used)) static void (*never)(void) = c;
+      int main(void) { printf("-"); }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stdout: "abc-ba", stderr: "", exitCode: 0 });
+  });
+
+  test.todoIf(isWindows)("what is hot is compiled again", async () => {
     const source = `
       __attribute__((noinline)) static void *caller(void) { return __builtin_return_address(0); }
-      static long hot(void) { return (long)caller() + 1; }
+      static long long hot(void) { return (long long)caller() + 1; }
       int main(void) {
-        long first = hot();
+        long long first = hot();
         for (int i = 0; i < 1000000; i++) if (hot() != first) return 5;
       }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
   });
 
-  test("a signal ends the program as it ends any other", async () => {
+  test.skipIf(!isWindows).each([
+    ["a fault", "return fault();", 0xc0000005],
+    ["a fault that is left to the filter of the process", "SetUnhandledExceptionFilter(filter); return fault();", 7],
+    // Without the guarantee there is no room left for the registers of some processors, which is a fault of its own.
+    ["an overflow of the stack", "SetThreadStackGuarantee(&(ULONG){ 65536 }); return deeper();", 0xc00000fd],
+  ])("%s ends the program as it ends any other", async (_, body, code) => {
+    const source = `
+      #include <windows.h>
+      static int fault(void) { return *(volatile int *)8; }
+      static int deeper(void) { volatile int n = deeper(); return n; }
+      static LONG filter(EXCEPTION_POINTERS *info) { ExitProcess(7); }
+      int main(void) { ${body} }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: code & 255 });
+  });
+
+  test.skipIf(isWindows)("a signal ends the program as it ends any other", async () => {
     const { stderr, signalCode } = await run(
       {
         "main.c": `
@@ -687,7 +801,7 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect({ stderr, signalCode }).toEqual({ stderr: "", signalCode: "SIGSEGV" });
   });
 
-  test("JavaScript gets its signal handlers back", async () => {
+  test.skipIf(isWindows)("JavaScript gets its signal handlers back", async () => {
     const files = {
       "main.c": "int main(void) { return 0; }",
       "main.js": "",
@@ -759,7 +873,8 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
 // Every fixture prints what is in the file beside it, which is the output of clang's build.
 describe.skipIf(!isSupported).concurrent("programs", () => {
   const fixtures = join(import.meta.dir, "fixtures");
-  const names = readdirSync(fixtures).filter(name => name.endsWith(".c"));
+  const forOthers = isWindows ? ["end-of-threads.c", "process.c"] : ["windows.c"];
+  const names = readdirSync(fixtures).filter(name => name.endsWith(".c") && !forOthers.includes(name));
   let bundles: ReturnType<typeof tempDir>, large: ReturnType<typeof tempDir>;
   beforeAll(async () => {
     large = tempDir("large-c", {});
@@ -775,8 +890,10 @@ describe.skipIf(!isSupported).concurrent("programs", () => {
   });
 
   async function check(name: string, entry: string, cwd = fixtures, env = {}) {
-    const variant = name === "long-double.c" ? "." + (!isArm64 ? 64 : isMacOS ? 53 : 113) : "";
-    const expected = await Bun.file(join(fixtures, name.replace(/\.c$/, variant + ".out"))).text();
+    const digits = isWindows || (isArm64 && isMacOS) ? 53 : isArm64 ? 113 : 64;
+    const variants = [...(isWindows ? [".windows"] : []), "." + digits, ""];
+    const outputs = variants.map(variant => join(fixtures, name.replace(/\.c$/, variant + ".out")));
+    const expected = await Bun.file(outputs.find(path => existsSync(path))!).text();
     const { stdout, stderr, exitCode } = await spawn([bunExe(), entry], cwd, env);
     expect(stderr).toBe("");
     expect(stdout).toBe(normalizeBunSnapshot(expected));
@@ -820,7 +937,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
   }
 
   test("--compile embeds machine code", async () => {
-    expect(await build(["./out"], "--compile", "index.js", "--outfile=out")).toMatchObject({
+    expect(await build([executable], "--compile", "index.js", "--outfile=out")).toMatchObject({
       stdout: "two 42",
       stderr: "",
       exitCode: 0,
@@ -828,7 +945,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
   });
 
   test("--compile of a C program", async () => {
-    expect(await build(["./out", "arg"], "--compile", "main.c", "--outfile=out")).toMatchObject({
+    expect(await build([executable, "arg"], "--compile", "main.c", "--outfile=out")).toMatchObject({
       stdout: "2 arg",
       stderr: "",
       exitCode: 5,
@@ -841,7 +958,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       "index.js": `
         const image = Buffer.from(await Bun.embeddedFiles[0].arrayBuffer());
         console.log(image.subarray(16, 16 + image.readUInt32LE(12)).toString());
-        console.log(image.includes(Buffer.from("${isArm64 ? "8d0437c3" : "0000010bc0035fd6"}", "hex")));
+        console.log(image.includes(Buffer.from("${!isArm64 ? "0000010bc0035fd6" : isWindows ? "438d040ac3" : "8d0437c3"}", "hex")));
         try { require("./add.c"); } catch (error) { console.log(error.message); }
       `,
     });
@@ -849,7 +966,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     expect(await spawn([bunExe(), "build", "--compile", ...args, "index.js"], String(dir))).toMatchObject({
       exitCode: 0,
     });
-    expect(await spawn(["./out"], String(dir))).toMatchObject({
+    expect(await spawn([executable], String(dir))).toMatchObject({
       stdout: `${otherProcessor}\ntrue\nthe compiled C code is damaged, or for another platform or version of Bun`,
       exitCode: 0,
     });
@@ -917,7 +1034,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
   test.each([
     [["--target=browser", "index.js"], 'To import a C file, set target to "bun"'],
     [["--target=node", "index.js"], 'To import a C file, set target to "bun"'],
-    [["--compile", "--target=bun-windows-x64", "index.js"], "C cannot be compiled for this target yet"],
+    [["--compile", "--target=bun-freebsd-x64", "index.js"], "C cannot be compiled for this target yet"],
     [["--compile", "--target=bun-" + otherProcessor, "lacks.c"], `could not find "nothing.h" for ${otherProcessor}`],
     [["--target=bun", "broken.js"], "broken.c:2:"],
   ])("%j fails", async (args, message) => {

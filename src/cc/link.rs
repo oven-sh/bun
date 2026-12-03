@@ -10,6 +10,8 @@ pub(crate) const G_WEAK: u16 = 4;
 pub(crate) const G_FUNC: u16 = 8;
 pub(crate) const G_LOCAL: u16 = 16;
 pub(crate) const G_WANTED: u16 = 32;
+/// Holds numbers only, which are known and stay.
+pub(crate) const G_CONSTANT: u16 = 64;
 pub(crate) const G_IMPORT: u16 = 128;
 pub(crate) const G_OPTIMIZED: u16 = 256;
 /// Holds addresses of labels.
@@ -47,6 +49,7 @@ pub const EXECUTABLE: [core::ops::Range<usize>; 2] = [
     AREAS[STUBS] as usize..AREAS[STUBS + 1] as usize,
     AREAS[CODE] as usize..BYTES_OF_PROGRAM,
 ];
+const NO_MEMORY: &str = "there is not enough memory for the program";
 /// Of a program that is not going to run where it is compiled. No symbol of the host lies near.
 const BASE_OF_IMAGE: u64 = 1 << 62;
 static AREA_OF_8_MB: [u8; BYTES_OF_PROGRAM >> 23] = {
@@ -77,13 +80,18 @@ pub(crate) struct Piece {
     pub(crate) bytes: Vec<u8>,
 }
 impl Piece {
-    fn flush(&mut self, top: u32, memory: &mut dyn Memory) {
+    /// False if there is not enough memory.
+    fn flush(&mut self, top: u32, memory: &mut dyn Memory) -> bool {
         if self.at != top {
+            if !memory.provide(self.at..top) {
+                return false;
+            }
             let size = self.bytes.len().min((top - self.at) as usize);
             memory.write(self.at, &self.bytes[..size]);
             self.at = top;
             self.bytes.clear();
         }
+        true
     }
     #[cold]
     fn grow(&mut self, at: usize, bytes: &[u8]) {
@@ -102,8 +110,14 @@ impl Host for NoHost {
     fn read_file(&self, _: &[u8], _: Sink<'_>) -> bool {
         false
     }
+    fn is_same_file(&self, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
     fn symbol(&self, _: &[u8]) -> u64 {
         0
+    }
+    fn link_with(&self, _: &[u8], _: &[u8]) -> bool {
+        false
     }
 }
 impl Default for Box<dyn Host> {
@@ -144,6 +158,14 @@ pub struct Link {
     /// With their priorities.
     pub(crate) ctors: Vec<(u16, u32)>,
     pub(crate) dtors: Vec<(u16, u32)>,
+    pub(crate) callbacks_for_threads: Vec<(u16, u32)>,
+    /// The words of the `RUNTIME_FUNCTION`s of which Windows has yet to be told.
+    pub(crate) functions: Vec<u32>,
+    /// To that of functions with `__try`, and to that of the entry point.
+    ways_to_handlers: [u32; 2],
+    /// As the program names them.
+    pub(crate) libraries: Vec<Vec<u8>>,
+    missing_libraries: String,
     pub(crate) strbuf: Vec<u8>,
     spare: Vec<u8>,
     pub(crate) indirect: bool,
@@ -151,6 +173,9 @@ pub struct Link {
     pub(crate) imports: UVec<[u32; 2]>,
     pub(crate) first_call: u32,
     pub(crate) counter_ran_out: u32,
+}
+pub(crate) fn could_not_load(library: &[u8]) -> String {
+    format!("; could not load the library \"{}\"", lossy(library))
 }
 pub(crate) fn hash(s: &[u8]) -> u32 {
     let mut h = s.len() as u64;
@@ -281,14 +306,20 @@ impl Link {
         let Some(memory) = &mut self.memory else {
             return;
         };
+        for (piece, top) in self.pieces.iter_mut().zip(self.top) {
+            if !piece.flush(top, &mut **memory) {
+                return self.fail(NO_MEMORY.into());
+            }
+            piece.bytes.shrink_to(BYTES_OF_CODE_HELD_BACK);
+        }
         for (piece, end) in self.large.drain(..) {
             let size = piece.bytes.len().min((end - piece.at) as usize);
             memory.write(piece.at, &piece.bytes[..size]);
         }
-        for (piece, top) in self.pieces.iter_mut().zip(self.top) {
-            piece.flush(top, &mut **memory);
-            piece.bytes.shrink_to(BYTES_OF_CODE_HELD_BACK);
+        if !self.functions.is_empty() && !memory.add_functions(&self.functions) {
+            return self.fail(NO_MEMORY.into());
         }
+        self.functions.clear();
         self.absolute.clear();
         self.imports.clear();
         self.new_string = None;
@@ -321,6 +352,40 @@ impl Link {
         }
         self.labels.clear();
     }
+    /// What follows the description of a frame: the handler and its `SCOPE_TABLE`. Empty if there is nothing to handle.
+    pub(crate) fn handler_for(
+        &mut self,
+        tries: &[[u32; 4]],
+        is_entry_point: bool,
+        place_of: impl Fn(u32) -> u32,
+    ) -> Vec<u8> {
+        if tries.is_empty() && !is_entry_point {
+            return Vec::new();
+        }
+        let kind = is_entry_point as usize;
+        if self.ways_to_handlers[kind] == 0 {
+            let names: [&[u8]; 2] = [b"__C_specific_handler", b"__bun_cc_handler_of_main"];
+            let handler = self.global(names[kind], true);
+            self.ways_to_handlers[kind] = self.write_jump_to(handler, STUBS);
+        }
+        let labels = tries.as_flattened().iter();
+        let places = labels.map(|&l| if l == 0 { 0 } else { place_of(l) });
+        let head = [self.ways_to_handlers[kind], tries.len() as u32];
+        head.into_iter()
+            .chain(places)
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+    /// What cannot be loaded may not be needed.
+    pub(crate) fn link_with(&mut self, library: Vec<u8>, directory: &[u8]) {
+        if self.libraries.contains(&library) {
+            return;
+        }
+        if self.memory.is_some() && !self.host.link_with(&library, directory) {
+            self.missing_libraries += &could_not_load(&library);
+        }
+        self.libraries.push(library);
+    }
     pub(crate) fn note_code_of(&mut self, g: u32) {
         if self.error.is_some() {
             return;
@@ -329,8 +394,9 @@ impl Link {
         self.patch(fix, (self.syms[g].addr - self.base) as u32);
         if let Some(memory) = &mut self.memory
             && self.pieces[CODE].bytes.len() > BYTES_OF_CODE_HELD_BACK
+            && !self.pieces[CODE].flush(self.top[CODE], &mut **memory)
         {
-            self.pieces[CODE].flush(self.top[CODE], &mut **memory);
+            self.fail(NO_MEMORY.into());
         }
     }
     /// For code that the caller writes to memory.
@@ -338,12 +404,15 @@ impl Link {
         debug_assert!(self.pieces[CODE].at == self.top[CODE]);
         let at = self.bump(CODE, size as u64, 32);
         self.pieces[CODE].at = self.top[CODE];
+        if !self.memory.as_mut()?.provide(at..self.top[CODE]) {
+            self.fail(NO_MEMORY.into());
+        }
         self.error.is_none().then_some(self.base + at as u64)
     }
     #[inline(always)]
     fn end_of(&self, area: usize) -> u64 {
         let end_of_code = match self.target.arch {
-            Arch::X64 => BYTES_OF_PROGRAM as u32,
+            Arch::X64 => EXECUTABLE[1].end as u32,
             Arch::Arm64 => AREAS[CODE] + arm64::REACH_OF_CALL,
         };
         AREAS.get(area + 1).copied().unwrap_or(end_of_code) as u64
@@ -565,6 +634,13 @@ impl Link {
         }
         self.syms[g].slot
     }
+    fn write_jump_to(&mut self, g: u32, area: usize) -> u32 {
+        let slot = self.slot(g);
+        match self.target.arch {
+            Arch::X64 => x64::write_jump_through(self, area, slot),
+            Arch::Arm64 => arm64::write_jump_through(self, area, slot),
+        }
+    }
     /// The slot through which a function is called. At first it leads to the compiler.
     pub(crate) fn call_slot(&mut self, g: u32) -> u32 {
         if self.syms[g].stub == 0 {
@@ -652,8 +728,11 @@ impl Link {
         } else {
             0
         };
-        if a == 0 && is_here && self.syms[g].fl & G_WEAK == 0 {
-            self.fail(format!("undefined symbol \"{}\"", lossy(self.name(g))));
+        // As does what a library has, to load which is to run it.
+        let is_known = is_here && (self.memory.is_some() || self.libraries.is_empty());
+        if a == 0 && is_known && self.syms[g].fl & G_WEAK == 0 {
+            let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
+            self.fail(format!("undefined symbol \"{name}\"{missing}"));
         }
         self.syms[g].fl |= G_IMPORT;
         self.syms[g].addr = a;
@@ -692,11 +771,7 @@ impl Link {
             if s.fix != 0 {
                 let mut target = (a - if foreign { a } else { self.base }) as u32;
                 if foreign {
-                    let slot = self.slot(g);
-                    target = match self.target.arch {
-                        Arch::X64 => x64::write_jump_through(self, slot),
-                        Arch::Arm64 => arm64::write_jump_through(self, slot),
-                    };
+                    target = self.write_jump_to(g, CODE);
                 }
                 self.patch(s.fix, target);
                 self.syms[g].fix = 0;

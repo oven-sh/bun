@@ -1,4 +1,4 @@
-#if __has_include_next(<stdint.h>)
+#if !defined _WIN32 && __has_include_next(<stdint.h>)
 #include_next <stdint.h>
 #elif !defined _STDINT_H
 #define _STDINT_H
@@ -9,6 +9,9 @@ __bun_cc_types(8) __bun_cc_types(16) __bun_cc_types(32) __bun_cc_types(64) typed
 typedef __UINTPTR_TYPE__ uintptr_t;
 typedef __INTMAX_TYPE__ intmax_t;
 typedef __UINTMAX_TYPE__ uintmax_t;
+#ifdef _WIN32
+#include <vcruntime.h>
+#endif
 #define __bun_cc_paste(a, b) a##b
 #define __bun_cc_suffixed(a, b) __bun_cc_paste(a, b)
 #define INT8_C(c) c

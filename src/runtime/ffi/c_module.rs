@@ -50,7 +50,7 @@ pub(crate) fn refuse_call(cx: &mut JsScope<'_>, callee: JsLocal<'_>) -> JsResult
     )))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use super::*;
     use bun_bundler::c::compiler::unsupported_platform;
@@ -67,33 +67,29 @@ mod platform {
         Err(report(log, *unsupported_platform()))
     }
 
-    pub(crate) fn run(
-        _: &[u8],
-        _: &[Box<[u8]>],
-        log: &mut bun_ast::Log,
-    ) -> crate::Result<Option<u8>> {
+    pub(crate) fn run(_: &[u8], _: &[Box<[u8]>], log: &mut bun_ast::Log) -> crate::Result<()> {
         Err(report(log, *unsupported_platform()))
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod platform {
     use super::*;
     use crate::ffi::abi_type::ABIType;
+    use crate::ffi::c_process::{self, Alone, Arguments, arguments_for, before_exit, call};
     use crate::ffi::ffi_body::{
-        Bun__CreateJSCFFIFunction, Bun__FFI__replaceSignalFunction,
-        throw_if_code_cannot_be_written, throw_if_compiler_is_disabled, throw_if_disabled,
+        Bun__CreateJSCFFIFunction, throw_if_code_cannot_be_written, throw_if_compiler_is_disabled,
+        throw_if_disabled,
     };
-    use bun_bundler::c::compiler::{
-        Process, compile, compiler_was_removed, message_of, symbol_of_process,
-    };
+    use bun_bundler::c::compiler::{Find, Process, compile, compiler_was_removed, message_of};
     use bun_bundler::c::message;
     use bun_cc::image::is_image;
     use bun_cc::{Diagnostic, Export, Interface, Signature, Source, Target, ValueType};
     use bun_cc_runtime::{Backend, Image, Program, Purpose};
     use bun_core::{EncodedSlice, Mutex};
+    use bun_standalone_graph::is_bun_standalone_file_path;
     use core::cell::{Cell, OnceCell};
-    use core::ffi::{CStr, c_char, c_int, c_void};
+    use core::ffi::{CStr, c_int, c_void};
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use std::sync::{Once, OnceLock};
 
@@ -127,9 +123,6 @@ mod platform {
             modules: *const NapiModule,
             count: usize,
         ) -> JSValue;
-        #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
-        static stdout: *mut libc::FILE;
-        static environ: *mut *mut c_char;
     }
 
     enum Code {
@@ -148,6 +141,11 @@ mod platform {
         fn export(&self, name: &[u8]) -> Option<&Export> {
             let mut exports = self.interface().exports.iter();
             exports.find(|export| export.name == name)
+        }
+
+        fn entry_point(&self) -> Option<&Export> {
+            let mut names = c_process::ENTRY_POINTS.into_iter();
+            names.find_map(|name| self.export(name))
         }
     }
 
@@ -169,9 +167,8 @@ mod platform {
     impl Loaded {
         fn start(&self) -> &[NapiModule] {
             self.registered.get_or_init(|| {
-                run_handlers_at_exit();
                 let interface = self.code.interface();
-                AT_EXIT.lock().extend_from_slice(&interface.destructors);
+                c_process::prepare_for(interface);
                 let outer = REGISTERED.take();
                 interface.constructors.iter().copied().for_each(call);
                 REGISTERED.replace(outer)
@@ -181,54 +178,6 @@ mod platform {
 
     /// Like a shared library, a file is loaded once for all threads and stays: its code may have left pointers anywhere.
     static LOADED: Mutex<Vec<(Box<[u8]>, &'static Loaded)>> = Mutex::new(Vec::new());
-    static AT_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    static AT_QUICK_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-
-    fn call(function: usize) {
-        // SAFETY: the address of a C function without parameters, whose code is never freed.
-        unsafe { core::mem::transmute::<usize, extern "C" fn()>(function)() }
-    }
-
-    fn call_last_first(functions: &Mutex<Vec<usize>>) {
-        loop {
-            let Some(function) = functions.lock().pop() else {
-                break;
-            };
-            call(function);
-        }
-    }
-
-    extern "C" fn before_exit() {
-        call_last_first(&AT_EXIT);
-        // SAFETY: null stands for all streams.
-        unsafe { libc::fflush(core::ptr::null_mut()) };
-    }
-
-    /// C leaves by `exit`, and Bun by `quick_exit`, which neither runs what `atexit` has registered nor flushes streams.
-    fn run_handlers_at_exit() {
-        static REGISTERED: Once = Once::new();
-        REGISTERED.call_once(|| {
-            bun_core::Global::add_exit_callback(before_exit);
-            // SAFETY: a function without parameters.
-            unsafe { libc::atexit(before_exit) };
-        });
-    }
-
-    extern "C" fn at_exit(function: usize) -> c_int {
-        AT_EXIT.lock().push(function);
-        0
-    }
-
-    extern "C" fn at_quick_exit(function: usize) -> c_int {
-        AT_QUICK_EXIT.lock().push(function);
-        0
-    }
-
-    extern "C" fn quick_exit(status: c_int) -> ! {
-        call_last_first(&AT_QUICK_EXIT);
-        // SAFETY: ends the process.
-        unsafe { libc::_exit(status) }
-    }
 
     extern "C" fn napi_module_register(module: Option<&NapiModule>) {
         let mut registered = REGISTERED.take();
@@ -236,13 +185,10 @@ mod platform {
         REGISTERED.set(registered);
     }
 
-    fn symbol(name: &CStr) -> *const c_void {
+    fn symbol(name: &CStr, find: Find<'_>) -> *const c_void {
         match name.to_bytes() {
-            b"atexit" => at_exit as *const c_void,
-            b"at_quick_exit" => at_quick_exit as *const c_void,
-            b"quick_exit" => quick_exit as *const c_void,
             b"napi_module_register" => napi_module_register as *const c_void,
-            _ => Bun__FFI__replaceSignalFunction(symbol_of_process(name).cast_mut()),
+            _ => c_process::symbol(name, find),
         }
     }
 
@@ -267,17 +213,22 @@ mod platform {
         };
         // SAFETY: these are the two functions of `JSC::AOT::C`.
         let backend = unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) };
-        let process = Process { symbol };
+        let process = Process::new(symbol);
         compile(process, Target::HOST, Purpose::Run(backend), source)
     }
 
     /// Text is left to the compiler, which reads it to where it is needed.
     fn read_if_image(path: &[u8]) -> bun_sys::Maybe<Option<Vec<u8>>> {
         let file = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0)?;
-        let mut start = [0; 16];
-        let bytes = file.pread_all(&mut start, 0)?;
-        let image = is_image(&start[..bytes]).then(|| file.read_to_end());
-        image.transpose()
+        let mut bytes = vec![0; 16];
+        let at_first = file.read_all(&mut bytes)?;
+        bytes.truncate(at_first);
+        if !is_image(&bytes) {
+            return Ok(None);
+        }
+        bytes.reserve(file.get_end_pos()?);
+        file.read_to_end_into(&mut bytes)?;
+        Ok(Some(bytes))
     }
 
     fn find_or_compile(
@@ -312,7 +263,13 @@ mod platform {
         }
 
         let code = if let Some(bytes) = image {
-            Image::load(&Process { symbol }, bytes).map(|image| Code::Image(image, bytes.into()))
+            let file = match bun_core::util::self_exe_path() {
+                Ok(executable) if is_bun_standalone_file_path(path) => executable.as_bytes(),
+                _ => path,
+            };
+            let directory = bun_paths::dirname(file).unwrap_or_default();
+            let image = Image::load(&Process::new(symbol), bytes, directory);
+            image.map(|image| Code::Image(image, bytes.into()))
         } else {
             bun_removable_features::call_removable_or!(
                 Jit,
@@ -510,103 +467,27 @@ mod platform {
         })
     }
 
-    struct DefaultAction(c_int, core::mem::MaybeUninit<libc::sigaction>);
-
-    impl DefaultAction {
-        fn set(signal: c_int) -> DefaultAction {
-            let mut before = core::mem::MaybeUninit::uninit();
-            // SAFETY: `before` is writable.
-            unsafe {
-                libc::sigaction(signal, core::ptr::null(), before.as_mut_ptr());
-                libc::signal(signal, libc::SIG_DFL);
-            }
-            DefaultAction(signal, before)
-        }
-    }
-
-    impl Drop for DefaultAction {
-        fn drop(&mut self) {
-            // SAFETY: `set` has initialized it.
-            unsafe { libc::sigaction(self.0, self.1.as_ptr(), core::ptr::null_mut()) };
-        }
-    }
-
-    type Strings = *mut *mut c_char;
-
-    /// The state in which a C program expects to find its process.
-    struct AsProgram {
-        argc: c_int,
-        argv: Strings,
-        environment: Strings,
-        _signals: Vec<DefaultAction>,
-    }
-
-    impl AsProgram {
-        fn begin(name: &[u8], arguments: &[Box<[u8]>]) -> AsProgram {
-            let mut argv: Vec<*mut c_char> = core::iter::once(name)
-                .chain(arguments.iter().map(|argument| &**argument))
-                .map(|argument| [argument, b"\0"].concat().leak().as_mut_ptr().cast())
-                .collect();
-            let argc = argv.len() as c_int;
-            argv.push(core::ptr::null_mut());
-            let argv = argv.leak().as_mut_ptr();
-            bun_core::asan::ignore_object(argv.cast());
-            let buffer = vec![0u8; libc::BUFSIZ as usize].leak();
-            let mode = if bun_sys::isatty(bun_sys::Fd::stdout()) {
-                libc::_IOLBF
-            } else {
-                libc::_IOFBF
-            };
-            // SAFETY: the buffer is never freed.
-            let environment = unsafe {
-                libc::setvbuf(stdout, buffer.as_mut_ptr().cast(), mode, buffer.len());
-                environ
-            };
-            AsProgram {
-                argc,
-                argv,
-                environment,
-                _signals: bun_core::CRASH_HANDLER_SIGNALS
-                    .into_iter()
-                    .chain([libc::SIGPIPE, libc::SIGXFSZ])
-                    .map(DefaultAction::set)
-                    .collect(),
-            }
-        }
-    }
-
-    impl Drop for AsProgram {
-        fn drop(&mut self) {
-            before_exit();
-        }
-    }
-
-    fn call_main(main: &Export, name: &[u8], arguments: &[Box<[u8]>]) -> u8 {
-        type Main = extern "C" fn(c_int, Strings, Strings) -> c_int;
+    fn call_main_alone(main: &Export, [a, b, c, d]: Arguments, _alone: Alone) -> c_int {
+        type Main = extern "C" fn(usize, usize, usize, usize) -> c_int;
         // SAFETY: it takes at most these parameters.
-        let function = unsafe { core::mem::transmute::<usize, Main>(main.address) };
-        let program = AsProgram::begin(name, arguments);
-        let status = function(program.argc, program.argv, program.environment);
+        let status = unsafe { core::mem::transmute::<usize, Main>(main.address) }(a, b, c, d);
+        before_exit();
         if main.signature.result == ValueType::Void {
             0
         } else {
-            status as u8
+            status
         }
     }
 
     fn call_main_from_js(
         global: &JSGlobalObject,
         main: JSValue,
-        name: &[u8],
-        arguments: &[Box<[u8]>],
-    ) -> JsResult<u8> {
-        let program = AsProgram::begin(name, arguments);
-        let pointer = |it: Strings| JSValue::from_ptr_address(it.expose_provenance());
-        let argc = JSValue::js_number_from_int32(program.argc);
-        let arguments = [argc, pointer(program.argv), pointer(program.environment)];
+        arguments: Arguments,
+    ) -> JsResult<c_int> {
+        let arguments = arguments.map(|it| JSValue::js_number(it as f64));
         let status = main.call(global, JSValue::UNDEFINED, &arguments)?;
         Ok(if status.is_number() {
-            status.as_number() as i64 as u8
+            status.as_number() as i64 as c_int
         } else {
             0
         })
@@ -626,29 +507,34 @@ mod platform {
         throw_if_code_cannot_be_written(global)?;
         let loaded = find_or_compile(path, contents, Engine::Runs, watch)
             .map_err(|error| report(log, *error))?;
-        let (code, registered) = (&loaded.code, loaded.start());
-        let made = OnceCell::new();
-        let env = NapiEnv { code, path, made };
-
+        let code = &loaded.code;
         let is_program = is_main || matches!(code, Code::Image(image, _) if image.is_entry_point());
         let vm = global.bun_vm();
         let reloads = vm.hot_reload_counter.get();
-        if let Some(main) = code.export(b"main")
-            && is_program
-            && vm.is_main_thread.get()
-            && loaded.main_ran_after.swap(reloads, Relaxed) != reloads
-        {
+        let main = code.entry_point().filter(|_| {
+            is_program
+                && vm.is_main_thread.get()
+                && loaded.main_ran_after.swap(reloads, Relaxed) != reloads
+        });
+        let main = main.map(|main| {
             let name = match bun_core::util::argv().get(0) {
                 Some(executable) if !is_main => executable.as_bytes(),
                 _ => path,
             };
-            let exit_code = if uses_napi(&main.signature) {
-                call_main_from_js(global, function_for(global, main, &env)?, name, vm.argv)?
-            } else {
-                call_main(main, name, vm.argv)
+            let alone = (!uses_napi(&main.signature)).then(Alone::begin);
+            (main, arguments_for(&main.name, name, vm.argv), alone)
+        });
+
+        let registered = loaded.start();
+        let made = OnceCell::new();
+        let env = NapiEnv { code, path, made };
+        if let Some((main, arguments, alone)) = main {
+            let status = match alone {
+                Some(alone) => call_main_alone(main, arguments, alone),
+                None => call_main_from_js(global, function_for(global, main, &env)?, arguments)?,
             };
-            if exit_code != 0 {
-                vm.exit_handler.exit_code.set(exit_code);
+            if status as u8 != 0 {
+                vm.exit_handler.exit_code.set(status as u8);
             }
         }
 
@@ -674,22 +560,24 @@ mod platform {
         Ok(exports)
     }
 
-    /// Returns the exit code, or None if the program needs the engine, which has to start ahead of its code.
+    /// Ends the process, unless the program needs the engine, which has to start ahead of its code.
     pub(crate) fn run(
         path: &[u8],
         arguments: &[Box<[u8]>],
         log: &mut bun_ast::Log,
-    ) -> crate::Result<Option<u8>> {
+    ) -> crate::Result<()> {
         let loaded = find_or_compile(path, None, Engine::StartsWhenNeeded, &mut |_| {})
             .map_err(|error| report(log, *error))?;
-        let Some(main) = loaded.code.export(b"main") else {
+        let Some(main) = loaded.code.entry_point() else {
             let error = message([b"\"", path, b"\" has no main()"].concat());
             return Err(report(log, *error));
         };
         if uses_napi(&main.signature) {
-            return Ok(None);
+            return Ok(());
         }
+        let arguments = arguments_for(&main.name, path, arguments);
+        let alone = Alone::begin();
         loaded.start();
-        Ok(Some(call_main(main, path, arguments)))
+        c_process::exit(call_main_alone(main, arguments, alone))
     }
 }

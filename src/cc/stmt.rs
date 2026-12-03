@@ -4,8 +4,8 @@ use crate::expr::*;
 use crate::ir::*;
 use crate::lex::*;
 use crate::link::*;
-use crate::pp::At;
-use crate::target::Convention;
+use crate::pp::{At, S_EXCEPT, S_FINALLY, S_LEAVE, S_TRY};
+use crate::target::Arch;
 use crate::types::*;
 use crate::util::*;
 use crate::*;
@@ -43,6 +43,10 @@ pub(crate) struct FnState {
     pub(crate) next_static: u32,
     pub(crate) short: u32,
     pub(crate) choice: [u32; 3], // the variable that the last `?:` sets, where it does so first, and where it ends
+    pub(crate) leave: u32,
+    pub(crate) leave_depth: u32,
+    /// The variables for `GetExceptionInformation`, `GetExceptionCode` and `AbnormalTermination`.
+    pub(crate) of_exception: [u32; 3],
     pub(crate) loops: u32,
     pub(crate) nested: u32,
     /// How often what is no constant expression may have come to a constant, as by inlining.
@@ -300,24 +304,39 @@ impl Tu {
         for i in (depth..from).rev() {
             let u = self.unwind[i];
             let n = if u.func == 0 {
-                let v = self.var_node(u.what);
-                self.mk(SPRESTORE, VOID, F_SIDE | 0x10, 0, v, 0, 0)
+                self.restore_stack_pointer(u.what)
             } else {
                 let base = self.args.n();
                 self.args.push(u.what);
                 self.args.push(A_GPR);
+                if self.nd(u.func).op == LABELADDR {
+                    self.pass_frame(FRAME_FOR_HANDLER);
+                }
                 self.emit_call(u.func, base, 0, VOID, 0, 0, 0, 0)
             };
             self.eval(n);
         }
     }
-    pub(crate) fn save_stack(&mut self) {
-        self.f.flags |= FN_VLA;
+    /// As the second argument.
+    pub(crate) fn pass_frame(&mut self, how: u8) {
+        let frame = self.mk(FRAMEADDR, I64, 0x10, how, 0, 0, 0);
+        self.args.extend(&[frame, A_GPR | 1]);
+    }
+    fn variable_with_stack_pointer(&mut self) -> u32 {
         let v = self.new_var(I64, 8, 8);
         let n = self.mk(SPSAVE, I64, F_SIDE | 0x10, 0, 0, 0, 0);
         let n = self.set_var(v, n);
         self.eval(n);
-        self.unwind.push(Unwind { func: 0, what: v });
+        v
+    }
+    fn restore_stack_pointer(&mut self, v: u32) -> u32 {
+        let v = self.var_node(v);
+        self.mk(SPRESTORE, VOID, F_SIDE | 0x10, 0, v, 0, 0)
+    }
+    pub(crate) fn save_stack(&mut self) {
+        self.f.flags |= FN_VLA;
+        let what = self.variable_with_stack_pointer();
+        self.unwind.push(Unwind { func: 0, what });
     }
     pub(crate) extern "C" fn add_cleanup(&mut self, name: u32, l: Ex) -> Res {
         let s = self.lookup(name);
@@ -613,7 +632,7 @@ impl Tu {
             return self.err("integer required");
         }
         if e.k == E_PAIR {
-            e = self.cast(e, T_LONG)?;
+            e = self.cast(e, T_LLONG)?;
         }
         self.expect(RP)?;
         let slot = self.stmt(S_SWITCH, self.is_unsigned(e.ty) as u8, e.n, 0);
@@ -685,7 +704,7 @@ impl Tu {
         })
     }
     fn returns_address_of_result(&self) -> bool {
-        !self.f.template && self.convention == Convention::SystemV
+        !self.f.template && self.g.options.target.arch == Arch::X64
     }
     fn return_statement(&mut self) -> Res {
         self.next()?;
@@ -732,7 +751,7 @@ impl Tu {
                 if e.k == E_PAIR {
                     (a, more[0]) = (e.n, e.aux);
                 } else {
-                    let abi = self.classify(ret);
+                    let abi = self.classify_result(ret);
                     if abi == ABI_X87 {
                         a = self.load(F80, e.n, false);
                     } else if parts(abi).next().is_none() {
@@ -768,6 +787,101 @@ impl Tu {
         self.stmt(if b != 0 { S_RET2 } else { S_RET }, 0, a, b);
         self.end_expr();
         self.expect(SEMI)
+    }
+    fn is_keyword_of_microsoft(&self, special: u8) -> bool {
+        self.tok.k() == IDENT
+            && self.idents[self.tok.v()].special == special
+            && self.g.options.target.follows_microsoft()
+    }
+    fn begin_handler(&mut self, label: u32, mt: u8, labels: [u32; 3]) -> [u32; 2] {
+        let variables = [mt, I64].map(|mt| self.new_var(mt, 8, 8));
+        for v in variables {
+            self.ir.vars[v].fl |= V_ADDR;
+        }
+        let s = self.stmt(S_LABEL, BEGINS_HANDLER, label, 0);
+        self.ir.stmts[s].c = self.ir.extra.n();
+        self.ir.extra.extend(&variables);
+        self.ir.extra.extend(&labels);
+        variables
+    }
+    fn compound_statement(&mut self) -> Res {
+        if self.tok.k() != LC {
+            self.expect(LC)?;
+        }
+        self.statement()
+    }
+    #[cold]
+    fn try_statement(&mut self) -> Res {
+        self.f.flags |= FN_TRY | FN_TWICE | FN_SAVE_ALL | FN_FRAME;
+        self.f.nlabels += 1;
+        let [begin, end, leave, finally, filter, target, done] = [(); 7].map(|()| self.label());
+        for l in [begin, end, finally, filter, target] {
+            self.ir.back[l] = 1;
+        }
+        let (outer, depth) = (self.f, self.unwind.n());
+        let mut cleanup = Unwind {
+            func: self.mk(LABELADDR, I64, 0x10, 0, finally, 0, 0),
+            what: self.iconst(I32, 1),
+        };
+        self.unwind.push(cleanup);
+        (self.f.leave, self.f.leave_depth) = (leave, depth + 1);
+        self.f.flags &= !FN_ALLOCA;
+        self.next()?;
+        let stack_pointer = self.variable_with_stack_pointer();
+        self.stmt(S_LABEL, BOUNDS_TRY, begin, 0);
+        self.compound_statement()?;
+        self.place(leave);
+        self.stmt(S_LABEL, BOUNDS_TRY, end, 0);
+        let allocates = self.f.flags & FN_ALLOCA != 0;
+        self.f.flags |= outer.flags & FN_ALLOCA;
+        (self.f.leave, self.f.leave_depth) = (outer.leave, outer.leave_depth);
+
+        let is_finally = self.is_keyword_of_microsoft(S_FINALLY);
+        if is_finally {
+            let abnormal = core::mem::replace(&mut cleanup.what, self.iconst(I32, 0));
+            self.unwind[depth] = cleanup;
+            self.unwind_to(depth);
+            self.unwind[depth].what = abnormal;
+        } else if !self.is_keyword_of_microsoft(S_EXCEPT) {
+            return self.err("__except or __finally expected");
+        }
+        self.jmp(done);
+        self.leave_block(depth);
+        self.next()?;
+        if is_finally {
+            let [is_abnormal, sp] = self.begin_handler(finally, U8, [begin, end, 0]);
+            self.f.of_exception[2] = is_abnormal;
+            self.compound_statement()?;
+            self.stmt(S_RET, ENDS_HANDLER, 0, sp);
+        } else {
+            let [_, sp] = self.begin_handler(finally, U8, [0; 3]);
+            self.stmt(S_RET, ENDS_HANDLER, 0, sp);
+            let [information, sp] = self.begin_handler(filter, I64, [begin, end, target]);
+            let code = self.new_var(I32, 4, 4);
+            let n = self.var_node(information);
+            let n = self.load(I64, n, false);
+            let n = self.load(I32, n, false);
+            let n = self.set_var(code, n);
+            self.eval(n);
+            (self.f.of_exception[0], self.f.of_exception[1]) = (information, code);
+            self.expect(LP)?;
+            let verdict = self.expr()?;
+            let verdict = self.conv(verdict, T_INT)?;
+            self.stmt(S_RET, ENDS_HANDLER, verdict, sp);
+            self.end_expr();
+            self.expect(RP)?;
+            self.f.of_exception[0] = outer.of_exception[0];
+            self.stmt(S_LABEL, 2, target, 0);
+            // It is further down if the exception comes from a handler.
+            if !allocates {
+                let n = self.restore_stack_pointer(stack_pointer);
+                self.eval(n);
+            }
+            self.compound_statement()?;
+        }
+        self.f.of_exception = outer.of_exception;
+        self.place(done);
+        Ok(())
     }
     fn labelled(&mut self) -> Res {
         self.attributes(&mut Attr::default())?;
@@ -930,7 +1044,7 @@ impl Tu {
                 self.next()?;
                 if self.eat(STAR)? {
                     let e = self.expr()?;
-                    let n = self.conv(e, T_ULONG)?;
+                    let n = self.conv(e, T_ULLONG)?;
                     self.f.flags |= FN_LABELADDR;
                     self.stmt(S_IJMP, 0, n, 0);
                     self.end_expr();
@@ -972,6 +1086,16 @@ impl Tu {
                 self.next()?;
                 self.labelled()?;
             }
+            IDENT if self.is_keyword_of_microsoft(S_TRY) => self.try_statement()?,
+            IDENT if self.is_keyword_of_microsoft(S_LEAVE) => {
+                if self.f.leave == 0 {
+                    return self.err("nothing to leave");
+                }
+                self.unwind_to(self.f.leave_depth);
+                self.jmp(self.f.leave);
+                self.next()?;
+                self.expect(SEMI)?;
+            }
             _ => {
                 // The statement starts with the call, so nothing uses what it returns.
                 self.f.at_statement = k == IDENT
@@ -1004,8 +1128,11 @@ impl Tu {
         self.depth += 1;
         let base = self.args.n();
         let mut places = self.places();
+        if ft.fl & TF_VARIADIC != 0 {
+            places.begin_variadic_function();
+        }
         let template = self.f.template;
-        if self.t(ft.base).mt == AGG && (template || self.classify(ft.base) == ABI_MEM) {
+        if self.t(ft.base).mt == AGG && (template || self.classify_result(ft.base) == ABI_MEM) {
             self.f.ret_ptr = self.named_var(I64, 8, 8);
             let place = places.address_of_result();
             self.args.extend(&[self.f.ret_ptr, place, 0, I64 as u32]);
@@ -1079,17 +1206,24 @@ impl Tu {
         (self.f.gprs, self.f.fprs, self.f.stack) = (places.gpr, places.fpr, places.stack);
         if ft.fl & TF_VARIADIC != 0 {
             self.f.flags |= FN_VARARG;
+            fir.gprs = places.gpr;
             if self.bytes_of_save_area() != 0 {
                 self.f.save_area = self.named_var(AGG, self.bytes_of_save_area(), 16);
                 self.ir.vars[self.f.save_area].fl |= V_ADDR;
-                (fir.save_area, fir.gprs) = (self.f.save_area, places.gpr);
+                fir.save_area = self.f.save_area;
             }
         }
         self.end_expr();
         self.f.nlabels = 1 << 30;
         self.depth -= 1;
         self.body_block()?;
-        let zero = if self.name(self.f.name) == b"main" {
+        let is_entry_point = match self.name(self.f.name) {
+            b"main" => true,
+            b"wmain" | b"WinMain" | b"wWinMain" => self.g.options.target.follows_microsoft(),
+            _ => false,
+        };
+        let zero = if is_entry_point {
+            self.f.flags |= FN_ENTRY_POINT;
             self.iconst(I32, 0)
         } else if self.f.ret_ptr != 0 && self.returns_address_of_result() {
             self.var_node(self.f.ret_ptr)
@@ -1148,6 +1282,9 @@ impl Tu {
         Ok(())
     }
     pub(crate) fn function_definition(&mut self, sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
+        if at.fl & A_NAKED != 0 {
+            return self.err("unsupported: naked functions");
+        }
         let s = self.syms[sym];
         let inline = at.fl & A_INLINE != 0;
         let (o, gnu89) = (self.g.tuning, self.g.options.gnu89_inline);
@@ -1159,7 +1296,7 @@ impl Tu {
             && if gnu {
                 storage == K_EXTERN
             } else {
-                s.fl & SF_SAW_EXTERN == 0
+                s.fl & SF_SAW_EXTERN == 0 || self.g.options.target.follows_microsoft()
             }
         {
             if gnu && s.fl & SF_ALWAYS_INLINE == 0 {

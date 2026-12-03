@@ -1,3 +1,4 @@
+use crate::decl::Section;
 use crate::lex::*;
 use crate::program::{Diagnostic, Failed, Global, Res, Sink, Source};
 use crate::target::Target;
@@ -69,19 +70,22 @@ impl File {
         &all[self.start as usize..][..self.len as usize]
     }
     fn dir(&self) -> &[u8] {
-        &self.path[..bun_highway::last_index_of_char(&self.path, b'/').map_or(0, |i| i + 1)]
+        let behind = |c| bun_highway::last_index_of_char(&self.path, c).map_or(0, |i| i + 1);
+        let other = if cfg!(windows) { b'\\' } else { b'/' };
+        &self.path[..behind(b'/').max(behind(other))]
     }
 }
 
 macro_rules! specials { ($($n:ident $s:literal),* $(,)?) => {
     $(pub(crate) const $n: u8 = 1 + crate::util::index_of(SPECIAL_NAMES, $s) as u8;)*
     const SPECIAL_NAMES: &[&str] = &[$($s),*];
-    pub(crate) static SPECIALS: &[(&str, u8)] = &[$(($s, $n)),*];
+    pub(crate) const SPECIALS: &[(&str, u8)] = &[$(($s, $n)),*];
 } }
 specials! {
     D_DEFINE "define", D_UNDEF "undef", D_INCLUDE "include", D_INCLUDE_NEXT "include_next", D_IF "if", D_IFDEF "ifdef", D_IFNDEF "ifndef", D_ELIF "elif", D_ELSE "else", D_ENDIF "endif",
     D_ELIFDEF "elifdef", D_ELIFNDEF "elifndef", D_LINE "line", D_ERROR "error", D_WARNING "warning", D_PRAGMA "pragma", D_IDENT "ident", S_DEFINED "defined", S_VA_ARGS "__VA_ARGS__", S_VA_OPT "__VA_OPT__",
-    S_ONCE "once", S_PACK "pack", S_PUSH "push", S_POP "pop", S_PUSH_MACRO "push_macro", S_POP_MACRO "pop_macro",
+    S_ONCE "once", S_PACK "pack", S_PUSH "push", S_POP "pop", S_PUSH_MACRO "push_macro", S_POP_MACRO "pop_macro", S_COMMENT "comment", S_DATA_SEG "data_seg", S_CONST_SEG "const_seg",
+    S_TRY "__try", S_EXCEPT "__except", S_FINALLY "__finally", S_LEAVE "__leave",
     B_FILE "__FILE__", B_LINE "__LINE__", B_COUNTER "__COUNTER__", B_PRAGMA "_Pragma", B_HAS_INCLUDE "__has_include", B_HAS_INCLUDE_NEXT "__has_include_next", B_HAS_BUILTIN "__has_builtin",
     B_HAS_ATTRIBUTE "__has_attribute", B_HAS_FEATURE "__has_feature", B_HAS_EXTENSION "__has_extension", B_HAS_C_ATTRIBUTE "__has_c_attribute", B_BASE_FILE "__BASE_FILE__", B_INCLUDE_LEVEL "__INCLUDE_LEVEL__",
 }
@@ -89,7 +93,8 @@ specials! {
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($dir:literal: $($name:literal),*;)*) => { static OWN: &[(&[u8], &[u8])] = &[$($(($name.as_bytes(), include_bytes!(concat!($dir, $name)))),*),*]; } }
 own! {
-    "include/": "AvailabilityInternalLegacy.h", "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h";
+    "include/": "AvailabilityInternalLegacy.h", "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h",
+        "windows/crtdefs.h", "windows/excpt.h", "windows/intrin.h", "windows/setjmp.h", "windows/vadefs.h", "windows/vcruntime.h", "windows/vcruntime_new_debug.h", "windows/vcruntime_startup.h", "windows/vcruntime_string.h";
     "../runtime/napi/": "js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h";
 }
 fn own_header(name: &[u8]) -> Option<&'static [u8]> {
@@ -105,6 +110,10 @@ impl Global {
     fn open_file(&mut self, path: &[u8]) -> Option<u32> {
         let contents = None;
         self.open_source(Source { path, contents })
+    }
+    fn is_same_file(&self, a: u32, b: u32) -> bool {
+        let [x, y] = [a, b].map(|it| &self.files[it as usize]);
+        a == b || (x.len == y.len && self.link.host.is_same_file(&x.path, &y.path))
     }
     /// A file that includes `.c` files is as large as they are, which is better known from the start.
     pub(crate) fn open_parts_of(&mut self, file: u32) {
@@ -962,6 +971,15 @@ impl Tu {
         })
     }
 
+    fn unquoted(&self, string: Tok) -> Vec<u8> {
+        let mut literal = self.spell(string).iter().skip_while(|&&c| c != b'"');
+        let mut text = Vec::new();
+        literal.next();
+        while let Some(&c) = literal.next().filter(|&&c| c != b'"') {
+            text.extend(if c == b'\\' { literal.next() } else { Some(&c) });
+        }
+        text
+    }
     fn pragma_operator(&mut self) -> Res {
         let operand = if self.eat_lparen() {
             self.next_x()?
@@ -971,16 +989,11 @@ impl Tu {
         if operand.k() != STR || self.raw_x()?.k() != RP {
             return self.err_at(At::Macro, "_Pragma takes a string in parentheses");
         }
-        let mut literal = self.spell(operand).iter().skip_while(|&&c| c != b'"');
-        let mut text = Vec::new();
-        literal.next();
-        while let Some(&c) = literal.next().filter(|&&c| c != b'"') {
-            text.extend(if c == b'\\' { literal.next() } else { Some(&c) });
-        }
+        let text = self.unquoted(operand);
         let macros = (self.macros.n(), self.pushed.len(), self.mac_limit);
         let at = self.g.text.add(&[&text]);
         let saved = std::mem::replace(&mut self.p, at as usize);
-        let result = self.pragma();
+        let result = self.pragma(false);
         self.p = saved;
         result?;
         if macros != (self.macros.n(), self.pushed.len(), self.mac_limit) {
@@ -1007,7 +1020,8 @@ impl Tu {
     // ---- files
     fn find_include(&mut self, name: &[u8], quoted: bool, next: bool) -> Option<(u32, i32)> {
         let g = &mut self.g;
-        if name.starts_with(b"/") {
+        if name.starts_with(b"/") || (cfg!(windows) && matches!(name, [b'\\', ..] | [_, b':', ..]))
+        {
             return g.open_file(name).map(|f| (f, -1));
         }
         let mut path = Vec::with_capacity(128);
@@ -1143,7 +1157,11 @@ impl Tu {
             }
         }
         let [from, to] = self.once_hidden;
-        if self.once.slice(0, from).contains(&f) || self.once.slice(to, self.once.n()).contains(&f)
+        let once = [self.once.slice(0, from), self.once.slice(to, self.once.n())];
+        if once
+            .into_iter()
+            .flatten()
+            .any(|&it| self.g.is_same_file(it, f))
         {
             return Ok(());
         }
@@ -1231,7 +1249,7 @@ impl Tu {
                 let text = &self.g.text[self.p..skip_directive(&self.g.text, self.p, &mut false)];
                 return self.err_at(At::Text, &format!("#error {}", lossy(text.trim_ascii())));
             }
-            D_PRAGMA => self.pragma()?,
+            D_PRAGMA => self.pragma(true)?,
             D_LINE => {
                 self.in_directive = true;
                 let number = self.next_x()?;
@@ -1323,6 +1341,36 @@ impl Tu {
             }
         }
     }
+    fn number_defined_as(&mut self, id: u32) -> Option<Tok> {
+        let m = self.macros[self.mac_of(self.idents[id].mac)];
+        if m.kind != M_OBJ {
+            return None;
+        }
+        let here = std::mem::replace(&mut self.p, m.src as usize);
+        let value = self.lex_d();
+        self.p = here;
+        (value.k() == NUM).then_some(value)
+    }
+    fn strings_of_pragma(&mut self, is_directive: bool) -> Res<Vec<u8>> {
+        let mut text = Vec::new();
+        self.in_directive = is_directive;
+        loop {
+            let t = if is_directive {
+                self.next_x()?
+            } else {
+                self.lex_d()
+            };
+            if t.k() != STR {
+                break;
+            }
+            text.extend(self.unquoted(t));
+        }
+        if is_directive {
+            self.drop_ctxs();
+            self.in_directive = false;
+        }
+        Ok(text)
+    }
     fn macro_name(&mut self) -> Res<Tok> {
         let t = self.lex_d();
         if t.k() != IDENT {
@@ -1330,7 +1378,7 @@ impl Tu {
         }
         Ok(t)
     }
-    fn pragma(&mut self) -> Res {
+    fn pragma(&mut self, is_directive: bool) -> Res {
         let t = self.lex_d();
         if t.k() == IDENT {
             match self.idents[t.v()].special {
@@ -1363,6 +1411,11 @@ impl Tu {
                                 return self.err_at(At::Text, "alignment is not a power of two");
                             }
                             set = true;
+                        } else if t.k() == IDENT
+                            && let Some(value) = self.number_defined_as(t.v())
+                        {
+                            t = value;
+                            continue;
                         } else if t.k() == IDENT && self.idents[t.v()].special == S_PUSH {
                             self.packs.push(self.pack);
                             set = false;
@@ -1378,6 +1431,25 @@ impl Tu {
                     }
                     if set {
                         self.pack = n;
+                    }
+                }
+                S_COMMENT => {
+                    let [_, kind, _] = [(); 3].map(|()| self.lex_d());
+                    if kind.k() == IDENT && self.name(kind.v()) == b"lib" {
+                        let name = self.strings_of_pragma(is_directive)?;
+                        let dir = self.g.files[self.file as usize].dir();
+                        self.g.link.link_with(name, dir);
+                    }
+                }
+                S_DATA_SEG | S_CONST_SEG => {
+                    self.section = Section::Other;
+                    loop {
+                        let t = self.lex_d();
+                        match t.k() {
+                            STR => break self.section = Section::named(&self.unquoted(t)),
+                            RP | EOL => break,
+                            _ => {}
+                        }
                     }
                 }
                 _ => {}
@@ -1586,7 +1658,14 @@ impl Tu {
         loop {
             match s[p] {
                 b'u' | b'U' => fl |= 1,
-                b'l' | b'L' => fl |= 2,
+                b'l' | b'L' => fl |= 2 | (fl & 2) << 3,
+                b'i' | b'I' if self.g.options.target.follows_microsoft() => {
+                    return match chunk(s, p + 1) {
+                        [b'6', b'4'] => (v, fl | 18),
+                        [b'3', b'2'] | [b'1', b'6'] | [b'8', _] => (v, fl),
+                        _ => (0, 8),
+                    };
+                }
                 b'.' | b'e' | b'E' | b'p' | b'P' => return (0, 8),
                 c if is_id(c) => return (0, 8),
                 _ => return (v, fl),

@@ -1,5 +1,6 @@
 //! What compiled code calls.
-use crate::{cpu, threads};
+use crate::thread_local::thread_local;
+use crate::{cpu, os};
 use core::ffi::{CStr, c_void};
 
 fn join(lo: u64, hi: u64) -> u128 {
@@ -75,38 +76,11 @@ unsafe extern "C" fn long_double_to_int128(out: *mut u128, a: u64, b: u64) {
     unsafe { out.write_unaligned(result) };
 }
 
-/// glibc has these in libc_nonshared.a, where dlsym() does not look: the first three always, the others before 2.33.
-#[cfg(target_os = "linux")]
-fn linked_statically(name: &[u8]) -> *const () {
-    macro_rules! find { ($($f:ident),*) => {{
-        unsafe extern "C" { $(fn $f();)* }
-        $(if name == stringify!($f).as_bytes() { return $f as *const (); })*
-    }} }
-    find!(
-        atexit,
-        at_quick_exit,
-        pthread_atfork,
-        stat,
-        fstat,
-        lstat,
-        fstatat,
-        mknod
-    );
-    #[cfg(target_env = "gnu")]
-    find!(stat64, fstat64, lstat64, fstatat64);
-    core::ptr::null()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn linked_statically(_: &[u8]) -> *const () {
-    core::ptr::null()
-}
-
 pub(crate) type Lookup<'a> = &'a dyn Fn(&CStr) -> *const c_void;
 
 pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
     let own = match name {
-        b"__bun_cc_thread_local" => threads::thread_local as *const (),
+        b"__bun_cc_thread_local" => thread_local as *const (),
         b"__bun_cc_setjmp" => cpu::builtin_setjmp as *const (),
         b"__bun_cc_longjmp" => cpu::builtin_longjmp as *const (),
         b"__bun_cc_divide128" => divide128 as *const (),
@@ -115,8 +89,10 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         b"__bun_cc_int128_to_float" => int128_to_float as *const (),
         b"__bun_cc_double_to_int128" => double_to_int128 as *const (),
         b"__bun_cc_long_double_to_int128" => long_double_to_int128 as *const (),
-        [b'_', b'_', ..] => cpu::helper(name),
-        _ => threads::replacement_of(symbol, name),
+        _ => match cpu::helper(name) {
+            own if own.is_null() => os::replacement_of(symbol, name),
+            own => own,
+        },
     };
     if !own.is_null() {
         return own as u64;
@@ -136,7 +112,7 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         &large
     };
     match CStr::from_bytes_with_nul(terminated).map_or(0, |name| symbol(name) as u64) {
-        0 => linked_statically(name) as u64,
+        0 => os::linked_statically(symbol, name) as u64,
         address => address,
     }
 }

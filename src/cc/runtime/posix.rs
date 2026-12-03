@@ -1,5 +1,7 @@
+pub(crate) use crate::pthreads::{copies, keep_copies, replacement_of};
+use crate::support::Lookup;
 use bun_cc::{BYTES_OF_PROGRAM, EXECUTABLE};
-use core::ffi::c_int;
+use core::ffi::{c_int, c_void};
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering::Release};
 #[cfg(not(target_os = "macos"))]
@@ -35,10 +37,6 @@ impl Region {
         })
     }
 
-    pub(crate) fn new(len: usize) -> Option<Region> {
-        Region::map(len, READ_WRITE, 0)
-    }
-
     /// Each part gets its protection once, for Apple's processors allow no change to that of code.
     fn for_program(protection_of_code: c_int) -> Option<Region> {
         let region = Region::map(BYTES_OF_PROGRAM, libc::PROT_NONE, MAY_HOLD_CODE)?;
@@ -62,10 +60,6 @@ impl Region {
         Region::for_program(READ_WRITE | if WRITES_BY_THREAD { libc::PROT_EXEC } else { 0 })
     }
 
-    pub(crate) fn as_ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
     fn part(&self, at: usize, len: usize) -> *mut u8 {
         assert!(at <= self.len && len <= self.len - at);
         self.ptr.wrapping_add(at)
@@ -84,10 +78,6 @@ impl Region {
                 .all(|part| self.protect(part, libc::PROT_READ | libc::PROT_EXEC))
     }
 
-    pub(crate) fn forbid_access(&self, part: Range<usize>) -> bool {
-        self.protect(part, libc::PROT_NONE)
-    }
-
     /// One call in place of a page fault for each page. Kernels before 5.14 refuse, and then the pages come by fault.
     #[cfg(target_os = "linux")]
     fn populate(&self, at: usize, len: usize) {
@@ -97,6 +87,34 @@ impl Region {
         // SAFETY: the range lies in this region, and its contents stay.
         unsafe { libc::madvise(self.part(start, len).cast(), len, libc::MADV_POPULATE_WRITE) };
     }
+}
+
+pub(crate) struct Stack(Region);
+
+impl Stack {
+    pub(crate) fn new(len: usize) -> Option<Stack> {
+        const LARGEST_SIZE_OF_PAGES: usize = 64 << 10;
+        let region = Region::map(len, READ_WRITE, 0)?;
+        region
+            .protect(0..LARGEST_SIZE_OF_PAGES, libc::PROT_NONE)
+            .then_some(Stack(region))
+    }
+
+    pub(crate) fn bottom(&self) -> *mut u8 {
+        self.0.ptr
+    }
+
+    /// # Safety
+    /// As for a call of `f`.
+    pub(crate) unsafe fn call(&mut self, f: unsafe extern "C" fn(*mut c_void), arg: *mut c_void) {
+        // SAFETY: nothing else uses this stack.
+        unsafe { crate::cpu::call_on_stack(f, arg, self.0.part(self.0.len, 0)) };
+    }
+}
+
+pub(crate) fn at_fork(before: extern "C" fn(), parent: extern "C" fn(), child: extern "C" fn()) {
+    // SAFETY: functions without parameters.
+    unsafe { libc::pthread_atfork(Some(before), Some(parent), Some(child)) };
 }
 
 /// A thread can either write code or run it.
@@ -113,6 +131,10 @@ pub(crate) fn let_this_thread_write_code(_writes: bool) {
 impl bun_cc::Memory for Region {
     fn base(&self) -> u64 {
         self.ptr as u64
+    }
+
+    fn provide(&mut self, _: Range<u32>) -> bool {
+        true
     }
 
     fn read(&self, at: u32, into: &mut [u8]) {
@@ -137,6 +159,10 @@ impl bun_cc::Memory for Region {
             let_this_thread_write_code(false);
             crate::cpu::make_visible_as_code(to, bytes.len());
         }
+    }
+
+    fn add_functions(&mut self, _: &[u32]) -> bool {
+        false
     }
 
     fn store(&mut self, at: u32, word: u64) {
@@ -236,4 +262,31 @@ impl Drop for Undisturbed {
             *errno_location() = self.errno;
         }
     }
+}
+
+/// glibc has these in libc_nonshared.a, where dlsym() does not look: the first three always, the others before 2.33.
+#[cfg(target_os = "linux")]
+pub(crate) fn linked_statically(_: Lookup<'_>, name: &[u8]) -> *const () {
+    macro_rules! find { ($($f:ident),*) => {{
+        unsafe extern "C" { $(fn $f();)* }
+        $(if name == stringify!($f).as_bytes() { return $f as *const (); })*
+    }} }
+    find!(
+        atexit,
+        at_quick_exit,
+        pthread_atfork,
+        stat,
+        fstat,
+        lstat,
+        fstatat,
+        mknod
+    );
+    #[cfg(target_env = "gnu")]
+    find!(stat64, fstat64, lstat64, fstatat64);
+    core::ptr::null()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn linked_statically(_: Lookup<'_>, _: &[u8]) -> *const () {
+    core::ptr::null()
 }

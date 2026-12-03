@@ -58,11 +58,37 @@ impl Node {
 #[repr(C)]
 pub struct Stmt {
     pub(crate) op: u8,
-    pub(crate) x: u8, // branch: 1 likely taken, 2 unlikely; label: 1 heads a loop
+    pub(crate) x: u8, // branch: 1 likely taken, 2 unlikely; label: 1 heads a loop, 2 stays, or as below
     pub(crate) pad: u16,
     pub(crate) a: u32,
     pub(crate) b: u32,
     pub(crate) c: u32,
+}
+/// Of a label. What follows is called like a function, and uses the frame of the one in which it lies. In `extra` at `c`: a `Handler`.
+pub(crate) const BEGINS_HANDLER: u8 = 3;
+/// Of a label. No call returns to it.
+pub(crate) const BOUNDS_TRY: u8 = 4;
+/// Of `FRAMEADDR`: what identifies the frame to Windows.
+pub(crate) const ESTABLISHER_FRAME: u8 = 1;
+/// Of `FRAMEADDR`: what Windows tells a handler.
+pub(crate) const FRAME_FOR_HANDLER: u8 = 2;
+/// Of a return. In `b`: the variable that has the stack pointer.
+pub(crate) const ENDS_HANDLER: u8 = 1;
+/// The filter of `__except`, or the block of `__finally`.
+pub(crate) struct Handler {
+    pub(crate) argument: u32,
+    pub(crate) stack_pointer: u32,
+    /// The labels around what is guarded, unless nothing is, and that of the block of `__except`.
+    pub(crate) labels: [u32; 3],
+}
+impl Handler {
+    pub(crate) fn at(extra: &UVec<u32>, at: u32) -> Handler {
+        Handler {
+            argument: extra[at],
+            stack_pointer: extra[at + 1],
+            labels: [extra[at + 2], extra[at + 3], extra[at + 4]],
+        }
+    }
 }
 pub(crate) const V_ADDR: u8 = 1;
 pub(crate) const V_FIXED: u8 = 2;
@@ -135,6 +161,8 @@ pub(crate) const FN_INLINED: u32 = 128;
 pub(crate) const FN_NO_TIER: u32 = 256;
 pub(crate) const FN_VLA: u32 = 512;
 pub(crate) const FN_TOO_DEEP: u32 = 1024; // for the stack of what walks its trees
+pub(crate) const FN_TRY: u32 = 2048; // a handler may run in the middle of any statement
+pub(crate) const FN_ENTRY_POINT: u32 = 4096;
 
 #[derive(Copy, Clone, Default)]
 #[repr(C)]

@@ -65,36 +65,77 @@ pub(crate) struct Places {
     /// The most that anything on the stack asks for.
     pub(crate) align: u32,
     gprs: u32,
+    fprs: u32,
+    /// One if an argument takes up its position in both kinds of registers.
+    of_other_kind: u32,
     widest_in_fpr: u8,
+    pub(crate) floats: Floats,
     /// What lies on the stack takes no more than its size.
     packs: bool,
     convention: Convention,
 }
-const FPRS: u32 = 8;
+/// Where floating point numbers go.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Floats {
+    OwnRegisters,
+    LikeIntegers,
+    BothWays,
+}
+/// What a caller leaves free ahead of the arguments on the stack.
+pub(crate) const BYTES_OF_HOME_ON_WINDOWS: u32 = 32;
 
 impl Places {
     pub(crate) fn new(convention: Convention) -> Places {
+        let (gprs, fprs, stack) = match convention {
+            SystemV => (6, 8, 0),
+            WindowsX64 => (4, 4, BYTES_OF_HOME_ON_WINDOWS),
+            Aapcs | AppleArm64 | WindowsArm64 => (8, 8, 0),
+        };
         Places {
             gpr: 0,
             fpr: 0,
-            stack: 0,
+            stack,
             align: 0,
-            gprs: if convention == SystemV { 6 } else { 8 },
+            gprs,
+            fprs,
+            of_other_kind: (convention == WindowsX64) as u32,
+            floats: Floats::OwnRegisters,
             widest_in_fpr: if convention == SystemV { F64 } else { F80 },
             packs: convention == AppleArm64,
             convention,
         }
     }
     pub(crate) fn address_of_result(&mut self) -> u32 {
-        if self.convention != SystemV {
+        if !matches!(self.convention, SystemV | WindowsX64) {
             return A_GPR | 8;
         }
         self.scalar(I64)
     }
+    pub(crate) fn begin_call(&mut self, flags_of_function: u8) {
+        match self.convention {
+            WindowsArm64 if flags_of_function & TF_VARIADIC != 0 => {
+                self.floats = Floats::LikeIntegers
+            }
+            WindowsX64 if flags_of_function & TF_OLD != 0 => self.floats = Floats::BothWays,
+            _ => {}
+        }
+    }
+    /// On ARM64 Windows such a function puts the registers ahead of what is on the stack, and finds all of it there.
+    pub(crate) fn begin_variadic_function(&mut self) {
+        if self.convention == WindowsArm64 {
+            (self.gprs, self.fprs, self.floats) = (0, 0, Floats::LikeIntegers);
+        }
+    }
+    /// The register for integers at the position that comes next.
+    pub(crate) fn next_gpr(&self) -> Option<u32> {
+        (self.gpr < self.gprs).then_some(A_GPR | self.gpr)
+    }
     /// What follows stands for `...`.
     pub(crate) fn begin_unnamed(&mut self) {
         if self.convention == AppleArm64 {
-            (self.gpr, self.fpr, self.packs) = (self.gprs, FPRS, false);
+            (self.gpr, self.fpr, self.packs) = (self.gprs, self.fprs, false);
+        } else if self.convention == WindowsX64 {
+            self.floats = Floats::LikeIntegers;
         }
     }
     #[inline(always)]
@@ -102,10 +143,12 @@ impl Places {
         if mt <= I64 {
             if self.gpr < self.gprs {
                 self.gpr += 1;
+                self.fpr += self.of_other_kind;
                 return A_GPR | (self.gpr - 1);
             }
-        } else if mt <= self.widest_in_fpr && self.fpr < FPRS {
+        } else if mt <= self.widest_in_fpr && self.fpr < self.fprs {
             self.fpr += 1;
+            self.gpr += self.of_other_kind;
             return A_FPR | (self.fpr - 1);
         }
         let size = MT_SIZE[mt as usize].max(if self.packs { 1 } else { 8 }) as u32;
@@ -212,7 +255,14 @@ impl Tu {
         if t.abi != 0 {
             return t.abi & !ABI_KNOWN;
         }
-        let abi = if self.convention != SystemV {
+        let abi = if self.convention == WindowsX64 {
+            let members = self.members.slice(t.first, t.first + t.n);
+            let is_flexible = members.last().is_some_and(|m| self.t(m.ty).size < 0);
+            match t.size {
+                1 | 2 | 4 | 8 if !is_flexible => CL_INT,
+                _ => ABI_MEM,
+            }
+        } else if self.convention != SystemV {
             match self.floats_in(ty, &mut Steps::new()) {
                 Some((mt, count @ 1..)) => ABI_FLOATS | (mt - F32) << 2 | (count as u8 - 1),
                 _ if t.size == 0 || self.is_empty(ty, &mut Steps::new()) => CL_NONE,
@@ -231,6 +281,13 @@ impl Tu {
         };
         self.tm(ty).abi = abi | ABI_KNOWN;
         abi
+    }
+    /// On x64 Windows an __int128 comes back in one vector register, which is left to the code generators.
+    pub(crate) fn classify_result(&mut self, ty: Ty) -> u8 {
+        if self.convention == WindowsX64 && self.is_wide(ty) {
+            return CL_INT | CL_INT << 2;
+        }
+        self.classify(ty)
     }
     /// On the stack. An aggregate has been classified.
     fn alignment_of_argument(&self, ty: Ty) -> u32 {
@@ -251,8 +308,21 @@ impl Tu {
         };
         counts.clamp(8, most)
     }
+    /// Where floating point numbers go like integers.
+    fn classify_by_size(&mut self, ty: Ty) -> u8 {
+        match (self.classify(ty), self.t(ty).size) {
+            (CL_NONE, _) => CL_NONE,
+            (ABI_MEM, _) | (_, 17..) => ABI_MEM,
+            (_, 9..) => CL_INT | CL_INT << 2,
+            _ => CL_INT,
+        }
+    }
     pub(crate) fn pass(&mut self, p: &mut Places, ty: Ty) -> Passed {
-        let (abi, t) = (self.classify(ty), self.t(ty));
+        let abi = match p.floats {
+            Floats::LikeIntegers => self.classify_by_size(ty),
+            _ => self.classify(ty),
+        };
+        let t = self.t(ty);
         if abi == CL_NONE {
             return Passed::NotAtAll;
         }
@@ -262,16 +332,22 @@ impl Tu {
         let (mut size, mut align) = (align_up(t.size as u64, 8), self.alignment_of_argument(ty));
         let gprs = parts(abi).filter(|part| part.1 == I64).count() as u32;
         let fprs = parts(abi).count() as u32 - gprs;
-        if p.convention == Aapcs && gprs != 0 && align == 16 {
+        if p.convention == WindowsArm64 && p.floats == Floats::LikeIntegers {
+            // It may begin in the last register and end on the stack.
+            if p.gpr < p.gprs {
+                return Passed::InRegisters(abi);
+            }
+            align = 8;
+        } else if matches!(p.convention, Aapcs | WindowsArm64) && gprs != 0 && align == 16 {
             p.gpr += p.gpr & 1;
         }
-        if abi < ABI_MEM && p.gpr + gprs <= p.gprs && p.fpr + fprs <= FPRS {
+        if abi < ABI_MEM && p.gpr + gprs <= p.gprs && p.fpr + fprs <= p.fprs {
             return Passed::InRegisters(abi);
         }
         if p.convention != SystemV && gprs != 0 {
             p.gpr = p.gprs;
         } else if p.convention != SystemV {
-            p.fpr = FPRS;
+            p.fpr = p.fprs;
         }
         if p.packs && fprs != 0 {
             (size, align) = (t.size as u64, t.size as u32 / fprs);
@@ -281,7 +357,7 @@ impl Tu {
 
     /// Of `va_list`.
     pub(crate) fn type_of_unnamed_arguments(&mut self) -> Ty {
-        if self.convention == AppleArm64 {
+        if !matches!(self.convention, SystemV | Aapcs) {
             return self.ptr_to(T_CHAR);
         }
         let size = if self.convention == Aapcs { 32 } else { 24 };
@@ -299,7 +375,7 @@ impl Tu {
         match self.convention {
             SystemV => 6 * 8 + 8 * 16,
             Aapcs => 8 * 8 + 8 * 16,
-            AppleArm64 => 0,
+            AppleArm64 | WindowsX64 | WindowsArm64 => 0,
         }
     }
     pub(crate) fn va_start(&mut self, ap: u32) {
@@ -320,7 +396,8 @@ impl Tu {
                 (I32, 24, self.iconst(I32, (gprs - 8) * 8)),
                 (I32, 28, self.iconst(I32, (fprs - 8) * 16)),
             ],
-            AppleArm64 => &[(I64, 0, self.add_off(frame, stack))],
+            WindowsX64 if gprs < 4 => &[(I64, 0, self.add_off(frame, 16 + gprs * 8))],
+            AppleArm64 | WindowsX64 | WindowsArm64 => &[(I64, 0, self.add_off(frame, stack))],
         };
         for &(mt, off, v) in fields {
             let a = self.add_off(ap, off);
@@ -423,6 +500,7 @@ impl Tu {
         self.require_object_type(ty)?;
         let t = *self.t(ty);
         let abi = match (t.mt, self.convention) {
+            (AGG, WindowsArm64) => self.classify_by_size(ty),
             (AGG, _) => self.classify(ty),
             (..=I64, _) => CL_INT,
             (F80, SystemV) => ABI_MEM,
@@ -445,10 +523,13 @@ impl Tu {
                 ..memx(nothing, ty)
             });
         }
-        let align = self.alignment_of_argument(ty) as i64;
+        let align = match self.convention {
+            WindowsX64 | WindowsArm64 => 8,
+            _ => self.alignment_of_argument(ty) as i64,
+        };
         let at = self.temp(I64);
         let end = self.label();
-        if abi < ABI_MEM && self.convention != AppleArm64 {
+        if abi < ABI_MEM && matches!(self.convention, SystemV | Aapcs) {
             let other = self.label();
             if self.convention == SystemV {
                 self.va_arg_from_registers_of_system_v(ap, abi, at, other);

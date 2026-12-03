@@ -1,6 +1,5 @@
 /* Each function is called once, and is optimized while its loop runs. */
 #include "repeat.h"
-#include <alloca.h>
 #include <stdarg.h>
 #define TURNS 300000
 

@@ -8,7 +8,7 @@ use crate::util::*;
 use crate::*;
 use core::num::NonZeroU16;
 
-pub(crate) const ATTR0: u8 = 40;
+pub(crate) const ATTR0: u8 = 50;
 macro_rules! attrs { ($($($n:ident)? $s:literal),* $(,)?) => {
     $($(const $n: u8 = ATTR0 + crate::util::index_of(ATTRIBUTES, $s) as u8 / 2;)?)*
     pub(crate) const ATTRIBUTES: &[&str] = &[$($s, concat!("__", $s, "__")),*];
@@ -18,7 +18,12 @@ attrs! {
     AT_CONSTRUCTOR "constructor", AT_DESTRUCTOR "destructor", AT_CLEANUP "cleanup", AT_MODE "mode", AT_VECTOR_SIZE "vector_size", AT_TRANSPARENT "transparent_union",
     AT_TWICE "returns_twice", AT_GNU_INLINE "gnu_inline", "unused", AT_USED "used", "fallthrough", "format", "cold", "hot",
     "may_alias", "visibility", "deprecated", "pure", "nonnull", "warn_unused_result", AT_SSO "scalar_storage_order",
+    AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_NAKED "naked", AT_PTR32 "ptr32", AT_ALLOCATE "allocate", AT_SECTION "section",
 }
+const _: () = assert!(
+    crate::pp::SPECIALS.len() < ATTR0 as usize
+        && ATTR0 as usize + ATTRIBUTES.len() / 2 <= crate::builtin::LIBC0 as usize
+);
 pub(crate) const A_PACKED: u32 = 1;
 pub(crate) const A_NORETURN: u32 = 2;
 pub(crate) const A_ALWAYS_INLINE: u32 = 4;
@@ -33,6 +38,11 @@ pub(crate) const A_INLINE: u32 = 1024;
 pub(crate) const A_THREAD: u32 = 2048;
 pub(crate) const A_AUTOTYPE: u32 = 4096;
 pub(crate) const A_USED: u32 = 8192;
+/// Ahead of the definition of a struct it is meant for the struct.
+const A_DECLSPEC_ALIGN: u32 = 1 << 14;
+const A_WITHOUT_TAG: u32 = 1 << 15;
+const A_PTR32: u32 = 1 << 16;
+pub(crate) const A_NAKED: u32 = 1 << 17;
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct Attr {
@@ -41,8 +51,48 @@ pub(crate) struct Attr {
     pub(crate) alias: u32,
     pub(crate) cleanup: u32,
     pub(crate) asm_name: u32,
+    pub(crate) section: Option<Section>,
     pub(crate) mode: u8,
     pub(crate) priority: Option<NonZeroU16>,
+}
+/// Only those make a difference in which the system finds functions to call.
+#[derive(Copy, Clone)]
+pub(crate) enum Section {
+    Other,
+    OfConstructors(u16),
+    OfDestructors(u16),
+    OfCallbacksForThreads(u16),
+}
+impl Section {
+    pub(crate) fn named(name: &[u8]) -> Section {
+        use Section::*;
+        let number = |digits: &[u8]| core::str::from_utf8(digits).ok()?.parse::<u16>().ok();
+        let priority =
+            |array: &[u8], older: &[u8]| match (name.strip_prefix(array), name.strip_prefix(older))
+            {
+                (Some([]), _) | (_, Some([])) => Some(u16::MAX),
+                (Some([b'.', digits @ ..]), _) => number(digits),
+                (_, Some([b'.', digits @ ..])) => number(digits).map(|it| !it),
+                _ => None,
+            };
+        match *name {
+            [b'.', b'C', b'R', b'T', b'$', b'X', kind, order, ..] => match (kind, order) {
+                (b'I', _) => OfConstructors(0),
+                (b'C', ..b'U') => OfConstructors(1),
+                (b'C', _) => OfConstructors(u16::MAX),
+                (b'P', _) => OfDestructors(1),
+                (b'T', _) => OfDestructors(0),
+                (b'L', _) => OfCallbacksForThreads(order as u16),
+                _ => Other,
+            },
+            _ if name == b".preinit_array" => OfConstructors(0),
+            _ if name.starts_with(b"__DATA,__mod_init_func") => OfConstructors(u16::MAX),
+            _ if name.starts_with(b"__DATA,__mod_term_func") => OfDestructors(u16::MAX),
+            _ => (priority(b".init_array", b".ctors").map(OfConstructors))
+                .or_else(|| priority(b".fini_array", b".dtors").map(OfDestructors))
+                .unwrap_or(Other),
+        }
+    }
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Spec {
@@ -50,11 +100,25 @@ pub(crate) struct Spec {
     pub(crate) storage: u8,
     pub(crate) at: Attr,
 }
+struct Layout {
+    size: u64,
+    align: u64,
+    align_of_members: u64,
+    insists_on: u64,
+}
 #[derive(Copy, Clone)]
 pub(crate) enum DeclOp {
-    Pointer { qualifiers: u32 },
-    Array { len: i64 },
-    VariableArray { len: u32 },
+    Pointer {
+        qualifiers: u32,
+    },
+    /// It has its place in structures, and is no more than a number.
+    PointerOf32Bits,
+    Array {
+        len: i64,
+    },
+    VariableArray {
+        len: u32,
+    },
     Function(Ty),
 }
 
@@ -94,9 +158,12 @@ impl Tu {
     #[inline(never)]
     pub(crate) fn attributes(&mut self, at: &mut Attr) -> Res {
         while self.tok.k() == K_ATTRIBUTE {
+            let is_declspec = self.name(self.tok.v()) == b"__declspec";
             self.next()?;
             self.expect(LP)?;
-            self.expect(LP)?;
+            if !is_declspec {
+                self.expect(LP)?;
+            }
             while self.tok.k() != RP {
                 if self.eat(lex::COMMA)? {
                     continue;
@@ -105,7 +172,8 @@ impl Tu {
                 let sp = self.idents[name].special;
                 self.next()?;
                 match sp {
-                    AT_ALIGNED => {
+                    AT_ALIGNED | AT_ALIGN => {
+                        at.fl |= if is_declspec { A_DECLSPEC_ALIGN } else { 0 };
                         let mut n = 16;
                         if self.eat(LP)? {
                             n = self.alignment()?;
@@ -117,7 +185,10 @@ impl Tu {
                     AT_NORETURN => at.fl |= A_NORETURN,
                     AT_ALWAYS_INLINE => at.fl |= A_ALWAYS_INLINE,
                     AT_NOINLINE => at.fl |= A_NOINLINE,
-                    AT_WEAK => at.fl |= A_WEAK,
+                    AT_WEAK | AT_SELECTANY => at.fl |= A_WEAK,
+                    AT_THREAD => at.fl |= A_THREAD,
+                    AT_PTR32 => at.fl |= A_PTR32,
+                    AT_NAKED => at.fl |= A_NAKED,
                     AT_CONSTRUCTOR | AT_DESTRUCTOR => {
                         at.fl |= if sp == AT_CONSTRUCTOR {
                             A_CONSTRUCTOR
@@ -136,6 +207,14 @@ impl Tu {
                     AT_ALIAS => {
                         self.expect(LP)?;
                         at.alias = self.string_ident()?;
+                        self.expect(RP)?;
+                    }
+                    AT_SECTION | AT_ALLOCATE => {
+                        self.expect(LP)?;
+                        let mut name = Vec::new();
+                        self.string_bytes(&mut name)?;
+                        name.pop();
+                        at.section = Some(Section::named(&name));
                         self.expect(RP)?;
                     }
                     AT_CLEANUP => {
@@ -168,7 +247,9 @@ impl Tu {
                 }
             }
             self.next()?;
-            self.expect(RP)?;
+            if !is_declspec {
+                self.expect(RP)?;
+            }
         }
         Ok(())
     }
@@ -178,7 +259,7 @@ impl Tu {
             1 => T_SCHAR,
             2 => T_SHORT,
             4 => T_INT,
-            8 => T_LONG,
+            8 => self.t_ptrdiff,
             _ => T_I128,
         } + u)
             | ty & 3
@@ -186,6 +267,7 @@ impl Tu {
     fn aligned_type(&mut self, ty: Ty, align: u32) -> Ty {
         let t = self.clone_type(ty);
         self.tm(t).align = align;
+        self.tm(t).insists_on = align.trailing_zeros() as u8;
         t
     }
 
@@ -217,7 +299,7 @@ impl Tu {
                 K_CONST => q |= Q_CONST,
                 K_TYPEDEF..=K_REGISTER => s.storage = k,
                 K_STRUCT | K_UNION => {
-                    s.ty = self.record(k)?;
+                    s.ty = self.record(k, &mut s.at)?;
                     continue;
                 }
                 K_ENUM => {
@@ -332,9 +414,12 @@ impl Tu {
         s
     }
     #[inline(never)]
-    fn record(&mut self, k: u8) -> Res<Ty> {
+    fn record(&mut self, k: u8, ahead: &mut Attr) -> Res<Ty> {
         self.next()?;
         let mut at = Attr::default();
+        if ahead.fl & A_DECLSPEC_ALIGN != 0 {
+            at.align = ahead.align;
+        }
         self.attributes(&mut at)?;
         let mut ty = 0;
         let kind = if k == K_STRUCT { KSTRUCT } else { KUNION };
@@ -356,6 +441,7 @@ impl Tu {
         }
         if ty == 0 {
             ty = self.new_type(kind, AGG, -1, 1, 0);
+            ahead.fl |= A_WITHOUT_TAG;
         }
         self.expect(LC)?;
         let base = self.member_stack.n();
@@ -391,7 +477,11 @@ impl Tu {
                 if self.kind(mty) == KVLA {
                     return self.err("unsupported: variable length member");
                 }
-                if name != 0 || is_bf || self.is_record(mty) {
+                let is_anonymous = |me: &Self| {
+                    s.at.fl & A_WITHOUT_TAG != 0
+                        || (me.g.options.target.follows_microsoft() && me.t(mty).size >= 0)
+                };
+                if name != 0 || is_bf || (self.is_record(mty) && is_anonymous(self)) {
                     self.member_stack.push(Member {
                         name,
                         ty: mty,
@@ -413,8 +503,51 @@ impl Tu {
         let pack = self.pack as u64;
         self.next()?;
         self.attributes(&mut at)?;
-        let (mut bit, mut size, mut align) = (0u64, 0u64, 1u64);
         let first = self.members.n();
+        let layout = if self.g.options.target.follows_microsoft() {
+            self.lay_out_as_microsoft(base, kind == KUNION, pack, &at)?
+        } else {
+            self.lay_out(base, kind == KUNION, pack, &at)?
+        };
+        self.member_stack.truncate(base);
+        let size = layout.size;
+        let n = self.members.n() - first;
+        for i in first..first + n {
+            let m = self.members[i];
+            if m.is_bf && m.bfw != 0 {
+                self.place_bits(i, size)?;
+            } else if m.name == 0 && !m.is_bf {
+                let t = *self.t(m.ty);
+                for j in t.first..t.first + t.nall {
+                    let inner = self.members[j];
+                    if inner.name != 0 {
+                        self.members.push(Member {
+                            off: inner.off + m.off,
+                            ty: inner.ty | m.ty & 3,
+                            ..inner
+                        });
+                        self.member_names.push(inner.name);
+                    }
+                }
+            }
+        }
+        let nall = self.members.n() - first;
+        let t = self.tm(ty);
+        t.size = size as i64;
+        t.align = layout.align as u32;
+        t.align_of_members = layout.align_of_members.min(16) as u8;
+        t.insists_on = layout.insists_on.trailing_zeros() as u8;
+        t.first = first;
+        t.n = n;
+        t.nall = nall;
+        if at.fl & A_TRANSPARENT != 0 {
+            t.fl |= TF_TRANSPARENT;
+        }
+        Ok(ty)
+    }
+    /// Places the members that lie on the stack from `base` on.
+    fn lay_out(&mut self, base: u32, is_union: bool, pack: u64, at: &Attr) -> Res<Layout> {
+        let (mut bit, mut size, mut align) = (0u64, 0u64, 1u64);
         for i in base..self.member_stack.n() {
             let mut m = self.member_stack[i];
             let t = *self.t(m.ty);
@@ -425,7 +558,7 @@ impl Tu {
                 a = a.min(pack);
             }
             let bytes = t.size.max(0) as u64;
-            if kind == KUNION {
+            if is_union {
                 bit = 0;
             }
             if !m.is_bf {
@@ -466,42 +599,90 @@ impl Tu {
             self.members.push(m);
             self.member_names.push(m.name);
         }
-        self.member_stack.truncate(base);
-        let align_of_members = align.min(16) as u8;
+        let align_of_members = align;
         align = align.max(at.align as u64);
-        let size = align_up(size, align);
-        let n = self.members.n() - first;
-        for i in first..first + n {
-            let m = self.members[i];
-            if m.is_bf && m.bfw != 0 {
-                self.place_bits(i, size)?;
-            } else if m.name == 0 && !m.is_bf {
-                let t = *self.t(m.ty);
-                for j in t.first..t.first + t.nall {
-                    let inner = self.members[j];
-                    if inner.name != 0 {
-                        self.members.push(Member {
-                            off: inner.off + m.off,
-                            ty: inner.ty | m.ty & 3,
-                            ..inner
-                        });
-                        self.member_names.push(inner.name);
-                    }
+        Ok(Layout {
+            size: align_up(size, align),
+            align,
+            align_of_members,
+            insists_on: 1,
+        })
+    }
+    /// Whatever `typedef` has made of it.
+    fn natural_alignment(&self, mut ty: Ty) -> u64 {
+        while self.kind(ty) == KARRAY {
+            ty = self.t(ty).base;
+        }
+        let t = self.t(ty);
+        match t.kind {
+            KSTRUCT | KUNION => self.types[t.origin].align as u64,
+            _ => t.size.max(1) as u64,
+        }
+    }
+    fn lay_out_as_microsoft(
+        &mut self,
+        base: u32,
+        is_union: bool,
+        pack: u64,
+        at: &Attr,
+    ) -> Res<Layout> {
+        let most = match pack {
+            _ if at.fl & A_PACKED != 0 => 1,
+            1..=8 => pack,
+            _ => u64::MAX,
+        };
+        let (mut size, mut align, mut insists_on) = (0, 1, 1);
+        // Of the bit-field ahead, if there is one: its bytes, and the bits that it has left.
+        let (mut unit, mut left) = (0, 0);
+        for i in base..self.member_stack.n() {
+            let mut m = self.member_stack[i];
+            let t = *self.t(m.ty);
+            let (bytes, w) = (t.size.max(0) as u64, m.bfw as u64);
+            let asked = ((m.off >> 1) as u64).max(1 << t.insists_on);
+            let natural = match m.off & A_PACKED {
+                0 => self.natural_alignment(m.ty).min(most),
+                _ => 1,
+            };
+            let a = natural.max(asked);
+            let next = if is_union { 0 } else { align_up(size, a) };
+            let mut bit = next * 8;
+            if !m.is_bf {
+                self.require_initializable_type(m.ty)?;
+                (unit, size) = (0, size.max(next + bytes));
+                (align, insists_on) = (align.max(a), insists_on.max(asked));
+            } else if bytes > 8 {
+                return self.err("unsupported: wide bit-field");
+            } else if w != 0 && !is_union && unit == bytes && w <= left {
+                bit = size * 8 - left;
+                left -= w;
+            } else if w != 0 || unit != 0 {
+                unit = if w != 0 { bytes } else { 0 };
+                left = bytes * 8 - w;
+                if is_union {
+                    size = size.max(bytes);
+                } else {
+                    (size, align) = (next + unit, align.max(a));
                 }
             }
+            if size > u32::MAX as u64 {
+                return self.err("type is too large");
+            }
+            (m.off, m.bfo) = ((bit / 8) as u32, (bit % 8) as u8);
+            self.members.push(m);
+            self.member_names.push(m.name);
         }
-        let nall = self.members.n() - first;
-        let t = self.tm(ty);
-        t.size = size as i64;
-        t.align = align as u32;
-        t.align_of_members = align_of_members;
-        t.first = first;
-        t.n = n;
-        t.nall = nall;
-        if at.fl & A_TRANSPARENT != 0 {
-            t.fl |= TF_TRANSPARENT;
+        insists_on = insists_on.max(at.align as u64);
+        size = align_up(align_up(size, align), insists_on);
+        align = align.max(insists_on);
+        if size == 0 {
+            size = if insists_on >= 4 { align } else { 4 };
         }
-        Ok(ty)
+        Ok(Layout {
+            size,
+            align,
+            align_of_members: align,
+            insists_on,
+        })
     }
     /// A bit-field is read in the narrowest unit that holds it and lies within the struct.
     fn place_bits(&mut self, i: u32, size: u64) -> Res {
@@ -534,10 +715,11 @@ impl Tu {
         self.next()?;
         let mut at = Attr::default();
         self.attributes(&mut at)?;
+        let are_int = self.g.options.target.follows_microsoft();
         let ty;
         let fresh = |s: &mut Self| {
             let t = s.new_type(KUINT, I32, 4, 4, 0);
-            s.tm(t).fl = TF_UNSIGNED | TF_ENUM;
+            s.make_enumeration_like(t, if are_int { T_INT } else { T_UINT });
             t
         };
         let tag = self.tok;
@@ -574,6 +756,9 @@ impl Tu {
             self.attributes(&mut Attr::default())?;
             if self.eat(ASSIGN)? {
                 v = self.const_with_sign()?;
+            }
+            if are_int && fixed.is_none() {
+                v = v as i32 as i128;
             }
             if fixed.is_some_and(|it| !self.holds(it, v)) {
                 return self.err("the value does not fit the type of the enumeration");
@@ -620,6 +805,7 @@ impl Tu {
         } else {
             T_LONG
         } + (lo >= 0) as u32 * 4;
+        let like = if are_int { T_INT } else { like };
         self.make_enumeration_like(ty, fixed.unwrap_or(like));
         if !self.holds(T_INT, lo) || !self.holds(T_INT, hi) {
             let all = self.syms.slice_mut(first, self.syms.n()).iter_mut();
@@ -628,7 +814,7 @@ impl Tu {
         }
         Ok(ty)
     }
-    fn holds(&self, ty: Ty, v: i128) -> bool {
+    pub(crate) fn holds(&self, ty: Ty, v: i128) -> bool {
         let (t, is_signed) = (self.t(ty), !self.is_unsigned(ty));
         let bits = if t.kind == KBOOL { 1 } else { t.size * 8 } - is_signed as i64;
         v >> bits == 0 || (is_signed && v >> bits == -1)
@@ -699,6 +885,7 @@ impl Tu {
         self.declarator_ops(name, at)?;
         while self.ops.n() > mark {
             ty = match self.ops.pop() {
+                DeclOp::PointerOf32Bits => T_INT,
                 DeclOp::Pointer { qualifiers } => self.ptr_to(ty) | qualifiers,
                 DeclOp::Array { len } => self.array_of(ty, len)?,
                 DeclOp::VariableArray { len } => {
@@ -717,11 +904,13 @@ impl Tu {
     /// Pushes the derivations so that the last one applies first.
     fn declarator_ops(&mut self, name: &mut u32, at: &mut Attr) -> Res {
         self.check_depth()?;
-        let (mut stars, mut quals) = (0, 0u64);
+        let (mut stars, mut quals, mut are_narrow) = (0, 0u64, 0u32);
         self.attributes(at)?;
         while self.tok.k() == STAR {
             self.next()?;
             quals = quals << 2 | self.pointer_qualifiers(at)? as u64;
+            are_narrow = are_narrow << 1 | (at.fl & A_PTR32 != 0) as u32;
+            at.fl &= !A_PTR32;
             stars += 1;
         }
         let mut open = false;
@@ -762,7 +951,7 @@ impl Tu {
                     }
                     let folds = self.f.folds;
                     let e = self.assignment()?;
-                    let n = self.conv(e, T_LONG)?;
+                    let n = self.conv(e, T_LLONG)?;
                     if self.is_const(n) && (folds == self.f.folds || self.depth == 0) {
                         let len = self.nd(n).imm();
                         if len < 0 {
@@ -785,10 +974,13 @@ impl Tu {
             return self.err("too many levels of pointers in one declarator");
         }
         for _ in 0..stars {
-            self.ops.push(DeclOp::Pointer {
-                qualifiers: (quals & 3) as u32,
+            self.ops.push(match are_narrow & 1 {
+                0 => DeclOp::Pointer {
+                    qualifiers: (quals & 3) as u32,
+                },
+                _ => DeclOp::PointerOf32Bits,
             });
-            quals >>= 2;
+            (quals, are_narrow) = (quals >> 2, are_narrow >> 1);
         }
         Ok(())
     }
@@ -1022,8 +1214,17 @@ impl Tu {
         }
         self.declare(name, SY_TYPEDEF, ty, 0);
     }
+    fn qualifiers_of_elements(&self, mut ty: Ty) -> u32 {
+        let mut qualifiers = ty & 3;
+        while self.kind(ty) == KARRAY {
+            ty = self.t(ty).base;
+            qualifiers |= ty & 3;
+        }
+        qualifiers
+    }
     /// Storage for an object that lives as long as the program.
     fn define_object(&mut self, s: u32, at: &Attr) -> Res {
+        let first_unused = self.g.link.syms.n();
         let g = self.gsym_of(s);
         let ty = self.syms[s].ty;
         let t = *self.t(ty);
@@ -1036,13 +1237,26 @@ impl Tu {
                     1
                 });
         if self.tok.k() == ASSIGN {
+            let l = &mut self.g.link;
+            match at.section.unwrap_or(self.section) {
+                Section::Other => {}
+                Section::OfConstructors(priority) => l.ctors.push((priority, g)),
+                Section::OfDestructors(priority) => l.dtors.push((priority, g)),
+                Section::OfCallbacksForThreads(order) => l.callbacks_for_threads.push((order, g)),
+            }
             self.next()?;
             if self.g.link.syms[g].fl & (G_INIT | G_WEAK) == G_INIT {
                 return self.err("redefinition");
             }
+            let noted = self.g.link.noted();
             let ty = self.static_init(g, ty, align)?;
             self.syms[s].ty = ty;
-            self.g.link.syms[g].fl |= G_INIT;
+            // A function that has been read without the value has to look the same when it is read again.
+            let is_constant = g == first_unused
+                && self.qualifiers_of_elements(ty) == Q_CONST
+                && self.syms[s].fl & SF_WEAK == 0
+                && noted == self.g.link.noted();
+            self.g.link.syms[g].fl |= G_INIT | if is_constant { G_CONSTANT } else { 0 };
         } else if t.size < 0 {
             if self.depth != 0 {
                 return self.err("variable has incomplete type");

@@ -45,6 +45,13 @@ const L_FABS: u8 = 105;
 const L_SQRT: u8 = 106;
 const L_ALLOCA: u8 = 107;
 pub(crate) const L_SETJMP: u8 = 108;
+// Microsoft's, which no library has.
+const L_RETURN_ADDRESS: u8 = 109;
+const L_PLACE_OF_RETURN_ADDRESS: u8 = 110;
+const L_ALLOCA_OF_MICROSOFT: u8 = 111;
+const L_EXCEPTION_INFO: u8 = 112;
+const L_EXCEPTION_CODE: u8 = 113;
+const L_ABNORMAL_TERMINATION: u8 = 114;
 pub(crate) static LIBC: &[(&str, u8)] = &[
     ("memcpy", L_MEMCPY),
     ("memmove", L_MEMMOVE),
@@ -59,8 +66,15 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("sqrt", L_SQRT),
     ("sqrtf", L_SQRT),
     ("alloca", L_ALLOCA),
+    ("_alloca", L_ALLOCA_OF_MICROSOFT),
+    ("_ReturnAddress", L_RETURN_ADDRESS),
+    ("_AddressOfReturnAddress", L_PLACE_OF_RETURN_ADDRESS),
+    ("_exception_info", L_EXCEPTION_INFO),
+    ("_exception_code", L_EXCEPTION_CODE),
+    ("_abnormal_termination", L_ABNORMAL_TERMINATION),
     ("setjmp", L_SETJMP),
     ("_setjmp", L_SETJMP),
+    ("_setjmpex", L_SETJMP),
     ("sigsetjmp", L_SETJMP),
     ("__sigsetjmp", L_SETJMP),
     ("vfork", L_SETJMP),
@@ -70,7 +84,7 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
 static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:pzz realloc:ppz free:vp alloca:pz memcpy:pppz memccpy:pppiz mempcpy:pppz memmove:pppz memset:ppiz memcmp:ippz memchr:ppiz bcmp:ippz bcopy:vppz bzero:vpz \
     strlen:zc strnlen:zcz strcpy:ccc stpcpy:ccc strncpy:cccz stpncpy:cccz strlcpy:zccz strlcat:zccz strcat:ccc strncat:cccz strcmp:icc strncmp:iccz strcasecmp:icc strncasecmp:iccz strchr:cci strrchr:cci index:cci rindex:cci strstr:ccc strpbrk:ccc strspn:zcc strcspn:zcc strdup:cc strndup:ccz \
     printf:ic. sprintf:icc. snprintf:iczc. fprintf:ipc. vprintf:icV vsprintf:iccV vsnprintf:iczcV vfprintf:ipcV sscanf:icc. puts:ic putchar:ii fputs:icp fputc:iip fwrite:zpzzp \
-    abs:ii labs:ll llabs:ll imaxabs:ll ffs:ii isdigit:ii isprint:ii isalpha:ii isspace:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi \
+    abs:ii labs:ll llabs:LL imaxabs:LL ffs:ii isdigit:ii isprint:ii isalpha:ii isspace:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi \
     fabs:dd fabsf:ff fabsl:DD sqrt:dd sqrtf:ff sqrtl:DD floor:dd floorf:ff floorl:DD ceil:dd ceilf:ff ceill:DD trunc:dd truncf:ff truncl:DD round:dd roundf:ff rint:dd rintf:ff nearbyint:dd \
     sin:dd sinf:ff cos:dd cosf:ff tan:dd exp:dd expf:ff log:dd logf:ff log2:dd log10:dd pow:ddd powf:fff atan:dd atan2:ddd fmod:ddd fmodf:fff copysign:ddd copysignf:fff copysignl:DDD fmax:ddd fmin:ddd fmaxf:fff fminf:fff \
     fma:dddd fmaf:ffff ldexp:ddi frexp:ddp modf:ddp lrint:ld lround:ld scalbn:ddi finite:id finitef:if finitel:iD isnanf:if isnanl:iD isinff:if isinfl:iD ";
@@ -120,7 +134,8 @@ impl Tu {
             b'v' => T_VOID,
             b'i' => T_INT,
             b'l' => T_LONG,
-            b'z' => T_ULONG,
+            b'L' => T_LLONG,
+            b'z' => s.t_size,
             b'p' => s.t_voidp,
             b'c' => charp,
             b'V' => list,
@@ -174,7 +189,12 @@ impl Tu {
     /// A call that is better done in place.
     #[inline(never)]
     pub(crate) fn libc_call(&mut self, id: u32, base: u32) -> Res<Option<Ex>> {
-        if self.syms[self.lookup(id)].fl & SF_STATIC != 0 || self.g.options.no_builtin {
+        if self.syms[self.lookup(id)].fl & SF_STATIC != 0
+            || match self.idents[id].special {
+                ..L_RETURN_ADDRESS => self.g.options.no_builtin,
+                _ => !self.g.options.target.follows_microsoft(),
+            }
+        {
             return Ok(None);
         }
         let n = (self.args.n() - base) / 2;
@@ -218,7 +238,7 @@ impl Tu {
                 let end = self.g.link.top[crate::link::LITERALS];
                 self.literal_at(arg(self, 0), 1)
                     .and_then(|at| (at..end).position(|p| self.g.link.read_array(p) == [0]))
-                    .map(|len| rvx(self.iconst(I64, len as i64), T_ULONG))
+                    .map(|len| rvx(self.iconst(I64, len as i64), self.t_size))
             }
             (L_ABS, 1) if self.nd(arg(self, 0)).ty <= I64 => {
                 let vt = self.nd(arg(self, 0)).ty;
@@ -228,7 +248,7 @@ impl Tu {
                 let r = self.select(c, neg, again);
                 Some(rvx(
                     self.comma(first, r),
-                    if vt == I32 { T_INT } else { T_LONG },
+                    if vt == I32 { T_INT } else { self.t_ptrdiff },
                 ))
             }
             (k @ (L_FABS | L_SQRT), 1)
@@ -245,17 +265,34 @@ impl Tu {
                 };
                 Some(rvx(r, T_FLOAT + (vt - F32) as u32 * 4))
             }
-            (L_ALLOCA, 1) => {
+            (k @ (L_RETURN_ADDRESS | L_PLACE_OF_RETURN_ADDRESS), 0) => {
+                self.f.flags |= FN_FRAME;
+                let frame = self.mk(FRAMEADDR, I64, 0x10, 0, 0, 0, 0);
+                let mut n = self.add_off(frame, 8);
+                if k == L_RETURN_ADDRESS {
+                    n = self.load(I64, n, false);
+                }
+                Some(rvx(n, self.t_voidp))
+            }
+            (k @ L_EXCEPTION_INFO..=L_ABNORMAL_TERMINATION, 0) => {
+                let i = (k - L_EXCEPTION_INFO) as usize;
+                if self.f.of_exception[i] == 0 {
+                    return self.err("there is no exception to ask about here");
+                }
+                let n = self.var_node(self.f.of_exception[i]);
+                Some(rvx(n, [self.t_voidp, T_ULONG, T_INT][i]))
+            }
+            (L_ALLOCA | L_ALLOCA_OF_MICROSOFT, 1) => {
                 let size = self.conv(
                     rvx(
                         arg(self, 0),
                         if self.nd(arg(self, 0)).ty == I32 {
                             T_INT
                         } else {
-                            T_LONG
+                            T_LLONG
                         },
                     ),
-                    T_LONG,
+                    T_LLONG,
                 )?;
                 Some(rvx(self.alloca(size), self.t_voidp))
             }
@@ -400,13 +437,13 @@ impl Tu {
         if narrow(self, a.ty)
             && narrow(self, b.ty)
             && narrow(self, ty)
-            && !(k == STAR && self.kind(a.ty) == KUINT && self.kind(b.ty) == KUINT)
+            && !(k == STAR && self.is_unsigned(a.ty) && self.is_unsigned(b.ty))
         {
-            let (x, y) = (self.cast(a, T_LONG)?, self.cast(b, T_LONG)?);
+            let (x, y) = (self.cast(a, T_LLONG)?, self.cast(b, T_LLONG)?);
             let w = self.binop(k, x, y)?;
-            let w = rvx(self.stash(w.n), T_LONG);
+            let w = rvx(self.stash(w.n), T_LLONG);
             val = self.cast(w, ty)?;
-            let back = self.conv(val, T_LONG)?;
+            let back = self.conv(val, T_LLONG)?;
             flag = self.cmp(C_NE, back, w.n);
         } else {
             let (x, y) = (self.to_wide(a, T_I128)?, self.to_wide(b, T_I128)?);
@@ -462,7 +499,7 @@ impl Tu {
             1 => T_UCHAR,
             2 => T_USHORT,
             4 => T_UINT,
-            8 => T_ULONG,
+            8 => T_ULLONG,
             _ => return self.err("unsupported: atomic of this size"),
         };
         Ok(rvx(p.n, self.ptr_to(ty)))
@@ -521,7 +558,7 @@ impl Tu {
                 let z = self.iconst(I64, 0);
                 self.tok = self.tok.with_k(DOT);
                 let e = self.postfix(memx(z, ty))?;
-                Ok(rvx(e.n, T_ULONG))
+                Ok(rvx(e.n, self.t_size))
             }
             VA_START => {
                 if self.f.flags & FN_VARARG == 0 {
@@ -595,7 +632,7 @@ impl Tu {
             ))),
             ALLOCA_ => {
                 let e = self.arg()?;
-                let n = self.conv(e, T_ULONG)?;
+                let n = self.conv(e, T_ULLONG)?;
                 Ok(rvx(self.alloca(n), self.t_voidp))
             }
             FRAME | RETURN => {
@@ -616,7 +653,7 @@ impl Tu {
             }
             PREFETCH_ => {
                 let p = self.arg()?;
-                let p = self.conv(p, T_ULONG)?;
+                let p = self.conv(p, T_ULLONG)?;
                 self.drop_args()?;
                 let fl = self.nd(p).fl;
                 Ok(void(self.mk(
@@ -631,7 +668,7 @@ impl Tu {
             }
             ASSUME_ALIGNED | EXTRACT_RETURN => {
                 let p = self.arg()?;
-                let p = self.conv(p, T_ULONG)?;
+                let p = self.conv(p, T_ULLONG)?;
                 self.drop_args()?;
                 Ok(rvx(p, self.t_voidp))
             }
@@ -642,14 +679,15 @@ impl Tu {
                 let kind = self.const_int()?;
                 Ok(rvx(
                     self.iconst(I64, if kind & 2 != 0 { 0 } else { -1 }),
-                    T_ULONG,
+                    self.t_size,
                 ))
             }
             CLZ_..=CLRSBLL => {
-                let (which, long) = ((b - CLZ_) / 3, (b - CLZ_) % 3 != 0);
+                let ty = [T_UINT, T_ULONG, T_ULLONG][((b - CLZ_) % 3) as usize];
+                let (which, long) = ((b - CLZ_) / 3, self.t(ty).mt == I64);
                 let (vt, bits) = if long { (I64, 64) } else { (I32, 32) };
                 let e = self.arg()?;
-                let mut n = self.conv(e, if long { T_ULONG } else { T_UINT })?;
+                let mut n = self.conv(e, ty)?;
                 if self.is_const(n) {
                     let v = self.nd(n).imm();
                     let u = if long { v as u64 } else { v as u32 as u64 };
@@ -699,7 +737,7 @@ impl Tu {
                 Ok(rvx(r, T_INT))
             }
             BSWAP16..=BSWAP64 => {
-                let ty = [T_USHORT, T_UINT, T_ULONG][(b - BSWAP16) as usize];
+                let ty = [T_USHORT, T_UINT, self.t_size][(b - BSWAP16) as usize];
                 let e = self.arg()?;
                 let n = self.conv(e, ty)?;
                 let mt = self.t(ty).mt;

@@ -10,8 +10,11 @@ use std::sync::Arc;
 pub trait System: Send + Sync {
     /// False if there is no such file.
     fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool;
+    fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool;
     /// Null if there is no such symbol.
     fn symbol(&self, name: &CStr) -> *const c_void;
+    /// As that of `Host`.
+    fn link_with(&self, library: &[u8], directory: &[u8]) -> bool;
     /// An error in a function that is compiled at its first call, where no caller can be told.
     fn fail(&self, error: &Diagnostic) -> !;
 }
@@ -22,13 +25,22 @@ impl<S: core::ops::Deref<Target: System> + Send> Host for HostOf<S> {
     fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool {
         self.0.read_file(path, into)
     }
+    fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool {
+        self.0.is_same_file(path, other)
+    }
     fn symbol(&self, name: &[u8]) -> u64 {
         support::resolve(&|name| self.0.symbol(name), name)
     }
+    fn link_with(&self, library: &[u8], directory: &[u8]) -> bool {
+        self.0.link_with(library, directory)
+    }
 }
 
-/// Compiled code has its address.
-pub(crate) struct Context {
+/// Compiled code has its address, at which `cpu` finds the two functions.
+#[repr(C)]
+struct Context {
+    compile_for_first_call: extern "C" fn(&Context, u32) -> u64,
+    compile_what_is_hot: extern "C" fn(&Context, &mut cpu::Saved) -> u64,
     system: Arc<dyn System>,
     /// Only what `enter` runs takes the lock, so that it is free in the child of a `fork`.
     compiler: Guarded<Option<Compiler>>,
@@ -45,11 +57,11 @@ impl Context {
     }
 }
 
-pub(crate) extern "C" fn compile_for_first_call(context: &Context, function: u32) -> u64 {
+extern "C" fn compile_for_first_call(context: &Context, function: u32) -> u64 {
     context.enter(|compiler, stack_limit| compiler.first_call(function, stack_limit))
 }
 
-pub(crate) extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> u64 {
+extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> u64 {
     let at = saved.interrupted();
     context.enter(|compiler, stack_limit| compiler.counter_ran_out(at, stack_limit))
 }
@@ -75,6 +87,8 @@ impl Program {
     ) -> Result<Program, Diagnostic> {
         let host = Box::new(HostOf(Arc::clone(&system)));
         let context = Arc::new(Context {
+            compile_for_first_call,
+            compile_what_is_hot,
             system,
             compiler: Guarded::init(None),
         });
@@ -133,10 +147,10 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn load(system: &dyn System, bytes: &[u8]) -> Result<Image, Diagnostic> {
+    pub fn load(system: &dyn System, bytes: &[u8], directory: &[u8]) -> Result<Image, Diagnostic> {
         let _undisturbed = Undisturbed::begin();
         let mut memory = Region::for_image().ok_or_else(no_address_space)?;
-        let loaded = bun_cc::image::load(&HostOf(system), &mut memory, bytes)?;
+        let loaded = bun_cc::image::load(&HostOf(system), &mut memory, bytes, directory)?;
         if !memory.seal_code() {
             return Err(no_address_space());
         }

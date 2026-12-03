@@ -1,4 +1,6 @@
-#ifndef _FLOAT_H
+#if defined _WIN32 && __has_include_next(<float.h>)
+#include_next <float.h>
+#elif !defined _FLOAT_H
 #define _FLOAT_H
 #define FLT_MANT_DIG __FLT_MANT_DIG__
 #define FLT_DIG __FLT_DIG__

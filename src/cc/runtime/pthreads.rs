@@ -1,27 +1,17 @@
-//! What C code has for each thread, and the count of the threads that it has started.
-use crate::os::{Undisturbed, is_main_thread};
+//! Where the copies of thread-local variables are kept, and the count of the threads that C code has started.
+use crate::os::is_main_thread;
+use crate::thread_local::{Copies, free};
 use core::ffi::{CStr, c_int, c_void};
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst};
-use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error};
 use std::thread::Thread;
 
-const MOST_VARIABLES: usize = 1 << 16;
-#[repr(align(16))]
-struct Copies([*mut u8; MOST_VARIABLES]);
 /// `PTHREAD_DESTRUCTOR_ITERATIONS`
 const ROUNDS_OF_DESTRUCTORS: usize = 4;
 const ROUND: usize = 7;
 const IS_COUNTED: usize = 8;
 
-static NEXT_VARIABLE: AtomicUsize = AtomicUsize::new(1);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 static WAITS_FOR_THE_LAST: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Of a copy that is aligned as the initial value is. The layout is kept right ahead of the copy, in room as large as the alignment.
-fn layout_for(initial: *const u8, size: usize) -> Layout {
-    let alignment = 1 << initial.addr().trailing_zeros().clamp(4, 12);
-    Layout::from_size_align(alignment + size, alignment).expect("sizes have 32 bits")
-}
 
 /// The address of the copies, `IS_COUNTED`, and the round of destructors that comes next.
 /// What `thread_local!` makes may be gone ahead of the handlers of `atexit` and `pthread_key_create`.
@@ -37,6 +27,14 @@ fn set_state(state: usize) {
 
 fn copies_in(state: usize) -> *mut Copies {
     (state & !(IS_COUNTED | ROUND)) as *mut Copies
+}
+
+pub(crate) fn copies() -> *mut Copies {
+    copies_in(state())
+}
+
+pub(crate) fn keep_copies(copies: *mut Copies) {
+    set_state(copies as usize | state().max(1));
 }
 
 fn key() -> libc::pthread_key_t {
@@ -62,76 +60,11 @@ unsafe extern "C" fn at_end_of_thread(state: *mut c_void) {
     if state & ROUND < ROUNDS_OF_DESTRUCTORS {
         return set_state(state + 1);
     }
-    let copies = copies_in(state);
-    if !copies.is_null() {
-        // SAFETY: `first_access` has made the table and what it points to.
-        unsafe {
-            for index in 1..NEXT_VARIABLE.load(SeqCst).min(MOST_VARIABLES) {
-                let copy = (*copies).0[index];
-                if !copy.is_null() {
-                    let kept = copy.sub(size_of::<Layout>());
-                    let layout = kept.cast::<Layout>().read_unaligned();
-                    dealloc(copy.sub(layout.align()), layout);
-                }
-            }
-            dealloc(copies.cast(), Layout::new::<Copies>());
-        }
-    }
+    // SAFETY: the key no longer has them.
+    unsafe { free(copies_in(state)) };
     if state & IS_COUNTED != 0 && RUNNING.fetch_sub(1, SeqCst) == 1 {
         // SAFETY: null, or leaked by `pthread_exit`.
         unsafe { WAITS_FOR_THE_LAST.load(SeqCst).as_ref() }.map(Thread::unpark);
-    }
-}
-
-#[cold]
-unsafe fn first_access(initial: *const u8, number: &AtomicUsize, size: usize) -> *mut u8 {
-    let _undisturbed = Undisturbed::begin();
-    if number.load(SeqCst) == 0 {
-        let _ = number.compare_exchange(0, NEXT_VARIABLE.fetch_add(1, SeqCst), SeqCst, SeqCst);
-    }
-    let index = number.load(SeqCst);
-    assert!(index < MOST_VARIABLES, "too many thread-local variables");
-    // SAFETY: the table has room for `index`, and `initial` has `size` bytes.
-    unsafe {
-        if copies_in(state()).is_null() {
-            let table = alloc_zeroed(Layout::new::<Copies>());
-            if table.is_null() {
-                handle_alloc_error(Layout::new::<Copies>());
-            }
-            set_state(table as usize | state().max(1));
-        }
-        let place = &mut (*copies_in(state())).0[index];
-        if (*place).is_null() {
-            let layout = layout_for(initial, size);
-            let start = alloc(layout);
-            if start.is_null() {
-                handle_alloc_error(layout);
-            }
-            *place = start.add(layout.align());
-            let kept = (*place).sub(size_of::<Layout>());
-            kept.cast::<Layout>().write_unaligned(layout);
-            core::ptr::copy_nonoverlapping(initial, *place, size);
-        }
-        *place
-    }
-}
-
-/// The copy that this thread has of a variable. `number` is zero until the first access.
-pub(crate) unsafe extern "C" fn thread_local(
-    initial: *const u8,
-    number: &AtomicUsize,
-    size: usize,
-) -> *mut u8 {
-    let copies = copies_in(state());
-    // SAFETY: made by `first_access`. Nothing has the number zero.
-    unsafe {
-        if !copies.is_null() {
-            let copy = (*copies).0[number.load(SeqCst)];
-            if !copy.is_null() {
-                return copy;
-            }
-        }
-        first_access(initial, number, size)
     }
 }
 

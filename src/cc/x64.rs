@@ -1,36 +1,85 @@
+use crate::abi::BYTES_OF_HOME_ON_WINDOWS;
 use crate::frame::{Registers, Side, Variables};
 use crate::ir::*;
 use crate::link::*;
 use crate::program::Tuning;
+use crate::target::Convention;
 use crate::util::*;
 use core::mem::take;
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
-const RBX: u8 = 3;
 const RSP: u8 = 4;
 const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
 const R11: u8 = 11;
 const XMM0: u8 = 16;
-const XMM15: u8 = 31;
 const RIP: u8 = 37;
 const ST0: u8 = 40;
 const NONE: u8 = 48;
 const W: u8 = 8;
-const GPR_TEMPS: u64 = 0x07c7;
-const FPR_TEMPS: u64 = 0x7fff_0000;
-const CALLEE: [u8; 5] = [RBX, 12, 13, 14, 15];
-const ARGS: [u8; 6] = [RDI, RSI, RDX, RCX, 8, 9];
-static REGISTERS: Registers = Registers {
-    between_calls: [0x07c0, 0x7f00_0000],
-    of_no_argument: [0x0400, 0x7f00_0000],
-    saved: [0xf008, 0],
-    weight_worth_saving: [40; 2],
-    of_argument: Gen::arg_reg,
+/// What the calling convention makes of the registers and the stack.
+struct Rules {
+    arguments: &'static [u8],
+    temps: u64,
+    /// From one instruction to the next.
+    scratch: u8,
+    variables: Registers,
+    bytes_below_stack_pointer: i32,
+    /// What a call takes on the stack at the least.
+    bytes_of_home: u32,
+    /// The stack only grows by a page at a time.
+    probes_stack: bool,
+    describes_frames: bool,
+    returns_pair_in_vector: bool,
+}
+static SYSTEM_V: Rules = Rules {
+    arguments: &[RDI, RSI, RDX, RCX, 8, 9],
+    temps: 0x7fff_07c7,
+    scratch: XMM0 + 15,
+    variables: Registers {
+        between_calls: [0x07c0, 0x7f00_0000],
+        of_no_argument: [0x0400, 0x7f00_0000],
+        saved: [0xf008, 0],
+        weight_worth_saving: [40; 2],
+        of_argument: |place| SYSTEM_V.register_of(place),
+    },
+    bytes_below_stack_pointer: 128,
+    bytes_of_home: 0,
+    probes_stack: false,
+    describes_frames: false,
+    returns_pair_in_vector: false,
 };
+static WINDOWS: Rules = Rules {
+    arguments: &[RCX, RDX, 8, 9],
+    temps: 0x001f_0707,
+    scratch: XMM0 + 5,
+    variables: Registers {
+        between_calls: [0x0700, 0x0010_0000],
+        of_no_argument: [0x0400, 0x0010_0000],
+        saved: [0xf0c8, 0xffc0_0000],
+        weight_worth_saving: [40; 2],
+        of_argument: |place| WINDOWS.register_of(place),
+    },
+    bytes_below_stack_pointer: 0,
+    bytes_of_home: BYTES_OF_HOME_ON_WINDOWS,
+    probes_stack: true,
+    describes_frames: true,
+    returns_pair_in_vector: true,
+};
+impl Rules {
+    #[inline(always)]
+    fn register_of(&self, place: u32) -> u8 {
+        if place < A_FPR {
+            self.arguments[place as usize]
+        } else {
+            XMM0 + place as u8
+        }
+    }
+}
+const PAGE: i32 = 4096;
 const PLACED: u32 = 1 << 31;
 static CC: [u8; 10] = [4, 5, 12, 13, 14, 15, 2, 3, 6, 7];
 
@@ -174,6 +223,7 @@ struct Gen<'a> {
     alias: &'a UVec<u32>,
     link: &'a mut Link,
     tuning: &'a Tuning,
+    rules: &'static Rules,
     free: u64,
     pool: u64,
     fp: u8,
@@ -185,7 +235,8 @@ struct Gen<'a> {
     spill_max: i32,
     out: i32,
     saved: u32,
-    pushed: [u8; 5],
+    pushed: [u8; 7],
+    saved_fprs: u64,
     exit: u32,
     counter: u32,
     func: u32,
@@ -194,6 +245,7 @@ struct Gen<'a> {
     tables: UVec<[u32; 5]>,
     addresses: UVec<[u32; 2]>,
     cold: UVec<[u32; 2]>,
+    tries: Vec<[u32; 4]>,
     masks: u32,
 }
 
@@ -213,8 +265,8 @@ pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
     at
 }
 /// `jmp [slot]`
-pub(crate) fn write_jump_through(l: &mut Link, slot: u32) -> u32 {
-    let at = l.bump(CODE, 8, 8);
+pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
+    let at = l.bump(area, 8, 8);
     let jump = 0x25ff | (slot.wrapping_sub(at + 6) as u64) << 16;
     l.write(at, &jump.to_le_bytes());
     at
@@ -252,6 +304,10 @@ impl Generator {
     pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr, link: &mut Link, tuning: &Tuning) {
         self.exit = ir.alias.add(0);
         ir.back.push(0);
+        let rules = match link.target.convention() {
+            Convention::WindowsX64 => &WINDOWS,
+            _ => &SYSTEM_V,
+        };
         let mut g = Gen {
             pc: 0,
             code: take(&mut link.pieces[CODE].bytes),
@@ -263,8 +319,10 @@ impl Generator {
             alias: &ir.alias,
             link,
             tuning,
+            rules,
             free: 0,
             pool: 0,
+            tries: Vec::new(),
             fp: 0,
             live: false,
             failed: false,
@@ -272,9 +330,10 @@ impl Generator {
             flags_reg: 0,
             spill: 0,
             spill_max: 0,
-            out: (f.out as i32 + 15) & !15,
+            out: (f.out.max(rules.bytes_of_home) as i32 + 15) & !15,
             saved: 0,
-            pushed: [0; 5],
+            pushed: [0; 7],
+            saved_fprs: 0,
             exit: self.exit,
             counter: 0,
             func: f.func,
@@ -631,7 +690,7 @@ impl<'a> Gen<'a> {
     fn slot(&mut self, size: i32) -> Op {
         self.spill += size;
         self.spill_max = self.spill_max.max(self.spill);
-        if self.fp == RSP && self.spill > 128 {
+        if self.fp == RSP && self.spill > self.rules.bytes_below_stack_pointer {
             self.failed = true;
         }
         mem(self.fp, -self.spill)
@@ -1955,9 +2014,9 @@ impl<'a> Gen<'a> {
                 self.rm(sse(from) | 0x2c, W, r, reg(s));
                 self.rm(E0F | 0x2e | if from == F64 { P66 } else { 0 }, 0, s, limit);
                 let done = self.short(2);
-                self.mov(from, XMM15, s);
-                self.rm(sse(from) | 0x5c, 0, XMM15, limit);
-                self.rm(sse(from) | 0x2c, W, r, reg(XMM15));
+                self.mov(from, self.rules.scratch, s);
+                self.rm(sse(from) | 0x5c, 0, self.rules.scratch, limit);
+                self.rm(sse(from) | 0x2c, W, r, reg(self.rules.scratch));
                 self.rm(E0F | 0xba, W, 7, reg(r));
                 self.b(63);
                 self.land(done);
@@ -1974,8 +2033,19 @@ impl<'a> Gen<'a> {
                 let r = self.own(d.a, NONE);
                 self.alu(0, I64, reg(r), imm(15));
                 self.alu(4, I64, reg(r), imm(-16));
-                self.alu(5, I64, reg(RSP), reg(r));
+                if self.rules.probes_stack {
+                    self.mov(I64, R11, RSP);
+                    self.alu(5, I64, reg(R11), reg(r));
+                    self.lower_stack_pointer_to_r11();
+                } else {
+                    self.alu(5, I64, reg(RSP), reg(r));
+                }
                 self.lea(W, r, mem(RSP, self.out));
+                r
+            }
+            FRAMEADDR if matches!(d.x, ESTABLISHER_FRAME | FRAME_FOR_HANDLER) => {
+                let r = self.dst(I64, hint);
+                self.lea(W, r, mem(RBP, -self.bytes_saved()));
                 r
             }
             SPSAVE | FRAMEADDR => {
@@ -2166,12 +2236,13 @@ impl<'a> Gen<'a> {
     }
     /// Two addresses, in the registers of the first two arguments.
     fn pass_pair(&mut self, a: u32, b: u32) {
-        let (l, r) = self.two(a, b, RDI, RSI, true);
+        let (first, second) = (self.rules.arguments[0], self.rules.arguments[1]);
+        let (l, r) = self.two(a, b, first, second, true);
         self.mov(I64, R11, r.base);
-        if l != RDI {
-            self.mov(I64, RDI, l);
+        if l != first {
+            self.mov(I64, first, l);
         }
-        self.mov(I64, RSI, R11);
+        self.mov(I64, second, R11);
         self.release(r);
         self.release(reg(l));
     }
@@ -2194,13 +2265,13 @@ impl<'a> Gen<'a> {
         if let (Some(f), 16, 8) = (from, size, step) {
             // This may be a `memmove`.
             self.load(I64, R11, f);
-            self.load(F64, XMM15, f.plus(8));
+            self.load(F64, self.rules.scratch, f.plus(8));
             self.store(I64, to, reg(R11));
-            return self.store(F64, to.plus(8), reg(XMM15));
+            return self.store(F64, to.plus(8), reg(self.rules.scratch));
         }
         if from.is_none() {
             if step == 16 {
-                self.rm(E0F | 0x57, 0, XMM15, reg(XMM15))
+                self.rm(E0F | 0x57, 0, self.rules.scratch, reg(self.rules.scratch))
             } else if fill != 0 {
                 self.mov_imm(R11, pattern as i64, I64, false)
             }
@@ -2223,9 +2294,9 @@ impl<'a> Gen<'a> {
             let o = at.min(size - n);
             if n == 16 {
                 if let Some(f) = from {
-                    self.rm(E0F | 0x10, 0, XMM15, f.plus(o));
+                    self.rm(E0F | 0x10, 0, self.rules.scratch, f.plus(o));
                 }
-                self.rm(E0F | 0x11, 0, XMM15, to.plus(o));
+                self.rm(E0F | 0x11, 0, self.rules.scratch, to.plus(o));
             } else {
                 let mt = [U8, U16, 0, I32, 0, 0, 0, I64][n as usize - 1];
                 if let Some(f) = from {
@@ -2250,7 +2321,7 @@ impl<'a> Gen<'a> {
         }
         if d.c > 64 {
             self.pass_pair(d.a, d.b);
-            self.mov_imm(RDX, d.c as i64, I32, false);
+            self.mov_imm(self.rules.arguments[2], d.c as i64, I32, false);
             let g = self.link.global(b"memcpy", true);
             return self.call_symbol(g);
         }
@@ -2275,24 +2346,17 @@ impl<'a> Gen<'a> {
     }
     fn zero(&mut self, d: &Node) {
         if d.c > 128 {
-            self.into(d.a, RDI);
-            self.release(reg(RDI));
-            self.mov_imm(RSI, 0, I32, false);
-            self.mov_imm(RDX, d.c as i64, I32, false);
+            let arguments = self.rules.arguments;
+            self.into(d.a, arguments[0]);
+            self.release(reg(arguments[0]));
+            self.mov_imm(arguments[1], 0, I32, false);
+            self.mov_imm(arguments[2], d.c as i64, I32, false);
             let g = self.link.global(b"memset", true);
             return self.call_symbol(g);
         }
         let m = self.addr(d.a);
         self.move_bytes(m, None, d.c as i32, d.b as u8);
         self.release(m);
-    }
-    #[inline(always)]
-    fn arg_reg(place: u32) -> u8 {
-        if place < A_FPR {
-            ARGS[place as usize]
-        } else {
-            XMM0 + place as u8
-        }
     }
     #[inline(never)]
     fn pass_on_stack(&mut self, n: u32, place: u32, kept: i32) {
@@ -2332,7 +2396,7 @@ impl<'a> Gen<'a> {
             heavy |= fl >= 0x20;
         }
         let direct = d.x & CALL_DIRECT != 0;
-        let on_stack = self.x(d.b) != 0;
+        let on_stack = self.x(d.b) > self.rules.bytes_of_home;
         let mut target = None;
         if !direct && (self.n(d.a).fl & F_CALL != 0 || self.n(d.a).fl >= 0x20) {
             let r = self.val(d.a, NONE);
@@ -2341,7 +2405,7 @@ impl<'a> Gen<'a> {
         if calls == 0 && !heavy && !on_stack {
             for i in 0..count {
                 let n = self.low(self.x(first + i * 2));
-                self.into(n, Self::arg_reg(self.x(first + i * 2 + 1)));
+                self.into(n, self.rules.register_of(self.x(first + i * 2 + 1)));
             }
         } else {
             let base = self.order.n();
@@ -2352,7 +2416,7 @@ impl<'a> Gen<'a> {
                 if x.fl & F_CALL != 0 {
                     calls -= 1;
                     if calls == 0 && !on_stack {
-                        self.into(n, Self::arg_reg(place));
+                        self.into(n, self.rules.register_of(place));
                         kept = 1;
                     } else {
                         let r = self.val(if x.op == OPAQUE { x.a } else { n }, NONE);
@@ -2374,9 +2438,9 @@ impl<'a> Gen<'a> {
                             self.pass_on_stack(n, place, kept);
                         }
                     } else if kept == 0 && pass == 2 - (x.fl >= 0x20) as u32 {
-                        self.into(self.low(n), Self::arg_reg(place));
+                        self.into(self.low(n), self.rules.register_of(place));
                     } else if kept < 0 && pass == 2 {
-                        self.load_any(x.ty, Self::arg_reg(place), mem(self.fp, kept));
+                        self.load_any(x.ty, self.rules.register_of(place), mem(self.fp, kept));
                     }
                 }
             }
@@ -2405,6 +2469,11 @@ impl<'a> Gen<'a> {
         self.free = self.pool;
         if d.x & CALL_NORETURN != 0 {
             self.live = false;
+        }
+        if self.rules.returns_pair_in_vector && d.x & CALL_MULTI != 0 && self.x(d.b + 3) & 15 == 5 {
+            // movq rax, xmm0; pextrq rdx, xmm0, 1
+            self.bytes(0xc0_7e0f_4866, 5);
+            self.bytes(0x01_c216_3a0f_4866, 7);
         }
         if d.x & CALL_PAIR != 0 {
             let (abi, mut gpr, mut fpr) = (self.x(d.b + 3), RAX, XMM0);
@@ -2539,8 +2608,64 @@ impl<'a> Gen<'a> {
         }
         self.jump(16, s.c);
     }
+    /// `test [rsp], eax; sub rsp, 4096; cmp rsp, r11; ja` to the test, then `mov rsp, r11; test [rsp], eax`
+    fn lower_stack_pointer_to_r11(&mut self) {
+        self.bytes(0x1000_ec81_4824_0485, 8);
+        self.bytes(0xf1_77dc_394c_0000, 7);
+        self.bytes(0x2404_85dc_894c, 6);
+    }
+    fn bytes_saved(&self) -> i32 {
+        (self.saved.div_ceil(2) + self.saved_fprs.count_ones()) as i32 * 16
+    }
+    /// They lie below those that are pushed.
+    fn move_saved_fprs(&mut self, opcode: u32) {
+        let (mut left, mut at) = (self.saved_fprs, -self.bytes_saved());
+        while left != 0 {
+            self.rm(E0F | opcode, 0, left.trailing_zeros() as u8, mem(RBP, at));
+            left &= left - 1;
+            at += 16;
+        }
+    }
+    /// Writes an `UNWIND_INFO`. The frame is made between these two places.
+    fn describe_frame(&mut self, f: &FnIr, start: u32, [first, end]: [u32; 2]) {
+        const PUSH_NONVOL: u8 = 0;
+        const ALLOC_LARGE: u8 = 1;
+        const SET_FPREG: u8 = 3;
+        const SAVE_NONVOL: u8 = 4;
+        const SAVE_XMM128: u8 = 8;
+        const HAS_HANDLER: u8 = 3 << 3;
+        let ([first, end], saved) = (
+            [first, end].map(|at| (at - start) as u8),
+            self.bytes_saved() as u8,
+        );
+        let (labels, alias) = (&self.labels, self.alias);
+        let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, |l| {
+            labels[resolve(alias, l)] & !PLACED
+        });
+        let flags = if handler.is_empty() { 0 } else { HAS_HANDLER };
+        let mut info = vec![1 | flags, end, 0, RBP | saved];
+        let fprs = (XMM0..XMM0 + 16).filter(|&r| self.saved_fprs >> r & 1 != 0);
+        for (r, place) in fprs.zip(0..) {
+            info.extend([end, SAVE_XMM128 | (r - XMM0) << 4, place, 0]);
+        }
+        for (&r, i) in self.pushed[..self.saved as usize].iter().zip(1..) {
+            info.extend([end, SAVE_NONVOL | r << 4, saved / 8 - i, 0]);
+        }
+        info.extend([first + 4, SET_FPREG]);
+        if saved != 0 {
+            info.extend([first + 4, ALLOC_LARGE, saved / 8, 0]);
+        }
+        info.extend([first + 1, PUSH_NONVOL | RBP << 4]);
+        info[2] = (info.len() / 2 - 2) as u8;
+        info.resize(info.len().next_multiple_of(4), 0);
+        info.extend(handler);
+        let info = self.link.string(&info, 4);
+        let end = self.here();
+        self.link.functions.extend([start, end, info]);
+    }
     fn epilogue(&mut self) {
         if self.fp == RBP {
+            self.move_saved_fprs(0x10);
             if self.saved == 0 {
                 return self.bytes(0xc3c9, 2);
             }
@@ -2572,7 +2697,7 @@ impl<'a> Gen<'a> {
             if place >= A_STACK || (d.weight == 0 && d.fl & V_ADDR == 0) {
                 continue;
             }
-            let from = Self::arg_reg(place);
+            let from = self.rules.register_of(place);
             if d.reg == NOREG {
                 self.store(
                     mt,
@@ -2642,16 +2767,18 @@ impl<'a> Gen<'a> {
     }
     fn function(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr) {
         let mut order = take(&mut self.order);
-        let mut used = self.variables(f).allocate(&REGISTERS, &mut order);
+        let registers = &self.rules.variables;
+        let mut used = self.variables(f).allocate(registers, &mut order);
         self.order = order;
         if f.flags & FN_SAVE_ALL != 0 {
-            used = REGISTERS.saved[0];
+            used = registers.saved[0] | registers.saved[1];
         }
-        for r in CALLEE {
-            if used >> r & 1 != 0 {
-                self.pushed[self.saved as usize] = r;
-                self.saved += 1;
-            }
+        self.saved_fprs = used & registers.saved[1];
+        used &= registers.saved[0];
+        while used != 0 {
+            self.pushed[self.saved as usize] = used.trailing_zeros() as u8;
+            self.saved += 1;
+            used &= used - 1;
         }
         if self.tuning.counts && f.flags & (FN_TWICE | FN_NO_TIER) == 0 {
             self.counter = self.link.call_slot(f.func) + 8;
@@ -2659,6 +2786,8 @@ impl<'a> Gen<'a> {
                 .store(self.counter, self.tuning.start_of_counter(f));
         }
         let mut framed = self.scopes[f.scope0].calls != 0
+            || (self.rules.describes_frames && (self.saved != 0 || f.flags & FN_ENTRY_POINT != 0))
+            || self.saved_fprs != 0
             || f.flags & (FN_VARARG | FN_ALLOCA | FN_FRAME) != 0
             || (self.counter != 0 && f.flags & (FN_LOOPS | FN_LABELADDR) != 0);
         loop {
@@ -2667,11 +2796,15 @@ impl<'a> Gen<'a> {
             } else {
                 8 + 8 * self.saved as i32
             };
-            let start = if framed { self.saved * 8 } else { 0 };
+            let start = match self.saved_fprs {
+                0 => framed as u32 * self.saved * 8,
+                _ => self.bytes_saved() as u32,
+            };
             let (bytes, aligned) =
                 self.variables(f)
                     .lay_out(Side::BelowFramePointer, start, incoming);
-            if framed || (bytes <= 96 && !aligned) {
+            let room = self.rules.bytes_below_stack_pointer * 3 / 4;
+            if framed || (bytes as i32 <= room && !aligned) {
                 self.fp = if framed { RBP } else { RSP };
                 self.failed = false;
                 self.emit(stmts, back, f, bytes as i32, incoming);
@@ -2682,7 +2815,26 @@ impl<'a> Gen<'a> {
             framed = true;
         }
     }
-    fn emit(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr, bytes: i32, incoming: i32) {
+    fn begin_handler(&mut self, s: &Stmt) {
+        let handler = Handler::at(self.extra, s.c);
+        let [begin, end, target] = handler.labels;
+        if begin != 0 {
+            self.tries.push([begin, end, s.a, target]);
+        }
+        self.b(0x50 | RBP);
+        self.lea(W, RBP, mem(RDX, self.bytes_saved()));
+        for (v, from) in [(handler.argument, RCX), (handler.stack_pointer, RSP)] {
+            let v = self.vars[v];
+            self.store(v.mt, mem(RBP, v.off), reg(from));
+        }
+        let room = mem(RSP, -((self.out + 15) & !15));
+        if self.out < PAGE {
+            return self.lea(W, RSP, room);
+        }
+        self.lea(W, R11, room);
+        self.lower_stack_pointer_to_r11();
+    }
+    fn emit(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr, mut bytes: i32, incoming: i32) {
         let l = &mut *self.link;
         let start = l.bump(CODE, 0, l.syms[f.func].align.max(16) as u64);
         if l.error.is_some() {
@@ -2694,9 +2846,11 @@ impl<'a> Gen<'a> {
         self.tables.clear();
         self.addresses.clear();
         self.cold.clear();
+        self.tries.clear();
         if self.counter != 0 {
             self.count(Tuning::COST_OF_CALL, 0);
         }
+        let begin_of_prologue = self.here();
         if self.fp == RBP {
             self.bytes(0xe589_4855, 4);
         }
@@ -2708,16 +2862,35 @@ impl<'a> Gen<'a> {
                 self.b(0x50 | r)
             }
         }
+        let mut taken = self.saved as i32 * 8;
+        if self.saved_fprs != 0 {
+            taken = self.bytes_saved();
+            self.lea(W, RSP, mem(RBP, -taken));
+            self.move_saved_fprs(0x11);
+        }
+        let prologue = [begin_of_prologue, self.here()];
         let mut frame = 0;
         if self.fp == RBP {
             self.bytes(0xec8148, 7);
             frame = self.here() - 4;
         }
         if f.flags & FN_VARARG != 0 {
-            let area = mem(RBP, self.vars[f.save_area].off);
-            for i in f.gprs..6 {
-                self.store(I64, area.plus(i as i32 * 8), reg(ARGS[i as usize]));
+            let area = match f.save_area {
+                0 => mem(RBP, incoming),
+                v => mem(RBP, self.vars[v].off),
+            };
+            for (i, &r) in self
+                .rules
+                .arguments
+                .iter()
+                .enumerate()
+                .skip(f.gprs as usize)
+            {
+                self.store(I64, area.plus(i as i32 * 8), reg(r));
             }
+        }
+        if f.save_area != 0 {
+            let area = mem(RBP, self.vars[f.save_area].off);
             self.bytes(0xc084, 2);
             let none = self.short(4);
             for i in 0..8 {
@@ -2726,7 +2899,7 @@ impl<'a> Gen<'a> {
             self.land(none);
         }
         self.receive(f, incoming);
-        self.pool = (GPR_TEMPS | FPR_TEMPS) & !self.scopes[f.scope0].down;
+        self.pool = self.rules.temps & !self.scopes[f.scope0].down;
         self.free = self.pool;
         self.spill_max = bytes;
         self.live = true;
@@ -2740,7 +2913,14 @@ impl<'a> Gen<'a> {
                     || back[s.a] != 0
                     || (s.b != 0 && self.labels[self.resolve(s.b)] != 0);
                 if self.live {
+                    if s.x == BOUNDS_TRY {
+                        self.b(0x90);
+                    }
                     self.place(s.a);
+                    if s.x == BEGINS_HANDLER {
+                        bytes = self.spill_max;
+                        self.begin_handler(&s);
+                    }
                     if s.x == 1 && self.counter != 0 {
                         self.count(1, if s.c != 0 { s.c } else { crate::tier::NOWHERE });
                     }
@@ -2748,7 +2928,7 @@ impl<'a> Gen<'a> {
                 continue;
             }
             if s.op == S_SCOPE {
-                self.pool = (GPR_TEMPS | FPR_TEMPS) & !self.scopes[s.a].down;
+                self.pool = self.rules.temps & !self.scopes[s.a].down;
                 self.free = self.pool;
                 continue;
             }
@@ -2799,9 +2979,17 @@ impl<'a> Gen<'a> {
                             ty => self.into(self.low(s.a), if ty <= I64 { RAX } else { XMM0 }),
                         }
                     }
+                    if s.op == S_RET2 && self.rules.returns_pair_in_vector {
+                        // movq xmm0, rax; pinsrq xmm0, rdx, 1
+                        self.bytes(0xc0_6e0f_4866, 5);
+                        self.bytes(0x01_c222_3a0f_4866, 7);
+                    }
                     self.free = self.pool;
                     if self.live {
-                        if self.saved == 0 {
+                        if s.x == ENDS_HANDLER {
+                            self.load(I64, RSP, mem(RBP, self.vars[s.b].off));
+                            self.bytes(0xc35d, 2);
+                        } else if self.saved == 0 && self.saved_fprs == 0 {
                             self.epilogue();
                         } else if stmts[i..]
                             .iter()
@@ -2854,9 +3042,23 @@ impl<'a> Gen<'a> {
             self.place(self.exit);
             self.epilogue();
         }
+        let is_described = self.rules.describes_frames && self.fp == RBP;
+        if is_described {
+            // Where a call that does not return would return to.
+            self.b(0xcc);
+        }
         if frame != 0 {
-            let size = ((self.spill_max + self.out + 15) & !15) - self.saved as i32 * 8;
+            let size = ((self.spill_max + self.out + 15) & !15) - taken;
             self.set_word(frame, size as u32);
+            if self.rules.probes_stack && size >= PAGE {
+                // `nop; nop; jmp` takes the place of the subtraction.
+                self.set_word(frame - 3, 0xe9_9090);
+                self.set_word(frame, self.here() - (frame + 4));
+                self.lea(W, R11, mem(RSP, -size));
+                self.lower_stack_pointer_to_r11();
+                let back = (frame + 4).wrapping_sub(self.here() + 5);
+                self.bytes(0xe9 | (back as u64) << 8, 5);
+            }
         }
         let counter_ran_out = self.link.counter_ran_out;
         for i in 0..self.cold.n() {
@@ -2907,6 +3109,9 @@ impl<'a> Gen<'a> {
         let (labels, alias) = (&self.labels, self.alias);
         self.link
             .write_addresses_of_labels(|l| labels[resolve(alias, l)] & !PLACED);
+        if is_described {
+            self.describe_frame(f, start, prologue);
+        }
         let size = self.here() - start;
         self.link.syms[f.func].size = size;
     }

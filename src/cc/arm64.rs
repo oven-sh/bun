@@ -4,6 +4,7 @@ use crate::frame::{Registers, Side, Variables};
 use crate::ir::*;
 use crate::link::*;
 use crate::program::Tuning;
+use crate::target::System;
 use crate::util::*;
 use core::mem::take;
 
@@ -244,8 +245,8 @@ pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
     l.write(slot, &(l.base + at as u64 + 12).to_le_bytes());
     at
 }
-pub(crate) fn write_jump_through(l: &mut Link, slot: u32) -> u32 {
-    let at = l.bump(CODE, 12, 4);
+pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
+    let at = l.bump(area, 12, 4);
     let [page, load] = word_in(X16, at, slot);
     write_code(l, at, &[page, load, rrr(BR, 0, X16, 0)]);
     at
@@ -344,6 +345,13 @@ struct Gen<'a> {
     side: Side,
     framed: bool,
     moves_sp: bool,
+    /// The stack only grows by a page at a time.
+    probes_stack: bool,
+    describes_frames: bool,
+    begin_of_prologue: u32,
+    tries: Vec<[u32; 4]>,
+    /// Of the registers that are put ahead of the arguments on the stack.
+    bytes_of_home: i32,
     reach: Reach,
     live: bool,
     failed: bool,
@@ -360,6 +368,7 @@ impl Generator {
         const NODES_IN_32_KB: u32 = 8000;
         self.exit = ir.alias.add(0);
         ir.back.push(0);
+        let is_windows = link.target.system == System::Windows;
         let mut g = Gen {
             pc: 0,
             code: take(&mut link.pieces[CODE].bytes),
@@ -377,6 +386,11 @@ impl Generator {
             side: Side::AboveFramePointer,
             framed: false,
             moves_sp: f.out != 0 || f.flags & FN_ALLOCA != 0,
+            probes_stack: is_windows,
+            describes_frames: is_windows,
+            begin_of_prologue: 0,
+            tries: Vec::new(),
+            bytes_of_home: 64 * (is_windows && f.flags & FN_VARARG != 0) as i32,
             reach: if f.node1 + f.stmt1 < NODES_IN_32_KB {
                 Reach::Within32Kb
             } else {
@@ -1817,10 +1831,15 @@ impl<'a> Gen<'a> {
                 let size = self.val(d.a, NONE);
                 self.add_imm(I64, X16, size, 15);
                 self.logical_imm(AND_REG, I64, X16, X16, -16);
-                self.rrr(WIDE | SUB_REG | EXTENDS | UXTX, SP, SP, X16);
+                self.lower_stack_pointer_by_x16();
                 self.release(size);
                 let r = self.dst(I64, hint);
                 self.add_imm(I64, r, SP, self.out as i64);
+                r
+            }
+            FRAMEADDR if d.x == ESTABLISHER_FRAME => {
+                let r = self.dst(I64, hint);
+                self.add_imm(I64, r, FP, 16 + self.bytes_of_home as i64);
                 r
             }
             SPSAVE | FRAMEADDR => {
@@ -2231,17 +2250,20 @@ impl<'a> Gen<'a> {
         (self.saved.count_ones() as i32 * 8 + 15) & !15
     }
     fn save_or_restore(&mut self, loads: u32) {
-        let mut at = match self.side {
+        let at = match self.side {
             Side::AboveFramePointer => 16,
             Side::BelowFramePointer => -self.bytes_saved(),
         };
+        self.save_or_restore_at(loads, FP, at);
+    }
+    fn save_or_restore_at(&mut self, loads: u32, base: u8, mut at: i32) {
         for (class, pair, mt) in [(GPRS, STP_X, I64), (!GPRS, STP_D, F64)] {
             let mut left = self.saved & class;
             while left != 0 {
                 let first = left.trailing_zeros() as u8;
                 left &= left - 1;
                 if left == 0 {
-                    self.access(STORES[mt as usize] | loads, 3, first, mem(FP, at));
+                    self.access(STORES[mt as usize] | loads, 3, first, mem(base, at));
                     at += 8;
                     break;
                 }
@@ -2250,7 +2272,7 @@ impl<'a> Gen<'a> {
                     3,
                     first,
                     left.trailing_zeros() as u8,
-                    mem(FP, at),
+                    mem(base, at),
                 );
                 left &= left - 1;
                 at += 16;
@@ -2261,18 +2283,49 @@ impl<'a> Gen<'a> {
     fn form_of_frame(&self, bytes: i32) -> u32 {
         match bytes {
             ..=504 if self.side == Side::AboveFramePointer => 0,
+            // A call touches nothing, so two frames have to stay within a page.
+            2048.. if self.probes_stack => 9,
             ..=4095 => 1,
             _ => 3,
         }
     }
+    fn lower_stack_pointer_by_x16(&mut self) {
+        if !self.probes_stack {
+            return self.rrr(WIDE | SUB_REG | EXTENDS | UXTX, SP, SP, X16);
+        }
+        self.rrr(WIDE | SUB_REG | EXTENDS | UXTX, X16, SP, X16);
+        let top = self.here();
+        self.load(I64, ZR, mem(SP, 0));
+        self.add_imm(I64, SP, SP, -4096);
+        self.rrr(WIDE | SUB_REG | SETS_FLAGS | EXTENDS | UXTX, ZR, SP, X16);
+        let again = aimed(B_COND | HI as u32, self.here(), top);
+        self.ins(again.expect("is near"));
+        self.add_imm(I64, SP, X16, 0);
+        self.load(I64, ZR, mem(SP, 0));
+    }
     /// Returns where the size goes.
     fn prologue(&mut self, form: u32) -> u32 {
+        self.begin_of_prologue = self.here();
+        if self.bytes_of_home != 0 {
+            self.pair(STP_X | MOVES_BASE_FIRST, 3, 0, 1, mem(SP, -64));
+            for i in [2, 4, 6] {
+                self.pair(STP_X, 3, i, i + 1, mem(SP, i as i32 * 8));
+            }
+        }
         if self.side == Side::BelowFramePointer {
             self.pair(STP_X | MOVES_BASE_FIRST, 3, FP, LR, mem(SP, -16));
-            self.add_imm(I64, FP, SP, 0);
+            let saved = self.bytes_saved_first() as i64;
+            if saved != 0 {
+                self.add_imm(I64, SP, SP, -saved);
+                self.save_or_restore_at(0, SP, 0);
+            }
+            self.add_imm(I64, FP, SP, saved);
         }
         let at = self.here();
         (0..form).for_each(|_| self.ins(0));
+        if self.describes_frames {
+            return at;
+        }
         if self.side == Side::AboveFramePointer {
             self.pair(STP_X, 3, FP, LR, mem(SP, 0));
             self.add_imm(I64, FP, SP, 0);
@@ -2283,10 +2336,60 @@ impl<'a> Gen<'a> {
         }
         at
     }
+    /// Ahead of the frame pointer, which is what can be described.
+    fn bytes_saved_first(&self) -> i32 {
+        self.describes_frames as i32 * self.bytes_saved()
+    }
+    /// Writes `.xdata` records. They have a step for every instruction of the prologue, the last first.
+    fn describe_frame(&mut self, f: &FnIr, start: u32) {
+        const SAVE_FPLR_X: u8 = 0x80;
+        const ADD_FP: u8 = 0xe2;
+        const NOP: u8 = 0xe3;
+        const END: u8 = 0xe4;
+        const END_C: u8 = 0xe5;
+        const SAVE_PAIR_OR_ONE: [[u16; 2]; 2] = [[0xc800, 0xd000], [0xd800, 0xdc00]];
+        const MOST_BYTES: u32 = ((1 << 18) - 1) * 4;
+        let (labels, alias) = (&self.s.labels, self.alias);
+        let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, |l| {
+            labels[resolve(alias, l)] & !PLACED
+        });
+        let saved = self.bytes_saved() as u8;
+        let mut steps = vec![END_C, ADD_FP, saved / 8];
+        let [gprs, fprs] = [GPRS, !GPRS].map(|class| (self.saved & class).count_ones() as u16);
+        for (class, count, first) in [(1, fprs, gprs), (0, gprs, 0)] {
+            for r in (0..count).step_by(2).rev() {
+                let step = SAVE_PAIR_OR_ONE[class][(r + 1 == count) as usize];
+                steps.extend((step | r << 6 | (first + r)).to_be_bytes());
+            }
+        }
+        if saved != 0 {
+            steps.push(saved / 16);
+        }
+        steps.push(SAVE_FPLR_X | 1);
+        if self.bytes_of_home != 0 {
+            steps.extend([NOP, NOP, NOP, self.bytes_of_home as u8 / 16]);
+        }
+        steps.extend((start..self.begin_of_prologue).step_by(4).map(|_| NOP));
+        steps.push(END);
+        let end = self.here();
+        for piece in (start..end).step_by(MOST_BYTES as usize) {
+            // Only the first has the prologue.
+            let steps = &steps[(piece == start) as usize..];
+            let words = steps.len().div_ceil(4);
+            let header = (words as u32) << 27
+                | (!handler.is_empty() as u32) << 20
+                | (end - piece).min(MOST_BYTES) >> 2;
+            let mut record = [&header.to_le_bytes(), steps].concat();
+            record.resize(4 + words * 4, END);
+            record.extend(&handler);
+            let record = self.link.literal(&record, 4);
+            self.link.functions.extend([piece, record]);
+        }
+    }
     fn bytes_of_frame(&self) -> i32 {
         let out = match self.side {
             Side::AboveFramePointer => 0,
-            Side::BelowFramePointer => self.out,
+            Side::BelowFramePointer => self.out - self.bytes_saved_first(),
         };
         ((self.spill_max + 15) & !15) + out
     }
@@ -2300,7 +2403,7 @@ impl<'a> Gen<'a> {
             _ => {
                 self.ins(MOVZ | (bytes as u32 & 0xffff) << 5 | X16 as u32);
                 self.ins(MOVK | 1 << 21 | bytes as u32 >> 16 << 5 | X16 as u32);
-                self.rrr(WIDE | SUB_REG | EXTENDS | UXTX, SP, SP, X16);
+                self.lower_stack_pointer_by_x16();
             }
         }
         self.pc = end;
@@ -2310,7 +2413,7 @@ impl<'a> Gen<'a> {
             self.save_or_restore(LOADS_IT);
             let bytes = match self.side {
                 Side::AboveFramePointer => self.bytes_of_frame(),
-                Side::BelowFramePointer => 16,
+                Side::BelowFramePointer => 16 + self.bytes_of_home,
             };
             if self.moves_sp || self.side == Side::BelowFramePointer {
                 self.add_imm(I64, SP, FP, 0);
@@ -2396,6 +2499,13 @@ impl<'a> Gen<'a> {
         if f.flags & FN_SAVE_ALL != 0 {
             self.saved = REGISTERS.saved[0] | REGISTERS.saved[1];
         }
+        if self.describes_frames {
+            // Only neighbors make a pair.
+            for class in REGISTERS.saved {
+                let unused = (self.saved & class).leading_zeros();
+                self.saved |= class & u64::MAX.unbounded_shr(unused);
+            }
+        }
         if self.tuning.counts && f.flags & (FN_TWICE | FN_NO_TIER) == 0 {
             self.counter = self.link.call_slot(f.func) + 8;
             self.link
@@ -2403,9 +2513,9 @@ impl<'a> Gen<'a> {
         }
         // Small displacements reach further up than down, but up there may be the arguments.
         let mut start = self.bytes_saved() as u32 + 16;
-        if f.flags & FN_VARARG != 0
-            || (0..f.nparams).any(|i| self.extra[f.params + i * 4 + 1] >= A_STACK)
-        {
+        let has_arguments_above = f.flags & FN_VARARG != 0
+            || (0..f.nparams).any(|i| self.extra[f.params + i * 4 + 1] >= A_STACK);
+        if has_arguments_above || self.describes_frames {
             self.side = Side::BelowFramePointer;
             start -= 16;
         }
@@ -2413,8 +2523,9 @@ impl<'a> Gen<'a> {
         let (bytes, _) = self.variables(f).lay_out(side, start, 16);
         self.framed = self.scopes[f.scope0].calls != 0
             || f.flags & FN_FRAME != 0
-            || side == Side::BelowFramePointer
-            || bytes != 16;
+            || has_arguments_above
+            || bytes != 16 * (side == Side::AboveFramePointer) as u32
+            || (self.describes_frames && f.flags & FN_ENTRY_POINT != 0);
         self.spill_max = bytes as i32 + BYTES_LIKELY_TO_BE_SPILLED;
         let l = &mut *self.link;
         let start = l.bump(CODE, 0, l.syms[f.func].align.max(16) as u64);
@@ -2437,15 +2548,41 @@ impl<'a> Gen<'a> {
         let (labels, alias) = (&self.s.labels, self.alias);
         self.link
             .write_addresses_of_labels(|l| labels[resolve(alias, l)] & !PLACED);
+        if self.describes_frames && self.framed {
+            self.describe_frame(f, start);
+        }
         self.link.syms[f.func].size = self.here() - start;
     }
-    fn emit(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr, bytes: i32) {
+    fn begin_handler(&mut self, s: &Stmt) {
+        let handler = Handler::at(self.extra, s.c);
+        let [begin, end, target] = handler.labels;
+        if begin != 0 {
+            self.tries.push([begin, end, s.a, target]);
+        }
+        self.pair(STP_X | MOVES_BASE_FIRST, 3, FP, LR, mem(SP, -16));
+        self.mov(I64, FP, X0 + 1);
+        let (argument, sp) = (
+            self.vars[handler.argument],
+            self.vars[handler.stack_pointer],
+        );
+        self.store(argument.mt, mem(FP, argument.off), X0);
+        self.add_imm(I64, X0, SP, 0);
+        self.store(I64, mem(FP, sp.off), X0);
+        let room = ((self.out + 15) & !15) as i64;
+        if room < 2048 {
+            return self.add_imm(I64, SP, SP, -room);
+        }
+        self.mov_imm(I64, X16, room);
+        self.lower_stack_pointer_by_x16();
+    }
+    fn emit(&mut self, stmts: &[Stmt], back: &UVec<u8>, f: &FnIr, mut bytes: i32) {
         self.s.labels.fill(self.alias.len(), 0);
         self.s.jumps.clear();
         self.s.tables.clear();
         self.s.addresses.clear();
         self.s.cold.clear();
         self.s.awaited.clear();
+        self.tries.clear();
         if self.counter != 0 {
             self.count(Tuning::COST_OF_CALL, 0);
         }
@@ -2477,6 +2614,10 @@ impl<'a> Gen<'a> {
                     || (s.b != 0 && self.s.labels[self.resolve(s.b)] != 0);
                 if self.live {
                     self.place(s.a);
+                    if s.x == BEGINS_HANDLER {
+                        bytes = self.spill_max;
+                        self.begin_handler(&s);
+                    }
                     if s.x == 1 && self.counter != 0 {
                         self.count(1, if s.c != 0 { s.c } else { crate::tier::NOWHERE });
                     }
@@ -2518,6 +2659,13 @@ impl<'a> Gen<'a> {
                         self.give_back(&s);
                     }
                     self.free = self.pool;
+                    if s.x == ENDS_HANDLER {
+                        self.load(I64, X16, mem(FP, self.vars[s.b].off));
+                        self.add_imm(I64, SP, X16, 0);
+                        self.pair(LDP_X_AND_MOVE_BASE, 3, FP, LR, mem(SP, 16));
+                        self.ins(RET);
+                        self.live = false;
+                    }
                     let is_nothing = |s: &Stmt| matches!(s.op, S_SCOPE | S_NOP | S_RET);
                     if self.live && stmts.len() - i <= 6 && stmts[i..].iter().all(is_nothing) {
                         break;

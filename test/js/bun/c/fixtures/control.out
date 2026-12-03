@@ -1,6 +1,6 @@
 many_operands 2e5ee7002765caea same
 later_function 1157a same
-line_behind_an_inlined_call 834 same
+line_behind_an_inlined_call 833 same
 loop_with_two_entries 60000000a32 same
 switches c2100aeb6594a62a same
 jumps f same

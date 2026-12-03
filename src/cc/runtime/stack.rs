@@ -1,7 +1,7 @@
 //! The compiler has a stack of its own, because compiled code may run on a small one.
 use crate::backend;
-use crate::cpu::{DefaultRounding, call_on_stack};
-use crate::os::{Region, Undisturbed};
+use crate::cpu::DefaultRounding;
+use crate::os::{Stack, Undisturbed, at_fork};
 use bun_cc::Diagnostic;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -12,15 +12,13 @@ use core::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const BYTES: usize = 64 << 20;
-/// The largest size of pages.
-const BYTES_OF_GUARD: usize = 64 << 10;
 /// What the deepest parse leaves to the passes that walk its trees.
 const BYTES_KEPT_FREE: usize = 48 << 20;
 
-type Held = MutexGuard<'static, Option<Region>>;
+type Held = MutexGuard<'static, Option<Stack>>;
 
 #[allow(clippy::disallowed_types, reason = "as above")]
-static STACK: Mutex<Option<Region>> = Mutex::new(None);
+static STACK: Mutex<Option<Stack>> = Mutex::new(None);
 
 struct HeldAcrossFork(UnsafeCell<Option<Held>>);
 // SAFETY: only the holder of the lock gets at it.
@@ -47,17 +45,10 @@ extern "C" fn after_fork_in_child() {
     after_fork_in_parent();
 }
 
-fn new_stack() -> Option<Region> {
-    let stack = Region::new(BYTES).filter(|stack| stack.forbid_access(0..BYTES_OF_GUARD))?;
+fn new_stack() -> Option<Stack> {
+    let stack = Stack::new(BYTES)?;
     backend::start_in_this_process();
-    // SAFETY: functions without parameters.
-    unsafe {
-        libc::pthread_atfork(
-            Some(before_fork),
-            Some(after_fork_in_parent),
-            Some(after_fork_in_child),
-        )
-    };
+    at_fork(before_fork, after_fork_in_parent, after_fork_in_child);
     Some(stack)
 }
 
@@ -106,9 +97,10 @@ fn run_on_stack(work: &mut dyn FnMut(usize)) {
     if stack.is_none() {
         *stack = new_stack();
     }
-    let Some(bottom) = stack.as_ref().map(Region::as_ptr) else {
+    let Some(stack) = stack.as_mut() else {
         return;
     };
+    let bottom = stack.bottom();
     let mut run: &mut dyn FnMut() = &mut || work(bottom.addr() + BYTES_KEPT_FREE);
     // SAFETY: the stack belongs to the holder of the lock.
     unsafe {
@@ -116,7 +108,7 @@ fn run_on_stack(work: &mut dyn FnMut(usize)) {
         let mut fake_stack = core::ptr::null_mut();
         #[cfg(bun_asan)]
         __sanitizer_start_switch_fiber(&raw mut fake_stack, bottom.cast(), BYTES);
-        call_on_stack(arrive, (&raw mut run).cast(), bottom.add(BYTES));
+        stack.call(arrive, (&raw mut run).cast());
         #[cfg(bun_asan)]
         __sanitizer_finish_switch_fiber(fake_stack, core::ptr::null_mut(), core::ptr::null_mut());
     }

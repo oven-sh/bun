@@ -166,6 +166,9 @@ impl Variables<'_> {
         }
         // From here on `bytes` is where a scope ends, and so where those within it begin.
         let mut most = [0; 2];
+        if f.flags & FN_TRY != 0 {
+            (f.scope0 + 1..f.scope1).for_each(|s| self.scopes[s].parent = s - 1);
+        }
         for s in f.scope0..f.scope1 {
             let p = self.scopes[self.scopes[s].parent];
             let d = &mut self.scopes[s];

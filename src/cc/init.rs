@@ -115,6 +115,7 @@ impl Tu {
                 LongDouble::from_bytes(format, self.g.link.read_array(at))
             }
             NEG => self.eval_long_double(format, d.a)?.neg(),
+            FABS => self.eval_long_double(format, d.a)?.abs(),
             I2F | U2F if self.is_const(d.a) => {
                 let v = self.nd(d.a).imm();
                 if d.op == U2F {

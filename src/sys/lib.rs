@@ -5028,6 +5028,21 @@ impl DynLib {
         let address = unsafe { dlsym(self.handle, name.as_ptr()) };
         (!address.is_null()).then_some(address)
     }
+    /// As [`Self::lookup`], without the libraries that this one depends on.
+    #[cfg(unix)]
+    pub fn lookup_own(&self, name: &ZStr) -> Option<*mut c_void> {
+        let address = self.lookup(name)?;
+        let mut info = core::mem::MaybeUninit::<libc::Dl_info>::uninit();
+        // SAFETY: `dladdr` fills `info` unless it returns zero, and `RTLD_NOLOAD` runs nothing.
+        let owner = unsafe {
+            if libc::dladdr(address, info.as_mut_ptr()) == 0 {
+                return None;
+            }
+            let path = ZStr::from_c_ptr(info.assume_init().dli_fname);
+            Self::open_with_flags(path, libc::RTLD_LAZY | libc::RTLD_NOLOAD)?
+        };
+        (owner.handle == self.handle).then_some(address)
+    }
     /// SAFETY: `T` is a pointer to what the symbol names, and is not used after `self` is dropped.
     pub unsafe fn lookup_as<T>(&self, name: &ZStr) -> Option<T> {
         const { assert!(core::mem::size_of::<T>() == core::mem::size_of::<*mut c_void>()) };

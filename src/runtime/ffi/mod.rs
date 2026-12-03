@@ -12,6 +12,8 @@
 mod ffi_body;
 
 pub(crate) mod c_module;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod c_process;
 
 #[path = "FFIObject.rs"]
 pub(crate) mod ffi_object_draft;

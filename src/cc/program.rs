@@ -1,6 +1,6 @@
-use crate::ir::{F64, FnIr, I8, Ir};
+use crate::ir::{F64, FnIr, I8, I32, Ir};
 use crate::lex::{Text, tidy};
-use crate::link::Link;
+use crate::link::{BYTES_OF_PROGRAM, G_FUNC, Link};
 use crate::pp::{File, OWN_HEADERS};
 use crate::target::{Arch, Target};
 use crate::tier::{Backend, Interrupted};
@@ -51,17 +51,24 @@ pub struct Source<'a> {
 pub trait Host: Send {
     /// False if there is no such file.
     fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool;
+    fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool;
     /// The address, or zero.
     fn symbol(&self, name: &[u8]) -> u64;
+    /// From now on `symbol` looks there first. False if there is no such library, be it in `directory` or where the system has them.
+    fn link_with(&self, library: &[u8], directory: &[u8]) -> bool;
 }
 
 /// `BYTES_OF_PROGRAM` bytes in which the program runs. They are zero at first.
 pub trait Memory: Send {
     fn base(&self) -> u64;
+    /// All that lies in there is about to be used. False if there is not enough.
+    fn provide(&mut self, part: core::ops::Range<u32>) -> bool;
     fn read(&self, at: u32, into: &mut [u8]);
     fn write(&mut self, at: u32, bytes: &[u8]);
     /// All at once, and after all that has been written.
     fn store(&mut self, at: u32, word: u64);
+    /// The words of `RUNTIME_FUNCTION`s, for code that lies behind all so far. False if there is not enough memory.
+    fn add_functions(&mut self, functions: &[u32]) -> bool;
 }
 
 /// What a program needs that runs where it is compiled.
@@ -183,6 +190,8 @@ pub struct Interface {
     pub constructors: Vec<usize>,
     /// `__attribute__((destructor))`, the last to run first.
     pub destructors: Vec<usize>,
+    /// Each is a `PIMAGE_TLS_CALLBACK`.
+    pub callbacks_for_threads: Vec<usize>,
 }
 
 /// What all translation units share.
@@ -267,6 +276,8 @@ impl Tu {
             KUSHORT => ValueType::U16,
             KINT => ValueType::I32,
             KUINT => ValueType::U32,
+            KLONG if t.mt == I32 => ValueType::I32,
+            KULONG if t.mt == I32 => ValueType::U32,
             KLONG | KLLONG => ValueType::I64,
             KULONG | KULLONG => ValueType::U64,
             KFLOAT => ValueType::F32,
@@ -346,7 +357,10 @@ impl Compiler {
         let ([arch, system], rest) = (o.target.macros(), include_bytes!("predefined.h"));
         g.prelude = g.text.add(&[b"\n", arch, system, rest, inline, &o.prelude]);
         g.first_system_dir = o.include_dirs.len() as i32;
-        let own = [OWN_HEADERS.to_vec()];
+        let mut own = vec![OWN_HEADERS.to_vec()];
+        if o.target.follows_microsoft() {
+            own.push([OWN_HEADERS, b"windows/"].concat());
+        }
         for dir in o
             .include_dirs
             .iter()
@@ -466,29 +480,38 @@ impl Tu {
     }
     fn link_program(&mut self) -> Res<Interface> {
         let l = &mut self.g.link;
-        let [constructors, destructors] = [&l.ctors, &l.dtors].map(|noted| {
+        let lists = [&l.ctors, &l.dtors, &l.callbacks_for_threads].map(|noted| {
             let mut noted = noted.clone();
             noted.sort_by_key(|&(priority, _)| priority);
             let functions = noted.into_iter().map(|(_, f)| f);
             functions.filter(|&f| l.defines(f)).collect::<Vec<_>>()
         });
-        constructors
-            .iter()
-            .chain(&destructors)
-            .for_each(|&f| l.want(f));
+        lists.iter().flatten().for_each(|&f| l.want(f));
         if !self.g.lazy {
             self.compile_what_is_used()?;
         }
         self.finish_linking()?;
-        let mut addresses = |functions: Vec<u32>| {
-            let functions = functions.into_iter();
-            functions
-                .map(|f| self.g.link.final_address(f) as usize)
-                .collect()
-        };
+        let [constructors, destructors, callbacks_for_threads] = lists.map(|functions| {
+            let (l, mut all) = (&mut self.g.link, Vec::new());
+            for f in functions {
+                let address = l.final_address(f);
+                if l.syms[f].fl & G_FUNC != 0 {
+                    all.push(address as usize);
+                    continue;
+                }
+                for at in (0..l.syms[f].size & !7).step_by(8) {
+                    let listed = u64::from_le_bytes(l.read_array((address - l.base) as u32 + at));
+                    if listed.wrapping_sub(l.base) < BYTES_OF_PROGRAM as u64 {
+                        all.push(listed as usize);
+                    }
+                }
+            }
+            all
+        });
         let mut interface = Interface {
-            constructors: addresses(constructors),
-            destructors: addresses(destructors),
+            constructors,
+            destructors,
+            callbacks_for_threads,
             exports: Vec::with_capacity(self.g.exported.len()),
         };
         for i in 0..self.g.exported.n() {

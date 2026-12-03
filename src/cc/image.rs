@@ -1,10 +1,10 @@
 //! A compiled program as bytes. Code finds everything relative to itself, but for the pointers that are listed.
-use crate::link::{AREAS, BSS, BYTES_OF_PROGRAM, Link};
+use crate::link::{AREAS, BSS, BYTES_OF_PROGRAM, Link, could_not_load};
 use crate::program::{Diagnostic, Export, Host, Interface, Memory, Signature, ValueType};
 use crate::target::Target;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 struct Writer(Vec<u8>);
 
@@ -54,14 +54,21 @@ pub(crate) fn write(mut link: Link, is_entry_point: bool, interface: &Interface)
         out.word(size);
         out.bytes(used);
     }
+    out.words(link.functions.iter().copied());
     out.words(link.absolute.all().iter().copied());
+    out.word(link.libraries.len() as u32);
+    link.libraries.iter().for_each(|name| out.bytes(name));
     out.word(link.imports.n());
     for &[at, symbol] in link.imports.all() {
         out.word(at);
         out.word(link.may_be_null(symbol) as u32);
         out.bytes(link.name(symbol));
     }
-    for functions in [&interface.constructors, &interface.destructors] {
+    for functions in [
+        &interface.constructors,
+        &interface.destructors,
+        &interface.callbacks_for_threads,
+    ] {
         out.words(functions.iter().map(|&f| (f as u64 - base) as u32));
     }
     out.word(interface.exports.len() as u32);
@@ -125,23 +132,27 @@ pub struct Loaded {
     pub interface: Interface,
 }
 
-pub fn load(host: &dyn Host, memory: &mut impl Memory, bytes: &[u8]) -> Result<Loaded, Diagnostic> {
+/// Libraries are looked for in `directory` first.
+pub fn load(
+    host: &dyn Host,
+    memory: &mut impl Memory,
+    bytes: &[u8],
+    directory: &[u8],
+) -> Result<Loaded, Diagnostic> {
     let mut undefined = None;
-    fill(host, memory, bytes, &mut undefined).ok_or_else(|| {
-        Diagnostic::from(match undefined {
-            Some(name) => format!("undefined symbol \"{}\"", crate::util::lossy(name)),
-            None => {
-                "the compiled C code is damaged, or for another platform or version of Bun".into()
-            }
-        })
+    fill(host, memory, bytes, directory, &mut undefined).ok_or_else(|| {
+        Diagnostic::from(undefined.unwrap_or_else(|| {
+            "the compiled C code is damaged, or for another platform or version of Bun".into()
+        }))
     })
 }
 
-fn fill<'a>(
+fn fill(
     host: &dyn Host,
     memory: &mut impl Memory,
-    bytes: &'a [u8],
-    undefined: &mut Option<&'a [u8]>,
+    bytes: &[u8],
+    directory: &[u8],
+    undefined: &mut Option<String>,
 ) -> Option<Loaded> {
     let mut from = Reader(bytes.strip_prefix(MAGIC)?);
     if from.word()? != VERSION || from.bytes()? != Target::HOST.name().as_bytes() {
@@ -154,10 +165,17 @@ fn fill<'a>(
         let end = AREAS
             .get(area + 1)
             .map_or(BYTES_OF_PROGRAM, |&end| end as usize);
-        if used.len() > size || size > end - start as usize {
+        if used.len() > size
+            || size > end - start as usize
+            || !memory.provide(start..start + size as u32)
+        {
             return None;
         }
         memory.write(start, used);
+    }
+    let functions: Vec<u32> = from.words()?.collect();
+    if !functions.is_empty() && !memory.add_functions(&functions) {
+        return None;
     }
     let mut add = |at: u32, value: u64| {
         (at as usize + 8 <= BYTES_OF_PROGRAM).then(|| {
@@ -170,11 +188,19 @@ fn fill<'a>(
     for at in from.words()? {
         add(at, base)?;
     }
+    let mut missing = String::new();
+    for _ in 0..from.word()? {
+        let library = from.bytes()?;
+        if !host.link_with(library, directory) {
+            missing += &could_not_load(library);
+        }
+    }
     for _ in 0..from.word()? {
         let (at, may_be_null, name) = (from.word()?, from.word()?, from.bytes()?);
         let address = host.symbol(name);
         if address == 0 && may_be_null == 0 {
-            *undefined = Some(name);
+            let name = crate::util::lossy(name);
+            *undefined = Some(format!("undefined symbol \"{name}\"{missing}"));
             return None;
         }
         add(at, address)?;
@@ -183,6 +209,7 @@ fn fill<'a>(
     let mut interface = Interface {
         constructors: from.words()?.map(address).collect(),
         destructors: from.words()?.map(address).collect(),
+        callbacks_for_threads: from.words()?.map(address).collect(),
         exports: Vec::new(),
     };
     for _ in 0..from.word()? {

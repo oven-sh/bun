@@ -951,10 +951,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             && !crate::ffi::c_module::Bun__FFI__isDisabled()
         {
             let mut log = bun_ast::Log::init();
-            let exit_code = crate::ffi::c_module::run(entry_path, &ctx.passthrough, &mut log);
-            let _ = log.print(Output::error_writer());
-            if let Some(exit_code) = exit_code.unwrap_or(Some(1)) {
-                Global::exit(exit_code as u32);
+            if crate::ffi::c_module::run(entry_path, &ctx.passthrough, &mut log).is_err() {
+                let _ = log.print(Output::error_writer());
+                Global::exit(1);
             }
         }
 

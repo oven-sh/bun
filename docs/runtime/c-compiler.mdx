@@ -10,8 +10,8 @@ Bun has experimental support for compiling and running C from JavaScript with lo
 ## Importing a `.c` file
 
 <Note>
-  Only on Linux and macOS for now. The headers of the C library, such as `stdio.h`, come from `/usr/include` or the
-  macOS SDK, and from the directories in `C_INCLUDE_PATH`.
+  The headers of the C library, such as `stdio.h`, come from `/usr/include`, the macOS SDK or the Windows SDK, and from
+  the directories in `C_INCLUDE_PATH`.
 </Note>
 
 Every function that is not `static` is an export. Its C signature says how values are converted.
@@ -75,6 +75,24 @@ int main(int argc, char **argv, napi_env env) {
 ```
 
 `napi.h`, of the package `node-addon-api`, is C++ and cannot be included.
+
+### Libraries
+
+C code can call what the process has loaded, which includes the C library. `#pragma comment(lib, "name")` loads a shared library, on every platform. Bun looks for it next to the file that has the `#pragma`, or next to the output of `bun build`, and then where the system keeps its libraries.
+
+```c main.c
+#include <stdio.h>
+#include <zlib.h>
+#pragma comment(lib, "z")
+
+int main(void) {
+  puts(zlibVersion());
+}
+```
+
+### Windows
+
+On Windows Bun compiles the dialect of Microsoft's compiler: `_MSC_VER` is defined and `__GNUC__` is not, `long` has 32 bits, and `__declspec`, `__try` and the functions of `intrin.h` are there. So are the extensions of GCC, such as `__attribute__` and statement expressions. Hot functions are not optimized on Windows yet.
 
 ### When the code is compiled
 

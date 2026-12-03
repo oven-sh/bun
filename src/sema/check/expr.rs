@@ -4696,6 +4696,12 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_context_checked(file, e, func) {
             return;
         }
+        // While a loop is analyzed, the check assigns from the types that the loop has by now, and
+        // nothing assigns again. The check of an earlier file may get here with other types.
+        let is_in_flow_loop = !self.flow_loops.is_empty();
+        if is_in_flow_loop {
+            self.discard_task_unless_first();
+        }
         // `links.flags |= NodeCheckFlagsContextChecked`, before anything else is read. The entry has
         // `getContextualSignature` until the signature for `assignContextualParameterTypes` exists.
         let checking = (self.context_checking).push(file, func, (contextual_signature, false));
@@ -4859,6 +4865,14 @@ impl<'p, 's> Checker<'p, 's> {
         self.contextual_signature_in_check = outer_in_check;
         if is_check_final {
             (self.p.context_checked).insert(&self.task, (file, func), assigned, Stored::new());
+            if is_in_flow_loop {
+                (self.p.context_checked_in_loops).insert(
+                    &self.task,
+                    (file, func),
+                    (),
+                    Stored::new(),
+                );
+            }
             self.context_checked_here.insert((file, func));
             if let Some(this) = assigned_this {
                 let name = (file, self.hir(file)[f.this_param].pat);
@@ -4866,7 +4880,14 @@ impl<'p, 's> Checker<'p, 's> {
             }
         } else if let Some(at) = self.frames.iter().position(|frame| frame.marks.tainted()) {
             let serial = self.frames[at].serial;
-            let under = (at, serial, (file, func), assigned, assigned_this);
+            let under = (
+                at,
+                serial,
+                (file, func),
+                assigned,
+                assigned_this,
+                is_in_flow_loop,
+            );
             self.context_checked_under.push(under);
         }
     }
@@ -4932,7 +4953,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `links.flags&NodeCheckFlagsContextChecked != 0`. The first contextual check of a function
     /// also updates the inference context of the enclosing call. Another thread's check updated
     /// that thread's context, so its entry in `Program::context_checked` counts only if no
-    /// inference context of this checker covers `e`.
+    /// inference context of this checker covers `e`, or if that check ran while a loop was
+    /// analyzed: tsc stored no signature for the call then, and one checker resolves the call
+    /// again too, with the parameter types of the first check.
     fn is_context_checked(&mut self, file: FileId, e: ExprId, func: FnId) -> bool {
         // `context_checked_here` is a subset of `Program::context_checked`.
         self.context_checking.contains(file, func)
@@ -4940,6 +4963,9 @@ impl<'p, 's> Checker<'p, 's> {
             || (self.p.context_checked.get(&self.task, &(file, func))).is_some()
                 && (self.inference_contexts.is_empty()
                     || self.context_checked_here.contains(&(file, func))
+                    || (self.p.context_checked_in_loops)
+                        .get(&self.task, &(file, func))
+                        .is_some()
                     || !self
                         .get_inference_context(file, e)
                         .is_some_and(|level| self.inference_contexts[level].context.is_some()))

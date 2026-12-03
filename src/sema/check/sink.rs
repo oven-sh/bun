@@ -679,7 +679,8 @@ impl Checker<'_, '_> {
     }
 
     /// Call when `serialization_level` decides whether an error is reported. The check of an earlier file may get there in
-    /// another number of messages, but not if it finds what this task has stored.
+    /// another number of messages, but not if it finds what this task has stored. The same goes for the first check of
+    /// a function in its context while a loop is analyzed, and the types that the loop has then.
     #[cold]
     pub(super) fn discard_task_unless_first(&self) {
         let innermost = self.stack.len().saturating_sub(1);

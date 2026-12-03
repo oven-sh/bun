@@ -83,6 +83,10 @@
 //! - **A task that finds an error while it prints a message is only trusted if it's first**
 //!   (`Checker::discard_task_unless_first`). tsc drops what it finds two messages deep. The check of an earlier file may
 //!   get there in more messages or in fewer, but not if it finds what the later task has stored.
+//! - **So is a task that checks a function in its context for the first time while a loop is analyzed.** The check
+//!   gives the parameters their types from the types that the loop has by then, and tsc never assigns them again. The
+//!   check of an earlier file may get there when the loop has other types, and a task that ignores this task's commit
+//!   (`View::hides`) would go through the loop itself and find a part of what this task stored.
 //! - **What a task stores about an expression of the file it visits never leaves the task**
 //!   (`crate::table::Location::KEEPS_VISITED_FILE_LOCAL`). That's most of what a check stores, and other tasks rarely
 //!   look it up. It's neither logged nor counted as a `Task::hold_back`.

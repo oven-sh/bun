@@ -2154,54 +2154,75 @@ const TASK_GROUPINGS: [(&str, TaskSize, u32, bool); 6] = [
     ),
 ];
 
-/// `--task-groupings --root=<directory> <name>..`: which files share a task depends on timing, so the report must not
-/// depend on it. Checks each of `projects`, which are directories, under the first two entries of `TASK_GROUPINGS` and
-/// one of the others, on one thread, so that a run is repeatable. Prints the reports that differ from the first entry's,
-/// then how many tasks each entry took for how many files. Returns true if no report differs.
-fn compare_task_groupings(projects: &[String], lib_dir: &str, threads: usize) -> bool {
-    let check = |project: &str, (_, task_size, order, discards_first_visits): (_, _, _, _)| {
-        let request = Request {
-            compiler_options: &[],
-            cwd: project.as_bytes(),
-            project: None,
-            listed_projects: None,
-            build: false,
-            errors: &[],
-            paths: &[],
-            are_entry_points: false,
-            threads: 1,
-            libs: bun_sema_driver::Libs::Directory(lib_dir.as_bytes()),
-            progress: None,
-            order,
-            plan_options: bun_sema_driver::PlanOptions {
-                task_size,
-                discards_first_visits,
-                ..Default::default()
-            },
-            script_kinds: &[],
-            script_kinds_by_extension: &[],
-            conditions: &[],
-            stops_like_tsc: true,
-            uses_typescript_wording: false,
-            after_file: None,
-        };
-        bun_sema_driver::check_then(&request, |report| {
-            let mut printed = Vec::new();
-            let style = bun_sema_driver::format::Style {
-                layout: bun_sema_driver::format::Layout::Plain,
-                color: false,
-                cwd: &bun_sema_driver::host::from_native(project.as_bytes()),
-                is_case_sensitive: report.is_case_sensitive,
-                github_annotations: false,
-                width: 0,
-                show_all: true,
-            };
-            bun_sema_driver::format::write_diagnostics(&mut printed, &report, &style);
-            (printed, [report.tasks_run, report.files_checked])
-        })
+/// Checks `project`, a directory, on one thread. Returns the report as text, `Report::tasks_run` and
+/// `Report::files_checked`. `task_size`, `order` and `discards_first_visits`: see `TASK_GROUPINGS`.
+fn check_in_tasks(
+    project: &str,
+    lib_dir: &str,
+    (task_size, order, discards_first_visits): (TaskSize, u32, bool),
+) -> (Vec<u8>, [usize; 2]) {
+    let request = Request {
+        compiler_options: &[],
+        cwd: project.as_bytes(),
+        project: None,
+        listed_projects: None,
+        build: false,
+        errors: &[],
+        paths: &[],
+        are_entry_points: false,
+        threads: 1,
+        libs: bun_sema_driver::Libs::Directory(lib_dir.as_bytes()),
+        progress: None,
+        order,
+        plan_options: bun_sema_driver::PlanOptions {
+            task_size,
+            discards_first_visits,
+            ..Default::default()
+        },
+        script_kinds: &[],
+        script_kinds_by_extension: &[],
+        conditions: &[],
+        stops_like_tsc: true,
+        uses_typescript_wording: false,
+        after_file: None,
     };
-    let tasks_and_files = Guarded::new([[0; 2]; TASK_GROUPINGS.len()]);
-    let different = Guarded::new(Vec::new());
+    bun_sema_driver::check_then(&request, |report| {
+        let mut printed = Vec::new();
+        let style = bun_sema_driver::format::Style {
+            layout: bun_sema_driver::format::Layout::Plain,
+            color: false,
+            cwd: &bun_sema_driver::host::from_native(project.as_bytes()),
+            is_case_sensitive: report.is_case_sensitive,
+            github_annotations: false,
+            width: 0,
+            show_all: true,
+        };
+        bun_sema_driver::format::write_diagnostics(&mut printed, &report, &style);
+        (printed, [report.tasks_run, report.files_checked])
+    })
+}
+
+/// Returns the values of `Request::order` that queue `files` files in every order that it can queue them in. The file
+/// with index `i` has the key `(i + 1) * order` (mod 2^32). Two keys change places where `order / 2^32` passes a
+/// fraction with a denominator up to `files`, so there's one value halfway between each two neighbors among those
+/// fractions. Seven files have 18 such orders. More files are queued as if there were seven.
+fn file_orders(files: usize) -> Vec<u32> {
+    let n = files.clamp(1, 7) as u64;
+    // `a / b` and `c / d` are neighbors in the Farey sequence of order `n`.
+    let (mut a, mut b, mut c, mut d) = (0, 1, 1, n);
+    let mut orders = Vec::new();
+    while c <= n {
+        // An odd multiplier maps the keys one to one.
+        let halfway = ((a * d + c * b) << 31) / (b * d);
+        orders.push(halfway as u32 | 1);
+        let k = (n + b) / d;
+        (a, b, c, d) = (c, d, k * c - a, k * d - b);
+    }
+    orders
+}
+
+/// Calls `run` with each number below `count`, on `threads` threads.
+fn on_threads(threads: usize, count: usize, run: impl Fn(usize) + Sync) {
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
@@ -2211,32 +2232,89 @@ fn compare_task_groupings(projects: &[String], lib_dir: &str, threads: usize) ->
                 bun_core::StackCheck::configure_thread();
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(project) = projects.get(i) else {
+                    if i >= count {
                         break;
-                    };
-                    let mut expected = Vec::new();
-                    for (nth, &grouping) in TASK_GROUPINGS.iter().enumerate() {
-                        if nth > 1 && nth - 2 != i % (TASK_GROUPINGS.len() - 2) {
-                            continue;
-                        }
-                        let (printed, [tasks, files]) = check(project, grouping);
-                        let sums = &mut tasks_and_files.lock()[nth];
-                        *sums = [sums[0] + tasks, sums[1] + files];
-                        if nth == 0 {
-                            expected = printed;
-                        } else if printed != expected {
-                            let both = format!(
-                                "{project} differs with {}:\n{}by cost:\n{}",
-                                grouping.0,
-                                text(&printed),
-                                text(&expected)
-                            );
-                            different.lock().push((i, nth, both));
-                        }
                     }
+                    run(i);
                 }
             });
             spawned.unwrap();
+        }
+    });
+}
+
+/// `--file-orders --root=<directory> <name>..`: which task begins first depends on timing, so the report must not
+/// depend on it. Checks each of `projects`, which are directories, on one thread with its files queued in each order of
+/// `file_orders`, so that a run is repeatable. Prints the reports that differ from the one that `bun check --threads=1`
+/// gives, then how many orders it tried. Returns true if no report differs.
+fn compare_file_orders(projects: &[String], lib_dir: &str, threads: usize) -> bool {
+    let in_order = |project: &str, order: u32| {
+        check_in_tasks(project, lib_dir, (TaskSize::ByCost, order, false))
+    };
+    let expected = Guarded::new(vec![(Vec::new(), 0); projects.len()]);
+    on_threads(threads, projects.len(), |i| {
+        let (printed, [_, files]) = in_order(&projects[i], 1);
+        expected.lock()[i] = (printed, files);
+    });
+    let expected = std::mem::take(&mut *expected.lock());
+    let orders = expected
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(_, files))| file_orders(files).into_iter().map(move |order| (i, order)));
+    let orders: Vec<(usize, u32)> = orders.collect();
+    let different = Guarded::new(Vec::new());
+    on_threads(threads, orders.len(), |at| {
+        let (i, order) = orders[at];
+        let (project, expected) = (&projects[i], &expected[i].0);
+        let (printed, _) = in_order(project, order);
+        if printed != *expected {
+            let both = format!(
+                "{project} differs with order {order}:\n{}in the order of one thread:\n{}",
+                text(&printed),
+                text(expected)
+            );
+            different.lock().push((i, order, both));
+        }
+    });
+    let mut different = std::mem::take(&mut *different.lock());
+    different.shared_sort_unstable_by_key(|it| (it.0, it.1));
+    for (_, _, both) in &different {
+        output_line!("{both}");
+    }
+    output_line!("{} orders", orders.len());
+    different.is_empty()
+}
+
+/// `--task-groupings --root=<directory> <name>..`: which files share a task depends on timing, so the report must not
+/// depend on it. Checks each of `projects`, which are directories, under the first two entries of `TASK_GROUPINGS` and
+/// one of the others, on one thread, so that a run is repeatable. Prints the reports that differ from the first entry's,
+/// then how many tasks each entry took for how many files. Returns true if no report differs.
+fn compare_task_groupings(projects: &[String], lib_dir: &str, threads: usize) -> bool {
+    let tasks_and_files = Guarded::new([[0; 2]; TASK_GROUPINGS.len()]);
+    let different = Guarded::new(Vec::new());
+    on_threads(threads, projects.len(), |i| {
+        let project = &projects[i];
+        let mut expected = Vec::new();
+        for (nth, &(name, task_size, order, discards_first_visits)) in
+            TASK_GROUPINGS.iter().enumerate()
+        {
+            if nth > 1 && nth - 2 != i % (TASK_GROUPINGS.len() - 2) {
+                continue;
+            }
+            let grouping = (task_size, order, discards_first_visits);
+            let (printed, [tasks, files]) = check_in_tasks(project, lib_dir, grouping);
+            let sums = &mut tasks_and_files.lock()[nth];
+            *sums = [sums[0] + tasks, sums[1] + files];
+            if nth == 0 {
+                expected = printed;
+            } else if printed != expected {
+                let both = format!(
+                    "{project} differs with {name}:\n{}by cost:\n{}",
+                    text(&printed),
+                    text(&expected)
+                );
+                different.lock().push((i, nth, both));
+            }
         }
     });
     let mut different = std::mem::take(&mut *different.lock());
@@ -2668,14 +2746,19 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
             .find_map(|a| a.strip_prefix(&format!("--{name}=")).map(str::to_owned))
     };
     let number = |name: &str| flag(name).and_then(|n| n.parse().ok());
-    if args.iter().any(|it| it == "--task-groupings") {
+    let has = |name: &str| args.iter().any(|it| it == name);
+    if has("--task-groupings") || has("--file-orders") {
         let (Some(lib_dir), Some(root)) = (flag("lib"), flag("root")) else {
             error_line!("--lib and --root are required");
             return false;
         };
         let names = args.iter().filter(|it| !it.starts_with("--"));
         let projects: Vec<String> = names.map(|name| format!("{root}/{name}")).collect();
-        return compare_task_groupings(&projects, &lib_dir, number("threads").unwrap_or(8));
+        let threads = number("threads").unwrap_or(8);
+        if has("--file-orders") {
+            return compare_file_orders(&projects, &lib_dir, threads);
+        }
+        return compare_task_groupings(&projects, &lib_dir, threads);
     }
     let (Some(lib_dir), Some(test_lib)) = (flag("lib"), flag("testlib")) else {
         error_line!("--lib and --testlib are required");

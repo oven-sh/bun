@@ -202,7 +202,7 @@ macro_rules! buffered_fields {
             distributed_intersections sig_params
             sig_type_params resolved_return_types call_signatures construct_signatures candidate_orders members
             resolved_type_arguments instantiations key_properties composed outer_type_params declared_type_params
-            identity_mappers identity_mappers_with_adopted base_types context_checked relations variances
+            identity_mappers identity_mappers_with_adopted base_types context_checked context_checked_in_loops relations variances
             awaited_types mapped_prop_types reverse_mapped_cache optional_properties intersected_props
             union_properties union_objects intersection_objects keys_of_properties never_intersections mapped_targets inferred_constraints constraints plain_global_refs
             equivalent_base_types type_param_constraints enum_values type_param_defaults
@@ -541,6 +541,10 @@ pub struct Program<'s> {
     /// `assignContextualParameterTypes`. `None` means it wasn't called.
     context_checked:
         ByNode<(FileId, FnId), AssignedSignature, buffered!(context_checked), &'s Session>,
+    /// The functions of `context_checked` whose first check ran while a loop was analyzed. tsc stores no signature for
+    /// the call around such a function then, and resolves the call again. See `Checker::is_context_checked`.
+    context_checked_in_loops:
+        ByNode<(FileId, FnId), (), buffered!(context_checked_in_loops), &'s Session>,
     /// `contextFreeTypes` for a function.
     context_free_types: ByNode<(FileId, FnId), TypeId, buffered!(context_free_types), &'s Session>,
     /// The diagnostics `resolveCall` reported for a call each time it was resolved again while its
@@ -823,6 +827,7 @@ impl<'s> Program<'s> {
             jsx_attributes_types: ByNode::new_in(&exprs, session),
             call_diagnostics: ByNodeIndirect::new_in(&exprs, session),
             context_checked: ByNode::new_in(&fns, session),
+            context_checked_in_loops: ByNode::new_in(&fns, session),
             context_free_types: ByNode::new_in(&fns, session),
             diagnostics_of_re_resolved_calls: ByNodeIndirect::new_in(&exprs, session),
             relations: ByKey::new_in(session),
@@ -2714,12 +2719,14 @@ pub struct Checker<'p, 's> {
     /// The functions whose first check isn't published because a frame in progress is tainted, with the index and
     /// serial of the lowest such frame. tsgo sets `NodeCheckFlagsContextChecked` and assigns the parameter types no
     /// matter what's in progress. So until that frame is popped, the function counts as checked, with that signature.
+    /// The last field is true if the check ran while a loop was analyzed (`Program::context_checked_in_loops`).
     context_checked_under: Vec<(
         usize,
         u64,
         (FileId, crate::hir::FnId),
         AssignedSignature,
         Option<TypeId>,
+        bool,
     )>,
     /// The functions whose `this` parameter `type_of_this_parameter` is computing.
     this_parameters_in_progress: smallvec::SmallVec<[(FileId, crate::hir::FnId); 2]>,

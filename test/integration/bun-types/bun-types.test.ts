@@ -1196,6 +1196,27 @@ describe("@types/bun integration test", () => {
     expect(diagnostics).toEqual([]);
   });
 
+  // @types/node before 22.5 has no "node:sqlite". What bun-types adds to that module must not be an error there.
+  test.skipIf(isDebug)("bun-types has no declaration error of its own with @types/node@20", async () => {
+    const checkDir = join(TEMP_DIR, "types-node-20");
+    await mkdir(checkDir, { recursive: true });
+    await makeTree(checkDir, {
+      "package.json": JSON.stringify({ name: "fixture", private: true }),
+      "index.ts": "export {};\n",
+    });
+    await $`cd ${checkDir} && bun add @types/node@20`.quiet();
+    for (const pkg of ["bun-types", join("@types", "bun")]) {
+      await cp(join(BASE_FIXTURE_DIR, "node_modules", pkg), join(checkDir, "node_modules", pkg), { recursive: true });
+    }
+    const nodeTypesPkg = await Bun.file(join(checkDir, "node_modules", "@types", "node", "package.json")).json();
+    expect(nodeTypesPkg.version).toStartWith("20.");
+
+    const { diagnostics } = await diagnose(checkDir);
+    // @types/node 20 declares `CompressionStream` and `DecompressionStream` with another type than bun-types
+    // does. It reports that in a file of its own.
+    expect(diagnostics.filter(d => d.line?.startsWith("node_modules/bun-types"))).toEqual([]);
+  });
+
   describe("Test Globals", () => {
     const code = `
       const test_shouldBeAFunction: Function = test;

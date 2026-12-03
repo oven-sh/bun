@@ -403,31 +403,6 @@ pub mod compiler {
         let Some(target) = target_for(target) else {
             return Err(super::message("C cannot be compiled for this target yet"));
         };
-        bun_removable_features::call_removable_or!(
-            Ffi,
-            Throw,
-            {
-                Err(super::message(
-                    "This executable was built without the C compiler",
-                ))
-            },
-            compile_text_to_image,
-            target,
-            path,
-            contents,
-            is_entry_point,
-            headers
-        )
-    }
-
-    #[inline(never)]
-    fn compile_text_to_image(
-        target: Target,
-        path: &[u8],
-        contents: &[u8],
-        is_entry_point: bool,
-        headers: &mut Vec<Vec<u8>>,
-    ) -> Result<Vec<u8>, Box<Msg>> {
         let contents = Some(contents);
         match compile(
             Arc::new(Build),

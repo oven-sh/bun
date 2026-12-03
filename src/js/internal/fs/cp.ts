@@ -256,7 +256,11 @@ async function getStatsForCopy(destStat: DestinationStats, src: string, dest: st
   } else if (srcStat.isFile() || srcStat.isCharacterDevice() || srcStat.isBlockDevice()) {
     return onFile(srcStat, destStat, src, dest, opts);
   } else if (srcStat.isSymbolicLink()) {
-    return onLink(destStat, src, dest, opts);
+    const target = await (process.platform === "win32"
+      ? require("internal/fs/binding").readlinkForCopy(src)
+      : readlink(src));
+    // node takes a WSL symlink for an unknown file type.
+    if (target !== undefined) return onLink(target, destStat, src, dest, opts);
   } else if (srcStat.isSocket()) {
     throw fsCpSocketError({
       message: `cannot copy a socket file: ${dest}`,
@@ -378,8 +382,7 @@ async function copyDir(src: string, dest: string, opts: CpOptions) {
   }
 }
 
-async function onLink(destStat: DestinationStats, src: string, dest: string, opts: CpOptions) {
-  let resolvedSrc = await readlink(src);
+async function onLink(resolvedSrc: string, destStat: DestinationStats, src: string, dest: string, opts: CpOptions) {
   if (!opts.verbatimSymlinks && !isAbsolute(resolvedSrc)) {
     resolvedSrc = resolve(dirname(src), resolvedSrc);
   }

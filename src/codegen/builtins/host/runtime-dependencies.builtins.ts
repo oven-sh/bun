@@ -504,6 +504,7 @@ const fsMethodsTakingCallback = [
   "readFile",
   "writeFile",
   "readlink",
+  "readlinkForCopy",
   "rm",
   "rmdir",
   "realpath",

@@ -1,5 +1,6 @@
 //! `REPARSE_DATA_BUFFER`: a tag, the data length, two reserved bytes, and the data.
 
+use bun_core::strings;
 use bun_paths::portable::is_sep;
 
 use super::wtf16;
@@ -40,7 +41,8 @@ pub(crate) enum LinkTarget<'a> {
     Utf16(&'a [[u8; 2]]),
     /// `\server\share`: a UNC path without its first backslash.
     Unc(&'a [[u8; 2]]),
-    Utf8(&'a [u8]),
+    /// A Linux path.
+    Wsl(&'a [u8]),
 }
 
 fn code_units(utf16le: &[[u8; 2]]) -> impl Iterator<Item = u16> {
@@ -53,7 +55,7 @@ impl LinkTarget<'_> {
         match self {
             Self::Utf16(path) => wtf16::decoded_len(code_units(path)),
             Self::Unc(path) => 1 + wtf16::decoded_len(code_units(path)),
-            Self::Utf8(bytes) => bytes.len(),
+            Self::Wsl(bytes) => bytes.len(),
         }
     }
 
@@ -64,7 +66,7 @@ impl LinkTarget<'_> {
             Self::Unc(path) => {
                 wtf16::decode([b'\\'.into()].into_iter().chain(code_units(path)), buf)
             }
-            Self::Utf8(bytes) => {
+            Self::Wsl(bytes) => {
                 buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
                 Some(bytes.len())
             }
@@ -72,10 +74,11 @@ impl LinkTarget<'_> {
     }
 }
 
-fn has_win32_prefix(path: &[u8]) -> bool {
+/// For the target of a WSL symlink.
+pub(crate) fn has_win32_syntax(path: &[u8]) -> bool {
     matches!(path, [_, b':', ..])
-        || matches!(path, [a, b, ..] | [a, b'?', b'?', b, ..]
-            if is_sep(*a) && is_sep(*b))
+        || matches!(path, [a, b, ..] if is_sep(*a) && is_sep(*b))
+        || strings::split_any(path, b"/\\").any(|name| name == b"??")
 }
 
 /// `data` starts with `SubstituteNameOffset` and `SubstituteNameLength`.
@@ -157,8 +160,7 @@ pub(crate) fn parse_link_target(buffer: &[u8]) -> Option<LinkTarget<'_>> {
         IO_REPARSE_TAG_LX_SYMLINK => data
             .strip_prefix(&LX_SYMLINK_VERSION.to_le_bytes())
             .map(bun_core::slice_to_nul)
-            .filter(|path| !has_win32_prefix(path))
-            .map(LinkTarget::Utf8),
+            .map(LinkTarget::Wsl),
         _ => None,
     }
 }
@@ -293,6 +295,16 @@ mod tests {
                 decode_target(&buffer).as_deref(),
                 expected.map(str::as_bytes)
             );
+        }
+    }
+
+    #[test]
+    fn finds_win32_syntax() {
+        for path in ["a:", "//a", "/??/a", "a/??", "a\\??\\a"] {
+            assert!(has_win32_syntax(path.as_bytes()));
+        }
+        for path in ["", "/", "../a", "/a??/???"] {
+            assert!(!has_win32_syntax(path.as_bytes()));
         }
     }
 

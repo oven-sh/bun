@@ -3466,8 +3466,20 @@ mod windows_impl {
         }
     }
     pub fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
+        match readlink_with_origin(path, buf)? {
+            (len, true) if crate::windows_format::reparse::has_win32_syntax(&buf[..len]) => {
+                Err(Error::from_code(E::EINVAL, Tag::readlink).with_path(path.as_bytes()))
+            }
+            (len, _) => Ok(len),
+        }
+    }
+    /// `None` for a symlink of WSL, whose target is a Linux path.
+    pub fn readlink_native(path: &ZStr, buf: &mut [u8]) -> Maybe<Option<usize>> {
+        readlink_with_origin(path, buf).map(|(len, is_wsl)| (!is_wsl).then_some(len))
+    }
+    fn readlink_with_origin(path: &ZStr, buf: &mut [u8]) -> Maybe<(usize, bool)> {
         let err = match w::fs::readlink(path, buf) {
-            Ok(len) => return Ok(len),
+            Ok(link) => return Ok(link),
             Err(err) => err,
         };
         // A path of 260 characters or more only works with the `\\?\` prefix, so retry with it.

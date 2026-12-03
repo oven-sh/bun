@@ -306,7 +306,7 @@ const writtenSets: [RegExp, string[][]][] = [
   [/%NodeJSFS%\.prototype\.(copyFile|cp|link)Sync$/, [["path:file", "path:free"], ["path:file:Buffer", "path:free:Buffer"]]],
   [/%NodeJSFS%\.prototype\.lutimesSync$/, [["path:file", "primitive:1", "primitive:1"]]],
   [/%NodeJSFS%\.prototype\.readdirSync$/, [["path:folder"], ["path:folder:Buffer"]]],
-  [/%NodeJSFS%\.prototype\.readlinkSync$/, [["path:link"], ["path:link:Buffer"]]],
+  [/%NodeJSFS%\.prototype\.readlink(ForCopy)?Sync$/, [["path:link"], ["path:link:Buffer"]]],
   [/%NodeJSFS%\.prototype\.rmdirSync$/, [["path:emptyFolder"], ["path:emptyFolder:Buffer"]]],
   [/node_validators\.bind\.ts:validateOneOf$/, [['primitive:"a"', 'primitive:"a"', "strings:Array"]]],
   [/%BlockList%\.prototype\.addAddress$/, [["host:SocketAddress"]]],

@@ -9474,6 +9474,7 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
     const FileDispositionInfo = 4;
     const FSCTL_SET_REPARSE_POINT = 0x900a4;
     const IO_REPARSE_TAG_APPEXECLINK = 0x8000001b;
+    const IO_REPARSE_TAG_LX_SYMLINK = 0xa000001d;
     const openKernel32 = () =>
       dlopen("kernel32.dll", {
         CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
@@ -9530,6 +9531,10 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
     }
     const buildAppExecLink = (stringCount: number, ...strings: string[]) =>
       Buffer.concat([Buffer.from([stringCount, 0, 0, 0]), ...strings.map(toWide)]);
+    function createWslSymlink(target: string, path: string) {
+      fs.writeFileSync(path, "");
+      setReparsePoint(path, IO_REPARSE_TAG_LX_SYMLINK, Buffer.from("\x02\0\0\0" + target));
+    }
 
     defineTests([
       [
@@ -9636,6 +9641,69 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
         "EINVAL -4071 readlink",
       ],
     ]);
+
+    // Not all of these match Node.js.
+    describe("WSL symlinks", () => {
+      const getCode = (fn: () => unknown) => Promise.try(fn).catch(error => error.code);
+      defineTests([
+        [
+          "lstat reports them, and readlink unless the target has Windows syntax",
+          tmpPath =>
+            ["full/x", "x/x??", "x:", "//x", "/??/x", "x/??", "x/??/x"].map((target, i) => {
+              createWslSymlink(target, tmpPath(`link${i}`));
+              return `${formatMode(fs.lstatSync(tmpPath(`link${i}`)))} ${attempt(() => fs.readlinkSync(tmpPath(`link${i}`)))}`;
+            }),
+          ["120666 full/x", "120666 x/x??", ...Array(5).fill("120666 EINVAL -4071 readlink")],
+        ],
+        [
+          "cpSync leaves them out of the copy of a directory",
+          tmpPath => {
+            createWslSymlink("x", tmpPath("full\\link"));
+            createWslSymlink("//x", tmpPath("full\\unreadable"));
+            return [{}, { verbatimSymlinks: true }, { filter: () => true }].map((options, i) => {
+              fs.cpSync(tmpPath("full"), tmpPath(`copy${i}`), { ...options, recursive: true });
+              return fs.readdirSync(tmpPath(`copy${i}`));
+            });
+          },
+          [["x"], ["x"], ["x"]],
+        ],
+        [
+          "cpSync keeps a file of the same name",
+          tmpPath => {
+            createWslSymlink("x", tmpPath("full\\link"));
+            fs.writeFileSync(tmpPath("d\\link"), "kept");
+            fs.cpSync(tmpPath("full"), tmpPath("d"), { recursive: true });
+            return fs.readFileSync(tmpPath("d\\link"), "utf8");
+          },
+          "kept",
+        ],
+        [
+          "promises.cp fails on one in a directory",
+          tmpPath => {
+            createWslSymlink("x", tmpPath("d\\link"));
+            return Promise.all(
+              [{}, { verbatimSymlinks: true }, { filter: () => true }].map(async (options, i) => [
+                await getCode(() => fs.promises.cp(tmpPath("d"), tmpPath(`copy${i}`), { ...options, recursive: true })),
+                fs.readdirSync(tmpPath(`copy${i}`)),
+              ]),
+            );
+          },
+          Array(3).fill(["ERR_FS_CP_UNKNOWN", []]),
+        ],
+        [
+          "cpSync and promises.cp fail on one as the source",
+          async tmpPath => {
+            createWslSymlink("f", tmpPath("link"));
+            return [
+              await getCode(() => fs.cpSync(tmpPath("link"), tmpPath("d\\link"))),
+              await getCode(() => fs.promises.cp(tmpPath("link"), tmpPath("d\\link"))),
+              fs.readdirSync(tmpPath("d")),
+            ];
+          },
+          ["ERR_FS_CP_UNKNOWN", "ERR_FS_CP_UNKNOWN", []],
+        ],
+      ]);
+    });
 
     it.each([
       ["file", "r+", ["100444", "100666"]],

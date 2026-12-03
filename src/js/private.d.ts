@@ -1891,6 +1891,7 @@ declare namespace $Node {
     readFile(path: PathLike | number, options: ReadFileOptions | undefined): Promise<string | Buffer>;
     readlink(path: PathLike, options?: TextEncodingOption): Promise<string>;
     readlink(path: PathLike, options: EncodingOption | undefined): Promise<string | Buffer>;
+    readlinkForCopy(path: PathLike): Promise<string | undefined>;
     readv(fd: number, buffers: readonly AnyView[], position?: number | null): Promise<number>;
     realpath(path: PathLike, options?: TextEncodingOption): Promise<string>;
     realpath(path: PathLike, options: EncodingOption | undefined): Promise<string | Buffer>;
@@ -2001,6 +2002,7 @@ declare namespace $Node {
     readFileSync(path: PathLike | number): Buffer;
     readFileSync(path: PathLike | number, options: TextEncoding | { encoding: TextEncoding }): string;
     readFileSync(path: PathLike | number, options: ReadFileOptions | undefined): string | Buffer;
+    readlinkForCopySync(path: PathLike): string | undefined;
     readlinkSync(path: PathLike, options?: TextEncodingOption): string;
     readlinkSync(path: PathLike, options: EncodingOption | undefined): string | Buffer;
     readSync(fd: number, buffer: AnyView, offset?: number, length?: number, position?: number | bigint | null): number;

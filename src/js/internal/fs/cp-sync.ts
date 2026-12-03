@@ -372,7 +372,13 @@ function checkParentDir(destStat: BigIntStats | null | undefined, src: string, d
   return getStats(destStat, src, dest, opts);
 }
 
-function getStats(destStat: BigIntStats | null | undefined, src: string, dest: string, opts: CpOptions) {
+function getStats(
+  destStat: BigIntStats | null | undefined,
+  src: string,
+  dest: string,
+  opts: CpOptions,
+  isEntry = false,
+) {
   const statSyncFn = opts.dereference ? statSync : lstatSync;
   const srcStat = statSyncFn(src);
 
@@ -389,7 +395,11 @@ function getStats(destStat: BigIntStats | null | undefined, src: string, dest: s
   } else if (srcStat.isFile() || srcStat.isCharacterDevice() || srcStat.isBlockDevice()) {
     return onFile(srcStat, destStat, src, dest, opts);
   } else if (srcStat.isSymbolicLink()) {
-    return onLink(destStat, src, dest, opts);
+    const target =
+      process.platform === "win32" ? require("internal/fs/binding").readlinkForCopySync(src) : readlinkSync(src);
+    if (target !== undefined) return onLink(target, destStat, src, dest, opts);
+    // node leaves WSL symlinks out of the copy of a directory.
+    if (isEntry) return;
   } else if (srcStat.isSocket()) {
     throw fsCpSocketError({
       message: `cannot copy a socket file: ${dest}`,
@@ -496,12 +506,17 @@ function copyDir(src: string, dest: string, opts: CpOptions) {
     const srcItem = join(src, name);
     const destItem = join(dest, name);
     const { destStat, skipped } = checkPathsSync(srcItem, destItem, opts);
-    if (!skipped) getStats(destStat, srcItem, destItem, opts);
+    if (!skipped) getStats(destStat, srcItem, destItem, opts, true);
   }
 }
 
-function onLink(destStat: BigIntStats | null | undefined, src: string, dest: string, opts: CpOptions) {
-  let resolvedSrc = readlinkSync(src);
+function onLink(
+  resolvedSrc: string,
+  destStat: BigIntStats | null | undefined,
+  src: string,
+  dest: string,
+  opts: CpOptions,
+) {
   if (!opts.verbatimSymlinks && !isAbsolute(resolvedSrc)) {
     resolvedSrc = resolve(dirname(src), resolvedSrc);
   }

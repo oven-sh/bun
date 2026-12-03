@@ -384,6 +384,7 @@ node_fs_bindings! {
     read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFile;
     write_file_sync      / write_file      / write_file_cb      => WriteFile,         args::WriteFile<'static>,  ret::WriteFile;
     readlink_sync        / readlink        / readlink_cb        => Readlink,          args::Readlink<'static>,   ret::Readlink;
+    readlink_for_copy_sync / readlink_for_copy / readlink_for_copy_cb => ReadlinkForCopy, args::Readlink<'static>, ret::ReadlinkForCopy;
     rm_sync              / rm              / rm_cb              => Rm,                args::Rm<'static>,         ret::Rm;
     rmdir_sync           / rmdir           / rmdir_cb           => Rmdir,             args::RmDir<'static>,      ret::Rmdir;
     realpath_sync        / realpath        / realpath_cb        => RealpathNonNative, args::Realpath<'static>,   ret::Realpath;

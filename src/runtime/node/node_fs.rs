@@ -1049,6 +1049,11 @@ mod _async_tasks {
             AsyncFSTask<ret::ReadFile, args::ReadFile<'static>, { NodeFSFunctionEnum::ReadFile }>;
         pub(crate) type Readlink =
             AsyncFSTask<ret::Readlink, args::Readlink<'static>, { NodeFSFunctionEnum::Readlink }>;
+        pub(crate) type ReadlinkForCopy = AsyncFSTask<
+            ret::ReadlinkForCopy,
+            args::Readlink<'static>,
+            { NodeFSFunctionEnum::ReadlinkForCopy },
+        >;
         pub(crate) type Readv = AsyncFSTask<ret::Readv, args::Readv, { NodeFSFunctionEnum::Readv }>;
         pub(crate) type Realpath =
             AsyncFSTask<ret::Realpath, args::Realpath<'static>, { NodeFSFunctionEnum::Realpath }>;
@@ -4504,6 +4509,7 @@ pub(crate) mod ret {
     }
 
     pub(crate) type Readlink = StringOrBuffer<'static>;
+    pub(crate) type ReadlinkForCopy = StringOrUndefined;
     pub(crate) type Realpath = StringOrBuffer<'static>;
     pub(crate) type Rename = ();
     pub(crate) type Rmdir = ();
@@ -6828,6 +6834,26 @@ impl NodeFS {
         Ok(encode_path_result(link_path, args.encoding))
     }
 
+    /// `undefined` for a WSL symlink.
+    pub(crate) fn readlink_for_copy(
+        &mut self,
+        args: &args::Readlink,
+        _: Flavor,
+    ) -> Maybe<ret::ReadlinkForCopy> {
+        let mut outbuf = bun_paths::path_buffer_pool::get();
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        #[cfg(windows)]
+        let link_len = sys::readlink_native(path, &mut outbuf[..]);
+        #[cfg(not(windows))]
+        let link_len = sys::readlink(path, &mut outbuf[..]).map(Some);
+        Ok(
+            match link_len.map_err(|err| err.with_path(args.path.slice()))? {
+                Some(len) => StringOrUndefined::String(BunString::clone_utf8(&outbuf[..len])),
+                None => StringOrUndefined::None,
+            },
+        )
+    }
+
     pub(crate) fn realpath_non_native(
         &mut self,
         args: &args::Realpath,
@@ -8184,6 +8210,7 @@ node_fs_ops! {
     Readdir => readdir, args::Readdir<'static>, ret::Readdir;
     ReadFile => read_file, args::ReadFile<'static>, ret::ReadFile;
     Readlink => readlink, args::Readlink<'static>, ret::Readlink;
+    ReadlinkForCopy => readlink_for_copy, args::Readlink<'static>, ret::ReadlinkForCopy;
     Readv => readv, args::Readv, ret::Readv;
     Realpath => realpath, args::Realpath<'static>, ret::Realpath;
     RealpathNonNative => realpath_non_native, args::Realpath<'static>, ret::Realpath;
@@ -9001,6 +9028,7 @@ pub(crate) enum NodeFSFunctionEnum {
     Readdir,
     ReadFile,
     Readlink,
+    ReadlinkForCopy,
     Readv,
     Realpath,
     RealpathNonNative,

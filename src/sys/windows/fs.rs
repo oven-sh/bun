@@ -991,12 +991,13 @@ fn nul_terminate(len: Option<usize>, buf: &mut [u8]) -> Result<usize, Win32Error
     }
 }
 
-/// NUL-terminates the target in `buf`.
-pub(crate) fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
+/// NUL-terminates the target in `buf`. Returns its length, and whether WSL made the link.
+pub(crate) fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<(usize, bool)> {
     let result = resolve_nt_path(path).and_then(|nt_path| {
         let link = open_synchronous(nt_path.root_and_name(), 0, w::FILE_OPEN_REPARSE_POINT)?;
         with_link_target(link.as_raw_handle(), |target| {
-            nul_terminate(target.decode(buf), buf)
+            let len = nul_terminate(target.decode(buf), buf)?;
+            Ok((len, matches!(target, LinkTarget::Wsl(_))))
         })
         .map_err(|error| match error {
             Win32Error::NOT_A_REPARSE_POINT => Win32Error::INVALID_PARAMETER,

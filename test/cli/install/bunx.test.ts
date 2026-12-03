@@ -2323,12 +2323,8 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
   });
 
   describe("when the registry cannot be reached", () => {
-    /** The URL of a registry that refuses every connection. */
-    async function unreachable() {
-      const registry = await localRegistry();
-      registry[Symbol.dispose]();
-      return registry.url;
-    }
+    // Nothing listens on port 1.
+    const unreachable = "http://127.0.0.1:1";
 
     it.concurrent("a day-old tree is used, with a warning, and isn't changed", async () => {
       using registry = await localRegistry(...toolWithDep());
@@ -2337,7 +2333,7 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
       age(box.tree("tool@latest"));
       const markers = plantMarkers(box.tree("tool@latest"), "tool", "dep");
 
-      const env = { ...box.env, npm_config_registry: await unreachable() };
+      const env = { ...box.env, npm_config_registry: unreachable };
       expect(await box.run(["tool"], { env })).toMatchObject({
         stdout: ran,
         stderr: expect.stringContaining("warn: registry unreachable, using cached tool"),
@@ -2353,7 +2349,7 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
       using box = sandbox(registry);
       expect(await box.run(["tool"])).toMatchObject({ stdout: ran, exitCode: 0 });
 
-      const env = { ...box.env, npm_config_registry: await unreachable() };
+      const env = { ...box.env, npm_config_registry: unreachable };
       expect(await box.run(["tool@latest"], { env })).toMatchObject({ stdout: "", exitCode: 1 });
       expect(await box.run(["tool"], { env })).toMatchObject({ stdout: ran, stderr: "", exitCode: 0 });
     });
@@ -2364,7 +2360,7 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
       expect(await box.run(["tool"])).toMatchObject({ stdout: ran, exitCode: 0 });
       writeFileSync(join(box.tree("tool@latest"), "package.json"), "{}\n");
 
-      const env = { ...box.env, npm_config_registry: await unreachable() };
+      const env = { ...box.env, npm_config_registry: unreachable };
       expect(await box.run(["tool"], { env })).toMatchObject({ stdout: "", exitCode: 1 });
     });
 

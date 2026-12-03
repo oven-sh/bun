@@ -67,13 +67,15 @@ async function openBareClient(implementation: WsModule) {
 
 /**
  * A URL that refuses connections. Its port is in use as the local port of an open client connection, so unlike a port
- * that was just closed, the OS can't assign it to a server in a test that runs concurrently.
+ * that was just closed, the OS can't assign it to a server in a test that runs concurrently. With `localAddress`,
+ * Linux does not assign it to the client that dials it either, which would connect to itself.
  */
 async function refusingUrl() {
   const accepted: net.Socket[] = [];
   const server = net.createServer(socket => accepted.push(socket)).listen(0, "127.0.0.1");
   await once(server, "listening");
-  const socket = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+  const { port } = server.address() as net.AddressInfo;
+  const socket = net.connect({ port, host: "127.0.0.1", localAddress: "127.0.0.1" });
   await once(socket, "connect");
   return {
     url: "ws://127.0.0.1:" + socket.localPort,

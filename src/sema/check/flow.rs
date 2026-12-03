@@ -9285,8 +9285,8 @@ impl<'p, 's> Checker<'p, 's> {
             return ty;
         }
         if self.task.commits()
-            && let Some(visited) = self.task.file.filter(|&visited| visited != file)
-            && self.is_checked_no_later_than(file, visited)
+            && let Some(current) = self.task.file.filter(|&current| current != file)
+            && self.is_checked_no_later_than(file, current)
         {
             // The check of `file` resolves what is added in its own context before it asks for the array.
             if self.task.was_discarded() {

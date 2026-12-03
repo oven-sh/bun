@@ -145,6 +145,95 @@ Sub.inner;
     },
     [],
   ],
+  [
+    "classes: the type parameters of one name are two",
+    {},
+    {
+      "main.ts": `export class X<T> { c!: T }
+class X<T> { c!: T }
+export let one: X<number>;
+export let two: X<number, string>;
+`,
+    },
+    [
+      "main.ts(1,14) TS2395",
+      "main.ts(1,14) TS2428",
+      "main.ts(2,7) TS2395",
+      "main.ts(2,7) TS2428",
+      "main.ts(3,17) TS2314",
+    ],
+  ],
+  [
+    "interfaces: the type parameters of one name are two",
+    {},
+    {
+      "main.ts": `export interface X<T> { i: T }
+interface X<T> { i: T }
+let one!: X<number>;
+let two!: X<number, string>;
+export const three = [one, two];
+`,
+    },
+    [
+      "main.ts(1,18) TS2395",
+      "main.ts(1,18) TS2428",
+      "main.ts(2,11) TS2395",
+      "main.ts(2,11) TS2428",
+      "main.ts(3,11) TS2314",
+    ],
+  ],
+  [
+    "a class and an interface: the type parameters of one name are two",
+    {},
+    {
+      "main.ts": `export class X<T> { c!: T }
+interface X<T> { i: T }
+let one!: X<number>;
+export const two = one;
+`,
+    },
+    [
+      "main.ts(1,14) TS2395",
+      "main.ts(1,14) TS2428",
+      "main.ts(2,11) TS2395",
+      "main.ts(2,11) TS2428",
+      "main.ts(3,11) TS2314",
+    ],
+  ],
+  [
+    "an alias and a class: the type parameters of one name are two",
+    {},
+    {
+      "main.ts": `export type X<T> = { t: T };
+class X<T> { c!: T }
+let one!: X<number>;
+export const two = one;
+`,
+    },
+    ["main.ts(1,13) TS2395", "main.ts(2,7) TS2395", "main.ts(3,11) TS2314"],
+  ],
+  [
+    "all are exported: one type parameter",
+    {},
+    {
+      "main.ts": `export interface X<T> { i: T }
+export interface X<T> { j: T }
+export let one: X<number>;
+`,
+    },
+    [],
+  ],
+  [
+    "none is exported: one type parameter",
+    {},
+    {
+      "main.ts": `interface X<T> { i: T }
+interface X<T> { j: T }
+export let one: X<number>;
+`,
+    },
+    [],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-exported-and-local-declarations", {
     ...files,

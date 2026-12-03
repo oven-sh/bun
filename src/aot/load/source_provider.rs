@@ -388,7 +388,7 @@ pub fn expand_globs_without_bundler(
     expanded
 }
 
-pub(crate) fn create_parser_options(
+pub fn create_parser_options(
     loader: Loader,
     settings: &TranspileSettings,
 ) -> ParserOptions<'static> {

@@ -41,6 +41,12 @@ macro_rules! each_child {
                     $body
                 }
             }
+            ASM if $d.x == HAS_CODE => {
+                for i in 1..=$d.c {
+                    let $child = $extra[$d.b + i];
+                    $body
+                }
+            }
             SELECT | CMPXCHG => {
                 for $child in [$d.a, $d.b, $d.c] {
                     $body
@@ -97,6 +103,8 @@ impl Template {
             SETVAR | POSTSET => uses[d.a as usize] |= WRITTEN,
             _ => {}
         }
+        // Next to assembly there may be no registers left for an expression.
+        let early = early && !(d.op == SETVAR && self.ir.vars[d.a].reg != NOREG);
         let mut is_first = true;
         each_child!(d, self.ir.extra, |c| {
             let is_first = core::mem::take(&mut is_first);
@@ -212,24 +220,28 @@ impl Tu {
     #[inline(never)]
     fn worth_inlining(&mut self, body: u32) -> Res<Option<Arc<Template>>> {
         let (b, o) = (self.g.bodies[body], self.g.tuning);
-        let fl = self.unit(b.tu).syms[b.sym].fl;
+        let unit = self.unit(b.tu);
+        let (fl, reserved) = (unit.syms[b.sym].fl, unit.asm.reserved);
         let limit = if fl & SF_ALWAYS_INLINE != 0 {
             o.inline_always
         } else {
             o.inline
         };
+        let may_have_to = fl & SF_ALWAYS_INLINE != 0 && self.may_need_constants();
         if fl & SF_NOINLINE != 0
-            || b.bytes > limit.saturating_mul(24)
-            || b.size > limit
+            || (!may_have_to && (b.bytes > limit.saturating_mul(24) || b.size > limit))
+            || reserved & !self.asm.reserved != 0
             || self.depth == 0
             || self.in_static != 0
             || self.ir.nodes.n() > 200_000
         {
             return Ok(None);
         }
-        Ok(self
-            .template_of(body)?
-            .filter(|t| t.size <= limit && !(o.counts && t.f.flags & FN_LOOPS != 0)))
+        let unwelcome = if o.counts { FN_LOOPS } else { 0 }
+            | if self.g.tier.is_optimizing { FN_ASM } else { 0 };
+        Ok(self.template_of(body)?.filter(|t| {
+            t.f.flags & FN_NEEDS_CONSTANTS != 0 || (t.size <= limit && t.f.flags & unwelcome == 0)
+        }))
     }
     pub(crate) extern "C" fn inline_call(&mut self, t: &Template, fty: Ty) -> Res<Ex> {
         let ft = *self.t(fty);
@@ -381,7 +393,7 @@ impl Tu {
             self.stmt(S_SCOPE, 0, outer, 0);
             if rmt < AGG { self.var_node(result) } else { 0 }
         };
-        self.f.flags |= t.f.flags & FN_LOOPS | FN_INLINED;
+        self.f.flags |= t.f.flags & (FN_LOOPS | FN_ASM | FN_NO_TIER) | FN_INLINED;
         self.f.folds += 1;
         self.subst.truncate(map);
         if rmt == AGG {
@@ -564,6 +576,15 @@ impl Tu {
                     result,
                     x[d.b + 3] as u8,
                 )
+            }
+            ASM if d.x == HAS_CODE => {
+                let (ir, mut nodes, mut labels) = (&c.t.ir, Vec::new(), Vec::new());
+                each_child!(d, ir.extra, |it| nodes.push(self.clone_node(c, it)));
+                for &l in labels_of_asm(&ir.extra, &d) {
+                    self.subst[c.seen + resolve(&ir.alias, l)] = 1;
+                    labels.push(l + c.label0);
+                }
+                self.copy_of_asm(d.a, &nodes, &labels)
             }
             SELECT | CMPXCHG => {
                 let (a, x, y) = (

@@ -2,7 +2,7 @@ use crate::program::{Failed, Host, Memory, Res, Sink};
 use crate::target::{Arch, Target};
 use crate::unit::Tu;
 use crate::util::*;
-use crate::{arm64, library, object, x64};
+use crate::{arm64, asm, library, object, x64};
 
 pub(crate) const G_DEFINED: u16 = 1;
 pub(crate) const G_INIT: u16 = 2;
@@ -159,6 +159,8 @@ pub struct Link {
     pub(crate) large: Vec<(Piece, u32)>,
     /// The first that has happened. From then on what is linked is of no use.
     pub(crate) error: Option<String>,
+    /// A place in the text, or zero.
+    pub(crate) origin_of_error: u32,
     names: Vec<u8>,
     pub(crate) syms: UVec<GSym>,
     table: UVec<u32>,
@@ -188,6 +190,9 @@ pub struct Link {
     /// The shared ones, as the program names them.
     pub(crate) libraries: Vec<Vec<u8>>,
     pub(crate) objects: object::State,
+    pub(crate) statements: Vec<asm::Statement>,
+    /// Of the function that is being generated: the node, and where its code lies.
+    pub(crate) statements_placed: Vec<[u32; 2]>,
     pub(crate) search: library::Search,
     missing_libraries: String,
     pub(crate) strbuf: Vec<u8>,
@@ -805,7 +810,7 @@ impl Link {
         if self.objects.may_define_more() {
             self.define_ahead_of_host(g);
         }
-        let mut a = if self.defines(g) {
+        let mut a = if self.defines(g) || self.syms[g].alias != 0 {
             return self.final_address(g);
         } else {
             self.ask_host_for(g)
@@ -827,6 +832,10 @@ impl Link {
         self.syms[g].fl |= G_IMPORT;
         self.syms[g].addr = a;
         a
+    }
+    /// To find out may add code, which has to wait for the end of the function that is being generated.
+    pub(crate) fn has_address_to_come(&self, g: u32) -> bool {
+        !self.sealed || (!self.defines(g) && self.syms[self.aliased(g)].fl & G_IMPORT == 0)
     }
     /// The address that a program sees.
     pub fn final_address(&mut self, g: u32) -> u64 {
@@ -912,6 +921,9 @@ impl Tu {
         let Some(error) = self.g.link.error.take() else {
             return Ok(());
         };
+        if self.g.link.origin_of_error != 0 {
+            return self.err_in_assembly(self.g.link.origin_of_error, &error);
+        }
         self.g.error = error.into();
         Err(Failed)
     }
@@ -919,7 +931,7 @@ impl Tu {
         self.g.link.finish();
         self.check_linking()
     }
-    fn compile_if_skipped(&mut self, g: u32) -> Res {
+    pub(crate) fn compile_if_skipped(&mut self, g: u32) -> Res {
         let s = self.g.link.syms[g];
         if s.body != 0 && s.fl & G_DEFINED == 0 {
             self.turn_into(self.g.bodies[s.body].tu);

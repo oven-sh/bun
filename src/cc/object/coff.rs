@@ -29,7 +29,7 @@ fn read_import(file: Bytes<'_>) -> Option<Object<'_>> {
     Some(object)
 }
 
-fn read_directives<'a>(mut text: &'a [u8], object: &mut Object<'a>) {
+pub(super) fn read_directives<'a>(mut text: &'a [u8], object: &mut Object<'a>) {
     while !text.is_empty() {
         let end = bun_highway::index_of_char(text, b' ').unwrap_or(text.len());
         let word = up_to_zero(&text[..end]);

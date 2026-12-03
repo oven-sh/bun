@@ -68,6 +68,21 @@ test.skipIf(isSupported)("other platforms say how to get the path", async () => 
 });
 
 describe.skipIf(!isSupported).concurrent("import", () => {
+  test("what assembly defines and C declares", async () => {
+    const define = (name: string, value: number) =>
+      `.globl ${name}\n${name}: ${isArm64 ? `mov w0, #${value}` : `movl $${value}, %eax`}\nret\n`;
+    const prefix = isMacOS ? "_" : "";
+    const files = {
+      "a.c": `#pragma comment(lib, "b.s")\nasm(${JSON.stringify(define(prefix + "a", 1))});\nint a(void), b(void);`,
+      "b.s": define(prefix + "b", 2) + define(prefix + "c", 3),
+      "main.c": `#pragma comment(lib, "main.s")`,
+      "main.s": define(prefix + "main", 4),
+      "index.js": `import * as c from "./a.c"; console.log(c.a(), c.b(), c.c);`,
+    };
+    expect(await run(files, "index.js")).toMatchObject({ stdout: "1 2 undefined", stderr: "", exitCode: 0 });
+    expect(await run(files, "main.c")).toMatchObject({ stdout: "", stderr: "", exitCode: 4 });
+  });
+
   test.each([
     ["named", `import { add } from "./add.c"; console.log(add(1, 2));`],
     ["namespace", `import * as c from "./add.c"; console.log(c.add(1, 2));`],
@@ -559,10 +574,14 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       "int f(void) {\n  return 1;\n",
       "int x;\n#define 1",
       '#include "/dev/zero"',
+      'void f(void) {\n  asm("nop");\n  int x;\n  asm(".error \\"stop\\"");\n}',
+      'asm(".text");\nasm(".data; .long 1f");\nint x;',
+      '#pragma comment(lib, "broken.S")',
     ];
     const { stdout, exitCode } = await run(
       {
         ...Object.fromEntries(sources.map((source, i) => [`${i}.c`, source])),
+        "broken.S": "#define X .what\n.text\n  X\n",
         "index.js": `
           for (let i = 0; i < ${sources.length}; i++)
             try { require("./" + i + ".c"); } catch ({ message, position: { line, column } }) {
@@ -583,7 +602,10 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       2:8 bad #if
       3:1 '}' expected
       2:10 macro name expected
-      1:21 could not find "/dev/zero""
+      1:21 could not find "/dev/zero"
+      4:3 stop in \`.error "stop"\`
+      2:1 this is no address, or a label is missing
+      3:3 unknown directive in \`.what\`"
     `);
     expect(exitCode).toBe(0);
   });
@@ -626,9 +648,21 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["tag of another kind", "struct s { int a; }; enum s { a };", "the tag has been declared differently"],
     ["enumeration of another type", "enum e { a }; enum e : long;", "the tag has been declared differently"],
     ["enumerator out of range", "enum : unsigned char { a = 256 };", "does not fit the type of the enumeration"],
-    ["global register variable", 'register long sp asm("sp");', "unsupported: global register variable"],
-    ["fence and more", 'void f(void) { asm("dmb ish; nop"); }', "unsupported: asm"],
-    ["cpuid to memory", 'void f(int x) { asm("cpuid" : "=m"(x)); }', "unsupported: asm"],
+    ["no such register", 'register long x asm("");', 'there is no register ""'],
+    ["no such clobber", 'void f(void) { asm("" : : : "r99"); }', 'there is no register "r99"'],
+    ["no such instruction", 'void f(void) { asm("nop; frobnicate"); }', "in `frobnicate`"],
+    ["no such constraint", 'void f(int x) { asm("nop" : : "~"(x)); }', 'the constraint "~"'],
+    ["no such operand", 'void f(int x) { asm("nop %1" : : "r"(x)); }', 'there is no operand "1"'],
+    ["no such output", 'void f(int x) { asm("nop" : : "0"(x)); }', "there is no output 0"],
+    ["no such label", `void f(void) { asm("${isArm64 ? "b" : "jmp"} 1f"); }`, "a label is missing"],
+    ["output that is no lvalue", 'void f(int x) { asm("nop" : "=r"(x + 1)); }', "lvalue required"],
+    ["immediate that is not constant", 'void f(int x) { asm("nop %0" : : "i"(x)); }', "has to be constant"],
+    ["too many registers", `void f(int x) { asm("nop" : : ${Array(40).fill('"r"(x)')}); }`, "not enough registers"],
+    ["label defined twice", 'asm("a: a:");', '"a" is defined twice'],
+    ["macro that expands itself", 'asm(".macro m\\nm\\n.endm\\nm");', "macros do not come to an end"],
+    ["endless repetition", 'asm(".rept 1 << 40\\nnop\\n.endr");', "too many repetitions"],
+    ["huge section", 'asm(".space 1 << 40");', "the section is too large"],
+    ["symbol equal to itself", 'asm(".set a, b; .set b, a; .data; .quad a");', "is not defined"],
     ["huge designator", "int a[] = { [200000000] = 1 };", "object is too large"],
     ["huge local", "int main(void) { char a[1ll << 40]; }", "local variables are too large"],
     ["no main", add, "has no main()"],
@@ -641,6 +675,15 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
 });
 
 describe.skipIf(!isSupported).concurrent("bun file.c", () => {
+  test("global register variables", async () => {
+    const source = `
+      register long long reserved asm("${isArm64 ? "x27" : "r14"}");
+      register char *stack asm("${isArm64 ? "sp" : "rsp"}");
+      __attribute__((noinline)) static void count(int n) { while (n--) reserved++; }
+      int main(void) { char local; reserved = 1; count(2); count(3); return reserved + (stack > &local); }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 6 });
+  });
+
   const echo = `
     #include <stdio.h>
     #include <stdlib.h>

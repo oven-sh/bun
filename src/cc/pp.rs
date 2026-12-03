@@ -125,6 +125,8 @@ fn is_feature(name: &[u8]) -> bool {
             | b"c_static_assert"
             | b"c_thread_local"
             | b"enumerator_attributes"
+            | b"gnu_asm"
+            | b"gnu_asm_goto_with_outputs"
             | b"tls"
     )
 }
@@ -132,7 +134,7 @@ const MOST_NESTED_INCLUDES: usize = 200;
 const MOST_BYTES_OF_LIST_OF_PARTS: u32 = 1 << 16;
 
 impl Global {
-    fn open_file(&mut self, path: &[u8]) -> Option<u32> {
+    pub(crate) fn open_file(&mut self, path: &[u8]) -> Option<u32> {
         let contents = None;
         self.open_source(Source { path, contents })
     }
@@ -613,6 +615,13 @@ impl Tu {
         self.sp = t.fl() & SPACE;
         Ok(true)
     }
+    /// Assembly is read by the line, like a directive.
+    #[cold]
+    fn goes_on_in_next_line(&mut self) -> bool {
+        let goes_on = self.asm.is_file_of_assembly && self.g.text[self.p] == b'\n';
+        self.p += goes_on as usize;
+        goes_on
+    }
     fn skip_args(&mut self) -> Res {
         let mut depth = 1;
         while !self.ctxs.is_empty() || self.in_directive || self.cp != self.ce {
@@ -632,6 +641,7 @@ impl Tu {
                         return Ok(());
                     }
                 }
+                EOL if self.goes_on_in_next_line() => {}
                 EOL | ENDARG | EOF => return self.err_at(At::Macro, "unterminated macro call"),
                 _ => {}
             }
@@ -713,6 +723,7 @@ impl Tu {
                     args[i].start = self.toks.n();
                     continue;
                 }
+                EOL if self.goes_on_in_next_line() => continue,
                 EOF | EOL | ENDARG => return self.err_at(At::Macro, "unterminated macro call"),
                 _ => {}
             }
@@ -888,7 +899,15 @@ impl Tu {
         let t = self.lex_d();
         let end = std::mem::replace(&mut self.p, saved);
         if self.g.text[end] != 0 {
-            return self.err_at(At::Macro, "pasting does not give a token");
+            if !self.asm.is_file_of_assembly {
+                return self.err_at(At::Macro, "pasting does not give a token");
+            }
+            let both = self.g.text[at as usize..][..len].to_vec();
+            return Ok(Tok::new(
+                IDENT,
+                l.fl() & SPACE | NOEXP,
+                self.intern_str(&both),
+            ));
         }
         Ok(t.with_fl(l.fl() & SPACE))
     }

@@ -5,6 +5,7 @@ import {
   bunEnv,
   bunExe,
   expectRssDeltaBelow,
+  isArm64,
   isMacOS,
   isWindows,
   normalizeBunSnapshot,
@@ -1182,6 +1183,36 @@ describe("several files", () => {
 const compiler = Bun.which("clang") ?? Bun.which("cc");
 const ofCpp = Bun.which("clang++") ?? Bun.which("c++");
 const archiver = Bun.which("llvm-ar") ?? Bun.which("ar");
+describe("assembly", () => {
+  const name = isMacOS ? "_f" : "f";
+  const returns = (value: string) =>
+    `.text\n.globl ${name}\n${name}: ${isArm64 ? `mov w0, #${value}` : `movl $${value}, %eax`}\nret\n`;
+  const inC = (text: string) => `asm(".data\\n${name}g: ${text}"); extern signed char fg[];`;
+
+  it.each([
+    [["a.s"], { "a.s": ".set X, 3\n" + returns("X") }, 3],
+    [["a.S"], { "a.S": "#undef X\n#define X 4\n" + returns("X") }, 4],
+    [["a.S"], { "a.S": returns("X") }, 5],
+    [["a.S"], { "a.S": '#include "a.h"\n' + returns("Y"), "a.h": "#ifdef __ASSEMBLER__\n#define Y 6\n#endif" }, 6],
+    [
+      ["a.S", "a.c"],
+      { "a.S": `.data\n.globl ${name}g\n${name}g: .long 7`, "a.c": "extern int fg; int f(void) { return fg; }" },
+      7,
+    ],
+    [["a.c"], { "a.c": inC(String.raw`.incbin \"a.bin\"`) + "int f(void) { return fg[1]; }", "a.bin": "\0\b" }, 8],
+    [["a.c"], { "a.c": inC(String.raw`.ascii \"\xff\xfe\"`) + "int f(void) { return fg[0] - fg[1]; }" }, 1],
+  ])("%j %j", (names, files, expected) => {
+    using dir = tempDir("bun-ffi-cc-assembly", files);
+    const { symbols, close } = cc({
+      source: names.map(name => path.join(String(dir), name)),
+      define: { X: "5" },
+      symbols: { f: { returns: "int" } },
+    });
+    expect(symbols.f()).toBe(expected);
+    close();
+  });
+});
+
 describe.skipIf(!compiler || !archiver)("what another compiler has made", () => {
   let files: ReturnType<typeof tempDir>, dir: string;
   beforeAll(async () => {
@@ -1286,6 +1317,15 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
       symbols: { [name]: { args: ["int"], returns: "int" } },
     });
     expect(symbols[name](0)).toBe(expected);
+    close();
+  });
+
+  it.skipIf(isWindows)("may be assembly", async () => {
+    const translate = (name: string) =>
+      Bun.spawn({ cmd: [compiler!, "-O2", "-g", "-S", name], cwd: dir, env: bunEnv }).exited;
+    expect(await Promise.all([translate("a.c"), translate("b.c")])).toEqual([0, 0]);
+    const { symbols, close } = link(["source.c", "a.s", "b.s"]);
+    expect(symbols.f()).toBe(102345110);
     close();
   });
 

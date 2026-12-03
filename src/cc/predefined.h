@@ -279,7 +279,6 @@
 #ifdef __APPLE__
 #define __APPLE_CC__ 6000
 #define __CONSTANT_CFSTRINGS__ 1
-typedef struct _Float16 _Float16;
 #define __DYNAMIC__ 1
 #define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 130000
 #define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ 130000
@@ -358,5 +357,10 @@ typedef struct _Float16 _Float16;
 #define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
 #define __WCHAR_TYPE__ int
 #endif
+#ifndef __ASSEMBLER__
 typedef __int128 __int128_t;
 typedef unsigned __int128 __uint128_t;
+#ifdef __APPLE__
+typedef struct _Float16 _Float16;
+#endif
+#endif

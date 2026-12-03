@@ -76,16 +76,32 @@ impl Variables<'_> {
             }
             order.clear();
         }
+        let mut used = 0;
+        if f.flags & FN_ASM != 0 {
+            for s in (f.scope0 + 1..f.scope1).rev() {
+                let d = self.scopes[s];
+                self.scopes[d.parent].down |= d.own | d.down;
+            }
+            let all = self.scopes[f.scope0];
+            // What calls `main` knows nothing of global register variables.
+            used = match f.flags & FN_ENTRY_POINT {
+                0 => all.down & !all.own,
+                _ => all.down | all.own,
+            } & (registers.saved[0] | registers.saved[1]);
+        }
         if f.flags & FN_TWICE == 0 {
             for v in 1..f.var1 {
                 let d = &self.vars[v];
-                if d.fl & (V_ADDR | V_VOLATILE) == 0 && d.mt <= F64 && d.weight != 0 {
+                if d.fl & (V_ADDR | V_VOLATILE) == 0
+                    && d.mt <= F64
+                    && d.weight != 0
+                    && d.reg == NOREG
+                {
                     order.push((!d.weight as u64) << 32 | v as u64);
                 }
             }
         }
         order.all_mut().sort_unstable();
-        let mut used = 0;
         for &e in order.all() {
             let d = self.vars[e as u32];
             let s = self.scopes[d.scope];

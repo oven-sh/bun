@@ -1,4 +1,5 @@
 //! From the name of a library to its file.
+use crate::asm::is_assembly;
 use crate::link::{Link, hash};
 use crate::object::{FileKind, kind_of};
 use crate::target::{Arch, System};
@@ -41,7 +42,7 @@ struct Names {
 /// None if it can only be shared.
 fn names_of_files(name: &[u8], system: System) -> Option<Names> {
     let with = |start: &[u8], name: &[u8], end: &[u8]| [start, name, end].concat();
-    if system == System::Windows {
+    if system == System::Windows && !is_assembly(name) {
         let stem = without_extension(name, b".lib").unwrap_or(name);
         return without_extension(name, b".dll").is_none().then(|| Names {
             shared: with(b"", stem, b".dll"),
@@ -49,7 +50,7 @@ fn names_of_files(name: &[u8], system: System) -> Option<Names> {
         });
     }
     let file = name.strip_prefix(b":").unwrap_or(name);
-    if file.ends_with(b".a") || file.ends_with(b".o") {
+    if file.ends_with(b".a") || file.ends_with(b".o") || is_assembly(file) {
         let (shared, archives) = (b"\n".to_vec(), vec![file.to_vec()]);
         return Some(Names { shared, archives });
     }
@@ -111,6 +112,10 @@ impl Link {
     }
 
     fn add_file_at(&mut self, path: &[u8]) -> bool {
+        if is_assembly(path) {
+            self.objects.to_assemble.push(path.to_vec());
+            return true;
+        }
         let bytes = self.read_file(path);
         bytes.is_some_and(|bytes| self.add_file(path, bytes).is_ok())
     }

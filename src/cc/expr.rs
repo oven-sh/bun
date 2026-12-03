@@ -252,7 +252,7 @@ impl Tu {
         self.ir.nodes[n].c = ORDERED;
         n
     }
-    fn bits_as(&mut self, mt: u8, n: u32) -> u32 {
+    pub(crate) fn bits_as(&mut self, mt: u8, n: u32) -> u32 {
         if self.nd(n).ty == vt_of(mt) {
             return n;
         }
@@ -2191,6 +2191,7 @@ impl Tu {
             SY_VLA => Ok(memx(self.var_node(s.v), s.ty)),
             SY_BUILTIN => self.builtin(id, s.v),
             SY_TLS => Ok(self.thread_local(si)),
+            SY_REGISTER => Ok(self.global_register(s.v as u8, s.ty)),
             _ => self.undeclared(name),
         }
     }
@@ -2341,7 +2342,7 @@ impl Tu {
             return self.err("called object is not a function");
         }
         let ft = *self.t(fty);
-        if self.g.tuning.inline_always != 0
+        if (self.g.tuning.inline_always != 0 || self.g.has_always_inline)
             && ft.fl == 0
             && !(callee.k == E_MEM && self.idents[callee.aux].special >= crate::builtin::LIBC0)
         {

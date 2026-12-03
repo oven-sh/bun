@@ -220,15 +220,6 @@ impl Drop for DefaultRounding {
     }
 }
 
-unsafe extern "C" fn cpuid(out: *mut [u32; 4], leaf: u32, subleaf: u32) {
-    let (a, b, c, d): (u32, u64, u32, u32);
-    // SAFETY: LLVM keeps rbx for itself, so it is put back. `out` is a local variable of the caller.
-    unsafe {
-        asm!("mov {b}, rbx", "cpuid", "xchg {b}, rbx", b = out(reg) b, inout("eax") leaf => a, inout("ecx") subleaf => c, out("edx") d);
-        *out = [a, b as u32, c, d];
-    }
-}
-
 pub(crate) fn divide_by_zero() {
     // SAFETY: faults as every other division by zero does.
     unsafe { asm!("div {0}", in(reg) 0u64, inout("rax") 0u64 => _, inout("rdx") 0u64 => _) };
@@ -244,7 +235,6 @@ pub(crate) fn make_visible_as_code(_: *const u8, _: usize) {}
 
 pub(crate) fn helper(name: &[u8]) -> *const () {
     match name {
-        b"__bun_cc_cpuid" => cpuid as *const (),
         b"__bun_cc_rdtsc" => rdtsc as *const (),
         #[cfg(windows)]
         b"__bun_cc_thread_information" => thread_information as *const (),

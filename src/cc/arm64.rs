@@ -181,7 +181,7 @@ fn alu_code(op: u8) -> u32 {
     }
 }
 /// The immediate of a logical instruction: a run of ones that is rotated and repeated.
-fn bitmask(ty: u8, v: i64) -> Option<u32> {
+pub(crate) fn bitmask(ty: u8, v: i64) -> Option<u32> {
     let v = if ty == I64 {
         v as u64
     } else {
@@ -391,7 +391,7 @@ impl Generator {
             saved: 0,
             side: Side::AboveFramePointer,
             framed: false,
-            moves_sp: f.out != 0 || f.flags & FN_ALLOCA != 0,
+            moves_sp: f.out != 0 || f.flags & (FN_ALLOCA | FN_ASM) != 0,
             probes_stack: is_windows,
             describes_frames: is_windows,
             begin_of_prologue: 0,
@@ -891,7 +891,7 @@ impl<'a> Gen<'a> {
         }
         let l = &mut *self.link;
         let (mut slot, mut address) = (0, s.addr);
-        if l.indirect && !l.sealed {
+        if l.indirect && l.has_address_to_come(d.a) {
             slot = l.bump(SLOTS, 8, 8);
             l.pending.push([slot, d.a]);
         } else if l.indirect {
@@ -1524,6 +1524,7 @@ impl<'a> Gen<'a> {
                 self.access(0xf980_0000, 3, 0, m);
                 self.release_address(m);
             }
+            ASM if d.x == HAS_CODE => self.assembly(n),
             SPRESTORE => {
                 let r = self.val(d.a, NONE);
                 self.add_imm(I64, SP, r, 0);
@@ -1533,6 +1534,30 @@ impl<'a> Gen<'a> {
                 let r = self.val(n, NONE);
                 self.release(r);
             }
+        }
+    }
+    #[cold]
+    fn assembly(&mut self, n: u32) {
+        const NO_OPERATION: u32 = 0xd503_201f;
+        let d = self.n(n);
+        while !self
+            .here()
+            .is_multiple_of(self.link.code_of_statement(d.a).1)
+        {
+            self.ins(NO_OPERATION);
+        }
+        self.link.statements_placed.push([n, self.here()]);
+        let bytes = self.link.code_of_statement(d.a).0;
+        let (end, padded) = (
+            self.pc + bytes.len(),
+            self.pc + bytes.len().next_multiple_of(4),
+        );
+        self.code.resize(self.code.len().max(padded), 0);
+        self.code[self.pc..end].copy_from_slice(bytes);
+        self.pc = padded;
+        for &l in labels_of_asm(self.extra, d) {
+            let l = self.resolve(l);
+            self.s.labels[l] = self.s.labels[l].max(1);
         }
     }
     /// Sets the flags by whether it is zero.
@@ -2505,6 +2530,19 @@ impl<'a> Gen<'a> {
         if f.flags & FN_SAVE_ALL != 0 {
             self.saved = REGISTERS.saved[0] | REGISTERS.saved[1];
         }
+        let naked;
+        let is_naked = f.flags & FN_NAKED != 0;
+        let f = if is_naked {
+            self.saved = 0;
+            naked = FnIr {
+                nparams: 0,
+                save_area: 0,
+                ..*f
+            };
+            &naked
+        } else {
+            f
+        };
         if self.describes_frames {
             // Only neighbors make a pair.
             for class in REGISTERS.saved {
@@ -2528,10 +2566,11 @@ impl<'a> Gen<'a> {
         let side = self.side;
         let (bytes, _) = self.variables(f).lay_out(side, start, 16);
         self.framed = self.scopes[f.scope0].calls != 0
-            || f.flags & FN_FRAME != 0
+            || f.flags & (FN_FRAME | FN_ASM) != 0
             || has_arguments_above
             || bytes != 16 * (side == Side::AboveFramePointer) as u32
             || (self.describes_frames && f.flags & FN_ENTRY_POINT != 0);
+        self.framed &= !is_naked;
         self.spill_max = bytes as i32 + BYTES_LIKELY_TO_BE_SPILLED;
         let l = &mut *self.link;
         let start = l.bump(CODE, 0, l.syms[f.func].align.max(16) as u64);
@@ -2588,6 +2627,7 @@ impl<'a> Gen<'a> {
         self.s.addresses.clear();
         self.s.cold.clear();
         self.s.awaited.clear();
+        self.link.statements_placed.clear();
         self.tries.clear();
         if self.counter != 0 {
             self.count(Tuning::COST_OF_CALL, 0);
@@ -2659,6 +2699,10 @@ impl<'a> Gen<'a> {
                         self.jump(B, s.b);
                         self.live = false;
                     }
+                }
+                S_RET if f.flags & FN_NAKED != 0 => {
+                    self.ins(0xd420_0020);
+                    self.live = false;
                 }
                 S_RET | S_RET2 => {
                     if s.a != 0 {

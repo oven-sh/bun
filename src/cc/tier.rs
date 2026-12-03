@@ -234,7 +234,7 @@ impl Tu {
         let b = self.g.bodies[body];
         self.begin_toplevel();
         let mut f = self.function_body(b.sym, b.ty, body)?;
-        if f.flags & FN_TOO_DEEP != 0 || f.node1 + f.stmt1 > MOST_NODES_OPTIMIZED {
+        if f.flags & (FN_TOO_DEEP | FN_NO_TIER) != 0 || f.node1 + f.stmt1 > MOST_NODES_OPTIMIZED {
             return Ok((0, 0));
         }
         f.func = g;

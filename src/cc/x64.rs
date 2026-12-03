@@ -875,7 +875,7 @@ impl<'a> Gen<'a> {
         }
         let t = self.dst(I64, hint);
         let l = &mut *self.link;
-        if l.indirect && !l.sealed {
+        if l.indirect && l.has_address_to_come(d.a) {
             let slot = l.bump(SLOTS, 8, 8);
             l.pending.push([slot, d.a]);
             self.load(I64, t, mem(RIP, slot as i32));
@@ -1591,10 +1591,29 @@ impl<'a> Gen<'a> {
                 self.release(m);
             }
             SPRESTORE => self.into(d.a, RSP),
+            ASM if d.x == HAS_CODE => self.assembly(n),
             _ => {
                 let r = self.val(n, NONE);
                 self.drop_value(r);
             }
+        }
+    }
+    #[cold]
+    fn assembly(&mut self, n: u32) {
+        let d = self.n(n);
+        let here = self.here();
+        let (bytes, align) = self.link.code_of_statement(d.a);
+        let at = here.next_multiple_of(align);
+        let start = (at - self.origin) as usize;
+        let end = start + bytes.len();
+        self.code.resize(self.code.len().max(end), 0);
+        self.code[self.pc..start].fill(0x90);
+        self.code[start..end].copy_from_slice(bytes);
+        self.pc = end;
+        self.link.statements_placed.push([n, at]);
+        for &l in labels_of_asm(self.extra, d) {
+            let l = self.resolve(l);
+            self.labels[l] = self.labels[l].max(1);
         }
     }
     fn drop_value(&mut self, r: u8) {
@@ -2774,6 +2793,8 @@ impl<'a> Gen<'a> {
         self.order = order;
         if f.flags & FN_SAVE_ALL != 0 {
             used = registers.saved[0] | registers.saved[1];
+        } else if f.flags & FN_NAKED != 0 {
+            used = 0;
         }
         self.saved_fprs = used & registers.saved[1];
         used &= registers.saved[0];
@@ -2790,8 +2811,24 @@ impl<'a> Gen<'a> {
         let mut framed = self.scopes[f.scope0].calls != 0
             || (self.rules.is_windows && (self.saved != 0 || f.flags & FN_ENTRY_POINT != 0))
             || self.saved_fprs != 0
-            || f.flags & (FN_VARARG | FN_ALLOCA | FN_FRAME) != 0
+            || f.flags & (FN_VARARG | FN_ALLOCA | FN_FRAME | FN_ASM) != 0
             || (self.counter != 0 && f.flags & (FN_LOOPS | FN_LABELADDR) != 0);
+        if f.flags & FN_NAKED != 0 {
+            self.variables(f).lay_out(Side::BelowFramePointer, 0, 8);
+            self.fp = RSP;
+            return self.emit(
+                stmts,
+                back,
+                &FnIr {
+                    nparams: 0,
+                    save_area: 0,
+                    flags: FN_NAKED,
+                    ..*f
+                },
+                0,
+                8,
+            );
+        }
         loop {
             let incoming = if framed {
                 16
@@ -2958,6 +2995,10 @@ impl<'a> Gen<'a> {
                         self.jump(16, s.b);
                         self.live = false;
                     }
+                }
+                S_RET if f.flags & FN_NAKED != 0 => {
+                    self.bytes(0x0b0f, 2);
+                    self.live = false;
                 }
                 S_RET | S_RET2 => {
                     if s.op == S_RET2 {

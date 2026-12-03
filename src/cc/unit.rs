@@ -5,7 +5,7 @@ use crate::program::{Global, Res};
 use crate::target::Convention;
 use crate::types::*;
 use crate::util::*;
-use crate::{builtin, decl, init, sroa, stmt};
+use crate::{asm, builtin, decl, init, sroa, stmt};
 
 pub(crate) const SY_TYPEDEF: u8 = 1;
 pub(crate) const SY_ENUM: u8 = 2;
@@ -14,6 +14,7 @@ pub(crate) const SY_AGG: u8 = 4; // anything else in the frame
 pub(crate) const SY_VLA: u8 = 5;
 pub(crate) const SY_GLOBAL: u8 = 6;
 pub(crate) const SY_TAG: u8 = 7;
+pub(crate) const SY_REGISTER: u8 = 8;
 pub(crate) const SY_BUILTIN: u8 = 9;
 pub(crate) const SY_TLS: u8 = 10;
 pub(crate) const SF_STATIC: u8 = 1;
@@ -150,6 +151,7 @@ pub(crate) struct Tu {
     pub(crate) named: UVec<u32>,
     pub(crate) named_base: u32,
     pub(crate) user_labels: UVec<u32>,
+    pub(crate) asm: asm::State,
 }
 
 impl Tu {
@@ -252,6 +254,7 @@ impl Tu {
             named: UVec::new(32),
             named_base: 0,
             user_labels: UVec::new(8),
+            asm: asm::State::default(),
         });
         tu.g.tus.push(None);
         tu.toks.resize(tu.sbase, Tok::END);

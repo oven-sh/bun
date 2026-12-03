@@ -1404,7 +1404,7 @@ impl Tu {
         match self.tok.k() {
             SEMI => return self.next(),
             K_STATIC_ASSERT => return self.static_assert(),
-            K_ASM => return self.err("unsupported: file scope asm"),
+            K_ASM => return self.asm_at_file_scope(),
             _ => {}
         }
         self.begin_toplevel();
@@ -1421,19 +1421,25 @@ impl Tu {
             self.after_declarator(&mut ty, &mut at)?;
             if s.storage == K_TYPEDEF {
                 self.typedef(name, ty, &at);
+            } else if s.storage == K_REGISTER {
+                self.declare_global_register(name, ty, at.asm_name)?;
             } else {
                 let fl = self.sym_flags(name, &at, s.storage);
                 let is_fn = self.kind(ty) == KFUNC;
                 if is_fn && self.t(ty).fl & TF_OLD != 0 && self.t(ty).nall != 0 {
                     self.old_parameters(ty)?;
                 }
-                if s.storage == K_REGISTER {
-                    return self.err("unsupported: global register variable");
-                }
                 let sym = self.declare_global(name, ty, s.storage, fl);
                 if at.asm_name != 0 && self.syms[sym].v == 0 {
                     self.syms[sym].val = at.asm_name as i64;
+                    if s.storage == K_STATIC {
+                        let (g, l) = (self.gsym_of(sym), &mut self.g.link);
+                        let name = self.idents[at.asm_name].name(&self.long_names);
+                        let label = l.symbol_of_unit(name, self.index);
+                        l.syms[label].alias = g;
+                    }
                 }
+                self.asm.note_if_naked(sym, &mut at);
                 if at.alias != 0 {
                     let g = self.gsym_of(sym);
                     let target = self.idents[at.alias].sym;
@@ -1465,6 +1471,7 @@ impl Tu {
                             }
                         }
                     }
+                    self.g.has_always_inline |= at.fl & A_ALWAYS_INLINE != 0;
                     self.syms[sym].fl |= if at.fl & A_ALWAYS_INLINE != 0 {
                         SF_ALWAYS_INLINE
                     } else {
@@ -1620,6 +1627,9 @@ impl Tu {
                     return self.err("variable has incomplete type");
                 }
                 let l = self.declare_local(name, ty, at.align)?;
+                if at.asm_name != 0 {
+                    self.pin_variable(l, at.asm_name)?;
+                }
                 if self.tok.k() == ASSIGN {
                     self.next()?;
                     if l.k == E_VAR && self.tok.k() != LC {

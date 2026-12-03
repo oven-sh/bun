@@ -129,6 +129,15 @@ pub(crate) const fn index_of(names: &[&str], name: &str) -> usize {
     i
 }
 
+/// A stable sort of less than `1 << 24` indices by keys of 40 bits, which all callers share.
+pub(crate) fn sort_indices(indices: &mut [usize], key: &dyn Fn(usize) -> u64) {
+    let mut keys: Vec<u64> = indices.iter().map(|&i| key(i) << 24 | i as u64).collect();
+    keys.sort_unstable();
+    for (index, key) in indices.iter_mut().zip(keys) {
+        *index = key as usize & 0xff_ffff;
+    }
+}
+
 pub(crate) fn lossy(s: &[u8]) -> String {
     bstr::BStr::new(s).to_string()
 }

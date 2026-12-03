@@ -1,5 +1,6 @@
 //! What other compilers have made: object files, and archives of them.
 mod archive;
+mod assembled;
 mod coff;
 mod elf;
 mod far;
@@ -13,7 +14,9 @@ use crate::target::{Arch, System, Target};
 use crate::util::lossy;
 use crate::{arm64, x64};
 use archive::Archive;
-use relocation::{Kind, Relocation};
+pub(crate) use assembled::{Assembled, OwnSection, OwnSymbol, Surroundings};
+pub(crate) use relocation::Kind;
+use relocation::Relocation;
 
 /// Little-endian numbers that may lie beyond the end.
 #[derive(Copy, Clone)]
@@ -52,7 +55,7 @@ fn up_to_zero(bytes: &[u8]) -> &[u8] {
 }
 
 #[derive(Copy, Clone, PartialEq)]
-enum Contents {
+pub(crate) enum Contents {
     Ignored,
     Code,
     Constants,
@@ -77,7 +80,7 @@ struct Section<'a> {
 }
 
 #[derive(Copy, Clone)]
-enum Place {
+pub(crate) enum Place {
     Undefined,
     Common {
         size: u64,
@@ -90,10 +93,17 @@ enum Place {
     },
     /// The symbol with this index, if nothing defines this one.
     OrElse(usize),
+    /// The symbol with this index, which is a lower one.
+    SameAs(usize),
+    /// A symbol of the program, and what to add to its address.
+    InProgram(u32, u32),
+    /// These two are told by the function in which assembly lies.
+    OfOperand(u32),
+    OfLabel(u32),
 }
 
 #[derive(Copy, Clone, PartialEq)]
-enum Binding {
+pub(crate) enum Binding {
     Local,
     Global,
     Weak,
@@ -105,13 +115,14 @@ struct Symbol<'a> {
     place: Place,
 }
 
-struct Pending {
-    offset: u64,
-    kind: Kind,
+#[derive(Copy, Clone)]
+pub(crate) struct Pending {
+    pub(crate) offset: u64,
+    pub(crate) kind: Kind,
     /// To a word that holds the address of the symbol.
-    is_indirect: bool,
-    symbol: usize,
-    addend: i64,
+    pub(crate) is_indirect: bool,
+    pub(crate) symbol: usize,
+    pub(crate) addend: i64,
 }
 
 #[derive(Default)]
@@ -121,6 +132,7 @@ struct Object<'a> {
     libraries: Vec<Vec<u8>>,
     /// The first name stands for the second, if nothing defines it.
     alternates: Vec<[&'a [u8]; 2]>,
+    known_as: &'a [(usize, u32)],
 }
 
 enum Unreadable {
@@ -224,6 +236,10 @@ pub(crate) struct State {
     pub(crate) libraries: Vec<[Vec<u8>; 2]>,
     /// The paths and the contents of those that wait for the end of the text, and their `units_ahead`.
     pub(crate) given: Vec<([Vec<u8>; 2], u32)>,
+    /// The same for what has been assembled outside of functions.
+    pub(crate) assembled: Vec<(Vec<u8>, Assembled, u32)>,
+    /// The paths of files that are yet to be assembled.
+    pub(crate) to_assemble: Vec<Vec<u8>>,
     /// That the program has named, with the hashes of their contents.
     pub(crate) files: Vec<(Vec<u8>, u32)>,
     /// How many translation units have been named ahead of the object.
@@ -260,10 +276,8 @@ impl Link {
             self.objects.may_need_library_of_compiler = true;
         }
         let result = read(bytes, self.target).and_then(|object| {
-            self.place_object(&object)?;
-            let named = object.libraries.into_iter();
-            let with_directory = named.map(|it| [it, directory_of(path).to_vec()]);
-            self.objects.libraries.extend(with_directory);
+            self.place_object(&object, None)?;
+            self.note_libraries_of(object, path);
             Ok(())
         });
         if let Err(problem) = result {
@@ -271,7 +285,17 @@ impl Link {
         }
     }
 
+    fn note_libraries_of(&mut self, object: Object<'_>, path: &[u8]) {
+        let named = object.libraries.into_iter();
+        let with_directory = named.map(|it| [it, directory_of(path).to_vec()]);
+        self.objects.libraries.extend(with_directory);
+    }
+
     pub(crate) fn add_given_objects(&mut self) {
+        for (path, it, units_ahead) in core::mem::take(&mut self.objects.assembled) {
+            self.objects.units_ahead = units_ahead;
+            self.place_assembled(&path, &it, None);
+        }
         for ([path, bytes], units_ahead) in core::mem::take(&mut self.objects.given) {
             self.objects.units_ahead = units_ahead;
             self.add_object(&path, &path, &bytes);
@@ -414,6 +438,7 @@ impl Link {
         &mut self,
         object: &Object<'_>,
         places: &[Option<u32>],
+        ahead: &[Resolved],
         symbol: &Symbol<'_>,
     ) -> Result<Resolved, Unreadable> {
         let (is_local, is_weak) = (
@@ -425,6 +450,14 @@ impl Link {
             Place::Undefined if is_local => return Ok(Resolved::Dropped),
             Place::Undefined if matches!(symbol.name, b"__ImageBase" | b"__dso_handle") => {
                 return Ok(Resolved::At(0, 0));
+            }
+            Place::InProgram(g, offset) => return Ok(Resolved::At(g, offset as i64)),
+            Place::SameAs(other) => {
+                if !is_local {
+                    let g = self.global(symbol.name, false);
+                    self.define_as(g, ahead[other], false);
+                }
+                return Ok(ahead[other]);
             }
             Place::In { section, offset } => (section, offset),
             place => {
@@ -484,7 +517,25 @@ impl Link {
         Ok(Resolved::At(g, 0))
     }
 
-    fn place_object(&mut self, object: &Object<'_>) -> Result<(), Unreadable> {
+    /// Unless something else defines it.
+    fn define_as(&mut self, g: u32, what: Resolved, is_code: bool) {
+        match what {
+            _ if self.defines(g) || self.syms[g].fl & G_IMPORT != 0 => {}
+            Resolved::At(0, at) => {
+                self.define_at(g, at as u32, is_code);
+                self.syms[g].fl |= G_YIELDS;
+            }
+            Resolved::At(to, _) => self.alias(g, to),
+            _ => {}
+        }
+    }
+
+    /// The first section may have its place.
+    fn place_object(
+        &mut self,
+        object: &Object<'_>,
+        mut first: Option<u32>,
+    ) -> Result<(), Unreadable> {
         let known_groups = self.objects.groups.len();
         let first_start = self.objects.starts_of_code.len();
         let mut places = Vec::with_capacity(object.sections.len());
@@ -501,7 +552,10 @@ impl Link {
             if is_kept && let Some(group) = section.group {
                 self.objects.groups.push(group.to_vec());
             }
-            let place = is_kept.then(|| self.place_section(section)).transpose()?;
+            let place = match first.take() {
+                None => is_kept.then(|| self.place_section(section)).transpose()?,
+                known => known,
+            };
             if section.contents == Contents::Code {
                 self.objects.starts_of_code.extend(place);
             }
@@ -514,10 +568,20 @@ impl Link {
             return Ok(());
         }
 
-        let resolved = (object.symbols.iter())
-            .map(|it| self.resolve(object, &places, it))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.objects.starts_of_code[first_start..].sort_unstable();
+        let mut resolved = Vec::with_capacity(object.symbols.len());
+        for it in &object.symbols {
+            resolved.push(self.resolve(object, &places, &resolved, it)?);
+        }
+        for &(symbol, g) in object.known_as {
+            let is_code = matches!(object.symbols[symbol].place, Place::In { section, .. }
+                if object.sections[section].contents == Contents::Code);
+            self.define_as(g, resolved[symbol], is_code);
+        }
+        let starts = &mut self.objects.starts_of_code;
+        starts[first_start..].sort_unstable();
+        if !starts[first_start.saturating_sub(1)..].is_sorted() {
+            starts.sort_unstable();
+        }
         for [name, to] in &object.alternates {
             let pair = [name, to].map(|it| self.global(it, false));
             self.objects.alternates.push(pair);

@@ -7,6 +7,7 @@
 
 mod abi;
 mod arm64;
+mod asm;
 mod builtin;
 mod decl;
 mod expr;

@@ -21,6 +21,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **The baseline** (`x64.rs`, `arm64.rs`) selects instructions over the trees. `frame.rs` gives the most used variables registers, scope by scope.
 - **The platform is a value** (`target.rs`), so an image can be made for any of them. `abi.rs` has the calling conventions: the IR names the register or the place on the stack of each argument, and the code generators follow it. The headers of the C library have to be installed, see `Target::directories_of_headers`, or be named in `C_INCLUDE_PATH`.
 - **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`, or from what other compilers have made: `object/` reads ELF, Mach-O, COFF and archives, and `library.rs` finds them.
+- **The assembler** (`asm/`) reads the language of GNU `as`: `asm` in C, `.s` and `.S`. `x64.txt` and `arm64.txt` list the instructions. What it makes is linked like an object file. `statement.rs` chooses the registers of the operands while the function is parsed, and ties variables to them in a scope of their own.
 - **A body can be read at any time.** `Body` (`stmt.rs`) remembers where a function starts and which macros and declarations are visible there. That is what these three are made of:
   - _Compiling at the first call._ Above `MOST_BYTES_COMPILED_AT_ONCE`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
@@ -40,15 +41,16 @@ One thread at a time is in the compiler, on a stack that the runtime gives it. W
 
 ## What stays in the baseline
 
-Everything on Windows. Functions that call `setjmp`, compute with a `long double` that is wider than `double`, are very large, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
+Everything on Windows. Functions that have assembly in them, call `setjmp`, compute with a `long double` that is wider than `double`, are very large, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
 
 ## What is missing
 
-- `_Complex`, vector types and intrinsics, inline assembly beyond a few idioms, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
+- `_Complex`, vector types and intrinsics, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
 - `_Float16` but for declarations, literals of blocks, and atomic structures, which are read and written like any other.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.
-- In object files: thread-local variables, indirect functions, and exceptions on macOS.
+- In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
+- In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
 - Optimized code in images, optimizing in the background, debug information, and unwind information but on Windows.
 
 ## Debt

@@ -31,6 +31,8 @@ pub(crate) const F_VOL: u8 = 8;
 pub(crate) const F_POST: u8 = 8;
 /// In `c` of a volatile load or store: it acquires or releases.
 pub(crate) const ORDERED: u32 = 1;
+/// In `x` of `ASM`. `a` is the statement. In `extra` at `b`: the number of labels, `c` operands and the labels.
+pub(crate) const HAS_CODE: u8 = 1;
 pub(crate) const INHERITED: u8 = 7;
 
 #[derive(Copy, Clone)]
@@ -163,6 +165,9 @@ pub(crate) const FN_VLA: u32 = 512;
 pub(crate) const FN_TOO_DEEP: u32 = 1024; // for the stack of what walks its trees
 pub(crate) const FN_TRY: u32 = 2048; // a handler may run in the middle of any statement
 pub(crate) const FN_ENTRY_POINT: u32 = 4096;
+pub(crate) const FN_ASM: u32 = 1 << 13; // scopes and variables may come with registers
+pub(crate) const FN_NAKED: u32 = 1 << 14;
+pub(crate) const FN_NEEDS_CONSTANTS: u32 = 1 << 15; // for arguments
 
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
@@ -260,6 +265,10 @@ pub(crate) fn falls_into(stmts: &[Stmt], mut i: usize, l: u32) -> bool {
         }
         i += 1;
     }
+}
+pub(crate) fn labels_of_asm<'a>(extra: &'a UVec<u32>, d: &Node) -> &'a [u32] {
+    let first = d.b + 1 + d.c;
+    extra.slice(first, first + extra[d.b])
 }
 /// The first value, the last one and the label.
 pub(crate) fn case(extra: &UVec<u32>, at: u32, i: u32) -> (i64, i64, u32) {

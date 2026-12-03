@@ -1,6 +1,8 @@
-use crate::ir::{F64, FnIr, I8, I32, Ir};
+use crate::asm::is_assembly;
+use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
 use crate::lex::{Text, tidy};
 use crate::link::{BYTES_OF_PROGRAM, G_FUNC, G_OF_OBJECT, Link, hash};
+use crate::object::{Place, Surroundings};
 use crate::pp::{File, OWN_HEADERS};
 use crate::target::{Arch, Target};
 use crate::tier::{Backend, Interrupted};
@@ -244,6 +246,12 @@ pub(crate) struct Global {
     pub(crate) bodies: UVec<stmt::Body>,
     pub(crate) templates: Vec<Arc<inline::Template>>,
     pub(crate) templates_being_read: u32,
+    pub(crate) has_always_inline: bool,
+    /// Some function may have to be inlined for the sake of its assembly, going by so much of the text.
+    pub(crate) may_need_constants: bool,
+    pub(crate) bytes_searched: usize,
+    pub(crate) may_define_labels: Vec<u32>,
+    pub(crate) statements_read: u32,
     pub(crate) spare: Vec<Ir>,
     pub(crate) statics: UVec<[u32; 3]>,
     /// The symbol, the translation unit, the type.
@@ -280,7 +288,27 @@ impl Global {
             Arch::X64 => self.generators.x64.generate(ir, f, link, tuning),
             Arch::Arm64 => self.generators.arm64.generate(ir, f, link, tuning),
         }
-        link.note_code_of(f.func);
+        if f.flags & FN_ASM != 0 {
+            self.complete_assembly(ir);
+        }
+        self.link.note_code_of(f.func);
+    }
+    #[cold]
+    fn complete_assembly(&mut self, ir: &Ir) {
+        for [n, at] in core::mem::take(&mut self.link.statements_placed) {
+            let d = &ir.nodes[n];
+            let labels = labels_of_asm(&ir.extra, d).iter();
+            let labels: Vec<u32> = labels.map(|&l| self.place_of(ir, l)).collect();
+            let given = &|place| match place {
+                Place::OfLabel(i) => Place::InProgram(0, labels[i as usize]),
+                Place::OfOperand(i) => {
+                    let address = &ir.nodes[ir.extra[d.b + 1 + i]];
+                    Place::Absolute((ir.vars[address.a].off + address.b as i32) as u64)
+                }
+                place => place,
+            };
+            (self.link).complete_statement(d.a, Surroundings { at, given });
+        }
     }
     /// Where a label of the function that has just been compiled lies. Zero stands for its end.
     pub(crate) fn place_of(&self, ir: &Ir, l: u32) -> u32 {
@@ -416,9 +444,7 @@ impl Compiler {
             let text;
             let (path, before) = (source.path, g.bytes_read);
             let could_not_read = || format!("could not read \"{}\"", lossy(path));
-            if path.ends_with(b".s") || path.ends_with(b".S") {
-                return Err(format!("unsupported: assembly in \"{}\"", lossy(path)).into());
-            } else if !path.ends_with(b".c") {
+            if !path.ends_with(b".c") && !is_assembly(path) {
                 let bytes = source.contents.map(<[u8]>::to_vec);
                 let bytes = bytes.or_else(|| g.link.read_file(path));
                 match g.link.add_file(path, bytes.ok_or_else(could_not_read)?) {
@@ -455,15 +481,24 @@ impl Compiler {
             tu: Tu::new(g, Ir::with_room(), bytes),
             interface: Interface::default(),
         };
-        for (i, (file, bytes)) in files.into_iter().enumerate() {
+        for i in 0.. {
             let tu = &mut compiler.tu;
+            for path in core::mem::take(&mut tu.g.link.objects.to_assemble) {
+                files.extend(tu.g.open_file(&path).map(|file| (file, 0)));
+            }
+            let Some(&(file, bytes)) = files.get(i) else {
+                break;
+            };
             if i != 0 {
                 let (g, ir) = (core::mem::take(&mut tu.g), core::mem::take(&mut tu.ir));
                 let before = core::mem::replace(tu, Tu::new(g, ir, bytes));
                 tu.g.tus[i - 1] = Some(before);
             }
             tu.start_main(file);
-            let result = tu.translation_unit();
+            let result = match is_assembly(&tu.g.files[file as usize].path) {
+                true => tu.file_of_assembly(),
+                false => tu.translation_unit(),
+            };
             tu.report(result)?;
         }
         let result = compiler.tu.link_program();
@@ -562,10 +597,26 @@ impl Tu {
             }
         }
     }
+    fn export_main_of_object(&mut self) {
+        let main = self.g.link.global(b"main", true);
+        if self.g.link.syms[main].fl & G_OF_OBJECT != 0 {
+            let ty = self.new_type(KFUNC, AGG, 1, 1, T_INT);
+            self.export_once(main, ty);
+        }
+    }
+    pub(crate) fn export_once(&mut self, g: u32, ty: Ty) {
+        if !self.g.exported.all().iter().any(|it| it[0] == g) {
+            self.g.exported.push([g, self.index, ty]);
+        }
+    }
     fn link_program(&mut self) -> Res<Interface> {
         self.g.link.add_given_objects();
         self.g.link.place_common();
         self.choose_among_weak_definitions();
+        self.export_main_of_object();
+        for f in core::mem::take(&mut self.g.may_define_labels) {
+            self.compile_if_skipped(f)?;
+        }
         let asked_for: Vec<u32> = (self.g.options.asked_for.iter())
             .map(|name| self.g.link.global(name, false))
             .collect();

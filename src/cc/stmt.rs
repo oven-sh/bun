@@ -426,10 +426,11 @@ impl Tu {
                     self.next()?;
                 }
                 self.next()?;
+            } else if k == K_ASM {
+                self.asm_statements(usize::MAX)?;
             } else if value
                 && (k < K_IF || k > K_RETURN)
                 && k != LC
-                && k != K_ASM
                 && k != SEMI
                 && k != K_STATIC_ASSERT
                 && !(k == IDENT && self.peek()?.k() == COLON)
@@ -883,6 +884,22 @@ impl Tu {
         self.place(done);
         Ok(())
     }
+    pub(crate) fn go_to(&mut self, name: u32) -> Res {
+        let e = self.label_entry(name)?;
+        let l = self.labels[e];
+        self.ir.back[l.label] |= (l.depth != u32::MAX) as u8;
+        if self.unwind.n() == self.f.unwind_base {
+            self.jmp(l.label);
+        } else if l.depth != u32::MAX {
+            self.unwind_to(l.depth);
+            self.jmp(l.label);
+        } else {
+            let from = self.label();
+            self.gotos.push([e, from, self.unwind.n()]);
+            self.jmp(from);
+        }
+        Ok(())
+    }
     fn labelled(&mut self) -> Res {
         self.attributes(&mut Attr::default())?;
         if self.tok.k() == RC {
@@ -1049,26 +1066,14 @@ impl Tu {
                     self.stmt(S_IJMP, 0, n, 0);
                     self.end_expr();
                 } else {
-                    let e = self.identifier()?;
-                    let e = self.label_entry(e)?;
-                    let l = self.labels[e];
-                    self.ir.back[l.label] |= (l.depth != u32::MAX) as u8;
-                    if self.unwind.n() == self.f.unwind_base {
-                        self.jmp(l.label);
-                    } else if l.depth != u32::MAX {
-                        self.unwind_to(l.depth);
-                        self.jmp(l.label);
-                    } else {
-                        let from = self.label();
-                        self.gotos.push([e, from, self.unwind.n()]);
-                        self.jmp(from);
-                    }
+                    let name = self.identifier()?;
+                    self.go_to(name)?;
                     self.next()?;
                 }
                 self.expect(SEMI)?;
             }
             SEMI => self.next()?,
-            K_ASM => self.asm_statement()?,
+            K_ASM => self.asm_statements(1)?,
             K_STATIC_ASSERT => self.static_assert()?,
             K_ATTRIBUTE => {
                 self.attributes(&mut Attr::default())?;
@@ -1117,6 +1122,9 @@ impl Tu {
         (self.f.body, self.f.next_static) = (body, self.g.bodies[body].statics);
         let ft = *self.t(ty);
         self.end_expr();
+        if self.asm.reserved != 0 {
+            self.keep_global_registers();
+        }
         let scope0 = self.f.scope;
         let mut fir = FnIr {
             scope0,
@@ -1283,7 +1291,8 @@ impl Tu {
     }
     pub(crate) fn function_definition(&mut self, sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
         if at.fl & A_NAKED != 0 {
-            return self.err("unsupported: naked functions");
+            self.f.flags |= FN_NAKED | FN_NO_TIER;
+            self.syms[sym].fl |= SF_NOINLINE;
         }
         let s = self.syms[sym];
         let inline = at.fl & A_INLINE != 0;
@@ -1324,7 +1333,7 @@ impl Tu {
             && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
             && at.fl & A_USED == 0)
             || self.g.lazy;
-        if on_demand && self.ir.vars.n() == 1 {
+        if on_demand && self.ir.vars.n() == 1 && at.fl & A_NAKED == 0 {
             let b = self.skip_body(sym, ty)?;
             self.syms[sym].body = b;
             if s.v != 0 || self.syms[sym].fl & SF_STATIC == 0 {
@@ -1333,6 +1342,7 @@ impl Tu {
                     .link
                     .set_body(g, b, self.syms[sym].fl & SF_INLINE_ONLY != 0);
             }
+            self.look_for_asm(b, inline);
         } else if (o.inline_always != 0 || o.counts)
             && self.ir.vars.n() == 1
             && self.ctxs.is_empty()
@@ -1552,6 +1562,7 @@ impl Tu {
         while self.tok.k() != EOF {
             self.external_declaration()?;
         }
-        self.finish_tentative()
+        self.finish_tentative()?;
+        self.finish_asm_at_file_scope()
     }
 }

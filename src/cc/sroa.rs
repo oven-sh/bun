@@ -169,7 +169,7 @@ impl Tu {
         self.ir.vars[cut.var].fl &= !V_ADDR;
     }
     /// The bits of a value, in an integer of 32 or 64 bits.
-    fn raw_bits(&mut self, n: u32) -> u32 {
+    pub(crate) fn raw_bits(&mut self, n: u32) -> u32 {
         let ty = self.nd(n).ty;
         if ty <= I64 {
             return n;

@@ -1,0 +1,645 @@
+Instructions for ARM64. A line that starts with an equals sign lists operands, and the entries below it are name:bits.
+src/cc/asm/arm64.rs says what the letters mean. Of the forms that fit, the first one counts.
+
+= Rd Rn Rm sh
+ add:0b000000 adds:2b000000 sub:4b000000 subs:6b000000
+= Sd Sn Zm ex
+ add:0b200000 sub:4b200000
+= Rd Sn Zm ex
+ adds:2b200000 subs:6b200000
+= Sd Sn #add
+ add:11000000 sub:51000000
+= Rd Sn #add
+ adds:31000000 subs:71000000
+= Rn Rm sh
+ cmn:2b00001f cmp:6b00001f
+= Sn Zm ex
+ cmn:2b20001f cmp:6b20001f
+= Sn #add
+ cmn:3100001f cmp:7100001f
+= Rd Rm sh
+ neg:4b0003e0 negs:6b0003e0
+= Rd Rn Rm sr
+ and:0a000000 bic:0a200000 orr:2a000000 orn:2a200000 eor:4a000000 eon:4a200000 ands:6a000000 bics:6a200000
+= Rn Rm sr
+ tst:6a00001f
+= Rd Rm sr
+ mvn:2a2003e0 mov:2a0003e0
+= Sd Sn
+ mov:11000000
+= Rd #movz
+ mov:52800000
+= Rd #movn
+ mov:12800000
+= Sd #log
+ mov:320003e0
+= Sd Rn #log
+ and:12000000 orr:32000000 eor:52000000
+= Sd Rn #nlog
+ bic:12000000 orn:32000000 eon:52000000
+= Rd Rn #log
+ ands:72000000
+= Rd Rn #nlog
+ bics:72000000
+= Rn #log
+ tst:7200001f
+= Rd #5:16 l16
+ movn:12800000 movz:52800000 movk:72800000
+= Rd Rn Rm
+ adc:1a000000 adcs:3a000000 sbc:5a000000 sbcs:7a000000 udiv:1ac00800 sdiv:1ac00c00 lsl:1ac02000 lslv:1ac02000 lsr:1ac02400 lsrv:1ac02400
+ asr:1ac02800 asrv:1ac02800 ror:1ac02c00 rorv:1ac02c00 smax:1ac06000 umax:1ac06400 smin:1ac06800 umin:1ac06c00 mul:1b007c00 mneg:1b00fc00
+= Rd Rm
+ ngc:5a0003e0 ngcs:7a0003e0
+= Rd Rn Rm Ra
+ madd:1b000000 msub:1b008000
+= Xd Wn Wm Xa
+ smaddl:9b200000 smsubl:9b208000 umaddl:9ba00000 umsubl:9ba08000
+= Xd Wn Wm
+ smull:9b207c00 smnegl:9b20fc00 umull:9ba07c00 umnegl:9ba0fc00
+= Xd Xn Xm
+ smulh:9b407c00 umulh:9bc07c00
+= Wd Wn Wm
+ crc32b:1ac04000 crc32h:1ac04400 crc32w:1ac04800 crc32cb:1ac05000 crc32ch:1ac05400 crc32cw:1ac05800
+= Wd Wn Xm
+ crc32x:9ac04c00 crc32cx:9ac05c00
+= Rd Rn
+ rbit:5ac00000 rev16:5ac00400 clz:5ac01000 cls:5ac01400 ctz:5ac01800 cnt:5ac01c00 abs:5ac02000
+= Wd Wn
+ rev:5ac00800 uxtb:53001c00 uxth:53003c00
+= Xd Xn
+ rev32:dac00800 rev:dac00c00 rev64:dac00c00
+= Xd Wn
+ sxtw:93407c00 uxtw:d3407c00 uxtb:53001c00 uxth:53003c00
+= Rd Wn N
+ sxtb:13001c00 sxth:13003c00
+= Rd Rn #s10:8
+ smax:11c00000 smin:11c80000
+= Rd Rn #10:8
+ umax:11c40000 umin:11cc0000
+= Rd Rn #lsl N
+ lsl:53000000
+= Rd Rn #lsr N
+ asr:13000000 lsr:53000000
+= Rd Rnm #10:R N
+ ror:13800000
+= Rd Rn Rm #10:R N
+ extr:13800000
+= Rd Rn #16:R #10:R N
+ sbfm:13000000 bfm:33000000 ubfm:53000000
+= Rd Rn #ins N
+ sbfiz:13000000 bfi:33000000 ubfiz:53000000
+= Rd #ins N
+ bfc:330003e0
+= Rd Rn #ext N
+ sbfx:13000000 bfxil:33000000 ubfx:53000000
+= Rd Rn Rm cc
+ csel:1a800000 csinc:1a800400 csinv:5a800000 csneg:5a800400
+= Rd Rnm !cc
+ cinc:1a800400 cinv:5a800000 cneg:5a800400
+= Rd !cc
+ cset:1a9f07e0 csetm:5a9f03e0
+= Rn Rm #0:4 cc
+ ccmn:3a400000 ccmp:7a400000
+= Rn #16:5 #0:4 cc
+ ccmn:3a400800 ccmp:7a400800
+= Xn #15:6 #0:4
+ rmif:ba000400
+= Wn
+ setf8:3a00080d setf16:3a00480d
+= Xd >adr
+ adr:10000000
+= Xd >adrp
+ adrp:90000000
+= >26
+ b:14000000 bl:94000000
+= >19
+ b.cc:54000000 bc.cc:54000010
+= Rd >19
+ cbz:34000000 cbnz:35000000
+= Zd #bit >14
+ tbz:36000000 tbnz:37000000
+= Xn
+ br:d61f0000 blr:d63f0000 ret:d65f0000 braaz:d61f081f brabz:d61f0c1f blraaz:d63f081f blrabz:d63f0c1f
+= Xn Yd
+ braa:d71f0800 brab:d71f0c00 blraa:d73f0800 blrab:d73f0c00
+= Xd Yn
+ pacia:dac10000 pacib:dac10400 pacda:dac10800 pacdb:dac10c00 autia:dac11000 autib:dac11400 autda:dac11800 autdb:dac11c00
+= Xd Xn Ym
+ pacga:9ac03000
+= Xd
+ paciza:dac123e0 pacizb:dac127e0 pacdza:dac12be0 pacdzb:dac12fe0 autiza:dac133e0 autizb:dac137e0 autdza:dac13be0 autdzb:dac13fe0 xpaci:dac143e0
+ xpacd:dac147e0 wfet:d5031000 wfit:d5031020 dc.ivac:d5087620 dc.isw:d5087640 dc.csw:d5087a40 dc.cisw:d5087e40 cfp.rctx:d50b7380 dvp.rctx:d50b73a0
+ cosp.rctx:d50b73c0 cpp.rctx:d50b73e0 dc.zva:d50b7420 dc.gva:d50b7460 dc.gzva:d50b7480 ic.ivau:d50b7520 dc.cvac:d50b7a20 dc.cgvac:d50b7a60
+ dc.cgdvac:d50b7aa0 dc.cvau:d50b7b20 dc.cvap:d50b7c20 dc.cgvap:d50b7c60 dc.cgdvap:d50b7ca0 dc.cvadp:d50b7d20 dc.cgvadp:d50b7d60 dc.cgdvadp:d50b7da0
+ dc.civac:d50b7e20 dc.cigvac:d50b7e60 dc.cigdvac:d50b7ea0 gcspushm:d50b7700 gcsss1:d50b7740 gcspopm:d52b7720 gcsss2:d52b7760
+= #5:16
+ svc:d4000001 hvc:d4000002 smc:d4000003 brk:d4200000 hlt:d4400000 dcps1:d4a00001 dcps2:d4a00002 dcps3:d4a00003
+= #0:16
+ udf:00000000
+= #5:7
+ hint:d503201f
+= #8:4
+ clrex:d503305f dsb:d503309f dmb:d50330bf isb:d50330df msr.spsel:d50040bf msr.uao:d500407f msr.pan:d500409f msr.ssbs:d503403f msr.dit:d503405f
+ msr.tco:d503409f msr.daifset:d50340df msr.daifclr:d50340ff
+= Xd sys
+ mrs:d5300000
+= sys Xd
+ msr:d5100000
+= #16:3 c12 c8 #5:3 Xd
+ sys:d5080000
+= #16:3 c12 c8 #5:3
+ sys:d508001f
+= Xd #16:3 c12 c8 #5:3
+ sysl:d5280000
+=
+ ret:d65f03c0 retaa:d65f0bff retab:d65f0fff eret:d69f03e0 eretaa:d69f0bff eretab:d69f0fff drps:d6bf03e0 dcps1:d4a00001 dcps2:d4a00002 dcps3:d4a00003
+ cfinv:d500401f xaflag:d500403f axflag:d500405f nop:d503201f yield:d503203f wfe:d503205f wfi:d503207f sev:d503209f sevl:d50320bf dgh:d50320df
+ xpaclri:d50320ff pacia1716:d503211f pacib1716:d503215f autia1716:d503219f autib1716:d50321df esb:d503221f psb.csync:d503223f tsb.csync:d503225f
+ gcsb.dsync:d503227f csdb:d503229f clrbhb:d50322df paciaz:d503231f paciasp:d503233f pacibz:d503235f pacibsp:d503237f autiaz:d503239f autiasp:d50323bf
+ autibz:d50323df autibsp:d50323ff bti:d503241f bti.r:d503241f bti.c:d503245f bti.j:d503249f bti.jc:d50324df ssbb:d503309f sb:d50330ff pssbb:d503349f
+ dsb.oshld:d503319f dsb.oshst:d503329f dsb.osh:d503339f dsb.nshld:d503359f dsb.nshst:d503369f dsb.nsh:d503379f dsb.ishld:d503399f dsb.ishst:d5033a9f
+ dsb.ish:d5033b9f dsb.ld:d5033d9f dsb.st:d5033e9f dsb.sy:d5033f9f dsb.oshnxs:d503323f dsb.nshnxs:d503363f dsb.ishnxs:d5033a3f dsb.synxs:d5033e3f
+ dmb.oshld:d50331bf dmb.oshst:d50332bf dmb.osh:d50333bf dmb.nshld:d50335bf dmb.nshst:d50336bf dmb.nsh:d50337bf dmb.ishld:d50339bf dmb.ishst:d5033abf
+ dmb.ish:d5033bbf dmb.ld:d5033dbf dmb.st:d5033ebf dmb.sy:d5033fbf clrex:d5033f5f isb:d5033fdf isb.sy:d5033fdf ic.ialluis:d508711f ic.iallu:d508751f
+ smstop.sm:d503427f smstart.sm:d503437f smstop.za:d503447f smstart.za:d503457f smstop:d503467f smstart:d503477f
+= Rd [*] 30
+ str:b9000000 ldr:b9400000
+= Ed [*] @bhsdq
+ str:3d000000 ldr:3d400000
+= Wd [*]
+ strb:39000000 ldrb:39400000 ldrsb:39c00000 strh:79000000 ldrh:79400000 ldrsh:79c00000
+= Xd [*]
+ ldrsb:39800000 ldrsh:79800000 ldrsw:b9800000
+= #0:5 [*]
+ prfm:f9800000
+= Rd >19 30
+ ldr:18000000
+= Ed >19 %sdq
+ ldr:1c000000
+= Xd >19
+ ldrsw:98000000
+= #0:5 >19
+ prfm:d8000000
+= Rd [9] 30
+ stur:b8000000 ldur:b8400000 sttr:b8000800 ldtr:b8400800 stlur:99000000 ldapur:99400000
+= Ed [9] @bhsdq
+ stur:3c000000 ldur:3c400000 stlur:1d000800 ldapur:1d400800
+= Wd [9]
+ sturb:38000000 ldurb:38400000 ldursb:38c00000 sturh:78000000 ldurh:78400000 ldursh:78c00000 sttrb:38000800 ldtrb:38400800 ldtrsb:38c00800
+ sttrh:78000800 ldtrh:78400800 ldtrsh:78c00800 stlurb:19000000 ldapurb:19400000 ldapursb:19c00000 stlurh:59000000 ldapurh:59400000 ldapursh:59c00000
+= Xd [9]
+ ldursb:38800000 ldursh:78800000 ldursw:b8800000 ldtrsb:38800800 ldtrsh:78800800 ldtrsw:b8800800 ldapursb:19800000 ldapursh:59800000
+ ldapursw:99800000
+= #0:5 [9]
+ prfum:f8800000
+= Rd Ra [p]
+ stp:28000000 ldp:28400000
+= Ed Ea [p] %sdq
+ stp:2c000000 ldp:2c400000
+= Xd Xa [p]
+ stgp:68000000 ldpsw:68400000
+= Rd Ra [np]
+ stnp:28000000 ldnp:28400000
+= Ed Ea [np] %sdq
+ stnp:2c000000 ldnp:2c400000
+= Xd [a]
+ ldraa:f8200400 ldrab:f8a00400
+= Rd [0] 30
+ ldxr:885f7c00 ldaxr:885ffc00 stllr:889f7c00 stlr:889ffc00 ldlar:88df7c00 ldar:88dffc00 ldapr:b8bfc000
+= Wd [0]
+ ldxrb:085f7c00 ldaxrb:085ffc00 stllrb:089f7c00 stlrb:089ffc00 ldlarb:08df7c00 ldarb:08dffc00 ldaprb:38bfc000
+ ldxrh:485f7c00 ldaxrh:485ffc00 stllrh:489f7c00 stlrh:489ffc00 ldlarh:48df7c00 ldarh:48dffc00 ldaprh:78bfc000
+= Wm Rd [0] 30
+ stxr:88007c00 stlxr:8800fc00
+= Wm Wd [0]
+ stxrb:08007c00 stlxrb:0800fc00 stxrh:48007c00 stlxrh:4800fc00
+= Rd Ra [0] 30
+ ldxp:887f0000 ldaxp:887f8000
+= Wm Rd Ra [0] 30
+ stxp:88200000 stlxp:88208000
+= Rm Rd [0] 30 A
+ ldadd:b8200000 ldclr:b8201000 ldeor:b8202000 ldset:b8203000 ldsmax:b8204000 ldsmin:b8205000 ldumax:b8206000 ldumin:b8207000 swp:b8208000
+ cas:88a07c00
+= Rm [0] 30 A
+ stadd:b820001f stclr:b820101f steor:b820201f stset:b820301f stsmax:b820401f stsmin:b820501f stumax:b820601f stumin:b820701f
+= Rm R+ Rd R+ [0] 30 A
+ casp:08207c00
+= Xd Xm [0] A
+ ldclrp:19201000 ldsetp:19203000 swpp:19208000
+= Yd Yn Xm
+ irg:9ac01000
+= Yd Yn
+ irg:9adf1000
+= Xd Yn Xm
+ gmi:9ac01400
+= Xd Yn Ym
+ subp:9ac00000 subps:bac00000
+= Yn Ym
+ cmpp:bac0001f
+= Yd Yn #tag #10:4
+ addg:91800000 subg:d1800000
+= Yd [t]
+ stg:d9200000 stzg:d9600000 st2g:d9a00000 stz2g:d9e00000
+= Xd [g]
+ ldg:d9600000
+= Xd [0]
+ stzgm:d9200000 stgm:d9a00000 ldgm:d9e00000 st64b:f83f9000 ld64b:f83fd000 gcsstr:d91f0c00 gcssttr:d91f1c00
+= [d]! [m]! Xn!
+ cpyfp:19000400 cpyfm:19400400 cpyfe:19800400 cpyp:1d000400 cpym:1d400400 cpye:1d800400
+= [d]! Xn! Xm
+ setp:19c00400 setm:19c04400 sete:19c08400 setgp:1dc00400 setgm:1dc04400 setge:1dc08400
+= {1} [v] <bhsd1
+ st1:0c007000 ld1:0c407000
+= {2} [v] <bhsd1
+ st1:0c00a000 ld1:0c40a000
+= {3} [v] <bhsd1
+ st1:0c006000 ld1:0c406000
+= {4} [v] <bhsd1
+ st1:0c002000 ld1:0c402000
+= {2} [v] <bhsd
+ st2:0c008000 ld2:0c408000
+= {3} [v] <bhsd
+ st3:0c004000 ld3:0c404000
+= {4} [v] <bhsd
+ st4:0c000000 ld4:0c400000
+= {1}[] [v] -bhsd
+ st1:0d000000 ld1:0d400000
+= {2}[] [v] -bhsd
+ st2:0d200000 ld2:0d600000
+= {3}[] [v] -bhsd
+ st3:0d002000 ld3:0d402000
+= {4}[] [v] -bhsd
+ st4:0d202000 ld4:0d602000
+= {1}r [v] <bhsd1
+ ld1r:0d40c000
+= {2}r [v] <bhsd1
+ ld2r:0d60c000
+= {3}r [v] <bhsd1
+ ld3r:0d40e000
+= {4}r [v] <bhsd1
+ ld4r:0d60e000
+= Vd.T {t} Vm.T -b
+ tbl:0e000000 tbx:0e001000
+= Vd.16b Vn.16b Vm.16b #11:4
+ ext:6e000000
+= Vd.8b Vn.8b Vm.8b #11:3
+ ext:2e000000
+= Vd.T Vnm.T -b
+ mov:0ea01c00
+= Vd.T Vn.T[5] 5bhsd
+ dup:0e000400
+= Ed Vn.T[5] 5bhsd
+ dup:5e000400 mov:5e000400
+= Vd.T Wn 5bhs
+ dup:0e000c00
+= Vd.T Xn 5d
+ dup:0e000c00
+= Vd.T[5] Vn.T[4] 5bhsd
+ ins:6e000400 mov:6e000400
+= Vd.T[5] Wn 5bhs
+ ins:4e001c00 mov:4e001c00
+= Vd.T[5] Xn 5d
+ ins:4e001c00 mov:4e001c00
+= Wd Vn.T[5] 5bhs
+ umov:0e003c00 mov:0e003c00
+= Xd Vn.T[5] 5d
+ umov:4e003c00 mov:4e003c00
+= Wd Vn.T[5] 5bh
+ smov:0e002c00
+= Xd Vn.T[5] 5bhs
+ smov:4e002c00
+= Vd.T #m8 l8 -b
+ movi:0f00e400
+= Vd.T #m8 l8 -h
+ movi:0f008400 mvni:2f008400 orr:0f009400 bic:2f009400
+= Vd.T #m8 l8 -s
+ movi:0f000400 mvni:2f000400 orr:0f001400 bic:2f001400
+= Vd.T #m8 msl -s
+ movi:0f00c400 mvni:2f00c400
+= dd #m64
+ movi:2f00e400
+= Vd.2d #m64
+ movi:6f00e400
+= Vd.T #fv -h
+ fmov:0f00fc00
+= Vd.T #fv -s
+ fmov:0f00f400
+= Vd.2d #fv
+ fmov:6f00f400
+= Fd Fn
+ fmov:1e204000
+= Fd #f
+ fmov:1e201000
+= hd #0.0
+ fmov:1ee703e0
+= sd #0.0
+ fmov:1e2703e0
+= dd #0.0
+ fmov:9e6703e0
+= Wd sn
+ fmov:1e260000
+= sd Wn
+ fmov:1e270000
+= Xd dn
+ fmov:9e660000
+= dd Xn
+ fmov:9e670000
+= Rd hn
+ fmov:1ee60000
+= hd Rn
+ fmov:1ee70000
+= Xd Vn.d[1]
+ fmov:9eae0000
+= Vd.d[1] Xn
+ fmov:9eaf0000
+= Fn Fm
+ fcmp:1e202000 fcmpe:1e202010
+= Fn #0.0
+ fcmp:1e202008 fcmpe:1e202018
+= Fn Fm #0:4 cc
+ fccmp:1e200400 fccmpe:1e200410
+= Fd Fn Fm cc
+ fcsel:1e200c00
+= dd sn
+ fcvt:1e22c000
+= hd sn
+ fcvt:1e23c000
+= sd dn
+ fcvt:1e624000
+= hd dn
+ fcvt:1e63c000
+= sd hn
+ fcvt:1ee24000
+= dd hn
+ fcvt:1ee2c000
+= Wd dn
+ fjcvtzs:1e7e0000
+= Rd Fn
+ fcvtns:1e200000 fcvtnu:1e210000 fcvtas:1e240000 fcvtau:1e250000 fcvtps:1e280000 fcvtpu:1e290000 fcvtms:1e300000 fcvtmu:1e310000 fcvtzs:1e380000
+ fcvtzu:1e390000
+= Fd Rn
+ scvtf:1e220000 ucvtf:1e230000
+= Rd Fn #fix
+ fcvtzs:1e180000 fcvtzu:1e190000
+= Fd Rn #fix
+ scvtf:1e020000 ucvtf:1e030000
+= Vd.L Vn.T 8bhs 2
+ sxtl:0f00a400 uxtl:2f00a400
+= Vd.T Vn.T -b
+ not:2e205800
+= Vd.T Vm.T Vn.T ~bhsd
+ cmlt:0e203400 cmle:0e203c00 cmlo:2e203400 cmls:2e203c00
+= Ed Em En -d
+ cmlt:5ee03400 cmle:5ee03c00 cmlo:7ee03400 cmls:7ee03c00
+= Vd.T Vm.T Vn.T ^sd
+ fcmle:2e20e400 facle:2e20ec00 fcmlt:2ea0e400 faclt:2ea0ec00
+= Vd.T Vm.T Vn.T -h
+ fcmle:2e402400 facle:2e402c00 fcmlt:2ec02400 faclt:2ec02c00
+= Ed Em En ^sd
+ fcmle:7e20e400 facle:7e20ec00 fcmlt:7ea0e400 faclt:7ea0ec00
+= Ed Em En -h
+ fcmle:7e402400 facle:7e402c00 fcmlt:7ec02400 faclt:7ec02c00
+= Vd.T Vn.T ^sd
+ frintn:0e218800 frintm:0e219800 fcvtns:0e21a800 fcvtms:0e21b800 fcvtas:0e21c800 scvtf:0e21d800 frint32z:0e21e800 frint64z:0e21f800 fabs:0ea0f800
+ frintp:0ea18800 frintz:0ea19800 fcvtps:0ea1a800 fcvtzs:0ea1b800 frecpe:0ea1d800 frinta:2e218800 frintx:2e219800 fcvtnu:2e21a800 fcvtmu:2e21b800
+ fcvtau:2e21c800 ucvtf:2e21d800 frint32x:2e21e800 frint64x:2e21f800 fneg:2ea0f800 frinti:2ea19800 fcvtpu:2ea1a800 fcvtzu:2ea1b800 frsqrte:2ea1d800
+ fsqrt:2ea1f800
+= Vd.T Vn.T Vm.T ~bhsd
+ uzp1:0e001800 trn1:0e002800 zip1:0e003800 uzp2:0e005800 trn2:0e006800 zip2:0e007800 sqadd:0e200c00 sqsub:0e202c00 cmgt:0e203400 cmge:0e203c00
+ sshl:0e204400 sqshl:0e204c00 srshl:0e205400 sqrshl:0e205c00 add:0e208400 cmtst:0e208c00 addp:0e20bc00 uqadd:2e200c00 uqsub:2e202c00 cmhi:2e203400
+ cmhs:2e203c00 ushl:2e204400 uqshl:2e204c00 urshl:2e205400 uqrshl:2e205c00 sub:2e208400 cmeq:2e208c00
+= Vd.T Vn.T Vm.T -h
+ fmaxnm:0e400400 fmla:0e400c00 fadd:0e401400 fmulx:0e401c00 fcmeq:0e402400 fmax:0e403400 frecps:0e403c00 fminnm:0ec00400 fmls:0ec00c00 fsub:0ec01400
+ famax:0ec01c00 fmin:0ec03400 frsqrts:0ec03c00 fmaxnmp:2e400400 faddp:2e401400 fmul:2e401c00 fcmge:2e402400 facge:2e402c00 fmaxp:2e403400
+ fdiv:2e403c00 fminnmp:2ec00400 fabd:2ec01400 famin:2ec01c00 fcmgt:2ec02400 facgt:2ec02c00 fminp:2ec03400
+= Vd.T Vn.T Vm.T ^sd
+ fmaxnm:0e20c400 fmla:0e20cc00 fadd:0e20d400 fmulx:0e20dc00 fcmeq:0e20e400 fmax:0e20f400 frecps:0e20fc00 fminnm:0ea0c400 fmls:0ea0cc00 fsub:0ea0d400
+ famax:0ea0dc00 fmin:0ea0f400 frsqrts:0ea0fc00 fmaxnmp:2e20c400 faddp:2e20d400 fmul:2e20dc00 fcmge:2e20e400 facge:2e20ec00 fmaxp:2e20f400
+ fdiv:2e20fc00 fminnmp:2ea0c400 fabd:2ea0d400 famin:2ea0dc00 fcmgt:2ea0e400 facgt:2ea0ec00 fminp:2ea0f400
+= Vd.T Vn.T -h
+ frintn:0e798800 frintm:0e799800 fcvtns:0e79a800 fcvtms:0e79b800 fcvtas:0e79c800 scvtf:0e79d800 fabs:0ef8f800 frintp:0ef98800 frintz:0ef99800
+ fcvtps:0ef9a800 fcvtzs:0ef9b800 frecpe:0ef9d800 frinta:2e798800 frintx:2e799800 fcvtnu:2e79a800 fcvtmu:2e79b800 fcvtau:2e79c800 ucvtf:2e79d800
+ fneg:2ef8f800 frinti:2ef99800 fcvtpu:2ef9a800 fcvtzu:2ef9b800 frsqrte:2ef9d800 fsqrt:2ef9f800
+= Vd.T Vn.T Vm.T ~bhs
+ shadd:0e200400 srhadd:0e201400 shsub:0e202400 smax:0e206400 smin:0e206c00 sabd:0e207400 saba:0e207c00 mla:0e209400 mul:0e209c00 smaxp:0e20a400
+ sminp:0e20ac00 uhadd:2e200400 urhadd:2e201400 uhsub:2e202400 umax:2e206400 umin:2e206c00 uabd:2e207400 uaba:2e207c00 mls:2e209400 umaxp:2e20a400
+ uminp:2e20ac00
+= Ed En -h
+ fcvtns:5e79a800 fcvtms:5e79b800 fcvtas:5e79c800 scvtf:5e79d800 fcvtps:5ef9a800 fcvtzs:5ef9b800 frecpe:5ef9d800 frecpx:5ef9f800 fcvtnu:7e79a800
+ fcvtmu:7e79b800 fcvtau:7e79c800 ucvtf:7e79d800 fcvtpu:7ef9a800 fcvtzu:7ef9b800 frsqrte:7ef9d800
+= Ed En ^sd
+ fcvtns:5e21a800 fcvtms:5e21b800 fcvtas:5e21c800 scvtf:5e21d800 fcvtps:5ea1a800 fcvtzs:5ea1b800 frecpe:5ea1d800 frecpx:5ea1f800 fcvtnu:7e21a800
+ fcvtmu:7e21b800 fcvtau:7e21c800 ucvtf:7e21d800 fcvtpu:7ea1a800 fcvtzu:7ea1b800 frsqrte:7ea1d800
+= Fd Fn
+ fabs:1e20c000 fneg:1e214000 fsqrt:1e21c000 frintn:1e244000 frintp:1e24c000 frintm:1e254000 frintz:1e25c000 frinta:1e264000 frintx:1e274000
+ frinti:1e27c000 frint32z:1e284000 frint32x:1e28c000 frint64z:1e294000 frint64x:1e29c000
+= Vd.L Vn.T Vm.T ~bhs 2
+ saddl:0e200000 ssubl:0e202000 sabal:0e205000 sabdl:0e207000 smlal:0e208000 smlsl:0e20a000 smull:0e20c000 uaddl:2e200000 usubl:2e202000 uabal:2e205000
+ uabdl:2e207000 umlal:2e208000 umlsl:2e20a000 umull:2e20c000
+= Ed En Em -d
+ cmgt:5ee03400 cmge:5ee03c00 sshl:5ee04400 srshl:5ee05400 add:5ee08400 cmtst:5ee08c00 cmhi:7ee03400 cmhs:7ee03c00 ushl:7ee04400 urshl:7ee05400
+ sub:7ee08400 cmeq:7ee08c00
+= Ed En #shr -d
+ sshr:5f000400 ssra:5f001400 srshr:5f002400 srsra:5f003400 ushr:7f000400 usra:7f001400 urshr:7f002400 ursra:7f003400 sri:7f004400
+= Ed En Em -h
+ fmulx:5e401c00 fcmeq:5e402400 frecps:5e403c00 frsqrts:5ec03c00 fcmge:7e402400 facge:7e402c00 fabd:7ec01400 fcmgt:7ec02400 facgt:7ec02c00
+= Ed En Em ^sd
+ fmulx:5e20dc00 fcmeq:5e20e400 frecps:5e20fc00 frsqrts:5ea0fc00 fcmge:7e20e400 facge:7e20ec00 fabd:7ea0d400 fcmgt:7ea0e400 facgt:7ea0ec00
+= Fd Fn Fm
+ fmul:1e200800 fdiv:1e201800 fadd:1e202800 fsub:1e203800 fmax:1e204800 fmin:1e205800 fmaxnm:1e206800 fminnm:1e207800 fnmul:1e208800
+= Vd.L Vn.T Vm.T[] ~hs 2
+ smlal:0f002000 sqdmlal:0f003000 smlsl:0f006000 sqdmlsl:0f007000 smull:0f00a000 sqdmull:0f00b000 umlal:2f002000 umlsl:2f006000 umull:2f00a000
+= Vd.T Vn.T #shr -bhsd
+ sshr:0f000400 ssra:0f001400 srshr:0f002400 srsra:0f003400 ushr:2f000400 usra:2f001400 urshr:2f002400 ursra:2f003400 sri:2f004400
+= Vd.T Vn.T Vm.T -b
+ and:0e201c00 bic:0e601c00 orr:0ea01c00 orn:0ee01c00 eor:2e201c00 pmul:2e209c00 bsl:2e601c00 bit:2ea01c00 bif:2ee01c00
+= Ed En Em ~bhsd
+ sqadd:5e200c00 sqsub:5e202c00 sqshl:5e204c00 sqrshl:5e205c00 uqadd:7e200c00 uqsub:7e202c00 uqshl:7e204c00 uqrshl:7e205c00
+= Vd.T Vn.L #shr -bhs 2
+ shrn:0f008400 rshrn:0f008c00 sqshrn:0f009400 sqrshrn:0f009c00 sqshrun:2f008400 sqrshrun:2f008c00 uqshrn:2f009400 uqrshrn:2f009c00
+= Vd.T Vn.T Vm.T[] ~hs
+ mul:0f008000 sqdmulh:0f00c000 sqrdmulh:0f00d000 mla:2f000000 mls:2f004000 sqrdmlah:2f00d000 sqrdmlsh:2f00f000
+= Ed Dn #shr -bhs
+ sqshrn:5f009400 sqrshrn:5f009c00 sqshrun:7f008400 sqrshrun:7f008c00 uqshrn:7f009400 uqrshrn:7f009c00
+= Vd.4s Vn.16b Vm.16b
+ sdot:4e809400 usdot:4e809c00 smmla:4e80a400 usmmla:4e80ac00 udot:6e809400 ummla:6e80a400
+= Vd.T Vn.T ~bhsd
+ suqadd:0e203800 sqabs:0e207800 abs:0e20b800 usqadd:2e203800 sqneg:2e207800 neg:2e20b800
+= Ed En #0 -d
+ cmgt:5ee08800 cmeq:5ee09800 cmlt:5ee0a800 cmge:7ee08800 cmle:7ee09800
+= Ed En #0.0 -h
+ fcmgt:5ef8c800 fcmeq:5ef8d800 fcmlt:5ef8e800 fcmge:7ef8c800 fcmle:7ef8d800
+= Ed En #0.0 ^sd
+ fcmgt:5ea0c800 fcmeq:5ea0d800 fcmlt:5ea0e800 fcmge:7ea0c800 fcmle:7ea0d800
+= Ed Vn.T ~bhs
+ smaxv:0e30a800 sminv:0e31a800 addv:0e31b800 umaxv:2e30a800 uminv:2e31a800
+= Vd.4s Vn.4s Vm.4s
+ sha1su0:5e003000 sha256su1:5e006000 sm3partw1:ce60c000 sm3partw2:ce60c400 sm4ekey:ce60c800
+= Vd.T Vn.T #0 ~bhsd
+ cmgt:0e208800 cmeq:0e209800 cmlt:0e20a800 cmge:2e208800 cmle:2e209800
+= Vd.T Vn.T #0.0 -h
+ fcmgt:0ef8c800 fcmeq:0ef8d800 fcmlt:0ef8e800 fcmge:2ef8c800 fcmle:2ef8d800
+= Vd.T Vn.T #0.0 ^sd
+ fcmgt:0ea0c800 fcmeq:0ea0d800 fcmlt:0ea0e800 fcmge:2ea0c800 fcmle:2ea0d800
+= Vd.T Vn.T #shl -bhsd
+ shl:0f005400 sqshl:0f007400 sli:2f005400 sqshlu:2f006400 uqshl:2f007400
+= hd Vn.2h
+ fmaxnmp:5e30c800 faddp:5e30d800 fmaxp:5e30f800 fminnmp:5eb0c800 fminp:5eb0f800
+= Ed En #shr -hsd
+ scvtf:5f00e400 fcvtzs:5f00fc00 ucvtf:7f00e400 fcvtzu:7f00fc00
+= Ed En Em ~hs
+ sqdmulh:5e20b400 sqrdmlah:7e008400 sqrdmlsh:7e008c00 sqrdmulh:7e20b400
+= Ed En Vm.T[] -h
+ fmla:5f001000 fmls:5f005000 fmul:5f009000 fmulx:7f009000
+= Ed En Vm.T[] ^sd
+ fmla:5f801000 fmls:5f805000 fmul:5f809000 fmulx:7f809000
+= Ed En Vm.T[] ~hs
+ sqdmulh:5f00c000 sqrdmulh:5f00d000 sqrdmlah:7f00d000 sqrdmlsh:7f00f000
+= Ed En ~bhsd
+ suqadd:5e203800 sqabs:5e207800 usqadd:7e203800 sqneg:7e207800
+= Ed Vn.T -h
+ fmaxnmv:0e30c800 fmaxv:0e30f800 fminnmv:0eb0c800 fminv:0eb0f800
+= Ed Vn.T -s
+ fmaxnmv:2e30c800 fmaxv:2e30f800 fminnmv:2eb0c800 fminv:2eb0f800
+= Fd Fn Fm Fa
+ fmadd:1f000000 fmsub:1f008000 fnmadd:1f200000 fnmsub:1f208000
+= Vd.16b Vn.16b
+ aese:4e284800 aesd:4e285800 aesmc:4e286800 aesimc:4e287800
+= Vd.2s Vn.2h Vm.2h
+ fmlal:0e20ec00 fmlsl:0ea0ec00 fmlal2:2e20cc00 fmlsl2:2ea0cc00
+= Vd.2s Vn.2h Vm.h[]
+ fmlal:0f800000 fmlsl:0f804000 fmlal2:2f808000 fmlsl2:2f80c000
+= Vd.2s Vn.8b Vm.4b[]
+ sudot:0f00f000 sdot:0f80e000 usdot:0f80f000 udot:2f80e000
+= Vd.4s Vn.16b Vm.4b[]
+ sudot:4f00f000 sdot:4f80e000 usdot:4f80f000 udot:6f80e000
+= Vd.4s Vn.4h Vm.4h
+ fmlal:4e20ec00 fmlsl:4ea0ec00 fmlal2:6e20cc00 fmlsl2:6ea0cc00
+= Vd.4s Vn.4h Vm.h[]
+ fmlal:4f800000 fmlsl:4f804000 fmlal2:6f808000 fmlsl2:6f80c000
+= Vd.4s Vn.4s Vm.s[12]
+ sm3tt1a:ce408000 sm3tt1b:ce408400 sm3tt2a:ce408800 sm3tt2b:ce408c00
+= Vd.4s Vn.8h Vm.8h
+ bfmlalb:2ec0fc00 bfmmla:6e40ec00 bfdot:6e40fc00 bfmlalt:6ec0fc00
+= Vd.L Vn.L Vm.T ~bhs 2
+ saddw:0e201000 ssubw:0e203000 uaddw:2e201000 usubw:2e203000
+= Vd.P Vn.T ~bhs
+ saddlp:0e202800 sadalp:0e206800 uaddlp:2e202800 uadalp:2e206800
+= Vd.T Vn.L Vm.L ~bhs 2
+ addhn:0e204000 subhn:0e206000 raddhn:2e204000 rsubhn:2e206000
+= Vd.T Vn.L ~bhs 2
+ xtn:0e212800 sqxtn:0e214800 sqxtun:2e212800 uqxtn:2e214800
+= Vd.T Vn.T #shr -hsd
+ scvtf:0f00e400 fcvtzs:0f00fc00 ucvtf:2f00e400 fcvtzu:2f00fc00
+= Vd.T Vn.T -b
+ rev16:0e201800 cnt:0e205800 mvn:2e205800 rbit:2e605800
+= Vd.T Vn.T Vm.T ~hs
+ sqdmulh:0e20b400 sqrdmlah:2e008400 sqrdmlsh:2e008c00 sqrdmulh:2e20b400
+= Vd.T Vn.T Vm.T[] -h
+ fmla:0f001000 fmls:0f005000 fmul:0f009000 fmulx:2f009000
+= Vd.T Vn.T Vm.T[] ^sd
+ fmla:0f801000 fmls:0f805000 fmul:0f809000 fmulx:2f809000
+= Dd En Em ~hs
+ sqdmlal:5e209000 sqdmlsl:5e20b000 sqdmull:5e20d000
+= Dd En Vm.T[] ~hs
+ sqdmlal:5f003000 sqdmlsl:5f007000 sqdmull:5f00b000
+= Ed Dn ~bhs
+ sqxtn:5e214800 sqxtun:7e212800 uqxtn:7e214800
+= Ed En #shl -bhsd
+ sqshl:5f007400 sqshlu:7f006400 uqshl:7f007400
+= Ed Vn.T ^sd
+ fmaxnmp:7e30c800 faddp:7e30d800 fmaxp:7e30f800
+= Vd.2s Vn.8b Vm.8b
+ sdot:0e809400 usdot:0e809c00 udot:2e809400
+= Vd.4s Vn.4s
+ sha1su1:5e281800 sha256su0:5e282800 sm4e:cec08400
+= Vd.L Vn.T Vm.T ~hs 2
+ sqdmlal:0e209000 sqdmlsl:0e20b000 sqdmull:0e20d000
+= Vd.T Vn.T ~bhs
+ rev64:0e200800 cls:0e204800 clz:2e204800
+= qd sn Vm.4s
+ sha1c:5e000000 sha1p:5e001000 sha1m:5e002000
+= Dd Vn.T ~bhs
+ saddlv:0e303800 uaddlv:2e303800
+= Ed En #shl -d
+ shl:5f005400 sli:7f005400
+= Ed En -d
+ abs:5ee0b800 neg:7ee0b800
+= Ed Vn.T ^sd
+ fminnmp:7eb0c800 fminp:7eb0f800
+= Vd.16b Vn.16b Vm.16b Va.16b
+ eor3:ce000000 bcax:ce200000
+= Vd.2d Vn.2d Vm.2d
+ sha512su1:ce608800 rax1:ce608c00
+= Vd.4s Vn.8h Vm.h[]
+ bfmlalb:0fc0f000 bfmlalt:4fc0f000
+= Vd.L Vn.T #shl -bhs 2
+ sshll:0f00a400 ushll:2f00a400
+= Vd.T Vn.T -s
+ urecpe:0ea1c800 ursqrte:2ea1c800
+= qd qn Vm.2d
+ sha512h:ce608000 sha512h2:ce608400
+= qd qn Vm.4s
+ sha256h:5e004000 sha256h2:5e005000
+= Ed Dn -s
+ fcvtxn:7e616800
+= Ed Vn.T -d
+ addp:5ef1b800
+= Vd.1q Vn.1d Vm.1d
+ pmull:0ee0e000
+= Vd.1q Vn.2d Vm.2d
+ pmull2:4ee0e000
+= Vd.2d Vn.2d
+ sha512su0:cec08000
+= Vd.2d Vn.2d Vm.2d #10:6
+ xar:ce800000
+= Vd.2s Vn.4h Vm.2h[]
+ bfdot:0f40f000
+= Vd.2s Vn.4h Vm.4h
+ bfdot:2e40fc00
+= Vd.4h Vn.4s
+ bfcvtn:0ea16800
+= Vd.4s Vn.4s Vm.4s Va.4s
+ sm3ss1:ce400000
+= Vd.4s Vn.8h Vm.2h[]
+ bfdot:4f40f000
+= Vd.8h Vn.4s
+ bfcvtn2:4ea16800
+= Vd.L Vn.T #all ~bhs 2
+ shll:2e213800
+= Vd.L Vn.T +hs 2
+ fcvtl:0e217800
+= Vd.L Vn.T Vm.T -b 2
+ pmull:0e20e000
+= Vd.T Vn.L +hs 2
+ fcvtn:0e216800
+= Vd.T Vn.L -s 2
+ fcvtxn:2e616800
+= Vd.T Vn.T Vm.T #rot11 ~hsd
+ fcmla:2e00c400
+= Vd.T Vn.T Vm.T #rot12 ~hsd
+ fcadd:2e00e400
+= Vd.T Vn.T Vm.P[] #rot13 ~hs
+ fcmla:2f001000
+= Vd.T Vn.T ~bh
+ rev32:2e200800
+= hd sn
+ bfcvt:1e634000
+= sd sn
+ sha1h:5e280800
+= sys
+ $midr_el1:4000 $mpidr_el1:4005 $revidr_el1:4006 $id_pfr0_el1:4008 $id_pfr1_el1:4009 $id_mmfr0_el1:400c $id_mmfr1_el1:400d $id_mmfr2_el1:400e
+ $id_mmfr3_el1:400f $id_isar0_el1:4010 $id_isar1_el1:4011 $id_isar2_el1:4012 $id_isar3_el1:4013 $id_isar4_el1:4014 $id_isar5_el1:4015
+ $id_mmfr4_el1:4016 $id_isar6_el1:4017 $mvfr0_el1:4018 $mvfr1_el1:4019 $mvfr2_el1:401a $id_pfr2_el1:401c $id_mmfr5_el1:401e $id_aa64pfr0_el1:4020
+ $id_aa64pfr1_el1:4021 $id_aa64pfr2_el1:4022 $id_aa64zfr0_el1:4024 $id_aa64smfr0_el1:4025 $id_aa64fpfr0_el1:4027 $id_aa64dfr0_el1:4028
+ $id_aa64dfr1_el1:4029 $id_aa64dfr2_el1:402a $id_aa64afr0_el1:402c $id_aa64afr1_el1:402d $id_aa64isar0_el1:4030 $id_aa64isar1_el1:4031
+ $id_aa64isar2_el1:4032 $id_aa64isar3_el1:4033 $id_aa64mmfr0_el1:4038 $id_aa64mmfr1_el1:4039 $id_aa64mmfr2_el1:403a $id_aa64mmfr3_el1:403b
+ $id_aa64mmfr4_el1:403c $sctlr_el1:4080 $actlr_el1:4081 $cpacr_el1:4082 $ttbr0_el1:4100 $ttbr1_el1:4101 $tcr_el1:4102 $spsr_el1:4200 $elr_el1:4201
+ $sp_el0:4208 $spsel:4210 $currentel:4212 $pan:4213 $uao:4214 $allint:4218 $pm:4219 $esr_el1:4290 $far_el1:4300 $par_el1:43a0 $mair_el1:4510
+ $vbar_el1:4600 $contextidr_el1:4681 $tpidr_el1:4684 $cntkctl_el1:4708 $ccsidr_el1:4800 $clidr_el1:4801 $ccsidr2_el1:4802 $gmid_el1:4804
+ $smidr_el1:4806 $aidr_el1:4807 $csselr_el1:5000 $ctr_el0:5801 $dczid_el0:5807 $rndr:5920 $rndrrs:5921 $gcspr_el0:5929
+ $nzcv:5a10 $daif:5a11 $svcr:5a12 $dit:5a15 $ssbs:5a16 $tco:5a17 $fpcr:5a20 $fpsr:5a21 $fpmr:5a22 $dspsr_el0:5a28 $dlr_el0:5a29
+ $pmicfiltr_el0:5cb0 $pmcr_el0:5ce0 $pmcntenset_el0:5ce1 $pmcntenclr_el0:5ce2 $pmovsclr_el0:5ce3 $pmswinc_el0:5ce4 $pmselr_el0:5ce5 $pmceid0_el0:5ce6
+ $pmceid1_el0:5ce7 $pmccntr_el0:5ce8 $pmxevtyper_el0:5ce9 $pmxevcntr_el0:5cea $pmuserenr_el0:5cf0 $pmovsset_el0:5cf3 $tpidr_el0:5e82
+ $tpidrro_el0:5e83 $tpidr2_el0:5e85 $scxtnum_el0:5e87 $cntfrq_el0:5f00 $cntpct_el0:5f01 $cntvct_el0:5f02 $cntpctss_el0:5f05 $cntvctss_el0:5f06
+ $cntp_tval_el0:5f10 $cntp_ctl_el0:5f11 $cntp_cval_el0:5f12 $cntv_tval_el0:5f18 $cntv_ctl_el0:5f19 $cntv_cval_el0:5f1a $pmccfiltr_el0:5f7f

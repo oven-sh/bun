@@ -266,9 +266,13 @@ impl Text {
         text.resize(2 * MARGIN, 0);
         Text(text)
     }
+    /// Where what is added next starts.
+    pub(crate) fn end(&self) -> usize {
+        self.0.len() - MARGIN
+    }
     /// A zero follows.
     pub(crate) fn add(&mut self, parts: &[&[u8]]) -> u32 {
-        let at = self.0.len() - MARGIN;
+        let at = self.end();
         self.0.truncate(at);
         parts.iter().for_each(|part| self.0.extend_from_slice(part));
         self.0.extend_from_slice(&[0; 1 + MARGIN]);
@@ -279,7 +283,7 @@ impl Text {
         &mut self,
         fill: impl FnOnce(&mut Vec<u8>) -> bool,
     ) -> Option<(u32, u32)> {
-        let before = self.0.len() - MARGIN;
+        let before = self.end();
         self.0.truncate(before);
         self.0.push(b'\n');
         if !fill(&mut self.0) || self.0.len() > 2 * MOST_BYTES_OF_TEXT {
@@ -358,6 +362,7 @@ const C_SINGLE: u8 = 5;
 const C_PFX: u8 = 6;
 const C_NUL: u8 = 7;
 const C_OP: u8 = 8;
+const C_DOLLAR: u8 = 9;
 const fn classes() -> ([u8; 256], [u8; 256]) {
     let mut c = [C_OTHER; 256];
     let mut s = [0u8; 256];
@@ -366,7 +371,8 @@ const fn classes() -> ([u8; 256], [u8; 256]) {
         let b = i as u8;
         c[i] = match b {
             b'L' | b'u' | b'U' => C_PFX,
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 127..=255 => C_ID,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | 127..=255 => C_ID,
+            b'$' => C_DOLLAR,
             b'0'..=b'9' => C_DIGIT,
             b' ' | b'\t' | b'\r' | 11 | 12 => C_SPACE,
             b'\n' => C_NL,
@@ -407,7 +413,7 @@ static FIRST_BYTES: [u64; 25] = {
 
 #[inline(always)]
 pub(crate) fn is_id(c: u8) -> bool {
-    matches!(CLASS[c as usize], C_ID | C_DIGIT | C_PFX)
+    matches!(CLASS[c as usize], C_ID | C_DIGIT | C_PFX | C_DOLLAR)
 }
 #[repr(C)]
 struct Found {
@@ -714,8 +720,11 @@ impl Tu {
         self.idents[id].name(&self.long_names)
     }
     pub(crate) fn intern_str(&mut self, s: &[u8]) -> u32 {
-        let at = self.g.text.add(&[s]);
-        self.lex_ident(at as usize).0
+        let at = self.g.text.add(&[s]) as usize;
+        if s.len() >= 16 {
+            return self.intern_long(at, at + s.len());
+        }
+        self.intern_short(first_bytes(chunk(&self.g.text, at), s.len()))
     }
     /// A table that is full stays where it is, and a larger one follows it.
     #[inline(always)]
@@ -757,9 +766,12 @@ impl Tu {
     }
     #[inline(never)]
     fn lex_long_ident(&mut self, p: usize) -> (u32, usize) {
-        let s = &*self.g.text;
-        let end = behind(&ID, s, p + 16);
-        let len = end - p;
+        let end = behind(&ID, &self.g.text, p + 16);
+        (self.intern_long(p, end), end)
+    }
+    #[inline(always)]
+    fn intern_long(&mut self, p: usize, end: usize) -> u32 {
+        let (s, len) = (&*self.g.text, end - p);
         let mut h = hash16(u128::from_le_bytes(*chunk(s, p)));
         let mut q = p + 16;
         while q + 16 < end {
@@ -778,7 +790,7 @@ impl Tu {
         if self.idents[v].key() == key {
             self.long_names.extend_from_slice(&self.g.text[p..end]);
         }
-        (v, end)
+        v
     }
     #[inline(always)]
     pub(crate) fn lex_ident(&mut self, p: usize) -> (u32, usize) {
@@ -855,6 +867,7 @@ impl Tu {
                     }
                     break self.identifier_at(p, fl);
                 }
+                C_DOLLAR if !self.asm.is_file_of_assembly => break self.identifier_at(p, fl),
                 C_NUL => {
                     self.p = p;
                     break Tok::new(if DIRECTIVE { EOL } else { EOF }, fl, 0);

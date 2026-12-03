@@ -15,6 +15,26 @@ unsafe extern "C" fn highway_index_of_char(haystack: *const u8, len: usize, need
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn highway_index_of_any_char(
+    haystack: *const u8,
+    len: usize,
+    needles: *const u8,
+    needles_len: usize,
+) -> usize {
+    // SAFETY: `bun_highway` passes two slices.
+    let (haystack, needles) = unsafe {
+        (
+            core::slice::from_raw_parts(haystack, len),
+            core::slice::from_raw_parts(needles, needles_len),
+        )
+    };
+    haystack
+        .iter()
+        .position(|it| needles.contains(it))
+        .unwrap_or(len)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn highway_last_index_of_char(
     haystack: *const u8,
     len: usize,

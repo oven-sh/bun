@@ -8,7 +8,8 @@
 //   FILTER=<regex>   the cases to run
 //   RUNS=<count>     processes for each case and build
 //   JOBS=<count>     processes at a time
-//   MS=<count>       milliseconds to measure, after half as many to warm up
+//   MS=<count>       milliseconds to measure, after half as many to warm up. One more process finds out how many calls
+//                    the first build makes, and the others make as many unless that takes under half or over twice as long
 //   FIRST=<counts>   instead: the time of the first so many calls of the process, such as 1,10,100, in the time zone of
 //                    the machine
 import { execFile } from "node:child_process";
@@ -495,32 +496,44 @@ const firstCalls = process.env.FIRST?.split(",").map(Number);
 function measure(setUp) {
   startClock();
   const call = setUp();
-  let [i, start] = [0, started];
+  let [i, results] = [0];
   if (firstCalls) {
-    let [last, slowest] = [start, 0];
-    const totals = firstCalls.map(calls => {
+    let [last, slowest] = [started, 0];
+    results = firstCalls.map(calls => {
       while (i < calls) {
         globalThis.sink = call(i);
         const time = now();
         if (i++ > 0) slowest = Math.max(slowest, time - last);
         last = time;
       }
-      return last - start;
+      return last - started;
     });
-    return [...totals, slowest];
+    results.push(slowest);
+  } else {
+    const run = calls => {
+      const start = now();
+      for (const end = i + calls; i < end; i++) globalThis.sink = call(i);
+      return now() - start;
+    };
+    // With as many calls the collector has as much to do in all builds.
+    const pace = Number(process.env.PACE ?? 0);
+    const spent = (calls, time) => (pace ? Math.min(Math.max(calls * pace, time / 2), time * 2) : time);
+    while (i <= period) run(1);
+    let batch = period;
+    while (spent(batch, Math.min(run(batch), run(batch))) < 1e6) batch *= 2;
+    const average = duration => {
+      let [calls, time] = [0, 0];
+      do time += run(batch);
+      while (spent((calls += batch), time) < duration);
+      return time / calls;
+    };
+    const duration = Number(process.env.MS ?? 200) * 1e6;
+    average(duration / 2);
+    results = [average(duration)];
   }
-  const run = calls => {
-    const start = now();
-    for (const end = i + calls; i < end; i++) globalThis.sink = call(i);
-    return now() - start;
-  };
-  const duration = Number(process.env.MS ?? 200) * 1e6;
-  for (start = now(); now() - start < duration / 2 || i <= period;) run(1);
-  let batch = period;
-  while (run(batch) < 1e6) batch *= 2;
-  const times = [];
-  for (start = now(); now() - start < duration || times.length < 3;) times.push(run(batch) / batch);
-  return [times.sort((a, b) => a - b)[times.length >> 2]];
+  // The last thread does not get the locks to itself.
+  if (workerData) for (Atomics.sub(workerData, 1, 1); Atomics.load(workerData, 1) > 0; i++) globalThis.sink = call(i);
+  return results;
 }
 
 const mean = values => values.reduce((a, b) => a + b) / values.length;
@@ -547,16 +560,22 @@ async function compare() {
     const times = builds.map(column => column.map(() => []));
     const turns = builds.flatMap((column, x) => column.map((executable, y) => [executable, x, y]));
     const failed = new Set();
+    const start = async (executable, pace) => {
+      const options = { env: { ...env, CASE: name, PACE: String(pace) } };
+      return JSON.parse((await promisify(execFile)(executable, [fileURLToPath(import.meta.url)], options)).stdout);
+    };
     for (let run = 0; run < runs; run++) {
+      let pace = 0;
+      for (const [executable] of firstCalls ? [] : builds) pace ||= (await start(executable, 0).catch(() => [0]))[0];
       for (const [executable, x, y] of turns.sort(() => Math.random() - 0.5)) {
         if (failed.has(x)) continue;
         try {
-          const options = { env: { ...env, CASE: name } };
-          const { stdout } = await promisify(execFile)(executable, [fileURLToPath(import.meta.url)], options);
-          times[x][y].push(JSON.parse(stdout));
+          times[x][y].push(await start(executable, pace));
         } catch (error) {
           failed.add(x);
-          console.error(`${executable} fails in ${name}: ${/^\w*Error.*/m.exec(error.stderr) ?? error.code}`);
+          console.error(
+            `${executable} fails in ${name}: ${/^\w*error.*/im.exec(error.stderr) ?? error.signal ?? error}`,
+          );
         }
       }
     }
@@ -622,11 +641,13 @@ if (!CASE) {
 } else if (!CASE.startsWith("4 threads")) {
   console.log(JSON.stringify(measure(cases[CASE])));
 } else if (isMainThread) {
-  const go = new Int32Array(new SharedArrayBuffer(4));
+  /** The signal to start, and the number of threads that still measure. */
+  const go = new Int32Array(new SharedArrayBuffer(8));
   const workers = Array.from({ length: 4 }, () => new Worker(new URL(import.meta.url), { workerData: go }));
   const messages = () => Promise.all(workers.map(async worker => (await nextEvent(worker, "message"))[0]));
   await messages();
   const measured = messages();
+  Atomics.store(go, 1, workers.length);
   Atomics.store(go, 0, 1);
   Atomics.notify(go, 0);
   const results = await measured;

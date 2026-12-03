@@ -3451,7 +3451,9 @@ devTest("a framework route that another route imports as text is still bundled a
     await dev.write("routes/index.ts", page("second"));
     await dev.fetch("/").equals("second");
 
-    // An import that asks for the text of a bundled route gets the module of the route.
+    // An import that asks for the text of a bundled route gets the module of the route. The request comes first:
+    // the macOS watcher reports a save only for a file that the dev server has bundled.
+    await dev.fetch("/late").equals("no import yet");
     await dev.write(
       "routes/late.ts",
       `

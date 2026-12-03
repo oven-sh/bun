@@ -811,6 +811,8 @@ impl<'s> Program<'s> {
         self.commits.release();
         *self.serial_variances.get_mut() = FxHashMap::default();
         *self.variances_of_discarded_visits.get_mut() = FxHashMap::default();
+        *self.properties_referenced_before.get_mut() = Default::default();
+        *self.names_met_by_earlier_files.get_mut() = FxHashMap::default();
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();
         self.call_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);

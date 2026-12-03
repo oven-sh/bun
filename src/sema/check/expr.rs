@@ -1776,17 +1776,6 @@ impl<'p, 's> Checker<'p, 's> {
             .then(|| self.type_of_symbol(export))
     }
 
-    /// `checkSatisfiesExpression` compares the types and reports 1360 as soon as the expression is
-    /// checked, and the message prints both types. The comparison can close a circularity, and so
-    /// can the printing.
-    fn print_unsatisfied_types(&mut self, file: FileId, source: TypeId, ty: TypeNodeId) {
-        let target = self.type_from_node(file, ty);
-        if !self.is_assignable(source, target) {
-            self.resolve_by_printing(source);
-            self.resolve_by_printing(target);
-        }
-    }
-
     /// `templateConstraintType`
     pub(super) fn template_constraint_type(&mut self) -> TypeId {
         self.union(&[
@@ -2211,12 +2200,13 @@ impl<'p, 's> Checker<'p, 's> {
                     return target;
                 }
                 // `check_source_file` reports errors for the stored type. A type derived from what
-                // a loop has collected so far isn't stored, but its errors are reported too.
-                if (self.frames.last()).is_some_and(|frame| frame.incomplete_flow) {
-                    check_satisfies(self, file, e, x, source, ty);
-                } else {
-                    self.print_unsatisfied_types(file, source, ty);
-                }
+                // a loop has collected so far isn't stored, but its errors are reported too. In
+                // both cases the comparison, the elaboration and the printing of a message can
+                // close a circularity.
+                let incomplete = (self.frames.last()).is_some_and(|frame| frame.incomplete_flow);
+                let mut reported_later = Vec::new();
+                let output = (!incomplete).then_some(&mut reported_later);
+                check_satisfies(self, file, e, x, source, ty, output);
                 source
             }
             ExprKind::AsConst(x) => {

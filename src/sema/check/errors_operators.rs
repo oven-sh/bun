@@ -178,6 +178,7 @@ pub(super) fn check_satisfies(
     expr: ExprId,
     source: TypeId,
     ty: TypeNodeId,
+    diagnostic_output: Option<&mut Vec<Reported>>,
 ) {
     let target = c.type_from_node(file, ty);
     if c.is_assignable(source, target) {
@@ -191,7 +192,7 @@ pub(super) fn check_satisfies(
         Some((file, expr)),
         false,
         Some(1360),
-        None,
+        diagnostic_output,
     );
 }
 

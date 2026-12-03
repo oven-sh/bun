@@ -1898,7 +1898,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_type_node(file, ty);
                 self.check_expression(file, expr);
                 let source = self.type_of_expr(file, expr);
-                check_satisfies(self, file, e, expr, source, ty);
+                check_satisfies(self, file, e, expr, source, ty, None);
             }
             // `checkExpressionWithTypeArguments`
             ExprKind::Instantiation { expr, type_args } => {

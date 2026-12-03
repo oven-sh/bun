@@ -388,21 +388,23 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
     "node:fs reads an asset that is named with [dir]",
     async () => {
       using dir = tempDir("bunfs-dir-naming", {
-        "v/w/src/index.ts": /* ts */ `
+        "w/src/index.ts": /* ts */ `
           import fs from "node:fs";
           import beside from "./beside.txt" with { type: "file" };
+          import above from "../above.txt" with { type: "file" };
           import top from "../../top.txt" with { type: "file" };
-          console.log(fs.readFileSync(beside, "utf8"), fs.readFileSync(top, "utf8"));
+          console.log(...[beside, above, top].map(path => fs.readFileSync(path, "utf8")));
         `,
-        "v/w/src/beside.txt": "beside",
-        "v/top.txt": "top",
+        "w/src/beside.txt": "beside",
+        "w/above.txt": "above",
+        "top.txt": "top",
       });
       await Bun.build({
-        entrypoints: [join(String(dir), "v/w/src/index.ts")],
+        entrypoints: [join(String(dir), "w/src/index.ts")],
         naming: { asset: "[dir]/[name].[ext]" },
         compile: { outfile: join(String(dir), "app") },
       });
-      expect(await run(String(dir))).toEqual({ stdout: "beside top\n", stderr: "", code: 0 });
+      expect(await run(String(dir))).toEqual({ stdout: "beside above top\n", stderr: "", code: 0 });
     },
     TIMEOUT,
   );

@@ -3252,7 +3252,8 @@ describe("the name of a module", () => {
 
     test.skipIf(isWindows)("fs.realpath", async () => {
       const cwd = join(place.dir, "project");
-      const script = `console.log(fs.realpathSync("node_modules/a"), fs.realpathSync.native("node_modules/a"))`;
+      const script = `import { realpathSync } from "fs";
+        console.log(realpathSync("node_modules/a"), realpathSync.native("node_modules/a"));`;
       const real = join(cwd, "packages", "a");
       expect(await run(cwd, ["-e", script], place.cmd)).toEqual(ok(`${real} ${real}`));
     });

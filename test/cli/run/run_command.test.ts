@@ -2,7 +2,7 @@ import { spawnSync } from "bun";
 import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, bunRun, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isLinux, isWindows, tempDir, unprivilegedSpawnOptions } from "harness";
 import { delimiter, dirname, join } from "path";
 
 let cwd: string | undefined;
@@ -43,6 +43,28 @@ describe("bun", () => {
     expect(bins.slice(0, expected.length)).toEqual(expected);
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.skipIf(isWindows).each([
+    ["000", "script"],
+    ["044", "script"],
+    ["600", "file"],
+  ])("with a file of mode %s and a script of that name, the %s runs", async (mode, expected) => {
+    using dir = tempDir("run-unreadable-file", {
+      "tool.js": `console.log("file");`,
+      "package.json": JSON.stringify({ scripts: { "tool.js": "echo script" } }),
+    });
+    using unprivileged = unprivilegedSpawnOptions(String(dir));
+    chmodSync(join(String(dir), "tool.js"), parseInt(mode, 8));
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--silent", "tool.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+      ...unprivileged,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
   });
 
   test("an empty-string script value is not a runnable script", () => {

@@ -2764,9 +2764,14 @@ impl RunCommand {
         let Ok(mode) = bun_sys::stat(&to_open).map(|stat| stat.st_mode as bun_sys::Mode) else {
             return false;
         };
+        // On Linux `resolve_links` opens it again, without reading.
+        let looks_readable = cfg!(any(target_os = "linux", target_os = "android"))
+            && bun_sys::S::ISREG(mode as _)
+            && mode & 0o444 == 0o444;
         if bun_sys::S::ISDIR(mode as _)
-            || bun_sys::S::ISSOCK(mode as _)
-            || mode & 0o444 == 0 && bun_sys::access(&to_open, bun_sys::posix::R_OK).is_err()
+            || !looks_readable
+                && (bun_sys::open(&to_open, bun_sys::O::RDONLY, 0).map(sys::CloseOnDrop::new))
+                    .is_err()
         {
             return false;
         }

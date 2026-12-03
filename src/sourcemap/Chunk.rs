@@ -1,4 +1,5 @@
 use bun_ast::{Loc, Source};
+use bun_collections::hashbrown::hash_map::Entry;
 use bun_core::{MutableString, strings};
 use bun_paths::fs::FileSystem;
 use bun_ptr::RawSlice;
@@ -23,6 +24,25 @@ pub struct Chunk {
 
     /// ignore empty chunks
     pub should_ignore: bool,
+
+    /// The original names that segments of `buffer` point to. `None` when no
+    /// segment has a name index: `buffer` then holds 4-field segments only.
+    pub names: Option<Box<ChunkNames>>,
+}
+
+/// The names table of one [`Chunk`]. Name indices in `Chunk.buffer` count from
+/// zero for this chunk, so whoever joins chunks rewrites the one index at
+/// `first_name_offset` and appends `quoted` to the names of the chunks before.
+#[derive(Clone, Default)]
+pub struct ChunkNames {
+    /// JSON string literals separated by `", "`, in index order.
+    pub quoted: MutableString,
+    pub count: u32,
+    /// Byte offset in `Chunk.buffer` of the first name index. Every later one
+    /// is a delta from the name index before it and needs no rewrite.
+    pub first_name_offset: u32,
+    /// The name index of the last named segment in `Chunk.buffer`.
+    pub last_name_index: u32,
 }
 
 impl Chunk {
@@ -32,6 +52,7 @@ impl Chunk {
             end_state: SourceMapState::default(),
             final_generated_column: 0,
             should_ignore: true,
+            names: None,
         }
     }
 
@@ -332,6 +353,33 @@ pub struct NewBuilder<'a, T: SourceMapFormatCtx> {
     // to avoid replicating the previous mapping if we don't need to.
     pub line_starts_with_mapping: bool,
     pub cover_lines_without_mappings: bool,
+
+    /// Whether the consumer of the `Chunk` writes a `names` array. Only then
+    /// may a printer call `add_source_mapping_named`.
+    pub record_names: bool,
+    /// Allocated by the first named segment.
+    pub names: Option<Box<NamesBuilder<'a>>>,
+}
+
+/// Interns the original names of one `Chunk` while it is built.
+#[derive(Default)]
+pub struct NamesBuilder<'a> {
+    /// Keys borrow `Symbol.original_name`, which outlives the printer.
+    index_of: bun_collections::hashbrown::HashMap<&'a [u8], u32, rustc_hash::FxBuildHasher>,
+    chunk: ChunkNames,
+    /// Length of the mappings buffer just after the last name index, so a
+    /// segment is never given two of them.
+    named_end: usize,
+    /// The slices looked up last and their indices, by address. Most named
+    /// segments are one more use of a symbol that was named a moment ago, and
+    /// a hit here skips the hash of the name. Empty until the chunk has
+    /// `NamesBuilder::RECENT_AFTER` names.
+    recent: Box<[Option<(&'a [u8], u32)>]>,
+}
+
+impl NamesBuilder<'_> {
+    const RECENT_BITS: u32 = 8;
+    const RECENT_AFTER: u32 = 16;
 }
 
 impl<T: SourceMapFormatCtx + Default> Default for NewBuilder<'_, T> {
@@ -350,6 +398,8 @@ impl<T: SourceMapFormatCtx + Default> Default for NewBuilder<'_, T> {
             line_offset_table_first_non_ascii: RawSlice::EMPTY,
             line_starts_with_mapping: false,
             cover_lines_without_mappings: false,
+            record_names: false,
+            names: None,
         }
     }
 }
@@ -410,6 +460,7 @@ impl NewBuilder<'_, VLQSourceMap> {
             end_state: self.prev_state,
             final_generated_column: self.generated_column,
             should_ignore: self.source_map.should_ignore(),
+            names: self.names.take().map(|names| Box::new(names.chunk)),
         }
     }
 
@@ -665,5 +716,106 @@ impl NewBuilder<'_, VLQSourceMap> {
         self.line_starts_with_mapping = true;
     }
 }
+
+impl<'a> NewBuilder<'a, VLQSourceMap> {
+    /// `add_source_mapping` for an identifier that is printed under another
+    /// name than `original_name`: the segment also gets a name index, its
+    /// fifth field. Only for a builder with `record_names`.
+    ///
+    /// Kept apart from `add_source_mapping` so that the segments without a
+    /// name, which are all of them for the runtime transpiler and the dev
+    /// server, run the same code as before.
+    #[inline(never)]
+    pub fn add_source_mapping_named(&mut self, loc: Loc, original_name: &'a [u8], output: &[u8]) {
+        debug_assert!(self.record_names);
+        debug_assert!(self.source_map.ctx.internal.is_none());
+
+        if loc.start == Loc::EMPTY.start || self.line_offset_tables.len() == 0 {
+            return;
+        }
+
+        let segments_before = self.source_map.ctx.count;
+        self.add_source_mapping(loc, output);
+
+        if self.source_map.ctx.count == segments_before {
+            // `loc` is the location of the last segment, which the expression
+            // or statement around this identifier wrote.
+            if self.last_generated_update as usize == output.len() {
+                // Nothing was printed since: that segment is at this identifier.
+                let named_end = self.names.as_ref().map_or(0, |names| names.named_end);
+                if named_end == self.source_map.ctx.data.list.len() {
+                    return;
+                }
+            } else {
+                self.prev_loc = Loc::EMPTY;
+                self.add_source_mapping(loc, output);
+            }
+        }
+        debug_assert!(self.source_map.ctx.count > 0);
+        debug_assert!(self.last_generated_update as usize == output.len());
+
+        let NamesBuilder {
+            index_of,
+            chunk,
+            named_end,
+            recent,
+        } = &mut **self.names.get_or_insert_default();
+        let data = &mut self.source_map.ctx.data;
+
+        let slot = (original_name.as_ptr() as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            >> (usize::BITS - NamesBuilder::RECENT_BITS);
+        let index = match recent.get(slot) {
+            Some(&Some((name, index))) if core::ptr::eq(name, original_name) => index,
+            _ => {
+                let index = match index_of.entry(original_name) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let index = chunk.count;
+                        entry.insert(index);
+                        if index > 0 {
+                            bun_core::handle_oom(chunk.quoted.append(b", "));
+                        }
+                        bun_core::handle_oom(bun_core::quote_for_json(
+                            original_name,
+                            &mut chunk.quoted,
+                            false,
+                        ));
+                        chunk.count += 1;
+                        index
+                    }
+                };
+                if recent.is_empty() && chunk.count >= NamesBuilder::RECENT_AFTER {
+                    *recent = vec![None; 1 << NamesBuilder::RECENT_BITS].into_boxed_slice();
+                }
+                if let Some(entry) = recent.get_mut(slot) {
+                    *entry = Some((original_name, index));
+                }
+                index
+            }
+        };
+
+        if *named_end == 0 {
+            chunk.first_name_offset = data.list.len() as u32;
+        }
+        // The index of a name is far from the index before it and as often
+        // below it as above it: `VLQ::encode` has no table entry for such a value.
+        let delta = index as i32 - chunk.last_name_index as i32;
+        let mut vlq = (delta.unsigned_abs() << 1) | u32::from(delta < 0);
+        loop {
+            let digit = (vlq & 31) as usize;
+            vlq >>= 5;
+            data.list
+                .push(BASE64_DIGITS[digit | if vlq != 0 { 32 } else { 0 }]);
+            if vlq == 0 {
+                break;
+            }
+        }
+        chunk.last_name_index = index;
+        *named_end = data.list.len();
+    }
+}
+
+const BASE64_DIGITS: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub type Builder<'a> = NewBuilder<'a, VLQSourceMap>;

@@ -1941,6 +1941,7 @@ dependencies = [
  "bun_semver",
  "bun_sys",
  "bun_zstd",
+ "rustc-hash",
  "smallvec",
  "thiserror",
 ]

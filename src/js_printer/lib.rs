@@ -1724,8 +1724,8 @@ pub(crate) mod __gated_printer {
             if let ExprData::EPrivateIdentifier(private) = &e.left.data
                 && e.op == Op::Code::BinIn
             {
-                let name = self.name_for_symbol(private.ref_);
-                self.add_source_mapping_for_name(e.left.loc, name, private.ref_);
+                let (name, original) = self.name_and_original_for_symbol(private.ref_);
+                self.add_source_mapping_for_name(e.left.loc, name, original);
                 self.print_identifier(name);
                 self.binary_visit_right_and_finish(v);
                 return false;
@@ -2344,23 +2344,45 @@ pub(crate) mod __gated_printer {
             self.source_map_builder.mark_object_brace();
         }
 
-        #[inline]
+        /// `add_source_mapping` for an identifier. If it is printed as `name`
+        /// and its source says `original`, the segment also names `original`.
+        #[inline(always)]
         pub(crate) fn add_source_mapping_for_name(
             &mut self,
             location: bun_ast::Loc,
-            _name: &[u8],
-            _ref: Ref,
+            name: &'a [u8],
+            original: &'a [u8],
         ) {
             if !GENERATE_SOURCE_MAP {
                 return;
             }
-            // TODO: esbuild does this to make the source map more accurate with E.NameOfSymbol
-            self.add_source_mapping(location);
+            // A symbol that keeps its name has the one slice for both.
+            if !core::ptr::eq(name, original)
+                && self.source_map_builder.record_names
+                && name != original
+            {
+                self.source_map_builder.add_source_mapping_named(
+                    location,
+                    original,
+                    self.writer.slice(),
+                );
+                return;
+            }
+            self.source_map_builder
+                .add_source_mapping(location, self.writer.slice());
         }
 
         pub(crate) fn print_symbol(&mut self, ref_: Ref) {
             debug_assert!(!ref_.is_empty()); // Invalid Symbol
             let name = self.name_for_symbol(ref_);
+            self.print_identifier(name);
+        }
+
+        /// `print_symbol` with a source mapping at `location` that names the symbol.
+        pub(crate) fn print_symbol_at(&mut self, location: bun_ast::Loc, ref_: Ref) {
+            debug_assert!(!ref_.is_empty()); // Invalid Symbol
+            let (name, original) = self.name_and_original_for_symbol(ref_);
+            self.add_source_mapping_for_name(location, name, original);
             self.print_identifier(name);
         }
 
@@ -2567,6 +2589,23 @@ pub(crate) mod __gated_printer {
         #[inline]
         fn name_for_symbol(&self, ref_: Ref) -> &'a [u8] {
             self.renamer.name_for_symbol(ref_)
+        }
+
+        /// The name to print and the name in the source, for
+        /// `add_source_mapping_for_name`. A printer that records no names
+        /// (the runtime transpiler, the dev server) only looks up the first.
+        #[inline(always)]
+        fn name_and_original_for_symbol(&self, ref_: Ref) -> (&'a [u8], &'a [u8]) {
+            if self.records_names() {
+                return self.renamer.name_and_original_for_symbol(ref_);
+            }
+            let name = self.name_for_symbol(ref_);
+            (name, name)
+        }
+
+        #[inline(always)]
+        fn records_names(&self) -> bool {
+            GENERATE_SOURCE_MAP && self.source_map_builder.record_names
         }
 
         // Emitting a `throw` shim is a diagnostic/error path — keep it out of the
@@ -3029,7 +3068,7 @@ pub(crate) mod __gated_printer {
         }
 
         fn print_clause_item_as(&mut self, item: &js_ast::ClauseItem, as_: ClauseItemAs) {
-            let name = self.name_for_symbol(item.name.ref_);
+            let (name, original) = self.name_and_original_for_symbol(item.name.ref_);
 
             match as_ {
                 ClauseItemAs::Import => {
@@ -3038,7 +3077,7 @@ pub(crate) mod __gated_printer {
                     } else {
                         self.print_clause_alias(item.alias.slice());
                         self.print(b" as ");
-                        self.add_source_mapping(item.alias_loc);
+                        self.add_source_mapping_for_name(item.alias_loc, name, original);
                         self.print_identifier(name);
                     }
                 }
@@ -3681,8 +3720,7 @@ pub(crate) mod __gated_printer {
                             if !is_optional_chain_start {
                                 self.print(b".");
                             }
-                            self.add_source_mapping(e.index.loc);
-                            self.print_symbol(priv_.ref_);
+                            self.print_symbol_at(e.index.loc, priv_.ref_);
                         }
                         _ => {
                             self.print(b"[");
@@ -3778,8 +3816,7 @@ pub(crate) mod __gated_printer {
 
                     if let Some(sym) = &e.func.name {
                         self.print_space_before_identifier();
-                        self.add_source_mapping(sym.loc);
-                        self.print_symbol(sym.ref_);
+                        self.print_symbol_at(sym.loc, sym.ref_);
                     }
 
                     self.print_func(&e.func);
@@ -3799,8 +3836,7 @@ pub(crate) mod __gated_printer {
                     self.print(b"class");
                     if let Some(name) = &e.class_name {
                         self.print(b" ");
-                        self.add_source_mapping(name.loc);
-                        self.print_symbol(name.ref_);
+                        self.print_symbol_at(name.loc, name.ref_);
                     }
                     self.print_class(e);
                     if wrap {
@@ -4173,7 +4209,7 @@ pub(crate) mod __gated_printer {
                     self.print_number(e.value(), level);
                 }
                 ExprData::EIdentifier(e) => {
-                    let name = self.name_for_symbol(e.ref_);
+                    let (name, original) = self.name_and_original_for_symbol(e.ref_);
                     // A for-of loop initializer must not start with the token "let" and
                     // must not be the exact token sequence "async of" (e.g. the escaped
                     // identifier in "for (\u0061sync of []) ;"), so wrap in parentheses.
@@ -4188,7 +4224,7 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print_space_before_identifier();
-                    self.add_source_mapping(expr.loc);
+                    self.add_source_mapping_for_name(expr.loc, name, original);
                     self.print_identifier(name);
                     if is_called {
                         // A `var` can be read before its declaration.
@@ -4247,13 +4283,21 @@ pub(crate) mod __gated_printer {
                             self.add_source_mapping(expr.loc);
                             self.print_symbol(namespace.namespace_ref);
                             let alias = namespace.alias.slice();
-                            if lexer::is_identifier(alias) {
-                                self.print(b".");
-                                // TODO: addSourceMappingForName
+                            // The import's own name, when the export it reads has another.
+                            let original = symbol.original_name.slice();
+                            let is_renamed = self.records_names() && alias != original;
+                            let is_identifier = lexer::is_identifier(alias);
+                            self.print(if is_identifier { b"." } else { b"[" });
+                            if is_renamed {
+                                self.source_map_builder.add_source_mapping_named(
+                                    expr.loc,
+                                    original,
+                                    self.writer.slice(),
+                                );
+                            }
+                            if is_identifier {
                                 self.print_identifier(alias);
                             } else {
-                                self.print(b"[");
-                                // TODO: addSourceMappingForName
                                 self.print_string_literal_utf8(alias, false);
                                 self.print(b"]");
                             }
@@ -4262,8 +4306,7 @@ pub(crate) mod __gated_printer {
 
                     if !did_print {
                         self.print_space_before_identifier();
-                        self.add_source_mapping(expr.loc);
-                        self.print_symbol(e.ref_);
+                        self.print_symbol_at(expr.loc, e.ref_);
                     }
                 }
                 ExprData::EAwait(e) => {
@@ -4421,7 +4464,12 @@ pub(crate) mod __gated_printer {
                 }
                 ExprData::ENameOfSymbol(e) => {
                     let name = self.mangled_prop_name(e.ref_);
-                    self.add_source_mapping_for_name(expr.loc, name, e.ref_);
+                    let original = if self.records_names() {
+                        self.renamer.name_and_original_for_symbol(e.ref_).1
+                    } else {
+                        name
+                    };
+                    self.add_source_mapping_for_name(expr.loc, name, original);
 
                     if !self.options.minify_whitespace && e.has_property_key_comment {
                         self.print(b" /* @__KEY__ */");
@@ -4551,9 +4599,15 @@ pub(crate) mod __gated_printer {
                     .is_some_and(|symbol| symbol.called_as_method() && !symbol.call_ignores_this());
 
             if !(self.options.commonjs_named_exports_deoptimized || needs_decl || call_needs_this) {
-                self.print_symbol(binding);
+                if self.records_names() {
+                    self.print_symbol_at(loc, binding);
+                } else {
+                    self.print_symbol(binding);
+                }
                 return;
             }
+            // `loc` is the property. It is not where `exports` or `module` is,
+            // so neither gets a name below.
             if self.options.commonjs_module_exports_assigned_deoptimized
                 && id.base() == E::CommonJSExportIdentifierBase::ModuleDotExports
                 && self.options.commonjs_module_ref.is_valid()
@@ -4884,8 +4938,7 @@ pub(crate) mod __gated_printer {
                     if IS_JSON {
                         unreachable!();
                     }
-                    self.add_source_mapping(key.loc);
-                    self.print_symbol(priv_.ref_);
+                    self.print_symbol_at(key.loc, priv_.ref_);
                 }
                 ExprData::EString(key_str) => {
                     let key_str = key_str.flattened(self.bump);
@@ -5045,8 +5098,7 @@ pub(crate) mod __gated_printer {
                 BindingData::BIdentifier(b) => {
                     let b = b.get();
                     self.print_space_before_identifier();
-                    self.add_source_mapping(binding.loc);
-                    self.print_symbol(b.r#ref);
+                    self.print_symbol_at(binding.loc, b.r#ref);
                     if Self::MAY_HAVE_MODULE_INFO && tlm.is_export {
                         // reshaped for borrowck — fetch name before borrowing module_info.
                         let local_name = self.name_for_symbol(b.r#ref);
@@ -5322,8 +5374,8 @@ pub(crate) mod __gated_printer {
                         self.print_space_before_identifier();
                     }
 
-                    self.add_source_mapping(name.loc);
-                    let local_name = self.name_for_symbol(name_ref);
+                    let (local_name, original) = self.name_and_original_for_symbol(name_ref);
+                    self.add_source_mapping_for_name(name.loc, local_name, original);
                     self.print_identifier(local_name);
                     self.print_func(&s.func);
 
@@ -5351,8 +5403,12 @@ pub(crate) mod __gated_printer {
 
                     self.add_source_mapping(stmt.loc);
                     self.print(b"class ");
-                    self.add_source_mapping(s.class.class_name.as_ref().unwrap().loc);
-                    let name_str = self.name_for_symbol(name_ref);
+                    let (name_str, original) = self.name_and_original_for_symbol(name_ref);
+                    self.add_source_mapping_for_name(
+                        s.class.class_name.as_ref().unwrap().loc,
+                        name_str,
+                        original,
+                    );
                     self.print_identifier(name_str);
                     self.print_class(&s.class);
 
@@ -5838,8 +5894,7 @@ pub(crate) mod __gated_printer {
                         self.print_indent();
                     }
                     self.print_space_before_identifier();
-                    self.add_source_mapping(stmt.loc);
-                    self.print_symbol(s.name.ref_);
+                    self.print_symbol_at(stmt.loc, s.name.ref_);
                     self.print(b":");
                     self.print_body(s.stmt);
                 }
@@ -7520,6 +7575,9 @@ pub(crate) fn get_source_map_builder<'a, const IS_BUN_PLATFORM: bool>(
             IS_BUN_PLATFORM && generate_source_map == GenerateSourceMap::Lazy,
         ),
         cover_lines_without_mappings: true,
+        // Only the linker writes a `names` array, and not for the dev server.
+        record_names: generate_source_map == GenerateSourceMap::Eager
+            && opts.module_type != bundle_opts::Format::InternalBakeDev,
         line_offset_tables: match opts.line_offset_tables.take() {
             Some(table) => LineOffsetTables::Borrowed(table),
             None if generate_source_map == GenerateSourceMap::Lazy => LineOffsetTables::Deferred {

@@ -466,7 +466,6 @@ pub(crate) fn run_nested_rename_task(
         c.graph.ast.items_parts()[source_index as usize].as_slice(),
         &c.graph.parts_live[source_index as usize],
         &c.graph.symbols,
-        &c.graph.raw_imports,
     );
     let worker = ThreadPool::Worker::get(c.bundle);
     // Made-up names go in this thread's worker arena, which lives until the

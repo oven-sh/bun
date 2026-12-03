@@ -123,13 +123,11 @@ fn apply_barrel_optimization_impl<'a>(
     // imports an entry point, so nothing seeds `requested_exports` for it and a
     // deferred record would never be un-deferred. The linked output would then
     // emit the export clause with the re-exported bindings shaken away.
-    // With `transform_only` every module becomes one after parsing.
-    if this.transpiler().options.transform_only
-        || this
-            .graph
-            .entry_points
-            .iter()
-            .any(|ep| ep.get() == source_index)
+    if this
+        .graph
+        .entry_points
+        .iter()
+        .any(|ep| ep.get() == source_index)
     {
         return Ok(());
     }

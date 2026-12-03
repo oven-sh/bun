@@ -583,9 +583,6 @@ impl LinkerContext<'_, '_> {
             let is_lifted = lifted_setter_param.is_valid();
             export_ref = self.runtime_function(if is_lifted {
                 b"__exportCjs"
-            } else if ast_flags.contains(AstFlags::DECLARES_MODULE_AND_EXPORTS) {
-                // `exports.default = a` needs the setter.
-                b"__export"
             } else {
                 self.export_runtime_function()
             });

@@ -25,10 +25,6 @@ struct ExportName {
 }
 
 impl ExportName {
-    fn can_be_declared(&self) -> bool {
-        self.is_identifier && !is_reserved_word(&self.text)
-    }
-
     /// The name as the printer emits it.
     fn printed_name(&self) -> Vec<u8> {
         if self.is_identifier {
@@ -198,7 +194,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             return Some(self.transform_commonjs_class_export(class, name, comments));
         }
         let node = hir.node(input);
-        if name.can_be_declared() {
+        if name.is_identifier && name.text != b"default" {
             // `GetReferencedValueDeclaration(name)`: the name resolves to this assignment or to nothing.
             let scope = self.c.enclosing_scope_of_expr(file, input);
             let atom = symbol.map(|symbol| files.symbol(symbol).name);
@@ -254,13 +250,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let own_name = self.c.hir(file)[c].name;
         let exported = vec![Flags::EXPORT, Flags::AMBIENT];
         if own_name.is_none() {
-            let (class_name, modifiers) = match name.can_be_declared() {
-                true => (name.text.clone(), exported),
-                false => (self.unique_name(b"_class"), vec![Flags::AMBIENT]),
+            let class_name = match name.is_identifier {
+                true => name.text.clone(),
+                false => self.unique_name(b"_class"),
             };
-            let mut class = self.transform_class_expression(c, &class_name, modifiers);
+            let mut class = self.transform_class_expression(c, &class_name, exported);
             class.comments = comments;
-            if name.can_be_declared() {
+            if name.is_identifier {
                 return vec![class];
             }
             return vec![class, name.export_of(&class_name)];

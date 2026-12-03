@@ -112,49 +112,10 @@ bitflags::bitflags! {
 
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
-
-        /// The specifier is a key of `exports` in the package that the importer is in. It stays if `IS_UNBUNDLED`.
-        const NAMES_OWN_PACKAGE = 1 << 22;
-        /// The specifier only leads somewhere once the package is written: to the chunk of an entry point.
-        const NAMES_ENTRY_POINT = 1 << 26;
-
-        /// The path is that of another entry point's chunk, which has the format of this one.
-        const IS_UNBUNDLED = 1 << 23;
-        /// As CommonJS, that chunk exports the namespace object.
-        const IS_UNBUNDLED_ES_MODULE = 1 << 24;
-
-        /// The chunk of a CommonJS module has `module.exports` as `MODULE_EXPORTS_ALIAS`, not as `default`.
-        const CHUNK_NAMES_MODULE_EXPORTS = 1 << 25;
-        /// What an ES module assigns to `module.exports` has its namespace object as `namespace_alias(path.pretty)`.
-        const CHUNK_NAMES_NAMESPACE = 1 << 27;
-        /// `__esModule` makes `exports.default` the default, though the importer is an ES module to Node.js.
-        const FOLLOWS_ES_MODULE_MARKER = 1 << 28;
-        /// What that makes the default has a `default` too.
-        const HAS_DEFAULT_IN_DEFAULT = 1 << 29;
-        /// In a library, a name other than `default` is imported.
-        const CONTAINS_OTHER_ALIAS = 1 << 30;
-
-        /// Another record of the file loads the chunk that the target has as an entry point, with its style sheets.
-        const CHUNK_IS_LOADED = 1 << 31;
-    }
-}
-
-impl ImportRecord<'_> {
-    pub fn is_external_with_es_module_marker(&self) -> bool {
-        self.flags.contains(Flags::FOLLOWS_ES_MODULE_MARKER)
-            && !(self.flags).intersects(Flags::IS_UNBUNDLED | Flags::IMPORTS_CHUNK)
-            && !self.source_index.is_valid()
     }
 }
 
 pub type List<'a> = bun_alloc::ArenaVec<'a, ImportRecord<'a>>;
-
-pub const MODULE_EXPORTS_ALIAS: &[u8] = b"__moduleExports";
-
-/// Two modules can assign the same value.
-pub fn namespace_alias(module: &[u8]) -> Vec<u8> {
-    [b"namespace of ", module].concat()
-}
 
 pub const fn is_test_module(path: &[u8]) -> bool {
     matches!(path, b"bun:test" | b"vitest" | b"@jest/globals")

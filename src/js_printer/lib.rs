@@ -1278,7 +1278,8 @@ pub struct Options<'a> {
     pub module_preload_ref: Ref,
     pub require_ref: Option<Ref>,
     pub import_meta_ref: Ref,
-    pub import_meta_main: ImportMetaMain<'a>,
+    /// It's a syntax error in CommonJS.
+    pub import_meta_is_empty: bool,
     pub hmr_ref: Ref,
     pub indent: Indentation,
     // allocator dropped — global mimalloc (this is an AST crate but Options.allocator is the global default)
@@ -1323,16 +1324,10 @@ pub struct Options<'a> {
     /// Borrowed from `LinkerGraph.import_member_bindings`: `X.name` property
     /// reads the linker bound straight to an export (see `E::Dot::is_import_property_use`).
     pub import_member_bindings: Option<&'a js_ast::ast_result::ImportMemberBindings>,
-    pub raw_imports: Option<&'a js_ast::ast_result::RawImports>,
-    pub files_in_chunk: &'a [u32],
-    /// `with { type: "json" }` and `with { type: "css" }`, whatever the target is.
-    pub keeps_standard_import_attributes: bool,
     /// Some `import()` / `require()` in this file reads through import items,
     /// so a pattern may bind one (see `Symbol::is_bound_import_item`).
     pub has_dynamic_import_items: bool,
     pub has_deferred_requires: bool,
-    /// `(0, ns.a)()` for `a()`, so that `this` isn't `ns`.
-    pub unbinds_imported_calls: bool,
 
     // If we're writing out a source map, this table of line start indices lets
     // us do binary search on to figure out what line a given AST node came from
@@ -1343,18 +1338,6 @@ pub struct Options<'a> {
     pub line_offset_tables: Option<&'a SourceMap::line_offset_table::List<bun_alloc::AstAlloc>>,
 
     pub mangled_props: Option<&'a crate::MangledProps>,
-}
-
-#[derive(Clone, Copy)]
-pub enum ImportMetaMain<'a> {
-    ForTarget,
-    /// The entry point is printed into the bundle of another one.
-    False,
-    /// `import.meta.main || is_main(import.meta.url, entry_point)`
-    OrCall {
-        is_main: Ref,
-        entry_point: &'a [u8],
-    },
 }
 
 impl<'a> Options<'a> {
@@ -1379,7 +1362,7 @@ impl<'a> Default for Options<'a> {
             module_preload_ref: Ref::NONE,
             require_ref: None,
             import_meta_ref: Ref::NONE,
-            import_meta_main: ImportMetaMain::ForTarget,
+            import_meta_is_empty: false,
             hmr_ref: Ref::NONE,
             indent: Indentation::default(),
             source_map_handler: None,
@@ -1403,12 +1386,8 @@ impl<'a> Default for Options<'a> {
             module_type: bundle_opts::Format::Esm,
             ts_enums: None,
             import_member_bindings: None,
-            raw_imports: None,
-            files_in_chunk: &[],
-            keeps_standard_import_attributes: false,
             has_dynamic_import_items: false,
             has_deferred_requires: false,
-            unbinds_imported_calls: false,
             line_offset_tables: None,
             mangled_props: None,
         }
@@ -2714,7 +2693,7 @@ pub(crate) mod __gated_printer {
                             }
                             self.print_symbol(meta.exports_ref);
                             if wrap_with_to_esm {
-                                self.print_to_esm_suffix(record);
+                                self.print_to_esm_suffix();
                             }
                         }
                         self.print_dot_then_suffix();
@@ -2809,7 +2788,7 @@ pub(crate) mod __gated_printer {
                     self.print(b")");
                 }
                 if wrap_with_to_esm {
-                    self.print_to_esm_suffix(record);
+                    self.print_to_esm_suffix();
                 }
                 if record.kind == ImportKind::Dynamic && has_side_effects {
                     self.print_dot_then_suffix();
@@ -2820,18 +2799,9 @@ pub(crate) mod __gated_printer {
                 return;
             }
 
-            // What `import()` makes of a CommonJS file depends on who runs it.
-            let is_lazy_require = record.kind == ImportKind::Dynamic
-                && module_type == bundle_opts::Format::Cjs
-                && record.flags.contains(ImportRecordFlags::IS_UNBUNDLED);
-
             // External "require()"
-            if record.kind != ImportKind::Dynamic || is_lazy_require {
+            if record.kind != ImportKind::Dynamic {
                 self.print_space_before_identifier();
-                if is_lazy_require {
-                    self.print(b"Promise.resolve()");
-                    let _ = self.print_dot_then_prefix();
-                }
 
                 if self.options.inline_require_and_import_errors {
                     if record.path.is_disabled
@@ -2879,16 +2849,6 @@ pub(crate) mod __gated_printer {
                     self.print(b"(");
                 }
 
-                let wants_namespace =
-                    (record.flags).contains(ImportRecordFlags::CHUNK_NAMES_NAMESPACE);
-                if wants_namespace {
-                    // In a cycle, `module.exports` still is the namespace.
-                    let alias = js_ast::import_record::namespace_alias(record.path.pretty);
-                    self.print_whitespacer(ws!(b"((m) => m["));
-                    self.print_string_literal_utf8(&alias, false);
-                    self.print_whitespacer(ws!(b"] ?? m)("));
-                }
-
                 if record
                     .flags
                     .contains(ImportRecordFlags::CROSS_CHUNK_REQUIRE)
@@ -2910,9 +2870,6 @@ pub(crate) mod __gated_printer {
                 self.print(b"(");
                 self.print_import_record_path(record);
                 self.print(b")");
-                if wants_namespace {
-                    self.print(b")");
-                }
 
                 // A split `require()` of a module that is CommonJS at link
                 // time: the chunk's only export is `default: module.exports`.
@@ -2920,14 +2877,11 @@ pub(crate) mod __gated_printer {
                     .flags
                     .contains(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT)
                 {
-                    self.print_module_exports_of_chunk(record);
+                    self.print(b".default");
                 }
 
                 if wrap_with_to_esm {
-                    self.print_to_esm_suffix(record);
-                }
-                if is_lazy_require {
-                    self.print_dot_then_suffix();
+                    self.print_to_esm_suffix();
                 }
                 if wrap {
                     self.print(b")");
@@ -2981,17 +2935,11 @@ pub(crate) mod __gated_printer {
             if wrap_with_to_esm {
                 self.print(b".then((m)=>");
                 self.print_symbol(self.options.to_esm_ref);
-                self.print(b"(m");
-                self.print_module_exports_of_chunk(record);
-                if self.is_node_mode(record) {
+                self.print(b"(m.default");
+                if self.options.input_module_type == bundle_opts::ModuleType::Esm {
                     self.print(b",1");
                 }
                 self.print(b"))");
-            } else if record.is_external_with_es_module_marker() {
-                self.print(b".then(");
-                let has_default = ImportRecordFlags::HAS_DEFAULT_IN_DEFAULT;
-                self.print_function_that_follows_marker(true, record.flags.contains(has_default));
-                self.print(b")");
             }
 
             if wrap || wrap_preload {
@@ -2999,104 +2947,10 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        fn print_module_exports_of_chunk(&mut self, record: &ImportRecord<'_>) {
-            self.print(b".");
-            self.print(
-                match (record.flags).contains(ImportRecordFlags::CHUNK_NAMES_MODULE_EXPORTS) {
-                    true => js_ast::import_record::MODULE_EXPORTS_ALIAS,
-                    false => b"default",
-                },
-            );
-        }
-
-        /// It returns what it gets where `import` has done that already.
-        fn print_function_that_follows_marker(
-            &mut self,
-            is_for_namespace: bool,
-            has_default_in_default: bool,
-        ) {
-            let module: &[u8] = if is_for_namespace { b"m.default" } else { b"m" };
-            self.print_whitespacer(ws!(b"(m) => "));
-            self.print(module);
-            self.print_whitespacer(ws!(b"?.__esModule && "));
-            if has_default_in_default {
-                self.print(module);
-                self.print_whitespacer(ws!(b".default?.default !== "));
-                self.print(b"void 0");
-            } else {
-                self.print_whitespacer(ws!(b"\"default\" "));
-                self.print(b"in ");
-                self.print(module);
-            }
-            self.print_whitespacer(ws!(b" ? m.default : m"));
-        }
-
-        fn raw_import(&self, local: Ref) -> Ref {
-            let raw = self.options.raw_imports.and_then(|it| it.get(&local));
-            raw.map_or(local, |it| it.symbol)
-        }
-
-        fn print_value_of_raw_import(&mut self, raw: js_ast::ast_result::RawImport) {
-            self.print(b"(");
-            self.print_function_that_follows_marker(raw.is_namespace, raw.has_default_in_default);
-            self.print(b")(");
-            self.print_symbol(raw.symbol);
-            self.print(b")");
-        }
-
-        fn declare_from_raw_import(&mut self, local: Ref) {
-            let Some(&raw) = self.options.raw_imports.and_then(|it| it.get(&local)) else {
-                return;
-            };
-            self.print_semicolon_if_needed();
-            self.print_indent();
-            self.print(b"var ");
-            self.print_symbol(local);
-            self.print_equals();
-            self.print_pure();
-            self.print_value_of_raw_import(raw);
-            self.print_semicolon_after_statement();
-        }
-
-        #[inline]
-        fn raw_import_to_read(&self, ref_: Ref) -> Option<js_ast::ast_result::RawImport> {
-            let all = (self.options.raw_imports).filter(|_| !ref_.is_source_contents_slice())?;
-            let raw = *all.get(&self.symbols().follow(ref_))?;
-            let file = raw.symbol.source_index();
-            (raw.can_be_read_early && self.options.files_in_chunk.contains(&file)).then_some(raw)
-        }
-
-        fn print_symbol_to_read(&mut self, ref_: Ref) {
-            let Some(raw) = self.raw_import_to_read(ref_) else {
-                return self.print_symbol(ref_);
-            };
-            self.print(b"(");
-            self.print_value_of_raw_import(raw);
-            self.print(b")");
-        }
-
-        fn print_standard_import_attribute(&mut self, record: &ImportRecord<'_>) {
-            match record.loader {
-                _ if !self.options.keeps_standard_import_attributes => {}
-                Some(bun_ast::Loader::Json) => {
-                    self.print_whitespacer(ws!(b" with { type: \"json\" }"))
-                }
-                Some(bun_ast::Loader::Css) => {
-                    self.print_whitespacer(ws!(b" with { type: \"css\" }"))
-                }
-                _ => {}
-            }
-        }
-
-        fn is_node_mode(&self, record: &ImportRecord<'_>) -> bool {
-            self.options.input_module_type == bundle_opts::ModuleType::Esm
-                && !(record.flags).contains(ImportRecordFlags::FOLLOWS_ES_MODULE_MARKER)
-        }
-
         /// Closes a `__toESM(` call: `, 1` (`isNodeMode`) for an ES module by
         /// type, then `)`.
-        fn print_to_esm_suffix(&mut self, record: &ImportRecord<'_>) {
-            if self.is_node_mode(record) {
+        fn print_to_esm_suffix(&mut self) {
+            if self.options.input_module_type == bundle_opts::ModuleType::Esm {
                 self.print(b",");
                 self.print_space();
                 self.print(b"1");
@@ -3178,10 +3032,7 @@ pub(crate) mod __gated_printer {
         }
 
         fn print_clause_item_as(&mut self, item: &js_ast::ClauseItem, as_: ClauseItemAs) {
-            let name = self.name_for_symbol(match as_ {
-                ClauseItemAs::Import => self.raw_import(item.name.ref_),
-                _ => item.name.ref_,
-            });
+            let name = self.name_for_symbol(item.name.ref_);
 
             match as_ {
                 ClauseItemAs::Import => {
@@ -3344,6 +3195,8 @@ pub(crate) mod __gated_printer {
                         debug_assert!(self.options.hmr_ref.is_valid());
                         self.print_symbol(self.options.hmr_ref);
                         self.print(b".importMeta");
+                    } else if self.options.import_meta_is_empty {
+                        self.print(b"({})");
                     } else if !self.options.import_meta_ref.is_valid() {
                         // Most of the time, leave it in there
                         if let Some(mi) = self.module_info() {
@@ -3351,7 +3204,11 @@ pub(crate) mod __gated_printer {
                         }
                         self.print(b"import.meta");
                     } else {
-                        // For CommonJS modules referencing import.meta, in Bun's runtime and in libraries.
+                        // Note: The bundler will not hit this code path. The bundler will replace
+                        // the ImportMeta AST node with a regular Identifier AST node.
+                        //
+                        // This is currently only used in Bun's runtime for CommonJS modules
+                        // referencing import.meta
                         //
                         // TODO: This assertion trips when using `import.meta` with `--format=cjs`
                         debug_assert!(self.options.module_type == bundle_opts::Format::Cjs);
@@ -3360,41 +3217,7 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EImportMetaMain(data) => {
-                    if let ImportMetaMain::False = self.options.import_meta_main {
-                        let value = E::Boolean {
-                            value: data.inverted,
-                        };
-                        self.print_expr(Expr::init(value, expr.loc), level, flags);
-                    } else if let ImportMetaMain::OrCall {
-                        is_main,
-                        entry_point,
-                    } = self.options.import_meta_main
-                    {
-                        let wrap_all = data.inverted && level.gte(Level::Prefix);
-                        let wrap = data.inverted || level.gte(Level::Conditional);
-                        if wrap_all {
-                            self.print(b"(");
-                        }
-                        if data.inverted {
-                            self.print(b"!");
-                        }
-                        if wrap {
-                            self.print(b"(");
-                        }
-                        self.print_space_before_identifier();
-                        self.add_source_mapping(expr.loc);
-                        self.print_whitespacer(ws!(b"import.meta.main || "));
-                        self.print_symbol(is_main);
-                        self.print_whitespacer(ws!(b"(import.meta.url, "));
-                        self.print_string_literal_utf8(entry_point, false);
-                        self.print(b")");
-                        if wrap {
-                            self.print(b")");
-                        }
-                        if wrap_all {
-                            self.print(b")");
-                        }
-                    } else if self.options.module_type == bundle_opts::Format::Esm
+                    if self.options.module_type == bundle_opts::Format::Esm
                         && self.options.target != bun_ast::Target::Node
                     {
                         // Node.js doesn't support import.meta.main
@@ -3705,14 +3528,10 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print(b"(");
-                    let record = self.import_record(e.import_record_index as usize);
-                    self.print_string_literal_utf8(record.path.text, true);
-                    // `__require` can be that of another chunk.
-                    if record.flags.contains(ImportRecordFlags::IS_UNBUNDLED)
-                        && self.options.module_type == bundle_opts::Format::Esm
-                    {
-                        self.print_whitespacer(ws!(b", { paths: [import.meta.dirname] }"));
-                    }
+                    self.print_string_literal_utf8(
+                        self.import_record(e.import_record_index as usize).path.text,
+                        true,
+                    );
                     self.print(b")");
 
                     if wrap {
@@ -4358,10 +4177,6 @@ pub(crate) mod __gated_printer {
                     self.add_source_mapping(expr.loc);
                     self.print_number(e.value(), level);
                 }
-                ExprData::EIdentifier(e) if self.raw_import_to_read(e.ref_).is_some() => {
-                    self.add_source_mapping(expr.loc);
-                    self.print_symbol_to_read(e.ref_);
-                }
                 ExprData::EIdentifier(e) => {
                     let name = self.name_for_symbol(e.ref_);
                     // A for-of loop initializer must not start with the token "let" and
@@ -4435,7 +4250,7 @@ pub(crate) mod __gated_printer {
                             did_print = true;
                             self.print_space_before_identifier();
                             self.add_source_mapping(expr.loc);
-                            self.print_symbol_to_read(namespace.namespace_ref);
+                            self.print_symbol(namespace.namespace_ref);
                             let alias = namespace.alias.slice();
                             if lexer::is_identifier(alias) {
                                 self.print(b".");
@@ -4453,7 +4268,7 @@ pub(crate) mod __gated_printer {
                     if !did_print {
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
-                        self.print_symbol_to_read(e.ref_);
+                        self.print_symbol(e.ref_);
                     }
                 }
                 ExprData::EAwait(e) => {
@@ -4680,7 +4495,7 @@ pub(crate) mod __gated_printer {
             _import_record: &ImportRecord,
             namespace: &G::NamespaceAlias,
         ) {
-            self.print_symbol_to_read(namespace.namespace_ref);
+            self.print_symbol(namespace.namespace_ref);
 
             // In the case of code like this:
             // module.exports = require("foo")
@@ -4706,21 +4521,9 @@ pub(crate) mod __gated_printer {
         fn print_callee(&mut self, callee: Expr, flags: ExprFlagSet) {
             if let ExprData::ECommonjsExportIdentifier(id) = callee.data {
                 self.print_commonjs_export_identifier(id, callee.loc, true);
-            } else if self.options.unbinds_imported_calls && self.is_bound_by_printing(callee) {
-                self.print_whitespacer(ws!(b"(0, "));
-                self.print_expr(callee, Level::Comma, ExprFlag::none());
-                self.print(b")");
             } else {
                 self.print_expr(callee, Level::Postfix, flags);
             }
-        }
-
-        fn is_bound_by_printing(&self, callee: Expr) -> bool {
-            let ExprData::EImportIdentifier(id) = callee.data else {
-                return false;
-            };
-            let symbol = self.symbols().get_const(self.symbols().follow(id.ref_));
-            id.was_originally_identifier() && symbol.is_some_and(|it| it.namespace_alias.is_some())
         }
 
         /// `exports.name`: the binding `$name`, or a property for a call that reads `this`.
@@ -5105,10 +4908,7 @@ pub(crate) mod __gated_printer {
                         // Use a shorthand property if the names are the same
                         if let Some(val) = &item.value {
                             match &val.data {
-                                ExprData::EIdentifier(e)
-                                    if !self.is_deferred_require(e.ref_)
-                                        && self.raw_import_to_read(e.ref_).is_none() =>
-                                {
+                                ExprData::EIdentifier(e) if !self.is_deferred_require(e.ref_) => {
                                     if key_str.slice8() == self.name_for_symbol(e.ref_) {
                                         if let Some(initial) = &item.initializer {
                                             self.print_initializer(*initial);
@@ -5125,7 +4925,6 @@ pub(crate) mod __gated_printer {
                                     }
                                     if let Some(symbol) = self.symbols().get_const(ref_) {
                                         if symbol.namespace_alias.is_none()
-                                            && self.raw_import_to_read(ref_).is_none()
                                             && key_str.slice8() == self.name_for_symbol(e.ref_)
                                         {
                                             if let Some(initial) = &item.initializer {
@@ -5149,10 +4948,7 @@ pub(crate) mod __gated_printer {
                         // Use a shorthand property if the names are the same
                         if let Some(val) = &item.value {
                             match &val.data {
-                                ExprData::EIdentifier(e)
-                                    if !self.is_deferred_require(e.ref_)
-                                        && self.raw_import_to_read(e.ref_).is_none() =>
-                                {
+                                ExprData::EIdentifier(e) if !self.is_deferred_require(e.ref_) => {
                                     if item.flags.contains(js_ast::flags::Property::WasShorthand)
                                         || strings::utf16_eql_string(
                                             key_str.slice16(),
@@ -5169,7 +4965,6 @@ pub(crate) mod __gated_printer {
                                     let ref_ = self.symbols().follow(e.ref_);
                                     if let Some(symbol) = self.symbols().get_const(ref_) {
                                         if symbol.namespace_alias.is_none()
-                                            && self.raw_import_to_read(ref_).is_none()
                                             && strings::utf16_eql_string(
                                                 key_str.slice16(),
                                                 self.name_for_symbol(e.ref_),
@@ -5719,7 +5514,6 @@ pub(crate) mod __gated_printer {
 
                     let import_record = self.import_record(s.import_record_index as usize);
                     self.print_import_record_path(import_record);
-                    self.print_standard_import_attribute(import_record);
                     self.print_semicolon_after_statement();
 
                     if Self::MAY_HAVE_MODULE_INFO {
@@ -5896,7 +5690,6 @@ pub(crate) mod __gated_printer {
 
                     self.print_whitespacer(ws!(b"} from "));
                     self.print_import_record_path(import_record);
-                    self.print_standard_import_attribute(import_record);
                     self.print_semicolon_after_statement();
 
                     if Self::MAY_HAVE_MODULE_INFO && self.module_info.is_some() {
@@ -6283,7 +6076,7 @@ pub(crate) mod __gated_printer {
 
                     if let Some(name) = &s.default_name {
                         self.print(b" ");
-                        self.print_symbol(self.raw_import(name.ref_));
+                        self.print_symbol(name.ref_);
                         item_count += 1;
                     }
 
@@ -6335,7 +6128,7 @@ pub(crate) mod __gated_printer {
                         self.print_space();
                         self.print_whitespacer(ws!(b"* as"));
                         self.print(b" ");
-                        self.print_symbol(self.raw_import(s.namespace_ref));
+                        self.print_symbol(s.namespace_ref);
                         item_count += 1;
                     }
 
@@ -6423,20 +6216,8 @@ pub(crate) mod __gated_printer {
                                 }
                             }
                         }
-                    } else {
-                        self.print_standard_import_attribute(record);
                     }
                     self.print_semicolon_after_statement();
-
-                    if record.is_external_with_es_module_marker() {
-                        let items = slice_of(s.items).iter().map(|it| it.name.ref_);
-                        for local in s.default_name.iter().map(|it| it.ref_).chain(items) {
-                            self.declare_from_raw_import(local);
-                        }
-                        if (record.flags).contains(ImportRecordFlags::CONTAINS_IMPORT_STAR) {
-                            self.declare_from_raw_import(s.namespace_ref);
-                        }
-                    }
 
                     if Self::MAY_HAVE_MODULE_INFO && self.module_info.is_some() {
                         // reshaped for borrowck — `module_info()` borrows `&mut self`,

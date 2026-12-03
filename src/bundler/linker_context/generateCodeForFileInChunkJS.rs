@@ -200,7 +200,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 Ref::NONE,
                 None,
                 part_range.source_index,
-                chunk,
                 source,
                 module_info,
             );
@@ -261,29 +260,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             && let Some((_module_exports, rest)) = ns_part_stmts.split_last()
         {
             ns_part_stmts = rest;
-        }
-        // `module.exports = __toCommonJS(exports)` while `exports` is empty, and `__export(module.exports, { .. })`.
-        // What `__toCommonJS` defines has no setter, so `exports.default = a` would throw in strict mode.
-        if output_format == OutputFormat::Cjs
-            && chunk.is_entry_point_file(source_index as u32)
-            && c.parse_graph().can_assign_module_exports(source_index)
-            && let &[declare, fill, assign] = ns_part_stmts
-            && let (StmtData::SExpr(call), StmtData::SExpr(assigned)) = (fill.data, assign.data)
-            && let (ExprData::ECall(call), ExprData::EBinary(assigned)) =
-                (call.value.data, assigned.value.data)
-            && let &[_, getters] = call.args.slice()
-        {
-            let call = E::Call {
-                target: call.target,
-                args: bun_ast::ExprNodeList::from_arena_slice(&[assigned.left, getters]),
-                ..Default::default()
-            };
-            let call = S::SExpr {
-                value: Expr::allocate(temp_arena, call, fill.loc),
-                ..Default::default()
-            };
-            let fill_assigned = Stmt::allocate(temp_arena, call, fill.loc);
-            ns_part_stmts = temp_arena.alloc_slice_copy(&[declare, assign, fill, fill_assigned]);
         }
         if let Err(err) = convert_stmts_for_chunk(
             c,
@@ -449,27 +425,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 },
                 stmt.loc,
             );
-            part_stmts = &single_stmts_list[..];
-        }
-
-        // "var module_foo = module"
-        if part.tag == bun_ast::PartTag::ModuleAndExports
-            && output_format == OutputFormat::Cjs
-            && chunk.is_entry_point_file(source_index as u32)
-            && !c.is_only_imported(chunk)
-            && let StmtData::SLocal(local) = part_stmts[0].data
-        {
-            let mut decls = G::DeclList::from_arena_slice(&local.decls);
-            decls.slice_mut()[0].value = Some(Expr::init_identifier(
-                c.unbound_module_ref,
-                bun_ast::Loc::EMPTY,
-            ));
-            let local = S::Local {
-                kind: local.kind,
-                decls,
-                ..Default::default()
-            };
-            single_stmts_list[0] = Stmt::allocate(temp_arena, local, part_stmts[0].loc);
             part_stmts = &single_stmts_list[..];
         }
 
@@ -936,7 +891,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         to_common_js_ref,
         runtime_require_ref,
         part_range.source_index,
-        chunk,
         source_ref,
         module_info,
     )

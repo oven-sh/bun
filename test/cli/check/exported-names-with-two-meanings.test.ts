@@ -34,15 +34,3 @@ test.concurrent.each([
   const told = (stdout + stderr).matchAll(/^main\.ts(\(\d+,\d+\)): error (TS\d+)/gm);
   expect([...told].map(([, at, code]) => `${at} ${code}`)).toEqual(errors);
 });
-
-test.concurrent("typeof finds a value that has the name of an imported type behind export type", async () => {
-  using dir = tempDir("check-exported-names", {
-    "tsconfig.json": tsconfig,
-    "type.d.ts": `export interface Size { a: number }\n`,
-    "value.d.ts": `import { Size } from "./type";\ndeclare const Size: Size;\nexport default Size;\n`,
-    "again.d.ts": `export type { default as Size } from "./value";\n`,
-    "main.ts": `import type * as again from "./again";\nexport const a: typeof again.Size.a = "";\n`,
-  });
-  const { stdout, stderr } = await run([bunExe(), "check", "--no-pretty"], String(dir), { ...bunEnv, NO_COLOR: "1" });
-  expect((stdout + stderr).match(/^\S+: error TS\d+/gm)).toEqual(["main.ts(2,14): error TS2322"]);
-});

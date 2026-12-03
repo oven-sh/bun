@@ -2256,10 +2256,6 @@ pub mod bv2_impl {
             let Some(type_check) = self.transpiler.options.type_check else {
                 return Ok(());
             };
-            let records_of_commonjs = match self.transpiler.options.is_library {
-                true => self.find_commonjs_imports(),
-                false => Vec::new(),
-            };
             let sources = self.graph.input_files.items_source();
             let loaders = self.graph.input_files.items_loader();
             let import_records = self.graph.ast.items_import_records();
@@ -2274,11 +2270,10 @@ pub mod bv2_impl {
             let mut is_named = vec![false; sources.len()];
             // A page that a server imports is in the graph like one that is an entry point.
             let pages = (0..sources.len()).filter(|&index| loaders[index] == Loader::Html);
-            let of_project: Vec<usize> = (self.graph.entry_points.iter())
-                .map(|it| it.get() as usize)
-                .filter(|&it| self.graph.directory_in_node_modules(it).is_none())
+            let entry_points = self.graph.entry_points.iter();
+            let mut pending: Vec<usize> = (entry_points.map(|it| it.get() as usize))
+                .chain(pages)
                 .collect();
-            let mut pending: Vec<usize> = of_project.iter().copied().chain(pages).collect();
             pending.reverse();
             while let Some(index) = pending.pop() {
                 if std::mem::replace(&mut is_named[index], true) {
@@ -2291,47 +2286,15 @@ pub mod bv2_impl {
                         (records.map(|record| record.source_index))
                             .filter(|imported| imported.is_valid())
                             .map(|imported| imported.get() as usize)
-                            .filter(|&imported| !is_installed(&sources[imported])),
+                            .filter(|&imported| !sources[imported].path.is_node_module()),
                     );
                 }
             }
             let mut entry_points = (named.iter().copied())
                 .filter(|&index| {
-                    loaders[index].is_javascript_like() && sources[index].path.is_file()
+                    loaders[index].is_javascript_like_or_json() && sources[index].path.is_file()
                 })
                 .map(|index| sources[index].path.text);
-            let only_imported: Vec<&[u8]> = (of_project.iter())
-                .filter(|&&it| flags[it].contains(crate::Graph::InputFileFlags::IS_ONLY_IMPORTED))
-                .map(|&it| sources[it].path.text)
-                .collect();
-            let parts = self.graph.ast.items_parts();
-            let writes_commonjs = self.transpiler.options.output_format == options::Format::Cjs;
-            let assigning: Vec<(&[u8], bool)> = (of_project.iter())
-                .filter(|&&it| !flags[it].contains(crate::Graph::InputFileFlags::IS_ONLY_IMPORTED))
-                .filter_map(|&it| {
-                    let kind = self.graph.ast.items_exports_kind()[it];
-                    let is_commonjs = kind == bun_ast::ExportsKind::Cjs;
-                    let has_module = self.graph.can_assign_module_exports(it);
-                    (self.transpiler.options.is_library
-                        && (is_commonjs || writes_commonjs && has_module))
-                        .then_some((sources[it].path.text, is_commonjs))
-                })
-                .collect();
-            let data_entry_points: Vec<(&[u8], Vec<u8>)> = (of_project.into_iter())
-                .filter(|&it| self.transpiler.options.is_library && loaders[it] != Loader::Css)
-                .filter_map(|index| {
-                    let mut statements = parts[index].iter().flat_map(|it| it.stmts.slice());
-                    let value = statements.find_map(|it| match it.data {
-                        bun_ast::StmtData::SLazyExport(data) => Some(Expr {
-                            data: *data,
-                            loc: it.loc,
-                        }),
-                        _ => None,
-                    });
-                    let types = crate::data_types::declaration_file_for(value?, self.graph.heap);
-                    Some((sources[index].path.text, types))
-                })
-                .collect();
             // The types are those of what is written, as in `bun check`, not of what a plugin makes
             // of it. What only a plugin provides is written nowhere else.
             let mut sources = (sources.iter().zip(loaders).zip(flags))
@@ -2344,228 +2307,33 @@ pub mod bv2_impl {
                 .map(|((source, loader), _)| (source.path.text, source.contents(), *loader));
             let unresolved =
                 bun_ast::ImportRecordFlags::IS_UNUSED | bun_ast::ImportRecordFlags::IS_INTERNAL;
-            let is_replaced: std::collections::BTreeMap<&[u8], bool> = (import_records.iter())
+            let is_bundled: std::collections::BTreeMap<&[u8], bool> = (import_records.iter())
                 .zip(self.graph.input_files.items_source())
-                .filter(|(_, importer)| !is_installed(importer))
+                .filter(|(_, importer)| !importer.path.is_node_module())
                 .flat_map(|(records, _)| records.as_slice())
                 .filter(|record| !record.flags.intersects(unresolved))
-                .map(|record| {
-                    let own = &self.transpiler.options.own_package;
-                    let has_other_name = own.dependency_named_by(record.path.text).is_some()
-                        && own.dependency_named_by(record.original_path).is_none();
-                    let is_replaced = record.source_index.is_valid() || has_other_name;
-                    (record.original_path, is_replaced)
-                })
-                .collect();
-            let bundled_packages: Vec<&[u8]> = (import_records.iter().flat_map(|it| it.as_slice()))
-                .filter(|it| it.source_index.is_valid() && is_package_path(it.original_path))
-                .map(|it| it.original_path)
+                .map(|record| (record.original_path, record.source_index.is_valid()))
                 .collect();
             let external = &self.transpiler.options.external;
-            let is_external = |specifier: &[u8]| match is_replaced.get(specifier) {
-                Some(is_replaced) => Some(!is_replaced),
+            let is_external = |specifier: &[u8]| match is_bundled.get(specifier) {
+                Some(is_bundled) => Some(!is_bundled),
                 None => options::is_marked_external(external, specifier).then_some(true),
             };
-            let bundled_exports = match self.transpiler.options.is_library {
-                true => self.graph.bundled_exports(),
-                false => Vec::new(),
-            };
-            let commonjs_imports: Vec<options::CommonJsImport<'_>> = (records_of_commonjs.iter())
-                .map(|&(file, record, is_in_es_module)| {
-                    let record = &import_records[file].as_slice()[record];
-                    options::CommonJsImport {
-                        importer: self.graph.input_files.items_source()[file].path.text,
-                        specifier: record.original_path,
-                        is_dynamic: record.kind == ImportKind::Dynamic,
-                        is_in_es_module,
-                    }
-                })
-                .collect();
-            let (mut declared_exports, mut imported_types) = (Vec::new(), Vec::new());
-            let mut imports_of_default_member = Vec::new();
             let checked = options::TypeChecked {
                 cwd: Fs::FileSystem::get().top_level_dir(),
                 tsconfig: self.transpiler.options.tsconfig_override.as_deref(),
                 conditions: &self.transpiler.options.custom_conditions,
                 loaders: &self.transpiler.options.loaders,
                 entry_points: &mut entry_points,
-                data_entry_points: &data_entry_points,
-                only_imported: &only_imported,
-                assigning: &assigning,
                 sources: &mut sources,
                 outdir: &self.transpiler.options.output_dir,
-                format: Some(self.transpiler.options.output_format),
-                matched_conditions: self.transpiler.options.conditions.default.keys(),
-                bundled_packages: &bundled_packages,
-                writes_package: self.transpiler.options.writes_package,
-                own_package: &self.transpiler.options.own_package,
-                bundled_exports: &bundled_exports,
-                commonjs_imports: &commonjs_imports,
-                imports_of_default_member: &mut imports_of_default_member,
                 is_external: &is_external,
-                declared_exports: &mut declared_exports,
-                imported_types: &mut imported_types,
+                declared_exports: &mut self.graph.declared_exports,
             };
             if type_check(checked, self.transpiler.log_mut()) {
-                self.graph.declared_exports = declared_exports;
-                for (index, has_default) in imports_of_default_member {
-                    let (file, record, _) = records_of_commonjs[index];
-                    let records = &mut self.graph.ast.items_import_records_mut()[file];
-                    let flags = &mut records.as_mut_slice()[record].flags;
-                    flags.insert(bun_ast::ImportRecordFlags::FOLLOWS_ES_MODULE_MARKER);
-                    flags.set(
-                        bun_ast::ImportRecordFlags::HAS_DEFAULT_IN_DEFAULT,
-                        has_default,
-                    );
-                    if crate::unbundle::imports_itself(&self.graph, file) {
-                        self.graph.input_files.items_flags_mut()[file]
-                            .insert(crate::Graph::InputFileFlags::IMPORTS_ITSELF);
-                    }
-                }
-                crate::unbundle::remove_imported_types(&mut self.graph, &imported_types);
                 return Ok(());
             }
             Err(crate::Error::BuildFailed)
-        }
-
-        /// What `require.resolve()` names can be run, so `import.meta.main` isn't known in it.
-        fn parse_resolved_files_as_entry_points(&mut self) -> Result<(), Error> {
-            let mut parsed: Vec<u32> = self.graph.entry_points.iter().map(|it| it.get()).collect();
-            loop {
-                let known = parsed.len();
-                let records = self.graph.ast.items_import_records().iter();
-                for record in records.flat_map(|it| it.as_slice()) {
-                    let file = record.source_index;
-                    if record.kind == ImportKind::RequireResolve
-                        && file.is_valid()
-                        && self.graph.input_files.items_loader()[file.get() as usize]
-                            .is_javascript_like()
-                        && !parsed.contains(&file.get())
-                    {
-                        parsed.push(file.get());
-                    }
-                }
-                if parsed.len() == known {
-                    return Ok(());
-                }
-                let logged = self.transpiler.log().msgs.len();
-                for &file in &parsed[known..] {
-                    self.parse_again_as_entry_point(file as usize);
-                }
-                self.wait_for_parse();
-                if self.transpiler.log().has_errors() {
-                    return Err(crate::Error::BuildFailed);
-                }
-                let log = self.transpiler.log_mut();
-                for message in log.msgs.split_off(logged) {
-                    let place = |it: &bun_ast::Msg| {
-                        let location = it.data.location.as_ref();
-                        location.map(|it| (it.file.clone(), it.line, it.column))
-                    };
-                    let is_same = |it: &bun_ast::Msg| {
-                        it.data.text == message.data.text && place(it) == place(&message)
-                    };
-                    match log.msgs.iter().any(is_same) {
-                        true => log.warnings -= u32::from(message.kind == bun_ast::Kind::Warn),
-                        false => log.msgs.push(message),
-                    }
-                }
-            }
-        }
-
-        fn parse_again_as_entry_point(&mut self, file: usize) {
-            let source = &self.graph.input_files.items_source()[file];
-            let path = source.path;
-            // SAFETY: the row owns these bytes for the bundle pass. `on_parse_task_complete` leaves them in it.
-            let contents: &'a [u8] = unsafe { bun_ptr::detach_lifetime(source.contents()) };
-            let target = self.graph.ast.items_target()[file];
-            let resolver = &mut self.transpiler.resolver;
-            let kind = ImportKind::RequireResolve;
-            let Ok(resolved) = resolver.resolve(path.source_dir(), path.text, kind) else {
-                return;
-            };
-            barrel_imports::request_every_export(self, file as u32);
-            let index = bun_ast::Index(file as u32);
-            let mut task = Box::new(ParseTask::init(&resolved, path, index, self));
-            task.contents_or_fd = parse_task::ContentsOrFd::Contents(contents);
-            task.known_target = target;
-            task.jsx.development = self.transpiler.options.forced_jsx_development();
-            task.loader = Some(self.graph.input_files.items_loader()[file]);
-            task.is_entry_point = true;
-            self.increment_scan_counter();
-            self.graph.pool().schedule(task);
-        }
-
-        /// The file and the record of each import of the project whose `default` would be all of `module.exports` in
-        /// Node.js, and `CommonJsImport::is_in_es_module`. It isn't meant to be where only `require()` makes CommonJS
-        /// of a package.
-        fn find_commonjs_imports(&mut self) -> Vec<(usize, usize, bool)> {
-            let format = self.transpiler.options.output_format;
-            let mut found = Vec::new();
-            for file in 0..self.graph.ast.len() {
-                let is_es_module =
-                    self.graph.ast.items_module_type()[file] == options::ModuleType::Esm;
-                let is_never_compiled = self.graph.is_commonjs(file)
-                    && !self.graph.input_files.items_loader()[file].is_typescript();
-                for index in 0..self.graph.ast.items_import_records()[file].len() {
-                    let importer = &self.graph.input_files.items_source()[file];
-                    let record = &self.graph.ast.items_import_records()[file].as_slice()[index];
-                    if !crate::unbundle::can_read_default(record) {
-                        continue;
-                    }
-                    let (target, is_own) = (record.source_index, !is_installed(importer));
-                    let (directory, specifier) = (importer.path.source_dir(), record.path.text);
-                    let is_dynamic = record.kind == ImportKind::Dynamic;
-                    let mut is_for_target = true;
-                    let is_found = if target.is_valid() {
-                        is_es_module && self.graph.is_commonjs(target.get() as usize)
-                    } else if is_dynamic || format.keep_es6_import_export_syntax() {
-                        if !is_own || is_dynamic && is_never_compiled {
-                            continue;
-                        }
-                        is_for_target =
-                            self.loads_commonjs(directory, specifier, false) == Some(true);
-                        is_for_target
-                            || self.loads_commonjs(directory, specifier, true) == Some(true)
-                    } else if is_es_module {
-                        let loads_commonjs = self.loads_commonjs(directory, specifier, false);
-                        let records = &mut self.graph.ast.items_import_records_mut()[file];
-                        records.as_mut_slice()[index].flags.set(
-                            bun_ast::ImportRecordFlags::FOLLOWS_ES_MODULE_MARKER,
-                            loads_commonjs == Some(false),
-                        );
-                        loads_commonjs == Some(true)
-                    } else {
-                        false
-                    };
-                    let is_in_es_module = is_es_module && is_for_target;
-                    found.extend((is_found && is_own).then_some((file, index, is_in_es_module)));
-                }
-            }
-            found
-        }
-
-        /// Whether `import` does, for a package that is external. `None`: it's not installed.
-        fn loads_commonjs(
-            &mut self,
-            directory: &'a [u8],
-            specifier: &'a [u8],
-            in_node: bool,
-        ) -> Option<bool> {
-            let resolver = &mut self.transpiler.resolver;
-            let mut resolve = |kind: ImportKind| match in_node {
-                true => resolver.resolve_external_like_node(directory, specifier, kind),
-                false => resolver.resolve_external(directory, specifier, kind),
-            };
-            let (imported, required) = (resolve(ImportKind::Stmt)?, resolve(ImportKind::Require));
-            let path = imported
-                .path_const()
-                .filter(|_| !imported.flags.is_external())?;
-            let is_same_file = (required.as_ref().and_then(|it| it.path_const()))
-                .is_some_and(|it| it.text == path.text);
-            let module_type =
-                _resolver::module_type_from_ext(path.name().ext).unwrap_or(imported.module_type);
-            Some(is_same_file && module_type != options::ModuleType::Esm)
         }
 
         /// `BUN_THREADPOOL_STATS=1` instrumentation hook — dump aggregate worker
@@ -3442,7 +3210,7 @@ pub mod bv2_impl {
         /// Common prelude shared by all enqueue_entry_points_* variants: add the runtime task.
         fn enqueue_entry_points_common(&mut self) -> Result<(), Error> {
             // Add the runtime
-            let rt = ParseTask::get_runtime_source(&self.transpiler.options);
+            let rt = ParseTask::get_runtime_source(self.transpiler.options.target);
             self.graph.input_files.append(crate::Graph::InputFile {
                 source: rt.source,
                 loader: Loader::Js,
@@ -3975,15 +3743,7 @@ pub mod bv2_impl {
                 return Err(crate::Error::BuildFailed);
             }
             this.fail_if_no_entry_points()?;
-            if this.transpiler.options.writes_package {
-                this.parse_resolved_files_as_entry_points()?;
-                crate::unbundle::add_imported_modules_as_entry_points(&mut this);
-            }
             this.type_check()?;
-            if this.transpiler.options.writes_package {
-                crate::unbundle::add_modules_for_exported_defaults(&mut this)?;
-                crate::unbundle::import_chunks_of_entry_points(&mut this)?;
-            }
 
             this.scan_for_secondary_paths();
             this.disambiguate_pretty_paths();
@@ -4189,7 +3949,6 @@ pub mod bv2_impl {
                 let targets = self.graph.ast.items_target();
                 let mut has_unusable_output_path = false;
                 let is_executable = self.transpiler.options.compile_mode.is_executable();
-                let writes_package = self.transpiler.options.writes_package;
                 // Without an output directory the paths are only returned, so they can have any length.
                 let opens_output_paths =
                     !self.transpiler.resolver.opts.output_dir.is_empty() || is_executable;
@@ -4289,9 +4048,6 @@ pub mod bv2_impl {
                             template.print(&mut v, !is_executable).expect("oom");
                             // Like a chunk's `final_rel_path`: `/`-separated on every platform.
                             bun_paths::to_portable_in_place::<u8>(&mut v);
-                            if writes_package {
-                                options::make_output_path_portable(&mut v);
-                            }
                             v.into_boxed_slice()
                         };
                         let mut output_path = print(&template);
@@ -5629,7 +5385,7 @@ pub mod bv2_impl {
             }
         }
 
-        pub(crate) fn path_with_pretty_initialized(
+        fn path_with_pretty_initialized(
             &self,
             path: &Fs::Path<'_>,
             target: options::Target,
@@ -5712,9 +5468,9 @@ pub mod bv2_impl {
 
         /// Returns true when barrel optimization is enabled. Barrel optimization
         /// can apply to any package with sideEffects: false or listed in
-        /// optimize_imports, so it is enabled whenever modules are bundled.
+        /// optimize_imports, so it is always enabled during bundling.
         fn is_barrel_optimization_enabled(&self) -> bool {
-            !self.transpiler.options.transform_only
+            true
         }
 
         // TODO: remove ResolveQueue
@@ -5736,17 +5492,6 @@ pub mod bv2_impl {
             // parse_result.value (invalidating the `result` pointer).
             let source_index = result.source.index;
             let target = result.ast.target;
-            if this.transpiler.options.is_library {
-                let is_other = |it: &&bun_ast::NamedImport| {
-                    it.alias_is_star || it.alias.is_some_and(|it| it.slice() != b"default")
-                };
-                let imports = result.ast.named_imports.values().iter().filter(is_other);
-                let stars = result.ast.export_star_import_records.iter().copied();
-                for record in imports.map(|it| it.import_record_index).chain(stars) {
-                    result.ast.import_records.as_mut_slice()[record as usize].flags |=
-                        bun_ast::ImportRecordFlags::CONTAINS_OTHER_ALIAS;
-                }
-            }
             let last_error = this.resolve_import_records(
                 &mut ResolveImportRecordCtx {
                     import_records: &mut result.ast.import_records,
@@ -5863,273 +5608,7 @@ pub mod bv2_impl {
         only_records.is_none_or(|only| only.binary_search(&(record_index as u32)).is_ok())
     }
 
-    fn is_installed(source: &bun_ast::Source<'_>) -> bool {
-        options::path_in_node_modules(source.path.text).is_some()
-    }
-
     impl<'a> BundleV2<'a> {
-        /// What comes after the name, if `specifier` has the name of the package that `importer` is in.
-        fn subpath_in_own_package<'s>(
-            &mut self,
-            importer: &bun_ast::Source<'_>,
-            specifier: &'s [u8],
-        ) -> Option<(&'s [u8], &'static _resolver::PackageJSON)> {
-            let resolver = &mut self.transpiler.resolver;
-            let directory = resolver.read_dir_info_ignore_error(importer.path.source_dir())?;
-            let package = directory.enclosing_package_json?;
-            let subpath = specifier.strip_prefix(&*package.name)?;
-            let is_whole_name = !package.name.is_empty() && matches!(subpath, [] | [b'/', ..]);
-            (is_whole_name && !is_installed(importer)).then_some((subpath, package))
-        }
-
-        /// For an import of a package from itself, which the conditions of whoever installs it can lead elsewhere.
-        fn flag_for_own_package(
-            &mut self,
-            importer: &bun_ast::Source<'_>,
-            specifier: &[u8],
-            resolved: &_resolver::Result<'_>,
-        ) -> Option<bun_ast::ImportRecordFlags> {
-            let (subpath, package) = self.subpath_in_own_package(importer, specifier)?;
-            if self.is_in_outdir(resolved) {
-                return Some(bun_ast::ImportRecordFlags::IS_EXTERNAL);
-            }
-            (package.exports_subpath(subpath))
-                .then_some(bun_ast::ImportRecordFlags::NAMES_OWN_PACKAGE)
-        }
-
-        fn is_in_outdir(&self, resolved: &_resolver::Result<'_>) -> bool {
-            let cwd = Fs::FileSystem::get().top_level_dir();
-            let outdir = bun_paths::Path::resolve(&[cwd, &self.transpiler.options.output_dir]);
-            (resolved.path_const())
-                .is_some_and(|it| bun_paths::strip_prefix(it.text, &outdir).is_some())
-        }
-
-        /// The real path of the folder that `package` is installed in for the project, and its `package.json`.
-        fn find_dependency(
-            &mut self,
-            package: &[u8],
-        ) -> Option<(&'static [u8], &'static _resolver::PackageJSON)> {
-            let cwd = Fs::FileSystem::get().top_level_dir();
-            bun_paths::ancestors::<u8>(cwd).find_map(|it| {
-                let directory = bun_paths::Path::from_parts(&[it, b"node_modules", package]);
-                let directory =
-                    (self.transpiler.resolver).read_dir_info_ignore_error(&directory)?;
-                let real_path = match directory.abs_real_path {
-                    b"" => directory.abs_path,
-                    real_path => real_path,
-                };
-                Some((real_path, directory.package_json?))
-            })
-        }
-
-        /// `lodash/fp.js` for `lodash/fp`: without `exports`, `import` in Node.js needs the whole name of the file.
-        /// True with it if bundlers load another file.
-        fn file_in_dependency(
-            &mut self,
-            package: &[u8],
-            record: &ImportRecord<'a>,
-        ) -> Option<(Vec<u8>, bool)> {
-            let subpath = (record.path.text.strip_prefix(package)?).strip_prefix(b"/")?;
-            let (directory, installed) = self.find_dependency(package)?;
-            if installed.exports_subpath(b"") {
-                return None;
-            }
-            let path = bun_paths::Path::resolve(&[directory, subpath]);
-            let path: &[u8] = self.arena().alloc_slice_copy(&path);
-            let stays_import = self.stays_import(record);
-            let resolver = &mut self.transpiler.resolver;
-            let found =
-                resolver.resolve_external_like_node(directory, path, ImportKind::Require)?;
-            let found = found.path_const()?.text;
-            let file = bun_paths::to_portable(bun_paths::strip_prefix(found, directory)?);
-            let extension = bun_paths::extension(&file);
-            let manifest = (resolver.read_dir_info_ignore_error(path))
-                .and_then(|it| it.package_json)
-                .filter(|_| file.strip_prefix(subpath) != Some(extension));
-            let needs_name = match extension {
-                b".js" | b".json" => stays_import,
-                b".mjs" | b".cjs" => stays_import || manifest.is_none(),
-                _ => false,
-            };
-            let is_only_for_node = manifest.is_some_and(|it| it.has_several_main_files());
-            (needs_name && *file != *subpath)
-                .then(|| ([package, b"/", &file].concat(), is_only_for_node))
-        }
-
-        fn stays_import(&self, record: &ImportRecord<'a>) -> bool {
-            match record.kind {
-                ImportKind::Stmt => self.transpiler.options.output_format == options::Format::Esm,
-                kind => kind == ImportKind::Dynamic,
-            }
-        }
-
-        fn name_file_in_dependency(
-            &mut self,
-            importer: &bun_ast::Source<'_>,
-            record: &mut ImportRecord<'a>,
-            package: &[u8],
-        ) {
-            if !self.transpiler.options.writes_package || record.kind.is_from_css() {
-                return;
-            }
-            let peers = &self.transpiler.options.own_package.flexible_peers;
-            let is_flexible = peers.iter().any(|it| **it == *package);
-            let Some((file, is_only_for_node)) = self.file_in_dependency(package, record) else {
-                return;
-            };
-            if !is_flexible && !is_only_for_node {
-                record.path = Fs::Path::init(self.arena().alloc_slice_copy(&file));
-                return;
-            }
-            self.transpiler.log_mut().add_range_warning_fmt(
-                Some(importer),
-                record.range,
-                format_args!(
-                    "Node.js only finds this in the installed version of \"{}\" as \"{}\"",
-                    bstr::BStr::new(package),
-                    bstr::BStr::new(&file),
-                ),
-            );
-        }
-
-        /// The name of a file of a dependency that `imports`, `paths` or a path leads to. A copy in the bundle would be
-        /// another module than the one that is installed with the package.
-        fn name_of_dependency(
-            &mut self,
-            importer: &bun_ast::Source<'_>,
-            record: &ImportRecord<'a>,
-            resolved: &_resolver::CrateResult<_resolver::Result<'a>>,
-        ) -> Option<&'a [u8]> {
-            let (specifier, kind) = (record.path.text, record.kind);
-            let own = &self.transpiler.options.own_package;
-            if own.dependencies.is_empty() || kind.is_from_css() || kind.is_entry_point() {
-                return None;
-            }
-            if specifier.starts_with(b"#") {
-                let resolver = &mut self.transpiler.resolver;
-                let name =
-                    resolver.package_imported_as(importer.path.source_dir(), specifier, kind);
-                let own = &self.transpiler.options.own_package;
-                if let Some(name) = name.filter(|it| own.dependency_named_by(it).is_some()) {
-                    return Some(self.arena().alloc_slice_copy(&name));
-                }
-            }
-            let resolved = resolved
-                .as_ref()
-                .ok()
-                .filter(|it| !it.flags.is_external())?;
-            let path = resolved
-                .path_const()
-                .filter(|_| !is_installed(importer))?
-                .text;
-            let installed_at = bun_paths::to_portable(options::path_in_node_modules(path)?);
-            let own = &self.transpiler.options.own_package;
-            let package = own.dependency_named_by(&installed_at)?.to_vec();
-            let (directory, installed) = self.find_dependency(&package)?;
-            let file = bun_paths::to_portable(bun_paths::strip_prefix(path, directory)?);
-            let subpaths = installed.possible_subpaths(&[b"/", &file[..]].concat());
-            let cwd = Fs::FileSystem::get().top_level_dir();
-            subpaths.into_iter().find_map(|subpath| {
-                let name = self
-                    .arena()
-                    .alloc_slice_copy(&[&package[..], &subpath].concat());
-                let found = self.transpiler.resolver.resolve_external(cwd, name, kind)?;
-                (found.path_const()?.text == path).then_some(&*name)
-            })
-        }
-
-        /// `import` in Node.js needs `with { type: "json" }`, and only gets `default`. `Some` if that's not enough.
-        fn resolve_json_of_dependency(
-            &mut self,
-            importer: &bun_ast::Source<'_>,
-            record: &mut ImportRecord<'a>,
-            resolved: &_resolver::CrateResult<_resolver::Result<'a>>,
-        ) -> Option<_resolver::Result<'a>> {
-            if !self.transpiler.options.is_library
-                || !self.stays_import(record)
-                || record.loader.is_some_and(|it| it != Loader::Json)
-                || !resolved.as_ref().is_ok_and(|it| it.flags.is_external())
-            {
-                return None;
-            }
-            let (directory, specifier) = (importer.path.source_dir(), record.path.text);
-            let resolver = &mut self.transpiler.resolver;
-            let found = resolver.resolve_external_like_node(directory, specifier, record.kind)?;
-            if found.path_const()?.name().ext != b".json" {
-                return None;
-            }
-            let wants_more = match record.kind {
-                ImportKind::Dynamic => record.loader.is_none(),
-                _ => (record.flags).contains(bun_ast::ImportRecordFlags::CONTAINS_OTHER_ALIAS),
-            };
-            let own = &self.transpiler.options.own_package;
-            if wants_more && own.dependency_named_by(specifier).is_none() {
-                return None;
-            }
-            record.loader = Some(Loader::Json);
-            wants_more.then_some(found)
-        }
-
-        /// Node.js can't load it, so it goes where the style sheets of the project go.
-        fn resolve_style_sheet_of_dependency(
-            &mut self,
-            importer: &bun_ast::Source<'_>,
-            record: &ImportRecord<'a>,
-            resolved: &_resolver::CrateResult<_resolver::Result<'a>>,
-        ) -> Option<_resolver::Result<'a>> {
-            let (options, specifier) = (&self.transpiler.options, record.path.text);
-            if options.target != Target::Node
-                || !matches!(
-                    record.kind,
-                    ImportKind::Stmt | ImportKind::Require | ImportKind::Dynamic
-                )
-                || options.own_package.dependency_named_by(specifier).is_none()
-                || !resolved.as_ref().is_ok_and(|it| it.flags.is_external())
-            {
-                return None;
-            }
-            let (resolver, directory) = (&mut self.transpiler.resolver, importer.path.source_dir());
-            let found = resolver.resolve_external(directory, specifier, record.kind)?;
-            (found.path_const()?.name().ext == b".css").then_some(found)
-        }
-
-        /// For an import of a package from itself that leads nowhere yet, or to what an earlier build wrote.
-        fn resolve_in_own_package(
-            &mut self,
-            importer: &bun_ast::Source<'_>,
-            record: &mut ImportRecord<'a>,
-            resolved: &_resolver::CrateResult<_resolver::Result<'a>>,
-        ) -> Option<_resolver::Result<'a>> {
-            let (path, flags) = (self.transpiler.options.own_package).find(record.path.text)?;
-            let needs_build = match resolved {
-                Ok(it) => self.is_in_outdir(it),
-                Err(error) => *error == _resolver::Error::ModuleNotFound,
-            };
-            if !needs_build || is_installed(importer) {
-                return None;
-            }
-            let path: &'a [u8] = self.arena().alloc_slice_copy(&path);
-            let resolver = &mut self.transpiler.resolver;
-            let found = resolver.resolve(importer.path.source_dir(), path, record.kind);
-            let found = found.ok().filter(|it| !self.is_in_outdir(it))?;
-            record.flags.insert(flags);
-            Some(found)
-        }
-
-        /// A package in the bundle would get the version of a dependency that is installed with the library.
-        fn resolve_other_version(
-            &mut self,
-            importer: &bun_ast::Source<'_>,
-            record: &ImportRecord<'a>,
-        ) -> Option<_resolver::Result<'a>> {
-            let own = &self.transpiler.options.own_package;
-            if !own.finds_other_version(importer.path.text, record.path.text) {
-                return None;
-            }
-            let directory = importer.path.source_dir();
-            (self.transpiler.resolver).resolve_external(directory, record.path.text, record.kind)
-        }
-
         /// Resolve all unresolved import records for a module, or only `ctx.only_records`.
         /// Skips records that are already resolved (valid source_index), unused, or internal.
         /// Adds the new modules to `resolve_queue`, returns any fatal error. Also used by `resolve_records_of_parsed_file`.
@@ -6469,40 +5948,8 @@ pub mod bv2_impl {
                                 import_record.kind,
                             ),
                     };
-                    if let Some(name) = self.name_of_dependency(source, import_record, &resolved)
-                        && name != import_record.path.text
-                    {
-                        import_record.path = Fs::Path::init(name);
-                        continue 'inner;
-                    }
-                    if let Some(found) =
-                        (self.resolve_in_own_package(source, import_record, &resolved))
-                            .or_else(|| self.resolve_other_version(source, import_record))
-                            .or_else(|| {
-                                self.resolve_json_of_dependency(source, import_record, &resolved)
-                            })
-                            .or_else(|| {
-                                self.resolve_style_sheet_of_dependency(
-                                    source,
-                                    import_record,
-                                    &resolved,
-                                )
-                            })
-                    {
-                        break found;
-                    }
                     match resolved {
                         Ok(r) => break r,
-                        // `exports` names what this build writes.
-                        Err(_resolver::Error::ModuleNotFound)
-                            if self.transpiler.options.transform_only
-                                && (self
-                                    .subpath_in_own_package(source, import_record.path.text))
-                                .is_some() =>
-                        {
-                            (import_record.flags).insert(bun_ast::ImportRecordFlags::IS_EXTERNAL);
-                            continue 'outer;
-                        }
                         Err(err) => {
                             // borrowck — `log_for_resolution_failures` returns
                             // `&mut Log` tied to `&mut self`, but it's always a raw-ptr
@@ -6683,24 +6130,6 @@ pub mod bv2_impl {
                     continue;
                 }
 
-                if import_record.kind == ImportKind::RequireResolve
-                    && (import_record.flags).contains(bun_ast::ImportRecordFlags::NAMES_ENTRY_POINT)
-                {
-                    (import_record.flags).insert(bun_ast::ImportRecordFlags::IS_EXTERNAL);
-                    continue;
-                }
-
-                if self.transpiler.options.transform_only
-                    && !resolve_result.flags.is_external()
-                    && let Some(flag) =
-                        self.flag_for_own_package(source, import_record.path.text, &resolve_result)
-                {
-                    import_record.flags.insert(flag);
-                    if flag == bun_ast::ImportRecordFlags::IS_EXTERNAL {
-                        continue;
-                    }
-                }
-
                 let Some(path) = resolve_result.path_const() else {
                     import_record.path.is_disabled = true;
                     import_record.source_index = Index::INVALID;
@@ -6717,7 +6146,6 @@ pub mod bv2_impl {
                     {
                         import_record.path = resolve_result.path_pair.primary;
                     }
-                    self.name_file_in_dependency(source, import_record, path.text);
                     import_record.flags.set(
                         bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
                         resolve_result.primary_side_effects_data
@@ -6822,15 +6250,6 @@ pub mod bv2_impl {
                     .unwrap_or(Loader::File);
                 let import_record_loader = 'brk: {
                     let resolved_loader = import_record.loader.unwrap_or(path_loader);
-                    // What gets the path reads the file.
-                    if import_record.kind == ImportKind::RequireResolve
-                        && self.transpiler.options.writes_package
-                        && target != Target::Browser
-                        && !resolved_loader.should_copy_for_bundling()
-                        && !resolved_loader.is_javascript_like()
-                    {
-                        break 'brk Loader::File;
-                    }
                     // When an HTML file references a URL asset (e.g. <link rel="manifest" href="./manifest.json" />),
                     // the file must be copied to the output directory as-is. If the resolved loader would
                     // parse/transform the file (e.g. .json, .toml) rather than copy it, force the .file loader

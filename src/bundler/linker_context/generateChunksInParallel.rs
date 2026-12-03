@@ -25,6 +25,7 @@ use crate::linker_context::generate_compile_result_for_css_chunk::{
 use crate::linker_context::generate_compile_result_for_html_chunk::generate_compile_result_for_html_chunk;
 use crate::linker_context::generate_compile_result_for_js_chunk::generate_compile_result_for_js_chunk;
 use crate::linker_context::output_file_list_builder::OutputFileList as OutputFileListBuilder;
+use crate::linker_context::post_process_js_chunk::exports_of_bundle;
 use crate::linker_context::static_route_visitor::StaticRouteVisitor;
 use crate::linker_context::write_output_files_to_disk::write_output_files_to_disk;
 use crate::linker_context_mod::GenerateChunkCtx;
@@ -274,11 +275,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         // Compute the final hashes of each chunk, then use those to create the final
         // paths of each chunk.
         let hashes = c.final_chunk_hashes(chunks)?;
-        // Nobody asked for the path of what is only imported, so it takes one that is left.
-        let (imported, named): (Vec<usize>, Vec<usize>) =
-            (0..chunks.len()).partition(|&it| c.is_only_imported(&chunks[it]));
-        let first_imported = named.len();
-        for (turn, index) in named.into_iter().chain(imported).enumerate() {
+        for index in 0..chunks.len() {
             let chunk = &mut chunks[index];
             chunk.template.placeholder.hash = Some(hashes[index]);
 
@@ -299,29 +296,6 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             // which importers of the chunk would copy verbatim.
             while let Some(i) = strings::index_of(&rel_path, b"/./") {
                 rel_path.drain(i..i + 2);
-            }
-
-            if c.options.writes_package {
-                options::make_output_path_portable(&mut rel_path);
-                let extension = path::extension(&rel_path);
-                if !chunk.content.is_javascript() && matches!(extension, b".js" | b".mjs" | b".cjs")
-                {
-                    rel_path.truncate(rel_path.len() - extension.len() + 1);
-                    rel_path.extend_from_slice(chunk.content.ext());
-                }
-            }
-            if c.options.imports_css {
-                options::rename_css_module(&mut rel_path);
-            }
-            if turn >= first_imported {
-                let wanted = rel_path.clone();
-                let (stem, extension) =
-                    wanted.split_at(wanted.len() - path::extension(&wanted).len());
-                let mut count = 1;
-                while path_names_map.contains_key(&rel_path[..]) {
-                    count += 1;
-                    rel_path = [stem, format!("-{count}").as_bytes(), extension].concat();
-                }
             }
 
             let input: &[u8] = c.parse_graph().input_files.items_source()
@@ -1239,6 +1213,15 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
 
         if !is_standalone {
             output_files.insert_additional_output_files(&mut c.graph.additional_output_files);
+        }
+    }
+
+    if c.options.is_library {
+        let files = chunks.iter().zip(&mut output_files.output_files);
+        for (chunk, file) in
+            files.filter(|it| it.0.is_entry_point() && it.0.content.is_javascript())
+        {
+            file.exports = exports_of_bundle(c, chunk.entry_point.source_index());
         }
     }
 

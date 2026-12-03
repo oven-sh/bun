@@ -1491,10 +1491,6 @@ impl<'p, 's> Checker<'p, 's> {
         usage: impl crate::program::Usage,
         module: Sym,
     ) -> bool {
-        let importer = usage.importer();
-        if importer.is_some_and(|it| self.files().is_imported_as_in_node(it, module.file)) {
-            return true;
-        }
         if let Some(&known) = self.synthetic_default_import_types.get(&ty) {
             return known;
         }

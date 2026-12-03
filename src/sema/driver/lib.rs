@@ -3018,7 +3018,6 @@ fn check_project_of(
     if request.are_entry_points && named.is_some_and(names_javascript) {
         project.options.allow_js = true;
     }
-    add_described_javascript(disk, &mut project);
     if request.build || !project.references.is_empty() {
         check_with_references(
             disk,
@@ -3052,21 +3051,6 @@ fn check_project_of(
             target.run,
             target.room_slot,
         )
-    }
-}
-
-/// What a hand-written declaration file is published as depends on it, also for another project that imports the file.
-fn add_described_javascript(disk: &host::Disk, project: &mut config::Project) {
-    let described = disk.build_files.hand_written_types.iter().map(|it| &it.1);
-    for file in described.filter(|it| is_javascript_file(disk, it)) {
-        project.options.allow_js = true;
-        if !project.files.contains(file)
-            && !may_declare_a_global(disk, file, project.options.for_parsing(), &|_| {})
-        {
-            project.options.own_roots.get_or_insert(project.files.len());
-            project.files.push(file.clone());
-            project.options.files.clone_from(&project.files);
-        }
     }
 }
 
@@ -4799,11 +4783,9 @@ fn check_named_files(
     {
         let options = project.options.for_parsing();
         let is_case_sensitive = host.is_case_sensitive();
-        let described = &project.options.build_files.hand_written_types;
         project.options.roots_read_when_named =
             find_files_others_cannot_see(host, &project.files, options, &|file| {
                 is_among(named, &to_path(file, is_case_sensitive))
-                    || described.iter().any(|it| it.1 == file)
             });
     }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);

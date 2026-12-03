@@ -444,9 +444,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
 
                     if p.should_unwrap_common_js_to_esm() {
-                        if !p.is_control_flow_dead
-                            && (id.ref_.eql(p.exports_ref) || id.ref_.eql(p.exports_variable_ref))
-                        {
+                        if !p.is_control_flow_dead && id.ref_.eql(p.exports_ref) {
                             if !p.commonjs_named_exports_deoptimized {
                                 if used_as == UsedAs::DeleteTarget {
                                     p.deoptimize_common_js_named_exports();
@@ -566,8 +564,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {
-                    p.ignore_usage_of_import_meta();
-
                     if name == b"main" {
                         return Some(p.value_for_import_meta_main(false, target.loc));
                     }
@@ -588,8 +584,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     // Inline import.meta properties for Bake
                     if p.options.framework.is_some()
                         || (p.options.bundle
-                            && p.options.output_format == js_parser::options::Format::Cjs
-                            && !p.options.features.output_has_filename)
+                            && p.options.output_format == js_parser::options::Format::Cjs)
                     {
                         if name == b"dir" || name == b"dirname" {
                             // Inline import.meta.dir
@@ -614,7 +609,21 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         }
                     }
 
-                    p.record_usage_of_import_meta();
+                    if p.options.features.is_library
+                        && p.options.bundle
+                        && p.options.output_format == js_parser::options::Format::Cjs
+                        && !p.is_control_flow_dead
+                        && !p.is_source_runtime()
+                    {
+                        p.log().add_warning_fmt(
+                            Some(p.source),
+                            target.loc,
+                            format_args!(
+                                "\"import.meta.{}\" is undefined in CommonJS",
+                                bstr::BStr::new(name)
+                            ),
+                        );
+                    }
 
                     // Make all property accesses on `import.meta.url` side effect free.
                     return Some(p.new_expr(

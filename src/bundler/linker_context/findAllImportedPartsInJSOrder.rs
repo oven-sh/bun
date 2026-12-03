@@ -140,16 +140,11 @@ pub(crate) fn find_imported_parts_in_js_order(
     // The runtime goes first: every helper a file calls is declared above it.
     let runtime = Index::RUNTIME.value();
     if chunk.files_with_parts_in_chunk.contains(&runtime) {
-        let skipped = library_helper_for_other_chunks(this, chunk);
-        let before = skipped.map(|part_index| (0, part_index));
-        let rest = (skipped.map_or(0, |part_index| part_index + 1), u32::MAX);
-        for (begin, end) in before.into_iter().chain([rest]) {
-            layout.place(PartRun {
-                source_index: runtime,
-                begin,
-                end,
-            });
-        }
+        layout.place(PartRun {
+            source_index: runtime,
+            begin: 0,
+            end: u32::MAX,
+        });
     }
     for &run in runs {
         if run.source_index != runtime {
@@ -195,27 +190,6 @@ pub(crate) fn find_imported_parts_in_js_order(
         _ => unreachable!("findImportedPartsInJSOrder called on non-JS chunk"),
     }
     Ok(())
-}
-
-/// It needs `require("url")`, which an entry point for browsers has to do without. A format has one of the two.
-fn library_helper_for_other_chunks(c: &LinkerContext, chunk: &Chunk) -> Option<u32> {
-    let &declaring = [c.import_meta_runtime_ref, c.is_main_runtime_ref]
-        .into_iter()
-        .filter(|_| !c.graph.code_splitting)
-        .find_map(|it| c.top_level_symbols_to_parts_for_runtime(it).first())?;
-    let is_used_by = |&file: &IndexInt| {
-        if c.is_main_runtime_ref.is_valid() && !chunk.is_entry_point_file(file) {
-            return false;
-        }
-        let parts = c.graph.ast.items_parts()[file as usize].as_slice();
-        parts.iter().enumerate().any(|(part_index, part)| {
-            c.graph.parts_live[file as usize].is_set(part_index)
-                && (part.dependencies.iter())
-                    .any(|it| it.source_index.is_runtime() && it.part_index == declaring)
-        })
-    };
-    let mut files = chunk.files_with_parts_in_chunk.keys().iter();
-    (!files.any(is_used_by)).then_some(declaring)
 }
 
 /// Parts `begin..end` of a file. They print together, ahead of the files that part `end` imports.

@@ -405,16 +405,6 @@ impl Options {
             || (!self.no_emit && !(self.out_dir.is_empty() && self.declaration_dir.is_empty()))
     }
 
-    /// The project can be in `node_modules` itself.
-    pub(crate) fn is_in_node_modules(&self, path: &[u8], is_case_sensitive: bool) -> bool {
-        let cwd = &self.current_directory;
-        let below_cwd = match contains_path(cwd, path, is_case_sensitive) {
-            true => path.get(cwd.len()..).unwrap_or(path),
-            false => path,
-        };
-        strings::contains(below_cwd, b"/node_modules/")
-    }
-
     /// `getParseFileRedirect`: if the file at `path` is a source of a referenced project, returns
     /// the `OutputDts` that's read instead.
     pub fn parse_file_redirect(&self, path: &[u8]) -> Option<&[u8]> {
@@ -2014,8 +2004,6 @@ struct Look<'a> {
     as_require: bool,
     /// [`AsRequire::as_import`]
     as_import: bool,
-    /// `BuildFiles::matched_conditions` match.
-    as_bundler: bool,
 }
 
 impl Look<'_> {
@@ -2510,7 +2498,7 @@ pub(crate) fn known_extension(path: &[u8]) -> &'static [u8] {
 }
 
 /// `RemoveFileExtension`
-pub(crate) fn remove_file_extension(path: &[u8]) -> &[u8] {
+pub fn remove_file_extension(path: &[u8]) -> &[u8] {
     &path[..path.len() - known_extension(path).len()]
 }
 
@@ -3067,8 +3055,7 @@ impl<'h> Resolver<'h> {
             let conditions = quoted.join(&b", "[..]);
             look.trace(6402, &[Arg::Bytes(mode), Arg::Bytes(&conditions)]);
         }
-        let path = (self.resolve_with(spec, from, look))
-            .or_else(|| self.in_own_package(spec, from, look))?;
+        let path = self.resolve_with(spec, from, look)?;
         // Check whether types would be found if the package's `exports` were ignored. The answer is only used for
         // JavaScript. For other files without types the search only matters for the trace.
         let is_untyped = || match look.tracer {
@@ -3132,7 +3119,6 @@ impl<'h> Resolver<'h> {
             resolve_package_directory_only: false,
             as_require: false,
             as_import: false,
-            as_bundler: false,
         }
     }
 
@@ -3318,26 +3304,6 @@ impl<'h> Resolver<'h> {
         in_types.or_else(|| self.in_type_roots(roots?, true, spec, look))
     }
 
-    fn is_installed(&self, path: &[u8]) -> bool {
-        (self.options).is_in_node_modules(path, self.host.is_case_sensitive())
-    }
-
-    /// For a name that only leads somewhere once the build has written the package.
-    fn in_own_package(&self, spec: &[u8], from: &[u8], look: Look) -> Option<Vec<u8>> {
-        let own = &self.options.build_files.own_package;
-        let (name, subpath) = split_package_name(spec);
-        if name != own.name || !look.typescript || self.is_installed(from) {
-            return None;
-        }
-        match own.export(spec) {
-            Some(export) => Some(export.types.clone()),
-            None => {
-                let look = Look { esm: false, ..look };
-                self.file_or_directory(&join(own.directory.as_ref()?, subpath), look)
-            }
-        }
-    }
-
     /// `loadModuleFromSelfNameReference`: a package can import what it exports, by its own name.
     fn self_name(&self, spec: &[u8], from_dir: &[u8], look: Look) -> Found {
         let Some((dir, package)) = self.get_package_scope_for_path(from_dir, look) else {
@@ -3354,12 +3320,6 @@ impl<'h> Resolver<'h> {
         let Some(trailing_parts) = parts.strip_prefix(&name_parts[..]) else {
             return Found::No;
         };
-        let own = self.options.build_files.own_package.export(&spec);
-        if let Some(own) = own.filter(|it| !it.has_conditions)
-            && !self.is_installed(from_dir)
-        {
-            return Found::of(Some(own.types.clone()));
-        }
         // `CombinePaths(".", trailingParts...)`
         let key = (trailing_parts.iter())
             .fold(b".".to_vec(), |subpath, part| combine_paths(&subpath, part));
@@ -4463,7 +4423,7 @@ impl<'h> Resolver<'h> {
         is_imports: IsImports,
         look: Look,
     ) -> Found {
-        let walk_as = |aot_targets: AotTargets, as_bundler: bool| {
+        let walk = |aot_targets: AotTargets| {
             self.walk_export_target(
                 package_dir,
                 module_name,
@@ -4472,25 +4432,9 @@ impl<'h> Resolver<'h> {
                 is_pattern,
                 key,
                 is_imports,
-                Look { as_bundler, ..look },
+                look,
                 aot_targets,
             )
-        };
-        let build = &self.options.build_files;
-        let walk = |aot_targets: AotTargets| {
-            if build.matched_conditions.is_empty() {
-                return walk_as(aot_targets, false);
-            }
-            if !self.is_installed(package_dir) {
-                return walk_as(aot_targets, true);
-            }
-            // A package can have its types under another condition than its code.
-            let installed_as = strings::rsplit_once(package_dir, b"/node_modules/");
-            let is_bundled = installed_as.is_some_and(|it| build.bundled_packages.contains(it.1));
-            match is_bundled.then(|| walk_as(aot_targets, true)) {
-                Some(Found::File(path)) => Found::File(path),
-                _ => walk_as(aot_targets, false),
-            }
         };
         let custom_conditions = &self.options.custom_conditions;
         let has_aot_target = custom_conditions.iter().any(|it| it == AOT_CONDITION)
@@ -4531,12 +4475,6 @@ impl<'h> Resolver<'h> {
             Targets(std::slice::Iter<'a, Json>),
         }
         let field = is_imports.field();
-        let matched = &self.options.build_files.matched_conditions;
-        let matches = |condition: &[u8]| match look.as_bundler {
-            true if matched.iter().any(|it| it == condition) => true,
-            true if condition == b"node" => false,
-            _ => self.condition_matches(condition, look),
-        };
         let next_target = |entered: &mut Entered<'j>| -> Option<&'j Json> {
             match entered {
                 Entered::Conditions(condition, rest) => {
@@ -4546,7 +4484,7 @@ impl<'h> Resolver<'h> {
                             AotTargets::Only => next == b"types" || next.starts_with(b"types@"),
                             AotTargets::Skipped => next == AOT_CONDITION,
                         };
-                        if !is_skipped && matches(next) {
+                        if !is_skipped && self.condition_matches(next, look) {
                             look.trace(6403, &[Arg::Bytes(field), Arg::Bytes(next)]);
                             *condition = next.as_slice();
                             return Some(target);
@@ -5238,7 +5176,7 @@ fn parse_node_module_from_path(path: &[u8]) -> Option<&[u8]> {
 }
 
 /// `@scope/name/sub/path` is (`@scope/name`, `sub/path`).
-pub fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
     let mut slash = strings::index_of_char_usize(spec, b'/');
     if spec.starts_with(b"@")
         && let Some(first) = slash

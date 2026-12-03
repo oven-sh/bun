@@ -204,12 +204,6 @@ pub mod Runtime {
         pub minify_syntax: bool,
         /// `--library` and `--dts`: the output has to type check once the types of its sources are put back.
         pub is_library: bool,
-        /// `__filename` and `__dirname` are those of the output, wherever the library is installed.
-        pub output_has_filename: bool,
-        /// The linker has `import.meta` printed as `__importMeta`.
-        pub lower_import_meta: bool,
-        /// The linker has `import.meta.main` printed with a call of `__isMain`.
-        pub lower_import_meta_main: bool,
         pub minify_identifiers: bool,
         /// Preserve function/class names during minification (CLI: --keep-names)
         pub minify_keep_names: bool,
@@ -308,9 +302,6 @@ pub mod Runtime {
                 commonjs_named_exports: true,
                 minify_syntax: false,
                 is_library: false,
-                output_has_filename: false,
-                lower_import_meta: false,
-                lower_import_meta_main: false,
                 minify_identifiers: false,
                 minify_keep_names: false,
                 minify_whitespace: false,

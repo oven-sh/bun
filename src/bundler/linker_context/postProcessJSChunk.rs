@@ -1,20 +1,18 @@
-use crate::Graph::InputFileFlags;
 use crate::LinkerContext;
 use crate::analyze_transpiled_module::ModuleInfo;
 use crate::bundle_v2::bake_types::{HmrRuntimeSide, get_hmr_runtime};
 use crate::bundled_ast::Flags as AstFlags;
 use crate::linker_context_mod::{GenerateChunkCtx, LinkerOptionsMode};
 use crate::mal_prelude::*;
-use crate::options::{self, DeclaredBy, DeclaredDefault, Loader};
+use crate::options;
 use crate::options_impl::TargetExt as _;
 use crate::{
     Chunk, CompileResult, CompileResultForSourceMap, Index, RefImportData, ResolvedExports,
     ThreadPool,
 };
 use bun_alloc::Arena;
-use bun_ast::import_record::{MODULE_EXPORTS_ALIAS, namespace_alias};
 use bun_ast::{self as js_ast, B, Binding, E, Expr, G, Part, Ref, S, Scope, Stmt, StmtOrExpr};
-use bun_ast::{ExprData, ImportRecord, ImportRecordFlags, ImportRecordTag};
+use bun_ast::{ImportRecord, ImportRecordFlags, ImportRecordTag};
 use bun_collections::MultiArrayList;
 use bun_collections::VecExt;
 use bun_core::perf;
@@ -101,274 +99,34 @@ fn module_preload_registration(
     Ok(code)
 }
 
-/// Only Bun can load a chunk that has the `@bun-cjs` wrapper, and type checkers and bundlers read a package too.
+/// Only Bun can load a chunk that has the `@bun-cjs` wrapper.
 fn has_bun_pragma(c: &LinkerContext, entry_point: IndexInt) -> bool {
     c.graph.ast.items_target()[entry_point as usize].is_bun()
         && (c.options.output_format != options::OutputFormat::Cjs
             || c.options.generate_bytecode_cache
-            || !c.options.writes_package)
+            || !c.options.is_library)
 }
 
-/// A statement that never runs, which Node scans for the names that `import` gets from a CommonJS file
-/// (https://github.com/nodejs/cjs-module-lexer): `0 && (module.exports = { a: null, ...require("ext") });`
-fn cjs_export_names_annotation(
+pub(crate) fn exports_of_bundle(
     c: &LinkerContext,
-    source_index: IndexInt,
-    ast: &crate::BundledAst,
-) -> Vec<u8> {
-    let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[source_index as usize];
-    let mut names: Vec<&[u8]> = aliases.iter().map(|alias| &**alias).collect();
-    let declared = c.parse_graph().declared_exports_of(source_index as usize);
-    let is_dynamic = ast.exports_kind.is_dynamic()
-        || (c.parse_graph()).can_assign_module_exports(source_index as usize);
-    names.extend(
-        (declared.iter().flat_map(|it| &it.names))
-            .filter(|it| is_dynamic || it.1 == DeclaredBy::TypesOnly)
-            .map(|it| &*it.0),
-    );
-    names.extend(members_assigned_by_es_module(ast));
-    // Node adds these two itself. A scanned `module.exports` aborts Node 23.0 to 23.9.
-    names.retain(|name| *name != b"default" && *name != b"module.exports");
+    entry_point: IndexInt,
+) -> options::BundleExports {
+    let index = entry_point as usize;
+    let (flags, ast) = (c.graph.meta.items_flags()[index], c.graph.ast.get(index));
+    let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[index];
+    let mut names: Vec<Box<[u8]>> = aliases.iter().map(|it| it[..].into()).collect();
     let is_commonjs = ast.exports_kind == js_ast::ExportsKind::Cjs;
-    let default_is_a_type =
-        declared.is_some_and(|it| it.types.iter().any(|it| **it == *b"default"));
-    let default_is_member = declared.is_some_and(|it| it.default.can_be_member());
-    if is_commonjs && (default_is_a_type || default_is_member) {
-        names.push(b"default");
+    if is_commonjs || flags.needs_synthetic_default_export {
+        names.push(b"default"[..].into());
     }
-    names.sort_unstable();
-    names.dedup();
-
-    let pick = |minified: &'static [u8], spaced: &'static [u8]| match c.options.minify_whitespace {
-        true => minified,
-        false => spaced,
-    };
-    let quote = |text: &[u8]| {
-        let mut quoted = MutableString::default();
-        bun_core::handle_oom(js_printer::quote_for_json(text, &mut quoted, false));
-        quoted.list
-    };
-    // cjs-module-lexer stops at an identifier that is newer than its Unicode tables.
-    let is_bare =
-        |name: &[u8]| strings::is_all_ascii(name) && js_ast::lexer_tables::is_identifier(name);
-
-    let (open, members, close): (_, Vec<Vec<u8>>, _) =
-        if ast.exports_kind == js_ast::ExportsKind::Cjs {
-            // At `module.exports =`, Node forgets the `require()` calls that it has found to follow.
-            let value = pick(b"=null", b" = null");
-            let assignments = names.iter().map(|&name| match is_bare(name) {
-                true => [b"exports.", name, value].concat(),
-                false => [b"exports[", &quote(name)[..], b"]", value].concat(),
-            });
-            (pick(b"0&&(", b"0 && ("), assignments.collect(), &b")"[..])
-        } else {
-            // Not esbuild's shorthand: Node 24.14 stops at `get`, and Bun rejects `await`.
-            let value = pick(b":null", b": null");
-            let properties = names.iter().map(|&name| match is_bare(name) {
-                true => [name, value].concat(),
-                false => [&quote(name)[..], value].concat(),
-            });
-            let external_stars = (external_export_stars(c, source_index, true).into_iter())
-                .map(|path| [b"...require(", &quote(path)[..], b")"].concat());
-            (
-                pick(b"0&&(module.exports={", b"0 && (module.exports = { "),
-                properties.chain(external_stars).collect(),
-                pick(b"})", b" })"),
-            )
-        };
-    let mut statements = Vec::new();
-    if !members.is_empty() {
-        let members = members.join(pick(b",", b", "));
-        statements.extend([open, &members, close, pick(b";", b";\n")].concat());
+    options::BundleExports {
+        names,
+        is_commonjs: is_commonjs || ast.flags.contains(AstFlags::HAS_LAZY_EXPORT),
+        has_more_names: match c.options.output_format {
+            options::OutputFormat::Cjs => ast.exports_kind.is_dynamic(),
+            _ => !is_commonjs && !external_export_stars(c, entry_point, true).is_empty(),
+        },
     }
-    if default_is_a_type && !is_commonjs {
-        let statement = pick(
-            b"0&&(exports.default=null);",
-            b"0 && (exports.default = null);\n",
-        );
-        statements.extend_from_slice(statement);
-    }
-    // To TypeScript it's the assignment that the chunk of an ES module has. Node skips this spelling.
-    if default_is_member && is_commonjs {
-        let statement = pick(
-            b"0&&(module[\"exports\"]={default:null});",
-            b"0 && (module[\"exports\"] = { default: null });\n",
-        );
-        statements.extend_from_slice(statement);
-    }
-    if statements.is_empty() {
-        // See `MAKE_ES_MODULE`.
-        return match c.options.writes_package && !is_commonjs {
-            true => pick(b"0&&(module.exports={});", b"0 && (module.exports = {});\n").to_vec(),
-            false => statements,
-        };
-    }
-    let comment = b"// Annotate the CommonJS export names for ESM import in node:\n";
-    [pick(b"", comment), &statements].concat()
-}
-
-/// `b` in `export const a = 1; exports.b = 2;`
-fn members_assigned_by_es_module<'a>(ast: &'a crate::BundledAst) -> Vec<&'a [u8]> {
-    let parts = ast.parts.as_slice();
-    let Some(&[module, exports, ..]) = (parts.iter())
-        .find(|it| it.tag == js_ast::PartTag::ModuleAndExports)
-        .map(|it| it.declared_symbols.refs())
-    else {
-        return Vec::new();
-    };
-    let names = |value: &Expr, symbol: Ref| matches!(value.data, ExprData::EIdentifier(it) if it.ref_ == symbol);
-    let mut members = Vec::new();
-    for statement in parts.iter().flat_map(|it| it.stmts.slice()) {
-        let js_ast::StmtData::SExpr(statement) = &statement.data else {
-            continue;
-        };
-        let mut value = &statement.value;
-        while let ExprData::EBinary(assignment) = &value.data
-            && assignment.op == js_ast::OpCode::BinAssign
-        {
-            if let ExprData::EDot(member) = &assignment.left.data
-                && match &member.target.data {
-                    ExprData::EDot(it) => it.name == b"exports" && names(&it.target, module),
-                    ExprData::ESpecial(E::Special::ModuleExports) => true,
-                    _ => names(&member.target, exports),
-                }
-            {
-                members.push(member.name.slice());
-            }
-            value = &assignment.right;
-        }
-    }
-    members
-}
-
-/// False if code that is written for sloppy mode is in the chunk.
-fn has_only_strict_code(c: &LinkerContext, chunk: &Chunk) -> bool {
-    let ast = &c.graph.ast;
-    (chunk.files_with_parts_in_chunk.keys().iter()).all(|&file| {
-        let file = file as usize;
-        let loader = c.parse_graph().input_files.items_loader()[file];
-        let is_import = |it: &ImportRecord| {
-            it.kind == js_ast::ImportKind::Stmt
-                && !it.flags.contains(ImportRecordFlags::IS_INTERNAL)
-        };
-        file == Index::RUNTIME.value() as usize
-            || !matches!(loader, Loader::Js | Loader::Jsx)
-            || says_use_strict(c, file)
-            || ast.items_exports_kind()[file] != js_ast::ExportsKind::Cjs
-                && (ast.items_flags()[file].contains(AstFlags::USES_EXPORT_KEYWORD)
-                    || ast.items_module_type()[file] == options::ModuleType::Esm
-                    || ast.items_import_records()[file].iter().any(is_import))
-    })
-}
-
-fn says_use_strict(c: &LinkerContext, file: usize) -> bool {
-    let directives = c.graph.ast.items_directives()[file];
-    directives.slice().iter().any(|it| {
-        matches!(it.data, js_ast::StmtData::SDirective(it) if it.value.slice() == b"use strict")
-    })
-}
-
-/// TypeScript takes a file without imports and exports for a script, and what it declares for globals.
-const MAKE_ES_MODULE: &[u8] = b"export {};\n";
-
-const DEFINE_MISSING_DEFAULT: &[u8] = b"{
-  const { Object, Reflect } = globalThis, target = Object(module.exports);
-  if (!(\"default\" in target))
-    Reflect.defineProperty(target, \"default\", { value: module.exports });
-}
-";
-
-/// What an ES module has assigned to `module.exports` gets the exports of the module, which its types have.
-fn add_exports_to_assigned_value(
-    namespace: &[u8],
-    to_common_js: &[u8],
-    alias: Option<Vec<u8>>,
-    can_be_shared: bool,
-) -> Vec<u8> {
-    let start: &[u8] = b"((host, namespace, initial) => {
-  const { Object, Reflect } = globalThis, value = host.exports;
-  let target = Object(value) === value ? value : initial;
-  const copy = (from) => Reflect.ownKeys(from).forEach((key) => Reflect.defineProperty(target, key, {
-    ...Reflect.getOwnPropertyDescriptor(from, key),
-    configurable: true
-  }));
-  if (!Reflect.isExtensible(target)";
-    // A copy of another object has neither its private fields nor its internal slots.
-    let is_shared: &[u8] = match can_be_shared {
-        true => b" || target !== initial
-    && (typeof value === \"function\" || [Object.prototype, null].includes(Reflect.getPrototypeOf(value)))
-    && Reflect.ownKeys(namespace).some((key) => key !== \"default\" || namespace.default !== value)",
-        false => b"",
-    };
-    let rest: &[u8] = b") {
-    target = typeof value !== \"function\" ? {} : function() {
-      \"use strict\";
-      return new.target ? Reflect.construct(value, arguments, new.target === target ? value : new.target) : Reflect.apply(value, this, arguments);
-    };
-    if (typeof value === \"function\")
-      target.prototype = value.prototype;
-    Reflect.setPrototypeOf(target, value);
-    copy(value);
-  }
-  copy(namespace);
-  if (\"default\" in namespace)
-    Reflect.defineProperty(target, \"__esModule\", { value: true });
-";
-    let mut names = MutableString::default();
-    if let Some(alias) = alias {
-        let before = b"  if (target !== initial)\n    Reflect.defineProperty(target, ";
-        names.list.extend_from_slice(before);
-        bun_core::handle_oom(js_printer::quote_for_json(&alias, &mut names, true));
-        names.list.extend_from_slice(b", { value: initial });\n");
-    }
-    [
-        start,
-        is_shared,
-        rest,
-        &names.list,
-        b"  host.exports = target;\n})(module, ",
-        namespace,
-        b", ",
-        to_common_js,
-        b"(",
-        namespace,
-        b"));\n",
-    ]
-    .concat()
-}
-
-/// `import` in Node only gets the properties that `module.exports` has itself.
-fn forward_inherited_exports(names: &[Box<[u8]>]) -> Vec<u8> {
-    let mut code = MutableString::default();
-    for name in names {
-        let before: &[u8] = match code.list.is_empty() {
-            true => b"for (const name of [",
-            false => b", ",
-        };
-        code.list.extend_from_slice(before);
-        bun_core::handle_oom(js_printer::quote_for_json(name, &mut code, true));
-    }
-    if !names.is_empty() {
-        code.list.extend_from_slice(
-            b"]) {
-  const { Object, Reflect } = globalThis, target = Object(module.exports);
-  if (name in target && !Reflect.getOwnPropertyDescriptor(target, name))
-    Reflect.defineProperty(target, name, {
-      configurable: true,
-      get() {
-        return Reflect.get(Reflect.getPrototypeOf(target), name, this);
-      },
-      set(value) {
-        if (this === target)
-          Reflect.deleteProperty(target, name);
-        Reflect.set(Reflect.getPrototypeOf(target), name, value, this);
-      }
-    });
-}
-",
-        );
-    }
-    code.list
 }
 
 /// `ext` for each `export * from "ext"` in the entry point and in what it re-exports. `with_kept`: also for those that
@@ -378,17 +136,14 @@ fn external_export_stars<'c>(
     entry_point: IndexInt,
     with_kept: bool,
 ) -> Vec<&'c [u8]> {
-    let (stars, records) = (
-        c.graph.ast.items_export_star_import_records(),
-        c.graph.ast.items_import_records(),
-    );
-    let mut visited = vec![entry_point];
-    let mut external: Vec<&[u8]> = Vec::new();
+    let stars = c.graph.ast.items_export_star_import_records();
+    let (mut visited, mut external) = (vec![entry_point], Vec::new());
     let mut next = 0;
     while let Some(&file) = visited.get(next) {
         next += 1;
         for &index in stars[file as usize].iter() {
-            let record = &records[file as usize].as_slice()[index as usize];
+            let record =
+                &c.graph.ast.items_import_records()[file as usize].as_slice()[index as usize];
             if record.source_index.is_valid() {
                 if !visited.contains(&record.source_index.get()) {
                     visited.push(record.source_index.get());
@@ -407,89 +162,87 @@ fn external_export_stars<'c>(
     external
 }
 
-/// `export * from "ext";` for each one that is printed as an import.
-fn nested_external_export_stars(c: &LinkerContext, entry_point: IndexInt) -> Vec<u8> {
-    let (start, end): (&[u8], &[u8]) = match c.options.minify_whitespace {
-        true => (b"export*from", b";"),
-        false => (b"export * from ", b";\n"),
+fn quote(text: &[u8], ascii_only: bool) -> Vec<u8> {
+    let mut quoted = MutableString::default();
+    bun_core::handle_oom(js_printer::quote_for_json(text, &mut quoted, ascii_only));
+    quoted.list
+}
+
+/// A statement that never runs, which Node scans for the names that `import` gets from a CommonJS file
+/// (https://github.com/nodejs/cjs-module-lexer): `0 && (module.exports = { a: null, ...require("ext") });`
+fn cjs_export_names_annotation(
+    c: &LinkerContext,
+    source_index: IndexInt,
+    ast: &crate::BundledAst,
+) -> Vec<u8> {
+    let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[source_index as usize];
+    let mut names: Vec<&[u8]> = aliases.iter().map(|alias| &**alias).collect();
+    if c.options.is_library && names.contains(&&b"default"[..]) {
+        names.push(b"__esModule");
+    }
+    let path = c.get_source(source_index).path.text;
+    let is_wrapped = c.graph.meta.items_flags()[source_index as usize].wrap == crate::WrapKind::Cjs;
+    // Node skips these, and TypeScript takes them for the assignments that it can't find in the bundle.
+    let mut default: &[u8] = b"";
+    for it in (c.parse_graph().declared_exports.iter()).filter(|it| *it.entry_point == *path) {
+        if it.has_default_member && ast.exports_kind == js_ast::ExportsKind::Cjs && !is_wrapped {
+            default = b"0 && (module[\"exports\"] = { default: null });\n";
+        } else if it.has_default_member && !names.contains(&&b"default"[..]) {
+            default = b"0 && (exports.default = null);\n";
+        }
+        let dynamic = it.names.iter().filter(|_| ast.exports_kind.is_dynamic());
+        names.extend(dynamic.chain(&it.const_enums).map(|name| &**name));
+    }
+    names.sort_unstable();
+    names.dedup();
+    // Node adds these two itself. A scanned `module.exports` aborts Node 23.0 to 23.9.
+    names.retain(|name| *name != b"default" && *name != b"module.exports");
+
+    let pick = |minified: &'static [u8], spaced: &'static [u8]| match c.options.minify_whitespace {
+        true => minified,
+        false => spaced,
     };
-    let is_bun = c.graph.ast.items_target()[entry_point as usize].is_bun();
-    let mut statements = MutableString::default();
-    for path in external_export_stars(c, entry_point, false) {
-        statements.list.extend_from_slice(start);
-        bun_core::handle_oom(js_printer::quote_for_json(path, &mut statements, is_bun));
-        statements.list.extend_from_slice(end);
+    // cjs-module-lexer stops at an identifier that is newer than its Unicode tables.
+    let is_bare =
+        |name: &[u8]| strings::is_all_ascii(name) && js_ast::lexer_tables::is_identifier(name);
+
+    let (open, members, close): (_, Vec<Vec<u8>>, _) =
+        if ast.exports_kind == js_ast::ExportsKind::Cjs {
+            // At `module.exports =`, Node forgets the `require()` calls that it has found to follow.
+            let value = pick(b"=null", b" = null");
+            let assignments = names.iter().map(|&name| match is_bare(name) {
+                true => [b"exports.", name, value].concat(),
+                false => [b"exports[", &quote(name, false)[..], b"]", value].concat(),
+            });
+            (pick(b"0&&(", b"0 && ("), assignments.collect(), &b")"[..])
+        } else {
+            // Not esbuild's shorthand: Node 24.14 stops at `get`, and Bun rejects `await`.
+            let value = pick(b":null", b": null");
+            let properties = names.iter().map(|&name| match is_bare(name) {
+                true => [name, value].concat(),
+                false => [&quote(name, false)[..], value].concat(),
+            });
+            let external_stars = (external_export_stars(c, source_index, true).into_iter())
+                .map(|path| [b"...require(", &quote(path, false)[..], b")"].concat());
+            (
+                pick(b"0&&(module.exports={", b"0 && (module.exports = { "),
+                properties.chain(external_stars).collect(),
+                pick(b"})", b" })"),
+            )
+        };
+    if members.is_empty() {
+        return default.to_vec();
     }
-    statements.list
-}
-
-/// `var copy = value;`
-fn declare_copy(arena: &Arena, copy: Ref, value: Expr) -> Stmt {
-    Stmt::alloc(
-        S::Local {
-            decls: G::DeclList::from_slice(&[G::Decl {
-                binding: Binding::alloc(arena, B::Identifier { r#ref: copy }, bun_ast::Loc::EMPTY),
-                value: Some(value),
-            }]),
-            ..Default::default()
-        },
-        bun_ast::Loc::EMPTY,
-    )
-}
-
-fn property_of(object: Ref, name: &[u8], optional_chain: Option<bun_ast::OptionalChain>) -> Expr {
-    Expr::init(
-        E::Dot {
-            target: Expr::init_identifier(object, bun_ast::Loc::EMPTY),
-            name: name.into(),
-            name_loc: bun_ast::Loc::EMPTY,
-            optional_chain,
-            ..Default::default()
-        },
-        bun_ast::Loc::EMPTY,
-    )
-}
-
-/// `try { var export_a = object.a; } catch {}`, and the `export_a as a` of the export clause. Node also goes on after a
-/// getter that throws.
-fn export_properties(
-    arena: &Arena,
-    object: Ref,
-    names: &[&[u8]],
-    copies: &[Ref],
-    stmts: &mut Vec<Stmt>,
-    items: &mut Vec<bun_ast::ClauseItem>,
-) {
-    for (&name, &copy) in names.iter().zip(copies) {
-        let copied = declare_copy(arena, copy, property_of(object, name, None));
-        stmts.push(Stmt::alloc(
-            S::Try {
-                body_loc: bun_ast::Loc::EMPTY,
-                body: bun_ast::StoreSlice::new_mut(arena.alloc_slice_copy(&[copied])),
-                catch: Some(bun_ast::Catch {
-                    loc: bun_ast::Loc::EMPTY,
-                    binding: None,
-                    body: bun_ast::StoreSlice::EMPTY,
-                    body_loc: bun_ast::Loc::EMPTY,
-                }),
-                finally: None,
-            },
-            bun_ast::Loc::EMPTY,
-        ));
-        items.push(export_item(copy, name));
-    }
-}
-
-fn export_item(local: Ref, name: &[u8]) -> bun_ast::ClauseItem {
-    bun_ast::ClauseItem {
-        name: bun_ast::LocRef {
-            ref_: local,
-            loc: bun_ast::Loc::EMPTY,
-        },
-        alias: bun_ast::StoreStr::new(name),
-        alias_loc: bun_ast::Loc::EMPTY,
-        ..Default::default()
-    }
+    let comment = b"// Annotate the CommonJS export names for ESM import in node:\n";
+    [
+        pick(b"", comment),
+        open,
+        &members.join(pick(b",", b", ")),
+        close,
+        pick(b";", b";\n"),
+        default,
+    ]
+    .concat()
 }
 
 /// This runs after we've already populated the compile results
@@ -852,20 +605,6 @@ pub(crate) fn post_process_js_chunk(
     if chunk.is_entry_point() && output_format != options::OutputFormat::InternalBakeDev {
         let directives = c.graph.ast.items_directives()[chunk.entry_point.source_index() as usize];
 
-        if c.options.is_library
-            && output_format == options::OutputFormat::Cjs
-            && !says_use_strict(c, chunk.entry_point.source_index() as usize)
-            && has_only_strict_code(c, chunk)
-        {
-            let directive: &[u8] = match c.options.minify_whitespace {
-                true => b"\"use strict\";",
-                false => b"\"use strict\";\n",
-            };
-            j.push_static(directive);
-            line_offset.advance(directive);
-            newline_before_comment = true;
-        }
-
         for stmt in directives.slice() {
             let js_ast::StmtData::SDirective(directive) = stmt.data else {
                 continue;
@@ -1091,22 +830,6 @@ pub(crate) fn post_process_js_chunk(
         newline_before_comment = true;
     }
 
-    // It has what `require()` and `import()` load, which comes after what the `import` statements load.
-    if let crate::chunk::Content::Javascript(js) = &chunk.content
-        && c.options.imports_css
-    {
-        let (start, end): (&[u8], &[u8]) = match output_format {
-            options::OutputFormat::Cjs => (b"require(\"", b"\");\n"),
-            _ => (b"import \"", b"\";\n"),
-        };
-        for &css in &js.css_chunks {
-            let code = [start, ctx.chunks[css as usize].unique_key, end].concat();
-            newline_before_comment = true;
-            line_offset.advance(&code);
-            j.push_owned(code.into_boxed_slice());
-        }
-    }
-
     {
         // `entry_point_tail` is a local `CompileResult` whose `code`
         // is a `Box<[u8]>`. Move it into the joiner so the deferred-joiner
@@ -1129,8 +852,6 @@ pub(crate) fn post_process_js_chunk(
                 j.push_static(b"\n");
             }
             j.push_owned(code);
-        } else if c.options.writes_package && !chunk.is_entry_point() {
-            j.push_static(MAKE_ES_MODULE);
         }
     }
 
@@ -1250,70 +971,8 @@ pub(crate) fn generate_entry_point_tail_js(
 
     match c.options.output_format {
         options::OutputFormat::Esm => {
-            let sorted_and_filtered_export_aliases =
-                &c.graph.meta.items_sorted_and_filtered_export_aliases()[source_index as usize];
-            let cjs_export_copies = &c.graph.meta.items_cjs_export_copies()[source_index as usize];
-            let declared = c.parse_graph().declared_exports_of(source_index as usize);
-            let read_at_run_time = LinkerContext::exports_read_at_run_time(
-                declared,
-                ast.exports_kind,
-                sorted_and_filtered_export_aliases,
-            );
-            let copies_of_properties =
-                &cjs_export_copies[sorted_and_filtered_export_aliases.len()..];
             match flags.wrap {
                 crate::WrapKind::Cjs => {
-                    let mut default = Expr::init(
-                        E::Call {
-                            target: Expr::init_identifier(ast.wrapper_ref, bun_ast::Loc::EMPTY),
-                            ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    );
-                    let declared_default = declared.map_or(DeclaredDefault::None, |it| it.default);
-                    let mut items: Vec<bun_ast::ClauseItem> = Vec::new();
-                    let can_be_required = c.parse_graph().input_files.items_flags()
-                        [source_index as usize]
-                        .contains(InputFileFlags::CAN_BE_REQUIRED);
-                    if (declared_default.can_be_member()
-                        || !read_at_run_time.is_empty()
-                        || can_be_required)
-                        && let [copies @ .., module] = copies_of_properties
-                    {
-                        // "var export_default = require_foo();"
-                        stmts.push(declare_copy(temp_arena, *module, default));
-                        default = Expr::init_identifier(*module, bun_ast::Loc::EMPTY);
-                        if declared_default == DeclaredDefault::Member {
-                            default = property_of(*module, b"default", None);
-                        } else if declared_default == DeclaredDefault::MemberOrWholeModule {
-                            default = Expr::init(
-                                E::Binary {
-                                    op: bun_ast::OpCode::BinNullishCoalescing,
-                                    left: property_of(
-                                        *module,
-                                        b"default",
-                                        Some(bun_ast::OptionalChain::Start),
-                                    ),
-                                    right: default,
-                                },
-                                bun_ast::Loc::EMPTY,
-                            );
-                        }
-                        export_properties(
-                            temp_arena,
-                            *module,
-                            &read_at_run_time,
-                            copies,
-                            &mut stmts,
-                            &mut items,
-                        );
-                        if flags.chunk_names_module_exports {
-                            items.push(export_item(*module, MODULE_EXPORTS_ALIAS));
-                        }
-                        if can_be_required {
-                            items.push(export_item(*module, b"module.exports"));
-                        }
-                    }
                     stmts.push(Stmt::alloc(
                         // "export default require_foo();"
                         S::ExportDefault {
@@ -1321,26 +980,21 @@ pub(crate) fn generate_entry_point_tail_js(
                                 loc: bun_ast::Loc::EMPTY,
                                 ref_: ast.wrapper_ref,
                             },
-                            value: StmtOrExpr::Expr(default),
+                            value: StmtOrExpr::Expr(Expr::init(
+                                E::Call {
+                                    target: Expr::init_identifier(
+                                        ast.wrapper_ref,
+                                        bun_ast::Loc::EMPTY,
+                                    ),
+                                    ..Default::default()
+                                },
+                                bun_ast::Loc::EMPTY,
+                            )),
                         },
                         bun_ast::Loc::EMPTY,
                     ));
-                    if !items.is_empty() {
-                        stmts.push(Stmt::alloc(
-                            S::ExportClause {
-                                items: bun_ast::StoreSlice::new_mut(
-                                    arena.alloc_slice_fill_iter(items),
-                                ),
-                                is_single_line: false,
-                            },
-                            bun_ast::Loc::EMPTY,
-                        ));
-                    }
                 }
                 _ => {
-                    if c.options.is_library {
-                        appended = nested_external_export_stars(c, source_index);
-                    }
                     if flags.wrap == crate::WrapKind::Esm && ast.wrapper_ref.is_valid() {
                         if flags.is_async_or_has_async_dependency {
                             // "await init_foo();"
@@ -1386,16 +1040,16 @@ pub(crate) fn generate_entry_point_tail_js(
                         }
                     }
 
+                    let sorted_and_filtered_export_aliases =
+                        &c.graph.meta.items_sorted_and_filtered_export_aliases()
+                            [source_index as usize];
+
                     let default_is_namespace =
                         LinkerContext::chunk_default_export_is_namespace(flags, ast.flags);
 
-                    let has_exports = !sorted_and_filtered_export_aliases.is_empty()
-                        || !read_at_run_time.is_empty()
-                        || !cross_chunk_exports.is_empty();
-                    if !has_exports && c.options.writes_package {
-                        appended.extend_from_slice(MAKE_ES_MODULE);
-                    }
-                    if has_exports {
+                    if !sorted_and_filtered_export_aliases.is_empty()
+                        || !cross_chunk_exports.is_empty()
+                    {
                         let resolved_exports: &ResolvedExports =
                             &c.graph.meta.items_resolved_exports()[source_index as usize];
                         let imports_to_bind: &RefImportData =
@@ -1407,6 +1061,8 @@ pub(crate) fn generate_entry_point_tail_js(
                         // export statement that's not top-level. Instead, we will export the CommonJS
                         // exports as a default export later on.
                         let mut items: Vec<bun_ast::ClauseItem> = Vec::new();
+                        let cjs_export_copies =
+                            &c.graph.meta.items_cjs_export_copies()[source_index as usize];
 
                         let mut had_default_export = false;
 
@@ -1478,16 +1134,25 @@ pub(crate) fn generate_entry_point_tail_js(
                                 //     export_foo as foo
                                 //   };
                                 //
-                                stmts.push(declare_copy(
-                                    temp_arena,
-                                    temp_ref,
-                                    Expr::init(
-                                        E::ImportIdentifier {
-                                            ref_: resolved_export_data.import_ref,
-                                            ..Default::default()
-                                        },
-                                        bun_ast::Loc::EMPTY,
-                                    ),
+                                stmts.push(Stmt::alloc(
+                                    S::Local {
+                                        decls: G::DeclList::from_slice(&[G::Decl {
+                                            binding: Binding::alloc(
+                                                temp_arena,
+                                                B::Identifier { r#ref: temp_ref },
+                                                bun_ast::Loc::EMPTY,
+                                            ),
+                                            value: Some(Expr::init(
+                                                E::ImportIdentifier {
+                                                    ref_: resolved_export_data.import_ref,
+                                                    ..Default::default()
+                                                },
+                                                bun_ast::Loc::EMPTY,
+                                            )),
+                                        }]),
+                                        ..Default::default()
+                                    },
+                                    bun_ast::Loc::EMPTY,
                                 ));
 
                                 items.push(bun_ast::ClauseItem {
@@ -1534,15 +1199,6 @@ pub(crate) fn generate_entry_point_tail_js(
                                 });
                             }
                         }
-
-                        export_properties(
-                            temp_arena,
-                            ast.exports_ref,
-                            &read_at_run_time,
-                            copies_of_properties,
-                            &mut stmts,
-                            &mut items,
-                        );
 
                         let own_len = items.len();
                         items.extend_from_slice(cross_chunk_exports);
@@ -1636,6 +1292,20 @@ pub(crate) fn generate_entry_point_tail_js(
                         }
                     }
 
+                    if c.options.is_library {
+                        // They only add to the namespace object, or are in a chunk that others share.
+                        for path in external_export_stars(c, source_index, c.graph.code_splitting) {
+                            appended.extend(
+                                [b"export * from ", &quote(path, true)[..], b";\n"].concat(),
+                            );
+                        }
+                        // It could look like CommonJS.
+                        let exports = exports_of_bundle(c, source_index);
+                        if exports.names.is_empty() && !exports.has_more_names {
+                            appended.extend(b"export {};\n");
+                        }
+                    }
+
                     if default_is_namespace {
                         // "export default exports_foo;"
                         stmts.push(Stmt::alloc(
@@ -1718,29 +1388,6 @@ pub(crate) fn generate_entry_point_tail_js(
                 && !has_bun_pragma(c, source_index)
             {
                 appended = cjs_export_names_annotation(c, source_index, &ast);
-            }
-            let can_assign = c
-                .parse_graph()
-                .can_assign_module_exports(source_index as usize);
-            if let Some(declared) = c.parse_graph().declared_exports_of(source_index as usize)
-                && (can_assign || ast.exports_kind == js_ast::ExportsKind::Cjs)
-            {
-                appended.splice(..0, forward_inherited_exports(&declared.maybe_inherited));
-                if declared.default == DeclaredDefault::MemberOrWholeModule && !can_assign {
-                    appended.splice(..0, DEFINE_MISSING_DEFAULT.iter().copied());
-                }
-            }
-            if can_assign {
-                let [namespace, to_common_js] =
-                    [ast.exports_ref, to_common_js_ref].map(|it| r.name_for_symbol(it));
-                let (graph, file) = (c.parse_graph(), source_index as usize);
-                let alias = (graph.input_files.items_flags()[file])
-                    .contains(InputFileFlags::NAMES_NAMESPACE)
-                    .then(|| namespace_alias(&graph.portable_path_of(file)));
-                let declared = graph.declared_exports_of(file);
-                let is_shared = declared.is_some_and(|it| it.assigns_shared_value);
-                let code = add_exports_to_assigned_value(namespace, to_common_js, alias, is_shared);
-                appended.splice(..0, code);
             }
         }
     }

@@ -2,24 +2,39 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
-use bun_bundler::options::{
-    OutputFile, OutputFileValue, OutputKind, make_output_path_portable, write_sanitized_parent_dirs,
-};
+use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind, write_sanitized_parent_dirs};
+use bun_core::fmt::format_json_string_utf8;
 use bun_core::strings;
+use bun_options_types::Format;
 use bun_paths::Path;
-use bun_sema::hir::ResolutionMode;
-use bun_sema::program::{WrittenFor, written_by_build};
-use bun_sema::resolve::get_declaration_file_extension;
+use bun_sema::check::ExportKind;
+use bun_sema::program::written_by_build;
+use bun_sema::resolve::{get_declaration_file_extension, is_declaration_file_name, is_javascript};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
-    JAVASCRIPT_EXTENSIONS, Linker, Place, Published, Root, Target, Warning, Written, declared_path,
-    without_extension, write,
+    Declarations, Described, Import, ImportedDefault, Target, Written, write_imports,
 };
 use bun_sema_driver::host::package_around;
 
-use super::LibraryError;
+use super::package_files::subpath_of;
 use super::typed_files::is_typed_file;
-use crate::cli::check_command::{Declarations, ExportedNames, Origin, declaration_file_beside};
+use crate::cli::check_command::{DeclarationFile, Origin};
+
+const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
+    (b".tsx", b".d.ts"),
+    (b".ts", b".d.ts"),
+    (b".mts", b".d.mts"),
+    (b".cts", b".d.cts"),
+    (b".jsx", b".d.ts"),
+    (b".js", b".d.ts"),
+    (b".mjs", b".d.mts"),
+    (b".cjs", b".d.cts"),
+];
+const JAVASCRIPT_EXTENSIONS: [(&[u8], &[u8]); 3] = [
+    (b".d.ts", b".js"),
+    (b".d.mts", b".mjs"),
+    (b".d.cts", b".cjs"),
+];
 
 pub(crate) fn is_declaration_file(file: &OutputFile) -> bool {
     file.output_kind == OutputKind::Asset && file.loader == Loader::Ts && !is_typed_file(file)
@@ -28,294 +43,289 @@ pub(crate) fn is_declaration_file(file: &OutputFile) -> bool {
 /// Why a declaration file is written. Of two that have the same path, the one with the earlier reason keeps it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reason {
-    /// TypeScript looks for it beside the JavaScript.
+    /// `package.json` names it by its path.
     EntryPoint,
-    InOutdir,
     Bundled,
     Imported,
+    None,
 }
 
 struct Placed {
-    /// In `outdir`.
     path: Vec<u8>,
-    /// What it has its globals from.
-    source: Option<Vec<u8>>,
+    file: DeclarationFile,
     reason: Reason,
-    /// What is at `path` already, and stays.
-    existing: Option<Vec<u8>>,
-    /// Where it's written if that can't stay as it is.
-    place: Place,
 }
 
-/// Returns the paths of the files that they import and that are in `outdir` already. `None`: there's an error in `log`.
+/// `format`: `None` if nothing is bundled. Returns the paths of the files that they import and that are in `outdir`
+/// already.
 pub(crate) fn add_declaration_files(
-    declarations: Declarations,
+    declarations: Vec<DeclarationFile>,
     root_directory: &[u8],
     outdir: Option<&[u8]>,
-    writes_package: bool,
+    format: Option<Format>,
     log: &mut Log,
     output_files: &mut Vec<OutputFile>,
-) -> Option<Vec<Vec<u8>>> {
+) -> Vec<Vec<u8>> {
     let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
-    let entry_points: BTreeSet<&Vec<u8>> = (declarations.files.iter())
-        .filter_map(|it| it.entry_point.as_ref())
-        .collect();
-    // By source.
-    let bundles: BTreeMap<Vec<u8>, Vec<u8>> = (output_files.iter())
-        .filter(|file| file.output_kind != OutputKind::Asset && file.loader.is_javascript_like())
-        .map(|file| {
-            let source = Path::resolve(&[cwd, &file.src_path]).to_vec();
-            (
-                source,
-                Path::join(&[&file.dest_path]).into_portable().to_vec(),
-            )
-        })
-        .filter(|it| entry_points.contains(&it.0))
-        .collect();
-    let named: BTreeSet<Vec<u8>> = (output_files.iter())
-        .filter(|file| file.output_kind == OutputKind::EntryPoint)
-        .map(|file| Path::resolve(&[cwd, &file.src_path]).to_vec())
-        .collect();
-    // All have the format of the bundles.
-    let first = bundles
-        .values()
-        .next()
-        .map(|it| declaration_path_beside(it));
-    let extension = first.map_or(&b".d.ts"[..], |it| it.1);
-    let path_at = |place: &Place, file: &Published| -> Vec<u8> {
-        let mut stem = match place {
-            Place::Like(path) => path_inside(root_directory, path),
-            Place::Root(name) => name.clone(),
-        };
-        if writes_package {
-            make_output_path_portable(&mut stem);
-        }
-        [&stem, extension_of(file, extension)].concat()
-    };
-
     // With `allowJs`, a bundle that exports nothing has the globals of the scripts in it.
-    let bundles_a_script = (declarations.files.iter())
-        .any(|it| it.is_script && (it.is_in_bundle || it.entry_point.is_some()));
-    let modules: BTreeSet<Vec<u8>> = (declarations.files.iter())
-        .filter(|it| it.origin == Origin::HandWritten && !it.is_script)
-        .map(|it| it.source.clone())
-        .collect();
-    let mut placed: BTreeMap<Target, Placed> = BTreeMap::new();
-    let mut replaced: BTreeMap<Target, Target> = BTreeMap::new();
-    let mut beside_bundled: Vec<Target> = Vec::new();
-    let mut names: BTreeMap<Target, ExportedNames> = BTreeMap::new();
-    let mut linker = Linker::default();
-    for file in declarations.files {
-        let target = Target::Source(file.source.clone());
-        let place = Place::Like(without_extension(&file.source));
-        let mut path = path_at(&place, &file.published);
-        let (mut reason, mut existing) = (Reason::Imported, None);
-        let bundle = file.entry_point.as_ref().and_then(|it| bundles.get(it));
-        let is_bundled = file.origin == Origin::Imported
-            && declarations.is_bundled
-            && !bundles.contains_key(&file.source)
-            && (file.is_in_bundle
-                || bun_paths::strip_prefix(&file.source, root_directory).is_some());
-        if let (Some(bundle), Some(entry_point)) = (bundle, &file.entry_point) {
-            let (stem, mut extension) = declaration_path_beside(bundle);
-            if !declarations.is_bundled {
-                extension = extension_of(&file.published, extension);
-            }
-            (path, reason) = ([stem, extension].concat(), Reason::EntryPoint);
-            replaced.insert(Target::Source(entry_point.clone()), target.clone());
-        } else if let Origin::InOutdir { path: at, text } = file.origin {
-            (path, reason, existing) = (at, Reason::InOutdir, Some(text));
-        } else if let Some(beside) =
-            declaration_file_beside(&file.source).filter(|it| modules.contains(it))
-        {
-            beside_bundled.extend(is_bundled.then(|| Target::Source(beside.clone())));
-            replaced.insert(target, Target::Source(beside));
+    let bundles_a_script = (declarations.iter())
+        .any(|it| !it.declarations.is_module && (it.is_in_bundle || !it.entry_points.is_empty()));
+    let mut placed: Vec<Placed> = Vec::with_capacity(declarations.len());
+    // By source.
+    let mut in_outdir: BTreeMap<Vec<u8>, (Vec<u8>, Vec<Import>)> = BTreeMap::new();
+    for file in declarations {
+        if let Origin::InOutdir(path) = file.origin {
+            in_outdir.insert(file.source, (path, file.declarations.imports));
             continue;
-        } else if is_bundled || file.entry_point.is_some() {
-            reason = Reason::Bundled;
         }
-        linker.add(target.clone(), file.published, None);
-        names.insert(target.clone(), file.names);
-        let entry_point = file.entry_point.filter(|_| reason == Reason::EntryPoint);
-        let source = Some(entry_point.unwrap_or(file.source));
-        let file = Placed {
-            path,
-            source,
-            reason,
-            existing,
-            place,
+        let is_in_root = bun_paths::strip_prefix(&file.source, root_directory).is_some();
+        let reason = match file.origin {
+            _ if !file.entry_points.is_empty() => Reason::EntryPoint,
+            Origin::Imported if format.is_some() && is_in_root && !is_javascript(&file.source) => {
+                Reason::Bundled
+            }
+            _ => Reason::None,
         };
-        placed.insert(target, file);
+        let path = match file.origin {
+            Origin::Described(Described::Ambient(_) | Described::Untyped) => {
+                bun_paths::basename(&file.source).to_vec()
+            }
+            Origin::Described(Described::Globals(_)) => {
+                let star = strings::last_index_of_char(&file.source, b'*').unwrap_or_default();
+                path_inside(root_directory, &[&file.source[..star], b".ts"].concat())
+            }
+            _ => path_inside(root_directory, &file.source),
+        };
+        placed.extend(declaration_path(&path).map(|path| Placed { path, file, reason }));
     }
-    for target in beside_bundled {
-        if let Some(file) = placed.get_mut(&target) {
-            file.reason = file.reason.min(Reason::Bundled);
-        }
-    }
-    // An earlier build can have written the types of a bundled file there.
-    let written_again: BTreeMap<Vec<u8>, Target> = (placed.iter())
-        .filter(|it| matches!(it.1.reason, Reason::EntryPoint | Reason::Bundled))
-        .map(|(target, it)| (it.path.clone(), target.clone()))
+    let bundles: Vec<&OutputFile> = (output_files.iter())
+        .filter(|it| it.output_kind == OutputKind::EntryPoint && it.loader.is_javascript_like())
+        .filter(|it| it.input_loader != Loader::Html)
         .collect();
-    for (target, file) in placed.iter().filter(|it| it.1.reason == Reason::InOutdir) {
-        if let Some(instead) = written_again.get(&file.path) {
-            replaced.insert(target.clone(), instead.clone());
+    let is_main = |it: &&OutputFile| subpath_of(&Path::join(&[&it.dest_path])) == b".";
+    if bundles.len() == 1 || bundles.iter().any(is_main) {
+        keep_name_of_package(&mut placed);
+    }
+    keep_what_is_imported(&mut placed);
+    name_by_format(&mut placed, &bundles, format);
+    if let Some(format) = format {
+        place_beside_bundles(&mut placed, &bundles, format, log);
+    }
+    let kept = find_what_stays(&placed, &in_outdir);
+    make_paths_unique(&mut placed, &kept);
+    let paths: BTreeMap<&[u8], &[u8]> = (placed.iter())
+        .map(|placed| (&placed.file.source[..], &placed.path[..]))
+        .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
+        .collect();
+    let added = placed.iter().map(|Placed { path, file, reason }| {
+        let Declarations { text, imports, .. } = &file.declarations;
+        let mut text = write_imports(text, imports, &|it| written_import(it, path, &paths));
+        let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
+        let is_marked = file.declarations.declares_globals || is_beside_bundle;
+        if let Some(outdir) = outdir.filter(|_| is_marked) {
+            let written_at = Path::resolve(&[cwd, outdir, path]);
+            let source = file.source.strip_suffix(b"*").unwrap_or(&file.source);
+            name_source(&mut text, &written_at, source, is_beside_bundle);
         }
-    }
-    let mut generated = Vec::new();
-    for file in declarations.generated {
-        let target = Target::Generated(file.id);
-        linker.add(target.clone(), file.published, file.forwarding);
-        generated.push((target, file.place, file.source));
-    }
-    (declarations.globals.into_iter()).for_each(|it| linker.add_global(it));
-    let roots = placed.iter().filter_map(|(target, it)| match it.reason {
-        Reason::EntryPoint => Some((target.clone(), Root::EntryPoint)),
-        Reason::Bundled => Some((target.clone(), Root::Other)),
-        Reason::InOutdir | Reason::Imported => None,
+        declaration_output_file(path.clone(), text)
     });
-    let roots: Vec<(Target, Root)> = roots.collect();
-    loop {
-        let can_be_replaced = |existing: &Target, name: Option<&[u8]>| {
-            (placed.get(existing)).is_none_or(|it| it.reason != Reason::InOutdir)
-                || has_instead(&names, existing, &replaced[existing], name)
-        };
-        let existing = linker.find_irreplaceable(&roots, &replaced, &can_be_replaced);
-        let instead = existing.cloned().and_then(|it| replaced.remove(&it));
-        let Some(file) = instead.and_then(|it| placed.get_mut(&it)) else {
-            break;
-        };
-        if (file.source.as_ref()).is_some_and(|it| named.contains(it)) {
-            let module = Path::from_parts(&[outdir.unwrap_or_default(), &file.path]).to_vec();
-            LibraryError::ModuleInsideOutdir { module }.add_to(log);
-            return None;
-        }
-        file.reason = Reason::Bundled;
-    }
-    linker.replace(&replaced);
-    let globals = linker.modules_for_globals().into_iter();
-    generated.extend(globals.map(|it| (it, Place::Root(b"_globals".to_vec()), None)));
+    output_files.extend(added);
+    kept.into_iter().collect()
+}
 
-    let linked = linker.link(&roots);
-    placed.retain(|target, _| linked.contains_key(target));
-    for (target, place, source) in generated {
-        if let Some(file) = linked.get(&target) {
-            placed.entry(target).or_insert_with(|| Placed {
-                path: path_at(&place, file),
-                source,
-                reason: Reason::Imported,
-                existing: None,
-                place,
-            });
-        }
-    }
-    add_warnings(linked.values().flat_map(|it| &it.warnings).collect(), log);
+fn source_of(bundle: &OutputFile) -> Vec<u8> {
+    let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+    Path::resolve(&[cwd, &bundle.src_path]).to_vec()
+}
 
-    let text_of = |target: &Target, placed: &BTreeMap<Target, Placed>| {
-        write(&linked[target], &|named, is_reference| {
-            spelled(named, is_reference, &placed[target].path, placed)
-        })
-    };
-    // The file can be a source, so a copy has what is different. Then the files that import it are different too.
-    loop {
-        make_paths_unique(&mut placed);
-        let changed: Vec<Target> = (placed.iter())
-            .filter(|(target, it)| {
-                (it.existing.as_ref()).is_some_and(|text| *text != text_of(target, &placed))
-            })
-            .map(|it| it.0.clone())
-            .collect();
-        if changed.is_empty() {
-            break;
+/// An entry point's declaration file exports what its bundle exports. If the file with its types doesn't, or has
+/// another format, that gets another path and a second file forwards to it.
+fn place_beside_bundles(
+    placed: &mut Vec<Placed>,
+    bundles: &[&OutputFile],
+    format: Format,
+    log: &mut Log,
+) {
+    let imported: BTreeSet<Vec<u8>> = (placed.iter())
+        .flat_map(|it| it.file.imported_sources().map(<[u8]>::to_vec))
+        .collect();
+    let of_entry_points = placed
+        .iter_mut()
+        .filter(|it| it.reason == Reason::EntryPoint);
+    of_entry_points.for_each(|it| it.reason = Reason::Bundled);
+    for bundle in bundles {
+        let source = source_of(bundle);
+        let output = Path::join(&[&bundle.dest_path]).into_portable();
+        let path = declaration_path_beside(&output);
+        let types = (placed.iter_mut()).find(|it| it.file.entry_points.contains(&source));
+        let missing = types
+            .as_ref()
+            .map(|it| find_missing(&it.file, bundle, format));
+        let missing = missing.unwrap_or_default();
+        if let Some(first) = missing.first() {
+            let (output, first, count) = (BStr::new(&*output), BStr::new(first), missing.len());
+            let advice = match bundle.exports.is_commonjs {
+                true => {
+                    ". It only has a default export, because it is made of CommonJS. --format=cjs keeps the names"
+                }
+                false => "",
+            };
+            log.add_warning_fmt(None, Loc::EMPTY, format_args!(
+                "{output} does not export {count} of the values that its types declare (the first is \"{first}\"){advice}"
+            ));
         }
-        for target in changed {
-            if let Some(mut file) = placed.remove(&target) {
-                let occupied = Placed {
-                    path: std::mem::replace(&mut file.path, path_at(&file.place, &linked[&target])),
-                    source: None,
-                    reason: Reason::InOutdir,
-                    existing: None,
-                    place: file.place.clone(),
-                };
-                let key = [b"*occupied:", &occupied.path[..]].concat();
-                placed.insert(Target::Generated(key), occupied);
-                (file.reason, file.existing) = (Reason::Imported, None);
-                placed.insert(target, file);
+        // It tells `exports.default = a` from `module.exports = a`.
+        let is_other_value =
+            |it: &(Vec<u8>, ExportKind)| it.0 != b"default" && it.1 == ExportKind::OwnValue;
+        let assigned = types.as_ref().and_then(|it| it.file.assigned.as_ref());
+        let assigns = |name: &[u8]| assigned.is_some_and(|it| it.iter().any(|it| it == name));
+        let is_marked = format == Format::Cjs
+            && match bundle.exports.is_commonjs {
+                true => assigns(b"__esModule") && assigns(b"default"),
+                false => bundle.exports.names.iter().any(|it| **it == *b"default"),
+            };
+        let marker = b"export declare const __esModule: true;\n";
+        match types {
+            Some(types)
+                if format == Format::Iife
+                    || types.reason != Reason::EntryPoint
+                        && types.file.declarations.is_module
+                        && missing.is_empty()
+                        && !hides_values(&types.file, bundle, format)
+                        && !types.file.has_default_for_module()
+                        && (format == Format::Cjs || !types.path.ends_with(b".d.cts"))
+                        && (bundle.exports.is_commonjs
+                            || !types.file.declarations.has_export_assignment)
+                        && (!is_marked
+                            || types.file.exports.iter().any(is_other_value)
+                            || !imported.contains(&types.file.source)) =>
+            {
+                if is_marked && !types.file.exports.iter().any(is_other_value) {
+                    types.file.declarations.add(marker);
+                }
+                (types.path, types.reason) = (path, Reason::EntryPoint);
+            }
+            types => {
+                let mut forwarding = forward(types.map(|it| &*it), &missing, bundle, format);
+                let is_marked = is_marked && !bundle.exports.is_commonjs;
+                forwarding.add(if is_marked { marker } else { b"" });
+                let source = [&source[..], b"*"].concat();
+                let file = DeclarationFile::new(source, forwarding, Origin::Imported);
+                let reason = Reason::EntryPoint;
+                placed.push(Placed { path, file, reason });
             }
         }
     }
-
-    let mut kept = Vec::new();
-    for (target, file) in placed.iter().filter(|it| linked.contains_key(it.0)) {
-        if file.existing.is_some() {
-            kept.push(file.path.clone());
-            continue;
-        }
-        let mut text = text_of(target, &placed);
-        let is_beside_scripts = bundles_a_script && file.reason == Reason::EntryPoint;
-        if let (Some(outdir), Some(source)) = (outdir, &file.source)
-            && (linked[target].declares_globals || is_beside_scripts)
-        {
-            let written_for = match file.reason {
-                _ if is_beside_scripts => WrittenFor::BundleOfScripts,
-                Reason::EntryPoint | Reason::Bundled => WrittenFor::Code,
-                Reason::InOutdir | Reason::Imported => WrittenFor::Types,
-            };
-            let written_at = Path::resolve(&[cwd, outdir, &file.path]);
-            name_source(&mut text, &written_at, source, written_for);
-        }
-        output_files.push(declaration_output_file(file.path.clone(), text));
-    }
-    Some(kept)
 }
 
-/// False if `existing` can't be what an earlier build wrote for `source`, going by what is imported from it.
-fn has_instead(
-    names: &BTreeMap<Target, ExportedNames>,
-    existing: &Target,
-    source: &Target,
-    name: Option<&[u8]>,
-) -> bool {
-    let (Some(Some(had)), Some(Some(has))) = (names.get(existing), names.get(source)) else {
-        return true;
+/// The values that `types` export and `bundle` doesn't.
+fn find_missing(types: &DeclarationFile, bundle: &OutputFile, format: Format) -> Vec<Vec<u8>> {
+    let exports = &bundle.exports;
+    let is_missing = |(name, kind): &&(Vec<u8>, ExportKind)| match kind {
+        ExportKind::Type | ExportKind::ValueAsType | ExportKind::ConstEnum => false,
+        _ if format == Format::Iife || format == Format::Cjs && exports.is_commonjs => false,
+        // TypeScript takes it for what `require()` returns, which only holds for an ES module.
+        _ if format == Format::Cjs && name == b"module.exports" => true,
+        ExportKind::ValueOfPackage if exports.has_more_names => false,
+        _ if format == Format::Cjs && exports.has_more_names => false,
+        _ => !exports.names.iter().any(|it| **it == **name),
     };
-    let path = existing.source();
-    let has = |name: &[u8]| (has.iter()).any(|it| it.0 == name && Some(&it.1[..]) != path);
-    source.source().and_then(declaration_file_beside).as_deref() == path
-        || match name {
-            Some(name) => has(name),
-            // Some can have been removed since.
-            None => had.is_empty() || had.iter().any(|it| has(&it.0)),
-        }
+    (types
+        .exports
+        .iter()
+        .filter(is_missing)
+        .map(|it| it.0.clone()))
+    .collect()
 }
 
-fn extension_of(file: &Published, otherwise: &'static [u8]) -> &'static [u8] {
-    match file.other_format {
-        Some(ResolutionMode::Require) => b".d.cts",
-        Some(_) => b".d.mts",
-        None => otherwise,
-    }
+/// Are the Types Wrong misses the keyword in `export type *`, and expects the values in CommonJS.
+fn hides_values(types: &DeclarationFile, bundle: &OutputFile, format: Format) -> bool {
+    format == Format::Cjs
+        && !bundle.exports.is_commonjs
+        && (types.exports.iter()).any(|it| it.1 == ExportKind::ValueAsType)
 }
 
-fn add_warnings(warnings: BTreeSet<&Warning>, log: &mut Log) {
-    for warning in warnings {
-        let mut warn = |text: core::fmt::Arguments<'_>| log.add_warning_fmt(None, Loc::EMPTY, text);
-        match warning {
-            Warning::HasNoValue { file, name } => warn(format_args!(
-                "{} exports the value \"{}\", which the JavaScript doesn't export. It's published as a type",
-                BStr::new(file),
-                BStr::new(name),
-            )),
-            Warning::ModuleExportsName { file } => warn(format_args!(
-                "{} has an export named \"module.exports\", which only means something in an ES module. It's left out of the types",
-                BStr::new(file),
-            )),
-            Warning::MissingDependency { package } => warn(format_args!(
-                "the types import \"{}\", which isn't in \"dependencies\" or \"peerDependencies\", so it isn't installed with this package",
-                BStr::new(package),
-            )),
+fn forward(
+    types: Option<&Placed>,
+    missing: &[Vec<u8>],
+    bundle: &OutputFile,
+    format: Format,
+) -> Declarations {
+    let mut text = Declarations::default();
+    let quoted = |name: &[u8]| match bun_core::lexer::is_identifier(name) {
+        true => name.to_vec(),
+        false => format_json_string_utf8(name, Default::default())
+            .to_string()
+            .into_bytes(),
+    };
+    let is_assigned = format == Format::Cjs && bundle.exports.is_commonjs;
+    let Some(Placed { file, path, .. }) = types.filter(|it| it.file.declarations.is_module) else {
+        if let Some(script) = types {
+            text.add_import(b"import ", &script.file.source, b";\n");
+        }
+        let names = bundle.exports.names.iter().map(|it| quoted(it));
+        let names = names
+            .map(|it| [b"value as ", &it[..]].concat())
+            .collect::<Vec<_>>();
+        text.add(if names.is_empty() {
+            &b""[..]
+        } else {
+            b"declare const value: any;\n"
+        });
+        match is_assigned {
+            true => text.add(b"export = value;\n"),
+            false if names.is_empty() => text.add(b"export {};\n"),
+            false => text.add(&[b"export { ", &names.join(&b", "[..])[..], b" };\n"].concat()),
+        }
+        return text;
+    };
+    let has_export_assignment = file.declarations.has_export_assignment;
+    let default: &[u8] = if bundle.exports.is_commonjs && file.has_default_for_module() {
+        b"value.default"
+    } else if bundle.exports.is_commonjs
+        || has_export_assignment && bundle.exports.names.iter().any(|it| **it == *b"default")
+    {
+        b"value"
+    } else if format != Format::Cjs && path.ends_with(b".d.cts") && file.has_default_export() {
+        b"value.default"
+    } else {
+        b""
+    };
+    if !default.is_empty() {
+        let keyword: &[u8] = if is_assigned { b"=" } else { b"default" };
+        text.add_import(b"import value = require(", &file.source, b");\n");
+        text.add(&[b"export ", keyword, b" ", default, b";\n"].concat());
+    }
+    if is_assigned {
+        return text;
+    }
+    let has_star = !bundle.exports.is_commonjs
+        && !has_export_assignment
+        && !hides_values(file, bundle, format)
+        && !missing.iter().any(|it| it == b"module.exports");
+    if has_star {
+        text.add_import(b"export * from ", &file.source, b";\n");
+    }
+    let (mut values, mut only_types) = (Vec::new(), Vec::new());
+    for (name, kind) in &file.exports {
+        match (missing.contains(name), kind) {
+            _ if name == b"default" && !default.is_empty() => {}
+            (true, ExportKind::Property) => {}
+            (true, _) if name == b"module.exports" => {}
+            (false, _) if has_star && name != b"default" => {}
+            (true, _) | (_, ExportKind::Type | ExportKind::ValueAsType) => {
+                only_types.push(quoted(name))
+            }
+            _ => values.push(quoted(name)),
         }
     }
+    for (keyword, names) in [(&b"export { "[..], values), (b"export type { ", only_types)] {
+        if !names.is_empty() {
+            let before = [keyword, &names.join(&b", "[..]), b" } from "].concat();
+            text.add_import(&before, &file.source, b";\n");
+        }
+    }
+    text
 }
 
 /// `tsconfig.json` can include `outdir`, and then the next build finds each global twice.
@@ -323,7 +333,7 @@ pub(super) fn name_source(
     text: &mut Vec<u8>,
     written_at: &[u8],
     source: &[u8],
-    written_for: WrittenFor,
+    is_beside_bundle: bool,
 ) {
     let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
     let (package_directory, package) = package_around(source).unwrap_or_default();
@@ -336,49 +346,174 @@ pub(super) fn name_source(
     }
     let directory = bun_paths::dirname(written_at).unwrap_or_default();
     let source = Path::relative(directory, source).into_portable();
-    let line = |it: WrittenFor| [&written_by_build(&package, &source, it)[..], b"\n"].concat();
-    // The bundle of the build that had `source` as an entry point is still there.
-    let beside_bundle = line(WrittenFor::BundleOfScripts);
-    let earlier = bun_sys::File::read_from(bun_core::Fd::cwd(), written_at).unwrap_or_default();
     if !text.is_empty() && !text.ends_with(b"\n") {
         text.push(b'\n');
     }
-    text.extend(match earlier.ends_with(&beside_bundle) {
-        true => beside_bundle,
-        false => line(written_for),
-    });
+    text.extend(written_by_build(&package, &source, is_beside_bundle));
+    text.push(b'\n');
+}
+
+/// It can lead to the types of an earlier build, and it's going to lead to those of this one.
+fn keep_name_of_package(placed: &mut [Placed]) {
+    let earlier: BTreeSet<Vec<u8>> = (placed.iter())
+        .filter(|it| it.file.origin == Origin::HandWritten && it.reason == Reason::None)
+        .map(|it| it.file.source.clone())
+        .collect();
+    for Placed { file, .. } in placed {
+        let Declarations { text, imports, .. } = &mut file.declarations;
+        for import in imports.iter_mut().filter(|it| !it.is_reference) {
+            let specifier = &text[import.start as usize + 1..import.end as usize - 1];
+            if import.source().is_some_and(|it| earlier.contains(it))
+                && !specifier.starts_with(b".")
+                && package_around(&file.source).is_some_and(|it| it.1 == specifier)
+            {
+                import.target = Target::Package(None);
+            }
+        }
+    }
+}
+
+fn keep_what_is_imported(placed: &mut Vec<Placed>) {
+    let index_of: BTreeMap<Vec<u8>, usize> = (placed.iter().enumerate())
+        .map(|(index, placed)| (placed.file.source.clone(), index))
+        .collect();
+    let mut pending: Vec<usize> = (0..placed.len())
+        .filter(|&index| placed[index].reason != Reason::None)
+        .collect();
+    while let Some(importer) = pending.pop() {
+        let imported: Vec<usize> = (placed[importer].file.imported_sources())
+            .filter_map(|source| index_of.get(source).copied())
+            .collect();
+        for index in imported {
+            if placed[index].reason == Reason::None {
+                placed[index].reason = Reason::Imported;
+                pending.push(index);
+            }
+        }
+    }
+    placed.retain(|placed| placed.reason != Reason::None);
+}
+
+/// A declaration file has the format of the bundles. Among ES modules, it's CommonJS if only that can say what it
+/// says. So is what it imports, and what imports its `exports.default`.
+fn name_by_format(placed: &mut [Placed], bundles: &[&OutputFile], format: Option<Format>) {
+    let imports = || placed.iter().flat_map(|it| &it.file.declarations.imports);
+    let imported_for = |default: ImportedDefault| -> BTreeSet<&[u8]> {
+        (imports()
+            .filter(|it| it.default == default)
+            .filter_map(Import::source))
+        .collect()
+    };
+    let assigning = bundles.iter().filter(|it| it.exports.is_commonjs);
+    let assigning: BTreeSet<Vec<u8>> = assigning.map(|it| source_of(it)).collect();
+    let keeps_its_name = |it: &Placed| format.is_none() && it.reason == Reason::EntryPoint;
+    let mut commonjs =
+        &imported_for(ImportedDefault::WholeModule) - &imported_for(ImportedDefault::Export);
+    let whole = placed
+        .iter()
+        .filter(|it| it.file.declarations.has_export_assignment);
+    let whole: BTreeSet<&[u8]> = whole.map(|it| &it.file.source[..]).collect();
+    let mut count = usize::MAX;
+    while count != commonjs.len() {
+        count = commonjs.len();
+        for it in placed.iter() {
+            let imports = &it.file.declarations.imports;
+            let is_of_member = |import: &Import| {
+                import.default == ImportedDefault::Export
+                    && (import.source())
+                        .is_some_and(|it| commonjs.contains(it) && !whole.contains(it))
+            };
+            let is_commonjs = match keeps_its_name(it) {
+                true => it.path.ends_with(b".d.cts"),
+                false => {
+                    commonjs.contains(&it.file.source[..])
+                        || it.file.declarations.has_export_assignment
+                        || it.file.entry_points.iter().any(|it| assigning.contains(it))
+                        || imports.iter().any(is_of_member)
+                }
+            };
+            if is_commonjs {
+                commonjs.insert(&it.file.source);
+                commonjs.extend(it.file.imported_sources());
+            }
+        }
+    }
+    let beside_bundle = bundles
+        .first()
+        .map(|it| declaration_path_beside(&it.dest_path));
+    let of_bundles = beside_bundle
+        .as_ref()
+        .map(|it| get_declaration_file_extension(it));
+    let extensions: Vec<Option<&[u8]>> = (placed.iter())
+        .map(|it| match commonjs.contains(&it.file.source[..]) {
+            _ if keeps_its_name(it) => None,
+            _ if !it.file.declarations.is_module && !whole.contains(&it.file.source[..]) => None,
+            true if format != Some(Format::Cjs) => Some(&b".d.cts"[..]),
+            _ => of_bundles,
+        })
+        .collect();
+    for (Placed { path, .. }, extension) in placed.iter_mut().zip(extensions) {
+        let old = get_declaration_file_extension(path);
+        let is_known = JAVASCRIPT_EXTENSIONS.iter().any(|it| it.0 == old);
+        *path = match extension {
+            Some(new) if is_known => [&path[..path.len() - old.len()], new].concat(),
+            // `a.d.css.ts` is `a.css.d.cts`.
+            Some(new) if new != b".d.ts" => [&declared_path(path.clone())[..], new].concat(),
+            _ => continue,
+        };
+    }
+}
+
+/// The paths in `outdir` that are imported, except for where an earlier build wrote the types of a bundled file.
+fn find_what_stays(
+    placed: &[Placed],
+    in_outdir: &BTreeMap<Vec<u8>, (Vec<u8>, Vec<Import>)>,
+) -> BTreeSet<Vec<u8>> {
+    let replaced: BTreeSet<&[u8]> = (placed.iter())
+        .filter(|placed| placed.reason != Reason::Imported)
+        .map(|placed| &placed.path[..])
+        .collect();
+    let mut kept: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut pending: Vec<&Import> = (placed.iter())
+        .flat_map(|it| &it.file.declarations.imports)
+        .collect();
+    while let Some(import) = pending.pop() {
+        if let Some((path, imports)) = import.source().and_then(|it| in_outdir.get(it))
+            && !replaced.contains(&path[..])
+            && kept.insert(path.clone())
+        {
+            pending.extend(imports);
+        }
+    }
+    kept
 }
 
 /// `a.ts` and a hand-written `a.d.ts` are written as `a.d.ts` and `a-2.d.ts`. So are `*.PNG` and `*.png`, for the
 /// systems that take them for one file.
-fn make_paths_unique(placed: &mut BTreeMap<Target, Placed>) {
-    let mut files: Vec<&mut Placed> = placed.values_mut().collect();
-    files.shared_sort_by_key(|it| it.reason);
-    let mut taken: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for Placed { path, reason, .. } in files {
+fn make_paths_unique(placed: &mut [Placed], kept: &BTreeSet<Vec<u8>>) {
+    let mut order: Vec<usize> = (0..placed.len()).collect();
+    order.shared_sort_by_key(|&index| placed[index].reason);
+    let mut taken: BTreeSet<Vec<u8>> = kept.iter().map(|it| it.to_ascii_lowercase()).collect();
+    for index in order {
+        let Placed { path, reason, .. } = &mut placed[index];
         let extension = get_declaration_file_extension(path).to_vec();
         let stem = path[..path.len() - extension.len()].to_vec();
         let mut count = 1;
-        while !taken.insert(path.to_ascii_lowercase()) && *reason > Reason::InOutdir {
+        while !taken.insert(path.to_ascii_lowercase()) && *reason != Reason::EntryPoint {
             count += 1;
             *path = [&stem, format!("-{count}").as_bytes(), &extension].concat();
         }
     }
 }
 
-/// How the declaration file at `from` names `target`.
-fn spelled(
-    target: &Target,
-    is_reference: bool,
-    from: &[u8],
-    placed: &BTreeMap<Target, Placed>,
-) -> Written {
-    match target {
+/// How one import of the declaration file at `from` is written. `paths` are by source.
+fn written_import(import: &Import, from: &[u8], paths: &BTreeMap<&[u8], &[u8]>) -> Written {
+    match &import.target {
         Target::Package(None) => return Written::Keep,
         Target::Package(Some(name)) => return Written::Specifier(name.clone()),
         _ => {}
     }
-    let Some(Placed { path, .. }) = placed.get(target) else {
+    let Some(path) = import.source().and_then(|source| paths.get(source)) else {
         return Written::Drop;
     };
     let relative = Path::relative(bun_paths::dirname(from).unwrap_or_default(), path);
@@ -387,10 +522,23 @@ fn spelled(
         true => relative.as_bytes().to_vec(),
         false => [b"./", relative.as_bytes()].concat(),
     };
-    Written::Specifier(match is_reference {
+    Written::Specifier(match import.is_reference {
         true => relative,
         false => declared_path(relative),
     })
+}
+
+/// The file that the declaration file at `path` declares, which is what an import names.
+fn declared_path(path: Vec<u8>) -> Vec<u8> {
+    let javascript = (JAVASCRIPT_EXTENSIONS.iter())
+        .find_map(|(from, to)| Some([path.strip_suffix(*from)?, to].concat()));
+    // `a.d.css.ts` declares `a.css`.
+    let other = || {
+        let name = path.strip_suffix(b".ts")?;
+        let (stem, extension) = name.split_at(strings::last_index_of_char(name, b'.')?);
+        Some([stem.strip_suffix(b".d")?, extension].concat())
+    };
+    javascript.or_else(other).unwrap_or(path)
 }
 
 /// `../types/a` is `_.._/types/a`, as for the other files that the build writes. npm leaves `node_modules` out.
@@ -407,15 +555,21 @@ fn path_inside(root_directory: &[u8], path: &[u8]) -> Vec<u8> {
     inside
 }
 
-/// The stem and the extension.
-pub(super) fn declaration_path_beside(javascript: &[u8]) -> (&[u8], &'static [u8]) {
-    let known = (JAVASCRIPT_EXTENSIONS.iter())
-        .find_map(|(to, from)| Some((javascript.strip_suffix(*from)?, *to)));
-    let stem = javascript.strip_suffix(b".jsx").unwrap_or(javascript);
-    known.unwrap_or((stem, b".d.ts"))
+fn declaration_path(source: &[u8]) -> Option<Vec<u8>> {
+    if is_declaration_file_name(source) {
+        return Some(source.to_vec());
+    }
+    (DECLARATION_EXTENSIONS.iter())
+        .find_map(|(from, to)| Some([source.strip_suffix(*from)?, to].concat()))
 }
 
-pub(super) fn declaration_output_file(path: Vec<u8>, text: Vec<u8>) -> OutputFile {
+pub(super) fn declaration_path_beside(javascript: &[u8]) -> Vec<u8> {
+    (JAVASCRIPT_EXTENSIONS.iter())
+        .find_map(|(to, from)| Some([javascript.strip_suffix(*from)?, to].concat()))
+        .unwrap_or_else(|| [javascript, b".d.ts"].concat())
+}
+
+fn declaration_output_file(path: Vec<u8>, text: Vec<u8>) -> OutputFile {
     OutputFile {
         loader: Loader::Ts,
         input_loader: Loader::Ts,

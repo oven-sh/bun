@@ -126,8 +126,6 @@ bitflags::bitflags! {
         const USES_MODULE_REF = 1 << 1;
         // const USES_REQUIRE_REF = 1 << 2;
         const USES_EXPORT_KEYWORD = 1 << 2;
-        /// It has a `PartTag::ModuleAndExports`.
-        const DECLARES_MODULE_AND_EXPORTS = 1 << 3;
         const FORCE_CJS_TO_ESM = 1 << 4;
         const HAS_LAZY_EXPORT = 1 << 5;
         const COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED = 1 << 6;
@@ -190,10 +188,6 @@ impl<'arena> BundledAst<'arena> {
         let mut flags = Flags::empty();
         flags.set(Flags::USES_EXPORTS_REF, ast.uses_exports_ref);
         flags.set(Flags::USES_MODULE_REF, ast.uses_module_ref);
-        flags.set(
-            Flags::DECLARES_MODULE_AND_EXPORTS,
-            (ast.parts.iter()).any(|it| it.tag == bun_ast::PartTag::ModuleAndExports),
-        );
         // flags.set(Flags::USES_REQUIRE_REF, ast.uses_require_ref);
         flags.set(Flags::USES_EXPORT_KEYWORD, ast.export_keyword.len > 0);
         flags.set(Flags::FORCE_CJS_TO_ESM, ast.force_cjs_to_esm);

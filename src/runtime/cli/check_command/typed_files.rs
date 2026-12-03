@@ -10,7 +10,6 @@ use bun_sema::json::Json;
 use bun_sema::program::FileId;
 use bun_sema::session::Session;
 use bun_sema::util::SharedSort;
-use bun_sema_driver::declaration_imports::native;
 use bun_sema_driver::host::{Disk, Provided, from_native, to_native};
 use bun_sema_driver::typed_files::{
     ModuleTypes, Output, annotate_implicit_any, build_typed_files, emitted_declarations_of,
@@ -19,7 +18,7 @@ use bun_sema_driver::typed_files::{
 use bun_sema_driver::{Diagnostic, PlanOptions, Report, Request};
 use bun_threading::Guarded;
 
-use super::declarations::{LIBS_WITHOUT_CONFIGURATION, build_files};
+use super::declarations::{LIBS_WITHOUT_CONFIGURATION, build_files, bundler_path};
 use super::{Entries, Paths, already_read, request, script_kinds_by_extension, with_pages};
 
 const SKIPPED_TYPED_FILES: &str =
@@ -85,14 +84,13 @@ impl NotedModuleTypes {
 
     fn replace(&self, file: FileId, found: ModuleTypes) {
         let mut noted = self.0.lock();
-        // Each project numbers its own files.
-        noted.retain(|known| known.1.path != found.path);
+        noted.retain(|known| known.0 != file.0);
         noted.push((file.0, found));
     }
 
     pub(super) fn take(&self) -> Vec<ModuleTypes> {
         let mut noted = std::mem::take(&mut *self.0.lock());
-        noted.shared_sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+        noted.shared_sort_by_key(|module| module.0);
         noted.into_iter().map(|module| module.1).collect()
     }
 }
@@ -279,7 +277,7 @@ pub(crate) fn typed_files_for_build(
     let config_path = [outdir_without_slash, b"/tsconfig.aot.json"].concat();
     let without_sources = Some((config_path, config_text));
     let sources_tsconfig = tsconfig;
-    let tsconfig_path = without_sources.as_ref().map(|file| native(&file.0));
+    let tsconfig_path = without_sources.as_ref().map(|file| bundler_path(&file.0));
     let tsconfig = tsconfig_path.as_deref();
     let check = |typed: &mut Texts, declarations: &Texts, libs: &Texts| {
         let paths: Vec<Vec<u8>> = (typed.iter().chain(libs))
@@ -380,7 +378,7 @@ pub(crate) fn typed_files_for_build(
         &newest_lib,
     );
     if let Some(first) = first_error(&report) {
-        let path = native(&first.path);
+        let path = bundler_path(&first.path);
         let separator = std::path::MAIN_SEPARATOR_STR.as_bytes();
         let shown = path
             .strip_prefix(bundler_outdir)

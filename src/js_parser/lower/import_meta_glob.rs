@@ -1065,7 +1065,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         if !is_import_meta_glob(call.target) {
             return;
         }
-        self.ignore_usage_of_import_meta();
         let loc = e.loc;
         let is_bundling = self.options.bundle;
         let mut finder = Arguments {

@@ -684,12 +684,6 @@ pub(crate) fn compute_chunks<'a>(
 
             let root_dir = &this.resolver.opts.root_dir;
             chunk.template.placeholder.dir = Path::relative(root_dir, dir).as_bytes().into();
-            // npm leaves `node_modules` out of a package.
-            let file = chunk.entry_point.source_index() as usize;
-            if let Some(dir) = this.parse_graph().directory_in_node_modules(file) {
-                let dir = Path::from_parts(&[b"_node_modules", dir]);
-                chunk.template.placeholder.dir = dir.as_bytes().into();
-            }
             // In an executable `node:fs` finds `D:/a/b.js`, and not `../a/b.js`.
             if !is_real
                 && bun_paths::climbs_out(&chunk.template.placeholder.dir)

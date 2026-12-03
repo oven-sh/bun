@@ -478,29 +478,6 @@ impl<'p, 's> Checker<'p, 's> {
         })
     }
 
-    /// `<T extends A>` and `<T>` for the type parameters of a class, an interface or a type alias.
-    pub(super) fn type_parameter_lists_to_text(
-        &mut self,
-        symbol: Sym,
-        enclosing_declaration: Enclosing,
-        flags: u32,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let parameters = self.local_type_params_of_symbol(symbol);
-        if parameters.is_empty() {
-            return Default::default();
-        }
-        with_printer(self, Some(enclosing_declaration), None, flags, |printer| {
-            let (declared, passed): (Vec<_>, Vec<_>) = (parameters.iter())
-                .map(|&it| {
-                    let declared = printer.type_parameter_declaration(it, &[]);
-                    (declared, printer.type_parameter_to_name(it))
-                })
-                .unzip();
-            let list = |items: Vec<Vec<u8>>| cat!(b"<", items.join(&b", "[..]), b">");
-            (list(declared), list(passed))
-        })
-    }
-
     /// `NodeBuilder.SymbolToExpression(symbol, SymbolFlagsValue, enclosingDeclaration, FlagsNone)`,
     /// for a symbol that is already tracked.
     pub(super) fn symbol_to_expression(

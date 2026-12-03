@@ -1000,31 +1000,6 @@ pub struct ExportsMap {
     pub(crate) root: Entry,
 }
 
-impl PackageJSON {
-    /// True if `exports` has `subpath` without a pattern. It's empty, or like those of `ExportsMap::written_subpaths`.
-    pub fn exports_subpath(&self, subpath: &[u8]) -> bool {
-        (self.exports.as_ref())
-            .is_some_and(|it| subpath.is_empty() || it.written_subpaths().contains(&subpath))
-    }
-
-    /// What can follow the name of the package in an import of the file at `path_in_package` (`/lib/a.js`).
-    pub fn possible_subpaths(&self, path_in_package: &[u8]) -> Vec<Vec<u8>> {
-        let mut subpaths = vec![Vec::new()];
-        if let Some(exports) = &self.exports {
-            subpaths.extend(exports.written_subpaths().into_iter().map(<[u8]>::to_vec));
-            subpaths.extend(exports.subpaths_by_pattern(path_in_package));
-        }
-        subpaths.push(path_in_package.to_vec());
-        subpaths
-    }
-
-    /// True if `module` names another file than `main`.
-    pub fn has_several_main_files(&self) -> bool {
-        let mut files = (self.main_fields.values().iter()).map(|it| bun_paths::Path::join(&[it]));
-        (files.next()).is_some_and(|first| files.any(|it| it.as_bytes() != first.as_bytes()))
-    }
-}
-
 impl ExportsMap {
     pub(crate) fn names_condition(&self, condition: &[u8]) -> bool {
         self.root.names_condition(condition)

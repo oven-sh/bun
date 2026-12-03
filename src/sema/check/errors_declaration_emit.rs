@@ -40,11 +40,7 @@ use std::sync::atomic::Ordering::Relaxed;
 mod commonjs;
 mod publish;
 
-pub(super) use publish::Bundles;
-pub use publish::{
-    Addition, DeclaredGlobal, DeclaredImport, ExportedName, ImportedView, Importer, ModuleExports,
-    TypeParameters, ValueOrigin, javascript_typed_by,
-};
+pub use publish::{DeclaredImport, ExportKind, NamedGlobal};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -2989,7 +2985,6 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let detached = self.detached_comments_text();
         self.precalculate_visibility();
         self.transform_commonjs_exports();
-        self.transform_assignment_in_source();
         self.transform_expando_assignments();
         let hir = self.c.hir(self.file());
         let mut visited = Vec::with_capacity(hir.body.len());
@@ -3602,8 +3597,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     }
                 }
                 // TypeScript exports `_a` too, which no JavaScript has.
-                let is_hidden =
-                    added.len() > 1 && !files.options.build_files.entry_points.is_empty();
+                let is_hidden = added.len() > 1 && !files.options.build_files.inputs.is_empty();
                 if had_export
                     && !is_hidden
                     && let Some(first) = added.first_mut().filter(|it| !is_export(it))
@@ -5019,15 +5013,6 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let ensured = if self.c.iso_is_primitive_literal(self.file(), e, true) {
             let literal = self.c.type_of_expr(self.file(), e);
             Ensured::Initializer(self.create_literal_const_value(literal))
-        } else if is_export_equals
-            && let Some(module) = self
-                .c
-                .required_module_that_adds_members(self.file(), unwrapped)
-        {
-            let (specifier, _) =
-                (self.c).import_type_specifier_and_mode(module, self.enclosing, false);
-            let specifier = super::print::quoted(&specifier, b'"', false);
-            Ensured::Type([b"typeof import(", &specifier[..], b")"].concat())
         } else {
             self.tracker.fallback_stack.push(assignment);
             let ensured = self.ensure_type(assignment, false);
@@ -5459,9 +5444,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         match hir[node].kind {
             TypeNodeKind::Ref { name, args } => {
                 if !name.is_empty() {
-                    let (file, scope) = (self.file(), bound.type_scope[node.idx()]);
-                    let longer = self.c.name_through_default_member(file, scope, name);
-                    let meaning = if name.len() == 1 && longer.is_none() {
+                    let meaning = if name.len() == 1 {
                         Meaning::Type
                     } else {
                         Meaning::Namespace

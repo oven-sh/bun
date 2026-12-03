@@ -1,6 +1,5 @@
 mod declarations;
 mod entry_points;
-mod links;
 mod package_files;
 mod typed_files;
 
@@ -10,11 +9,9 @@ use bun_ast::Expr;
 use bun_core::{Global, Output};
 use bun_options_types::context::ContextData;
 use bun_paths::{Path, without_trailing_sep};
-use bun_sema::util::SharedSort;
 
 pub(crate) use self::declarations::{add_declaration_files, is_declaration_file};
-pub(crate) use self::links::{make_room_for_bundles, make_room_for_package};
-pub(crate) use self::package_files::{add_package_files, own_package};
+pub(crate) use self::package_files::add_package_files;
 pub(crate) use self::typed_files::{TypedOutputs, add_typed_files, is_typed_file};
 use super::configuration::{exit_without_entry_point, load_script_as_code};
 use crate::cli::script_or_command::nearest_package_json;
@@ -29,11 +26,8 @@ const EXTERNAL_PACKAGE_FIELDS: [&[u8]; 3] = [
 pub(super) enum LibraryError {
     OutdirHoldsProject { outdir: Vec<u8> },
     EntryPointInsideOutdir { entry_point: Vec<u8> },
-    ModuleInsideOutdir { module: Vec<u8> },
-    OutputOutsideOutdir { output: Vec<u8> },
-    LinkedFolderInOutdir { output: Vec<u8>, link: Vec<u8> },
-    LinkNotReplaced { link: Vec<u8>, code: &'static [u8] },
     BackslashInEntryPoint { entry_point: Vec<u8> },
+    UrlSyntaxInEntryPoint { entry_point: Vec<u8> },
     UnparsablePackageJson { path: Vec<u8> },
     NoEntryPoint { directory: Vec<u8> },
 }
@@ -52,26 +46,15 @@ impl LibraryError {
                 entry_point,
                 b" is inside --outdir, where it would be overwritten. Choose another --outdir",
             ]),
-            Self::ModuleInsideOutdir { module } => write(&[
-                module,
-                b" is imported, and would be overwritten. Choose another --outdir",
-            ]),
-            Self::OutputOutsideOutdir { output } => {
-                write(&[output, b" would be written outside --outdir"]);
-            }
-            Self::LinkedFolderInOutdir { output, link } => write(&[
-                output,
-                b" would be written through the link ",
-                link,
-                b". Remove the link, or choose another --outdir",
-            ]),
-            Self::LinkNotReplaced { link, code } => {
-                write(&[b"could not replace the link ", link, b": ", code]);
-            }
             Self::BackslashInEntryPoint { entry_point } => write(&[
                 b"the entry point ",
                 entry_point,
                 b" has a backslash in its name, which is a separator in package.json",
+            ]),
+            Self::UrlSyntaxInEntryPoint { entry_point } => write(&[
+                b"the entry point ",
+                entry_point,
+                b" has a #, ?, % or * in its name, which means something else in package.json",
             ]),
             Self::UnparsablePackageJson { path } => write(&[path, b" could not be parsed"]),
             Self::NoEntryPoint { directory } => write(&[
@@ -80,13 +63,6 @@ impl LibraryError {
                 b" or in its src folder",
             ]),
         }
-    }
-
-    fn add_to(&self, log: &mut bun_ast::Log) {
-        let mut message = Vec::new();
-        self.write_message(&mut message);
-        let message = BStr::new(&message);
-        log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{message}"));
     }
 
     #[cold]
@@ -225,6 +201,14 @@ fn find_external_packages(
             entry_point: entry_point.to_vec(),
         });
     }
+    let has_url_syntax = |entry_point: &[u8]| {
+        bun_core::strings::index_of_any(bun_paths::basename(entry_point), b"#?%*").is_some()
+    };
+    if let Some(entry_point) = entry_points.iter().find(|it| has_url_syntax(it)) {
+        return Err(LibraryError::UrlSyntaxInEntryPoint {
+            entry_point: entry_point.to_vec(),
+        });
+    }
     let arena = Arena::new();
     let mut packages: Vec<Box<[u8]>> = Vec::new();
     if let Some(package_json) = project.parse_package_json(&arena)? {
@@ -234,8 +218,6 @@ fn find_external_packages(
             }
         }
     }
-    packages.shared_sort();
-    packages.dedup();
     Ok(packages)
 }
 

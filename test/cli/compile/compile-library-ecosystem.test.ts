@@ -610,7 +610,7 @@ test.concurrent.each(["esm", "cjs"])(
 );
 
 // One entry point for each way to export something, and what has to be 1 for whoever imports it as `ns`. WHOLE is
-// `module.exports`, and DEFAULT is what `export default` exports.
+// `module.exports`, DEFAULT is what `export default` exports, and NAMED has the properties of `module.exports`.
 const exportedWith: Record<string, [source: string, ...ones: string[]]> = {
   "default-function.ts": [`export default function one(): number {\n  return 1;\n}`, "DEFAULT()"],
   "default-and-named.ts": [`export default (): number => 1;\nexport const a = 1;`, "DEFAULT()", "ns.a"],
@@ -626,230 +626,65 @@ const exportedWith: Record<string, [source: string, ...ones: string[]]> = {
   "strings.ts": [`const a = 1;\nexport { a as "a-b", a as class };`, `ns["a-b"]`, "ns.class"],
   "module.mts": [`export const a = 1;`, "ns.a"],
   "commonjs.cts": [`export const a = 1;`, "ns.a"],
-  "é#.ts": [`export const a = 1;`, "ns.a"],
   "assigned-function.cts": [
     `function one(): number {\n  return 1;\n}\nnamespace one {\n  export const a = 1;\n  export type A = 1;\n}\nexport = one;`,
     "WHOLE()",
-    "ns.a",
+    "NAMED.a",
     "1 as ns.A",
   ],
-  "assigned-class.ts": [`class A {\n  static a = 1;\n  b = 1;\n}\nexport = A;`, "WHOLE.a", "ns.a", "new WHOLE().b"],
-  "assigned-object.ts": [`export = { a: 1 };`, "WHOLE.a", "ns.a"],
-  "assigned-type.ts": [`interface A {\n  a: 1;\n}\nexport = A;`],
-  "exports.js": [`exports.a = 1;\nexports["a-b"] = 1;`, "ns.a", `ns["a-b"]`],
-  "module-function.js": [`module.exports = function () {\n  return 1;\n};\nmodule.exports.a = 1;`, "WHOLE()", "ns.a"],
-  "module-object.cjs": [`const a = 1;\nmodule.exports = { a };`, "WHOLE.a", "ns.a"],
+  "assigned-class.ts": [`class A {\n  static a = 1;\n  b = 1;\n}\nexport = A;`, "WHOLE.a", "new WHOLE().b"],
+  "assigned-object.ts": [`export = { a: 1 };`, "WHOLE.a", "NAMED.a"],
+  "exports.js": [`exports.a = 1;\nexports["a-b"] = 1;`, "NAMED.a", `NAMED["a-b"]`],
+  "module-function.js": [
+    `module.exports = function () {\n  return 1;\n};\nmodule.exports.a = 1;`,
+    "WHOLE()",
+    "NAMED.a",
+  ],
+  "module-object.cjs": [`const a = 1;\nmodule.exports = { a };`, "WHOLE.a", "NAMED.a"],
   "module-instance.js": [`class A {\n  a = 1;\n}\nmodule.exports = new A();`, "WHOLE.a"],
   "module-number.js": [`module.exports = 1;`, "WHOLE"],
-  "module-require.js": [`module.exports = require("./exports.js");`, "WHOLE.a", "ns.a"],
-  "inherits.js": [`class A {\n  static a = 1;\n}\nmodule.exports = class extends A {};`, "WHOLE.a", "ns.a"],
+  "module-require.js": [`module.exports = require("./exports.js");`, "WHOLE.a", "NAMED.a"],
+  "inherits.js": [`class A {\n  static a = 1;\n}\nmodule.exports = class extends A {};`, "WHOLE.a"],
   "transpiled.js": [`exports.__esModule = true;\nexports.default = () => 1;\nexports.a = 1;`, "DEFAULT()", "ns.a"],
   "default-property.js": [`exports.default = { a: 1 };\nexports.b = 1;`, "DEFAULT.a", "ns.b"],
-  "default-itself.js": [`const a = { a: 1 };\nmodule.exports = a;\nmodule.exports.default = a;`, "WHOLE.a", "ns.a"],
-  "module-require-that-adds.js": [`module.exports = require("./inner/adds.js");`, "WHOLE()", "ns.a"],
-  "member-named-like-local.js": [
-    `const a = () => 1;\nconst one = () => 1;\none.a = () => a();\nmodule.exports = one;`,
-    "WHOLE()",
-    "ns.a()",
-  ],
-  "defined-property.js": [
-    `class A {}\nObject.defineProperty(A, "a", { enumerable: true, value: 1 });\nmodule.exports = A;`,
-    "+(WHOLE as any).a",
-  ],
-  "both-function.ts": [
-    `export default function one(): number {\n  return 1;\n}\nexport const a = 1;\nmodule.exports = one;`,
-    "WHOLE()",
-    "DEFAULT()",
-    "ns.a",
-  ],
-  "both-class.ts": [
-    `export class A {
-  static B = 0;
-  b = 1;
-}
-export const B = 1;
-export default A;
-module.exports = exports = A;
-module.exports.A = A;
-Object.defineProperty(exports, "__esModule", { value: true });`,
-    "new WHOLE().b",
-    "new DEFAULT().b",
-    "new ns.A().b",
-    "ns.B",
-  ],
-  "both-if-commonjs.ts": [
-    `const one = (): number => 1;\nexport default one;\nif (typeof module !== "undefined") module.exports = one;`,
-    "WHOLE()",
-    "DEFAULT()",
-  ],
-  "both-never.ts": [
-    `const one = (): number => 1;\nexport default one;\nif (Math.random() > 1) module.exports = one;`,
-    "DEFAULT()",
-  ],
-  "both-frozen.ts": [
-    `const one = Object.freeze({ a: 1 });\nexport default one;\nexport const b = 1;\nmodule.exports = one;`,
-    "WHOLE.a",
-    "DEFAULT.a",
-    "ns.b",
-  ],
-  "both-number.ts": [`export default 1;\nexport const a = 1;\nmodule.exports = 2;`, "DEFAULT", "ns.a"],
-  "both-members.js": [`export const a = 1;\nexports.b = 1;`, "ns.a", "+(ns as any).b"],
-  "imports-both.ts": [
-    `import one, * as all from "./both-function";\nexport * from "./both-function";\nexport { one, all };`,
-    "ns.one()",
-    "ns.a",
-    "ns.all.a",
-  ],
-  "types-and-module-exports.ts": [
-    `export interface A {\n  a: 1;\n}\nmodule.exports = (): number => 1;`,
-    "WHOLE()",
-    `1 as ns.A["a"]`,
-  ],
-  "script-and-module-exports.ts": [`const assigned = { a: 1 };\nmodule.exports = assigned;`, "WHOLE.a"],
-  "declared-symbol.ts": [
-    `import type * as keys from "./inner/keys";
-export * as keys from "./inner/keys";
-export interface A {
-  [keys.a]: 1;
-}`,
-    "1 as ns.A[typeof ns.keys.a]",
-  ],
-  "import-meta.js": [
-    `export const a = Number(/** @type {any} */ (import.meta).url.includes("/node_modules/@acme/forms/"));`,
-    "ns.a",
-  ],
-  "own-name.ts": [
-    `import { state } from "@acme/forms/state";\nexport * from "@acme/forms/state";\nstate.a = 1;`,
-    "ns.state.a",
-    `(await import("@acme/forms/state")).state.a`,
-  ],
-  "state.ts": [`export const state = { a: 0 };`],
-  "plugin.js": [
-    `module.exports = host => void (host.added = () => 1);`,
-    `(WHOLE((await import("@acme/forms/host")).default), (await import("@acme/forms/host")).default.added())`,
-    `1 as ns.Added["a"]`,
-  ],
-  "host.js": [`module.exports = () => 1;`, "WHOLE()"],
-  "declared-object.js": [`exports.a = 1;`, "WHOLE.a"],
-  "declared-object-and-star.js": [`exports.a = 1;`, "DEFAULT.a", "ns.a"],
-  "declared-interface.js": [`exports.__esModule = true;\nexports.default = 1;\nexports.a = 1;`, "ns.a"],
-  "declared-generic-default.js": [
-    `class A {\n  a = 1;\n}\nmodule.exports = A;\nA.default = A;`,
-    "new WHOLE<1>().a",
-    "new DEFAULT<1>().a",
-  ],
-  "declared-member-twice.js": [
-    `function A() {\n  this.a = 1;\n}\nA.A = A;\nmodule.exports = A;`,
-    "new WHOLE().a",
-    "new ns.A().a",
-  ],
+  "required-default.js": [`exports.__esModule = true;\nexports.default = 1;\nexports.a = 1;`, "WHOLE.default"],
+  "requires-default.js": [`export const a = require("./required-default.js").a;`, "ns.a"],
+  "declared-object.js": [`module.exports = { a: 1 };`, "WHOLE.a"],
   "declared-over-errors.js": [`exports.a = require("./inner/private.js").a;`, "ns.a"],
-  "declared-names.js": [`(exported => (exported.a = 1))(module.exports);`, "ns.a"],
-  "declared-assignment.js": [`module.exports = Object.assign(() => 1, { a: 1 });`, "WHOLE()", "ns.a"],
+  "declared-names.js": [`(exported => (exported.a = 1))(module.exports);`, "NAMED.a"],
+  "declared-assignment.js": [`module.exports = Object.assign(() => 1, { a: 1 });`, "WHOLE()", "NAMED.a"],
   "declared-default.js": [`module.exports = () => 1;`, "WHOLE()"],
   "declared-elsewhere.js": [`export const a = JSON.parse("1");`, "ns.a"],
+  "declared-and-missing.ts": [
+    `export declare const a: unique symbol;\nexport interface A {\n  [a]: 1;\n}`,
+    "1 as ns.A[typeof ns.a]",
+  ],
   "data.json": [`{ "a": 1, "a-b": [1] }`, "WHOLE.a", "ns.a", `WHOLE["a-b"][0]!`],
-  "config.toml": [`a = 1`, "WHOLE.a", "ns.a"],
-  "note.txt": [`a`, "WHOLE.length"],
-  "star-of-commonjs.ts": [`export * from "./exports.js";`, "ns.a"],
+  "star-of-commonjs.ts": [`export * from "./exports.js";`, "1 as typeof ns.a"],
+  "star-of-types.ts": [`export type * from "./enums";\nexport const a = 1;`, "ns.a", "1 as ns.A"],
   "star-of-dependency.ts": [`export * from "commonjs";`, "ns.a"],
   "star-of-star.ts": [`export * from "./inner/star";`, "ns.a"],
   "star-of-entry-point.ts": [`export * from "./star-of-dependency";`, "ns.a"],
-  "file-of-dependency.ts": [
-    `export { b } from "commonjs/file";\nexport { c } from "commonjs/folder";\nexport const load = () => import("commonjs/file");`,
-    "ns.b",
-    "ns.c",
-    "(await ns.load()).b",
-  ],
-  "types-like-values.ts": [
-    `import C, { B } from "commonjs";
-export { a, B as D } from "commonjs";
-export { E } from "only-types";
-export { C };
-export default B;`,
-    "ns.a",
-    `1 as ns.C["a"]`,
-    "1 as ns.D",
-    "1 as ns.E",
-  ],
+  "star-of-data.js": [`export * from "./data.json";`],
   "namespace-of-commonjs.ts": [`export * as all from "./exports.js";`, "ns.all.a"],
-  "namespace-of-function.js": [`export * as all from "./module-function.js";`, "ns.all.default()", "ns.all.a"],
-  "namespace-of-property.ts": [`export * as all from "./default-property.js";`, "ns.all.default.b", "ns.all.b"],
-  "namespace-of-number.ts": [`import * as all from "./module-number.js";\nexport { all };`, "ns.all.default"],
-  "namespace-of-dependency.js": [`export * as all from "assigned";`, "ns.all.default()"],
-  "default-as-checked.mts": [
-    `import one from "./transpiled.js";
-export { default as two } from "./transpiled.js";
-export * as all from "./transpiled.js";
-export const a = one();`,
-    "ns.a",
-    "ns.two()",
-    "ns.all.default()",
-  ],
-  "default-as-in-node.mjs": [
-    `import one from "./transpiled.js";
-export { default as two } from "./transpiled.js";
-export * as all from "./transpiled.js";
-export const a = one.default();`,
-    "ns.a",
-    "ns.two.default()",
-    "ns.all.default.default()",
-  ],
-  "default-named-in-comment.mjs": [
-    `import A from "./inner/marked.cjs";
-/** @param {A} a */
-export const read = a => a.a;
-export const made = new A.default();`,
-    "ns.read(ns.made)",
-  ],
-  "default-of-transpiled-dependency.ts": [
-    `import one from "transpiled";
-export { default as two } from "transpiled";
-export * as all from "transpiled";
-export const a = one(), three = one;`,
-    "ns.a",
-    "ns.two()",
-    "ns.three()",
-    "ns.all.default()",
-  ],
-  "styled.js": [`import "./inner/styled.css";\nexport const a = 1;`, "ns.a"],
   "default-of-commonjs.ts": [`export { default as one } from "./module-function.js";`, "ns.one()"],
-  "default-of-dependency.ts": [
-    `import type A from "commonjs";\nexport const a: A["a"] = 1;\nexport type { A };`,
-    `1 as ns.A["a"]`,
-  ],
-  "types-of-module.ts": [
-    `import type { A } from "module";\nexport const a: A = 1;\nexport type * from "module";`,
-    "ns.a",
-    "1 as ns.A",
-  ],
-  "augments-module.ts": [
-    `import type { B } from "module";\ndeclare module "module" {\n  interface B {\n    b: 1;\n  }\n}\nexport type { B };`,
-    `1 as ns.B["b"]`,
-  ],
   "bundled.ts": [`export { a, type A } from "bundled";`, "ns.a", "1 as ns.A"],
   "untyped.ts": [`// @ts-expect-error\nexport { a as untyped } from "untyped";\nexport const a = 1;`, "ns.a"],
-  "globals.ts": [
-    `export const a: Size = 1;\nexport const b: Sizes.Inner = 1;\nexport type C = InScript;`,
-    "ns.a",
-    "ns.b",
-    `1 as ns.C["a"]`,
-  ],
-  "stems.ts": [`export { a } from "./inner/stem";\nexport { b } from "./inner/stem.mjs";`, "ns.a", "ns.b"],
-  "lazy.ts": [`export const load = () => import("./inner/stem");`, "(await ns.load()).a"],
+  "globals.ts": [`export const a: Size = 1;\nexport const b: Sizes.Inner = 1;`, "ns.a", "ns.b"],
+  "stems.ts": [`export { a } from "./inner/stem.js";\nexport { b } from "./inner/stem.mjs";`, "ns.a", "ns.b"],
+  "[glob].ts": [`export const a = 1;`, "ns.a"],
+  "lazy.ts": [`export const load = () => import("./inner/stem.js");`, "(await ns.load()).a"],
   "imports-data.ts": [
     `import data from "./data.json";\nexport { data };\nexport { a } from "./data.json";`,
     "ns.data.a",
     "ns.a",
   ],
-  "star-of-data.js": [`export * from "./data.json";`, "ns.a"],
 };
 const installed = (name: string, manifest: object, javascript: string, types?: string) => ({
   [`library/node_modules/${name}/package.json`]: JSON.stringify({ name, version: "1.0.0", ...manifest }),
   [`library/node_modules/${name}/index.js`]: javascript,
   ...(types && { [`library/node_modules/${name}/index.d.ts`]: types }),
 });
-const subpathOf = (entryPoint: string) => entryPoint.slice(0, entryPoint.lastIndexOf("."));
 const forms = {
   "library/tsconfig.json": JSON.stringify({
     compilerOptions: { ...compilerOptions, module: "preserve", allowJs: true, resolveJsonModule: true },
@@ -857,19 +692,8 @@ const forms = {
   "library/package.json": JSON.stringify({
     name: "@acme/forms",
     version: "1.2.3",
-    exports: {
-      "./declared-elsewhere": { types: "./types/elsewhere.d.ts", default: "./src/declared-elsewhere.js" },
-      "./module": { browser: null, node: null, default: "./src/module.mts" },
-      "./pattern/*.js": "./src/star-of-*.ts",
-      "./closed": null,
-    },
-    dependencies: {
-      assigned: "1.0.0",
-      commonjs: "1.0.0",
-      module: "1.0.0",
-      "only-types": "1.0.0",
-      transpiled: "1.0.0",
-    },
+    exports: { "./declared-elsewhere": { types: "./types/elsewhere.d.ts", default: "./src/declared-elsewhere.js" } },
+    dependencies: { commonjs: "1.0.0" },
     devDependencies: { bundled: "1.0.0", untyped: "1.0.0" },
   }),
   ...Object.fromEntries(Object.entries(exportedWith).map(([name, [source]]) => [`library/src/${name}`, source])),
@@ -877,33 +701,9 @@ const forms = {
   "library/src/declared-assignment.d.ts": `declare function one(): number;\ndeclare namespace one {\n  const a: number;\n}\nexport = one;`,
   "library/src/declared-default.d.ts": `export default function one(): number;`,
   "library/src/declared-object.d.ts": `declare const all: { a: number };\nexport default all;`,
-  "library/src/declared-object-and-star.d.ts": `import all from "./inner/all";\nexport default all;\nexport * from "./inner/all";`,
-  "library/src/declared-interface.d.ts": `export default interface A {}\nexport declare const a: number;`,
-  "library/src/declared-generic-default.d.ts": `declare namespace A {\n  export { A_ as default };\n}
-declare class A_<T> {\n  a: T;\n}
-declare class A<T> extends A_<T> {}
-export = A;`,
-  "library/src/declared-member-twice.d.ts": `declare class A {\n  a: number;\n}
-declare namespace A {\n  export const A: new () => A;\n}
-export { A };
-export default A;`,
   "library/src/declared-over-errors.d.ts": `export declare const a: number;`,
-  "library/src/host.d.ts": `declare function host(): number;\ndeclare namespace host {\n  type Plugin = (it: typeof host) => void;\n}\nexport = host;`,
-  "library/src/plugin.d.ts": `import { Plugin, Fresh } from "@acme/forms/host";
-declare const plugin: Plugin;
-declare namespace plugin {\n  type Added = Fresh;\n}
-export = plugin;
-declare module "@acme/forms/host" {
-  interface Fresh {\n    a: 1;\n  }
-  export function added(): number;
-}`,
   "library/types/elsewhere.d.ts": `export declare const a: number;`,
   "library/types/globals.d.ts": `type Size = number;\ndeclare namespace Sizes {\n  type Inner = Size;\n}`,
-  "library/types/commonjs.d.ts": `declare var module: { exports: any };\ndeclare var exports: any;`,
-  "library/src/inner/adds.js": `exports = module.exports = function () {\n  return 1;\n};\nexports.a = 1;`,
-  "library/src/inner/all.d.ts": `declare const a: number;\nexport { a };\ndeclare namespace all {\n  const a: number;\n}\nexport default all;`,
-  "library/src/inner/keys.ts": `export declare const a: unique symbol;`,
-  "library/src/inner/marked.cjs": `exports.__esModule = true;\nexports.default = class A {\n  a = 1;\n};`,
   "library/src/inner/private.js": `class A {
   #a = 1;
   /** @param {Date} it */
@@ -913,50 +713,24 @@ declare module "@acme/forms/host" {
 }
 exports.a = A.read(new A());
 exports.b = new (class {\n  #b = 1;\n})();`,
-  "library/src/inner/script.ts": `class InScript {\n  a = 1 as const;\n}`,
   "library/src/inner/star.ts": `export * from "commonjs";`,
   "library/src/inner/stem.ts": `export const a = 1;`,
   "library/src/inner/stem.mts": `export const b = 1;`,
-  "library/src/inner/styled.css": `a { color: red }`,
-  ...installed("assigned", {}, `module.exports = () => 1;`, `declare function one(): number;\nexport = one;`),
-  ...installed(
-    "commonjs",
-    {},
-    `exports.a = 1;`,
-    `export declare const a: number;\nexport type B = 1;\nexport default interface A { a: 1 }`,
-  ),
-  "library/node_modules/commonjs/file.js": `exports.b = 1;`,
-  "library/node_modules/commonjs/file.d.ts": `export declare const b: number;`,
-  "library/node_modules/commonjs/folder/index.js": `exports.c = 1;`,
-  "library/node_modules/commonjs/folder/index.d.ts": `export declare const c: number;`,
-  "library/node_modules/only-types/package.json": JSON.stringify({ name: "only-types", version: "1.0.0" }),
-  "library/node_modules/only-types/index.d.ts": `export type E = 1;`,
-  ...installed(
-    "module",
-    { type: "module", exports: { import: "./index.js" } },
-    `export {};`,
-    `export type A = 1;\nexport interface B {}`,
-  ),
+  ...installed("commonjs", {}, `exports.a = 1;`, `export declare const a: number;`),
   ...installed("bundled", { type: "module" }, `export const a = 1;`, `export type A = 1;\nexport declare const a: A;`),
   ...installed("untyped", {}, `exports.a = 1;`),
-  ...installed(
-    "transpiled",
-    {},
-    `exports.__esModule = true;\nexports.default = () => 1;`,
-    `export default function one(): number;`,
-  ),
 };
 
-function importsEveryForm(importOf: (ns: string, specifier: string) => string, whole: string, member: string) {
+function importsEveryForm(importOf: (ns: string, specifier: string) => string, spelling: Record<string, string>) {
   const entries = Object.entries(exportedWith).map(([name, [, ...ones]], index) => ({ name, ones, ns: `ns${index}` }));
   const ones = entries.flatMap(({ name, ones, ns }) =>
     ones.map(one => {
-      const value = one.replace("WHOLE", "ns" + whole).replace("DEFAULT", "ns" + member);
-      return `  if (one(${value.replaceAll(/\bns\b/g, ns)}) !== 1) console.log(${JSON.stringify(`${name}: ${one}`)});`;
+      const value = one.replace(/WHOLE|DEFAULT|NAMED/, word => spelling[word]).replaceAll(/\bns\b/g, ns);
+      return `  if (one(${value}) !== 1) console.log(${JSON.stringify(`${name}: ${one}`)});`;
     }),
   );
   return [
-    ...entries.map(({ name, ns }) => importOf(ns, JSON.stringify(`@acme/forms/${subpathOf(name)}`))),
+    ...entries.map(({ name, ns }) => importOf(ns, JSON.stringify(`@acme/forms/${name.replace(/\.\w+$/, "")}`))),
     `declare const console: { log(text: string): void };`,
     `const one = <T extends number>(value: T, ..._: 0 extends 1 & T ? [isAny: never] : []) => value;`,
     `(async () => {`,
@@ -972,8 +746,6 @@ test.concurrent.each([
   "--format=esm --minify --entry-naming=[dir]/[name].mjs",
   "--format=cjs --minify --entry-naming=lib/[name]-[hash].cjs",
   "--format=cjs --target=bun",
-  "--format=esm --no-bundle",
-  "--format=cjs --no-bundle",
 ])("%s: the types say what the JavaScript exports", async flags => {
   using dir = tempDir("library-forms", forms);
   const [library, app] = [join(String(dir), "library"), join(String(dir), "app")];
@@ -991,11 +763,16 @@ test.concurrent.each([
   const programs = {
     "imports.mts": importsEveryForm(
       (ns, specifier) => `import * as ${ns} from ${specifier};`,
-      ".default",
-      isCommonJS ? ".default.default" : ".default",
+      isCommonJS
+        ? { WHOLE: "ns.default", DEFAULT: "ns.default.default", NAMED: "ns" }
+        : { WHOLE: "ns.default", DEFAULT: "ns.default", NAMED: "ns.default" },
     ),
     ...(isCommonJS && {
-      "requires.cts": importsEveryForm((ns, specifier) => `import ${ns} = require(${specifier});`, "", ".default"),
+      "requires.cts": importsEveryForm((ns, specifier) => `import ${ns} = require(${specifier});`, {
+        WHOLE: "ns",
+        DEFAULT: "ns.default",
+        NAMED: "ns",
+      }),
     }),
   };
   const options = { ...compilerOptions, module: "nodenext", moduleResolution: "nodenext" };

@@ -268,7 +268,7 @@ impl JSBundleCompletionTask {
     fn add_declarations(&mut self, declarations: &DeclarationOutputs) {
         bun_removable_features::removable_body!(Check, Abort, {
             use crate::cli::{check_command, compile_command};
-            let emitted = check_command::take_declarations();
+            let emitted = check_command::take_declaration_files();
             let Ok(build) = &mut self.result else {
                 drop(check_command::take_module_types());
                 return;
@@ -278,19 +278,14 @@ impl JSBundleCompletionTask {
             let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
             let outdir =
                 paths::Path::resolve(&[working_directory, &config.dir.list, &config.outdir.list]);
-            let kept = compile_command::add_declaration_files(
+            compile_command::add_declaration_files(
                 emitted,
                 &config.rootdir.list,
                 (!config.outdir.list.is_empty()).then_some(&outdir),
-                false,
+                Some(config.format),
                 &mut self.log,
                 output_files,
             );
-            if kept.is_none() {
-                drop(check_command::take_module_types());
-                self.result = Err(bun_bundler::Error::BuildFailed);
-                return;
-            }
             if let Some(option) = declarations.typed_files_skipped_for {
                 check_command::warn_about_skipped_typed_files(option, &mut self.log);
             }

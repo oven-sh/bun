@@ -150,10 +150,6 @@ pub mod js_meta {
         pub(crate) needs_export_symbol_from_runtime: bool,
         pub(crate) did_wrap_dependencies: bool,
         pub(crate) needs_synthetic_default_export: bool,
-        /// The chunk of the entry point exports properties of `exports_ref` (`exports_read_at_run_time`).
-        pub(crate) reads_exports_at_run_time: bool,
-        /// See `ImportRecordFlags::CHUNK_NAMES_MODULE_EXPORTS`.
-        pub(crate) chunk_names_module_exports: bool,
         pub(crate) wrap: WrapKind,
     }
     pub use crate::WrapKind as Wrap;
@@ -257,7 +253,6 @@ pub struct LinkerGraph<'a> {
     /// This is for cross-module inlining of TypeScript enum constants
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
-    pub(crate) raw_imports: bun_ast::ast_result::RawImports,
 
     /// The files to copy to the output directory, which `AdditionalFile::OutputFile` refers to.
     pub(crate) additional_output_files: Vec<crate::options::OutputFile>,
@@ -310,7 +305,6 @@ impl<'a> LinkerGraph<'a> {
             is_scb_bitset: BitSet::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
-            raw_imports: Default::default(),
             additional_output_files: Vec::new(),
             html_source_indices: Vec::new(),
         }

@@ -36,10 +36,7 @@ use bun_resolver::Resolver;
 
 use crate::Graph::{CssAsts, Graph};
 use crate::linker_graph::{is_external_dynamic_import, top_level_symbol_to_parts};
-use crate::options::{
-    BeforeWriting, BundleOptions, CompileMode, DeclaredBy, DeclaredExports, Format, Loader,
-    SourceMapOption, Target,
-};
+use crate::options::{BundleOptions, CompileMode, Format, Loader, SourceMapOption, Target};
 use crate::{
     AdditionalFile, BundleV2, Chunk, CompileResultForSourceMap, ContentHasher, ImportTracker,
     LinkerGraph, MangledProps, StableRef, WrapKind,
@@ -92,9 +89,6 @@ pub(crate) struct LinkerContext<'l, 'a> {
     /// `__preload` / `__chunks`: modulepreload for split browser `import()`s.
     pub(crate) preload_runtime_ref: Ref,
     pub(crate) chunks_runtime_ref: Ref,
-    /// `__importMeta`, in the CommonJS files of a library.
-    pub(crate) import_meta_runtime_ref: Ref,
-    pub(crate) is_main_runtime_ref: Ref,
 
     pub(crate) options: LinkerOptions<'l>,
 
@@ -211,8 +205,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     /// parts use. A CSS or HTML file has no parts; every record counts.
     pub(crate) fn for_each_file_loaded_by(&self, source_index: u32, mut each: impl FnMut(u32)) {
         let records = &self.graph.ast.items_import_records()[source_index as usize];
-        let is_css = self.parse_graph().css_asts[source_index as usize].is_some();
-        if is_css
+        if self.parse_graph().css_asts[source_index as usize].is_some()
             || self.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html
         {
             for record in records.iter() {
@@ -220,10 +213,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     each(record.source_index.get());
                 }
             }
-            // The namespace object of a CSS module needs the runtime.
-            if !is_css {
-                return;
-            }
+            return;
         }
         let parts_live = &self.graph.parts_live[source_index as usize];
         for (part_index, part) in self.graph.ast.items_parts()[source_index as usize]
@@ -343,8 +333,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             // Browser runtime only (`RUNTIME_PRELOAD_BROWSER`).
             preload_runtime_ref: runtime_export(b"__preload").unwrap_or(Ref::NONE),
             chunks_runtime_ref: runtime_export(b"__chunks").unwrap_or(Ref::NONE),
-            import_meta_runtime_ref: runtime_export(b"__importMeta").unwrap_or(Ref::NONE),
-            is_main_runtime_ref: runtime_export(b"__isMain").unwrap_or(Ref::NONE),
             graph,
             options: LinkerOptions::new(&bundle.transpiler.options),
             unique_key_prefix: b"",
@@ -371,7 +359,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         if this.options.output_format == Format::Cjs || this.options.output_format == Format::Iife {
-            let (is_library, css_asts) = (this.options.is_library, &this.parse_graph().css_asts);
             let ast_cols = this.graph.ast.split_mut();
             let exports_kind: &mut [ExportsKind] = ast_cols.exports_kind;
             let ast_flags_list: &mut [AstFlags] = ast_cols.flags;
@@ -383,9 +370,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 // Loaders default to CommonJS when they are the entry point and the output
                 // format is not ESM-compatible since that avoids generating the ESM-to-CJS
                 // machinery.
-                if ast_flags.contains(AstFlags::HAS_LAZY_EXPORT)
-                    && !(is_library && css_asts[entry_point.get() as usize].is_some())
-                {
+                if ast_flags.contains(AstFlags::HAS_LAZY_EXPORT) {
                     exports_kind[entry_point.get() as usize] = ExportsKind::Cjs;
                 }
 
@@ -509,11 +494,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         if matches!(chunk.content, crate::chunk::Content::Css(_)) {
             OutputKind::Asset
         } else if chunk.entry_point.is_entry_point() {
-            let file = chunk.entry_point.source_index() as usize;
-            match self.is_only_imported(chunk) {
-                true => OutputKind::Chunk,
-                false => self.graph.files.items_entry_point_kind()[file].output_kind(),
-            }
+            self.graph.files.items_entry_point_kind()[chunk.entry_point.source_index() as usize]
+                .output_kind()
         } else {
             OutputKind::Chunk
         }
@@ -998,10 +980,6 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) minify_syntax: bool,
     pub(crate) minify_identifiers: bool,
     pub(crate) is_library: bool,
-    pub(crate) before_writing: Option<BeforeWriting>,
-    pub(crate) writes_package: bool,
-    /// The style sheets that the modules import stay imports.
-    pub(crate) imports_css: bool,
     pub(crate) banner: &'l [u8],
     pub(crate) footer: &'l [u8],
     pub(crate) css_chunking: bool,
@@ -1044,9 +1022,6 @@ impl<'l> LinkerOptions<'l> {
             minify_syntax: options.minify_syntax,
             minify_identifiers: options.minify_identifiers,
             is_library: options.is_library,
-            before_writing: options.before_writing,
-            writes_package: options.writes_package,
-            imports_css: crate::unbundle::imports_css(options),
             banner: &options.banner,
             footer: &options.footer,
             css_chunking: options.css_chunking,
@@ -1605,22 +1580,9 @@ impl<'a> LinkerContext<'_, 'a> {
             }
 
             // Otherwise, replace this statement with a call to "require()"
-            let value = Expr::init(
-                E::RequireString {
-                    import_record_index,
-                    ..Default::default()
-                },
-                loc,
-            );
-            let statement = match namespace_ref.is_empty() {
-                true => Stmt::alloc(
-                    S::SExpr {
-                        value,
-                        ..Default::default()
-                    },
-                    record.range.loc,
-                ),
-                false => Stmt::alloc(
+            stmts
+                .inside_wrapper_prefix
+                .append_non_dependency(Stmt::alloc(
                     S::Local {
                         decls: G::DeclList::from_slice(&[G::Decl {
                             binding: Binding::alloc(
@@ -1630,16 +1592,18 @@ impl<'a> LinkerContext<'_, 'a> {
                                 },
                                 loc,
                             ),
-                            value: Some(value),
+                            value: Some(Expr::init(
+                                E::RequireString {
+                                    import_record_index,
+                                    ..Default::default()
+                                },
+                                loc,
+                            )),
                         }]),
                         ..Default::default()
                     },
                     record.range.loc,
-                ),
-            };
-            stmts
-                .inside_wrapper_prefix
-                .append_non_dependency(statement)
+                ))
                 .expect("unreachable");
             return Ok(true);
         }
@@ -1740,21 +1704,9 @@ impl<'a> LinkerContext<'_, 'a> {
         to_commonjs_ref: Ref,
         runtime_require_ref: Option<Ref>,
         source_index: Index,
-        chunk: &Chunk,
         source: &Source,
         module_info: Option<&mut crate::analyze_transpiled_module::ModuleInfo>,
     ) -> js_printer::PrintResult {
-        let own_chunk = self.is_main_runtime_ref.is_valid().then(|| {
-            let key = crate::chunk::UniqueKey {
-                prefix: self.bundle.unique_key,
-                kind: crate::chunk::QueryKind::Scb,
-                index: source_index.get(),
-            };
-            key.to_string()
-        });
-        let is_copy = self.options.is_library
-            && !self.graph.code_splitting
-            && !chunk.is_entry_point_file(source_index.get());
         let parts_to_print = &[Part {
             stmts: bun_ast::StoreSlice::new_mut(out_stmts),
             ..Default::default()
@@ -1778,9 +1730,6 @@ impl<'a> LinkerContext<'_, 'a> {
             // .const_values = c.graph.const_values,
             ts_enums: Some(&self.graph.ts_enums),
             import_member_bindings: Some(&self.graph.import_member_bindings),
-            raw_imports: Some(&self.graph.raw_imports).filter(|it| it.count() > 0),
-            files_in_chunk: chunk.files_with_parts_in_chunk.keys(),
-            keeps_standard_import_attributes: self.options.is_library,
             has_dynamic_import_items: ast
                 .dynamic_import_aliases
                 .values()
@@ -1791,6 +1740,8 @@ impl<'a> LinkerContext<'_, 'a> {
             minify_syntax: self.options.minify_syntax,
             input_module_type: ast.module_type,
             module_type: self.options.output_format,
+            import_meta_is_empty: self.options.is_library
+                && self.options.output_format == Format::Cjs,
             print_dce_annotations: self.options.emit_dce_annotations,
             has_run_symbol_renamer: true,
 
@@ -1801,17 +1752,6 @@ impl<'a> LinkerContext<'_, 'a> {
             } else {
                 Ref::NONE
             },
-            import_meta_ref: self.import_meta_runtime_ref,
-            import_meta_main: match &own_chunk {
-                _ if is_copy => js_printer::ImportMetaMain::False,
-                Some(own_chunk) => js_printer::ImportMetaMain::OrCall {
-                    is_main: self.is_main_runtime_ref,
-                    entry_point: own_chunk.as_bytes(),
-                },
-                None => js_printer::ImportMetaMain::ForTarget,
-            },
-            unbinds_imported_calls: self.options.is_library
-                && self.options.output_format == Format::Cjs,
             require_ref: match self.options.output_format {
                 Format::Cjs => None, // use unbounded global
                 _ => runtime_require_ref,
@@ -2399,15 +2339,6 @@ impl LinkerContext<'_, '_> {
                         worklist.push(TreeShakeWork::File(other));
                     }
                 }
-            }
-            if self.options.is_library
-                && self.graph.meta.items_flags()[source_index as usize].wrap == WrapKind::Cjs
-            {
-                // `module.exports = { the classes }`
-                worklist.push(TreeShakeWork::Part {
-                    part_index: 1,
-                    source_index,
-                });
             }
             return;
         }
@@ -3999,32 +3930,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             );
         }
         false
-    }
-
-    pub(crate) fn is_only_imported(&self, chunk: &Chunk) -> bool {
-        let flags = self.parse_graph().input_files.items_flags();
-        chunk.entry_point.is_entry_point()
-            && flags[chunk.entry_point.source_index() as usize]
-                .contains(crate::Graph::InputFileFlags::IS_ONLY_IMPORTED)
-    }
-
-    /// The names that the types of an entry point export and that its ESM chunk has to read from an object.
-    pub(crate) fn exports_read_at_run_time<'d>(
-        declared: Option<&'d DeclaredExports>,
-        exports_kind: ExportsKind,
-        aliases: &[Box<[u8], bun_alloc::AstAlloc>],
-    ) -> Vec<&'d [u8]> {
-        let is_read = |(name, by): &&(Box<[u8]>, DeclaredBy)| match by {
-            _ if !strings::is_valid_utf8(name) => false,
-            DeclaredBy::TypesOnly => false,
-            _ if exports_kind == ExportsKind::Cjs => true,
-            DeclaredBy::Import => false,
-            DeclaredBy::Bundle => {
-                exports_kind.is_dynamic() && !aliases.iter().any(|alias| **alias == **name)
-            }
-        };
-        let names = declared.into_iter().flat_map(|it| &it.names);
-        names.filter(is_read).map(|it| &*it.0).collect()
     }
 
     /// The chunk of a lifted CommonJS module exports its namespace object as `default`.

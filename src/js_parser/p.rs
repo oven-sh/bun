@@ -269,11 +269,6 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) symbols: ListManaged<'a, js_ast::Symbol>,
     pub(crate) ts_use_counts: List<'a, u32>,
     pub(crate) exports_ref: Ref,
-    /// With `is_library`, what `exports` names in a file that exports values with `export`. Assigning to it leaves the
-    /// namespace alone.
-    pub(crate) exports_variable_ref: Ref,
-    /// False for `export {}`, and for what only exports types.
-    pub(crate) has_export_of_value: bool,
     pub(crate) require_ref: Ref,
     pub(crate) module_ref: Ref,
     pub(crate) filename_ref: Ref,
@@ -426,8 +421,6 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) emitted_namespace_vars: RefMap,
     pub(crate) is_exported_inside_namespace: RefRefMap,
     pub(crate) local_type_names: StringBoolMap,
-    /// Of the values that `declare` declares, in any scope. They get no symbol.
-    pub(crate) ambient_value_names: List<'a, &'a [u8]>,
 
     // This is the reference to the generated function argument for the namespace,
     // which is different than the reference to the namespace itself:
@@ -1754,8 +1747,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     #[inline]
     pub(crate) fn should_unwrap_common_js_to_esm(&self) -> bool {
         self.options.features.unwrap_commonjs_to_esm
-            || self.exports_variable_ref.is_valid()
-                && self.options.output_format == options::Format::Esm
     }
 
     // ─── Parser.rs `_parse` calls these names (commonjs as one word); other ───
@@ -1947,15 +1938,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         alias: &'a [u8],
         r#ref: Ref,
     ) -> Result<(), crate::Error> {
-        let lifted = (self.commonjs_named_exports.get(alias))
-            .filter(|_| self.exports_variable_ref.is_valid())
-            .map(|it| it.loc_ref.ref_);
-        let recorded = self.named_exports.get(alias);
-        // `export default a; exports.default = a;`
-        if recorded.is_some() && lifted == Some(r#ref) {
-            return Ok(());
-        }
-        if let Some(name) = recorded.filter(|it| Some(it.ref_) != lifted) {
+        if let Some(name) = self.named_exports.get(alias) {
             // Duplicate exports are an error
             let notes: Box<[bun_ast::Data]> = Box::new([bun_ast::Data {
                 text: std::borrow::Cow::Owned(
@@ -1993,9 +1976,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     pub(crate) fn is_deoptimized_common_js(&self) -> bool {
-        self.commonjs_named_exports_deoptimized
-            && self.commonjs_named_exports.count() > 0
-            && self.exports_variable_ref.is_empty()
+        self.commonjs_named_exports_deoptimized && self.commonjs_named_exports.count() > 0
     }
 
     pub(crate) fn record_usage(&mut self, ref_: Ref) {
@@ -3407,15 +3388,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             self.declare_common_js_symbol(js_ast::symbol::Kind::Hoisted, b"exports")?;
         self.module_ref =
             self.declare_common_js_symbol(js_ast::symbol::Kind::Hoisted, b"module")?;
-        if self.options.features.is_library
-            && self.options.bundle
-            && (self.has_export_of_value || self.top_level_await_keyword.len > 0)
-        {
-            self.exports_variable_ref = self.exports_ref;
-            self.exports_ref = self.new_symbol(js_ast::symbol::Kind::Hoisted, b"exports");
-            let namespace = self.exports_ref;
-            VecExt::append(&mut self.module_scope_mut().generated, namespace);
-        }
 
         self.require_ref =
             self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"require")?;
@@ -5216,9 +5188,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         binding.loc,
                         self.load_name_from_ref(bind.r#ref),
                     )?;
-                } else {
-                    let name = self.load_name_from_ref(bind.r#ref);
-                    self.ambient_value_names.push(name);
                 }
             }
             js_ast::b::B::BArray(bind) => {
@@ -6067,38 +6036,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
-    fn runtime_import_meta(&mut self) -> Option<Ref> {
-        (self.options.features.lower_import_meta && !self.is_source_runtime())
-            .then(|| self.runtime_identifier_ref(b"__importMeta"))
-    }
-
-    pub(crate) fn property_of_import_meta(
-        &mut self,
-        name: &'static [u8],
-        loc: bun_ast::Loc,
-    ) -> Expr {
-        let property = E::Dot {
-            target: self.new_expr(E::ImportMeta {}, loc),
-            name: name.into(),
-            name_loc: loc,
-            can_be_removed_if_unused: true,
-            ..Default::default()
-        };
-        self.new_expr(property, loc)
-    }
-
-    pub(crate) fn record_usage_of_import_meta(&mut self) {
-        if let Some(symbol) = self.runtime_import_meta() {
-            self.record_usage(symbol);
-        }
-    }
-
-    pub(crate) fn ignore_usage_of_import_meta(&mut self) {
-        if let Some(symbol) = self.runtime_import_meta() {
-            self.ignore_usage(symbol);
-        }
-    }
-
     #[inline]
     pub(crate) fn value_for_require(&self, loc: bun_ast::Loc) -> Expr {
         debug_assert!(!self.is_source_runtime());
@@ -6131,9 +6068,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // a handle to the `__require` function.
         if self.options.lower_import_meta_main_for_node_js {
             self.record_usage_of_runtime_require();
-        } else if self.options.features.lower_import_meta_main {
-            let is_main = self.runtime_identifier_ref(b"__isMain");
-            self.record_usage(is_main);
         }
         Expr {
             loc,
@@ -8438,86 +8372,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         ref_
     }
 
-    fn part_that_declares(&mut self, all: &[(Ref, Expr)]) -> Result<js_ast::Part, crate::Error> {
-        let loc = bun_ast::Loc::EMPTY;
-        let mut part = js_ast::Part {
-            can_be_removed_if_unused: true,
-            ..Default::default()
-        };
-        let mut decls = G::DeclList::init_capacity(all.len());
-        for &(ref_, value) in all {
-            decls.append_assume_capacity(G::Decl {
-                binding: self.b(B::Identifier { r#ref: ref_ }, loc),
-                value: Some(value),
-            });
-            part.declared_symbols.append(DeclaredSymbol {
-                ref_,
-                is_top_level: true,
-            })?;
-        }
-        let local = S::Local {
-            kind: js_ast::LocalKind::KVar,
-            decls,
-            ..Default::default()
-        };
-        let stmt = self.s(local, loc);
-        part.stmts = self.arena.alloc_slice_copy(&[stmt]).into();
-        Ok(part)
-    }
-
-    /// For `export default a; module.exports = a;`, which is written for a compiler that makes CommonJS of it.
-    pub(crate) fn declare_module_and_exports(
-        &mut self,
-    ) -> Result<Option<js_ast::Part>, crate::Error> {
-        let (module, exports) = (self.module_ref, self.exports_variable_ref);
-        let is_used = |it: Ref| self.symbols[it.inner_index() as usize].use_count_estimate > 0;
-        // They are printed as members of the namespace.
-        let members: Vec<Ref> = (self.commonjs_named_exports.values().iter())
-            .filter(|it| it.needs_decl)
-            .map(|it| it.loc_ref.ref_)
-            .collect();
-        if exports.is_empty() || !is_used(module) && !is_used(exports) && members.is_empty() {
-            return Ok(None);
-        }
-        let loc = bun_ast::Loc::EMPTY;
-        let mut properties = G::PropertyList::init_capacity(2);
-        let namespace = Expr::init_identifier(self.exports_ref, loc);
-        // `if (!module.parent) main();`
-        let parent = self.new_expr(E::Object::default(), loc);
-        for (key, value) in [(&b"exports"[..], namespace), (b"parent", parent)] {
-            properties.append_assume_capacity(G::Property {
-                key: Some(self.new_expr(E::EString::from_static(key), loc)),
-                value: Some(value),
-                ..Default::default()
-            });
-        }
-        let object = E::Object {
-            properties,
-            is_single_line: true,
-            ..Default::default()
-        };
-        let member = E::Dot {
-            target: Expr::init_identifier(module, loc),
-            name: b"exports".into(),
-            name_loc: loc,
-            ..Default::default()
-        };
-        let (object, member) = (self.new_expr(object, loc), self.new_expr(member, loc));
-        let mut part = self.part_that_declares(&[(module, object), (exports, member)])?;
-        part.tag = bun_ast::PartTag::ModuleAndExports;
-        for ref_ in members {
-            part.declared_symbols.append(DeclaredSymbol {
-                ref_,
-                is_top_level: true,
-            })?;
-        }
-        for used in [module, self.exports_ref] {
-            self.symbols[used.inner_index() as usize].use_count_estimate += 1;
-            (part.symbol_uses).put(used, js_ast::symbol::Use::unscoped(1))?;
-        }
-        Ok(Some(part))
-    }
-
     /// Nested scopes are renamed from `Scope::generated`, a file's top level from `Part::declared_symbols`.
     pub(crate) fn declare_temp_var(&mut self, ref_: Ref) {
         let mut scope = self.current_scope_ref();
@@ -9822,8 +9676,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),
             exports_ref: Ref::NONE,
-            exports_variable_ref: Ref::NONE,
-            has_export_of_value: false,
             require_ref: Ref::NONE,
             module_ref: Ref::NONE,
             filename_ref: Ref::NONE,
@@ -9868,7 +9720,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             emitted_namespace_vars: RefMap::default(),
             is_exported_inside_namespace: Default::default(),
             local_type_names: StringBoolMap::default(),
-            ambient_value_names: BumpVec::new_in(arena),
             enclosing_namespace_arg_ref: None,
             jsx_imports: crate::JSXImportSymbols::default(),
             react_refresh: ReactRefresh::default(),

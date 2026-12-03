@@ -158,6 +158,41 @@ pub fn package_around(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((to_native(directory).to_vec(), name))
 }
 
+/// The declaration file that the nearest `package.json` names for the file at `path`. Both paths are native.
+pub fn types_named_for(path: &[u8]) -> Option<Vec<u8>> {
+    /// `types`: of the conditions around `exports`.
+    fn find<'j>(
+        exports: &'j Json,
+        types: Option<&'j [u8]>,
+        is_meant: &dyn Fn(&[u8]) -> bool,
+    ) -> Option<&'j [u8]> {
+        match exports {
+            Json::String(file) => types.filter(|_| is_meant(file)),
+            Json::Array(items) => items.iter().find_map(|it| find(it, types, is_meant)),
+            Json::Object(members) => members.iter().find_map(|(name, value)| {
+                let is_other_subpath = name.starts_with(b".") && name != b".";
+                let own = exports.get(b"types").and_then(Json::as_str);
+                find(
+                    value,
+                    own.or_else(|| types.filter(|_| !is_other_subpath)),
+                    is_meant,
+                )
+            }),
+            _ => None,
+        }
+    }
+    let path = from_native(path);
+    let (session, disk) = (Session::new(), UncachedDisk::new(&path));
+    let (directory, _) = bun_sema::program::package_around(&disk, &path)?;
+    let text = disk.read(&inside(directory, b"package.json"))?;
+    let json = disk.parse_package_json(session.arena(), &text)?;
+    let types = (json.get(b"types").or_else(|| json.get(b"typings"))).and_then(Json::as_str);
+    let fields = [&b"exports"[..], b"module", b"main"].into_iter();
+    let found = (fields.filter_map(|it| json.get(it)))
+        .find_map(|it| find(it, types, &|file| join(directory, file) == path))?;
+    Some(to_native(&join(directory, found)).to_vec())
+}
+
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with
 /// it is a native path.
 pub fn from_argument(cwd: &[u8], path: &[u8]) -> Vec<u8> {

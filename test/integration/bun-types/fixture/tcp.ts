@@ -1,4 +1,5 @@
 import * as Bun from "bun";
+import { expectType } from "./utilities";
 
 await Bun.connect({
   data: { arg: "asdf" },
@@ -177,3 +178,40 @@ await Bun.connect({
   hostname: "localhost",
   port: 1,
 });
+
+// Bun.connect() accepts an already-connected file descriptor (issue #48846)
+declare const connectedFd: number;
+const fdOptions: Bun.FdSocketOptions = {
+  fd: connectedFd,
+  socket: {
+    data() {},
+  },
+};
+expectType(await Bun.connect(fdOptions)).is<Bun.Socket<undefined>>();
+
+expectType(
+  await Bun.connect({
+    fd: connectedFd,
+    data: { arg: "asdf" },
+    socket: {
+      data(socket) {
+        socket.data.arg.toLowerCase();
+      },
+    },
+  }),
+).is<Bun.Socket<{ arg: string }>>();
+
+// The Unix overload stays last, so `Parameters<typeof Bun.connect>` is what it was.
+expectType<Parameters<typeof Bun.connect>[0]>().is<Bun.UnixSocketOptions<unknown>>();
+
+// All three overloads, in order. An editor completes an unfinished call from the first one.
+type ConnectOverloads = typeof Bun.connect extends {
+  (options: infer A): unknown;
+  (options: infer B): unknown;
+  (options: infer C): unknown;
+}
+  ? [A, B, C]
+  : never;
+expectType<ConnectOverloads>().is<
+  [Bun.TCPSocketConnectOptions<unknown>, Bun.FdSocketOptions<unknown>, Bun.UnixSocketOptions<unknown>]
+>();

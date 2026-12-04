@@ -33,7 +33,7 @@ it.skipIf(isWindows)("a .lockb path longer than the path buffer prints 'lockfile
 
   expect(await run(String(dir), name)).toEqual({
     stdout: "",
-    stderr: `lockfile not found: "${join(String(dir), name)}"\n`,
+    stderr: `error: lockfile not found: "${join(String(dir), name)}"\n`,
     exitCode: 1,
   });
 });

@@ -3513,7 +3513,7 @@ describe("invalid arguments throw instead of returning an error value", () => {
       e => e,
     );
     expect(err).toBeInstanceOf(TypeError);
-    expect(err.message).toBe("Expected a function");
+    expect(err.message).toBe("element.onEndTag() expects a function");
   });
 });
 
@@ -3560,7 +3560,11 @@ it("a missing argument is treated as undefined", () => {
     code: "ERR_INVALID_ARG_TYPE",
     message: "Expected string",
   });
-  expect(missing["element.onEndTag()"]).toEqual({ name: "TypeError", code: undefined, message: "Expected a function" });
+  expect(missing["element.onEndTag()"]).toEqual({
+    name: "TypeError",
+    code: undefined,
+    message: "element.onEndTag() expects a function",
+  });
   expect(missing["detached.onEndTag()"]).toEqual({ returned: null });
 });
 

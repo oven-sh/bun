@@ -141,6 +141,16 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             || self.keys_of_found_entry_points.lock().contains(&key)
     }
 
+    pub(super) fn is_entry_point_by_another_loader(&self, key: LoadKey<'_>) -> bool {
+        if key.loader == HostLoader::default() {
+            return false;
+        }
+        let path = to_path(key.path, self.is_case_sensitive);
+        let has_path = |entry: &(Cow<'_, [u8]>, HostLoader)| entry.0 == path;
+        self.keys_of_entry_points.iter().any(has_path)
+            || (self.keys_of_found_entry_points.lock().iter()).any(has_path)
+    }
+
     pub(super) fn add_entry_point(&self, path: &[u8]) -> Option<CodeTarget<'r>> {
         let resolver = self.resolver;
         let request = resolver.loader_request(path, CodeImportKind::EntryPoint, None, None);

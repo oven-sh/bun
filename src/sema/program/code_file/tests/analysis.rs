@@ -342,6 +342,14 @@ fn entry_point_loaded_with_other_loader_is_not_main_module() {
 }
 
 #[test]
+fn entry_point_imported_with_a_type_attribute_is_asked_at_run_time() {
+    let host = host_of(&[]);
+    let main_of = |path| main_answer(&host, &["/a.ts"], path, TEXT_LOADER);
+    assert_eq!(main_of("/a.ts"), None);
+    assert_eq!(main_of("/b.ts"), Some(false));
+}
+
+#[test]
 fn entry_point_spelling_follows_case_rule_of_host() {
     let sensitive = host_of(&[]);
     let insensitive = StatementsHost {

@@ -482,9 +482,9 @@ impl BuildCommand {
                 Ok(d) => bun_sys::Dir { fd: d },
                 Err(err) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> opening root directory {}",
-                        bstr::BStr::new(err.name()),
+                        "<r><red>error<r><d>:<r> could not open the root directory {}: {}",
                         bun_fmt::quote(path),
+                        bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
                 }
@@ -494,9 +494,9 @@ impl BuildCommand {
                 Ok(p) => p,
                 Err(err) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> resolving root directory {}",
-                        bstr::BStr::new(err.name()),
+                        "<r><red>error<r><d>:<r> could not resolve the root directory {}: {}",
                         bun_fmt::quote(path),
+                        bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
                 }

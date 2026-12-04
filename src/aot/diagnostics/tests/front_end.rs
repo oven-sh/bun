@@ -298,9 +298,8 @@ fn macro_exports_stop_build() {
     assert_eq!(
         describe(&written_for_failed_build(&files)),
         [
-            "/project/main.ts:1:1 Err TS100113: cannot use macro in export statement",
-            "/project/main.ts:2:1 Err TS100114: \
-             export from cannot be used with \"type\": \"macro\"",
+            "/project/main.ts:1:1 Err TS100113: An \"export * from\" statement cannot import a macro",
+            "/project/main.ts:2:1 Err TS100114: An \"export {...} from\" statement cannot import a macro",
         ]
     );
 }

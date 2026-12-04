@@ -1434,7 +1434,7 @@ mod draft {
         } else if matches!(name, b"ENOENT" | b"FileNotFound") {
             Output::err(
                 "ENOENT",
-                "Bun could not find a file, and the code that produces this error is missing a better error.",
+                "a file or folder that Bun needed does not exist, and this part of Bun does not say which one. Please report it at https://github.com/oven-sh/bun/issues",
                 (),
             );
         } else if name == b"MissingPackageJSON" {

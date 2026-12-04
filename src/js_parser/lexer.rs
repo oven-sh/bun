@@ -1650,7 +1650,7 @@ impl<'a> Lexer<'a> {
                         0x21 => {
                             if self.peek("--".len()) == b"--" {
                                 self.add_unsupported_syntax_error(
-                                    b"Legacy HTML comments not implemented yet!",
+                                    b"legacy HTML-like comments (\"<!--\")",
                                 )?;
                                 return Ok(());
                             }

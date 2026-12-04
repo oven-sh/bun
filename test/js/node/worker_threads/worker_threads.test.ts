@@ -1795,6 +1795,7 @@ test("*Internal introspection methods are DontEnum on Worker.prototype", () => {
   expect(enumerable).not.toContain("startCpuProfileInternal");
   expect(enumerable).not.toContain("stopCpuProfileInternal");
   expect(enumerable).not.toContain("cpuUsageInternal");
+  expect(enumerable).not.toContain("exitCodeInternal");
 });
 
 test("env: process.env reads in a worker module are evaluated at runtime against the worker's env", async () => {

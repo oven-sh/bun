@@ -1059,7 +1059,7 @@ fn body_mixin_get_blob(
 
 /// `process.exit(code)`. Main-thread is `noreturn`; in a
 /// worker it returns and the caller `panic!`s.
-fn process_exit(global: &JSGlobalObject, code: u8) {
+fn process_exit(global: &JSGlobalObject, code: i32) {
     crate::node::process::exit(global, code);
 }
 

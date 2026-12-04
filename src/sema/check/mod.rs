@@ -1072,6 +1072,8 @@ impl<'s> Program<'s> {
             measurements_crossed: 0,
             undecided_variances: Vec::new(),
             variances_measured: Vec::new(),
+            measured_before_crossing: 0,
+            crossed_before_measuring: 0,
             failed_type_argument: 0,
             order_dependent: Default::default(),
             order_dependent_uses: 0,
@@ -2680,6 +2682,10 @@ pub struct Checker<'p, 's> {
     variances_awaiting_commit: std::cell::RefCell<Vec<(Sym, &'s [u8])>>,
     /// The entries cached since the outermost `variances_worker` call on the stack began.
     variances_measured: Vec<(Sym, &'s [u8])>,
+    /// How many of `variances_measured`, from the first, ended before a measurement in progress was crossed.
+    measured_before_crossing: usize,
+    /// `measurements_crossed` when the outermost `variances_worker` call on the stack began.
+    crossed_before_measuring: u64,
     /// The computed names of `task.file` whose expression `GetConstantValue` was the first to
     /// check. `checkExpressionCached` has then assigned the `links.resolvedType` that
     /// `checkComputedPropertyName` tests before it checks and reports.

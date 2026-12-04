@@ -3163,6 +3163,8 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution_start = self.resolution_start;
         if !was_computing {
             self.variances_measured.clear();
+            self.measured_before_crossing = 0;
+            self.crossed_before_measuring = self.measurements_crossed;
             self.resolution_start = self.stack.len();
         }
         let scope = self.begin_scope();
@@ -3259,6 +3261,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         debug_assert_eq!(variances.len(), params.len());
+        if self.measurements_crossed == self.crossed_before_measuring {
+            self.measured_before_crossing = self.variances_measured.len();
+        }
         if !was_computing && self.task.commits() {
             self.share_measured_variances((sym, has_claim), before, is_open);
         }
@@ -3392,7 +3397,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Each measurement is made in a task of its own, which finds what is published and nothing else of this one. It's
     /// dropped with everything it stored and reported.
     ///
-    /// That's as many symbols as there are in the cycle, from each of them. For a large cycle a thrown-away visit is cheaper.
+    /// What ended before a measurement in progress was crossed depends on none, so measuring it first changes nothing. What
+    /// ended later may have used the results of a cycle. So that's as many symbols as were measured, from each of the latter. For
+    /// a large cycle a thrown-away visit is cheaper.
     fn are_variances_order_independent(&mut self) -> bool {
         const LARGEST_CYCLE: usize = 16;
         if self.variances_measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
@@ -3400,7 +3407,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut spare = self.spare_of_probes.take();
         let measured = &self.variances_measured;
-        let is_independent = measured.iter().all(|&(first, _)| {
+        let mut entries = measured[self.measured_before_crossing..].iter();
+        let is_independent = entries.all(|&(first, _)| {
             let mut checker = Box::new(self.p.checker_reusing(spare.take()));
             checker.set_requested(self.expected);
             checker.copy_left_out_from(self);

@@ -143,8 +143,11 @@ impl<'p, 's> Checker<'p, 's> {
         let symbol = bound.symbol_of_function(self.hir(file), func);
         // The type of the symbol also has its exports.
         if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
-            let signature = self.sig_of_declaration(file, func);
-            return self.type_of_signature(signature, false);
+            // Nothing substitutes the outer type parameters of what is decorated, so an instantiation is the same type.
+            let mut shape = Shape::new_in(self.arena);
+            shape.call.push(self.sig_of_declaration(file, func));
+            shape.has_no_instantiable_symbol = true;
+            return self.synth(shape);
         }
         let parent_scope = bound.scopes[bound.fns[func.idx()].scope.idx()].parent;
         let mapper = self.identity_mapper_for_fns(file, parent_scope, &[(file, func)]);

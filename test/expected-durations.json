@@ -116,6 +116,10 @@
     "default": 2000,
     "asan": 2600
   },
+  "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts": {
+    "default": 6000,
+    "asan": 21000
+  },
   "aot/a-build-goes-on-without-a-file-of-its-project-that-it-cannot-read.test.ts": {
     "default": 1000,
     "asan": 650
@@ -52726,6 +52730,10 @@
     "musl": 540,
     "windows": 610,
     "windows-aarch64": 570
+  },
+  "cli/check/reexports-with-invalid-attributes.test.ts": {
+    "default": 500,
+    "asan": 2000
   },
   "cli/check/references-beside-the-flow-depth-limit.test.ts": {
     "default": 6300,

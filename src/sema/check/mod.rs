@@ -1023,6 +1023,7 @@ impl<'s> Program<'s> {
             instantiation_limit_hits: 0,
             limits_in_earlier_files: 0,
             comparisons_of_deeply_nested_types: 0,
+            references_of_declared_aliases: Default::default(),
             relations_of_this_task: Default::default(),
             relations_of_query: Default::default(),
             spare_relations_of_query: Vec::new(),
@@ -2360,6 +2361,9 @@ pub struct Checker<'p, 's> {
     /// How many comparisons were `TernaryMaybe` because both types were deeply nested (`isDeeplyNestedType`).
     /// That depends on the comparisons in progress and on the order in which the types were created.
     comparisons_of_deeply_nested_types: u64,
+    /// The type references and tuple types that `normalized` has made from deferred ones in declarations of aliases
+    /// without type parameters, since the visit of the file began. See `is_among_declared_aliases`.
+    references_of_declared_aliases: crate::util::FxHashSet<TypeId>,
     /// How many times a base constraint was cut short, or an entry of `constraints_of_this_task` was read.
     constraint_cuts: std::cell::Cell<u64>,
     /// `Relation.size()`, indexed by `relate::Relation`: the entries of `relations` that this task has

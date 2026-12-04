@@ -1963,9 +1963,18 @@ impl<'p, 's> Checker<'p, 's> {
                     self.substitution_intersection(base, constraint)
                 }
                 // `createTypeReference(t.Target(), getTypeArguments(t))`, of a deferred type reference.
-                TypeData::Tuple { .. } => return self.without_alias_of_reference(t),
+                TypeData::Tuple { .. } => {
+                    let n = self.without_alias_of_reference(t);
+                    if n != t {
+                        self.note_reference_of_deferred(t, n);
+                    }
+                    return n;
+                }
                 TypeData::Ref { .. } => match self.without_alias_of_reference(t) {
-                    n if n != t => n,
+                    n if n != t => {
+                        self.note_reference_of_deferred(t, n);
+                        n
+                    }
                     _ => self.single_base_for_non_augmenting_subtype(t).unwrap_or(t),
                 },
                 data if is_fresh_literal_kind(data) => self.with_freshness(t, false),
@@ -4888,7 +4897,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let save_reliability = std::mem::replace(&mut self.reliability, 0);
-        let result = if r.expanding == REC_BOTH {
+        let result = if r.expanding == REC_BOTH
+            && !(self.is_among_declared_aliases(&r.source_stack)
+                && self.is_among_declared_aliases(&r.target_stack))
+        {
             self.comparisons_of_deeply_nested_types += 1;
             self.task.hold_back();
             Ternary::MAYBE
@@ -5264,6 +5276,34 @@ impl<'p, 's> Checker<'p, 's> {
                         && !self.types().is_built_from(last, t)
                 }
             }
+    }
+
+    /// Remembers what `normalized` has made of the deferred reference `t`, for `is_among_declared_aliases`.
+    #[cold]
+    #[inline(never)]
+    fn note_reference_of_deferred(&mut self, t: TypeId, reference: TypeId) {
+        let deferred = self.types().deferred(t);
+        if !self.answers_lowering && deferred.is_some_and(|it| it.mapper == MapperId::IDENTITY) {
+            self.references_of_declared_aliases.insert(reference);
+        }
+    }
+
+    /// True if the comparisons in progress go from one declaration of an alias without type parameters to the next, on
+    /// the side of `stack`. There are finitely many of those, so if it's true of both sides, the comparison ends without
+    /// being cut off. tsgo may cut it off, depending on which types earlier comparisons have made, and the answer then
+    /// depends on which of the comparisons below it have been made before. Those can be another task's.
+    ///
+    /// What isn't from such a declaration, as the types of the outermost comparison, is fine if it isn't nested deeply.
+    #[cold]
+    #[inline(never)]
+    fn is_among_declared_aliases(&self, stack: &[(TypeId, u32)]) -> bool {
+        let declared = &self.references_of_declared_aliases;
+        let is_from_elsewhere = |&&(t, _): &&(TypeId, u32)| match self.data(t) {
+            TypeData::Union(_) => false,
+            TypeData::Anon { mapper, .. } => *mapper != MapperId::IDENTITY,
+            data => !is_primitive_kind(data) && !declared.contains(&t),
+        };
+        !declared.is_empty() && stack.iter().filter(is_from_elsewhere).count() < 3
     }
 
     /// `is_deeply_nested_type` of the last entry of the stack, at depth 3. `identities` has an `OnStack` for

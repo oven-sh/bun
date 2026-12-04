@@ -23,6 +23,7 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <utility>
 
 #include <wtf/Assertions.h>
 
@@ -157,6 +158,10 @@ public:
 
     void updateDate() {
         time_t now = time(0);
+        /* Every connection that finds the server idle gets here. */
+        if (std::exchange(dateSecond, now) == now) {
+            return;
+        }
         struct tm tstruct = {};
 #ifdef _WIN32
         gmtime_s(&tstruct, &now);
@@ -181,6 +186,7 @@ public:
     }
 
     char date[32];
+    time_t dateSecond = -1;
 
     /* Good 16k for SSL perf. */
     static constexpr unsigned int CORK_BUFFER_SIZE = 128 * 1024;

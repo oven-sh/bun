@@ -1284,6 +1284,8 @@ pub struct Options<'a> {
     pub indent: Indentation,
     // allocator dropped — global mimalloc (this is an AST crate but Options.allocator is the global default)
     pub source_map_handler: Option<SourceMapHandler<'a>>,
+    /// `print_ast` hands `source_map_handler` an `InternalSourceMap` whatever the platform.
+    pub internal_source_map: bool,
     pub target: bun_ast::Target,
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
@@ -1366,6 +1368,7 @@ impl<'a> Default for Options<'a> {
             hmr_ref: Ref::NONE,
             indent: Indentation::default(),
             source_map_handler: None,
+            internal_source_map: false,
             target: bun_ast::Target::Browser,
             module_info: None,
             input_files_for_dev_server: None,
@@ -7522,7 +7525,8 @@ pub(crate) fn get_source_map_builder<'a, const IS_BUN_PLATFORM: bool>(
     let mut builder = SourceMap::chunk::Builder {
         source_map: SourceMap::chunk::SourceMapFormat::init(
             // opts.source_map_allocator orelse opts.allocator — allocator dropped
-            IS_BUN_PLATFORM && generate_source_map == GenerateSourceMap::Lazy,
+            (IS_BUN_PLATFORM || opts.internal_source_map)
+                && generate_source_map == GenerateSourceMap::Lazy,
         ),
         cover_lines_without_mappings: true,
         line_offset_tables: match opts.line_offset_tables.take() {

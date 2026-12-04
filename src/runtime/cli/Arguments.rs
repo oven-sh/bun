@@ -1314,7 +1314,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                     Ok(v) => Some(v),
                     Err(_) => {
                         bun_core::pretty_errorln!(
-                            "<r><red>error<r>: Invalid elide-lines: \"{}\"",
+                            "<r><red>error<r>: Invalid --elide-lines: \"{}\". Must be a non-negative integer",
                             BStr::new(elide_lines)
                         );
                         Global::exit(1);
@@ -1341,7 +1341,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             && let Some(filter) = typed.iter().skip(1).find(|it| !reads_as_path_of_tests(it))
         {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b>{}<r> is a filter, and --files-from takes none beside it. For the file or folder of that name write <b>./{}<r>",
+                "<r><red>error<r>: <b>{}<r> is a filter, and --files-from can't be combined with filters. To pass the file or folder of that name, write <b>./{}<r>",
                 BStr::new(filter),
                 BStr::new(filter)
             );
@@ -1979,7 +1979,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                     Ok(v) => Some(v),
                     Err(_) => {
                         bun_core::pretty_errorln!(
-                            "<r><red>error<r>: Invalid elide-lines: \"{}\"",
+                            "<r><red>error<r>: Invalid --elide-lines: \"{}\". Must be a non-negative integer",
                             BStr::new(elide_lines)
                         );
                         Global::exit(1);
@@ -2139,7 +2139,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                 Ok(v) => v,
                 Err(_) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r>: Invalid timeout: \"{}\"",
+                        "<r><red>error<r>: Invalid --timeout: \"{}\". Must be a non-negative integer (milliseconds)",
                         BStr::new(timeout_ms)
                     );
                     Output::flush();
@@ -2156,7 +2156,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                 Ok(v) => v,
                 Err(_) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r>: Invalid max-concurrency: \"{}\"",
+                        "<r><red>error<r>: Invalid --max-concurrency: \"{}\". Must be a non-negative integer",
                         BStr::new(max_concurrency)
                     );
                     Global::exit(1);
@@ -2477,7 +2477,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
             Ok(v) => Some(v),
             Err(_) => {
                 bun_core::pretty_errorln!(
-                    "<red>error<r>: Invalid seed value: {}",
+                    "<red>error<r>: Invalid --seed: {}. Must be a non-negative integer",
                     BStr::new(seed_str)
                 );
                 Global::exit(1);
@@ -2665,7 +2665,7 @@ fn parse_build_command_options(
             opts.packages = Some(api::PackagesMode::External);
         } else {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: Invalid packages setting: \"{}\"",
+                "<r><red>error<r>: Invalid --packages: \"{}\". Must be \"bundle\" or \"external\"",
                 BStr::new(packages)
             );
             Global::crash();
@@ -3200,7 +3200,7 @@ fn parse_build_command_options(
             opts.source_map = Some(api::SourceMapMode::Linked);
         } else {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: Invalid sourcemap setting: \"{}\"",
+                "<r><red>error<r>: Invalid --sourcemap: \"{}\". Must be \"none\", \"inline\", \"external\" or \"linked\"",
                 BStr::new(setting)
             );
             Global::crash();

@@ -1131,7 +1131,7 @@ describe.concurrent("bun run", () => {
 
       if (stderr.includes("myscript.ts") && stderr.includes("EACCES")) {
         // for some reason on musl, the run_here folder is in $PATH
-        // 'error: Failed to run "myscript.ts" due to:\nEACCES: run_here/myscript.ts: Permission denied (posix_spawn())'
+        // 'error: Failed to run "myscript.ts":\nEACCES: run_here/myscript.ts: Permission denied (posix_spawn())'
       } else {
         expect(stderr).toBe('error: Module not found "myscript.ts"\n');
       }

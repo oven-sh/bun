@@ -271,9 +271,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                         err,
                         "'bun build --app' cannot find your application's config file\n\
                          \n\
-                         The default location for this is `bun.app.ts`\n\
-                         \n\
-                         TODO: insert a link to `bun.com/docs`",
+                         The default location for this is `bun.app.ts`",
                         (),
                     );
                     Global::crash();
@@ -349,6 +347,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             return Err(js_err(global.throw_value(err.to_error().unwrap_or(err))));
         }
     };
+
+    if let Some(setup) = options.bundler_options.plugin_setup.get() {
+        let setup = setup.as_promise().unwrap();
+        setup.set_handled();
+        vm.wait_for_promise(AnyPromise(setup))
+            .map_err(|stopped| js_err(stopped.throw(vm.global())))?;
+        if let Unwrapped::Rejected(err) = setup.unwrap(jsc_vm, UnwrapMode::MarkHandled) {
+            return Err(js_err(global.throw_value(err)));
+        }
+    }
 
     let framework = &mut options.framework;
 

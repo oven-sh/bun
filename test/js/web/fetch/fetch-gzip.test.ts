@@ -1360,8 +1360,8 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
   };
   const rawStartingWith = (first: number, len: number) =>
     Buffer.concat([stored(first, plain.subarray(0, len)), stored(0x01, plain.subarray(len))]);
-  // A 32K-window zlib stream whose header declares a 512-byte window. Its matches reach back 4096 bytes.
-  const noise = Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 2654435761) >>> 24));
+  // A 32K-window zlib stream whose header declares a 512-byte window. Its matches reach back 600 bytes.
+  const noise = Buffer.from(Array.from({ length: 600 }, (_, i) => Number(Bun.hash.crc32(`${i}`)) & 255));
   const lyingWindow = deflateSync(Buffer.concat([noise, noise]));
   lyingWindow.set([0x18, 0x19]);
   // One body that is valid as a zlib stream and as raw deflate, with different content. As zlib: the header
@@ -1381,6 +1381,7 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
     raw78: rawStartingWith(0x78, 1000), // 78 e8: the first byte of a zlib stream, but not a zlib header
     wb9: deflateSync(plain, { windowBits: 9 }),
     wb15: deflateSync(plain),
+    lyingWindow,
     twoReadings, // fetch() must return the zlib reading
     // Only gzip has members. Behind the others, one is stray bytes like any.
     rawThenMember: Buffer.concat([deflateRawSync(plain), gzipSync("more")]),
@@ -1389,7 +1390,6 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
   };
   const fails: Record<string, Buffer> = {
     rawPassing1950: rawStartingWith(0x78, 769), // 78 01: raw deflate that starts with a valid zlib header
-    lyingWindow,
     oneInvalidByte: Buffer.from([0x07]), // the reserved block type
   };
 
@@ -1454,7 +1454,7 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
     plain: plain.toString("base64"),
     bodies: base64({ ...decodes, ...fails }),
     // The content that fetch() must return, for a body that does not hold `plain`.
-    decoded: base64({ twoReadings: zlibReading, oneByte: Buffer.alloc(0) }),
+    decoded: base64({ lyingWindow: Buffer.concat([noise, noise]), twoReadings: zlibReading, oneByte: Buffer.alloc(0) }),
   });
   // One word per split (0, 1, 2) in each framing.
   const everyCell = (result: string) => {

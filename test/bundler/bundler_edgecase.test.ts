@@ -816,7 +816,7 @@ describe("bundler", () => {
     },
     entryPointsRaw: ["/entry.js"],
     bundleErrors: {
-      "<bun>": ['ModuleNotFound resolving "/entry.js" (entry point)'],
+      "<bun>": ['Could not find the entry point "/entry.js"'],
     },
   });
   itBundled("edgecase/AssetEntryPoint", {

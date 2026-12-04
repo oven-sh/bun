@@ -760,7 +760,7 @@ fn the_fields_of_containers_are_checked() {
 }
 
 #[test]
-fn a_zlib_stream_keeps_to_the_window_in_its_header() {
+fn a_zlib_stream_keeps_to_the_window_in_its_header_if_asked() {
     // With many bytes behind the match or few, and where the output starts over in the window.
     for (matches, trailing) in [(0, 0), (0, 40), (127, 40), (128, 40), (129, 40), (130, 40)] {
         for (distance, is_within) in [(256, true), (257, false), (258, false)] {
@@ -774,9 +774,12 @@ fn a_zlib_stream_keeps_to_the_window_in_its_header() {
                 .finish();
             let plain = vec![7; 300 + 258 * (matches + 1) + trailing];
             let stream = [&[0x08, 0x1d], &in_zlib(&raw, &plain, None)[2..]].concat();
-            let result = run(&mut Inflater::new(Container::Zlib), &stream, false, || {
-                (999, 60_000)
-            });
+            let mut inflater = Inflater::new(Container::Zlib);
+            let result = run(&mut inflater, &stream, false, || (9, 99));
+            assert_eq!(result.end, End::Stream(stream.len()));
+            inflater.reset();
+            inflater.keep_to_window();
+            let result = run(&mut inflater, &stream, false, || (999, 60_000));
             let expected = match is_within {
                 true => (plain.len(), End::Stream(stream.len())),
                 false => (300 + 258 * matches, Damage::DistanceTooFarBack.into()),
@@ -796,9 +799,10 @@ fn what_a_header_says_holds_for_its_stream_only() {
         .copy(100, WINDOW_SIZE)
         .end_block()
         .finish();
-    let mut inflater = Inflater::new(Container::ZlibOrGzip);
+    let mut inflater = Inflater::from_zlib_window_bits(32).unwrap();
     for header in [&[0x08, 0x1d][..], &in_gzip(&raw, &plain)[..40]] {
         for stream in [in_gzip(&raw, &plain), in_zlib(&raw, &plain, None)] {
+            inflater.keep_to_window();
             step(&mut inflater, &mut &*header, 9, false).1.unwrap();
             inflater.reset();
             let result = run(&mut inflater, &stream, false, || (999, 999));
@@ -1375,6 +1379,7 @@ fn what_the_window_has_put_together_comes_first() {
         let stream = [&[0x08, 0x1d], &in_zlib(&raw, &plain, None)[2..]].concat();
         let (mut inflater, mut out) = (Inflater::new(Container::Zlib), Vec::with_capacity(99_999));
         let (mut first, mut second) = stream.split_at(2 + 5 + 9);
+        inflater.keep_to_window();
         inflater.inflate_to_vec(&mut first, &mut out, 9).unwrap();
         let status = inflater.inflate_to_vec(&mut second, &mut out, usize::MAX);
         assert!(status == Ok(Status::StreamEnd) && out == plain);
@@ -1584,6 +1589,7 @@ fn a_period_is_no_longer_than_the_header_allows() {
         // So that a step ends in front of the match.
         let mut out = Vec::with_capacity(start.len() + SPARE_CAPACITY - 1);
         let mut inflater = Inflater::new(Container::Zlib);
+        inflater.keep_to_window();
         let status = inflater.inflate_to_vec(&mut &stream[..], &mut out, usize::MAX);
         assert_eq!(status, expected);
     }

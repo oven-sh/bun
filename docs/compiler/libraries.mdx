@@ -5,11 +5,11 @@ description: "Which npm packages don't work with bun compile and what to use ins
 
 <Warning>Ahead-of-time compilation is experimental.</Warning>
 
-Nearly every npm package works with [`bun compile`](/compiler/aot) as it is. This page has the exceptions.
+Nearly every npm package works with [`bun compile`](/compiler/aot) unchanged. This page lists the exceptions.
 
 ## Packages that don't work
 
-These [replace part of a built-in object](/compiler/compatibility#built-in-objects-are-read-only), and stop with `TypeError: Cannot assign to ...`.
+These packages [change built-in objects](/compiler/compatibility#built-in-objects-are-read-only), so most of them throw `TypeError: Cannot assign to ...`.
 
 | Package                                                                                               | Use instead                                                               |
 | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
@@ -28,22 +28,22 @@ These [replace part of a built-in object](/compiler/compatibility#built-in-objec
 | `tar` 6, `minizlib` 2                                                                                 | `tar` 7                                                                   |
 | `collections`, `prototype`                                                                            | No replacement                                                            |
 
-Adding to a built-in object is allowed. `core-js` 3, `reflect-metadata`, `regenerator-runtime`, `colors`, `mockdate` and `sinon` with its fake timers all work. So does `next`, which logs a line that begins with `Failed to install` when it starts.
+Adding to a built-in object is allowed. `core-js` 3, `reflect-metadata`, `regenerator-runtime`, `colors`, `mockdate` and `sinon` with its fake timers all work. `next` works too, but logs a line that begins with `Failed to install` at startup.
 
-These [hook the module loader](/compiler/compatibility#loader-hooks-and-the-module-cache). The hook never runs for a compiled file. `--no-aot` doesn't change that.
+These packages [hook the module loader](/compiler/compatibility#loader-hooks-and-the-module-cache). The build resolves your imports ahead of time, with or without `--no-aot`, so the hooks don't see them.
 
-| Package                                                   | Use instead                                        |
-| --------------------------------------------------------- | -------------------------------------------------- |
-| `module-alias`, `tsconfig-paths`                          | `paths` in `tsconfig.json`                         |
-| `pirates`, `@babel/register`, `sucrase/register`          | Nothing. The build compiles TypeScript and JSX     |
-| `require-in-the-middle`, `@opentelemetry/instrumentation` | No replacement. Nothing they patch is instrumented |
-| `clear-module`                                            | No replacement. A module runs once                 |
+| Package                                                   | Use instead                                                                                                    |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `module-alias`, `tsconfig-paths`                          | `paths` in `tsconfig.json`                                                                                     |
+| `pirates`, `@babel/register`, `sucrase/register`          | Nothing. The build compiles TypeScript and JSX                                                                 |
+| `require-in-the-middle`, `@opentelemetry/instrumentation` | No replacement. They instrument nothing. With `--no-aot`, they can patch built-in modules that you `require()` |
+| `clear-module`                                            | No replacement. A module runs once                                                                             |
 
-A package that reads files beside its own code needs them [embedded](/compiler/compatibility#files-beside-your-code).
+`express`, `pino` and `require-directory` work, but [need help finding their files](/compiler/compatibility#files-that-packages-read).
 
 ## Frameworks
 
-Next.js and Angular put the paths of your pages together while the server runs, so the build doesn't find them. Pass the pages as entry points, and what the server reads from disk with [`--asset`](/compiler/executables#embed-directories). The other frameworks only need the assets.
+Embed the files that the server reads from disk with [`--asset`](/compiler/executables#embed-directories). Next.js and Angular also load your pages by paths that they build at runtime, so pass the pages as entry points.
 
 ```bash terminal icon="terminal"
 # Next.js with output: "standalone", in .next/standalone

@@ -310,6 +310,8 @@ void discardBackEndOptionsOfEnvironment();
 extern "C" [[noreturn]] void Bun__outOfMemory();
 #if OS(LINUX)
 #include <mimalloc.h>
+#include <wtf/AvailableMemory.h>
+#include <wtf/MemoryFootprint.h>
 // Declared in mimalloc's internal headers, and compiled as C++ here. mimalloc reads vm.overcommit_memory when it starts.
 bool _mi_os_has_overcommit(void);
 #endif
@@ -357,6 +359,19 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
     return !strncmp(entry, "BUN_JSC_", 8) && !isOptionThatCompiledCodeTakesFromEnvironment(entry + 8);
 }
 #endif
+
+// The footprint is past the part of memory where JSC's collector calls memory critical (Heap::overCriticalMemoryThreshold).
+// BUN_JSC_forceRAMSize stands in for the size of memory, as it does for the collector's heap sizes.
+extern "C" bool Bun__isMemoryFootprintCritical()
+{
+#if OS(LINUX)
+    const size_t forcedRAMSize = JSC::Options::forceRAMSize();
+    const double inUse = forcedRAMSize ? static_cast<double>(WTF::memoryFootprint()) / static_cast<double>(forcedRAMSize) : WTF::percentAvailableMemoryInUse();
+    return inUse > JSC::Options::criticalGCMemoryThreshold();
+#else
+    return false;
+#endif
+}
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(const char* ptr, size_t length), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
@@ -466,15 +481,8 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
 #if OS(LINUX)
             // mimalloc is told to discard nothing below a size: 2 MiB under gVisor (bun_core::is_gvisor), or what
             // MIMALLOC_ARENA_PURGE_MIN_SIZE says. The pages of a MarkedBlock that hold no cell are less than the block.
-            if (mi_option_get_size(mi_option_arena_purge_min_size) >= JSC::MarkedBlock::blockSize) {
+            if (mi_option_get_size(mi_option_arena_purge_min_size) >= JSC::MarkedBlock::blockSize)
                 JSC::Options::decommitUnusedMarkedBlockPages() = false;
-                // What a collection frees then stays resident and is used again. Above 80% of the memory limit JSC
-                // would make every collection a full one to get under it, which nothing it frees can do. The two
-                // fractions are where the heap stops growing by half of itself, read from the same resident size.
-                JSC::Options::criticalGCMemoryThreshold() = 0.95;
-                JSC::Options::smallHeapRAMFraction() = 0.95;
-                JSC::Options::mediumHeapRAMFraction() = 0.98;
-            }
 #endif
 
             // The front end and the engine are Bun's own, so a build does not verify the program between them. Bun's tests do.

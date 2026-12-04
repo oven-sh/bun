@@ -440,10 +440,25 @@ describe("heapStats() mimalloc integration", () => {
       }
       console.log("done");
     `;
+    // The same heap, and then collections with the thread idle in between until 32 MB of it went back.
+    const untilReleased = /* js */ `
+      let live = [];
+      for (let i = 0; i < 40000; i++)
+        live.push(i % 3 === 0 ? Buffer.alloc(2048 + (i % 7) * 512, 97).latin1Slice() : i % 3 === 1 ? new Array(512).fill(i) : new Uint8Array(3000));
+      for (let i = 0; i < live.length; i++) if (i % 16 !== 0) live[i] = undefined;
+      globalThis.live = live;
+      const before = process.memoryUsage.rss();
+      const deadline = performance.now() + 20000;
+      do {
+        Bun.gc(true);
+        await Bun.sleep(50);
+      } while (before - process.memoryUsage.rss() < 32 * 1024 * 1024 && performance.now() < deadline);
+      console.log("done");
+    `;
     let dir: ReturnType<typeof tempDir>;
     let preload: string;
     beforeAll(async () => {
-      dir = tempDir("gvisor-uname", { "shim.c": shim, "fragment.js": fragment });
+      dir = tempDir("gvisor-uname", { "shim.c": shim, "fragment.js": fragment, "until-released.js": untilReleased });
       const library = join(String(dir), "shim.so");
       await using compiler = Bun.spawn({
         cmd: [cc!, "-shared", "-fPIC", "-o", library, join(String(dir), "shim.c")],
@@ -481,13 +496,26 @@ describe("heapStats() mimalloc integration", () => {
     // Not ASAN: there JSC does not allocate through mimalloc, and hands its own blocks of 16 KiB back to the system.
     test.concurrent.skipIf(isASAN)("no discard is shorter than 2 MiB", async () => {
       const [gvisor, linux] = await Promise.all([
-        run(["fragment.js"], { SHIM_GVISOR: "1" }),
+        run(["fragment.js"], { SHIM_GVISOR: "1", BUN_JSC_forceRAMSize: String(64 * 2 ** 30) }),
         run(["fragment.js"], { MIMALLOC_ARENA_PURGE_MIN_SIZE: "0" }),
       ]);
       expect(shortDiscards(gvisor)).toEqual({ short: [], stdout: "done\n", exitCode: 0 });
       // ..and the same script makes them where the kernel is Linux: the shim sees what there is to see.
       expect(shortDiscards(linux).short).not.toBeEmpty();
       expect(linux.exitCode).toBe(0);
+    });
+
+    // What stays resident that way can be most of the memory there is, and the system ends a process that is over its
+    // limit. So the size holds until the footprint is where JSC's collector calls memory critical, 80% of memory, which
+    // the idle timer of the collector looks at. BUN_JSC_forceRAMSize says how much memory there is.
+    test.concurrent.skipIf(isASAN)("memory goes back by the page again once it is short", async () => {
+      const short = await run(["until-released.js"], {
+        SHIM_GVISOR: "1",
+        BUN_JSC_forceRAMSize: String(64 * 2 ** 20),
+        BUN_GC_TIMER_INTERVAL: "50",
+      });
+      expect(shortDiscards(short).short).not.toBeEmpty();
+      expect({ stdout: short.stdout, exitCode: short.exitCode }).toEqual({ stdout: "done\n", exitCode: 0 });
     });
 
     test.concurrent("the environment still sets another size", async () => {

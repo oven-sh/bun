@@ -602,6 +602,10 @@ impl Checker<'_, '_> {
         {
             self.task.discard_until_imports_are_checked();
         }
+        // The check of an earlier file finds what's stored under a record, and then it doesn't get here.
+        if self.stack.iter().any(|q| q.file_that_names_it().is_none()) {
+            self.discard_task_unless_first();
+        }
         true
     }
 

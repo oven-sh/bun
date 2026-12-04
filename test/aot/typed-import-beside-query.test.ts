@@ -128,30 +128,40 @@ console.log(JSON.stringify({
 `,
 };
 
-test("import one file of code as data by a computed name beside the type as a query", async () => {
-  using dir = tempDir("aot-computed-data-import-beside-query", computedFiles);
-  const directory = String(dir);
-  const expected = {
-    list: true,
-    keys: [],
-    text: true,
-    other: true,
-    literal: true,
-    ends: ["/x.mjs?text", "/x.mjs?type=text", "/y.mjs?text"],
-    query: true,
-    typeQuery: true,
-  };
-  const plain = await run([bunExe(), "main.ts"], directory, bunEnv);
-  expect(JSON.parse(plain.stdout)).toEqual(expected);
-  const program = join(directory, "program");
-  const built = await run(
-    [bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", program],
-    directory,
-    bunEnv,
-  );
-  expect(built.stderr).not.toContain("internal compiler error");
-  expect(built.exitCode).toBe(0);
-  const compiled = await run([program], directory, bunEnv);
-  expect(JSON.parse(compiled.stdout)).toEqual(expected);
-  expect(compiled.exitCode).toBe(0);
-}, 180_000);
+// The last is the program that runs.
+const runs: Record<string, string[][]> = {
+  "an executable": [["build", "--compile", "--aot", "main.ts", "--outfile", "program"], ["./program"]],
+  "a program in place": [
+    ["build", "--compile", "--aot", "--compile-in-place", "main.ts", "--outfile", "program"],
+    ["./program"],
+  ],
+  "bun run --aot": [["run", "--aot", "main.ts"]],
+};
+
+for (const [name, commands] of Object.entries(runs)) {
+  test(`${name}: import one file of code as data by a computed name beside the type as a query`, async () => {
+    using dir = tempDir("aot-computed-data-import-beside-query", computedFiles);
+    const directory = String(dir);
+    const expected = {
+      list: true,
+      keys: [],
+      text: true,
+      other: true,
+      literal: true,
+      ends: ["/x.mjs?text", "/x.mjs?type=text", "/y.mjs?text"],
+      query: true,
+      typeQuery: true,
+    };
+    const plain = await run([bunExe(), "main.ts"], directory, bunEnv);
+    expect(JSON.parse(plain.stdout)).toEqual(expected);
+    for (const [index, [first, ...rest]] of commands.entries()) {
+      const command = first === "./program" ? [join(directory, "program")] : [bunExe(), first, ...rest];
+      const ran = await run(command, directory, bunEnv);
+      expect(ran.stderr).not.toContain("internal compiler error");
+      if (index === commands.length - 1) {
+        expect(JSON.parse(ran.stdout)).toEqual(expected);
+      }
+      expect(ran.exitCode).toBe(0);
+    }
+  }, 180_000);
+}

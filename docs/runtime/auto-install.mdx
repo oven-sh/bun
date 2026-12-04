@@ -15,7 +15,7 @@ foo();
 
 The first time you run this script, Bun auto-installs `"foo"` and caches it. Later runs use the cached version.
 
-Auto-install is off when a [security scanner](/runtime/bunfig#install-security-scanner) is configured, in the global `.bunfig.toml` or in a `bunfig.toml` of the [project](#project-root). It's also off when Bun can't read or parse one of those files, or a `package.json` it reads to find the project. `-i` and `--install` don't turn it back on: the import fails and tells you to run `bun install`.
+Auto-install is off when a [security scanner](/runtime/bunfig#install-security-scanner) is configured, in the global `.bunfig.toml` or in a `bunfig.toml` of the [project](#project-root). It's also off when Bun can't parse one of those files, or can't read or parse a `package.json` it reads to find the project. `-i` and `--install` don't turn it back on: the import fails and tells you to run `bun install`.
 
 ---
 

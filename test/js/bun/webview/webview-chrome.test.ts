@@ -548,7 +548,12 @@ it("chrome: a renderer crash rejects the view's pending work and closes only tha
   try {
     await view.navigate(html("<button id=b>crashing</button>"));
     await other.navigate(html("<title>other</title>"));
-    const { targetInfos: before } = await other.cdp("Target.getTargets");
+    const { targetInfo } = await view.cdp<{ targetInfo: { targetId: string } }>("Target.getTargetInfo");
+    const listed = async () => {
+      const { targetInfos } = await other.cdp<{ targetInfos: { targetId: string }[] }>("Target.getTargets");
+      return targetInfos.some(info => info.targetId === targetInfo.targetId);
+    };
+    expect(await listed()).toBe(true);
     // Both reject in the same turn, so both need a handler before the
     // first await, or the second one reports as an unhandled rejection.
     const settled = await Promise.allSettled([view.evaluate("new Promise(() => {})"), view.cdp("Page.crash")]);
@@ -562,10 +567,10 @@ it("chrome: a renderer crash rejects the view's pending work and closes only tha
     expect(() => view.reload()).toThrow(closed("reload"));
 
     expect(await other.evaluate("document.title")).toBe("other");
-    // The crashed tab is gone from the browser: one page target fewer.
-    const { targetInfos: after } = await other.cdp("Target.getTargets");
-    const pages = (infos: { type: string }[]) => infos.filter(info => info.type === "page").length;
-    expect(pages(after)).toBe(pages(before) - 1);
+    // Bun closed the crashed tab. Chrome answers that before the tab leaves
+    // its list, so ask until it has.
+    let stillListed = true;
+    while (stillListed) stillListed = await listed();
   } finally {
     view.close();
     other.close();

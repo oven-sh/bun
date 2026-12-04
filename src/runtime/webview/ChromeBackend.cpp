@@ -1181,7 +1181,11 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
             m_sessions.remove(it);
             return;
         }
-        endView(view, createError(g, "page detached (crashed or closed)"_s));
+        JSC::EnsureStillAliveScope viewRoot { view };
+        bool navigationFailed = !!view->m_pendingNavigate;
+        JSValue err = createError(g, "page detached (crashed or closed)"_s);
+        endView(view, err);
+        if (navigationFailed) callOnNavigationFailed(g, view, err);
         updateKeepAlive();
         return;
     }
@@ -1346,7 +1350,7 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
         JSC::EnsureStillAliveScope viewRoot { view };
         // Last, so a view that a listener creates keeps a WebSocket connection open.
         auto keepAlive = WTF::makeScopeExit([this] { updateKeepAlive(); });
-        bool navigationFailed = crashed && !!view->m_pendingNavigate;
+        bool navigationFailed = !!view->m_pendingNavigate;
         // close() is a no-op on a closed view, so nothing else closes the tab.
         send(0, Command(nextId(), "Target.closeTarget"_s).str("targetId"_s, view->m_targetId));
         view->m_crashed = crashed;

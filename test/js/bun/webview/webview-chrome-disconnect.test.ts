@@ -280,7 +280,7 @@ test.concurrent.each([
 // Inspector.detached is also the first thing Chrome sends when the tab is
 // closed from outside Bun, followed by the browser-level
 // Target.detachedFromTarget. Nothing tells the two apart, so that event says
-// "crashed or closed" and, like a close, is not a failed navigation.
+// "crashed or closed". Whichever it was, a navigation that was waiting failed.
 const crashedMessage = "page crashed (renderer process died)";
 const detachedMessage = "page detached (crashed or closed)";
 const closedError = (method: string, crashed: boolean) =>
@@ -390,7 +390,11 @@ test.concurrent.each([
     pending: [rejected, rejected, rejected],
     loading: false,
     listener: event && { data: event, reload: closed("reload") },
-    navigationFailed: crashed ? { message: crashedMessage, loading: false, navigate: closed("navigate") } : null,
+    navigationFailed: {
+      message: crashed ? crashedMessage : detachedMessage,
+      loading: false,
+      navigate: closed("navigate"),
+    },
     later: Object.fromEntries(
       [
         "navigate",
@@ -416,10 +420,20 @@ test.concurrent.each([
 
 // onNavigationFailed is for a navigation that was under way. The constructor
 // url is one: its promise is internal, so the callback is the only report.
-test.concurrent(
-  "a renderer crash fires onNavigationFailed once for a pending navigation and never for an idle view",
-  async () => {
-    const result = await runScenario(`
+test.concurrent.each([
+  ["Inspector.targetCrashed", `sessionId => mock.emit("Inspector.targetCrashed", {}, sessionId)`, crashedMessage],
+  [
+    "Inspector.detached",
+    `sessionId => mock.emit("Inspector.detached", { reason: "Render process gone." }, sessionId)`,
+    detachedMessage,
+  ],
+  [
+    "Target.detachedFromTarget",
+    `sessionId => mock.emit("Target.detachedFromTarget", { sessionId, targetId: "T" + sessionId.slice(1) })`,
+    detachedMessage,
+  ],
+])("%s fires onNavigationFailed once for a pending navigation and never for an idle view", async (_, emit, message) => {
+  const result = await runScenario(`
     const mock = startMockCDP();
     const unhandled = [];
     process.on("unhandledRejection", e => unhandled.push(e.message));
@@ -440,21 +454,21 @@ test.concurrent(
     loading.onNavigationFailed = e => failures.loading.push(e.message);
     await new Promise(resolve => { loading.onNavigated = resolve; });
 
-    mock.emit("Inspector.targetCrashed", {}, "S2");
-    mock.emit("Inspector.targetCrashed", {}, "S3");
+    const emit = ${emit};
+    emit("S2");
+    emit("S3");
     // Comes back after both events.
     await other.cdp("Browser.getVersion");
     console.log(JSON.stringify({ failures, loading: [idle.loading, loading.loading], unhandled }));
     other.close();
     mock.stop();
   `);
-    expect(result).toEqual({
-      failures: { idle: [], loading: [crashedMessage] },
-      loading: [false, false],
-      unhandled: [],
-    });
-  },
-);
+  expect(result).toEqual({
+    failures: { idle: [], loading: [message] },
+    loading: [false, false],
+    unhandled: [],
+  });
+});
 
 // A renderer that died before Bun attached to the tab sent its crash event
 // when no session existed to carry it. Bun asks for it again while it

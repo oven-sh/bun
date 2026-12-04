@@ -545,7 +545,7 @@ view.addEventListener("Inspector.targetCrashed", () => {
 
 When Bun is connected to a Chrome that it did not spawn and the crashed view was the only open view, Bun releases the connection, as `close()` of the last view does. A replacement that the listener creates before it returns keeps the connection.
 
-Chrome reports a renderer that exits in another way (for example on `SIGHUP`) as `Inspector.detached`, the event that it also sends when a tab is closed from outside Bun. Bun closes the view in the same way. The error is `Error("page detached (crashed or closed)")`, and `onNavigationFailed` does not fire.
+Chrome reports a renderer that exits in another way (for example on `SIGHUP`) as `Inspector.detached`, the event that it also sends when a tab is closed from outside Bun. Bun closes the view in the same way, and the error is `Error("page detached (crashed or closed)")`.
 
 In a container, the usual cause is a small `/dev/shm`. Docker gives a container 64 MB by default, and a page with large canvases or images needs more. Give the container more (`docker run --shm-size=1g`), or tell Chrome not to use it:
 

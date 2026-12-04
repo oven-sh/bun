@@ -611,6 +611,44 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "m2.ts(5,7): error TS2322: Type 'A1' is not assignable to type 'A0'.",
     ],
   },
+  "a function whose type predicate is needed to infer it, and which a later file calls": {
+    files: {
+      "l.ts": [
+        "export const f3 = (a: number): number => a;",
+        "export const f1 = (a: number) => (a ? 1 : f2(a));",
+        "export function f0(a: number) { return f1(a) === 1; }",
+        "f0(1);",
+        "export const f2 = (a: number, b = f3(a), c = b) => c;",
+        "",
+      ].join("\n"),
+      "main.ts": 'import { f2 } from "./l";\nf2();\n',
+    },
+    errors: [
+      "l.ts(2,14): error TS7023: 'f1' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "l.ts(5,14): error TS7022: 'f2' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
+  "a variable whose type is needed to infer the type predicate of the function that returns it": {
+    files: {
+      "g.ts": [
+        "export const v = f4(0) ?? 1;",
+        "export function f10(a: number) { return a ? v : {}; }",
+        "f10(1);",
+        "export const t = { k: f10, n: 1 } satisfies Record<string, unknown>;",
+        "export const f8 = (a: number) => t.k(a);",
+        "export const f4 = (a: number, b = f5(a), c = b) => c;",
+        "declare const a5: number | undefined;",
+        "export const f5 = (a: number): number | undefined => (a ? a5 : f5(a));",
+        "",
+      ].join("\n"),
+      "main.ts": 'import { f8 } from "./g";\nf8(1).x.y;\n',
+    },
+    errors: [
+      "g.ts(1,14): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "g.ts(1,18): error TS2448: Block-scoped variable 'f4' used before its declaration.",
+      "g.ts(6,14): error TS7022: 'f4' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
   "a misplaced export that an earlier file reads through an import that adds no file": {
     files: {
       "a.tsx": "// @ts-ignore: no --jsx\nimport * as m from './b';\nm.default;\n",

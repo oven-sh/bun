@@ -836,6 +836,13 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         // sessionId now available — the remaining chain goes to the page.
         auto ss = WTF::makeUTF8CString(view->m_sessionId);
         std::span<const char> sidSpan = byteCast<char>(ss.span());
+
+        // Inspector.enable — fire-and-forget, untracked. Chrome sends
+        // Inspector.targetCrashed once, when the renderer dies. If that was
+        // before this session existed, nothing answers Page.enable and only
+        // this command makes Chrome send the event again.
+        send(0, Command(nextId(), "Inspector.enable"_s, sidSpan));
+
         uint32_t cid = nextId();
         m_pending.add(cid, Pending { Method::PageEnable, entry.slot, entry.viewId });
         send(cid, Command(cid, "Page.enable"_s, sidSpan));
@@ -1161,7 +1168,7 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
     // is closed from outside Bun. params: {sessionId, targetId}. Browser-
     // level (no sessionId on the envelope). close() handles user-initiated
     // closes eagerly. A renderer death does not detach the session: see
-    // Inspector.targetCrashed below.
+    // the Inspector.* events below.
     if (sessionId.empty()) {
         if (method.size() != 25 || memcmp(method.data(), "Target.detachedFromTarget", 25) != 0)
             return;
@@ -1325,26 +1332,31 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
         return;
     }
 
-    // Inspector.targetCrashed — the renderer process of the view's main
-    // frame died (crash, OOM, kill). params: {}. The session stays attached,
-    // and Chrome holds every page command sent on it until a navigation makes
-    // a new renderer, so the view ends here. Listeners and onNavigationFailed
-    // run on a view that is already closed: a call they make throws.
-    if (method.size() == 23 && memcmp(method.data(), "Inspector.targetCrashed", 23) == 0) {
+    // The view's renderer process is gone and the session stays attached.
+    // Chrome never answers Runtime.evaluate on such a session, and Chrome 153
+    // segfaults on Emulation.setDeviceMetricsOverride (resize()), so the view
+    // ends here. Listeners and onNavigationFailed run on a view that is
+    // already closed: a call they make throws.
+    //   Inspector.targetCrashed  a crash or a kill. params: {}.
+    //   Inspector.detached       any other exit. It also precedes
+    //                            Target.detachedFromTarget when the tab is
+    //                            closed from outside Bun, with the same params.
+    bool crashed = method.size() == 23 && memcmp(method.data(), "Inspector.targetCrashed", 23) == 0;
+    if (crashed || (method.size() == 18 && memcmp(method.data(), "Inspector.detached", 18) == 0)) {
         JSC::EnsureStillAliveScope viewRoot { view };
         // Last, so a view that a listener creates keeps a WebSocket connection open.
         auto keepAlive = WTF::makeScopeExit([this] { updateKeepAlive(); });
-        bool wasNavigating = !!view->m_pendingNavigate;
+        bool navigationFailed = crashed && !!view->m_pendingNavigate;
         // close() is a no-op on a closed view, so nothing else closes the tab.
         send(0, Command(nextId(), "Target.closeTarget"_s).str("targetId"_s, view->m_targetId));
-        view->m_crashed = true;
-        JSValue err = createError(g, "page crashed (renderer process died)"_s);
+        view->m_crashed = crashed;
+        JSValue err = createError(g, crashed ? "page crashed (renderer process died)"_s : "page detached (crashed or closed)"_s);
         endView(view, err);
 
         auto scope = DECLARE_THROW_SCOPE(vm);
         dispatchToListeners(g, view, method, params);
         RETURN_IF_EXCEPTION(scope, void());
-        if (wasNavigating) callOnNavigationFailed(g, view, err);
+        if (navigationFailed) callOnNavigationFailed(g, view, err);
         return;
     }
 

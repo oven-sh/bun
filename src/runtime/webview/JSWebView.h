@@ -82,7 +82,7 @@ public:
     // does Target.createTarget. WebKit: held in the child.
     uint32_t m_width = 0, m_height = 0;
     bool m_closed = false;
-    // Chrome: m_closed was set by the death of the view's renderer process.
+    // Chrome: Inspector.targetCrashed set m_closed.
     bool m_crashed = false;
     // Updated from NavDone replies / Page.frameNavigated — the getters are
     // synchronous but the real values live in the child.

@@ -537,10 +537,10 @@ it("chrome: close() rejects pending promises", async () => {
   await expect(p).rejects.toThrow(/closed/);
 });
 
-// Page.crash kills the view's renderer process the way an OOM kill does. The
-// browser lives on and keeps the session attached, but holds the page commands
-// sent on it (and, after resize()'s Emulation command, the whole DevTools
-// connection), so the crash ends the view and leaves the other one alone.
+// Page.crash kills the view's renderer process. The browser lives on and keeps
+// the session attached, but never answers Runtime.evaluate on it, and Chrome
+// 153 itself segfaults on the Emulation command that resize() sends to such a
+// tab. So the crash ends the view and leaves the other one alone.
 it("chrome: a renderer crash rejects the view's pending work and closes only that view", async () => {
   const view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
   const other = new Bun.WebView({ backend: chrome, width: 200, height: 200 });

@@ -25,6 +25,7 @@ const mockCDP = /* js */ `
     let loads = 0;
     let lastUrl = "about:blank";
     const waiters = [];
+    const closeWaiters = [];
     const mock = {
       // While true, a committed navigation is followed by Page.loadEventFired
       // so the op resolves. Scenarios turn it off to leave a navigation
@@ -35,6 +36,20 @@ const mockCDP = /* js */ `
       },
       // Every command received so far, in order.
       received: [],
+      // WebSocket connections opened and closed so far. Bun closes its
+      // connection when no view needs it, and the next view opens a new one.
+      opens: 0,
+      closes: 0,
+      nextClose() {
+        const waiter = Promise.withResolvers();
+        closeWaiters.push(waiter.resolve);
+        return waiter.promise;
+      },
+      // While true, new tabs behave like one whose renderer died before Bun
+      // attached to it: the crash event was sent when nobody was listening,
+      // Page.enable goes unanswered, and Chrome repeats the event only in
+      // answer to Inspector.enable.
+      deadOnAttach: false,
       // Resolves with the next command of that method.
       next(method) {
         const waiter = Promise.withResolvers();
@@ -65,6 +80,11 @@ const mockCDP = /* js */ `
       websocket: {
         open(ws) {
           sock = ws;
+          mock.opens++;
+        },
+        close() {
+          mock.closes++;
+          for (const resolve of closeWaiters.splice(0)) resolve();
         },
         message(ws, raw) {
           const command = JSON.parse(String(raw));
@@ -99,6 +119,13 @@ const mockCDP = /* js */ `
               // connection goes away.
               if (params.expression === "document.title") return reply({ result: { type: "string", value: "mock" } });
               return;
+            case "Page.enable":
+              if (mock.deadOnAttach) return;
+              return reply({});
+            case "Inspector.enable":
+              reply({});
+              if (mock.deadOnAttach) mock.emit("Inspector.targetCrashed", {}, sessionId);
+              return;
             case "Page.crash":
               // Chrome does not answer this one either: the renderer that
               // would have is gone.
@@ -110,12 +137,8 @@ const mockCDP = /* js */ `
       },
     });
     mock.stop = () => server.stop(true);
-    mock.newView = () =>
-      new Bun.WebView({
-        backend: { type: "chrome", url: "ws://127.0.0.1:" + server.port + "/devtools/browser/mock" },
-        width: 100,
-        height: 100,
-      });
+    mock.url = "ws://127.0.0.1:" + server.port + "/devtools/browser/mock";
+    mock.newView = () => new Bun.WebView({ backend: { type: "chrome", url: mock.url }, width: 100, height: 100 });
     return mock;
   }
 `;
@@ -221,6 +244,11 @@ test.concurrent.each([
   // Session-level event: the renderer process behind the view died. Chrome
   // keeps the session attached, so no detach follows.
   ["Inspector.targetCrashed", `mock.emit("Inspector.targetCrashed", {}, "S1")`, "page crashed (renderer process died)"],
+  [
+    "Inspector.detached",
+    `mock.emit("Inspector.detached", { reason: "Render process gone." }, "S1")`,
+    "page detached (crashed or closed)",
+  ],
 ])("%s during a load rejects navigate() and clears loading", async (_, takePageAway, reason) => {
   const result = await runScenario(`
     const mock = startMockCDP();
@@ -242,13 +270,50 @@ test.concurrent.each([
   expect(result).toEqual({ loadingBefore: true, navigate: `rejected: ${reason}`, loadingAfter: false });
 });
 
-// A view's renderer process can die (a crash, an OOM kill) while the browser
-// lives on. Chrome reports it as Inspector.targetCrashed on the view's
-// session, keeps that session attached, and from then on holds the page
-// commands sent on it without answering. So the event is the end of the view:
-// what was waiting rejects, the tab is closed, and a later call throws
-// instead of waiting on a renderer that is not there.
-test.concurrent("Inspector.targetCrashed rejects the view's pending work and closes the view", async () => {
+// A view's renderer process can die while the browser lives on. Chrome keeps
+// the view's session attached and reports the death on it: a crash or a kill
+// as Inspector.targetCrashed, any other exit as Inspector.detached. From then
+// on Chrome does not answer the page commands sent on that session. So either
+// event is the end of the view: what was waiting rejects, the tab is closed,
+// and a later call throws instead of waiting on a renderer that is not there.
+//
+// Inspector.detached is also the first thing Chrome sends when the tab is
+// closed from outside Bun, followed by the browser-level
+// Target.detachedFromTarget. Nothing tells the two apart, so that event says
+// "crashed or closed" and, like a close, is not a failed navigation.
+const crashedMessage = "page crashed (renderer process died)";
+const detachedMessage = "page detached (crashed or closed)";
+const closedError = (method: string, crashed: boolean) =>
+  `ERR_INVALID_STATE: Invalid state: WebView.${method}: view is closed${crashed ? " (its renderer process crashed)" : ""}`;
+const detached = `mock.emit("Inspector.detached", { reason: "Render process gone." }, "S1")`;
+const detachedFromTarget = `mock.emit("Target.detachedFromTarget", { sessionId: "S1", targetId: "T1" })`;
+
+test.concurrent.each([
+  {
+    name: "Inspector.targetCrashed",
+    emit: `mock.emit("Inspector.targetCrashed", {}, "S1")`,
+    crashed: true,
+    event: {},
+    closesTab: true,
+  },
+  {
+    name: "Inspector.detached",
+    emit: detached,
+    crashed: false,
+    event: { reason: "Render process gone." },
+    closesTab: true,
+  },
+  {
+    name: "Inspector.detached followed by Target.detachedFromTarget",
+    emit: detached + "; " + detachedFromTarget,
+    crashed: false,
+    event: { reason: "Render process gone." },
+    closesTab: true,
+  },
+  // The tab is already gone, so there is nothing to close. No session event
+  // arrives, so no listener runs.
+  { name: "Target.detachedFromTarget", emit: detachedFromTarget, crashed: false, event: null, closesTab: false },
+])("$name rejects the view's pending work and closes the view", async ({ name, emit, crashed, event, closesTab }) => {
   const result = await runScenario(`
     const mock = startMockCDP();
     const view = mock.newView();
@@ -276,17 +341,17 @@ test.concurrent("Inspector.targetCrashed rejects the view's pending work and clo
     const crash = outcome(view.cdp("Page.crash"));
     const crashCommand = await crashReceived;
 
-    let listener;
-    view.addEventListener("Inspector.targetCrashed", e => {
+    let listener = null;
+    view.addEventListener(${JSON.stringify(name.split(" ")[0])}, e => {
       listener = { data: e.data, reload: attempt(() => view.reload()) };
     });
-    let navigationFailed;
+    let navigationFailed = null;
     view.onNavigationFailed = e => {
       navigationFailed = { message: e.message, loading: view.loading, navigate: attempt(() => view.navigate("http://mock/3")) };
     };
 
     const before = mock.received.length;
-    mock.emit("Inspector.targetCrashed", {}, "S1");
+    ${emit};
     const pending = await Promise.all([navigate, evaluate, crash]);
 
     const later = {
@@ -306,11 +371,12 @@ test.concurrent("Inspector.targetCrashed rejects the view's pending work and clo
     };
     view.close();
 
-    // What Chrome sends once a later navigation gives the tab a new renderer,
-    // and the same event a second time. Neither has a view to reach any more.
+    // The late reply Chrome sends for a held command once a navigation gives
+    // the tab a new renderer, and the same events a second time. None of
+    // them has a view to reach any more.
     mock.fail(crashCommand, "Target crashed");
-    mock.emit("Inspector.targetCrashed", {}, "S1");
-    // The other view's round trip comes back after both of those.
+    ${emit};
+    // The other view's round trip comes back after all of those.
     const otherView = await outcome(other.cdp("Browser.getVersion"));
     const sent = mock.received.slice(before).map(c => [c.method, c.sessionId ?? c.params.targetId]);
 
@@ -318,14 +384,13 @@ test.concurrent("Inspector.targetCrashed rejects the view's pending work and clo
     other.close();
     mock.stop();
   `);
-  const closed = (method: string) =>
-    `ERR_INVALID_STATE: Invalid state: WebView.${method}: view is closed (its renderer process crashed)`;
-  const crashed = "rejected: page crashed (renderer process died)";
+  const closed = (method: string) => closedError(method, crashed);
+  const rejected = "rejected: " + (crashed ? crashedMessage : detachedMessage);
   expect(result).toEqual({
-    pending: [crashed, crashed, crashed],
+    pending: [rejected, rejected, rejected],
     loading: false,
-    listener: { data: {}, reload: closed("reload") },
-    navigationFailed: { message: "page crashed (renderer process died)", loading: false, navigate: closed("navigate") },
+    listener: event && { data: event, reload: closed("reload") },
+    navigationFailed: crashed ? { message: crashedMessage, loading: false, navigate: closed("navigate") } : null,
     later: Object.fromEntries(
       [
         "navigate",
@@ -344,11 +409,106 @@ test.concurrent("Inspector.targetCrashed rejects the view's pending work and clo
       ].map(method => [method, closed(method)]),
     ),
     otherView: "resolved",
-    // The crashed tab is closed once. Nothing else goes to it.
-    sent: [
-      ["Target.closeTarget", "T1"],
-      ["Browser.getVersion", "S2"],
-    ],
+    // The tab is closed once. Nothing else goes to it.
+    sent: [...(closesTab ? [["Target.closeTarget", "T1"]] : []), ["Browser.getVersion", "S2"]],
+  });
+});
+
+// onNavigationFailed is for a navigation that was under way. The constructor
+// url is one: its promise is internal, so the callback is the only report.
+test.concurrent(
+  "a renderer crash fires onNavigationFailed once for a pending navigation and never for an idle view",
+  async () => {
+    const result = await runScenario(`
+    const mock = startMockCDP();
+    const unhandled = [];
+    process.on("unhandledRejection", e => unhandled.push(e.message));
+    const other = mock.newView();
+    const idle = mock.newView();
+    await other.navigate("http://mock/other");
+    await idle.navigate("http://mock/idle");
+    const failures = { idle: [], loading: [] };
+    idle.onNavigationFailed = e => failures.idle.push(e.message);
+
+    mock.completeLoads = false;
+    const loading = new Bun.WebView({
+      backend: { type: "chrome", url: mock.url },
+      width: 100,
+      height: 100,
+      url: "http://mock/constructor",
+    });
+    loading.onNavigationFailed = e => failures.loading.push(e.message);
+    await new Promise(resolve => { loading.onNavigated = resolve; });
+
+    mock.emit("Inspector.targetCrashed", {}, "S2");
+    mock.emit("Inspector.targetCrashed", {}, "S3");
+    // Comes back after both events.
+    await other.cdp("Browser.getVersion");
+    console.log(JSON.stringify({ failures, loading: [idle.loading, loading.loading], unhandled }));
+    other.close();
+    mock.stop();
+  `);
+    expect(result).toEqual({
+      failures: { idle: [], loading: [crashedMessage] },
+      loading: [false, false],
+      unhandled: [],
+    });
+  },
+);
+
+// A renderer that died before Bun attached to the tab sent its crash event
+// when no session existed to carry it. Bun asks for it again while it
+// attaches, so the first navigate() rejects instead of waiting on Page.enable.
+test.concurrent("navigate() rejects when the renderer died before the view attached", async () => {
+  const result = await runScenario(`
+    const mock = startMockCDP();
+    mock.deadOnAttach = true;
+    const view = mock.newView();
+    const failures = [];
+    view.onNavigationFailed = e => failures.push(e.message);
+    const navigate = await view.navigate("http://mock/1").then(() => "resolved", e => "rejected: " + e.message);
+    console.log(JSON.stringify({ navigate, failures, loading: view.loading }));
+    mock.stop();
+  `);
+  expect(result).toEqual({ navigate: "rejected: " + crashedMessage, failures: [crashedMessage], loading: false });
+});
+
+// With ws:// Bun is a guest in a browser it did not start, and lets go of the
+// connection when its last view is gone. A crash of the last view counts,
+// unless the crash listener made a replacement before it returned.
+test.concurrent("a crash of the only view releases the connection, unless the listener replaces the view", async () => {
+  const result = await runScenario(`
+    const mock = startMockCDP();
+    const outcome = promise => promise.then(() => "resolved", e => "rejected: " + e.message);
+
+    const first = mock.newView();
+    await first.navigate("http://mock/1");
+    let replacement;
+    first.addEventListener("Inspector.targetCrashed", () => {
+      replacement = mock.newView();
+      replacement.navigation = outcome(replacement.navigate("http://mock/2"));
+    });
+    mock.emit("Inspector.targetCrashed", {}, "S1");
+    await mock.next("Page.navigate");
+    const replaced = { navigate: await replacement.navigation, opens: mock.opens, closes: mock.closes };
+
+    // No listener this time, and nobody calls close().
+    const released = mock.nextClose();
+    mock.emit("Inspector.targetCrashed", {}, "S2");
+    await released;
+    const alone = { opens: mock.opens, closes: mock.closes };
+
+    // A view made after that connects again.
+    const again = mock.newView();
+    const reconnected = { navigate: await outcome(again.navigate("http://mock/3")), opens: mock.opens, closes: mock.closes };
+    console.log(JSON.stringify({ replaced, alone, reconnected }));
+    again.close();
+    mock.stop();
+  `);
+  expect(result).toEqual({
+    replaced: { navigate: "resolved", opens: 1, closes: 0 },
+    alone: { opens: 1, closes: 1 },
+    reconnected: { navigate: "resolved", opens: 2, closes: 1 },
   });
 });
 

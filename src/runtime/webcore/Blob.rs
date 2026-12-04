@@ -1032,7 +1032,7 @@ impl BlobExt for Blob {
 
         if data.is_undefined_or_null() {
             return Err(global_this.throw_invalid_arguments(format_args!(
-                "blob.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write"
+                "blob.write(pathOrFdOrBlob, data) expects data to write: a string, ArrayBuffer, TypedArray, Blob, Response or Request"
             )));
         }
         let mut mkdirp_if_not_exists: Option<bool> = None;
@@ -3638,7 +3638,7 @@ pub(crate) fn write_file_internal(
 ) -> JsResult<JSValue> {
     if data.is_empty_or_undefined_or_null() {
         return Err(cx.global().throw_invalid_arguments(format_args!(
-            "Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write"
+            "Bun.write(pathOrFdOrBlob, data) expects data to write: a string, ArrayBuffer, TypedArray, Blob, Response or Request"
         )));
     }
     // Blob is non-Clone, so reborrow.

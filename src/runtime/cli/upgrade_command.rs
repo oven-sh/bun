@@ -283,7 +283,7 @@ impl UpgradeCommand {
                         Global::exit(1);
                     } else {
                         bun_core::pretty_errorln!(
-                            "Error parsing releases from GitHub: <r><red>{}<r>",
+                            "<r><red>error<r><d>:<r> could not parse the list of releases from GitHub: {}",
                             err.name()
                         );
                         Global::exit(1);
@@ -321,7 +321,7 @@ impl UpgradeCommand {
                 refresher.refresh();
 
                 bun_core::pretty_errorln!(
-                    "JSON error - expected an object but received {:?}",
+                    "<r><red>error<r><d>:<r> unexpected response from GitHub: expected a JSON object but received {:?}",
                     core::mem::discriminant(&expr.data)
                 );
                 Global::exit(1);
@@ -343,7 +343,7 @@ impl UpgradeCommand {
                 refresher.refresh();
 
                 bun_core::pretty_errorln!(
-                    "JSON Error parsing releases from GitHub: <r><red>tag_name<r> is missing?\n{}",
+                    "<r><red>error<r><d>:<r> unexpected response from GitHub: the release has no <b>tag_name<r>\n{}",
                     // `version.buf` is still empty at this point;
                     // print the raw payload instead.
                     bstr::BStr::new(metadata_body.list.as_slice())
@@ -859,7 +859,8 @@ impl UpgradeCommand {
                 Ok(d) => d,
                 Err(err) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>error:<r> Failed to open Bun's install directory {}",
+                        "<r><red>error:<r> Failed to open Bun's install directory {}: {}",
+                        bstr::BStr::new(target_dirname),
                         bstr::BStr::new(err.name())
                     );
                     return Ok(1);
@@ -875,9 +876,9 @@ impl UpgradeCommand {
                     Ok(s) => s,
                     Err(err) => {
                         bun_core::pretty_errorln!(
-                            "<r><red>error:<r> {} while trying to stat target {} ",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(target_filename.as_bytes())
+                            "<r><red>error:<r> could not stat the installed bun {}: {}",
+                            bstr::BStr::new(destination_executable),
+                            bstr::BStr::new(err.name())
                         );
                         return Ok(1);
                     }
@@ -887,9 +888,9 @@ impl UpgradeCommand {
                     Ok(s) => s,
                     Err(err) => {
                         bun_core::pretty_errorln!(
-                            "<r><red>error:<r> {} while trying to stat source {}",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(exe)
+                            "<r><red>error:<r> could not stat the downloaded bun {}: {}",
+                            bstr::BStr::new(exe),
+                            bstr::BStr::new(err.name())
                         );
                         return Ok(1);
                     }
@@ -906,7 +907,8 @@ impl UpgradeCommand {
                             Ok(n) => &input_buf[..n],
                             Err(err) => {
                                 bun_core::pretty_errorln!(
-                                    "<r><red>error:<r> Failed to read target bun {}",
+                                    "<r><red>error:<r> Failed to read the installed bun {}: {}",
+                                    bstr::BStr::new(destination_executable),
                                     bstr::BStr::new(err.name())
                                 );
                                 return Ok(1);
@@ -922,7 +924,8 @@ impl UpgradeCommand {
                             Ok(n) => &input_buf[..n],
                             Err(err) => {
                                 bun_core::pretty_errorln!(
-                                    "<r><red>error:<r> Failed to read source bun {}",
+                                    "<r><red>error:<r> Failed to read the downloaded bun {}: {}",
+                                    bstr::BStr::new(exe),
                                     bstr::BStr::new(err.name())
                                 );
                                 return Ok(1);
@@ -985,7 +988,7 @@ impl UpgradeCommand {
                         .is_err()
                         {
                             Output::err_generic(
-                                "Failed to move new version of Bun to {} due to {}",
+                                "Failed to move the new version of Bun to {}: {}",
                                 (
                                     bstr::BStr::new(destination_executable),
                                     bstr::BStr::new(err.name()),
@@ -1000,7 +1003,7 @@ impl UpgradeCommand {
                     }
 
                     Output::err_generic(
-                        "Failed to move new version of Bun to {} to {}\n\nPlease reinstall Bun manually with the following command:\n   {}\n",
+                        "Failed to move the new version of Bun to {}: {}\n\nPlease reinstall Bun manually with the following command:\n   {}\n",
                         (
                             bstr::BStr::new(destination_executable),
                             bstr::BStr::new(err.name()),

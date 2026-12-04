@@ -597,7 +597,7 @@ impl JSGlobalObject {
     /// where `<actual>` is the JS `typeof` (or `"array"` for arrays).
     #[cold]
     #[inline(never)]
-    pub(crate) fn throw_invalid_property_type(
+    pub fn throw_invalid_property_type(
         &self,
         name: impl AsRef<[u8]>,
         expected_type: &str,
@@ -871,7 +871,7 @@ impl JSGlobalObject {
         // - We're incorrectly returning JSError from a function that did not throw.
         debug_assert!(err.name() != b"JSError");
 
-        self.throw(format_args!("{} {}", bstr::BStr::new(err.name()), fmt))
+        self.throw(format_args!("{}: {}", fmt, bstr::BStr::new(err.name())))
     }
 
     pub fn create_aggregate_error(

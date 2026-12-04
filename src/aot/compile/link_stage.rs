@@ -48,6 +48,9 @@ impl Build<'_> {
         let erased_ranges_by_file: FxHashMap<ProgramFile, PackedTypeRanges> = (units.iter_mut())
             .filter_map(LinkUnit::take_erased_type_ranges)
             .collect();
+        let mut appended_texts: FxHashMap<ProgramFile, _> = (units.iter_mut())
+            .filter_map(LinkUnit::take_appended_texts)
+            .collect();
         let in_parallel = self.parallel_runner();
         let beside = self.beside_runner();
         let loaded_projects = loaded.projects.as_ref();
@@ -303,6 +306,13 @@ impl Build<'_> {
             },
         );
         texts.set_written_names(core::mem::take(&mut self.written_function_names));
+        for (index, module) in modules.iter().enumerate() {
+            if let ProgramModule::File(file) = module
+                && let Some(appended) = appended_texts.remove(file)
+            {
+                texts.set_appended_texts(ModuleId::new(index), appended);
+            }
+        }
         if let Some(module_bodies) = module_bodies {
             texts.set_module_bodies(module_bodies);
             let outlines = modules.iter().map(|module| match module {

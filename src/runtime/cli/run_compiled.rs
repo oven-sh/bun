@@ -435,10 +435,7 @@ impl WatcherContext for RestartOnChange {
     }
 
     fn on_error(&mut self, error: bun_sys::Error) {
-        Output::err_generic(
-            "--watch could not watch the files of the program: {}",
-            (&error,),
-        );
+        Output::err_generic("--watch could not watch the program's files: {}", (&error,));
         Global::exit(1)
     }
 }
@@ -1616,7 +1613,7 @@ fn add_to_environment(map: &bun_dotenv::Map) {
 pub(crate) fn print_build_id_and_exit() -> ! {
     let Some(id) = bun_crash_handler::build_id::build_id() else {
         Output::err_generic(
-            "--aot-build-id: this executable holds no compiled program",
+            "--aot-build-id: this executable contains no compiled program",
             (),
         );
         Global::exit(1)
@@ -1648,21 +1645,21 @@ fn exit_with_decoded_report(report: &[u8]) -> ! {
             Global::exit(0)
         }
         DecodedReport::NoCompiledFrames => Output::err_generic(
-            "--aot-decode-crash-report: that report has no frames from this executable's compiled code",
+            "--aot-decode-crash-report: the report has no stack frames from this executable's compiled code",
             (),
         ),
         DecodedReport::OtherBuild {
             of_report: Some(of_report),
             of_executable,
         } => Output::err_generic(
-            "--aot-decode-crash-report: that report is from the build whose ID starts with {}. The ID of this executable starts with {}. Only the build that crashed can read its report",
+            "--aot-decode-crash-report: the report is from the build whose ID starts with {}, but this executable's build ID starts with {}. Only the build that crashed can decode its report",
             (BStr::new(&of_report), BStr::new(&of_executable)),
         ),
         DecodedReport::OtherBuild {
             of_report: None,
             of_executable,
         } => Output::err_generic(
-            "--aot-decode-crash-report: that report names no build, so it is not from this executable, whose build ID starts with {}",
+            "--aot-decode-crash-report: the report has no build ID, so it isn't from this executable, whose build ID starts with {}",
             (BStr::new(&of_executable),),
         ),
     }

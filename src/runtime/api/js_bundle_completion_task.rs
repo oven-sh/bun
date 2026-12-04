@@ -321,7 +321,7 @@ impl JSBundleCompletionTask {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} writing declaration files to {}",
+                        "could not write declaration files to {1}: {0}",
                         bstr::BStr::new(error.name()),
                         bstr::BStr::new(outdir.as_bytes())
                     ),

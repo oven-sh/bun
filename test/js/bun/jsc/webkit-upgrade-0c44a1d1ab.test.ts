@@ -738,13 +738,8 @@ describe.concurrent("WebKit 0c44a1d1ab upgrade", () => {
   });
 
   // Upstream runs the marking helpers of the collector, the JIT compilers and the WebAssembly compilers on one pool
-  // of threads (a3610f18d8, on by default since 5dec6bc395). Bun keeps threads of their own for each, and a variable
-  // turns the pool on. The names of the threads say which arrangement runs. Both collect and compile in the main
-  // thread and in workers, and end the process when the work is done.
-  test.each([
-    ["threads of their own", {}],
-    ["the shared pool", { BUN_JSC_useSharedHelperThreadPool: "1" }],
-  ])("collections and compiles beside workers on %s", async (arrangement, env) => {
+  // of threads (a3610f18d8). The names of the threads say so.
+  test("collections and compiles beside workers run on one pool of helper threads", async () => {
     const source = `
       const { Worker, isMainThread, parentPort } = require("node:worker_threads");
       const { readdirSync, readFileSync } = require("node:fs");
@@ -786,19 +781,18 @@ describe.concurrent("WebKit 0c44a1d1ab upgrade", () => {
     using dir = tempDir("webkit-upgrade-helper-threads", { "main.cjs": source });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "main.cjs"],
-      env: { ...bunEnv, ...env },
+      env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     const answer = 4 * 2000 * 0.5 + 32;
-    const usesPool = arrangement === "the shared pool";
     expect({ stdout: stdout.trim(), stderr: stderr.trim() }).toEqual({
       stdout: JSON.stringify({
         answers: [answer, answer, answer],
-        sharedPool: isLinux && usesPool,
-        ownThreads: isLinux && !usesPool,
+        sharedPool: isLinux,
+        ownThreads: false,
       }),
       stderr: "",
     });

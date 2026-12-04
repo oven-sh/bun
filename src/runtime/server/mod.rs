@@ -1925,7 +1925,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let config = owner.config.as_mut();
         if let Some(bake_options) = &mut config.bake {
             let broadcast = config.broadcast_console_log_from_browser_to_server_for_bake;
-            let dev = crate::bake::DevServer::init(crate::bake::DevServer::Options {
+            let bundler_options = &mut bake_options.bundler_options;
+            let pending_plugins = (bundler_options.plugin_setup.try_swap())
+                .and_then(|setup| Some((bundler_options.plugin.take()?, setup)));
+            let mut dev = crate::bake::DevServer::init(crate::bake::DevServer::Options {
                 arena: &bake_options.arena,
                 root: bake_options.root.as_zstr(),
                 // SAFETY: per-thread VM singleton; STATIC lifetime.
@@ -1934,6 +1937,12 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 bundler_options: core::mem::take(&mut bake_options.bundler_options),
                 broadcast_console_log_from_browser_to_server: broadcast,
             })?;
+            if let Some((plugin, setup)) = pending_plugins {
+                dev.plugin_state = crate::bake::DevServer::PluginState::Pending;
+                let server = AnyServer::from(owner.as_ptr().cast_const());
+                let plugins = ServePlugins::init_pending(global, plugin, setup, server);
+                owner.plugins.set(Some(plugins));
+            }
             owner.dev_server.set(Some(dev));
         }
 

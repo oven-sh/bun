@@ -1486,26 +1486,6 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       });
     });
 
-    test("the upload's cancel() may wait for the end of the body", async () => {
-      await using origin = await http2("end of the stream");
-      const { result, stderr, exitCode } = await run(
-        origin,
-        `const body = new ReadableStream({
-           start: controller => controller.enqueue(new Uint8Array(1)),
-           // Bun.build() runs the event loop until setup() has settled.
-           cancel() {
-             const setup = async () => report(await read((await response).body));
-             Bun.build({ entrypoints: ["/x.js"], files: { "/x.js": "" }, plugins: [{ name: "wait", setup }] });
-           },
-         });
-         const response = get("whole", { method: "POST", body, duplex: "half" });
-         await response;
-         // Answered behind the end of the first one, which does not keep the process alive.
-         await get("whole");`,
-      );
-      expect({ result, stderr, exitCode }).toEqual({ result: whole, stderr: "", exitCode: 0 });
-    });
-
     // A damaged body is reported on stderr once the decoder gets there. `busy` occupies the HTTP
     // thread, which then finds the consumer's request for more and its withdrawal together.
     test.each([

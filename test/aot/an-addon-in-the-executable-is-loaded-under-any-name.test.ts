@@ -53,7 +53,7 @@ say("a script on disk", () => require(process.argv[3]).add(40, 2));
 say("a script that lies in the executable as a file", () => require([text].join("")).add(40, 2));
 `;
 
-describe.skipIf(!!without("a C compiler") || isWindows)("compile/aot/an-addon-in-the-executable", () => {
+describe.skipIf(!!without("C compiler") || isWindows)("compile/aot/an-addon-in-the-executable", () => {
   const folder = String(tempDir("aot-addon-in-the-executable", {}));
   afterAll(() => rmSync(folder, { recursive: true, force: true }));
   const sources = join(folder, "sources");

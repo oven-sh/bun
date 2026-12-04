@@ -390,6 +390,7 @@ export const calls: Record<string, string[]> = {
     'let asked;\nconst server = Bun.serve({\n  port: 0,\n  routes: {\n    "/:name": request => {\n      request.cookies.set("first", "1");\n      asked = request.clone().cookies;\n      return new Response("x");\n    },\n  },\n});\nawait fetch(new URL("/a", server.url));\nawait server.stop(true);\nasked',
   ],
   "%BlockList%": ['import { BlockList } from "node:net";\nnew BlockList()'],
+  "%ChannelWrap%": ['import { Resolver } from "node:dns";\nnew (new Resolver()._handle.constructor)(-1, 4, 0)'],
   "%SocketAddress%": [
     'import { SocketAddress } from "node:net";\nnew SocketAddress({ address: "127.0.0.1", port: 1 })',
   ],
@@ -647,6 +648,7 @@ export const notCalled: Record<string, string> = {
     "native code hands it to a function of builtins/stdio, which hands it to nobody",
   "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": ofOneModule("node:tls"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties": ofOneModule("internal/util/inspect"),
+  "%ZipIndex%.prototype.names": ofOneModule("internal/zip"),
   "%NpmJscNpmManifestTestHelpers%.parseManifest": "it reads a manifest that `bun install` has stored",
   "node:module.findSourceMap": "it answers undefined for every file that was tried",
   "Bun.secrets.delete": "it writes to the store of secrets of the operating system",

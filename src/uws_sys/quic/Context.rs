@@ -25,7 +25,6 @@ unsafe extern "C" {
         reject_unauthorized: c_int,
         out_qs: *mut *mut Socket,
         out_pending: *mut Option<OwnedPendingConnect>,
-        user: *mut c_void,
     ) -> c_int;
 
     safe fn us_quic_socket_context_on_hsk_done(
@@ -80,7 +79,6 @@ impl Context {
         port: u16,
         sni: &CStr,
         reject_unauthorized: bool,
-        user: *mut c_void,
     ) -> ConnectResult {
         let mut qs: *mut Socket = core::ptr::null_mut();
         let mut pc = None;
@@ -94,7 +92,6 @@ impl Context {
                 reject_unauthorized as c_int,
                 &raw mut qs,
                 &raw mut pc,
-                user,
             )
         };
         match pc {

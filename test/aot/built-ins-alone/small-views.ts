@@ -156,6 +156,9 @@ const routes: Record<string, Route[]> = {
   "%NativeFunctions%.CryptoBindTsTimingSafeEqual": timingSafeEqual,
   "native:Bindgen:node_zlib_binding.bind.ts:crc32": crc32,
   "%NativeFunctions%.Node_zlib_bindingBindTsCrc32": crc32,
+  "%NativeZlib%.prototype.writeAllSync": [[view => require("node:zlib").gzipSync(view)]],
+  "%NativeBrotli%.prototype.writeAllSync": [[view => require("node:zlib").brotliCompressSync(view)]],
+  "%NativeZstd%.prototype.writeAllSync": [[view => require("node:zlib").zstdCompressSync(view)]],
   "%NodeCryptoBindingCrypto%.pbkdf2Sync": [
     [view => nodeCrypto.pbkdf2Sync(view, eight(), 1, 8, "sha1")],
     [view => nodeCrypto.pbkdf2Sync(eight(), view, 1, 8, "sha1")],
@@ -230,12 +233,21 @@ for (const name of ["MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512"
   routes[`Bun.${name}.prototype.digest`] = [[view => new Bun[name]().digest(view), () => new Uint8Array(64)]];
 }
 
+const byZip = "internal/zip has asked the view for its buffer by then, or has made it itself";
 const notCalled: Record<string, string> = {
   "%TypedArray%": "it throws whatever it is handed",
   "%LinkTimeConstant:isTypedArrayOutOfBounds%": "no name of a program leads to it",
   "%CompilerHelpers%.newResponseFromParts": "no name of a program leads to it",
   "native:Bindgen:node_util_binding.bind.ts:diffNumbers": "util.diff() hands it views of its own, never a program's",
   "%NativeFunctions%.Node_util_bindingBindTsDiffNumbers": "util.diff() hands it views of its own, never a program's",
+  "native:Bindgen:node_zip_binding.bind.ts:readIndex": byZip,
+  "%NativeFunctions%.Node_zip_bindingBindTsReadIndex": byZip,
+  "%ZipMember%.prototype.compressSync": byZip,
+  "%ZipMember%.prototype.contentOfBytesSync": byZip,
+  "%ZipWriter%.prototype.addCopy": byZip,
+  "%ZipWriter%.prototype.finish": byZip,
+  "%ZipWriter%.prototype.pass": byZip,
+  "%ZipEncoder%.prototype.push": "internal/zip calls it in a later tick, when the view has been weighed",
   "Atomics.wait": "it asks for shared memory, which never lies in the cell",
   "Atomics.waitAsync": "it asks for shared memory, which never lies in the cell",
 };

@@ -302,6 +302,16 @@ impl JSGlobalObject {
         if id == u32::MAX { None } else { Some(id) }
     }
 
+    /// The `TimeZoneID` that `Date` goes by.
+    pub fn local_time_zone_id(&self) -> u32 {
+        crate::cpp::Bun__localTimeZoneID(self)
+    }
+
+    /// On any thread.
+    pub fn utc_offset_seconds_in_zone(ms: i64, tz_id: u32) -> i64 {
+        crate::cpp::Bun__utcOffsetNanosecondsInZone(ms, tz_id) / 1_000_000_000
+    }
+
     pub fn throw_todo(&self, msg: &[u8]) -> JsError {
         let err = EncodedSlice::utf8(msg).to_error_instance(self);
         let name_value = match BunString::static_("TODOError").to_js(self) {
@@ -587,7 +597,7 @@ impl JSGlobalObject {
     /// where `<actual>` is the JS `typeof` (or `"array"` for arrays).
     #[cold]
     #[inline(never)]
-    pub(crate) fn throw_invalid_property_type(
+    pub fn throw_invalid_property_type(
         &self,
         name: impl AsRef<[u8]>,
         expected_type: &str,
@@ -861,7 +871,7 @@ impl JSGlobalObject {
         // - We're incorrectly returning JSError from a function that did not throw.
         debug_assert!(err.name() != b"JSError");
 
-        self.throw(format_args!("{} {}", bstr::BStr::new(err.name()), fmt))
+        self.throw(format_args!("{}: {}", fmt, bstr::BStr::new(err.name())))
     }
 
     pub fn create_aggregate_error(

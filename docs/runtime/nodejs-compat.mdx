@@ -43,7 +43,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:dns`](https://nodejs.org/api/dns.html)
 
-🟢 Fully implemented. Missing `resolveTlsa`.
+🟢 Fully implemented. `lookup()` still accepts an empty hostname, as in Node.js 24. `resolve*()` caches answers for their TTL, up to an hour.
 
 ### [`node:events`](https://nodejs.org/api/events.html)
 
@@ -103,7 +103,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:zlib`](https://nodejs.org/api/zlib.html)
 
-🟢 Fully implemented. 98% of Node.js's test suite passes.
+🟢 Fully implemented. 98% of Node.js's test suite passes. The experimental ZIP API (`ZipFile`, `ZipBuffer`, `ZipEntry`, `createZipArchive()` and `zipFiles()`) also reads Deflate64, and [what `Bun.Archive` reads](/runtime/archive#zip-archives) of archives whose headers do not quite follow the format, except for an entry that is longer than its headers can tell. It throws `ERR_ZIP_INVALID_ARCHIVE` for an entry whose two headers have different names, unless they look like two encodings of one name, for an entry with a second ASCII name in an extra field, and for an archive with more than one central directory to choose from, unless the last one was appended to the archive. It writes Zip64 fields only for large entries and archives, ends an archive like `Bun.Archive`, and throws for an archive comment that looks like the end of an archive. It does not see what is in front of `baseOffset`. `ZipEntry.createStream()` compresses 1 MiB at a time. If a chunk arrives a second or more after the last output and 64 KiB are waiting, it compresses those first, so the bytes of the archive depend on how fast the source is. As in Node.js, an entry that `ZipFile` deletes or replaces stays in the file until `compact()` writes a new one. Tools that read a zip file from the front, such as 7-Zip, can still find it, and LibreOffice does not open such a document.
 
 ### [`node:async_hooks`](https://nodejs.org/api/async_hooks.html)
 

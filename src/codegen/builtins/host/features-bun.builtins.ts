@@ -233,7 +233,7 @@ export default b.declarations(
   extendAll(["Yaml"], "Bun.YAML"),
   extendAll(["Toml", "Temporal"], "Bun.TOML"),
 
-  extendAll(["Archive", "LibdeflateCompressor", "Buffer"], "Bun.Archive"),
+  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "Buffer"], "Bun.Archive"),
   extendAll(["Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
 
   extendAll(["Semver"], "Bun.semver"),
@@ -426,15 +426,25 @@ export default b.declarations(
       "resolvePtr",
       "resolveSoa",
       "resolveSrv",
+      "resolveTlsa",
       "resolveTxt",
       "reverse",
       "setServers",
     ),
     "node:dns",
     "node:dns/promises",
-    "%DNSResolver%",
-    ...nativeBindings("Bindgen", "dns_internals.bind.ts", "getRuntimeDefaultResultOrderOption"),
-    ...nativeBindings("Bindgen", "dns_internals.bind.ts", "newResolver"),
+    "internal/dns",
+    "%ChannelWrap%",
+    ...nativeBindings(
+      "Bindgen",
+      "dns_internals.bind.ts",
+      "ChannelWrap",
+      "getRuntimeDefaultResultOrderOption",
+      "getaddrinfo",
+      "getnameinfo",
+      "globalChannel",
+      "preferAsyncStack",
+    ),
   ),
 
   extendAll(

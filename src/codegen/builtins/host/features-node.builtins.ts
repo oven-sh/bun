@@ -46,6 +46,24 @@ export default b.declarations(
     "%NativeZstd%",
     ...nativeBindings("Bindgen", "node_zlib_binding.bind.ts", "NativeZstd"),
   ),
+  extendAll(
+    ["NodeZlibZip", "LibdeflateCompressor", "ZstdCompressor", "Buffer"],
+    "%ZipEncoder%",
+    "%ZipIndex%",
+    "%ZipMember%",
+    "%ZipReader%",
+    "%ZipWriter%",
+    ...nativeBindings(
+      "Bindgen",
+      "node_zip_binding.bind.ts",
+      "createEncoder",
+      "createMember",
+      "createWriter",
+      "openIndex",
+      "openIndexSync",
+      "readIndex",
+    ),
+  ),
 
   extendAll(
     ["Histogram"],

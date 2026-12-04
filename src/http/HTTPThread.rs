@@ -124,7 +124,7 @@ pub struct HttpThread {
     pub(crate) dead_ssl_contexts: Vec<NonNull<NewHttpContext<true>>>,
 
     pub(crate) timer: Instant,
-    pub(crate) lazy_libdeflater: Option<LibdeflateState>,
+    pub(crate) lazy_compressor: Option<CompressorState>,
 
     /// What each `InFlightRequest` owns, for `dealloc_in_flight_for_exit`.
     pub(crate) in_flight: Vec<NonNull<AsyncHttp<'static>>>,
@@ -162,7 +162,7 @@ impl HttpThread {
             has_pending_queued_abort: false,
             dead_ssl_contexts: Vec::new(),
             timer: Instant::now(),
-            lazy_libdeflater: None,
+            lazy_compressor: None,
             in_flight: Vec::new(),
             held_bodies: ArrayHashMap::new(),
         }
@@ -204,11 +204,11 @@ struct CertCheckResumeMessage {
     async_http_id: u32,
 }
 
-pub(crate) const LIBDEFLATE_SHARED_BUFFER_LEN: usize = 512 * 1024;
+pub(crate) const SHARED_BUFFER_LEN: usize = 512 * 1024;
 
-pub struct LibdeflateState {
-    pub(crate) compressor: bun_deflate::Compressor,
-    /// `LIBDEFLATE_SHARED_BUFFER_LEN` bytes of capacity, never reallocated. Not zeroed, so that the pages that nothing is written to stay untouched.
+pub struct CompressorState {
+    pub(crate) compressor: bun_zlib::one_shot::Compressor,
+    /// `SHARED_BUFFER_LEN` bytes of capacity, never reallocated. Not zeroed, so that the pages that nothing is written to stay untouched.
     pub(crate) shared_buffer: Vec<u8>,
 }
 
@@ -236,34 +236,31 @@ fn on_init_error_noop(err: InitError, opts: &InitOpts) -> ! {
     match err {
         InitError::LoadCAFile => {
             if !bun_sys::exists_z(opts.abs_ca_file_name) {
-                Output::err(
-                    "HTTPThread",
-                    "failed to find CA file: '{}'",
+                Output::err_generic(
+                    "could not find the CA file '{}'",
                     (bstr::BStr::new(opts.abs_ca_file_name),),
                 );
             } else {
-                Output::err(
-                    "HTTPThread",
-                    "failed to load CA file: '{}'",
+                Output::err_generic(
+                    "could not load the CA file '{}': it can't be read, or it holds no valid PEM certificate",
                     (bstr::BStr::new(opts.abs_ca_file_name),),
                 );
             }
         }
         InitError::InvalidCAFile => {
-            Output::err(
-                "HTTPThread",
-                "the CA file is invalid: '{}'",
+            Output::err_generic(
+                "the CA file '{}' holds no valid certificate",
                 (bstr::BStr::new(opts.abs_ca_file_name),),
             );
         }
         InitError::InvalidCA => {
-            Output::err("HTTPThread", "the provided CA is invalid", ());
+            Output::err_generic("the CA certificate is invalid", ());
         }
         InitError::InvalidCRL => {
-            Output::err("HTTPThread", "the provided CRL is invalid", ());
+            Output::err_generic("the certificate revocation list (CRL) is invalid", ());
         }
         InitError::FailedToOpenSocket => {
-            bun_core::err_generic!("failed to start HTTP client thread");
+            bun_core::err_generic!("could not start the HTTP client thread");
         }
     }
     bun_core::Global::crash();
@@ -277,12 +274,11 @@ impl HttpThread {
         u64::try_from(self.timer.elapsed().as_nanos()).expect("int cast")
     }
 
-    pub(crate) fn deflater(&mut self) -> &mut LibdeflateState {
-        self.lazy_libdeflater
-            .get_or_insert_with(|| LibdeflateState {
-                compressor: Default::default(),
-                shared_buffer: Vec::with_capacity(LIBDEFLATE_SHARED_BUFFER_LEN),
-            })
+    pub(crate) fn deflater(&mut self) -> &mut CompressorState {
+        self.lazy_compressor.get_or_insert_with(|| CompressorState {
+            compressor: Default::default(),
+            shared_buffer: Vec::with_capacity(SHARED_BUFFER_LEN),
+        })
     }
 
     /// One-shot lazy init of the default HTTPS context. See
@@ -1041,14 +1037,7 @@ mod _event_loop_draft {
     impl HttpThread {
         fn process_events(&mut self, loop_: &MiniEventLoop) -> ! {
             let uws_loop = loop_.loop_;
-            #[cfg(unix)]
-            {
-                uws_loop.num_polls.set(uws_loop.num_polls.get().max(2));
-            }
-            #[cfg(windows)]
-            {
-                uws_loop.inc();
-            }
+            uws_loop.num_polls.set(uws_loop.num_polls.get().max(2));
 
             loop {
                 if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {

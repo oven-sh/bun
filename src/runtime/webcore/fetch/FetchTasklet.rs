@@ -121,6 +121,7 @@ bun_output::declare_scope!(FetchTasklet, visible);
 
 /// Upper bound on the Content-Length-driven `reserve_exact` in `store_result()`.
 const SCHEDULED_PRERESERVE_MAX: usize = 256 * 1024 * 1024;
+const GUESS_BEYOND_DOUBLING_MAX: usize = 32 * 1024 * 1024;
 
 use http::signals::BodyReceiveMode;
 
@@ -961,8 +962,8 @@ impl FetchTasklet {
             // buffered bytes to the new ByteStream synchronously.
             //
             // That creates a stale-task race:
-            //   1. HTTP thread `callback()` writes N bytes to the buffer and enqueues
-            //      this onProgressUpdate task (under mutex).
+            //   1. HTTP thread `callback()` writes N bytes to the buffer (under mutex)
+            //      and enqueues this onProgressUpdate task.
             //   2. Main thread: JS touches `res.body` -> `onStartStreaming` drains those
             //      N bytes and resets the buffer (under mutex).
             //   3. This task runs and finds the buffer empty.
@@ -2486,7 +2487,7 @@ impl FetchTasklet {
         let task_ref = Self::from_raw_mut(task);
         // Before the lock, so that it is freed after the unlock.
         let body_owned = core::mem::take(&mut result.body_owned);
-        let _lock = task_ref.mutex.lock_guard();
+        let lock = task_ref.mutex.lock_guard();
 
         bun_output::scoped_log!(
             FetchTasklet,
@@ -2542,26 +2543,39 @@ impl FetchTasklet {
             if body.is_empty() && !body_owned.is_empty() && scheduled.list.is_empty() {
                 scheduled.list = body_owned;
             } else {
-                // Grow to Content-Length once so the per-packet append below
-                // doesn't leave the ~2x doubling over-capacity that the
-                // ArrayBuffer would adopt. Only for a consumer that wants the whole body.
-                if task_ref.signal_store.body_receive_mode() == BodyReceiveMode::BufferAll {
-                    if let http::BodySize::ContentLength(n) = task_ref.body_size {
-                        if n > scheduled.list.capacity() {
-                            let additional = n
-                                .min(SCHEDULED_PRERESERVE_MAX)
-                                .saturating_sub(scheduled.list.len());
-                            let _ = scheduled.list.try_reserve_exact(additional);
-                        }
-                    }
-                }
                 let chunk = if body.is_empty() {
                     body_owned.as_slice()
                 } else {
                     body
                 };
+                // Grow to Content-Length once so the per-packet append below
+                // doesn't leave the ~2x doubling over-capacity that the
+                // ArrayBuffer would adopt. Only for a consumer that wants the whole body.
+                if task_ref.signal_store.body_receive_mode() == BodyReceiveMode::BufferAll {
+                    if let http::BodySize::ContentLength(n) = task_ref.body_size {
+                        let (n, len) = (n.min(SCHEDULED_PRERESERVE_MAX), scheduled.list.len());
+                        let needed = len + chunk.len();
+                        let likely = task_ref.result.likely_len_of_rest.map(|rest| {
+                            let rest = rest.clamp(needed / 2, needed + GUESS_BEYOND_DOUBLING_MAX);
+                            needed + if task_ref.result.has_more { rest } else { 0 }
+                        });
+                        if n.max(needed) > scheduled.list.capacity() {
+                            let additional = n.max(likely.unwrap_or(0)).saturating_sub(len);
+                            let _ = scheduled.list.try_reserve_exact(additional);
+                        }
+                    }
+                }
                 if scheduled.list.try_reserve(chunk.len()).is_ok() {
                     scheduled.list.extend_from_slice(chunk);
+                    let mut exact = Vec::new();
+                    if !task_ref.result.has_more
+                        && task_ref.result.likely_len_of_rest.is_some()
+                        && scheduled.list.len() < scheduled.list.capacity() / 2
+                        && exact.try_reserve_exact(scheduled.list.len()).is_ok()
+                    {
+                        exact.extend_from_slice(&scheduled.list);
+                        scheduled.list = exact;
+                    }
                 } else {
                     *scheduled = MutableString::default();
                     task_ref.is_out_of_memory = true;
@@ -2588,8 +2602,10 @@ impl FetchTasklet {
         let update = Task::new::<Self>(js_ref);
         // SAFETY: `js_ref` was there, so the node is in no queue, and `update` keeps it alive.
         let update = unsafe { ConcurrentTask::in_place(&raw mut task_ref.concurrent_task, update) };
+        // After the unlock: the post wakes the JS thread, whose first step is to take this lock.
+        drop(lock);
         // This thread's ref keeps the ticket alive across the post.
-        task_ref.ticket().post(update);
+        Self::from_raw_ref(task).ticket().post(update);
     }
 }
 

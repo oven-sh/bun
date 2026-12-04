@@ -305,7 +305,6 @@ impl Builtin {
     /// impl the heap sweep already deleted; see
     /// `ShellSubprocess::defuse_array_buffer_unpins`. VM-shutdown finalizer
     /// only.
-    #[cfg(not(windows))]
     pub(crate) fn defuse_array_buf_pins(&mut self) {
         if let BuiltinInput::ArrayBuf { buf, .. } = &mut self.stdin {
             buf.defuse();
@@ -436,7 +435,7 @@ impl Builtin {
                 };
 
                 if redirect.stdin() {
-                    let r = IOReader::init(redirfd, evtloop);
+                    let r = IOReader::init_exclusive(redirfd, evtloop);
                     r.set_interp(interp);
                     Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
                     return None;
@@ -444,12 +443,16 @@ impl Builtin {
 
                 // Honor the `pollable` computed by `open_for_writing_impl` on
                 // POSIX so a FIFO/socket target (whose fd is now O_NONBLOCK)
-                // takes the pollable path; Windows keeps the async writer.
+                // takes the pollable path.
+                #[cfg(windows)]
+                let pollable = !bun_sys::windows::is_disk_file(redirfd.fd());
                 let redirect_writer = IOWriter::init(
                     redirfd,
                     io_writer::Flags {
-                        pollable: if cfg!(windows) { true } else { pollable },
+                        pollable,
+                        #[cfg(not(windows))]
                         nonblock: is_nonblocking,
+                        #[cfg(not(windows))]
                         is_socket,
                         ..Default::default()
                     },

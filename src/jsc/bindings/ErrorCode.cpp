@@ -2176,6 +2176,12 @@ static constexpr SimpleErrorMessage simpleErrorMessages[] = {
     { ErrorCode::ERR_VM_MODULE_STATUS, 1, { "Module status "_s, ""_s, ""_s } },
     { ErrorCode::ERR_ZSTD_INVALID_PARAM, 1, { ""_s, " is not a valid zstd parameter"_s, ""_s } },
     { ErrorCode::ERR_INSPECTOR_COMMAND, 1, { "Inspector error "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ARCHIVE_TOO_LARGE, 1, { "ZIP archive structure exceeds the allowed size: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ENTRY_NOT_FOUND, 1, { "no such entry "_s, " in the archive"_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ENTRY_TOO_LARGE, 1, { "ZIP entry exceeds the allowed size: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_INVALID_ARCHIVE, 1, { "invalid ZIP archive: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_NOT_WRITABLE, 0, { "this archive was not opened for writing"_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_UNSUPPORTED_FEATURE, 1, { "unsupported ZIP feature: "_s, ""_s, ""_s } },
 };
 
 static JSC::EncodedJSValue makeSimpleErrorMessage(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, JSC::ThrowScope& scope, const SimpleErrorMessage& entry)

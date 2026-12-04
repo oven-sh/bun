@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 814b3b2c88936eb80625e52c6fc6c83cac51ca70bfb6b2da6eb1198583c9ab2a.
+// Written against that file with the SHA-256 cce41200ea6f4f9624f8866f789dcb5a6344297cf1925eb98f7f6e266dac7637.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -44,7 +44,7 @@ const {
 const timers = require("internal/timers");
 const kTimeout: typeof timers.kTimeout = timers.kTimeout;
 const getTimerDuration = timers.getTimerDuration;
-const { validateFunction, validateNumber, validatePort, validateBoolean, validateInt32, validateString } = require("internal/validators"); // prettier-ignore
+const { validateFunction, validateNumber, validatePort, validateBoolean, validateInt32, validateString, validateStringWithoutNullBytes } = require("internal/validators"); // prettier-ignore
 const { isIPv4, isIPv6, isIP } = require("internal/net/isIP");
 const netSymbols = require("internal/net/symbols");
 const kArmHandshakeTimeout: typeof netSymbols.kArmHandshakeTimeout = netSymbols.kArmHandshakeTimeout;
@@ -135,6 +135,7 @@ interface ConnectOptions {
   autoSelectFamilyAttemptTimeout?: number;
   timeout?: number;
   socket?: $Node.Socket;
+  handle?: $Node.SocketOptions["handle"];
   fd?: number;
   fdIsRawSocket?: boolean;
   pauseOnConnect?: boolean;
@@ -997,6 +998,8 @@ function destroyWhenAborted(this: $Node.Socket, err?: object) {
   if (!this.destroyed) {
     // node's stream layer (addAbortSignal) destroys the socket with an AbortError (code
     // ABORT_ERR) carrying the signal's reason as `cause`, not with the raw reason itself.
+    // It also calls eos(stream), which listens to 'error'.
+    this.once("error", noop);
     this.destroy(
       $makeAbortError(undefined, { cause: (err as { target?: AbortSignal | null } | undefined)?.target?.reason }),
     );
@@ -1100,11 +1103,13 @@ function onClientHandshake(
     // Unlike Node, don't gate on !isSessionReused(): BoringSSL keeps the peer
     // chain on a resumed SSL_SESSION, so re-check it against this servername.
     // The gate alone is the cross-servername resume of CVE-2026-48934.
-    const { checkServerIdentity } = self[bunTLSConnectOptions]!;
+    const { checkServerIdentity, builtinCheckServerIdentity } = self[bunTLSConnectOptions]!;
     if (!verifyError && typeof checkServerIdentity === "function") {
       const options = self[kConnectOptions];
       const hostname = self.servername || options?.host || options?.socket?._host || self._host || "localhost";
-      const cert = self.getPeerCertificate(true);
+      // The builtin check reads the leaf alone. Only its error carries the chain.
+      const leaf = checkServerIdentity === builtinCheckServerIdentity && self.getPeerCertificate(false);
+      const cert = (!leaf || checkServerIdentity(hostname, leaf)) && self.getPeerCertificate(true);
       if (cert) {
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1671. After TLSSocket#connect() the callback can be the constructor's, and then `options` is not its owner.
         const receiver =
@@ -3559,7 +3564,13 @@ function createConnection(...args: unknown[]) {
     socket.setTimeout(optionsTimeout);
   }
 
-  return socket.connect(normalized);
+  try {
+    return socket.connect(normalized);
+  } catch (error) {
+    // The caller gets no socket to destroy. A handle that it passed is still its own.
+    if (!options.handle) socket.destroy();
+    throw error;
+  }
 }
 
 function lookupAndConnect(self: $Node.Socket, options: ConnectOptions) {
@@ -3567,7 +3578,7 @@ function lookupAndConnect(self: $Node.Socket, options: ConnectOptions) {
   const host = options.host || "localhost";
   let { port, autoSelectFamilyAttemptTimeout, autoSelectFamily } = options;
 
-  validateString(host, "options.host");
+  validateStringWithoutNullBytes(host, "options.host");
 
   if (localAddress && !isIP(localAddress)) {
     throw $ERR_INVALID_IP_ADDRESS(localAddress);

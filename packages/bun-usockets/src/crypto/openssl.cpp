@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 // clang-format off
-#if (defined(LIBUS_USE_OPENSSL) || defined(LIBUS_USE_WOLFSSL))
 
 #include "internal/internal.h"
 #include "internal/fault_inject.h"
@@ -29,20 +28,12 @@
 #include <pthread.h>
 #endif
 
-#ifdef LIBUS_USE_OPENSSL
 #include <openssl/bio.h>
 #include <openssl/dh.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/pkcs12.h>
 #include <openssl/pool.h>
-#elif LIBUS_USE_WOLFSSL
-#include <wolfssl/openssl/bio.h>
-#include <wolfssl/openssl/dh.h>
-#include <wolfssl/openssl/err.h>
-#include <wolfssl/openssl/ssl.h>
-#include <wolfssl/options.h>
-#endif
 
 #include "./root_certs_header.h"
 #include "./default_ciphers.h"
@@ -2351,7 +2342,7 @@ struct us_socket_t *us_internal_ssl_on_end(struct us_socket_t *s) {
        * shutdown. With SENT_SHUTDOWN both directions are closed; fall
        * through so a deferred graceful close completes (mirrors the
        * ZERO_RETURN path; loop.c raw-closes this case first on the
-       * epoll/kqueue backend, the libuv one reaches here). */
+       * epoll/kqueue backend, the IOCP one reaches here). */
       return s;
     }
   }
@@ -2935,7 +2926,8 @@ int us_internal_ssl_fatal_write_error(struct us_socket_t *s) {
   }
   if (!s->ssl_fatal_error) return 0;
 #ifdef _WIN32
-  return -UV_EPROTO;
+  /* -UV_EPROTO: Winsock has no EPROTO. */
+  return 4046;
 #else
   return EPROTO;
 #endif
@@ -3457,5 +3449,3 @@ void us_internal_listen_socket_ssl_free(struct us_listen_socket_t *ls) {
 }
 
 }
-
-#endif

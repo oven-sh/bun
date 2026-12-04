@@ -3460,6 +3460,10 @@ impl<'p, 's> Checker<'p, 's> {
         self.deeper_than_stack.clear();
     }
 
+    pub(super) fn has_rejected(&self) -> bool {
+        !self.rejected_expressions.is_empty() || !self.deeper_than_stack.is_empty()
+    }
+
     pub(super) fn forget_unwound(&mut self) {
         self.restart_with = None;
         self.unwound.clear();

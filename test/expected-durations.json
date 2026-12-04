@@ -2396,6 +2396,10 @@
     "default": 6900,
     "asan": 20300
   },
+  "aot/import-meta-main-of-typed-entry.test.ts": {
+    "default": 3500,
+    "asan": 14000
+  },
   "aot/import-order-in-a-test-run.test.ts": {
     "default": 1500,
     "asan": 6100

@@ -151,11 +151,25 @@ const timingSafeEqual: Route[] = [
   [view => nodeCrypto.timingSafeEqual(eight(), view)],
 ];
 const crc32: Route[] = [[view => require("node:zlib").crc32(view)]];
+const trySend: Route[] = [
+  [
+    view => {
+      const socket = require("node:dgram").createSocket("udp4");
+      socket.connectSync(socket.bindSync({ address: "127.0.0.1" }).port, "127.0.0.1");
+      socket.send(view);
+      const isQueued = socket.getSendQueueCount() > 0;
+      socket.close();
+      if (isQueued) throw new Error("not sent");
+    },
+  ],
+];
 const routes: Record<string, Route[]> = {
   "native:Bindgen:Crypto.bind.ts:timingSafeEqual": timingSafeEqual,
   "%NativeFunctions%.CryptoBindTsTimingSafeEqual": timingSafeEqual,
   "native:Bindgen:node_zlib_binding.bind.ts:crc32": crc32,
   "%NativeFunctions%.Node_zlib_bindingBindTsCrc32": crc32,
+  "native:Bindgen:udp_socket.bind.ts:trySend": trySend,
+  "%NativeFunctions%.Udp_socketBindTsTrySend": trySend,
   "%NativeZlib%.prototype.writeAllSync": [[view => require("node:zlib").gzipSync(view)]],
   "%NativeBrotli%.prototype.writeAllSync": [[view => require("node:zlib").brotliCompressSync(view)]],
   "%NativeZstd%.prototype.writeAllSync": [[view => require("node:zlib").zstdCompressSync(view)]],

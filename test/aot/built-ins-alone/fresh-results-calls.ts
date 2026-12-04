@@ -57,6 +57,15 @@ const handedDatagram = (binaryType: string) =>
     "socket.close();",
     "handed",
   ].join("\n");
+const handedMessage = [
+  'import { createSocket } from "node:dgram";',
+  "const { promise, resolve } = Promise.withResolvers();",
+  'const socket = createSocket("udp4", resolve);',
+  'socket.send("a", socket.bindSync({ address: "127.0.0.1" }).port, "127.0.0.1");',
+  "const handed = await promise;",
+  "socket.close();",
+  "handed",
+].join("\n");
 const opened = 'open(socket) {\n  socket.write("a");\n  resolve(socket);\n}';
 const told = "data: (socket, data) => resolve(data)";
 
@@ -470,6 +479,8 @@ export const calls: Record<string, string[]> = {
   ],
   "Bun.udpSocket": ["const asked = Bun.udpSocket({});\n(await asked).close();\nasked"],
   "Bun.udpSocket > ArrayBuffer Buffer Uint8Array": ["buffer", "arraybuffer", "uint8array"].map(handedDatagram),
+  "native:Bindgen:udp_socket.bind.ts:open > ArrayBuffer Buffer Uint8Array": [handedMessage],
+  "%NativeFunctions%.Udp_socketBindTsOpen > ArrayBuffer Buffer Uint8Array": [handedMessage],
   "Bun.write": [
     `${temporary}\nBun.write(folder + "/a", "a")`,
     `${temporary}\nBun.write(Bun.file(folder + "/b"), new Response("b"))`,

@@ -407,6 +407,13 @@ int bsd_socket_multicast_interface(LIBUS_SOCKET_DESCRIPTOR fd, const struct sock
 
     if (addr->ss_family == AF_INET) {
         const struct sockaddr_in *addr4 = (const struct sockaddr_in*) addr;
+#ifdef _WIN32
+        /* setsockopt() lets it through here. */
+        if (IN_MULTICAST(ntohl(addr4->sin_addr.s_addr))) {
+            WSASetLastError(WSAEADDRNOTAVAIL);
+            return -1;
+        }
+#endif
         return setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &addr4->sin_addr, sizeof(addr4->sin_addr));
     }
 

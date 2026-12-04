@@ -485,7 +485,7 @@ impl UDPSocket {
     }
 
     pub(crate) fn udp_socket(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
-        let socket = Self::open(cx, options)?;
+        let socket = Self::create(cx, options, |errno| errno)?;
         Ok(if socket.is_undefined() {
             bun_jsc::JSPromise::create(cx.global()).to_js()
         } else {
@@ -494,6 +494,21 @@ impl UDPSocket {
     }
 
     pub(crate) fn open(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
+        Self::create(cx, options, |errno| {
+            #[cfg(windows)]
+            return SystemErrno::init(errno)
+                .map_or(bun_errno::uv::UV_UNKNOWN, bun_errno::errno_to_uv);
+            #[cfg(not(windows))]
+            return -errno.abs();
+        })
+    }
+
+    /// `errno_to_js` is handed the system's number for a socket that cannot be created or bound.
+    fn create(
+        cx: &mut JsScope<'_>,
+        options: JsLocal<'_>,
+        errno_to_js: fn(c_int) -> c_int,
+    ) -> JsResult<JSValue> {
         bun_output::scoped_log!(UdpSocket, "udpSocket");
         let cx = &cx.js_thread();
         let options = options.to_js();
@@ -613,7 +628,7 @@ impl UDPSocket {
                     ))
                 };
                 let sys_err = SystemError {
-                    errno: err,
+                    errno: errno_to_js(err),
                     code: BunString::static_(code),
                     message,
                     syscall: BunString::static_(syscall),

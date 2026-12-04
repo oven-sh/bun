@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import { datagramSocketOptions } from "../../codegen/builtins/host/socket-options.ts";
 import * as table from "../../codegen/builtins/lib.ts";
 
 export default b.module({ rustPath: "crate::socket::udp_socket" });
@@ -65,11 +66,15 @@ export const udpSocket = b.fn({
   rustPath: "crate::socket::udp_socket::UDPSocket::udp_socket",
 });
 
-/** As `udpSocket`, without the promise. `undefined` where that one never settles. */
+/** As `udpSocket`, without the promise, and with libuv's `errno`. `undefined` where that one never settles. */
 export const open = b.fn({
   ...js,
+  runsOnlyOperandCode: true,
+  reads: ["ExternalState"],
+  writes: ["ExternalState"],
   args: { options: b.any },
-  returns: b.any,
+  returns: b.any.returning("UDPSocket", "undefined"),
+  uses: { options: datagramSocketOptions },
   rustPath: "crate::socket::udp_socket::UDPSocket::open",
 });
 /** 4, 6, or 0 for what libuv does not read as an address. */
@@ -86,8 +91,8 @@ export const trySend = b.fn({
   args: { socket: UDPSocket, data: b.bytes({ from: ["buffer"] }), port: b.u16, address: b.string.utf8, isIPv6: b.bool },
   returns: b.i32,
 });
-export const getSockName = b.fn({ ...js, args: { socket: UDPSocket }, returns: b.any });
-export const getPeerName = b.fn({ ...js, args: { socket: UDPSocket }, returns: b.any });
+export const getSockName = b.fn({ ...js, args: { socket: UDPSocket }, returns: b.any.returning("object") });
+export const getPeerName = b.fn({ ...js, args: { socket: UDPSocket }, returns: b.any.returning("object") });
 export const bufferSize = b.fn({
   args: { socket: UDPSocket, size: b.i32.wrap, isRecv: b.bool },
   returns: b.i32,

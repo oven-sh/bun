@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, jest, test } from "bun:test";
 import { bunEnv, bunExe, isIPv6, isLinux, isMacOS, isWindows } from "harness";
 import * as dgram from "node:dgram";
-import { create as createDomain } from "node:domain";
+import domains, { create as createDomain } from "node:domain";
 import { once } from "node:events";
 import { BlockList } from "node:net";
 import { networkInterfaces } from "node:os";
@@ -337,6 +337,15 @@ describe("dgram.Socket", () => {
       },
     ],
     ["created in", (domain, options = "udp4") => domain.run(dgram.createSocket, options)],
+    [
+      "given by domain.active",
+      (domain, options = "udp4") => {
+        domains.active = domain;
+        const socket = dgram.createSocket(options);
+        domains.active = null;
+        return socket;
+      },
+    ],
   ])("the domain that a socket is %s", (_, create) => {
     test.each(["message", "listening"])("gets what a '%s' listener throws", async event => {
       const domain = createDomain();
@@ -387,7 +396,8 @@ describe("dgram.Socket", () => {
         cmd: [
           bunExe(),
           "-e",
-          `process.domain = ${value};
+          `require("node:domain").create();
+        require("node:domain").active = process.domain = ${value};
         const socket = require("node:dgram").createSocket("udp4", message => (console.log(String(message)), socket.close()));
         socket.domain = ${value};
         socket.bind(0, "127.0.0.1", () => socket.send("x", socket.address().port, "127.0.0.1"));`,
@@ -486,7 +496,7 @@ describe("dgram.Socket", () => {
     ["setTTL", [0], "EINVAL"],
     ["setMulticastInterface", ["127.0.0.1"], undefined],
     ["setMulticastInterface", ["127.1"], "EINVAL"],
-    ["setMulticastInterface", ["203.0.113.1"], "EADDRNOTAVAIL"],
+    ["setMulticastInterface", [group], "EADDRNOTAVAIL"],
     ["addMembership", [group, "127.0.0.1"], undefined],
     ["addMembership", [group, "eth0"], "EINVAL"],
     ["addMembership", [group, ""], "EINVAL"],
@@ -505,6 +515,13 @@ describe("dgram.Socket", () => {
     await using socket = await bound("udp4", "0.0.0.0");
     expect(outcome(() => socket[method](...args))).toEqual(
       typeof expected === "string" ? uvError(method, expected) : expected,
+    );
+  });
+
+  test.todoIf(isWindows)("setMulticastInterface() with the address of another host", async () => {
+    await using socket = await bound("udp4", "0.0.0.0");
+    expect(outcome(() => socket.setMulticastInterface("203.0.113.1"))).toEqual(
+      uvError("setMulticastInterface", "EADDRNOTAVAIL"),
     );
   });
 

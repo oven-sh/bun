@@ -52,6 +52,7 @@ const {
   ExceptionWithHostPort,
   builtinChannel,
   domainOf,
+  domains,
   kEmptyObject,
   reportUncaughtException,
   setDomainOf,
@@ -573,7 +574,7 @@ const udpSocketChannel = builtinChannel("udp.socket");
 
 function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?: MessageListener) {
   EventEmitter.$call(this);
-  const domain = process.domain;
+  const domain = domains.module?.active;
   if (typeof domain?.intercept === "function") setDomainOf(this, domain);
   let lookup;
   let recvBufferSize;
@@ -964,11 +965,8 @@ function openSocket(
   if (isShared) $putByIdDirectPrivate(udpOptions, "sharedFd", true);
   try {
     handle.socket = openFn(udpOptions);
-  } catch (err: any) {
-    if (!err?.syscall) throw err;
-    // The `errno` of a failed bind is the system's.
-    const uv = process.binding("uv") as unknown as Record<string, number>;
-    return uv[`UV_${err.code}`] ?? uv.UV_UNKNOWN;
+  } catch (err) {
+    return errnoOf(err);
   }
   if (state.unrefOnBind) {
     handle.socket?.unref();
@@ -1459,7 +1457,7 @@ Socket.prototype.setBroadcast = function (this: $Node.DgramSocket, arg: boolean)
   }
 };
 
-// libuv looks at the range before it looks at the descriptor. Node takes NaN for 0.
+// libuv looks at the range before it looks at the descriptor. Stricter than Node, which takes NaN and 2 ** 32 for 0.
 function validateTTL(ttl: number, min: number, syscall: string) {
   validateNumber(ttl, "ttl");
   if (!(Math.trunc(ttl) >= min && ttl < 256)) throw new ErrnoException(UV_EINVAL, syscall);

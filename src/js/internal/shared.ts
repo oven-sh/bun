@@ -487,6 +487,9 @@ const originals: {
     | undefined;
 } = { eventEmitter: undefined };
 
+// Filled by node:domain, for the modules that must not load it.
+const domains: { module: { active: $Node.Domain | null } | undefined } = { module: undefined };
+
 // Not `emitter.domain`: node:http gives that of a request to its response, and programs keep host names there.
 const kDomain = Symbol("kDomain");
 function setDomainOf(emitter: object, value: $Node.Domain | null) {
@@ -526,6 +529,7 @@ export default {
 
   kHandle,
   kClusterOwner,
+  domains,
   setDomainOf,
   domainOf,
   kCapture,

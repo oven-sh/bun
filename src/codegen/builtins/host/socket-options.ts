@@ -26,6 +26,21 @@ export const iterated = (operand: b.OperandName, ...path: b.MemberPath) =>
     result: "Escapes",
   });
 
+// Native code calls a handler later and with another `this`, as it may call every function that it keeps.
+export const keptByNativeCode = (readMembers: readonly string[], calledMembers: readonly string[]) => [
+  b.retained,
+  b.reachableValuesStoredIn(b.nativeMemory),
+  b.runsTransitively(
+    "OwnKeys",
+    "OwnValues",
+    "PrototypeChain",
+    "Iterate",
+    "ToPrimitive",
+    b.named(...readMembers),
+    ...(calledMembers.length > 0 ? [b.calls(...calledMembers)] : []),
+  ),
+];
+
 export const sequencesOfTLSOptions = ["ca", "cert", "key", "crl"];
 
 export const tlsOptionNames = [
@@ -127,5 +142,27 @@ export const socketOptions = [
       args: [data, b.string, socket],
       result: "Escapes",
     }),
+  ),
+];
+
+const datagramSocketOptionNames = ["port", "hostname", "flags", "fd", "sharedFd", "binaryType", "socket", "connect"];
+const datagramSocketHandlerNames = ["data", "drain", "error"];
+const datagramSocket = b.instance("UDPSocket");
+const receivedDatagram = b.union(
+  b.instance("Buffer"),
+  b.instance("Uint8Array").exactly,
+  b.instance("ArrayBuffer"),
+).fresh;
+// udp_socket.rs on_data(), on_drain(), call_error_handler().
+const datagramSocketHandlerArguments: Readonly<Record<string, readonly b.PlaceLike[]>> = {
+  data: [datagramSocket, receivedDatagram, b.f64, b.string, b.anyMadeOf("Object")],
+  drain: [datagramSocket],
+  error: [b.thrown],
+};
+
+export const datagramSocketOptions = [
+  ...keptByNativeCode(datagramSocketOptionNames, datagramSocketHandlerNames),
+  ...Object.entries(datagramSocketHandlerArguments).map(([handler, args]) =>
+    b.memberCalled(["socket", handler], { times: "PerEvent", this: datagramSocket, args, result: "Ignored" }),
   ),
 ];

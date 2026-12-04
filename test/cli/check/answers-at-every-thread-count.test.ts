@@ -14,6 +14,18 @@ const compilerOptions = {
   types: [],
 };
 
+// Each file calls a function of each of the three files before it.
+const callers = Array.from({ length: 40 }, (_, i) => {
+  const before = [i - 1, i - 2, i - 3].filter(k => k >= 0);
+  const lines = [
+    ...before.map(k => `const m${k} = require("./m${k + 10}");`),
+    "/** @type {(a: Array, b: typeof x) => void} */",
+    "exports.f = x => x;",
+    ...before.map(k => `m${k}.f([], 1);`),
+  ];
+  return { file: `m${i + 10}.js`, line: before.length + 1, text: lines.join("\n") };
+});
+
 const programs: Record<string, { files: Record<string, string>; options?: object; errors: string[] }> = {
   "a circular constraint before an enum that reads its own member": {
     files: {
@@ -243,6 +255,14 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(4,21): error TS2304: Cannot find name 'x'.",
       "c.ts(4,7): error TS1231: An export assignment must be at the top level of a file or module declaration.",
     ],
+  },
+  "a `@type` tag of an assignment whose function later files call": {
+    files: Object.fromEntries(callers.map(({ file, text }) => [file, text])),
+    options: { allowJs: true, checkJs: true },
+    errors: callers.flatMap(({ file, line }) => [
+      `${file}(${line},16): error TS2314: Generic type 'Array<T>' requires 1 type argument(s).`,
+      `${file}(${line},33): error TS2304: Cannot find name 'x'.`,
+    ]),
   },
 };
 

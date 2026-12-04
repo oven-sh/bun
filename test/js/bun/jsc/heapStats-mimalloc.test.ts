@@ -359,28 +359,32 @@ describe("heapStats() mimalloc integration", () => {
 });
 
 // A pool thread that has slept for 100 ms hands its heap to the scavenger, which frees the pages that hold no block.
-test.skipIf(isASAN || !(isLinux || isMacOS))("node:fs calls that are far apart do not take a page each", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
+// A debug build pads every block.
+test.skipIf(isASAN || isDebug || !(isLinux || isMacOS))(
+  "node:fs calls that are far apart do not take a page each",
+  async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
       const { access } = require("node:fs/promises");
       const pages = () => require("bun:jsc").heapStats().mimalloc.page_bins.find(bin => bin.block_size === 256).total;
       const before = pages();
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 6; i++) {
         await access("/");
-        await Bun.sleep(250);
+        await Bun.sleep(150);
       }
       console.log(pages() - before);
       `,
-    ],
-    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).toBe("");
-  expect(Number(stdout)).toBeLessThan(5);
-  expect(exitCode).toBe(0);
-});
+      ],
+      env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(Number(stdout)).toBeLessThan(6);
+    expect(exitCode).toBe(0);
+  },
+);

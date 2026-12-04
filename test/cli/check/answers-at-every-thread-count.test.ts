@@ -26,6 +26,14 @@ const callers = Array.from({ length: 40 }, (_, i) => {
   return { file: `m${i + 10}.js`, line: before.length + 1, text: lines.join("\n") };
 });
 
+// Of every three tags, two contain a missing name.
+const tags = Array.from({ length: 1500 }, (_, i) => {
+  const type = ["{missing#}", "{typeof missing#}", "{number=}"][i % 3].replace("#", String(i));
+  const text =
+    i % 3 === 2 ? `/** @param ${type} a */\nexports.f${i} = a => a;` : `/** @type ${type} */\nexports.f${i} = 1;`;
+  return { text, line: 2 * i + 1, column: [12, 19][i % 3], name: `missing${i}` };
+});
+
 const programs: Record<string, { files: Record<string, string>; options?: object; errors: string[] }> = {
   "a circular constraint before an enum that reads its own member": {
     files: {
@@ -279,6 +287,17 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.js(5,5): error TS2741: Property 'a' is missing in type '{}' but required in type '{ a: any; }'.",
       "d.js(2,13): error TS2339: Property 'q' does not exist on type '{ a: any; }'.",
     ],
+  },
+  "a thousand tags with a missing name in a file that a later file reads": {
+    files: {
+      "a.js": tags.map(({ text }) => text).join("\n"),
+      "b.js": ["const a = require('./a');", ...tags.map((_, i) => `a.f${i};`)].join("\n"),
+    },
+    options: { allowJs: true, checkJs: true },
+    errors: tags
+      .filter(({ column }) => column !== undefined)
+      .map(({ line, column, name }) => `a.js(${line},${column}): error TS2304: Cannot find name '${name}'.`)
+      .sort(),
   },
   "an import that only the message of an earlier file uses": {
     files: {

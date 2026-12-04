@@ -337,6 +337,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return ClassId::NONE;
         }
         let text_start = self.pos();
+        let saved_await_identifier = self.has_await_identifier;
         self.next();
         let outer = self.enter_context(ctx::STRICT, 0);
         // `GetContainingClass`: a class also contains its heritage clauses.
@@ -364,6 +365,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let saved_names_context = self.names_are_in_await_context;
         self.names_are_in_await_context |=
             flags.contains(Flags::EXPORT) && !self.options.dialect.oxc;
+        if !self.first_parse_is_off() && flags.contains(Flags::EXPORT) {
+            self.context |= ctx::AWAIT;
+        }
         let heritage = self.class_heritage();
         // `checkGrammarClassLikeDeclaration`, which checks the heritage clauses first. For every other kind of
         // declaration, the checker finds an empty type parameter list in the text.
@@ -404,6 +408,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.expect(T::CloseBrace);
         }
         self.names_are_in_await_context = saved_names_context;
+        if !self.first_parse_is_off() && flags.contains(Flags::AMBIENT) {
+            self.has_await_identifier = saved_await_identifier;
+        }
         self.context = outer;
         self.class_depth -= 1;
         if std::mem::replace(&mut self.has_odd_members, has_odd_members) {

@@ -315,14 +315,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         let first = &self.first_parse;
         let Some(&(start, _)) = first.statements.get(first.after) else {
-            self.lx.seek(self.f.source_len);
+            self.skip_to(self.f.source_len);
             return false;
         };
         let span = first.spans.get(first.next);
         if let Some(&(_, after)) = span.filter(|it| it.0 == first.after) {
             self.enter_span(start, after);
         } else if start != self.full_start() {
-            self.lx.seek(start);
+            self.skip_to(start);
             self.f.after_skipped.push(self.pos());
         }
         true
@@ -334,8 +334,18 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let copied = first.errors_from(first.statements.get(first.copied).map(|it| it.0));
         let copied = copied.iter().take_while(|it| it.start < start);
         self.f.diagnostics.extend(copied.cloned());
-        self.lx.seek(start);
+        self.skip_to(start);
         (self.first_parse.after, self.first_parse.is_in_span) = (after, true);
+    }
+
+    /// Moves to the token whose full start is `pos`. The first parse skipped the tokens up to it, but not the directives
+    /// in the comments between them.
+    fn skip_to(&mut self, pos: u32) {
+        while self.full_start() < pos && self.token() != T::Eof {
+            self.next();
+        }
+        self.lx.take_errors();
+        self.lx.seek(pos);
     }
 
     fn leave_span(&mut self) {

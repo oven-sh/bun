@@ -706,10 +706,12 @@ impl AllowedThreads {
         let Some(pool) = self.pool else {
             return;
         };
+        // `Relaxed`: it only rises, so an old value is too low, and is raised under the lock below.
         if self.threads.load(Ordering::Relaxed) >= threads {
             return;
         }
         let mut allowed = pool.allowed.lock();
+        // `Relaxed`: it's written only here, under the lock of `pool.allowed`.
         let before = self.threads.fetch_max(threads, Ordering::Relaxed);
         *allowed += threads.saturating_sub(before);
         pool.pool.allow_threads(*allowed);
@@ -722,6 +724,7 @@ impl Drop for AllowedThreads {
             return;
         };
         let mut allowed = pool.allowed.lock();
+        // `Relaxed`: nothing else refers to `self` any more.
         *allowed -= self.threads.load(Ordering::Relaxed);
         match *allowed == 0 {
             true => pool.pool.allow_threads(usize::MAX),
@@ -749,11 +752,14 @@ impl FittedThreads {
     }
 
     fn threads(&self) -> usize {
+        // `Relaxed`: `did_read` adds and then locks `regions`, and a region joins them and then reads this: if `did_read` did
+        // not see the region, the lock shows the region what was added.
         FittedThreads::FOR_ANY_CHECK
             + self.source_bytes.load(Ordering::Relaxed) / FittedThreads::SOURCE_BYTES_PER_THREAD
     }
 
     pub(crate) fn did_read(&self, bytes: usize) {
+        // `Relaxed`: one thread alone sees that a multiple of `SOURCE_BYTES_PER_THREAD` is passed.
         let before = self.source_bytes.fetch_add(bytes, Ordering::Relaxed);
         let extra = |bytes: usize| bytes / FittedThreads::SOURCE_BYTES_PER_THREAD;
         if extra(before) == extra(before + bytes) {
@@ -910,6 +916,7 @@ impl JoinableRegion {
             let missing = threads.min(*most).saturating_sub(asked);
             missing.min(runs_left)
         };
+        // `Relaxed`: it only counts, so no helper is asked for twice. The queue of the pool publishes the region.
         let before = asked.try_update(Ordering::Relaxed, Ordering::Relaxed, |asked| {
             (missing(asked) != 0).then(|| asked + missing(asked))
         });
@@ -2169,6 +2176,7 @@ pub fn check_provided_then<R>(
     };
     let runs_now = RunsNow::begin();
     if disk.io_pool().is_some() {
+        // `Relaxed`: `CHECKS_NOW` publishes it when this check ends.
         USES_IO_POOL.store(true, Ordering::Relaxed);
     }
     if let Libs::Bundled(libs) = request.libs {
@@ -2218,6 +2226,7 @@ pub fn check_provided_then<R>(
     drop(runs_now);
     if CHECKS_NOW.load(Ordering::Acquire) == 0 {
         release_free_pages_of(region_pool(), true);
+        // `Relaxed`: the load of `CHECKS_NOW` above saw the end of each check before it that uses the pool.
         if USES_IO_POOL.swap(false, Ordering::Relaxed) {
             release_free_pages_of(bun_threading::io_thread_pool::get(), false);
         }

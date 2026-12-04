@@ -52,20 +52,27 @@ test("every option that a compiled executable reads is in one of the lists: it w
   "BUN_OPTIONS, in an executable built with --trim",
   () => {
     const dir = tempDir("compile-trim-runtime-options", {});
-    afterAll(() => dir[Symbol.dispose]());
     const root = realpathSync(String(dir));
     const bothSides = (folder: string) => ({ whole: laidOut(folder, "whole"), trimmed: laidOut(folder, "trimmed") });
     const { whole, trimmed } = bothSides(root);
     const withoutFunctionSource = bothSides(join(root, "without-function-source"));
+    type Build = Awaited<ReturnType<typeof built>>;
     // The forms of an option start the same executables: a pair for each program that uses a client, and one for each feature that compile.trim.allow lists.
-    const thatUse = new Map<string, ReturnType<typeof bothSides>>();
+    const thatUse = new Map<string, ReturnType<typeof bothSides> & { builds?: Promise<Build[]> }>();
     for (const [, , program] of formsByUse)
       thatUse.getOrInsertComputed(program, () => bothSides(join(root, `uses-a-client-${thatUse.size}`)));
     const thatAllow = new Map<Bun.Build.TrimFeature, { folder: string; build?: Promise<Bun.BuildOutput> }>();
     for (const [, , allow] of formsByAllowing)
       thatAllow.getOrInsertComputed(allow, () => ({ folder: laidOut(join(root, `allows-${allow}`), "trimmed") }));
-    /** What the build of the executable in each folder printed. */
-    const builds = new Map<string, Awaited<ReturnType<typeof built>>>();
+    let finished: Build[] = [];
+    /** The builds that run beside the tests. */
+    const beside: Promise<unknown>[] = [];
+    /** Only the tests that start its executable wait for this build. Until one does, nobody hears of its failure, and no other test fails for it. */
+    const besideTheTests = <T>(build: Promise<T>) => {
+      build.catch(() => {});
+      beside.push(build);
+      return build;
+    };
 
     /** What a build that wrote its executable has printed. Only one with --trim says how much it left out. */
     const wrote = (side: Side) => ({
@@ -74,27 +81,28 @@ test("every option that a compiled executable reads is in one of the lists: it w
       exitCode: 0,
     });
 
-    // Every executable of this file is built here, once, and all of them at the same time: a test only starts them.
+    // Every executable of this file is built once, and all the builds start here, at the same time: a test only starts executables.
     // A new executable costs its build and a slow first start (see `started`), so no two of them are alike.
     beforeAll(async () => {
-      const build = async (folder: string, side: Side, flags: string[] = [], program?: string) =>
-        void builds.set(folder, await built(folder, side, flags, program));
-      for (const [allow, one] of thatAllow) one.build = builtAllowing(one.folder, allow);
-      await Promise.all([
-        build(whole, "whole"),
-        build(trimmed, "trimmed"),
-        build(withoutFunctionSource.whole, "whole", ["--no-compile-function-source"]),
-        build(withoutFunctionSource.trimmed, "trimmed", ["--no-compile-function-source"]),
-        ...Array.from(thatUse, ([program, pair]) => [
-          build(pair.whole, "whole", [], program),
-          build(pair.trimmed, "trimmed", [], program),
-        ]).flat(),
-        // Only waited for: the tests that start this executable say what became of its build, and the other tests run without it.
-        Promise.allSettled(Array.from(thatAllow.values(), one => one.build)),
-      ]);
-      expect(
-        [whole, trimmed, withoutFunctionSource.whole, withoutFunctionSource.trimmed].map(folder => builds.get(folder)),
-      ).toEqual([wrote("whole"), wrote("trimmed"), wrote("whole"), wrote("trimmed")]);
+      const ofNearlyEveryTest = [
+        built(whole, "whole"),
+        built(trimmed, "trimmed"),
+        built(withoutFunctionSource.whole, "whole", ["--no-compile-function-source"]),
+        built(withoutFunctionSource.trimmed, "trimmed", ["--no-compile-function-source"]),
+      ];
+      // Few tests start the others, so this hook does not wait for them: a build that fails, or never ends as one in this process can, is theirs alone.
+      for (const [program, pair] of thatUse)
+        pair.builds = besideTheTests(
+          Promise.all([built(pair.whole, "whole", [], program), built(pair.trimmed, "trimmed", [], program)]),
+        );
+      for (const [allow, one] of thatAllow) one.build = besideTheTests(builtAllowing(one.folder, allow));
+      finished = await Promise.all(ofNearlyEveryTest);
+      expect(finished).toEqual([wrote("whole"), wrote("trimmed"), wrote("whole"), wrote("trimmed")]);
+    });
+    // The folder goes when no build writes to it any more.
+    afterAll(async () => {
+      await Promise.allSettled(beside);
+      dir[Symbol.dispose]();
     });
 
     /**
@@ -115,7 +123,7 @@ test("every option that a compiled executable reads is in one of the lists: it w
       "%s prints what the build of that executable printed, which isn't what the untrimmed one prints: %s",
       async (name, form) => {
         const printed = await startedIn([whole, trimmed], name, form);
-        expect(printed).toEqual([printsTheIdOf(builds.get(whole)!), printsTheIdOf(builds.get(trimmed)!)]);
+        expect(printed).toEqual([printsTheIdOf(finished[0]), printsTheIdOf(finished[1])]);
         expect(printed[1].stdout).not.toBe(printed[0].stdout);
       },
     );
@@ -196,7 +204,7 @@ test("every option that a compiled executable reads is in one of the lists: it w
 
     test.each(formsByUse)("%s works where the program uses that client: %s, %s", async (name, form, program) => {
       const pair = thatUse.get(program)!;
-      expect([builds.get(pair.whole), builds.get(pair.trimmed)]).toEqual([wrote("whole"), wrote("trimmed")]);
+      expect(await pair.builds).toEqual([wrote("whole"), wrote("trimmed")]);
       // No executable waits for a preconnect or says that it failed: each ends as the program does, whether or not a server answers.
       const ran = { stdout: "hello world function\n", stderr: "", exitCode: 0 };
       expect(await startedIn([pair.trimmed, pair.whole], name, form)).toEqual([ran, ran]);

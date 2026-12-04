@@ -94,6 +94,9 @@ struct us_internal_loop_data_t {
     /* Filled by us_socket_resume(), closed by us_internal_loop_post(). */
     int num_unresumable_sockets;
     struct us_internal_unresumable_socket_t *unresumable_sockets;
+    /* Absolute monotonic ns at which the listeners that backed off after a
+     * failed accept() are polled again, or 0 if there are none. epoll only. */
+    long long accept_retry_ns;
     /* No later than the earliest staggered connect attempt on this loop, monotonic ns, or -1.
      * Folded into the poll timeout with the sweep. */
     long long connect_next_tick_ns;

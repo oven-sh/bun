@@ -6790,6 +6790,18 @@ extern "C" [[ZIG_EXPORT(nothrow)]] uint32_t Bun__resolveTimeZoneID([[ZIG_NONNULL
     return id ? *id : std::numeric_limits<uint32_t>::max();
 }
 
+extern "C" [[ZIG_EXPORT(nothrow)]] uint32_t Bun__localTimeZoneID(JSC::JSGlobalObject* globalObject)
+{
+    return JSC::getVM(globalObject).dateCache.defaultTimeZone().id();
+}
+
+extern "C" [[ZIG_EXPORT(nothrow)]] int64_t Bun__utcOffsetNanosecondsInZone(int64_t ms, uint32_t tzID)
+{
+    if (tzID == JSC::utcTimeZoneID())
+        return 0;
+    return JSC::TemporalCore::getOffsetNanosecondsFor(JSC::TimeZone::fromID(tzID), JSC::ISO8601::ExactTime::fromEpochMilliseconds(ms)).value_or(0);
+}
+
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__msToGregorianDateTimeInZone(JSC::JSGlobalObject* globalObject, double ms, uint32_t tzID,
     int* year, int* month, int* day, int* hour, int* minute, int* second, int* weekday)
 {

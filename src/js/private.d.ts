@@ -1520,6 +1520,7 @@ interface $BunModules {
   "internal/webstreams_adapters": $ModuleValue<typeof import("./internal/webstreams_adapters")>;
   "internal/worker/messaging": $ModuleValue<typeof import("./internal/worker/messaging")>;
   "internal/worker/stdio": $ModuleValue<typeof import("./internal/worker/stdio")>;
+  "internal/zip": $ModuleValue<typeof import("./internal/zip")>;
   "isomorphic-fetch": $ModuleValue<typeof import("./thirdparty/isomorphic-fetch")>;
   "node-fetch": $ModuleValue<typeof import("./thirdparty/node-fetch")>;
   "node:_http_agent": $ModuleValue<typeof import("./node/_http_agent")>;

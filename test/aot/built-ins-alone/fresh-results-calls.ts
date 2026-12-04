@@ -648,6 +648,7 @@ export const notCalled: Record<string, string> = {
     "native code hands it to a function of builtins/stdio, which hands it to nobody",
   "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": ofOneModule("node:tls"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties": ofOneModule("internal/util/inspect"),
+  "%ZipIndex%.prototype.names": ofOneModule("internal/zip"),
   "%NpmJscNpmManifestTestHelpers%.parseManifest": "it reads a manifest that `bun install` has stored",
   "node:module.findSourceMap": "it answers undefined for every file that was tried",
   "Bun.secrets.delete": "it writes to the store of secrets of the operating system",

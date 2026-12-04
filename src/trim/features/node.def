@@ -14,6 +14,8 @@ feature NodeZlibBrotli "Brotli streams in node:zlib"
 
 feature NodeZlibZstd "zstd streams in node:zlib"
 
+feature NodeZlibZip "ZIP archives in node:zlib"
+
 feature Histogram "perf_hooks.createHistogram and perf_hooks.monitorEventLoopDelay"
 
 feature NodeV8 "node:v8"

@@ -1,6 +1,6 @@
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isMusl, isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import http2 from "node:http2";
 import net from "node:net";
@@ -590,4 +590,97 @@ describe.skipIf(skip)("h2 client under injected unclassified send errno (EPROTOT
       }),
     H2_TIMEOUT_MS,
   );
+});
+
+// No injector: the process really runs out of descriptors. macOS drops the
+// queued connection when accept() finds none, so nothing stays ready there.
+// On musl Bun raises its own hard limit when it may.
+describe.skipIf(!isLinux || isMusl).each(["tcp", "unix"])("a %s listener that cannot accept", kind => {
+  async function run(body: string) {
+    using dir = tempDir("accept-back-off", {});
+    const script = /* js */ `
+      import { getEventLoopStats } from "bun:internal-for-testing";
+      import { closeSync, openSync } from "node:fs";
+      let opened = Promise.withResolvers();
+      const listener = Bun.listen({
+        ...${kind === "unix" ? `{ unix: "s.sock" }` : `{ hostname: "127.0.0.1", port: 0 }`},
+        socket: { open: socket => opened.resolve(socket), data() {} },
+      });
+      const connect = () =>
+        Bun.connect({
+          ...${kind === "unix" ? `{ unix: "s.sock" }` : `{ hostname: "127.0.0.1", port: listener.port }`},
+          socket: { data() {}, end() {} },
+          allowHalfOpen: true,
+        });
+      const turns = () => getEventLoopStats().iteration;
+      // A loop that waits shows only in how seldom it turns over some time.
+      async function isBusy() {
+        const before = turns();
+        await Bun.sleep(200);
+        return turns() - before > 200;
+      }
+      const held = [];
+      /** Leaves one accepted socket, one queued client and no free descriptor. */
+      async function queueAtTheLimit() {
+        await connect();
+        const first = await opened.promise;
+        opened = Promise.withResolvers();
+        try {
+          for (;;) held.push(openSync("/dev/null", "r"));
+        } catch (e) {
+          if (e.code !== "EMFILE") throw e;
+        }
+        closeSync(held.pop());
+        await connect();
+        return first;
+      }
+      ${body}
+      held.forEach(fd => closeSync(fd));
+      process.exit(0);
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["/bin/sh", "-c", `ulimit -n 256 && exec "$@"`, "sh", bunExe(), "--no-install", "-e", script],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim(), stderr, exitCode };
+  }
+
+  test.concurrent("waits, then accepts once a file is closed", async () => {
+    expect(
+      await run(`
+        await queueAtTheLimit();
+        console.log(await isBusy());
+        closeSync(held.pop());
+        await opened.promise;
+      `),
+    ).toEqual({ stdout: "false", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("accepts at once when the loop closes a socket", async () => {
+    expect(
+      await run(`
+        const first = await queueAtTheLimit();
+        // With the loop kept turning, the deadline is many turns away.
+        (function spin() { setImmediate(spin); })();
+        for (let i = 0; i < 4; i++) await new Promise(setImmediate);
+        const before = turns();
+        first.terminate();
+        await opened.promise;
+        console.log(turns() - before <= 8);
+      `),
+    ).toEqual({ stdout: "true", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("waits after it was shut down", async () => {
+    expect(
+      await run(`
+        const { dlopen } = await import("bun:ffi");
+        const { shutdown } = dlopen("libc.so.6", { shutdown: { args: ["int", "int"], returns: "int" } }).symbols;
+        console.log(shutdown(listener.fd, 2), await isBusy());
+      `),
+    ).toEqual({ stdout: "0 false", stderr: "", exitCode: 0 });
+  });
 });

@@ -3997,6 +3997,29 @@ zlib[createZstdDecompress] cew function
 zlib[createZstdDecompress]: function function name="createZstdDecompress" length=1 above=Function extensible=true
 zlib[createZstdDecompress][length] c-- number
 zlib[createZstdDecompress][name] c-- string
+zlib[ZipEntry] cea accessor get=function set=undefined
+zlib[ZipFile] cea accessor get=function set=undefined
+zlib[ZipBuffer] cea accessor get=function set=undefined
+zlib[createZipArchive] cew function
+zlib[createZipArchive]: function function name="createZipArchive" length=2 above=Function extensible=true
+zlib[createZipArchive][length] c-- number
+zlib[createZipArchive][name] c-- string
+zlib[createZipArchiveSync] cew function
+zlib[createZipArchiveSync]: function function name="createZipArchiveSync" length=2 above=Function extensible=true
+zlib[createZipArchiveSync][length] c-- number
+zlib[createZipArchiveSync][name] c-- string
+zlib[zipFiles] cew function
+zlib[zipFiles]: function function name="zipFiles" length=2 above=Function extensible=true
+zlib[zipFiles][length] c-- number
+zlib[zipFiles][name] c-- string
+zlib[getMaxZipContentSize] cew function
+zlib[getMaxZipContentSize]: function function name="getMaxZipContentSize" length=0 above=Function extensible=true
+zlib[getMaxZipContentSize][length] c-- number
+zlib[getMaxZipContentSize][name] c-- string
+zlib[setMaxZipContentSize] cew function
+zlib[setMaxZipContentSize]: function function name="setMaxZipContentSize" length=1 above=Function extensible=true
+zlib[setMaxZipContentSize][length] c-- number
+zlib[setMaxZipContentSize][name] c-- string
 zlib[constants] -e- object
 zlib[constants]: object above=null extensible=false
 zlib[constants][Z_NO_FLUSH] -e- number

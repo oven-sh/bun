@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 13c76005c55dc840c7be85e48b445e5ecb7f3ad61d8041161391767d387e5fc4.
+// Written against that file with the SHA-256 cce41200ea6f4f9624f8866f789dcb5a6344297cf1925eb98f7f6e266dac7637.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1103,11 +1103,13 @@ function onClientHandshake(
     // Unlike Node, don't gate on !isSessionReused(): BoringSSL keeps the peer
     // chain on a resumed SSL_SESSION, so re-check it against this servername.
     // The gate alone is the cross-servername resume of CVE-2026-48934.
-    const { checkServerIdentity } = self[bunTLSConnectOptions]!;
+    const { checkServerIdentity, builtinCheckServerIdentity } = self[bunTLSConnectOptions]!;
     if (!verifyError && typeof checkServerIdentity === "function") {
       const options = self[kConnectOptions];
       const hostname = self.servername || options?.host || options?.socket?._host || self._host || "localhost";
-      const cert = self.getPeerCertificate(true);
+      // The builtin check reads the leaf alone. Only its error carries the chain.
+      const leaf = checkServerIdentity === builtinCheckServerIdentity && self.getPeerCertificate(false);
+      const cert = (!leaf || checkServerIdentity(hostname, leaf)) && self.getPeerCertificate(true);
       if (cert) {
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1671. After TLSSocket#connect() the callback can be the constructor's, and then `options` is not its owner.
         const receiver =

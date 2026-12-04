@@ -106,7 +106,8 @@ impl Compressor {
         }
 
         let effort = match level {
-            1..=4 => Effort::Low,
+            1 => Effort::LowerInText,
+            2..=4 => Effort::Low,
             5..=6 => Effort::Medium,
             7 => Effort::High,
             8..=9 => Effort::Highest,

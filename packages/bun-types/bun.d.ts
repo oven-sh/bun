@@ -435,12 +435,6 @@ declare module "bun" {
     value: T[];
   }
 
-  interface EventSourceEventMap {
-    error: Event;
-    message: MessageEvent;
-    open: Event;
-  }
-
   interface AddEventListenerOptions extends EventListenerOptions {
     /** When `true`, the listener is automatically removed when it is first invoked. Default: `false`. */
     once?: boolean;
@@ -474,72 +468,6 @@ declare module "bun" {
 
   interface StructuredSerializeOptions {
     transfer?: Bun.Transferable[];
-  }
-
-  interface EventSource extends EventTarget {
-    new (url: string | URL, eventSourceInitDict?: EventSourceInit): EventSource;
-
-    onerror: ((this: EventSource, ev: Event) => any) | null;
-    onmessage: ((this: EventSource, ev: MessageEvent) => any) | null;
-    onopen: ((this: EventSource, ev: Event) => any) | null;
-    /** Returns the state of this EventSource object's connection: `CONNECTING` (0), `OPEN` (1), or `CLOSED` (2). */
-    readonly readyState: number;
-    /** Returns the URL providing the event stream. */
-    readonly url: string;
-    /** Returns true if the credentials mode for connection requests to the URL providing the event stream is set to "include", and false otherwise.
-     *
-     * Not supported in Bun
-     */
-    readonly withCredentials: boolean;
-    /** Aborts any instances of the fetch algorithm started for this EventSource object, and sets the readyState attribute to CLOSED. */
-    close(): void;
-    readonly CLOSED: 2;
-    readonly CONNECTING: 0;
-    readonly OPEN: 1;
-    addEventListener<K extends keyof EventSourceEventMap>(
-      type: K,
-      listener: (this: EventSource, ev: EventSourceEventMap[K]) => any,
-      options?: boolean | AddEventListenerOptions,
-    ): void;
-    addEventListener(
-      type: string,
-      listener: (this: EventSource, event: MessageEvent) => any,
-      options?: boolean | AddEventListenerOptions,
-    ): void;
-    addEventListener(
-      type: string,
-      listener: EventListenerOrEventListenerObject,
-      options?: boolean | AddEventListenerOptions,
-    ): void;
-    removeEventListener<K extends keyof EventSourceEventMap>(
-      type: K,
-      listener: (this: EventSource, ev: EventSourceEventMap[K]) => any,
-      options?: boolean | EventListenerOptions,
-    ): void;
-    removeEventListener(
-      type: string,
-      listener: (this: EventSource, event: MessageEvent) => any,
-      options?: boolean | EventListenerOptions,
-    ): void;
-    removeEventListener(
-      type: string,
-      listener: EventListenerOrEventListenerObject,
-      options?: boolean | EventListenerOptions,
-    ): void;
-
-    /**
-     * Keep the event loop alive while the connection is open or reconnecting
-     *
-     * Not available in browsers
-     */
-    ref(): void;
-
-    /**
-     * Do not keep the event loop alive while the connection is open or reconnecting
-     *
-     * Not available in browsers
-     */
-    unref(): void;
   }
 
   interface TransformerFlushCallback<O> {
@@ -679,9 +607,9 @@ declare module "bun" {
 
     /**
      * When `true`, the worker keeps the parent thread alive until the worker is terminated or `unref`'d.
-     * When `false`, it does not.
+     * When `false`, it does not. Passing `false` is equivalent to calling `worker.unref()`.
      *
-     * @default false
+     * @default true
      */
     ref?: boolean;
 
@@ -711,12 +639,6 @@ declare module "bun" {
      * In Bun, this does nothing.
      */
     credentials?: import("undici-types").RequestCredentials | undefined;
-
-    /**
-     * @default true
-     */
-    // trackUnmanagedFds?: boolean;
-    // resourceLimits?: import("worker_threads").ResourceLimits;
 
     /**
      * An array of module specifiers to preload in the worker.
@@ -2157,22 +2079,39 @@ declare module "bun" {
    *
    * If `destination` exists, it must be a regular file or symlink to a file. If `destination`'s directory does not exist, it is created by default.
    *
+   * An existing file is overwritten in place and truncated to the new length. It keeps its inode and hard links, and
+   * it keeps its permissions unless `mode` sets them. A file descriptor destination (a number or `Bun.file(fd)`) is
+   * written at its current position and is not truncated, except that an empty `input` that is not a file or a
+   * stream truncates it to zero length.
+   *
+   * The write is not atomic: concurrent writers to one path can interleave. For an atomic replace, write to a
+   * temporary path and `rename()` it over the destination. Writes to one path that overlap are not ordered either:
+   * an earlier write can finish after a later one. Start a write to a path after the previous write to it settles.
+   *
    * @category File System
    *
-   * @param destination The file or file path to write to
+   * @param destination The file, file path, or file descriptor to write to
    * @param input The data to copy into `destination`
    * @param options Options for the write
    *
    * @returns A promise that resolves with the number of bytes written.
    */
   function write(
-    destination: BunFile | S3File | PathLike,
+    destination: BunFile | S3File | PathLike | number,
     input: Blob | NodeJS.TypedArray | ArrayBufferLike | string | BlobPart[] | Archive | ReadableStream,
     options?: {
       /**
-       * If writing to a PathLike, set the permissions of the file.
+       * The permissions of the destination file, for example `0o600`.
+       *
+       * `mode` takes effect when `input` is a `BunFile`: the destination gets
+       * exactly this mode, whether Bun creates it or it already exists. When
+       * `input` is a `ReadableStream`, Bun uses `mode` only to create a file
+       * that does not exist, and the process umask applies.
+       *
+       * `mode` has no effect when `input` is a string, a `TypedArray`, an
+       * `ArrayBuffer`, an `Archive`, or a `Blob` that holds data.
        */
-      mode?: number;
+      mode?: number | undefined;
       /**
        * If `true`, create the parent directory if it doesn't exist.
        *
@@ -2180,7 +2119,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2188,16 +2127,20 @@ declare module "bun" {
    * Persist a {@link Response} or {@link Request} body to disk. The body is
    * streamed into the file as it arrives.
    *
-   * @param destination The file to write to. If the file doesn't exist, it is
-   * created; if it does, it is overwritten. If `input` is smaller than
-   * `destination`, `destination` is truncated.
+   * @param destination The file or file descriptor to write to. A
+   * `Bun.file(path)` that doesn't exist is created. One that exists is
+   * overwritten, and truncated if `input` is smaller. A file descriptor (a
+   * number or `Bun.file(fd)`) is written at its current position and is not
+   * truncated, except that an empty body can truncate it to zero length: an
+   * empty string or `null` body does, and a body that is a file, or a stream
+   * that has not ended yet, does not.
    * @param input The `Response` or `Request` whose body is written
    * @param options Options for the write
    *
    * @returns A promise that resolves with the number of bytes written.
    */
   function write(
-    destination: BunFile,
+    destination: BunFile | number,
     input: Response | Request,
     options?: {
       /**
@@ -2207,7 +2150,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2232,7 +2175,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2247,15 +2190,17 @@ declare module "bun" {
    * [`clonefile()`](https://www.manpagez.com/man/2/clonefile/) and falls
    * back to [`fcopyfile()`](https://www.manpagez.com/man/2/fcopyfile/).
    *
-   * @param destination The file to write to. If the file doesn't exist, it is
-   * created; if it does, it is overwritten. If `input` is smaller than
-   * `destination`, `destination` is truncated.
+   * @param destination The file or file descriptor to write to. A
+   * `Bun.file(path)` that doesn't exist is created. One that exists is
+   * overwritten, and truncated if `input` is smaller. A file descriptor (a
+   * number or `Bun.file(fd)`) is written at its current position and is not
+   * truncated.
    * @param input The file to copy from
    * @returns A promise that resolves with the number of bytes written.
    */
 
   function write(
-    destination: BunFile,
+    destination: BunFile | number,
     input: BunFile,
     options?: {
       /**
@@ -2271,7 +2216,7 @@ declare module "bun" {
        * await Bun.write(Bun.file("./secret.txt"), Bun.file("./source.txt"), { mode: 0o600 });
        * ```
        */
-      mode?: number;
+      mode?: number | undefined;
       /**
        * If `true`, create the parent directory if it doesn't exist.
        *
@@ -2279,7 +2224,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2317,7 +2262,7 @@ declare module "bun" {
        * await Bun.write("./secret.txt", Bun.file("./source.txt"), { mode: 0o600 });
        * ```
        */
-      mode?: number;
+      mode?: number | undefined;
       /**
        * If `true`, create the parent directory if it doesn't exist.
        *
@@ -2325,7 +2270,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2435,7 +2380,7 @@ declare module "bun" {
    *
    * @category Security
    */
-  function escapeHTML(input: string | object | number | boolean): string;
+  function escapeHTML(input: string | object | number | boolean | bigint): string;
 
   /**
    * Convert a filesystem path to a file:// URL.
@@ -2850,6 +2795,19 @@ declare module "bun" {
 
     /**
      * Incremental writer for files and pipes.
+     *
+     * For a path-backed `BunFile`, this opens the file immediately and creates
+     * it if it does not exist (the parent directory must exist). Writes start
+     * at the beginning of the file. There is no append mode: to append, open
+     * the file with `fs.openSync(path, "a")` and call `Bun.file(fd).writer()`.
+     * The writer does not close a file descriptor that you passed in.
+     *
+     * @example
+     * ```ts
+     * const writer = Bun.file("output.txt").writer();
+     * writer.write("hello\n");
+     * await writer.end();
+     * ```
      */
     writer(options?: { highWaterMark?: number }): FileSink;
 
@@ -2895,7 +2853,23 @@ declare module "bun" {
      */
     write(
       data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer | Request | Response | BunFile | ReadableStream,
-      options?: { highWaterMark?: number },
+      options?: {
+        /**
+         * If `true`, create the parent directory if it doesn't exist.
+         *
+         * If `false`, the write rejects when the directory doesn't exist.
+         *
+         * @default true
+         */
+        createPath?: boolean | undefined;
+        /**
+         * Set the MIME type of this `BunFile`: the value of its `type`
+         * property, and the `Content-Type` of a `Response` made from the file.
+         * The file on disk does not record it. An empty string, or a string
+         * with a character outside U+0020 to U+007E, is ignored.
+         */
+        type?: string | undefined;
+      },
     ): Promise<number>;
 
     /**
@@ -3024,18 +2998,18 @@ declare module "bun" {
     Hash;
 
   interface Hash {
-    wyhash: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: bigint) => bigint;
+    wyhash: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => bigint;
     adler32: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer) => number;
-    crc32: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number) => number;
+    crc32: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => number;
     cityHash32: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer) => number;
-    cityHash64: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: bigint) => bigint;
-    xxHash32: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number) => number;
-    xxHash64: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: bigint) => bigint;
-    xxHash3: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: bigint) => bigint;
-    murmur32v3: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number) => number;
-    murmur32v2: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number) => number;
-    murmur64v2: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: bigint) => bigint;
-    rapidhash: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: bigint) => bigint;
+    cityHash64: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => bigint;
+    xxHash32: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => number;
+    xxHash64: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => bigint;
+    xxHash3: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => bigint;
+    murmur32v3: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => number;
+    murmur32v2: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => number;
+    murmur64v2: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => bigint;
+    rapidhash: (data: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer, seed?: number | bigint) => bigint;
   }
 
   type JavaScriptLoader = "jsx" | "js" | "ts" | "tsx";
@@ -3090,7 +3064,12 @@ declare module "bun" {
      */
     define?: Record<string, string>;
 
-    /** What is the default loader used for this transpiler?  */
+    /**
+     * The loader used when `transform`, `transformSync`, and `scan` are not
+     * given one.
+     *
+     * @default "jsx"
+     */
     loader?: JavaScriptLoader;
 
     /**  What platform are we targeting? This may affect how import and/or require is used */
@@ -3226,12 +3205,16 @@ declare module "bun" {
      * Transpile code from TypeScript or JSX into valid JavaScript.
      * This function does not resolve imports.
      * @param code The code to transpile
+     * @param loader The loader for `code`. Defaults to the `loader` passed to
+     * the constructor, which defaults to `"jsx"`.
      */
     transform(code: Bun.StringOrBuffer, loader?: JavaScriptLoader): Promise<string>;
     /**
      * Transpile code from TypeScript or JSX into valid JavaScript.
      * This function does not resolve imports.
      * @param code The code to transpile
+     * @param loader The loader for `code`
+     * @param ctx An object to pass to macros
      */
     transformSync(code: Bun.StringOrBuffer, loader: JavaScriptLoader, ctx: object): string;
     /**
@@ -3246,6 +3229,8 @@ declare module "bun" {
      * Transpile code from TypeScript or JSX into valid JavaScript.
      * This function does not resolve imports.
      * @param code The code to transpile
+     * @param loader The loader for `code`. Defaults to the `loader` passed to
+     * the constructor, which defaults to `"jsx"`.
      */
     transformSync(code: Bun.StringOrBuffer, loader?: JavaScriptLoader): string;
 
@@ -3806,7 +3791,27 @@ declare module "bun" {
      * JSX configuration options
      */
     jsx?: {
-      runtime?: "automatic" | "classic";
+      /**
+       * Which JSX transform to use.
+       *
+       * - `"automatic"`: import the JSX functions from
+       *   `<importSource>/jsx-runtime` or `<importSource>/jsx-dev-runtime`.
+       * - `"classic"`: call `factory`, which is `React.createElement` by
+       *   default.
+       *
+       * `runtime` also takes three of the names that `"jsx"` has in
+       * `tsconfig.json`. Each name is shorthand for options of this object:
+       *
+       * - `"react"`: `runtime: "classic"`.
+       * - `"react-jsx"`: `runtime: "automatic"` and `development: false`.
+       * - `"react-jsxdev"`: `runtime: "automatic"` and `development: true`.
+       *
+       * When `development` is also set, it wins over the `development` of
+       * the shorthand.
+       *
+       * @default "automatic"
+       */
+      runtime?: "automatic" | "classic" | "react" | "react-jsx" | "react-jsxdev";
       importSource?: string;
       factory?: string;
       fragment?: string;
@@ -5292,6 +5297,24 @@ declare module "bun" {
     clientRenegotiationLimit?: number;
 
     clientRenegotiationWindow?: number;
+
+    /**
+     * The key agreement groups for the handshake: one name, or a
+     * colon-separated list in order of preference, such as
+     * `"X25519:P-256:P-384"`. OpenSSL curve names such as `"prime256v1"` are
+     * also accepted. A list with an unknown name is an error. A TLS 1.3
+     * handshake fails when the peer supports none of the groups. A TLS 1.2
+     * handshake can still complete with a cipher suite that has no ECDHE key
+     * exchange.
+     *
+     * The default is `X25519MLKEM768`, `X25519`, `P-256` and `P-384`. `"auto"`
+     * is the same as not setting the option. `X25519MLKEM768` is a
+     * post-quantum hybrid group. Its key share makes a client's first
+     * handshake message about 1500 bytes, which is more than one TCP segment
+     * on most networks. If a server or a network device resets such
+     * connections, pass a list without that group.
+     */
+    ecdhCurve?: string | undefined;
   }
 
   interface SocketAddress {
@@ -5340,9 +5363,11 @@ declare module "bun" {
   /**
    * A list of files embedded into the standalone executable, lexicographically sorted by name.
    *
+   * The `name` of each file is its name in the executable, such as `"icon-a1b2c3d4.png"`.
+   *
    * If the process is not a standalone executable, this array is empty.
    */
-  const embeddedFiles: ReadonlyArray<Blob>;
+  const embeddedFiles: ReadonlyArray<Blob & { readonly name: string }>;
 
   /**
    * `true` when the current process is a standalone executable produced by
@@ -5905,13 +5930,28 @@ declare module "bun" {
        */
       | "ansi"
       | "ansi-16"
+      /**
+       * Alias of `ansi-16`
+       */
+      | "ansi_16"
       | "ansi-16m"
+      /**
+       * Aliases of `ansi-16m`
+       */
+      | "ansi_16m"
+      | "ansi-24bit"
+      | "ansi-truecolor"
       /**
        * 256 color ANSI color string, for use in terminals which don't support true color
        *
        * Tries to match closest 24-bit color to 256 color palette
        */
       | "ansi-256"
+      /**
+       * Aliases of `ansi-256`
+       */
+      | "ansi_256"
+      | "ansi256"
       /**
        * Picks the format that produces the shortest output
        */
@@ -5963,11 +6003,23 @@ declare module "bun" {
    */
   function color(input: ColorInput, outputFormat: "[rgba]"): [number, number, number, number] | null;
   /**
+   * Convert any color input to rgba
+   * @param input Any color input
+   * @param outputFormat `[r,g,b,a]` is an alias of `[rgba]`
+   */
+  function color(input: ColorInput, outputFormat: "[r,g,b,a]"): [number, number, number, number] | null;
+  /**
    * Convert any color input to rgb
    * @param input Any color input
    * @param outputFormat Specify `{rgb}` to output as an object with `r`, `g`, and `b` properties
    */
   function color(input: ColorInput, outputFormat: "{rgb}"): { r: number; g: number; b: number } | null;
+  /**
+   * Convert any color input to rgb
+   * @param input Any color input
+   * @param outputFormat `{r,g,b}` is an alias of `{rgb}`
+   */
+  function color(input: ColorInput, outputFormat: "{r,g,b}"): { r: number; g: number; b: number } | null;
   /**
    * Convert any color input to rgba
    * @param input Any color input
@@ -6865,7 +6917,7 @@ declare module "bun" {
   /** Extends the standard web formats with `brotli` and `zstd` support. */
   type CompressionFormat = "gzip" | "deflate" | "deflate-raw" | "brotli" | "zstd";
 
-  /** Compression options for `Bun.deflateSync` and `Bun.gzipSync` */
+  /** Options for `Bun.deflateSync`, `Bun.gzipSync`, `Bun.inflateSync` and `Bun.gunzipSync` */
   interface ZlibCompressionOptions {
     /**
      * The compression level to use. Must be between `-1` and `9`.
@@ -6889,6 +6941,7 @@ declare module "bun" {
      * Larger values of this parameter result in better compression at the expense of memory usage.
      *
      * The following value ranges are supported:
+     * - `0`: (`Bun.inflateSync` and `Bun.gunzipSync` only) the input is a zlib stream, and the window size is read from its header
      * - `9..15`: The output has a zlib header and footer (Deflate)
      * - `-9..-15`: The output does **not** have a zlib header or footer (Raw Deflate)
      * - `25..31` (16+`9..15`): The output has a gzip header and footer (gzip)
@@ -6896,7 +6949,7 @@ declare module "bun" {
      * The gzip header has no file name, no extra data, no comment, no modification time (set to zero) and no header CRC.
      */
     windowBits?:
-      -9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31;
+      0 | -9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31;
     /**
      * Tunes the compression algorithm. One of these `constants` of `node:zlib`; any other value throws.
      *
@@ -7008,11 +7061,11 @@ declare module "bun" {
      */
     | "bun"
     /**
-     * The plugin is applied to Node.js builds
+     * For bundles that run in Node.js.
      */
     | "node"
     /**
-     * The plugin is applied to browser builds
+     * For bundles that run in the browser. This is the default for `Bun.build`.
      */
     | "browser";
 
@@ -7075,7 +7128,7 @@ declare module "bun" {
     /**
      * The loader to use for this file
      */
-    loader?: Loader;
+    loader?: Loader | undefined;
   }
 
   interface OnLoadResultObject {
@@ -7286,6 +7339,8 @@ declare module "bun" {
     onResolve(constraints: PluginConstraints, callback: OnResolveCallback): this;
     /**
      * The config object passed to `Bun.build` as is. Can be mutated.
+     *
+     * Not set for plugins registered with {@link Bun.plugin}.
      */
     config: BuildConfig & { plugins: BunPlugin[] };
 
@@ -7333,14 +7388,15 @@ declare module "bun" {
     name: string;
 
     /**
-     * The target JavaScript environment the plugin should be applied to.
+     * The target JavaScript environment the plugin is intended for.
      * - `bun`: The default environment when using `bun run` or `bun` to load a script
-     * - `browser`: The plugin is applied to browser builds
-     * - `node`: The plugin is applied to Node.js builds
+     * - `browser`: Browser builds
+     * - `node`: Node.js builds
      *
-     * If unspecified, the plugin is assumed to be compatible with all targets.
-     *
-     * This field is not read by {@link Bun.plugin}, only {@link Bun.build} and `bun build`
+     * {@link Bun.plugin} validates this value but does not filter on it, and
+     * {@link Bun.build} does not read it: the plugin runs for every target.
+     * To apply a `Bun.build` plugin conditionally, check `build.config.target`
+     * inside `setup` (`build.config` is only set for `Bun.build` plugins).
      */
     target?: Target;
 
@@ -7389,6 +7445,7 @@ declare module "bun" {
    *
    * ```js
    * Bun.plugin({
+   *  name: "yaml",
    *  setup(builder) {
    *   builder.onLoad({ filter: /\.yaml$/ }, ({path}) => ({
    *     loader: "object",
@@ -8109,6 +8166,22 @@ declare module "bun" {
      */
     exclusive?: boolean;
     /**
+     * Whether the `SO_REUSEPORT` flag should be set.
+     *
+     * This allows multiple processes to bind to the same port, which is useful for load balancing.
+     * Ignored when {@link exclusive} is `true`.
+     *
+     * @default false
+     */
+    reusePort?: boolean | undefined;
+    /**
+     * Whether the `IPV6_V6ONLY` flag should be set, so that a socket bound to an IPv6
+     * address does not also accept IPv4 connections.
+     *
+     * @default false
+     */
+    ipv6Only?: boolean | undefined;
+    /**
      * Whether to allow half-open connections.
      *
      * A half-open connection occurs when one end of the connection has called `close()`
@@ -8140,19 +8213,17 @@ declare module "bun" {
      */
     tls?: TLSOptions | boolean;
     /**
-     * Whether to use exclusive mode.
-     *
-     * When set to `true`, the socket binds exclusively to the specified address:port
-     * combination, preventing other processes from binding to the same port.
-     *
-     * When `false` (default), other sockets may be able to bind to the same port
-     * depending on the operating system's socket sharing capabilities and settings.
-     *
-     * @default false
+     * @deprecated Has no effect on a client socket. These are bind options for {@link Bun.listen} (see {@link TCPSocketListenOptions}).
      */
     exclusive?: boolean;
-    reusePort?: boolean;
-    ipv6Only?: boolean;
+    /**
+     * @deprecated Has no effect on a client socket. These are bind options for {@link Bun.listen} (see {@link TCPSocketListenOptions}).
+     */
+    reusePort?: boolean | undefined;
+    /**
+     * @deprecated Has no effect on a client socket. These are bind options for {@link Bun.listen} (see {@link TCPSocketListenOptions}).
+     */
+    ipv6Only?: boolean | undefined;
   }
 
   interface UnixSocketOptions<Data = undefined> extends SocketOptions<Data> {
@@ -8184,6 +8255,12 @@ declare module "bun" {
    * @category HTTP & Networking
    */
   function connect<Data = undefined>(options: TCPSocketConnectOptions<Data>): Promise<Socket<Data>>;
+  /**
+   * Create a client from an already-connected socket file descriptor
+   *
+   * @category HTTP & Networking
+   */
+  function connect<Data = undefined>(options: FdSocketOptions<Data>): Promise<Socket<Data>>;
   /**
    * Create a client that connects to a server over a Unix socket
    *
@@ -8228,6 +8305,22 @@ declare module "bun" {
       ipv6: boolean;
     }
 
+    /**
+     * Failure passed to a UDP socket's `error` handler.
+     *
+     * A receive failure is a {@link SystemError} (`code`, `errno`, `syscall`).
+     * On Linux, an ICMP report drained from `MSG_ERRQUEUE` also sets `errqueue`.
+     * An exception that `data` or `drain` throws synchronously is forwarded here as well.
+     */
+    export interface SocketError extends SystemError {
+      /**
+       * `true` when this errno was drained from Linux's `MSG_ERRQUEUE`
+       * (an ICMP report about an earlier send) rather than a failed receive.
+       * Absent on other platforms and for other failures.
+       */
+      errqueue?: boolean | undefined;
+    }
+
     export interface SocketHandler<DataBinaryType extends BinaryType> {
       data?(
         socket: Socket<DataBinaryType>,
@@ -8237,7 +8330,12 @@ declare module "bun" {
         flags: ReceiveFlags,
       ): void | Promise<void>;
       drain?(socket: Socket<DataBinaryType>): void | Promise<void>;
-      error?(socket: Socket<DataBinaryType>, error: Error): void | Promise<void>;
+      /**
+       * Called when a receive fails, or when `data` or `drain` throws synchronously.
+       *
+       * The socket is `this`. The failure is the only argument.
+       */
+      error?(this: Socket<DataBinaryType>, error: SocketError): void | Promise<void>;
     }
 
     export interface ConnectedSocketHandler<DataBinaryType extends BinaryType> {
@@ -8249,7 +8347,12 @@ declare module "bun" {
         flags: ReceiveFlags,
       ): void | Promise<void>;
       drain?(socket: ConnectedSocket<DataBinaryType>): void | Promise<void>;
-      error?(socket: ConnectedSocket<DataBinaryType>, error: Error): void | Promise<void>;
+      /**
+       * Called when a receive fails, or when `data` or `drain` throws synchronously.
+       *
+       * The socket is `this`. The failure is the only argument.
+       */
+      error?(this: ConnectedSocket<DataBinaryType>, error: SocketError): void | Promise<void>;
     }
 
     export interface SocketOptions<DataBinaryType extends BinaryType> {
@@ -11476,12 +11579,33 @@ declare module "bun" {
    * The structure of Bun's lockfile, `bun.lock`
    */
   type BunLockFile = {
-    lockfileVersion: 0 | 1 | 2;
+    /**
+     * The version of the `bun.lock` format.
+     *
+     * - `0`: the first version of the text lockfile.
+     * - `1`: the entry of a workspace package in `packages` no longer lists its dependencies.
+     * - `2`: the same content as `1`, with stricter checks of integrity hashes and git tags when Bun
+     *   reads the lockfile.
+     * - `3`: `overrides` has a nested or version-scoped rule. Bun writes `3` only for such a lockfile.
+     *
+     * Bun v1.4.0 and later can read versions `2` and `3`.
+     *
+     * @see https://bun.com/docs/pm/lockfile
+     */
+    lockfileVersion: 0 | 1 | 2 | 3;
     workspaces: {
       [workspace: string]: BunLockFileWorkspacePackage;
     };
-    /** @see https://bun.com/docs/install/overrides */
-    overrides?: Record<string, string>;
+    /**
+     * A string value is the version to use for that package.
+     *
+     * An object value holds the rules for one selector (`name` or `name@range`). The `"."` key
+     * overrides the selected package itself. Each other key (`name` or `name@range`) overrides that
+     * dependency of the selected package.
+     *
+     * @see https://bun.com/docs/install/overrides
+     */
+    overrides?: Record<string, string | Record<string, string>>;
     /** @see https://bun.com/docs/install/patch */
     patchedDependencies?: Record<string, string>;
     /** @see https://bun.com/docs/install/lifecycle#trusteddependencies */
@@ -11490,6 +11614,25 @@ declare module "bun" {
     catalog?: Record<string, string>;
     /** @see https://bun.com/docs/install/catalogs */
     catalogs?: Record<string, Record<string, string>>;
+    /**
+     * What `packageExtensions` in the root `package.json` changed in each package. A key is
+     * `name@version`.
+     *
+     * - `dependencies`: the names of the added `dependencies` and `optionalDependencies`.
+     * - `peerDependencies`: the names of the added `peerDependencies`.
+     * - `optionalPeers`: the names of the peer dependencies that the package declares itself and
+     *   that the extension made optional.
+     *
+     * @see https://bun.com/docs/pm/package-extensions
+     */
+    packageExtensions?: Record<
+      string,
+      {
+        dependencies?: string[];
+        peerDependencies?: string[];
+        optionalPeers?: string[];
+      }
+    >;
 
     /**
      * `0` / `undefined` for projects created before v1.3.2, `1` for projects created after.
@@ -11503,17 +11646,17 @@ declare module "bun" {
 
     /**
      * ```
-     * INFO = { prod/dev/optional/peer dependencies, os, cpu, libc (TODO), bin, binDir }
+     * INFO = { prod/dev/optional/peer dependencies, os, cpu, libc, bin, binDir }
      *
      * // first index is resolution for each type of package
      * npm         -> [ "name@version", registry (TODO: remove if default), INFO, integrity]
      * symlink     -> [ "name@link:path", INFO ]
      * folder      -> [ "name@file:path", INFO ]
      * workspace   -> [ "name@workspace:path" ] // workspace is only path
-     * tarball     -> [ "name@tarball", INFO ]
+     * tarball     -> [ "name@tarball", INFO, integrity (when Bun has one) ]
      * root        -> [ "name@root:", { bin, binDir } ]
-     * git         -> [ "name@git+repo", INFO, .bun-tag string (TODO: remove this) ]
-     * github      -> [ "name@github:user/repo", INFO, .bun-tag string (TODO: remove this) ]
+     * git         -> [ "name@git+repo", INFO, .bun-tag string, integrity (when Bun has one) ]
+     * github      -> [ "name@github:user/repo", INFO, .bun-tag string, integrity (when Bun has one) ]
      * ```
      */
     packages: {
@@ -11541,6 +11684,8 @@ declare module "bun" {
   type BunLockFilePackageInfo = BunLockFileBasePackageInfo & {
     os?: string | string[];
     cpu?: string | string[];
+    /** Present when the package supports only one libc */
+    libc?: "glibc" | "musl";
     hasInstallScript?: true;
     bundled?: true;
   };
@@ -11551,10 +11696,14 @@ declare module "bun" {
     | [pkg: string, registry: string, info: BunLockFilePackageInfo, integrity: string]
     /** symlink, folder, tarball */
     | [pkg: string, info: BunLockFilePackageInfo]
+    /** tarball with an integrity hash */
+    | [pkg: string, info: BunLockFilePackageInfo, integrity: string]
     /** workspace */
     | [pkg: string]
     /** git, github */
     | [pkg: string, info: BunLockFilePackageInfo, bunTag: string]
+    /** git, github with an integrity hash */
+    | [pkg: string, info: BunLockFilePackageInfo, bunTag: string, integrity: string]
     /** root */
     | [pkg: string, info: Pick<BunLockFileBasePackageInfo, "bin" | "binDir">];
 
@@ -11612,9 +11761,13 @@ declare module "bun" {
 
     /**
      * Creates a cookie from an attributes object
+     *
+     * The object needs a `name`. The constructor throws a `TypeError` if the object has no
+     * `name` property or an empty `name`. An object with no `value` property makes a cookie
+     * with an empty value.
      * @param cookieObject - The cookie's name, value, and attributes
      */
-    constructor(cookieObject?: CookieInit);
+    constructor(cookieObject: CookieInit);
 
     /**
      * The name of the cookie
@@ -11759,7 +11912,14 @@ declare module "bun" {
     /**
      * Adds or updates a cookie in the map using a cookie options object.
      *
-     * @param options - Cookie options including name and value
+     * The object needs a `name`. This method throws a `TypeError` if the object has no
+     * `name` property or an empty `name`.
+     *
+     * An object with no `value` property, or with an empty `value`, adds a `Set-Cookie`
+     * header with an empty value. The map then treats that name as absent: `get()` returns
+     * `null` and `has()` returns `false`.
+     *
+     * @param options - The cookie's name, value, and attributes
      */
     set(options: CookieInit): void;
 

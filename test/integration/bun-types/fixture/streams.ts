@@ -68,6 +68,9 @@ Bun.file("./foo.csv")
   .pipeThrough(new TextDecoderStream())
   .pipeTo(
     new WritableStream({
+      start(controller) {
+        expectType(controller.signal).is<AbortSignal>();
+      },
       write(chunk) {
         expectType(chunk).is<string>();
       },
@@ -101,3 +104,59 @@ new ReadableStream({
 expectType(new ReadableStream({ type: "bytes" })).is<ReadableStream<Uint8Array<ArrayBuffer>>>();
 expectType(new ReadableStream<Uint8Array>({ type: "bytes" })).is<ReadableStream<Uint8Array>>();
 expectType(new ReadableStream<string>({} as any)).is<ReadableStream<string>>();
+
+// The controller of a `node:stream/web` stream is the global one, also with @types/node 22 and 24.
+import { WritableStream as NodeStreamWritableStream } from "node:stream/web";
+new NodeStreamWritableStream({
+  start(controller) {
+    expectType(controller.signal).is<AbortSignal>();
+    expectType(controller).extends<WritableStreamDefaultController>();
+  },
+});
+
+// https://github.com/oven-sh/bun/issues/29401
+declare const plainStream: ReadableStream;
+expectType(plainStream.text()).is<Promise<string>>();
+expectType(plainStream.bytes()).is<Promise<Uint8Array<ArrayBuffer>>>();
+expectType(plainStream.json()).is<Promise<any>>();
+expectType(plainStream.blob()).is<Promise<Blob>>();
+
+{
+  // A finished read has a `value` of its own, which is undefined. So `read()` can be the
+  // `next()` of an async iterator.
+  const reader = new ReadableStreamDefaultReader(new ReadableStream<string>({} as any));
+  const iterator: AsyncIterator<string> = { next: () => reader.read() };
+
+  const result = await reader.read();
+  if (result.done) {
+    expectType(result.value).is<undefined>();
+  } else {
+    expectType(result.value).is<string>();
+  }
+
+  const finished: Bun.ReadableStreamDefaultReadResult<string> = { done: true, value: undefined };
+  // @ts-expect-error A result without a `value` is not one that `read()` gives.
+  const withoutValue: Bun.ReadableStreamDefaultReadResult<string> = { done: true };
+}
+
+import { ReadableStreamDefaultReader as NodeStreamReadableStreamDefaultReader } from "node:stream/web";
+
+// readMany() is a Bun-only method of ReadableStreamDefaultReader. Every default
+// reader has it, whichever stream it reads.
+{
+  type Many<T> = Bun.ReadableStreamDefaultReadManyResult<T> | Promise<Bun.ReadableStreamDefaultReadManyResult<T>>;
+
+  expectType(new ReadableStream<Uint8Array>().getReader().readMany()).is<Many<Uint8Array>>();
+  expectType(new ReadableStreamDefaultReader(stream).readMany()).is<Many<Uint8Array>>();
+  expectType(node_stream.getReader().readMany()).is<Many<Uint8Array>>();
+  expectType(new NodeStreamReadableStreamDefaultReader(node_stream).readMany()).is<Many<Uint8Array>>();
+  expectType(Bun.file("./foo.csv").stream().getReader().readMany()).is<Many<Uint8Array<ArrayBuffer>>>();
+  expectType(Bun.spawn(["echo"], { stdout: "pipe" }).stdout.getReader().readMany()).is<Many<Uint8Array<ArrayBuffer>>>();
+  expectType(uint8Transform.readable.getReader().readMany()).is<Many<Uint8Array<ArrayBuffer>>>();
+  new Response("").body!.getReader().readMany();
+  stream.tee()[0].getReader().readMany();
+  uint8stream.pipeThrough(new TextDecoderStream()).getReader().readMany();
+
+  // @ts-expect-error A BYOB reader has no readMany()
+  stream.getReader({ mode: "byob" }).readMany();
+}

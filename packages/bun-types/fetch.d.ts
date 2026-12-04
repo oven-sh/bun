@@ -27,7 +27,8 @@ declare module "bun" {
     interface FallbackBody {
       arrayBuffer(): ReturnType<UndiciBody["arrayBuffer"]>;
       blob(): ReturnType<UndiciBody["blob"]>;
-      bytes(): ReturnType<UndiciBody["bytes"]>;
+      // undici-types 6, which @types/node 22 depends on, has no `bytes` on `BodyMixin`.
+      bytes(): UndiciBody extends { bytes(): infer Bytes } ? Bytes : Promise<Uint8Array>;
       formData(): ReturnType<UndiciBody["formData"]>;
       json(): ReturnType<UndiciBody["json"]>;
       text(): ReturnType<UndiciBody["text"]>;
@@ -41,6 +42,9 @@ declare module "bun" {
       set(name: string, value: string): void;
       getSetCookie(): string[];
       forEach(callbackfn: (value: string, key: string, iterable: UndiciHeaders) => void, thisArg?: unknown): void;
+    }
+
+    interface FallbackHeadersIterable {
       keys(): ReturnType<UndiciHeaders["keys"]>;
       values(): ReturnType<UndiciHeaders["values"]>;
       entries(): ReturnType<UndiciHeaders["entries"]>;
@@ -67,7 +71,7 @@ declare module "bun" {
           headers?: Bun.HeadersInit | undefined;
         };
 
-    interface BunHeadersOverride extends LibOrFallbackHeaders {
+    interface BunHeadersOverride extends LibOrFallbackHeaders, LibIterableOrFallback<FallbackHeadersIterable> {
       /**
        * Converts {@link Headers} to a plain JavaScript object.
        *

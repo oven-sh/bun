@@ -1,8 +1,8 @@
 import { $ as Shell, fileURLToPath } from "bun";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, makeTree } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, makeTree } from "harness";
 import { existsSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 
@@ -659,7 +659,7 @@ describe("@types/bun integration test", () => {
       "DiffObject.bind.ts: hunks() is Hunk[] | undefined, not Hunk[]",
       "DiffObject.bind.ts: createPatch() is string | undefined, not string",
       // An S3File is a Blob with more members, which C++ adds and no schema describes.
-      "S3Client.bind.ts: new S3Client().file() has no readable, bucket, presign",
+      "S3Client.bind.ts: new S3Client().file() has no bucket, presign",
       "S3Client.bind.ts: new S3Client().file().stat() is Promise<unknown> | undefined, not Promise<S3Stats>",
       "S3Client.bind.ts: new S3Client().file().lastModified is not published",
       // bun.d.ts and s3.d.ts do not declare these.
@@ -676,8 +676,6 @@ describe("@types/bun integration test", () => {
       "Sink.bind.ts: new FileSink().start(options?: { highWaterMark?: number | undefined; } | undefined): void: options takes FileSinkStartOptions | null | undefined, not { highWaterMark?: number | undefined; } | undefined",
       "Sink.bind.ts: new FileSink()._getFd is not published",
       "Sink.bind.ts: new FileSink().sinkId is not published",
-      // Published, and no sink has ever had it.
-      "Sink.bind.ts: new NetworkSink() has no stat",
       "Sink.bind.ts: new NetworkSink().close is not published",
       "Sink.bind.ts: new NetworkSink()._getFd is not published",
       "Sink.bind.ts: new NetworkSink().sinkId is not published",
@@ -837,6 +835,68 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  // tsc cannot check what the JSDoc of these two methods in wasm.d.ts says about
+  // the buffers. These checks tie those sentences to the running binary.
+  describe("WebAssembly.Memory", () => {
+    test("toFixedLengthBuffer() and toResizableBuffer() do what their JSDoc says", () => {
+      const page = 65536;
+      const memory = new WebAssembly.Memory({ initial: 1, maximum: 3 });
+      const fixed = memory.buffer;
+
+      // `buffer` is already fixed-length: the call returns it and detaches nothing.
+      expect(memory.toFixedLengthBuffer()).toBe(fixed);
+      expect(fixed.detached).toBe(false);
+
+      // A resizable ArrayBuffer becomes `buffer`, and the call detaches the fixed-length buffer.
+      const resizable = memory.toResizableBuffer();
+      expect(resizable).toBeInstanceOf(ArrayBuffer);
+      expect(resizable.resizable).toBe(true);
+      expect(memory.buffer).toBe(resizable);
+      expect(fixed.detached).toBe(true);
+
+      // `buffer` is already resizable: the call returns it and detaches nothing.
+      expect(memory.toResizableBuffer()).toBe(resizable);
+      expect(resizable.detached).toBe(false);
+
+      // grow() does not detach the resizable buffer, and its byteLength follows the memory.
+      memory.grow(1);
+      expect(resizable.detached).toBe(false);
+      expect(resizable.byteLength).toBe(2 * page);
+
+      // resize() to a larger multiple of 65536 grows the memory.
+      resizable.resize(3 * page);
+      expect(memory.grow(0)).toBe(3);
+      expect(memory.buffer).toBe(resizable);
+
+      // A fixed-length ArrayBuffer becomes `buffer`, and the call detaches the resizable buffer.
+      const fixedAgain = memory.toFixedLengthBuffer();
+      expect(fixedAgain).toBeInstanceOf(ArrayBuffer);
+      expect(fixedAgain.resizable).toBe(false);
+      expect(memory.buffer).toBe(fixedAgain);
+      expect(resizable.detached).toBe(true);
+    });
+
+    // An ASAN build ignores `shared` unless ASAN_OPTIONS has allow_user_segv_handler=1.
+    test.skipIf(isASAN)("a shared memory returns a SharedArrayBuffer from both methods, as their JSDoc says", () => {
+      // The declared type is `ArrayBuffer`.
+      const shared = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+      const sharedFixed = shared.toFixedLengthBuffer() as unknown as SharedArrayBuffer;
+      expect(sharedFixed).toBeInstanceOf(SharedArrayBuffer);
+      expect(sharedFixed.growable).toBe(false);
+
+      const sharedGrowable = shared.toResizableBuffer() as unknown as SharedArrayBuffer;
+      expect(sharedGrowable).toBeInstanceOf(SharedArrayBuffer);
+      expect(sharedGrowable.growable).toBe(true);
+      expect(shared.buffer as unknown).toBe(sharedGrowable);
+
+      // Neither call detaches a buffer: each earlier buffer still reads the memory.
+      new Uint8Array(sharedGrowable)[0] = 7;
+      expect(new Uint8Array(sharedFixed)[0]).toBe(7);
+      shared.toFixedLengthBuffer();
+      expect(new Uint8Array(sharedGrowable)[0]).toBe(7);
+    });
+  });
+
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe("TextDecoder", () => {
     test("accepts the encoding labels the runtime supports", async () => {
@@ -911,37 +971,95 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  /**
+   * Type-checks one source file against the packed bun-types with the given `lib`, under the
+   * tsconfig that `bun init` writes.
+   *   `typescript`: the directory of the compiler. Without it, the one of the fixture.
+   *   `libCheck`: the declaration files are checked too (`skipLibCheck` is off).
+   *   `options`: more compiler options.
+   */
+  async function typeCheckSource(
+    name: string,
+    lib: string[],
+    source: string,
+    {
+      typescript = join(BASE_FIXTURE_DIR, "node_modules", "typescript"),
+      libCheck = false,
+      options = {},
+    }: { typescript?: string; libCheck?: boolean; options?: Partial<ts.CompilerOptions> } = {},
+  ) {
+    const checkDir = join(TEMP_DIR, name);
+    const tsconfig = structuredClone(sourceTsconfig);
+    tsconfig.include = ["check.ts"];
+    Object.assign(tsconfig.compilerOptions, options);
+    tsconfig.compilerOptions.lib = lib;
+    tsconfig.compilerOptions.typeRoots = [join(BASE_FIXTURE_DIR, "node_modules", "@types")];
+    if (libCheck) {
+      tsconfig.compilerOptions.skipLibCheck = false;
+      tsconfig.compilerOptions.skipDefaultLibCheck = false;
+    }
+    await mkdir(checkDir, { recursive: true });
+    await makeTree(checkDir, {
+      "tsconfig.json": JSON.stringify(tsconfig, null, 2),
+      "check.ts": source,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(typescript, "bin", "tsc"), "-p", "."],
+      env: bunEnv,
+      cwd: checkDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
+  }
+
+  /** Expects `typeCheckSource` to report no diagnostic. */
+  async function checkSource(...args: Parameters<typeof typeCheckSource>) {
+    const { stdout, stderr, exitCode } = await typeCheckSource(...args);
+
+    expect(stderr).toBe("");
+    expect(stdout).toBe("");
+    expect(exitCode).toBe(0);
+  }
+
+  // Runs on debug builds too, same as the Bun.mmap block above. These forms run on Bun,
+  // and lib.dom rejects them, so they cannot go into the fixture that both configurations check.
+  describe("web globals without lib.dom", () => {
+    test("follow the runtime", async () => {
+      await checkSource(
+        "web-globals-no-lib-dom-check",
+        ["ESNext"],
+        `const url = new URL("https://example.com");
+         new Request({ url, method: "POST" });
+         Response.redirect(url, { status: 302 });
+
+         // lib.dom has an empty \`WebAssembly.Tag\`, and no tag among the values that a module imports.
+         declare const compiled: WebAssembly.Module;
+         declare const settings: { trace?: boolean };
+         const tag = new WebAssembly.Tag({ parameters: ["i32"] });
+         const exception = new WebAssembly.Exception(tag, [1], { traceStack: settings.trace });
+         WebAssembly.instantiate(compiled, { env: { thrown: tag, thrownByJavaScript: WebAssembly.JSTag } });
+         // @ts-expect-error - a string is not a value that a module imports
+         WebAssembly.instantiate(compiled, { env: { thrown: "tag" } });
+         // @ts-expect-error - a number is not a tag
+         exception.is(42);
+         // @ts-expect-error - an object is not a tag
+         new WebAssembly.Exception({}, []);
+
+         // @ts-expect-error - the runtime ignores \`endings\` (#11796), so the option is not declared
+         new Blob(["a"], { endings: "native" });`,
+        { options: { exactOptionalPropertyTypes: true } },
+      );
+    });
+  });
+
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe("Event and EventTarget", () => {
-    async function checkEventFixture(name: string, lib: string[], source: string) {
-      const checkDir = join(TEMP_DIR, name);
-      const tsconfig = structuredClone(sourceTsconfig);
-      tsconfig.include = ["event-check.ts"];
-      tsconfig.compilerOptions.lib = lib;
-      tsconfig.compilerOptions.typeRoots = [join(BASE_FIXTURE_DIR, "node_modules", "@types")];
-      await mkdir(checkDir, { recursive: true });
-      await makeTree(checkDir, {
-        "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "event-check.ts": source,
-      });
-
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
-        env: bunEnv,
-        cwd: checkDir,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-
-      expect(stderr.trim()).toBe("");
-      expect(stdout.trim()).toBe("");
-      expect(exitCode).toBe(0);
-    }
-
     test("lib.dom's composedPath() declaration wins when lib.dom is loaded", async () => {
-      await checkEventFixture(
+      await checkSource(
         "event-lib-dom-check",
         ["ESNext", "DOM"],
         `// lib.dom declares composedPath(): EventTarget[]. The Node-style tuple
@@ -952,11 +1070,189 @@ describe("@types/bun integration test", () => {
     });
 
     test("the Node-style composedPath() tuple applies without lib.dom", async () => {
-      await checkEventFixture(
+      await checkSource(
         "event-no-lib-dom-check",
         ["ESNext"],
         `declare const e: Event;
          export const composed: [EventTarget?] = e.composedPath();`,
+      );
+    });
+
+    // The runtime has no EventSource (#8474). bun-types still has to declare
+    // the variable, because @types/node derives its own declaration from it,
+    // so without lib.dom it is declared as `undefined`. With lib.dom the
+    // browser declaration applies, like every other UseLibDomIfAvailable global.
+    test("EventSource is undefined without lib.dom", async () => {
+      await checkSource(
+        "eventsource-no-lib-dom-check",
+        ["ESNext"],
+        `export const absent: undefined = EventSource;
+         // @ts-expect-error
+         new EventSource("http://localhost");`,
+      );
+    });
+
+    test("EventSource is lib.dom's when lib.dom is loaded", async () => {
+      await checkSource(
+        "eventsource-lib-dom-check",
+        ["ESNext", "DOM"],
+        `export const es: EventSource = new EventSource("http://localhost");
+         export const state: 0 | 1 | 2 = EventSource.CONNECTING;
+         // @ts-expect-error - the type of the API that Bun does not implement is gone
+         export type Gone = Bun.EventSource;
+         // @ts-expect-error
+         export type GoneMap = Bun.EventSourceEventMap;`,
+      );
+    });
+
+    // Ties the two declarations above to the binary. When this fails, the
+    // runtime gained the global: give it a real declaration in globals.d.ts.
+    test("the runtime has no EventSource and no Loader global", () => {
+      expect(typeof Reflect.get(globalThis, "EventSource")).toBe("undefined");
+      expect(typeof Reflect.get(globalThis, "Loader")).toBe("undefined");
+    });
+  });
+
+  // With lib.dom loaded, bun-types used to merge its own `values()` and `entries()` into the
+  // `FormData` of lib.dom, and a call got the signature of bun-types (#27194).
+  // Runs on debug builds too, same as the Bun.mmap block above, but for the cases of TypeScript 5.9.
+  // Each case has a folder of its own, so the cases run at the same time.
+  describe("FormData", () => {
+    test.concurrent("has the types of lib.dom when lib.dom is loaded", async () => {
+      await checkSource(
+        "formdata-lib-dom-check",
+        ["ESNext", "DOM"],
+        `declare const form: FormData;
+         for (const [name, value] of form.entries()) {
+           const entry: [string, FormDataEntryValue] = [name, value];
+           if (value instanceof File) value.lastModified;
+         }
+         for (const value of form.values()) if (value instanceof File) value.lastModified;
+         for (const [name, value] of form) if (value instanceof File) name + value.name;
+         // An iterator of lib.dom has the iterator helpers. A signature of bun-types beside the
+         // one of lib.dom is tried first, and its iterator does not have them.
+         export const values = form.values().map(value => value);`,
+      );
+    });
+
+    test.concurrent("has the types of Bun without lib.dom", async () => {
+      await checkSource(
+        "formdata-no-lib-dom-check",
+        ["ESNext"],
+        `declare const form: FormData;
+         for (const [name, value] of form.entries()) {
+           const entry: [string, Bun.FormDataEntryValue] = [name, value];
+           if (value instanceof File) value.lastModified;
+         }
+         for (const value of form.values()) if (typeof value !== "string") value.lastModified;
+         for (const [name, value] of form) if (value instanceof File) name + value.name;
+         export {};`,
+      );
+    });
+
+    // The iteration members have a gate of their own. It is open only when lib.dom is loaded
+    // too: a global that a project declares without lib.dom does not take them away.
+    test.concurrent("is iterable without lib.dom when a project declares a global of lib.dom.iterable", async () => {
+      await checkSource(
+        "formdata-stray-global-check",
+        ["ESNext"],
+        `declare global {
+           var NodeList: any;
+           var MediaKeyStatusMap: any;
+         }
+         declare const form: FormData;
+         for (const [name, value] of form) if (value instanceof File) name + value.name;
+         for (const key of form.keys()) key.toUpperCase();
+         declare const headers: Headers;
+         for (const [name, value] of headers) name + value;
+         for (const [name, value] of headers.entries()) name + value;
+         for (const key of headers.keys()) key.toUpperCase();
+         export {};`,
+      );
+    });
+
+    // Before TypeScript 6.0 the iteration members of lib.dom are in lib.dom.iterable.d.ts. A
+    // project that loads "DOM" without "DOM.Iterable" gets them from bun-types. This is the one
+    // state in which lib.dom declares the interface and a base of bun-types is not empty, so
+    // the declaration files are checked too. Release builds only: the compiler is JavaScript.
+    describe.skipIf(isDebug)("with the lib.dom of TypeScript 5.9 and no DOM.Iterable", () => {
+      let typescript: Promise<string> | undefined;
+      const typescript59 = () =>
+        (typescript ??= (async () => {
+          const directory = join(TEMP_DIR, "typescript-5.9");
+          await mkdir(directory, { recursive: true });
+          await makeTree(directory, { "package.json": JSON.stringify({ name: "typescript-5.9", private: true }) });
+          await $`cd ${directory} && ${bunExe()} add typescript@5.9.3`.env(bunEnv).quiet();
+          return join(directory, "node_modules", "typescript");
+        })());
+
+      const loops = `declare const form: FormData;
+         for (const [name, value] of form) if (value instanceof File) name + value.name;
+         for (const value of form.values()) if (value instanceof File) value.lastModified;
+         for (const key of form.keys()) key.toUpperCase();
+         declare const headers: Headers;
+         for (const [name, value] of headers.entries()) name + value;
+         for (const [name, value] of headers) name + value;
+         export {};`;
+
+      test.concurrent("a FormData and a Headers are iterable", async () => {
+        await checkSource("formdata-dom-without-iterable-check", ["ESNext", "DOM"], loops, {
+          typescript: await typescript59(),
+          libCheck: true,
+        });
+      });
+
+      // A library of polyfills gives NodeList its iteration members. That does not say that
+      // lib.dom.iterable.d.ts is loaded.
+      test.concurrent("they stay iterable when a project gives NodeList its iteration members", async () => {
+        await checkSource(
+          "formdata-dom-with-node-list-entries-check",
+          ["ESNext", "DOM"],
+          `declare global {
+             interface NodeList {
+               entries(): IterableIterator<[number, Node]>;
+             }
+           }
+           ${loops}`,
+          { typescript: await typescript59(), libCheck: true },
+        );
+      });
+    });
+
+    // What the gate costs. An own member of an interface hides the member of a base. So
+    // without lib.dom, a member that a project declares again in `declare global` is the only
+    // signature of that member. With lib.dom loaded it is one overload more.
+    test.concurrent("an overload that a project adds is one more with lib.dom", async () => {
+      await checkSource(
+        "formdata-augmented-lib-dom-check",
+        ["ESNext", "DOM"],
+        `declare global {
+           interface FormData {
+             get(name: string, index: number): string;
+           }
+         }
+         declare const form: FormData;
+         export const value: FormDataEntryValue | null = form.get("name");
+         export const values: FormDataIterator<FormDataEntryValue> = form.values();`,
+      );
+    });
+
+    test.concurrent("a member that a project declares again replaces the gated member without lib.dom", async () => {
+      await checkSource(
+        "formdata-augmented-check",
+        ["ESNext"],
+        `declare global {
+           // Some versions of TypeScript report that this member is not assignable to the gated one.
+           // @ts-ignore
+           interface FormData {
+             get(name: string, index: number): string;
+             entries(): IterableIterator<[string, string]>;
+           }
+         }
+         declare const form: FormData;
+         // @ts-expect-error The signature of bun-types is gone: a call with one argument is an error.
+         form.get("name");
+         export const pairs: IterableIterator<[string, string]> = form.entries();`,
       );
     });
   });
@@ -1087,6 +1383,103 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  // @types/node declares each builtin under one specifier and re-exports it
+  // under the other: `"tls"` was the declaration and `"node:tls"` the re-export
+  // until @types/node 25 swapped them. An augmentation in overrides.d.ts that
+  // names only one of the two reaches only one layout, so the whole fixture is
+  // also checked against the last two majors of the older layout.
+  describe.each(["22", "24"])("with @types/node@%s", major => {
+    test.skipIf(isDebug)("checks without lib.dom.d.ts", async () => {
+      const checkDir = join(TEMP_DIR, `types-node-${major}-fixture`);
+      await cp(BASE_FIXTURE_DIR, checkDir, {
+        recursive: true,
+        filter: source => basename(source) !== "node_modules" && basename(source) !== "bun.lock",
+      });
+      await Bun.write(join(checkDir, "package.json"), JSON.stringify({ name: "fixture", private: true }));
+      await $`cd ${checkDir} && bun add @types/node@${major}`.quiet();
+      for (const pkg of ["bun-types", join("@types", "bun")]) {
+        await cp(join(BASE_FIXTURE_DIR, "node_modules", pkg), join(checkDir, "node_modules", pkg), {
+          recursive: true,
+        });
+      }
+
+      // Guard against resolution drift silently checking the wrong major.
+      const nodeTypesPkg = await Bun.file(join(checkDir, "node_modules", "@types", "node", "package.json")).json();
+      expect(nodeTypesPkg.version).toStartWith(`${major}.`);
+
+      const { diagnostics } = await diagnose(checkDir);
+      // @types/node <= 24 does not export the `StreamOptions` of "fs", so the
+      // "node:fs" augmentation that declares `windowsHandle` cannot reach it.
+      expect(diagnostics).toEqual([
+        {
+          code: 2353,
+          line: "fs.ts:31:27",
+          message:
+            "Object literal may only specify known properties, and 'windowsHandle' does not exist in type 'ReadStreamOptions'.",
+        },
+        {
+          code: 2353,
+          line: "fs.ts:32:28",
+          message:
+            "Object literal may only specify known properties, and 'windowsHandle' does not exist in type 'WriteStreamOptions'.",
+        },
+      ]);
+    });
+  });
+
+  // With @types/node >= 25 the bare specifiers are the re-exports. TypeScript 5.9 and 6.0 lose a name that
+  // bun-types adds to `"x"` when the project augments `"x"` too, unless `"node:x"` has the name already.
+  // The file is the only root file: one that is added to the fixture is loaded after bun-types.
+  test.skipIf(isDebug)("a project that augments a module keeps what bun-types adds to it", async () => {
+    const checkDir = join(TEMP_DIR, "augmented-modules");
+    await mkdir(checkDir, { recursive: true });
+    await makeTree(checkDir, {
+      "index.ts": `
+        import { exists } from "fs/promises";
+        import type { BunConnectionOptions } from "tls";
+
+        declare module "fs/promises" {
+          interface FileHandle {
+            tag?: string;
+          }
+        }
+        declare module "tls" {
+          interface TLSSocket {
+            tag?: string;
+          }
+        }
+
+        exists("/etc/passwd") satisfies Promise<boolean>;
+        ({ host: "localhost", ca: Bun.file("ca.pem") }) satisfies BunConnectionOptions;
+      `,
+    });
+    await symlink(join(BASE_FIXTURE_DIR, "node_modules"), join(checkDir, "node_modules"), "junction");
+
+    const { diagnostics } = await diagnose(checkDir);
+    expect(diagnostics).toEqual([]);
+  });
+
+  // @types/node before 22.5 has no "node:sqlite". What bun-types adds to that module must not be an error there.
+  test.skipIf(isDebug)("bun-types has no declaration error of its own with @types/node@20", async () => {
+    const checkDir = join(TEMP_DIR, "types-node-20");
+    await mkdir(checkDir, { recursive: true });
+    await makeTree(checkDir, {
+      "package.json": JSON.stringify({ name: "fixture", private: true }),
+      "index.ts": "export {};\n",
+    });
+    await $`cd ${checkDir} && bun add @types/node@20`.quiet();
+    for (const pkg of ["bun-types", join("@types", "bun")]) {
+      await cp(join(BASE_FIXTURE_DIR, "node_modules", pkg), join(checkDir, "node_modules", pkg), { recursive: true });
+    }
+    const nodeTypesPkg = await Bun.file(join(checkDir, "node_modules", "@types", "node", "package.json")).json();
+    expect(nodeTypesPkg.version).toStartWith("20.");
+
+    const { diagnostics } = await diagnose(checkDir);
+    // @types/node 20 declares `CompressionStream` and `DecompressionStream` with another type than bun-types
+    // does. It reports that in a file of its own.
+    expect(diagnostics.filter(d => d.line?.startsWith("node_modules/bun-types"))).toEqual([]);
+  });
+
   describe("Test Globals", () => {
     const code = `
       const test_shouldBeAFunction: Function = test;
@@ -1173,6 +1566,39 @@ describe("@types/bun integration test", () => {
   });
 
   // Runs on debug builds too, same as the Bun.mmap block above.
+  describe("Socket options", () => {
+    typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "socket-options.ts": `
+          declare const settings: { reusePort?: boolean; ipv6Only?: boolean };
+          const options = {
+            hostname: "::",
+            port: 0,
+            socket: {},
+            reusePort: settings.reusePort,
+            ipv6Only: settings.ipv6Only,
+          };
+          Bun.listen(options);
+          Bun.listen({ hostname: "::", port: 0, socket: {}, reusePort: settings.reusePort, ipv6Only: settings.ipv6Only });
+
+          // Bun.connect ignores the two, and takes the same bag.
+          declare const listenOptions: Bun.TCPSocketListenOptions;
+          Bun.connect(listenOptions);
+          Bun.connect({ hostname: "::", port: 0, socket: {}, reusePort: settings.reusePort, ipv6Only: settings.ipv6Only });
+
+          // The address part of a listen bag spreads into Bun.serve.
+          const { socket: _socket, data: _data, tls: _tls, ...address } = listenOptions;
+          Bun.serve({ ...address, fetch: () => new Response("") });
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("socket-options.ts"))).toEqual([]);
+      },
+    });
+  });
+
   describe('"vitest" types', () => {
     async function check(fixtureDir: string, types: string[], files: string[]) {
       const tsconfig = structuredClone(sourceTsconfig);
@@ -1216,6 +1642,30 @@ describe("@types/bun integration test", () => {
       const { stdout, exitCode } = await check(BASE_FIXTURE_DIR, ["bun"], ["differences.ts"]);
       expect(stdout).toContain("error TS2307: Cannot find module 'vitest'");
       expect(exitCode).not.toBe(0);
+    });
+  });
+
+  describe("Bun.write and BunFile.write options", () => {
+    typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "write-options.ts": `
+          declare const settings: { createPath?: boolean; type?: string; mode?: number };
+          Bun.file("out.txt").write("data", { createPath: settings.createPath, type: settings.type });
+
+          // Each overload of Bun.write.
+          const options = { createPath: settings.createPath, mode: settings.mode };
+          Bun.write("out.txt", "data", options);
+          Bun.write(Bun.file("out.txt"), new Response("data"), { createPath: settings.createPath });
+          Bun.write("out.txt", new Response("data"), { createPath: settings.createPath });
+          Bun.write(Bun.file("out.txt"), Bun.file("in.txt"), options);
+          Bun.write("out.txt", Bun.file("in.txt"), options);
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("write-options.ts"))).toEqual([]);
+      },
     });
   });
 
@@ -1341,6 +1791,58 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  describe("Plugin onLoad result", () => {
+    typeTest("accepts a loader that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "onload-loader.ts": `
+          import type { BunPlugin, Loader } from "bun";
+
+          declare const loader: Loader | undefined;
+          export const plugin: BunPlugin = {
+            name: "loader-not-set",
+            setup(build) {
+              build.onLoad({ filter: /\\.md$/ }, () => ({ contents: "", loader }));
+            },
+          };
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("onload-loader.ts"))).toEqual([]);
+      },
+    });
+  });
+
+  describe("Uint8Array base64 options", () => {
+    typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
+      // lib.esnext.typedarrays.d.ts declares these methods too. Without it, only bun-types does.
+      options: { exactOptionalPropertyTypes: true, lib: ["lib.es2022.d.ts"] },
+      files: {
+        "base64-options.ts": `
+          declare const settings: {
+            alphabet?: "base64" | "base64url";
+            lastChunkHandling?: "loose" | "strict" | "stop-before-partial";
+            omitPadding?: boolean;
+          };
+          const bytes = Uint8Array.fromBase64("aGVsbG8=", {
+            alphabet: settings.alphabet,
+            lastChunkHandling: settings.lastChunkHandling,
+          });
+          bytes.setFromBase64("aGVsbG8=", {
+            alphabet: settings.alphabet,
+            lastChunkHandling: settings.lastChunkHandling,
+          });
+          bytes.toBase64({ alphabet: settings.alphabet, omitPadding: settings.omitPadding });
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("base64-options.ts"))).toEqual([]);
+      },
+    });
+  });
+
   describe("Bunland reaching for JSX", () => {
     typeTest("Bun.markdown.react() returns type compatible with React.ReactElement", {
       packages: ["@types/react", "@types/react-dom"],
@@ -1444,13 +1946,13 @@ describe("@types/bun integration test", () => {
           code: 2769,
           line: "fetch.ts:25:32",
           message:
-            "No overload matches this call.\nOverload 1 of 3, '(input: string | Request | URL, init?: RequestInit | undefined): Promise<Response>', gave the following error.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is not assignable to type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 3 more.\nOverload 2 of 3, '(input: string | Request | URL, init?: BunFetchRequestInit | undefined): Promise<Response>', gave the following error.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is not assignable to type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 3 more.\nOverload 3 of 3, '(input: RequestInfo | URL, init?: RequestInit | undefined): Promise<Response>', gave the following error.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is not assignable to type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 3 more.",
+            "No overload matches this call.\nOverload 1 of 3, '(input: string | Request | URL, init?: RequestInit | undefined): Promise<Response>', gave the following error.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is not assignable to type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 7 more.\nOverload 2 of 3, '(input: string | Request | URL, init?: BunFetchRequestInit | undefined): Promise<Response>', gave the following error.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is not assignable to type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 7 more.\nOverload 3 of 3, '(input: RequestInfo | URL, init?: RequestInit | undefined): Promise<Response>', gave the following error.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is not assignable to type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<\"chunk1\" | \"chunk2\", void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 7 more.",
         },
         {
           code: 2769,
           line: "fetch.ts:33:32",
           message:
-            "No overload matches this call.\nOverload 1 of 3, '(input: string | Request | URL, init?: RequestInit | undefined): Promise<Response>', gave the following error.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is not assignable to type 'BodyInit | null | undefined'.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 3 more.\nOverload 2 of 3, '(input: string | Request | URL, init?: BunFetchRequestInit | undefined): Promise<Response>', gave the following error.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is not assignable to type 'BodyInit | null | undefined'.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 3 more.\nOverload 3 of 3, '(input: RequestInfo | URL, init?: RequestInit | undefined): Promise<Response>', gave the following error.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is not assignable to type 'BodyInit | null | undefined'.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 3 more.",
+            "No overload matches this call.\nOverload 1 of 3, '(input: string | Request | URL, init?: RequestInit | undefined): Promise<Response>', gave the following error.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is not assignable to type 'BodyInit | null | undefined'.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 7 more.\nOverload 2 of 3, '(input: string | Request | URL, init?: BunFetchRequestInit | undefined): Promise<Response>', gave the following error.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is not assignable to type 'BodyInit | null | undefined'.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 7 more.\nOverload 3 of 3, '(input: RequestInfo | URL, init?: RequestInit | undefined): Promise<Response>', gave the following error.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is not assignable to type 'BodyInit | null | undefined'.\nType '{ [Symbol.asyncIterator](): AsyncGenerator<\"data1\" | \"data2\", void, unknown>; }' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 7 more.",
         },
         {
           code: 2769,
@@ -1460,7 +1962,7 @@ describe("@types/bun integration test", () => {
         },
         {
           code: 2353,
-          line: "globals.ts:307:5",
+          line: "globals.ts:341:5",
           message: "Object literal may only specify known properties, and 'headers' does not exist in type 'string[]'.",
         },
         {
@@ -1473,29 +1975,19 @@ describe("@types/bun integration test", () => {
           code: 2345,
           line: "http.ts:55:24",
           message:
-            "Argument of type 'AsyncGenerator<Uint8Array<ArrayBuffer> | \"it works!\", void, unknown>' is not assignable to parameter of type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<Uint8Array<ArrayBuffer> | \"it works!\", void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 3 more.",
+            "Argument of type 'AsyncGenerator<Uint8Array<ArrayBuffer> | \"it works!\", void, unknown>' is not assignable to parameter of type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<Uint8Array<ArrayBuffer> | \"it works!\", void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 7 more.",
         },
         {
           code: 2345,
           line: "index.ts:196:14",
           message:
-            "Argument of type 'AsyncGenerator<Uint8Array<ArrayBuffer>, void, unknown>' is not assignable to parameter of type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<Uint8Array<ArrayBuffer>, void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 3 more.",
+            "Argument of type 'AsyncGenerator<Uint8Array<ArrayBuffer>, void, unknown>' is not assignable to parameter of type 'BodyInit | null | undefined'.\nType 'AsyncGenerator<Uint8Array<ArrayBuffer>, void, unknown>' is missing the following properties from type 'ReadableStream<any>': locked, cancel, getReader, pipeThrough, and 7 more.",
         },
         {
           code: 2345,
           line: "index.ts:322:29",
           message:
             "Argument of type '{ headers: { \"x-bun\": string; }; }' is not assignable to parameter of type 'number'.",
-        },
-        {
-          code: 2339,
-          line: "spawn.ts:62:38",
-          message: "Property 'text' does not exist on type 'ReadableStream<Uint8Array<ArrayBuffer>>'.",
-        },
-        {
-          code: 2339,
-          line: "spawn.ts:107:38",
-          message: "Property 'text' does not exist on type 'ReadableStream<Uint8Array<ArrayBuffer>>'.",
         },
         {
           code: 2769,
@@ -1507,26 +1999,6 @@ describe("@types/bun integration test", () => {
           code: 2339,
           line: "streams.ts:20:16",
           message: "Property 'write' does not exist on type 'ReadableByteStreamController'.",
-        },
-        {
-          code: 2339,
-          line: "streams.ts:46:19",
-          message: "Property 'json' does not exist on type 'ReadableStream<Uint8Array<ArrayBufferLike>>'.",
-        },
-        {
-          code: 2339,
-          line: "streams.ts:47:19",
-          message: "Property 'bytes' does not exist on type 'ReadableStream<Uint8Array<ArrayBufferLike>>'.",
-        },
-        {
-          code: 2339,
-          line: "streams.ts:48:19",
-          message: "Property 'text' does not exist on type 'ReadableStream<Uint8Array<ArrayBufferLike>>'.",
-        },
-        {
-          code: 2339,
-          line: "streams.ts:49:19",
-          message: "Property 'blob' does not exist on type 'ReadableStream<Uint8Array<ArrayBufferLike>>'.",
         },
         {
           code: 2345,

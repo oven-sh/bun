@@ -16,8 +16,8 @@ fetch("https://example.com", { body: Bun.file("hey").stream() });
 fetch("https://example.com", { body: new Response("bun").body });
 fetch("https://example.com", { body: Bun.s3.file("hey") });
 fetch("https://example.com", { body: Bun.s3.file("hey").stream() });
+// @ts-expect-error - an S3File has no `readable`, use `stream()`
 fetch("https://example.com", { body: Bun.s3.file("hey").readable });
-
 async function* asyncGenerator() {
   yield "chunk1";
   yield "chunk2";
@@ -386,4 +386,23 @@ if (typeof process !== "undefined") {
   fetch("https://example.com", { tls: { ca: "ca", crl: Buffer.from("crl") } });
   // @ts-expect-error crl takes PEM contents
   fetch("https://example.com", { tls: { crl: 1 } });
+  fetch("https://example.com", { tls: { ecdhCurve: "X25519:P-256:P-384" } });
+  new Bun.FetchSession({ tls: { ecdhCurve: "auto" } });
+  ({ ecdhCurve: undefined }) satisfies Bun.TLSOptions;
+  // @ts-expect-error ecdhCurve is a colon-separated string, not an array
+  fetch("https://example.com", { tls: { ecdhCurve: ["X25519", "P-256"] } });
+}
+
+{
+  // `new Request`, `Response.redirect`, `URL.canParse` and `URL.parse` take a URL object
+  const url = new URL("https://example.com");
+  new Request(url);
+  new Request(url, { method: "POST" });
+  new Request(url as string | URL | Request);
+  Response.redirect(url);
+  Response.redirect(url, 302);
+  URL.canParse(url);
+  URL.canParse("/path", url);
+  URL.parse(url);
+  URL.parse("/path", url);
 }

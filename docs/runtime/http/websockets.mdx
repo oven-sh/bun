@@ -76,7 +76,7 @@ Reusing one handler object across every connection avoids both costs.
 
 </Accordion>
 
-The first argument to each handler is the `ServerWebSocket` instance handling the event. The `ServerWebSocket` class is a fast, Bun-native implementation of [`WebSocket`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket) with some additional features.
+The first argument to each handler (except `error`, which receives the thrown value) is the `ServerWebSocket` instance handling the event. The `ServerWebSocket` class is a fast, Bun-native implementation of [`WebSocket`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket) with some additional features.
 
 ```ts server.ts icon="/icons/typescript.svg"
 Bun.serve({

@@ -68,6 +68,20 @@ declare module "bun" {
       : import("node:stream/web").ReadableStreamBYOBRequest;
 
     /**
+     * The methods Bun adds to `ReadableStreamDefaultReader`. The global
+     * interface and the one that `node:stream/web` exports (see overrides.d.ts)
+     * both have them, so a reader has them whichever of the two `getReader()`
+     * returns.
+     */
+    interface BunReadableStreamDefaultReaderMethods<R> {
+      /**
+       * Only available in Bun. If there are multiple chunks in the queue, returns all of them at once.
+       * Returns a promise only if the data is not immediately available.
+       */
+      readMany(): Promise<Bun.ReadableStreamDefaultReadManyResult<R>> | Bun.ReadableStreamDefaultReadManyResult<R>;
+    }
+
+    /**
      * The Node.js-flavored members of the global `Event`. The global interface
      * picks them up only when lib.dom.d.ts is not loaded: lib.dom declares
      * `composedPath(): EventTarget[]`, which is incompatible with the tuple
@@ -108,6 +122,10 @@ declare module "bun" {
       readonly timeStamp: number;
       /** The type of event, for example "click", "hashchange", or "submit". */
       readonly type: string;
+      readonly NONE: 0;
+      readonly CAPTURING_PHASE: 1;
+      readonly AT_TARGET: 2;
+      readonly BUBBLING_PHASE: 3;
     }
 
     type LibEmptyOrBunEvent = LibDomIsLoaded extends true ? {} : BunEvent;
@@ -142,10 +160,103 @@ declare module "bun" {
     }
 
     type LibEmptyOrBunEventTarget = LibDomIsLoaded extends true ? {} : BunEventTarget;
+
+    /**
+     * Like a `BodyMixin`, but implemented by more types, such as
+     * `Blob`, `ReadableStream`, and `Response`.
+     *
+     * It has no `blob()` method because it's the lowest common
+     * denominator of these objects: a `Blob` in Bun does not have a
+     * `.blob()` method.
+     */
+    interface BunConsumerConvenienceMethods {
+      /**
+       * Consume as text
+       */
+      text(): Promise<string>;
+
+      /**
+       * Consume as a Uint8Array, backed by an ArrayBuffer
+       */
+      bytes(): Promise<Uint8Array<ArrayBuffer>>;
+
+      /**
+       * Consume as JSON
+       */
+      json(): Promise<any>;
+    }
+
+    /**
+     * The methods Bun adds to `ReadableStream`. Both the global `ReadableStream`
+     * interface (whether lib.dom.d.ts declares it or not) and the one exported
+     * by `node:stream/web` (see overrides.d.ts) extend this, so a stream has
+     * them whichever of the two it is typed as.
+     */
+    interface BunReadableStreamConsumerMethods extends BunConsumerConvenienceMethods {
+      /**
+       * Consume as a Blob
+       */
+      blob(): Promise<Blob>;
+    }
+
+    /** `{}` when lib.dom.d.ts is loaded, so that the declaration of lib.dom is the only one. `Fallback` when it is not. */
+    type LibOrFallback<Fallback> = LibDomIsLoaded extends true ? {} : Fallback;
+
+    /**
+     * `true` when the iteration members of lib.dom are loaded. Before TypeScript 6.0 they are in
+     * lib.dom.iterable.d.ts (`"DOM.Iterable"`), and a project can load lib.dom.d.ts without it.
+     *
+     * `MediaKeyStatusMap` is an interface of lib.dom that gets `entries()` from that file. A
+     * library of polyfills that gives `NodeList` its iteration members does not declare it.
+     */
+    type LibDomIterableIsLoaded = typeof globalThis extends { MediaKeyStatusMap: { prototype: { entries: any } } }
+      ? true
+      : false;
+
+    /**
+     * `{}` when lib.dom.d.ts and its iteration members are loaded. `Fallback` when lib.dom.d.ts is
+     * not loaded, and when it is loaded without its iteration members.
+     */
+    type LibIterableOrFallback<Fallback> = LibDomIsLoaded extends true
+      ? LibDomIterableIsLoaded extends true
+        ? {}
+        : Fallback
+      : Fallback;
+
+    interface FallbackFormData {
+      /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/append) */
+      append(name: string, value: string | Blob): void;
+      append(name: string, value: string): void;
+      append(name: string, blobValue: Blob, filename?: string): void;
+      /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/delete) */
+      delete(name: string): void;
+      /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/get) */
+      get(name: string): Bun.FormDataEntryValue | null;
+      /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/getAll) */
+      getAll(name: string): Bun.FormDataEntryValue[];
+      /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/has) */
+      has(name: string): boolean;
+      /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/set) */
+      set(name: string, value: string | Blob): void;
+      set(name: string, value: string): void;
+      set(name: string, blobValue: Blob, filename?: string): void;
+      forEach(callbackfn: (value: Bun.FormDataEntryValue, key: string, parent: FormData) => void, thisArg?: any): void;
+    }
+
+    interface FallbackFormDataIterable {
+      /** Returns a list of keys in the list. */
+      keys(): IterableIterator<string>;
+      /** Returns a list of values in the list. */
+      values(): IterableIterator<Bun.FormDataEntryValue>;
+      /** Returns an array of key, value pairs for every entry in the list. */
+      entries(): IterableIterator<[string, Bun.FormDataEntryValue]>;
+      [Symbol.iterator](): IterableIterator<[string, Bun.FormDataEntryValue]>;
+    }
   }
 }
 
-interface ReadableStream<R = any> extends Bun.__internal.LibEmptyOrNodeReadableStream<R> {}
+interface ReadableStream<R = any>
+  extends Bun.__internal.LibEmptyOrNodeReadableStream<R>, Bun.__internal.BunReadableStreamConsumerMethods {}
 declare var ReadableStream: Bun.__internal.UseLibDomIfAvailable<
   "ReadableStream",
   {
@@ -206,12 +317,6 @@ declare var Worker: Bun.__internal.UseLibDomIfAvailable<
   {
     prototype: Worker;
     new (scriptURL: string | URL, options?: Bun.WorkerOptions | undefined): Worker;
-    /**
-     * The cloned value of the `data` property passed to `new Worker()`.
-     *
-     * Bun's equivalent of `workerData` in Node.js.
-     */
-    data: any;
   }
 >;
 
@@ -323,7 +428,7 @@ interface TextEncoder extends Bun.__internal.LibEmptyOrNodeUtilTextEncoder {
    * @param src The text to encode.
    * @param dest The array that receives the encoded bytes.
    */
-  encodeInto(src: string, dest: Bun.BufferSource): import("node:util").TextEncoderEncodeIntoResult;
+  encodeInto(src: string, dest: Bun.BufferSource): { read: number; written: number };
 }
 declare var TextEncoder: Bun.__internal.UseLibDomIfAvailable<
   "TextEncoder",
@@ -602,101 +707,6 @@ interface AddEventListenerOptions extends Bun.EventListenerOptions {
   signal?: AbortSignal;
 }
 
-/**
- * Low-level JavaScriptCore API for accessing the native ES module loader (not a Bun API)
- *
- * Before using this, be aware of a few things:
- *
- * **Using this incorrectly will crash your application**.
- *
- * This API may change any time JavaScriptCore is updated.
- *
- * Bun may rewrite ESM import specifiers to point to bundled code, so this API
- * can return a string like "/node_modules.server.bun".
- *
- * Bun may inject additional imports into your code. These usually have a `bun:` prefix.
- */
-declare var Loader: {
-  /**
-   * The ES module registry. Keys are module specifiers; values are metadata
-   * about the module.
-   *
-   * Use this to implement live reloading: delete a module specifier from this
-   * map and the next import re-transpiles and reloads the module.
-   *
-   * The keys are an implementation detail for Bun that will change between
-   * versions.
-   *
-   * - Userland modules are absolute file paths
-   * - Virtual modules have a `bun:` or `node:` prefix
-   * - JS polyfills start with `"/bun-vfs/"`. `"buffer"` is an example of a JS polyfill
-   * - If you have a `node_modules.bun` file, many modules point to that file
-   *
-   * Virtual modules and JS polyfills are embedded in Bun's binary. They don't
-   * point to anywhere in your local filesystem.
-   */
-  registry: Map<
-    string,
-    {
-      key: string;
-      /**
-       * The load state of the ESM module
-       */
-      state: number;
-      fetch: Promise<any>;
-      instantiate: Promise<any>;
-      satisfy: Promise<any>;
-      dependencies: Array<(typeof Loader)["registry"] extends Map<any, infer V> ? V : any>;
-      /**
-       * Your application will probably crash if you mess with this.
-       */
-      module: {
-        dependenciesMap: (typeof Loader)["registry"];
-      };
-      linkError?: any;
-      linkSucceeded: boolean;
-      evaluated: boolean;
-      then?: any;
-      isAsync: boolean;
-    }
-  >;
-  /**
-   * Returns the dependencies of an already-evaluated module as module specifiers
-   *
-   * The list is sorted and deduplicated.
-   *
-   * @example
-   *
-   * For this code:
-   * ```js
-   * // /foo.js
-   * import classNames from 'classnames';
-   * import React from 'react';
-   * import {createElement} from 'react';
-   * ```
-   *
-   * This would return:
-   * ```js
-   * Loader.dependencyKeysIfEvaluated("/foo.js")
-   * ["bun:wrap", "/path/to/node_modules/classnames/index.js", "/path/to/node_modules/react/index.js"]
-   * ```
-   *
-   * @param specifier - module specifier as it appears in transpiled source code
-   */
-  dependencyKeysIfEvaluated: (specifier: string) => string[];
-  /**
-   * The function JavaScriptCore internally calls when you use an import statement.
-   *
-   * This may return a path to `node_modules.server.bun` rather than the
-   * original specifier. Consider {@link Bun.resolve} or
-   * {@link ImportMeta.resolve} instead.
-   *
-   * @param specifier - module specifier as it appears in transpiled source code
-   * @param referrer - module specifier that is resolving this specifier
-   */
-  resolve: (specifier: string, referrer: string) => string;
-};
-
 interface QueuingStrategy<T = any> {
   highWaterMark?: number;
   size?: QueuingStrategySize<T>;
@@ -774,13 +784,9 @@ declare var ReadableStreamDefaultController: {
   new (): ReadableStreamDefaultController;
 };
 
-interface ReadableStreamDefaultReader<R = any> extends ReadableStreamGenericReader {
+interface ReadableStreamDefaultReader<R = any>
+  extends ReadableStreamGenericReader, Bun.__internal.BunReadableStreamDefaultReaderMethods<R> {
   read(): Promise<Bun.ReadableStreamDefaultReadResult<R>>;
-  /**
-   * Only available in Bun. If there are multiple chunks in the queue, returns all of them at once.
-   * Returns a promise only if the data is not immediately available.
-   */
-  readMany(): Promise<Bun.ReadableStreamDefaultReadManyResult<R>> | Bun.ReadableStreamDefaultReadManyResult<R>;
   releaseLock(): void;
 }
 
@@ -796,7 +802,7 @@ interface ReadableStreamGenericReader {
 
 interface ReadableStreamDefaultReadDoneResult {
   done: true;
-  value?: undefined;
+  value: undefined;
 }
 
 interface ReadableStreamDefaultReadValueResult<T> {
@@ -818,6 +824,11 @@ interface ReadableWritablePair<R = any, W = any> {
 }
 
 interface WritableStreamDefaultController {
+  /**
+   * An `AbortSignal` that aborts when the stream is aborted. The underlying
+   * sink can use it to stop a pending write or close.
+   */
+  readonly signal: AbortSignal;
   error(e?: any): void;
 }
 
@@ -1518,6 +1529,12 @@ declare function structuredClone<T>(value: T, options?: Bun.StructuredSerializeO
  *
  * Only useful in a worker thread; calling this from the main thread does nothing.
  */
+declare function postMessage(message: any, options?: Bun.StructuredSerializeOptions): void;
+/**
+ * Post a message to the parent thread.
+ *
+ * Only useful in a worker thread; calling this from the main thread does nothing.
+ */
 declare function postMessage(message: any, transfer?: Bun.Transferable[]): void;
 
 interface EventSourceInit {
@@ -1559,7 +1576,7 @@ interface PromiseConstructor {
 
 interface Navigator {
   readonly userAgent: string;
-  readonly platform: "MacIntel" | "Win32" | "Linux x86_64";
+  readonly platform: "MacIntel" | "Win32" | "Linux x86_64" | "FreeBSD arm64" | "FreeBSD amd64";
   readonly hardwareConcurrency: number;
 }
 
@@ -1661,16 +1678,19 @@ interface Uint8Array {
   /**
    * Convert the Uint8Array to a base64 encoded string
    */
-  toBase64(options?: { alphabet?: "base64" | "base64url"; omitPadding?: boolean }): string;
+  toBase64(options?: { alphabet?: "base64" | "base64url" | undefined; omitPadding?: boolean | undefined }): string;
 
   /**
    * Set the contents of the Uint8Array from a base64 encoded string
    * @param base64 The base64 encoded string to decode into the array
-   * @param offset Optional starting index to begin setting the decoded bytes (default: 0)
+   * @param options Options for decoding the base64 string
    */
   setFromBase64(
     base64: string,
-    offset?: number,
+    options?: {
+      alphabet?: "base64" | "base64url" | undefined;
+      lastChunkHandling?: "loose" | "strict" | "stop-before-partial" | undefined;
+    },
   ): {
     /**
      * The number of bytes read from the base64 string
@@ -1716,8 +1736,8 @@ interface Uint8ArrayConstructor {
   fromBase64(
     base64: string,
     options?: {
-      alphabet?: "base64" | "base64url";
-      lastChunkHandling?: "loose" | "strict" | "stop-before-partial";
+      alphabet?: "base64" | "base64url" | undefined;
+      lastChunkHandling?: "loose" | "strict" | "stop-before-partial" | undefined;
     },
   ): Uint8Array<ArrayBuffer>;
 
@@ -1746,7 +1766,7 @@ declare var URL: Bun.__internal.UseLibDomIfAvailable<
      * @param url - The URL to check.
      * @param base - The base URL to use.
      */
-    canParse(url: string, base?: string): boolean;
+    canParse(url: string | URL, base?: string | URL): boolean;
     /**
      * Create a `blob:` URL for a {@link Blob}.
      *
@@ -1766,7 +1786,7 @@ declare var URL: Bun.__internal.UseLibDomIfAvailable<
      * @param url - The URL to parse.
      * @param base - The base URL to use.
      */
-    parse(url: string, base?: string): URL | null;
+    parse(url: string | URL, base?: string | URL): URL | null;
   }
 >;
 
@@ -1817,35 +1837,23 @@ declare var AbortSignal: Bun.__internal.UseLibDomIfAvailable<
   }
 >;
 
-interface FormData {
-  /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/append) */
-  append(name: string, value: string | Blob): void;
-  append(name: string, value: string): void;
-  append(name: string, blobValue: Blob, filename?: string): void;
-  /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/delete) */
-  delete(name: string): void;
-  /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/get) */
-  get(name: string): Bun.FormDataEntryValue | null;
-  /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/getAll) */
-  getAll(name: string): Bun.FormDataEntryValue[];
-  /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/has) */
-  has(name: string): boolean;
-  /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/set) */
-  set(name: string, value: string | Blob): void;
-  set(name: string, value: string): void;
-  set(name: string, blobValue: Blob, filename?: string): void;
-  forEach(callbackfn: (value: Bun.FormDataEntryValue, key: string, parent: FormData) => void, thisArg?: any): void;
-  keys(): IterableIterator<string>;
-  values(): IterableIterator<string>;
-  entries(): IterableIterator<[string, string]>;
-}
+interface FormData
+  extends
+    Bun.__internal.LibOrFallback<Bun.__internal.FallbackFormData>,
+    Bun.__internal.LibIterableOrFallback<Bun.__internal.FallbackFormDataIterable> {}
 declare var FormData: Bun.__internal.UseLibDomIfAvailable<"FormData", { prototype: FormData; new (): FormData }>;
 
+/**
+ * Bun does not implement `EventSource` yet: https://github.com/oven-sh/bun/issues/8474
+ *
+ * The global does not exist at runtime: `typeof EventSource` is `"undefined"`
+ * and reading the bare name throws a `ReferenceError`. Test for it with
+ * `typeof EventSource` or `globalThis.EventSource`. The variable is declared
+ * only because `@types/node` derives the type of its own `EventSource` global
+ * from it.
+ */
 interface EventSource extends Bun.__internal.LibEmptyOrEventSource {}
-declare var EventSource: Bun.__internal.UseLibDomIfAvailable<
-  "EventSource",
-  { prototype: EventSource; new (): EventSource }
->;
+declare var EventSource: Bun.__internal.UseLibDomIfAvailable<"EventSource", undefined>;
 
 interface Performance extends Bun.__internal.LibPerformanceOrNodePerfHooksPerformance {}
 declare var performance: Bun.__internal.UseLibDomIfAvailable<"performance", Performance>;
@@ -1990,8 +1998,8 @@ declare var Request: Bun.__internal.UseLibDomIfAvailable<
   {
     prototype: Request;
     new (requestInfo: string, init?: RequestInit): Request;
-    new (requestInfo: RequestInit & { url: string }): Request;
-    new (requestInfo: Request, init?: RequestInit): Request;
+    new (requestInfo: RequestInit & { url: string | URL }): Request;
+    new (requestInfo: string | URL | Request, init?: RequestInit): Request;
   }
 >;
 
@@ -2029,7 +2037,7 @@ declare var Response: Bun.__internal.UseLibDomIfAvailable<
      * @param url The URL to redirect to
      * @param status The HTTP status code to use for the redirect
      */
-    redirect(url: string, status?: number): Response;
+    redirect(url: string | URL, status?: number): Response;
 
     /**
      * Create a new {@link Response} that redirects to `url`.
@@ -2037,7 +2045,7 @@ declare var Response: Bun.__internal.UseLibDomIfAvailable<
      * @param url The URL to redirect to
      * @param init Options for the response
      */
-    redirect(url: string, init?: ResponseInit): Response;
+    redirect(url: string | URL, init?: ResponseInit): Response;
 
     /**
      * Create a new {@link Response} that represents a network error.

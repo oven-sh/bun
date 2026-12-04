@@ -34,12 +34,22 @@ expectType<Uint8Array>(
 );
 expectType<Uint8Array>(Bun.gzipSync(new Uint8Array(128), { level: 9, memLevel: 6, windowBits: 27 }));
 expectType<Uint8Array>(Bun.inflateSync(new Uint8Array(64))); // Pretend this is DEFLATE compressed data
+expectType<Uint8Array>(Bun.inflateSync(new Uint8Array(64), { windowBits: 0 })); // Read window size from zlib header
 expectType<Uint8Array>(Bun.gunzipSync(new Uint8Array(64))); // Pretend this is GZIP compressed data
 expectAssignable<Bun.ZlibCompressionOptions>({ windowBits: -11 });
+expectAssignable<Bun.ZlibCompressionOptions>({ windowBits: 0 });
 
 // Other
 expectType<Promise<number>>(Bun.write("test.json", "lol"));
 expectType<Promise<number>>(Bun.write("test.json", new ArrayBuffer(32)));
+expectType<Promise<number>>(Bun.write(1, Bun.file("input.json"), { createPath: false, mode: 0o600 }));
+expectType<Promise<number>>(Bun.file("test.json").write("lol", { createPath: false, type: "application/json" }));
+// @ts-expect-error BunFile.write() does not read highWaterMark
+Bun.file("test.json").write("lol", { highWaterMark: 1024 });
+// A number destination is a file descriptor.
+expectType<Promise<number>>(Bun.write(1, "lol"));
+expectType<Promise<number>>(Bun.write(1, new Response("lol")));
+expectType<Promise<number>>(Bun.write(1, Bun.file("test.json")));
 expectType<URL>(Bun.pathToFileURL("/foo/bar.txt"));
 expectType<string>(Bun.fileURLToPath(new URL("file:///foo/bar.txt")));
 
@@ -233,6 +243,21 @@ const writableStream = new WritableStream();
   a.keys();
   a.values();
   a.toString();
+
+  // https://github.com/oven-sh/bun/issues/27194
+  // A value of a FormData can be a `File`, and a FormData is iterable. `.is<>()` is exact type
+  // equality, so a declaration that yields plain strings again fails here.
+  for (const [key, value] of a) {
+    expectType(key).is<string>();
+    expectType(value).is<Bun.FormDataEntryValue>();
+  }
+  for (const value of a.values()) {
+    expectType(value).is<Bun.FormDataEntryValue>();
+  }
+  for (const [key, value] of a.entries()) {
+    expectType(key).is<string>();
+    expectType(value).is<Bun.FormDataEntryValue>();
+  }
 }
 {
   const a = new Headers();
@@ -246,6 +271,10 @@ const writableStream = new WritableStream();
   const a = new Event("asdf");
   a.bubbles;
   a.composedPath()[0];
+  expectType(a.NONE).is<0>();
+  expectType(a.CAPTURING_PHASE).is<1>();
+  expectType(a.AT_TARGET).is<2>();
+  expectType(a.BUBBLING_PHASE).is<3>();
 }
 {
   const a = new Blob();
@@ -254,6 +283,11 @@ const writableStream = new WritableStream();
 {
   const a = new File(["asdf"], "stuff.txt ");
   a.name;
+}
+{
+  // The JavaScriptCore module loader is not exposed as a global.
+  // @ts-expect-error
+  Loader;
 }
 {
   performance.now();
@@ -336,13 +370,33 @@ new Error("asdf", {
   cause: new Error("asdf"),
 });
 
-// @ts-expect-error this interface is defined top level in globals.d.ts so we
+// @ts-expect-error this interface is declared at the top level of overrides.d.ts, so we
 // are making sure that .d.ts is a module and that anything top level doesn't
 // leak to userland
-expectType<BunConsumerConvenienceMethods>();
+expectType<BunTLSConnectionOptions>();
 
 {
   const a = new Blob();
   expectType(a.slice()).is<Blob>();
   expectType(a.slice(1, 2, "text/plain")).is<Blob>();
 }
+
+// https://github.com/oven-sh/bun/issues/27194
+// Without lib.dom, `formData()` of a Request or a Response gives the FormData of undici-types.
+// The global FormData takes it, and so does a Response.
+{
+  async function formOfARequest(request: Request): Promise<FormData> {
+    return await request.formData();
+  }
+  async function formOfAResponse(response: Response): Promise<FormData> {
+    return await response.formData();
+  }
+  async function responseOfAForm(request: Request): Promise<Response> {
+    return new Response(await request.formData());
+  }
+  expectType(formOfARequest).is<(request: Request) => Promise<FormData>>();
+  expectType(formOfAResponse).is<(response: Response) => Promise<FormData>>();
+  expectType(responseOfAForm).is<(request: Request) => Promise<Response>>();
+}
+
+expectType(navigator.platform).is<"MacIntel" | "Win32" | "Linux x86_64" | "FreeBSD arm64" | "FreeBSD amd64">();

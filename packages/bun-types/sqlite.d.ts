@@ -1640,3 +1640,26 @@ declare module "bun:sqlite" {
     lastInsertRowid: number | bigint;
   }
 }
+
+/**
+ * What Bun adds to `node:sqlite`.
+ *
+ * This is a declaration of the module and not an augmentation in overrides.d.ts, because `@types/node` before
+ * 22.5 has no `node:sqlite`. With a newer `@types/node` it merges with the declaration there. It reads the two
+ * classes off the type of the module, so that it names nothing that an older `@types/node` lacks.
+ */
+declare module "node:sqlite" {
+  const Database: typeof import("node:sqlite") extends { DatabaseSync: infer Class } ? Class : never;
+  type Database = typeof import("node:sqlite") extends {
+    DatabaseSync: abstract new (...args: any) => infer Instance;
+  }
+    ? Instance
+    : never;
+  const Statement: typeof import("node:sqlite") extends { StatementSync: infer Class } ? Class : never;
+  type Statement = StatementSync;
+
+  interface StatementSync {
+    close(): void;
+    [Symbol.dispose](): void;
+  }
+}

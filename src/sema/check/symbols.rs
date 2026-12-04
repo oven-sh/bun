@@ -914,6 +914,10 @@ impl<'p, 's> Checker<'p, 's> {
                     if annotation.is_some() {
                         return self.type_from_node(file, annotation);
                     }
+                    // `checkExportAssignment` doesn't check the expression if the statement is misplaced.
+                    if !matches!(self.bound(file).parent_of_stmt(stmt), Parent::File) {
+                        self.keep_until_checked();
+                    }
                     // A literal type is preserved, except in a JSON file
                     // (`getTypeOfVariableOrParameterOrPropertyWorker`).
                     let hir = self.hir(file);

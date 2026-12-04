@@ -825,7 +825,24 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         Ok(())
     }
 
+    /// Appends the source from the unit `append_source` just took, exclusive, up to `end`.
+    fn extend_source(&mut self, off: Pos, end: Pos) {
+        debug_assert!(self.whitespace_buf.is_empty());
+        match &mut self.str {
+            YamlString::Range(range) => {
+                debug_assert!(range.end == off);
+                range.end = end;
+            }
+            YamlString::List(list) => {
+                list.extend_from_slice(&self.input[off.cast()..end.cast()]);
+            }
+        }
+    }
+
     fn drain_whitespace(&mut self) -> Result<(), AllocError> {
+        if self.whitespace_buf.is_empty() {
+            return Ok(());
+        }
         let buf = core::mem::take(&mut self.whitespace_buf);
         let input = self.input;
         for ws in &buf {
@@ -4329,6 +4346,23 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         Enc::NUL
     }
 
+    /// Skips the units before the first NUL, line break or `is_special` unit, leaving out the
+    /// whitespace they end with: what follows it decides whether it is content.
+    #[inline]
+    fn skip_scalar_text(&mut self, is_special: impl Fn(u32) -> bool) {
+        let off = self.pos.cast();
+        let mut len = 0;
+        for (i, &unit) in self.input[off..].iter().enumerate() {
+            match Enc::wide(unit) {
+                0 | 0x0A | 0x0D => break,
+                0x20 | 0x09 => {}
+                c if is_special(c) => break,
+                _ => len = i + 1,
+            }
+        }
+        self.inc(len);
+    }
+
     fn fold_lines(&mut self) -> usize {
         let mut total: usize = 0;
         // labeled-switch loop
@@ -4583,6 +4617,18 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         let start = self.pos;
                         self.inc(1);
                         ctx.append_source(self, c, start)?;
+                        let off = self.pos;
+                        match self.context {
+                            Context::BlockIn | Context::BlockOut => {
+                                self.skip_scalar_text(|c| matches!(c, 0x3A | 0x23 /* : # */));
+                            }
+                            Context::FlowIn | Context::FlowKey => {
+                                self.skip_scalar_text(|c| {
+                                    matches!(c, 0x3A | 0x23 | 0x2C | 0x5B | 0x5D | 0x7B | 0x7D /* : # , [ ] { } */)
+                                });
+                            }
+                        }
+                        ctx.str_builder.extend_source(off, self.pos);
                         __c = Enc::wide(self.next());
                         continue;
                     }
@@ -5193,6 +5239,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     let _ = c;
                     ctx.append(unit)?;
                     self.inc(1);
+                    let rest = &self.input[self.pos.cast()..];
+                    let len = rest
+                        .iter()
+                        .position(|&unit| matches!(Enc::wide(unit), 0 | 0x0A | 0x0D))
+                        .unwrap_or(rest.len());
+                    ctx.text.extend_from_slice(&rest[..len]);
+                    self.inc(len);
                     __c = Enc::wide(self.next());
                     continue;
                 }
@@ -5296,8 +5349,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }));
                 }
                 _ => {
-                    text.push(self.next());
-                    self.inc(1);
+                    let off = self.pos;
+                    self.skip_scalar_text(|c| c == 0x27 /* ' */);
+                    text.extend_from_slice(self.slice(off, self.pos));
                 }
             }
         }
@@ -5436,8 +5490,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     self.inc(1);
                 }
                 _ => {
-                    text.push(self.next());
-                    self.inc(1);
+                    let off = self.pos;
+                    self.skip_scalar_text(|c| matches!(c, 0x22 | 0x5C /* " \ */));
+                    text.extend_from_slice(self.slice(off, self.pos));
                 }
             }
         }

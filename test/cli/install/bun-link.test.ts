@@ -960,21 +960,34 @@ it("link and unlink ignore -g", async () => {
   expect(await readdirSorted(join(global, "node_modules"))).toEqual([]);
 });
 
-it("bun unlink <name> prints its error on stderr", async () => {
-  using dir = tempDir("unlink-by-name", {
+it("bun unlink prints errors on stderr and results on stdout", async () => {
+  using dir = tempDir("unlink-streams", {
     "package.json": JSON.stringify({ name: "app", version: "1.0.0" }),
   });
-  await using proc = spawn({
-    cmd: [bunExe(), "unlink", "linkme"],
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...env, BUN_INSTALL: join(String(dir), "bun-install") },
+  const run = async (...args: string[]) => {
+    await using proc = spawn({
+      cmd: [bunExe(), "unlink", ...args],
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...env, BUN_INSTALL: join(String(dir), "bun-install") },
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.replace(/^bun unlink v.*\n+/, ""), stderr, exitCode };
+  };
+
+  expect(await run("linkme")).toEqual({
+    stdout: "",
+    stderr:
+      "error: bun unlink doesn't take a package name yet\nnote: Run bun unlink in the linked package's own folder\n",
+    exitCode: 1,
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain("error: bun unlink doesn't take a package name yet");
-  expect(stdout).not.toContain("error:");
-  expect(exitCode).toBe(1);
+  expect(await run("linkme", "--silent")).toEqual({ stdout: "", stderr: "", exitCode: 1 });
+  expect(await run()).toEqual({
+    stdout: `success: package "app" is not globally linked, so there's nothing to do.\n`,
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 describe.each(["link", "unlink"])("bun %s", command => {

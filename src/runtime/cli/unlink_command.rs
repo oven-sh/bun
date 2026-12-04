@@ -16,9 +16,12 @@ impl UnlinkCommand {
         let (manager, _) = link_command::init_for_link(&mut *ctx, Subcommand::Unlink)?;
 
         if manager.options.positionals.len() != 1 {
-            bun_core::pretty_errorln!(
-                "<r><red>error:<r> bun unlink doesn't take a package name yet. Run bun unlink in the linked package's own folder"
-            );
+            if manager.options.log_level != LogLevel::Silent {
+                bun_core::pretty_errorln!(
+                    "<r><red>error:<r> bun unlink doesn't take a package name yet"
+                );
+                bun_core::note!("Run bun unlink in the linked package's own folder");
+            }
             Global::crash();
         }
 
@@ -27,7 +30,7 @@ impl UnlinkCommand {
 
         let link_path = Path::resolve(&[global_link_dir_path(manager), name]);
         if !sys::lstat(&link_path).is_ok_and(|stat| sys::S::ISLNK(stat.st_mode as _)) {
-            bun_core::pretty_errorln!(
+            bun_core::prettyln!(
                 "<r><green>success:<r> package \"{}\" is not globally linked, so there's nothing to do.",
                 BStr::new(name),
             );

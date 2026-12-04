@@ -1801,14 +1801,15 @@ impl Example {
             Err(err) => {
                 if err.name() == "EAGAIN" {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r><d>:<r> the request for the list of templates timed out. Try again",
+                        "<r><red>error<r><d>:<r> the request for the list of templates timed out",
                     );
                 } else {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r><d>:<r> could not fetch the list of templates: {}. Try again",
+                        "<r><red>error<r><d>:<r> could not fetch the list of templates: {}",
                         err.name(),
                     );
                 }
+                bun_core::note!("Try again");
                 Global::exit(1);
             }
         };

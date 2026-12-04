@@ -504,9 +504,9 @@ impl UpgradeCommand {
         }
 
         let exit_code = Self::_exec(ctx).unwrap_or_else(|err| {
-            bun_core::pretty_errorln!(
-                "<r>Bun upgrade failed with error: <red><b>{}<r>\n\n<cyan>Please upgrade manually<r>:\n  <b>{}<r>\n\n",
-                err.name(),
+            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> bun upgrade failed: {}", err.name());
+            bun_core::note!(
+                "Upgrade manually with: <b>{}<r>",
                 Self::MANUAL_UPGRADE_COMMAND
             );
             1
@@ -939,8 +939,9 @@ impl UpgradeCommand {
                             // extra patching, so we will print a message deferring them to their system
                             // package manager.
                             bun_core::pretty_errorln!(
-                                "<r><red>error<r><d>:<r> 'bun upgrade' is unsupported on systems without ld\n\nYou are likely on an immutable system such as NixOS, where dynamic\nlibraries are stored in a global cache.\n\nPlease use your system's package manager to properly upgrade bun.\n"
+                                "<r><red>error<r><d>:<r> 'bun upgrade' is unsupported on systems without ld\n\nYou are likely on an immutable system such as NixOS, where dynamic\nlibraries are stored in a global cache.\n"
                             );
+                            bun_core::note!("Upgrade Bun with your system's package manager");
                             return Ok(1);
                         }
                     }
@@ -1146,20 +1147,27 @@ impl UpgradeCommand {
                                 ),
                             );
                             Output::err_generic(
-                                "Failed to restore the working copy of Bun. The installation is now corrupt.\n\nReinstall Bun manually with this command:\n   {}\n",
-                                (Self::MANUAL_UPGRADE_COMMAND,),
+                                "Failed to restore the working copy of Bun. The installation is now corrupt",
+                                (),
+                            );
+                            bun_core::note!(
+                                "Reinstall Bun manually with: <b>{}<r>",
+                                Self::MANUAL_UPGRADE_COMMAND
                             );
                             return Ok(1);
                         }
                     }
 
                     Output::err_generic(
-                        "Failed to move the new version of Bun to {}: {}\n\nReinstall Bun manually with this command:\n   {}\n",
+                        "Failed to move the new version of Bun to {}: {}",
                         (
                             bstr::BStr::new(destination_executable),
                             bstr::BStr::new(err.name()),
-                            Self::MANUAL_UPGRADE_COMMAND,
                         ),
+                    );
+                    bun_core::note!(
+                        "Reinstall Bun manually with: <b>{}<r>",
+                        Self::MANUAL_UPGRADE_COMMAND
                     );
                     return Ok(1);
                 }

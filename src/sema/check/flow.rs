@@ -9327,6 +9327,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getTypeAtFlowArrayMutation`. Returns the array `ty` after the mutation `expr`. See
     /// `add_evolving_element`.
+    #[inline(never)]
     fn after_array_mutation(
         &mut self,
         file: FileId,

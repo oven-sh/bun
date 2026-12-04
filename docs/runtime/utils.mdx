@@ -554,6 +554,23 @@ dec.decode(uncompressed);
 // => "hellohellohello..."
 ```
 
+To limit the length of the output, pass `maxOutputLength` in the second argument. Set it when the data is not trusted: the output can be up to 1032 times as long as the compressed data, so 1 MB can decompress to 1 GB.
+
+```ts
+const compressed = Bun.gzipSync(Buffer.alloc(2 * 1024 * 1024));
+compressed.length; // => 2067
+
+try {
+  Bun.gunzipSync(compressed, { maxOutputLength: 64 * 1024 });
+} catch (err) {
+  err.name; // => "RangeError"
+  err.code; // => "ERR_BUFFER_TOO_LARGE"
+  err.message; // => "Cannot create a Buffer larger than 65536 bytes"
+}
+```
+
+`maxOutputLength` is an integer from `1` to `4294967296` (the default). Any other value throws. If the data decompresses to more bytes than the limit, the call throws and does not decompress the rest. Output that is exactly as long as the limit is returned. The option limits the length of the output, not the memory that the call uses.
+
 ---
 
 ## `Bun.deflateSync()`
@@ -584,6 +601,15 @@ const dec = new TextDecoder();
 const decompressed = Bun.inflateSync(compressed);
 dec.decode(decompressed);
 // => "hellohellohello..."
+```
+
+The second argument takes `maxOutputLength`, which limits the length of the output as it does for [`Bun.gunzipSync`](#bun-gunzipsync).
+
+```ts
+const compressed = Bun.deflateSync(Buffer.alloc(2 * 1024 * 1024));
+
+Bun.inflateSync(compressed, { maxOutputLength: 64 * 1024 });
+// RangeError: Cannot create a Buffer larger than 65536 bytes
 ```
 
 ---

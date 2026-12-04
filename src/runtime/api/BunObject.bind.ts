@@ -49,6 +49,7 @@ export const ZlibDecompressionOptions = b.dictionary(
     memLevel: b.f64.loose.allowBigInt.optional,
     strategy: b.f64.loose.allowBigInt.optional,
     library: b.string.utf8.nullable,
+    maxOutputLength: b.usize.validateInteger(1, 2 ** 32).optional,
   },
   { allowArray: true },
 );

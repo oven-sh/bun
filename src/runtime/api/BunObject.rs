@@ -1612,13 +1612,10 @@ pub(crate) mod JSZlib {
         heap.error(format_args!("{message}"))
     }
 
-    fn too_large_error<'a>(heap: &JsHeap<'a>) -> bindgen::Error<'a> {
+    fn too_large_error<'a>(heap: &JsHeap<'a>, max_output: usize) -> bindgen::Error<'a> {
         heap.error_with_code(
             jsc::ErrorCode::BUFFER_TOO_LARGE,
-            format_args!(
-                "Cannot create a Buffer larger than {} bytes",
-                ArrayBuffer::MAX_SIZE
-            ),
+            format_args!("Cannot create a Buffer larger than {max_output} bytes"),
         )
     }
 
@@ -1667,7 +1664,7 @@ pub(crate) mod JSZlib {
         let window_bits = window_bits.map_or(if is_gzip { 31 } else { -15 }, |bits| bits as i32);
 
         let mut out = OutputScratch::for_decoder(compressed);
-        let max_output = ArrayBuffer::MAX_SIZE;
+        let max_output = options.max_output_length.unwrap_or(ArrayBuffer::MAX_SIZE);
         let status = inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
             .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
             .and_then(|mut inflater| {
@@ -1676,7 +1673,7 @@ pub(crate) mod JSZlib {
             .map_err(|err| zlib_error(heap, err))?;
         match status {
             inflate::Status::StreamEnd => finish(heap, out),
-            inflate::Status::NeedsOutput => Err(too_large_error(heap)),
+            inflate::Status::NeedsOutput => Err(too_large_error(heap, max_output)),
             _ => Err(heap.error(format_args!("{ZLIB_ERROR}"))),
         }
     }

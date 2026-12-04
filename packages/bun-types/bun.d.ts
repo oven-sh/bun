@@ -6922,6 +6922,26 @@ declare module "bun" {
     library?: "libdeflate";
   }
 
+  /** Decompression options for `Bun.inflateSync` and `Bun.gunzipSync`. Of the compression options, only `windowBits` has an effect. */
+  interface ZlibDecompressionOptions extends ZlibCompressionOptions {
+    /**
+     * The largest output, in bytes, that the call returns. An integer from `1` to `4294967296`, which is the default.
+     *
+     * If the data decompresses to more than this, the call stops and throws a `RangeError` whose `code` is
+     * `"ERR_BUFFER_TOO_LARGE"`. Output that is exactly this long is returned.
+     *
+     * Set this when the data is not trusted: the output can be up to 1032 times as long as the compressed data,
+     * so 1 MB can decompress to 1 GB. It limits the length of the output, not the memory that the call uses.
+     *
+     * Any other value throws, including `NaN` and a number with a fraction, which `node:zlib` takes.
+     */
+    maxOutputLength?: number | undefined;
+  }
+
+  /** Decompression options for `Bun.inflateSync` and `Bun.gunzipSync` with `library: "libdeflate"`, which reads no `windowBits`. */
+  interface LibdeflateDecompressionOptions
+    extends LibdeflateCompressionOptions, Pick<ZlibDecompressionOptions, "maxOutputLength"> {}
+
   /**
    * Compresses a chunk of data with the `zlib` DEFLATE algorithm.
    * @param data The buffer of data to compress
@@ -6945,20 +6965,22 @@ declare module "bun" {
   /**
    * Decompresses a chunk of data with the `zlib` INFLATE algorithm.
    * @param data The buffer of data to decompress
+   * @param options Decompression options to use. `maxOutputLength` limits the length of the output.
    * @returns The output buffer with the decompressed data
    */
   function inflateSync(
     data: Uint8Array<ArrayBuffer> | string | ArrayBuffer,
-    options?: ZlibCompressionOptions | LibdeflateCompressionOptions,
+    options?: ZlibDecompressionOptions | LibdeflateDecompressionOptions,
   ): Uint8Array<ArrayBuffer>;
   /**
    * Decompresses a chunk of data with the `zlib` GUNZIP algorithm.
    * @param data The buffer of data to decompress
+   * @param options Decompression options to use. `maxOutputLength` limits the length of the output.
    * @returns The output buffer with the decompressed data
    */
   function gunzipSync(
     data: Uint8Array<ArrayBuffer> | string | ArrayBuffer,
-    options?: ZlibCompressionOptions | LibdeflateCompressionOptions,
+    options?: ZlibDecompressionOptions | LibdeflateDecompressionOptions,
   ): Uint8Array<ArrayBuffer>;
 
   /**

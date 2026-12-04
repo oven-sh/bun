@@ -1340,6 +1340,29 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  describe("decompression options", () => {
+    typeTest("accept a limit that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "decompression-options.ts": `
+          declare const settings: { maxOutputLength?: number };
+          declare const limit: number | undefined;
+          declare const library: "zlib" | "libdeflate";
+          declare const bytes: Uint8Array<ArrayBuffer>;
+
+          Bun.inflateSync(bytes, { maxOutputLength: settings.maxOutputLength });
+          Bun.gunzipSync(bytes, { maxOutputLength: limit });
+          Bun.inflateSync(bytes, { library: "libdeflate", maxOutputLength: limit });
+          Bun.gunzipSync(bytes, { library, maxOutputLength: settings.maxOutputLength });
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("decompression-options.ts"))).toEqual([]);
+      },
+    });
+  });
+
   describe("Bunland reaching for JSX", () => {
     typeTest("Bun.markdown.react() returns type compatible with React.ReactElement", {
       packages: ["@types/react", "@types/react-dom"],
@@ -1459,7 +1482,7 @@ describe("@types/bun integration test", () => {
         },
         {
           code: 2353,
-          line: "globals.ts:307:5",
+          line: "globals.ts:321:5",
           message: "Object literal may only specify known properties, and 'headers' does not exist in type 'string[]'.",
         },
         {

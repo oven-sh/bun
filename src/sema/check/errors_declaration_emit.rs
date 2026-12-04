@@ -3090,7 +3090,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     fn indentation(&self) -> Vec<u8> {
-        b"    ".repeat(self.indent)
+        match self.writes() {
+            true => b"    ".repeat(self.indent),
+            false => Vec::new(),
+        }
     }
 
     fn set_indent(&mut self, indent: usize) {
@@ -3175,9 +3178,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         comments_text(text, detached, self.indent)
     }
 
-    /// Puts each statement on its own line.
+    /// Puts each statement on its own line. Empty if only the diagnostics are requested: every level of nested namespaces
+    /// would keep the text of all levels in it.
     fn statements_text(&self, statements: &[Statement]) -> Vec<u8> {
         let mut text = Vec::new();
+        if !self.writes() {
+            return text;
+        }
         for statement in statements {
             text.extend_from_slice(&self.indentation());
             text.extend_from_slice(&statement.comments);

@@ -598,7 +598,10 @@ impl Order {
 
     pub fn from_string_or_die(order: &[u8]) -> Order {
         Self::from_string(order).unwrap_or_else(|| {
-            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> Invalid DNS result order.");
+            bun_core::pretty_errorln!(
+                "<r><red>error<r><d>:<r> Invalid --dns-result-order: {}. Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
+                bun_core::fmt::quote(order)
+            );
             bun_core::Global::exit(1)
         })
     }

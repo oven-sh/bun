@@ -1537,7 +1537,7 @@ pub mod parse_worker {
                                 Some(&source),
                                 Loc::EMPTY,
                                 format_args!(
-                                    "File not found {}",
+                                    "File not found: {}",
                                     bun_core::fmt::quote(file_path.text)
                                 ),
                             );
@@ -1547,9 +1547,9 @@ pub mod parse_worker {
                                 Some(&source),
                                 Loc::EMPTY,
                                 format_args!(
-                                    "{} reading file: {}",
-                                    e.name(),
-                                    bun_core::fmt::quote(file_path.text)
+                                    "Could not read {}: {}",
+                                    bun_core::fmt::quote(file_path.text),
+                                    bun_core::coreutils_error_map::Described(e.name()),
                                 ),
                             );
                         }

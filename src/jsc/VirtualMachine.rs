@@ -4286,7 +4286,7 @@ impl VirtualMachine {
             reason
         } else {
             Ok(global.create_error_instance(format_args!(
-                "Error occurred loading entry point: {}",
+                "Could not load the entry point: {}",
                 err.name(),
             )))
         };

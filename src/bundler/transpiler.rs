@@ -306,11 +306,7 @@ impl<'a> Transpiler<'a> {
                 self.log_mut().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "{} resolving \"{}\" (entry point)",
-                        err,
-                        bstr::BStr::new(entry_point)
-                    ),
+                    format_args!("{}", EntryPointFailure { err, entry_point }),
                 );
                 Err(err)
             }
@@ -347,7 +343,7 @@ impl<'a> Transpiler<'a> {
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "\"{}\" is disabled due to \"browser\" field in package.json (entry point)",
+                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it",
                     bstr::BStr::new(entry_point)
                 ),
             );
@@ -442,6 +438,29 @@ impl<'a> Transpiler<'a> {
 // ══════════════════════════════════════════════════════════════════════════
 
 use bun_resolver::tsconfig_json::TSConfigJSON;
+
+/// What a failed [`Transpiler::resolve_entry_point`] logs: `Could not find the entry point "x"`,
+/// or for another error, `Could not resolve the entry point "x": <error>`.
+pub struct EntryPointFailure<'a> {
+    pub err: crate::Error,
+    pub entry_point: &'a [u8],
+}
+
+impl core::fmt::Display for EntryPointFailure<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let entry_point = bstr::BStr::new(self.entry_point);
+        let name = self.err.name();
+        if name == "ModuleNotFound" {
+            write!(f, "Could not find the entry point \"{entry_point}\"")
+        } else {
+            let why = bun_core::coreutils_error_map::Described(name);
+            write!(
+                f,
+                "Could not resolve the entry point \"{entry_point}\": {why}"
+            )
+        }
+    }
+}
 
 /// D042: resolver-side and bundler-side `jsx::Pragma` are now the SAME
 /// nominal type (`bun_options_types::jsx::Pragma`). Identity clone; kept so
@@ -1125,9 +1144,9 @@ impl<'a> Transpiler<'a> {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "{} parsing data url \"{}\"",
-                                bstr::BStr::new(err.name()),
+                                "Could not parse the data URL \"{}\": {}",
                                 bstr::BStr::new(path.text),
+                                bstr::BStr::new(err.name()),
                             ),
                         );
                         return None;
@@ -1140,9 +1159,9 @@ impl<'a> Transpiler<'a> {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "{} decoding data \"{}\"",
-                                bstr::BStr::new(err.name()),
+                                "Could not decode the data URL \"{}\": {}",
                                 bstr::BStr::new(path.text),
+                                bstr::BStr::new(err.name()),
                             ),
                         );
                         return None;
@@ -1177,9 +1196,9 @@ impl<'a> Transpiler<'a> {
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} reading \"{}\"",
-                            bstr::BStr::new(err.name()),
+                            "Could not read \"{}\": {}",
                             bstr::BStr::new(path.text),
+                            bun_core::coreutils_error_map::Described(err.name()),
                         ),
                     );
                     return None;
@@ -2348,9 +2367,11 @@ impl<'a> Transpiler<'a> {
                 Ok(r) => r,
                 Err(err) => {
                     bun_core::pretty_error!(
-                        "Error resolving \"{}\": {}\n",
-                        bstr::BStr::new(entry),
-                        err.name(),
+                        "{}\n",
+                        EntryPointFailure {
+                            err: err.into(),
+                            entry_point: entry,
+                        },
                     );
                     continue;
                 }
@@ -2358,7 +2379,7 @@ impl<'a> Transpiler<'a> {
 
             if result.path_const().is_none() {
                 bun_core::pretty_error!(
-                    "\"{}\" is disabled due to \"browser\" field in package.json.\n",
+                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it\n",
                     bstr::BStr::new(entry),
                 );
                 continue;
@@ -2780,9 +2801,9 @@ impl<'a> Transpiler<'a> {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} reading \"{}\"",
-                        err.name(),
+                        "Could not read \"{}\": {}",
                         bstr::BStr::new(file_path_pretty),
+                        bun_core::coreutils_error_map::Described(err.name()),
                     ),
                 );
                 return None;
@@ -2815,7 +2836,11 @@ impl<'a> Transpiler<'a> {
                 let _ = self.log_mut().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!("{} parsing", e),
+                    format_args!(
+                        "Could not parse \"{}\": {}",
+                        bstr::BStr::new(file_path_pretty),
+                        e
+                    ),
                 );
                 return None;
             }
@@ -2824,7 +2849,11 @@ impl<'a> Transpiler<'a> {
             self.log_mut().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
-                format_args!("{} while minifying", e.kind),
+                format_args!(
+                    "Could not minify \"{}\": {}",
+                    bstr::BStr::new(file_path_pretty),
+                    e.kind
+                ),
             );
             return None;
         }
@@ -2845,7 +2874,11 @@ impl<'a> Transpiler<'a> {
                 self.log_mut().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!("{} while printing", e),
+                    format_args!(
+                        "Could not generate CSS for \"{}\": {}",
+                        bstr::BStr::new(file_path_pretty),
+                        e
+                    ),
                 );
                 return None;
             }

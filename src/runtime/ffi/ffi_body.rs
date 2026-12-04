@@ -485,7 +485,9 @@ impl FFI {
             let mut arraylist: Vec<u8> = Vec::new();
             if function.print_source_code(&mut arraylist).is_err() {
                 // an error while generating source code
-                return Ok(global.create_error_instance(format_args!("Error while printing code")));
+                return Ok(global.create_error_instance(format_args!(
+                    "Failed to generate the FFI wrapper code"
+                )));
             }
             strs.push(bun_core::String::clone_utf8(&arraylist));
         }
@@ -562,7 +564,9 @@ impl FFI {
     ) -> JsResult<JSValue> {
         let global = cx.global();
         let Some(name_slice) = name else {
-            return Err(global.throw_invalid_arguments(format_args!("Expected string")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "dlopen() expects a library path or name as its first argument"
+            )));
         };
         let object_value = symbols.to_js();
         jsc::mark_binding();
@@ -859,9 +863,9 @@ pub(super) fn generate_symbol_for_function(
                     abi_types.push(t);
                     continue;
                 } else {
-                    return Ok(Some(
-                        global.create_error_instance(format_args!("invalid ABI type")),
-                    ));
+                    return Ok(Some(global.create_error_instance(format_args!(
+                        "invalid FFI type: expected a type name or an FFIType value"
+                    ))));
                 }
             }
 

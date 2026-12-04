@@ -556,8 +556,14 @@ describe("Valkey: Command Arguments", () => {
     { call: ["get", "k", { buffer: 1 }], throws: '"options.buffer" property must be of type boolean, got number' },
     { call: ["mget", "k", { buffer: null }], throws: '"options.buffer" property must be of type boolean' },
     { call: ["mget", "k", {}], throws: "Expected additional arguments to be a string or buffer for 'mget'." },
-    { call: ["scan", 0, { MATCH: "a*", buffer: true }], throws: 'Unknown option "MATCH" beside "buffer"' },
-    { call: ["set", "k", "v", { buffer: false, EX: 1 }], throws: 'Unknown option "EX" beside "buffer"' },
+    {
+      call: ["scan", 0, { MATCH: "a*", buffer: true }],
+      throws: 'Unknown option "MATCH": only "buffer" is supported here',
+    },
+    {
+      call: ["set", "k", "v", { buffer: false, EX: 1 }],
+      throws: 'Unknown option "EX": only "buffer" is supported here',
+    },
     { call: ["set", "k", "v", { EX: 1 }], throws: "Expected arguments to be a string or buffer for 'set'." },
     { call: ["mget", bytes], throws: 'The "key" argument must be specified' },
     { call: ["mget", bytes, "k"], throws: "Expected additional arguments to be a string or buffer for 'mget'." },

@@ -3708,12 +3708,12 @@ describe.concurrent("ServerWebSocket argument validation", () => {
     expect(publish(10n, "no subscribers")).toBe(0);
 
     const thrown: [unknown[], string][] = [
-      [[], "Expected string"],
-      [["t"], "Missing argument"],
-      [[""], "Missing argument"],
-      [[undefined], "Expected string"],
-      [[undefined, "x"], "Expected string"],
-      [[null, "x"], "Expected string"],
+      [[], "server.publish() expects a topic string as its first argument"],
+      [["t"], "server.publish() expects a message as its second argument"],
+      [[""], "server.publish() expects a message as its second argument"],
+      [[undefined], "server.publish() expects a topic string as its first argument"],
+      [[undefined, "x"], "server.publish() expects a topic string as its first argument"],
+      [[null, "x"], "server.publish() expects a topic string as its first argument"],
       [["", "x"], "publish requires a topic string"],
       [[Symbol(), "x"], "Cannot convert a symbol to a string"],
       [[Symbol()], "Cannot convert a symbol to a string"],
@@ -3726,8 +3726,8 @@ describe.concurrent("ServerWebSocket argument validation", () => {
     using server = serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no") });
     const publish = server.publish.bind(server) as (...args: unknown[]) => number;
     expect([publish("t", "x"), publish("", "x"), publish(42, undefined, 1)]).toEqual([0, 0, 0]);
-    expect(() => publish(null, "x")).toThrow("Expected string");
-    expect(() => publish("t")).toThrow("Missing argument");
+    expect(() => publish(null, "x")).toThrow("server.publish() expects a topic string as its first argument");
+    expect(() => publish("t")).toThrow("server.publish() expects a message as its second argument");
   });
 });
 

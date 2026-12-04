@@ -1071,6 +1071,15 @@ JSObject* recordedEnvironmentVariables(Zig::GlobalObject* globalObject, JSObject
     return asObject(proxy);
 }
 
+// Whether `object` is the Proxy that is `process.env` of a global whose VM records.
+static bool isProxyOfRecordedProcessEnv(JSObject* object)
+{
+    if (object->type() != JSC::ProxyObjectType || !TestInputRecorder::enabled())
+        return false;
+    auto* globalObject = dynamicDowncast<Zig::GlobalObject>(object->globalObject());
+    return globalObject && globalObject->m_processEnvObject.get() == object && TestInputRecorder::recordsEnv(globalObject->bunVM());
+}
+
 bool isRecordedProcessEnv(JSObject* object)
 {
 #if OS(WINDOWS)
@@ -1078,17 +1087,16 @@ bool isRecordedProcessEnv(JSObject* object)
     UNUSED_PARAM(object);
     return false;
 #else
-    if (object->type() != JSC::ProxyObjectType || !TestInputRecorder::enabled())
-        return false;
-    auto* globalObject = dynamicDowncast<Zig::GlobalObject>(object->globalObject());
-    return globalObject && globalObject->m_processEnvObject.get() == object && TestInputRecorder::recordsEnv(globalObject->bunVM());
+    return isProxyOfRecordedProcessEnv(object);
 #endif
 }
 
+// Not isRecordedProcessEnv(): on Windows that is false for structuredClone(), and the formatter calls
+// the inspect function of the target itself, past the `get` trap that would have recorded the call.
 extern "C" void Bun__TestInputRecorder__willReadTargetOf(JSC::EncodedJSValue proxy)
 {
     JSObject* object = asObject(JSValue::decode(proxy));
-    if (isRecordedProcessEnv(object))
+    if (isProxyOfRecordedProcessEnv(object))
         Bun__TestInputRecorder__env(uncheckedDowncast<Zig::GlobalObject>(object->globalObject())->bunVM(), nullptr, false);
 }
 

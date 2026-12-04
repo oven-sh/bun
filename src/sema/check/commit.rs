@@ -77,8 +77,8 @@
 //!   a node are kept depends on what earlier files' checks have evaluated, so a file that has any is checked without what
 //!   later files' checks have stored under it (`Checker::discard_task_unless_it_sees_earlier_visits`).
 //!   - An error in a JSDoc type that `checkSourceFile` doesn't reach is only reported by the check of the type's file or
-//!     of an earlier one. So a task of a later file that finds one is only trusted if it's first, and the others publish
-//!     nothing until the end of the file (`Checker::keep_unreached_jsdoc_until_checked`).
+//!     of an earlier one. So a task of a later file that finds one is only trusted if those files are checked for good, and
+//!     the others publish nothing until the end of the file (`Checker::keep_unreached_jsdoc_until_checked`).
 //! - **What a task stores about an expression of the file it visits never leaves the task**
 //!   (`crate::table::Location::KEEPS_VISITED_FILE_LOCAL`). That's most of what a check stores, and other tasks rarely
 //!   look it up. It's neither logged nor counted as a `Task::hold_back`.
@@ -125,6 +125,8 @@ pub(super) struct Commits<'s> {
     with_errors: &'s [AtomicU32],
     /// One bit per file. Set until the file's type errors have been collected. See `Checker::needs_argument_check`.
     pending_checks: &'s [AtomicU32],
+    /// One bit per file. Set once the file is checked for good. See `Checker::is_reported_for_good`.
+    checked: &'s [AtomicU32],
     /// `tables_written_immediately`
     immediate_tables: u128,
     /// `Program::commit_totals`
@@ -274,6 +276,7 @@ impl<'s> Commits<'s> {
             ranks_of_files: &[],
             with_errors: &[],
             pending_checks: &[],
+            checked: &[],
             immediate_tables: tables_written_immediately(),
             totals: Default::default(),
             counts_entries_found: AtomicBool::new(false),
@@ -329,6 +332,7 @@ impl<'s> Commits<'s> {
         self.ranks_of_files = ranks;
         self.with_errors = arena.alloc_slice_fill_iter(words());
         self.pending_checks = arena.alloc_slice_fill_iter(words());
+        self.checked = arena.alloc_slice_fill_iter(words());
         self
     }
 
@@ -913,6 +917,31 @@ impl<'s> Checker<'_, 's> {
         self.discard_task_unless_first();
     }
 
+    /// True if no task can report another error in a type of `file`, which only `file` and the files that import it can
+    /// reach: the importers come after it in program order, unless they import each other.
+    pub(super) fn is_reported_for_good(&self, file: FileId) -> bool {
+        let files = self.files();
+        let component = files.components.of_file.get(file.idx());
+        let component = component.and_then(|&at| files.components.all.get(at as usize));
+        let is_final = |it: FileId| {
+            let word = self.p.commits.checked.get(it.idx() / 32);
+            word.is_some_and(|word| word.load(Ordering::Acquire) >> (it.0 % 32) & 1 != 0)
+                || !self.reports_semantic_errors(it)
+        };
+        let rank = files.rank_of_file(file);
+        files.module(file).is_closed
+            && component.is_some_and(|component| {
+                let up_to_file = component.files.iter();
+                let mut up_to_file = up_to_file.take_while(|&&it| files.rank_of_file(it) <= rank);
+                up_to_file.all(|&it| is_final(it))
+            })
+    }
+
+    /// See `Task::discard_until_imports_are_checked`.
+    pub fn waits_for_imports(&self) -> bool {
+        self.task.waits_for_imports()
+    }
+
     /// For a task that sees commits, returns a greater number than last time if a commit may have added to the tables
     /// in between. A memo that caches something because an entry was absent is only valid while this number stays the
     /// same. An entry that another task computed in a cycle can give a different answer than its absence did.
@@ -1238,6 +1267,9 @@ impl<'s> Checker<'_, 's> {
         let is_kept = commits_later || self.commit(true);
         if is_kept && let Some(file) = self.task.file {
             self.p.clear_check_pending(file);
+            if let Some(word) = self.p.commits.checked.get(file.idx() / 32) {
+                word.fetch_or(1 << (file.0 % 32), Ordering::Release);
+            }
         }
         is_kept
     }

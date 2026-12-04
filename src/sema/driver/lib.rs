@@ -5625,6 +5625,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         /// The visit reached a limit, but it measured variances that only the first file in program order shares. The file is
         /// rechecked once when it's that, so that the last round finds them, and is left to the last round after it.
         recheck_when_first: bool,
+        /// `Checker::waits_for_imports`
+        waits_for_imports: bool,
         /// `Checker::take_undecided_variances`. The file isn't rechecked before another task decides them, or it's first.
         undecided_variances: Vec<bun_sema::program::Sym>,
         /// The visit was discarded at a cycle that no commit had resolved.
@@ -5926,6 +5928,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 if !visit.can_recheck_early {
                     return false;
                 }
+                if visit.waits_for_imports {
+                    return is_next(file) && !visit.was_retried_as_first
+                        || is_behind_its_imports(file, visit);
+                }
                 if !visit.undecided_variances.is_empty()
                     && !is_next(file)
                     && !program.are_variances_decided(&mut visit.undecided_variances)
@@ -6187,6 +6193,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         let visit = &mut visits.lock()[index];
                         visit.can_recheck_early = can_recheck_early;
                         visit.recheck_when_first = recheck_when_first;
+                        visit.waits_for_imports = checker.waits_for_imports();
                         visit.unresolved_cycle = checker.take_unresolved_cycle();
                         visit.undecided_variances = checker.take_undecided_variances();
                         visit.was_discarded_at_cycle = !visit.unresolved_cycle.is_empty();

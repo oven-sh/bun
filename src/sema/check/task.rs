@@ -156,6 +156,8 @@ pub struct Task<'s> {
     is_trusted: bool,
     /// See `discard_until_recheck`.
     can_recheck_early: Cell<bool>,
+    /// See `discard_until_imports_are_checked`.
+    waits_for_imports: Cell<bool>,
     /// See `close_cycle`.
     is_first_in_order: Cell<bool>,
     is_first_in_component: Cell<bool>,
@@ -211,6 +213,7 @@ impl<'s> Task<'s> {
             was_discarded: Cell::new(false),
             is_trusted: false,
             can_recheck_early: Cell::new(false),
+            waits_for_imports: Cell::new(false),
             is_first_in_order: Cell::new(false),
             is_first_in_component: Cell::new(false),
             is_first_in_round: Cell::new(false),
@@ -362,6 +365,18 @@ impl<'s> Task<'s> {
         self.discard();
     }
 
+    /// Discards the task because of something that a file which the visited one refers to has to report first. The recheck would
+    /// be discarded too before that file is checked.
+    pub(super) fn discard_until_imports_are_checked(&self) {
+        self.waits_for_imports
+            .set(!self.was_discarded() || self.waits_for_imports.get());
+        self.discard_until_recheck();
+    }
+
+    pub(super) fn waits_for_imports(&self) -> bool {
+        self.waits_for_imports.get()
+    }
+
     pub(super) fn can_recheck_early(&self) -> bool {
         self.can_recheck_early.get()
     }
@@ -486,6 +501,11 @@ impl<'s> Task<'s> {
         if !self.was_discarded() && !self.is_first(is_reachable_only_by_importers) {
             self.discard_until_recheck();
         }
+    }
+
+    /// True if every earlier file in program order is final, or this task has checked it.
+    pub(super) fn is_first_in_order(&self) -> bool {
+        self.is_first_in_order.get() || self.is_trusted
     }
 
     /// For a cycle whose members are `stack[from..]`, in a task that isn't discarded because of it.
@@ -661,6 +681,7 @@ impl<'s> Task<'s> {
             was_discarded,
             is_trusted,
             can_recheck_early,
+            waits_for_imports,
             is_first_in_order,
             is_first_in_component,
             is_first_in_round,
@@ -690,6 +711,7 @@ impl<'s> Task<'s> {
         held_back.set(0);
         was_discarded.set(false);
         can_recheck_early.set(false);
+        waits_for_imports.set(false);
         is_first_in_order.set(false);
         is_first_in_component.set(false);
         is_first_in_round.set(false);

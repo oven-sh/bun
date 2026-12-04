@@ -585,7 +585,7 @@ impl Checker<'_, '_> {
     /// Call for an error at `pos` in `file`. `checkSourceFile` doesn't reach `unchecked_jsdoc_types`, so a task that finds a
     /// result that follows from such a type doesn't report its errors.
     pub(super) fn keep_unreached_jsdoc_until_checked(&mut self, file: FileId, pos: u32) {
-        if file == NOWHERE.0 || !self.hir(file).is_js {
+        if file == NOWHERE.0 || !self.hir(file).is_js || !self.reports_semantic_errors(file) {
             return;
         }
         let is_in_file = |q: &Query| matches!(q, Query::TypeNode(of, _) if *of == file);
@@ -594,8 +594,11 @@ impl Checker<'_, '_> {
         }
         self.task.commit_only_between_files();
         let is_late = |visited: FileId| !self.is_checked_no_later_than(visited, file);
-        if self.task.file.is_some_and(is_late) {
-            self.discard_task_unless_first();
+        if self.task.file.is_some_and(is_late)
+            && !self.task.is_first_in_order()
+            && !self.is_reported_for_good(file)
+        {
+            self.task.discard_until_imports_are_checked();
         }
     }
 

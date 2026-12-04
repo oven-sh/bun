@@ -774,6 +774,7 @@ fn is_like_new(task: &mut Task) -> bool {
         was_discarded,
         is_trusted,
         can_recheck_early,
+        waits_for_imports,
         is_first_in_order,
         is_first_in_component,
         is_first_in_round,
@@ -806,6 +807,7 @@ fn is_like_new(task: &mut Task) -> bool {
         && !was_discarded.get()
         && !*is_trusted
         && !can_recheck_early.get()
+        && !waits_for_imports.get()
         && !is_first_in_order.get()
         && !is_first_in_component.get()
         && !is_first_in_round.get()
@@ -880,6 +882,7 @@ fn ended_task_is_like_new() {
     check(&|task| task.was_discarded.set(true));
     check(&|task| task.is_trusted = true);
     check(&|task| task.can_recheck_early.set(true));
+    check(&|task| task.waits_for_imports.set(true));
     check(&|task| task.set_first_in_order(true, false));
     check(&|task| task.set_first_in_order(false, true));
     check(&|task| task.set_first_in_round(true));

@@ -349,6 +349,12 @@ impl ThreadLoop {
         // SAFETY: this thread's live loop, with the `LoopData` that lists the writes.
         unsafe { c::uws_loop_flush_pending_writes(self) };
     }
+
+    /// Testing only (`runSocketTimeoutSweepSoon`): the next iteration of this loop runs the socket timeout sweep.
+    pub fn sweep_soon(&self) {
+        // SAFETY: this thread's live loop. The call moves the sweep deadline and runs no handler.
+        unsafe { c::us_internal_sweep_soon(self) };
+    }
 }
 
 // ───────────────────────────── extern "C" ─────────────────────────────
@@ -384,6 +390,7 @@ mod c {
         pub(super) safe fn uws_get_loop() -> *mut ThreadLoop;
         pub(super) safe fn uws_loop_date_header_timer_update(loop_: &ThreadLoop);
         pub(super) fn uws_loop_flush_pending_writes(loop_: &ThreadLoop);
+        pub(super) fn us_internal_sweep_soon(loop_: &ThreadLoop);
     }
 }
 pub use c::us_internal_free_closed_sockets;

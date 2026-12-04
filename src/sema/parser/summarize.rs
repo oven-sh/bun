@@ -329,7 +329,9 @@ fn parse_file_as(
                 || first.has_module_syntax
                 || ([&b".mts"[..], b".cts", b".mjs", b".cjs"].iter()).any(|e| path.ends_with(e))
                 || (first.exprs.iter()).any(|e| matches!(e.kind, ExprKind::ImportMeta));
-            if !is_module {
+            // `reparseTopLevelAwait` parses the statements that have an `await` as a name.
+            let has_await_identifier = !scratch.recorded_first_parse.spans.is_empty();
+            if !is_module || !has_await_identifier {
                 return Ok(first);
             }
             scratch.recycle(first);

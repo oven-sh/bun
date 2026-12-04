@@ -253,6 +253,32 @@ test.concurrent(
   },
 );
 
+// One view's renderer dying is not a requested teardown either, so it is
+// loud in the same way. It ends only that view: the browser and the other
+// view carry on, and once the other view closes nothing holds the process.
+test.concurrent("a renderer death is loud for a floating evaluate and leaves the other view working", async () => {
+  const result = await runScenario(`
+    const unhandled = [];
+    process.on("unhandledRejection", e => unhandled.push(e.message));
+    const crashing = newView();
+    const other = newView();
+    await crashing.navigate("http://fake/crashing");
+    await other.navigate("http://fake/other");
+    crashing.evaluate("__fake_no_reply()"); // floating
+    const crash = await outcome(crashing.cdp("Page.crash"));
+    const deadline = Date.now() + 5000;
+    while (unhandled.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+    const otherValue = await other.evaluate("6 * 7");
+    print({ crash, unhandled, otherValue });
+    other.close();
+  `);
+  expect(result).toEqual({
+    crash: { rejected: "page crashed (renderer process died)" },
+    unhandled: ["page crashed (renderer process died)"],
+    otherValue: 42,
+  });
+});
+
 // A genuine navigation failure (Chrome answers Page.navigate with errorText)
 // stays observable: a held navigate() rejects with that text, and the
 // constructor url, whose promise is internal and marked handled, reports

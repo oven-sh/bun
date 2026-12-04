@@ -1,5 +1,5 @@
 // What happens to a Chrome-backend operation that is still waiting when
-// the browser goes away (or, for the last mock cases, just the view's own
+// the browser goes away (or, for the later mock cases, just the view's own
 // page). The interesting case is a navigation-shaped op (navigate / reload
 // / goBack): once Chrome has answered its command the backend only
 // remembers it through the promise slot on the view, waiting for
@@ -24,6 +24,7 @@ const mockCDP = /* js */ `
     let targets = 0;
     let loads = 0;
     let lastUrl = "about:blank";
+    const waiters = [];
     const mock = {
       // While true, a committed navigation is followed by Page.loadEventFired
       // so the op resolves. Scenarios turn it off to leave a navigation
@@ -31,6 +32,18 @@ const mockCDP = /* js */ `
       completeLoads: true,
       emit(method, params, sessionId) {
         sock.send(JSON.stringify(sessionId ? { method, params, sessionId } : { method, params }));
+      },
+      // Every command received so far, in order.
+      received: [],
+      // Resolves with the next command of that method.
+      next(method) {
+        const waiter = Promise.withResolvers();
+        waiters.push({ method, resolve: waiter.resolve });
+        return waiter.promise;
+      },
+      // A CDP error reply, for a command the mock left unanswered.
+      fail({ id, sessionId }, message) {
+        sock.send(JSON.stringify({ id, error: { code: -32000, message }, sessionId }));
       },
       // Abrupt connection loss, as if the browser died.
       drop() {
@@ -54,8 +67,12 @@ const mockCDP = /* js */ `
           sock = ws;
         },
         message(ws, raw) {
-          const { id, method, params = {}, sessionId } = JSON.parse(String(raw));
+          const command = JSON.parse(String(raw));
+          const { id, method, params = {}, sessionId } = command;
           const reply = result => ws.send(JSON.stringify(sessionId ? { id, result, sessionId } : { id, result }));
+          mock.received.push(command);
+          const waiting = waiters.findIndex(w => w.method === method);
+          if (waiting !== -1) waiters.splice(waiting, 1)[0].resolve(command);
           switch (method) {
             case "Target.createTarget":
               targets++;
@@ -81,6 +98,10 @@ const mockCDP = /* js */ `
               // left unanswered, so it is still waiting for a reply when the
               // connection goes away.
               if (params.expression === "document.title") return reply({ result: { type: "string", value: "mock" } });
+              return;
+            case "Page.crash":
+              // Chrome does not answer this one either: the renderer that
+              // would have is gone.
               return;
             default:
               return reply({});
@@ -197,6 +218,9 @@ test.concurrent.each([
     `mock.emit("Target.detachedFromTarget", { sessionId: "S1", targetId: "T1" })`,
     "page detached (crashed or closed)",
   ],
+  // Session-level event: the renderer process behind the view died. Chrome
+  // keeps the session attached, so no detach follows.
+  ["Inspector.targetCrashed", `mock.emit("Inspector.targetCrashed", {}, "S1")`, "page crashed (renderer process died)"],
 ])("%s during a load rejects navigate() and clears loading", async (_, takePageAway, reason) => {
   const result = await runScenario(`
     const mock = startMockCDP();
@@ -216,6 +240,116 @@ test.concurrent.each([
     mock.stop();
   `);
   expect(result).toEqual({ loadingBefore: true, navigate: `rejected: ${reason}`, loadingAfter: false });
+});
+
+// A view's renderer process can die (a crash, an OOM kill) while the browser
+// lives on. Chrome reports it as Inspector.targetCrashed on the view's
+// session, keeps that session attached, and from then on holds the page
+// commands sent on it without answering. So the event is the end of the view:
+// what was waiting rejects, the tab is closed, and a later call throws
+// instead of waiting on a renderer that is not there.
+test.concurrent("Inspector.targetCrashed rejects the view's pending work and closes the view", async () => {
+  const result = await runScenario(`
+    const mock = startMockCDP();
+    const view = mock.newView();
+    const other = mock.newView();
+    await view.navigate("http://mock/1");
+    await other.navigate("http://mock/other");
+    const outcome = promise => promise.then(() => "resolved", e => "rejected: " + e.message);
+    const attempt = call => {
+      try {
+        call();
+        return "did not throw";
+      } catch (e) {
+        return e.code + ": " + e.message;
+      }
+    };
+
+    // One operation waiting in each of the navigate, evaluate and cdp slots.
+    mock.completeLoads = false;
+    const committed = Promise.withResolvers();
+    view.onNavigated = () => committed.resolve();
+    const navigate = outcome(view.navigate("http://mock/2"));
+    await committed.promise;
+    const evaluate = outcome(view.evaluate("new Promise(() => {})"));
+    const crashReceived = mock.next("Page.crash");
+    const crash = outcome(view.cdp("Page.crash"));
+    const crashCommand = await crashReceived;
+
+    let listener;
+    view.addEventListener("Inspector.targetCrashed", e => {
+      listener = { data: e.data, reload: attempt(() => view.reload()) };
+    });
+    let navigationFailed;
+    view.onNavigationFailed = e => {
+      navigationFailed = { message: e.message, loading: view.loading, navigate: attempt(() => view.navigate("http://mock/3")) };
+    };
+
+    const before = mock.received.length;
+    mock.emit("Inspector.targetCrashed", {}, "S1");
+    const pending = await Promise.all([navigate, evaluate, crash]);
+
+    const later = {
+      navigate: attempt(() => view.navigate("http://mock/3")),
+      reload: attempt(() => view.reload()),
+      goBack: attempt(() => view.goBack()),
+      goForward: attempt(() => view.goForward()),
+      evaluate: attempt(() => view.evaluate("1")),
+      screenshot: attempt(() => view.screenshot()),
+      cdp: attempt(() => view.cdp("Browser.getVersion")),
+      click: attempt(() => view.click("#b", { timeout: 1000 })),
+      type: attempt(() => view.type("a")),
+      press: attempt(() => view.press("Enter")),
+      scroll: attempt(() => view.scroll(0, 10)),
+      scrollTo: attempt(() => view.scrollTo("#b")),
+      resize: attempt(() => view.resize(200, 200)),
+    };
+    view.close();
+
+    // What Chrome sends once a later navigation gives the tab a new renderer,
+    // and the same event a second time. Neither has a view to reach any more.
+    mock.fail(crashCommand, "Target crashed");
+    mock.emit("Inspector.targetCrashed", {}, "S1");
+    // The other view's round trip comes back after both of those.
+    const otherView = await outcome(other.cdp("Browser.getVersion"));
+    const sent = mock.received.slice(before).map(c => [c.method, c.sessionId ?? c.params.targetId]);
+
+    console.log(JSON.stringify({ pending, loading: view.loading, listener, navigationFailed, later, otherView, sent }));
+    other.close();
+    mock.stop();
+  `);
+  const closed = (method: string) =>
+    `ERR_INVALID_STATE: Invalid state: WebView.${method}: view is closed (its renderer process crashed)`;
+  const crashed = "rejected: page crashed (renderer process died)";
+  expect(result).toEqual({
+    pending: [crashed, crashed, crashed],
+    loading: false,
+    listener: { data: {}, reload: closed("reload") },
+    navigationFailed: { message: "page crashed (renderer process died)", loading: false, navigate: closed("navigate") },
+    later: Object.fromEntries(
+      [
+        "navigate",
+        "reload",
+        "goBack",
+        "goForward",
+        "evaluate",
+        "screenshot",
+        "cdp",
+        "click",
+        "type",
+        "press",
+        "scroll",
+        "scrollTo",
+        "resize",
+      ].map(method => [method, closed(method)]),
+    ),
+    otherView: "resolved",
+    // The crashed tab is closed once. Nothing else goes to it.
+    sent: [
+      ["Target.closeTarget", "T1"],
+      ["Browser.getVersion", "S2"],
+    ],
+  });
 });
 
 // Same scenario against a real Chrome over the debugging pipe: closeAll()

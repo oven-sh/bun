@@ -537,6 +537,41 @@ it("chrome: close() rejects pending promises", async () => {
   await expect(p).rejects.toThrow(/closed/);
 });
 
+// Page.crash kills the view's renderer process the way an OOM kill does. The
+// browser lives on and keeps the session attached, but holds the page commands
+// sent on it (and, after resize()'s Emulation command, the whole DevTools
+// connection), so the crash ends the view and leaves the other one alone.
+it("chrome: a renderer crash rejects the view's pending work and closes only that view", async () => {
+  const view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const other = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const message = (e: unknown) => (e as Error).message;
+  try {
+    await view.navigate(html("<button id=b>crashing</button>"));
+    await other.navigate(html("<title>other</title>"));
+    const { targetInfos: before } = await other.cdp("Target.getTargets");
+    // Both reject in the same turn, so both need a handler before the
+    // first await, or the second one reports as an unhandled rejection.
+    const settled = await Promise.allSettled([view.evaluate("new Promise(() => {})"), view.cdp("Page.crash")]);
+    expect(settled.map(s => (s.status === "rejected" ? message(s.reason) : s.status))).toEqual([
+      "page crashed (renderer process died)",
+      "page crashed (renderer process died)",
+    ]);
+    const closed = (method: string) => `WebView.${method}: view is closed (its renderer process crashed)`;
+    expect(() => view.click("#b", { timeout: 1000 })).toThrow(closed("click"));
+    expect(() => view.resize(300, 300)).toThrow(closed("resize"));
+    expect(() => view.reload()).toThrow(closed("reload"));
+
+    expect(await other.evaluate("document.title")).toBe("other");
+    // The crashed tab is gone from the browser: one page target fewer.
+    const { targetInfos: after } = await other.cdp("Target.getTargets");
+    const pages = (infos: { type: string }[]) => infos.filter(info => info.type === "page").length;
+    expect(pages(after)).toBe(pages(before) - 1);
+  } finally {
+    view.close();
+    other.close();
+  }
+});
+
 it("chrome: two views have independent sessions", async () => {
   const a = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
   const b = new Bun.WebView({ backend: chrome, width: 200, height: 200 });

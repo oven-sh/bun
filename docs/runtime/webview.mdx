@@ -526,6 +526,23 @@ The browser subprocess does **not** keep Bun's event loop alive on its own. An o
 
 If the browser subprocess dies unexpectedly (crash, OOM-kill, `SIGKILL`), every pending promise on every view rejects with an error describing how it died (`"Chrome killed by signal 9"`, `"WebView host process died"`). Further operations on those views throw.
 
+### Renderer death
+
+On the Chrome backend, the renderer process of one view can die while the browser keeps running (a crash, an OOM kill, a `SIGKILL`). Chrome can no longer run anything for that page, so Bun closes the view:
+
+- Every pending promise on the view rejects with `Error("page crashed (renderer process died)")`, and `onNavigationFailed` fires if a navigation was pending. Unlike `close()`, these rejections are not marked as handled.
+- Bun closes the tab. Every subsequent method call on the view throws `ERR_INVALID_STATE`, and the message says that the renderer process crashed. `navigate()` and `reload()` do not bring the view back.
+- Other views keep working.
+
+Chrome reports the death as the CDP event `Inspector.targetCrashed`, which the view still dispatches. The view is already closed when the listener runs, so create a new view to continue:
+
+```ts
+view.addEventListener("Inspector.targetCrashed", async () => {
+  const replacement = new Bun.WebView({ backend: "chrome" });
+  await replacement.navigate(view.url);
+});
+```
+
 ---
 
 ## Concurrency model

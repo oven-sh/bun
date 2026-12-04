@@ -630,9 +630,9 @@ Code splitting gives each distinct set of importers its own chunk, then merges c
 
 An entrypoint whose file name has no `[hash]` (the default `naming`) takes no other chunk: whatever loads that file can add a query string to its URL (`index.js?v=123`), and an `import "./index.js"` in another chunk would then run it a second time. Its shared code goes into one hashed chunk next to it. Entrypoints that an HTML file loads still take the merge, and so do entrypoints with `[hash]` in `naming.entry`.
 
-`minChunkSize` also merges a chunk whose source files add up to fewer than this many bytes into a chunk that more entrypoints load. It does that only when the chunk's modules run nothing at the top level (only declarations, `"sideEffects": false`, or code behind a lazy wrapper), and when what they import is already loaded wherever the code ends up.
+`minChunkSize` also merges a chunk whose source files add up to fewer than this many bytes into a chunk that is loaded wherever it is, and in more places. It does that only when the chunk's modules run nothing at the top level (only declarations, `"sideEffects": false`, or code behind a lazy wrapper), and when everything they import is side-effect free too, or already loaded wherever the code ends up.
 
-The other entrypoints then carry some definitions they don't use, at most about 1.5% more code each. Nothing runs earlier than before, and nothing lazy is loaded up front, so a large `minChunkSize` is safe.
+The other entrypoints then carry some definitions they don't use, at most about 1.5% more code each. Nothing runs earlier than before, and nothing lazy is loaded up front, so a large `minChunkSize` is reasonable.
 
 For `target: "browser"`, where every chunk is a request, 16 KiB is a good start.
 

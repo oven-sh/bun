@@ -187,7 +187,7 @@ The file is plain JSON, slowest first, so it doubles as a "what's slow" report:
 
 #### One timings file per shard
 
-You can pass `--timings` more than once. Bun reads the files as one table, and skips paths that don't exist yet. `--update-timings` writes to the **first** path. Under `--shard` it writes only the files that shard ran, so the shards write separate files, which together cover the whole suite on the next run, with no merge step. [Large codebases](/test/index#large-codebases) on the main page has the full CI workflow.
+You can pass `--timings` more than once. Bun reads the files as one table, and skips paths that don't exist yet. `--update-timings` writes to the **first** path. Under `--shard` it writes only the files that shard ran, so the shards' outputs don't overlap, and read together on the next run they cover the whole suite, with no merge step. [Large codebases](/test/index#large-codebases) on the main page has the full CI workflow.
 
 ## How it compares
 

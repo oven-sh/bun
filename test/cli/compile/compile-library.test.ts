@@ -1258,21 +1258,33 @@ export = twice;
     [
       "esm",
       `module.exports = { a: 1, b: 2 };\n`,
-      `warn: index.js does not export 2 of the values that its types declare (the first is "a"). It only has a default export, because it is made of CommonJS. --format=cjs keeps the names`,
+      `warn: "index.js" does not export "a" and 1 more, which its types declare`,
+      "note: The entry point is CommonJS, so the bundle only has a default export. Use --format=cjs to keep the names",
     ],
-    ["cjs", `export const here = import.meta.resolve;\n`, `warn: "import.meta.resolve" is undefined in CommonJS`],
+    [
+      "cjs",
+      `const a = 1;\nexport { a as "module.exports" };\n`,
+      `warn: "index.js" does not export "module.exports", which its types declare`,
+    ],
+    [
+      "cjs",
+      `export const here = import.meta.resolve;\n`,
+      `warn: --format=cjs replaces "import.meta.resolve" with undefined`,
+      `note: Use --format=esm to keep "import.meta"`,
+    ],
     [
       "cjs",
       `export const here = import.meta.url;\n`,
-      `warn: "import.meta.url" is the place of the source on this machine in CommonJS`,
+      `warn: --format=cjs replaces "import.meta.url" with its value on this machine`,
+      `note: Use --format=esm to keep "import.meta"`,
     ],
-  ])("--format=%s: a warning for what the format doesn't have", async (format, source, warning) => {
+  ])("--format=%s: a warning for what the format doesn't have", async (format, source, ...warning) => {
     using dir = tempDir("library-format-warning", {
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
       "index.js": source,
     });
     const built = await bun(String(dir), "build", "--library", `--format=${format}`);
-    expect(built.stderr.split("\n")).toContain(warning);
+    expect(built.stderr.split("\n").filter(line => /^(warn|note):/.test(line))).toEqual(warning);
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).not.toContain("import.meta");
     expect(built.exitCode).toBe(0);
   });
@@ -1287,13 +1299,13 @@ export = twice;
     using dir = tempDir("library-url-syntax", { ...sources, [`src/${source}`]: `export const a = 1;\n` });
     const { stderr, exitCode } = await bun(String(dir), "build", "--library", "src/index.ts", `src/${source}`);
     expect({ stderr, exitCode }).toEqual({
-      stderr: `error: the entry point ${output} has a #, ?, % or * in its path, which means something else in package.json\n`,
+      stderr: `error: could not add "${output}" to "exports" in package.json: #, ?, % and * have a special meaning there\nnote: Rename the entry point or its folder\n`,
       exitCode: 1,
     });
   });
 
-  const cannotBeLoaded = (extension: string, flag = "--entry-naming") =>
-    `error: Node.js cannot load the files that ${flag} names in this --format. End it with .[ext], .js or ${extension}\n`;
+  const cannotBeImported = (flag: string, naming: string, module = "an ES", extension = ".mjs") =>
+    `error: Invalid ${flag}: "${naming}". Node.js can't import ${module} module with this extension\nnote: End it with .[ext], .js or ${extension}\n`;
 
   const buildsOnePackage = (flag: string) =>
     `error: --library builds one package, so it cannot be used with ${flag}. To run "build" scripts, use bun run\n`;
@@ -1315,10 +1327,13 @@ export = twice;
     [["--bytecode"], () => "error: --library cannot be used with --bytecode\n"],
     [["--app"], () => "error: --library cannot be used with --app\n"],
     [["--no-bundle"], () => "error: --library cannot be used with --no-bundle\n"],
-    [["--entry-naming=[name].cjs"], () => cannotBeLoaded(".mjs")],
-    [["--entry-naming=[name].mjs", "--format=cjs"], () => cannotBeLoaded(".cjs")],
-    [["--entry-naming=[name].jsx"], () => cannotBeLoaded(".mjs")],
-    [["--splitting", "--chunk-naming=[hash].cjs"], () => cannotBeLoaded(".mjs", "--chunk-naming")],
+    [["--entry-naming=[name].cjs"], () => cannotBeImported("--entry-naming", "[name].cjs")],
+    [
+      ["--entry-naming=[name].mjs", "--format=cjs"],
+      () => cannotBeImported("--entry-naming", "[name].mjs", "a CommonJS", ".cjs"),
+    ],
+    [["--entry-naming=[name].jsx"], () => cannotBeImported("--entry-naming", "[name].jsx")],
+    [["--splitting", "--chunk-naming=[hash].cjs"], () => cannotBeImported("--chunk-naming", "[hash].cjs")],
     [["--filter=a"], () => buildsOnePackage("--filter")],
     [["--filter", "a"], () => buildsOnePackage("--filter")],
     [["--workspaces"], () => buildsOnePackage("--workspaces")],

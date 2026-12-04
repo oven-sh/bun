@@ -635,8 +635,7 @@ pub(super) fn write_package_json(
     let exported = find_exported_files(request, output_files);
     let mut paths = exported.iter().flat_map(|it| [&it.javascript, &it.subpath]);
     if let Some(path) = paths.find(|it| index_of_any(it, b"#?%*").is_some()) {
-        let entry_point = path.clone();
-        LibraryError::UrlSyntaxInEntryPoint { entry_point }.exit();
+        LibraryError::UrlSyntaxInExport { path: path.clone() }.exit();
     }
     let mut paths: Vec<Vec<u8>> = output_files.iter().map(posix_dest_path).collect();
     paths.extend_from_slice(request.already_in_outdir);

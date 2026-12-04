@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bstr::BStr;
-use bun_ast::{Loader, Loc, Log};
+use bun_ast::{Loader, Loc, Log, Range};
 use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind, write_sanitized_parent_dirs};
-use bun_core::fmt::format_json_string_utf8;
+use bun_core::fmt::{format_json_string_utf8, quote};
 use bun_core::strings;
 use bun_options_types::Format;
 use bun_paths::Path;
@@ -163,16 +162,26 @@ fn place_beside_bundles(
             .map(|it| find_missing(&it.file, bundle, format));
         let missing = missing.unwrap_or_default();
         if let Some(first) = missing.first() {
-            let (output, first, count) = (BStr::new(&*output), BStr::new(first), missing.len());
-            let advice = match bundle.exports.is_commonjs {
-                true => {
-                    ". It only has a default export, because it is made of CommonJS. --format=cjs keeps the names"
-                }
-                false => "",
+            let (output, first) = (quote(&output), quote(first));
+            let more = match missing.len() - 1 {
+                0 => String::new(),
+                count => format!(" and {count} more"),
             };
-            log.add_warning_fmt(None, Loc::EMPTY, format_args!(
-                "{output} does not export {count} of the values that its types declare (the first is \"{first}\"){advice}"
-            ));
+            let warning =
+                format_args!("{output} does not export {first}{more}, which its types declare");
+            let note = format_args!(
+                "The entry point is CommonJS, so the bundle only has a default export. Use --format=cjs to keep the names"
+            );
+            match bundle.exports.is_commonjs {
+                true => log.add_range_warning_fmt_with_note(
+                    None,
+                    Range::NONE,
+                    warning,
+                    note,
+                    Range::NONE,
+                ),
+                false => log.add_warning_fmt(None, Loc::EMPTY, warning),
+            }
         }
         // It tells `exports.default = a` from `module.exports = a`.
         let is_other_value =

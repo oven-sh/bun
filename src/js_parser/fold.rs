@@ -586,18 +586,24 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         && p.options.output_format == js_parser::options::Format::Cjs
                         && !p.is_control_flow_dead
                         && !p.is_source_runtime()
+                        && js_ast::Kind::Warn.should_print(p.log().level)
                     {
                         let value = match name {
                             b"dir" | b"dirname" | b"file" | b"path" | b"url" => {
-                                "the place of the source on this machine"
+                                "its value on this machine"
                             }
                             _ => "undefined",
                         };
-                        p.log().add_warning_fmt(
+                        let note = b"Use --format=esm to keep \"import.meta\"";
+                        p.log().add_range_warning_fmt_with_notes(
                             Some(p.source),
-                            target.loc,
+                            js_ast::Range {
+                                loc: target.loc,
+                                len: 0,
+                            },
+                            Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
                             format_args!(
-                                "\"import.meta.{}\" is {value} in CommonJS",
+                                "--format=cjs replaces \"import.meta.{}\" with {value}",
                                 bstr::BStr::new(name)
                             ),
                         );

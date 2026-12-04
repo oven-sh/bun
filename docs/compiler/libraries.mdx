@@ -99,14 +99,6 @@ bun build --library
 
 To keep your own `package.json`, run [`bun build --dts`](/bundler#dts) and add the `"aot"` condition yourself. Put it first, because the first condition that matches wins.
 
-`--format=cjs` writes a CommonJS package instead, with `"type": "commonjs"` and no `"aot"` condition. Node.js sees the named exports of each bundle, as it does for an ES module. Use it for an entry point that assigns to `module.exports`: as an ES module, it only has a default export. `--library` can't be used with `--no-bundle`.
-
-To check how each `moduleResolution` sees the package, run [Are the Types Wrong?](https://arethetypeswrong.github.io) on it. A CommonJS package passes the default profile. A package of ES modules passes the `esm-only` profile, because not every version of Node.js can `require()` it.
-
-```bash terminal icon="terminal"
-bunx @arethetypeswrong/cli --pack dist --profile esm-only
-```
-
 The build of a program doesn't report type errors in your package, so run `bun check` before you publish, and try the package in an app. There, `bun check --aot --all ./main.ts` lists them too.
 
 ```bash terminal icon="terminal"
@@ -114,3 +106,21 @@ cd dist && bun pm pack            # greeter-1.0.0.tgz
 cd ../../app && bun add ../greeter/dist/greeter-1.0.0.tgz
 bun compile ./main.ts --explain   # shows where types are missing
 ```
+
+### Publish CommonJS
+
+Pass `--format=cjs` to publish CommonJS, or if your entry point assigns to `module.exports`. The package has no `"aot"` condition. In Node.js, both `require("greeter")` and `import { greet } from "greeter"` work.
+
+```bash terminal icon="terminal"
+bun build --library --format=cjs
+```
+
+### Check the published types
+
+[Are the Types Wrong?](https://arethetypeswrong.github.io) checks that TypeScript finds the right types for your package. Run it on the tarball.
+
+```bash terminal icon="terminal"
+bunx @arethetypeswrong/cli dist/greeter-1.0.0.tgz --profile esm-only
+```
+
+`--profile esm-only` skips the checks for `require()`. Leave it out for a CommonJS package.

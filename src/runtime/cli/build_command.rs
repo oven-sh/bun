@@ -144,9 +144,9 @@ impl BuildCommand {
             Global::exit(1);
         }
 
-        let extension = match ctx.bundler_options.output_format {
-            options::Format::Cjs => ".cjs",
-            _ => ".mjs",
+        let (module, extension) = match ctx.bundler_options.output_format {
+            options::Format::Cjs => ("a CommonJS", ".cjs"),
+            _ => ("an ES", ".mjs"),
         };
         for (flag, naming) in [
             ("--entry-naming", &ctx.bundler_options.entry_naming),
@@ -155,10 +155,12 @@ impl BuildCommand {
             let is_named = |it: &&str| bun_paths::extension(naming) == it.as_bytes();
             if ctx.bundler_options.library && !["", ".js", ".[ext]", extension].iter().any(is_named)
             {
+                let naming = bun_fmt::quote(bun_paths::without_leading_dot_slash(naming));
                 Output::err_generic(
-                    "Node.js cannot load the files that {} names in this --format. End it with .[ext], .js or {}",
-                    (flag, extension),
+                    "Invalid {}: {}. Node.js can't import {} module with this extension",
+                    (flag, naming, module),
                 );
+                bun_core::note!("End it with .[ext], .js or {}", extension);
                 Global::exit(1);
             }
         }

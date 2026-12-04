@@ -604,6 +604,7 @@ void WorkerMessagingProxy::workerGlobalScopeDestroyedInternal(int32_t exitCode, 
     // Web Worker's 'close' event keeps 0 for that case (documented).
     if (m_options.kind == WorkerOptions::Kind::Node && stoppedByParent)
         exitCode = 1;
+    m_exitCode = exitCode;
 
     // Closing while 'close' dispatches so handlers observe threadId == -1 / !isOnline() but a
     // postMessage() from inside them is still accepted and dropped (browser/Node behaviour).
@@ -620,6 +621,7 @@ void WorkerMessagingProxy::workerGlobalScopeDestroyedInternal(int32_t exitCode, 
     drainMessagesToWorkerObject(*m_scriptExecutionContext, DrainBudget::UntilEmpty);
 
     if (RefPtr workerObject = m_workerObject; workerObject && workerObject->hasEventListeners(eventNames().closeEvent)) {
+        // CloseEvent.code is a WebIDL unsigned short. node:worker_threads reads the whole code from Worker::exitCode().
         auto event = CloseEvent::create(exitCode == 0, static_cast<unsigned short>(exitCode), exitCode == 0 ? "Worker terminated normally"_s : "Worker exited abnormally"_s);
         workerObject->dispatchCloseEvent(event);
     }

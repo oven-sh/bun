@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 63e54d9471f76ebf36398bcca65446692bb7c7ac6fe099d9afdd652ca26ca4ee.
+// Written against that file with the SHA-256 db51fc33221cef967a03dffc9d5c53be9e6a739e2c299d7de954ec56386aaf6f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -1122,8 +1122,8 @@ class Worker extends EventEmitter {
     const { resolve, promise } = Promise.withResolvers<number>();
     this.#worker.addEventListener(
       "close",
-      (event: any) => {
-        resolve(event.code);
+      () => {
+        resolve(this.#worker.exitCodeInternal);
       },
       { once: true },
     );
@@ -1217,7 +1217,7 @@ class Worker extends EventEmitter {
     return Promise.$resolve({ stop: () => Promise.$resolve(empty) });
   }
 
-  #onClose(e) {
+  #onClose() {
     this.#exited = true;
     // Revoke the eval blob: URL now that the worker has exited; the
     // FinalizationRegistry remains only as a GC safety net.
@@ -1260,11 +1260,13 @@ class Worker extends EventEmitter {
         }
       } finally {
         this.#publicPort.close();
-        this.#onExitPromise = e.code;
+        // The whole exit code: CloseEvent.code is an unsigned short.
+        const exitCode = this.#worker.exitCodeInternal;
+        this.#onExitPromise = exitCode;
         try {
-          this.emit("exit", e.code);
+          this.emit("exit", exitCode);
         } finally {
-          this.#resolveOnExit?.(e.code);
+          this.#resolveOnExit?.(exitCode);
         }
       }
     }

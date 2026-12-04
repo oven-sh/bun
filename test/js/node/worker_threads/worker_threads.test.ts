@@ -2369,6 +2369,47 @@ test("parentPort.unref() lets a listening worker exit", async () => {
   expect(await exited).toBe(0);
 });
 
+// The parent gets the worker's exit code whole, as in node: it is an int32 and not the 16 bits of CloseEvent.code (#50032).
+test.concurrent.each([
+  ["process.exit(3010)", 3010],
+  ["process.exit(70000)", 70000],
+  ["process.exit(-1)", -1],
+  ["process.exitCode = 3010", 3010],
+  ["process.exitCode = -1", -1],
+  ["process.exitCode = 2 ** 31", -2147483648],
+])("'exit' of a worker that ran %s has the code %d", async (source, expected) => {
+  const w = new Worker(
+    `process.on("exit", code => require("worker_threads").parentPort.postMessage([code, process.exitCode]));
+     ${source};`,
+    { eval: true },
+  );
+  const seenByWorker: unknown[] = [];
+  w.on("message", m => seenByWorker.push(m));
+  const [code] = await once(w, "exit");
+  expect({ seenByWorker, code }).toEqual({ seenByWorker: [[expected, expected]], code: expected });
+});
+
+// node: a worker that its parent stops reports 1, whatever process.exitCode it had set.
+test.concurrent.each([3010, -1, 70000])(
+  "terminate() resolves with 1 for a worker that had set process.exitCode to %d",
+  async exitCode => {
+    const w = new Worker(
+      `const { parentPort } = require("worker_threads");
+       process.exitCode = ${exitCode};
+       parentPort.on("message", () => {});
+       parentPort.postMessage(process.exitCode);`,
+      { eval: true },
+    );
+    const [seenByWorker] = await once(w, "message");
+    const exited = once(w, "exit");
+    expect({ seenByWorker, terminate: await w.terminate(), exit: await exited }).toEqual({
+      seenByWorker: exitCode,
+      terminate: 1,
+      exit: [1],
+    });
+  },
+);
+
 test("receiveMessageOnPort distinguishes an undefined message from an empty queue", () => {
   const { port1, port2 } = new MessageChannel();
   port1.postMessage(undefined);

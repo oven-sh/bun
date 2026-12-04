@@ -1334,6 +1334,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         match cli::script_or_command::count_before_command(args.positionals()) {
             Some(before) => drop(ctx.positionals.drain(..before)),
             None if args.positionals().first().is_some_and(|it| *it == b"test") => {}
+            // `bun --cwd test --shell system`: what stands in the place of the name can be a value.
+            None if !unknown_long_flags.is_empty() => {}
             None => ctx.positionals.insert(0, Box::from(&b"test"[..])),
         }
         let typed = ctx.positionals.len();

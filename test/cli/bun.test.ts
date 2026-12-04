@@ -635,6 +635,7 @@ describe("bun", () => {
       args: readonly string[],
       env: Record<string, string> = {},
       scripts: Record<string, string> = {},
+      files: Record<string, string> = {},
     ) {
       const words = [...args, ...Object.values(scripts).flatMap(script => script.split(" "))];
       const named = packages.filter(name => words.includes(name));
@@ -645,13 +646,16 @@ describe("bun", () => {
           scripts: { ...manifest("root").scripts, ...scripts },
         }).replaceAll("BUN", `'${bunExe().replaceAll("\\", "/")}'`),
         "file.ts": program("root"),
+        "fork.ts": `require("child_process").fork("file.ts");`,
         // Folders that aren't packages.
         "cloud/a.spec.ts": `import { test } from "bun:test"; test.todo("later");`,
         "use/file.ts": program("use"),
         "node_modules/config/index.js": `console.log("config");`,
         "test/a.test.ts": `import { test } from "bun:test"; test("passes", () => {});`,
+        "test/dev.toml": "",
         ...Object.fromEntries(named.map(name => [`${name}/package.json`, JSON.stringify(manifest(name))])),
         ...Object.fromEntries(named.map(name => [`${name}/file.ts`, program(name)])),
+        ...files,
       });
       await using proc = Bun.spawn({
         cmd: [bunExe(), ...args],
@@ -695,6 +699,9 @@ describe("bun", () => {
       [["--cwd", "build", "-e", "react", "file.ts"], `// file.ts\n${program("build")}\n`],
       [["--shell", "bun", "--target", "node", "build", "file.ts"], `// file.ts\n${program("root")}\n`],
       [["--cwd", "use", "file.ts"], "use\n"],
+      [["--cwd", "ci", "-p", "1 + 1"], "2\n"],
+      [["--cwd", "publish", "--verbose", "file.ts"], "publish\n"],
+      [["--filter", "ci", "--stream", "dev"], "ci dev: dev of ci\nci dev: Exited with code 0\n"],
       [["--cwd", "test", "-dA=Object", "file.ts"], "test\n"],
       [["--cwd", "build", "--target", "node", "file.ts"], `// file.ts\n${program("build")}\n`],
       [["--cwd", "test", "-"], "stdin\n"],
@@ -709,7 +716,6 @@ describe("bun", () => {
       [["--shell", "bun", "dev"], "dev of root\n"],
       [["--conditions", "bun", "file.ts"], "root\n"],
       [["--conditions", "bun", "-p", "1 + 1"], "2\n"],
-      [["--title", "test", "--cwd", "app", "build"], "build of app\n"],
       [["-r", "config", "file.ts"], "config\nroot\n"],
       [["-", "test"], "stdin test\n"],
       // https://github.com/oven-sh/bun/issues/10333
@@ -733,6 +739,7 @@ describe("bun", () => {
 
     test.each([
       ["test", "test"],
+      ["test", "dev"],
       ["auth", "build"],
     ])("bun --filter %s --parallel %s runs the script", async (name, script) => {
       const { stdout, exitCode } = await run(["--filter", name, "--parallel", script]);
@@ -745,7 +752,10 @@ describe("bun", () => {
       ["--conditions test", ["run", "dev"], "dev of root\n"],
       ["--smol", ["--cwd", "app", "run", "dev"], "dev of app\n"],
       ["--timeout=9000", ["--cwd", "test", "file.ts"], "test\n"],
-      ["--conditions ci --enable-source-maps", ["file.ts"], "root\n"],
+      ["--conditions ci --enable-source-maps", ["file.ts", "--enable-source-maps"], "root --enable-source-maps\n"],
+      ["--conditions ci --enable-source-maps", ["fork.ts"], "root\n"],
+      ["--conditions bun --sourcemap", ["fork.ts"], "root\n"],
+      ["--conditions test --timeout=9000", ["fork.ts"], "root\n"],
     ])("BUN_OPTIONS=%j bun %j prints %j", async (BUN_OPTIONS, args, printed) => {
       const { stdout, exitCode } = await run(args, { BUN_OPTIONS });
       expect(stdout).toBe(printed);
@@ -761,7 +771,6 @@ describe("bun", () => {
       ["test", "--conditions bun", { test: once("test") }, " 1 pass"],
       ["test", "--conditions bun", { test: once("--parallel test") }, " 1 pass"],
       ["test", "--title run", { test: once("test") }, " 1 pass"],
-      ["test", "", { test: once("--conditions bun --cwd . test") }, " 1 pass"],
       ["test", "", { test: once("--cwd cloud test") }, " 1 todo"],
       ["build", "", { build: once("--cwd use build file.ts") }, "// file.ts"],
       ["build", "", { build: once("--shell bun build file.ts") }, "// file.ts"],
@@ -774,13 +783,22 @@ describe("bun", () => {
       expect(exitCode).toBe(0);
     });
 
+    test.each(["{ nope", "[]", "null", "{}"])("a package.json with %j has no script to run", async text => {
+      const files = { "cloud/package.json": text };
+      const { stderr, exitCode } = await run(["run", "test"], {}, { test: once("--cwd cloud test") }, files);
+      expect(stderr).toContain(" 1 todo");
+      expect(exitCode).toBe(0);
+    });
+
     test.each([
       ["test", "--conditions app", "test", 0, "Usage: bun run "],
-      ["audit", "--conditions bun", "audit", 1, 'ModuleNotFound resolving "audit"'],
-      ["deploy", "--conditions bun", "deploy", 1, 'ModuleNotFound resolving "deploy"'],
-      ["deploy", "", "--conditions bun deploy", 1, 'ModuleNotFound resolving "deploy"'],
-      ["deploy", "", "--cwd use deploy", 1, "bun use is a subcommand reserved"],
-      ["test", "", "--shell bun --if-present test", 1, 'ModuleNotFound resolving "test"'],
+      ["audit", "--conditions bun", "audit", 1, "Write --conditions=bun in BUN_OPTIONS"],
+      ["deploy", "--conditions bun", "deploy", 1, "Write --conditions=bun in BUN_OPTIONS"],
+      ["deploy", "", "--conditions bun deploy", 1, "Write --conditions=bun"],
+      ["deploy", "", "--cwd use deploy", 1, "Write --cwd=use"],
+      ["test", "", "--shell bun --if-present test", 1, "Write --shell=bun"],
+      ["test", "", "--conditions bun --cwd . test", 1, "Write --conditions=bun"],
+      ["test", "", "--cwd auth --cwd=. test", 1, "Write --cwd=auth"],
     ])("the script %s does not start itself (BUN_OPTIONS=%j, %j)", async (name, BUN_OPTIONS, rest, starts, printed) => {
       const { stdout, stderr } = await run(["run", name], { BUN_OPTIONS }, { [name]: once(rest) });
       expect(stdout + stderr).toContain(printed);
@@ -827,7 +845,12 @@ describe("bun", () => {
       [["--cwd", "build"], "Missing entrypoints", 1],
       [["--conditions", "bun", "--cwd", "test"], "Missing entrypoints", 1],
       [["--conditions", "bun", "-u", "test"], "Invalid Argument '-u'", 1],
-      [["--shell", "bun", "--sequential", "test", "dev"], "more than one entry point", 1],
+      [["--cwd", "ci", ""], "bun install v", 0],
+      [["--cwd", "ci", "-p"], "bun install v", 0],
+      [["--cwd", "ci", "-p", ""], "bun install v", 0],
+      [["--cwd", "ci", "--omit", "dev", ""], "bun install v", 0],
+      [["--cwd", "ci", "-pf"], "bun install v", 0],
+      [["--cwd", "ci", "-p", "--frozen-lockfile"], "bun install v", 0],
       [["--cwd", "test", "--grep", "--version"], 'regex "--version" matched 0 tests', 1],
       [["--cwd", "test", "-tserver"], 'regex "server" matched 0 tests', 1],
       [["--coverage-dir", "test", "--cwd", "cloud", "-ut", "later", "test"], " 1 todo", 0],
@@ -838,7 +861,30 @@ describe("bun", () => {
     });
 
     test.each([
+      [["--cwd", "publish", "install"], "--cwd", "publish"],
+      [["--env-file", "rm", "add", "app"], "--env-file", "rm"],
+      [["--conditions", "bun", "install"], "--conditions", "bun"],
+      [["-r", "config", "install"], "-r", "config"],
+      [["--shell", "bun", "--sequential", "test", "dev"], "--shell", "bun"],
+      [["--title", "test", "--cwd", "app", "build"], "--title", "test"],
+      [["--title", "test", "--cwd=app", "build"], "--title", "test"],
+      [["--title", "upgrade", "-u", "http://localhost/", "test"], "--title", "upgrade"],
+    ])("bun %j runs neither command", async (args, flag, value) => {
+      const { stdout, stderr, exitCode } = await run(args);
+      expect({ stdout, stderr: stderr.replaceAll("\r\n", "\n") }).toEqual({
+        stdout: "",
+        stderr: `error: "${value}" is the value of ${flag} and the name of a command\nnote: Write ${flag}=${value}\n`,
+      });
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([
       [["--cwd", "test"]],
+      [["--cwd", "test", ""]],
+      [["--cwd", "test", "-cdev.toml"]],
+      [["--cwd", "test", "--shell", "system"]],
+      [["--cwd", "test", "--elide-lines", "0"]],
+      [["--cwd", "test", "--parallel", "a.test.ts"]],
       [["--cwd", "test", "--timeout", "9000"]],
       [["--cwd", "test", "-t", "passes"]],
       [["--cwd", "test", "--bail", "a.test.ts"]],
@@ -868,7 +914,6 @@ describe("bun", () => {
       [["-y", "-p=app", "x"], "bunx"],
       [["--cwd", "x", "-p", "app", "x"], "bunx"],
       [["--title", "upgrade", "upgrade"], "bun upgrade"],
-      [["--title", "upgrade", "-u", "http://localhost/", "test"], "bun upgrade"],
       [["--cwd", "test", "--no-script", "check", "test"], "bun check"],
       [["--cwd", "repl", "repl"], "bun run"],
     ])("bun %j --help is the help of %s", async (args, command) => {

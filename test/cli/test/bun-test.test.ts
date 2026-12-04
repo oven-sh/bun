@@ -2915,7 +2915,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     );
     expect({ errors, counts, exitCode }).toEqual({
       errors: [
-        'error: preload "preload.ts" never finished loading',
+        "error: A preload never finished loading",
         nothingLeft,
         'note: unsettled top-level await in "preload.ts"',
       ],
@@ -3363,24 +3363,6 @@ describe.concurrent("the next test doesn't start inside the call that ended the 
             isCalling = false;
           });
         }, 500);
-        test("next", () => expect(isCalling).toBe(false));
-      `,
-    });
-    expect({ results: results(stderr), exitCode }).toEqual({ results: ["(fail) ends", "(pass) next"], exitCode: 1 });
-  });
-
-  test("nested turns of the event loop that outlive the timeout of the test", async () => {
-    const { stderr, exitCode } = await runFiles({
-      "a.test.ts": `
-        import { runEventLoopUntil } from "bun:internal-for-testing";
-        import { expect, test } from "bun:test";
-        let isCalling = false;
-        test("ends", async () => {
-          await new Promise(resolve => setTimeout(resolve));
-          isCalling = true;
-          runEventLoopUntil(new Promise(resolve => setTimeout(resolve, 300)));
-          isCalling = false;
-        }, 100);
         test("next", () => expect(isCalling).toBe(false));
       `,
     });

@@ -3629,34 +3629,31 @@ describe("bundler", () => {
       ]);
     });
 
-    test("the build keeps the process alive", async () => {
-      using dir = tempDir("bun-build-setup-keeps-alive", {
-        "entry.js": entry,
-        "keeps-alive-fixture.ts": /* ts */ `
-          const setup = () => new Promise(resolve => setTimeout(resolve, 20).unref());
-          Bun.build({ entrypoints: ["./entry.js"], plugins: [{ name: "unref", setup }] }).then(({ success }) =>
-            console.log(success),
-          );
-        `,
-      });
-      expect(await runFixture(String(dir), "keeps-alive-fixture.ts")).toBe(true);
-    });
-
-    test("the build of a disposed Bun.ModuleGraph does not keep the process alive", async () => {
-      using dir = tempDir("bun-build-setup-disposed", {
+    test.each([
+      ["the second setup()", `{ name: "b", setup: () => (asked(), gate) }`],
+      ["onEnd()", `{ name: "b", setup: b => void b.onEnd(() => (asked(), gate)) }`],
+    ])("a Bun.ModuleGraph gets the rejection of its build that nothing handles, from %s", async (_, plugin) => {
+      using dir = tempDir("bun-build-setup-unhandled", {
         "entry.js": entry,
         "waits.js": /* js */ `
-          Bun.build({ entrypoints: ["./entry.js"], plugins: [{ name: "never", setup: () => never }] });
+          const plugins = [{ name: "a", setup: async () => void (await null) }, ${plugin}, { name: "c", setup() {} }];
+          Bun.build({ entrypoints: ["./entry.js"], plugins });
         `,
-        "disposed-fixture.ts": /* ts */ `
-          globalThis.never = new Promise(() => {});
-          const graph = new Bun.ModuleGraph({ globals: { never } });
+        "unhandled-fixture.ts": /* ts */ `
+          const gate = Promise.withResolvers(), asked = Promise.withResolvers(), reported = Promise.withResolvers();
+          process.on("unhandledRejection", error => reported.resolve("host: " + error.message));
+          const graph = new Bun.ModuleGraph({
+            globals: { gate: gate.promise, asked: asked.resolve },
+            onError: error => reported.resolve("graph: " + error.message),
+          });
           await graph.import(import.meta.dir + "/waits.js");
-          graph.dispose();
-          console.log(true);
+          await asked.promise;
+          await new Promise(setImmediate);
+          gate.reject(new Error("failed"));
+          console.log(JSON.stringify(await reported.promise));
         `,
       });
-      expect(await runFixture(String(dir), "disposed-fixture.ts")).toBe(true);
+      expect(await runFixture(String(dir), "unhandled-fixture.ts")).toBe("graph: failed");
     });
   });
 });

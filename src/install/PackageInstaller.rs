@@ -1691,6 +1691,7 @@ impl<'a> PackageInstaller<'a> {
         let node_modules_ref = bun_ptr::ParentRef::<NodeModulesFolder>::new(&self.node_modules);
         let mut installer = PackageInstall {
             cache_dir: Fd::INVALID, // assigned below
+            cache_dir_path: FileSystem::get().top_level_dir(),
             destination_dir_subpath,
             package_name: pkg_name,
             patch: patch_contents_hash
@@ -1746,7 +1747,9 @@ impl<'a> PackageInstaller<'a> {
                 if len > 0 {
                     installer.cache_dir_subpath = ZStr::from_buf(&self.folder_path_buf, len);
                 }
-                installer.cache_dir = self.manager_mut().get_cache_directory().handle.fd();
+                let cache = self.manager_mut().get_cache_directory();
+                installer.cache_dir = cache.handle.fd();
+                installer.cache_dir_path = &cache.path;
             }
             resolution::Tag::Folder | resolution::Tag::Workspace => {
                 let is_workspace = resolution.tag == resolution::Tag::Workspace;
@@ -2062,8 +2065,8 @@ impl<'a> PackageInstaller<'a> {
                         // One declared by an npm manifest (`Package::from_npm`) is verbatim,
                         // i.e. relative to the declaring package, which installs at
                         // `dirname(node_modules.path)` because transitive folders never hoist.
-                        let dir_name = bun_paths::dirname(&self.node_modules.path)
-                            .unwrap_or(&self.node_modules.path);
+                        let dir_name = bun_paths::dirname(&installer.node_modules.path)
+                            .unwrap_or(&installer.node_modules.path);
 
                         let owned_cache_dir = match self.root_node_modules_folder.open_dir(
                             dir_name,
@@ -2081,6 +2084,7 @@ impl<'a> PackageInstaller<'a> {
                             }
                         };
                         installer.cache_dir = owned_cache_dir.fd();
+                        installer.cache_dir_path = dir_name;
 
                         let result = if resolution.tag == resolution::Tag::Root {
                             installer.install_from_link(
@@ -2153,7 +2157,9 @@ impl<'a> PackageInstaller<'a> {
                             tree_id: self.node_modules.tree_id,
                             dependency_id,
                             tree_dir: destination_fd,
-                            cache_dir: installer.cache_dir,
+                            #[cfg(windows)]
+                            tree_path: self.node_modules.path.as_slice().into(),
+                            cache: self.manager_mut().get_cache_directory(),
                             cache_dir_subpath: installer.cache_dir_subpath.to_zbox(),
                             destination_dir_subpath: bun_core::ZBox::from_bytes(
                                 alias.slice(string_buf!()),

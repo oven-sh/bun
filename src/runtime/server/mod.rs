@@ -1389,6 +1389,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let Some(bake_options) = &mut config.bake else {
             return Ok(());
         };
+        let bundler_options = &mut bake_options.bundler_options;
+        let pending_plugins = (bundler_options.plugin_setup.try_swap())
+            .and_then(|setup| Some((bundler_options.plugin.take()?, setup)));
         let mut dev = crate::bake::DevServer::init(crate::bake::DevServer::Options {
             arena: &bake_options.arena,
             root: bake_options.root.as_zstr(),
@@ -1399,6 +1402,12 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             broadcast_console_log_from_browser_to_server: config
                 .broadcast_console_log_from_browser_to_server_for_bake,
         })?;
+        if let Some((plugin, setup)) = pending_plugins {
+            dev.plugin_state = crate::bake::DevServer::PluginState::Pending;
+            let server = AnyServer::from(std::ptr::from_ref(self));
+            let plugins = ServePlugins::init_pending(self.global_this(), plugin, setup, server);
+            self.plugins.set(Some(plugins));
+        }
         // A reload gets here after `set_inspector_server_id` ran.
         dev.inspector_server_id = self.inspector_server_id.get();
         self.dev_server.set(Some(dev));

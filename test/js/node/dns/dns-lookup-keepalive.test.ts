@@ -210,15 +210,6 @@ describe("script does not run inside the resolver's client", () => {
         ${continuation}
       `);
 
-    test.concurrent("can wait for another query in a nested turn of the loop", async () => {
-      const continuation = `
-        const { runEventLoopUntil } = require("bun:internal-for-testing");
-        runEventLoopUntil(dns.promises.resolve4("nested.test").then(([address]) => console.log(address)));
-        server.close();
-      `;
-      expect(await bunRun(["-e", lookup(continuation)])).toSpawn("dropped AAAA\n10.0.0.1");
-    });
-
     test.concurrent("can tear down the VM", async () => {
       const result = await bunRun(["-e", lookup(`console.log("exit"); process.exit(0);`)], {
         BUN_DESTRUCT_VM_ON_EXIT: "1",

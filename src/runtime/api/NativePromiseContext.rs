@@ -26,6 +26,7 @@ use bun_jsc::{JSGlobalObject, JSValue};
 use bun_ptr::{AnyRefCounted, RefPtr};
 
 use crate::api::html_rewriter;
+use crate::api::js_bundler::js_bundler::ParkedBuild;
 use crate::api::server;
 use crate::webcore::s3::multipart::NetworkSink;
 
@@ -62,10 +63,12 @@ pub(crate) enum Tag {
     HTMLRewriterPipeFree,
     /// The pump of an S3 stream upload (`NetworkSink`).
     S3UploadStream,
+    /// A `Bun.build()` call that waits for `setup()`.
+    ParkedBuild,
 }
 
 impl Tag {
-    pub(crate) const COUNT: usize = 11;
+    pub(crate) const COUNT: usize = 12;
 
     #[inline]
     const fn from_raw(n: u8) -> Tag {
@@ -81,6 +84,7 @@ impl Tag {
             8 => Tag::HTMLRewriterSuspension,
             9 => Tag::HTMLRewriterPipeFree,
             10 => Tag::S3UploadStream,
+            11 => Tag::ParkedBuild,
             _ => unreachable!(),
         }
     }
@@ -114,6 +118,9 @@ impl NativePromiseContextType for html_rewriter::RewriterPipe {
 }
 impl NativePromiseContextType for NetworkSink {
     const TAG: Tag = Tag::S3UploadStream;
+}
+impl NativePromiseContextType for ParkedBuild {
+    const TAG: Tag = Tag::ParkedBuild;
 }
 
 // `&JSGlobalObject` is ABI-identical to a non-null pointer. `ctx` is stored
@@ -176,10 +183,16 @@ unsafe extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u
     bun_removable_features::removable_definition!(Serve, Bun__NativePromiseContext__destroy);
     bun_removable_features::removable_definition!(HtmlRewriter, Bun__NativePromiseContext__destroy);
     bun_removable_features::removable_definition!(S3Client, Bun__NativePromiseContext__destroy);
+    bun_removable_features::removable_definition!(Bundler, Bun__NativePromiseContext__destroy);
     // SAFETY: fn contract.
-    let claim = unsafe { Claim::from_raw(ctx, Tag::from_raw(tag)) };
-    claim.clear_remembered_cell();
-    DeferredDerefTask::schedule(claim);
+    match unsafe { Claim::from_raw(ctx, Tag::from_raw(tag)) } {
+        // Holds no JS value.
+        Claim::ParkedBuild(parked) => drop(parked),
+        claim => {
+            claim.clear_remembered_cell();
+            DeferredDerefTask::schedule(claim);
+        }
+    }
 }
 
 macro_rules! claims {
@@ -233,7 +246,8 @@ claims! {
     DebugHTTPSServerMuxRequestContext;
     HTMLRewriterSuspension(html_rewriter::RewriterPipe),
     HTMLRewriterPipeFree(html_rewriter::RewriterPipe),
-    S3UploadStream(NetworkSink)
+    S3UploadStream(NetworkSink),
+    ParkedBuild(ParkedBuild)
 }
 
 /// Defers the GC-triggered deref to the next event-loop tick so it runs

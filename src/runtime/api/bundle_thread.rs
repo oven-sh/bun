@@ -11,24 +11,16 @@ use bun_bundler::bundle_v2::dispatch::Turn;
 use bun_core::{Generation, Output, zstr};
 use bun_event_loop::BoxedTask;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JsPtr, LoopKind, Ticket, VmHandle};
+use bun_jsc::{LoopKind, Ticket, VmHandle};
 use bun_threading::guarded::GuardedLock;
 use bun_threading::{Condition, Guarded, Mutex};
 
 use super::{BundleJs, JSBundleCompletionTask};
-use crate::api::js_bundler::js_bundler::ParkedBuild;
 
 /// How long the plugins may be silent if a build is likely to be ahead of one that it needs. Per started build.
 const SHORT_PATIENCE: Duration = Duration::from_millis(100);
 /// The same if that is less likely, the first time.
 const LONG_PATIENCE: Duration = Duration::from_secs(1);
-
-/// A `Bun.build()` call that waits for `setup()`.
-struct Parked {
-    call: u64,
-    vm: VmHandle,
-    build: JsPtr<ParkedBuild>,
-}
 
 #[derive(Clone, Copy)]
 struct Order {
@@ -113,7 +105,8 @@ struct Started {
 }
 
 struct State {
-    parked: Vec<Parked>,
+    /// The `Bun.build()` calls that wait for `setup()`.
+    parked: Vec<u64>,
     /// For `Order`.
     clock: u64,
     queue: VecDeque<QueuedBuild>,
@@ -298,19 +291,19 @@ impl Turn for Seat {
     }
 }
 
-/// Returns the number of the call, which it keeps if it has one.
-pub(crate) fn park(call: Option<u64>, vm: &VirtualMachine, build: JsPtr<ParkedBuild>) -> u64 {
-    let vm = vm.handle();
+/// Returns the number of the call.
+pub(crate) fn park() -> u64 {
     let mut state = STATE.lock();
-    let call = call.unwrap_or_else(|| state.tick_clock());
-    state.parked.push(Parked { call, vm, build });
+    let call = state.tick_clock();
+    state.parked.push(call);
     call
 }
 
-pub(crate) fn unpark(call: u64) -> Option<JsPtr<ParkedBuild>> {
+pub(crate) fn unpark(call: u64) {
     let mut state = STATE.lock();
-    let index = state.parked.iter().position(|it| it.call == call)?;
-    Some(state.parked.swap_remove(index).build)
+    if let Some(index) = state.parked.iter().position(|&it| it == call) {
+        state.parked.swap_remove(index);
+    }
 }
 
 pub(super) fn enqueue(task: Box<JSBundleCompletionTask>, vm: &VirtualMachine, call: Option<u64>) {
@@ -320,7 +313,7 @@ pub(super) fn enqueue(task: Box<JSBundleCompletionTask>, vm: &VirtualMachine, ca
     let queued = state.tick_clock();
     let call = call.unwrap_or(queued);
     let patience = (state.parked.iter())
-        .map(|it| match it.call < call {
+        .map(|&it| match it < call {
             true => SHORT_PATIENCE,
             false => LONG_PATIENCE,
         })
@@ -376,8 +369,7 @@ impl StuckBuildsProbe {
     pub(crate) fn run(&self, vm: &VirtualMachine) {
         let handle = vm.handle();
         let mut state = STATE.lock();
-        let builds = (state.parked.iter().filter(|it| it.vm == handle)).count()
-            + (state.queue.iter().filter(|it| it.vm == handle)).count()
+        let builds = (state.queue.iter().filter(|it| it.vm == handle)).count()
             + (state.started.iter().filter(|it| it.vm == handle)).count();
         let found = if PROGRESS.load(Ordering::SeqCst) != self.progress {
             Probe::NotSent

@@ -4,7 +4,7 @@ use bun_options_types::LoaderExt as _;
 use core::ffi::c_void;
 
 use crate::generated_bindgen::js_bundler::{
-    Bun__Bundler__onRejectSetup, Bun__Bundler__onResolveSetup, js_BuildArtifact as js,
+    Bun__JSBundler__onRejectSetup, Bun__JSBundler__onResolveSetup, js_BuildArtifact as js,
 };
 use crate::webcore::Blob;
 use crate::webcore::blob::BlobExt;
@@ -34,7 +34,9 @@ use bun_bundler_jsc::options_jsc::{compile_target_from_js, compile_target_from_s
 
 pub(crate) mod js_bundler {
     use super::*;
+    use crate::api::native_promise_context;
     use bun_core::Utf8Bytes;
+    use bun_ptr::RefPtr;
     use core::ptr::NonNull;
 
     type OwnedString = MutableString;
@@ -873,30 +875,8 @@ pub(crate) mod js_bundler {
         }
     }
 
-    /// With the compile target of a `bun-<target>`.
-    fn parse_target(
-        global_this: &JSGlobalObject,
-        target: &[u8],
-    ) -> JsResult<(Target, Option<CompileTarget>)> {
-        if target.starts_with(b"bun-") {
-            let compile_target = compile_target_from_slice(global_this, target)?;
-            return Ok((Target::Bun, Some(compile_target)));
-        }
-        match options::TARGET_MAP.get(target) {
-            Some(target) => Ok((*target, None)),
-            None => Err(global_this.throw_invalid_arguments(format_args!(
-                "Expected target to be one of 'browser', 'node', 'bun', 'macro', or 'bun-<target>', got {}",
-                bstr::BStr::new(target)
-            ))),
-        }
-    }
-
     impl Config {
-        fn from_js(
-            global_this: &JSGlobalObject,
-            config: JSValue,
-            target: Option<&[u8]>,
-        ) -> JsResult<Config> {
+        fn for_target(global_this: &JSGlobalObject, target: JSValue) -> JsResult<Config> {
             // Config implements Drop, so functional-record-update from Default::default()
             // is rejected by rustc (E0509). Construct default then mutate instead.
             let mut this = Config::default();
@@ -904,16 +884,103 @@ pub(crate) mod js_bundler {
             this.define.dupe_keys = true;
             // errdefer this.deinit(allocator) — handled by `impl Drop for Config` on `?` paths.
 
-            let mut did_set_target = false;
-            if let Some(target) = target {
-                let (target, compile_target) = parse_target(global_this, target)?;
-                this.target = target;
-                this.compile = compile_target.map(|compile_target| CompileOptions {
-                    compile_target,
-                    ..Default::default()
-                });
-                did_set_target = true;
+            if !target.is_undefined_or_null() {
+                if !target.is_string() {
+                    return Err(
+                        global_this.throw_invalid_property_type(b"target", "string", target)
+                    );
+                }
+                let slice = target.to_utf8(global_this)?;
+                if slice.slice().starts_with(b"bun-") {
+                    this.compile = Some(CompileOptions {
+                        compile_target: compile_target_from_slice(global_this, slice.slice())?,
+                        ..Default::default()
+                    });
+                    this.target = Target::Bun;
+                } else {
+                    this.target = match options::TARGET_MAP.get(slice.slice()) {
+                        Some(t) => *t,
+                        None => {
+                            return Err(global_this.throw_invalid_arguments(
+                                format_args!(
+                                    "Expected target to be one of 'browser', 'node', 'bun', 'macro', or 'bun-<target>', got {}",
+                                    bstr::BStr::new(slice.slice())
+                                ),
+                            ));
+                        }
+                    };
+                }
             }
+            Ok(this)
+        }
+
+        /// Stops at a `setup()` or `onStart()` callback that has not finished, and returns its promise.
+        fn set_up_plugins(
+            &self,
+            config: JSValue,
+            iter: &mut jsc::JSArrayIterator<'_>,
+            mut onstart_promise_array: JSValue,
+            plugins: &mut Option<OwnedPlugin>,
+        ) -> JsResult<Option<JSValue>> {
+            let global_this = iter.global;
+            while let Some(plugin) = iter.next()? {
+                if !plugin.is_object() {
+                    return Err(global_this
+                        .throw_invalid_arguments(format_args!("Expected plugin to be an object")));
+                }
+
+                if let Some(slice) = plugin.get_optional_slice(global_this, b"name")? {
+                    if slice.slice().is_empty() {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "Expected plugin to have a non-empty name"
+                        )));
+                    }
+                    drop(slice);
+                } else {
+                    return Err(global_this
+                        .throw_invalid_arguments(format_args!("Expected plugin to have a name")));
+                }
+
+                let Some(function) = plugin.get_function(global_this, b"setup")? else {
+                    return Err(global_this.throw_invalid_arguments(format_args!(
+                        "Expected plugin to have a setup() function"
+                    )));
+                };
+
+                let bun_plugins = plugins.get_or_insert_with(|| {
+                    OwnedPlugin::new(
+                        global_this,
+                        match self.target {
+                            Target::Bun | Target::BunMacro => BunPluginTarget::Bun,
+                            Target::Node => BunPluginTarget::Node,
+                            _ => BunPluginTarget::Browser,
+                        },
+                    )
+                });
+
+                let plugin_result = bun_plugins.add_plugin(
+                    function,
+                    config,
+                    onstart_promise_array,
+                    iter.i == iter.len,
+                    false,
+                )?;
+                if plugin_result.as_promise().is_some() {
+                    return Ok(Some(plugin_result));
+                }
+                onstart_promise_array = plugin_result;
+            }
+            Ok(None)
+        }
+
+        /// `target` is `config.target` from before the plugins were set up.
+        fn from_js(
+            global_this: &JSGlobalObject,
+            config: JSValue,
+            target: JSValue,
+        ) -> JsResult<Config> {
+            let mut this = Config::for_target(global_this, target)?;
+            let did_set_target = !target.is_undefined_or_null();
 
             if let Some(macros_flag) = config.get_boolean_loose(global_this, "macros")? {
                 this.no_macros = !macros_flag;
@@ -1803,188 +1870,171 @@ pub(crate) mod js_bundler {
                  const result = Bun.spawnSync([\"bun\", \"build\", entrypoint, \"--format=esm\"]);")));
         }
 
-        let target = config.get_optional_slice(global_this, b"target")?;
-        let plugin_target = match &target {
-            Some(target) => match parse_target(global_this, target.slice())?.0 {
-                Target::Bun | Target::BunMacro => BunPluginTarget::Bun,
-                Target::Node => BunPluginTarget::Node,
-                _ => BunPluginTarget::Browser,
-            },
-            None => BunPluginTarget::Browser,
-        };
-        let (plugins, plugin_count) = match config.get_array(global_this, "plugins")? {
-            Some(plugins) => (plugins, plugins.get_length(global_this)? as u32),
-            None => (JSValue::UNDEFINED, 0),
-        };
-
-        let promise = jsc::JSPromiseStrong::init(global_this);
-        let result = promise.value();
-        PendingBuild {
-            call: None,
-            config: jsc::Strong::create(config, global_this),
-            target,
-            plugins: jsc::Strong::create(plugins, global_this),
-            plugin_count,
-            next_plugin: 0,
-            host: (plugin_count > 0).then(|| OwnedPlugin::new(global_this, plugin_target)),
-            promise,
+        let target = (config.get(global_this, "target")?).unwrap_or(JSValue::UNDEFINED);
+        match config.get_array(global_this, "plugins")? {
+            Some(array) => {
+                let iter = array.array_iterator(global_this)?;
+                continue_build(config, target, array, iter, JSValue::UNDEFINED, None, None)
+            }
+            None => start_build(global_this, config, target, None, None),
         }
-        .run(global_this, JSValue::UNDEFINED)?;
-        Ok(result)
     }
 
-    /// A `Bun.build()` call until its bundle is scheduled.
-    struct PendingBuild {
-        call: Option<u64>,
-        config: jsc::Strong,
-        /// Read before the first `setup()`, like `plugins`. The other options are read after the last, which may change them.
-        target: Option<Utf8Bytes<'static>>,
-        plugins: jsc::Strong,
-        plugin_count: u32,
-        next_plugin: u32,
-        host: Option<OwnedPlugin>,
-        promise: jsc::JSPromiseStrong,
-    }
-
+    /// `bundle_thread` knows of a call that waits for `setup()` until that settles, can't settle any more, or the context of the caller stops.
+    // (Aligned for `NativePromiseContext`, which packs its tag into the pointer's low bits.)
+    #[derive(bun_ptr::CellRefCounted)]
+    #[repr(align(16))]
     pub(crate) struct ParkedBuild {
-        build: PendingBuild,
-        _keep_alive: bun_io::JsKeepAlive,
+        ref_count: core::cell::Cell<u32>,
+        call: u64,
         abort_handle: jsc::AbortHandle,
     }
 
     jsc::impl_abort_handle_owner!(ParkedBuild, abort_handle, |this, _cause| {
-        // SAFETY: trait contract — `this` is live (armed ⇒ still parked).
-        let call = unsafe { &*this }.build.call;
-        drop(call.and_then(PendingBuild::unpark));
+        // SAFETY: trait contract — `this` is live.
+        unpark(unsafe { &*this }.call);
     });
 
-    impl PendingBuild {
-        /// `setup_result` is what `runSetupFunction` last gave.
-        fn run(mut self, global: &JSGlobalObject, mut setup_result: JSValue) -> JsResult<()> {
-            let context = global.bun_vm().context_of_caller();
-            loop {
-                if setup_result.as_any_promise().is_some() {
-                    self.park(global, context, setup_result);
-                    return Ok(());
-                }
-                if let Some(err) = setup_result.to_error() {
-                    return Err(global.throw_value(err));
-                }
-                match &self.host {
-                    Some(host) if self.next_plugin < self.plugin_count => {
-                        let plugin = self.plugins.get().get_index(global, self.next_plugin)?;
-                        self.next_plugin += 1;
-                        setup_result = host.add_plugin(
-                            setup_function_of(global, plugin)?,
-                            self.config.get(),
-                            setup_result,
-                            self.next_plugin == self.plugin_count,
-                            false,
-                        )?;
-                    }
-                    _ => break,
-                }
-            }
-
-            let config = Config::from_js(global, self.config.get(), self.target.as_deref())?;
-            let owner = BuildOwner::Promise {
-                promise: self.promise,
-                plugins: self.host,
-            };
-            JSBundleCompletionTask::schedule(config, global, context.id(), owner, self.call);
-            Ok(())
-        }
-
-        fn park(
-            self,
-            global: &JSGlobalObject,
-            context: &jsc::ScriptExecutionContext,
-            setup: JSValue,
-        ) {
-            let call = self.call;
-            let parked = bun_core::heap::alloc_nn(ParkedBuild {
-                build: self,
-                _keep_alive: bun_io::JsKeepAlive::active(),
-                abort_handle: jsc::AbortHandle::for_owner::<ParkedBuild>(),
-            });
-            // SAFETY: it stays where it is until `unpark` frees it, on this thread.
-            let call = unsafe {
-                let call = park(call, global.bun_vm(), jsc::JsPtr::new(parked));
-                (*parked.as_ptr()).build.call = Some(call);
-                parked.as_ref().abort_handle.set_only_waits_to_be_closed();
-                jsc::AbortHandle::arm_owner(parked.as_ptr(), context);
-                call
-            };
-            setup.then_with_value(
-                global,
-                JSValue::js_number_from_uint64(call),
-                Bun__Bundler__onResolveSetup,
-                Bun__Bundler__onRejectSetup,
-            );
-        }
-
-        /// `None` once the context of the caller has stopped.
-        fn unpark(call: u64) -> Option<Self> {
-            // SAFETY: the allocation of `park`, which the list has given up.
-            Some(unsafe { bun_core::heap::take(unpark(call)?.as_ptr()) }.build)
+    impl Drop for ParkedBuild {
+        fn drop(&mut self) {
+            bun_removable_features::removable_body_behind_value!(Bundler, { unpark(self.call) });
         }
     }
 
-    fn setup_function_of(global: &JSGlobalObject, plugin: JSValue) -> JsResult<JSValue> {
-        if !plugin.is_object() {
-            return Err(
-                global.throw_invalid_arguments(format_args!("Expected plugin to be an object"))
-            );
+    impl ParkedBuild {
+        fn new(context: &jsc::ScriptExecutionContext) -> RefPtr<Self> {
+            let parked = RefPtr::new(ParkedBuild {
+                ref_count: core::cell::Cell::new(1),
+                call: park(),
+                abort_handle: jsc::AbortHandle::for_owner::<ParkedBuild>(),
+            });
+            parked.abort_handle.set_only_waits_to_be_closed();
+            // SAFETY: it stays where it is until its drop, on this thread, which disarms it.
+            unsafe { jsc::AbortHandle::arm_owner(parked.as_ptr(), context) };
+            parked
         }
-        match plugin.get_optional_slice(global, b"name")? {
-            Some(name) if name.slice().is_empty() => {
-                return Err(global.throw_invalid_arguments(format_args!(
-                    "Expected plugin to have a non-empty name"
-                )));
-            }
-            Some(_) => {}
-            None => {
-                return Err(
-                    global.throw_invalid_arguments(format_args!("Expected plugin to have a name"))
-                );
-            }
-        }
-        plugin.get_function(global, b"setup")?.ok_or_else(|| {
-            global
-                .throw_invalid_arguments(format_args!("Expected plugin to have a setup() function"))
-        })
+    }
+
+    /// A call that has returned, and the promise that it returned.
+    type Returned = (RefPtr<ParkedBuild>, JSValue);
+
+    /// Plugins must be resolved first as they are allowed to mutate the config JSValue
+    fn continue_build(
+        config: JSValue,
+        target: JSValue,
+        array: JSValue,
+        mut iter: jsc::JSArrayIterator<'_>,
+        onstart_promise_array: JSValue,
+        mut plugins: Option<OwnedPlugin>,
+        returned: Option<Returned>,
+    ) -> JsResult<JSValue> {
+        let global = iter.global;
+        let context = global.bun_vm().context_of_caller();
+        let Some(setup) = Config::for_target(global, target)?.set_up_plugins(
+            config,
+            &mut iter,
+            onstart_promise_array,
+            &mut plugins,
+        )?
+        else {
+            return start_build(global, config, target, plugins, returned);
+        };
+
+        let (parked, promise) = returned.unwrap_or_else(|| {
+            let promise = jsc::JSPromise::create(global).to_js();
+            (ParkedBuild::new(context), promise)
+        });
+        let pending = [
+            promise,
+            config,
+            target,
+            array,
+            JSValue::js_number(iter.i.into()),
+            JSValue::js_number(iter.len.into()),
+            plugins.unwrap().into_js(),
+        ];
+        let pending = JSValue::create_array_from_slice(global, &pending)?;
+        setup.then_with_value(
+            global,
+            native_promise_context::create(global, parked, pending),
+            Bun__JSBundler__onResolveSetup,
+            Bun__JSBundler__onRejectSetup,
+        );
+        Ok(promise)
     }
 
     pub(crate) fn on_resolve_setup(
         cx: &mut JsScope<'_>,
-        setup_result: JsLocal<'_>,
-        call: JsLocal<'_>,
+        onstart_promise_array: JsLocal<'_>,
+        (parked, cell): (Option<RefPtr<ParkedBuild>>, JsLocal<'_>),
     ) -> JsResult<()> {
-        let global = cx.global();
-        let Some(build) = PendingBuild::unpark(call.to_js().as_number() as u64) else {
+        let Some(parked) = parked.filter(|it| !it.abort_handle.context_stopped()) else {
             return Ok(());
         };
-        let promise = build.promise.value();
-        build.run(global, setup_result.to_js()).or_else(|err| {
-            let err = match err {
-                jsc::JsError::Thrown if !global.has_pending_termination_exception() => {
-                    Ok(global.take_error(err))
-                }
-                err => Err(err),
-            };
-            (promise.as_promise().unwrap()).reject_with_async_stack(global, err)
-        })
+        let global = cx.global();
+        let pending = native_promise_context::take_held(cell.to_js());
+        let get = |i| pending.get_direct_index(global, i);
+        let (promise, config, target, array) = (get(0)?, get(1)?, get(2)?, get(3)?);
+        let (i, len) = (get(4)?.as_number() as u32, get(5)?.as_number() as u32);
+        // SAFETY: `continue_build` put it there.
+        let plugins = Some(unsafe { OwnedPlugin::from_js(get(6)?) });
+        let iter = jsc::JSArrayIterator::resume(array, global, i, len);
+        let onstart_promise_array = onstart_promise_array.to_js();
+        let err = match continue_build(
+            config,
+            target,
+            array,
+            iter,
+            onstart_promise_array,
+            plugins,
+            Some((parked, promise)),
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err @ jsc::JsError::Thrown) if !global.has_pending_termination_exception() => {
+                Ok(global.take_error(err))
+            }
+            Err(err) => Err(err),
+        };
+        (promise.as_promise().unwrap()).reject_with_async_stack(global, err)
     }
 
     pub(crate) fn on_reject_setup(
         cx: &mut JsScope<'_>,
-        reason: JsLocal<'_>,
-        call: JsLocal<'_>,
+        error: JsLocal<'_>,
+        (parked, cell): (Option<RefPtr<ParkedBuild>>, JsLocal<'_>),
     ) -> JsResult<()> {
-        match PendingBuild::unpark(call.to_js().as_number() as u64) {
-            Some(mut build) => build.promise.reject(cx.global(), Ok(reason.to_js())),
-            None => Ok(()),
-        }
+        drop(parked);
+        let global = cx.global();
+        let pending = native_promise_context::take_held(cell.to_js());
+        let promise = pending.get_direct_index(global, 0)?;
+        (promise.as_promise().unwrap()).reject(global, Ok(error.to_js()))
+    }
+
+    fn start_build(
+        global_this: &JSGlobalObject,
+        config: JSValue,
+        target: JSValue,
+        plugins: Option<OwnedPlugin>,
+        returned: Option<Returned>,
+    ) -> JsResult<JSValue> {
+        let context = global_this.bun_vm().context_of_caller().id();
+        let config = Config::from_js(global_this, config, target)?;
+
+        let (call, strong) = match returned {
+            Some((parked, promise)) => {
+                let mut strong = jsc::JSPromiseStrong::empty();
+                strong.set(global_this, promise);
+                (Some(parked.call), strong)
+            }
+            None => (None, jsc::JSPromiseStrong::init(global_this)),
+        };
+        let promise = strong.value();
+        let owner = BuildOwner::Promise {
+            promise: strong,
+            plugins,
+        };
+        JSBundleCompletionTask::schedule(config, global_this, context, owner, call);
+        Ok(promise)
     }
 
     // NOTE: `Resolve`/`Load`/`MiniImportRecord`/etc. are owned by
@@ -2257,6 +2307,19 @@ pub(crate) mod js_bundler {
 
         pub(crate) fn as_non_null(&self) -> NonNull<Plugin> {
             self.0
+        }
+
+        /// Gives up the root without cancelling anything.
+        fn into_js(self) -> JSValue {
+            let plugin = JSValue::from_cell(core::mem::ManuallyDrop::new(self).0.as_ptr());
+            plugin.unprotect();
+            plugin
+        }
+
+        /// SAFETY: `plugin` came from `into_js`.
+        unsafe fn from_js(plugin: JSValue) -> Self {
+            plugin.protect();
+            Self(NonNull::from(plugin.get_object().unwrap()).cast())
         }
     }
 

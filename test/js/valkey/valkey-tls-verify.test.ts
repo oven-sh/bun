@@ -1,3 +1,4 @@
+import { runEventLoopUntil } from "bun:internal-for-testing";
 import { RedisClient } from "bun";
 import { describe, expect, mock, test } from "bun:test";
 import { bunEnv, bunExe, isIPv6, isWindows, tls as localhostTls, nodeExe, tempDir } from "harness";
@@ -6,7 +7,7 @@ import fs from "node:fs";
 import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import tls from "node:tls";
-import { loopbackFence, runEventLoopUntil } from "../sql/wire-frames";
+import { loopbackFence } from "../sql/wire-frames";
 
 // Server presents a cert for CN=agent1 (no SAN), signed by ca1.
 // A client connecting to host "localhost" with ca1 trusted will pass chain
@@ -570,11 +571,11 @@ describe("RedisClient tls.checkServerIdentity", () => {
     let calls = 0;
     const checkServerIdentity = () => {
       if (calls++ > 0) return;
-      runEventLoopUntil(async () => {
-        control.write("renegotiate");
-        await once(control, "data");
-        await loopbackFence();
-      });
+      // Without a timer, the nested loop sleeps up to 1 s per fence.
+      const wake = setInterval(() => {}, 1);
+      control.write("renegotiate");
+      runEventLoopUntil(once(control, "data").then(loopbackFence));
+      clearInterval(wake);
       return refusal();
     };
     expect(await ping(`rediss://127.0.0.1:${port}`, { ca: localhostTls.cert, checkServerIdentity })).toBe("PIN");

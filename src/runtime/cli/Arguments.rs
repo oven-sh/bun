@@ -853,6 +853,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--dts                            Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir. Implies --check"
         ),
         parse_param!(
+            "--library                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
+        ),
+        parse_param!(
             "--emit-dce-annotations           Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed."
         ),
         parse_param!(
@@ -903,9 +906,6 @@ const BUILD_PARAMS: &[ParamType] =
     concat_params!(BUILD_ONLY_PARAMS, TRANSPILER_PARAMS_, BASE_PARAMS_);
 
 pub(crate) const COMPILE_ONLY_PARAMS: &[ParamType] = &[
-    parse_param!(
-        "--library                        Build a package to publish instead of an executable: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
-    ),
     parse_param!(
         "--no-aot                         Bundle the JavaScript into the executable instead of compiling it to machine code, like bun build --compile"
     ),
@@ -1926,7 +1926,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.bundler_options.ignore_dce_annotations = args.flag(b"--ignore-dce-annotations");
 
     if is_build {
-        parse_build_command_options(cmd, &args, &mut opts, ctx, &mut diag);
+        parse_build_command_options(cmd, &args, &unknown_long_flags, &mut opts, ctx, &mut diag);
     }
 
     if opts.entry_points.is_empty() {
@@ -2045,6 +2045,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if cmd == CommandTag::BuildCommand
             && opts.entry_points.is_empty()
             && !ctx.bundler_options.bake
+            && !ctx.bundler_options.library
         {
             bun_core::prettyln!(
                 "<r><b>bun build <r><d>v{}<r>",
@@ -2496,23 +2497,47 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
 fn parse_build_command_options(
     cmd: CommandTag,
     args: &clap::Args<clap::Help>,
+    unknown_long_flags: &[clap::UnknownLongFlag<'_>],
     opts: &mut api::TransformOptions,
     ctx: Context<'_>,
     diag: &mut clap::Diagnostic,
 ) {
     bun_removable_features::removable_definition!(BuildCommand, parse_build_command_options);
-    let library = cmd == CommandTag::CompileCommand && args.flag(b"--library");
-    let compiles = args.flag(b"--compile") || (cmd == CommandTag::CompileCommand && !library);
+    let library = args.flag(b"--library");
+    let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
+    if library || cmd == CommandTag::CompileCommand {
+        let before = cli::script_or_command::count_before_command(args.positionals());
+        ctx.positionals.drain(..before);
+    }
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {
+        if cmd == CommandTag::CompileCommand {
+            Output::err_generic(
+                "bun compile builds an executable. To build a package, run bun build --library",
+                (),
+            );
+            Global::exit(1);
+        }
         let unsupported = [
             ("--compile", args.flag(b"--compile")),
             ("--aot", args.flag(b"--aot")),
             ("--trim", args.flag(b"--trim")),
+            ("--bytecode", args.flag(b"--bytecode")),
+            ("--app", args.flag(b"--app")),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));
+            Global::exit(1);
+        }
+        if let Some(flag) = unknown_long_flags.iter().find(|flag| {
+            !flag.is_from_bun_options
+                && cli::script_or_command::is_long_flag_about_scripts(flag.name)
+        }) {
+            Output::err_generic(
+                "--library builds one package, so it cannot be used with --{}. To run \"build\" scripts, use bun run",
+                (BStr::new(flag.name),),
+            );
             Global::exit(1);
         }
         if args.option(b"--outfile").is_some() {

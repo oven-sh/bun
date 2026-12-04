@@ -38,15 +38,17 @@ export const build = b.fn({
   rustPath: "crate::api::js_bundler::js_bundler::build",
 });
 
-const reaction = { ...js, feature: "Bundler", args: { value: b.any, call: b.any } } as const;
+const parked = b.nativePromiseContext("crate::api::js_bundler::js_bundler::ParkedBuild").withValue;
+/** The reactions to the promise of a build's plugin `setup()` calls. */
+const reaction = { ...js, feature: "Bundler", args: { value: b.any, parked } } as const;
 export const onResolveSetup = b.fn({
   ...reaction,
-  export: "Bun__Bundler__onResolveSetup",
+  export: "Bun__JSBundler__onResolveSetup",
   rustPath: "crate::api::js_bundler::js_bundler::on_resolve_setup",
 });
 export const onRejectSetup = b.fn({
   ...reaction,
-  export: "Bun__Bundler__onRejectSetup",
+  export: "Bun__JSBundler__onRejectSetup",
   rustPath: "crate::api::js_bundler::js_bundler::on_reject_setup",
 });
 

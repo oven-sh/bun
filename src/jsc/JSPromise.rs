@@ -200,6 +200,11 @@ impl JSPromise {
         crate::cpp::JSC__JSPromise__setHandled(self)
     }
 
+    /// Settles like `from`, without looking up its `then`.
+    pub fn pipe_from(&self, global: &JSGlobalObject, from: &JSPromise) {
+        crate::cpp::JSC__JSPromise__pipeFrom(self, global, from)
+    }
+
     /// Create a new resolved promise resolving to a given value.
     ///
     /// Note: If you want the result as a `JSValue`, use `resolved_promise_value` instead.

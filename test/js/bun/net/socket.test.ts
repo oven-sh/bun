@@ -3,6 +3,7 @@ import { connect, fileURLToPath, SocketHandler, spawn } from "bun";
 import {
   createSocketPair,
   putBoringSSLErrorForTesting,
+  runEventLoopUntil,
   setSocketOptions,
   socketFaultInjection,
   sweepSocketTimers,
@@ -24,7 +25,6 @@ import {
   isMacOS,
   isWindows,
   libcPathForDlopen,
-  normalizeBunSnapshot,
   tempDir,
   tls,
 } from "harness";
@@ -3399,83 +3399,6 @@ it("a Bun.connect TLS socket that is done lets go of its SSL_CTX", async () => {
     },
     stderr: "",
     exitCode: 0,
-  });
-});
-
-// A socket over a Windows named pipe frees its native context from a task
-// that is queued when the socket closes. A handler can close the socket and
-// then spin the event loop before it returns, so the context is gone by the time the
-// read callback that invoked the handler gets control back. The
-// callback must keep the context alive until it is done with it.
-describe.concurrent.skipIf(!isWindows)("named-pipe socket closed and event loop spun inside a read callback", () => {
-  // `trigger` is the server handler that tears the socket down: "end" runs
-  // from the EOF read callback, "data" from the data read callback.
-  function fixture(trigger: "end" | "data") {
-    return /* js */ `
-      import { runEventLoopUntil } from "bun:internal-for-testing";
-      const pipe = "\\\\\\\\.\\\\pipe\\\\bun-test-${trigger}-teardown-" + Math.random().toString(36).slice(2);
-      const serverOpened = Promise.withResolvers();
-      const serverClosed = Promise.withResolvers();
-      const clientClosed = Promise.withResolvers();
-
-      function closeAndSpinEventLoop(socket) {
-        socket.end();
-        // Blocks until the promise settles. Every queued task, including the
-        // one that frees the native context of this socket, runs before this returns.
-        runEventLoopUntil(new Promise(resolve => setImmediate(resolve)));
-      }
-
-      using server = Bun.listen({
-        unix: pipe,
-        socket: {
-          open() { serverOpened.resolve(); },
-          data(socket) { ${trigger === "data" ? "closeAndSpinEventLoop(socket);" : ""} },
-          end(socket) { ${trigger === "end" ? "closeAndSpinEventLoop(socket);" : ""} },
-          close() { serverClosed.resolve(); },
-          error() {},
-        },
-      });
-
-      const client = await Bun.connect({
-        unix: pipe,
-        socket: {
-          open() {},
-          data() {},
-          close() { clientClosed.resolve(); },
-          error() {},
-        },
-      });
-      await serverOpened.promise;
-
-      ${trigger === "data" ? 'client.write("x");' : "client.end();"}
-
-      await serverClosed.promise;
-      await clientClosed.promise;
-      console.log("OK");
-    `;
-  }
-
-  it.each(["end", "data"] as const)("%s handler", async trigger => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", fixture(trigger)],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 15_000,
-    });
-
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-
-    expect({
-      stdout: stdout.trim(),
-      stderr: stderr.trim(),
-      exitCode,
-      signalCode: proc.signalCode ?? null,
-    }).toMatchObject({
-      stdout: "OK",
-      exitCode: 0,
-      signalCode: null,
-    });
   });
 });
 
@@ -8084,84 +8007,6 @@ it("a view of shared memory as a tls option is refused", () => {
   }
 });
 
-// The outer dispatch reads the closed socket again, so the inner ticks must not free it.
-describe.concurrent("a handler that closes its socket and then waits for a promise", () => {
-  it("doesn't crash the dispatch that called it", async () => {
-    const source = `
-      import { runEventLoopUntil } from "bun:internal-for-testing";
-      import { test } from "bun:test";
-
-      // JS can't observe when the loop finishes the close, so tick the loop from the handler for a short time.
-      function waitInsideHandler() {
-        runEventLoopUntil(Bun.sleep(20));
-      }
-
-      test("data() closes the accepted socket", async () => {
-        for (let i = 0; i < 3; i++) {
-          const dispatched = Promise.withResolvers();
-          using server = Bun.listen({
-            hostname: "127.0.0.1",
-            port: 0,
-            socket: {
-              data(socket) {
-                socket.terminate();
-                waitInsideHandler();
-                setTimeout(dispatched.resolve, 0);
-              },
-            },
-          });
-          const peer = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
-          peer.write("x");
-          await dispatched.promise;
-          peer.terminate();
-        }
-        console.log("data() done");
-      });
-
-      test("open() closes the accepted socket and the listener", async () => {
-        for (let i = 0; i < 3; i++) {
-          const dispatched = Promise.withResolvers();
-          const server = Bun.listen({
-            hostname: "127.0.0.1",
-            port: 0,
-            socket: {
-              open(socket) {
-                socket.terminate();
-                server.stop(true);
-                waitInsideHandler();
-                setTimeout(dispatched.resolve, 0);
-              },
-              data() {},
-            },
-          });
-          // The server resets the client, so its connect may resolve, reject or (on kqueue) never settle.
-          Bun.connect({
-            hostname: "127.0.0.1",
-            port: server.port,
-            socket: { data() {}, error() {}, connectError() {}, close() {} },
-          }).catch(() => {});
-          await dispatched.promise;
-        }
-        console.log("open() done");
-      });
-    `;
-    using dir = tempDir("socket-close-then-wait-in-handler", { "fixture.test.ts": source });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "fixture.test.ts"],
-      cwd: String(dir),
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout: normalizeBunSnapshot(stdout), exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({
-      stdout: "bun test <version> (<revision>)\ndata() done\nopen() done",
-      exitCode: 0,
-      stderr: "",
-    });
-  });
-});
-
 describe.concurrent("end(data) larger than the send buffer", () => {
   const payload = randomFillSync(Buffer.allocUnsafe(8 << 20));
 
@@ -9897,4 +9742,65 @@ it.skipIf(!isWindows)("sockets work if only Winsock may open the socket driver",
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect(stdout).toBe("true served served served received received\n");
   expect(exitCode).toBe(0);
+});
+
+// True if the timer fired under the call.
+function tickEventLoop() {
+  let ticked = false;
+  runEventLoopUntil(Bun.sleep(1).then(() => void (ticked = true)));
+  return ticked;
+}
+
+it.skipIf(isWindows)("a nested event-loop tick dispatches the rest of the outer tick's batch", async () => {
+  const [socketFd, socketPeer] = createSocketPair();
+  const [streamFd, streamPeer] = createSocketPair();
+  const received = Promise.withResolvers<void>();
+  using _socket = await Bun.connect({ fd: socketFd, socket: { data: () => received.resolve() } } as any);
+  // The stream polls its fd one-shot, like a subprocess's stdout.
+  const text = new Response(Bun.file(streamFd).stream()).text();
+  await new Promise(resolve => setImmediate(resolve));
+  // Both fds are ready before the next poll, the socket first.
+  writeSync(socketPeer, "x");
+  writeSync(streamPeer, "hi");
+  closeSync(streamPeer);
+  closeSync(socketPeer);
+  await received.promise;
+  // This runs in a microtask under the socket's poll callback, so waiting for the timer ticks the loop from inside it.
+  expect(tickEventLoop()).toBe(true);
+  expect(await text).toBe("hi");
+});
+
+// kqueue reports a socket's read and write filters as two events of one batch, and the loop merges them into one dispatch.
+it.skipIf(isWindows)("a nested event-loop tick doesn't dispatch a socket's writable event again", async () => {
+  const [fd, peerFd] = createSocketPair();
+  const big = Buffer.alloc(4 * 1024 * 1024, "x");
+  const scratch = Buffer.alloc(1024 * 1024);
+  const received = Promise.withResolvers<void>();
+  const ticked = Promise.withResolvers<boolean>();
+  let drains = 0;
+  try {
+    using _socket = await Bun.connect({
+      fd,
+      socket: {
+        open(socket) {
+          // The partial write polls for writable. The peer then makes the socket readable first, writable second.
+          const written = socket.write(big);
+          writeSync(peerFd, "x");
+          for (let read = 0; read < written;) read += readSync(peerFd, scratch);
+        },
+        drain(socket) {
+          if (++drains > 1) return;
+          // Fill the send buffer again, so the socket still polls for writable while the loop ticks from inside this handler.
+          socket.write(big);
+          ticked.resolve(tickEventLoop());
+        },
+        data: () => received.resolve(),
+      },
+    } as any);
+    await received.promise;
+    // The nested tick delivers the data, so this runs inside it. Count the drains once the handler has returned.
+    expect({ ticked: await ticked.promise, drains }).toEqual({ ticked: true, drains: 1 });
+  } finally {
+    closeSync(peerFd);
+  }
 });

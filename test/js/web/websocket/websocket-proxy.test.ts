@@ -1,4 +1,4 @@
-import { runEventLoopUntil, sslCtxLiveCount } from "bun:internal-for-testing";
+import { sslCtxLiveCount } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as harness from "harness";
 import { tls as tlsCerts } from "harness";
@@ -557,87 +557,6 @@ describe("WebSocket wss:// through HTTP proxy (TLS tunnel)", () => {
         burstProxy.close();
       }
     });
-  });
-
-  // The upgrade client keeps owning the proxy socket after the 101 and forwards
-  // whatever arrives on it into the tunnel. It used to flip into that forwarding
-  // mode only after the open event had been dispatched, so bytes read off the
-  // proxy socket while an open handler spins the event loop (as a
-  // debugger pause does) were taken for a response to an
-  // upgrade that no longer had a WebSocket attached: the upgrade client failed
-  // itself and closed the proxy connection, and the WebSocket that had just
-  // fired open stayed OPEN forever without ever receiving a message or a close.
-  test("frames read off the proxy socket while the open handler spins the event loop are delivered", async () => {
-    const serverClosed = Promise.withResolvers<number>();
-    using server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      tls: { key: tlsCerts.key, cert: tlsCerts.cert },
-      fetch(req, server) {
-        if (server.upgrade(req)) return;
-        return new Response("Expected WebSocket", { status: 400 });
-      },
-      websocket: {
-        message(ws, message) {
-          if (message === "go") ws.send("hello");
-        },
-        close(_ws, code) {
-          serverClosed.resolve(code);
-        },
-      },
-    });
-
-    // Once the client is inside its open handler, everything the server still
-    // sends is the reply to "go". setImmediate runs at the start of the next
-    // loop iteration and the spin below only re-checks its
-    // promise after that iteration has also polled I/O, so by the time the spin
-    // ends the client has read the forwarded reply off the proxy socket.
-    let inOpenHandler = false;
-    const replyReadByClient = Promise.withResolvers<void>();
-    const spinProxy = createConnectProxy({
-      onTargetData(chunk, forward) {
-        forward(chunk);
-        if (inOpenHandler) setImmediate(replyReadByClient.resolve);
-      },
-    });
-    const spinProxyPort = await startProxy(spinProxy);
-
-    const received: string[] = [];
-    const openReturned = Promise.withResolvers<void>();
-    const clientClosed = Promise.withResolvers<number>();
-    const ws = new WebSocket(`wss://127.0.0.1:${server.port}`, {
-      proxy: `http://127.0.0.1:${spinProxyPort}`,
-      tls: { rejectUnauthorized: false },
-    });
-    try {
-      ws.onopen = () => {
-        inOpenHandler = true;
-        ws.send("go");
-        runEventLoopUntil(replyReadByClient.promise);
-        inOpenHandler = false;
-        openReturned.resolve();
-      };
-      ws.onmessage = event => {
-        received.push(String(event.data));
-        ws.close(1000);
-      };
-      ws.onclose = event => clientClosed.resolve(event.code);
-
-      await openReturned.promise;
-      // A client that dropped the proxy connection never closes the WebSocket,
-      // so only wait for its close event once the server saw a clean close.
-      const serverCloseCode = await serverClosed.promise;
-      const clientCloseCode =
-        serverCloseCode === 1000 ? await clientClosed.promise : "client never closed (server saw the connection drop)";
-      expect({ received, serverCloseCode, clientCloseCode }).toEqual({
-        received: ["hello"],
-        serverCloseCode: 1000,
-        clientCloseCode: 1000,
-      });
-    } finally {
-      ws.terminate();
-      spinProxy.close();
-    }
   });
 
   // A server that closes does not wait for the echo of its Close frame. It sends

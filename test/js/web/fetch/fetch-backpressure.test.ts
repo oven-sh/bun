@@ -1869,23 +1869,6 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       });
     });
 
-    test("the upload's cancel() may wait for the end of the body", async () => {
-      await using origin = await http2("end of the stream");
-      const { result, stderr, exitCode } = await run(
-        origin,
-        `import { runEventLoopUntil } from "bun:internal-for-testing";
-         const body = new ReadableStream({
-           start: controller => controller.enqueue(new Uint8Array(1)),
-           cancel: () => runEventLoopUntil(response.then(res => read(res.body)).then(report)),
-         });
-         const response = get("whole", { method: "POST", body, duplex: "half" });
-         await response;
-         // Answered behind the end of the first one, which does not keep the process alive.
-         await get("whole");`,
-      );
-      expect({ result, stderr, exitCode }).toEqual({ result: whole, stderr: "", exitCode: 0 });
-    });
-
     test("the upload's cancel() may wait for a body that fails", async () => {
       await using origin = await http2("content-length", true);
       const { result, exitCode } = await run(

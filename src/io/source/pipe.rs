@@ -173,18 +173,16 @@ impl Pipe {
         pipe
     }
 
-    /// For an end of unknown origin, which is returned if it is not a pipe.
-    pub(super) fn open_for_reading(port: &Rc<Port>, end: sys::File) -> Result<Pipe, sys::File> {
-        let pipe = if named_pipe::is_idle(end.fd().native()) {
-            Pipe::open(port, end)?
-        } else {
-            Pipe::new_shared(port, end.into_raw(), None)
-        };
+    /// For an end of unknown origin, which may be a socket.
+    pub(super) fn open_for_reading(port: &Rc<Port>, end: sys::File) -> Pipe {
+        let handle = end.fd().native();
+        let kind = named_pipe::is_idle(handle).then(|| named_pipe::kind(handle));
+        let pipe = Pipe::new_shared(port, end.into_raw(), kind);
         pipe.0.readers.iter().for_each(|it| it.add_stream_reader());
-        Ok(pipe)
+        pipe
     }
 
-    /// Like `open_for_reading`, for an end whose first write has to start immediately.
+    /// For an end of unknown origin whose first write has to start immediately. It is returned if it is not a pipe.
     pub(super) fn open(port: &Rc<Port>, end: sys::File) -> Result<Pipe, sys::File> {
         match named_pipe::kind(end.fd().native()) {
             Kind::NotAPipe => Err(end),
@@ -382,7 +380,9 @@ impl Pipe {
 fn map_read_error(status: NTSTATUS) -> ReadEvent {
     ReadEvent::Err(match status {
         NTSTATUS::PIPE_BROKEN => return ReadEvent::Eof,
-        NTSTATUS::ACCESS_DENIED => sys::Error::from_code(E::ENOTCONN, Tag::recv),
+        NTSTATUS::ACCESS_DENIED | NTSTATUS::INVALID_CONNECTION => {
+            sys::Error::from_code(E::ENOTCONN, Tag::recv)
+        }
         NTSTATUS::RETRY => sys::Error::from_code(E::EAGAIN, Tag::recv),
         status => sys::Error::new(Win32Error::from_ntstatus(status).to_node_errno(), Tag::recv),
     })
@@ -520,11 +520,6 @@ impl Inner {
                 self.set_inflight_read(self.read_overlapped(file, max_len));
                 self.defer_read_unless(self.has_unread_data.get());
             }
-            Some(IoMode::NotAPipe) => {
-                let err = sys::Error::from_code(E::ENOTSOCK, Tag::open);
-                self.state.buffer_event(ReadEvent::Err(err));
-                self.maybe_start_read(mode);
-            }
             // A synchronous handle serializes I/O, so the read starts when the write in flight ends.
             Some(IoMode::Synchronous) if self.inflight_write.is_some() => {}
             Some(IoMode::Synchronous)
@@ -536,7 +531,9 @@ impl Inner {
                     _ => self.spawn_blocking_read(max_len, ConsumeMode::WaitReadable),
                 }
             }
-            Some(IoMode::Synchronous) | None => self.spawn_blocking_read(max_len, mode),
+            Some(IoMode::Synchronous | IoMode::NotAPipe) | None => {
+                self.spawn_blocking_read(max_len, mode)
+            }
         }
     }
 
@@ -736,11 +733,15 @@ impl Inner {
         let worker_token = CancelToken::default();
         let buffer = self.state.acquire_buffer(max_len);
         let cancel_token = worker_token.clone();
-        let is_kind_known = self.io_mode.get().is_some();
+        let known_kind = self.io_mode.get().map(|mode| match mode {
+            IoMode::Overlapped(_) => Kind::Overlapped,
+            IoMode::Synchronous => Kind::Synchronous,
+            IoMode::NotAPipe => Kind::NotAPipe,
+        });
         let is_remote = self.max_transfer_len != usize::MAX;
         let readers = self.readers.clone();
         blocking::spawn(move || {
-            let kind = resolve_kind(&handle, is_kind_known);
+            let kind = known_kind.unwrap_or_else(|| named_pipe::kind(handle.raw()));
             let read = match kind {
                 Kind::Synchronous => {
                     // A reader that waits for the handle goes first, and running JS may be about to pause.
@@ -750,7 +751,8 @@ impl Inner {
                     };
                     read_synchronous(&handle, buffer, max_len, mode, &worker_token, can_consume)
                 }
-                Kind::Overlapped | Kind::NotAPipe => BlockingRead::Readable(buffer),
+                Kind::Overlapped => BlockingRead::Readable(buffer),
+                Kind::NotAPipe => read_socket(&handle, buffer, max_len, &worker_token),
             };
             // Released before completing, so that closing the pipe from the callback takes effect immediately.
             drop(handle);
@@ -782,7 +784,7 @@ impl Inner {
         let inflight = match self.io_mode.get() {
             Some(IoMode::Overlapped(file)) => self.write_overlapped(file, payload, offset)?.into(),
             Some(IoMode::Synchronous) => self.spawn_blocking_write(payload.into_vec(), offset),
-            Some(IoMode::NotAPipe) | None => unreachable!("only a reader's end is opened lazily"),
+            Some(IoMode::NotAPipe) | None => unreachable!("only for `open_for_reading`"),
         };
         self.set_inflight_write(inflight);
         Ok(())
@@ -882,19 +884,32 @@ impl Inner {
     }
 }
 
-/// A handle only reaches a blocking thread if its kind is synchronous or still unknown.
-fn resolve_kind(handle: &Handle, is_known: bool) -> Kind {
-    if is_known {
-        Kind::Synchronous
-    } else {
-        named_pipe::kind(handle.raw())
-    }
-}
-
 enum BlockingRead {
     Completed(Completion),
     /// Nothing was consumed: the loop thread decides whether the reader still wants the data.
     Readable(Vec<u8>),
+}
+
+fn read_socket(
+    handle: &Handle,
+    mut buffer: Vec<u8>,
+    max_len: usize,
+    cancel_token: &CancelToken,
+) -> BlockingRead {
+    let interrupt = cancel_token.interrupt();
+    let result = cancel_token
+        .run(|| named_pipe::read_device(handle.raw(), &mut buffer, max_len, Some(0), interrupt));
+    let status = match result {
+        // Unlike a pipe, a socket reports its end as an empty read.
+        Some(Ok(_) | Err(NTSTATUS::END_OF_FILE)) if buffer.is_empty() => NTSTATUS::PIPE_BROKEN,
+        Some(Ok(status) | Err(status)) => status,
+        None => NTSTATUS::CANCELLED,
+    };
+    BlockingRead::Completed(Completion {
+        status,
+        transferred: buffer.len(),
+        buffer,
+    })
 }
 
 fn read_synchronous(

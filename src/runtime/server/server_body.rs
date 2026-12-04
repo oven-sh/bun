@@ -526,6 +526,33 @@ impl ServePlugins {
         })
     }
 
+    /// `setup` is the pending promise of `plugin`'s `setup()` calls, which the DevServer of `server` waits for.
+    pub(crate) fn init_pending(
+        global: &JSGlobalObject,
+        plugin: JSBundler::OwnedPlugin,
+        setup: JSValue,
+        server: super::AnyServer,
+    ) -> RefPtr<ServePlugins> {
+        let mut promise = jsc::JSPromiseStrong::default();
+        promise.set(global, setup);
+        let this = RefPtr::new(ServePlugins {
+            ref_count: core::cell::Cell::new(1),
+            state: ServePluginsState::Pending {
+                promise,
+                plugin,
+                html_bundle_routes: Vec::new(),
+                dev_server: Some(server),
+            },
+        });
+        setup.then(
+            global,
+            this.clone().into_raw(),
+            BunServe__onResolvePlugins,
+            BunServe__onRejectPlugins,
+        );
+        this
+    }
+
     pub(crate) fn get_or_start_load(
         &mut self,
         global: &JSGlobalObject,

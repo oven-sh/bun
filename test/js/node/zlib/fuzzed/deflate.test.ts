@@ -180,12 +180,11 @@ replay<Input>("deflate", 169, async (it, [program, bytes], check) => {
   const windowBits = { DeflateRaw: -15, Deflate: 15, Gzip: 31 }[it.format];
   const expected = [describeInflated(input, output.length)];
   await inflate({ windowBits, expected, ways: [0, ...(it.ways ?? [])] }, [dictionary, output], check);
-  if (it.format !== "Deflate") {
-    // Only a zlib header makes the window binding.
-    const options = { ...(dictionary.length && { dictionary }), finishFlush: zlib.constants.Z_SYNC_FLUSH };
-    const header = zlib.deflateSync("", { ...options, windowBits: it.options.windowBits }).subarray(0, -5);
-    const blocks = it.format === "Gzip" ? output.subarray(10, -8) : output;
-    check(zlib.inflateSync(Buffer.concat([header, blocks]), options).length, input.length, "window");
+  if (it.options.windowBits! < 15) {
+    // No more than the window is kept from one chunk to the next.
+    const undo = { DeflateRaw: zlib.inflateRawSync, Deflate: zlib.inflateSync, Gzip: zlib.gunzipSync }[it.format];
+    const options = { windowBits: Math.max(it.options.windowBits!, 9), chunkSize: 64 };
+    check(undo(output, { ...options, ...(dictionary.length && { dictionary }) }).length, input.length, "window");
   }
   return [describe(output, it.format)];
 });

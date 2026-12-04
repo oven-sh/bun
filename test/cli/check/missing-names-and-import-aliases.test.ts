@@ -208,6 +208,175 @@ function f() {
       "a.ts(9,3): error TS2304: Cannot find name 'y'.",
     ],
   },
+  {
+    name: "a name assigned where another alias is in reach",
+    files: {
+      "a.ts": `export {};
+function g() {
+  let v: string;
+  y = 1;
+  v;
+}
+function f() {
+  class C extends Missing {}
+  import x = C.a;
+}
+import z = missing.a;
+`,
+    },
+    errors: [
+      "a.ts(4,3): error TS2304: Cannot find name 'y'.",
+      "a.ts(5,3): error TS2454: Variable 'v' is used before being assigned.",
+      "a.ts(8,9): error TS2310: Type 'C' recursively references itself as a base type.",
+      "a.ts(8,9): error TS2506: 'C' is referenced directly or indirectly in its own base expression.",
+      "a.ts(8,19): error TS2304: Cannot find name 'Missing'.",
+      "a.ts(9,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(9,3): error TS2303: Circular definition of import alias 'x'.",
+      "a.ts(9,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+      "a.ts(11,12): error TS2503: Cannot find namespace 'missing'.",
+    ],
+  },
+  {
+    name: "a name assigned beside an alias in another function",
+    files: {
+      "a.ts": `export {};
+function g() {
+  let v: string;
+  import z = missing.a;
+  y = 1;
+  v;
+}
+function f() {
+  class C extends Missing {}
+  import x = C.a;
+}
+`,
+    },
+    errors: [
+      "a.ts(4,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(4,14): error TS2503: Cannot find namespace 'missing'.",
+      "a.ts(5,3): error TS2304: Cannot find name 'y'.",
+      "a.ts(6,3): error TS2454: Variable 'v' is used before being assigned.",
+      "a.ts(9,9): error TS2310: Type 'C' recursively references itself as a base type.",
+      "a.ts(9,9): error TS2506: 'C' is referenced directly or indirectly in its own base expression.",
+      "a.ts(9,19): error TS2304: Cannot find name 'Missing'.",
+      "a.ts(10,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(10,3): error TS2303: Circular definition of import alias 'x'.",
+      "a.ts(10,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+    ],
+  },
+  {
+    name: "a name assigned in the class that an alias depends on",
+    files: {
+      "a.ts": `export {};
+let v: string;
+v;
+function f() {
+  class C extends Missing {
+    constructor() {
+      super();
+      y = 1;
+    }
+  }
+  import x = C.a;
+}
+`,
+    },
+    errors: [
+      "a.ts(3,1): error TS2454: Variable 'v' is used before being assigned.",
+      "a.ts(5,9): error TS2310: Type 'C' recursively references itself as a base type.",
+      "a.ts(5,9): error TS2506: 'C' is referenced directly or indirectly in its own base expression.",
+      "a.ts(5,19): error TS2304: Cannot find name 'Missing'.",
+      "a.ts(8,7): error TS2304: Cannot find name 'y'.",
+      "a.ts(11,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(11,3): error TS2303: Circular definition of import alias 'x'.",
+      "a.ts(11,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+    ],
+  },
+  {
+    name: "a name assigned in the class that an alias depends on and behind it",
+    files: {
+      "a.ts": `export {};
+let v: string;
+v;
+function f() {
+  class C extends Missing {
+    constructor() {
+      super();
+      y = 1;
+    }
+  }
+  import x = C.a;
+  w = 1;
+}
+`,
+    },
+    errors: [
+      "a.ts(3,1): error TS2454: Variable 'v' is used before being assigned.",
+      "a.ts(5,9): error TS2310: Type 'C' recursively references itself as a base type.",
+      "a.ts(5,9): error TS2506: 'C' is referenced directly or indirectly in its own base expression.",
+      "a.ts(5,19): error TS2304: Cannot find name 'Missing'.",
+      "a.ts(8,7): error TS2304: Cannot find name 'y'.",
+      "a.ts(11,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(11,3): error TS2303: Circular definition of import alias 'x'.",
+      "a.ts(11,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+      "a.ts(12,3): error TS2304: Cannot find name 'w'.",
+    ],
+  },
+  {
+    name: "a name assigned behind an alias",
+    files: {
+      "a.ts": `export {};
+let v: string;
+v;
+function f() {
+  class C extends Missing {}
+  import x = C.a;
+  w = 1;
+}
+import z = missing.a;
+`,
+    },
+    errors: [
+      "a.ts(3,1): error TS2454: Variable 'v' is used before being assigned.",
+      "a.ts(5,19): error TS2304: Cannot find name 'Missing'.",
+      "a.ts(6,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(6,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+      "a.ts(7,3): error TS2304: Cannot find name 'w'.",
+      "a.ts(9,12): error TS2503: Cannot find namespace 'missing'.",
+    ],
+  },
+  {
+    name: "a name assigned behind one of two aliases",
+    files: {
+      "a.ts": `export {};
+let v: string;
+v;
+function f() {
+  class C extends Missing {}
+  import x = C.a;
+  w = 1;
+}
+function g() {
+  class D extends Missing {}
+  import z = D.a;
+}
+`,
+    },
+    errors: [
+      "a.ts(3,1): error TS2454: Variable 'v' is used before being assigned.",
+      "a.ts(5,19): error TS2304: Cannot find name 'Missing'.",
+      "a.ts(6,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(6,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+      "a.ts(7,3): error TS2304: Cannot find name 'w'.",
+      "a.ts(10,9): error TS2310: Type 'D' recursively references itself as a base type.",
+      "a.ts(10,9): error TS2506: 'D' is referenced directly or indirectly in its own base expression.",
+      "a.ts(10,19): error TS2304: Cannot find name 'Missing'.",
+      "a.ts(11,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(11,3): error TS2303: Circular definition of import alias 'z'.",
+      "a.ts(11,14): error TS2702: 'D' only refers to a type, but is being used as a namespace here.",
+    ],
+  },
 ];
 
 test.concurrent.each(cases)("$name", async ({ files, errors }) => {

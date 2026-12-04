@@ -6172,6 +6172,10 @@ impl<'a> Resolver<'a> {
                             }
                             info.abs_real_path = symlink;
                         }
+                    } else {
+                        // The directory opened, so the parent's listing predates it (for example a
+                        // symlink added to `node_modules` after the resolver had read that folder).
+                        self.set_real_path_of_unlisted_dir(info, parent_, path, base);
                     }
                 }
             }
@@ -6291,6 +6295,41 @@ impl<'a> Resolver<'a> {
         }
 
         Ok(())
+    }
+
+    /// `dir_info_uncached`'s real path for a directory that its parent's cached listing lacks.
+    fn set_real_path_of_unlisted_dir(
+        &mut self,
+        info: &mut DirInfo::DirInfo,
+        parent: DirInfoRef,
+        path: &[u8],
+        base: &[u8],
+    ) {
+        let real_path: &'static [u8] =
+            match self
+                .rfs_ref()
+                .kind(parent.abs_path, base, FD::INVALID, false)
+            {
+                Ok(cache) if !cache.symlink.as_bytes().is_empty() => cache.symlink.as_bytes(),
+                _ if !parent.abs_real_path.is_empty() => {
+                    let Some(joined) = Fs::join_dir_entry(parent.abs_real_path, base) else {
+                        return;
+                    };
+                    let Ok(stored) = self.fs_ref().dirname_store.append_slice(&joined) else {
+                        return;
+                    };
+                    stored
+                }
+                _ => return,
+            };
+        if let Some(logs) = self.debug_logs.as_mut() {
+            logs.add_note_fmt(format_args!(
+                "Resolved symlink \"{}\" to \"{}\"",
+                bstr::BStr::new(path),
+                bstr::BStr::new(real_path)
+            ));
+        }
+        info.abs_real_path = real_path;
     }
 
     /// The configuration file at `tsconfigpath`, with what it inherits from those that it extends.

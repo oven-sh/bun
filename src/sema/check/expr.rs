@@ -2458,7 +2458,7 @@ impl<'p, 's> Checker<'p, 's> {
         let local = bound.symbol_of_expr(e);
         if local.is_some() {
             let sym = files.sym(file, local);
-            if !self.hir(file).modules.is_empty()
+            if self.file_without_augmentation.get() != Some(file)
                 && let Some(export) = self.value_in_reach_of_augmentation(file, e, name, sym)
             {
                 return Ok(Some(export));
@@ -2519,13 +2519,14 @@ impl<'p, 's> Checker<'p, 's> {
         (found.file != file && found != local).then_some(found)
     }
 
-    /// Whether `pos` is in a `declare module "m"` or a `declare global`. It's asked for every identifier of a file that
-    /// declares a module or a namespace.
+    /// Whether `pos` is in a `declare module "m"` or a `declare global`. `file_without_augmentation` is `file` from now on if
+    /// it has none.
     fn is_in_augmentation(&self, file: FileId, pos: u32) -> bool {
-        if self.file_without_augmentation.get() == Some(file) {
+        let hir = self.hir(file);
+        if hir.modules.is_empty() {
+            self.file_without_augmentation.set(Some(file));
             return false;
         }
-        let hir = self.hir(file);
         let mut known = self.augmentation_ranges.borrow_mut();
         let ranges = known.entry(file).or_insert_with(|| {
             let augmentations = (hir.modules.iter())

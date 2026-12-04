@@ -9600,12 +9600,19 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_stack_low() {
             return None;
         }
-        let Some(sym) = self.files().resolve_alias_if_needed(sym) else {
-            // `resolveSymbol`: a target that isn't in the symbol tables is a property.
-            let AliasTarget::Property(obj, name, _) = self.resolve_alias(sym) else {
-                return None;
-            };
-            return self.explicit_type_of_property(obj, name, diagnostic);
+        // `resolveSymbol`
+        let sym = match self.files().is_non_local_alias(sym) {
+            true => match self.files().resolve_alias_if_needed(sym) {
+                Some(target) => target,
+                // A target that isn't in the symbol tables is a property.
+                None => {
+                    let AliasTarget::Property(obj, name, _) = self.resolve_alias(sym) else {
+                        return None;
+                    };
+                    return self.explicit_type_of_property(obj, name, diagnostic);
+                }
+            },
+            false => self.files().canonical(sym),
         };
         if let Some(listed) = self.members_that_narrow_of_any(sym) {
             return Some(listed);

@@ -7,7 +7,7 @@ use bun_core::strings::without_trailing_slash;
 use bun_core::{Global, UnwrapOrOom, env_var};
 
 use super::check_command::working_directory;
-use super::command::{Tag, command_named};
+use super::command::{Tag, command_named, looks_like_run_entrypoint};
 
 /// The kind of thing `bun <command>` runs.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -145,12 +145,10 @@ pub(crate) static NAME_AFTER_FLAGS: std::sync::OnceLock<&'static [u8]> = std::sy
 
 /// How many of `positionals`, which are arguments of this process, stand before the command. In
 /// `bun --preload a.ts compile`, the parser of `compile` doesn't know that `a.ts` is the value of a flag.
-/// `None`: it has taken the name for the value of one.
-pub(crate) fn count_before_command(positionals: &[&[u8]]) -> Option<usize> {
-    match NAME_AFTER_FLAGS.get() {
-        Some(name) => positionals.iter().position(|it| core::ptr::eq(*name, *it)),
-        None => Some(0),
-    }
+pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
+    let command = NAME_AFTER_FLAGS.get();
+    let is_command = |it: &&[u8]| command.is_some_and(|command| core::ptr::eq(*command, *it));
+    positionals.iter().position(is_command).unwrap_or(0)
 }
 
 /// The name of the command in a line that starts with flags, or `None` if the line names something to run. `first`, the
@@ -163,17 +161,37 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
     if !args[1..].iter().any(|arg| is_command(arg)) {
         return None;
     }
+    let is_first = |arg: &[u8]| core::ptr::eq(arg, first);
     let can_be_script = |arg: &[u8]| matches!(arg, b"check" | b"lint" | b"fmt" | b"compile");
     let (before, after) = args.split_at(place_of_first_word(&args).unwrap_or(args.len()));
     let word = after.first().copied();
-    if word.is_some_and(|it| can_be_script(it) || (it == b"build" && has_library(&args))) {
+    let is_library = |it: &[u8]| it == b"build" && has_library(&args);
+    if word.is_some_and(|it| is_first(it) || can_be_script(it) || is_library(it)) {
         return word;
     }
+    let is_typed = typed(&args).iter().any(|arg| is_first(arg));
+    let [flag, _] = *args.array_windows().find(|[_, it]| is_first(it))?;
+    let stop = || {
+        let (flag, value) = (bstr::BStr::new(flag), bstr::BStr::new(first));
+        let place = if is_typed { "" } else { " in BUN_OPTIONS" };
+        bun_core::pretty_errorln!(
+            "<r><red>error<r>: \"{}\" is the value of {} and the name of a command",
+            value,
+            flag,
+        );
+        bun_core::note!("Write <b>{}={}<r>{}", flag, value, place);
+        Global::exit(1)
+    };
     let names_packages = names_packages(before);
     if let Some(name) = find_name_of(first, &args, names_packages) {
+        // The package manager would skip the flag, and take `name` for a package.
+        let is_skipped = !matches!(flag, b"--cwd" | b"--env-file" | b"--filter" | b"-F");
+        if is_skipped && !is_typed && !is_first(name) && command_named(name).is_npm_related() {
+            return stop();
+        }
         return Some(name);
     }
-    let typed_flags = || without_values(before).filter(|it| !is_inherited(&args, it));
+    let typed_flags = || without_values(typed(before));
     // `bun --cwd test --timeout 100` can only be about tests. `bun --cwd build -e <code>` has nothing to bundle.
     let has_word = || without_values(&args[1..]).any(|arg| !arg.starts_with(b"-"));
     let is_own = |flag: &[u8]| {
@@ -187,33 +205,52 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
     if without_values(before).any(asks_version) {
         return None;
     }
-    let Some(name) = word.filter(|it| !it.is_empty()) else {
-        // `bun --cwd test` runs the tests. The help in their place would exit with code 0.
-        return (!without_values(before).any(evaluates)).then_some(first);
-    };
     // As values, those four have never been taken for the command.
     let reads_like_command = is_command(first) && !can_be_script(first);
-    let is_typed = typed(before).iter().any(|arg| core::ptr::eq(*arg, first));
-    let [flag, _] = *args
-        .array_windows()
-        .find(|[_, it]| core::ptr::eq(*it, first))?;
+    let Some(name) = word.filter(|it| !matches!(it, [] | [b'-', _, ..])) else {
+        return match is_typed {
+            _ if without_values(before).any(evaluates) => None,
+            // `bun --cwd test` runs the tests. The help in their place would exit with code 0.
+            true => Some(first),
+            false if reads_like_command && typed(&args).iter().any(|it| is_command(it)) => stop(),
+            false => None,
+        };
+    };
     let moves = typed_flags().any(|it| name_of(it) == b"--cwd" && !core::ptr::eq(it, flag));
-    let is_script_there = || {
-        let path = bun_paths::Path::from_parts(&[first, b"package.json"]);
-        read_package_json(&path).is_some_and(|it| matches!(has_script(name, &path, &it), Ok(true)))
+    let there = || directory_of_cwd(if flag == b"--cwd" { first } else { b"." });
+    // `Some(false)`: it is running, or of a package above `--cwd`, so it can be: `"unit": "bun --cwd test unit"`.
+    let script = |name: &[u8]| {
+        let there = there();
+        let (dir, path, contents) = nearest_package_json(&there)?;
+        let is_running = env_var::npm_lifecycle_event::get() == Some(name)
+            && env_var::npm_package_json::get() == Some(&path);
+        matches!(has_script(name, &path, &contents), Ok(true))
+            .then(|| !is_running && (flag != b"--cwd" || dir == &there[..]))
     };
-    let stop = || {
-        let (flag, value) = (bstr::BStr::new(flag), bstr::BStr::new(first));
-        let place = if is_typed { "" } else { " in BUN_OPTIONS" };
-        bun_core::pretty_errorln!(
-            "<r><red>error<r>: \"{}\" is the value of {} and the name of a command",
-            value,
-            flag,
-        );
-        bun_core::note!("Write <b>{}={}<r>{}", flag, value, place);
-        Global::exit(1)
+    let is_bundled = command_named(first) == Tag::BuildCommand
+        && without_values(after)
+            .any(|it| matches!(name_of(it), b"--outdir" | b"--outfile" | b"--compile"));
+    let is_path = name == b"-" || looks_like_run_entrypoint(name);
+    let wants_scripts = typed_flags().any(is_about_scripts);
+    let can_run = || match name {
+        b"run" => place_of_first_word(after)
+            .is_some_and(|at| !after[at].is_empty() && script(after[at]) != Some(false)),
+        _ if is_path => !is_bundled,
+        _ => script(name).unwrap_or_else(|| {
+            wants_scripts || (!is_bundled && is_file_or_executable(name, &there()))
+        }),
     };
+    let spells_other_command = reads_like_command && is_typed && first != b"run";
     match command_named(name) {
+        // `bun --cwd test unit` runs the tests.
+        Tag::AutoCommand | Tag::RunCommand
+            if spells_other_command && !names_packages && !moves && !can_run() =>
+        {
+            match command_named(first) {
+                Tag::TestCommand | Tag::BuildCommand => Some(first),
+                _ => stop(),
+            }
+        }
         Tag::AutoCommand => None,
         Tag::RunCommand if reads_like_command => word,
         // `bun --filter app run dev` passes `dev` to the script `run`.
@@ -222,8 +259,8 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
         Tag::RunCommand if is_typed => word,
         // `bun --cwd app build` runs a script.
         _ if !reads_like_command || names_packages || (is_typed && first == b"run") => None,
-        _ if is_typed && flag == b"--cwd" && !moves && is_script_there() => None,
-        _ if moves || (is_typed && typed_flags().any(is_about_scripts)) => stop(),
+        _ if is_typed && flag == b"--cwd" && !moves && script(name) == Some(true) => None,
+        _ if moves || (is_typed && wants_scripts) => stop(),
         // It would take `-u <origin>` for `--update-snapshots`.
         Tag::TestCommand if without_values(before).any(|it| short_with_value(it) == Some(b'u')) => {
             stop()
@@ -277,6 +314,8 @@ fn find_name_of(
     while let Some(arg) = rest.next() {
         if arg.is_empty() {
             // It names nothing.
+        } else if matches!(before, b"-c" | b"--config") && arg.ends_with(b".toml") {
+            name = Some(first);
         } else if !arg.starts_with(b"-") || arg == b"-" {
             if core::ptr::eq(arg, first) || (counts_again && tag_of(arg) == command) {
                 return Some(arg);
@@ -285,7 +324,7 @@ fn find_name_of(
                 return None;
             }
             // `bun --cwd ci --omit dev`
-            if is_foreign_flag(before) && !is_inherited(args, before) {
+            if is_foreign_flag(before) && typed(args).iter().any(|it| core::ptr::eq(*it, before)) {
                 name = Some(first);
             }
         } else if has_value(arg) {
@@ -355,15 +394,17 @@ fn asks_version(flag: &[u8]) -> bool {
     }
 }
 
-/// `args` without the executable and what comes from `BUN_OPTIONS`.
+/// `args` without the executable and what comes from `BUN_OPTIONS`, which `child_process.fork` passes once more.
 fn typed<'a>(args: &'a [&'a [u8]]) -> &'a [&'a [u8]] {
     let start = 1 + bun_core::bun_options_argc();
-    args.get(start..).unwrap_or_default()
-}
-
-/// Whether `flag` is in `BUN_OPTIONS`. `child_process.fork` passes those among `args` once more.
-fn is_inherited(args: &[&[u8]], flag: &[u8]) -> bool {
-    args[..args.len() - typed(args).len()].contains(&flag)
+    let (inherited, mut typed) = args.split_at(start.min(args.len()));
+    while start > 1
+        && let Some(rest) = typed.strip_prefix(&inherited[1..])
+        && !typed.is_empty()
+    {
+        typed = rest;
+    }
+    typed
 }
 
 /// `args` up to `--`, without the values of flags of `bun` and `bun build`.

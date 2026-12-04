@@ -1331,12 +1331,11 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.args.absolute_working_dir = Some(cwd);
     ctx.positionals = slice_to_owned(args.positionals());
     if cmd == CommandTag::TestCommand {
-        match cli::script_or_command::count_before_command(args.positionals()) {
-            Some(before) => drop(ctx.positionals.drain(..before)),
-            None if args.positionals().first().is_some_and(|it| *it == b"test") => {}
-            // `bun --cwd test --shell system`: what stands in the place of the name can be a value.
-            None if !unknown_long_flags.is_empty() => {}
-            None => ctx.positionals.insert(0, Box::from(&b"test"[..])),
+        let before = cli::script_or_command::count_before_command(args.positionals());
+        ctx.positionals.drain(..before);
+        // `bun --cwd test --files-from list.txt`: the first file isn't the name of the command.
+        if ctx.positionals.is_empty() {
+            ctx.positionals.push(Box::from(&b"test"[..]));
         }
         let typed = ctx.positionals.len();
         for list in args.options(b"--files-from") {
@@ -2511,7 +2510,7 @@ fn parse_build_command_options(
     let library = args.flag(b"--library");
     let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
     let before = cli::script_or_command::count_before_command(args.positionals());
-    ctx.positionals.drain(..before.unwrap_or(0));
+    ctx.positionals.drain(..before);
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {

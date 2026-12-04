@@ -1924,7 +1924,9 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         }
 
         // `bun --cwd update`: the name is the value of the flag.
-        if matches!(subcommand, Subcommand::Update | Subcommand::Link) && cli.positionals.is_empty()
+        if matches!(subcommand, Subcommand::Update | Subcommand::Link)
+            && cli.positionals.is_empty()
+            && !cli.interactive
         {
             Self::print_help(subcommand);
             Global::exit(1);

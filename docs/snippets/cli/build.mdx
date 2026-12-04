@@ -171,6 +171,32 @@ bun build <entry points>
   Preserve original function and class names when minifying
 </ParamField>
 
+### Libraries
+
+```bash
+bun build --library [flags] [entry points]
+```
+
+Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-types). Without an entry point, it builds the TypeScript files that `"exports"` in `package.json` points to. `dependencies` stay imports, and `devDependencies` are bundled. To pass the flag to a `"build"` script instead, use `bun run build --library`.
+
+<ParamField path="--library" type="boolean">
+  Build a package to publish: JavaScript, <code>.d.ts</code> files and a <code>package.json</code>. Implies{" "}
+  <code>--dts</code>. Cannot be used with <code>--compile</code> or <code>--bytecode</code>
+</ParamField>
+
+<ParamField path="--outdir" type="string" default="dist">
+  With <code>--library</code>: the folder to write the package to. It cannot be the project's own folder
+</ParamField>
+
+<ParamField path="--target" type="string" default="node">
+  With <code>--library</code>: <code>node</code>, <code>browser</code> or <code>bun</code>
+</ParamField>
+
+<ParamField path="--format" type="string" default="esm">
+  With <code>--library</code>: <code>esm</code> or <code>cjs</code>. A <code>cjs</code> package has no{" "}
+  <code>.aot.ts</code> files
+</ParamField>
+
 ### Development Features
 
 <ParamField path="--check" type="boolean">
@@ -217,7 +243,7 @@ bun build <entry points>
 
 <ParamField path="--aot" type="boolean">
   Compile JavaScript and TypeScript to machine code at build time. Requires <code>--compile</code>.{" "}
-  <code>--format</code> and <code>--bytecode</code> have no effect with it
+  <code>--format</code> has no effect with it, and it cannot be combined with <code>--bytecode</code>
 </ParamField>
 
 <ParamField path="--explain" type="string">

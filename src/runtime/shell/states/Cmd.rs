@@ -428,8 +428,7 @@ impl Cmd {
 
         // Resolve argv[0] via PATH (`bun_which::which`).
         let resolved: Option<Vec<u8>> = {
-            let mut path_buf = bun_paths::path_buffer_pool::get();
-            match bun_which::which(&mut *path_buf, spawn_args.path, spawn_args.cwd, &first_arg) {
+            match bun_which::which(spawn_args.path, spawn_args.cwd, &first_arg) {
                 Some(z) => Some(z.as_bytes().to_vec()),
                 None if &first_arg[..] == b"bun" || &first_arg[..] == b"bun-debug" => {
                     bun_core::self_exe_path()
@@ -449,10 +448,7 @@ impl Cmd {
                 format_args!("bun: command not found: {}\n", bstr::BStr::new(&first_arg)),
             );
         };
-        // CreateProcessW runs `.bat`/`.cmd` files through `cmd.exe`, which
-        // re-tokenizes the command line with shell metacharacter rules
-        // (BatBadBut). libuv's MSVCRT-style quoting cannot make that safe, so
-        // reject arguments that cmd.exe would reinterpret.
+        // See `bun_which::is_batch_file`.
         if cfg!(windows) && bun_which::is_batch_file(&resolved) {
             let unsafe_arg: Option<Vec<u8>> = interp
                 .as_cmd(this)
@@ -597,12 +593,12 @@ impl Cmd {
 
         if did_exit_immediately {
             // `watch()` failed → process already gone.
-            let process = subproc.proc().this_ptr();
+            let process = subproc.proc();
+            let mut rusage = crate::api::bun::process::rusage_zeroed();
             if let Some(status) = process.status() {
-                let rusage = crate::api::bun::process::rusage_zeroed();
-                bun_spawn::Process::on_exit(process, status.clone(), &rusage);
-            } else {
-                bun_spawn::Process::wait(process, false);
+                process.on_exit(status.clone()).dispatch(&rusage);
+            } else if let Some(exit) = process.wait(false, &mut rusage) {
+                exit.dispatch(&rusage);
             }
         }
 
@@ -660,8 +656,6 @@ impl Cmd {
 
         match redirect {
             ast::Redirect::JsBuf(val) => {
-                // Safe accessor — single `unsafe` deref lives in
-                // `Interpreter::global_this_ref`.
                 let global = interp
                     .global_this_ref()
                     .expect("JS values not allowed in this context");
@@ -809,7 +803,6 @@ impl Cmd {
     /// [`Self::deinit`] for the VM-shutdown finalizer: defuses the
     /// `> ${arraybuffer}` unpins first — the heap sweep already deleted the
     /// `JSC::ArrayBuffer` impls they would write to.
-    #[cfg(not(windows))]
     pub(crate) fn deinit_from_finalizer(interp: &Interpreter, this: NodeId) {
         {
             let me = interp.as_cmd_mut(this);
@@ -859,7 +852,6 @@ impl Cmd {
                     (*child).unref::<true>();
                     // Stop any still-active stdio before the drop (only the
                     // VM-shutdown path reaches here in flight).
-                    #[cfg(not(windows))]
                     (*child).deinit_in_flight_io();
                     drop(bun_core::heap::take(child));
                 }

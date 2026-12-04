@@ -3,7 +3,9 @@
 use bun_options_types::LoaderExt as _;
 use core::ffi::c_void;
 
-use crate::generated_bindgen::js_bundler::js_BuildArtifact as js;
+use crate::generated_bindgen::js_bundler::{
+    Bun__JSBundler__onRejectSetup, Bun__JSBundler__onResolveSetup, js_BuildArtifact as js,
+};
 use crate::webcore::Blob;
 use crate::webcore::blob::BlobExt;
 use bun_ast::Target;
@@ -13,7 +15,6 @@ use bun_collections::{StringMap, StringSet};
 use bun_core::MutableString;
 use bun_core::Output;
 use bun_core::String as BunString;
-use bun_jsc::ConcurrentTask::ConcurrentTask;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, StringJsc as _};
@@ -59,19 +60,13 @@ pub(crate) mod js_bundler {
     /// Expected format: `Record<string, string | Blob | File | TypedArray | ArrayBuffer>`.
     /// The bytes are copied: the bundler runs on a separate thread and must not
     /// borrow JS heap memory.
-    fn file_map_from_js(global_this: &JSGlobalObject, files_value: JSValue) -> JsResult<FileMap> {
+    fn file_map_from_js(global_this: &JSGlobalObject, files: &jsc::JSObject) -> JsResult<FileMap> {
         let mut this = FileMap::default();
         // errdefer this.deinit() — `FileMap` (Box<[u8]> values) drops on `?`.
 
-        let Some(files_obj) = files_value.get_object() else {
-            return Err(
-                global_this.throw_invalid_arguments(format_args!("Expected files to be an object"))
-            );
-        };
-
         let files_iter = jsc::JSPropertyIterator::init(
             global_this,
-            files_obj,
+            files,
             jsc::JSPropertyIteratorOptions {
                 skip_empty_name: true,
                 include_value: true,
@@ -95,17 +90,8 @@ pub(crate) mod js_bundler {
             let bytes: Box<[u8]> = blob_or_string.slice().into();
             drop(blob_or_string);
 
-            // Clone the key since we need to own it.
-            let mut key = prop.to_owned_slice();
-
-            // Normalize backslashes to forward slashes for cross-platform consistency.
-            // Use dangerouslyConvertPathToPosixInPlace which always converts \ to /
-            // (uses sep_windows constant, not sep which varies by target).
-            bun_paths::resolve_path::dangerously_convert_path_to_posix_in_place::<u8>(
-                key.as_mut_slice(),
-            );
-
-            this.map.put_assume_capacity(&key, bytes);
+            let path = prop.to_owned_slice();
+            this.map.put_assume_capacity(&FileMap::key(&path), bytes);
         }
 
         Ok(this)
@@ -386,6 +372,12 @@ pub(crate) mod js_bundler {
             }
         }
         Ok(())
+    }
+
+    /// `/`, and on Windows `a/`. `bun build` takes the directory above.
+    fn is_own_root_dir(entry_point: &[u8]) -> bool {
+        let has_name = !bun_paths::without_leading_sep(entry_point).is_empty();
+        bun_paths::has_trailing_sep(entry_point) && has_name == cfg!(windows)
     }
 
     fn asks_for_aot(global_this: &JSGlobalObject, config: JSValue) -> JsResult<bool> {
@@ -882,11 +874,7 @@ pub(crate) mod js_bundler {
     }
 
     impl Config {
-        pub(crate) fn from_js(
-            global_this: &JSGlobalObject,
-            config: JSValue,
-            plugins: &mut Option<OwnedPlugin>,
-        ) -> JsResult<Config> {
+        fn for_target(global_this: &JSGlobalObject, target: JSValue) -> JsResult<Config> {
             // Config implements Drop, so functional-record-update from Default::default()
             // is rejected by rustc (E0509). Construct default then mutate instead.
             let mut this = Config::default();
@@ -894,15 +882,19 @@ pub(crate) mod js_bundler {
             this.define.dupe_keys = true;
             // errdefer this.deinit(allocator) — handled by `impl Drop for Config` on `?` paths.
 
-            let mut did_set_target = false;
-            if let Some(slice) = config.get_optional_slice(global_this, b"target")? {
+            if !target.is_undefined_or_null() {
+                if !target.is_string() {
+                    return Err(
+                        global_this.throw_invalid_property_type(b"target", "string", target)
+                    );
+                }
+                let slice = target.to_utf8(global_this)?;
                 if slice.slice().starts_with(b"bun-") {
                     this.compile = Some(CompileOptions {
                         compile_target: compile_target_from_slice(global_this, slice.slice())?,
                         ..Default::default()
                     });
                     this.target = Target::Bun;
-                    did_set_target = true;
                 } else {
                     this.target = match options::TARGET_MAP.get(slice.slice()) {
                         Some(t) => *t,
@@ -915,94 +907,78 @@ pub(crate) mod js_bundler {
                             ));
                         }
                     };
-                    did_set_target = true;
-                }
-                drop(slice);
-            }
-
-            // Plugins must be resolved first as they are allowed to mutate the config JSValue
-            if let Some(array) = config.get_array(global_this, "plugins")? {
-                let length = array.get_length(global_this)?;
-                let mut iter = array.array_iterator(global_this)?;
-                let mut onstart_promise_array = JSValue::UNDEFINED;
-                let mut i: usize = 0;
-                while let Some(plugin) = iter.next()? {
-                    if !plugin.is_object() {
-                        return Err(global_this.throw_invalid_arguments(format_args!(
-                            "Expected plugin to be an object"
-                        )));
-                    }
-
-                    if let Some(slice) = plugin.get_optional_slice(global_this, b"name")? {
-                        if slice.slice().is_empty() {
-                            return Err(global_this.throw_invalid_arguments(format_args!(
-                                "Expected plugin to have a non-empty name"
-                            )));
-                        }
-                        drop(slice);
-                    } else {
-                        return Err(global_this.throw_invalid_arguments(format_args!(
-                            "Expected plugin to have a name"
-                        )));
-                    }
-
-                    let Some(function) = plugin.get_function(global_this, b"setup")? else {
-                        return Err(global_this.throw_invalid_arguments(format_args!(
-                            "Expected plugin to have a setup() function"
-                        )));
-                    };
-
-                    let bun_plugins = plugins.get_or_insert_with(|| {
-                        OwnedPlugin::new(
-                            global_this,
-                            match this.target {
-                                Target::Bun | Target::BunMacro => BunPluginTarget::Bun,
-                                Target::Node => BunPluginTarget::Node,
-                                _ => BunPluginTarget::Browser,
-                            },
-                        )
-                    });
-
-                    let is_last = i == (length as usize).saturating_sub(1);
-                    let mut plugin_result = bun_plugins.add_plugin(
-                        function,
-                        config,
-                        onstart_promise_array,
-                        is_last,
-                        false,
-                    )?;
-
-                    if !plugin_result.is_empty_or_undefined_or_null() {
-                        if let Some(promise) = plugin_result.as_any_promise() {
-                            promise.set_handled(global_this.vm());
-                            global_this
-                                .bun_vm()
-                                .wait_for_promise(promise)
-                                .map_err(|stopped| stopped.throw(global_this))?;
-                            match promise
-                                .unwrap(global_this.vm(), jsc::PromiseUnwrapMode::MarkHandled)
-                            {
-                                jsc::PromiseResult::Pending => {
-                                    unreachable!("wait_for_promise returned Ok")
-                                }
-                                jsc::PromiseResult::Fulfilled(val) => {
-                                    plugin_result = val;
-                                }
-                                jsc::PromiseResult::Rejected(err) => {
-                                    return Err(global_this.throw_value(err));
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(err) = plugin_result.to_error() {
-                        return Err(global_this.throw_value(err));
-                    }
-
-                    onstart_promise_array = plugin_result;
-                    i += 1;
                 }
             }
+            Ok(this)
+        }
+
+        /// Stops at a `setup()` or `onStart()` callback that has not finished, and returns its promise.
+        fn set_up_plugins(
+            &self,
+            config: JSValue,
+            iter: &mut jsc::JSArrayIterator<'_>,
+            mut onstart_promise_array: JSValue,
+            plugins: &mut Option<OwnedPlugin>,
+        ) -> JsResult<Option<JSValue>> {
+            let global_this = iter.global;
+            while let Some(plugin) = iter.next()? {
+                if !plugin.is_object() {
+                    return Err(global_this
+                        .throw_invalid_arguments(format_args!("Expected plugin to be an object")));
+                }
+
+                if let Some(slice) = plugin.get_optional_slice(global_this, b"name")? {
+                    if slice.slice().is_empty() {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "Expected plugin to have a non-empty name"
+                        )));
+                    }
+                    drop(slice);
+                } else {
+                    return Err(global_this
+                        .throw_invalid_arguments(format_args!("Expected plugin to have a name")));
+                }
+
+                let Some(function) = plugin.get_function(global_this, b"setup")? else {
+                    return Err(global_this.throw_invalid_arguments(format_args!(
+                        "Expected plugin to have a setup() function"
+                    )));
+                };
+
+                let bun_plugins = plugins.get_or_insert_with(|| {
+                    OwnedPlugin::new(
+                        global_this,
+                        match self.target {
+                            Target::Bun | Target::BunMacro => BunPluginTarget::Bun,
+                            Target::Node => BunPluginTarget::Node,
+                            _ => BunPluginTarget::Browser,
+                        },
+                    )
+                });
+
+                let plugin_result = bun_plugins.add_plugin(
+                    function,
+                    config,
+                    onstart_promise_array,
+                    iter.i == iter.len,
+                    false,
+                )?;
+                if plugin_result.as_promise().is_some() {
+                    return Ok(Some(plugin_result));
+                }
+                onstart_promise_array = plugin_result;
+            }
+            Ok(None)
+        }
+
+        /// `target` is `config.target` from before the plugins were set up.
+        fn from_js(
+            global_this: &JSGlobalObject,
+            config: JSValue,
+            target: JSValue,
+        ) -> JsResult<Config> {
+            let mut this = Config::for_target(global_this, target)?;
+            let did_set_target = !target.is_undefined_or_null();
 
             if let Some(macros_flag) = config.get_boolean_loose(global_this, "macros")? {
                 this.no_macros = !macros_flag;
@@ -1097,7 +1073,9 @@ pub(crate) mod js_bundler {
             }
 
             if let Some(slice) = config.get_optional_slice(global_this, b"tsconfig")? {
-                this.tsconfig_override.append_slice_exact(slice.slice())?;
+                let cwd = bun_core::top_level_dir();
+                let path = bun_sys::typed_spelling(cwd, slice.slice(), bun_paths::from_portable);
+                this.tsconfig_override.append_slice_exact(&path)?;
                 drop(slice);
             }
 
@@ -1322,7 +1300,7 @@ pub(crate) mod js_bundler {
 
             // Parse the files option for in-memory files
             if let Some(files_obj) = config.get_own_object(global_this, "files")? {
-                this.files = file_map_from_js(global_this, JSValue::from_cell(files_obj))?;
+                this.files = file_map_from_js(global_this, files_obj)?;
             }
 
             if let Some(flag) =
@@ -1387,21 +1365,10 @@ pub(crate) mod js_bundler {
                         }
                     }
 
-                    if entry_points.len() == 1 {
-                        let d = bun_paths::resolve_path::dirname::<bun_paths::platform::Auto>(
-                            &entry_points[0],
-                        );
-                        break 'brk Utf8Bytes::Borrowed(if d.is_empty() { b"." } else { d });
-                    }
-
-                    // NOTE: `get_if_exists_longest_common_path` wants `&[&[u8]]`
-                    // but `StringSet::keys()` yields `&[Box<[u8]>]`; build a borrow
-                    // adapter on the stack.
-                    let borrowed: Vec<&[u8]> = entry_points.iter().map(|b| b.as_ref()).collect();
-                    break 'brk Utf8Bytes::Borrowed(
-                        bun_paths::resolve_path::get_if_exists_longest_common_path(&borrowed)
-                            .unwrap_or(b"."),
-                    );
+                    break 'brk Utf8Bytes::Borrowed(match entry_points {
+                        [dir] if is_own_root_dir(dir) => bun_paths::without_trailing_sep(dir),
+                        _ => options::default_root_dir(entry_points),
+                    });
                 };
 
                 let dir = match bun_sys::open_dir_at(bun_sys::Fd::cwd(), path.slice()) {
@@ -1713,8 +1680,10 @@ pub(crate) mod js_bundler {
                 if !is_standalone_html {
                     this.target = Target::Bun;
                     if compile.aot.is_some() {
+                        if this.bytecode {
+                            return Err(throw_option_error(global_this, OptionError::Bytecode));
+                        }
                         ensure_compiler(global_this)?;
-                        this.bytecode = false;
                         this.format = options::Format::Esm;
                         compile.compile_target = CompileTarget::default();
                     } else if compile.executable_path.list.is_empty()
@@ -1764,25 +1733,18 @@ pub(crate) mod js_bundler {
                             Some([first, ..]) => first,
                             Some([]) | None => entry_point,
                         };
-                        let mut outfile = bun_paths::basename(entry_point);
-                        let ext = bun_paths::extension(outfile);
-                        if !ext.is_empty() {
-                            outfile = &outfile[0..outfile.len() - ext.len()];
-                        }
-
-                        if outfile == b"index" {
-                            let d = bun_paths::resolve_path::dirname::<bun_paths::platform::Auto>(
-                                entry_point,
-                            );
-                            outfile = bun_paths::basename(if d.is_empty() { b"index" } else { d });
-                        }
-
-                        if outfile == b"bun" {
-                            let d = bun_paths::resolve_path::dirname::<bun_paths::platform::Auto>(
-                                entry_point,
-                            );
-                            outfile = bun_paths::basename(if d.is_empty() { b"bun" } else { d });
-                        }
+                        let outfile = match bun_paths::stem(entry_point) {
+                            _ if bun_paths::basename(entry_point) == b".." => b".",
+                            name @ (b"index" | b"bun") => match bun_paths::dirname(entry_point) {
+                                _ if is_own_root_dir(entry_point) => {
+                                    bun_paths::basename(entry_point)
+                                }
+                                // No drive: a key of `files`.
+                                Some([b'/' | b'\\']) if cfg!(windows) => name,
+                                dir => dir.map_or(name, bun_paths::basename),
+                            },
+                            name => name,
+                        };
 
                         // If argv[0] is "bun" or "bunx", we don't check if the binary is standalone
                         if outfile == b"bun" || outfile == b"bunx" {
@@ -1897,16 +1859,13 @@ pub(crate) mod js_bundler {
             )));
         }
 
-        let vm = global_this.bun_vm();
-        let context = vm.context_of_caller().id();
-
         // Detect and prevent calling Bun.build from within a macro during bundling.
         // This would cause a deadlock because:
         // 1. The bundler thread (singleton) is processing the outer Bun.build
         // 2. During parsing, it encounters a macro and evaluates it
         // 3. The macro calls Bun.build, which tries to enqueue to the same singleton thread
         // 4. The singleton thread is blocked waiting for the macro to complete -> deadlock
-        if vm.macro_mode.get() {
+        if global_this.bun_vm().macro_mode.get() {
             return Err(global_this.throw(format_args!("Bun.build cannot be called from within a macro during bundling.\n\n\
                  This would cause a deadlock because the bundler is waiting for the macro to complete,\n\
                  but the macro's Bun.build call is waiting for the bundler.\n\n\
@@ -1914,8 +1873,94 @@ pub(crate) mod js_bundler {
                  const result = Bun.spawnSync([\"bun\", \"build\", entrypoint, \"--format=esm\"]);")));
         }
 
-        let mut plugins = None;
-        let config = Config::from_js(global_this, config, &mut plugins)?;
+        let target = (config.get(global_this, "target")?).unwrap_or(JSValue::UNDEFINED);
+        match config.get_array(global_this, "plugins")? {
+            Some(array) => {
+                let iter = array.array_iterator(global_this)?;
+                continue_build(config, target, array, iter, JSValue::UNDEFINED, None)
+            }
+            None => start_build(global_this, config, target, None),
+        }
+    }
+
+    /// Plugins must be resolved first as they are allowed to mutate the config JSValue
+    fn continue_build(
+        config: JSValue,
+        target: JSValue,
+        array: JSValue,
+        mut iter: jsc::JSArrayIterator<'_>,
+        onstart_promise_array: JSValue,
+        mut plugins: Option<OwnedPlugin>,
+    ) -> JsResult<JSValue> {
+        let global = iter.global;
+        let Some(setup) = Config::for_target(global, target)?.set_up_plugins(
+            config,
+            &mut iter,
+            onstart_promise_array,
+            &mut plugins,
+        )?
+        else {
+            return start_build(global, config, target, plugins);
+        };
+
+        let promise = jsc::JSPromise::create(global).to_js();
+        let pending = [
+            promise,
+            config,
+            target,
+            array,
+            JSValue::js_number(iter.i.into()),
+            JSValue::js_number(iter.len.into()),
+            plugins.unwrap().into_js(),
+        ];
+        setup.then_with_value(
+            global,
+            JSValue::create_array_from_slice(global, &pending)?,
+            Bun__JSBundler__onResolveSetup,
+            Bun__JSBundler__onRejectSetup,
+        );
+        Ok(promise)
+    }
+
+    pub(crate) fn on_resolve_setup(
+        cx: &mut JsScope<'_>,
+        onstart_promise_array: JsLocal<'_>,
+        pending: JsLocal<'_>,
+    ) -> JsResult<()> {
+        let global = cx.global();
+        let get = |i| pending.to_js().get_direct_index(global, i);
+        let (promise, config, target, array) = (get(0)?, get(1)?, get(2)?, get(3)?);
+        let (i, len) = (get(4)?.as_number() as u32, get(5)?.as_number() as u32);
+        // SAFETY: `continue_build` put it there.
+        let plugins = Some(unsafe { OwnedPlugin::from_js(get(6)?) });
+        let iter = jsc::JSArrayIterator::resume(array, global, i, len);
+        let onstart_promise_array = onstart_promise_array.to_js();
+        let promise = promise.as_promise().unwrap();
+        match continue_build(config, target, array, iter, onstart_promise_array, plugins) {
+            Ok(build) => promise.pipe_from(global, build.as_promise().unwrap()),
+            Err(err) => promise.reject(global, Err(err))?,
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_reject_setup(
+        cx: &mut JsScope<'_>,
+        error: JsLocal<'_>,
+        pending: JsLocal<'_>,
+    ) -> JsResult<()> {
+        let global = cx.global();
+        let promise = pending.to_js().get_direct_index(global, 0)?;
+        (promise.as_promise().unwrap()).reject(global, Ok(error.to_js()))
+    }
+
+    fn start_build(
+        global_this: &JSGlobalObject,
+        config: JSValue,
+        target: JSValue,
+        plugins: Option<OwnedPlugin>,
+    ) -> JsResult<JSValue> {
+        let context = global_this.bun_vm().context_of_caller().id();
+        let config = Config::from_js(global_this, config, target)?;
 
         let strong = jsc::JSPromiseStrong::init(global_this);
         let promise = strong.value();
@@ -2053,15 +2098,12 @@ pub(crate) mod js_bundler {
             unsafe {
                 match ctx.any_loop() {
                     bun_event_loop::AnyEventLoop::Js { .. } => {
-                        let ct = ConcurrentTask::create_from(
-                            std::ptr::from_mut::<Load>(self).cast::<LoadDeferred>(),
-                        );
                         let poster = ctx
                             .js_poster
                             .as_ref()
                             .expect("JS-owned bundle has a poster");
                         // Refused: the VM was torn down mid-bundle, the notify never runs.
-                        let _ = poster.post(ct);
+                        poster.post_task::<LoadDeferred>(LoadDeferred::new(self));
                     }
                     bun_event_loop::AnyEventLoop::Mini(mini) => {
                         mini.enqueue_task_concurrent_with_extra_ctx::<Load, BundleV2<'static>>(
@@ -2078,12 +2120,11 @@ pub(crate) mod js_bundler {
     }
 
     #[inline(never)]
-    fn on_notify_defer_mini_wrap(load: *mut Load, ctx: *mut BundleV2<'static>) {
+    fn on_notify_defer_mini_wrap(_: *mut Load, ctx: *mut BundleV2<'static>) {
         bun_removable_features::removable_definition!(Bundler, on_notify_defer_mini_wrap);
-        // SAFETY: callback contract — `load` was passed as the `Context` arg to
-        // `enqueue_task_concurrent_with_extra_ctx`; `ctx` is the bundle-thread
+        // SAFETY: callback contract — `ctx` is the bundle-thread
         // `BundleV2` backref the mini loop's tick supplies as `extra`.
-        BundleV2::on_notify_defer(unsafe { &mut *load }, unsafe { &mut *ctx });
+        unsafe { &mut *ctx }.on_notify_defer();
     }
 
     #[unsafe(no_mangle)]
@@ -2150,7 +2191,7 @@ pub(crate) mod js_bundler {
     // is what matters at the ABI.
     bun_core::assert_ffi_discr!(BunPluginTarget, u8; Bun = 0, Node = 1, Browser = 2);
 
-    // `Plugin` is an `opaque_ffi!` handle (`repr(C)` + `UnsafeCell` marker), so
+    // `Plugin` is an `opaque_handle!` type (`repr(C)` + `UnsafeCell` marker), so
     // `&mut Plugin`/`&Plugin` are ABI-identical to non-null pointers and the
     // validity proof lives in the type. `runSetupFunction` and `globalObject`
     // take `&Plugin` so `add_plugin` can hold a shared reborrow alongside the
@@ -2162,7 +2203,7 @@ pub(crate) mod js_bundler {
         ) -> *mut Plugin;
         safe fn JSBundlerPlugin__tombstone(plugin: &Plugin);
         safe fn JSBundlerPlugin__runOnEndCallbacks(
-            plugin: &mut Plugin,
+            plugin: &Plugin,
             build_promise: JSValue,
             build_result: JSValue,
             rejection: JSValue,
@@ -2201,13 +2242,27 @@ pub(crate) mod js_bundler {
         pub(crate) fn as_non_null(&self) -> NonNull<Plugin> {
             self.0
         }
+
+        /// Gives up the root without cancelling anything.
+        fn into_js(self) -> JSValue {
+            let plugin = JSValue::from_cell(core::mem::ManuallyDrop::new(self).0.as_ptr());
+            plugin.unprotect();
+            plugin
+        }
+
+        /// SAFETY: `plugin` came from `into_js`.
+        unsafe fn from_js(plugin: JSValue) -> Self {
+            plugin.protect();
+            Self(NonNull::from(plugin.get_object().unwrap()).cast())
+        }
     }
 
     impl core::ops::Deref for OwnedPlugin {
         type Target = Plugin;
 
         fn deref(&self) -> &Plugin {
-            Plugin::opaque_ref(self.0.as_ptr())
+            // SAFETY: protected until `drop`; after the VM's last sweep only `drop` runs.
+            unsafe { self.0.as_ref() }
         }
     }
 
@@ -2228,7 +2283,7 @@ pub(crate) mod js_bundler {
     /// added as an extension trait rather than an inherent `impl`.
     pub(crate) trait PluginJscExt {
         fn run_on_end_callbacks(
-            &mut self,
+            &self,
             global_this: &JSGlobalObject,
             build_promise: &jsc::JSPromise,
             build_result: JSValue,
@@ -2259,7 +2314,7 @@ pub(crate) mod js_bundler {
 
     impl PluginJscExt for Plugin {
         fn run_on_end_callbacks(
-            &mut self,
+            &self,
             global_this: &JSGlobalObject,
             build_promise: &jsc::JSPromise,
             build_result: JSValue,
@@ -2565,10 +2620,8 @@ impl BuildArtifact {
         )?;
 
         {
-            formatter.indent_inc();
-            // NOTE: reshaped for borrowck — scopeguard cannot reborrow
-            // `formatter` while it is also borrowed for the body; decrement
-            // after the block instead.
+            let mut indented = formatter.indented();
+            let formatter = &mut *indented;
 
             formatter.write_indent(writer)?;
             bun_core::write_pretty!(
@@ -2654,8 +2707,6 @@ impl BuildArtifact {
                     )?;
                 }
             }
-
-            formatter.indent_dec();
         }
         writer.write_str("\n")?;
         formatter.write_indent(writer)?;

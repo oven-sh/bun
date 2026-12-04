@@ -111,7 +111,7 @@ __attribute__((always_inline)) void us_socket_timeout(struct us_socket_t *s, uns
 }
 
 void us_connecting_socket_timeout(struct us_connecting_socket_t *c, unsigned int seconds) {
-    if (seconds) {
+    if (seconds && c->group) {
         c->timeout = ((unsigned int)c->group->timestamp + ((seconds + 3) >> 2)) % 240;
     } else {
         c->timeout = 255;
@@ -127,7 +127,7 @@ __attribute__((always_inline)) void us_socket_long_timeout(struct us_socket_t *s
 }
 
 void us_connecting_socket_long_timeout(struct us_connecting_socket_t *c, unsigned int minutes) {
-    if (minutes) {
+    if (minutes && c->group) {
         c->long_timeout = ((unsigned int)c->group->long_timestamp + minutes) % 240;
     } else {
         c->long_timeout = 255;
@@ -219,11 +219,12 @@ void us_connecting_socket_free(struct us_connecting_socket_t *c) {
 void us_connecting_socket_close(struct us_connecting_socket_t *c) {
     if (c->closed) return;
     c->closed = 1;
+    c->next_attempt_ns = 0;
     for (struct us_socket_t *s = c->connecting_head; s; s = s->connect_next) {
         us_internal_socket_group_unlink_socket(s->group, s);
 
         us_poll_stop((struct us_poll_t *) s, s->group->loop);
-        us_internal_poll_close_fd((struct us_poll_t *) s);
+        bsd_close_socket(us_poll_fd((struct us_poll_t *) s));
 
         /* Link this socket to the close-list and let it be deleted after this iteration */
         s->next = s->group->loop->data.closed_head;
@@ -244,11 +245,7 @@ void us_connecting_socket_close(struct us_connecting_socket_t *c) {
         // already set (the callback has fired), in which case
         // after_resolve will see c->closed and finish teardown.
         if (c->addrinfo_req && Bun__addrinfo_cancel(c->addrinfo_req, c)) {
-#ifdef _WIN32
-            group->loop->uv_loop->active_handles--;
-#else
             group->loop->num_polls--;
-#endif
             c->pending_resolve_callback = 0;
             Bun__addrinfo_freeRequest(c->addrinfo_req, 0);
             c->addrinfo_req = 0;
@@ -260,11 +257,7 @@ void us_connecting_socket_close(struct us_connecting_socket_t *c) {
              * see c->closed and only push c to the loop's closed list without
              * touching the (possibly freed) group. Balance the keep-alive here
              * for the same reason. */
-#ifdef _WIN32
-            group->loop->uv_loop->active_handles--;
-#else
             group->loop->num_polls--;
-#endif
             us_dispatch_connecting_error(c, c->error);
             us_internal_connecting_socket_detach(c, group->loop);
         }
@@ -331,13 +324,17 @@ static struct us_socket_t *us_internal_socket_close_and_notify(struct us_socket_
             setsockopt(us_poll_fd((struct us_poll_t *)s), SOL_SOCKET, SO_LINGER, (const char*)&l, sizeof(l));
         }
 
-        us_internal_poll_close_fd((struct us_poll_t *) s);
+        bsd_close_socket(us_poll_fd((struct us_poll_t *) s));
+
+        /* A descriptor is free: a listener that found none need not wait for its deadline. */
+        if (UNLIKELY(loop->data.accept_retry_ns)) {
+            loop->data.accept_retry_ns = 1;
+        }
 
         /* Mark the socket as closed */
         s->flags.is_closed = 1;
 
-        /* The fd is closed first: a handler may dial again (node:net autoSelectFamily), and on
-         * libuv a second uv_poll_t started while this one is active never fires. */
+        /* The fd is closed first: a handler may dial again (node:net autoSelectFamily). */
         struct us_socket_t *res = s;
         if (!(us_internal_poll_type(&s->p) & POLL_TYPE_SEMI_SOCKET)) {
             res = s->ssl ? us_internal_ssl_on_close(s, code, reason)
@@ -403,18 +400,6 @@ void us_socket_read_now(struct us_socket_t *s) {
 }
 #endif
 
-struct us_socket_t *us_socket_pair(struct us_socket_group_t *group, unsigned char kind, int socket_ext_size, LIBUS_SOCKET_DESCRIPTOR *fds) {
-#if defined(LIBUS_USE_LIBUV) || defined(WIN32)
-    return 0;
-#else
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
-        return 0;
-    }
-
-    return us_socket_from_fd(group, kind, NULL, socket_ext_size, fds[0], 0, 0);
-#endif
-}
-
 /* Re-arm writable for a backpressured write without resuming the read side of
  * a paused socket: us_poll_change sets absolute flags, so including READABLE
  * unconditionally would silently undo us_socket_pause mid-backpressure and
@@ -445,15 +430,30 @@ static ssize_t us_internal_reject_excess_send(struct us_socket_t *s, ssize_t wri
     return -1;
 }
 
+int us_socket_get_error(struct us_socket_t *s) {
+    int error = 0;
+    socklen_t len = sizeof(error);
+    if (getsockopt(us_poll_fd(&s->p), SOL_SOCKET, SO_ERROR, (char *) &error, &len) == -1) {
+        return LIBUS_ERR;
+    }
+    return error;
+}
+
 /* See libusockets.h: whether a zero-progress write on a writable event proves
- * the peer is gone. Only the libuv backend has to ask the kernel. */
+ * the peer is gone. Only the IOCP backend has to ask the kernel. */
 int us_socket_stalled_write_means_peer_gone(struct us_socket_t *s) {
-#ifdef LIBUS_USE_LIBUV
-    if (us_socket_is_closed(s)) {
+#ifdef LIBUS_USE_IOCP
+    if (us_socket_is_closed(s) || us_socket_get_error(s) != 0) {
         return 1;
     }
-    return us_socket_get_error(s) != 0 ||
-           us_internal_libuv_peer_reset_probe(us_poll_fd(&s->p));
+    /* Windows does not reliably latch a received RST in SO_ERROR; the reset surfaces on the next
+     * I/O. A zero-byte send observes it without touching the stream. */
+    if (send(us_poll_fd(&s->p), "", 0, 0) != SOCKET_ERROR) {
+        return 0;
+    }
+    int err = WSAGetLastError();
+    /* WSAESHUTDOWN means our own shutdown(SD_SEND) ran, not a peer reset. */
+    return err != WSAEWOULDBLOCK && err != WSAESHUTDOWN;
 #else
     return 1;
 #endif
@@ -475,7 +475,7 @@ int us_socket_write2(struct us_socket_t *s, const char *header, int header_lengt
 }
 
 struct us_socket_t *us_socket_from_fd(struct us_socket_group_t *group, unsigned char kind, struct ssl_ctx_st *ssl_ctx, int socket_ext_size, LIBUS_SOCKET_DESCRIPTOR fd, int options, int ipc) {
-    struct us_poll_t *p1 = us_create_poll(group->loop, 0, sizeof(struct us_socket_t) + socket_ext_size);
+    struct us_poll_t *p1 = us_create_poll(group->loop, sizeof(struct us_socket_t) + socket_ext_size);
     us_poll_init(p1, fd, POLL_TYPE_SOCKET);
     int open_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;
     int rc = us_poll_start_rc(p1, group->loop, (open_paused ? 0 : LIBUS_SOCKET_READABLE) | LIBUS_SOCKET_WRITABLE);
@@ -740,7 +740,13 @@ int us_socket_ipc_write_fd(struct us_socket_t *s, const char *data, int length, 
     int sent = bsd_sendmsg(us_poll_fd(&s->p), &msg, 0);
 
     if (sent < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+        int is_full = errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS;
+#ifdef __APPLE__
+        /* The descriptor has to fit in the socket's buffer in one piece. If the reader is behind and it does not, macOS
+           says EMSGSIZE where Linux says EAGAIN. On Linux EMSGSIZE never passes, so a retry there would not end. */
+        is_full = is_full || errno == EMSGSIZE;
+#endif
+        if (is_full) {
             s->flags.last_write_failed = 1;
             us_poll_change(&s->p, s->group->loop, LIBUS_SOCKET_READABLE | LIBUS_SOCKET_WRITABLE);
             return 0;
@@ -811,18 +817,10 @@ int us_connecting_socket_get_dns_error(struct us_connecting_socket_t *c) {
     return c->error_is_dns ? c->error : 0;
 }
 
-struct us_socket_t *us_socket_open(struct us_socket_t *s, int is_client, char *ip, int ip_length) {
-    if (s->ssl) {
-        return us_internal_ssl_on_open(s, is_client, ip, ip_length);
-    }
-    return us_dispatch_open(s, is_client, ip, ip_length);
-}
-
 unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, const char **dest, int *port, int *is_ipv6)
 {
     // This function is manual inlining + modification of
     //      us_socket_remote_address
-    //      AsyncSocket::getRemoteAddress
     // To get { ip, port, is_ipv6 } for Bun.serve().requestIP()
     struct bsd_addr_t addr;
     if (bsd_remote_addr(us_poll_fd(&s->p), &addr)) {
@@ -858,13 +856,6 @@ unsigned int us_get_local_address_info(char *buf, struct us_socket_t *s, const c
     return length;
 }
 
-void us_socket_ref(struct us_socket_t *s) {
-#ifdef LIBUS_USE_LIBUV
-    uv_ref((uv_handle_t *) s->p.uv_p);
-#endif
-    // do nothing if not using libuv
-}
-
 void us_socket_nodelay(struct us_socket_t *s, int enabled) {
     if (!us_socket_is_shut_down(s)) {
         bsd_socket_nodelay(us_poll_fd((struct us_poll_t *) s), enabled);
@@ -893,21 +884,12 @@ int us_socket_get_tos(struct us_socket_t *s) {
 
 /// Returns 0 on success. Returned error values depend on the platform.
 /// - on posix, returns `errno`
-/// - on windows, when libuv is used, returns a UV err code
-/// - on windows, LIBUS_USE_LIBUV is set, returns `WSAGetLastError()`
-/// - on windows, otherwise returns result of `WSAGetLastError`
+/// - on windows, returns `WSAGetLastError()`
 int us_socket_keepalive(us_socket_r s, int enabled, unsigned int delay) {
     if (!us_socket_is_shut_down(s)) {
         return bsd_socket_keepalive(us_poll_fd((struct us_poll_t *) s), enabled, delay);
     }
     return 0;
-}
-
-void us_socket_unref(struct us_socket_t *s) {
-#ifdef LIBUS_USE_LIBUV
-    uv_unref((uv_handle_t *) s->p.uv_p);
-#endif
-    // do nothing if not using libuv
 }
 
 void us_socket_pause(struct us_socket_t *s) {

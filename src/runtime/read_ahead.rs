@@ -200,11 +200,7 @@ struct Version {
 
 impl Version {
     fn of(path: &[u8]) -> Option<Version> {
-        let mut buffer = bun_paths::path_buffer_pool::get();
-        if path.len() >= buffer.len() {
-            return None;
-        }
-        let stat = bun_sys::stat(bun_paths::resolve_path::z(path, &mut buffer)).ok()?;
+        let stat = bun_sys::stat(&bun_paths::Path::from(path).check_len().ok()?).ok()?;
         let stat = bun_sys::PosixStat::init(&stat);
         Some(Version {
             inode: stat.ino,
@@ -562,8 +558,8 @@ impl ReadAhead {
         state.slots.insert(path.text.into(), Slot::InTheMaking);
         drop(state);
         let directory = tools.transpiler.resolver.read_dir_info(path.name().dir);
-        let package_json = (directory.ok().flatten())
-            .and_then(|it| it.package_json().or(it.enclosing_package_json));
+        let package_json =
+            (directory.ok().flatten()).and_then(|it| it.package_json.or(it.enclosing_package_json));
         let module_type = crate::jsc_hooks::module_type_of(&path, package_json);
         let module = self.make(tools, path.text, &path, loader, module_type, by)?;
         if self.compiles(path.text, &module) {

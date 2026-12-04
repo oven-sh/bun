@@ -1,52 +1,54 @@
 //! DNS resolver — JSC bindings.
 
 use core::cell::Cell;
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_int, c_void};
 use core::mem::{ManuallyDrop, MaybeUninit};
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::OnceLock;
 
-use bun_collections::{ArrayHashMap, BoundedArray, IntegerBitSet};
-#[cfg(not(windows))]
+use bun_collections::{BoundedArray, IntegerBitSet};
 use bun_core::Output;
-use bun_core::{self as bun, env_var, fmt as bun_fmt};
-use bun_core::{ZStr, strings};
-#[cfg(any(windows, target_os = "macos"))]
+use bun_core::ip_address::{self, IpText};
+use bun_core::{self as bun, Fd, env_var, fmt as bun_fmt, strings};
+#[cfg(target_os = "macos")]
 use bun_dns::GetAddrInfoResult;
+use bun_dns::os::Os;
 use bun_dns::{
-    self, AddrInfoList, Backend as GetAddrInfoBackend, GetAddrInfo, Options as GetAddrInfoOptions,
-    ResultList as GetAddrInfoResultList,
+    self, AddrInfoError, AddrInfoList, Backend as GetAddrInfoBackend, Family, GetAddrInfo,
+    NameInfo, Options as GetAddrInfoOptions, ResultList as GetAddrInfoResultList,
 };
+use bun_dns_client::{Answer, Answers, DEFAULT_PORT, Error, Events, RecordType, SocketId};
+use bun_errno::uv::{UV_EAI_NODATA, UV_EAI_NONAME};
 use bun_io::JsKeepAlive;
+#[cfg(windows)]
+use bun_iocp::Readiness;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, JSGlobalObject, JSPromiseStrong, JSValue, JsCell, JsResult, StringJsc as _,
-    SystemError,
+    self as jsc, JSGlobalObject, JSPromiseStrong, JSValue, JsCell, JsResult, StringJsc as _, Strong,
 };
 use bun_ptr::RefPtr;
-#[cfg(windows)]
-use bun_sys::windows::libuv;
-#[cfg(not(windows))]
 use bun_sys::{self as sys};
+use bun_threading::{Guarded, ThreadPool, WorkPool};
 use bun_uws::{ConnectingSocket, Loop};
 use bun_wyhash::hash as wyhash;
 
-use super::cares_jsc;
+use super::answer_jsc::{self, Api};
+use super::options_jsc;
 use crate::generated_bindgen::dns::LookupOptions;
-use crate::generated_bindgen::dns_internals::{ResolverOptions, js_DNSResolver};
-use crate::socket::socket_address::inet::INET6_ADDRSTRLEN;
+use crate::generated_bindgen::dns_internals::{ReqWrap, js_ChannelWrap};
 use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
-use bun_cares_sys::c_ares_draft as c_ares;
-use bun_cares_sys::parse_ip;
-use c_ares::RecordType;
 
 // `sockaddr_storage` / `addrinfo` / `AF_*` / `AI_*` are absent from `libc` on
 // the MSVC target; route through a single `netc` shim so call sites stay
-// target-agnostic. Windows values come from ws2def.h via the libuv-sys mirror
-// (layout-identical: `ADDRINFOA`, 128-byte 8-aligned `sockaddr_storage`).
+// target-agnostic.
 #[cfg(not(windows))]
 pub(crate) mod netc {
     pub(crate) use bun_dns::AI_ADDRCONFIG;
@@ -57,34 +59,31 @@ pub(crate) mod netc {
 }
 #[cfg(windows)]
 pub(crate) mod netc {
-    pub(crate) use bun_libuv_sys::{
-        addrinfo, sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage,
+    pub(crate) use bun_sys::windows::ws2_32::{
+        AF_INET, AF_INET6, AF_UNSPEC, EAI_NONAME, SOCK_STREAM, addrinfo, sockaddr, sockaddr_in,
+        sockaddr_in6, sockaddr_storage,
     };
-    pub(crate) use bun_sys::windows::ws2_32::{AF_INET, AF_INET6, AF_UNSPEC};
-    /// The libuv spelling: `c_ares::Error::init_eai` reads UV_EAI_* codes on Windows.
-    pub(crate) const EAI_NONAME: core::ffi::c_int = bun_libuv_sys::UV_EAI_NONAME;
 }
 type SockaddrStorage = netc::sockaddr_storage;
 type AddrInfo = netc::addrinfo;
 type Sockaddr = netc::sockaddr;
 
 #[inline]
-fn global_resolver(global_this: &JSGlobalObject) -> &'static Resolver {
-    &crate::jsc_hooks::global_dns_data()
-        .get_or_init(|| GlobalData::init(global_this.bun_vm()))
-        .resolver
+fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
+    crate::jsc_hooks::dns_resolver().get_or_init(|| {
+        let options = bun_dns_client::Options {
+            timeout: None,
+            max_timeout: None,
+            tries: 4,
+        };
+        // The VM-global resolver serves every context of the realm.
+        RefPtr::new(Resolver::setup(global_this.bun_vm(), None, options))
+    })
 }
 
 bun_output::declare_scope!(DNSLookup, visible);
 bun_output::declare_scope!(dns, hidden);
 bun_output::declare_scope!(DNSResolver, visible);
-
-// ──────────────────────────────────────────────────────────────────────────
-// C type aliases
-// ──────────────────────────────────────────────────────────────────────────
-
-const IANA_DNS_PORT: i32 = 53;
-const CARES_TIMEOUT_CHECK_INTERVAL_MS: i64 = 1000;
 
 // ──────────────────────────────────────────────────────────────────────────
 // dns_sd (macOS): DNSServiceQueryRecord over one shared mDNSResponder connection, no per-lookup threads.
@@ -95,121 +94,15 @@ const CARES_TIMEOUT_CHECK_INTERVAL_MS: i64 = 1000;
 pub(crate) mod dns_sd;
 
 // ──────────────────────────────────────────────────────────────────────────
-// LibUVBackend (Windows uv_getaddrinfo)
-// ──────────────────────────────────────────────────────────────────────────
-
-#[cfg(windows)]
-pub(crate) mod lib_uv_backend {
-    use super::*;
-
-    /// libuv holds it until `on_raw_libuv_complete`, then the task queue.
-    #[repr(C)]
-    pub(crate) struct LibuvRequest {
-        uv: libuv::uv_getaddrinfo_t,
-        query: PendingQuery,
-    }
-
-    impl LibuvRequest {
-        pub(crate) fn run(self: Box<Self>) {
-            let (retcode, addrinfo) = (self.uv.retcode.int(), self.uv.addrinfo);
-            bun_output::scoped_log!(DNSLookup, "onLibUVComplete: status={}", retcode);
-            if addrinfo.is_null() {
-                return self.query.complete_native(Err(retcode));
-            }
-            // SAFETY: libuv left a list from `uv__malloc`, which only `uv_freeaddrinfo` may free.
-            let list = unsafe {
-                let list = GetAddrInfoResult::to_list(&*addrinfo);
-                libuv::uv_freeaddrinfo(addrinfo.cast());
-                list
-            };
-            self.query.complete_native(Ok(list));
-        }
-    }
-    impl bun_event_loop::BoxedTask for LibuvRequest {
-        const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::GetAddrInfoLibuvComplete;
-        /// A uv_getaddrinfo the stop phase cancelled and drained into the queue:
-        /// its completion is what frees the request and its cache slot, and it
-        /// only settles promises (no callback runs; script is forbidden), so run it.
-        fn release_unrun(self: Box<Self>) {
-            self.run();
-        }
-        /// A lookup is shared by the realm; each promise waiting on it is settled for its own context.
-        fn context(&self) -> bun_event_loop::ContextId {
-            bun_event_loop::ContextId::NONE
-        }
-    }
-
-    extern "C" fn on_raw_libuv_complete(
-        uv_info: *mut libuv::uv_getaddrinfo_t,
-        _status: c_int,
-        _res: *mut libuv::addrinfo,
-    ) {
-        // TODO: We schedule a task to run because otherwise the promise will not be solved, we need to investigate this
-        // SAFETY: `uv_info` is the first field of the box that `start` left to libuv. The task keeps it in place for `pending_uv_requests`.
-        let request = unsafe { bun_core::heap::take(uv_info.cast::<LibuvRequest>()) };
-        VirtualMachine::get().enqueue_task(jsc::Task::from_boxed(request));
-    }
-
-    pub(crate) fn start(this: &Resolver, query: &GetAddrInfo, pending: PendingQuery) {
-        let hints = query.options.to_libc();
-        let mut port_buf = [0u8; 128];
-        let port_len = bun_fmt::print_int(&mut port_buf, query.port);
-        let port_z = ZStr::nul_terminate(&mut port_buf, port_len);
-
-        let mut hostname = bun_paths::path_buffer_pool::get();
-        // Reserve the last byte for the NUL terminator so the index below can never
-        // exceed the buffer even if the upstream length guard in `doLookup` is bypassed.
-        let cap = hostname.len() - 1;
-        // `strings::copy` returns a slice borrowing `hostname`; take only its length
-        // so the mutable borrow ends immediately and `hostname` can be indexed again.
-        let copied_len = strings::copy(&mut hostname[..cap], query.name.as_ref()).len();
-        let host = ZStr::nul_terminate(&mut hostname, copied_len);
-
-        let slot = pending.slot();
-        let request = bun_core::heap::into_raw(Box::new(LibuvRequest {
-            uv: bun_core::ffi::zeroed(),
-            query: pending,
-        }));
-        if let Some(slot) = slot {
-            this.pending_uv_requests[slot].set(request.cast());
-        }
-        // SAFETY: `uv` is the first field of `request`, which lives until its task runs; libuv copies the rest.
-        let rc = unsafe {
-            libuv::uv_getaddrinfo(
-                this.vm().uv_loop(),
-                request.cast(),
-                Some(on_raw_libuv_complete),
-                host.as_ptr().cast::<c_char>(),
-                port_z.as_ptr().cast::<c_char>(),
-                hints
-                    .as_ref()
-                    .map_or(ptr::null(), |h| (h as *const AddrInfo).cast()),
-            )
-        };
-        if rc.int() < 0 {
-            // SAFETY: libuv refused it before it queued any work (UV_EINVAL for a long name, UV_ENOMEM).
-            let request = unsafe { bun_core::heap::take(request) };
-            request.query.complete_native(Err(rc.int()));
-        }
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
 // normalizeDNSName
 // ──────────────────────────────────────────────────────────────────────────
 
 fn normalize_dns_name<'a>(name: &'a [u8], backend: &mut GetAddrInfoBackend) -> &'a [u8] {
     if *backend == GetAddrInfoBackend::CAres {
-        // https://github.com/c-ares/c-ares/issues/477
-        if name.ends_with(b".localhost") {
+        if internal::is_localhost_name(name) {
             *backend = GetAddrInfoBackend::System;
             return b"localhost";
-        } else if name.ends_with(b".local")
-            // https://github.com/c-ares/c-ares/pull/463
-            || bun_core::ip_address::is_ipv6_address(name)
-            // getaddrinfo() is inconsistent with ares_getaddrinfo() when using localhost
-            || name == b"localhost"
-        {
+        } else if is_mdns_name(name) || ip_address::is_ipv6_address(name) {
             *backend = GetAddrInfoBackend::System;
         }
     }
@@ -217,11 +110,87 @@ fn normalize_dns_name<'a>(name: &'a [u8], backend: &mut GetAddrInfoBackend) -> &
     name
 }
 
+fn is_mdns_name(name: &[u8]) -> bool {
+    let end = name.strip_suffix(b".").unwrap_or(name).last_chunk::<6>();
+    end.is_some_and(|end| end.eq_ignore_ascii_case(b".local"))
+}
+
+/// UTS #46. `None` if `name` does not convert.
+/// https://github.com/nodejs/node/blob/v26.12.1/src/cares_wrap.cc#L1804-L1806
+fn name_to_ascii(name: &[u8]) -> Option<Cow<'_, [u8]>> {
+    /// Four bytes for each character of the longest name.
+    const MAX_UTF8_LEN: usize = 4 * 256;
+
+    if name.len() > MAX_UTF8_LEN && strings::first_non_ascii(name).is_some() {
+        return None;
+    }
+    bun_boringssl::idna_to_ascii(name).filter(|ascii| name.is_empty() || !ascii.is_empty())
+}
+
+/// Unlike in Node.js: mDNS takes UTF-8 (RFC 6762 §16). `AddrInfoList::lookup` on Windows does not.
+fn to_ascii_unless_mdns(host: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if !cfg!(windows) && is_mdns_name(host) {
+        return Some(Cow::Borrowed(host));
+    }
+    name_to_ascii(host)
+}
+
+/// The bytes, and the first byte, that `res_hnok(3)` allows.
+fn has_hostname_bytes(name: &[u8]) -> bool {
+    let is_allowed = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
+    !matches!(name, [] | [b'-' | b'.', ..]) && name.iter().all(is_allowed)
+}
+
+fn getaddrinfo_pool() -> &'static ThreadPool {
+    static POOL: ResolverPool = ResolverPool::new();
+    POOL.get()
+}
+
+fn getnameinfo_pool() -> &'static ThreadPool {
+    static POOL: ResolverPool = ResolverPool::new();
+    POOL.get()
+}
+
+/// For a call that can wait for the network for seconds while other work goes on.
+struct ResolverPool {
+    pool: OnceLock<ThreadPool>,
+    /// `has_workers()` also counts a thread that is being started, which the OS may refuse.
+    starting: Guarded<()>,
+}
+
+impl ResolverPool {
+    const fn new() -> Self {
+        Self {
+            pool: OnceLock::new(),
+            starting: Guarded::new(()),
+        }
+    }
+
+    fn get(&'static self) -> &'static ThreadPool {
+        /// libuv's default number of threads.
+        const MIN_THREADS: u16 = 4;
+
+        let pool = self.pool.get_or_init(|| {
+            let config = bun_threading::thread_pool::Config {
+                max_threads: bun_core::get_thread_count().max(MIN_THREADS).into(),
+                ..Default::default()
+            };
+            (ThreadPool::init(config).named("Bun DNS")).without_spare_threads()
+        });
+        let _starting = self.starting.lock();
+        pool.warm(1);
+        if pool.has_workers() {
+            pool
+        } else {
+            WorkPool::get()
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────
-// LibC (blocking getaddrinfo on a worker thread; non-Windows)
+// LibC (blocking getaddrinfo on a worker thread)
 // ──────────────────────────────────────────────────────────────────────────
 
-#[cfg(not(windows))]
 mod lib_c {
     use super::*;
 
@@ -231,14 +200,12 @@ mod lib_c {
         pending: PendingQuery,
         global: &JSGlobalObject,
     ) {
-        bun_jsc::Job::<LibcLookup>::schedule(
-            // The realm's: lookups of the same name from any context wait on the one in flight.
-            &global.js_thread(this.vm().root_context()),
-            LibcLookup {
-                backend: LibcBackend::Query(query),
-            },
-            LibcRequest(Some(pending)),
-        );
+        let cx = global.js_thread(this.vm().root_context());
+        let lookup = LibcLookup {
+            backend: LibcBackend::Query(query),
+        };
+        let request = LibcRequest(Some(pending));
+        bun_jsc::Job::<LibcLookup>::schedule(&cx, lookup, request);
     }
 
     /// The blocking `getaddrinfo` of one libc-backend lookup, run on the pool.
@@ -259,6 +226,11 @@ mod lib_c {
     impl bun_jsc::JobContext for LibcLookup {
         type OffThread = Self;
         type Js = LibcRequest;
+        /// Lookups of the same name from any context wait on the one in flight.
+        const OUTLIVES_SCRIPT: bool = true;
+        fn pool() -> &'static ThreadPool {
+            getaddrinfo_pool()
+        }
         fn run(
             this: &mut Self,
             done: bun_jsc::Completion<Self>,
@@ -282,11 +254,21 @@ mod lib_c {
         }
     }
 
-    /// Non-Windows libc backend (worker-thread blocking getaddrinfo).
     enum LibcBackend {
         Success(GetAddrInfoResultList),
-        Err(i32),
+        Err(AddrInfoError),
         Query(GetAddrInfo),
+    }
+
+    impl From<Result<AddrInfoList, i32>> for LibcBackend {
+        /// Reads `errno`.
+        fn from(result: Result<AddrInfoList, i32>) -> Self {
+            match result.map_err(AddrInfoError::new) {
+                Ok(list) => LibcBackend::Success(bun_dns::to_result_list(&list)),
+                Err(Some(error)) => LibcBackend::Err(error),
+                Err(None) => LibcBackend::Success(Vec::new()),
+            }
+        }
     }
 
     impl LibcBackend {
@@ -294,32 +276,60 @@ mod lib_c {
             let LibcBackend::Query(query) = self else {
                 unreachable!()
             };
-            let query_name = core::mem::take(&mut query.name); // freed at end of scope
+            let host = bun::ZBox::from_bytes(&query.name);
             let hints = query.options.to_libc();
             let mut port_buf = [0u8; 21];
             let port_z = bun_fmt::itoa_z(&mut port_buf, query.port.into());
 
-            let mut hostname = bun_paths::path_buffer_pool::get();
-            // Reserve the last byte for the NUL terminator so the index below
-            // can never exceed the buffer even if the upstream length guard in
-            // `doLookup` is bypassed.
-            let cap = hostname.len() - 1;
-            let copied_len = strings::copy(&mut hostname[..cap], &query_name).len();
-            let host = ZStr::nul_terminate(&mut hostname, copied_len);
             let debug_timer = Output::DebugTimer::start();
-            let result = AddrInfoList::lookup(Some(host), Some(port_z), hints.as_ref());
+            let result = AddrInfoList::lookup(Some(&host), Some(port_z), hints.as_ref());
+            let status = *result.as_ref().err().unwrap_or(&0);
+            *self = result.into();
             sys::syslog!(
                 "getaddrinfo({}, {}) = {} ({})",
-                bstr::BStr::new(&query_name),
+                bstr::BStr::new(host.as_bytes()),
                 bstr::BStr::new(port_z.as_bytes()),
-                result.as_ref().err().unwrap_or(&0),
+                status,
                 debug_timer,
             );
-            *self = match result {
-                Ok(list) => LibcBackend::Success(list.to_list()),
-                Err(err) => LibcBackend::Err(err),
-            };
         }
+    }
+}
+
+/// The blocking `getnameinfo` of one `dns.lookupService()`, run on the pool.
+struct ServiceLookup {
+    address: bun_dns::Address,
+    result: Result<NameInfo, c_int>,
+    context: bun_jsc::ContextId,
+}
+
+impl bun_jsc::JobContext for ServiceLookup {
+    type OffThread = Self;
+    type Js = (NodeRequest, bun_ptr::BackRef<JSGlobalObject>);
+    fn pool() -> &'static ThreadPool {
+        getnameinfo_pool()
+    }
+    fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
+        this.result = NameInfo::lookup(&this.address).and_then(|NameInfo { host, service }| {
+            let host = name_to_ascii(&host).filter(|it| has_hostname_bytes(it));
+            let host = host.ok_or(UV_EAI_NONAME)?.into_owned();
+            Ok(NameInfo { host, service })
+        });
+        Some(done)
+    }
+    fn then(this: Self, (request, global): Self::Js, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
+        let lookup = DNSLookup {
+            global_this: global,
+            caller: Caller::Node(request, Order::Verbatim),
+            context: this.context,
+        };
+        let answered = Answered {
+            kind: QueryKind::NameInfo,
+            name: Box::default(),
+            outcome: Outcome::Service(this.result),
+        };
+        ReadyLookups::new(core::iter::once((answered, lookup, Vec::new()))).complete();
+        Ok(())
     }
 }
 
@@ -327,24 +337,194 @@ mod lib_c {
 // DNSLookup
 // ──────────────────────────────────────────────────────────────────────────
 
+/// What `node:dns` passes as `req`.
+#[derive(bun_jsc::JsAffine)]
+struct NodeRequest {
+    req: Strong,
+    oncomplete: Strong,
+    ttl: bool,
+}
+
+impl NodeRequest {
+    fn new(global: &JSGlobalObject, (wrap, req): (ReqWrap<'_>, JsLocal<'_>)) -> Self {
+        let oncomplete = wrap.oncomplete.to_js().with_async_context(global);
+        Self {
+            req: Strong::create(req.to_js(), global),
+            oncomplete: Strong::create(oncomplete, global),
+            ttl: wrap.ttl,
+        }
+    }
+
+    fn failed(error: JSValue) -> [JSValue; 3] {
+        [error, JSValue::UNDEFINED, JSValue::UNDEFINED]
+    }
+
+    fn complete(self, global: &JSGlobalObject, arguments: JsResult<[JSValue; 3]>) {
+        let arguments = match arguments {
+            Ok(arguments) => arguments,
+            Err(err) if global.take_exception(err).is_termination_exception() => {
+                bun_jsc::top_exception_scope::thrown(global);
+                return;
+            }
+            Err(_) => Self::failed(JSValue::js_number_from_int32(-bun_sys::UV_E::NOMEM)),
+        };
+        let (vm, oncomplete, req) = (global.bun_vm(), self.oncomplete.get(), self.req.get());
+        // `oncomplete` carries its graph. Inside a graph's context that it disposes, the host could
+        // not be called back either.
+        let realm = vm.root_context().id();
+        (vm.event_loop()).run_callback(realm, oncomplete, global, req, &arguments);
+    }
+}
+
+enum Caller {
+    Bun(JSPromiseStrong),
+    Node(NodeRequest, Order),
+}
+
 struct DNSLookup {
     global_this: bun_ptr::BackRef<JSGlobalObject>, // JSC_BORROW (BACKREF — JSGlobalObject outlives the request)
-    promise: JSPromiseStrong,
-    _keep_alive: JsKeepAlive,
+    caller: Caller,
     /// The context whose script asked: an answer for a stopped one settles nothing.
     context: bun_jsc::ContextId,
 }
 
 impl DNSLookup {
-    fn init(global_this: &JSGlobalObject, context: bun_jsc::ContextId) -> Self {
+    fn init(global_this: &JSGlobalObject, caller: Caller) -> Self {
         bun_output::scoped_log!(DNSLookup, "init");
 
         Self {
             global_this: bun_ptr::BackRef::new(global_this),
-            _keep_alive: JsKeepAlive::active(),
-            promise: JSPromiseStrong::init(global_this),
-            context,
+            caller,
+            context: global_this.bun_vm().context_of_caller().id(),
         }
+    }
+
+    fn with_promise(global_this: &JSGlobalObject) -> (Self, JSValue) {
+        let promise = JSPromiseStrong::init(global_this);
+        let value = promise.value();
+        (Self::init(global_this, Caller::Bun(promise)), value)
+    }
+
+    fn with_request(
+        global_this: &JSGlobalObject,
+        req: (ReqWrap<'_>, JsLocal<'_>),
+        order: Order,
+    ) -> Self {
+        let request = NodeRequest::new(global_this, req);
+        Self::init(global_this, Caller::Node(request, order))
+    }
+
+    /// Runs script. The caller's loop scope or task drains the microtasks.
+    fn complete(self, answered: &Answered) {
+        let &Answered {
+            kind,
+            ref name,
+            ref outcome,
+        } = answered;
+        let global = self.global_this.get();
+        match self.caller {
+            Caller::Bun(promise) => {
+                let vm = global.bun_vm();
+                if vm.test_isolation_enabled.get()
+                    && promise.value().is_from_retired_test_isolation_realm()
+                {
+                    return;
+                }
+                // The lookup continues the script that asked for it.
+                let _context = vm.enter_context(self.context);
+                crate::dispatch::fold(outcome.settle(promise, kind, name, global));
+            }
+            Caller::Node(request, order) => {
+                if global.bun_vm().is_context_live(self.context) {
+                    let arguments = outcome.to_arguments(kind, order, request.ttl, global);
+                    request.complete(global, arguments);
+                }
+            }
+        }
+    }
+}
+
+/// What the lookups of a query are completed with.
+struct Answered {
+    kind: QueryKind,
+    name: Box<[u8]>,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    Client(Answer),
+    Native(Result<GetAddrInfoResultList, AddrInfoError>),
+    Service(Result<NameInfo, c_int>),
+}
+
+impl Outcome {
+    fn settle(
+        &self,
+        mut promise: JSPromiseStrong,
+        kind: QueryKind,
+        name: &[u8],
+        global: &JSGlobalObject,
+    ) -> JsResult<()> {
+        let (error, hostname) = match (self, kind) {
+            (Self::Client(Ok(reply)), _) => {
+                return promise.settle(global, answer_jsc::reply_to_js(reply, Api::Bun, global));
+            }
+            (Self::Native(Ok(list)), _) => {
+                return promise.settle(global, options_jsc::results_to_js(list, global));
+            }
+            (Self::Native(Err(it)), _) => (it.error, None),
+            // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/errors.js#L824-L827
+            (Self::Client(Err(Error::ENODATA | Error::EBADNAME)), QueryKind::HostClient) => {
+                (Error::ENOTFOUND, None)
+            }
+            (&Self::Client(Err(error)), QueryKind::HostClient) => (error, None),
+            (&Self::Client(Err(error)), _) => (error, Some(name)),
+            (Self::Service(_), _) => unreachable!("only node:dns has it"),
+        };
+        let error =
+            answer_jsc::error_for_promise(error, kind.syscall(), hostname, promise.get(), global);
+        promise.reject(global, error)
+    }
+
+    /// For `oncomplete`.
+    fn to_arguments(
+        &self,
+        kind: QueryKind,
+        order: Order,
+        ttl: bool,
+        global: &JSGlobalObject,
+    ) -> JsResult<[JSValue; 3]> {
+        let number = JSValue::js_number_from_int32;
+        Ok(match (self, kind) {
+            (Self::Client(Ok(reply)), _) => [
+                number(0),
+                answer_jsc::reply_to_js(reply, Api::Node { ttl }, global)?,
+                JSValue::UNDEFINED,
+            ],
+            (Self::Native(Ok(list)), _) if list.is_empty() => {
+                NodeRequest::failed(number(UV_EAI_NODATA))
+            }
+            (Self::Native(Ok(list)), _) => [
+                number(0),
+                options_jsc::addresses_to_js(list, order, global)?,
+                JSValue::UNDEFINED,
+            ],
+            (Self::Native(Err(error)), _) => NodeRequest::failed(number(error.uv)),
+            (Self::Service(Ok(NameInfo { host, service })), _) => [
+                number(0),
+                bun_string_jsc::create_utf8_for_js(global, host)?,
+                bun_string_jsc::create_utf8_for_js(global, service)?,
+            ],
+            (&Self::Service(Err(status)), _) => NodeRequest::failed(number(status)),
+            // `do_lookup` found the name invalid, and did not ask the system.
+            (Self::Client(Err(_)), QueryKind::HostNative) => {
+                NodeRequest::failed(number(UV_EAI_NONAME))
+            }
+            (&Self::Client(Err(error)), _) => {
+                let code = bun::String::static_(answer_jsc::code_without_prefix(error));
+                NodeRequest::failed(code.to_js(global)?)
+            }
+        })
     }
 }
 
@@ -353,12 +533,16 @@ pub(crate) struct Waiters {
     name: Box<[u8]>,
     first: DNSLookup,
     joined: Vec<DNSLookup>,
+    /// Of the event loop, in which it was asked.
+    turn: u64,
+    /// Until the answer is there: script that turns the loop would sleep in it with nothing to come.
+    _keep_alive: JsKeepAlive,
 }
 
 /// Selects one of the resolver's pending caches.
 #[derive(Copy, Clone, enum_map::Enum)]
 enum QueryKind {
-    HostCares,
+    HostClient,
     HostNative,
     Addr,
     NameInfo,
@@ -368,7 +552,7 @@ enum QueryKind {
 impl QueryKind {
     fn syscall(self) -> &'static [u8] {
         match self {
-            Self::HostCares | Self::HostNative => b"getaddrinfo",
+            Self::HostClient | Self::HostNative => b"getaddrinfo",
             Self::Addr => b"getHostByAddr",
             Self::NameInfo => b"getnameinfo",
             Self::Record(RecordType::A) => b"queryA",
@@ -382,6 +566,7 @@ impl QueryKind {
             Self::Record(RecordType::PTR) => b"queryPtr",
             Self::Record(RecordType::SOA) => b"querySoa",
             Self::Record(RecordType::SRV) => b"querySrv",
+            Self::Record(RecordType::TLSA) => b"queryTlsa",
             Self::Record(RecordType::TXT) => b"queryTxt",
         }
     }
@@ -408,15 +593,21 @@ impl Default for PendingCache {
 }
 
 impl PendingCache {
-    /// Gives `lookup` back if no query for `name` is in flight.
-    fn join(&self, hash: u64, name: &[u8], lookup: DNSLookup) -> Result<(), DNSLookup> {
+    /// Gives `lookup` back if no query for `name` is in flight that was asked in `first_turn` or later.
+    fn join(
+        &self,
+        hash: u64,
+        name: &[u8],
+        first_turn: u64,
+        lookup: DNSLookup,
+    ) -> Result<(), DNSLookup> {
         let mut used = self.used.get().iter_set();
         while let Some(slot) = used.next() {
             if self.hashes[slot].get() != hash {
                 continue;
             }
             let mut waiters = self.entries[slot].take().expect("pending DNS slot");
-            if *waiters.name == *name {
+            if *waiters.name == *name && waiters.turn >= first_turn {
                 waiters.joined.push(lookup);
                 self.entries[slot].set(Some(waiters));
                 return Ok(());
@@ -451,7 +642,7 @@ impl PendingCache {
 enum QueryWaiters {
     /// Index in the `PendingCache` of the query's kind.
     Slot(usize),
-    /// The `PendingCache` was full.
+    /// The `PendingCache` was full, or the query was detached from it.
     Owned(Box<Waiters>),
 }
 
@@ -463,45 +654,54 @@ pub(crate) struct PendingQuery {
 }
 
 impl PendingQuery {
-    /// The lookup's promise, and the query to send unless it joined one in flight.
+    /// The query to send, unless `lookup` joined one in flight.
     fn join_or_create(
-        resolver: &Resolver,
+        resolver: &RefPtr<Resolver>,
         kind: QueryKind,
         hash: u64,
         name: &[u8],
-        global_this: &JSGlobalObject,
-        context: bun_jsc::ContextId,
-    ) -> (JSValue, Option<Self>) {
-        let lookup = DNSLookup::init(global_this, context);
-        let promise = lookup.promise.value();
+        lookup: DNSLookup,
+    ) -> Option<Self> {
         let cache = &resolver.pending[kind];
-        let Err(first) = cache.join(hash, name, lookup) else {
-            return (promise, None);
+        let turn = resolver.vm().uws_loop().iteration_number();
+        let first_turn = match kind {
+            QueryKind::HostNative => 0,
+            // The client joins later ones, and can ask again for them.
+            _ => turn,
         };
+        let first = cache.join(hash, name, first_turn, lookup).err()?;
         let waiters = Box::new(Waiters {
             name: name.into(),
             first,
             joined: Vec::new(),
+            turn,
+            _keep_alive: JsKeepAlive::active(),
         });
-        let query = Self {
-            resolver: resolver.ref_guard(),
+        Some(Self {
+            resolver: resolver.clone(),
             kind,
             waiters: cache
                 .put(hash, waiters)
                 .map_or_else(QueryWaiters::Owned, QueryWaiters::Slot),
-        };
-        (promise, Some(query))
+        })
     }
 
-    #[cfg(windows)]
-    fn slot(&self) -> Option<usize> {
-        match self.waiters {
-            QueryWaiters::Slot(slot) => Some(slot),
-            QueryWaiters::Owned(_) => None,
+    /// Removes the answered query from the pending cache: later lookups start a new one.
+    fn detach(&mut self) {
+        if let QueryWaiters::Slot(slot) = self.waiters {
+            self.waiters = QueryWaiters::Owned(self.resolver.pending[self.kind].take(slot));
+        }
+        if let QueryWaiters::Owned(waiters) = &mut self.waiters {
+            waiters._keep_alive = JsKeepAlive::default();
         }
     }
 
-    /// Removes the query from the pending cache: later lookups start a new one.
+    /// Of a detached query.
+    fn settles_only_a_promise(&self) -> bool {
+        matches!(&self.waiters, QueryWaiters::Owned(it)
+            if it.joined.is_empty() && matches!(it.first.caller, Caller::Bun(_)))
+    }
+
     fn into_waiters(self) -> Box<Waiters> {
         match self.waiters {
             QueryWaiters::Slot(slot) => self.resolver.pending[self.kind].take(slot),
@@ -509,185 +709,136 @@ impl PendingQuery {
         }
     }
 
-    /// `to_js` converts the answer once for each run of lookups in the same global.
-    fn resolve(self, mut to_js: impl FnMut(&JSGlobalObject) -> JsResult<JSValue>) {
-        let mut waiters = self.into_waiters();
-        let mut joined = core::mem::take(&mut waiters.joined).into_iter();
-        loop {
-            let result = to_js(&waiters.first.global_this);
-            if !Self::settle_run(result, &mut waiters.first, &mut joined) {
-                break;
-            }
-        }
-    }
-
-    /// Settles `lookup` and those after it; `true` if it stopped at one of another global, now in `lookup`.
-    fn settle_run(
-        result: JsResult<JSValue>,
-        lookup: &mut DNSLookup,
-        joined: &mut std::vec::IntoIter<DNSLookup>,
-    ) -> bool {
-        let global = lookup.global_this;
-        let outcome = Outcome::of(&global, result);
-        loop {
-            outcome.settle(&mut lookup.promise, &global, lookup.context);
-            outcome.keep_alive();
-            let Some(next) = joined.next() else {
-                return false;
-            };
-            *lookup = next;
-            if lookup.global_this != global {
-                return true;
-            }
-        }
-    }
-
-    fn reject(self, err: c_ares::Error) {
-        let kind = self.kind;
-        let with_hostname = !matches!(kind, QueryKind::HostCares | QueryKind::HostNative);
+    /// `None` if the VM is shutting down.
+    fn answer(self, outcome: Outcome) -> Option<(Answered, DNSLookup, Vec<DNSLookup>)> {
+        let (kind, vm) = (self.kind, self.resolver.vm);
         let Waiters {
             name,
             first,
             joined,
+            ..
         } = *self.into_waiters();
-        for lookup in core::iter::once(first).chain(joined) {
-            cares_jsc::reject_later(
-                lookup.promise,
-                err,
-                kind.syscall(),
-                with_hostname.then_some(&name),
-                &lookup.global_this,
-                lookup.context,
-            );
-        }
-    }
-
-    /// Set the resolver's timer first: script can turn the loop or close the channel from here.
-    fn complete_cares((query, answer): (Self, c_ares::Answer)) {
-        match answer {
-            Ok(reply) => query.resolve(|global| cares_jsc::reply_to_js(&reply, global)),
-            Err(err) => query.reject(err),
-        }
-    }
-
-    /// The addresses or the status that the system's resolver answered with.
-    pub(crate) fn complete_native(self, result: Result<GetAddrInfoResultList, i32>) {
-        let list = match result.map_err(c_ares::Error::init_eai) {
-            Ok(list) => list,
-            Err(Some(err)) => return self.reject(err),
-            // No list and no error is an empty answer.
-            Err(None) => Vec::new(),
+        let answered = Answered {
+            kind,
+            name,
+            outcome,
         };
-        self.resolver.update_timer();
-        self.resolve(|global| super::options_jsc::results_to_js(&list, global));
+        (!vm.is_shutting_down()).then_some((answered, first, joined))
     }
-}
 
-/// The converted answer for one global, shared by every waiter of a
-/// pending-cache entry on that global. A conversion that threw is turned into
-/// its exception value *once* (the first `reject(Err(Thrown))` would take it
-/// off the VM and leave nothing for the next waiter); a termination settles
-/// nobody.
-#[derive(Clone, Copy)]
-enum Outcome {
-    Value(JSValue),
-    Error(JSValue),
-    Stopped,
-}
-
-impl Outcome {
-    fn of(global: &JSGlobalObject, result: JsResult<JSValue>) -> Outcome {
-        match result {
-            Ok(v) => Outcome::Value(v),
-            Err(bun_jsc::JsError::OutOfMemory) => {
-                Outcome::Error(global.create_out_of_memory_error())
-            }
-            Err(err) => {
-                let e = global.take_exception(err);
-                if e.is_termination_exception() {
-                    Outcome::Stopped
-                } else {
-                    Outcome::Error(e.to_error().unwrap_or(e))
-                }
-            }
+    /// Runs script. The caller's loop scope or task drains the microtasks.
+    fn complete_all(answers: impl ExactSizeIterator<Item = (Self, Outcome)>) {
+        let is_single = answers.len() == 1 && !is_timing_out(VirtualMachine::get());
+        let mut answers = answers.filter_map(|it| it.0.answer(it.1)).peekable();
+        match answers.next_if(|(_, _, joined)| is_single && joined.is_empty()) {
+            Some((answered, first, _)) => first.complete(&answered),
+            None if answers.peek().is_some() => ReadyLookups::new(answers).complete(),
+            None => {}
         }
     }
 
-    /// Each waiter's completion may allocate; keep the shared value alive across them.
-    #[inline]
-    fn keep_alive(&self) {
-        if let Outcome::Value(v) | Outcome::Error(v) = self {
-            v.ensure_still_alive();
+    fn of_client(answers: Answers<Self>) -> impl ExactSizeIterator<Item = (Self, Outcome)> {
+        answers.into_iter().map(|it| (it.0, Outcome::Client(it.1)))
+    }
+
+    /// The addresses or the error that the system's resolver answered with.
+    fn complete_native(self, result: Result<GetAddrInfoResultList, AddrInfoError>) {
+        Self::complete_all(core::iter::once((self, Outcome::Native(result))));
+    }
+}
+
+/// The timeout of a `node:vm` run that turns the loop ends whatever script is called next. The
+/// program goes on after that run.
+fn is_timing_out(vm: &VirtualMachine) -> bool {
+    vm.jsc_vm().is_terminating_script() && vm.script_allowed()
+}
+
+/// Lookups that were answered together. Whoever comes first completes them.
+pub(crate) struct ReadyLookups(JsCell<VecDeque<(DNSLookup, Rc<Answered>)>>);
+
+impl ReadyLookups {
+    fn new(answers: impl Iterator<Item = (Answered, DNSLookup, Vec<DNSLookup>)>) -> Rc<Self> {
+        let mut ready = VecDeque::new();
+        for (answered, first, joined) in answers {
+            let answered = Rc::new(answered);
+            let lookups = core::iter::once(first).chain(joined);
+            ready.extend(lookups.map(|it| (it, Rc::clone(&answered))));
+        }
+        // A callback finds the promises settled.
+        (ready.make_contiguous()).sort_by_key(|it| matches!(it.0.caller, Caller::Node(..)));
+        Rc::new(Self(JsCell::new(ready)))
+    }
+
+    fn task(self: &Rc<Self>) -> Box<DeferredAnswers> {
+        Box::new(DeferredAnswers::Shared(Rc::clone(self)))
+    }
+
+    fn complete(self: Rc<Self>) {
+        let vm = VirtualMachine::get();
+        let mut has_task = false;
+        while !vm.is_shutting_down() && !self.0.get().is_empty() {
+            if is_timing_out(vm) {
+                return self.post(vm);
+            }
+            let (lookup, answered) = self.0.with_mut(VecDeque::pop_front).expect("not empty");
+            if !has_task && !self.0.get().is_empty() {
+                // The callback can turn the loop, and wait there for the others.
+                vm.enqueue_task(jsc::Task::from_boxed(self.task()));
+                has_task = true;
+            }
+            lookup.complete(&answered);
         }
     }
 
-    /// Reads `then` of the value, which can run script. The caller's loop scope, task or script drains the microtasks.
-    fn settle(
-        self,
-        promise: &mut JSPromiseStrong,
-        global: &JSGlobalObject,
-        context: bun_jsc::ContextId,
-    ) {
-        // The lookup continues the script that asked for it.
-        let _context = global.bun_vm().enter_context(context);
-        crate::dispatch::fold(match self {
-            Outcome::Value(v) => promise.resolve(global, v),
-            Outcome::Error(e) => promise.reject(global, Ok(e)),
-            Outcome::Stopped => return,
-        });
+    /// The loop checks for exceptions before it runs what was posted.
+    fn post(self: &Rc<Self>, vm: &VirtualMachine) {
+        drop(
+            (vm.handle())
+                .post_without_waking::<DeferredAnswers>(vm.current_loop_kind(), self.task()),
+        );
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// GlobalData
-// ──────────────────────────────────────────────────────────────────────────
-
-pub(crate) struct GlobalData {
-    /// Its first ref is never released, so it drops with this struct.
-    pub(crate) resolver: Resolver,
+pub(crate) enum DeferredAnswers {
+    /// They were ready before the call from script returned. The queries are detached.
+    Early(Answers<PendingQuery>),
+    Shared(Rc<ReadyLookups>),
 }
 
-impl GlobalData {
-    pub(crate) fn init(vm: &VirtualMachine) -> Box<Self> {
-        Box::new(Self {
-            // The VM-global resolver serves every context of the realm.
-            resolver: Resolver::setup(vm, None, c_ares::ChannelOptions::default()),
-        })
+impl DeferredAnswers {
+    #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
+    pub(crate) fn run(self: Box<Self>) {
+        match *self {
+            Self::Early(answers) => PendingQuery::complete_all(PendingQuery::of_client(answers)),
+            Self::Shared(ready) => ready.complete(),
+        }
+    }
+}
+
+impl bun_event_loop::BoxedTask for DeferredAnswers {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::DnsAnswers;
+    fn release_unrun(self: Box<Self>) {}
+    /// Each lookup is completed in its own context.
+    fn context(&self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
     }
 }
 
 impl Resolver {
-    /// Windows: `uv_getaddrinfo` requests are uv *requests* on this thread's
-    /// loop, which the teardown drains before closing the loop; cancel the ones
-    /// still in flight so that drain is prompt (each completes through its
-    /// callback with UV_ECANCELED against the still-live VM).
-    #[cfg(windows)]
-    pub(crate) fn cancel_pending_uv_requests_for_teardown(&self) {
-        let mut used = self.pending[QueryKind::HostNative].used.get().iter_set();
-        while let Some(slot) = used.next() {
-            // SAFETY: the request lives until its task runs, which frees the slot.
-            let _ = unsafe { libuv::uv_cancel(self.pending_uv_requests[slot].get()) };
-        }
-    }
-
-    /// `Stopped` if a channel was open. The VM, its polls and its timers have to be alive.
-    ///
-    /// # Safety
-    /// `this` is a live resolver. It may be freed by the time this returns.
-    pub(crate) unsafe fn close_channel_for_terminate(
-        this: *mut Self,
+    /// `Stopped` if the client was open. The VM, its polls and its timers have to be alive.
+    pub(crate) fn close_client_for_terminate(
+        self: &RefPtr<Self>,
     ) -> bun_jsc::virtual_machine::SweepResult {
         use bun_jsc::virtual_machine::SweepResult;
-        // SAFETY: fn contract.
-        let guard = unsafe { RefPtr::init_ref(this) };
-        let result = if guard.channel.is_open() {
+        let client = self.client.take();
+        let result = if client.is_some() {
             SweepResult::Stopped
         } else {
             SweepResult::Idle
         };
-        guard.abort_handle.leave();
-        guard.request_completed(guard.channel.close());
-        guard.polls.with_mut(PollsMap::clear_retaining_capacity);
+        self.abort_handle.leave();
+        self.update_timer();
+        self.complete_later(client.map(Client::close).unwrap_or_default());
         result
     }
 }
@@ -701,7 +852,6 @@ pub(crate) mod internal {
     use crate::generated_bindgen::dns::DNSCacheStats;
     use bun_dns::Address;
     use bun_http::H3::PendingConnect;
-    use bun_threading::Guarded;
     use core::sync::atomic::AtomicBool;
     use std::sync::{Arc, OnceLock};
 
@@ -714,6 +864,13 @@ pub(crate) mod internal {
             let value = env_var::BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS.get();
             value.unwrap_or(30) as u32
         })
+    }
+
+    fn get_connect_attempt_delay_ms() -> c_int {
+        let ms = env_var::BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS
+            .get()
+            .unwrap_or(250);
+        c_int::try_from(ms).unwrap_or(c_int::MAX)
     }
 
     // ───────────── Request ─────────────
@@ -807,6 +964,9 @@ pub(crate) mod internal {
 
         /// Only accessed with `GLOBAL_CACHE` locked, so `Relaxed` is enough.
         valid: AtomicBool,
+
+        /// The address that last connected through this entry; the staggered dial leads with it.
+        last_address: Guarded<Option<SockaddrStorage>>,
     }
 
     impl Request {
@@ -817,6 +977,7 @@ pub(crate) mod internal {
                 notify: Guarded::new(Vec::new()),
                 created_at,
                 valid: AtomicBool::new(true),
+                last_address: Guarded::new(None),
             }
         }
 
@@ -991,7 +1152,7 @@ pub(crate) mod internal {
     }
 
     /// Chrome's `IsLocalHostname` (RFC 6761 §6.3): `localhost` or `*.localhost`, ASCII case-insensitive, one trailing dot allowed.
-    fn is_localhost_name(host: &[u8]) -> bool {
+    pub(super) fn is_localhost_name(host: &[u8]) -> bool {
         const DOT_LOCALHOST: &[u8] = b".localhost";
         let host = host.strip_suffix(b".").unwrap_or(host);
         strings::eql_case_insensitive_ascii(host, b"localhost", true)
@@ -1058,7 +1219,7 @@ pub(crate) mod internal {
 
     // Pack getaddrinfo results into one allocation with address families
     // interleaved (RFC 8305 §4) so an unroutable family can never fill all
-    // CONCURRENT_CONNECTIONS parallel connect attempts. See #4938 / #33278.
+    // the pending connect attempts. See #4938 / #33278.
     fn process_results<'a>(addrs: impl Iterator<Item = &'a [u8]> + Clone) -> Box<[ResultEntry]> {
         let mut total = FamilyCounts::default();
         for addr in addrs.clone() {
@@ -1098,7 +1259,6 @@ pub(crate) mod internal {
             let len = addr.len().min(storage.len());
             self.info.ai_family = family_of(addr);
             self.info.ai_addrlen = len as _;
-            // Windows getaddrinfo may return other families than AF_INET and AF_INET6.
             if let netc::AF_INET | netc::AF_INET6 = self.info.ai_family {
                 storage[..len].copy_from_slice(&addr[..len]);
             }
@@ -1181,11 +1341,9 @@ pub(crate) mod internal {
 
         #[cfg(windows)]
         let result = {
-            use bun_sys::windows::ws2_32 as wsa;
-            libuv::uv__winsock_ensure();
-            let mut hints: wsa::addrinfo = bun_core::ffi::zeroed();
-            hints.ai_family = wsa::AF_UNSPEC;
-            hints.ai_socktype = wsa::SOCK_STREAM;
+            let mut hints: AddrInfo = bun_core::ffi::zeroed();
+            hints.ai_family = netc::AF_UNSPEC;
+            hints.ai_socktype = netc::SOCK_STREAM;
             AddrInfoList::lookup(host, service, Some(&hints))
         };
         #[cfg(not(windows))]
@@ -1371,14 +1529,14 @@ pub(crate) mod internal {
         hostname: &[u8],
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let Some(rc) = c_ares::Error::eai_raw_by_name(code) else {
+        let Some(rc) = bun_dns::getaddrinfo_status_by_name(code) else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "unknown getaddrinfo status name: {}",
                 bstr::BStr::new(code)
             )));
         };
-        match c_ares::Error::init_eai(rc) {
-            Some(err) => crate::dns_jsc::cares_jsc::error_to_js_with_syscall_and_hostname(
+        match bun_dns::getaddrinfo_error(rc) {
+            Some(err) => crate::dns_jsc::answer_jsc::error_to_js_with_syscall_and_hostname(
                 err,
                 global,
                 b"getaddrinfo",
@@ -1395,6 +1553,10 @@ pub(crate) mod internal {
         port: u16,
         is_cache_hit: Option<&mut bool>,
     ) -> Option<Arc<Request>> {
+        #[cfg(windows)]
+        let ascii_host = host.and_then(bun_dns::to_ascii);
+        #[cfg(windows)]
+        let host = ascii_host.as_deref().or(host);
         let key = RequestKey::init(host, port);
 
         let mut guard = global_cache().lock();
@@ -1490,17 +1652,16 @@ pub(crate) mod internal {
             "getaddrinfo({}) = cache miss (libc)",
             bstr::BStr::new(host.unwrap_or(b""))
         );
-        // schedule the request to be executed on the work pool
         run_on_work_pool(req);
         caller_ref
     }
 
-    /// getaddrinfo() on the work pool; the result reaches every waiter through
+    /// getaddrinfo() on `getaddrinfo_pool()`; the result reaches every waiter through
     /// the global cache, whichever thread asked. Also how a lookup whose
     /// per-thread mDNSResponder connection went away with its thread is
     /// finished (see `SharedConnection::close_for_terminate`).
     pub(super) fn run_on_work_pool(req: Arc<Request>) {
-        let _ = bun_threading::work_pool::WorkPool::go(req, work_pool_callback);
+        WorkPool::go_in(getaddrinfo_pool(), req, work_pool_callback);
     }
 
     pub(crate) fn prefetch_from_js(hostname: &[u8], port: u16) {
@@ -1521,16 +1682,15 @@ pub(crate) mod internal {
         prefetch(loop_.cast::<Loop>(), host, port);
     }
 
-    /// Writes a ref to `request`, for `Bun__addrinfo_freeRequest`. SAFETY: `loop_` is live; `host` is null or NUL-terminated.
+    /// Writes a ref to `request`, for `Bun__addrinfo_freeRequest`. SAFETY: `loop_` is live.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn Bun__addrinfo_get(
         loop_: *mut Loop,
-        host: *const c_char,
+        host: Option<bun_core::CStrRef<'_>>,
         port: u16,
         request: &mut MaybeUninit<*const Request>,
     ) -> c_int {
-        // SAFETY: caller passes NUL-terminated string.
-        let host = (!host.is_null()).then(|| unsafe { bun_core::ffi::cstr(host) }.to_bytes());
+        let host = host.map(|host| host.to_cstr().to_bytes());
         let mut is_cache_hit = false;
         let req = getaddrinfo(loop_, host, port, Some(&mut is_cache_hit)).unwrap();
         request.write(Arc::into_raw(req));
@@ -1597,6 +1757,31 @@ pub(crate) mod internal {
         }
     }
 
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__addrinfo_attemptDelayMs() -> c_int {
+        get_connect_attempt_delay_ms()
+    }
+
+    /// 0, with `out` not written, when no address is recorded.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__addrinfo_getLastAddress(
+        req: &Request,
+        out: &mut MaybeUninit<SockaddrStorage>,
+    ) -> c_int {
+        match *req.last_address.lock() {
+            Some(addr) => {
+                out.write(addr);
+                1
+            }
+            None => 0,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__addrinfo_setLastAddress(req: &Request, addr: &SockaddrStorage) {
+        *req.last_address.lock() = Some(*addr);
+    }
+
     /// QUIC analogue of `Bun__addrinfo_set`, declared in `bun_http`.
     #[unsafe(no_mangle)]
     fn __bun_dns_register_quic(pc: PendingConnect) {
@@ -1609,42 +1794,31 @@ pub(crate) mod internal {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Resolver — JSC-exposed `dns.Resolver` (a JSDNSResolver holds a ref)
+// Resolver — JSC-exposed `dns.Resolver` (a JSChannelWrap holds a ref)
 // ──────────────────────────────────────────────────────────────────────────
 
-#[cfg(windows)]
-type PollType = OpenUvDnsPoll;
-#[cfg(not(windows))]
-type PollType = bun_io::OwnedFilePoll;
+type Client = bun_dns_client::Client<Os<DnsPoll>, PendingQuery>;
 
-type PollsMap = ArrayHashMap<c_ares::ares_socket_t, PollType>;
-
-/// `DNSResolver`, declared in `dns_internals.bind.ts`.
+/// `ChannelWrap`, declared in `dns_internals.bind.ts`.
 #[derive(bun_ptr::RefCounted)]
-#[ref_count(destroy = Self::destroy)]
 pub(crate) struct Resolver {
     pub(crate) ref_count: bun_ptr::RefCount<Resolver>,
-    channel: c_ares::Channel<PendingQuery>,
-    /// The context whose script made the resolver: its channel is that context's, whoever is first
+    /// Borrowed for no longer than a call into it, which runs no script.
+    client: JsCell<Option<Client>>,
+    /// The context whose script made the resolver: its client is that context's, whoever is first
     /// to query. `None`: the VM-global one, which is the realm's whatever the realm's context is
     /// called by then (`bun test --isolate` renews it for every file).
     made_in: Option<bun_jsc::ContextId>,
     pub(crate) vm: bun_ptr::BackRef<VirtualMachine>, // JSC_BORROW (BACKREF — VirtualMachine outlives the resolver; read-only after init)
-    pub(crate) polls: JsCell<PollsMap>,
-    options: c_ares::ChannelOptions,
+    options: bun_dns_client::Options,
 
     pub(crate) event_loop_timer: EventLoopTimer,
     /// Held while the timer is armed.
-    timer_ref: JsCell<Option<RefPtr<Resolver>>>,
+    pub(crate) timer_ref: Cell<Option<RefPtr<Resolver>>>,
 
     pending: enum_map::EnumMap<QueryKind, PendingCache>,
-    /// Indexed by the slot in `pending[QueryKind::HostNative]`.
-    #[cfg(windows)]
-    pending_uv_requests: [Cell<*mut libuv::uv_req_t>; PENDING_CACHE_SLOTS],
 
-    /// Armed while a channel is open: a live channel has sockets, timers and
-    /// queries in flight whose callbacks need the context that opened it, which
-    /// closes it (any resolver, not just the VM-global one) if nobody did before.
+    /// Armed while the client is open: its queries need the context that opened it, which closes it if nobody did before.
     pub(crate) abort_handle: bun_jsc::AbortHandle,
 }
 
@@ -1652,99 +1826,84 @@ bun_event_loop::impl_timer_owner!(Resolver; from_timer_ptr => event_loop_timer);
 
 bun_jsc::impl_abort_handle_owner!(Resolver, abort_handle, |this, _cause| {
     // SAFETY: trait contract.
-    let _ = unsafe { Resolver::close_channel_for_terminate(this) };
+    let _ = unsafe { RefPtr::init_ref(this) }.close_client_for_terminate();
 });
 
-#[cfg(windows)]
-pub(crate) struct UvDnsPoll {
-    // BACKREF — stored mut because the poll callback's guard may free `*this`.
-    pub parent: *mut Resolver,
-    pub socket: c_ares::ares_socket_t,
-    /// Number of `on_dns_poll_uv` calls for this handle on the stack. libuv
-    /// reads `poll` again after each one returns.
-    poll_cb_depth: u32,
-    /// True if a nested `uv_run` called `on_close_uv` while `poll_cb_depth` was
-    /// non-zero. The outermost `on_dns_poll_uv` call then queues the free.
-    closed: bool,
-    pub poll: libuv::uv_poll_t,
-}
+/// The resolver whose client has the polls.
+struct PollOwner(*mut Resolver);
 
-#[cfg(windows)]
-impl UvDnsPoll {
-    fn new(parent: *mut Resolver, socket: c_ares::ares_socket_t) -> *mut Self {
-        bun_core::heap::into_raw(Box::new(Self {
-            parent,
-            socket,
-            poll_cb_depth: 0,
-            closed: false,
-            poll: bun_core::ffi::zeroed(),
-        }))
-    }
+#[cfg(not(windows))]
+struct DnsPoll(bun_io::OwnedFilePoll);
 
-    pub(crate) fn destroy(this: *mut Self) {
-        // SAFETY: `this` came from `heap::into_raw` in `new`, and nothing uses it after this call.
-        unsafe { drop(bun_core::heap::take(this)) };
-    }
+#[cfg(not(windows))]
+impl bun_dns::os::Poll for DnsPoll {
+    type Owner = PollOwner;
 
-    fn from_poll(poll: *mut libuv::uv_poll_t) -> *mut Self {
-        // SAFETY: poll points to UvDnsPoll.poll
-        unsafe { bun_core::from_field_ptr!(UvDnsPoll, poll, poll) }
-    }
-}
-
-/// Dropping it closes the handle, which `on_close_uv` frees.
-#[cfg(windows)]
-pub(crate) struct OpenUvDnsPoll(*mut UvDnsPoll);
-
-#[cfg(windows)]
-impl OpenUvDnsPoll {
-    fn open(parent: *mut Resolver, socket: c_ares::ares_socket_t) -> Option<Self> {
-        let poll = UvDnsPoll::new(parent, socket);
-        // SAFETY: a fresh heap allocation with a zeroed `uv_poll_t`.
-        let rc = unsafe {
-            libuv::uv_poll_init_socket(Loop::get().uv_loop(), &raw mut (*poll).poll, socket as _)
-        };
-        if rc < 0 {
-            UvDnsPoll::destroy(poll);
-            return None;
-        }
+    fn open(owner: &PollOwner, socket: Fd) -> Option<Self> {
+        let owner = bun_io::Owner::new(bun_io::PollTag::DnsResolver, owner.0.cast());
+        // SAFETY: the poll becomes a part of its owner.
+        let poll = unsafe { bun_io::OwnedFilePoll::new(bun_io::js_vm_ctx(), socket, owner) };
         Some(Self(poll))
     }
 
-    fn start(&self, events: c_int) -> c_int {
-        // SAFETY: initialised by `open`, and not closed yet.
-        unsafe {
-            libuv::uv_poll_start(
-                &raw mut (*self.0).poll,
-                events,
-                Some(Resolver::on_dns_poll_uv),
-            )
+    fn watch(&self, writable: bool) {
+        // There is no way to drop one direction and keep the other.
+        if self.0.has_flag(bun_io::PollFlag::PollWritable) {
+            let _ = self.0.unregister(false);
+        }
+        if !self.0.has_flag(bun_io::PollFlag::PollReadable) {
+            let _ = self.0.register(bun_io::PollKind::Readable, false);
+        }
+        if writable {
+            let _ = self.0.register(bun_io::PollKind::Writable, false);
         }
     }
 }
 
 #[cfg(windows)]
-impl Drop for OpenUvDnsPoll {
-    fn drop(&mut self) {
-        // SAFETY: initialised by `open`, and not closed yet.
-        unsafe {
-            libuv::uv_close(
-                (&raw mut (*self.0).poll).cast(),
-                Some(Resolver::on_close_uv),
-            )
-        };
-    }
+struct DnsPoll {
+    registration: bun_iocp::SocketRegistration,
+    _loop_ref: bun_iocp::LoopRef,
 }
 
 #[cfg(windows)]
-impl bun_event_loop::Taskable for UvDnsPoll {
-    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::UvDnsPollFree;
-    unsafe fn release_unrun(this: *mut Self) {
-        Self::destroy(this);
+impl DnsPoll {
+    const READ: Readiness = Readiness::RECEIVE
+        .union(Readiness::DISCONNECT)
+        .union(Readiness::ABORT);
+    const WRITE: Readiness = Readiness::SEND.union(Readiness::CONNECT_FAIL);
+}
+
+#[cfg(windows)]
+impl bun_dns::os::Poll for DnsPoll {
+    type Owner = PollOwner;
+
+    fn open(owner: &PollOwner, socket: Fd) -> Option<Self> {
+        let (resolver, socket) = (owner.0, bun_dns::os::socket_id(socket));
+        let on_ready = move |ready: Readiness| {
+            let events = Events {
+                readable: ready.intersects(Self::READ | Readiness::POLL_FAILED),
+                writable: ready.intersects(Self::WRITE),
+                failed: ready.contains(Readiness::POLL_FAILED),
+            };
+            // SAFETY: the registration is a part of `resolver`, so it is live when this runs.
+            unsafe { RefPtr::init_ref(resolver) }.on_dns_poll(socket, events);
+        };
+        let handler = bun_iocp::ReadinessHandler::Callback(std::rc::Rc::new(on_ready));
+        let port = Loop::get().port();
+        let registration = bun_iocp::SocketRegistration::new(port, socket, handler).ok()?;
+        let loop_ref = bun_iocp::LoopRef::new(port);
+        loop_ref.set(true);
+        Some(Self {
+            registration,
+            _loop_ref: loop_ref,
+        })
     }
-    /// The task doesn't run JS.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
-        bun_event_loop::ContextId::NONE
+
+    fn watch(&self, writable: bool) {
+        let mut interest = Self::READ;
+        interest.set(Self::WRITE, writable);
+        self.registration.set_interest(interest);
     }
 }
 
@@ -1755,11 +1914,13 @@ bun_core::comptime_string_map! {
         b"A" => RecordType::A, b"AAAA" => RecordType::AAAA, b"ANY" => RecordType::ANY,
         b"CAA" => RecordType::CAA, b"CNAME" => RecordType::CNAME, b"MX" => RecordType::MX,
         b"NAPTR" => RecordType::NAPTR, b"NS" => RecordType::NS, b"PTR" => RecordType::PTR,
-        b"SOA" => RecordType::SOA, b"SRV" => RecordType::SRV, b"TXT" => RecordType::TXT,
+        b"SOA" => RecordType::SOA, b"SRV" => RecordType::SRV, b"TLSA" => RecordType::TLSA,
+        b"TXT" => RecordType::TXT,
         b"a" => RecordType::A, b"aaaa" => RecordType::AAAA, b"any" => RecordType::ANY,
         b"caa" => RecordType::CAA, b"cname" => RecordType::CNAME, b"mx" => RecordType::MX,
         b"naptr" => RecordType::NAPTR, b"ns" => RecordType::NS, b"ptr" => RecordType::PTR,
-        b"soa" => RecordType::SOA, b"srv" => RecordType::SRV, b"txt" => RecordType::TXT,
+        b"soa" => RecordType::SOA, b"srv" => RecordType::SRV, b"tlsa" => RecordType::TLSA,
+        b"txt" => RecordType::TXT,
     };
 }
 
@@ -1775,34 +1936,19 @@ fn to_port_number(double: f64, global: &JSGlobalObject) -> JsResult<u16> {
     Err(jsc::Error::SOCKET_BAD_PORT.throw(global, format_args!("Port number out of range: {port}")))
 }
 
-fn throw_invalid_ip(global: &JSGlobalObject, address: &ZStr) -> jsc::JsError {
-    let address = bstr::BStr::new(address.as_bytes());
+fn throw_invalid_ip(global: &JSGlobalObject, address: &[u8]) -> jsc::JsError {
+    let address = bstr::BStr::new(address);
     jsc::Error::INVALID_IP_ADDRESS.throw(global, format_args!("Invalid IP address: \"{address}\""))
 }
 
-fn throw_channel_error(
-    global: &JSGlobalObject,
-    err: c_ares::Error,
-    syscall: bun::String,
-) -> jsc::JsError {
-    let system_error = SystemError {
-        errno: -1,
-        code: bun::String::static_(err.code()),
-        message: bun::String::static_(err.label()),
-        syscall,
-        ..Default::default()
-    };
-    global.throw_value(system_error.to_error_instance(global))
+const UV_EINVAL: c_int = -bun_sys::UV_E::INVAL;
+
+/// What Node.js takes for an address.
+fn parse_address(text: &[u8]) -> Option<IpAddr> {
+    ip_address::parse_uv_inet_pton(text).filter(|_| !strings::contains_char(text, 0))
 }
 
 impl Resolver {
-    /// Hold a ref on `self` for the guard's lifetime (across re-entrant calls).
-    #[inline]
-    fn ref_guard(&self) -> RefPtr<Self> {
-        // SAFETY: `self` is the live heap allocation.
-        unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
-    }
-
     pub(crate) fn vm(&self) -> &VirtualMachine {
         self.vm.get()
     }
@@ -1810,33 +1956,18 @@ impl Resolver {
     fn setup(
         vm: &VirtualMachine,
         made_in: Option<bun_jsc::ContextId>,
-        options: c_ares::ChannelOptions,
+        options: bun_dns_client::Options,
     ) -> Self {
         Self {
             ref_count: bun_ptr::RefCount::init(),
-            channel: c_ares::Channel::default(),
+            client: JsCell::new(None),
             made_in,
             vm: bun_ptr::BackRef::new(vm),
-            polls: JsCell::new(PollsMap::new()),
             options,
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DNSResolver),
-            timer_ref: JsCell::new(None),
+            timer_ref: Cell::new(None),
             pending: Default::default(),
-            #[cfg(windows)]
-            pending_uv_requests: [const { Cell::new(ptr::null_mut()) }; PENDING_CACHE_SLOTS],
             abort_handle: bun_jsc::AbortHandle::for_owner::<Resolver>(),
-        }
-    }
-
-    /// Not `Drop`: c-ares reports the sockets it closes through a `&Self`, which would alias the `&mut`.
-    ///
-    /// # Safety
-    /// `this` is the box of a resolver that lost its last ref.
-    unsafe fn destroy(this: *mut Self) {
-        // SAFETY: fn contract.
-        unsafe {
-            drop((*this).channel.close());
-            drop(bun_core::heap::take(this));
         }
     }
 
@@ -1847,73 +1978,82 @@ impl Resolver {
 
     // ───────────── timer / pending bookkeeping ─────────────
 
-    pub(crate) fn check_timeouts(&self, now: &bun::timespec, vm: &VirtualMachine) {
-        let _timer_ref = self.timer_ref.take();
+    pub(crate) fn check_timeouts(self: RefPtr<Self>, vm: &VirtualMachine) {
         self.event_loop_timer
             .state
             .set(EventLoopTimerState::PENDING);
         crate::jsc_hooks::timer_all().increment_timer_ref(-1, vm.uws_loop());
 
-        if self.channel.has_active_queries() {
+        if self.next_check().is_some() {
             let _exit = vm.enter_event_loop_scope();
-            let answers = self.channel.process_timeouts();
-            if self.channel.has_active_queries() {
-                self.add_timer(Some(now), CARES_TIMEOUT_CHECK_INTERVAL_MS);
-            }
-            answers.for_each(PendingQuery::complete_cares);
+            self.complete_now(self.with_client(Client::process_timeouts));
         }
     }
 
-    /// Joins the query in flight for `name`, or has `send` hand a new one to the channel.
+    /// Joins the query in flight for `name`, or has `send` hand a new one to the client.
     fn ask(
-        &self,
+        self: &RefPtr<Self>,
         kind: QueryKind,
         hash: u64,
         name: &[u8],
-        global_this: &JSGlobalObject,
-        context: bun_jsc::ContextId,
-        send: impl FnOnce(PendingQuery) -> c_ares::Answers<PendingQuery>,
-    ) -> JSValue {
-        let (promise, query) =
-            PendingQuery::join_or_create(self, kind, hash, name, global_this, context);
-        let Some(query) = query else {
-            return promise;
+        lookup: DNSLookup,
+        send: impl FnOnce(&mut Client, PendingQuery) -> Answers<PendingQuery>,
+    ) {
+        if let Some(query) = PendingQuery::join_or_create(self, kind, hash, name, lookup) {
+            let answers = self.with_client(|client| send(client, query));
+            // What needs no I/O takes a turn of the loop too.
+            let now = || bun::timespec::now(bun::TimespecMockMode::ForceRealTime);
+            self.add_timer(self.next_check().unwrap_or_else(now));
+            self.complete_later(answers);
+        }
+    }
+
+    /// For what is answered inside a call from script: from the cache or the hosts file, or with an error.
+    fn complete_later(self: &RefPtr<Self>, mut answers: Answers<PendingQuery>) {
+        if answers.is_empty() {
+            return;
+        }
+        answers.iter_mut().for_each(|(query, _)| query.detach());
+        // An error waits: it takes its stack from what awaits the promise.
+        if matches!(&answers[..], [(query, Ok(_))] if query.settles_only_a_promise()) {
+            return PendingQuery::complete_all(PendingQuery::of_client(answers));
+        }
+        let vm = self.vm();
+        let task = if vm.current_loop_kind() == jsc::LoopKind::Macro {
+            let answers = PendingQuery::of_client(answers).filter_map(|it| it.0.answer(it.1));
+            let ready = ReadyLookups::new(answers);
+            // All that the regular loop takes from a macro's once the macro has returned.
+            ready.post(vm);
+            ready.task()
+        } else {
+            Box::new(DeferredAnswers::Early(answers))
         };
-        let answers = send(query);
-        if self.channel.has_active_queries() {
-            self.add_timer(None, CARES_TIMEOUT_CHECK_INTERVAL_MS);
-        } else {
-            // c-ares answered inside the call (cache, hosts file, error). As in Node, that takes a turn of the loop.
-            self.remove_timer();
-            self.add_timer(None, 0);
-        }
-        answers.for_each(PendingQuery::complete_cares);
-        promise
+        vm.enqueue_task(jsc::Task::from_boxed(task));
     }
 
-    fn request_completed(&self, answers: c_ares::Answers<PendingQuery>) {
+    fn complete_now(self: &RefPtr<Self>, answers: Answers<PendingQuery>) {
+        // First: script can turn the loop or close the client.
         self.update_timer();
-        answers.for_each(PendingQuery::complete_cares);
+        PendingQuery::complete_all(PendingQuery::of_client(answers));
     }
 
-    fn update_timer(&self) {
-        if self.channel.has_active_queries() {
-            self.add_timer(None, CARES_TIMEOUT_CHECK_INTERVAL_MS);
+    fn update_timer(self: &RefPtr<Self>) {
+        if let Some(next) = self.next_check() {
+            self.add_timer(next);
         } else {
             self.remove_timer();
         }
     }
 
-    fn add_timer(&self, now: Option<&bun::timespec>, delay_ms: i64) {
-        if self.event_loop_timer.state.get() == EventLoopTimerState::ACTIVE {
+    fn add_timer(self: &RefPtr<Self>, next: bun::timespec) {
+        if self.event_loop_timer.state.get() == EventLoopTimerState::ACTIVE
+            && !self.event_loop_timer.next.get().greater(&next)
+        {
             return;
         }
 
-        self.timer_ref.set(Some(self.ref_guard()));
-        let now_ts = now
-            .copied()
-            .unwrap_or_else(|| bun::timespec::now(bun::TimespecMockMode::ForceRealTime));
-        let next = now_ts.add_ms(delay_ms);
+        self.remove_timer();
+        self.timer_ref.set(Some(self.clone()));
         self.event_loop_timer.next.set(next);
         let uws_loop = self.vm().uws_loop();
         let timers = crate::jsc_hooks::timer_all();
@@ -1921,7 +2061,7 @@ impl Resolver {
         timers.insert(&raw const self.event_loop_timer);
     }
 
-    fn remove_timer(&self) {
+    fn remove_timer(self: &RefPtr<Self>) {
         if self.event_loop_timer.state.get() != EventLoopTimerState::ACTIVE {
             return;
         }
@@ -1933,181 +2073,81 @@ impl Resolver {
         self.timer_ref.set(None);
     }
 
-    /// Opens it if it is closed. Script can close it again.
-    fn get_channel(&self) -> Result<&c_ares::Channel<PendingQuery>, c_ares::Error> {
-        if !self.channel.is_open() {
-            let context = match self.made_in {
-                Some(made_in) => self.vm.context_of(made_in),
-                None => self.vm.root_context(),
-            };
-            // SAFETY: it stays in its box until `destroy`, or teardown for the global one, closes the channel. The callback only touches `polls`.
-            unsafe {
-                self.channel.open(self, self.options)?;
-                bun_jsc::AbortHandle::arm_owner(self.as_ctx_ptr(), context);
-            }
-        }
-        Ok(&self.channel)
+    fn next_check(&self) -> Option<bun::timespec> {
+        let next = self.client.get().as_ref()?.next_check()?;
+        Some(bun::timespec {
+            sec: next.as_secs() as i64,
+            nsec: next.subsec_nanos().into(),
+        })
     }
 
-    fn get_channel_or_error(
-        &self,
-        global_this: &JSGlobalObject,
-    ) -> JsResult<&c_ares::Channel<PendingQuery>> {
-        self.get_channel()
-            .map_err(|err| throw_channel_error(global_this, err, bun::String::EMPTY))
+    /// Opens it if it is closed.
+    fn with_client<T>(&self, call: impl FnOnce(&mut Client) -> T) -> T {
+        self.client
+            .with_mut(|client| call(client.get_or_insert_with(|| self.open_client())))
+    }
+
+    #[cold]
+    fn open_client(&self) -> Client {
+        let context = match self.made_in {
+            Some(made_in) => self.vm.context_of(made_in),
+            None => self.vm.root_context(),
+        };
+        // SAFETY: it stays in its box, and the handle is disarmed when it drops.
+        unsafe { bun_jsc::AbortHandle::arm_owner(self.as_ctx_ptr(), context) };
+        Client::new(Os::new(PollOwner(self.as_ctx_ptr())), self.options)
     }
 
     // ───────────── poll callbacks ─────────────
 
-    #[cfg(windows)]
-    pub(crate) extern "C" fn on_dns_poll_uv(
-        watcher: *mut libuv::uv_poll_t,
-        status: c_int,
-        events: c_int,
-    ) {
-        let poll = UvDnsPoll::from_poll(watcher);
-        // SAFETY: `on_close_uv` doesn't free `poll` while `poll_cb_depth` is non-zero, and an open poll's resolver is live.
-        unsafe {
-            (*poll).poll_cb_depth += 1;
-            let parent: *mut Resolver = (*poll).parent;
-            let vm = (*parent).vm.get();
-            // An error counts as both: https://github.com/nodejs/node/blob/8a41d9b636be86350cd32847c3f89d327c4f6ff7/src/cares_wrap.cc#L93
-            (*parent).on_dns_poll(
-                (*poll).socket,
-                status < 0 || events & libuv::UV_READABLE != 0,
-                status < 0 || events & libuv::UV_WRITABLE != 0,
-            );
-            (*poll).poll_cb_depth -= 1;
-            if (*poll).poll_cb_depth == 0 && (*poll).closed {
-                // The task queue isn't drained until this libuv callback returns.
-                vm.enqueue_task(jsc::Task::init(poll));
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    pub(crate) unsafe extern "C" fn on_close_uv(watcher: *mut libuv::uv_handle_t) {
-        // SAFETY: libuv invokes the close cb with the same handle pointer passed
-        // to `uv_close`, which was `&mut UvDnsPoll::poll` (a `uv_poll_t` whose
-        // header is `uv_handle_t`); `from_poll` recovers the containing struct.
-        let poll = UvDnsPoll::from_poll(watcher.cast());
-        // SAFETY: only the code below and the task `on_dns_poll_uv` queues free the struct.
-        unsafe {
-            if (*poll).poll_cb_depth > 0 {
-                (*poll).closed = true;
-                return;
-            }
-        }
-        UvDnsPoll::destroy(poll);
-    }
-
-    pub(crate) fn on_dns_poll(&self, fd: c_ares::ares_socket_t, readable: bool, writable: bool) {
+    pub(crate) fn on_dns_poll(self: RefPtr<Self>, socket: SocketId, events: Events) {
         let _exit = self.vm().enter_event_loop_scope();
-        let _guard = self.ref_guard();
-        self.request_completed(self.channel.process(fd, readable, writable));
+        self.complete_now(self.with_client(|client| client.process(socket, events)));
     }
 }
 
-impl c_ares::ChannelContainer for Resolver {
-    fn on_dns_socket_state(&self, fd: c_ares::ares_socket_t, readable: bool, writable: bool) {
-        if !readable && !writable {
-            // c-ares's way of saying that the socket is closed.
-            drop(self.polls.with_mut(|p| p.remove(&fd)));
-            return;
-        }
-
-        #[cfg(windows)]
-        self.polls.with_mut(|polls| {
-            use bun_collections::array_hash_map::MapEntry;
-            let poll = match polls.entry(fd) {
-                MapEntry::Occupied(entry) => entry.into_mut(),
-                MapEntry::Vacant(entry) => match OpenUvDnsPoll::open(self.as_ctx_ptr(), fd) {
-                    Some(poll) => entry.insert(poll),
-                    None => return,
-                },
-            };
-
-            let uv_events = (if readable { libuv::UV_READABLE } else { 0 })
-                | (if writable { libuv::UV_WRITABLE } else { 0 });
-            if poll.start(uv_events) < 0 {
-                polls.swap_remove(&fd);
-            }
-        });
-        #[cfg(not(windows))]
-        self.polls.with_mut(|polls| {
-            let poll = polls.entry(fd).or_insert_with(|| {
-                let owner =
-                    bun_io::Owner::new(bun_io::PollTag::DnsResolver, self.as_ctx_ptr().cast());
-                // SAFETY: `polls` is a field of the owner.
-                unsafe { PollType::new(bun_io::js_vm_ctx(), sys::Fd::from_native(fd), owner) }
-            });
-
-            // c-ares reports the full desired (readable, writable) set for this
-            // fd; sync the poll's registration to match. FilePoll now supports
-            // both directions on one poll (epoll: combined mask via CTL_MOD;
-            // kqueue: two filters on the same ident, both EV_DELETEd on
-            // unregister).
-            let have_readable = poll.has_flag(bun_io::PollFlag::PollReadable);
-            let have_writable = poll.has_flag(bun_io::PollFlag::PollWritable);
-
-            if (have_readable && !readable) || (have_writable && !writable) {
-                // Dropping a direction. FilePoll has no per-direction
-                // unregister (epoll CTL_DEL removes both; a targeted kqueue
-                // EV_DELETE would need a new API), and leaving the unwanted
-                // direction armed would busy-loop on level-triggered writable
-                // once the socket connects. Full resync is the simplest
-                // correct path and c-ares DNS fds are short-lived.
-                let _ = poll.unregister(false);
-                if readable {
-                    let _ = poll.register(bun_io::PollKind::Readable, false);
-                }
-                if writable {
-                    let _ = poll.register(bun_io::PollKind::Writable, false);
-                }
-            } else {
-                // Only adding directions (or no change). register() issues a
-                // single CTL_MOD on epoll that preserves the other direction;
-                // on kqueue EV_ADD creates a separate (ident, filter) knote
-                // without disturbing the existing one.
-                if readable && !have_readable {
-                    let _ = poll.register(bun_io::PollKind::Readable, false);
-                }
-                if writable && !have_writable {
-                    let _ = poll.register(bun_io::PollKind::Writable, false);
-                }
-            }
-        });
-    }
-}
-
-macro_rules! resolve_record_fns {
-    ($($global:ident, $method:ident, $js_name:literal => $record:ident;)+) => {$(
+macro_rules! record_fns {
+    ($($global:ident, $js_name:literal, $method:ident => $record:ident;)+) => {$(
         pub(crate) fn $global(cx: &mut JsScope<'_>, name: &[u8]) -> JsResult<JSValue> {
-            global_resolver(cx.global()).$method(cx, name)
+            Self::resolve_hostname(cx.global(), $js_name, RecordType::$record, name)
         }
 
-        pub(crate) fn $method(&self, cx: &mut JsScope<'_>, name: &[u8]) -> JsResult<JSValue> {
-            self.resolve_hostname(cx.global(), $js_name, RecordType::$record, name)
+        record_fns!($method => $record;);
+    )+};
+    ($($method:ident => $record:ident;)+) => {$(
+        pub(crate) fn $method<'a>(
+            self: &RefPtr<Self>,
+            cx: &mut JsScope<'a>,
+            req: (ReqWrap<'a>, JsLocal<'a>),
+            name: &[u8],
+        ) -> JsResult<c_int> {
+            let lookup = DNSLookup::with_request(cx.global(), req, Order::Verbatim);
+            self.resolve_record(RecordType::$record, name, lookup);
+            Ok(0)
         }
     )+};
 }
 
 impl Resolver {
-    resolve_record_fns! {
-        global_resolve_any, resolve_any, "resolveAny" => ANY;
-        global_resolve_caa, resolve_caa, "resolveCaa" => CAA;
-        global_resolve_cname, resolve_cname, "resolveCname" => CNAME;
-        global_resolve_mx, resolve_mx, "resolveMx" => MX;
-        global_resolve_naptr, resolve_naptr, "resolveNaptr" => NAPTR;
-        global_resolve_ns, resolve_ns, "resolveNs" => NS;
-        global_resolve_ptr, resolve_ptr, "resolvePtr" => PTR;
-        global_resolve_soa, resolve_soa, "resolveSoa" => SOA;
-        global_resolve_srv, resolve_srv, "resolveSrv" => SRV;
-        global_resolve_txt, resolve_txt, "resolveTxt" => TXT;
+    record_fns! {
+        query_a => A;
+        query_aaaa => AAAA;
+    }
+    record_fns! {
+        global_resolve_any, "resolveAny", query_any => ANY;
+        global_resolve_caa, "resolveCaa", query_caa => CAA;
+        global_resolve_cname, "resolveCname", query_cname => CNAME;
+        global_resolve_mx, "resolveMx", query_mx => MX;
+        global_resolve_naptr, "resolveNaptr", query_naptr => NAPTR;
+        global_resolve_ns, "resolveNs", query_ns => NS;
+        global_resolve_ptr, "resolvePtr", query_ptr => PTR;
+        global_resolve_soa, "resolveSoa", query_soa => SOA;
+        global_resolve_srv, "resolveSrv", query_srv => SRV;
+        global_resolve_tlsa, "resolveTlsa", query_tlsa => TLSA;
+        global_resolve_txt, "resolveTxt", query_txt => TXT;
     }
 
     fn resolve_hostname(
-        &self,
         global_this: &JSGlobalObject,
         js_name: &'static str,
         record: RecordType,
@@ -2121,39 +2161,20 @@ impl Resolver {
                 "non-empty string",
             ));
         }
-        self.resolve_record(global_this, record, name)
+        let (lookup, promise) = DNSLookup::with_promise(global_this);
+        global_resolver(global_this).resolve_record(record, name, lookup);
+        Ok(promise)
     }
 
-    fn resolve_record(
-        &self,
-        global_this: &JSGlobalObject,
-        record: RecordType,
-        name: &[u8],
-    ) -> JsResult<JSValue> {
-        let context = global_this.bun_vm().context_of_caller().id();
-        let kind = QueryKind::Record(record);
-        let channel = match self.get_channel() {
-            Ok(channel) => channel,
-            Err(err) => {
-                let error = cares_jsc::error_to_js_with_syscall(err, global_this, kind.syscall())?;
-                return Err(global_this.throw_value(error));
-            }
+    fn resolve_record(self: &RefPtr<Self>, record: RecordType, name: &[u8], lookup: DNSLookup) {
+        let send = |client: &mut Client, query| match name_to_ascii(name) {
+            Some(name) => client.resolve(record, &name, query),
+            None => vec![(query, Err(Error::EBADNAME))],
         };
-
-        let send = |query| channel.resolve(record, name, query);
-        Ok(self.ask(kind, wyhash(name), name, global_this, context, send))
+        self.ask(QueryKind::Record(record), wyhash(name), name, lookup, send);
     }
 
     pub(crate) fn global_resolve(
-        cx: &mut JsScope<'_>,
-        name: &[u8],
-        record: Option<&[u8]>,
-    ) -> JsResult<JSValue> {
-        global_resolver(cx.global()).resolve(cx, name, record)
-    }
-
-    pub(crate) fn resolve(
-        &self,
         cx: &mut JsScope<'_>,
         name: &[u8],
         record: Option<&[u8]>,
@@ -2166,7 +2187,7 @@ impl Resolver {
                 None => {
                     return Err(global_this.throw_invalid_argument_property_value(
                         b"record",
-                        Some("one of: A, AAAA, ANY, CAA, CNAME, MX, NAPTR, NS, PTR, SOA, SRV, TXT"),
+                        Some("one of: A, AAAA, ANY, CAA, CNAME, MX, NAPTR, NS, PTR, SOA, SRV, TLSA, TXT"),
                         bun_string_jsc::create_utf8_for_js(global_this, label)?,
                     ));
                 }
@@ -2181,16 +2202,13 @@ impl Resolver {
             ));
         }
 
-        self.resolve_record(global_this, record_type, name)
+        let (lookup, promise) = DNSLookup::with_promise(global_this);
+        global_resolver(global_this).resolve_record(record_type, name, lookup);
+        Ok(promise)
     }
 
     pub(crate) fn global_reverse(cx: &mut JsScope<'_>, ip: &[u8]) -> JsResult<JSValue> {
-        global_resolver(cx.global()).reverse(cx, ip)
-    }
-
-    pub(crate) fn reverse(&self, cx: &mut JsScope<'_>, ip: &[u8]) -> JsResult<JSValue> {
         let global_this = cx.global();
-        let context = global_this.bun_vm().context_of_caller().id();
         if ip.is_empty() {
             return Err(global_this.throw_invalid_argument_type(
                 "reverse",
@@ -2199,23 +2217,29 @@ impl Resolver {
             ));
         }
 
-        let kind = QueryKind::Addr;
-        let channel = match self.get_channel() {
-            Ok(channel) => channel,
-            Err(err) => {
-                return Err(global_this.throw_value(
-                    cares_jsc::error_to_js_with_syscall_and_hostname(
-                        err,
-                        global_this,
-                        kind.syscall(),
-                        ip,
-                    )?,
-                ));
-            }
+        let send = |client: &mut Client, query| match parse_address(ip) {
+            Some(ip) => client.reverse(ip, query),
+            None => vec![(query, Err(Error::ENOTIMP))],
         };
+        let (lookup, promise) = DNSLookup::with_promise(global_this);
+        global_resolver(global_this).ask(QueryKind::Addr, wyhash(ip), ip, lookup, send);
+        Ok(promise)
+    }
 
-        let send = |query| channel.get_host_by_addr(ip, query);
-        Ok(self.ask(kind, wyhash(ip), ip, global_this, context, send))
+    pub(crate) fn get_host_by_addr<'a>(
+        self: &RefPtr<Self>,
+        cx: &mut JsScope<'a>,
+        req: (ReqWrap<'a>, JsLocal<'a>),
+        name: &[u8],
+    ) -> JsResult<c_int> {
+        let name = name_to_ascii(name).unwrap_or_default();
+        let Some(ip) = parse_address(&name) else {
+            return Ok(UV_EINVAL);
+        };
+        let lookup = DNSLookup::with_request(cx.global(), req, Order::Verbatim);
+        let send = |client: &mut Client, query| client.reverse(ip, query);
+        self.ask(QueryKind::Addr, wyhash(&name), &name, lookup, send);
+        Ok(0)
     }
 
     pub(crate) fn global_lookup(
@@ -2224,7 +2248,6 @@ impl Resolver {
         options_object: &LookupOptions<'_>,
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
-        let context = global_this.bun_vm().context_of_caller().id();
         if name.is_empty() {
             return Err(global_this.throw_invalid_argument_type(
                 "lookup",
@@ -2239,7 +2262,7 @@ impl Resolver {
             port = to_port_number(port_value, global_this)?;
         }
 
-        let options = match super::options_jsc::options_from_js(options_object) {
+        let options = match options_jsc::options_from_js(options_object) {
             Ok(o) => o,
             Err(err) => {
                 use bun_dns::OptionsFromJsError as E;
@@ -2259,37 +2282,104 @@ impl Resolver {
             }
         };
 
-        let resolver = global_resolver(global_this);
+        let (lookup, promise) = DNSLookup::with_promise(global_this);
+        global_resolver(global_this).do_lookup(name, port, options, lookup);
+        Ok(promise)
+    }
 
-        resolver.do_lookup(name, port, options, global_this, context)
+    /// https://github.com/nodejs/node/blob/v26.12.1/src/cares_wrap.cc#L1976-L2040
+    pub(crate) fn getaddrinfo<'a>(
+        cx: &mut JsScope<'a>,
+        req: (ReqWrap<'a>, JsLocal<'a>),
+        hostname: &[u8],
+        family: i32,
+        hints: i32,
+        order: i32,
+    ) -> JsResult<c_int> {
+        const DNS_ORDER_IPV4_FIRST: i32 = 1;
+        const DNS_ORDER_IPV6_FIRST: i32 = 2;
+
+        // https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/unix/getaddrinfo.c#L144-L170
+        let Some(host) = to_ascii_unless_mdns(hostname).filter(|it| (1..256).contains(&it.len()))
+        else {
+            return Ok(UV_EINVAL);
+        };
+        let options = GetAddrInfoOptions {
+            family: match family {
+                4 => Family::Inet,
+                6 => Family::Inet6,
+                _ => Family::Unspecified,
+            },
+            flags: hints,
+            backend: GetAddrInfoBackend::System,
+            ..Default::default()
+        };
+        let order = match order {
+            DNS_ORDER_IPV4_FIRST => Order::Ipv4first,
+            DNS_ORDER_IPV6_FIRST => Order::Ipv6first,
+            _ => Order::Verbatim,
+        };
+        let lookup = DNSLookup::with_request(cx.global(), req, order);
+        global_resolver(cx.global()).do_lookup(&host, 0, options, lookup);
+        Ok(0)
+    }
+
+    /// https://github.com/nodejs/node/blob/v26.12.1/src/cares_wrap.cc#L2043-L2080
+    pub(crate) fn getnameinfo<'a>(
+        cx: &mut JsScope<'a>,
+        req: (ReqWrap<'a>, JsLocal<'a>),
+        ip: &[u8],
+        port: u16,
+    ) -> JsResult<c_int> {
+        let Some(address) = parse_address(ip) else {
+            return Ok(UV_EINVAL);
+        };
+        // Not every system looks an IPv4-mapped address up as IPv4.
+        let mut address = bun_dns::Address::from_ip(address.to_canonical(), port);
+        if let Some((_, zone)) = strings::split_once_char(ip, b'%') {
+            address.set_scope_id(crate::socket::socket_address::scope_index(zone));
+        }
+        let global_this = cx.global();
+        let vm = global_this.bun_vm();
+        bun_jsc::Job::<ServiceLookup>::schedule(
+            // As in `NodeRequest::complete`.
+            &global_this.js_thread(vm.root_context()),
+            ServiceLookup {
+                address,
+                result: Err(-bun_sys::UV_E::CANCELED),
+                context: vm.context_of_caller().id(),
+            },
+            (
+                NodeRequest::new(global_this, req),
+                bun_ptr::BackRef::new(global_this),
+            ),
+        );
+        Ok(0)
     }
 
     fn do_lookup(
-        &self,
+        self: &RefPtr<Self>,
         name: &[u8],
         port: u16,
         options: GetAddrInfoOptions,
-        global_this: &JSGlobalObject,
-        context: bun_jsc::ContextId,
-    ) -> JsResult<JSValue> {
-        if !bun_dns::is_valid_hostname(name) {
-            let promise = JSPromiseStrong::init(global_this);
-            let promise_value = promise.value();
-            cares_jsc::reject_later(
-                promise,
-                c_ares::Error::ENOTFOUND,
-                b"getaddrinfo",
-                Some(name),
-                global_this,
-                context,
-            );
-            return Ok(promise_value);
+        lookup: DNSLookup,
+    ) {
+        let host = to_ascii_unless_mdns(name);
+        let host = host.as_deref().unwrap_or(name);
+        if !bun_dns::is_valid_hostname(host) {
+            let fail = |query| (query, Err(Error::ENOTFOUND));
+            let query = PendingQuery::join_or_create(self, QueryKind::HostNative, 0, name, lookup);
+            return self.complete_later(query.map(fail).into_iter().collect());
         }
 
         let mut opts = options;
-        let mut backend = opts.backend;
-        let normalized = normalize_dns_name(name, &mut backend);
-        opts.backend = backend;
+        let normalized = normalize_dns_name(host, &mut opts.backend);
+        // The system may have other ways, such as nss-resolve(8).
+        if opts.backend == GetAddrInfoBackend::CAres
+            && self.with_client(|client| client.uses_default_server_for(normalized))
+        {
+            opts.backend = GetAddrInfoBackend::System;
+        }
         let query = GetAddrInfo {
             options: opts,
             port,
@@ -2297,44 +2387,28 @@ impl Resolver {
         };
 
         if opts.backend == GetAddrInfoBackend::CAres {
-            return self.c_ares_lookup_with_normalized_name(&query, global_this, context);
+            let (kind, hash) = (QueryKind::HostClient, query.hash());
+            let send = |client: &mut Client, it| client.lookup(&query.name, opts.family, it);
+            return self.ask(kind, hash, &query.name, lookup, send);
         }
 
-        let (kind, hash) = (QueryKind::HostNative, query.hash());
-        let (promise, pending) =
-            PendingQuery::join_or_create(self, kind, hash, &query.name, global_this, context);
-        let Some(pending) = pending else {
-            return Ok(promise);
+        let global_this = lookup.global_this;
+        // The result is posted to the loop of the first lookup, and only the macro loop ticks while a macro runs.
+        let hash = query.hash() ^ self.vm().current_loop_kind() as u64;
+        let kind = QueryKind::HostNative;
+        let Some(pending) = PendingQuery::join_or_create(self, kind, hash, &query.name, lookup)
+        else {
+            return;
         };
-        #[cfg(windows)]
-        lib_uv_backend::start(self, &query, pending);
         #[cfg(target_os = "macos")]
         let pending = match opts.backend {
             GetAddrInfoBackend::System => match dns_sd::start(&query, pending) {
-                Ok(()) => return Ok(promise),
+                Ok(()) => return,
                 Err(refused) => refused,
             },
             _ => pending,
         };
-        #[cfg(not(windows))]
-        lib_c::start(self, query, pending, global_this);
-        Ok(promise)
-    }
-
-    fn c_ares_lookup_with_normalized_name(
-        &self,
-        query: &GetAddrInfo,
-        global_this: &JSGlobalObject,
-        context: bun_jsc::ContextId,
-    ) -> JsResult<JSValue> {
-        let channel = self.get_channel().map_err(|err| {
-            throw_channel_error(global_this, err, bun::String::create_atom(&query.name))
-        })?;
-
-        let (kind, hash) = (QueryKind::HostCares, query.hash());
-        let send =
-            |pending| channel.get_addr_info(&query.name, query.port, &query.to_cares(), pending);
-        Ok(self.ask(kind, hash, &query.name, global_this, context, send))
+        lib_c::start(self, query, pending, &global_this);
     }
 
     // ───────── servers / local address ─────────
@@ -2345,40 +2419,15 @@ impl Resolver {
 
     pub(crate) fn get_servers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
-        let channel = self.get_channel_or_error(global_this)?;
-        let servers = channel.servers().map_err(|err| {
-            global_this.throw_value(global_this.create_error_instance(format_args!(
-                "ares_get_servers_ports error: {}",
-                err.label()
-            )))
-        })?;
+        let servers: Vec<SocketAddr> = self.with_client(|client| client.servers().collect());
         let values = JSValue::create_empty_array(global_this, 0)?;
 
-        for (i, current) in (0u32..).zip(servers.iter()) {
-            let mut buf = [0u8; INET6_ADDRSTRLEN];
-            let family = current.family;
-
-            let octets = &current.addr[..if family == netc::AF_INET { 4 } else { 16 }];
-            let Some(ip) = bun_cares_sys::ntop(octets, &mut buf).map(bstr::BStr::new) else {
-                return Err(global_this.throw_value(global_this.create_error_instance(
-                    format_args!(
-                        "ares_inet_ntop error: no more space to convert a network format address"
-                    ),
-                )));
-            };
-
-            let mut port = current.tcp_port;
-            if port == 0 {
-                port = current.udp_port;
-            }
-            if port == 0 {
-                port = IANA_DNS_PORT;
-            }
-
+        for (i, server) in (0u32..).zip(servers) {
+            let (ip, port) = (IpText::new(server.ip()), server.port());
             // https://nodejs.org/api/dns.html#dnsgetservers
-            let server = if port == IANA_DNS_PORT {
-                bun::String::clone_utf8(ip)
-            } else if family == netc::AF_INET6 {
+            let server = if port == DEFAULT_PORT {
+                bun::String::clone_latin1(&ip)
+            } else if server.is_ipv6() {
                 bun::String::create_format(format_args!("[{ip}]:{port}"))
             } else {
                 bun::String::create_format(format_args!("{ip}:{port}"))
@@ -2389,6 +2438,7 @@ impl Resolver {
         Ok(values)
     }
 
+    /// https://github.com/nodejs/node/blob/v26.12.1/src/cares_wrap.cc#L2207-L2270
     pub(crate) fn set_local_address(
         &self,
         cx: &mut JsScope<'_>,
@@ -2396,37 +2446,42 @@ impl Resolver {
         second: Option<bun_core::String>,
     ) -> JsResult<()> {
         let global_this = cx.global();
-        let channel = self.get_channel_or_error(global_this)?;
-        let set = |value: &bun_core::String| {
-            let address = value.to_owned_slice_z();
-            let ip = parse_ip(&address).ok_or_else(|| throw_invalid_ip(global_this, &address))?;
-            channel.set_local_ip(ip);
-            JsResult::Ok(ip)
+        let throw = |message: &str| {
+            jsc::Error::INVALID_ARG_VALUE.throw(global_this, format_args!("{message}"))
+        };
+        let parse = |value: &bun_core::String| {
+            parse_address(&value.to_utf8()).ok_or_else(|| throw("Invalid IP address."))
         };
 
-        let first = set(first)?;
-        match (first, second.map(|second| set(&second)).transpose()?) {
-            (IpAddr::V4(_), Some(IpAddr::V4(_))) => Err(global_this
-                .throw_invalid_arguments(format_args!("Cannot specify two IPv4 addresses."))),
-            (IpAddr::V6(_), Some(IpAddr::V6(_))) => Err(global_this
-                .throw_invalid_arguments(format_args!("Cannot specify two IPv6 addresses."))),
-            _ => Ok(()),
-        }
+        let first = parse(first)?;
+        self.with_client(|client| client.set_local_ip(first));
+        let second = match (first, second.map(|second| parse(&second)).transpose()?) {
+            (IpAddr::V4(_), Some(IpAddr::V4(_))) => {
+                return Err(throw("Cannot specify two IPv4 addresses."));
+            }
+            (IpAddr::V6(_), Some(IpAddr::V6(_))) => {
+                return Err(throw("Cannot specify two IPv6 addresses."));
+            }
+            (_, Some(second)) => second,
+            (IpAddr::V4(_), None) => Ipv6Addr::UNSPECIFIED.into(),
+            (IpAddr::V6(_), None) => Ipv4Addr::UNSPECIFIED.into(),
+        };
+        self.with_client(|client| client.set_local_ip(second));
+        Ok(())
     }
 
     /// Runs script: the elements are coerced.
-    fn servers_from_js<'a>(
+    fn servers_from_js(
         global_this: &JSGlobalObject,
         argument: JSValue,
-    ) -> JsResult<Vec<c_ares::struct_ares_addr_port_node<'a>>> {
+    ) -> JsResult<Vec<(IpAddr, u16)>> {
         if !argument.is_array() {
             return Err(global_this.throw_invalid_argument_type("setServers", "servers", "array"));
         }
 
         let mut triples_iterator = argument.array_iterator(global_this)?;
 
-        let mut entries: Vec<c_ares::struct_ares_addr_port_node<'_>> =
-            Vec::with_capacity(triples_iterator.len as usize);
+        let mut entries = Vec::new();
 
         while let Some(triple) = triples_iterator.next()? {
             if !triple.is_array() {
@@ -2440,9 +2495,8 @@ impl Resolver {
             let family = triple
                 .get_index(global_this, 0)?
                 .coerce_to_i32(global_this)?;
-            let port = triple
-                .get_index(global_this, 2)?
-                .coerce_to_i32(global_this)?;
+            let port = triple.get_index(global_this, 2)?.to_number(global_this)?;
+            let port = to_port_number(if port.is_nan() { 0.0 } else { port }, global_this)?;
 
             if family != 4 && family != 6 {
                 return Err(
@@ -2450,98 +2504,71 @@ impl Resolver {
                 );
             }
 
-            let address_string = triple
-                .get_index(global_this, 1)?
-                .to_bun_string(global_this)?;
-            let address = bun::ZBox::from_bytes(address_string.to_utf8().slice());
-
-            let af: c_int = if family == 4 {
-                netc::AF_INET
-            } else {
-                netc::AF_INET6
-            };
-
-            let mut node: c_ares::struct_ares_addr_port_node<'_> = bun_core::ffi::zeroed();
-            node.family = af;
-            node.udp_port = port;
-            node.tcp_port = port;
-
-            let parsed = if family == 4 {
-                bun_cares_sys::pton::<4>(&address).map(|addr| node.addr[..4].copy_from_slice(&addr))
-            } else {
-                bun_cares_sys::pton(&address).map(|addr| node.addr = addr)
-            };
-            if parsed.is_none() {
-                return Err(throw_invalid_ip(global_this, &address));
-            }
-
-            entries.push(node);
+            let address = triple.get_index(global_this, 1)?.to_utf8(global_this)?;
+            let ip = parse_address(&address)
+                .filter(|ip| ip.is_ipv4() == (family == 4))
+                .ok_or_else(|| throw_invalid_ip(global_this, &address))?;
+            entries.push((ip, port));
         }
         Ok(entries)
     }
 
     pub(crate) fn set_global_servers(cx: &mut JsScope<'_>, servers: JsLocal<'_>) -> JsResult<()> {
-        global_resolver(cx.global()).set_servers(cx, servers)
-    }
-
-    pub(crate) fn set_servers(&self, cx: &mut JsScope<'_>, servers: JsLocal<'_>) -> JsResult<()> {
-        let global_this = cx.global();
-        let busy = self.get_channel_or_error(global_this)?.has_active_queries();
-        // It's okay to call dns.setServers with active queries, but not dns.Resolver.setServers
-        if busy && self.made_in.is_some() {
-            return Err(global_this
-                .err(
-                    jsc::Error::DNS_SET_SERVERS_FAILED,
-                    format_args!("Failed to set servers: there are pending queries"),
-                )
-                .throw());
-        }
-
-        let entries = Self::servers_from_js(global_this, servers.to_js());
-        let mut entries = entries.inspect_err(|_| self.update_timer())?;
-        let mut head = None;
-        for entry in entries.iter_mut().rev() {
-            entry.next = head;
-            head = Some(&*entry);
-        }
-
-        let (result, answers) = self.get_channel_or_error(global_this)?.set_servers(head);
-        self.request_completed(answers);
-        result.map_err(|err| {
-            global_this.throw_value(global_this.create_error_instance(format_args!(
-                "ares_set_servers_ports error: {}",
-                err.label()
-            )))
-        })
-    }
-
-    pub(crate) fn new_resolver(cx: &mut JsScope<'_>, options: &ResolverOptions) -> JSValue {
-        let global_this = cx.global();
-        let vm = global_this.bun_vm();
-        let options = c_ares::ChannelOptions {
-            timeout: options.timeout,
-            tries: options.tries,
-        };
-        bun_output::scoped_log!(DNSResolver, "init");
-        let made_in = Some(vm.context_of_caller().id());
-        js_DNSResolver::to_js(RefPtr::new(Self::setup(vm, made_in, options)), global_this)
-    }
-
-    pub(crate) fn cancel(&self, cx: &mut JsScope<'_>) -> JsResult<()> {
-        self.request_completed(self.get_channel_or_error(cx.global())?.cancel());
+        global_resolver(cx.global()).set_servers(cx, servers)?;
         Ok(())
     }
 
-    // Resolves the given address and port into a host name and service using the operating system's underlying getnameinfo implementation.
-    // If address is not a valid IP address, a TypeError will be thrown. The port will be coerced to a number.
-    // If it is not a legal port, a TypeError will be thrown.
+    pub(crate) fn set_servers(
+        self: &RefPtr<Self>,
+        cx: &mut JsScope<'_>,
+        servers: JsLocal<'_>,
+    ) -> JsResult<bool> {
+        let busy = self.with_client(|client| client.has_requests());
+        // It's okay to call dns.setServers with active queries, but not dns.Resolver.setServers
+        if busy && self.made_in.is_some() {
+            return Ok(false);
+        }
+
+        let entries = Self::servers_from_js(cx.global(), servers.to_js());
+        let entries = entries.inspect_err(|_| self.update_timer())?;
+        let answers = self.with_client(|client| client.set_servers(&entries));
+        self.update_timer();
+        self.complete_later(answers);
+        Ok(true)
+    }
+
+    pub(crate) fn constructor(
+        cx: &mut JsScope<'_>,
+        timeout: i32,
+        tries: i32,
+        max_timeout: u32,
+    ) -> RefPtr<Self> {
+        let vm = cx.global().bun_vm();
+        let options = bun_dns_client::Options {
+            timeout: (timeout > 0).then(|| Duration::from_millis(timeout as u64)),
+            max_timeout: (max_timeout > 0).then(|| Duration::from_millis(max_timeout.into())),
+            tries: tries.max(1) as u32,
+        };
+        bun_output::scoped_log!(DNSResolver, "init");
+        RefPtr::new(Self::setup(vm, Some(vm.context_of_caller().id()), options))
+    }
+
+    pub(crate) fn global_channel(cx: &mut JsScope<'_>) -> JSValue {
+        js_ChannelWrap::to_js(global_resolver(cx.global()).clone(), cx.global())
+    }
+
+    pub(crate) fn cancel(self: &RefPtr<Self>) {
+        let answers = self.with_client(Client::cancel);
+        self.update_timer();
+        self.complete_later(answers);
+    }
+
     pub(crate) fn global_lookup_service(
         cx: &mut JsScope<'_>,
         addr_s: &[u8],
         port_value: f64,
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
-        let context = global_this.bun_vm().context_of_caller().id();
         if addr_s.is_empty() {
             return Err(global_this.throw_invalid_argument_type(
                 "lookupService",
@@ -2552,23 +2579,20 @@ impl Resolver {
 
         let port: u16 = to_port_number(port_value, global_this)?;
 
-        let mut buf = [0u8; 128];
-        let Some(ip) = strings::copy_z(&mut buf, addr_s).and_then(parse_ip) else {
+        let Some(ip) = ip_address::parse_strict(addr_s) else {
             return Err(global_this.throw_invalid_argument_value(
                 b"address",
                 bun_string_jsc::create_utf8_for_js(global_this, addr_s)?,
             ));
         };
-        // `ares_getnameinfo` would send an ip6.arpa query, which never resolves, for an IPv4-mapped address.
-        let sa = bun_dns::Address::from_ip(ip.to_canonical(), port).into_storage();
-
-        let resolver = global_resolver(global_this);
-        let channel = resolver.get_channel_or_error(global_this)?;
 
         // For one address, the hashes are equal only if the ports are.
         let (kind, hash) = (QueryKind::NameInfo, wyhash(addr_s) ^ u64::from(port));
-        let send = |query| channel.get_name_info(&sa, query);
-        Ok(resolver.ask(kind, hash, addr_s, global_this, context, send))
+        // An IPv4-mapped address has no name in ip6.arpa.
+        let send = |client: &mut Client, query| client.name_info(ip.to_canonical(), port, query);
+        let (lookup, promise) = DNSLookup::with_promise(global_this);
+        global_resolver(global_this).ask(kind, hash, addr_s, lookup, send);
+        Ok(promise)
     }
 
     pub(crate) fn get_runtime_default_result_order_option() -> bun::String {

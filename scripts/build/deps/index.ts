@@ -12,9 +12,7 @@
 
 import type { Dependency } from "../source.ts";
 import { boringssl } from "./boringssl.ts";
-import { cares } from "./cares.ts";
 import { highway } from "./highway.ts";
-import { libuv } from "./libuv.ts";
 import { lolhtml } from "./lolhtml.ts";
 import { lsqpack } from "./lsqpack.ts";
 import { lsquic } from "./lsquic.ts";
@@ -34,9 +32,7 @@ export const allDeps: readonly Dependency[] = [
   // Header-only first — no link order concerns.
   nodejsHeaders,
 
-  cares,
   highway,
-  libuv,
   lolhtml,
   rustArgon2,
   lsqpack,
@@ -54,18 +50,4 @@ export const allDeps: readonly Dependency[] = [
 ];
 
 // Re-export individuals for direct import when needed.
-export {
-  boringssl,
-  cares,
-  highway,
-  libuv,
-  lolhtml,
-  lsqpack,
-  lsquic,
-  mimalloc,
-  nodejsHeaders,
-  rustArgon2,
-  sqlite,
-  tinycc,
-  webkit,
-};
+export { boringssl, highway, lolhtml, lsqpack, lsquic, mimalloc, nodejsHeaders, rustArgon2, sqlite, tinycc, webkit };

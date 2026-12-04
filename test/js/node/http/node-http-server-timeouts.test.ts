@@ -252,6 +252,8 @@ describe("node:http server timeout enforcement", () => {
   test("server.setTimeout callback does not fire after the socket is destroyed (#39681)", async () => {
     const { promise: done, resolve: onDone } = Promise.withResolvers<void>();
     const server = http.createServer((req, res) => {
+      // The request can take more than 5ms to arrive. Its arrival starts the timer again.
+      timeoutCalls.length = 0;
       res.end();
       // Hold the event loop until the socket's 5ms inactivity timer is overdue,
       // so the destroy below races a 'timeout' that is already due.
@@ -320,6 +322,58 @@ describe("node:http server timeout enforcement", () => {
       });
     } finally {
       server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  test("requestTimeout does not fire for Content-Length: 0 when the head took two reads", async () => {
+    const server = http.createServer({ connectionsCheckingInterval: 25 }, (req, res) => {
+      if (req.url === "/first") return void res.end("first");
+      server.headersTimeout = server.requestTimeout = 100;
+      // Once a request that started later has timed out, this one would have too.
+      const stalled = net.connect(port, "127.0.0.1", () =>
+        stalled.write("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n"),
+      );
+      stalled.on("error", () => {});
+      stalled.on("close", () => res.end("second"));
+      stalled.resume();
+    });
+    const port = await listen(server);
+    try {
+      const socket = net.connect(port, "127.0.0.1");
+      let received = "";
+      socket.on("data", chunk => (received += chunk));
+      socket.once("data", () => socket.write("Content-Length: 0\r\nConnection: close\r\n\r\n"));
+      socket.write("GET /first HTTP/1.1\r\nHost: a\r\n\r\nPOST /second HTTP/1.1\r\nHost: a\r\n");
+      await once(socket, "close");
+      expect(received.match(/HTTP\/1\.1 \d+|first|second/g)).toEqual([
+        "HTTP/1.1 200",
+        "first",
+        "HTTP/1.1 200",
+        "second",
+      ]);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  test("destroy() drops the request behind Content-Length: 0 when the head took two reads", async () => {
+    const urls: string[] = [];
+    const server = http.createServer((req, res) => {
+      urls.push(req.url!);
+      if (req.url === "/first") res.end();
+      else req.socket.destroy();
+    });
+    const port = await listen(server);
+    try {
+      const socket = net.connect(port, "127.0.0.1");
+      socket.on("error", () => {});
+      socket.once("data", () => socket.write("Content-Length: 0\r\n\r\nGET /third HTTP/1.1\r\nHost: a\r\n\r\n"));
+      socket.write("GET /first HTTP/1.1\r\nHost: a\r\n\r\nPOST /second HTTP/1.1\r\nHost: a\r\n");
+      await new Promise(resolve => socket.on("close", resolve));
+      expect(urls).toEqual(["/first", "/second"]);
+    } finally {
       server.close();
     }
   });

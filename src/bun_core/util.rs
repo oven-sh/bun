@@ -78,6 +78,10 @@ impl ZStr {
         // SAFETY: invariant — byte at `len` is NUL and owned by the same allocation.
         unsafe { core::slice::from_raw_parts(self.0.as_ptr(), self.0.len() + 1) }
     }
+    #[inline]
+    pub fn to_zbox(&self) -> ZBox {
+        ZBox(self.as_bytes_with_nul().into())
+    }
     /// Borrow a `&CStr` as `&ZStr` — both are NUL-terminated, len excludes NUL.
     #[inline]
     pub fn from_cstr(s: &core::ffi::CStr) -> &ZStr {
@@ -362,12 +366,6 @@ impl WStr {
     pub const fn as_ptr(&self) -> *const u16 {
         self.0.as_ptr()
     }
-    /// Mirrors [`ZStr::nul_terminate`].
-    #[inline]
-    pub fn nul_terminate(buf: &mut [u16], len: usize) -> &WStr {
-        buf[len] = 0;
-        Self::from_buf(buf, len)
-    }
     /// Mirrors [`ZStr::substring`].
     #[inline]
     pub fn substring(&self, start_index: usize) -> &WStr {
@@ -387,6 +385,29 @@ impl AsRef<[u16]> for WStr {
     #[inline]
     fn as_ref(&self) -> &[u16] {
         &self.0
+    }
+}
+
+/// A `&'a WStr` that is one pointer wide.
+#[cfg(windows)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct WStrRef<'a>(core::ptr::NonNull<u16>, core::marker::PhantomData<&'a WStr>);
+#[cfg(windows)]
+impl WStrRef<'_> {
+    #[inline]
+    pub fn as_ptr(self) -> *const u16 {
+        self.0.as_ptr()
+    }
+}
+#[cfg(windows)]
+impl<'a> From<&'a WStr> for WStrRef<'a> {
+    #[inline]
+    fn from(string: &'a WStr) -> Self {
+        Self(
+            core::ptr::NonNull::from(string).cast(),
+            core::marker::PhantomData,
+        )
     }
 }
 
@@ -439,26 +460,6 @@ macro_rules! null_device {
     () => {
         "NUL"
     };
-}
-
-/// Nomicon-style opaque FFI handle. Expands to a zero-sized `#[repr(C)]`
-/// struct whose address is the only thing Rust ever observes.
-///
-/// `_p: UnsafeCell<[u8; 0]>` makes the type `!Freeze`, so a `&T` does **not**
-/// carry `readonly`/`noalias` at the ABI boundary — the C side mutates through
-/// these handles regardless of whether Rust holds `&` or `&mut`, and a
-/// `readonly` attribute would license LLVM to cache loads across the FFI call.
-/// `PhantomData<(*mut u8, PhantomPinned)>` makes the type `!Send + !Sync +
-/// !Unpin`, matching the conservative defaults for foreign-owned state.
-///
-/// Thin re-export of [`bun_opaque::opaque_ffi!`] under the legacy name. The
-/// canonical macro lives in the zero-dep `bun_opaque` crate so tier-0 `*_sys`
-/// leaves (`mimalloc_sys`, …) can reach it without pulling
-/// `bun_core` into their build graph; this alias just keeps existing
-/// `bun_core::opaque_extern!(...)` callers compiling.
-#[macro_export]
-macro_rules! opaque_extern {
-    ($($t:tt)*) => { ::bun_opaque::opaque_ffi!($($t)*); };
 }
 
 // ─── Mutex / RwLock (poison-free std::sync wrappers) ──────────────────────
@@ -564,17 +565,10 @@ pub use bun_alloc::SEP;
 ///
 /// Canonical definition; `bun_paths::PathBuffer` re-exports this so the two
 /// crates share ONE nominal type and callers can pass a `bun_paths` buffer to
-/// `bun_core::getcwd`/`which` without a pointer cast.
+/// `bun_core::getcwd` without a pointer cast.
 ///
 /// Scratch instances come from `bun_paths::path_buffer_pool::get()`. `ZEROED`
 /// is for long-lived struct fields: on Windows it is a 98 KB memset.
-///
-/// NOTE on alignment: `os_path_kernel32` (Windows) reinterprets a
-/// `&mut PathBuffer` as `&mut [u16]` via [`cast_slice_mut`]. The language
-/// only guarantees align=1 for `[u8; N]`, so that reinterpret is guarded by a
-/// hard `assert!`. In practice every `PathBuffer` fed to
-/// the `[u16]` view is a fresh stack local or a pooled heap allocation, both
-/// of which are ≥8-byte aligned on every supported target.
 #[repr(transparent)]
 pub struct PathBuffer(pub [u8; MAX_PATH_BYTES]);
 impl PathBuffer {
@@ -627,52 +621,9 @@ impl core::ops::DerefMut for WPathBuffer {
     }
 }
 
-/// Directory portion of `path` (handles trailing-sep stripping and root).
-pub fn dirname(path: &[u8]) -> Option<&[u8]> {
-    use crate::path_sep::is_sep_native as is_sep;
-
-    if path.is_empty() {
-        return None;
-    }
-    // Strip trailing separators.
-    let mut end = path.len();
-    while end > 1 && is_sep(path[end - 1]) {
-        end -= 1;
-    }
-    // Windows: skip drive prefix `X:` so `C:\foo` → `C:\`, `C:foo` → None.
-    let root_end: usize =
-        if cfg!(windows) && end >= 2 && path[1] == b':' && path[0].is_ascii_alphabetic() {
-            if end >= 3 && is_sep(path[2]) { 3 } else { 2 }
-        } else if is_sep(path[0]) {
-            1
-        } else {
-            0
-        };
-    // Scan back for last separator after the root.
-    let mut i = end;
-    while i > root_end {
-        i -= 1;
-        if is_sep(path[i]) {
-            // Return up to (excluding) the separator found — do NOT collapse a
-            // preceding run of separators, so `/foo//bar` → `/foo/`. Preserve
-            // that contract for re-export parity with `bun_paths::dirname`.
-            return Some(&path[..i]);
-        }
-    }
-    // No separator AFTER root, but content past it (e.g. "/foo", "C:\foo"):
-    // return the root prefix iff the root itself ends in a separator
-    // (`"/foo"` → `"/"`, `"C:\\foo"` → `"C:\\"`). A bare drive prefix with no
-    // separator (`"C:foo"`, root_end==2) falls through to `None`. Root-only
-    // inputs ("/", "C:\") have `end == root_end` and also fall through.
-    if root_end > 0 && end > root_end && is_sep(path[root_end - 1]) {
-        return Some(&path[..root_end]);
-    }
-    None
-}
-
 // ─── Fd + fd module (from bun_sys::fd) ────────────────────────────────────
 // TYPE_ONLY: bun_core needs only the handle wrapper + stdin/out/err/cwd ctors.
-// Full method set (close, makeLibUVOwned, …) stays in bun_sys which re-exports
+// Full method set (close, make_crt_owned, …) stays in bun_sys which re-exports
 // `pub use bun_core::Fd as FD;` and adds inherent impls there.
 
 // Backing int: c_int on posix, u64 on Windows.
@@ -686,7 +637,7 @@ type FdBacking = u64;
 pub struct Fd(pub FdBacking);
 
 // Packed u64 { value: u63, kind: u1 } — fields are LSB-first, so
-// `value` is bits 0..63, `kind` is bit 63. (.system=0, .uv=1)
+// `value` is bits 0..63, `kind` is bit 63. (System=0, Crt=1)
 #[cfg(windows)]
 const FD_KIND_BIT: u64 = 1u64 << 63;
 #[cfg(windows)]
@@ -710,11 +661,11 @@ impl Fd {
     pub const fn from_native(v: FdBacking) -> Fd {
         Fd(v)
     }
-    /// libuv fd (== posix fd on non-windows; uv-tagged on windows).
+    /// A CRT file descriptor, which is the number exposed to JavaScript.
     #[inline]
-    pub const fn from_uv(v: i32) -> Fd {
+    pub const fn from_crt(v: i32) -> Fd {
         #[cfg(windows)]
-        // kind=.uv (bit 63 = 1); uv_file is i32, store sign-extended into low 63.
+        // kind=Crt (bit 63 = 1); store sign-extended into low 63.
         {
             Fd(FD_KIND_BIT | ((v as i64 as u64) & FD_VALUE_MASK))
         }
@@ -731,7 +682,7 @@ impl Fd {
         Fd((h as u64) & FD_VALUE_MASK)
     }
     /// Native OS file descriptor (`fd_t`). On POSIX this is just the backing
-    /// `c_int`. On Windows, when `kind == Uv`, calls `uv_get_osfhandle` to
+    /// `c_int`. On Windows, when `kind == Crt`, calls `_get_osfhandle` to
     /// obtain the underlying HANDLE — so the returned value may not be safely
     /// closed via libc; use `FdExt::close()` instead.
     #[cfg(not(windows))]
@@ -744,7 +695,7 @@ impl Fd {
     pub fn native(self) -> FdNative {
         match self.decode_windows() {
             DecodeWindows::Windows(handle) => handle,
-            DecodeWindows::Uv(file_number) => fd::uv_get_osfhandle(file_number),
+            DecodeWindows::Crt(file_number) => fd::_get_osfhandle(file_number),
         }
     }
     /// Borrow this `Fd` as a [`std::os::fd::BorrowedFd`] for handing to APIs
@@ -772,53 +723,17 @@ impl Fd {
         // borrow cannot outlive `&self`.
         unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) }
     }
-    /// libuv c_int file number. On POSIX this equals `native()`. On Windows,
-    /// when kind=uv this extracts the stored uv_file; when kind=system this
-    /// maps stdio handles to 0/1/2 (checking both the cached statics and the
-    /// live `GetStdHandle` result) and **panics** otherwise — converting an
-    /// arbitrary HANDLE to a uv fd makes closing impossible. The supplier
-    /// should call `make_lib_uv_owned()` near where `open()` was called.
+    /// The inverse of `from_crt`. Panics on a Windows `HANDLE`; convert it with `make_crt_owned()` first.
     #[cfg(not(windows))]
     #[inline]
-    pub const fn uv(self) -> i32 {
+    pub const fn crt(self) -> i32 {
         self.0
     }
     #[cfg(windows)]
-    pub fn uv(self) -> i32 {
+    pub fn crt(self) -> i32 {
         match self.decode_windows() {
-            DecodeWindows::Uv(v) => v,
-            DecodeWindows::Windows(handle) => {
-                // `.stdin()`/`.stdout()`/`.stderr()` hand out the cached
-                // `WINDOWS_CACHED_STD{IN,OUT,ERR}` (snapshotted at startup),
-                // so round-trip against those first. Comparing only against
-                // the live `GetStdHandle` result panics if the process std
-                // handle was swapped after startup via `SetStdHandle`,
-                // `AllocConsole`, `AttachConsole`, etc.
-                if Some(self) == fd::WINDOWS_CACHED_STDIN.get().copied() {
-                    return 0;
-                }
-                if Some(self) == fd::WINDOWS_CACHED_STDOUT.get().copied() {
-                    return 1;
-                }
-                if Some(self) == fd::WINDOWS_CACHED_STDERR.get().copied() {
-                    return 2;
-                }
-                if fd::is_stdio_handle(fd::STD_INPUT_HANDLE, handle) {
-                    return 0;
-                }
-                if fd::is_stdio_handle(fd::STD_OUTPUT_HANDLE, handle) {
-                    return 1;
-                }
-                if fd::is_stdio_handle(fd::STD_ERROR_HANDLE, handle) {
-                    return 2;
-                }
-                panic!(
-                    "Cast bun.FD.uv({}) makes closing impossible!\n\n\
-                     The supplier of fd FD should call 'FD.makeLibUVOwned',\n\
-                     probably where open() was called.",
-                    self,
-                );
-            }
+            DecodeWindows::Crt(v) => v,
+            DecodeWindows::Windows(_) => panic!("{self} is not a descriptor of the C runtime"),
         }
     }
 
@@ -868,7 +783,7 @@ impl Fd {
             .unwrap_or(Fd::INVALID)
     }
     /// The Windows `AT_FDCWD`; [`Fd::decode_windows`] maps it to the PEB's
-    /// current directory handle. Handles fit in 32 bits, bit 63 is the uv tag
+    /// current directory handle. Handles fit in 32 bits, bit 63 is the kind tag
     /// and `INVALID_HANDLE_VALUE` masks to all of bits 0..63, so bit 62 alone
     /// is out of band.
     #[cfg(windows)]
@@ -880,7 +795,7 @@ impl Fd {
         Fd(Self::WINDOWS_CWD)
     }
 
-    // ── Kind tag (Windows: bit 63 = uv/system) ───────────────────────────
+    // ── Kind tag (Windows: bit 63 = Crt/System) ───────────────────────────
     #[cfg(not(windows))]
     #[inline]
     pub const fn kind(self) -> FdKind {
@@ -892,7 +807,7 @@ impl Fd {
         if self.0 & FD_KIND_BIT == 0 {
             FdKind::System
         } else {
-            FdKind::Uv
+            FdKind::Crt
         }
     }
 
@@ -916,8 +831,8 @@ impl Fd {
                 };
                 DecodeWindows::Windows(h)
             }
-            // Direct extract — do NOT recurse into self.uv() (which calls decode_windows).
-            FdKind::Uv => DecodeWindows::Uv((self.0 & FD_VALUE_MASK) as u32 as i32),
+            // Direct extract — do NOT recurse into self.crt() (which calls decode_windows).
+            FdKind::Crt => DecodeWindows::Crt((self.0 & FD_VALUE_MASK) as u32 as i32),
         }
     }
 
@@ -931,20 +846,13 @@ impl Fd {
         {
             match self.kind() {
                 FdKind::System => self.value_as_system() != 0, // INVALID_VALUE = minInt(u63) = 0
-                FdKind::Uv => true,
+                FdKind::Crt => true,
             }
         }
     }
     #[inline]
     pub fn unwrap_valid(self) -> Option<Fd> {
         if self.is_valid() { Some(self) } else { None }
-    }
-
-    /// Deprecated: renamed to `native` because it is unclear what `cast` would cast to.
-    #[deprecated = "use native()"]
-    #[inline]
-    pub fn cast(self) -> FdNative {
-        self.native()
     }
 
     pub fn stdio_tag(self) -> Option<Stdio> {
@@ -972,7 +880,7 @@ impl Fd {
                         None
                     }
                 }
-                DecodeWindows::Uv(n) => match n {
+                DecodeWindows::Crt(n) => match n {
                     0 => Some(Stdio::StdIn),
                     1 => Some(Stdio::StdOut),
                     2 => Some(Stdio::StdErr),
@@ -1001,13 +909,13 @@ pub enum FdKind {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum FdKind {
     System = 0,
-    Uv = 1,
+    Crt = 1,
 }
 
 #[cfg(windows)]
 pub enum DecodeWindows {
     Windows(*mut core::ffi::c_void),
-    Uv(i32),
+    Crt(i32),
 }
 
 #[repr(u8)]
@@ -1042,7 +950,8 @@ impl Stdio {
 /// (`readlink("/proc/self/fd/N")` on Linux, `fcntl(F_GETPATH)` on macOS,
 /// `fcntl(F_KINFO)` on FreeBSD), so it lives at T0 — moved down from
 /// `bun_sys::fd` per PORTING.md (no cross-crate extern).
-pub fn fd_path_raw(fd: Fd, buf: &mut [u8]) -> isize {
+#[cfg(all(not(windows), debug_assertions))]
+fn fd_path_raw(fd: Fd, buf: &mut [u8]) -> isize {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mut proc = [0u8; 32];
@@ -1107,71 +1016,6 @@ pub fn fd_path_raw(fd: Fd, buf: &mut [u8]) -> isize {
     }
 }
 
-/// Wide-char fd → path (Windows `GetFinalPathNameByHandleW`). Returns code
-/// units written (>0), -1 on lookup failure,
-/// -2 when the buffer is too small, 0 on
-/// non-Windows. Body is a single kernel32 call, so it lives at T0 — moved
-/// down from `bun_sys` per PORTING.md (no cross-crate extern).
-pub fn fd_path_raw_w(fd: Fd, buf: &mut [u16]) -> isize {
-    #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn GetFinalPathNameByHandleW(
-                hFile: *mut core::ffi::c_void,
-                lpszFilePath: *mut u16,
-                cchFilePath: u32,
-                dwFlags: u32,
-            ) -> u32;
-        }
-        let cap = buf.len();
-        // VOLUME_NAME_DOS (0) — matches `bun_sys::windows::GetFinalPathNameByHandle` default.
-        // SAFETY: buf has `cap` u16 units; handle from Fd::native().
-        let n = unsafe { GetFinalPathNameByHandleW(fd.native(), buf.as_mut_ptr(), cap as u32, 0) }
-            as usize;
-        // The size check below is `>=` because a return
-        // value equal to `cap` is the buffer-too-small sentinel (required size
-        // including NUL), not a successful write of `cap` chars.
-        if n == 0 {
-            // Lookup failure.
-            return -1;
-        }
-        if n >= cap {
-            // Buffer too small.
-            return -2;
-        }
-        // Strip the `\\?\` prefix if present so callers see a plain DOS path
-        // (matches `bun_sys::windows::GetFinalPathNameByHandle` post-processing).
-        let buf = &mut buf[..n];
-        let bs = b'\\' as u16;
-        let off: usize =
-            if n >= 4 && buf[0] == bs && buf[1] == bs && buf[2] == b'?' as u16 && buf[3] == bs {
-                if n >= 8
-                    && (buf[4] == b'U' as u16 || buf[4] == b'u' as u16)
-                    && (buf[5] == b'N' as u16 || buf[5] == b'n' as u16)
-                    && (buf[6] == b'C' as u16 || buf[6] == b'c' as u16)
-                    && buf[7] == bs
-                {
-                    // `\\?\UNC\server\share` → `\\server\share`
-                    buf[6] = bs;
-                    buf.copy_within(6.., 0);
-                    6
-                } else {
-                    // `\\?\C:\...` → `C:\...`
-                    buf.copy_within(4.., 0);
-                    4
-                }
-            } else {
-                0
-            };
-        return (n - off) as isize;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (fd, buf);
-        0
-    }
-}
-
 impl core::fmt::Display for Fd {
     fn fmt(&self, w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let fd = *self;
@@ -1199,15 +1043,14 @@ impl core::fmt::Display for Fd {
                 return w.write_str("[cwd]");
             }
             match fd.decode_windows() {
-                DecodeWindows::Windows(_) => write!(w, "{}[handle]", fd.value_as_system()),
-                DecodeWindows::Uv(n) => write!(w, "{}[libuv]", n),
+                DecodeWindows::Windows(handle) => write!(w, "{}[handle]", handle.addr()),
+                DecodeWindows::Crt(n) => write!(w, "{}[crt]", n),
             }
         }
     }
 }
 
-/// Fd module-level statics + Windows libuv/PEB FFI shims (T0 → no
-/// crate dep, just `extern` symbols; libuv is linked into the final binary).
+/// Fd module-level statics + Windows CRT/PEB FFI shims.
 pub mod fd {
     #[cfg(windows)]
     use super::Fd;
@@ -1222,41 +1065,12 @@ pub mod fd {
     pub(crate) static WINDOWS_CACHED_STDOUT: crate::Once<Fd> = crate::Once::new();
     #[cfg(windows)]
     pub(crate) static WINDOWS_CACHED_STDERR: crate::Once<Fd> = crate::Once::new();
-    #[cfg(windows)]
-    #[cfg(debug_assertions)]
-    pub(crate) static WINDOWS_CACHED_FD_SET: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
 
     #[cfg(windows)]
     unsafe extern "C" {
-        /// libuv: convert C-runtime fd → OS HANDLE. By-value `c_int` in, opaque
-        /// HANDLE out — wraps `_get_osfhandle`, which validates the fd and
-        /// returns `INVALID_HANDLE_VALUE` on a bad index. No memory-safety
-        /// preconditions.
-        pub safe fn uv_get_osfhandle(fd: c_int) -> *mut c_void;
-        /// libuv: `_open_osfhandle(os_fd, 0)` — wraps a HANDLE in a CRT fd so
-        /// libuv `uv_fs_*` (which speak `uv_file == int`) can use it. Returns
-        /// `-1` on `EMFILE` (CRT fd table full) or invalid handle. The `*mut
-        /// c_void` is an opaque kernel HANDLE, never dereferenced; no
-        /// memory-safety preconditions.
-        pub safe fn uv_open_osfhandle(os_fd: *mut c_void) -> c_int;
+        /// `INVALID_HANDLE_VALUE` if `fd` is not open, -2 if it is a standard stream without a handle.
+        pub(crate) safe fn _get_osfhandle(fd: c_int) -> *mut c_void;
     }
-    #[cfg(windows)]
-    pub use crate::windows_sys::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-    #[cfg(windows)]
-    pub(crate) fn is_stdio_handle(id: u32, handle: *mut c_void) -> bool {
-        // The `GetStdHandle` wrapper maps both NULL and
-        // INVALID_HANDLE_VALUE to `None`, so use the Option-returning
-        // wrapper here. Without the INVALID_HANDLE_VALUE filter, a detached
-        // console (GetStdHandle → INVALID_HANDLE_VALUE) compared against
-        // `Fd::INVALID.native()` (= INVALID_HANDLE_VALUE) would spuriously
-        // report a stdio match.
-        match crate::windows_sys::GetStdHandle(id) {
-            Some(h) => handle == h,
-            None => false,
-        }
-    }
-
     /// PEB ProcessParameters subset for stdio/cwd handle lookup.
     /// Full struct lives in `bun_windows_sys::PEB`; only the handle fields are
     /// read here, so a minimal view is exposed via accessor fns.
@@ -1999,7 +1813,7 @@ impl StackCheck {
     /// Stack reserved for the work a frame does before the next check. One
     /// `WTF::StringBuilder` growth reallocates through libpas, a ~35 frame
     /// path that measures ~160 KB under a sanitizer and a few KB without one.
-    const THRESHOLD: usize = if cfg!(windows) {
+    pub const THRESHOLD: usize = if cfg!(windows) {
         256 * 1024
     } else {
         128 * 1024
@@ -2398,7 +2212,7 @@ pub fn is_readable(_fd: Fd) -> Pollable {
     panic!("TODO on Windows");
 }
 
-/// Non-blocking `poll(fd, POLLOUT)` (or `WSAPoll` on Windows); reports writability.
+/// Non-blocking `poll(fd, POLLOUT)`; reports writability.
 #[cfg(not(windows))]
 pub fn is_writable(fd: Fd) -> Pollable {
     debug_assert!(fd.is_valid());
@@ -2430,45 +2244,17 @@ pub fn is_writable(fd: Fd) -> Pollable {
     );
     rc
 }
-#[cfg(windows)]
-pub fn is_writable(fd: Fd) -> Pollable {
-    // bun_core can't depend on
-    // bun_sys (tier inversion), so go to bun_windows_sys::ws2_32 directly.
-    use bun_windows_sys::ws2_32;
-    let mut polls = [ws2_32::WSAPOLLFD {
-        // HANDLE → SOCKET pointer reinterpretation.
-        fd: fd.native() as usize,
-        events: ws2_32::POLLWRNORM,
-        revents: 0,
-    }];
-    // SAFETY: polls is a valid 1-element WSAPOLLFD array; len=1 matches the buffer.
-    let rc = unsafe { ws2_32::WSAPoll(polls.as_mut_ptr(), 1, 0) };
-    let result = rc != ws2_32::SOCKET_ERROR && rc != 0;
-    crate::scoped_log!(
-        SYS,
-        "poll({}) writable: {} ({})",
-        fd,
-        result,
-        polls[0].revents
-    );
-    // Yes, the `WRNORM`-set branch returns `.hup` (not `.ready`); intentional.
-    if result && (polls[0].revents & ws2_32::POLLWRNORM) != 0 {
-        Pollable::Hup
-    } else if result {
-        Pollable::Ready
-    } else {
-        Pollable::NotReady
-    }
-}
 
 // ── os_entropy ────────────────────────────────────────────────────────────
 // Raw OS entropy source: getrandom(2) on Linux, getentropy on Darwin/BSD,
 // RtlGenRandom on Windows. bun_core sits below boringssl_sys in the crate
-// graph so it cannot reach `RAND_bytes`; this is used only to seed
-// `fast_random()`'s thread-local PRNG once per thread. Every other caller
-// must use `bun_boringssl_sys::rand_bytes` (userspace DRBG, no syscall per
-// call).
-fn os_entropy(bytes: &mut [u8]) {
+// graph so it cannot reach `RAND_bytes`; this seeds `fast_random()`'s
+// thread-local PRNG once per thread. Prefer `bun_boringssl_sys::rand_bytes`
+// (userspace DRBG, no syscall per call) unless the bytes are asked for in
+// batches.
+/// Returns whether the system filled `bytes`.
+#[must_use]
+pub fn os_entropy(bytes: &mut [u8]) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mut filled = 0usize;
@@ -2481,34 +2267,31 @@ fn os_entropy(bytes: &mut [u8]) {
                     0,
                 )
             };
-            if rc < 0 {
-                let err = crate::ffi::errno();
-                if err == libc::EINTR {
+            if rc <= 0 {
+                if rc < 0 && crate::ffi::errno() == libc::EINTR {
                     continue;
                 }
                 // Linux before 3.17 returns ENOSYS, and a seccomp filter can return EPERM.
                 use std::io::Read;
-                if std::fs::File::open("/dev/urandom")
-                    .and_then(|mut f| f.read_exact(&mut bytes[filled..]))
-                    .is_err()
-                {
-                    panic!("getrandom failed: errno {err}");
-                }
-                return;
+                // It stays open: there may be no descriptor left the next time.
+                static URANDOM: Once<std::fs::File> = Once::new();
+                let file = URANDOM.get().or_else(|| {
+                    let file = std::fs::File::open("/dev/urandom").ok()?;
+                    Some(URANDOM.get_or_init(|| file))
+                });
+                return file.is_some_and(|mut f| f.read_exact(&mut bytes[filled..]).is_ok());
             }
             filled += rc as usize;
         }
+        true
     }
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     {
         // getentropy caps at 256 bytes per call.
-        for chunk in bytes.chunks_mut(256) {
+        bytes.chunks_mut(256).all(|chunk| {
             // SAFETY: chunk is a valid writable slice ≤ 256 bytes.
-            let rc = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
-            if rc != 0 {
-                panic!("getentropy failed");
-            }
-        }
+            unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) == 0 }
+        })
     }
     #[cfg(windows)]
     {
@@ -2517,13 +2300,10 @@ fn os_entropy(bytes: &mut [u8]) {
             #[link_name = "SystemFunction036"]
             fn RtlGenRandom(buf: *mut u8, len: u32) -> u8;
         }
-        for chunk in bytes.chunks_mut(u32::MAX as usize) {
+        bytes.chunks_mut(u32::MAX as usize).all(|chunk| {
             // SAFETY: chunk fits in u32; RtlGenRandom writes exactly that many bytes.
-            let ok = unsafe { RtlGenRandom(chunk.as_mut_ptr(), chunk.len() as u32) };
-            if ok == 0 {
-                panic!("RtlGenRandom failed");
-            }
-        }
+            unsafe { RtlGenRandom(chunk.as_mut_ptr(), chunk.len() as u32) != 0 }
+        })
     }
 }
 
@@ -2916,7 +2696,7 @@ pub use bun_pod::{
 
 // ─── extern_union_accessors! ──────────────────────────────────────────────────
 // Wraps each bare-union field read in a tag-asserted `unsafe` accessor so call
-// sites stay safe. `Resolution` and `Bin` share it.
+// sites stay safe.
 //
 // Emits, per arm, `pub fn $field(&self) -> &$Ty` and optionally
 // `pub fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
@@ -3221,11 +3001,12 @@ pub mod rand {
 
 /// Port of `bun.fastRandom()`. Thread-local xoshiro256++ seeded once per
 /// process from the OS CSPRNG (or `BUN_DEBUG_HASH_RANDOM_SEED` in debug).
+/// The clock stands in for as long as the OS has no seed to give.
 pub fn fast_random() -> u64 {
     use core::cell::Cell;
     use core::sync::atomic::{AtomicU64, Ordering as O};
     static SEED: AtomicU64 = AtomicU64::new(0);
-    fn random_seed() -> u64 {
+    fn random_seed() -> Option<u64> {
         let mut v = SEED.load(O::Relaxed);
         while v == 0 {
             // Should also apply to canary builds, but bun_core has no `canary`
@@ -3234,23 +3015,28 @@ pub fn fast_random() -> u64 {
             #[cfg(debug_assertions)]
             if let Some(n) = crate::env_var::BUN_DEBUG_HASH_RANDOM_SEED.get() {
                 SEED.store(n, O::Relaxed);
-                return n;
+                return Some(n);
             }
             let mut buf = [0u8; 8];
-            os_entropy(&mut buf);
-            v = u64::from_ne_bytes(buf);
+            v = os_entropy(&mut buf).then(|| u64::from_ne_bytes(buf))?;
             SEED.store(v, O::Relaxed);
             v = SEED.load(O::Relaxed);
         }
-        v
+        Some(v)
     }
     thread_local! {
         static PRNG: Cell<Option<rand::DefaultPrng>> = const { Cell::new(None) };
     }
     PRNG.with(|p| {
-        let mut prng = p
+        let prng = p
             .take()
-            .unwrap_or_else(|| rand::DefaultPrng::init(random_seed()));
+            .or_else(|| random_seed().map(rand::DefaultPrng::init));
+        let Some(mut prng) = prng else {
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            let now = crate::time::nano_timestamp() as u64 ^ (u64::from(std::process::id()) << 32);
+            let first = rand::DefaultPrng::init(now).next_u64();
+            return first.wrapping_add(CALLS.fetch_add(1, O::Relaxed));
+        };
         let v = prng.next_u64();
         p.set(Some(prng));
         v
@@ -3396,13 +3182,13 @@ impl SensitiveCString {
         Self(p.cast())
     }
 
-    pub fn as_ptr(&self) -> *const core::ffi::c_char {
-        self.0.as_ptr()
+    pub(crate) fn as_non_null(&self) -> core::ptr::NonNull<core::ffi::c_char> {
+        self.0
     }
 
     pub fn as_cstr(&self) -> &core::ffi::CStr {
         // SAFETY: `new` has terminated it, and it lives until `drop`.
-        unsafe { core::ffi::CStr::from_ptr(self.as_ptr()) }
+        unsafe { core::ffi::CStr::from_ptr(self.0.as_ptr()) }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -3813,23 +3599,6 @@ pub fn set_argv(view: &'static &'static [&'static ZStr]) {
 }
 
 // ── getcwd ────────────────────────────────────────────────────────────────
-/// `getcwd` tolerating an unreachable cwd (e.g. deleted while we run): falls
-/// back to the executable's directory like Node's `Environment::GetCwd`, so
-/// startup proceeds and `process.cwd()` surfaces the real error later.
-pub fn getcwd_or_exe_dir(buf: &mut PathBuffer) -> &ZStr {
-    if let Ok(cwd) = getcwd(buf) {
-        return cwd;
-    }
-    let dir: &[u8] = self_exe_path()
-        .ok()
-        .and_then(|p| dirname(p.as_bytes()))
-        // Paths from /proc/self/exe are not bounded by MAX_PATH_BYTES.
-        .filter(|d| d.len() < buf.0.len())
-        .unwrap_or(if cfg!(windows) { b"C:\\" } else { b"/" });
-    buf.0[..dir.len()].copy_from_slice(dir);
-    ZStr::nul_terminate(buf, dir.len())
-}
-
 /// Writes the current working directory into `buf` and returns it.
 pub fn getcwd(buf: &mut PathBuffer) -> crate::CrateResult<&ZStr> {
     #[cfg(unix)]
@@ -3850,9 +3619,7 @@ pub fn getcwd(buf: &mut PathBuffer) -> crate::CrateResult<&ZStr> {
     {
         // Windows: wrap
         // `kernel32.GetCurrentDirectoryW` and transcode WTF-16 → WTF-8.
-        unsafe extern "system" {
-            fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
-        }
+        use bun_windows_sys::GetCurrentDirectoryW;
         let mut wbuf = WPathBuffer::ZEROED;
         // SAFETY: `wbuf` has `PATH_MAX_WIDE` writable u16 units.
         let n = unsafe { GetCurrentDirectoryW(wbuf.0.len() as u32, wbuf.0.as_mut_ptr()) } as usize;
@@ -3912,7 +3679,7 @@ pub(crate) fn which<'a>(
         return None;
     }
     // If `bin` contains a separator, resolve relative to cwd only.
-    let has_sep = bin.iter().copied().any(crate::path_sep::is_sep_native);
+    let has_sep = crate::strings::contains_char(bin, b'/');
     fn check<'a>(buf: &'a mut PathBuffer, dir: &[u8], bin: &[u8]) -> Option<&'a ZStr> {
         let mut n = 0usize;
         if !dir.is_empty() {
@@ -3936,7 +3703,7 @@ pub(crate) fn which<'a>(
         (unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0).then_some(path)
     }
     // Absolute `bin` → probe it directly without joining `cwd`.
-    if crate::path_sep::is_absolute_native(bin) {
+    if bin.starts_with(b"/") {
         return check(buf, b"", bin);
     }
     if has_sep {
@@ -4193,8 +3960,7 @@ impl SpawnStatus {
 // This is the single source of truth for the request layout; `spawn_sys`
 // re-exports these types rather than re-declaring them. The #[repr(C)] data
 // mirrors are target-agnostic so the module compiles on all platforms; only
-// the extern decl is `cfg(unix)` (Windows spawns go through libuv and never
-// link this symbol).
+// the extern decl is `cfg(unix)`.
 pub mod spawn_ffi {
     use core::ffi::{c_char, c_int};
 
@@ -4743,8 +4509,7 @@ impl Timespec {
         }
         #[cfg(windows)]
         {
-            // QPC via the c-bindings.cpp shim: the same monotonic clock libuv
-            // (uv_hrtime), uSockets' sweep and WTF::MonotonicTime::now use.
+            // QPC via the c-bindings.cpp shim: the same clock as WTF::MonotonicTime::now.
             let mut sec: i64 = 0;
             let mut nsec: i64 = 0;
             clock_gettime_monotonic(&mut sec, &mut nsec);
@@ -5168,10 +4933,6 @@ mod tests {
         let mut bytes = *b"abc";
         let string = ZStr::nul_terminate(&mut bytes, 2);
         assert_eq!(string.as_bytes_with_nul(), b"ab\0");
-
-        let mut units = [1, 2, 3];
-        assert_eq!(WStr::nul_terminate(&mut units, 2).as_slice(), [1, 2]);
-        assert_eq!(units, [1, 2, 0]);
     }
 
     #[test]

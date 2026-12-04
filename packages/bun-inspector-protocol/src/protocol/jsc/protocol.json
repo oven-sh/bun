@@ -1607,7 +1607,7 @@
       "domain": "Heap",
       "description": "Heap domain exposes JavaScript heap attributes and capabilities.",
       "debuggableTypes": ["itml", "javascript", "service-worker", "web-page", "wasm-debugger"],
-      "targetTypes": ["itml", "javascript", "page", "service-worker", "worker", "wasm-debugger"],
+      "targetTypes": ["frame", "itml", "javascript", "page", "service-worker", "worker", "wasm-debugger"],
       "types": [
         {
           "id": "GarbageCollection",
@@ -3514,7 +3514,7 @@
       "domain": "ScriptProfiler",
       "description": "Profiler domain exposes JavaScript evaluation timing and profiling.",
       "debuggableTypes": ["itml", "javascript", "web-page", "wasm-debugger"],
-      "targetTypes": ["itml", "javascript", "page", "worker", "wasm-debugger"],
+      "targetTypes": ["frame", "itml", "javascript", "page", "worker", "wasm-debugger"],
       "types": [
         {
           "id": "EventType",

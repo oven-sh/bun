@@ -67,6 +67,7 @@ struct node_module;
 #include "BunMarkdownTagStrings.h"
 #include "BunGlobalScope.h"
 #include "RejectedPromiseQueue.h"
+#include "DiagnosticsHook.h"
 #include <js_native_api.h>
 #include <node_api.h>
 #include "Bindgen/AdditionsToGlobalObject.h"
@@ -90,16 +91,11 @@ extern "C" void Bun__reportUnhandledError(JSC::JSGlobalObject*, JSC::EncodedJSVa
 
 extern "C" bool Bun__VirtualMachine__isShuttingDown(void* /* BunVM */);
 
-#if OS(WINDOWS)
-#include <uv.h>
-extern "C" uv_loop_t* Bun__ZigGlobalObject__uvLoop(void* /* BunVM */);
-#endif
-
 namespace Zig {
 
 class JSCStackTrace;
 
-using DOMGuardedObjectSet = UncheckedKeyHashSet<WebCore::DOMGuardedObject*>;
+using DOMGuardedObjectSet = HashSet<WebCore::DOMGuardedObject*>;
 
 class GlobalObject : public Bun::GlobalScope {
     using Base = Bun::GlobalScope;
@@ -323,12 +319,6 @@ public:
     size_t holdRejectedPromises() { return m_aboutToBeNotifiedRejectedPromises.hold(this); }
     void releaseRejectedPromises(size_t mark) { m_aboutToBeNotifiedRejectedPromises.release(this, mark); }
     ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
-#if OS(WINDOWS)
-    uv_loop_t* uvLoop() const
-    {
-        return Bun__ZigGlobalObject__uvLoop(m_bunVM);
-    }
-#endif
     bool isThreadLocalDefaultGlobalObject = false;
 
     JSObject* subtleCrypto() { return m_subtleCryptoObject.getInitializedOnMainThread(this); }
@@ -359,6 +349,11 @@ public:
     {
         return m_nativeModuleDefaults[static_cast<size_t>(slot)];
     }
+
+    using DiagnosticsHooksArray = std::array<WriteBarrier<JSObject>, static_cast<size_t>(Bun::DiagnosticsHook::Count)>;
+    // Null while nobody is subscribed.
+    JSObject* diagnosticsHook(Bun::DiagnosticsHook hook) const { return m_diagnosticsHooks[static_cast<size_t>(hook)].get(); }
+    void setDiagnosticsHook(Bun::DiagnosticsHook hook, JSObject* function) { m_diagnosticsHooks[static_cast<size_t>(hook)].setMayBeNull(vm(), this, function); }
 
     // Macro for doing something with each member of GlobalObject that has to be visited by the
     // garbage collector. To use, define a macro taking three arguments (visibility, type, and
@@ -418,6 +413,7 @@ public:
     /* WriteBarrier<Unknown> m_JSBunDebuggerValue; */                                                        \
     V(private, ThenablesArray, m_thenables)                                                                  \
     V(private, NativeModuleDefaultsArray, m_nativeModuleDefaults)                                            \
+    V(private, DiagnosticsHooksArray, m_diagnosticsHooks)                                                    \
                                                                                                              \
     /* Error.prepareStackTrace */                                                                            \
     V(public, WriteBarrier<JSC::Unknown>, m_errorConstructorPrepareStackTraceValue)                          \
@@ -625,7 +621,7 @@ public:
     // This increases the cache hit rate for JSC::VM's SourceProvider cache
     // It also avoids an extra allocation for the SourceProvider
     // The key is a pointer to the source code
-    WTF::UncheckedKeyHashMap<uintptr_t, Ref<JSC::SourceProvider>> sourceProviderMap;
+    WTF::HashMap<uintptr_t, Ref<JSC::SourceProvider>> sourceProviderMap;
     size_t reloadCount = 0;
 
     void reload();
@@ -666,6 +662,7 @@ public:
 
 private:
     void addBuiltinGlobals(JSC::VM&);
+    static JSC::JSPromise* importModuleWithLoader(GlobalObject*, JSC::JSModuleLoader*, JSC::JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters>&&, const JSC::SourceOrigin&);
 
     friend class WebCore::JSBuiltinInternalFunctions;
     JSC::WriteBarrier<JSC::Structure> m_domStructures[static_cast<size_t>(WebCore::DOMStructureSlot::Count)];

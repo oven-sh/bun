@@ -47,6 +47,8 @@
 use crate::JsCell;
 use core::cell::{Cell, OnceCell};
 use core::ffi::c_void;
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
@@ -158,7 +160,7 @@ struct ThreadStart {
 /// Raw, so that `start` outlives a `spawn` that fails, which drops its closure.
 struct OwnedByThread {
     start: *mut ThreadStart,
-    table_pages: *mut c_void,
+    table_pages: ReservedPages,
 }
 // SAFETY: whoever holds it last takes the box. Of what is in the box,
 // `WebWorker` is shared across threads by design (atomics,
@@ -168,6 +170,38 @@ struct OwnedByThread {
 // itself is kept by `_parent_ticket`; `table_pages` is unused address
 // space that only the new thread touches.
 unsafe impl Send for OwnedByThread {}
+
+/// The address space for the tables of a thread that has not started. Null if it needs none.
+struct ReservedPages(*mut c_void);
+
+impl ReservedPages {
+    fn try_new(threads_are_ending: bool) -> Option<Self> {
+        let mut pages = core::ptr::null_mut();
+        Bun__AOT__tryReservePagesForNewThread(&mut pages, threads_are_ending).then(|| Self(pages))
+    }
+
+    fn adopt(self) -> PagesOfThread {
+        Bun__AOT__adoptPagesForNewThread(ManuallyDrop::new(self).0);
+        PagesOfThread(PhantomData)
+    }
+}
+
+impl Drop for ReservedPages {
+    fn drop(&mut self) {
+        Bun__AOT__releasePagesForNewThread(self.0);
+    }
+}
+
+/// What the current thread has not used of the pages that it adopted.
+#[must_use]
+struct PagesOfThread(PhantomData<*const ()>);
+
+impl Drop for PagesOfThread {
+    fn drop(&mut self) {
+        Bun__AOT__releaseUnusedPagesOfThread();
+        Bun__AOT__didStartThread();
+    }
+}
 
 enum StartOutcome {
     Started,
@@ -228,9 +262,9 @@ unsafe extern "C" {
     safe fn WebWorker__postOutOfMemoryError(proxy: *mut c_void);
     safe fn WebWorker__postFailedToStartError(proxy: *mut c_void);
     /// The address space a compiled program's thread needs for its tables, taken
-    /// by the thread that starts it. False: there is none. `pages` may be null.
-    fn Bun__AOT__tryReservePagesForNewThread(
-        pages: *mut *mut c_void,
+    /// by the thread that starts it. False: there is none. `*pages` may be null.
+    safe fn Bun__AOT__tryReservePagesForNewThread(
+        pages: &mut *mut c_void,
         threads_are_ending: bool,
     ) -> bool;
     safe fn Bun__AOT__releasePagesForNewThread(pages: *mut c_void);
@@ -595,11 +629,10 @@ impl WebWorker {
     /// Spawn the thread and hand it `thread_start`, which stays where it is unless that succeeds. Parent thread.
     /// A worker that `can_wait` for the room of workers that are ending does not take the last of the room.
     fn try_start(&self, can_wait: bool) -> StartOutcome {
-        let mut table_pages: *mut c_void = core::ptr::null_mut();
-        // SAFETY: `table_pages` is a live local the callee writes once.
-        if !unsafe { Bun__AOT__tryReservePagesForNewThread(&raw mut table_pages, can_wait) } {
+        let Some(table_pages) = ReservedPages::try_new(can_wait) else {
             return StartOutcome::NoRoom;
-        }
+        };
+        let needs_room = !table_pages.0.is_null();
         let start = bun_core::heap::into_raw(self.thread_start.take().expect("not started"));
         let owned = OwnedByThread { start, table_pages };
         let spawn = std::thread::Builder::new()
@@ -608,10 +641,8 @@ impl WebWorker {
                 let owned = owned;
                 // SAFETY: the box given up above; the parent takes it back only if no thread runs.
                 let start = *unsafe { bun_core::heap::take(owned.start) };
-                Bun__AOT__adoptPagesForNewThread(owned.table_pages);
+                let _pages = owned.table_pages.adopt();
                 start.worker.thread_main(start.init);
-                Bun__AOT__releaseUnusedPagesOfThread();
-                Bun__AOT__didStartThread();
                 // The thread's ref (and the parent ticket) drop here.
             });
         if let Ok(handle) = spawn {
@@ -621,11 +652,11 @@ impl WebWorker {
         // SAFETY: the box given up above, which no thread took.
         self.thread_start
             .set(Some(unsafe { bun_core::heap::take(start) }));
-        if table_pages.is_null() {
-            return StartOutcome::Failed;
+        if needs_room {
+            StartOutcome::NoRoom
+        } else {
+            StartOutcome::Failed
         }
-        Bun__AOT__releasePagesForNewThread(table_pages);
-        StartOutcome::NoRoom
     }
 
     /// Whether the thread was asked to terminate, or is shutting down on its own: the
@@ -1107,27 +1138,18 @@ impl WebWorker {
         // marks this promise handled, so nothing else would report it.
         let mut entry_rejection_seen = false;
         let mut observe_entry = |vm: &VirtualMachine| -> EntryOutcome {
-            // SAFETY: `promise` is a live JSC heap cell, rooted below for the loop's duration.
-            unsafe {
-                if entry_rejection_seen || (*promise).status() != jsc::js_promise::Status::Rejected
-                {
-                    return EntryOutcome::Continue;
-                }
-                entry_rejection_seen = true;
-                // Same rule as the main thread (run_command): a CJS worker
-                // entry's top-level throw is an uncaughtException; only an
-                // ESM entry rejection reports origin "unhandledRejection".
-                let is_rejection = !vm.entry_point_is_commonjs();
-                let handled = vm.uncaught_exception(
-                    vm.global(),
-                    (*promise).result(vm.jsc_vm()),
-                    is_rejection,
-                );
-                if handled && !self.has_requested_terminate() {
-                    EntryOutcome::Continue
-                } else {
-                    EntryOutcome::Stop
-                }
+            if entry_rejection_seen || promise.status() != jsc::js_promise::Status::Rejected {
+                return EntryOutcome::Continue;
+            }
+            entry_rejection_seen = true;
+            // As in run_command: only an ESM entry reports the origin "unhandledRejection".
+            let is_rejection = !vm.entry_point_is_commonjs();
+            let handled =
+                vm.uncaught_exception(vm.global(), promise.result(vm.jsc_vm()), is_rejection);
+            if handled && !self.has_requested_terminate() {
+                EntryOutcome::Continue
+            } else {
+                EntryOutcome::Stop
             }
         };
         if let EntryOutcome::Stop = observe_entry(vm) {
@@ -1139,10 +1161,7 @@ impl WebWorker {
         // Node the worker counts as started once its module graph is executing,
         // and the await continues in the normal event loop below — messages,
         // timers and I/O keep flowing meanwhile. Rooted for the loop's duration.
-        let entry_promise = crate::Strong::create(
-            JSValue::from_cell(promise.cast::<crate::JSCell>()),
-            vm.global(),
-        );
+        let entry_promise = crate::Strong::create(promise.to_js(), vm.global());
 
         self.flush_logs(vm);
         log!("[{}] event loop start", self.execution_context_id);
@@ -1199,8 +1218,7 @@ impl WebWorker {
             vm.on_before_exit();
             // Drained with the entry still pending: an unsettled top-level await,
             // Node's exit 13 (unless the user chose a nonzero exit code).
-            // SAFETY: rooted by `entry_promise`.
-            if unsafe { (*promise).status() } == jsc::js_promise::Status::Pending
+            if promise.status() == jsc::js_promise::Status::Pending
                 && vm.exit_handler.exit_code.get() == 0
             {
                 vm.exit_handler.exit_code.set(13);
@@ -1322,7 +1340,7 @@ fn on_unhandled_rejection(
 ) {
     // Prevent recursion
     vm.on_unhandled_rejection
-        .set(VirtualMachine::on_quiet_unhandled_rejection_handler_capture_value);
+        .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
 
     // The stop was already requested (terminate(), or the worker's own exit):
     // whatever rejects or throws from here on is a consequence of stopping —
@@ -1484,6 +1502,26 @@ fn resolve_entry_point_specifier<'s>(
         return Ok(crate::compiled_program::module_key(entry));
     }
 
+    // The disk does not answer to `a\b` for what the executable holds as `a/b`. A compiled program does as `bun run`.
+    if let Some(graph) = parent.standalone_module_graph
+        && let std::borrow::Cow::Owned(converted) = bun_paths::from_portable(str)
+    {
+        let file = graph.resolve(graph.base_public_path_with_default_suffix(), &converted);
+        if graph.compiled_program().is_none()
+            && let Some(file) = file
+        {
+            return Ok(file);
+        }
+        if file.is_some()
+            || resolver.resolve_embedded_entry_point(&converted).is_some()
+            || (resolver.resolve_embedded_entry_point_from_working_directory(&converted)).is_some()
+        {
+            return Err(Unresolved::Because(
+                "A backslash does not separate names on this platform",
+            ));
+        }
+    }
+
     // Spec `bun.webcore.ObjectURLRegistry.isBlobURL(str)` — prefix `"blob:"`
     // AND `len >= specifier_len` (`"blob:".len + UUID.stringLength = 41`).
     // A short `"blob:foo"` must fall through to the resolver below, not enter
@@ -1532,9 +1570,11 @@ fn resolve_entry_point_specifier<'s>(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} resolving \"{}\" (entry point). It isn't in this executable, which only runs code that was compiled into it. If it is a file of your project, pass ./{} to bun compile as another entry point.",
-                        error,
-                        bstr::BStr::new(str),
+                        "{}. It isn't in this executable, which only runs code that was compiled into it. If it is a file of your project, pass ./{} to bun compile as another entry point.",
+                        bun_bundler::transpiler::EntryPointFailure {
+                            err: error,
+                            entry_point: str,
+                        },
                         bstr::BStr::new(below_root),
                     ),
                 );

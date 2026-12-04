@@ -12,38 +12,33 @@ pub(crate) fn get_public_path_with_asset_prefix(
     origin: &bun_url::URL,
     asset_prefix: &[u8],
     out: &mut Vec<u8>,
-    platform: bun_paths::Platform,
 ) {
     use bun_core::strings;
-    use bun_paths::{Platform, resolve_path};
+    use bun_paths::Path;
 
-    let relative_path: &[u8] = if strings::has_prefix(to, dir) {
-        strings::without_trailing_slash(&to[dir.len()..])
+    let relative;
+    let is_below_dir = strings::has_prefix(to, dir);
+    let relative_path: &[u8] = if is_below_dir {
+        bun_paths::without_trailing_sep(&to[dir.len()..])
     } else {
-        match platform {
-            Platform::Posix => {
-                resolve_path::relative_platform::<resolve_path::platform::Posix, false>(dir, to)
-            }
-            Platform::Windows => {
-                resolve_path::relative_platform::<resolve_path::platform::Windows, false>(dir, to)
-            }
-            Platform::Loose => {
-                resolve_path::relative_platform::<resolve_path::platform::Loose, false>(dir, to)
-            }
-            Platform::Nt => {
-                resolve_path::relative_platform::<resolve_path::platform::Nt, false>(dir, to)
-            }
-        }
+        relative = Path::relative(dir, to).into_portable();
+        &relative
     };
     if !origin.is_absolute() {
         out.extend_from_slice(strings::trim_left(relative_path, b"/"));
         return;
     }
-    if strings::has_prefix(relative_path, b"..") || strings::has_prefix(relative_path, b"./") {
-        let abs_path = if bun_paths::is_absolute(to) {
+    let is_on_another_volume = !is_below_dir && bun_paths::is_absolute(relative_path);
+    if is_on_another_volume
+        || strings::has_prefix(relative_path, b"..")
+        || strings::has_prefix(relative_path, b"./")
+    {
+        let resolved;
+        let abs_path: &[u8] = if bun_paths::is_absolute(to) {
             to
         } else {
-            VirtualMachine::get().fs().abs(&[to])
+            resolved = Path::resolve(&[VirtualMachine::get().top_level_dir(), to]);
+            &resolved
         };
         out.reserve(origin.origin.len() + b"/abs:".len() + abs_path.len());
         out.extend_from_slice(origin.origin);
@@ -55,7 +50,7 @@ pub(crate) fn get_public_path_with_asset_prefix(
     // path at most two separators longer than `asset_prefix` + `relative_path`.
     out.reserve(origin.origin.len() + asset_prefix.len() + relative_path.len() + 3);
     origin
-        .join_write(out, asset_prefix, b"", relative_path, b"")
+        .join_write(out, asset_prefix, relative_path)
         .expect("infallible: in-memory write");
 }
 
@@ -69,6 +64,7 @@ use bun_jsc::{
 };
 // `bun_jsc::VirtualMachine` is the *module* re-export; the struct lives one level deeper.
 use crate::cli::open::Editor;
+use crate::node::node_zlib_binding::{OutputScratch, QUICK_OUTPUT_LEN, SpareCodecMemory};
 use bun_core::{EncodedSlice, String as BunString, StringView, strings};
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
 use bun_paths::MAX_PATH_BYTES;
@@ -300,9 +296,8 @@ pub(crate) fn which<'a>(
         .unwrap_or_else(|| vm.env_loader().get(b"PATH").unwrap_or(b""));
     let cwd = options.cwd.unwrap_or_else(|| vm.top_level_dir());
 
-    let mut path_buf = bun_paths::path_buffer_pool::get();
-    bun_which::which(&mut *path_buf, path, cwd, command)
-        .map(|bin_path| heap.create_utf8_string(bin_path))
+    bun_which::which(path, cwd, command)
+        .map(|bin_path| heap.create_utf8_string(&bin_path))
         .transpose()
 }
 
@@ -695,7 +690,7 @@ pub(crate) fn open_in_editor<'a>(
         }
 
         if let Err(err) = editor.open(&edit.path, path, options.line, options.column) {
-            return Err(heap.error(format_args!("Opening editor failed {}", err.name())));
+            return Err(heap.error(format_args!("Failed to open the editor: {}", err.name())));
         }
 
         Ok(())
@@ -729,6 +724,7 @@ pub(crate) fn gc(vm: &VirtualMachine, sync: bool) -> usize {
 
 pub(crate) fn shrink(cx: &mut JsScope<'_>) {
     cx.global().vm().shrink_footprint();
+    SpareCodecMemory::free();
 }
 
 enum Resolved {
@@ -988,10 +984,10 @@ pub(crate) fn index_of_line(buffer: &[u8], offset: f64) -> f64 {
     // The cast saturates: NaN and a negative offset are 0.
     let offset = offset as usize;
     // 0x0A never appears inside a multi-byte UTF-8 sequence.
-    // SAFETY: readable. `index_of_char` asserts that the byte it found is still there, and another thread can write a shared buffer.
-    match buffer.get(offset..).and_then(|rest| unsafe {
-        bun_highway::index_of_char_raw(rest.as_ptr(), rest.len(), b'\n')
-    }) {
+    match buffer
+        .get(offset..)
+        .and_then(|rest| bun_highway::index_of_char_shared(rest, b'\n'))
+    {
         Some(i) => (offset + i) as f64,
         None => -1.0,
     }
@@ -1126,9 +1122,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if server_ref.config.get().websocket.is_some() {
                 server_ref.write_ws_handler_slots(obj, global_object);
             }
-            server_ref
-                .js_value
-                .with_mut(|js_value| js_value.set_strong(obj, global_object));
+            server.set_js_ref_strong(global_object);
             // Slots are rooted; release the scoped gcProtects and run the
             // "server just started" GC nudge split out of `listen()`.
             drop(_handler_pins);
@@ -1226,17 +1220,14 @@ pub(crate) fn mmap(cx: &mut JsScope<'_>, path: &[u8], options: &MMapOptions) -> 
             return Err(global_this.throw_invalid_arguments(format_args!("Path too long")));
         }
         node::types::Valid::path_null_bytes(path, global_this)?;
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let Some(joined) = bun_paths::resolve_path::join_abs_string_buf_z_checked::<
-            bun_paths::resolve_path::platform::Auto,
-        >(
-            bun_core::working_directory_in_executable()
-                .unwrap_or_else(|| bun_paths::fs::FileSystem::instance().top_level_dir()),
-            &mut buf[..],
-            &[path],
-        ) else {
+        let cwd = bun_core::working_directory_in_executable()
+            .unwrap_or_else(|| bun_paths::fs::FileSystem::instance().top_level_dir());
+        let mut joined = bun_paths::Path::resolve(&[cwd, path]);
+        joined.copy_trailing_sep_from(path);
+        if joined.len() >= MAX_PATH_BYTES {
             return Err(global_this.throw_invalid_arguments(format_args!("Path too long")));
-        };
+        }
+        let joined: &bun_core::ZStr = &joined;
         let graph = bun_standalone_graph::Graph::get_ref()
             .filter(|_| bun_standalone_graph::is_bun_standalone_file_path(joined));
         let embedded = graph.and_then(|graph| graph.find_data(joined));
@@ -1374,7 +1365,7 @@ fn get_valkey_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JSVa
         JSValue::UNDEFINED,
         JSValue::UNDEFINED,
     ) {
-        Ok(p) => p,
+        Ok((p, _)) => p,
         Err(jsc::JsError::Thrown) => return JSValue::ZERO,
         Err(err) => {
             let _ =
@@ -1581,7 +1572,7 @@ extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
 #[allow(non_snake_case)]
 pub(crate) mod JSZlib {
     use super::*;
-    use bun_deflate::{Error, Format, Level, Output};
+    use bun_zlib::one_shot::{Error, Level, compress_to_vec};
 
     type BufferResult<'a> = bindgen::Result<'a, JsLocal<'a, BufferSource>>;
 
@@ -1600,6 +1591,13 @@ pub(crate) mod JSZlib {
                 ))),
             }
         }
+    }
+
+    fn finish<'a>(heap: &JsHeap<'a>, out: OutputScratch) -> BufferResult<'a> {
+        out.finish(
+            |out| heap.create_uint8_array(out),
+            |out| heap.create_uint8_array_from_box(out),
+        )
     }
 
     const ZLIB_ERROR: &str = "Zlib returned an error";
@@ -1662,70 +1660,24 @@ pub(crate) mod JSZlib {
         options: &ZlibDecompressionOptions<'a>,
         is_gzip: bool,
     ) -> BufferResult<'a> {
-        let library = Library::from_option(heap, options.library)?;
+        let window_bits = match Library::from_option(heap, options.library)? {
+            Library::Zlib => options.window_bits,
+            Library::Libdeflate => None,
+        };
+        let window_bits = window_bits.map_or(if is_gzip { 31 } else { -15 }, |bits| bits as i32);
 
-        let mut list: Vec<u8> = Vec::new();
-        let mut reserved = false;
-        if is_gzip && compressed.len() > 64 {
-            // The gzip trailer is CRC32 then ISIZE, the uncompressed size mod 2^32 (RFC 1952 2.3.1).
-            let estimated_size: u32 = u32::from_le_bytes(
-                compressed[compressed.len() - 4..][..4]
-                    .try_into()
-                    .expect("infallible: size matches"),
-            );
-            // If it's > 256 MB, let's rely on dynamic allocation to minimize the risk of OOM.
-            if estimated_size > 0 && estimated_size < 256 * 1024 * 1024 {
-                // The trailer is untrusted; if its size cannot be reserved, start small and grow.
-                let size = estimated_size as usize;
-                let is_compressed = size > compressed.len();
-                let spare = usize::from(is_compressed) * inflate::SPARE_CAPACITY;
-                reserved = list.try_reserve_exact((size + spare).max(64)).is_ok();
-            }
-        }
-        if !reserved {
-            list.try_reserve_exact(if compressed.len() > 512 {
-                compressed.len()
-            } else {
-                4 * compressed.len() + inflate::SPARE_CAPACITY
-            })
-            .map_err(|_| bun_alloc::AllocError)?;
-        }
-
+        let mut out = OutputScratch::for_decoder(compressed);
         let max_output = ArrayBuffer::MAX_SIZE;
-        match library {
-            Library::Zlib => {
-                let window_bits = options
-                    .window_bits
-                    .map_or(if is_gzip { 31 } else { -15 }, |bits| bits as i32);
-                let status = Inflater::from_zlib_window_bits(window_bits)
-                    .and_then(|mut inflater| {
-                        inflater.inflate_to_vec(&mut { compressed }, &mut list, max_output)
-                    })
-                    .map_err(|err| zlib_error(heap, err))?;
-                match status {
-                    inflate::Status::StreamEnd => {
-                        heap.create_uint8_array_from_box(list.into_boxed_slice())
-                    }
-                    inflate::Status::NeedsOutput => Err(too_large_error(heap)),
-                    _ => Err(heap.error(format_args!("{ZLIB_ERROR}"))),
-                }
-            }
-            Library::Libdeflate => {
-                let decompress = if is_gzip {
-                    bun_deflate::gunzip
-                } else {
-                    bun_deflate::inflate
-                };
-                let (vec, limit) = (&mut list, max_output);
-                match decompress(compressed, Output::Vec { vec, limit }) {
-                    Ok(_) => heap.create_uint8_array_from_box(list.into_boxed_slice()),
-                    Err(Error::Alloc(err)) => Err(err.into()),
-                    Err(Error::InsufficientSpace) => Err(too_large_error(heap)),
-                    Err(err) => {
-                        Err(heap.error(format_args!("libdeflate returned an error: {err}")))
-                    }
-                }
-            }
+        let status = inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
+            .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
+            .and_then(|mut inflater| {
+                inflater.inflate_to_vec(&mut { compressed }, &mut out.0, max_output)
+            })
+            .map_err(|err| zlib_error(heap, err))?;
+        match status {
+            inflate::Status::StreamEnd => finish(heap, out),
+            inflate::Status::NeedsOutput => Err(too_large_error(heap)),
+            _ => Err(heap.error(format_args!("{ZLIB_ERROR}"))),
         }
     }
 
@@ -1736,15 +1688,15 @@ pub(crate) mod JSZlib {
         is_gzip: bool,
     ) -> BufferResult<'a> {
         let level = options.level.map_or(6, |level| level as i32);
+        let container = if is_gzip {
+            deflate::Container::Gzip
+        } else {
+            deflate::Container::Raw
+        };
 
         match Library::from_option(heap, options.library)? {
             Library::Zlib => {
-                let container = if is_gzip {
-                    deflate::Container::Gzip
-                } else {
-                    deflate::Container::Raw
-                };
-                let mut list: Vec<u8> = Vec::new();
+                let mut out = OutputScratch::for_encoder();
                 let mut compress = || {
                     let options = deflate::Options {
                         level: level.try_into()?,
@@ -1752,10 +1704,10 @@ pub(crate) mod JSZlib {
                         memory_level: options.mem_level as u8,
                         ..Default::default()
                     };
-                    deflate::compress(data, &mut list, container, options)
+                    deflate::compress(data, &mut out.0, container, options)
                 };
                 compress().map_err(|err| zlib_error(heap, err))?;
-                heap.create_uint8_array_from_box(list.into_boxed_slice())
+                finish(heap, out)
             }
             Library::Libdeflate => {
                 let Some(level) = Level::new(level) else {
@@ -1764,8 +1716,7 @@ pub(crate) mod JSZlib {
                         Level::MAX,
                     )));
                 };
-                let format = if is_gzip { Format::Gzip } else { Format::Raw };
-                match bun_deflate::compress_to_vec(data, format, level) {
+                match compress_to_vec(data, container, level) {
                     Ok(list) => heap.create_uint8_array_from_box(list.into_boxed_slice()),
                     Err(Error::Alloc(err)) => Err(err.into()),
                     Err(err) => Err(heap.error(format_args!("libdeflate error: {err}"))),
@@ -1845,13 +1796,26 @@ pub(crate) mod JSZstd {
     }
 
     /// Boxed (trimmed to the bytes produced) so an empty result owns no memory, as `create_buffer_from_box` requires.
-    fn compress_to_box(input: &[u8], level: i32) -> Result<Box<[u8]>, Failure> {
+    fn compress_to_box(
+        spare: &mut bun_zstd::Spare,
+        input: &[u8],
+        level: i32,
+    ) -> Result<Box<[u8]>, Failure> {
         let mut output = Vec::new();
-        match bun_zstd::compress_append(&mut output, input, level) {
-            Ok(()) => Ok(output.into_boxed_slice()),
-            Err(bun_zstd::Error::MemoryAllocation) => Err(Failure::OutOfMemory),
-            Err(err) => Err(Failure::Compression(err)),
-        }
+        compress_to(spare, &mut output, input, level)?;
+        Ok(output.into_boxed_slice())
+    }
+
+    fn compress_to(
+        spare: &mut bun_zstd::Spare,
+        output: &mut Vec<u8>,
+        input: &[u8],
+        level: i32,
+    ) -> Result<(), Failure> {
+        bun_zstd::compress_append_with(spare, output, input, level).map_err(|err| match err {
+            bun_zstd::Error::MemoryAllocation => Failure::OutOfMemory,
+            err => Failure::Compression(err),
+        })
     }
 
     fn decompress_to_box(
@@ -1869,16 +1833,20 @@ pub(crate) mod JSZstd {
         options: &ZstdCompressionOptions,
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
         let level = level_of(heap, options)?;
-        let output = compress_to_box(data, level).map_err(|failure| failure.into_error(heap))?;
-        heap.create_buffer_from_box(output)
+        let mut out = OutputScratch::for_encoder();
+        SpareCodecMemory::with(|it| compress_to(&mut it.zstd_encoder, &mut out.0, data, level))
+            .map_err(|failure| failure.into_error(heap))?;
+        out.finish(
+            |out| heap.create_buffer(out),
+            |out| heap.create_buffer_from_box(out),
+        )
     }
 
     pub(crate) fn decompress_sync<'a>(
         heap: &JsHeap<'a>,
         data: &[u8],
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
-        let output = (crate::jsc_hooks::runtime_state().zstd_tables)
-            .with_mut(|spare| decompress_to_box(spare, data))
+        let output = SpareCodecMemory::with(|it| decompress_to_box(&mut it.zstd_decoder, data))
             .map_err(|failure| failure.into_error(heap))?;
         heap.create_buffer_from_box(output)
     }
@@ -1890,8 +1858,26 @@ pub(crate) mod JSZstd {
         pub buffer: PinnedBytes,
         pub is_compress: bool,
         pub level: i32,
-        /// Filled in by `run`.
-        pub result: Result<Box<[u8]>, Failure>,
+        pub result: Option<Result<Box<[u8]>, Failure>>,
+    }
+
+    impl ZstdJob {
+        /// It takes less than getting to another thread and back.
+        fn is_short(&self) -> bool {
+            self.buffer.len() <= 4096
+                && match self.is_compress {
+                    true => self.level <= 4,
+                    false => bun_zstd::declared_len(&self.buffer)
+                        .is_some_and(|len| len <= QUICK_OUTPUT_LEN as u64),
+                }
+        }
+
+        fn work(&mut self, spare: &mut SpareCodecMemory) {
+            self.result.get_or_insert_with(|| match self.is_compress {
+                true => compress_to_box(&mut spare.zstd_encoder, &self.buffer, self.level),
+                false => decompress_to_box(&mut spare.zstd_decoder, &self.buffer),
+            });
+        }
     }
 
     impl jsc::JobContext for ZstdJob {
@@ -1902,13 +1888,7 @@ pub(crate) mod JSZstd {
             this: &mut Self,
             done: bun_jsc::Completion<Self>,
         ) -> Option<bun_jsc::Completion<Self>> {
-            let input = &this.buffer[..];
-
-            this.result = if this.is_compress {
-                compress_to_box(input, this.level)
-            } else {
-                decompress_to_box(&mut bun_zstd::SpareTables::default(), input)
-            };
+            this.work(&mut SpareCodecMemory::default());
             Some(done)
         }
 
@@ -1920,7 +1900,7 @@ pub(crate) mod JSZstd {
             let global_this = cx.global();
             let promise = promise.swap();
 
-            match this.result {
+            match this.result.unwrap_or_else(|| Ok(Box::default())) {
                 Ok(output) => promise.settle(
                     global_this,
                     JSValue::create_buffer_from_box(global_this, output),
@@ -1940,16 +1920,18 @@ pub(crate) mod JSZstd {
     ) -> JSValue {
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let promise_value = promise.value();
-        jsc::Job::<ZstdJob>::schedule(
-            &cx.js_thread(),
-            ZstdJob {
-                buffer,
-                is_compress,
-                level,
-                result: Ok(Box::default()),
-            },
-            promise,
-        );
+        let mut job = ZstdJob {
+            buffer,
+            is_compress,
+            level,
+            result: None,
+        };
+        if job.is_short() {
+            SpareCodecMemory::with(|spare| job.work(spare));
+            jsc::Job::<ZstdJob>::run_inline(&cx.js_thread(), job, promise);
+        } else {
+            jsc::Job::<ZstdJob>::schedule(&cx.js_thread(), job, promise);
+        }
         promise_value
     }
 
@@ -1984,8 +1966,8 @@ mod stdio_stores {
         static STDERR: core::cell::RefCell<Option<RefPtr<Store>>> = const { core::cell::RefCell::new(None) };
     }
 
-    fn build_store(uv_fd: i32, is_atty: bool) -> RefPtr<Store> {
-        let fd = bun_sys::Fd::from_uv(uv_fd);
+    fn build_store(fd_number: i32, is_atty: bool) -> RefPtr<Store> {
+        let fd = bun_sys::Fd::from_crt(fd_number);
         let mode: bun_sys::Mode = match bun_sys::fstat(fd) {
             Ok(stat) => stat.st_mode as bun_sys::Mode,
             Err(_) => 0,
@@ -2004,7 +1986,7 @@ mod stdio_stores {
     fn make_blob(
         global_this: &JSGlobalObject,
         slot: &'static std::thread::LocalKey<core::cell::RefCell<Option<RefPtr<Store>>>>,
-        uv_fd: i32,
+        fd_number: i32,
         is_atty: bool,
         feature: &'static core::sync::atomic::AtomicUsize,
     ) -> JSValue {
@@ -2012,7 +1994,7 @@ mod stdio_stores {
         let store = slot.with(|cell| {
             let mut s = cell.borrow_mut();
             if s.is_none() {
-                *s = Some(build_store(uv_fd, is_atty));
+                *s = Some(build_store(fd_number, is_atty));
             }
             // store.ref() — extra +1 for the new Blob.
             s.as_ref().unwrap().clone()
@@ -2021,7 +2003,7 @@ mod stdio_stores {
     }
 
     pub(super) fn stdin(global_this: &JSGlobalObject) -> JSValue {
-        let is_atty = bun_sys::isatty(bun_sys::Fd::from_uv(0));
+        let is_atty = bun_sys::isatty(bun_sys::Fd::from_crt(0));
         make_blob(
             global_this,
             &STDIN,

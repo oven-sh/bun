@@ -20,8 +20,7 @@ use crate::output_file::{
 use crate::{Chunk, cheap_prefix_normalizer};
 
 use bun_sys::{
-    FdDirExt, PathOrFileDescriptor, WriteFileArgs, WriteFileData, WriteFileEncoding,
-    write_file_with_path_buffer,
+    FdDirExt, PathOrFileDescriptor, WriteFileArgs, WriteFileData, WriteFileEncoding, write_file,
 };
 
 use crate::bytecode_sidecar::EXTENSION as BYTECODE_EXTENSION;
@@ -46,8 +45,7 @@ pub(crate) fn write_output_files_to_disk(
                         None,
                         Loc::EMPTY,
                         format_args!(
-                            "Failed to create output directory {} is a file. Please choose a different outdir or delete {}",
-                            quote(root_path),
+                            "Could not create the output directory {}: a file has that name. Choose another outdir, or delete the file",
                             quote(root_path),
                         ),
                     );
@@ -56,17 +54,15 @@ pub(crate) fn write_output_files_to_disk(
                     None,
                     Loc::EMPTY,
                     format_args!(
-                        "Failed to create output directory {} {}",
-                        bstr::BStr::new(e.name()),
+                        "Could not create the output directory {}: {}",
                         quote(root_path),
+                        bun_core::coreutils_error_map::Described(e.name()),
                     ),
                 );
             }
             return Err(e.into());
         }
     };
-
-    let mut pathbuf = bun_paths::path_buffer_pool::get();
 
     // `code()`/`code_standalone()` take both `chunk` (an element of `chunks`)
     // and `chunks` as
@@ -89,19 +85,17 @@ pub(crate) fn write_output_files_to_disk(
             {
                 let source_map_final_rel_path = strings::concat(&[&chunk.final_rel_path, b".map"]);
 
-                let rel_parent = paths::resolve_path::dirname::<paths::platform::Posix>(
-                    &source_map_final_rel_path,
-                );
+                let rel_parent = paths::dirname_or_root(&source_map_final_rel_path);
                 if !rel_parent.is_empty() {
                     if let Err(e) = root_dir.make_path(rel_parent) {
                         log.add_error_fmt(
                             None,
                             Loc::EMPTY,
                             format_args!(
-                                "{} creating outdir {} while saving sourcemap {}",
-                                bstr::BStr::new(e.name()),
+                                "Could not create the directory {} for the source map {}: {}",
                                 quote(rel_parent),
                                 quote(&*source_map_final_rel_path),
+                                bun_core::coreutils_error_map::Described(e.name()),
                             ),
                         );
                         return Err(e.into());
@@ -110,7 +104,7 @@ pub(crate) fn write_output_files_to_disk(
 
                 if let Err(e) = bun_sys::File::write_file(
                     bun_sys::Fd::from_std_dir(&root_dir),
-                    paths::resolve_path::z(&source_map_final_rel_path, &mut pathbuf),
+                    &paths::Path::from(&source_map_final_rel_path),
                     &output_source_map,
                 ) {
                     log.add_sys_error(
@@ -185,18 +179,17 @@ pub(crate) fn write_output_files_to_disk(
 
         let _trace2 = bun_core::perf::trace("Bundler.writeChunkToDisk");
 
-        let rel_parent =
-            paths::resolve_path::dirname::<paths::platform::Posix>(&chunk.final_rel_path);
+        let rel_parent = paths::dirname_or_root(&chunk.final_rel_path);
         if !rel_parent.is_empty() {
             if let Err(e) = root_dir.make_path(rel_parent) {
                 log.add_error_fmt(
                     None,
                     Loc::EMPTY,
                     format_args!(
-                        "{} creating outdir {} while saving chunk {}",
-                        bstr::BStr::new(e.name()),
+                        "Could not create the directory {} for the chunk {}: {}",
                         quote(rel_parent),
                         quote(&chunk.final_rel_path),
+                        bun_core::coreutils_error_map::Described(e.name()),
                     ),
                 );
                 return Err(e.into());
@@ -300,7 +293,7 @@ pub(crate) fn write_output_files_to_disk(
 
                 match bun_sys::File::write_file(
                     bun_sys::Fd::from_std_dir(&root_dir),
-                    paths::resolve_path::z(&source_map_final_rel_path, &mut pathbuf),
+                    &paths::Path::from(&source_map_final_rel_path),
                     &output_source_map,
                 ) {
                     Err(e) => {
@@ -362,7 +355,6 @@ pub(crate) fn write_output_files_to_disk(
         let bytecode_output_file: Option<OutputFile> = 'brk: {
             if c.options.generate_bytecode_cache {
                 if c.chunk_gets_bytecode(chunk) {
-                    let mut fdpath = bun_paths::path_buffer_pool::get();
                     let source_provider_url = BunString::create_format(format_args!(
                         "{}{}",
                         bstr::BStr::new(&chunk.final_rel_path),
@@ -389,35 +381,30 @@ pub(crate) fn write_output_files_to_disk(
                                 }
                             ),
                         );
-                        let frp: &[u8] = &chunk.final_rel_path;
-                        fdpath[..frp.len()].copy_from_slice(frp);
-                        fdpath[frp.len()..frp.len() + BYTECODE_EXTENSION.len()]
-                            .copy_from_slice(BYTECODE_EXTENSION.as_bytes());
-                        match write_file_with_path_buffer(
-                            &mut pathbuf,
-                            &WriteFileArgs {
-                                data: WriteFileData::Buffer { buffer: &bytecode },
-                                encoding: WriteFileEncoding::Buffer,
-                                mode: if chunk.flags.contains(ChunkFlags::IS_EXECUTABLE) {
-                                    0o755
-                                } else {
-                                    0o644
-                                },
-                                dirfd: bun_sys::Fd::from_std_dir(&root_dir),
-                                file: PathOrFileDescriptor::Path(
-                                    &fdpath[..frp.len() + BYTECODE_EXTENSION.len()],
-                                ),
+                        let bytecode_path = strings::concat(&[
+                            &chunk.final_rel_path,
+                            BYTECODE_EXTENSION.as_bytes(),
+                        ]);
+                        match write_file(&WriteFileArgs {
+                            data: WriteFileData::Buffer { buffer: &bytecode },
+                            encoding: WriteFileEncoding::Buffer,
+                            mode: if chunk.flags.contains(ChunkFlags::IS_EXECUTABLE) {
+                                0o755
+                            } else {
+                                0o644
                             },
-                        ) {
+                            dirfd: bun_sys::Fd::from_std_dir(&root_dir),
+                            file: PathOrFileDescriptor::Path(&bytecode_path),
+                        }) {
                             Ok(_) => {}
                             Err(e) => {
                                 log.add_error_fmt(
                                     None,
                                     Loc::EMPTY,
                                     format_args!(
-                                        "{} writing bytecode for chunk {}",
-                                        e,
+                                        "Could not write the bytecode of the chunk {}: {}",
                                         quote(&chunk.final_rel_path),
+                                        e,
                                     ),
                                 );
                                 return Err(crate::Error::WriteFailed);
@@ -464,22 +451,19 @@ pub(crate) fn write_output_files_to_disk(
             break 'brk None;
         };
 
-        match write_file_with_path_buffer(
-            &mut pathbuf,
-            &WriteFileArgs {
-                data: WriteFileData::Buffer {
-                    buffer: &code_result.buffer,
-                },
-                encoding: WriteFileEncoding::Buffer,
-                mode: if chunk.flags.contains(ChunkFlags::IS_EXECUTABLE) {
-                    0o755
-                } else {
-                    0o644
-                },
-                dirfd: bun_sys::Fd::from_std_dir(&root_dir),
-                file: PathOrFileDescriptor::Path(&chunk.final_rel_path),
+        match write_file(&WriteFileArgs {
+            data: WriteFileData::Buffer {
+                buffer: &code_result.buffer,
             },
-        ) {
+            encoding: WriteFileEncoding::Buffer,
+            mode: if chunk.flags.contains(ChunkFlags::IS_EXECUTABLE) {
+                0o755
+            } else {
+                0o644
+            },
+            dirfd: bun_sys::Fd::from_std_dir(&root_dir),
+            file: PathOrFileDescriptor::Path(&chunk.final_rel_path),
+        }) {
             Err(e) => {
                 log.add_sys_error(
                     &e,
@@ -593,17 +577,17 @@ pub(crate) fn write_output_files_to_disk(
             // `defer src.value.buffer.arena.free(bytes)` — `bytes` is now an
             // owned Box that drops at end of scope.
 
-            let rel_parent = paths::resolve_path::dirname::<paths::platform::Auto>(&src.dest_path);
+            let rel_parent = paths::dirname_or_root(&src.dest_path);
             if !rel_parent.is_empty() {
                 if let Err(e) = root_dir.make_path(rel_parent) {
                     log.add_error_fmt(
                         None,
                         Loc::EMPTY,
                         format_args!(
-                            "{} creating outdir {} while saving file {}",
-                            bstr::BStr::new(e.name()),
+                            "Could not create the directory {} for the file {}: {}",
                             quote(rel_parent),
                             quote(&*src.dest_path),
+                            bun_core::coreutils_error_map::Described(e.name()),
                         ),
                     );
                     return Err(e.into());
@@ -612,7 +596,7 @@ pub(crate) fn write_output_files_to_disk(
 
             match bun_sys::File::write_file(
                 bun_sys::Fd::from_std_dir(&root_dir),
-                paths::resolve_path::z(&src.dest_path, &mut pathbuf),
+                &paths::Path::from(&src.dest_path),
                 &bytes,
             ) {
                 Err(e) => {

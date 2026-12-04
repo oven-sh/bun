@@ -144,14 +144,14 @@ function once<This, Arguments extends any[], Result>(
   };
 }
 
-const kEmptyObject = ObjectFreeze(Object.create(null));
+const kEmptyObject = ObjectFreeze({ __proto__: null } as any);
 
 // process.send() options marking cluster-internal traffic; the flag is a private name so user code cannot set it.
-const kInternalSendOptions: any = Object.create(null);
+const kInternalSendOptions: any = { __proto__: null };
 $putByIdDirectPrivate(kInternalSendOptions, "internal", true);
 ObjectFreeze(kInternalSendOptions);
 
-// Node invokes fs/dns callbacks via InternalMakeCallback, so a throw becomes uncaughtException
+// Node invokes fs callbacks via InternalMakeCallback, so a throw becomes uncaughtException
 // (not unhandledRejection); Bun runs them from a promise reaction so we reroute the throw.
 // https://github.com/nodejs/node/blob/main/src/api/callback.cc
 const reportUncaughtException: (error: unknown) => void = $newCppFunction(
@@ -162,7 +162,7 @@ const reportUncaughtException: (error: unknown) => void = $newCppFunction(
 
 // Wrap a node-style callback so a throw inside it takes the uncaught path. The
 // callback keeps its place in the event loop; only the throw is rerouted. The
-// arity switch avoids materializing `arguments` for the shapes fs and dns use.
+// arity switch avoids materializing `arguments` for the shapes fs uses.
 function guardCallback(callback: (...args: any[]) => unknown) {
   return function guarded(a?: unknown, b?: unknown, c?: unknown) {
     try {
@@ -430,6 +430,30 @@ function makeNodeEntryList(entries: PerformanceNodeEntry[]) {
   };
 }
 
+/** What a built-in module publishes to. node:diagnostics_channel keeps it up to date, so the module does not have to load it. */
+class BuiltinChannel {
+  hasSubscribers = false;
+  channel: { publish(message: unknown): void; withStoreScope(message: unknown): Disposable } | undefined = undefined;
+
+  publish(message: unknown) {
+    this.channel?.publish(message);
+  }
+}
+
+const builtinChannels: {
+  byName: Map<string | symbol, BuiltinChannel>;
+  link: ((name: string) => void) | undefined;
+} = { byName: new $Map(), link: undefined };
+
+function builtinChannel(name: string) {
+  let channel = builtinChannels.byName.$get(name);
+  if (channel === undefined) {
+    builtinChannels.byName.$set(name, (channel = new BuiltinChannel()));
+    builtinChannels.link?.(name);
+  }
+  return channel;
+}
+
 // Node's ERR_INTERNAL_ASSERTION constructor appends this automatically; bun's
 // $ERR_INTERNAL_ASSERTION takes the full message, so call sites share it here.
 const kInternalAssertionSuffix =
@@ -476,6 +500,7 @@ export default {
   once,
   getLazy,
   guardCallback,
+  reportUncaughtException,
   isInsideNodeModules,
   resistStopPropagation,
 
@@ -486,6 +511,9 @@ export default {
   kNodeEntryTypes,
   NodeEntryObserver,
   PerformanceNodeEntry,
+
+  builtinChannel,
+  builtinChannels,
 
   kHandle,
   kClusterOwner,

@@ -115,8 +115,7 @@ describe.if(isWindows)("path length validation in normalizePathWindows", () => {
   });
 
   // Absolute drive-letter paths are normalized into `buf` with an NT object
-  // prefix (\??\ or \??\UNC\) and NUL terminator added by
-  // normalizeStringGenericTZ, which does not bounds-check. node:fs prepends
+  // prefix (\??\ or \??\UNC\) and NUL terminator. node:fs prepends
   // a \\?\ long-path prefix before reaching normalizePathWindows, so size
   // the input so that prefixed length (+4) still fits the 32767-u16
   // conversion buffer and the headroom guard is what rejects it.
@@ -202,7 +201,7 @@ describe.if(isWindows)("path length validation against UTF-16 conversion buffers
   it("still accepts multi-byte paths that are long in bytes but within the UTF-16 bound", () => {
     // 150 × 200-char CJK segments: 90152 UTF-8 bytes — past the UTF-16-unit
     // limit in bytes — but only 30152 UTF-16 units, so
-    // fits_in_wide_path_buffer must compute the exact length and accept it.
+    // the conversion must compute the exact length and accept it.
     // Each component stays under NTFS's 255-unit limit so the only possible
     // syscall failure is non-existence: copyFileSync (which checks both
     // paths against the guard and does not swallow errors) must get past
@@ -233,6 +232,40 @@ describe.if(isWindows)("Buffer paths containing malformed byte sequences", () =>
     ]);
     expect(fs.readdirSync(String(dir) + "\\sub")).toEqual([]);
     expect(fs.readFileSync(String(dir) + "\\e\uFFFDF", "utf8")).toBe("4");
+  });
+
+  it("accepts a surrogate pair that is encoded as two 3-byte sequences", async () => {
+    using dir = tempDir("fs-buffer-path-split-pair", {});
+    const path = (suffix = "") =>
+      Buffer.concat([Buffer.from(String(dir) + "\\"), Buffer.from("61eda0bdedb880", "hex"), Buffer.from(suffix)]);
+    fs.writeFileSync(path(), "1");
+    fs.mkdirSync(path("-dir"));
+    fs.linkSync(path(), path("-link"));
+    fs.renameSync(path("-link"), path("-renamed"));
+    expect({
+      entries: fs.readdirSync(String(dir)).sort(),
+      exists: fs.existsSync(path()),
+      readFile: fs.readFileSync(path(), "utf8"),
+      readFilePromise: await fs.promises.readFile(path(), "utf8"),
+      bunFile: await Bun.file(path()).text(),
+      stat: fs.statSync(path()).size,
+      lstat: fs.lstatSync(path()).size,
+      readdir: fs.readdirSync(path("-dir")),
+    }).toEqual({
+      entries: ["a\u{1F600}", "a\u{1F600}-dir", "a\u{1F600}-renamed"],
+      exists: true,
+      readFile: "1",
+      readFilePromise: "1",
+      bunFile: "1",
+      stat: 1,
+      lstat: 1,
+      readdir: [],
+    });
+    fs.watch(path()).close();
+    fs.unlinkSync(path());
+    fs.rmSync(path("-renamed"));
+    fs.rmdirSync(path("-dir"));
+    expect(fs.readdirSync(String(dir))).toEqual([]);
   });
 });
 

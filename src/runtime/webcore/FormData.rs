@@ -50,7 +50,10 @@ impl AsyncFormDataExt for AsyncFormData {
                 scoped_log!(FormData, "AsnycFormData.toJS -> failed ");
                 promise.reject(
                     global,
-                    global.create_error_instance(format_args!("FormData {}", e.name())),
+                    global.create_error_instance(format_args!(
+                        "Failed to parse FormData: {}",
+                        e.name()
+                    )),
                 )?;
                 return Ok(());
             }
@@ -119,7 +122,7 @@ pub(crate) fn from_bytes(
     match FormData::to_js(global, input, &encoding) {
         Ok(v) => Ok(v),
         Err(crate::Error::JSError) => Err(JsError::Thrown),
-        Err(e) => Err(global.throw_error(e, "while parsing FormData")),
+        Err(e) => Err(global.throw_error(e, "Failed to parse FormData")),
     }
 }
 
@@ -161,7 +164,8 @@ pub(crate) fn to_js_from_multipart_data(
             if field.is_file {
                 let filename_str = field.filename.slice(buf);
 
-                let mut blob = Blob::create(value_str, wrap.global, false);
+                let mut blob = Blob::try_create(value_str, wrap.global, false)
+                    .map_err(|_| wrap.global.throw_out_of_memory())?;
                 let filename = EncodedSlice::utf8(filename_str);
 
                 if !field.content_type.is_empty() {

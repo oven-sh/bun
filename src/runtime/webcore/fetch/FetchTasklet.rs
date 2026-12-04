@@ -1,13 +1,13 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use bun_boringssl as boringssl;
-use bun_cares_sys::c_ares_draft as c_ares;
 use bun_core::{MutableString, String as BunString};
 use bun_event_loop::{ConcurrentTask::ConcurrentTask, Task, Taskable};
 use bun_http as http;
 use bun_http::Method;
+use bun_http::request_trace::Event as TraceEvent;
 use bun_http::{
     AsyncHTTP, CertificateInfo, FetchRedirect, HTTPClientResult, HTTPResponseMetadata, Headers,
     Signals, ThreadSafeStreamBuffer,
@@ -28,7 +28,9 @@ use crate::generated_bindgen::fetch_tasklet::{
 };
 use crate::webcore::blob::{Any as AnyBlob, Blob, SizeType as BlobSizeType, Store as BlobStore};
 use crate::webcore::body::{self, Body, Value as BodyValue, ValueError as BodyValueError};
+use crate::webcore::byte_stream::PinnedBytes;
 use crate::webcore::fetch::fetch_request_body_sink::FetchRequestBodySink;
+use crate::webcore::fetch::fetch_trace::{self, FetchTrace};
 use crate::webcore::readable_stream::{ReadableStream, Strong as ReadableStreamStrong};
 use crate::webcore::response::HeadersRef;
 use crate::webcore::sink::ReadableSinkController;
@@ -44,80 +46,73 @@ use http::signals::BODY_HIGH_WATER_MARK;
 
 use boringssl::c::OwnedX509;
 
-// ConcurrentTask::from() needs `Taskable`; tag is declared in bun_event_loop
-// but the impl lives next to the type (cycle-break).
-/// The "last ref dropped on the HTTP thread → deinit on the JS thread" hop:
-/// same pointer, its own tag, so teardown can tell it from a progress update.
-#[repr(transparent)]
-pub(crate) struct FetchTaskletDeinitHop(FetchTasklet);
+/// The HTTP thread had the last ref: the hop that drops it on the JS thread.
+pub(crate) struct FetchTaskletDeinitHop;
 impl Taskable for FetchTaskletDeinitHop {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::FetchTaskletDeinit;
-    /// The last ref dropped on the HTTP thread while we were tearing down:
-    /// deinit here, on the JS thread with the heap alive, as the hop intended.
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract.
-        unsafe { Self::run(this) }
-    }
+    type Payload = RefPtr<FetchTasklet>;
+    fn release_unrun(_: Self::Payload) {}
     /// Frees a tasklet; calls no script.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
-    }
-}
-impl FetchTaskletDeinitHop {
-    /// # Safety
-    /// `this` is the tasklet the hop was created from, ref_count == 0, JS thread.
-    pub(crate) unsafe fn run(this: *mut Self) {
-        // SAFETY: fn contract — sole owner.
-        drop(unsafe { bun_core::heap::take(this.cast::<FetchTasklet>()) });
     }
 }
 
 /// The HTTP thread drained the request body's buffer: the hop that tells the sink, on the JS
-/// thread. Same pointer, its own tag.
-#[repr(transparent)]
-pub(crate) struct FetchTaskletRequestDrain(FetchTasklet);
+/// thread.
+pub(crate) struct FetchTaskletRequestDrain;
 impl Taskable for FetchTaskletRequestDrain {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::FetchTaskletRequestDrain;
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract; the task owns a ref.
-        drop(unsafe { RefPtr::from_raw(this.cast::<FetchTasklet>()) });
-    }
+    type Payload = RefPtr<FetchTasklet>;
+    fn release_unrun(_: Self::Payload) {}
     /// Enters no context.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+/// There are events to publish.
+pub(crate) struct FetchTaskletTrace;
+impl Taskable for FetchTaskletTrace {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::FetchTaskletTrace;
+    type Payload = RefPtr<FetchTasklet>;
+    fn release_unrun(tasklet: Self::Payload) {
+        // It may be waiting for the headers of its next hop.
+        tasklet.abort_transport();
+    }
+    /// `on_trace_events` enters it.
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
 
 /// The HTTP thread's ref, and how that thread reaches the JS thread.
 struct HttpThreadRef {
-    tasklet: NonNull<FetchTasklet>,
+    tasklet: Option<RefPtr<FetchTasklet>>,
     ticket: jsc::Ticket,
 }
 
 impl Drop for HttpThreadRef {
     fn drop(&mut self) {
-        let tasklet = self.tasklet.as_ptr();
-        // SAFETY: the ref taken in `queue`.
-        if unsafe { bun_ptr::ThreadSafeRefCount::release(tasklet) } {
+        if let Some(last) = self.tasklet.take().and_then(RefPtr::drop_unless_last) {
             // It holds JSC handles, so it is freed on the JS thread.
-            self.ticket
-                .post(ConcurrentTask::create(bun_event_loop::Task::init(
-                    tasklet.cast::<FetchTaskletDeinitHop>(),
-                )));
+            let task = ConcurrentTask::create::<FetchTaskletDeinitHop>(last);
+            self.ticket.post(task);
         }
     }
 }
 
+/// One for each tasklet, in `js_ref` or in the queue.
+pub struct JsThreadRef(RefPtr<FetchTasklet>);
+
 impl Taskable for FetchTasklet {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::FetchTasklet;
+    type Payload = JsThreadRef;
     /// No other progress update follows one that does not run.
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract; `js_ref` keeps the tasklet alive.
-        drop(unsafe { (*this).js_ref.take() });
-    }
+    fn release_unrun(_: Self::Payload) {}
     /// `on_progress_update` decides: a fetch whose context stopped reports nothing, and what is left
     /// of it is released there.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -126,6 +121,7 @@ bun_output::declare_scope!(FetchTasklet, visible);
 
 /// Upper bound on the Content-Length-driven `reserve_exact` in `store_result()`.
 const SCHEDULED_PRERESERVE_MAX: usize = 256 * 1024 * 1024;
+const GUESS_BEYOND_DOUBLING_MAX: usize = 32 * 1024 * 1024;
 
 use http::signals::BodyReceiveMode;
 
@@ -143,8 +139,8 @@ pub struct FetchTasklet {
     /// and deinit tasks, and what makes the VM wait for it. JS-thread code uses
     /// the VM through `global_this` instead and never touches this.
     http_ref: Option<HttpThreadRef>,
-    /// Held until the last progress update.
-    js_ref: Option<RefPtr<FetchTasklet>>,
+    /// `None` while it is queued in `concurrent_task`. Guarded by `mutex` up to `release_at_shutdown`.
+    js_ref: Option<JsThreadRef>,
     pub global_this: GlobalRef,
     pub(crate) request_body: HTTPRequestBody,
     /// This side's ref; the HTTP thread holds the other.
@@ -152,6 +148,9 @@ pub struct FetchTasklet {
 
     /// buffer used to stream response to JS
     pub(crate) scheduled_response_buffer: MutableString,
+    /// `scheduled_response_buffer` could not grow. HTTP thread only.
+    is_out_of_memory: bool,
+    is_held_body_reported: bool,
     /// response weak ref we need this to track the response JS lifetime
     pub(crate) response: jsc::Weak<FetchTasklet>,
     /// native response ref if we still need it when JS is discarted
@@ -165,7 +164,7 @@ pub struct FetchTasklet {
     /// The count missed and `WriteMessageType::LengthMismatch` was sent.
     pub(crate) request_body_mismatched: bool,
     pub(crate) promise: jsc::JSPromiseStrong,
-    pub(crate) concurrent_task: ConcurrentTask,
+    concurrent_task: ConcurrentTask,
     pub poll_ref: KeepAlive,
     /// For Http Client requests
     /// when Content-Length is provided this represents the whole size of the request
@@ -184,7 +183,6 @@ pub struct FetchTasklet {
     pub(crate) context: jsc::ContextId,
     pub(crate) signals: Signals,
     pub(crate) signal_store: http::signals::Store,
-    pub(crate) has_schedule_callback: AtomicBool,
 
     // must be stored because AbortSignal stores reason weakly
     pub(crate) abort_reason: StrongOptional,
@@ -205,6 +203,8 @@ pub struct FetchTasklet {
     pub(crate) mutex: Mutex,
 
     pub(crate) tracker: AsyncTaskTracker,
+    /// JS thread only.
+    trace: Option<Box<FetchTrace>>,
 
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<FetchTasklet>,
 }
@@ -252,6 +252,16 @@ impl HTTPRequestBody {
     }
 
     pub(crate) fn from_js(cx: &bun_jsc::JsThread<'_>, value: JSValue) -> JsResult<HTTPRequestBody> {
+        if let Some(string) = value.as_string()
+            && let Some(bytes) = string.rope_to_utf8(cx.global())
+        {
+            return Ok(HTTPRequestBody::AnyBlob(AnyBlob::InternalBlob(
+                InternalBlob {
+                    bytes,
+                    was_string: true,
+                },
+            )));
+        }
         let mut body_value = BodyValue::from_js(cx.global(), value)?;
         if matches!(body_value, BodyValue::Used)
             || (matches!(&body_value, BodyValue::Locked(l) if !l.action.is_none() || l.is_disturbed2(cx.global())))
@@ -374,7 +384,7 @@ impl FetchTasklet {
     /// INVARIANT: every `*mut FetchTasklet` threaded through the HTTP-thread
     /// callback (`callback`), the drain hook (`on_write_request_data_drain` /
     /// `resume_request_data_stream`), and the JS-thread enqueue
-    /// (`queue` → `node`) was produced by `heap::into_raw(Box<FetchTasklet>)`
+    /// (`queue` → `node`) was produced by `RefPtr::from(Box<FetchTasklet>)`
     /// in `get()` and is kept alive by the intrusive `ref_count` until
     /// `drop`. Access on either thread is serialised: HTTP-thread writes
     /// happen under `mutex.lock()` and JS-thread access is single-threaded.
@@ -427,6 +437,10 @@ impl FetchTasklet {
             // here has already cleared it, so this just detaches the controller.
             sink.source.detach(&self.global_this);
         }
+        self.clear_request_body_buffer();
+    }
+
+    fn clear_request_body_buffer(&mut self) {
         if let Some(buffer) = self.request_body_streaming_buffer.take() {
             // The HTTP thread may still be using its ref; `clear_drain_callback`
             // synchronises with it through the buffer's mutex.
@@ -437,26 +451,12 @@ impl FetchTasklet {
     /// `HTTPClientResultCallback::release_at_shutdown` for `FetchTasklet`.
     /// Called from `dealloc_in_flight_for_exit` on the HTTP thread for each
     /// request still in `in_flight` when `process.exit()` interrupts it.
-    /// `queue()` left two refs (`js_ref` and `http_ref`); the final
-    /// `callback`'s deref and `on_progress_update`'s JS-side deref will never
-    /// run, so this must balance both — but only when no `on_progress_update`
-    /// is already parked in the parent's concurrent queue.
-    ///
-    /// The `has_schedule_callback` flag distinguishes the two states:
-    ///   * `false` — nothing queued. Drop both refs here; the last one hops
-    ///     `deinit` to the JS thread, which teardown runs from its queue release.
-    ///   * `true` — a non-final `on_progress_update` is queued (this entry is
-    ///     still in `in_flight`, so the *final* `callback` hasn't run). That
-    ///     queued node needs `js_ref` and its VM releases it from its
-    ///     queue; dropping it here too would leave the queued node pointing at
-    ///     a freed `FetchTasklet`. Drop only the HTTP-side ref.
+    /// The final `callback`, which leads to the release of `js_ref` and `http_ref`, will never run.
     ///
     /// Only reachable for a request whose VM has *not* torn down (a worker
     /// still running when the main thread exits): a VM's teardown waits for its
     /// fetches' tickets — i.e. for their final callback — before the exiting
-    /// main thread parks the HTTP thread. `has_schedule_callback` is written by
-    /// the HTTP-thread `callback` and the JS-thread `on_progress_update` under
-    /// its own compare-exchange discipline, which this load relies on.
+    /// main thread parks the HTTP thread.
     ///
     /// SAFETY: `this` is the live `*mut FetchTasklet` registered as
     /// `result_callback.ctx` in `get()`; HTTP-thread-only at this point.
@@ -465,16 +465,11 @@ impl FetchTasklet {
         // Free the body-bytes buffer the same way the `is_shutting_down`
         // branch in `callback` does (no JS-thread drain will reclaim it).
         // SAFETY: caller contract — `this` is live and HTTP-thread-exclusive.
-        let queued_progress_update =
-            unsafe { (*this).has_schedule_callback.load(Ordering::Acquire) };
-        // SAFETY: caller contract — `this` is live and HTTP-thread-exclusive.
         unsafe {
             (*this).scheduled_response_buffer = MutableString::default();
             let _http_ref = (*this).http_ref.take().expect(Self::HOLDS_REF);
-            if !queued_progress_update {
-                // Not the last ref: `_http_ref` is still held.
-                (*this).js_ref = None;
-            }
+            // Not the last ref: `_http_ref` is still held.
+            (*this).js_ref = None;
         }
     }
 
@@ -615,40 +610,8 @@ impl FetchTasklet {
         );
 
         if !success {
-            let mut err = self.on_reject();
-            let mut js_err = JSValue::ZERO;
-            // if we are streaming update with error
-            if let Some(bytes) = self.response_stream.take() {
-                js_err = err.to_js(&global_this);
-                js_err.ensure_still_alive();
-                bytes.on_data(StreamResult::Err(StreamError::JSValue(
-                    bun_jsc::strong::Optional::create(js_err, &global_this),
-                )));
-            }
-            // A failure result is terminal (only `InFlightRequest::finish`
-            // reports `fail`), so everything pending must settle
-            // here: a still-streaming request-body sink does not exempt the
-            // response body. Returning right after `sink.cancel()` used to
-            // leave a buffered `arrayBuffer()`/`text()` promise pending
-            // forever when a fetch with an in-flight streaming request body
-            // was aborted mid-response.
-            if self.sink_mut().is_some() && js_err.is_empty() {
-                js_err = err.to_js(&global_this);
-                js_err.ensure_still_alive();
-            }
-            // if we are buffering resolve the promise
-            if let Some(response) = self.native_response.get().as_deref() {
-                // body value now owns the error
-                let body = response.get_body_value();
-                body.to_error_instance(err, &global_this)?;
-            }
-            // Cancel the request-body sink last: closing the sink signal fires
-            // the controller's onClose synchronously, which can re-enter the
-            // tasklet.
-            if !js_err.is_empty() {
-                self.cancel_request_body_sink(js_err);
-            }
-            return Ok(());
+            let err = self.on_reject();
+            return self.fail_body(err, self.response_stream.take());
         }
 
         // body can be marked as used but we still need to pipe the data
@@ -660,14 +623,19 @@ impl FetchTasklet {
                 bytes.size_hint.set(self.get_size_hint());
                 *buffer_reset = false;
                 let chunk = self.scheduled_response_buffer.list.as_slice();
-                bytes.on_data(StreamResult::TemporaryAndDone(chunk));
+                let delivered = bytes.try_on_data(StreamResult::TemporaryAndDone(chunk));
+                if delivered.is_err() {
+                    return self.fail_body_without_memory(bytes);
+                }
                 return Ok(());
             }
         } else if let Some(bytes) = self.response_stream.bytes() {
             bun_output::scoped_log!(FetchTasklet, "onBodyReceived response_stream");
             bytes.size_hint.set(self.get_size_hint());
             let chunk = self.scheduled_response_buffer.list.as_slice();
-            bytes.on_data(StreamResult::Temporary(chunk));
+            if bytes.try_on_data(StreamResult::Temporary(chunk)).is_err() {
+                return self.fail_body_without_memory(bytes);
+            }
             if self.response_stream.is_held() {
                 self.after_body_chunk_delivered(&bytes);
             }
@@ -750,23 +718,161 @@ impl FetchTasklet {
         Ok(())
     }
 
-    /// SAFETY: `this` is the tasklet of a posted update. The last update may free it.
-    pub(crate) unsafe fn on_progress_update(this: *mut Self) -> JsResult<()> {
+    fn fail_body(&mut self, mut err: BodyValueError, stream: Option<PinnedBytes>) -> JsResult<()> {
+        let global_this = self.global_this;
+        let mut js_err = JSValue::ZERO;
+        // if we are streaming update with error
+        if let Some(bytes) = stream {
+            js_err = err.to_js(&global_this);
+            js_err.ensure_still_alive();
+            bytes.on_data(StreamResult::Err(StreamError::JSValue(
+                bun_jsc::strong::Optional::create(js_err, &global_this),
+            )));
+        }
+        // No more of the body is delivered, so everything pending must settle
+        // here: a still-streaming request-body sink does not exempt the
+        // response body. Returning right after `sink.cancel()` used to
+        // leave a buffered `arrayBuffer()`/`text()` promise pending
+        // forever when a fetch with an in-flight streaming request body
+        // was aborted mid-response.
+        if self.sink_mut().is_some() && js_err.is_empty() {
+            js_err = err.to_js(&global_this);
+            js_err.ensure_still_alive();
+        }
+        // if we are buffering resolve the promise
+        if let Some(response) = self.native_response.get().as_deref() {
+            // body value now owns the error
+            let body = response.get_body_value();
+            body.to_error_instance(err, &global_this)?;
+        }
+        // Cancel the request-body sink last: closing the sink signal fires
+        // the controller's onClose synchronously, which can re-enter the
+        // tasklet.
+        if !js_err.is_empty() {
+            self.cancel_request_body_sink(js_err);
+        }
+        Ok(())
+    }
+
+    /// `stream` could not take a chunk.
+    #[cold]
+    fn fail_body_without_memory(&mut self, stream: PinnedBytes) -> JsResult<()> {
+        self.response_stream.release();
+        self.result.fail = Some(bun_alloc::AllocError.into());
+        let err = self.on_reject();
+        let result = self.fail_body(err, Some(stream));
+        if self.result.has_more {
+            self.on_stream_cancelled();
+        }
+        result
+    }
+
+    pub(crate) fn on_progress_update(JsThreadRef(js_ref): JsThreadRef) -> JsResult<()> {
         jsc::mark_binding!();
         bun_output::scoped_log!(FetchTasklet, "onProgressUpdate");
-        // SAFETY: fn contract; `_js_ref` outlives the last use of `this`.
+        let this = js_ref.as_ptr();
+        // SAFETY: `_js_ref` outlives the last use of `this`. What the HTTP thread writes is read under the lock.
         unsafe {
             let vm = (*this).global_this.bun_vm();
             // The response, the upload's pump and what they settle continue the script that fetched.
             let _context = vm.enter_context((*this).context);
             let lock = (*this).mutex.lock_guard();
-            (*this)
-                .has_schedule_callback
-                .store(false, Ordering::Relaxed);
             let is_done = !(*this).result.has_more;
-            let _js_ref = if is_done { (*this).js_ref.take() } else { None };
-            (*this).update_progress(vm, lock, is_done)
+            // A copy: script that runs below can spin the event loop up to the last update.
+            if !is_done {
+                (*this).js_ref = Some(JsThreadRef(js_ref.clone()));
+            }
+            // Rebound so that it drops before `_context`.
+            let _js_ref = js_ref;
+            (*this).update_progress(vm, lock, is_done)?;
+            if (*this).trace.is_some() {
+                // What this update settled is heard of after this task.
+                Self::publish_trace_events(this)?;
+                Self::publish_trace_error(this, is_done)?;
+            }
+            Ok(())
         }
+    }
+
+    /// HTTP thread.
+    fn post_trace_events(this: *mut FetchTasklet) {
+        // SAFETY: the HTTP thread's ref keeps `this` alive.
+        let task = unsafe { RefPtr::init_ref(this) };
+        let task = ConcurrentTask::create::<FetchTaskletTrace>(task);
+        Self::from_raw_ref(this).ticket().post(task);
+    }
+
+    pub(crate) fn on_trace_events(this: &RefPtr<FetchTasklet>) -> JsResult<()> {
+        let _context = this.global_this.bun_vm().enter_context(this.context);
+        Self::publish_trace_events(this.as_ptr())
+    }
+
+    /// The caller holds a ref, and not `mutex`.
+    fn publish_trace_events(this: *mut FetchTasklet) -> JsResult<()> {
+        let (global, id) = {
+            let this = Self::from_raw_ref(this);
+            (this.global_this, this.async_http_id)
+        };
+        let Some(trace) = &Self::from_raw_ref(this).trace else {
+            return Ok(());
+        };
+        let (events, publisher) = (trace.events.clone(), trace.publisher());
+        // One by one: a subscriber that spins the event loop gets the rest in order.
+        while let Some(event) = events.pop() {
+            let published = match event {
+                TraceEvent::Redirect(_)
+                    if (Self::from_raw_ref(this).signal_store.aborted).load(Ordering::Relaxed) =>
+                {
+                    Ok(())
+                }
+                TraceEvent::Redirect(hop) => {
+                    let (headers, published) = match publisher.next_hop(&global, &hop) {
+                        Ok(headers) => (headers, Ok(())),
+                        Err(err) => (None, Err(err)),
+                    };
+                    if let Some(id) = id {
+                        events.follow_redirect(id, headers);
+                    }
+                    published
+                }
+                event => publisher.event(&global, event),
+            };
+            if published.is_err() {
+                // Nothing is on its way to pop the rest.
+                Self::from_raw_ref(this).abort_task();
+                return published;
+            }
+        }
+        Ok(())
+    }
+
+    /// As [`Self::publish_trace_events`].
+    fn publish_trace_error(this: *mut FetchTasklet, is_done: bool) -> JsResult<()> {
+        let this = Self::from_raw_mut(this);
+        let global = this.global_this;
+        if is_done
+            && this.result.fail.is_some()
+            && global.bun_vm().script_allowed()
+            && this.trace.as_ref().is_some_and(|trace| !trace.has_failed())
+        {
+            // Nobody else was left to hear of it.
+            drop(this.on_reject());
+        }
+        let Some(trace) = &mut this.trace else {
+            return Ok(());
+        };
+        match trace.take_error() {
+            Some((error, is_abort)) => trace.publisher().error(&global, error, is_abort),
+            None => Ok(()),
+        }
+    }
+
+    fn traced(&mut self, mut err: BodyValueError) -> BodyValueError {
+        if let Some(trace) = &mut self.trace {
+            let is_abort = self.result.fail.is_none() || self.result.is_abort();
+            trace.remember_error(&self.global_this, err.to_js(&self.global_this), is_abort);
+        }
+        err
     }
 
     fn update_progress(
@@ -817,13 +923,33 @@ impl FetchTasklet {
         }
 
         let result = self.deliver_progress(vm);
+        let left_transport = self.result.left_transport;
         drop(lock);
+        // The HTTP layer will not drain the request body again.
         if is_done {
-            // The HTTP layer will not drain the request body again.
             self.cancel_request_body_sink(JSValue::UNDEFINED);
             self.poll_ref.unref(bun_io::js_vm_ctx());
+        } else if left_transport {
+            self.on_held_body_update();
         }
         result
+    }
+
+    fn on_held_body_update(&mut self) {
+        /// About what a decoder, its input and `scheduled_response_buffer` take.
+        const HELD_BODY_COST: usize = 1024 * 1024;
+
+        self.close_request_body_sink();
+        self.clear_request_body_buffer();
+        if let HTTPRequestBody::AnyBlob(_) = self.request_body {
+            self.request_body = HTTPRequestBody::default();
+        }
+        // Only the collector ends a held body that nobody reads.
+        if self.signal_store.body_receive_mode() == BodyReceiveMode::Paused
+            && !core::mem::replace(&mut self.is_held_body_reported, true)
+        {
+            self.global_this.vm().report_extra_memory(HELD_BODY_COST);
+        }
     }
 
     fn deliver_progress(&mut self, vm: &VirtualMachine) -> JsResult<()> {
@@ -836,8 +962,8 @@ impl FetchTasklet {
             // buffered bytes to the new ByteStream synchronously.
             //
             // That creates a stale-task race:
-            //   1. HTTP thread `callback()` writes N bytes to the buffer and enqueues
-            //      this onProgressUpdate task (under mutex).
+            //   1. HTTP thread `callback()` writes N bytes to the buffer (under mutex)
+            //      and enqueues this onProgressUpdate task.
             //   2. Main thread: JS touches `res.body` -> `onStartStreaming` drains those
             //      N bytes and resets the buffer (under mutex).
             //   3. This task runs and finds the buffer empty.
@@ -1021,9 +1147,9 @@ impl FetchTasklet {
         if certificate_info.cert.is_empty() {
             return Err(None);
         }
-        let mut x509 = OwnedX509::from_der(&certificate_info.cert).ok_or(None)?;
+        let x509 = OwnedX509::from_der(&certificate_info.cert).ok_or(None)?;
         let global_object = self.global_this;
-        let js_cert = X509::to_js(&mut x509, &global_object)
+        let js_cert = X509::to_js(&x509, &global_object)
             .map_err(|e| Some(global_object.take_exception(e)))?;
         let js_hostname: JSValue =
             bun_string_jsc::create_utf8_for_js(&global_object, &certificate_info.hostname)
@@ -1101,7 +1227,7 @@ impl FetchTasklet {
         if self.abort_reason.has() {
             let out = core::mem::replace(&mut self.abort_reason, StrongOptional::empty());
             self.clear_abort_signal();
-            return Some(BodyValueError::JSValue(out));
+            return Some(self.traced(BodyValueError::JSValue(out)));
         }
 
         if let Some(signal) = self.abort_signal() {
@@ -1116,7 +1242,7 @@ impl FetchTasklet {
                     }
                 };
                 self.clear_abort_signal();
-                return Some(out);
+                return Some(self.traced(out));
             }
         }
 
@@ -1135,6 +1261,11 @@ impl FetchTasklet {
             return err;
         }
 
+        let err = self.error_of_result();
+        self.traced(err)
+    }
+
+    fn error_of_result(&self) -> BodyValueError {
         if let Some(reason) = self.result.abort_reason() {
             return BodyValueError::AbortReason(reason);
         }
@@ -1183,15 +1314,15 @@ impl FetchTasklet {
         // The hostname never resolved: report the resolver error (`ENOTFOUND`,
         // ...) with `syscall`/`hostname`, the same shape `node:dns` produces,
         // rather than a generic connect-failure message. `dns_error` is the
-        // raw getaddrinfo(3) code and is nonzero on this path, so `init_eai`
+        // raw getaddrinfo(3) code and is nonzero on this path, so `getaddrinfo_error`
         // is always `Some`.
         if fail == http::Error::DNSResolveFailed {
-            if let Some(dns_err) = c_ares::Error::init_eai(self.result.dns_error) {
+            if let Some(dns_err) = bun_dns::getaddrinfo_error(self.result.dns_error) {
                 // `dns_hostname` is the owned copy of the exact name the
                 // connect resolved (proxy or post-redirect target), captured
                 // on the HTTP thread.
                 let hostname: &[u8] = self.result.dns_hostname.as_deref().unwrap_or(b"");
-                let mut err = crate::dns_jsc::cares_jsc::system_error_with_syscall_and_hostname(
+                let mut err = crate::dns_jsc::answer_jsc::system_error_with_syscall_and_hostname(
                     dns_err,
                     b"getaddrinfo",
                     hostname,
@@ -1488,13 +1619,19 @@ impl FetchTasklet {
 
     fn on_readable_stream_available(
         ctx: NonNull<c_void>,
-        _global_this: &JSGlobalObject,
+        global_this: &JSGlobalObject,
         readable: ReadableStream,
     ) {
         let this = Self::from_ctx(ctx);
         if let crate::webcore::readable_stream::Source::Bytes(bytes) = readable.ptr {
             // SAFETY: the caller holds the stream, which owns the live ByteStream. JS thread.
             unsafe { this.response_stream.hold(bytes) };
+            if let Some(trace) = &this.trace
+                && let Some(bytes) = this.response_stream.bytes()
+                && let Some(source) = bytes.parent_const().this_jsvalue.get().try_get()
+            {
+                trace.tie_stores_to(global_this, source);
+            }
         } else {
             this.response_stream.release();
         }
@@ -1502,9 +1639,6 @@ impl FetchTasklet {
 
     fn on_start_streaming_http_response_body_callback(ctx: NonNull<c_void>) -> DrainResult {
         let this = Self::from_ctx(ctx);
-        if this.signal_store.aborted.load(Ordering::Relaxed) {
-            return DrainResult::Aborted;
-        }
 
         // A body consumer is attaching; keep the process alive until the
         // body finishes (undone in `on_progress_update` when `is_done`), or
@@ -1519,7 +1653,7 @@ impl FetchTasklet {
         // After the take, not before: a chunk the HTTP thread appends (and pauses for) in
         // between would otherwise reach the stream with its task finding the buffer empty, and
         // nothing left to undo that pause. Unconditional: also flushes body bytes the client
-        // holds that arrived with no follow-up read (`drain_response_body`).
+        // holds that arrived with no follow-up read (`pump_held_body`).
         this.signal_store.receive_on_demand();
         this.schedule_receive_resume();
 
@@ -1549,6 +1683,9 @@ impl FetchTasklet {
     /// reader.cancel() / body.cancel(): the server has to see the close (Node, Deno and browsers
     /// abort too). `&self` because a failed sink write reaches here from inside `on_body_received`.
     pub(crate) fn on_stream_cancelled(&self) {
+        if self.trace.is_some() {
+            self.stay_alive_until_done();
+        }
         self.abort_task();
         self.abandon_response_body();
     }
@@ -1610,9 +1747,16 @@ impl FetchTasklet {
 
     fn on_start_buffering_callback(ctx: NonNull<c_void>) {
         let this = Self::from_ctx(ctx);
-        this.poll_ref.ref_(bun_io::js_vm_ctx());
+        this.stay_alive_until_done();
         if this.signal_store.receive_all() {
             this.schedule_receive_resume();
+        }
+    }
+
+    fn stay_alive_until_done(&self) {
+        self.poll_ref.ref_(bun_io::js_vm_ctx());
+        if let Some(trace) = &self.trace {
+            trace.root_stores(&self.global_this);
         }
     }
 
@@ -1666,6 +1810,9 @@ impl FetchTasklet {
     fn null_body_value(&mut self) -> BodyValue {
         self.scheduled_response_buffer = MutableString::default();
         if self.result.has_more {
+            if let Some(trace) = &self.trace {
+                trace.events.push(TraceEvent::ResponseEnd);
+            }
             self.abandon_response_body();
         }
         BodyValue::Null
@@ -1717,7 +1864,10 @@ impl FetchTasklet {
         bun_output::scoped_log!(FetchTasklet, "abandonResponseBody");
         self.signal_store.abandon();
         self.abort_transport();
-        self.poll_ref.unref(bun_io::js_vm_ctx());
+        // Subscribers are told with the last update.
+        if self.trace.is_none() {
+            self.poll_ref.unref(bun_io::js_vm_ctx());
+        }
         self.clear_stream_handlers();
         self.response.clear();
         self.native_response.set(None);
@@ -1734,7 +1884,8 @@ impl FetchTasklet {
             self.poll_ref.unref(bun_io::js_vm_ctx());
         }
         let global_this = self.global_this;
-        let response_js = Response::to_js(response.clone(), &global_this);
+        let wrapper = response.clone().wrap(&global_this);
+        let response_js = wrapper.to_js();
         response_js.ensure_still_alive();
         self.response = jsc::Weak::<FetchTasklet>::create(
             response_js,
@@ -1742,14 +1893,15 @@ impl FetchTasklet {
             jsc::WeakRefType::FetchResponse,
             self,
         );
-        let response_ptr = response.as_ptr();
+        if self.is_waiting_body
+            && let Some(trace) = &self.trace
+        {
+            trace.tie_stores_to(&global_this, response_js);
+        }
         self.native_response.set(Some(response));
         // Response-owned listener so abort still errors the body after this tasklet detaches its own.
         if let Some(signal) = self.abort_signal() {
-            // SAFETY: `native_response` and the wrapper each hold a ref on the live heap allocation.
-            unsafe {
-                Response::attach_abort_signal(response_ptr, &global_this, signal, self.context)
-            };
+            Response::attach_abort_signal(&wrapper, &global_this, signal, self.context);
         }
         response_js
     }
@@ -1758,7 +1910,7 @@ impl FetchTasklet {
         cx: &bun_jsc::JsThread<'_>,
         fetch_options: FetchOptions,
         promise: jsc::JSPromiseStrong,
-    ) -> crate::Result<(*mut FetchTasklet, Box<AsyncHTTP<'static>>)> {
+    ) -> (RefPtr<FetchTasklet>, Box<AsyncHTTP<'static>>) {
         let mut fetch_tasklet = Box::new(FetchTasklet {
             sink: None,
             async_http_id: None,
@@ -1771,6 +1923,8 @@ impl FetchTasklet {
             request_body: fetch_options.body,
             request_body_streaming_buffer: None,
             scheduled_response_buffer: MutableString::default(),
+            is_out_of_memory: false,
+            is_held_body_reported: false,
             response: jsc::Weak::default(),
             native_response: JsCell::new(None),
             response_stream: Default::default(),
@@ -1788,7 +1942,6 @@ impl FetchTasklet {
             context: cx.context().id(),
             signals: Signals::default(),
             signal_store: http::signals::Store::unclaimed(),
-            has_schedule_callback: AtomicBool::new(false),
             abort_reason: StrongOptional::empty(),
             check_server_identity: fetch_options.check_server_identity,
             fetch_session: fetch_options.fetch_session,
@@ -1801,6 +1954,7 @@ impl FetchTasklet {
             is_waiting_request_stream_start: false,
             mutex: Mutex::new(),
             tracker: AsyncTaskTracker::init(cx.vm()),
+            trace: None,
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
         });
 
@@ -1855,12 +2009,14 @@ impl FetchTasklet {
 
         let sendfile = fetch_tasklet.request_body.take_sendfile();
 
-        let fetch_tasklet_ptr = bun_core::heap::into_raw(fetch_tasklet);
-        // SAFETY: just allocated, and `fetch_tasklet` is not used once `fetch_tasklet_ptr` is
-        // dereferenced. `'static`: `http` is an `AsyncHTTP<'static>` that borrows (headers_buf,
+        let js_ref = RefPtr::from(fetch_tasklet);
+        let fetch_tasklet_ptr = js_ref.as_ptr();
+        // SAFETY: just allocated, `js_ref` is not dereferenced here, and `fetch_tasklet` is not
+        // used once `fetch_tasklet_ptr` is dereferenced.
+        // `'static`: `http` is an `AsyncHTTP<'static>` that borrows (headers_buf,
         // request_body, unix_socket_path) FetchTasklet-owned storage. NOT process-lifetime:
         // `request_headers.buf`, `request_body` and `unix_socket_path` are not reallocated for the
-        // lifetime of the request, whose ref on the tasklet goes after `callback` has dropped it.
+        // time the request has them. Its ref on the tasklet goes after `callback` has dropped it.
         let fetch_tasklet: &'static mut FetchTasklet = unsafe { &mut *fetch_tasklet_ptr };
 
         // This task gets queued on the HTTP thread.
@@ -1916,6 +2072,7 @@ impl FetchTasklet {
         );
         http.client.flags.is_streaming_request_body = is_stream;
         http.client.flags.forced_protocol = fetch_options.forced_protocol;
+        http.client.flags.unfinished_stream = http::UnfinishedStream::Accept;
         http.client.flags.is_node_http_client = fetch_options.is_node_http_client;
         fetch_tasklet.is_waiting_request_stream_start = is_stream;
         if is_stream {
@@ -1957,7 +2114,7 @@ impl FetchTasklet {
             // SAFETY: the tasklet is heap-allocated and drops its handle with itself.
             unsafe { jsc::AbortHandle::follow_owner(fetch_tasklet_ptr, signal) };
         }
-        Ok((fetch_tasklet_ptr, http))
+        (js_ref, http)
     }
 
     pub(crate) fn abort_listener(&mut self, reason: JSValue) {
@@ -1966,6 +2123,10 @@ impl FetchTasklet {
         reason.ensure_still_alive();
         this.abort_reason.set(&this.global_this, reason);
         this.abort_task();
+        if let Some(trace) = &this.trace {
+            // The body is rejected before the last update.
+            crate::dispatch::fold(trace.publisher().abort(&this.global_this, reason));
+        }
         if this.sink_mut().is_some() {
             this.cancel_request_body_sink(reason);
             return;
@@ -1987,8 +2148,8 @@ impl FetchTasklet {
     /// This is ALWAYS called from the http thread and we cannot touch the buffer here because is locked
     fn on_write_request_data_drain(this: *mut FetchTasklet) {
         // SAFETY: the HTTP thread's ref keeps `this` alive.
-        let task = unsafe { RefPtr::init_ref(this) }.into_raw();
-        let task = ConcurrentTask::create_from(task.cast::<FetchTaskletRequestDrain>());
+        let task = unsafe { RefPtr::init_ref(this) };
+        let task = ConcurrentTask::create::<FetchTaskletRequestDrain>(task);
         Self::from_raw_ref(this).ticket().post(task);
     }
 
@@ -2057,6 +2218,9 @@ impl FetchTasklet {
             }
             self.request_body_len_written = written;
         }
+        if self.trace.is_some() {
+            self.trace_sent_chunk(&data);
+        }
         let len = utf8_len as BlobSizeType;
         let Some(thread_safe_stream_buffer) = self.request_body_streaming_buffer.as_deref() else {
             return Writable::Done;
@@ -2102,6 +2266,26 @@ impl FetchTasklet {
 
         // pause the stream if we hit the high water mark
         result
+    }
+
+    #[cold]
+    fn trace_sent_chunk(&mut self, data: &EncodedChunk<'_>) {
+        let Some(trace) = &self.trace else { return };
+        let mut needs_task = false;
+        if trace.events.wants_sent_chunks() {
+            let mut chunk = Vec::new();
+            data.append_utf8_into(&mut chunk);
+            needs_task = (trace.events).push(TraceEvent::BodyChunkSent(chunk.into()));
+        }
+        if self.declared_request_body_len == Some(self.request_body_len_written) {
+            needs_task |= trace.events.push(TraceEvent::DeclaredLengthSent);
+        }
+        if needs_task {
+            // SAFETY: `self` is the live heap tasklet.
+            let task = unsafe { RefPtr::init_ref(std::ptr::from_mut(self)) };
+            let event_loop = self.global_this.bun_vm().event_loop();
+            event_loop.enqueue_task(Task::new::<FetchTaskletTrace>(task));
+        }
     }
 
     pub(crate) fn write_end_request(&mut self, err: Option<JSValue>) {
@@ -2171,34 +2355,36 @@ impl FetchTasklet {
     }
 
     /// Cancel an in-flight request-body sink: stores the abort reason, aborts
-    /// the HTTP task, marks the sink ended/done, and fires the controller's
-    /// onClose (which cancels the upstream ReadableStream reader).
+    /// the HTTP task, and closes the sink.
     pub(crate) fn cancel_request_body_sink(&mut self, reason: JSValue) {
-        let Some(sink) = self.sink_mut() else {
-            return;
-        };
-        if sink.ended {
+        if self.sink_mut().is_none_or(|sink| sink.ended) {
             return;
         }
+        if !reason.is_empty_or_undefined_or_null() && !self.abort_reason.has() {
+            let global_this = self.global_this;
+            self.abort_reason.set(&global_this, reason);
+        }
+        self.abort_task();
+        self.close_request_body_sink();
+    }
+
+    /// Fires the controller's onClose, which cancels the upstream ReadableStream reader.
+    fn close_request_body_sink(&mut self) {
+        let Some(sink) = self.sink_mut().filter(|sink| !sink.ended) else {
+            return;
+        };
         sink.ended = true;
         sink.done = true;
         let is_native = matches!(
             sink.source,
             SourceHandle::ByteStream(_) | SourceHandle::FileReader(_)
         );
-        if !reason.is_empty_or_undefined_or_null() && !self.abort_reason.has() {
-            let global_this = self.global_this;
-            self.abort_reason.set(&global_this, reason);
-        }
-        self.abort_task();
-        if let Some(sink) = self.sink_mut() {
-            sink.pending.result = Writable::Done;
-            sink.pending.run();
-            sink.source.close(None);
-            if is_native {
-                // No pump promise will settle. This may be the last ref.
-                drop(sink.task.take());
-            }
+        sink.pending.result = Writable::Done;
+        sink.pending.run();
+        sink.source.close(None);
+        if is_native {
+            // No pump promise will settle. This may be the last ref.
+            drop(sink.task.take());
         }
     }
 
@@ -2226,26 +2412,53 @@ impl FetchTasklet {
         cx: &bun_jsc::JsThread<'_>,
         fetch_options: FetchOptions,
         promise: jsc::JSPromiseStrong,
-    ) -> crate::Result<*mut FetchTasklet> {
+    ) -> JsResult<()> {
         http::http_thread::init(&http::http_thread::InitOpts::default());
-        let (node, request) = Self::get(cx, fetch_options, promise)?;
+        let (js_ref, mut request) = Self::get(cx, fetch_options, promise);
+        let node = js_ref.as_ptr();
 
         let node_ref = Self::from_raw_mut(node);
         node_ref.poll_ref.ref_(bun_io::js_vm_ctx());
 
-        // SAFETY: the ref that `get` made it with.
-        let js_ref = node_ref.js_ref.insert(unsafe { RefPtr::from_raw(node) });
+        let js_ref = node_ref.js_ref.insert(JsThreadRef(js_ref));
         // Out on the HTTP thread from here until its final callback: its context
         // aborts it when it stops, and the VM waits for it (the ticket).
         node_ref.http_ref = Some(HttpThreadRef {
-            tasklet: js_ref.clone().into_non_null(),
+            tasklet: Some(js_ref.0.clone()),
             ticket: cx.vm().ticket(),
         });
         // SAFETY: as in `get`.
         unsafe { jsc::AbortHandle::arm_owner(node, cx.context()) };
+        let traced = match fetch_trace::hook(cx.global()) {
+            Some(hook) => Self::start_trace(node, cx.global(), hook, &mut request),
+            None => Ok(()),
+        };
+        if traced.is_err() {
+            let node = Self::from_raw_ref(node);
+            node.abort_task();
+            // The caller does not get it.
+            if let Some(promise) = node.promise.value_or_empty().as_any_promise() {
+                promise.set_handled(cx.global().vm());
+            }
+        }
         http::HTTPThread::schedule([request]);
+        traced
+    }
 
-        Ok(node)
+    /// A subscriber can abort the request, which fails when it starts then.
+    #[cold]
+    fn start_trace(
+        this: *mut FetchTasklet,
+        global: &JSGlobalObject,
+        hook: JSValue,
+        request: &mut AsyncHTTP<'static>,
+    ) -> JsResult<()> {
+        let mut trace = FetchTrace::new(global, hook, Self::post_trace_events, this)?;
+        let headers = trace.publisher().first_hop(global, request)?;
+        trace.capture_stores(global);
+        request.set_trace(trace.events.clone(), headers);
+        Self::from_raw_mut(this).trace = Some(trace);
+        Ok(())
     }
 
     /// Called from HTTP thread. Handles HTTP events received from socket.
@@ -2274,7 +2487,7 @@ impl FetchTasklet {
         let task_ref = Self::from_raw_mut(task);
         // Before the lock, so that it is freed after the unlock.
         let body_owned = core::mem::take(&mut result.body_owned);
-        let _lock = task_ref.mutex.lock_guard();
+        let lock = task_ref.mutex.lock_guard();
 
         bun_output::scoped_log!(
             FetchTasklet,
@@ -2325,31 +2538,48 @@ impl FetchTasklet {
             if success && task_ref.result.has_more {
                 return;
             }
-        } else if success {
+        } else if success && !task_ref.is_out_of_memory {
             let scheduled = &mut task_ref.scheduled_response_buffer;
             if body.is_empty() && !body_owned.is_empty() && scheduled.list.is_empty() {
                 scheduled.list = body_owned;
             } else {
-                // Grow to Content-Length once so the per-packet append below
-                // doesn't leave the ~2x doubling over-capacity that the
-                // ArrayBuffer would adopt. Only for a consumer that wants the whole body.
-                if task_ref.signal_store.body_receive_mode() == BodyReceiveMode::BufferAll {
-                    if let http::BodySize::ContentLength(n) = task_ref.body_size {
-                        if n > scheduled.list.capacity() {
-                            let additional = n
-                                .min(SCHEDULED_PRERESERVE_MAX)
-                                .saturating_sub(scheduled.list.len());
-                            let _ = scheduled.list.try_reserve_exact(additional);
-                        }
-                    }
-                }
                 let chunk = if body.is_empty() {
                     body_owned.as_slice()
                 } else {
                     body
                 };
-                if !chunk.is_empty() {
-                    bun_core::handle_oom(scheduled.write(chunk));
+                // Grow to Content-Length once so the per-packet append below
+                // doesn't leave the ~2x doubling over-capacity that the
+                // ArrayBuffer would adopt. Only for a consumer that wants the whole body.
+                if task_ref.signal_store.body_receive_mode() == BodyReceiveMode::BufferAll {
+                    if let http::BodySize::ContentLength(n) = task_ref.body_size {
+                        let (n, len) = (n.min(SCHEDULED_PRERESERVE_MAX), scheduled.list.len());
+                        let needed = len + chunk.len();
+                        let likely = task_ref.result.likely_len_of_rest.map(|rest| {
+                            let rest = rest.clamp(needed / 2, needed + GUESS_BEYOND_DOUBLING_MAX);
+                            needed + if task_ref.result.has_more { rest } else { 0 }
+                        });
+                        if n.max(needed) > scheduled.list.capacity() {
+                            let additional = n.max(likely.unwrap_or(0)).saturating_sub(len);
+                            let _ = scheduled.list.try_reserve_exact(additional);
+                        }
+                    }
+                }
+                if scheduled.list.try_reserve(chunk.len()).is_ok() {
+                    scheduled.list.extend_from_slice(chunk);
+                    let mut exact = Vec::new();
+                    if !task_ref.result.has_more
+                        && task_ref.result.likely_len_of_rest.is_some()
+                        && scheduled.list.len() < scheduled.list.capacity() / 2
+                        && exact.try_reserve_exact(scheduled.list.len()).is_ok()
+                    {
+                        exact.extend_from_slice(&scheduled.list);
+                        scheduled.list = exact;
+                    }
+                } else {
+                    *scheduled = MutableString::default();
+                    task_ref.is_out_of_memory = true;
+                    task_ref.abort_transport();
                 }
             }
             if task_ref.result.has_more
@@ -2359,21 +2589,23 @@ impl FetchTasklet {
             }
         }
 
-        if let Err(has_schedule_callback) = task_ref.has_schedule_callback.compare_exchange(
-            false,
-            true,
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        ) {
-            if has_schedule_callback {
+        if task_ref.is_out_of_memory {
+            if task_ref.result.has_more {
                 return;
             }
+            task_ref.result.fail = Some(bun_alloc::AllocError.into());
         }
-        let ct = core::ptr::NonNull::from(task_ref.concurrent_task.from(task));
-        // `ct` is the inline `concurrent_task` field of the heap tasklet; the
-        // queue takes ownership of its `next` link. This thread's ref keeps the
-        // tasklet (and the ticket in it) alive across the post.
-        task_ref.ticket().post_intrusive(ct);
+
+        let Some(js_ref) = task_ref.js_ref.take() else {
+            return;
+        };
+        let update = Task::new::<Self>(js_ref);
+        // SAFETY: `js_ref` was there, so the node is in no queue, and `update` keeps it alive.
+        let update = unsafe { ConcurrentTask::in_place(&raw mut task_ref.concurrent_task, update) };
+        // After the unlock: the post wakes the JS thread, whose first step is to take this lock.
+        drop(lock);
+        // This thread's ref keeps the ticket alive across the post.
+        Self::from_raw_ref(task).ticket().post(update);
     }
 }
 
@@ -2484,13 +2716,13 @@ pub(crate) struct FetchTaskletPromiseSettle {
 impl FetchTaskletPromiseSettle {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(mut self: Box<Self>) -> JsResult<()> {
-        let prom = self.promise.value_or_empty().as_any_promise().unwrap();
+        let prom = self.promise.get();
         let res = self.held.swap();
         res.ensure_still_alive();
         if self.success {
             prom.resolve(&self.global_object, res)
         } else {
-            prom.reject_with_async_stack(&self.global_object, res)
+            prom.reject_with_async_stack(&self.global_object, Ok(res))
         }
     }
 }

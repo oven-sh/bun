@@ -15,7 +15,6 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use bun_core::strings::AsciiStatus;
 use bun_http_types::MimeType::MimeType;
@@ -23,20 +22,12 @@ use bun_ptr::RefPtr;
 
 use crate::JsCell;
 use crate::node_path::{PathLike, PathOrFileDescriptor};
-use crate::{JSGlobalObject, JSValue, JsClass, WrapperGuard};
+use crate::{GlobalRef, JSGlobalObject, JSValue, JsClass, WrapperGuard};
 
 /// Blob size type. Values are masked to 52 bits at the boundary.
 pub type SizeType = u64;
 /// Maximum blob size (52 bits).
 pub const MAX_SIZE: SizeType = (1u64 << 52) - 1;
-
-#[cfg(not(windows))]
-#[repr(u8)]
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum ClosingState {
-    Running,
-    Closing,
-}
 
 /// A Blob's `type` string with ownership encoded in the variant, so assigning
 /// a new value drops the old one and a static pointer can never be freed.
@@ -168,15 +159,15 @@ pub struct Blob {
     /// Public so `bun_runtime` can construct `Blob { ref_count: …, .. }`
     /// literals.
     pub ref_count: bun_ptr::RawRefCount,
-    pub global_this: Cell<*const JSGlobalObject>,
+    pub global_this: Cell<Option<GlobalRef>>,
     pub last_modified: Cell<f64>,
     /// Only used by `<input type="file">` / `File` (issue #10178).
     pub name: bun_ptr::JsCell<bun_core::String>,
 }
 
-// SAFETY: `global_this` is dereferenced only on its owning JS thread; blobs
-// that cross threads (object-URL registry entries, the standalone-graph
-// template) carry a null global and a `make_thread_shareable()`d `name`;
+// SAFETY: `global_this` is dereferenced only on its owning JS thread: pool jobs
+// carry it unread, and what VMs share (object-URL registry entries, the standalone-graph
+// template) has `None` and a `make_thread_shareable()`d `name`;
 // `store` (`RefPtr<Store>`) / `content_type` are atomically refcounted and
 // `Store::is_all_ascii` is atomic.
 unsafe impl Send for Blob {}
@@ -198,7 +189,7 @@ impl Default for Blob {
             charset: Cell::new(AsciiStatus::Unknown),
             is_jsdom_file: Cell::new(false),
             ref_count: bun_ptr::RawRefCount::init(0),
-            global_this: Cell::new(core::ptr::null()),
+            global_this: Cell::new(None),
             last_modified: Cell::new(0.0),
             name: bun_ptr::JsCell::new(bun_core::String::DEAD),
         }
@@ -290,13 +281,12 @@ impl Blob {
     /// blobs (e.g. structured-clone payloads before the receiving thread
     /// patches it in); every JS-reachable `Blob` has it set at construction.
     #[inline]
-    pub fn global_this(&self) -> Option<&JSGlobalObject> {
-        // When non-null, `global_this` was stored from a live `&JSGlobalObject`
-        // whose VM outlives this `Blob` (the JS heap that owns the `Blob` is
-        // itself owned by that global). `JSGlobalObject` is an `opaque_ffi!`
-        // ZST handle; `opaque_ref` is the centralised non-null-ZST deref proof.
-        let p = self.global_this.get();
-        (!p.is_null()).then(|| JSGlobalObject::opaque_ref(p))
+    pub fn global_this(&self) -> Option<GlobalRef> {
+        self.global_this.get()
+    }
+
+    pub fn set_global_this(&self, global_this: &JSGlobalObject) {
+        self.global_this.set(Some(global_this.into()));
     }
 
     pub fn init_with_store(store: RefPtr<Store>, global_this: &JSGlobalObject) -> Blob {
@@ -310,7 +300,7 @@ impl Blob {
         blob.size.set(size);
         blob.store.set(Some(store));
         blob.content_type.set(content_type);
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
@@ -325,14 +315,14 @@ impl Blob {
         let blob = Blob::default();
         blob.size.set(size);
         blob.store.set(store);
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
     #[inline]
     pub fn init_empty(global_this: &JSGlobalObject) -> Blob {
         let blob = Blob::default();
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
@@ -735,6 +725,7 @@ pub mod store {
     /// A blob store referencing a file on disk.
     #[derive(Clone)]
     pub struct File {
+        /// Never written again. Pool jobs read it, `mode` and `seekable`, and write `last_modified`, without a lock.
         pub pathlike: PathOrFileDescriptor<'static>,
         pub mime_type: MimeType,
         pub is_atty: Option<bool>,
@@ -914,34 +905,6 @@ pub mod store {
         #[inline]
         pub fn has_one_ref(&self) -> bool {
             self.ref_count.has_one_ref()
-        }
-
-        /// Consumes one reference; on last
-        /// ref, drops & frees the heap `Store`.
-        ///
-        /// # Safety
-        /// `this` must point to a live `Store` originally allocated via
-        /// `RefPtr::new`, and the caller must own one outstanding
-        /// reference being released.
-        #[inline]
-        pub unsafe fn deref(this: NonNull<Store>) {
-            // SAFETY: caller contract.
-            unsafe { bun_ptr::ThreadSafeRefCount::<Self>::deref(this.as_ptr()) };
-        }
-
-        /// `JSCArrayBuffer` deallocator hook. Only ever passed as a
-        /// callback fn pointer, so no `#[unsafe(no_mangle)]` here.
-        pub extern "C" fn external(
-            ptr: *mut core::ffi::c_void,
-            _: *mut core::ffi::c_void,
-            _: usize,
-        ) {
-            let Some(this) = NonNull::new(ptr.cast::<Store>()) else {
-                return;
-            };
-            // SAFETY: caller passes a `*Store` (originally leaked via
-            // `heap::alloc`) as the opaque pointer.
-            unsafe { Store::deref(this) };
         }
 
         /// Mutable access to `data` through a shared handle. The caller must

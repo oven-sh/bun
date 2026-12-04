@@ -66,17 +66,11 @@ pub struct UpdateRequestIndex(
     >,
 );
 
-/// Park CLI-lifetime bytes in a process-lifetime static so LSan sees them as
-/// reachable. `UpdateRequest::name`/`version_buf` store raw `&'static`/
+/// Leaks `b`. `UpdateRequest::name`/`version_buf` store raw `&'static`/
 /// `RawSlice` views because they may later be repointed at lockfile buffers.
 fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
-    static ANCHOR: bun_threading::Guarded<Vec<Box<[u8]>>> = bun_threading::Guarded::new(Vec::new());
-    let ptr: *const [u8] = &raw const *b;
-    ANCHOR.lock().push(b);
-    // SAFETY: `b`'s heap allocation is owned by `ANCHOR` for the rest of the
-    // process. `Box<[u8]>` is a fat pointer; pushing it into the Vec moves
-    // only the pointer, not the heap data.
-    unsafe { &*ptr }
+    bun_core::asan::ignore_object(b.as_ptr().cast());
+    Box::leak(b)
 }
 
 impl UpdateRequest {
@@ -175,19 +169,10 @@ impl UpdateRequest {
         // remove
         'outer: for positional in positionals {
             let mut input: Vec<u8> = strings::trim(positional, b" \n\r\t").to_vec();
-            {
-                // Replacing "\\\\" (2 bytes) with "/" (1 byte) never grows the string, so a
-                // buffer of `input.len` bytes is always sufficient. Previously this was a
-                // fixed `[2048]u8` stack array which overflowed for longer positionals.
-                let mut temp = vec![0u8; input.len()];
-                // `strings::replace` returns the replacement count.
-                let len = strings::replace(&input, b"\\\\", b"/", &mut temp);
-                let new_len = input.len() - len;
-                let input2 = &mut temp[..new_len];
-                bun_paths::resolve_path::platform_to_posix_in_place(input2);
-                input[..new_len].copy_from_slice(input2);
-                input.truncate(new_len);
+            if cfg!(windows) || !input.starts_with(b"/") {
+                input = strings::replace_owned(&input, b"\\\\", b"/");
             }
+            bun_paths::to_portable_in_place(&mut input);
             match subcommand {
                 Subcommand::Link | Subcommand::Unlink => {
                     if !input.starts_with(b"link:") {

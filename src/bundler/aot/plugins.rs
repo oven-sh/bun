@@ -2,7 +2,6 @@ use bun_aot::load::source_provider::{
     Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
 };
 use bun_ast::{Kind, Loader, Log, Msg, Range};
-use bun_core::strings;
 use bun_ptr::detach_lifetime;
 use bun_sema::util::{FxHashMap, ShardedMap, SharedSort};
 use bun_threading::{Condvar, Guarded};
@@ -11,6 +10,7 @@ use std::borrow::Cow;
 
 use super::options::in_memory_files_by_path;
 use crate::BundleV2;
+use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
     Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
@@ -255,7 +255,8 @@ impl PluginRequests {
         }
         match self.written_keys.get(module.path) {
             Some(key) => Cow::Borrowed(&**key),
-            None => with_separators_of_host(module.path, cfg!(windows)),
+            // The compiler writes `C:/a/b.ts`. A filter may be written for `C:\a\b.ts`.
+            None => bun_paths::to_native(module.path),
         }
     }
 
@@ -366,9 +367,10 @@ impl PluginRequests {
         debug_assert!(self.drain_waiter.state.lock().answer.is_none());
         let drain_waiter = NonNull::from_ref(self.drain_waiter.as_ref());
         self.with_bundle(|bundle| {
-            debug_assert!(bundle.drain_defer_task.waiter.is_none());
-            bundle.drain_defer_task.waiter = Some(drain_waiter);
-            bundle.drain_defer_task.schedule();
+            debug_assert!(bundle.drain_defer_task.waiter.get().is_none());
+            bundle.drain_defer_task.waiter.set(Some(drain_waiter));
+            // SAFETY: waited for below, by the only caller at a time.
+            unsafe { DeferredBatch::schedule(bundle) };
         });
         match self.drain_waiter.wait_for_answer() {
             Answer::Drained => {}
@@ -394,15 +396,6 @@ impl PluginRequests {
         let loaded = loaded_from_value(value, || file, default_loader, log);
         (namespace, path, loaded)
     }
-}
-
-// The compiler writes `C:/a/b.ts`. The bundler tells a plugin `C:\a\b.ts`, and a filter may be written for that.
-pub(super) fn with_separators_of_host(path: &[u8], is_windows: bool) -> Cow<'_, [u8]> {
-    if !is_windows || !strings::contains_char(path, b'/') {
-        return Cow::Borrowed(path);
-    }
-    let to_backslash = |&byte: &u8| if byte == b'/' { b'\\' } else { byte };
-    Cow::Owned(path.iter().map(to_backslash).collect())
 }
 
 fn load_value(answer: Answer) -> LoadValue {
@@ -512,15 +505,6 @@ mod tests {
             Ok(Loaded::Source { contents, loader: Loader::Ts, is_from_plugin: false })
                 if &**contents == b"from file"
         )
-    }
-
-    #[test]
-    fn told_paths_have_the_separators_of_the_host() {
-        assert_eq!(
-            &*with_separators_of_host(b"C:/a/b.ts", true),
-            b"C:\\a\\b.ts"
-        );
-        assert_eq!(&*with_separators_of_host(b"/a/b.ts", false), b"/a/b.ts");
     }
 
     #[test]

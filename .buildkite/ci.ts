@@ -170,6 +170,10 @@ type Platform = Target & {
   tier?: Tier;
   /** What a test platform runs in place of every test, in one shard. */
   tests?: string[];
+  /** What a test platform leaves out of every test. The rest fits in half the shards. */
+  excludeTests?: string[];
+  /** Debian and Ubuntu each run a part of test/aot (distroOfAotTest() in scripts/runner.node.ts), in as many shards as evens the two. */
+  shardsForPartOfAot?: number;
 };
 
 type AzureVmTier = "build" | "test";
@@ -232,8 +236,7 @@ const buildPlatforms: Platform[] = [
   // as macOS above. There is no native Windows build lane: the Windows fleet
   // only runs tests, signing, and baseline verification, against these
   // artifacts (see testPlatforms), and these are the Windows artifacts the
-  // release ships. x64 uses ThinLTO + cross-language LTO by default; arm64
-  // stays non-LTO (no windows-arm64-lto WebKit prebuilt, see config.ts).
+  // release ships.
   { os: "windows", arch: "x64", crossCompile: true, distro: "debian", release: "13" },
   { os: "windows", arch: "aarch64", crossCompile: true, distro: "debian", release: "13" },
 ];
@@ -255,8 +258,8 @@ const testPlatforms: Platform[] = [
   { os: "darwin", arch: "aarch64", release: "26", tier: "latest" },
   { os: "darwin", arch: "aarch64", release: "14", tier: "previous" },
   { os: "darwin", arch: "x64", release: "14", tier: "latest" },
-  { os: "linux", arch: "aarch64", distro: "debian", release: "13", tier: "latest" },
-  { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest" },
+  { os: "linux", arch: "aarch64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
+  { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
   { os: "linux", arch: "x64", profile: "asan", distro: "debian", release: "13", tier: "latest" },
   // A Bun built with --hardened=on never reads the environment variables that tests steer Bun with, so it runs the tests
   // that are written for it. On any other build they skip themselves. The last never does.
@@ -277,8 +280,8 @@ const testPlatforms: Platform[] = [
       "aot/the-build-under-test",
     ],
   },
-  { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest" },
-  { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest" },
+  { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
+  { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
   { os: "linux", arch: "aarch64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
   { os: "linux", arch: "x64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
   { os: "windows", arch: "x64", release: "2019", tier: "oldest" },
@@ -472,12 +475,8 @@ function getBuildAgent(platform: Platform): Ec2Agent {
   // Every build lane runs on the single debian-13 aarch64 host image
   // (buildHostPlatform) and cross-compiles to its target; the target's
   // os/arch only affect build args, not agent tags or image-name.
-  const { os, arch, abi, profile } = platform;
-  // Lanes without C/C++ LTO (see ltoDefault in scripts/build/config.ts) get 32 vCPUs. That was sized when rustc ran a
-  // fat LTO inside cargo beside the C++ compile (~20s lost to the overlap on 16); not re-measured since the link runs
-  // the Rust LTO.
-  const nonLto =
-    profile === "asan" || abi === "android" || os === "freebsd" || (os === "windows" && arch === "aarch64");
+  // Lanes without LTO (see ltoDefault in scripts/build/config.ts) get 32 vCPUs.
+  const nonLto = platform.profile === "asan";
   return getEc2Agent(buildHostPlatform, {
     // Replaces the c8g.4xlarge (C++) + r8g.2xlarge (cargo + ThinLTO link; r8g.4xlarge for asan) pair.
     instanceType: nonLto ? "r8g.8xlarge" : "r8g.4xlarge",
@@ -529,13 +528,15 @@ function getTestAgent(platform: Platform): Agent {
   }
 
   if (profile === "asan") {
-    // Same rationale as the aarch64 asan branch above.
+    // Same rationale as the aarch64 asan branch above. test/aot keeps every vCPU
+    // busy: one of r8a is a core, one of r7i half a core.
     return getEc2Agent(platform, {
-      instanceType: "r7i.2xlarge",
+      instanceType: "r8a.2xlarge",
     });
   }
+  // c8a is to c7i what r8a is to r7i. Alpine counts instructions, and trace-order orders the SIMD code that its processor picks.
   return getEc2Agent(platform, {
-    instanceType: musl ? "m7i.xlarge" : "c7i.xlarge",
+    instanceType: musl ? "m7i.xlarge" : platform.shardsForPartOfAot ? "c8a.xlarge" : "c7i.xlarge",
   });
 }
 
@@ -644,22 +645,6 @@ function needsBaselineVerification(platform: Platform): boolean {
   return false;
 }
 
-// Ubuntu 20.04's qemu 4.2 mis-emulates concurrent atomics in same-arch user mode; after #34009
-// (mimalloc per-thread heaps) the SIMD baseline test segfaults/deadlocks in `_mi_theap_init`
-// ~10-20% of x64 runs and ~5% of aarch64 runs. qemu 9.1 is 40/40 green. Static-pie binaries.
-const PINNED_QEMU = {
-  x64: {
-    url: "https://github.com/ziglang/qemu-static/releases/download/9.1.0/qemu-linux-x86_64-9.1.0.tar.xz",
-    sha256: "1ac92f632417d981810fda891e4a1b20f2d71f50f9ec705532afa8162b449c70",
-    binary: "qemu-linux-x86_64-9.1.0/bin/qemu-x86_64",
-  },
-  aarch64: {
-    url: "https://github.com/ziglang/qemu-static/releases/download/9.1.0/qemu-linux-aarch64-9.1.0.tar.xz",
-    sha256: "5a82a96ac74932a802fb5753673beff27359faea8736286477b0bf2c268fd06d",
-    binary: "qemu-linux-aarch64-9.1.0/bin/qemu-aarch64",
-  },
-};
-
 /**
  * Returns the emulator binary name for the given platform.
  * Linux uses QEMU user-mode; Windows uses Intel SDE.
@@ -670,8 +655,8 @@ function getEmulatorBinary(platform: Platform): string {
   // downloadmirror.intel.com sits behind a bot challenge
   // that blocks non-browser clients, so it cannot be downloaded at job time.
   if (os === "windows") return `${locations.intelSde}\\sde.exe`;
-  // Fetched into the checkout root by the setup command below (see PINNED_QEMU).
-  return `./${PINNED_QEMU[arch].binary}`;
+  // Baked into every Linux image (the `qemuUser` tool): a download in the step failed whenever github.com did.
+  return locations.qemuUser[arch];
 }
 
 function hasWebKitChanges(options: PipelineOptions): boolean {
@@ -728,20 +713,11 @@ function getVerifyBaselineStep(platform: Platform, options: PipelineOptions): Co
           `buildkite-agent artifact download '${profileDir}.zip' . --step ${targetKey}-build-bun`,
           `unzip -o '${profileDir}.zip'`,
           `chmod +x ${profileDir}/${profileExe}`,
-          // Linux lanes pin a known-good qemu (see PINNED_QEMU). sha256 check makes a
-          // truncated/hijacked download a hard failure before anything runs under it.
-          ...(abi === "android"
-            ? [] // --skip-emulation: no emulator needed
-            : [
-                `curl -fsSL --retry 5 --connect-timeout 15 --max-time 120 -o ./qemu.tar.xz '${PINNED_QEMU[platform.arch].url}'`,
-                `echo '${PINNED_QEMU[platform.arch].sha256}  ./qemu.tar.xz' | sha256sum -c -`,
-                `tar -xJf ./qemu.tar.xz '${PINNED_QEMU[platform.arch].binary}'`,
-              ]),
         ];
 
   // verify-baseline is not a build lane: it stays on a host whose arch matches
-  // the TARGET so PINNED_QEMU's host-arch-specific static binaries keep working
-  // (the link agent is now always arm64 and can't run the x86_64-host qemu).
+  // the TARGET, because an image has the qemu-user of its own arch only
+  // (the link agent is now always arm64 and has no qemu-x86_64).
   const host = getVerifyBaselineHost(platform);
   const agents =
     os === "windows"
@@ -873,6 +849,19 @@ function getCargoTestStep(buildId: string | undefined): CommandStep {
   };
 }
 
+/** The unit tests of the Rust crates that only run on Windows (scripts/rust-test.ts). They need nothing of the build. */
+function getWindowsCargoTestStep(platform: Platform): CommandStep {
+  return {
+    key: `${getPlatformKey(platform)}-cargo-test`,
+    label: `${getPlatformLabel(platform)} - cargo-test`,
+    agents: getTestAgent(platform),
+    retry: getRetry(),
+    cancel_on_build_failing: isMergeQueue(),
+    timeout_in_minutes: 15,
+    command: "pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 bun run rust:test",
+  };
+}
+
 interface TestOptions {
   buildId?: string | undefined;
   testFiles?: string[] | undefined;
@@ -897,6 +886,7 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // source-tree lints and build-script unit tests that never touch the built
     // binary; run in .github/workflows/source-lints.yml instead
     args.push("--exclude=internal/source-lints");
+    args.push(...(platform.excludeTests ?? []).map(test => `--exclude=${test}`));
   }
 
   const depends: string[] = [];
@@ -921,11 +911,20 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // connected at upload but drops off during the build wait, so the
     // step sits `scheduled` with nobody to take it. That holds only this
     // PR's own build, and a cancel clears it.
-    parallelism: platform.tier === "beta" || platform.tests ? 1 : os === "darwin" ? 4 : os === "windows" ? 8 : 20,
+    parallelism:
+      platform.tier === "beta" || platform.tests
+        ? 1
+        : os === "darwin"
+          ? platform.excludeTests
+            ? 2
+            : 4
+          : os === "windows"
+            ? 8
+            : (profile !== "asan" && platform.shardsForPartOfAot) || 20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
     // The beta lane runs the whole suite as one shard on one box (~35 min).
-    timeout_in_minutes:
-      platform.tier === "beta" ? 60 : profile === "asan" || os === "windows" || os === "darwin" ? 45 : 30,
+    // The runner ends a batch 5 minutes before the limit.
+    timeout_in_minutes: platform.tier === "beta" ? 60 : 45,
     env: {
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
       // Platform smoke check: runner.node.ts asserts the agent matches what
@@ -1814,7 +1813,14 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   // Untiered: any arm64 mac agent, whatever macOS it runs, can take it.
   const prDarwinTestPlatforms: Platform[] = [
     { os: "darwin", arch: "aarch64", release: "any" },
-    { os: "darwin", arch: "x64", release: "any" },
+    // There are 9 Intel machines for every PR, and a job that waits an hour for one expires and turns the build red.
+    // Linux x64 and macOS arm64 run what is left out here, and main runs all of it on Intel.
+    {
+      os: "darwin",
+      arch: "x64",
+      release: "any",
+      excludeTests: ["aot/", "cli/check/", "cli/lint/", "cli/format/"],
+    },
   ];
   const darwinTestsEnabled =
     isMainBranch() ||
@@ -1863,6 +1869,18 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
             { key: getPlatformKey(cargoTestPlatform), group: getPlatformLabel(cargoTestPlatform), steps: [step] },
             ...getImageDependsOn(cargoTestPlatform, baking),
           ),
+          ...relevantTestPlatforms
+            .filter(({ os, profile = "release" }) => os === "windows" && profile === "release")
+            .map(platform =>
+              getStepWithDependsOn(
+                {
+                  key: getPlatformKey(platform),
+                  group: getPlatformLabel(platform),
+                  steps: [getWindowsCargoTestStep(platform)],
+                },
+                ...getImageDependsOn(platform, baking),
+              ),
+            ),
         );
       }
     }

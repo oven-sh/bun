@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bun_collections::LinearFifo;
 use bun_collections::linear_fifo::DynamicBuffer;
 use bun_core::Unaligned;
-use bun_event_loop::{BoxedTask, Posted, RefTask, TaskTag, Taskable, task_tag};
+use bun_event_loop::{BoxedTask, Posted, TaskTag, Taskable, task_tag};
 use bun_io::{JsKeepAlive, KeepAlive};
 use bun_jsc::StringJsc;
 use bun_jsc::bun_string_jsc;
@@ -46,37 +46,36 @@ impl JSValueNapiExt for JSValue {
     }
 }
 
-impl Taskable for napi_async_work {
+impl Taskable for FinishedAsyncWork {
     const TAG: TaskTag = task_tag::NapiAsyncWork;
+    type Payload = Self;
     /// Work the pool handed back during teardown: its `complete` callback is
     /// how the addon learns the outcome and frees the work (Node calls it from
     /// environment cleanup too); script it tries to run is refused at the boundary.
-    unsafe fn release_unrun(this: *mut Self) {
-        let global = VirtualMachine::get().global();
+    fn release_unrun(work: Self) {
         // `Err` is left pending for the release dispatcher's fold.
-        // SAFETY: fn contract — the addon's live work object the pool posted.
-        let _ = unsafe { Self::run_from_js(this, global) };
+        let _ = work.run_from_js(VirtualMachine::get().global());
     }
     /// An addon's completion always runs (it frees the work there): `NapiEnv::complete_in_context`
     /// enters the context that queued it, and refuses calls into script if that context has stopped.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(_: &Self) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
-impl RefTask for ThreadSafeFunction {
+impl Taskable for ThreadSafeFunction {
     const TAG: TaskTag = task_tag::ThreadSafeFunction;
-    type Ref = Arc<Self>;
+    type Payload = Arc<Self>;
     /// The env's cleanup hook (`env_teardown`) does what the dispatch would have done.
-    fn release_unrun(_: Self::Ref) {}
-    /// As `napi_async_work`.
-    fn context(_: &Self::Ref) -> bun_event_loop::ContextId {
+    fn release_unrun(_: Self::Payload) {}
+    /// As `FinishedAsyncWork`.
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
 impl BoxedTask for TsfnRefRequest {
     const TAG: TaskTag = task_tag::ThreadSafeFunctionRefRequest;
     fn release_unrun(self: Box<Self>) {}
-    /// As `napi_async_work`.
+    /// As `FinishedAsyncWork`.
     fn context(&self) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
@@ -102,7 +101,7 @@ bun_output::declare_scope!(napi, visible);
 // NapiEnv
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `struct napi_env__` from napi.h
     ///
     /// Opaque C++ object. `!Freeze` so that `&NapiEnv` does not assert
@@ -147,7 +146,7 @@ impl NapiEnv {
     /// Any thread holding an env ref: the env's VM handle.
     pub(crate) fn vm_handle(&self) -> bun_jsc::VmHandle {
         // SAFETY: the env holds a reference for its whole lifetime.
-        unsafe { bun_jsc::VmHandle::borrow_ref(NapiEnv__vmHandle(self.as_mut_ptr())) }.clone()
+        unsafe { bun_jsc::VmHandle::clone_from_ref(NapiEnv__vmHandle(self.as_mut_ptr())) }
     }
 
     /// Convert err to an extern napi_status, and store the error code in env so that it can be
@@ -292,7 +291,7 @@ type napi_ref = *mut Ref;
 // NapiHandleScope
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque C++ handle-scope object (see [`NapiEnv`] for rationale).
     pub struct NapiHandleScope;
 }
@@ -1734,7 +1733,7 @@ extern "C" fn napi_create_promise(
 fn conclude_deferred(
     env: &NapiEnv,
     deferred: Option<AddonBox<Deferred>>,
-    settle: impl FnOnce(&mut jsc::JSPromise, &JSGlobalObject) -> JsResult<()>,
+    settle: impl FnOnce(&jsc::JSPromise, &JSGlobalObject) -> JsResult<()>,
 ) -> napi_status {
     let Some(deferred) = deferred else {
         return env.invalid_arg();
@@ -1941,7 +1940,7 @@ pub(super) enum AsyncWorkStatus {
 }
 
 /// must be globally allocated
-pub(crate) struct napi_async_work {
+struct napi_async_work {
     /// Only the pool thread uses it between `schedule` and the post back.
     off_thread: UnsafeCell<AsyncWorkOffThread>,
     status: AtomicU32, // AsyncWorkStatus
@@ -2060,10 +2059,14 @@ impl napi_async_work {
         } else {
             let _ = Self::cancel(status);
         }
+        let task = Task::new::<FinishedAsyncWork>(FinishedAsyncWork(this));
         // SAFETY: as above.
-        unsafe { NapiEnv__asyncWorkLeftThreadPool(off_thread.env) };
+        let node = unsafe {
+            NapiEnv__asyncWorkLeftThreadPool(off_thread.env);
+            ConcurrentTask::in_place(&raw mut off_thread.concurrent_task, task)
+        };
         // A VM tearing down runs `complete` from its queue release, as Node does at environment cleanup.
-        ticket.post_intrusive(ptr::NonNull::from(off_thread.concurrent_task.from(this)));
+        ticket.post(node);
     }
 
     fn cancel(status: &AtomicU32) -> bool {
@@ -2076,13 +2079,16 @@ impl napi_async_work {
             )
             .is_ok()
     }
+}
 
-    /// # Safety
-    /// `this` is the work that the pool posted back, on the thread it was posted to.
-    pub(crate) unsafe fn run_from_js(this: *mut Self, global: &JSGlobalObject) -> JsResult<()> {
+/// The work that the pool is done with, which the addon keeps alive until `complete` is called.
+pub(crate) struct FinishedAsyncWork(*const napi_async_work);
+
+impl FinishedAsyncWork {
+    pub(crate) fn run_from_js(self, global: &JSGlobalObject) -> JsResult<()> {
         let (_poll_ref, env, complete, status, data, context) = {
-            // SAFETY: fn contract. The borrow ends here, because `complete` usually deletes the work.
-            let work = unsafe { &*this };
+            // SAFETY: see the type. The borrow ends here, because `complete` usually deletes the work.
+            let work = unsafe { &*self.0 };
             (
                 work.poll_ref.take(),
                 work.env.take(),
@@ -2424,10 +2430,7 @@ extern "C" fn napi_get_node_version(
     env.ok()
 }
 
-#[cfg(windows)]
-type napi_event_loop = *mut bun_sys::windows::libuv::Loop;
-#[cfg(unix)]
-type napi_event_loop = *mut super::uv_posix::UvLoop;
+type napi_event_loop = *mut super::uv::UvLoop;
 
 #[unsafe(no_mangle)]
 extern "C" fn napi_get_uv_event_loop(
@@ -2437,23 +2440,12 @@ extern "C" fn napi_get_uv_event_loop(
     bun_output::scoped_log!(napi, "napi_get_uv_event_loop");
     let env = get_env!(env_);
     let loop_out = get_out!(env, loop_);
-    #[cfg(windows)]
-    {
-        // A past alignment assertion here fired spuriously.
-        // TODO(@190n) investigate
-        loop_out.write(VirtualMachine::get().uv_loop());
+    // SAFETY: the env's VM is alive while the env is.
+    let uv_loop = unsafe { super::uv::UvLoop::of_vm(env.to_js().bun_vm()) };
+    if uv_loop.is_null() {
+        return env.generic_failure();
     }
-    #[cfg(unix)]
-    {
-        // Bun doesn't run libuv on POSIX. The addon gets this VM's `UvLoop`, and
-        // `uv_posix` implements the uv_* functions on this VM's event loop.
-        // SAFETY: the env's VM is alive while the env is.
-        let uv_loop = unsafe { super::uv_posix::UvLoop::of_vm(env.to_js().bun_vm()) };
-        if uv_loop.is_null() {
-            return env.generic_failure();
-        }
-        loop_out.write(uv_loop);
-    }
+    loop_out.write(uv_loop);
     env.ok()
 }
 
@@ -2829,7 +2821,7 @@ impl ThreadSafeFunction {
                 DispatchStep::QueueFinalizer { leftovers } => {
                     this.hand_back(leftovers);
                     js.poll_ref.disable();
-                    event_loop.enqueue_task(Task::from_ref::<Self>(this));
+                    event_loop.enqueue_task(Task::new::<Self>(this));
                     break;
                 }
                 DispatchStep::Finalize => {
@@ -2995,7 +2987,7 @@ impl ThreadSafeFunction {
             // A dispatch is queued or running and will see this, or `env_teardown` will.
             return;
         };
-        if let Posted::Refused(this) = self.js.handle().post(self.loop_kind, this) {
+        if let Posted::Refused(this) = self.js.handle().post::<Self>(self.loop_kind, this) {
             // VM closed before the env cleanup hook ran here: no
             // dispatch will happen; the queued calls are released by the
             // teardown path.
@@ -3114,7 +3106,7 @@ impl ThreadSafeFunction {
         }
         let this = shared.threads_ref.clone().expect("held until finalized");
         let request = Box::new(TsfnRefRequest(this));
-        let _ = (self.js.handle()).post_without_waking(self.loop_kind, request);
+        let _ = (self.js.handle()).post_without_waking::<TsfnRefRequest>(self.loop_kind, request);
     }
 
     fn acquire(&self) -> NapiStatus {
@@ -3584,10 +3576,6 @@ mod v8_api {
         pub(super) fn _ZNK2v814CpuProfileNode8GetChildEi() -> *mut c_void;
         pub(super) fn _ZN2v83Map3SetENS_5LocalINS_7ContextEEENS1_INS_5ValueEEES5_() -> *mut c_void;
         pub(super) fn _ZN2v83Map6DeleteENS_5LocalINS_7ContextEEENS1_INS_5ValueEEE() -> *mut c_void;
-        // NOTE: return type omitted to match the `uv_functions_to_export` declarations
-        // below (avoids `clashing_extern_declarations`); only the symbol address is used.
-        pub(super) fn uv_os_getpid();
-        pub(super) fn uv_os_getppid();
     }
 }
 
@@ -4065,108 +4053,16 @@ mod posix_platform_specific_v8_apis {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// uv_* symbol references (posix DCE suppression)
+// uv_* symbol references (DCE suppression)
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Lists only the uv_* symbols defined in C and C++. `uv_posix` exports its own.
-#[cfg(unix)]
+/// Lists the uv_* symbols defined outside `uv` and `uv_stubs`, which export their own.
 mod uv_functions_to_export {
     unsafe extern "C" {
-        pub(super) fn uv_accept();
-        pub(super) fn uv_available_parallelism();
-        pub(super) fn uv_backend_fd();
-        pub(super) fn uv_backend_timeout();
-        pub(super) fn uv_barrier_destroy();
-        pub(super) fn uv_barrier_init();
-        pub(super) fn uv_barrier_wait();
-        pub(super) fn uv_buf_init();
-        pub(super) fn uv_chdir();
-        pub(super) fn uv_clock_gettime();
-        pub(super) fn uv_cond_broadcast();
-        pub(super) fn uv_cond_destroy();
-        pub(super) fn uv_cond_init();
-        pub(super) fn uv_cond_signal();
-        pub(super) fn uv_cond_timedwait();
-        pub(super) fn uv_cond_wait();
-        pub(super) fn uv_cpu_info();
-        pub(super) fn uv_cpumask_size();
         pub(super) fn uv_cwd();
-        pub(super) fn uv_disable_stdio_inheritance();
-        pub(super) fn uv_dlclose();
-        pub(super) fn uv_dlerror();
-        pub(super) fn uv_dlopen();
-        pub(super) fn uv_dlsym();
         pub(super) fn uv_err_name();
         pub(super) fn uv_err_name_r();
-        pub(super) fn uv_exepath();
-        pub(super) fn uv_fileno();
-        pub(super) fn uv_free_cpu_info();
-        pub(super) fn uv_free_interface_addresses();
-        pub(super) fn uv_freeaddrinfo();
-        pub(super) fn uv_fs_access();
-        pub(super) fn uv_fs_chmod();
-        pub(super) fn uv_fs_chown();
-        pub(super) fn uv_fs_close();
-        pub(super) fn uv_fs_closedir();
-        pub(super) fn uv_fs_copyfile();
-        pub(super) fn uv_fs_event_getpath();
-        pub(super) fn uv_fs_event_init();
-        pub(super) fn uv_fs_event_start();
-        pub(super) fn uv_fs_event_stop();
-        pub(super) fn uv_fs_fchmod();
-        pub(super) fn uv_fs_fchown();
-        pub(super) fn uv_fs_fdatasync();
-        pub(super) fn uv_fs_fstat();
-        pub(super) fn uv_fs_fsync();
-        pub(super) fn uv_fs_ftruncate();
-        pub(super) fn uv_fs_futime();
-        pub(super) fn uv_fs_get_path();
-        pub(super) fn uv_fs_get_ptr();
-        pub(super) fn uv_fs_get_result();
-        pub(super) fn uv_fs_get_statbuf();
-        pub(super) fn uv_fs_get_system_error();
-        pub(super) fn uv_fs_get_type();
-        pub(super) fn uv_fs_lchown();
-        pub(super) fn uv_fs_link();
-        pub(super) fn uv_fs_lstat();
-        pub(super) fn uv_fs_lutime();
-        pub(super) fn uv_fs_mkdir();
-        pub(super) fn uv_fs_mkdtemp();
-        pub(super) fn uv_fs_mkstemp();
-        pub(super) fn uv_fs_open();
-        pub(super) fn uv_fs_opendir();
-        pub(super) fn uv_fs_poll_getpath();
-        pub(super) fn uv_fs_poll_init();
-        pub(super) fn uv_fs_poll_start();
-        pub(super) fn uv_fs_poll_stop();
-        pub(super) fn uv_fs_read();
-        pub(super) fn uv_fs_readdir();
-        pub(super) fn uv_fs_readlink();
-        pub(super) fn uv_fs_realpath();
-        pub(super) fn uv_fs_rename();
-        pub(super) fn uv_fs_req_cleanup();
-        pub(super) fn uv_fs_rmdir();
-        pub(super) fn uv_fs_scandir();
-        pub(super) fn uv_fs_scandir_next();
-        pub(super) fn uv_fs_sendfile();
-        pub(super) fn uv_fs_stat();
-        pub(super) fn uv_fs_statfs();
-        pub(super) fn uv_fs_symlink();
-        pub(super) fn uv_fs_unlink();
-        pub(super) fn uv_fs_utime();
-        pub(super) fn uv_fs_write();
-        pub(super) fn uv_get_available_memory();
-        pub(super) fn uv_get_constrained_memory();
-        pub(super) fn uv_get_free_memory();
         pub(super) fn uv_get_osfhandle();
-        pub(super) fn uv_get_process_title();
-        pub(super) fn uv_get_total_memory();
-        pub(super) fn uv_getaddrinfo();
-        pub(super) fn uv_getnameinfo();
-        pub(super) fn uv_getrusage();
-        pub(super) fn uv_getrusage_thread();
-        pub(super) fn uv_gettimeofday();
-        pub(super) fn uv_guess_handle();
         pub(super) fn uv_handle_get_data();
         pub(super) fn uv_handle_get_loop();
         pub(super) fn uv_handle_get_type();
@@ -4174,38 +4070,8 @@ mod uv_functions_to_export {
         pub(super) fn uv_handle_size();
         pub(super) fn uv_handle_type_name();
         pub(super) safe fn uv_hrtime() -> u64;
-        pub(super) fn uv_if_indextoiid();
-        pub(super) fn uv_if_indextoname();
-        pub(super) fn uv_inet_ntop();
-        pub(super) fn uv_inet_pton();
-        pub(super) fn uv_interface_addresses();
-        pub(super) fn uv_ip_name();
-        pub(super) fn uv_ip4_addr();
-        pub(super) fn uv_ip4_name();
-        pub(super) fn uv_ip6_addr();
-        pub(super) fn uv_ip6_name();
-        pub(super) fn uv_is_readable();
-        pub(super) fn uv_is_writable();
-        pub(super) fn uv_key_create();
-        pub(super) fn uv_key_delete();
-        pub(super) fn uv_key_get();
-        pub(super) fn uv_key_set();
-        pub(super) fn uv_kill();
-        pub(super) fn uv_library_shutdown();
-        pub(super) fn uv_listen();
-        pub(super) fn uv_loadavg();
-        pub(super) fn uv_loop_alive();
-        pub(super) fn uv_loop_close();
-        pub(super) fn uv_loop_configure();
-        pub(super) fn uv_loop_delete();
-        pub(super) fn uv_loop_fork();
         pub(super) fn uv_loop_get_data();
-        pub(super) fn uv_loop_init();
-        pub(super) fn uv_loop_new();
         pub(super) fn uv_loop_set_data();
-        pub(super) fn uv_loop_size();
-        pub(super) fn uv_metrics_idle_time();
-        pub(super) fn uv_metrics_info();
         pub(super) fn uv_mutex_destroy();
         pub(super) fn uv_mutex_init();
         pub(super) fn uv_mutex_init_recursive();
@@ -4214,155 +4080,21 @@ mod uv_functions_to_export {
         pub(super) fn uv_mutex_unlock();
         pub(super) fn uv_once();
         pub(super) fn uv_open_osfhandle();
-        pub(super) fn uv_os_environ();
-        pub(super) fn uv_os_free_environ();
-        pub(super) fn uv_os_free_group();
-        pub(super) fn uv_os_free_passwd();
-        pub(super) fn uv_os_get_group();
-        pub(super) fn uv_os_get_passwd();
-        pub(super) fn uv_os_get_passwd2();
-        pub(super) fn uv_os_getenv();
-        pub(super) fn uv_os_gethostname();
         pub(super) fn uv_os_getpid();
         pub(super) fn uv_os_getppid();
-        pub(super) fn uv_os_getpriority();
-        pub(super) fn uv_os_homedir();
-        pub(super) fn uv_os_setenv();
-        pub(super) fn uv_os_setpriority();
-        pub(super) fn uv_os_tmpdir();
-        pub(super) fn uv_os_uname();
-        pub(super) fn uv_os_unsetenv();
-        pub(super) fn uv_pipe();
-        pub(super) fn uv_pipe_bind();
-        pub(super) fn uv_pipe_bind2();
-        pub(super) fn uv_pipe_chmod();
-        pub(super) fn uv_pipe_connect();
-        pub(super) fn uv_pipe_connect2();
-        pub(super) fn uv_pipe_getpeername();
-        pub(super) fn uv_pipe_getsockname();
-        pub(super) fn uv_pipe_init();
-        pub(super) fn uv_pipe_open();
-        pub(super) fn uv_pipe_pending_count();
-        pub(super) fn uv_pipe_pending_instances();
-        pub(super) fn uv_pipe_pending_type();
-        pub(super) fn uv_poll_init();
-        pub(super) fn uv_poll_init_socket();
-        pub(super) fn uv_poll_start();
-        pub(super) fn uv_poll_stop();
-        pub(super) fn uv_print_active_handles();
-        pub(super) fn uv_print_all_handles();
-        pub(super) fn uv_process_get_pid();
-        pub(super) fn uv_process_kill();
-        pub(super) fn uv_random();
-        pub(super) fn uv_read_start();
-        pub(super) fn uv_read_stop();
-        pub(super) fn uv_recv_buffer_size();
-        pub(super) fn uv_replace_allocator();
         pub(super) fn uv_req_get_data();
         pub(super) fn uv_req_get_type();
         pub(super) fn uv_req_set_data();
         pub(super) fn uv_req_size();
         pub(super) fn uv_req_type_name();
-        pub(super) fn uv_resident_set_memory();
-        pub(super) fn uv_run();
-        pub(super) fn uv_rwlock_destroy();
-        pub(super) fn uv_rwlock_init();
-        pub(super) fn uv_rwlock_rdlock();
-        pub(super) fn uv_rwlock_rdunlock();
-        pub(super) fn uv_rwlock_tryrdlock();
-        pub(super) fn uv_rwlock_trywrlock();
-        pub(super) fn uv_rwlock_wrlock();
-        pub(super) fn uv_rwlock_wrunlock();
-        pub(super) fn uv_sem_destroy();
-        pub(super) fn uv_sem_init();
-        pub(super) fn uv_sem_post();
-        pub(super) fn uv_sem_trywait();
-        pub(super) fn uv_sem_wait();
-        pub(super) fn uv_send_buffer_size();
-        pub(super) fn uv_set_process_title();
-        pub(super) fn uv_setup_args();
-        pub(super) fn uv_shutdown();
-        pub(super) fn uv_signal_init();
-        pub(super) fn uv_signal_start();
-        pub(super) fn uv_signal_start_oneshot();
-        pub(super) fn uv_signal_stop();
-        pub(super) fn uv_sleep();
-        pub(super) fn uv_socketpair();
-        pub(super) fn uv_spawn();
-        pub(super) fn uv_stop();
-        pub(super) fn uv_stream_get_write_queue_size();
-        pub(super) fn uv_stream_set_blocking();
         pub(super) fn uv_strerror();
         pub(super) fn uv_strerror_r();
-        pub(super) fn uv_tcp_bind();
-        pub(super) fn uv_tcp_close_reset();
-        pub(super) fn uv_tcp_connect();
-        pub(super) fn uv_tcp_getpeername();
-        pub(super) fn uv_tcp_getsockname();
-        pub(super) fn uv_tcp_init();
-        pub(super) fn uv_tcp_init_ex();
-        pub(super) fn uv_tcp_keepalive();
-        pub(super) fn uv_tcp_nodelay();
-        pub(super) fn uv_tcp_open();
-        pub(super) fn uv_tcp_simultaneous_accepts();
-        pub(super) fn uv_thread_create();
-        pub(super) fn uv_thread_create_ex();
-        pub(super) fn uv_thread_detach();
-        pub(super) fn uv_thread_equal();
-        pub(super) fn uv_thread_getaffinity();
-        pub(super) fn uv_thread_getcpu();
-        pub(super) fn uv_thread_getname();
-        pub(super) fn uv_thread_getpriority();
-        pub(super) fn uv_thread_join();
-        pub(super) fn uv_thread_self();
-        pub(super) fn uv_thread_setaffinity();
-        pub(super) fn uv_thread_setname();
-        pub(super) fn uv_thread_setpriority();
         pub(super) fn uv_translate_sys_error();
-        pub(super) fn uv_try_write();
-        pub(super) fn uv_try_write2();
-        pub(super) fn uv_tty_get_vterm_state();
-        pub(super) fn uv_tty_get_winsize();
-        pub(super) fn uv_tty_init();
         pub(super) fn uv_tty_reset_mode();
-        pub(super) fn uv_tty_set_mode();
-        pub(super) fn uv_tty_set_vterm_state();
-        pub(super) fn uv_udp_bind();
-        pub(super) fn uv_udp_connect();
-        pub(super) fn uv_udp_get_send_queue_count();
-        pub(super) fn uv_udp_get_send_queue_size();
-        pub(super) fn uv_udp_getpeername();
-        pub(super) fn uv_udp_getsockname();
-        pub(super) fn uv_udp_init();
-        pub(super) fn uv_udp_init_ex();
-        pub(super) fn uv_udp_open();
-        pub(super) fn uv_udp_recv_start();
-        pub(super) fn uv_udp_recv_stop();
-        pub(super) fn uv_udp_send();
-        pub(super) fn uv_udp_set_broadcast();
-        pub(super) fn uv_udp_set_membership();
-        pub(super) fn uv_udp_set_multicast_interface();
-        pub(super) fn uv_udp_set_multicast_loop();
-        pub(super) fn uv_udp_set_multicast_ttl();
-        pub(super) fn uv_udp_set_source_membership();
-        pub(super) fn uv_udp_set_ttl();
-        pub(super) fn uv_udp_try_send();
-        pub(super) fn uv_udp_try_send2();
-        pub(super) fn uv_udp_using_recvmmsg();
-        pub(super) fn uv_uptime();
-        pub(super) fn uv_utf16_length_as_wtf8();
-        pub(super) fn uv_utf16_to_wtf8();
         pub(super) fn uv_version();
         pub(super) fn uv_version_string();
-        pub(super) fn uv_walk();
-        pub(super) fn uv_write();
-        pub(super) fn uv_write2();
-        pub(super) fn uv_wtf8_length_as_utf16();
-        pub(super) fn uv_wtf8_to_utf16();
     }
 }
-#[cfg(not(unix))]
-mod uv_functions_to_export {}
 
 // ──────────────────────────────────────────────────────────────────────────
 // fix_dead_code_elimination
@@ -4526,106 +4258,15 @@ pub(crate) fn fix_dead_code_elimination() {
     // uv_functions_to_export
     // This list is hand-maintained — keep it in sync with the
     // `uv_functions_to_export` module above.
-    #[cfg(unix)]
     {
-        super::uv_posix::fix_dead_code_elimination();
+        super::uv::fix_dead_code_elimination();
+        super::uv_stubs::fix_dead_code_elimination();
         use uv_functions_to_export::*;
         keep_symbols!(
-            uv_accept,
-            uv_available_parallelism,
-            uv_backend_fd,
-            uv_backend_timeout,
-            uv_barrier_destroy,
-            uv_barrier_init,
-            uv_barrier_wait,
-            uv_buf_init,
-            uv_chdir,
-            uv_clock_gettime,
-            uv_cond_broadcast,
-            uv_cond_destroy,
-            uv_cond_init,
-            uv_cond_signal,
-            uv_cond_timedwait,
-            uv_cond_wait,
-            uv_cpu_info,
-            uv_cpumask_size,
             uv_cwd,
-            uv_disable_stdio_inheritance,
-            uv_dlclose,
-            uv_dlerror,
-            uv_dlopen,
-            uv_dlsym,
             uv_err_name,
             uv_err_name_r,
-            uv_exepath,
-            uv_fileno,
-            uv_free_cpu_info,
-            uv_free_interface_addresses,
-            uv_freeaddrinfo,
-            uv_fs_access,
-            uv_fs_chmod,
-            uv_fs_chown,
-            uv_fs_close,
-            uv_fs_closedir,
-            uv_fs_copyfile,
-            uv_fs_event_getpath,
-            uv_fs_event_init,
-            uv_fs_event_start,
-            uv_fs_event_stop,
-            uv_fs_fchmod,
-            uv_fs_fchown,
-            uv_fs_fdatasync,
-            uv_fs_fstat,
-            uv_fs_fsync,
-            uv_fs_ftruncate,
-            uv_fs_futime,
-            uv_fs_get_path,
-            uv_fs_get_ptr,
-            uv_fs_get_result,
-            uv_fs_get_statbuf,
-            uv_fs_get_system_error,
-            uv_fs_get_type,
-            uv_fs_lchown,
-            uv_fs_link,
-            uv_fs_lstat,
-            uv_fs_lutime,
-            uv_fs_mkdir,
-            uv_fs_mkdtemp,
-            uv_fs_mkstemp,
-            uv_fs_open,
-            uv_fs_opendir,
-            uv_fs_poll_getpath,
-            uv_fs_poll_init,
-            uv_fs_poll_start,
-            uv_fs_poll_stop,
-            uv_fs_read,
-            uv_fs_readdir,
-            uv_fs_readlink,
-            uv_fs_realpath,
-            uv_fs_rename,
-            uv_fs_req_cleanup,
-            uv_fs_rmdir,
-            uv_fs_scandir,
-            uv_fs_scandir_next,
-            uv_fs_sendfile,
-            uv_fs_stat,
-            uv_fs_statfs,
-            uv_fs_symlink,
-            uv_fs_unlink,
-            uv_fs_utime,
-            uv_fs_write,
-            uv_get_available_memory,
-            uv_get_constrained_memory,
-            uv_get_free_memory,
             uv_get_osfhandle,
-            uv_get_process_title,
-            uv_get_total_memory,
-            uv_getaddrinfo,
-            uv_getnameinfo,
-            uv_getrusage,
-            uv_getrusage_thread,
-            uv_gettimeofday,
-            uv_guess_handle,
             uv_handle_get_data,
             uv_handle_get_loop,
             uv_handle_get_type,
@@ -4633,38 +4274,8 @@ pub(crate) fn fix_dead_code_elimination() {
             uv_handle_size,
             uv_handle_type_name,
             uv_hrtime,
-            uv_if_indextoiid,
-            uv_if_indextoname,
-            uv_inet_ntop,
-            uv_inet_pton,
-            uv_interface_addresses,
-            uv_ip_name,
-            uv_ip4_addr,
-            uv_ip4_name,
-            uv_ip6_addr,
-            uv_ip6_name,
-            uv_is_readable,
-            uv_is_writable,
-            uv_key_create,
-            uv_key_delete,
-            uv_key_get,
-            uv_key_set,
-            uv_kill,
-            uv_library_shutdown,
-            uv_listen,
-            uv_loadavg,
-            uv_loop_alive,
-            uv_loop_close,
-            uv_loop_configure,
-            uv_loop_delete,
-            uv_loop_fork,
             uv_loop_get_data,
-            uv_loop_init,
-            uv_loop_new,
             uv_loop_set_data,
-            uv_loop_size,
-            uv_metrics_idle_time,
-            uv_metrics_info,
             uv_mutex_destroy,
             uv_mutex_init,
             uv_mutex_init_recursive,
@@ -4673,151 +4284,19 @@ pub(crate) fn fix_dead_code_elimination() {
             uv_mutex_unlock,
             uv_once,
             uv_open_osfhandle,
-            uv_os_environ,
-            uv_os_free_environ,
-            uv_os_free_group,
-            uv_os_free_passwd,
-            uv_os_get_group,
-            uv_os_get_passwd,
-            uv_os_get_passwd2,
-            uv_os_getenv,
-            uv_os_gethostname,
             uv_os_getpid,
             uv_os_getppid,
-            uv_os_getpriority,
-            uv_os_homedir,
-            uv_os_setenv,
-            uv_os_setpriority,
-            uv_os_tmpdir,
-            uv_os_uname,
-            uv_os_unsetenv,
-            uv_pipe,
-            uv_pipe_bind,
-            uv_pipe_bind2,
-            uv_pipe_chmod,
-            uv_pipe_connect,
-            uv_pipe_connect2,
-            uv_pipe_getpeername,
-            uv_pipe_getsockname,
-            uv_pipe_init,
-            uv_pipe_open,
-            uv_pipe_pending_count,
-            uv_pipe_pending_instances,
-            uv_pipe_pending_type,
-            uv_poll_init,
-            uv_poll_init_socket,
-            uv_poll_start,
-            uv_poll_stop,
-            uv_print_active_handles,
-            uv_print_all_handles,
-            uv_process_get_pid,
-            uv_process_kill,
-            uv_random,
-            uv_read_start,
-            uv_read_stop,
-            uv_recv_buffer_size,
-            uv_replace_allocator,
             uv_req_get_data,
             uv_req_get_type,
             uv_req_set_data,
             uv_req_size,
             uv_req_type_name,
-            uv_resident_set_memory,
-            uv_run,
-            uv_rwlock_destroy,
-            uv_rwlock_init,
-            uv_rwlock_rdlock,
-            uv_rwlock_rdunlock,
-            uv_rwlock_tryrdlock,
-            uv_rwlock_trywrlock,
-            uv_rwlock_wrlock,
-            uv_rwlock_wrunlock,
-            uv_sem_destroy,
-            uv_sem_init,
-            uv_sem_post,
-            uv_sem_trywait,
-            uv_sem_wait,
-            uv_send_buffer_size,
-            uv_set_process_title,
-            uv_setup_args,
-            uv_shutdown,
-            uv_signal_init,
-            uv_signal_start,
-            uv_signal_start_oneshot,
-            uv_signal_stop,
-            uv_sleep,
-            uv_socketpair,
-            uv_spawn,
-            uv_stop,
-            uv_stream_get_write_queue_size,
-            uv_stream_set_blocking,
             uv_strerror,
             uv_strerror_r,
-            uv_tcp_bind,
-            uv_tcp_close_reset,
-            uv_tcp_connect,
-            uv_tcp_getpeername,
-            uv_tcp_getsockname,
-            uv_tcp_init,
-            uv_tcp_init_ex,
-            uv_tcp_keepalive,
-            uv_tcp_nodelay,
-            uv_tcp_open,
-            uv_tcp_simultaneous_accepts,
-            uv_thread_create,
-            uv_thread_create_ex,
-            uv_thread_detach,
-            uv_thread_equal,
-            uv_thread_getaffinity,
-            uv_thread_getcpu,
-            uv_thread_getname,
-            uv_thread_getpriority,
-            uv_thread_join,
-            uv_thread_self,
-            uv_thread_setaffinity,
-            uv_thread_setname,
-            uv_thread_setpriority,
             uv_translate_sys_error,
-            uv_try_write,
-            uv_try_write2,
-            uv_tty_get_vterm_state,
-            uv_tty_get_winsize,
-            uv_tty_init,
             uv_tty_reset_mode,
-            uv_tty_set_mode,
-            uv_tty_set_vterm_state,
-            uv_udp_bind,
-            uv_udp_connect,
-            uv_udp_get_send_queue_count,
-            uv_udp_get_send_queue_size,
-            uv_udp_getpeername,
-            uv_udp_getsockname,
-            uv_udp_init,
-            uv_udp_init_ex,
-            uv_udp_open,
-            uv_udp_recv_start,
-            uv_udp_recv_stop,
-            uv_udp_send,
-            uv_udp_set_broadcast,
-            uv_udp_set_membership,
-            uv_udp_set_multicast_interface,
-            uv_udp_set_multicast_loop,
-            uv_udp_set_multicast_ttl,
-            uv_udp_set_source_membership,
-            uv_udp_set_ttl,
-            uv_udp_try_send,
-            uv_udp_try_send2,
-            uv_udp_using_recvmmsg,
-            uv_uptime,
-            uv_utf16_length_as_wtf8,
-            uv_utf16_to_wtf8,
             uv_version,
             uv_version_string,
-            uv_walk,
-            uv_write,
-            uv_write2,
-            uv_wtf8_length_as_utf16,
-            uv_wtf8_to_utf16,
         );
     }
 
@@ -4940,7 +4419,7 @@ pub(crate) fn fix_dead_code_elimination() {
             _ZN2v812api_internal23GetFunctionTemplateDataEPNS_7IsolateENS_5LocalINS_4DataEEE,
             _ZNK2v88Function7GetNameEv, _ZNK2v85Value10IsFunctionEv, _ZNK2v85Value5IsMapEv,
             _ZNK2v85Value7IsArrayEv, _ZNK2v85Value7IsInt32Ev, _ZNK2v85Value8IsBigIntEv,
-            _ZN2v812api_internal17FromJustIsNothingEv, uv_os_getpid, uv_os_getppid,
+            _ZN2v812api_internal17FromJustIsNothingEv,
             _ZN2v87Integer3NewEPNS_7IsolateEi,
             _ZN2v87Integer15NewFromUnsignedEPNS_7IsolateEj,
             _ZNK2v87Integer5ValueEv,
@@ -5264,7 +4743,7 @@ impl NapiFinalizerTask {
             // not the env ref — the env's count is not atomic and the env goes
             // with its VM — as the cleanup-hooks-already-ran case below does.
             let handle = self.finalizer.env.vm_handle();
-            if let Posted::Refused(task) = handle.post(bun_jsc::LoopKind::Regular, self) {
+            if let Posted::Refused(task) = handle.post::<Self>(bun_jsc::LoopKind::Regular, self) {
                 let _ = core::mem::ManuallyDrop::new(task.finalizer.env);
             }
             return;

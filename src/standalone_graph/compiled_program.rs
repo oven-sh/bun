@@ -1,15 +1,15 @@
 //! What a compiled program adds to the standalone module graph: its record, the graph handed over by descriptor, and the paths outside the virtual root that the graph answers for.
 
 use core::mem::size_of;
-use core::ptr::read_unaligned;
 #[cfg(not(windows))]
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::borrow::Cow;
 
 use bun_collections::StringArrayHashMap;
 use bun_collections::index_sort;
-use bun_core::{StringBuilder, StringPointer, ZStr, bytes_of, slice_as_bytes};
-use bun_paths::{PathBuffer, path_buffer_pool, platform, resolve_path, strings};
+use bun_core::strings;
+use bun_core::{StringBuilder, StringPointer, bytes_of, read_prefix, slice_as_bytes};
+use bun_paths::{Path, path_buffer_pool, to_portable};
 use bun_resolver::compiled_program::{
     CompiledEntryPoint, CompiledFurtherPackageName, CompiledPackageName, CompiledPathAlias,
     CompiledProgram, FoundForFileSystemAlone, ImageFile, NamesReadLater, RefusedData,
@@ -84,7 +84,7 @@ const _: () = assert!(size_of::<CompiledProgramRecord>() == RECORD_SIZE);
 const _: () = assert!(size_of::<CompiledEntryPointRecord>() == RECORD_SIZE);
 const _: () = assert!(cfg!(target_endian = "little"));
 
-bun_core::impl_no_uninit!(CompiledProgramRecord, CompiledEntryPointRecord);
+bun_core::impl_pod!(CompiledProgramRecord, CompiledEntryPointRecord);
 
 pub struct CompiledEntryPointInput<'a> {
     pub module_id: bun_aot::engine::EngineModuleId,
@@ -637,9 +637,7 @@ fn try_read(
     record_at: &mut usize,
     file_count: usize,
 ) -> Option<CompiledProgram> {
-    let header = payload.bytes(*record_at, RECORD_SIZE)?.as_ptr();
-    // SAFETY: `RECORD_SIZE` readable bytes, and every bit pattern is a valid record.
-    let header: CompiledProgramRecord = unsafe { read_unaligned(header.cast()) };
+    let header: CompiledProgramRecord = read_prefix(payload.bytes(*record_at, RECORD_SIZE)?)?;
     let entry_point_count = header.entry_point_count as usize;
     if entry_point_count > file_count {
         return None;
@@ -665,8 +663,7 @@ fn try_read(
         .iter()
         .zip(module_paths)
     {
-        // SAFETY: `RECORD_SIZE` readable bytes, and every bit pattern is a valid record.
-        let record: CompiledEntryPointRecord = unsafe { read_unaligned(bytes.as_ptr().cast()) };
+        let record: CompiledEntryPointRecord = read_prefix(bytes)?;
         let module_path = StringPointer {
             offset: u32::from_le_bytes(*offset),
             length: u32::from_le_bytes(*length),
@@ -833,13 +830,8 @@ pub(crate) fn add_source_directories(
             }
         }
     }
-    let mut buffer = path_buffer_pool::get();
     for entry_point in program.entry_points.iter() {
-        let source_path = entry_point.source_path;
-        if source_path.len() <= buffer.len() {
-            let source_path = resolve_path::platform_to_posix_buf(source_path, &mut buffer[..]);
-            add_ancestor_directories(dirs, source_path);
-        }
+        add_ancestor_directories(dirs, &to_portable(entry_point.source_path));
     }
 }
 
@@ -899,8 +891,7 @@ static HAS_WRITTEN_FILES: core::sync::atomic::AtomicBool =
 
 /// `name` as an absolute path without `.` and `..`.
 pub fn normalize_source_path(name: &[u8]) -> Option<Box<[u8]>> {
-    let mut buffer = path_buffer_pool::get();
-    Some(absolute_key(name, &mut buffer)?.as_bytes().into())
+    Some(absolute_key(name)?.as_bytes().into())
 }
 
 pub fn has_written_files() -> bool {
@@ -921,8 +912,7 @@ fn find_file_on_disk(name: &[u8], trusts_other_processes: bool) -> Option<Box<[u
     if !has_written_files() || !is_bun_standalone_file_path(name) {
         return None;
     }
-    let mut buffer = path_buffer_pool::get();
-    let name = absolute_key(name, &mut buffer)?.as_bytes();
+    let name: &[u8] = &absolute_key(name)?;
     let graph = StandaloneModuleGraph::get_ref();
     let file = graph.and_then(|it| it.lookup_file(name));
     let path = {
@@ -1053,8 +1043,7 @@ fn has_vanished(path: &[u8]) -> bool {
 }
 
 fn is_file_on_disk(path: &[u8]) -> bool {
-    let mut buffer = path_buffer_pool::get();
-    let found = absolute_key(path, &mut buffer).and_then(|it| bun_sys::stat(it).ok());
+    let found = absolute_key(path).and_then(|it| bun_sys::stat(&it).ok());
     found.is_some_and(|it| {
         bun_sys::kind_from_mode(it.st_mode as bun_sys::Mode) == bun_sys::FileKind::File
     })
@@ -1079,9 +1068,8 @@ fn split_at_parent_steps(name: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// Whether the disk has a folder where `path` leads once it is normalized. The disk does not know a path as written that runs through a folder of the executable alone. A link in front of a `..` has another parent than the text says, and a file has none, so the text is normalized only past what the disk has as a folder or not at all.
 fn is_folder_once_normalized(path: &[u8]) -> bool {
-    let mut buffer = path_buffer_pool::get();
-    let mut find_kind = |folder: &[u8]| {
-        let found = bun_sys::lstat(absolute_key(folder, &mut buffer)?).ok()?;
+    let find_kind = |folder: &[u8]| {
+        let found = bun_sys::lstat(&absolute_key(folder)?).ok()?;
         Some(bun_sys::kind_from_mode(found.st_mode as bun_sys::Mode))
     };
     let mut left = split_at_parent_steps(path);
@@ -1095,35 +1083,15 @@ fn requests_directory(name: &[u8]) -> bool {
     !cfg!(windows) && without_dots.unwrap_or(name).last() == Some(&b'/')
 }
 
-/// Writes `path.resolve(base, name)` without a trailing `/` and returns its length. `resolve_path` takes a backslash for a separator on every host; off Windows it is part of a name.
-fn join_posix_key(base: &[u8], name: &[u8], buffer: &mut PathBuffer) -> Option<usize> {
-    let mut length = 0;
-    for part in strings::split(base, b"/").chain(strings::split(name, b"/")) {
-        match part {
-            b"" | b"." => {}
-            b".." => length = strings::last_index_of_char(&buffer[..length], b'/').unwrap_or(0),
-            _ => {
-                let end = length + 1 + part.len();
-                buffer.get_mut(length + 1..end)?.copy_from_slice(part);
-                buffer[length] = b'/';
-                length = end;
-            }
-        }
-    }
-    (length < buffer.len()).then_some(length)
-}
-
 /// `name` as a key of `files` and `dirs`: absolute, normalized, posix-separated, without trailing separators.
-fn absolute_key<'a>(name: &[u8], buffer: &'a mut PathBuffer) -> Option<&'a ZStr> {
-    let name = bun_paths::string_paths::without_nt_prefix::<u8>(name);
+fn absolute_key(name: &[u8]) -> Option<Path> {
+    let name = bun_paths::without_nt_prefix(name);
     if name.is_empty() || strings::contains_char(name, 0) {
         return None;
     }
     // Every `stat` that the disk fails comes by here, most of them with a path that is a key as it stands.
-    if cfg!(not(windows)) && name.len() < buffer.len() && is_normalized_posix_path(name) {
-        let length = name.strip_suffix(b"/").unwrap_or(name).len();
-        buffer[..length].copy_from_slice(&name[..length]);
-        return Some(ZStr::nul_terminate(buffer, length));
+    if cfg!(not(windows)) && is_normalized_posix_path(name) {
+        return (Path::from(name.strip_suffix(b"/").unwrap_or(name)).check_len()).ok();
     }
     let mut working_directory = path_buffer_pool::get();
     // On Windows an absolute name can still take its drive from the working directory.
@@ -1133,21 +1101,11 @@ fn absolute_key<'a>(name: &[u8], buffer: &'a mut PathBuffer) -> Option<&'a ZStr>
     } else {
         b"/"
     };
-    if cfg!(not(windows)) {
-        let length = join_posix_key(base, name, buffer)?;
-        return Some(ZStr::nul_terminate(buffer, length));
-    }
-    let joined = resolve_path::join_abs_string_buf_z_checked::<platform::Auto>(
-        base,
-        &mut buffer[..],
-        &[name],
-    )?;
-    let mut length = joined.len();
-    resolve_path::platform_to_posix_in_place(&mut buffer[..length]);
-    while length > 0 && buffer[length - 1] == b'/' {
-        length -= 1;
-    }
-    Some(ZStr::nul_terminate(buffer, length))
+    let mut key = Path::resolve(&[base, name]).check_len().ok()?;
+    key.strip_nt_prefix();
+    key = key.into_portable();
+    key.truncate(strings::trim_right(&key, b"/").len());
+    Some(key)
 }
 
 fn is_shared_library_name(name: &[u8]) -> bool {
@@ -1192,13 +1150,11 @@ fn load_graph_file_at_its_address(descriptor: Fd, offset: usize, size: usize) ->
 
 #[cfg(windows)]
 fn load_graph_file(descriptor: Fd, size: usize) -> Option<*mut u8> {
+    use std::alloc::{Allocator as _, Global, Layout};
+
     const ALLOCATION_ALIGNMENT: usize = 64 * 1024;
-    let layout = core::alloc::Layout::from_size_align(size, ALLOCATION_ALIGNMENT).ok()?;
-    // SAFETY: `from_descriptor` passes at least `PAYLOAD_HEADER_SIZE`, so the layout is not empty.
-    let base = unsafe { std::alloc::alloc_zeroed(layout) };
-    if base.is_null() {
-        return None;
-    }
+    let layout = Layout::from_size_align(size, ALLOCATION_ALIGNMENT).ok()?;
+    let base: *mut u8 = Global.allocate_zeroed(layout).ok()?.as_ptr().cast();
     // SAFETY: `size` initialized bytes that nothing else refers to. They are never freed.
     let bytes = unsafe { core::slice::from_raw_parts_mut(base, size) };
     let file = bun_sys::File::borrow(&descriptor);
@@ -1310,7 +1266,7 @@ fn stat_descriptor(fd: Fd) -> Maybe<PosixStat> {
 
 /// `fd` reads the file at `path` from here on, from the same offset, if it still is what `is_meant` asks for when that is open.
 #[cfg(not(windows))]
-fn reopen_at(fd: Fd, path: &ZStr, is_meant: impl FnOnce() -> bool) -> Maybe<bool> {
+fn reopen_at(fd: Fd, path: &bun_core::ZStr, is_meant: impl FnOnce() -> bool) -> Maybe<bool> {
     let file = bun_sys::File::open(path, bun_sys::O::RDONLY | bun_sys::O::CLOEXEC, 0)?;
     let opened = file.fd();
     let offset = bun_sys::lseek(fd, 0, libc::SEEK_CUR)?;
@@ -1324,7 +1280,9 @@ fn reopen_at(fd: Fd, path: &ZStr, is_meant: impl FnOnce() -> bool) -> Maybe<bool
 
 impl StandaloneModuleGraph {
     /// `descriptor` holds the result of `to_graph_bytes` and stays open: the engine maps the code from it.
-    pub fn from_descriptor(descriptor: Fd) -> crate::Result<Option<*mut StandaloneModuleGraph>> {
+    pub fn from_descriptor(
+        descriptor: Fd,
+    ) -> crate::Result<Option<&'static StandaloneModuleGraph>> {
         Self::from_descriptor_at(descriptor, 0)
     }
 
@@ -1332,7 +1290,7 @@ impl StandaloneModuleGraph {
     pub fn from_descriptor_at(
         descriptor: Fd,
         offset: usize,
-    ) -> crate::Result<Option<*mut StandaloneModuleGraph>> {
+    ) -> crate::Result<Option<&'static StandaloneModuleGraph>> {
         let size = bun_sys::get_file_size(descriptor).map_err(|_| CORRUPTED)?;
         let size = usize::try_from(size).map_err(|_| CORRUPTED)?;
         let size = size.checked_sub(offset).ok_or(CORRUPTED)?;
@@ -1379,7 +1337,7 @@ impl StandaloneModuleGraph {
         if self.compiled_program.is_none() {
             return false;
         }
-        let mut buffer = path_buffer_pool::get();
+        let mut buffer = Path::new();
         self.directory_key(path, &mut buffer).is_some()
     }
 
@@ -1551,8 +1509,7 @@ impl StandaloneModuleGraph {
         if cfg!(not(windows)) && is_normalized_posix_path(path) {
             return self.is_near_source_paths(program, path.strip_suffix(b"/").unwrap_or(path));
         }
-        let mut buffer = path_buffer_pool::get();
-        absolute_key(path, &mut buffer).is_some_and(|key| {
+        absolute_key(path).is_some_and(|key| {
             // A relative path may lead into the executable.
             is_bun_standalone_file_path(key.as_bytes())
                 || self.is_near_source_paths(program, key.as_bytes())
@@ -1562,8 +1519,7 @@ impl StandaloneModuleGraph {
     /// For a path the disk does not have.
     pub fn source_path_kind(&self, path: &[u8]) -> Option<SourcePathKind> {
         let program = self.compiled_program.as_ref()?;
-        let mut buffer = path_buffer_pool::get();
-        let key = absolute_key(path, &mut buffer)?.as_bytes();
+        let key: &[u8] = &absolute_key(path)?;
         if is_removed_by_program(key) || has_vanished(key) {
             return None;
         }
@@ -1688,14 +1644,13 @@ impl StandaloneModuleGraph {
     /// The program has written the file at the source path `name` whole. What has the embedded file open reads there, in whichever thread: at once if this thread runs scripts, and otherwise, as a script may be reading, from the next `move_waiting_descriptors` on.
     #[cfg(not(windows))]
     pub fn move_descriptors_to_disk(&self, name: &[u8], runs_scripts: bool) {
-        let mut buffer = path_buffer_pool::get();
-        let Some(path) = absolute_key(name, &mut buffer).map(ZStr::as_bytes) else {
+        let Some(path) = absolute_key(name) else {
             return;
         };
         match runs_scripts {
-            true => self.move_descriptors_to(path),
+            true => self.move_descriptors_to(&path),
             false => {
-                WRITTEN_BY_POOL.lock().push(path.into());
+                WRITTEN_BY_POOL.lock().push(path.as_bytes().into());
                 HAS_WRITTEN_BY_POOL.store(true, Ordering::Release);
             }
         }
@@ -1740,8 +1695,7 @@ impl StandaloneModuleGraph {
 
     /// The embedded files below the folder `name` that the disk has there, by their paths on the disk.
     pub fn find_files_on_disk_below(&self, name: &[u8]) -> Vec<Box<[u8]>> {
-        let mut buffer = path_buffer_pool::get();
-        let path = absolute_key(name, &mut buffer);
+        let path = absolute_key(name);
         let Some((program, path)) = self.compiled_program.as_ref().zip(path) else {
             return Vec::new();
         };
@@ -1831,27 +1785,17 @@ impl StandaloneModuleGraph {
         {
             // SAFETY: they take nothing and cannot fail.
             (stat.st_uid, stat.st_gid) = unsafe { (libc::getuid(), libc::getgid()) };
-            stat.st_atime = seconds as _;
-            stat.st_atime_nsec = nanoseconds as _;
-            stat.st_mtime = seconds as _;
-            stat.st_mtime_nsec = nanoseconds as _;
-            stat.st_ctime = seconds as _;
-            stat.st_ctime_nsec = nanoseconds as _;
         }
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        stat.st_atime = seconds as _;
+        stat.st_atime_nsec = nanoseconds as _;
+        stat.st_mtime = seconds as _;
+        stat.st_mtime_nsec = nanoseconds as _;
+        stat.st_ctime = seconds as _;
+        stat.st_ctime_nsec = nanoseconds as _;
+        #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
         {
             stat.st_birthtime = seconds as _;
             stat.st_birthtime_nsec = nanoseconds as _;
-        }
-        #[cfg(windows)]
-        for time in [
-            &mut stat.atim,
-            &mut stat.mtim,
-            &mut stat.ctim,
-            &mut stat.birthtim,
-        ] {
-            time.sec = seconds as _;
-            time.nsec = nanoseconds as _;
         }
     }
 
@@ -1996,14 +1940,14 @@ impl StandaloneModuleGraph {
         name: &[u8],
         found: &[u8],
     ) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
-        let mut buffer = path_buffer_pool::get();
-        let written = match is_bun_standalone_file_path(name) {
-            true => Some(Self::normalize_dir_path(name, &mut buffer)),
-            false => absolute_key(name, &mut buffer).map(|key| key.as_bytes()),
+        let program = self.compiled_program.as_ref()?;
+        let as_read = match is_bun_standalone_file_path(name) {
+            true => {
+                let mut buffer = Path::new();
+                Self::key_under_own_root(program, Self::normalize_dir_path(name, &mut buffer))?
+            }
+            false => Self::key_under_own_root(program, &absolute_key(name)?)?,
         };
-        let program = self.compiled_program.as_ref().zip(written);
-        let as_read = program.and_then(|it| Self::key_under_own_root(it.0, it.1));
-        let as_read = as_read?;
         let is_other_folder = |key: &Vec<u8>| key != found && self.dirs.contains(key);
         let keys = self.root_asset_keys(&as_read)?;
         let others: Vec<Vec<u8>> = keys.filter(is_other_folder).collect();
@@ -2069,8 +2013,7 @@ impl StandaloneModuleGraph {
 
     /// The program has removed the file or folder `name` from the disk, or renamed it. The executable no longer answers for that source path or below it.
     pub fn forget_source_path(&self, name: &[u8]) {
-        let mut buffer = path_buffer_pool::get();
-        let Some(key) = absolute_key(name, &mut buffer) else {
+        let Some(key) = absolute_key(name) else {
             return;
         };
         let program = self.compiled_program.as_ref();
@@ -2103,8 +2046,7 @@ impl StandaloneModuleGraph {
 
     /// The program has written the file at the source path `name` on the disk, or has moved a folder there. The copy in the executable of a file that nobody asked the build to embed is outdated.
     pub fn note_written_file(&self, name: &[u8]) {
-        let mut buffer = path_buffer_pool::get();
-        let path_on_disk = absolute_key(name, &mut buffer);
+        let path_on_disk = absolute_key(name);
         let Some((program, path_on_disk)) = self.compiled_program.as_ref().zip(path_on_disk) else {
             return;
         };
@@ -2200,7 +2142,7 @@ impl StandaloneModuleGraph {
         };
         // An executable that was moved finds nothing.
         let root = program.root_on_build_machine();
-        if root.is_some_and(|it| !bun_sys::exists(strings::without_trailing_slash(it))) {
+        if root.is_some_and(|it| !bun_sys::exists(bun_paths::without_trailing_sep(it))) {
             return found;
         }
         let mut missing: StringArrayHashMap<()> = StringArrayHashMap::new();
@@ -2270,9 +2212,8 @@ impl StandaloneModuleGraph {
 
     /// The disk has the source folder `name`. What the executable still answers for in it, where the sources are not there: that can't be moved or removed with the folder. Where they are, the disk has all the names there are.
     pub fn list_beside_disk(&self, name: &[u8], recursive: bool) -> Vec<(Box<[u8]>, bool)> {
-        let name = strings::without_trailing_slash(name);
-        let mut buffer = path_buffer_pool::get();
-        let found = absolute_key(name, &mut buffer);
+        let name = bun_paths::without_trailing_sep(name);
+        let found = absolute_key(name);
         let Some((program, found)) = self.compiled_program.as_ref().zip(found) else {
             return Vec::new();
         };
@@ -2310,8 +2251,7 @@ impl StandaloneModuleGraph {
 
     /// The program asks that nothing is at the source path `name`, and the disk had nothing there. That holds for what nobody asked the build to embed.
     pub fn forget_unasked_files(&self, name: &[u8]) {
-        let mut buffer = path_buffer_pool::get();
-        let key = absolute_key(name, &mut buffer);
+        let key = absolute_key(name);
         let program = self.compiled_program.as_ref().zip(key);
         let Some(key) = program.and_then(|it| Self::key_under_own_root(it.0, it.1.as_bytes()))
         else {
@@ -2367,9 +2307,8 @@ impl StandaloneModuleGraph {
     pub fn find_at_source_path(&self, name: &[u8]) -> Option<&File> {
         let program = self.compiled_program.as_ref()?;
         if !bun_paths::is_absolute(name) {
-            let mut buffer = path_buffer_pool::get();
             // It may lead into the executable.
-            let key = absolute_key(name, &mut buffer)?.as_bytes();
+            let key: &[u8] = &absolute_key(name)?;
             if is_bun_standalone_file_path(key) {
                 return self.find_ref(key);
             }
@@ -2380,9 +2319,7 @@ impl StandaloneModuleGraph {
         if requests_directory(name) || self.traverses_non_directory(name) {
             return None;
         }
-        let mut buffer = path_buffer_pool::get();
-        let key =
-            absolute_key(name, &mut buffer).filter(|it| !self.is_gone(program, it.as_bytes()))?;
+        let key = absolute_key(name).filter(|it| !self.is_gone(program, it.as_bytes()))?;
         let under_own_root = Self::key_under_own_root(program, key.as_bytes());
         if !program.preserves_source_paths && under_own_root.is_none() {
             return None;
@@ -2572,7 +2509,7 @@ impl StandaloneModuleGraph {
     pub(crate) fn directory_key<'a>(
         &self,
         name: &'a [u8],
-        buffer: &'a mut PathBuffer,
+        buffer: &'a mut Path,
     ) -> Option<&'a [u8]> {
         if is_bun_standalone_file_path(name) {
             let program = self.compiled_program.as_ref();
@@ -2592,19 +2529,18 @@ impl StandaloneModuleGraph {
                 true => as_read,
                 false => self.key_of_mounted_asset(&as_read)?,
             };
-            if as_read.len() > buffer.len() || !is_directory(&as_read) {
+            if !is_directory(&as_read) {
                 return None;
             }
-            buffer[..as_read.len()].copy_from_slice(&as_read);
-            return Some(&buffer[..as_read.len()]);
+            buffer.set(&as_read);
+            return Some(buffer);
         }
         let program = self.compiled_program.as_ref()?;
         if !program.preserves_source_paths {
             // Every key of such a graph lies under its own root.
             program.root_on_build_machine()?;
-            let mut on_build_machine = path_buffer_pool::get();
             // The key of the root is empty. The disk has the root.
-            let key = absolute_key(name, &mut on_build_machine)
+            let key = absolute_key(name)
                 .filter(|it| !it.as_bytes().is_empty())
                 .filter(|it| !self.is_gone(program, it.as_bytes()))?;
             let under_own_root = Self::key_under_own_root(program, key.as_bytes())?;
@@ -2619,28 +2555,29 @@ impl StandaloneModuleGraph {
             };
             let is_directory =
                 is_directory(&under_own_root) && !self.has_folder_vanished(&under_own_root);
-            let length = under_own_root.len();
-            if !is_directory || length > buffer.len() || bun_sys::exists(key.as_bytes()) {
+            if !is_directory || bun_sys::exists_z(&key) {
                 return None;
             }
-            buffer[..length].copy_from_slice(&under_own_root);
-            return Some(&buffer[..length]);
+            buffer.set(&under_own_root);
+            return Some(buffer);
         }
-        let key = absolute_key(name, buffer)
+        let key = absolute_key(name)
             .filter(|it| !it.as_bytes().is_empty() && !is_removed_by_program(it.as_bytes()))?;
         if !self.is_near_source_paths(program, key.as_bytes())
             || !self.dirs.contains_key(key.as_bytes())
             || self.has_folder_vanished(key.as_bytes())
+            || bun_sys::exists_z(&key)
         {
             return None;
         }
-        (!bun_sys::exists(key.as_bytes())).then_some(key.as_bytes())
+        *buffer = key;
+        Some(buffer)
     }
 
     pub(crate) fn entry_point_by_name(&self, name: &[u8]) -> Option<&CompiledEntryPoint> {
         let program = self.compiled_program.as_ref()?;
         #[cfg(windows)]
-        let mut buffer = path_buffer_pool::get();
+        let mut buffer = Path::new();
         #[cfg(windows)]
         let name = normalize_file_key(name, &mut buffer);
         match self.files.get_index(name) {
@@ -3372,7 +3309,7 @@ pub(crate) mod tests {
             let mut buffer = path_buffer_pool::get();
             let real_path = bun_sys::realpath(&ZBox::from_vec(path), &mut buffer).unwrap();
             let mut real_path = real_path.to_vec();
-            resolve_path::platform_to_posix_in_place(&mut real_path);
+            bun_paths::to_portable_in_place(&mut real_path);
             TemporaryFolder(real_path)
         }
 
@@ -3469,14 +3406,13 @@ pub(crate) mod tests {
     fn read_graph(request: &GraphRequest<'_>) -> StandaloneModuleGraph {
         let bytes: &'static mut [u8] = graph_bytes(request).unwrap().bytes.leak();
         let offsets_at = bytes.len() - b"\n---- Bun! ----\n".len() - size_of::<Offsets>();
-        // SAFETY: `to_bytes` ends the graph with its `Offsets` and the trailer.
-        let offsets: Offsets = unsafe { read_unaligned(bytes[offsets_at..].as_ptr().cast()) };
+        let offsets: Offsets = read_prefix(&bytes[offsets_at..]).unwrap();
         let (base, length) = (bytes.as_mut_ptr(), bytes.len());
         StandaloneModuleGraph::from_bytes(base, length, offsets, None).unwrap()
     }
 
     fn directory_key(graph: &StandaloneModuleGraph, name: &[u8]) -> Option<Vec<u8>> {
-        let mut buffer = path_buffer_pool::get();
+        let mut buffer = Path::new();
         graph.directory_key(name, &mut buffer).map(<[u8]>::to_vec)
     }
 
@@ -3488,10 +3424,7 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     #[test]
     fn a_path_that_is_normalized_is_its_own_key() {
-        let key = |name: &[u8]| {
-            let mut buffer = path_buffer_pool::get();
-            absolute_key(name, &mut buffer).map(|key| key.as_bytes().to_vec())
-        };
+        let key = |name: &[u8]| absolute_key(name).map(|key| key.to_vec());
         for (name, expected) in [
             (&b"/"[..], &b""[..]),
             (b"/a", b"/a"),
@@ -3927,9 +3860,7 @@ pub(crate) mod tests {
         let path = folder.write("graph", &bytes);
         let descriptor = bun_sys::open(&path, bun_sys::O::RDONLY, 0).unwrap();
         let graph = StandaloneModuleGraph::from_descriptor(descriptor).unwrap();
-        // SAFETY: the process-wide graph, which is never freed. No other test installs one.
-        let graph = unsafe { &*graph.unwrap() };
-        let program = graph.compiled_program.as_ref().unwrap();
+        let program = graph.unwrap().compiled_program.as_ref().unwrap();
         let backing_file = program.backing_file.unwrap();
         assert_eq!(backing_file.descriptor, descriptor.native() as isize);
         assert_eq!(backing_file.offset % ALIGNMENT as i64, 0);

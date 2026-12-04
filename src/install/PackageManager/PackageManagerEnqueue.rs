@@ -1,15 +1,16 @@
 use crate::lockfile::package::PackageColumns as _;
-use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use crate::bun_fs::FileSystem;
 use bun_collections::DynamicBitSet;
 use bun_core::{Output, UnwrapOrOom, fmt as bun_fmt};
 use bun_core::{StringOrTinyString, strings};
-use bun_paths as Path;
+use bun_paths::portable::from_portable_rooted;
+use bun_paths::{Path, from_portable};
+use bun_ptr::Unique;
 use bun_semver::{self as Semver, String as SemverString};
-use bun_sys::Fd;
 use bun_threading::thread_pool as ThreadPool;
+use std::borrow::Cow;
 
 use crate::_folder_resolver::{
     self as FolderResolution, FolderResolution as FolderResolutionValue, GlobalOrRelative,
@@ -323,11 +324,13 @@ fn enqueue_download(
         task_id,
         github_url.as_deref(),
         is_required,
-        dependency_id,
+        Task::Subject::Package {
+            id: package_id,
+            reached_by: dependency_id,
+        },
         &package,
     )? {
-        let request = task.take_request();
-        this.network_tarball_batch.push(request);
+        this.network_tarball_batch.push(task.into_request());
         let _ = run_tasks::schedule_tasks(this);
     }
     Ok(())
@@ -348,18 +351,18 @@ fn enqueue_tarball_for_reading(
         return Ok(());
     }
 
-    let integrity = this.lockfile.packages.items_meta()[package_id as usize].integrity;
-
     let alias = this.lockfile.buffers.dependencies[dependency_id as usize].name;
     let task = enqueue_local_tarball(
         this,
         task_id,
-        dependency_id,
+        Task::Subject::Package {
+            id: package_id,
+            reached_by: dependency_id,
+        },
         alias,
         &resolution,
-        Some(&integrity),
     );
-    this.task_batch.push(ThreadPool::Batch::from(task));
+    this.task_batch.push(task.into_batch());
     Ok(())
 }
 
@@ -378,11 +381,11 @@ fn enqueue_git_for_checkout(
     let url = this.lockfile.str(&repository.repo);
     let clone_id = Task::Id::for_git_clone(url);
     let checkout_id = Task::Id::for_git_checkout(url, this.lockfile.str(&repository.resolved));
-    let repo_fd = this.git_repositories.get(&clone_id).copied();
-    let is_required = repo_fd.is_some() || this.is_package_required(dependency_id, package_id);
+    let is_cloned = this.git_repositories.contains_key(&clone_id);
+    let is_required = is_cloned || this.is_package_required(dependency_id, package_id);
     // --offline: decide before any queue registration, so an optional miss leaves
     // nothing behind and a later required edge still reaches the report
-    if repo_fd.is_none()
+    if !is_cloned
         && offline_git_miss(
             this,
             clone_id,
@@ -396,13 +399,15 @@ fn enqueue_git_for_checkout(
         return Ok(());
     }
 
-    if let Some(repo_fd) = repo_fd {
+    if is_cloned {
         let resolved = stored_string(this.lockfile.str(&repository.resolved));
         let task = enqueue_git_checkout(
             this,
             checkout_id,
-            repo_fd,
-            dependency_id,
+            Task::Subject::Package {
+                id: package_id,
+                reached_by: dependency_id,
+            },
             alias,
             &resolution,
             resolved,
@@ -531,27 +536,19 @@ fn offline_git_miss(
     true
 }
 
-/// # Safety
-/// `network_task` must point to a live, exclusively-owned `NetworkTask` pool
-/// slot for the duration of the enqueued resolve task.
-pub unsafe fn enqueue_parse_npm_package(
+pub fn enqueue_parse_npm_package(
     this: &mut PackageManager,
     task_id: Task::Id,
     name: StringOrTinyString,
-    network_task: *mut NetworkTask,
-) -> *mut ThreadPool::Task {
-    // SAFETY: `network_task` is a live pool slot, and it is not returned to the pool
-    // before this task is done, which is what the `'static` stands for.
-    let network = unsafe { &mut *network_task };
+    network: Unique<NetworkTask>,
+) -> Unique<Task::Task> {
     let job = Task::Job::PackageManifest {
         name,
         network,
         temp_dir: this.manifest_cache_temporary_directory(),
         manifest: None,
     };
-    let task = Task::Task::create(this, task_id, job);
-    // SAFETY: `task` points to a freshly initialized pool slot.
-    unsafe { &raw mut (*task.as_ptr()).threadpool_task }
+    Task::Task::create(this, task_id, job)
 }
 
 pub enum DependencyToEnqueue {
@@ -594,11 +591,6 @@ pub fn enqueue_dependency_to_root(
             version: version.clone(),
             behavior,
         };
-        dummy.count_with_different_buffers(name, version_buf, &mut builder);
-
-        if let Err(err) = builder.allocate() {
-            return DependencyToEnqueue::Failure(err.into());
-        }
 
         // The importing file can belong to any package, so no `npm:` alias is registered for this
         // import. The project's own aliases were registered when its package.json was parsed.
@@ -610,7 +602,6 @@ pub fn enqueue_dependency_to_root(
                 &mut builder,
             )
             .expect("unreachable");
-        builder.clamp();
         let index = lf.dependencies.len();
         lf.dependencies.push(dep);
         lf.resolutions.push(invalid_package_id);
@@ -782,12 +773,12 @@ fn wait_for_tasks(this: &mut PackageManager) -> crate::Result<()> {
     result
 }
 
-pub fn enqueue_network_task(this: &mut PackageManager, task: *mut NetworkTask) {
+pub fn enqueue_network_task(this: &mut PackageManager, task: Unique<NetworkTask>) {
     if this.network_task_fifo.writable_length() == 0 {
         run_tasks::flush_network_queue(this);
     }
 
-    this.network_task_fifo.write_item_assume_capacity(task);
+    (this.network_task_fifo.write_item(task)).expect("there is room");
 }
 
 pub fn enqueue_patch_task(this: &mut PackageManager, task: Box<PatchTask>) {
@@ -850,26 +841,15 @@ fn enqueue_manifest_download(
     // A list for the task, even an empty one, tells `run_tasks` that a dependency wants it.
     task_callback_list(this, task_id);
 
-    let network_task = run_tasks::get_network_task(this);
-    // SAFETY: `network_task` is the unique handle to a
-    // freshly-vended pool slot. `write_init` resets every
-    // defaulted field (callback is uninitialized and
-    // overwritten by `for_manifest`).
-    unsafe {
-        NetworkTask::write_init(network_task, task_id, bun_ptr::ParentRef::new(this));
-    }
-
-    let scope = this.scope_for_package_name(name);
-    // SAFETY: network_task points to a valid initialized NetworkTask slot
-    let built = unsafe {
-        (*network_task).for_manifest(
-            name,
-            scope,
-            cached,
-            is_optional,
-            this.options.minimum_release_age_ms.is_some(),
-        )
-    };
+    let mut network_task = NetworkTask::create(this, task_id);
+    let built = network_task.for_manifest(
+        this,
+        name,
+        this.scope_for_package_name(name),
+        cached,
+        is_optional,
+        this.options.minimum_release_age_ms.is_some(),
+    );
     if let Err(err) = built {
         // `for_manifest` has logged why. The next dependency on this package must not wait for a
         // request that was never sent.
@@ -1344,19 +1324,15 @@ fn look_ahead_from_project_folder(this: &mut PackageManager, id: DependencyID, a
     {
         return;
     }
-    let path = match &asked.version.value {
-        dependency::Value::Workspace(workspace) => (this.lockfile.workspace_paths)
-            .get(&asked.name_hash)
-            .copied()
-            .unwrap_or(*workspace),
-        dependency::Value::Folder(folder) => *folder,
+    let (lockfile, was_replaced) = (&this.lockfile, asked.version_was_replaced);
+    let path = match asked.version.value {
+        dependency::Value::Workspace(path) => {
+            workspace_folder(lockfile, id, asked.name_hash, path, was_replaced)
+        }
+        dependency::Value::Folder(path) => declared_path(lockfile, id, path, was_replaced),
         _ => return,
     };
-    let mut buf = bun_paths::path_buffer_pool::get();
-    let Some(abs) = project_path(this.lockfile.str(&path), &mut buf[..]) else {
-        return;
-    };
-    if let Some(listed) = FolderResolution::listed_dependencies(asked.version.tag(), abs, this) {
+    if let Some(listed) = FolderResolution::listed_dependencies(asked.version.tag(), &path, this) {
         let locked = names_locked_for_folder(this, &listed);
         look_ahead_from(this, &listed, &locked);
     }
@@ -2214,7 +2190,7 @@ fn bind_row_without_manifest(
             let url = this.lockfile.str(&dep.repo);
             let clone_id = Task::Id::for_git_clone(url);
 
-            if let Some(repo_fd) = this.git_repositories.get(&clone_id).copied() {
+            if this.git_repositories.contains_key(&clone_id) {
                 let needs_ctx = this.lockfile.awaits_resolve(id);
 
                 // Waits on a `git log` task; `run_tasks` fills `git_commits` and re-enters here.
@@ -2267,8 +2243,7 @@ fn bind_row_without_manifest(
                 let task = enqueue_git_checkout(
                     this,
                     checkout_id,
-                    repo_fd,
-                    id,
+                    Task::Subject::Dependency(id),
                     alias,
                     &res,
                     stored_string(&resolved),
@@ -2358,7 +2333,12 @@ fn bind_row_without_manifest(
                     bstr::BStr::new(this.lockfile.str(&name)),
                     PackageWorkspaceSearchPathFormatter {
                         manager: this,
-                        workspace: target,
+                        workspace: &declared_path(
+                            &this.lockfile,
+                            id,
+                            *target,
+                            version_was_replaced
+                        ),
                     },
                 );
             } else {
@@ -2429,34 +2409,35 @@ fn bind_row_without_manifest(
                     return Ok(());
                 }
                 if !this.has_created_network_task(task_id, dependency.behavior.is_required()) {
-                    let task =
-                        enqueue_local_tarball(this, task_id, id, dependency.name, &res, None);
-                    this.task_batch.push(ThreadPool::Batch::from(task));
+                    let task = enqueue_local_tarball(
+                        this,
+                        task_id,
+                        Task::Subject::Dependency(id),
+                        dependency.name,
+                        &res,
+                    );
+                    this.task_batch.push(task.into_batch());
                 }
                 return Ok(());
             }
 
-            // Convert to `*mut` right away, so the borrow of `this` ends before
-            // `enqueue_network_task` reborrows it.
-            let network_task: Option<*mut NetworkTask> =
-                match run_tasks::generate_network_task_for_tarball(
-                    this,
-                    task_id,
-                    github_url.as_deref(),
-                    dependency.behavior.is_required(),
-                    id,
-                    &Package {
-                        name: dependency.name,
-                        name_hash: dependency.name_hash,
-                        resolution: res,
-                        ..Package::default()
-                    },
-                ) {
-                    // An `--offline` miss. It was already reported if required, or skipped if
-                    // optional.
-                    Err(ForTarballError::Offline) => return Ok(()),
-                    other => other?.map(std::ptr::from_mut::<NetworkTask>),
-                };
+            let network_task = match run_tasks::generate_network_task_for_tarball(
+                this,
+                task_id,
+                github_url.as_deref(),
+                dependency.behavior.is_required(),
+                Task::Subject::Dependency(id),
+                &Package {
+                    name: dependency.name,
+                    name_hash: dependency.name_hash,
+                    resolution: res,
+                    ..Package::default()
+                },
+            ) {
+                // An `--offline` miss. It was already reported if required, or skipped if optional.
+                Err(ForTarballError::Offline) => return Ok(()),
+                other => other?,
+            };
             if let Some(network_task) = network_task {
                 enqueue_network_task(this, network_task);
             }
@@ -2749,34 +2730,38 @@ fn requires_local_target(
     !omitted && dependency.behavior.is_required()
 }
 
+fn tarball_to_extract(this: &PackageManager, network: &NetworkTask) -> ExtractTarball {
+    let tarball = network.tarball();
+    ExtractTarball {
+        skip_verify: this.skips_verify(tarball.resolution.tag),
+        ..*tarball
+    }
+}
+
 /// Allocated up front on the main thread, because `preallocated_resolve_tasks` isn't thread-safe.
 pub(crate) fn create_extract_task_for_streaming(
     this: &mut PackageManager,
-    network_task: *mut NetworkTask,
-) -> *mut Task::Task {
-    // SAFETY: `network_task` is a live pool slot, and it is not returned to the pool
-    // before this task is done, which is what the `'static` stands for.
-    let network = unsafe { &mut *network_task };
-    let id = network.task_id;
-    let tarball = network.tarball();
+    network: &NetworkTask,
+) -> Unique<Task::Task> {
     let job = Task::Job::Extract {
-        tarball: ExtractTarball {
-            skip_verify: this.skips_verify(tarball.resolution.tag),
-            ..*tarball
-        },
-        source: Task::TarballSource::Network(network),
+        tarball: tarball_to_extract(this, network),
+        source: Task::TarballSource::Network(None),
         data: None,
     };
-    Task::Task::create(this, id, job).as_ptr()
+    Task::Task::create(this, network.task_id, job)
 }
 
 pub fn enqueue_extract_npm_package(
     this: &mut PackageManager,
-    network_task: *mut NetworkTask,
-) -> *mut ThreadPool::Task {
-    let task = create_extract_task_for_streaming(this, network_task);
-    // SAFETY: a valid, initialized pool slot
-    unsafe { &raw mut (*task).threadpool_task }
+    network: Unique<NetworkTask>,
+) -> Unique<Task::Task> {
+    let id = network.task_id;
+    let job = Task::Job::Extract {
+        tarball: tarball_to_extract(this, &network),
+        source: Task::TarballSource::Network(Some(network)),
+        data: None,
+    };
+    Task::Task::create(this, id, job)
 }
 
 fn enqueue_git_clone(
@@ -2784,13 +2769,12 @@ fn enqueue_git_clone(
     task_id: Task::Id,
     name: SemverString,
     repository: &Repository,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     let job = Task::Job::GitClone {
         request: Task::GitCloneRequest {
             name: stored_string(this.lockfile.str(&name)),
             url: stored_string(this.lockfile.str(&repository.repo)),
         },
-        repo: Fd::invalid(),
     };
     Task::Task::create(this, task_id, job)
 }
@@ -2802,7 +2786,7 @@ fn enqueue_git_commit(
     clone_id: Task::Id,
     name: SemverString,
     committish: SemverString,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     let job = Task::Job::GitCommit {
         request: Task::GitCommitRequest {
             clone_id,
@@ -2817,14 +2801,13 @@ fn enqueue_git_commit(
 pub fn enqueue_git_checkout(
     this: &mut PackageManager,
     task_id: Task::Id,
-    dir: Fd,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
     resolved: StringOrTinyString,
     // the package to patch and its name-and-version hash, if an apply step follows the checkout
     patch: Option<(PackageID, u64)>,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     // The patched-dependency entry can be missing (or its hash not yet
     // computed) when install state went stale — e.g. the patch was removed
     // from package.json, leaving the hash only in
@@ -2842,9 +2825,8 @@ pub fn enqueue_git_checkout(
     });
     let job = Task::Job::GitCheckout {
         request: Task::GitCheckoutRequest {
-            repo_dir: dir,
             resolution: *resolution,
-            dependency_id,
+            subject,
             name: stored_string(this.lockfile.str(&name)),
             url: stored_string(this.lockfile.str(&resolution.git().repo)),
             resolved,
@@ -2862,28 +2844,33 @@ pub fn enqueue_git_checkout(
 fn enqueue_local_tarball(
     this: &mut PackageManager,
     task_id: Task::Id,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
-    // Of the package in the loaded lockfile.
-    locked_integrity: Option<&Integrity>,
-) -> *mut ThreadPool::Task {
+) -> Unique<Task::Task> {
     let temp_dir = get_temporary_directory(this);
+    let integrity = match subject {
+        Task::Subject::Dependency(_) => Integrity::default(),
+        Task::Subject::Package { id, .. } => {
+            this.lockfile.packages.items_meta()[id as usize].integrity
+        }
+    };
     let path = this.lockfile.str(resolution.local_tarball());
     // Resolve the on-disk tarball path here on the main thread. The task
     // callback runs on a ThreadPool worker and must not read
     // `lockfile.packages` / `lockfile.buffers.string_bytes`: those buffers
     // can be reallocated concurrently by the main thread while processing
-    // other dependencies (e.g. `appendPackage` / `StringBuilder.allocate`
+    // other dependencies (e.g. `appendPackage` / `StringBuilder.append`
     // in `Package.fromNPM`).
     let (tarball_path, normalize) =
-        match local_tarball_base_dir(&this.lockfile, dependency_id, path) {
-            None => (stored_string(path), true),
+        match local_tarball_base_dir(&this.lockfile, subject.dependency(), path) {
+            None => (stored_string(&from_portable_rooted(path)), true),
             Some(base_dir) => (
-                stored_string(Path::resolve_path::join_abs_string::<Path::platform::Auto>(
+                stored_string(&Path::resolve(&[
                     FileSystem::get().top_level_dir(),
-                    &[base_dir, path],
-                )),
+                    base_dir,
+                    &from_portable(path),
+                ])),
                 false,
             ),
         };
@@ -2894,9 +2881,9 @@ fn enqueue_local_tarball(
             name: stored_string(this.lockfile.str(&name)),
             resolution: *resolution,
             temp_dir,
-            dependency_id,
-            integrity: locked_integrity.copied().unwrap_or_default(),
-            stays_unpinned: locked_integrity.is_some() && !this.pins_tarballs(),
+            subject,
+            integrity,
+            stays_unpinned: subject.stays_unpinned(this),
             url: stored_string(path),
             skip_verify: false,
             in_trusted_dependencies: false,
@@ -2908,9 +2895,7 @@ fn enqueue_local_tarball(
         },
         data: None,
     };
-    let task = Task::Task::create(this, task_id, job).as_ptr();
-    // SAFETY: `task` points to a freshly initialized pool slot.
-    unsafe { &raw mut (*task).threadpool_task }
+    Task::Task::create(this, task_id, job)
 }
 
 /// The workspace or `file:` folder directory that `path` is relative to; `None` is the top-level dir.
@@ -3035,7 +3020,7 @@ fn is_bare_add_request(this: &PackageManager, dependency: &Dependency, id: Depen
 
 pub(crate) enum ResolvedPackageTask {
     /// Pending network task to schedule
-    NetworkTask(*mut NetworkTask),
+    NetworkTask(Unique<NetworkTask>),
 
     /// Apply patch task or calc patch hash task
     PatchTask(Box<PatchTask>),
@@ -3172,7 +3157,10 @@ fn tarball_task(
         task_id,
         None,
         behavior.is_required(),
-        dependency_id,
+        Task::Subject::Package {
+            id: package.meta.id,
+            reached_by: dependency_id,
+        },
         package,
     )?;
     Ok(Some(ResolvedPackageTask::NetworkTask(
@@ -3277,7 +3265,7 @@ fn get_or_put_resolved_package_with_find_result(
         find_result.version,
         find_result.package,
         Features::NPM,
-    )?;
+    );
     // appendPackage sets the PackageID on the package
     let package = this.lockfile.append_package(&package)?;
 
@@ -3730,13 +3718,15 @@ fn get_or_put_resolved_package(
 
         &dependency::Value::Folder(folder) => {
             let res: FolderResolutionValue = 'res: {
+                let folder_path =
+                    declared_path(&this.lockfile, dependency_id, folder, version_was_replaced);
+                let escapes = crate::bin::bin_target_escapes_package_dir(&folder_path);
                 // A rule of the root package.json wrote the path: read like a root `file:` row.
                 let from_root_rule = version_was_replaced
                     && !behavior.is_bundled()
-                    && (!crate::bin::bin_target_escapes_package_dir(this.lockfile.str(&folder))
-                        || this.lockfile.is_trusted_folder_dependency(dependency_id));
+                    && (!escapes || this.lockfile.is_trusted_folder_dependency(dependency_id));
                 if from_root_rule || this.lockfile.is_workspace_dependency(dependency_id) {
-                    break 'res resolve_project_folder(this, version, folder);
+                    break 'res resolve_project_folder(this, version, &folder_path);
                 }
 
                 let path_is_top_level_relative =
@@ -3744,10 +3734,7 @@ fn get_or_put_resolved_package(
 
                 // transitive folder dependencies do not have their dependencies resolved
                 // Nothing installs a bundled one: the linkers and `bun patch` refuse its path.
-                if !behavior.is_bundled()
-                    && crate::bin::bin_target_escapes_package_dir(this.lockfile.str(&folder))
-                    && !path_is_top_level_relative
-                {
+                if !behavior.is_bundled() && escapes && !path_is_top_level_relative {
                     break 'res FolderResolutionValue::Err(crate::Error::MissingPackageJSON);
                 }
 
@@ -3765,15 +3752,9 @@ fn get_or_put_resolved_package(
                 let mut package = Package::default();
 
                 {
-                    // Copied out of `string_bytes`, which `StringBuilder::allocate` may grow.
+                    // Copied out of `string_bytes`, which `append` may grow.
                     let name_slice: Vec<u8> = this.lockfile.str(&name).to_vec();
-                    let folder_path: Vec<u8> = this.lockfile.str(&folder).to_vec();
                     let mut builder = this.lockfile.string_builder();
-
-                    builder.count(&name_slice);
-                    builder.count(&folder_path);
-
-                    builder.allocate().unwrap_or_oom();
 
                     package.name = builder.append::<SemverString>(&name_slice);
                     package.name_hash = name_hash;
@@ -3784,8 +3765,6 @@ fn get_or_put_resolved_package(
 
                     package.scripts.filled = true;
                     package.meta.set_has_install_script(false);
-
-                    builder.clamp();
                 }
 
                 package = this.lockfile.append_package(&package).unwrap_or_oom();
@@ -3808,43 +3787,33 @@ fn get_or_put_resolved_package(
                     return bind_existing(this, dependency_id, workspace_id, success_fn);
                 }
             }
-            // package name hash should be used to find workspace path from map
-            let workspace_path: SemverString = this
-                .lockfile
-                .workspace_paths
-                .get(&name_hash)
-                .copied()
-                .unwrap_or(*workspace);
-            let res = resolve_project_folder(this, version, workspace_path);
+            let folder = workspace_folder(
+                &this.lockfile,
+                dependency_id,
+                name_hash,
+                *workspace,
+                version_was_replaced,
+            );
+            let res = resolve_project_folder(this, version, &folder);
             resolved_folder_package(this, res, dependency_id, success_fn)
         }
         dependency::Value::Symlink(symlink) => {
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let (base, path) = if dependency::is_link_path(this.lockfile.str(symlink)) {
-                (
-                    GlobalOrRelative::Relative(dependency::version::Tag::Symlink),
-                    Path::resolve_path::join_abs_string_buf_checked::<Path::platform::Auto>(
-                        FileSystem::get().top_level_dir(),
-                        &mut buf[..],
-                        &[this.lockfile.str(symlink)],
-                    ),
-                )
+            let path = declared_path(
+                &this.lockfile,
+                dependency_id,
+                *symlink,
+                version_was_replaced,
+            );
+            let base = if dependency::is_link_path(this.lockfile.str(symlink)) {
+                GlobalOrRelative::Relative(dependency::version::Tag::Symlink)
             } else {
                 if let Err(why) = try_global_link_dir(this) {
                     this.exit_or_log(&why);
                     return Err(crate::Error::MissingPackageJSON);
                 }
-                (
-                    GlobalOrRelative::Global(package_manager_real::global_link_dir_path(this)),
-                    copy_path(this.lockfile.str(symlink), &mut buf[..]),
-                )
+                GlobalOrRelative::Global(package_manager_real::global_link_dir_path(this))
             };
-            let res = match path {
-                Some(path) => FolderResolution::get_or_put(base, version, path, this),
-                None => FolderResolutionValue::Err(crate::Error::Sys(
-                    bun_errno::SystemErrno::ENAMETOOLONG,
-                )),
-            };
+            let res = FolderResolution::get_or_put(base, version, &path, this);
 
             resolved_folder_package(this, res, dependency_id, success_fn)
         }
@@ -3877,36 +3846,48 @@ fn resolved_folder_package(
 fn resolve_project_folder(
     this: &mut PackageManager,
     version: &dependency::Version,
-    path: SemverString,
+    path: &[u8],
 ) -> FolderResolutionValue {
-    let mut buf = bun_paths::path_buffer_pool::get();
-    let Some(abs) = project_path(this.lockfile.str(&path), &mut buf[..]) else {
-        return FolderResolutionValue::Err(crate::Error::Sys(bun_errno::SystemErrno::ENAMETOOLONG));
-    };
     FolderResolution::get_or_put(
         GlobalOrRelative::Relative(version.tag()),
         version,
-        abs,
+        path,
         this,
     )
 }
 
-/// Returns `path` as an absolute path, or `None` if it's too long for `buf`. Relative paths are
-/// resolved against the project root.
-fn project_path<'a>(path: &[u8], buf: &'a mut [u8]) -> Option<&'a [u8]> {
-    if bun_paths::is_absolute(path) {
-        return copy_path(path, buf);
+fn workspace_folder(
+    lockfile: &Lockfile::Lockfile,
+    dependency_id: DependencyID,
+    name_hash: PackageNameHash,
+    path: SemverString,
+    version_was_replaced: bool,
+) -> Path {
+    match lockfile.workspace_paths.get(&name_hash) {
+        Some(member) => Path::from(lockfile.str(member)),
+        None => declared_path(lockfile, dependency_id, path, version_was_replaced),
     }
-    Path::resolve_path::join_abs_string_buf_checked::<Path::platform::Auto>(
-        FileSystem::get().top_level_dir(),
-        buf,
-        &[path],
-    )
 }
 
-/// Reading a package.json grows the lockfile's string buffer, so a path cannot stay in there.
-fn copy_path<'a>(path: &[u8], buf: &'a mut [u8]) -> Option<&'a [u8]> {
-    strings::concat_buf_t(buf, &[path]).ok().map(|copy| &*copy)
+/// Only what a local package declares was made relative to the project. The rest is as package.json spells it.
+fn declared_path(
+    lockfile: &Lockfile::Lockfile,
+    dependency_id: DependencyID,
+    path: SemverString,
+    version_was_replaced: bool,
+) -> Path {
+    let path = lockfile.str(&path);
+    if cfg!(windows) {
+        return Path::from(path).into_portable();
+    }
+    match from_portable(path) {
+        Cow::Owned(converted)
+            if version_was_replaced || !lockfile.is_dependency_of_local_package(dependency_id) =>
+        {
+            Path::from(&converted)
+        }
+        _ => Path::from(path),
+    }
 }
 
 /// For `bun update <name>`: returns true if the dependency refers to a requested package, either by

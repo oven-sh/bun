@@ -22,6 +22,7 @@
 #![cfg_attr(any(not(windows), debug_assertions), feature(core_intrinsics))]
 // `stopped_builds::end_build_where_allocation_fails`.
 #![feature(alloc_error_hook)]
+#![cfg_attr(windows, feature(maybe_uninit_fill))]
 #![allow(internal_features)]
 #![warn(unused_must_use)]
 #[path = "CPUFeatures.rs"]
@@ -402,7 +403,7 @@ impl Write for StderrWriter {
             // Not the C runtime, whose lock of the descriptor this thread may hold.
             let handle = kernel32::GetStdHandle(STD_ERROR_HANDLE);
             if handle != INVALID_HANDLE_VALUE && !bytes.is_empty() {
-                let _ = bun_sys::write(bun_sys::Fd::from_system(handle), bytes);
+                bun_sys::windows::write_after_crash(bun_sys::Fd::from_system(handle), bytes);
             }
         }
         #[cfg(not(windows))]
@@ -892,7 +893,7 @@ mod draft {
                                 .unwrap_or(b"<unknown>");
                             if write!(
                                 writer,
-                                bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions for POSIX\nsystems, please see this issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
+                                bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions, please see\nthis issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
                                 bstr::BStr::new(name)
                             )
                             .is_err()
@@ -1106,7 +1107,7 @@ mod draft {
                                     .unwrap_or(b"<unknown>");
                                 if write!(
                                     writer,
-                                    bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions for POSIX\nsystems, please see this issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
+                                    bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions, please see\nthis issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
                                     bstr::BStr::new(name)
                                 )
                                 .is_err()
@@ -1295,9 +1296,8 @@ mod draft {
         } else if name == b"SyntaxError" {
             Output::err("SyntaxError", "An error occurred while parsing code", ());
         } else if name == b"CurrentWorkingDirectoryUnlinked" {
-            err_generic!(
-                "The current working directory was deleted, so that command didn't work. Please cd into a different directory and try again.",
-            );
+            err_generic!("The current working directory was deleted, so that command didn't work");
+            bun_core::note!("cd into another directory and try again");
         } else if name == b"SystemFdQuotaExceeded" {
             #[cfg(unix)]
             {
@@ -1433,9 +1433,10 @@ mod draft {
         } else if matches!(name, b"ENOENT" | b"FileNotFound") {
             Output::err(
                 "ENOENT",
-                "Bun could not find a file, and the code that produces this error is missing a better error.",
+                "a file or folder that Bun needed does not exist, and this part of Bun does not say which one",
                 (),
             );
+            bun_core::note!("Report this at https://github.com/oven-sh/bun/issues");
         } else if name == b"MissingPackageJSON" {
             err_generic!("Bun could not find a package.json file to install from");
             bun_core::note!("Run \"bun init\" to initialize a project");
@@ -1835,17 +1836,11 @@ mod draft {
             WINDOWS_EXE_IMAGE_BASE.store(range.start, Ordering::Relaxed);
             WINDOWS_EXE_IMAGE_END.store(range.end, Ordering::Relaxed);
 
-            // SAFETY: AddVectoredExceptionHandler is a valid Win32 call
+            // SAFETY: the handlers resume only the exception that names a thread.
             unsafe {
-                // SAFETY: ABI-identical `extern "system" fn(*mut _) -> i32` —
-                // `&EXCEPTION_POINTERS` vs the type-erased `*mut c_void` in
-                // the kernel32 binding, `c_long` == `i32` on Win64.
                 let handle = bun_sys::windows::kernel32::AddVectoredExceptionHandler(
                     0,
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_segfault_windows),
+                    handle_segfault_windows,
                 );
                 // Publish to T0 storage (single source of truth — see note above
                 // `reset_on_posix`). `HANDLE` is `*mut c_void`; cast is identity.
@@ -1859,10 +1854,7 @@ mod draft {
                 // (ZigGlobalObject.cpp -> setJITExceptionHandlerWin) catches
                 // the under-JIT case before this.
                 bun_sys::windows::kernel32::SetUnhandledExceptionFilter(Some(
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_unhandled_exception_windows),
+                    handle_unhandled_exception_windows,
                 ));
             }
         }
@@ -2542,9 +2534,7 @@ mod draft {
         #[cfg(target_arch = "x86_64")]
         {
             if is_ancient_cpu {
-                writer.write_all(
-                    b"CPU lacks AVX support. Please consider upgrading to a newer CPU.\n",
-                )?;
+                writer.write_all(b"CPU lacks AVX support. Consider upgrading to a newer CPU.\n")?;
             }
         }
         Ok(())
@@ -2685,10 +2675,7 @@ mod draft {
                     address: addr.wrapping_sub(base_address) as i32,
 
                     object: if name != image_path.as_slice() {
-                        // GetModuleFileNameW output never has a trailing separator
-                        // or bare drive prefix, so `basename_windows`'s
-                        // stripping is a no-op on this domain.
-                        let basename = bun_paths::basename_windows(name);
+                        let basename = bun_paths::basename(name);
                         Some(Box::<[u8]>::from(
                             &*strings::convert_utf16_to_utf8_in_buffer(name_bytes, basename),
                         ))
@@ -2996,28 +2983,9 @@ mod draft {
             {
                 return;
             }
-            {
-                // `unused_capacity_slice` is `&mut [MaybeUninit<u16>]`;
-                // `from_raw_parts_mut::<u16>` over that storage would assert the
-                // bytes are already initialized (library-UB even though
-                // `convert_utf8_to_utf16_in_buffer` only writes). Zero-fill the
-                // spare slots first so the `&mut [u16]` we hand to simdutf is over
-                // initialized memory. Cold crash-reporter path — the extra memset
-                // is irrelevant.
-                let spare = cmd_line.unused_capacity_slice();
-                for slot in spare.iter_mut() {
-                    slot.write(0);
-                }
-                let cap = spare.len();
-                // SAFETY: every `MaybeUninit<u16>` in `spare` was just written
-                // above; `dst..dst+cap` is now `cap` initialized `u16`s inside one
-                // allocation.
-                let init = unsafe {
-                    core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u16>(), cap)
-                };
-                let encoded_len = strings::convert_utf8_to_utf16_in_buffer(init, url).len();
-                let _ = cmd_line.resize(cmd_line.len() + encoded_len);
-            }
+            let spare = cmd_line.unused_capacity_slice().write_filled(0);
+            let encoded_len = strings::convert_utf8_to_utf16_in_buffer(spare, url).len();
+            let _ = cmd_line.resize(cmd_line.len() + encoded_len);
             if cmd_line
                 .append_slice(bun_core::w!("/ack'|out-null}catch{}\""))
                 .is_err()
@@ -3036,20 +3004,22 @@ mod draft {
             target_os = "freebsd"
         ))]
         {
-            let mut buf = bun_core::PathBuffer::ZEROED;
-            let mut buf2 = bun_core::PathBuffer::ZEROED;
             let Some(path_env) = env_var::PATH::get() else {
                 return;
             };
-            let Ok(cwd) = bun_core::getcwd(&mut buf2) else {
+            let mut cwd_buf = bun_core::PathBuffer::ZEROED;
+            if bun_core::getcwd(&mut cwd_buf).is_err() {
                 return;
-            };
-            // Reshaped for borrowck — capture cwd bytes by value (it
-            // borrows buf2, not buf, so no actual overlap; copy len for clarity).
-            let cwd_bytes = cwd.as_bytes();
-            let Some(curl) = bun_which::which(&mut buf, path_env, cwd_bytes, b"curl") else {
+            }
+            // No heap: this can run in a signal handler.
+            let mut curl = bun_paths::StackPath::<{ bun_paths::MAX_PATH_BYTES }>::new();
+            if !bun_core::strings::tokenize(path_env, b":").any(|dir| {
+                curl.set(dir).is_ok()
+                    && curl.push(b"curl").is_ok()
+                    && bun_sys::is_executable_file_path(&curl)
+            }) {
                 return;
-            };
+            }
             let mut cmd_line = BoundedArray::<u8, 4096>::default();
             if cmd_line.append_slice(url).is_err() {
                 return;
@@ -3299,11 +3269,9 @@ mod draft {
         argv.push({
             #[cfg(windows)]
             {
-                // `to_utf8_alloc` is infallible (Vec<u8>); OOM aborts.
-                let image_path = strings::to_utf8_alloc(bun_sys::windows::exe_path_w());
-                let mut s = image_path[0..image_path.len() - 3].to_vec();
-                s.extend_from_slice(b"pdb");
-                s
+                let mut pdb = bun_paths::Path::from(bun_sys::windows::exe_path_w());
+                pdb.set_extension(b".pdb");
+                pdb.to_vec()
             }
             #[cfg(not(windows))]
             {
@@ -3521,13 +3489,11 @@ mod draft {
         compile_unit_name: &[u8],
         tty_config: TtyConfig,
     ) -> crate::Result<()> {
-        // `Environment::BASE_PATH` is `&[u8]`, which `const_format::concatcp!` cannot
-        // ingest. The constant is tiny and this path is debug-only — build it once
-        // at runtime in a stack BoundedArray (no heap, async-signal-safe).
-        let mut base_path_buf = BoundedArray::<u8, { bun_paths::MAX_PATH_BYTES }>::default();
-        let _ = base_path_buf.append_slice(Environment::BASE_PATH);
-        let _ = base_path_buf.append_slice(bun_paths::SEP_STR.as_bytes());
-        let base_path: &[u8] = base_path_buf.const_slice();
+        // No heap: this can run in a signal handler.
+        let mut base_path = bun_paths::StackPath::<1024>::new();
+        let _ = base_path.set(Environment::BASE_PATH);
+        let _ = base_path.push_trailing_sep();
+        let base_path: &[u8] = &base_path;
         {
             if let Some(sl) = source_location {
                 if sl.file_name.starts_with(base_path) {
@@ -3751,15 +3717,6 @@ mod draft {
         INSIDE_NATIVE_PLUGIN.with(|c| c.set(if name.is_null() { None } else { Some(name) }));
     }
 
-    /// # Safety
-    /// `name` must be a valid NUL-terminated C string.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn CrashHandler__unsupportedUVFunction(name: *const c_char) -> ! {
-        // SAFETY: per the caller contract above, `name` is a valid NUL-terminated C string (non-null).
-        // This function never returns, so the string outlives every read on this thread.
-        unsupported_uv_function(unsafe { bun_core::ffi::cstr(name) }.to_bytes())
-    }
-
     pub fn unsupported_uv_function(name_bytes: &'static [u8]) -> ! {
         bun_analytics::features::unsupported_uv_function.fetch_add(1, Ordering::Relaxed);
         UNSUPPORTED_UV_FUNCTION.with(|c| c.set(Some(name_bytes)));
@@ -3803,9 +3760,4 @@ mod draft {
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
     extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
-
-    pub fn fix_dead_code_elimination() {
-        bun_core::keep_symbols!(CrashHandler__unsupportedUVFunction);
-    }
-    // Rust links #[no_mangle] symbols unconditionally.
 } // end mod draft

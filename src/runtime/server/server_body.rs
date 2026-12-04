@@ -23,7 +23,8 @@ use crate::webcore::{
     self as WebCore, AbortSignal, AnyBlob, Blob, FetchHeaders, Request, Response, request,
 };
 use ::bstr::BStr;
-use bun_collections::HashMap;
+use bun_collections::{HashMap, HiveArrayFallback, HiveSlot};
+use bun_core::scoped::ScopedFlag as _;
 use bun_core::{EncodedSlice, String as BunString, StringView, Utf8Bytes, strings};
 use bun_core::{Output, fmt as bun_fmt};
 use bun_http::header_has_token;
@@ -36,13 +37,14 @@ use bun_jsc::{
     Node, PendingAbortSignal, StringJsc as _, VirtualMachine, host_fn,
 };
 use bun_paths as paths;
+use bun_paths::Path;
 use bun_ptr::RefPtr;
 use bun_removable_features::{Feature, is_removed};
 use bun_resolver::fs::FileSystem;
 use bun_standalone_graph::StandaloneModuleGraph;
 use bun_sys as sys;
 use bun_url::URL;
-use bun_uws::{self as uws, AnyWebSocket, ResponseKind, WebSocketUpgradeContext};
+use bun_uws::{self as uws, ResponseKind, WebSocketUpgradeContext};
 use bun_uws_sys as uws_sys;
 use bun_wyhash::hash;
 
@@ -56,6 +58,7 @@ macro_rules! ctx_log {
     ($($arg:tt)*) => { bun_output::scoped_log!(RequestContext, $($arg)*) };
 }
 
+use super::request_context::REQUEST_CONTEXT_POOL_CAPACITY;
 use bun_jsc::bun_string_jsc;
 
 // ─── Re-exports ──────────────────────────────────────────────────────────────
@@ -79,27 +82,28 @@ pub(super) use super::static_route::StaticRoute;
 // response handle is a separate generic (`R: RespLike`) at each dispatch
 // entry point: the MUX instantiation serves both `h2::Response` and
 // `h3::Response`.
-trait RequestCtx: super::any_request_context::CtxKind {
+trait RequestCtx: super::any_request_context::CtxKind + Sized {
+    type Server;
     type Req: ReqLike;
     const IS_MUX: bool;
+    fn pool(server: &Self::Server)
+    -> *const HiveArrayFallback<Self, REQUEST_CONTEXT_POOL_CAPACITY>;
 }
-impl<ThisServer, const SSL: bool, const DBG: bool> RequestCtx
-    for NewRequestContext<ThisServer, SSL, DBG, false>
-where
-    ThisServer: super::ServerLike + 'static,
-    NewRequestContext<ThisServer, SSL, DBG, false>: super::any_request_context::CtxKind,
-{
+impl<const SSL: bool, const DBG: bool> RequestCtx for ServerRequestContext<SSL, DBG> {
+    type Server = NewServer<SSL, DBG>;
     type Req = uws_sys::Request;
     const IS_MUX: bool = false;
+    fn pool(server: &Self::Server) -> *const super::RequestPool<SSL, DBG, false> {
+        server.request_pool.as_const_ptr()
+    }
 }
-impl<ThisServer, const SSL: bool, const DBG: bool> RequestCtx
-    for NewRequestContext<ThisServer, SSL, DBG, true>
-where
-    ThisServer: super::ServerLike + 'static,
-    NewRequestContext<ThisServer, SSL, DBG, true>: super::any_request_context::CtxKind,
-{
+impl<const SSL: bool, const DBG: bool> RequestCtx for ServerMuxRequestContext<SSL, DBG> {
+    type Server = NewServer<SSL, DBG>;
     type Req = uws_sys::h3::Request;
     const IS_MUX: bool = true;
+    fn pool(server: &Self::Server) -> *const super::RequestPool<SSL, DBG, true> {
+        server.mux_request_pool.get()
+    }
 }
 
 /// Field/method surface needed on the generic `Ctx` so the bodies of
@@ -107,15 +111,14 @@ where
 /// can be written without naming the concrete `RequestContext<_, SSL, DBG, MUX>`
 /// type. Implemented via blanket impl below for every `NewRequestContext<..>`.
 trait RequestCtxOps: RequestCtx {
-    type Server;
     type Dispatch;
     fn create_in(
-        slot: *mut Self,
+        slot: HiveSlot<'_, Self, REQUEST_CONTEXT_POOL_CAPACITY>,
         server: &Self::Server,
         req: &mut Self::Req,
         resp: uws::AnyResponse,
-        method: Option<http::Method>,
-    );
+        method: http::Method,
+    ) -> NonNull<Self>;
     fn dispatch(&self) -> Self::Dispatch;
     fn respond(
         dispatch: Self::Dispatch,
@@ -153,28 +156,25 @@ trait RequestCtxOps: RequestCtx {
 impl<ThisServer, const SSL: bool, const DBG: bool, const MUX: bool> RequestCtxOps
     for NewRequestContext<ThisServer, SSL, DBG, MUX>
 where
-    Self: RequestCtx,
+    Self: RequestCtx<Server = ThisServer>,
     ThisServer: super::ServerLike + 'static,
 {
-    type Server = ThisServer;
     type Dispatch = Dispatch<ThisServer, SSL, DBG, MUX>;
     #[inline]
     fn create_in(
-        slot: *mut Self,
+        slot: HiveSlot<'_, Self, REQUEST_CONTEXT_POOL_CAPACITY>,
         server: &ThisServer,
         req: &mut Self::Req,
         any_resp: uws::AnyResponse,
-        method: Option<http::Method>,
-    ) {
-        // SAFETY: `slot` points at a fresh HiveArray pool entry; treat as
-        // MaybeUninit for in-place construction — `&mut` scoped to this call.
+        method: http::Method,
+    ) -> NonNull<Self> {
         Self::create(
-            unsafe { &mut *slot.cast::<core::mem::MaybeUninit<Self>>() },
+            slot,
             server,
             std::ptr::from_mut(req).cast(),
             any_resp,
             method,
-        );
+        )
     }
     #[inline]
     fn dispatch(&self) -> Self::Dispatch {
@@ -362,11 +362,7 @@ impl<const SSL: bool> RespLike for uws_sys::NewAppResponse<SSL> {
     fn on_timeout_warn(&mut self, ud: *mut c_void) {
         // The dev-mode idle-timeout warning ignores both args; the user-data
         // pointer is an opaque sentinel (any non-null value satisfies uWS).
-        uws_sys::NewAppResponse::<SSL>::on_timeout(
-            self,
-            |_: *mut c_void, _: &mut uws_sys::NewAppResponse<SSL>| on_timeout_for_idle_warn(),
-            ud,
-        );
+        uws_sys::NewAppResponse::<SSL>::on_timeout(self, |_, _| on_timeout_for_idle_warn(), ud);
     }
     #[inline]
     fn to_any_response(&mut self) -> uws::AnyResponse {
@@ -405,11 +401,7 @@ impl RespLike for uws_sys::h3::Response {
     }
     #[inline]
     fn on_timeout_warn(&mut self, ud: *mut c_void) {
-        uws_sys::h3::Response::on_timeout(
-            self,
-            |_: &mut c_void, _: &mut uws_sys::h3::Response| on_timeout_for_idle_warn(),
-            ud,
-        );
+        uws_sys::h3::Response::on_timeout(self, |_, _| on_timeout_for_idle_warn(), ud);
     }
     #[inline]
     fn to_any_response(&mut self) -> uws::AnyResponse {
@@ -436,11 +428,7 @@ impl RespLike for uws_sys::h2::Response {
     }
     #[inline]
     fn on_timeout_warn(&mut self, ud: *mut c_void) {
-        uws_sys::h2::Response::on_timeout(
-            self,
-            |_: &mut c_void, _: &mut uws_sys::h2::Response| on_timeout_for_idle_warn(),
-            ud,
-        );
+        uws_sys::h2::Response::on_timeout(self, |_, _| on_timeout_for_idle_warn(), ud);
     }
     #[inline]
     fn to_any_response(&mut self) -> uws::AnyResponse {
@@ -448,7 +436,7 @@ impl RespLike for uws_sys::h2::Response {
     }
 }
 
-/// Answer a request that arrived after `finalize()` set the wrapper's
+/// Answer a request that arrived after the finalizer set the wrapper's
 /// `JsRef` to `Finalized` (idle keep-alive sockets aren't counted in
 /// `pending_requests`, so `self` can outlive the wrapper between the
 /// finalizer and the next-tick `schedule_deinit`). 503 instead of
@@ -609,22 +597,11 @@ impl AnyRoute {
             FileSystem::get().top_level_dir()
         };
 
-        let abs_path = FileSystem::get().abs(&[path_slice]);
-        let mut relative_path = FileSystem::get().relative(cwd, abs_path);
-
-        if relative_path.starts_with(b"./") {
-            relative_path = &relative_path[2..];
-        } else if relative_path.starts_with(b"../") {
-            while relative_path.starts_with(b"../") {
-                relative_path = &relative_path[3..];
-            }
-        }
+        let abs_path = Path::resolve(&[FileSystem::get().top_level_dir(), path_slice]);
+        let mut route_path = Path::from(b"/");
+        let relative_path = Path::relative(cwd, &abs_path);
+        route_path.push_inside(&strings::replace_char(&relative_path, b'\\', b'/'));
         let is_index_route = path.path().slice() == index_path;
-        let mut builder: Vec<u8> = Vec::new();
-        if !relative_path.starts_with(b"/") {
-            builder.push(b'/');
-        }
-        builder.extend_from_slice(relative_path);
 
         let Some(headers_js) = argument.get(init_ctx.global, b"headers")? else {
             return Ok(None);
@@ -642,7 +619,7 @@ impl AnyRoute {
         methods.insert(Method::HEAD);
 
         init_ctx.user_routes.push(server_config::StaticRouteEntry {
-            path: builder.into_boxed_slice(),
+            path: route_path.into_portable().as_bytes().into(),
             route,
             method: methods,
         });
@@ -695,12 +672,7 @@ impl AnyRoute {
             // and the process exits with a non-zero status code.
             if let Some(store) = blob.store.get().as_deref() {
                 if let Some(store_path) = store.get_path() {
-                    // NOTE: `sys::exists_at_type` takes `&ZStr`; the store
-                    // path is a borrowed byte slice. NUL-terminate into a path
-                    // buffer for the syscall.
-                    let mut buf = bun_paths::path_buffer_pool::get();
-                    let zpath = bun_paths::resolve_path::z(store_path, &mut buf);
-                    match sys::exists_at_type(sys::Fd::cwd(), zpath) {
+                    match sys::exists_at_type(sys::Fd::cwd(), &Path::from(store_path)) {
                         Ok(sys::ExistsAtType::Directory) => {
                             return Err(global.throw_invalid_arguments(format_args!(
                                 "Bundled file {} cannot be a directory. You may want to configure --asset-naming or `naming` when bundling.",
@@ -751,14 +723,11 @@ impl AnyRoute {
             // HashMap aborts on OOM (repo-wide abort-on-OOM policy).
             return Ok(Some(match entry {
                 StdEntry::Vacant(v) => {
-                    // The rc=1 `Route::init(..)` is returned to the caller; the
-                    // map slot is a non-owning back-reference for deduping later
-                    // entries in this same config.
                     let route = html_bundle::Route::init(html_bundle);
-                    v.insert(route.this_ptr().into());
+                    v.insert(route.clone());
                     AnyRoute::Html(route)
                 }
-                StdEntry::Occupied(o) => AnyRoute::Html(RefPtr::from_this(o.get().this_ptr())),
+                StdEntry::Occupied(o) => AnyRoute::Html(o.get().clone()),
             }));
         }
 
@@ -881,8 +850,7 @@ impl AnyRoute {
 }
 
 pub(crate) struct ServerInitContext<'a> {
-    pub(crate) dedupe_html_bundle_map:
-        HashMap<*const HTMLBundle, bun_ptr::BackRef<html_bundle::Route, bun_ptr::Root>>,
+    pub(crate) dedupe_html_bundle_map: HashMap<*const HTMLBundle, RefPtr<html_bundle::Route>>,
     pub global: &'a JSGlobalObject,
     pub(crate) framework_router_list: Vec<bake::FileSystemRouterType>,
     pub(crate) user_routes: &'a mut Vec<server_config::StaticRouteEntry>,
@@ -921,8 +889,8 @@ pub(crate) enum GetOrStartLoadResult<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ServePluginsCallback {
-    HtmlBundleRoute(bun_ptr::ThisPtr<html_bundle::Route>),
+pub(crate) enum ServePluginsCallback<'a> {
+    HtmlBundleRoute(&'a RefPtr<html_bundle::Route>),
     /// The calling server's DevServer.
     DevServer,
 }
@@ -935,10 +903,37 @@ impl ServePlugins {
         })
     }
 
+    /// `setup` is the pending promise of `plugin`'s `setup()` calls, which the DevServer of `server` waits for.
+    pub(crate) fn init_pending(
+        global: &JSGlobalObject,
+        plugin: JSBundler::OwnedPlugin,
+        setup: JSValue,
+        server: super::AnyServer,
+    ) -> RefPtr<ServePlugins> {
+        let mut promise = jsc::JSPromiseStrong::default();
+        promise.set(global, setup);
+        let this = RefPtr::new(ServePlugins {
+            ref_count: core::cell::Cell::new(1),
+            state: ServePluginsState::Pending {
+                promise,
+                plugin,
+                html_bundle_routes: Vec::new(),
+                dev_server: Some(server),
+            },
+        });
+        setup.then(
+            global,
+            this.clone().into_raw(),
+            BunServe__onResolvePlugins,
+            BunServe__onRejectPlugins,
+        );
+        this
+    }
+
     pub(crate) fn get_or_start_load(
         &mut self,
         global: &JSGlobalObject,
-        cb: ServePluginsCallback,
+        cb: ServePluginsCallback<'_>,
         server: super::AnyServer,
     ) -> JsResult<GetOrStartLoadResult<'_>> {
         loop {
@@ -955,8 +950,7 @@ impl ServePlugins {
                 } => {
                     match cb {
                         ServePluginsCallback::HtmlBundleRoute(route) => {
-                            html_bundle_routes
-                                .push(html_bundle::PendingBuild::new(RefPtr::from_this(route)));
+                            html_bundle_routes.push(html_bundle::PendingBuild::new(route.clone()));
                         }
                         ServePluginsCallback::DevServer => {
                             // one dev server per server
@@ -990,7 +984,7 @@ impl ServePlugins {
         let bunfig_folder: &[u8] = if bunfig_path.is_empty() {
             FileSystem::get().top_level_dir()
         } else {
-            bun_paths::resolve_path::dirname::<bun_paths::resolve_path::platform::Auto>(bunfig_path)
+            bun_paths::dirname_or_root(bunfig_path)
         };
 
         // NOTE: the keep-alive ref/deref pair
@@ -1308,17 +1302,14 @@ where
 {
     unsafe fn on_websocket_upgrade(
         this: *mut Self,
-        res: *mut uws_sys::NewAppResponse<SSL>,
+        res: &mut uws_sys::NewAppResponse<SSL>,
         req: &mut uws_sys::Request,
-        context: &mut WebSocketUpgradeContext,
+        context: &WebSocketUpgradeContext,
         id: usize,
     ) {
-        // S008: `Response<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
         // SAFETY: forwarded raw — `this` is only dereferenced after the `id`
         // dispatch inside `on_web_socket_upgrade`.
-        unsafe {
-            Self::on_web_socket_upgrade(this, bun_opaque::opaque_deref_mut(res), req, context, id)
-        };
+        unsafe { Self::on_web_socket_upgrade(this, res, req, context, id) };
     }
 }
 
@@ -1331,12 +1322,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         self.vm.get()
     }
 
-    /// Shared `&JSGlobalObject` accessor (struct stores it as `*const`).
     #[inline(always)]
     fn global(&self) -> GlobalRef {
-        // `global_this` is set in `init()`; non-null and valid for the
-        // server's lifetime (LIFETIMES.tsv: STATIC).
-        GlobalRef::from(bun_opaque::opaque_deref(self.global_this))
+        self.global_this
     }
 
     /// `&mut` accessor for the live uws App. Only call from paths where the
@@ -1427,7 +1415,7 @@ where
     /// - .pending if `callback` was stored. It will call `onPluginsResolved` or `onPluginsRejected` later.
     pub(crate) fn get_or_load_plugins(
         &self,
-        callback: ServePluginsCallback,
+        callback: ServePluginsCallback<'_>,
     ) -> GetOrStartLoadResult<'_> {
         if let Some(p) = self.plugins.get() {
             // Keep `*p` alive across re-entrant JS in `load_and_resolve_plugins`.
@@ -1470,7 +1458,7 @@ where
             return Ok(0);
         }
 
-        Ok(self.app_mut().num_subscribers(topic.slice()))
+        Ok(self.app_mut().web_sockets().num_subscribers(topic.slice()))
     }
 
     pub(crate) fn publish(
@@ -1484,12 +1472,16 @@ where
         let global = cx.global();
         let topic = topic.to_js();
         if topic.is_undefined_or_null() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected string")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "server.publish() expects a topic string as its first argument"
+            )));
         }
         let topic_view = topic.to_js_string_view(global)?;
         let topic = topic_view.to_utf8();
         let Some((data, rest)) = rest.split_first() else {
-            return Err(global.throw_invalid_arguments(format_args!("Missing argument")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "server.publish() expects a message as its second argument"
+            )));
         };
         let compress = rest
             .first()
@@ -1507,9 +1499,7 @@ where
         let Some(app) = self.app() else {
             return Ok(JSValue::js_number(0.0));
         };
-        let status = AnyWebSocket::publish_with_options(
-            SSL,
-            app.cast::<c_void>(),
+        let status = bun_opaque::opaque_deref_mut(app).web_sockets().publish(
             topic.slice(),
             bytes.slice(),
             payload.opcode(),
@@ -1524,8 +1514,9 @@ where
         request: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let request = request.as_class_ref::<Request>().ok_or_else(|| {
-            cx.global()
-                .throw_invalid_arguments(format_args!("Expected Request object"))
+            cx.global().throw_invalid_arguments(format_args!(
+                "server.requestIP() expects a Request object"
+            ))
         })?;
         if self.config.get().address.is_unix() {
             return Ok(JSValue::NULL);
@@ -1681,8 +1672,7 @@ where
         let mut cookies_to_write = upgrader.cookies.replace(None);
 
         let mut upgraded: JsResult<bool> = Ok(false);
-        // Cork once for the whole 101 response. `HttpResponse::upgrade()` transfers the cork to
-        // the WebSocket and then releases it.
+        // Cork once for the whole 101 response. `upgrade()` releases the cork.
         resp.corked(|| {
             if options.headers.is_some() || cookies_to_write.is_some() {
                 resp.write_status(b"101 Switching Protocols");
@@ -1726,7 +1716,8 @@ where
                 options.data,
                 signal,
                 super::server_web_socket::Flags::default(),
-            );
+            )
+            .payload_guard();
             options.data.ensure_still_alive();
 
             resp.clear_aborted();
@@ -1740,20 +1731,14 @@ where
             upgrader.reclaim_promise_cell();
             drop(detached);
 
-            if resp
-                .upgrade(
-                    ws,
-                    sec_websocket_key.slice(),
-                    sec_websocket_protocol,
-                    sec_websocket_extensions.slice(),
-                    // S008: `WebSocketUpgradeContext` is an `opaque_ffi!` ZST, safe
-                    // deref; `UpgradeState::Pending` documents who keeps it alive.
-                    Some(bun_opaque::opaque_deref_mut(upgrade_ctx.as_ptr())),
-                )
-                .is_null()
-            {
-                // SAFETY: `ws` is stored inline in its JS wrapper, which it keeps alive. uWS never stored it.
-                unsafe { &*ws }.discard_unopened();
+            if !resp.upgrade(
+                ws.as_ptr(),
+                sec_websocket_key.slice(),
+                sec_websocket_protocol,
+                sec_websocket_extensions.slice(),
+                &upgrade_ctx,
+            ) {
+                ws.discard_unopened();
                 return;
             }
             upgraded = Ok(true);
@@ -1835,10 +1820,7 @@ where
                 .with_mut(|config| config.on_error = new_config.on_error);
         }
 
-        if let Some(mut ws) = new_config.websocket.take() {
-            ws.handler
-                .flags
-                .set(super::web_socket_server_context::HandlerFlags::SSL, SSL);
+        if let Some(ws) = new_config.websocket.take() {
             self.config.with_mut(|config| config.websocket = Some(ws));
             self.write_ws_handler_slots(server_js, global);
         }
@@ -2001,10 +1983,8 @@ where
                     if let Some(headers__) = FetchHeaders::cast_(headers_, global.vm()) {
                         // Copy the headers like `new Request(url, { headers })` does.
                         // S008: `FetchHeaders` is an opaque ZST FFI handle — safe deref.
-                        headers = bun_opaque::opaque_deref_mut(headers__.as_ptr())
-                            .clone_this(global)?
-                            // SAFETY: `clone_this` returns a +1 ref.
-                            .map(|p| unsafe { HeadersRef::adopt(p) });
+                        headers =
+                            FetchHeaders::opaque_ref(headers__.as_ptr()).clone_this(global)?;
                     } else {
                         headers = HeadersRef::create_from_js(global, headers_)?;
                     }
@@ -2045,17 +2025,17 @@ where
         debug_assert!(!self.config.get().on_request.is_empty()); // confirmed above
         let global_this = self.global();
         let on_request = self.config.get().on_request;
-        let request_ptr = request.this_ptr();
-        let request_value = Request::to_js(request, &global_this);
-        let response_value =
-            match on_request.call(&global_this, self.js_value_assert_alive(), &[request_value]) {
-                Ok(v) => v,
-                Err(err) => {
-                    return Ok(
-                        JSPromise::rejected_promise_with_caught_exception(global, err)?.to_js(),
-                    );
-                }
-            };
+        let request = request.wrap(&global_this);
+        let response_value = match on_request.call(
+            &global_this,
+            self.js_value_assert_alive(),
+            &[request.to_js()],
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return Ok(JSPromise::rejected_promise_with_caught_exception(global, err)?.to_js());
+            }
+        };
 
         if let Some(err) = response_value.to_error() {
             return Ok(JSPromise::rejected_promise(global, err).to_js());
@@ -2074,7 +2054,7 @@ where
         }
 
         if let Some(resp) = <Response as bun_jsc::JsClass>::from_js(&response_value) {
-            resp.set_url(request_ptr.url.get().clone());
+            resp.set_url(request.url.get().clone());
         }
         Ok(JSPromise::resolved_promise_value(global, response_value))
     }
@@ -2087,9 +2067,10 @@ where
         // the guard so the nested call skips the idle pass; this call then runs
         // it. One-shot sweep (Node semantics): busy connections are spared
         // and are NOT marked to close later.
-        self.deinit_running.set(true);
-        let closed = self.app_mut().close_idle_connections(false);
-        self.deinit_running.set(false);
+        let closed = {
+            let _running = self.deinit_running.raise_for_scope();
+            self.app_mut().close_idle_connections(false)
+        };
         self.deinit_if_we_can();
         closed
     }
@@ -2132,8 +2113,7 @@ where
         };
 
         if let Some(listener) = self.listener() {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            if let Some(p) = bun_opaque::opaque_deref_mut(listener).get_local_port() {
+            if let Some(p) = listener.get_local_port() {
                 return Some(p);
             }
         }
@@ -2169,12 +2149,10 @@ where
         };
 
         if let Some(listener) = self.listener() {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            let listener = bun_opaque::opaque_deref_mut(listener);
             port = listener.get_local_port().unwrap_or(port);
 
             let mut buf = [0u8; 64];
-            let Some(address_bytes) = listener.socket().local_address(&mut buf) else {
+            let Ok(address_bytes) = listener.get_local_address(&mut buf) else {
                 return Ok(JSValue::NULL);
             };
             let addr = match SocketAddress::init(address_bytes, port) {
@@ -2224,11 +2202,7 @@ where
         };
         if let Some(listener) = self.listener() {
             let mut buf = [0u8; 1024];
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            if let Some(addr) = bun_opaque::opaque_deref_mut(listener)
-                .socket()
-                .remote_address(&mut buf[..1024])
-            {
+            if let Some(addr) = listener.remote_address(&mut buf[..1024]) {
                 if !addr.is_empty() {
                     return bun_string_jsc::create_utf8_for_js(global, addr);
                 }
@@ -2253,9 +2227,8 @@ where
         DEBUG
     }
 
-    pub(crate) fn finalize(&self) {
+    pub(crate) fn finalize(self: &RefPtr<Self>) {
         httplog!("finalize");
-        self.js_value.with_mut(|js_value| js_value.finalize());
         // HTTP/3 connections are not counted, so a drained server can have a request pending.
         self.hold_open_ref();
         self.deinit_if_we_can();
@@ -2386,8 +2359,7 @@ where
         } else {
             Bun__ServerRouteList__callRoute
         };
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST — safe deref.
-        let global = bun_opaque::opaque_deref(server.global_this);
+        let global = server.global_this();
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, |request, js_request| {
                 call_route(
@@ -2406,18 +2378,18 @@ where
 
     fn handle_request_for<Ctx: RequestCtxOps<Server = Self>>(
         &self,
-        request: &DispatchedRequest,
+        request: &DispatchedRequest<'_>,
         ctx: Ctx::Dispatch,
         req: &mut Ctx::Req,
         response_value: JSValue,
     ) {
-        let Some(ctx) = Ctx::respond(ctx, self, request.js, response_value) else {
+        let Some(ctx) = Ctx::respond(ctx, self, request.to_js(), response_value) else {
             return;
         };
 
         // The request is asynchronous, and all information from `req` must be copied
         // since the provided uws.Request will be re-used for future requests (stack allocated).
-        ctx.to_async(req, &request.native);
+        ctx.to_async(req, request);
     }
 
     fn on_request_for<Ctx: RequestCtxOps<Server = Self>, R: RespLike>(
@@ -2439,11 +2411,12 @@ where
         debug_assert!(!on_request_fn.is_empty());
 
         let global = self.global_this();
-        let request = DispatchedRequest::new(request, global);
-        let response_value = match on_request_fn.call(global, js_value, &[request.js, js_value]) {
-            Ok(v) => v,
-            Err(err) => global.take_exception(err),
-        };
+        let request = DispatchedRequest(request.wrap(global));
+        let response_value =
+            match on_request_fn.call(global, js_value, &[request.to_js(), js_value]) {
+                Ok(v) => v,
+                Err(err) => global.take_exception(err),
+            };
 
         self.handle_request_for::<Ctx>(&request, ctx, req, response_value);
     }
@@ -2473,6 +2446,7 @@ where
         // Resolve once, reuse for both `has_request_body()` and the forward to
         // `Ctx::create`.
         let method = method.or_else(|| http::Method::which(ReqLike::method(req)));
+        let resolved_method = method.unwrap_or(http::Method::GET);
 
         let request_body_length: Option<usize> = 'request_body_length: {
             if method.unwrap_or(http::Method::OPTIONS).has_request_body() {
@@ -2516,35 +2490,16 @@ where
         }
 
         let any_resp = RespLike::to_any_response(resp);
-        // SAFETY: both allocators hand out `*mut RequestContext<_, SSL, DEBUG, _>`; the
-        // const-bool MUX parameter only affects associated consts/types, not layout, so
-        // reinterpreting the slot pointer as the caller's `Ctx` monomorphization is sound.
-        //
-        // `claim()` reserves the slot as a `HiveSlot`; `create_in` does
-        // `MaybeUninit::write` placement-new through the slot's stable
-        // address, after which `assume_init()` consumes the token.
-        // `RequestContext` carries the heaviest drop glue in the codebase, so
-        // a panic inside `create_in` now releases the slot via
-        // `HiveSlot::drop` without running `RequestContext::drop` on garbage.
-        let ctx_slot: *mut Ctx = unsafe {
-            if Ctx::IS_MUX {
-                debug_assert!(
-                    !self.mux_request_pool.get().is_null(),
-                    "HTTP/2 or HTTP/3 request dispatched but mux_request_pool was never allocated"
-                );
-                let slot = (*self.mux_request_pool.get()).claim();
-                Ctx::create_in(slot.addr().as_ptr().cast(), self, req, any_resp, method);
-                // SAFETY: `create_in` fully initialized the slot via `MaybeUninit::write`.
-                slot.assume_init().as_ptr().cast()
-            } else {
-                let slot = self.request_pool.claim();
-                Ctx::create_in(slot.addr().as_ptr().cast(), self, req, any_resp, method);
-                // SAFETY: `create_in` fully initialized the slot via `MaybeUninit::write`.
-                slot.assume_init().as_ptr().cast()
-            }
-        };
+        let pool = Ctx::pool(self);
+        debug_assert!(
+            !pool.is_null(),
+            "HTTP/2 or HTTP/3 request dispatched but mux_request_pool was never allocated"
+        );
+        // SAFETY: `init()` or `listen()` set it before the app could dispatch, and the VM keeps its pools.
+        let slot = unsafe { &*pool }.claim();
+        let ctx_slot = Ctx::create_in(slot, self, req, any_resp, resolved_method);
         // SAFETY: ctx_slot was just initialized by create_in.
-        let ctx = unsafe { &*ctx_slot };
+        let ctx = unsafe { ctx_slot.as_ref() };
         let dispatch = ctx.dispatch();
 
         self.vm()
@@ -2574,12 +2529,9 @@ where
         // eagerly so the rest of the pipeline never needs to know which
         // transport delivered the bytes.
         if Ctx::IS_MUX {
-            // SAFETY: create_from_h3 returns a +1-ref FetchHeaders; adopt into RAII wrapper.
-            request_object.set_fetch_headers(Some(unsafe {
-                crate::webcore::response::HeadersRef::adopt(FetchHeaders::create_from_h3(
-                    std::ptr::from_mut(req).cast::<c_void>(),
-                ))
-            }));
+            request_object.set_fetch_headers(Some(HeadersRef::create_from_h3(
+                std::ptr::from_mut(req).cast::<c_void>(),
+            )));
             // NOTE: `ReqLike::{url,header}` both borrow `&mut req`; the
             // returned slices alias the same uWS-owned header buffer. Format
             // the `https://{host}` prefix while `host` is borrowed so the
@@ -2640,17 +2592,16 @@ where
                 // we don't waste memory
                 if let Some(body) = ctx.request_body_mut() {
                     *body = BodyValue::Locked(crate::webcore::body::PendingValue {
-                        task: Some(NonNull::new(ctx_slot).unwrap().cast::<c_void>()),
-                        global: self.global_this,
+                        task: Some(ctx_slot.cast::<c_void>()),
                         on_start_buffering: Some(Ctx::on_start_buffering_callback),
                         on_start_streaming: Some(Ctx::on_start_streaming_request_body_callback),
                         on_readable_stream_available: Some(
                             Ctx::on_request_body_readable_stream_available,
                         ),
                         producer: crate::webcore::streams::SourceHandle::ServerRequestBody(
-                            AnyRequestContext::init(ctx_slot),
+                            AnyRequestContext::init(ctx_slot.as_ptr()),
                         ),
-                        ..Default::default()
+                        ..crate::webcore::body::PendingValue::new(self.global_this())
                     });
                 }
                 ctx.set_is_waiting_for_request_body(true);
@@ -2665,7 +2616,7 @@ where
         this: &UserRoute<SSL, DEBUG>,
         resp: &mut uws_sys::NewAppResponse<SSL>,
         req: &mut uws::Request,
-        upgrade_ctx: &mut WebSocketUpgradeContext,
+        upgrade_ctx: &WebSocketUpgradeContext,
         method: Option<http::Method>,
     ) {
         // BACKREF: `UserRoute.server` is set at construction from the owning
@@ -2686,11 +2637,10 @@ where
             return;
         };
         ctx.upgrade_context
-            .set(UpgradeState::Pending(NonNull::from(upgrade_ctx)));
+            .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
         let _entered = server.vm().enter_event_loop_scope_without_checkpoint();
         let server_request_list = Self::js_route_list_get_cached(server_js).unwrap();
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST — safe deref.
-        let global = bun_opaque::opaque_deref(server.global_this);
+        let global = server.global_this();
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, |request, js_request| {
                 Bun__ServerRouteList__callRoute(
@@ -2719,7 +2669,7 @@ where
         this: *mut Self,
         resp: &mut uws_sys::NewAppResponse<SSL>,
         req: &mut uws::Request,
-        upgrade_ctx: &mut WebSocketUpgradeContext,
+        upgrade_ctx: &WebSocketUpgradeContext,
         id: usize,
     ) {
         jsc::mark_binding!();
@@ -2758,15 +2708,16 @@ where
         req.set_yield(false);
         // `claim()` reserves a fresh slot whose `Drop` releases it on panic before init.
         let ctx_slot = this.request_pool.claim();
-        <ServerRequestContext<SSL, DEBUG> as RequestCtxOps>::create_in(
-            ctx_slot.addr().as_ptr(),
+        let method = http::Method::which(req.method()).unwrap_or(http::Method::GET);
+        let ctx = <ServerRequestContext<SSL, DEBUG> as RequestCtxOps>::create_in(
+            ctx_slot,
             this,
             req,
             RespLike::to_any_response(resp),
-            None,
+            method,
         );
-        // SAFETY: `create_in` fully initialized the slot via `MaybeUninit::write`.
-        let ctx = Dispatch::new(unsafe { ctx_slot.assume_init().as_ref() });
+        // SAFETY: `create_in` just made it, and it holds its base ref.
+        let ctx = Dispatch::new(unsafe { ctx.as_ref() });
 
         // Pooled body slot, ref_count = 1.
         let body_hive = crate::webcore::body::hive_alloc(BodyValue::Null);
@@ -2785,25 +2736,26 @@ where
             body_hive,
         ));
         ctx.upgrade_context
-            .set(UpgradeState::Pending(NonNull::from(upgrade_ctx)));
+            .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
         ctx.request_weakref.set(bun_ptr::WeakPtr::new(&request));
 
         let global = this.global();
-        let request = DispatchedRequest::new(request, &global);
-        let args = [request.js, server_js];
+        let request = DispatchedRequest(request.wrap(&global));
+        let args = [request.to_js(), server_js];
 
         let response_value = match this.config.get().on_request.call(&global, server_js, &args) {
             Ok(v) => v,
             Err(err) => global.take_exception(err),
         };
 
-        let Some(ctx) = ServerRequestContext::respond(ctx, this, request.js, response_value) else {
+        let Some(ctx) = ServerRequestContext::respond(ctx, this, request.to_js(), response_value)
+        else {
             return;
         };
 
         ctx.to_async(
             std::ptr::from_mut::<uws::Request>(req).cast::<c_void>(),
-            &request.native,
+            &request,
         );
     }
 
@@ -2901,7 +2853,7 @@ where
 
     pub(crate) fn on_client_error_callback(
         &self,
-        socket: &mut uws::Socket,
+        socket: &uws::Socket,
         error_code: u8,
         raw_packet: &[u8],
     ) -> JsResult<()> {
@@ -2918,7 +2870,7 @@ where
             let node_socket = jsc::from_js_host_call(&global, || {
                 Bun__getOrCreateNodeHTTPServerSocket(
                     is_ssl,
-                    std::ptr::from_mut(socket).cast::<c_void>(),
+                    socket.as_mut_ptr().cast::<c_void>(),
                     &global,
                 )
             })?;
@@ -3005,7 +2957,7 @@ fn server_set_on_client_error(
                     extern "C" fn thunk(
                         user_data: *mut c_void,
                         _ssl: c_int,
-                        socket: *mut uws_sys::us_socket_t,
+                        socket: &uws_sys::us_socket_t,
                         error_code: u8,
                         raw_packet: *mut u8,
                         raw_packet_len: c_int,
@@ -3021,16 +2973,13 @@ fn server_set_on_client_error(
                         } else {
                             &[]
                         };
-                        // S008: `us_socket_t` is an `opaque_ffi!` ZST — safe deref.
-                        crate::dispatch::fold(this.on_client_error_callback(
-                            bun_opaque::opaque_deref_mut(socket),
-                            error_code,
-                            packet,
-                        ));
+                        crate::dispatch::fold(
+                            this.on_client_error_callback(socket, error_code, packet),
+                        );
                     }
                     // S008: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
                     bun_opaque::opaque_deref_mut(app)
-                        .on_client_error(thunk, this.as_ctx_ptr().cast::<c_void>());
+                        .on_client_error(thunk, this.as_ptr().cast::<c_void>());
                 }
                 return Ok(JSValue::UNDEFINED);
             }
@@ -3095,7 +3044,7 @@ fn server_set_on_connection(
                     if first {
                         // S008: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
                         bun_opaque::opaque_deref_mut(app)
-                            .filter(thunk, this.as_ctx_ptr().cast::<c_void>());
+                            .filter(thunk, this.as_ptr().cast::<c_void>());
                     }
                 }
                 return Ok(JSValue::UNDEFINED);

@@ -1,7 +1,5 @@
 //! Process information and control APIs (`globalThis.process` / `node:process`)
 
-use core::ffi::c_char;
-
 use bun_core::EncodedSlice;
 use bun_core::env_var;
 use bun_core::{self, Environment, Global};
@@ -61,7 +59,7 @@ pub(crate) fn worker_option_string(wtf: bun_core::WTFStringImpl) -> bun_core::St
 
 /// `process.stdout._handle.setBlocking(blocking)`. Like libuv's `uv_stream_set_blocking`, returns 0 or a negative errno.
 pub(crate) fn set_stdio_blocking(fd: i32, blocking: bool) -> i32 {
-    match bun_sys::update_nonblocking(bun_sys::Fd::from_uv(fd), !blocking) {
+    match bun_sys::update_nonblocking(bun_sys::Fd::from_crt(fd), !blocking) {
         Ok(()) => 0,
         Err(err) => -i32::from(err.errno),
     }
@@ -111,6 +109,24 @@ pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__NODE_NO_WARNINGS() -> bool {
     env_var::NODE_NO_WARNINGS.get() == Some(b"1")
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__getUmask() -> u32 {
+    bun_sys::windows::current_umask()
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__setUmask(mask: u32) -> u32 {
+    bun_sys::umask(mask)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__isatty(fd: i32) -> bool {
+    bun_sys::isatty(bun_sys::Fd::from_crt(fd))
 }
 
 /// `--redirect-warnings=<path>` value; `Dead` when unset.
@@ -174,33 +190,19 @@ pub(crate) extern "C" fn Bun__Node__getDisabledWarnings(
     disabled.len()
 }
 
-// Raw-pointer statics are `!Sync`; wrap in a
-// `#[repr(transparent)]` newtype so the C++ side still sees a single
-// `const char*`-sized symbol.
-#[repr(transparent)]
-struct CStrPtr(*const c_char);
-// SAFETY: the wrapped pointer always targets a `'static` NUL-terminated
-// rodata literal produced by `concatcp!`; it is never written through.
-unsafe impl Sync for CStrPtr {}
+const VERSION_Z: &str = const_format::concatcp!("v", Global::package_json_version, "\0");
+const VERSION_WITH_SHA_Z: &str =
+    const_format::concatcp!("v", Global::package_json_version_with_sha, "\0");
+const VERSION_SHA_Z: &str = const_format::concatcp!(Environment::GIT_SHA, "\0");
 
+// Each is a `const char*` to C++: a reference to an array is one pointer wide.
 #[unsafe(no_mangle)]
-static Bun__version: CStrPtr = CStrPtr(
-    const_format::concatcp!("v", Global::package_json_version, "\0")
-        .as_ptr()
-        .cast::<c_char>(),
-);
+static Bun__version: &[u8; VERSION_Z.len()] = VERSION_Z.as_bytes().as_array().unwrap();
 #[unsafe(no_mangle)]
-static Bun__version_with_sha: CStrPtr = CStrPtr(
-    const_format::concatcp!("v", Global::package_json_version_with_sha, "\0")
-        .as_ptr()
-        .cast::<c_char>(),
-);
+static Bun__version_with_sha: &[u8; VERSION_WITH_SHA_Z.len()] =
+    VERSION_WITH_SHA_Z.as_bytes().as_array().unwrap();
 #[unsafe(no_mangle)]
-static Bun__version_sha: CStrPtr = CStrPtr(
-    const_format::concatcp!(Environment::GIT_SHA, "\0")
-        .as_ptr()
-        .cast::<c_char>(),
-);
+static Bun__version_sha: &[u8; VERSION_SHA_Z.len()] = VERSION_SHA_Z.as_bytes().as_array().unwrap();
 
 mod _impl {
     use bun_core::env_var;
@@ -212,15 +214,7 @@ mod _impl {
 
     // ───────────────────────────── title ─────────────────────────────
 
-    // Windows `process.title` getter support: the C++ getter needs to know
-    // whether a title was explicitly set (CLI `--title` or assignment) so it
-    // can prefer the store over `uv_get_process_title` without comparing
-    // against the "bun" default string.
-    #[unsafe(export_name = "Bun__Process__hasTitle")]
-    extern "C" fn has_title() -> bool {
-        crate::cli::Bun__Node__ProcessTitle.lock().is_some()
-    }
-
+    #[cfg(not(windows))]
     #[unsafe(export_name = "Bun__Process__getTitle")]
     extern "C" fn get_title(_global: *const JSGlobalObject) -> BunString {
         let guard = crate::cli::Bun__Node__ProcessTitle.lock();
@@ -235,11 +229,30 @@ mod _impl {
         )
     }
 
+    /// Without `--title` or an assignment, the first read caches the console title.
+    #[cfg(windows)]
+    #[unsafe(export_name = "Bun__Process__getTitle")]
+    extern "C" fn get_title(_global: *const JSGlobalObject) -> BunString {
+        const DEFAULT_TITLE: &[u8] = b"bun";
+        let mut title = crate::cli::Bun__Node__ProcessTitle.lock();
+        if title.is_none()
+            && let Ok(console_title) = bun_sys::windows::console_title::get()
+        {
+            let console_title = console_title.filter(|bytes| !bytes.is_empty());
+            *title = Some(console_title.as_deref().unwrap_or(DEFAULT_TITLE).into());
+        }
+        BunString::clone_utf8(title.as_deref().unwrap_or(DEFAULT_TITLE))
+    }
+
     // TODO: https://github.com/nodejs/node/blob/master/deps/uv/src/unix/darwin-proctitle.c
     #[unsafe(export_name = "Bun__Process__setTitle")]
     extern "C" fn set_title(_global_object: *const JSGlobalObject, newvalue: &BunString) {
         // `to_owned_slice` is infallible (Vec<u8>).
         let new_title: Box<[u8]> = newvalue.to_owned_slice().into_boxed_slice();
+
+        // Fails if the process has no console.
+        #[cfg(windows)]
+        let _ = bun_sys::windows::console_title::set(&new_title);
 
         // Assigning into the `Option<Box<[u8]>>` static drops the previous box.
         *crate::cli::Bun__Node__ProcessTitle.lock() = Some(new_title);
@@ -432,17 +445,8 @@ mod _impl {
             });
         }
 
-        // Per-platform path-separator literal suffixes.
-        const EVAL_SUFFIX: &[u8] = if cfg!(windows) {
-            b"\\[eval]"
-        } else {
-            b"/[eval]"
-        };
-        const STDIN_SUFFIX: &[u8] = if cfg!(windows) {
-            b"\\[stdin]"
-        } else {
-            b"/[stdin]"
-        };
+        const EVAL_SUFFIX: &[u8] = bun_paths::path_literal!("/[eval]").as_bytes();
+        const STDIN_SUFFIX: &[u8] = bun_paths::path_literal!("/[stdin]").as_bytes();
         if let Some(main) = vm.main()
             && !strings::ends_with(main, EVAL_SUFFIX)
             && !strings::ends_with(main, STDIN_SUFFIX)
@@ -507,12 +511,7 @@ mod _impl {
         global_object: &JSGlobalObject,
         directory: &[u8],
     ) -> JsResult<JSValue> {
-        if cfg!(windows) {
-            let to_separator = |&byte: &u8| if byte == b'/' { b'\\' } else { byte };
-            let spelled: Vec<u8> = directory.iter().map(to_separator).collect();
-            return bun_string_jsc::create_utf8_for_js(global_object, &spelled);
-        }
-        bun_string_jsc::create_utf8_for_js(global_object, directory)
+        bun_string_jsc::create_utf8_for_js(global_object, &bun_paths::to_native(directory))
     }
 
     fn get_cwd(global_object: &JSGlobalObject) -> JsResult<JSValue> {
@@ -569,9 +568,8 @@ mod _impl {
     /// Resolves `to` against the working directory when that is a folder of the executable, which the system cannot do.
     fn resolve_chdir_target<'a>(
         to: &'a bun_core::ZStr,
-        buf: &'a mut bun_paths::PathBuffer,
+        path: &'a mut bun_paths::Path,
     ) -> ChdirTarget<'a> {
-        use bun_paths::resolve_path::{self, platform};
         let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
             return ChdirTarget::OnDisk(to);
         };
@@ -579,11 +577,11 @@ mod _impl {
         if !bun_paths::is_absolute(to.as_bytes()) && current.is_none() {
             return ChdirTarget::OnDisk(to);
         }
-        let path = resolve_path::join_abs_string_buf_z::<platform::Auto>(
-            current.unwrap_or(b"/"),
-            &mut buf[..],
-            &[to.as_bytes()],
-        );
+        path.resolve_in_place(&[current.unwrap_or(b"/"), to.as_bytes()]);
+        path.copy_trailing_sep_from(to);
+        if path.len() >= bun_paths::MAX_PATH_BYTES {
+            return ChdirTarget::InExecutable(Err(bun_sys::E::ENAMETOOLONG));
+        }
         if bun_standalone_graph::is_bun_standalone_file_path(path.as_bytes()) {
             return ChdirTarget::InExecutable(graph.dir_key(path.as_bytes()));
         }
@@ -614,7 +612,7 @@ mod _impl {
         let prev_cwd: Box<[u8]> = Box::from(
             bun_core::working_directory_in_executable().unwrap_or_else(|| vm.top_level_dir()),
         );
-        let mut resolved = bun_paths::path_buffer_pool::get();
+        let mut resolved = bun_paths::Path::new();
         let on_disk = match resolve_chdir_target(slice, &mut resolved) {
             ChdirTarget::OnDisk(path) => path,
             ChdirTarget::InExecutable(Ok(directory)) => {
@@ -635,14 +633,9 @@ mod _impl {
                         saved.get_or_insert(prev_cwd);
                     });
                 }
-                #[cfg(windows)]
-                let without_trailing_slash =
-                    bun_paths::string_paths::without_trailing_slash_windows_path;
-                #[cfg(not(windows))]
-                let without_trailing_slash = strings::without_trailing_slash;
                 bun_string_jsc::create_utf8_for_js(
                     global_object,
-                    without_trailing_slash(vm.top_level_dir()),
+                    bun_paths::without_trailing_sep(vm.top_level_dir()),
                 )
             }
             bun_sys::Result::Err(e) => {

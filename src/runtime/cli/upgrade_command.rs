@@ -1,9 +1,7 @@
 use bun_collections::VecExt;
-use core::ffi::c_char;
 use std::io::Write as _;
 
 use bun_alloc::Arena as Bump;
-use bun_core::Global::SyncCStr;
 use bun_core::MutableString;
 use bun_core::{self, Environment, Global, Output, Progress, fmt as bun_fmt};
 use bun_core::{ZStr, strings};
@@ -27,17 +25,6 @@ use crate::cli::Command;
 #[inline]
 fn build_argv(parts: &[&[u8]]) -> Vec<Box<[u8]>> {
     parts.iter().map(|p| Box::<[u8]>::from(*p)).collect()
-}
-
-#[cfg(windows)]
-#[inline]
-fn spawn_windows_options() -> crate::api::bun::process::WindowsOptions {
-    crate::api::bun::process::WindowsOptions {
-        loop_: bun_event_loop::EventLoopHandle::init_mini(
-            bun_event_loop::MiniEventLoop::init_global(None),
-        ),
-        ..Default::default()
-    }
 }
 
 // `bun_resolver::fs::FileSystem` (the inline canonical type surface
@@ -150,23 +137,18 @@ impl Version {
     }
 }
 
+const GITHUB_URL_Z: &str = const_format::concatcp!(
+    "https://github.com/oven-sh/bun/releases/download/bun-v",
+    Global::package_json_version,
+    "/",
+    Version::ZIP_FILENAME,
+    "\0"
+);
 // Exported C symbol — null-terminated
 // Moved out of `impl Version` — Rust impl blocks cannot hold `static` items.
-// `*const c_char` is `!Sync`, so wrap in the `#[repr(transparent)]` `SyncCStr` newtype
-// (same pattern as `Bun__userAgent` in bun_core::Global) so the C++ side still sees a
-// single `const char*`-sized symbol.
+// A `const char*` to C++: a reference to an array is one pointer wide.
 #[unsafe(no_mangle)]
-static Bun__githubURL: SyncCStr = SyncCStr(
-    const_format::concatcp!(
-        "https://github.com/oven-sh/bun/releases/download/bun-v",
-        Global::package_json_version,
-        "/",
-        Version::ZIP_FILENAME,
-        "\0"
-    )
-    .as_ptr()
-    .cast::<c_char>(),
-);
+static Bun__githubURL: &[u8; GITHUB_URL_Z.len()] = GITHUB_URL_Z.as_bytes().as_array().unwrap();
 
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -300,7 +282,7 @@ impl UpgradeCommand {
                         Global::exit(1);
                     } else {
                         bun_core::pretty_errorln!(
-                            "Error parsing releases from GitHub: <r><red>{}<r>",
+                            "<r><red>error<r><d>:<r> could not parse the list of releases from GitHub: {}",
                             err.name()
                         );
                         Global::exit(1);
@@ -338,7 +320,7 @@ impl UpgradeCommand {
                 refresher.refresh();
 
                 bun_core::pretty_errorln!(
-                    "JSON error - expected an object but received {:?}",
+                    "<r><red>error<r><d>:<r> unexpected response from GitHub: expected a JSON object but received {:?}",
                     core::mem::discriminant(&expr.data)
                 );
                 Global::exit(1);
@@ -360,7 +342,7 @@ impl UpgradeCommand {
                 refresher.refresh();
 
                 bun_core::pretty_errorln!(
-                    "JSON Error parsing releases from GitHub: <r><red>tag_name<r> is missing?\n{}",
+                    "<r><red>error<r><d>:<r> unexpected response from GitHub: the release has no <b>tag_name<r>\n{}",
                     // `version.buf` is still empty at this point;
                     // print the raw payload instead.
                     bstr::BStr::new(metadata_body.list.as_slice())
@@ -521,18 +503,19 @@ impl UpgradeCommand {
             }
         }
 
-        if let Err(err) = Self::_exec(ctx) {
-            bun_core::pretty_errorln!(
-                "<r>Bun upgrade failed with error: <red><b>{}<r>\n\n<cyan>Please upgrade manually<r>:\n  <b>{}<r>\n\n",
-                err.name(),
+        let exit_code = Self::_exec(ctx).unwrap_or_else(|err| {
+            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> bun upgrade failed: {}", err.name());
+            bun_core::note!(
+                "Upgrade manually with: <b>{}<r>",
                 Self::MANUAL_UPGRADE_COMMAND
             );
-            Global::exit(1);
-        }
-        Ok(())
+            1
+        });
+        Global::exit(exit_code);
     }
 
-    fn _exec(ctx: Command::Context) -> crate::Result<()> {
+    /// Returns the exit code.
+    fn _exec(ctx: Command::Context) -> crate::Result<u32> {
         HTTP::http_thread::init(&Default::default());
 
         fs::FileSystem::init(None)?;
@@ -564,7 +547,7 @@ impl UpgradeCommand {
                 use_profile,
             )?
             else {
-                return Ok(());
+                return Ok(0);
             };
 
             refresher.end();
@@ -700,10 +683,17 @@ impl UpgradeCommand {
                 Global::exit(1);
             }
 
-            let save_dir_: sys::Dir = match filesystem.tmpdir() {
+            let mut tmpdir_path = bun_paths::Path::resolve_as_os(
+                filesystem.top_level_dir(),
+                fs::RealFS::tmpdir_path(),
+            );
+            let save_dir_: sys::Dir = match sys::Dir::open(&tmpdir_path) {
                 Ok(d) => d,
                 Err(err) => {
-                    Output::err_generic("Failed to open temporary directory: {}", (err.name(),));
+                    Output::err_generic(
+                        "Failed to open temporary directory: {}",
+                        (bstr::BStr::new(err.name()),),
+                    );
                     Global::exit(1);
                 }
             };
@@ -729,19 +719,8 @@ impl UpgradeCommand {
             };
             let save_dir: sys::Dir = save_dir_it;
 
-            // Reshaped for borrowck — use a stack-local PathBuffer instead of thread_local
-            let mut tmpdir_path_buf = bun_paths::path_buffer_pool::get();
-            let tmpdir_z = match sys::get_fd_path_z(save_dir.fd(), &mut tmpdir_path_buf) {
-                Ok(p) => p,
-                Err(err) => {
-                    Output::err_generic(
-                        "Failed to read temporary directory: {}",
-                        (bstr::BStr::new(err.name()),),
-                    );
-                    Global::exit(1);
-                }
-            };
-
+            tmpdir_path.push(&version_name);
+            let tmpdir_z: &ZStr = &tmpdir_path;
             let _ = sys::chdir(tmpdir_z);
 
             let tmpname: &ZStr = bun_core::zstr!("bun.zip");
@@ -751,8 +730,9 @@ impl UpgradeCommand {
                 Self::EXE_SUBPATH.as_bytes()
             };
 
-            let zip_file = match save_dir.open_file(
-                tmpname.as_bytes(),
+            let zip_file = match sys::Tmpfile::open(
+                &save_dir,
+                tmpname,
                 sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
                 0o644,
             ) {
@@ -766,37 +746,28 @@ impl UpgradeCommand {
                 }
             };
 
-            {
-                if let Err(err) = zip_file.write_all(bytes) {
-                    let _ = sys::unlinkat(&save_dir, tmpname);
-                    bun_core::pretty_errorln!(
-                        "<r><red>error:<r> Failed to write to temp file {}",
-                        bstr::BStr::new(err.name())
-                    );
-                    Global::exit(1);
-                }
-                drop(zip_file);
+            if let Err(err) = zip_file.file.write_all(bytes) {
+                bun_core::pretty_errorln!(
+                    "<r><red>error:<r> Failed to write to temp file {}",
+                    bstr::BStr::new(err.name())
+                );
+                return Ok(1);
             }
 
             {
-                scopeguard::defer! {
-                    let _ = sys::unlinkat(&save_dir, tmpname);
-                }
+                let tmpname = zip_file.close();
 
                 #[cfg(unix)]
                 {
-                    let mut unzip_path_buf = bun_paths::path_buffer_pool::get();
                     let Some(unzip_exe) = which(
-                        &mut unzip_path_buf,
                         env_loader.map.get(b"PATH").unwrap_or(b""),
                         filesystem.top_level_dir(),
                         b"unzip",
                     ) else {
-                        let _ = sys::unlinkat(&save_dir, tmpname);
                         bun_core::pretty_errorln!(
                             "<r><red>error:<r> Failed to locate \"unzip\" in PATH. bun upgrade needs \"unzip\" to work."
                         );
-                        Global::exit(1);
+                        return Ok(1);
                     };
 
                     // We could just embed libz2
@@ -817,20 +788,18 @@ impl UpgradeCommand {
                     }) {
                         Ok(Ok(r)) => r,
                         Ok(Err(err)) => {
-                            let _ = sys::unlinkat(&save_dir, tmpname);
                             bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn unzip due to {}.",
+                                "<r><red>error:<r> Failed to spawn unzip: {}",
                                 bstr::BStr::new(err.name())
                             );
-                            Global::exit(1);
+                            return Ok(1);
                         }
                         Err(err) => {
-                            let _ = sys::unlinkat(&save_dir, tmpname);
                             bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn unzip due to {}.",
+                                "<r><red>error:<r> Failed to spawn unzip: {}",
                                 err.name()
                             );
-                            Global::exit(1);
+                            return Ok(1);
                         }
                     };
 
@@ -838,16 +807,14 @@ impl UpgradeCommand {
                         Status::Exited(e) if e.code == 0 => {}
                         Status::Exited(e) => {
                             bun_core::pretty_errorln!(
-                                "<r><red>Unzip failed<r> (exit code: {})",
+                                "<r><red>error:<r> unzip failed with exit code {}",
                                 e.code
                             );
-                            let _ = sys::unlinkat(&save_dir, tmpname);
-                            Global::exit(1);
+                            return Ok(1);
                         }
                         other => {
-                            bun_core::pretty_errorln!("<r><red>Unzip failed<r> ({})", other);
-                            let _ = sys::unlinkat(&save_dir, tmpname);
-                            Global::exit(1);
+                            bun_core::pretty_errorln!("<r><red>error:<r> unzip failed: {}", other);
+                            return Ok(1);
                         }
                     }
                 }
@@ -863,12 +830,7 @@ impl UpgradeCommand {
                     )
                     .expect("oom");
 
-                    let mut buf = bun_paths::path_buffer_pool::get();
-                    // Separate fallback buffer — borrowck holds `buf` for the lifetime
-                    // of `which`'s returned `Option<&ZStr>` even across the `None` arm.
-                    let mut buf2 = bun_paths::path_buffer_pool::get();
-                    let powershell_path: &ZStr = match which(
-                        &mut buf,
+                    let powershell_path = match which(
                         bun_core::env_var::PATH.get().unwrap_or(b""),
                         b"",
                         b"powershell",
@@ -878,21 +840,16 @@ impl UpgradeCommand {
                             let system_root = bun_core::env_var::SYSTEMROOT
                                 .get()
                                 .unwrap_or(b"C:\\Windows");
-                            let hardcoded_system_powershell =
-                                bun_paths::join_abs_string_buf_z::<bun_paths::platform::Windows>(
-                                    system_root,
-                                    &mut buf2[..],
-                                    &[
-                                        system_root,
-                                        b"System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-                                    ],
-                                );
+                            let hardcoded_system_powershell = bun_paths::Path::resolve(&[
+                                system_root,
+                                b"System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                            ]);
                             if !sys::exists(hardcoded_system_powershell.as_bytes()) {
                                 bun_core::pretty_errorln!(
-                                    "<r><red>error:<r> Failed to unzip {} due to PowerShell not being installed.",
+                                    "<r><red>error:<r> Failed to unzip {}: PowerShell is not installed.",
                                     bstr::BStr::new(tmpname.as_bytes())
                                 );
-                                Global::exit(1);
+                                return Ok(1);
                             }
                             hardcoded_system_powershell
                         }
@@ -914,30 +871,30 @@ impl UpgradeCommand {
                         stderr: spawn_sync::SyncStdio::Inherit,
                         stdout: spawn_sync::SyncStdio::Inherit,
                         stdin: spawn_sync::SyncStdio::Inherit,
-                        windows: spawn_windows_options(),
                         ..Default::default()
                     });
                     let spawn_res = match spawn_res {
                         Ok(r) => r,
                         Err(err) => {
                             bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn Expand-Archive on {} due to error {}",
+                                "<r><red>error:<r> Failed to spawn Expand-Archive on {}: {}",
                                 bstr::BStr::new(tmpname.as_bytes()),
                                 err.name()
                             );
-                            Global::exit(1);
+                            return Ok(1);
                         }
                     };
                     if let Err(err) = spawn_res {
                         bun_core::pretty_errorln!(
-                            "<r><red>error:<r> Failed to run Expand-Archive on {} due to error {}",
+                            "<r><red>error:<r> Failed to run Expand-Archive on {}: {}",
                             bstr::BStr::new(tmpname.as_bytes()),
                             bstr::BStr::new(err.name())
                         );
-                        Global::exit(1);
+                        return Ok(1);
                     }
                 }
             }
+            let unpacked = sys::DeleteTreeOnDrop::new(&save_dir_, version_name_z);
             {
                 let verify_argv: [&[u8]; 2] = [
                     exe,
@@ -958,8 +915,6 @@ impl UpgradeCommand {
                         stdout: spawn_sync::SyncStdio::Buffer,
                         stderr: spawn_sync::SyncStdio::Ignore,
                         stdin: spawn_sync::SyncStdio::Ignore,
-                        #[cfg(windows)]
-                        windows: spawn_windows_options(),
                         ..Default::default()
                     });
                     // Any spawn-time failure (allocator/OOM surfaces as
@@ -970,10 +925,6 @@ impl UpgradeCommand {
                         Ok(Err(sys_err)) => sys_err.name(),
                         Err(core_err) => core_err.name().as_bytes(),
                     };
-
-                    scopeguard::defer! {
-                        let _ = save_dir_.delete_tree(&version_name);
-                    }
 
                     // The spawn path may report a missing file as either
                     // `FileNotFound` or `ENOENT`; accept both.
@@ -988,9 +939,10 @@ impl UpgradeCommand {
                             // extra patching, so we will print a message deferring them to their system
                             // package manager.
                             bun_core::pretty_errorln!(
-                                "<r><red>error<r><d>:<r> 'bun upgrade' is unsupported on systems without ld\n\nYou are likely on an immutable system such as NixOS, where dynamic\nlibraries are stored in a global cache.\n\nPlease use your system's package manager to properly upgrade bun.\n"
+                                "<r><red>error<r><d>:<r> 'bun upgrade' is unsupported on systems without ld\n\nYou are likely on an immutable system such as NixOS, where dynamic\nlibraries are stored in a global cache.\n"
                             );
-                            Global::exit(1);
+                            bun_core::note!("Upgrade Bun with your system's package manager");
+                            return Ok(1);
                         }
                     }
 
@@ -998,11 +950,10 @@ impl UpgradeCommand {
                         "<r><red>error<r><d>:<r> Failed to verify Bun (code: {})<r>",
                         bstr::BStr::new(err_name)
                     );
-                    Global::exit(1);
+                    return Ok(1);
                 };
 
                 if !result.status.is_ok() {
-                    let _ = save_dir_.delete_tree(&version_name);
                     let exit_code: u32 = match &result.status {
                         Status::Exited(e) => u32::from(e.code),
                         Status::Signaled(sig) => 128 + u32::from(*sig),
@@ -1012,7 +963,7 @@ impl UpgradeCommand {
                         "<r><red>error<r><d>:<r> failed to verify Bun<r> (exit code: {})",
                         exit_code
                     );
-                    Global::exit(1);
+                    return Ok(1);
                 }
 
                 // It should run successfully
@@ -1030,14 +981,12 @@ impl UpgradeCommand {
 
                     let trimmed = bun_core::trim(version_string, b" \n\r\t");
                     if trimmed != version_name.as_slice() {
-                        let _ = save_dir_.delete_tree(&version_name);
-
                         bun_core::pretty_errorln!(
                             "<r><red>error<r>: The downloaded version of Bun (<red>{}<r>) doesn't match the expected version (<b>{}<r>)<r>. Cancelled upgrade",
                             bstr::BStr::new(&version_string[..version_string.len().min(512)]),
                             bstr::BStr::new(&version_name)
                         );
-                        Global::exit(1);
+                        return Ok(1);
                     }
                 }
             }
@@ -1056,52 +1005,46 @@ impl UpgradeCommand {
             let target_filename = ZStr::from_slice_with_nul(bun_paths::basename(
                 destination_executable_z.as_bytes_with_nul(),
             ));
-            let target_dirname = bun_core::dirname(destination_executable)
+            let target_dirname = bun_paths::dirname(destination_executable)
                 .ok_or(crate::Error::UpgradeFailedBecauseOfMissingExecutableDir)?;
             let target_dir_it = match sys::Dir::open(target_dirname) {
                 Ok(d) => d,
                 Err(err) => {
-                    let _ = save_dir_.delete_tree(&version_name);
                     bun_core::pretty_errorln!(
-                        "<r><red>error:<r> Failed to open Bun's install directory {}",
+                        "<r><red>error:<r> Failed to open Bun's install directory {}: {}",
+                        bstr::BStr::new(target_dirname),
                         bstr::BStr::new(err.name())
                     );
-                    Global::exit(1);
+                    return Ok(1);
                 }
             };
             let target_dir: sys::Dir = target_dir_it;
 
-            // `move_file_z` wants `&ZStr`; pre-compute a NUL-terminated
-            // copy of `exe`.
-            let mut exe_z_buf = bun_paths::path_buffer_pool::get();
-            exe_z_buf[..exe.len()].copy_from_slice(exe);
-            let exe_z: &ZStr = ZStr::nul_terminate(&mut exe_z_buf, exe.len());
+            let exe_z: &ZStr = &bun_paths::Path::from(exe);
 
             if use_canary {
                 // Check if the versions are the same
                 let target_stat = match sys::fstatat(&target_dir, target_filename) {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = save_dir_.delete_tree(&version_name);
                         bun_core::pretty_errorln!(
-                            "<r><red>error:<r> {} while trying to stat target {} ",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(target_filename.as_bytes())
+                            "<r><red>error:<r> could not stat the installed bun {}: {}",
+                            bstr::BStr::new(destination_executable),
+                            bstr::BStr::new(err.name())
                         );
-                        Global::exit(1);
+                        return Ok(1);
                     }
                 };
 
                 let dest_stat = match sys::fstatat(&save_dir, exe_z) {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = save_dir_.delete_tree(&version_name);
                         bun_core::pretty_errorln!(
-                            "<r><red>error:<r> {} while trying to stat source {}",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(exe)
+                            "<r><red>error:<r> could not stat the downloaded bun {}: {}",
+                            bstr::BStr::new(exe),
+                            bstr::BStr::new(err.name())
                         );
-                        Global::exit(1);
+                        return Ok(1);
                     }
                 };
 
@@ -1115,12 +1058,12 @@ impl UpgradeCommand {
                         {
                             Ok(n) => &input_buf[..n],
                             Err(err) => {
-                                let _ = save_dir_.delete_tree(&version_name);
                                 bun_core::pretty_errorln!(
-                                    "<r><red>error:<r> Failed to read target bun {}",
+                                    "<r><red>error:<r> Failed to read the installed bun {}: {}",
+                                    bstr::BStr::new(destination_executable),
                                     bstr::BStr::new(err.name())
                                 );
-                                Global::exit(1);
+                                return Ok(1);
                             }
                         },
                     );
@@ -1132,22 +1075,21 @@ impl UpgradeCommand {
                         {
                             Ok(n) => &input_buf[..n],
                             Err(err) => {
-                                let _ = save_dir_.delete_tree(&version_name);
                                 bun_core::pretty_errorln!(
-                                    "<r><red>error:<r> Failed to read source bun {}",
+                                    "<r><red>error:<r> Failed to read the downloaded bun {}: {}",
+                                    bstr::BStr::new(exe),
                                     bstr::BStr::new(err.name())
                                 );
-                                Global::exit(1);
+                                return Ok(1);
                             }
                         },
                     );
 
                     if target_hash == source_hash {
-                        let _ = save_dir_.delete_tree(&version_name);
                         bun_core::pretty_errorln!(
                             "<r><green>Congrats!<r> You're already on the latest <b>canary<r><green> build of Bun\n\nTo downgrade to the latest stable release, run <b><cyan>bun upgrade --stable<r>\n"
                         );
-                        Global::exit(0);
+                        return Ok(0);
                     }
                 }
             }
@@ -1177,22 +1119,17 @@ impl UpgradeCommand {
                         destination_executable_z,
                         outdated_filename.as_deref().unwrap(),
                     ) {
-                        let _ = save_dir_.delete_tree(&version_name);
                         bun_core::pretty_errorln!(
                             "<r><red>error:<r> Failed to rename current executable {}",
                             bstr::BStr::new(err.name())
                         );
-                        Global::exit(1);
+                        return Ok(1);
                     }
                 }
 
                 if let Err(err) =
                     sys::move_file_z(save_dir.fd(), exe_z, target_dir.fd(), target_filename)
                 {
-                    scopeguard::defer! {
-                        let _ = save_dir_.delete_tree(&version_name);
-                    }
-
                     #[cfg(windows)]
                     {
                         // Attempt to restore the old executable. If this fails, the user will be left without a working copy of bun.
@@ -1203,31 +1140,41 @@ impl UpgradeCommand {
                         .is_err()
                         {
                             Output::err_generic(
-                                "Failed to move new version of Bun to {} due to {}",
+                                "Failed to move the new version of Bun to {}: {}",
                                 (
                                     bstr::BStr::new(destination_executable),
                                     bstr::BStr::new(err.name()),
                                 ),
                             );
                             Output::err_generic(
-                                "Failed to restore the working copy of Bun. The installation is now corrupt.\n\nPlease reinstall Bun manually with the following command:\n   {}\n",
-                                (Self::MANUAL_UPGRADE_COMMAND,),
+                                "Failed to restore the working copy of Bun. The installation is now corrupt",
+                                (),
                             );
-                            Global::exit(1);
+                            bun_core::note!(
+                                "Reinstall Bun manually with: <b>{}<r>",
+                                Self::MANUAL_UPGRADE_COMMAND
+                            );
+                            return Ok(1);
                         }
                     }
 
                     Output::err_generic(
-                        "Failed to move new version of Bun to {} to {}\n\nPlease reinstall Bun manually with the following command:\n   {}\n",
+                        "Failed to move the new version of Bun to {}: {}",
                         (
                             bstr::BStr::new(destination_executable),
                             bstr::BStr::new(err.name()),
-                            Self::MANUAL_UPGRADE_COMMAND,
                         ),
                     );
-                    Global::exit(1);
+                    bun_core::note!(
+                        "Reinstall Bun manually with: <b>{}<r>",
+                        Self::MANUAL_UPGRADE_COMMAND
+                    );
+                    return Ok(1);
                 }
             }
+
+            // It can hold the old executable now, which a running `bun --watch` restarts from.
+            unpacked.keep();
 
             // Ensure completions are up to date.
             {
@@ -1243,8 +1190,6 @@ impl UpgradeCommand {
                     stdout: spawn_sync::SyncStdio::Buffer,
                     stderr: spawn_sync::SyncStdio::Buffer,
                     stdin: spawn_sync::SyncStdio::Ignore,
-                    #[cfg(windows)]
-                    windows: spawn_windows_options(),
                     ..Default::default()
                 });
             }
@@ -1289,7 +1234,7 @@ impl UpgradeCommand {
             }
         }
 
-        Ok(())
+        Ok(0)
     }
 }
 
@@ -1313,13 +1258,9 @@ pub(crate) mod upgrade_js_bindings {
         {
             use sys::windows as w;
 
-            let mut buf = bun_paths::w_path_buffer_pool::get();
-            let tmpdir_path = fs::RealFS::get_default_temp_dir();
-            let mut wtmp = bun_paths::w_path_buffer_pool::get();
-            let tmpdir_w = bun_core::convert_utf8_to_utf16_in_buffer(&mut wtmp[..], tmpdir_path);
-            let path = match sys::normalize_path_windows(sys::Fd::INVALID, tmpdir_w, &mut buf[..]) {
-                sys::Result::Err(_) => return,
-                sys::Result::Ok(norm) => norm,
+            let tmpdir = bun_paths::OSPath::from(fs::RealFS::get_default_temp_dir());
+            let Ok(path) = sys::normalize_path_windows(sys::Fd::INVALID, &tmpdir) else {
+                return;
             };
 
             let options = sys::NtCreateFileOptions {
@@ -1335,7 +1276,7 @@ pub(crate) mod upgrade_js_bindings {
                 attributes: 0,
                 sharing_mode: w::FILE_SHARE_READ | w::FILE_SHARE_WRITE,
             };
-            if let Ok(handle) = w::NtCreateFile(None, path, options) {
+            if let Ok(handle) = w::NtCreateFile(None, &path, options) {
                 // SAFETY: test-only helper; access is single-threaded (JS thread).
                 unsafe { TEMPDIR_FD.write(Some(handle.into())) };
             }

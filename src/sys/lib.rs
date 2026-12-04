@@ -10,24 +10,17 @@
 // `Fd` struct + pure-data accessors are hoisted to `bun_core::Fd`
 // (canonical T0). `fd.rs` is `pub trait FdExt` over that.
 
-// `bun_str` is a historical namespace name; keep a public alias to
-// `bun_core` so any external `bun_sys::bun_core::…` paths continue to resolve.
-#[cfg(windows)]
-pub extern crate bun_core as bun_str;
-#[cfg(windows)]
-pub extern crate bun_libuv_sys;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
+#[cfg(unix)]
 use core::mem::MaybeUninit;
 #[cfg(windows)]
 use std::os::windows::io::IntoRawHandle as _;
 
 pub mod fd;
-pub use fd::{FdExt, MakeLibUvOwnedError, RawFd};
+pub use fd::{FdExt, RawFd};
 #[path = "Error.rs"]
 mod error;
 pub use error::Error;
-#[cfg(windows)]
-pub use error::ReturnCodeExt;
 impl From<Error> for bun_errno::SystemErrno {
     #[inline]
     fn from(e: Error) -> Self {
@@ -54,17 +47,12 @@ pub struct SystemError {
     pub dest: bun_core::String,
 }
 impl SystemError {
-    /// (`Error::to_system_error` stores `errno` negated to match Node.)
+    /// The inverse of `Error::js_errno`.
     #[inline]
     pub fn get_errno(&self) -> E {
-        // On Windows `self.errno` is a libuv code (e.g. UV_EBUSY = -4082);
-        // canonicalize to the small `E` discriminant so Rust-side callers that
-        // compare against `E::BUSY`/`E::BADF` keep matching.
         #[cfg(windows)]
-        if let Some(d) = crate::windows::libuv::uv_err_to_e_discriminant(self.errno) {
-            if let Some(e) = E::try_from_raw(d) {
-                return e;
-            }
+        if let Some(e) = bun_errno::uv_to_errno(self.errno) {
+            return e;
         }
         e_from_negated(self.errno)
     }
@@ -216,7 +204,7 @@ pub mod dir_iterator {
     pub struct Name<'a> {
         native: &'a [OSPathChar],
         /// Where `utf8` is written, when it is first asked for.
-        scratch: core::cell::Cell<&'a mut [u8]>,
+        scratch: core::cell::Cell<Option<&'a mut Utf8Name>>,
         utf8: core::cell::OnceCell<&'a ZStr>,
     }
     #[cfg(windows)]
@@ -229,7 +217,9 @@ pub mod dir_iterator {
         #[inline]
         pub fn as_zstr(&self) -> &'a ZStr {
             self.utf8.get_or_init(|| {
-                bun_paths::strings::paths::from_w_path(self.scratch.take(), self.native)
+                let name = self.scratch.take().expect("taken once");
+                name.set(self.native).expect("a name fits");
+                name
             })
         }
     }
@@ -491,10 +481,12 @@ pub mod dir_iterator {
         /// `*` and `?`). Only honored on the first call (RestartScan=TRUE);
         /// sticky for the handle lifetime.
         name_filter: Option<Vec<u16>>,
-        utf8_name: [u8; 3 * MAX_NAME_UNITS + 1],
+        utf8_name: Utf8Name,
     }
     #[cfg(windows)]
     const MAX_NAME_UNITS: usize = 256;
+    #[cfg(windows)]
+    type Utf8Name = bun_paths::StackPath<{ 3 * MAX_NAME_UNITS + 1 }>;
     #[cfg(windows)]
     impl State {
         #[inline]
@@ -505,7 +497,7 @@ pub mod dir_iterator {
                 end_index: 0,
                 first: true,
                 name_filter: None,
-                utf8_name: [0; _],
+                utf8_name: Utf8Name::new(),
             }
         }
         fn next(&mut self, dir: Fd) -> Result<Option<IteratorResult<'_>>> {
@@ -534,12 +526,15 @@ pub mod dir_iterator {
                         }
                         None => core::ptr::null_mut(),
                     };
-                    let (rc, filled) = crate::windows::sync_io::complete(dir.native(), |io| {
+                    use crate::windows::sync_io::{Context, complete};
+                    let handle = dir.native();
+                    // Only watchers open a directory for overlapped I/O.
+                    let (rc, filled) = complete(handle, Context::SYNCHRONOUS, |event, io| {
                         // SAFETY: all pointer args are valid until `complete` returns.
                         unsafe {
                             w::ntdll::NtQueryDirectoryFile(
-                                dir.native(),
-                                core::ptr::null_mut(),
+                                handle,
+                                event,
                                 core::ptr::null_mut(),
                                 core::ptr::null_mut(),
                                 io,
@@ -626,7 +621,7 @@ pub mod dir_iterator {
                 return Ok(Some(IteratorResult {
                     name: Name {
                         native: dir_info_name,
-                        scratch: core::cell::Cell::new(&mut self.utf8_name),
+                        scratch: core::cell::Cell::new(Some(&mut self.utf8_name)),
                         utf8: core::cell::OnceCell::new(),
                     },
                     kind,
@@ -692,17 +687,8 @@ pub mod dir_iterator {
 pub fn open_dir_for_iteration_os_path(dir: Fd, path: &bun_paths::OSPathSlice) -> Result<Fd> {
     #[cfg(not(windows))]
     {
-        let mut buf = bun_paths::path_buffer_pool::get();
-        // ENAMETOOLONG on
-        // overflow, never silently truncate (would open the wrong directory).
-        if path.len() >= buf.len() {
-            return Err(Error::from_code_int(libc::ENAMETOOLONG, Tag::open).with_path(path));
-        }
-        let len = path.len();
-        buf[..len].copy_from_slice(path);
-        let z = ZStr::nul_terminate(&mut buf, len);
         let flags = libc::O_DIRECTORY | libc::O_RDONLY | libc::O_CLOEXEC;
-        openat(dir, z, flags, 0)
+        openat_a(dir, path, flags, 0)
     }
     #[cfg(windows)]
     {
@@ -768,8 +754,7 @@ pub fn getcwd_alloc() -> Maybe<bun_core::ZBox> {
 }
 
 /// `getcwd` returning a NUL-terminated
-/// borrow into `buf`. POSIX `getcwd(3)` already NUL-terminates; on Windows
-/// the libuv path does too.
+/// borrow into `buf`.
 pub fn getcwd_z(buf: &mut bun_paths::PathBuffer) -> Maybe<&ZStr> {
     let len = getcwd(&mut buf[..])?;
     Ok(ZStr::nul_terminate(buf, len))
@@ -783,11 +768,13 @@ pub use signal_code::SignalCode;
 #[cfg(unix)]
 pub mod beneath;
 pub mod tmp;
-pub use tmp::Tmpfile;
+pub use tmp::{DeleteTreeOnDrop, Tmpfile, UnlinkOnDrop};
 // `windows/mod.rs` is `#![cfg(windows)]`-gated internally; on POSIX this
 // declares an empty module so `bun_sys::windows::*` paths still resolve under
 // `#[cfg(windows)]` arms in dependents.
 pub mod windows;
+#[cfg(any(windows, test))]
+pub mod windows_format;
 
 use core::ffi::c_void;
 #[cfg(not(windows))]
@@ -899,11 +886,7 @@ pub use bun_errno::uv_e as UV_E;
 pub type Maybe<T> = core::result::Result<T, Error>;
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// `Maybe(T)` static helpers — `.success()`, `.errno(e, tag)`,
-/// `.errnoSys(rc, tag)`, as a trait over `Result<T, Error>` so call
-/// sites can write `bun_sys::Result::<()>::errno_sys(rc, tag)`.
-/// Windows-only paths in `windows/mod.rs` lean on these
-/// for the NTSTATUS → `E` mapping.
+/// `Maybe(T)` static helpers, as a trait over `Result<T, Error>`.
 pub trait MaybeExt: Sized {
     type T;
     /// `Maybe(T).success` — `Ok(default())`.
@@ -912,10 +895,6 @@ pub trait MaybeExt: Sized {
         Self::T: Default;
     /// `Maybe(T).errno(e, syscall)` — `Err` from any errno-ish code.
     fn errno<C: error::IntoErrnoInt>(e: C, tag: Tag) -> Self;
-    /// `Maybe(T).errnoSys(rc, syscall)` — `Some(Err(..))` if `rc` maps to an
-    /// errno (NTSTATUS ≠ SUCCESS on Windows; rc == -1 / errno on POSIX).
-    #[cfg(windows)]
-    fn errno_sys(rc: bun_windows_sys::NTSTATUS, tag: Tag) -> Option<Self>;
 }
 impl<T> MaybeExt for Result<T> {
     type T = T;
@@ -929,14 +908,6 @@ impl<T> MaybeExt for Result<T> {
     #[inline]
     fn errno<C: error::IntoErrnoInt>(e: C, tag: Tag) -> Self {
         Err(Error::new(e, tag))
-    }
-    #[cfg(windows)]
-    #[inline]
-    fn errno_sys(rc: bun_windows_sys::NTSTATUS, tag: Tag) -> Option<Self> {
-        if rc == bun_windows_sys::NTSTATUS::SUCCESS {
-            return None;
-        }
-        Some(Err(Error::new(rc, tag)))
     }
 }
 #[cfg(windows)]
@@ -989,9 +960,6 @@ impl RenameMode {
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Tag(pub u8);
-pub mod syscall {
-    pub use super::Tag;
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // `bun.O` — open flags. cfg-per-platform; values match libc.
@@ -1001,9 +969,7 @@ pub mod O {
     pub const WRONLY: i32 = libc::O_WRONLY;
     pub const RDWR: i32 = libc::O_RDWR;
     // On Windows the `O.*` constants are fixed octal, Linux-shaped values,
-    // NOT MSVCRT `_O_*`. `uv::O::from_bun_o` bit-tests
-    // against these exact values, so re-using `libc::O_CREAT` (0x100) etc.
-    // silently dropped CREAT/EXCL/APPEND on Windows.
+    // NOT MSVCRT `_O_*`. `windows_format::open_flags` converts those.
     #[cfg(unix)]
     pub const CREAT: i32 = libc::O_CREAT;
     #[cfg(unix)]
@@ -1024,9 +990,7 @@ pub mod O {
     pub const NONBLOCK: i32 = libc::O_NONBLOCK;
     #[cfg(unix)]
     pub const CLOEXEC: i32 = libc::O_CLOEXEC;
-    // Windows libc has no `O_NONBLOCK`/`O_CLOEXEC`; libuv ignores them. Values
-    // chosen to round-trip through `uv::O::from_bun_o` without colliding with
-    // the `_O_*` flags MSVCRT defines.
+    // Windows libc has no `O_NONBLOCK`/`O_CLOEXEC`; `open` and `openat` ignore them.
     #[cfg(windows)]
     pub const NONBLOCK: i32 = 0o4000;
     #[cfg(windows)]
@@ -1040,19 +1004,12 @@ pub mod O {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const PATH: i32 = libc::O_PATH;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const NOATIME: i32 = libc::O_NOATIME;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const TMPFILE: i32 = libc::O_TMPFILE;
-    // Windows defines these (non-zero) so the `O.PATH` /
-    // `O.NOATIME` bit-tests in `openat_windows_impl` are meaningful.
+    // Non-zero on Windows so the bit-test in `openat_windows_impl` is meaningful.
     #[cfg(windows)]
     pub const PATH: i32 = 0o10000000;
-    #[cfg(windows)]
-    pub const NOATIME: i32 = 0o1000000;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     pub const PATH: i32 = 0;
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    pub const NOATIME: i32 = 0;
     // Defined for every platform; Darwin-only flags map to 0
     // elsewhere so `flags & O.EVTONLY` etc. compile and are no-ops.
     #[cfg(unix)]
@@ -1061,14 +1018,10 @@ pub mod O {
     pub const NOFOLLOW: i32 = 0o400000;
     #[cfg(unix)]
     pub const SYNC: i32 = libc::O_SYNC;
-    // Windows has no O_SYNC/O_DSYNC; node's stringToFlags() ORs in `undefined`
+    // Windows has no O_SYNC; node's stringToFlags() ORs in `undefined`
     // (→ 0) there, so the 's' flag-string modifier is a no-op. Match that.
     #[cfg(windows)]
     pub const SYNC: i32 = 0;
-    #[cfg(unix)]
-    pub const DSYNC: i32 = libc::O_DSYNC;
-    #[cfg(windows)]
-    pub const DSYNC: i32 = 0;
     #[cfg(unix)]
     pub const NOCTTY: i32 = libc::O_NOCTTY;
     #[cfg(windows)]
@@ -1076,19 +1029,13 @@ pub mod O {
     #[cfg(windows)]
     pub const ACCMODE: i32 = 3;
     #[cfg(target_os = "macos")]
-    pub const SYMLINK: i32 = libc::O_SYMLINK;
-    #[cfg(not(target_os = "macos"))]
-    pub const SYMLINK: i32 = 0;
-    #[cfg(target_os = "macos")]
     pub const EVTONLY: i32 = libc::O_EVTONLY;
     #[cfg(not(target_os = "macos"))]
     pub const EVTONLY: i32 = 0;
     // Darwin-only: fail with ELOOP if *any* path component is a symlink, not
-    // just the final one like O_NOFOLLOW. 0 elsewhere so the bit-or is a no-op.
+    // just the final one like O_NOFOLLOW.
     #[cfg(target_os = "macos")]
     pub const NOFOLLOW_ANY: i32 = libc::O_NOFOLLOW_ANY;
-    #[cfg(not(target_os = "macos"))]
-    pub const NOFOLLOW_ANY: i32 = 0;
 }
 // ──────────────────────────────────────────────────────────────────────────
 // `File` / `Dir` — high-level handles. Extracted to file.rs / dir.rs.
@@ -1103,19 +1050,18 @@ pub use mmap::Mmap;
 #[cfg(test)]
 mod native_test_shims;
 pub mod private_copy;
-pub use file::{File, ReadToEndResult};
+pub use file::{File, MaybeOwnedFile, ReadToEndResult};
 pub mod dir;
 pub use dir::*;
 
 #[cfg(unix)]
 pub type Stat = libc::stat;
-/// On Windows `bun.Stat` is libuv's `uv_stat_t`.
 #[cfg(windows)]
-pub type Stat = bun_libuv_sys::uv_stat_t;
+pub use windows::fs::Stat;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Syscall surface — real posix libc FFI. Windows path lives in
-// `windows_impl` (NT/kernel32/libuv triad) below.
+// `windows::fs` and `windows_impl` below.
 // ──────────────────────────────────────────────────────────────────────────
 use bun_core::ZStr;
 
@@ -1126,15 +1072,6 @@ use bun_core::ZStr;
 #[inline]
 pub fn last_errno() -> i32 {
     bun_core::ffi::errno()
-}
-
-/// Copy `path` into a NUL-terminated buffer.
-/// Returns `ENAMETOOLONG` if `path` contains an interior NUL.
-#[inline]
-pub fn to_posix_path(
-    path: &[u8],
-) -> core::result::Result<std::ffi::CString, bun_errno::SystemErrno> {
-    std::ffi::CString::new(path).map_err(|_| bun_errno::SystemErrno::ENAMETOOLONG)
 }
 
 #[inline]
@@ -1162,6 +1099,7 @@ impl Tag {
     pub const copyfile: Tag = Tag(10);
     pub(crate) const fchmod: Tag = Tag(11);
     pub const fchmodat: Tag = Tag(12);
+    #[cfg(not(windows))]
     pub(crate) const fchown: Tag = Tag(13);
     pub(crate) const fcntl: Tag = Tag(14);
     pub const fdatasync: Tag = Tag(15);
@@ -1187,7 +1125,9 @@ impl Tag {
     #[cfg(not(windows))]
     pub(crate) const munmap: Tag = Tag(34);
     pub const open: Tag = Tag(35);
+    #[cfg(not(windows))]
     pub(crate) const pread: Tag = Tag(36);
+    #[cfg(not(windows))]
     pub(crate) const pwrite: Tag = Tag(37);
     pub const read: Tag = Tag(38);
     pub const readlink: Tag = Tag(39);
@@ -1231,12 +1171,10 @@ impl Tag {
     #[cfg(not(windows))]
     pub(crate) const preadv: Tag = Tag(77);
     pub const ioctl_ficlone: Tag = Tag(78);
-    pub const accept: Tag = Tag(79);
     pub const bind2: Tag = Tag(80);
     pub const connect2: Tag = Tag(81);
     pub const listen: Tag = Tag(82);
     pub const pipe: Tag = Tag(83);
-    pub const try_write: Tag = Tag(84);
     pub const socketpair: Tag = Tag(85);
     pub const setsockopt: Tag = Tag(86);
     pub const rm: Tag = Tag(88);
@@ -1244,7 +1182,6 @@ impl Tag {
     pub const uv_pipe: Tag = Tag(90);
     pub const uv_tty_set_mode: Tag = Tag(91);
     pub const uv_os_homedir: Tag = Tag(93);
-    pub const WriteFile: Tag = Tag(94);
     pub const NtQueryDirectoryFile: Tag = Tag(95);
     #[cfg(windows)]
     pub(crate) const NtSetInformationFile: Tag = Tag(96);
@@ -1254,13 +1191,11 @@ impl Tag {
     pub(crate) const CloseHandle: Tag = Tag(98);
     #[cfg(windows)]
     pub(crate) const SetFilePointerEx: Tag = Tag(99);
-    pub const SetEndOfFile: Tag = Tag(100);
     // ── later additions — appended above the frozen range so existing
     // discriminants never shift.
     pub const dup2: Tag = Tag(101);
     #[cfg(not(windows))]
     pub(crate) const fchdir: Tag = Tag(102);
-    pub const fchownat: Tag = Tag(103);
     pub(crate) const ioctl: Tag = Tag(104);
     #[cfg(not(windows))]
     pub(crate) const getrlimit: Tag = Tag(105);
@@ -1276,11 +1211,9 @@ impl Tag {
     pub const epoll_create1: Tag = Tag(112);
     pub const pthread_create: Tag = Tag(113);
     pub const _open_osfhandle: Tag = Tag(114);
-    #[cfg(not(windows))]
     pub(crate) const getsockname: Tag = Tag(115);
     #[cfg(not(windows))]
     pub(crate) const getifaddrs: Tag = Tag(116);
-    #[cfg(not(windows))]
     pub(crate) const socket: Tag = Tag(117);
     // `inotify_init1`/`inotify_add_watch` fold under the generic `.watch`
     // tag; `INotifyWatcher.rs` spells it `.inotify`. Alias to `.watch`
@@ -1422,12 +1355,10 @@ impl From<Tag> for &'static str {
 
 /// Max single read/write count: Linux caps at 0x7ffff000;
 /// Darwin/BSD use signed 32-bit byte counts.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub(crate) const MAX_COUNT: usize = 0x7ffff000;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub(crate) const MAX_COUNT: usize = i32::MAX as usize;
-#[cfg(windows)]
-pub(crate) const MAX_COUNT: usize = u32::MAX as usize;
 
 // ── libc shims with no preconditions ────────────────────────────────────────
 // Every fn here takes only by-value scalars (`c_int` fd, `mode_t`, `uid_t`,
@@ -2284,30 +2215,10 @@ mod posix_impl {
     /// `mkdir_recursive_at` with an explicit `mode` for created directories
     /// (matches `bun.api.node.fs.NodeFS.mkdirRecursive`'s `mode` arg).
     pub fn mkdir_recursive_at_mode(dir: Fd, sub_path: &[u8], mode: Mode) -> Maybe<()> {
-        let mut buf = [0u8; bun_core::MAX_PATH_BYTES];
-        mkdir_recursive_with(sub_path, |p| {
-            if p.len() >= buf.len() {
-                // Tag as `.mkdir`; keep consistent with `mkdirat`.
-                return Err(
-                    Error::from_code_int(E::ENAMETOOLONG as _, Tag::mkdir).with_path(sub_path)
-                );
-            }
-            buf[..p.len()].copy_from_slice(p);
-            mkdirat(dir, ZStr::nul_terminate(&mut buf, p.len()), mode)
-        })
-    }
-    pub(crate) fn mkdir_recursive_with(
-        sub_path: &[u8],
-        mut mkdir: impl FnMut(&[u8]) -> Maybe<()>,
-    ) -> Maybe<()> {
-        use bun_paths::{ComponentIterator, MakePathStep, PathFormat};
-        // POSIX `init` is infallible.
-        let it = ComponentIterator::init(sub_path, PathFormat::Posix).unwrap();
-        bun_paths::make_path_with(it, |p| match mkdir(p) {
-            Ok(()) => Ok(MakePathStep::Created),
-            Err(e) if e.get_errno() == E::EEXIST => Ok(MakePathStep::Exists),
-            Err(e) if e.get_errno() == E::ENOENT => Ok(MakePathStep::NotFound(e)),
-            Err(e) => Err(e),
+        mkdir_recursive_with(sub_path, |p| match bun_paths::Path::from(p).check_len() {
+            Ok(path) => mkdirat(dir, &path, mode),
+            // The OS stops at a NUL, so it may not refuse this.
+            Err(_) => Err(Error::from_code(E::ENAMETOOLONG, Tag::mkdir).with_path(sub_path)),
         })
     }
     pub fn unlink(path: &ZStr) -> Maybe<()> {
@@ -2411,7 +2322,7 @@ mod posix_impl {
     }
     /// `unlinkat` with explicit `flags` (e.g. `AT_REMOVEDIR`). The error is
     /// built so the surfaced `SystemError` carries BOTH the dirfd and the path.
-    pub fn unlinkat_with_flags(dir: Fd, path: &ZStr, flags: i32) -> Maybe<()> {
+    pub(crate) fn unlinkat_with_flags(dir: Fd, path: &ZStr, flags: i32) -> Maybe<()> {
         check_fp!(
             // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
             // valid NUL-terminated C string.
@@ -3298,12 +3209,6 @@ mod posix_impl {
                 dst: *const i8,
                 flags: u32,
             ) -> i32;
-            fn copyfile(
-                from: *const i8,
-                to: *const i8,
-                state: *mut core::ffi::c_void,
-                flags: u32,
-            ) -> i32;
             fn fcopyfile(from: i32, to: i32, state: *mut core::ffi::c_void, flags: u32) -> i32;
         }
         pub fn clonefile_(from: &ZStr, to: &ZStr) -> Maybe<()> {
@@ -3333,16 +3238,6 @@ mod posix_impl {
             );
             Ok(())
         }
-        pub fn copyfile_(from: &ZStr, to: &ZStr, flags: u32) -> Maybe<()> {
-            check_p!(
-                // SAFETY: both `ZStr`s are valid NUL-terminated C strings;
-                // a null `copyfile_state_t` is documented as "use defaults".
-                unsafe { copyfile(from.as_ptr(), to.as_ptr(), core::ptr::null_mut(), flags) },
-                Tag::copyfile,
-                from
-            );
-            Ok(())
-        }
         pub fn fcopyfile_(from: Fd, to: Fd, flags: u32) -> Maybe<()> {
             check!(
                 // SAFETY: a null `copyfile_state_t` is documented as "use defaults".
@@ -3354,8 +3249,7 @@ mod posix_impl {
     }
     #[cfg(target_os = "macos")]
     pub use darwin_copy::{
-        clonefile_ as clonefile, clonefileat_ as clonefileat, copyfile_ as copyfile,
-        fcopyfile_ as fcopyfile,
+        clonefile_ as clonefile, clonefileat_ as clonefileat, fcopyfile_ as fcopyfile,
     };
 
     // ── mmap/munmap ──
@@ -3539,78 +3433,22 @@ impl TimeLike {
 }
 #[cfg(unix)]
 pub const UTIME_NOW: i64 = libc::UTIME_NOW;
-#[cfg(windows)]
-pub const UTIME_NOW: i64 = -1;
-
-#[cfg(windows)]
-#[path = "sys_uv.rs"]
-pub mod sys_uv;
-
-/// On non-Windows, `sys_uv` is just an alias for the regular syscall surface so
-/// callers (e.g. `pack_command`) can write `bun_sys::sys_uv::fstat(fd)` portably.
-#[cfg(not(windows))]
-pub mod sys_uv {
-    pub use super::{close, fstat, lstat, mkdir, open, pread, pwrite, rename, stat, unlink, write};
-}
 
 #[cfg(windows)]
 mod windows_impl {
-    // NT/kernel32/libuv triad. The libuv-backed ops
-    // delegate to `crate::sys_uv`; the rest call NT/kernel32 directly.
     use super::windows as w;
-    use super::windows::libuv as uv;
     use super::*;
 
-    // ── libuv-backed ─────────────────────────────────────────────────────
-    pub fn open(path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
-        sys_uv::open(path, flags, mode)
-    }
+    pub use w::fs::{
+        chmod, chown, fchmod, fchown, fdatasync, fstat, fsync, ftruncate, futimens, lchown, link,
+        lstat, lutimens, mkdir, open, preadv, pwrite, pwritev, readv, realpath, rename, stat,
+        statfs, symlink, umask, unlink, utimens, write, writev,
+    };
+    pub(crate) use w::fs::{pread_uninit, read_uninit};
+
     pub fn close(fd: Fd) -> Maybe<()> {
-        match sys_uv::close(fd) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-    pub(crate) fn read_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {
-        // libuv for uv-kind fds, the HANDLE otherwise. The libuv path
-        // requires a CRT fd via `fd.uv()`, which PANICS for HANDLE-backed
-        // (`FdKind::System`) Fds — i.e. anything from `openat()`/NtCreateFile.
-        if fd.kind() == FdKind::Uv {
-            return sys_uv::pread_uninit(fd, buf, -1);
-        }
-        read_handle(fd, buf, None, Tag::read)
-    }
-    fn read_handle(
-        fd: Fd,
-        buf: &mut [MaybeUninit<u8>],
-        off: Option<i64>,
-        tag: Tag,
-    ) -> Maybe<usize> {
-        loop {
-            match w::sync_io::read(fd.native(), buf, off) {
-                Ok(read) => return Ok(read),
-                Err(w::Win32Error::BROKEN_PIPE | w::Win32Error::HANDLE_EOF) => return Ok(0),
-                Err(w::Win32Error::OPERATION_ABORTED) => continue,
-                Err(er) => return Err(Error::from_win32(er, tag).with_fd(fd)),
-            }
-        }
-    }
-    pub fn write(fd: Fd, buf: &[u8]) -> Maybe<usize> {
-        // NOT via libuv — sys_uv::write → fd.uv() panics for HANDLE-backed Fds.
-        debug_assert!(!buf.is_empty());
-        write_handle(fd, buf, None, Tag::write)
-    }
-    fn write_handle(fd: Fd, buf: &[u8], off: Option<i64>, tag: Tag) -> Maybe<usize> {
-        w::sync_io::write(fd.native(), buf, off).map_err(|er| {
-            // A HANDLE that was opened read-only: POSIX has EBADF for "fd not open for writing".
-            let err = if er == w::Win32Error::ACCESS_DENIED {
-                Error::from_code(E::EBADF, tag)
-            } else {
-                Error::from_win32(er, tag)
-            };
-            // Not `with_fd`: a missing standard handle is `Fd::INVALID`.
-            Error { fd, ..err }
-        })
+        fd.close_allowing_bad_file_descriptor(None)
+            .map_or(Ok(()), Err)
     }
     /// Unlike `flock(2)`, `LockFileEx` cannot convert a lock the handle already holds.
     pub fn flock(fd: Fd, mode: FileLockMode, nonblocking: bool) -> Maybe<bool> {
@@ -3627,218 +3465,23 @@ mod windows_impl {
             Err(er) => Err(Error::new(er.to_e(), Tag::flock).with_fd(fd)),
         }
     }
-    pub(crate) fn pread_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>], off: i64) -> Maybe<usize> {
-        if fd.kind() == FdKind::Uv {
-            return sys_uv::pread_uninit(fd, buf, off);
-        }
-        read_handle(fd, buf, Some(off), Tag::pread)
-    }
-    pub fn pwrite(fd: Fd, buf: &[u8], off: i64) -> Maybe<usize> {
-        if fd.kind() == FdKind::Uv {
-            return sys_uv::pwrite(fd, buf, off);
-        }
-        write_handle(fd, buf, Some(off), Tag::pwrite)
-    }
-    pub fn stat(path: &ZStr) -> Maybe<Stat> {
-        sys_uv::stat(path)
-    }
-    pub fn fstat(fd: Fd) -> Maybe<Stat> {
-        if fd.kind() == FdKind::Uv {
-            return sys_uv::fstat(fd);
-        }
-        // HANDLE-backed (`FdKind::System`, e.g. `openat()` results): stat the
-        // HANDLE directly instead of allocating a throwaway CRT fd via
-        // `_open_osfhandle` (which cannot be `_close`d without also closing
-        // the caller's HANDLE, so it leaked a CRT slot per call).
-        fstat_handle(fd)
-    }
-    /// Port of libuv's `fs__fstat_handle` + `fs__stat_handle` +
-    /// `fs__stat_assign_statbuf` (`src/win/fs.c`). Fills a `uv_stat_t` from a
-    /// raw HANDLE without touching the CRT fd table.
-    fn fstat_handle(fd: Fd) -> Maybe<Stat> {
-        use bun_core::S;
-        let handle = fd.native();
-        let nt_err = |rc: w::NTSTATUS| Error::new(rc, Tag::fstat).with_fd(fd);
-        let mut st: Stat = bun_core::ffi::zeroed();
-
-        // Dispatch on handle type; pipes and consoles get a synthetic stat.
-        let file_type = w::GetFileType(handle);
-        if file_type == w::FILE_TYPE_PIPE {
-            st.st_mode = S::IFIFO as u64;
-            st.st_nlink = 1;
-            st.st_rdev = (w::FILE_DEVICE_NAMED_PIPE as u64) << 16;
-            st.st_ino = handle as usize as u64;
-            return Ok(st);
-        }
-        if file_type == w::FILE_TYPE_CHAR {
-            let mut mode: w::DWORD = 0;
-            // SAFETY: FFI; `handle` is a valid HANDLE, `mode` valid for write.
-            if unsafe { w::kernel32::GetConsoleMode(handle, &mut mode) } != 0 {
-                st.st_mode = S::IFCHR as u64;
-                st.st_nlink = 1;
-                st.st_rdev = (w::FILE_DEVICE_CONSOLE as u64) << 16;
-                st.st_ino = handle as usize as u64;
-                return Ok(st);
-            }
-            // Non-console char device (NUL, COM1, ...): fall through to the
-            // disk path, which special-cases `FILE_DEVICE_NULL`.
-        } else if file_type != w::FILE_TYPE_DISK {
-            return Err(Error::new(E::EBADF, Tag::fstat).with_fd(fd));
-        }
-
-        let mut io: w::IO_STATUS_BLOCK = bun_core::ffi::zeroed();
-
-        let mut device_info: w::FILE_FS_DEVICE_INFORMATION = bun_core::ffi::zeroed();
-        // SAFETY: FFI; `handle` valid, output buffers valid for write.
-        let rc = unsafe {
-            w::ntdll::NtQueryVolumeInformationFile(
-                handle,
-                &mut io,
-                core::ptr::from_mut(&mut device_info).cast(),
-                core::mem::size_of::<w::FILE_FS_DEVICE_INFORMATION>() as u32,
-                w::FS_INFORMATION_CLASS::FileFsDeviceInformation,
-            )
-        };
-        if w::NT_ERROR(rc) {
-            return Err(nt_err(rc));
-        }
-        if device_info.DeviceType == w::FILE_DEVICE_NULL {
-            st.st_mode = (S::IFCHR | S::IRUSR | S::IWUSR) as u64;
-            st.st_mode |= (st.st_mode & 0o700) >> 3 | (st.st_mode & 0o700) >> 6;
-            st.st_nlink = 1;
-            st.st_blksize = 4096;
-            st.st_rdev = (w::FILE_DEVICE_NULL as u64) << 16;
-            return Ok(st);
-        }
-
-        let mut file_info: w::FILE_ALL_INFORMATION = bun_core::ffi::zeroed();
-        // SAFETY: FFI; `handle` valid, output buffers valid for write.
-        // STATUS_BUFFER_OVERFLOW (variable-length name truncated) is expected
-        // and is a warning, not an error; `NT_ERROR` excludes it.
-        let rc = unsafe {
-            w::ntdll::NtQueryInformationFile(
-                handle,
-                &mut io,
-                core::ptr::from_mut(&mut file_info).cast(),
-                core::mem::size_of::<w::FILE_ALL_INFORMATION>() as u32,
-                w::FILE_INFORMATION_CLASS::FileAllInformation,
-            )
-        };
-        if w::NT_ERROR(rc) {
-            return Err(nt_err(rc));
-        }
-
-        let mut volume_info: w::FILE_FS_VOLUME_INFORMATION = bun_core::ffi::zeroed();
-        // SAFETY: FFI; `handle` valid, output buffers valid for write.
-        let rc = unsafe {
-            w::ntdll::NtQueryVolumeInformationFile(
-                handle,
-                &mut io,
-                core::ptr::from_mut(&mut volume_info).cast(),
-                core::mem::size_of::<w::FILE_FS_VOLUME_INFORMATION>() as u32,
-                w::FS_INFORMATION_CLASS::FileFsVolumeInformation,
-            )
-        };
-        if rc == w::NTSTATUS::NOT_IMPLEMENTED {
-            st.st_dev = 0;
-        } else if w::NT_ERROR(rc) {
-            return Err(nt_err(rc));
-        } else {
-            st.st_dev = volume_info.VolumeSerialNumber as u64;
-        }
-
-        // libuv's `S_IFLNK` arm is gated on `do_lstat`, which is always 0 on
-        // the fstat path, so reparse points fall through to DIR-or-REG.
-        let attrs = file_info.BasicInformation.FileAttributes;
-        if attrs & w::FILE_ATTRIBUTE_DIRECTORY != 0 {
-            st.st_mode = S::IFDIR as u64;
-            st.st_size = 0;
-        } else {
-            st.st_mode = S::IFREG as u64;
-            st.st_size = file_info.StandardInformation.EndOfFile as u64;
-        }
-        if attrs & w::FILE_ATTRIBUTE_READONLY != 0 {
-            st.st_mode |= S::IRUSR as u64;
-        } else {
-            st.st_mode |= (S::IRUSR | S::IWUSR) as u64;
-        }
-        st.st_mode |= (st.st_mode & 0o700) >> 3 | (st.st_mode & 0o700) >> 6;
-
-        st.atim = w::filetime_to_timespec(file_info.BasicInformation.LastAccessTime);
-        st.mtim = w::filetime_to_timespec(file_info.BasicInformation.LastWriteTime);
-        st.ctim = w::filetime_to_timespec(file_info.BasicInformation.ChangeTime);
-        st.birthtim = w::filetime_to_timespec(file_info.BasicInformation.CreationTime);
-        st.st_ino = file_info.InternalInformation.IndexNumber as u64;
-        st.st_nlink = file_info.StandardInformation.NumberOfLinks as u64;
-        st.st_blocks = (file_info.StandardInformation.AllocationSize as u64) >> 9;
-        st.st_blksize = 4096;
-        Ok(st)
-    }
-    pub fn lstat(path: &ZStr) -> Maybe<Stat> {
-        sys_uv::lstat(path)
-    }
-    pub fn mkdir(path: &ZStr, mode: Mode) -> Maybe<()> {
-        sys_uv::mkdir(path, mode)
-    }
-    pub fn unlink(path: &ZStr) -> Maybe<()> {
-        sys_uv::unlink(path)
-    }
-    pub fn rename(from: &ZStr, to: &ZStr) -> Maybe<()> {
-        sys_uv::rename(from, to)
-    }
-    pub fn symlink(target: &ZStr, link: &ZStr) -> Maybe<()> {
-        sys_uv::symlink_uv(target, link, 0)
-    }
     pub fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
-        let err = match sys_uv::readlink(path, buf) {
-            Ok(target) => return Ok(target.len()),
+        let err = match w::fs::readlink(path, buf) {
+            Ok(len) => return Ok(len),
             Err(err) => err,
         };
-        // libuv passes the path to Windows unchanged, and a path of 260 characters or more only
-        // works with the `\\?\` prefix, so retry with it.
+        // A path of 260 characters or more only works with the `\\?\` prefix, so retry with it.
         let bytes = path.as_bytes();
         if err.get_errno() != E::ENOENT
             || bytes.len() < 248
             || bytes.len() + 5 > bun_paths::MAX_PATH_BYTES
-            || !bun_paths::is_drive_letter(bytes[0])
-            || bytes[1] != b':'
-            || !bun_paths::is_sep_any(bytes[2])
+            || !bun_paths::is_fully_qualified(bytes)
         {
             return Err(err);
         }
-        let mut long = bun_paths::path_buffer_pool::get();
-        long[..4].copy_from_slice(&w::LONG_PATH_PREFIX_U8);
-        let normalized = bun_paths::resolve_path::normalize_buf::<bun_paths::platform::Windows>(
-            bytes,
-            &mut long[4..],
-        );
-        let len = 4 + normalized.len();
-        sys_uv::readlink(ZStr::nul_terminate(&mut long, len), buf).map(|target| target.len())
-    }
-    pub fn fchmod(fd: Fd, mode: Mode) -> Maybe<()> {
-        sys_uv::fchmod(fd, mode)
-    }
-    pub fn ftruncate(fd: Fd, len: i64) -> Maybe<()> {
-        // Calls `NtSetInformationFile(..,
-        // FileEndOfFileInformation)` directly on the HANDLE (NOT via libuv —
-        // sys_uv::ftruncate requires a CRT fd via `fd.uv()`, which fails for
-        // HANDLE-backed `Fd`s that have no uv mapping).
-        let mut io: w::IO_STATUS_BLOCK = bun_core::ffi::zeroed();
-        let mut eof = bun_windows_sys::FILE_END_OF_FILE_INFORMATION { EndOfFile: len };
-        // SAFETY: FFI; fd is a valid HANDLE, eof/io valid for the call.
-        let rc = unsafe {
-            w::ntdll::NtSetInformationFile(
-                fd.native(),
-                &mut io,
-                core::ptr::from_mut(&mut eof).cast::<core::ffi::c_void>(),
-                core::mem::size_of::<bun_windows_sys::FILE_END_OF_FILE_INFORMATION>() as u32,
-                w::FILE_INFORMATION_CLASS::FileEndOfFileInformation,
-            )
-        };
-        if rc != bun_windows_sys::NTSTATUS::SUCCESS {
-            return Err(Error::new(rc, Tag::ftruncate).with_fd(fd));
-        }
-        Ok(())
+        let mut long = bun_paths::Path::from(bytes);
+        long.make_long_path();
+        w::fs::readlink(&long, buf)
     }
     /// `FSCTL_SET_SPARSE`: without it NTFS gives every byte below the end of a file real clusters.
     pub fn set_sparse(fd: Fd) -> Maybe<()> {
@@ -3866,42 +3509,23 @@ mod windows_impl {
         // Route through the NtCreateFile path
         // (normalize → `open_file_at_windows_nt_path`) so the result is a
         // HANDLE-backed `Fd` and `O::DIRECTORY`/`O::NOFOLLOW`/`O::PATH` are
-        // honoured. Do NOT fall back to libuv `open()` here — that returns a
+        // honoured. Do NOT fall back to `open()` here — that returns a
         // CRT-fd-backed `Fd` and ignores the directory/nofollow flags.
         super::openat_windows_a(dir, path.as_bytes(), flags, mode)
     }
     /// `DuplicateHandle` with `bInheritHandle = FALSE`, the equivalent of the
-    /// POSIX arm's `F_DUPFD_CLOEXEC`: libuv spawns children with
-    /// `bInheritHandles = TRUE`, so an inheritable duplicate would leak into
-    /// every process spawned while it is open. Stdio handed to a child is
-    /// duplicated again (inheritable) by libuv itself, so nothing needs it.
+    /// POSIX arm's `F_DUPFD_CLOEXEC`.
     pub fn dup(fd: Fd) -> Maybe<Fd> {
-        // DuplicateHandle on the underlying HANDLE.
-        let process = w::kernel32::GetCurrentProcess();
-        let mut target: w::HANDLE = core::ptr::null_mut();
-        let out = unsafe {
-            w::kernel32::DuplicateHandle(
-                process,
-                fd.native() as w::HANDLE,
-                process,
-                &mut target,
-                0,
-                w::FALSE,
-                w::DUPLICATE_SAME_ACCESS,
-            )
-        };
-        if out == 0 {
-            return Err(Error::from_win32(w::Win32Error::get(), Tag::dup).with_fd(fd));
-        }
-        Ok(Fd::from_native(target as _))
+        w::duplicate_handle(fd.native())
+            .map(|handle| File::from(handle).into_raw())
+            .map_err(|er| Error::from_win32(er, Tag::dup).with_fd(fd))
     }
     pub fn getcwd(buf: &mut [u8]) -> Maybe<usize> {
         // GetCurrentDirectoryW + WTF16→UTF8.
         let mut wbuf = bun_paths::w_path_buffer_pool::get();
         let len = w::GetCurrentDirectoryW(&mut wbuf[..])
             .map_err(|err| Error::from_win32(err, Tag::getcwd))?;
-        let utf8 = bun_paths::string_paths::from_w_path(buf, &wbuf[..len]);
-        Ok(utf8.len())
+        super::write_path_from_windows(buf, &wbuf[..len], Tag::getcwd)
     }
     pub fn mkdirat(dir: impl AsFd, path: &ZStr, _mode: Mode) -> Maybe<()> {
         let dir = dir.as_fd();
@@ -3913,25 +3537,37 @@ mod windows_impl {
             op: super::WindowsOpenDirOp::OnlyCreate,
             ..Default::default()
         };
-        let facts = bun_paths::classify_rel_t(path.as_bytes(), bun_paths::PathFormat::Windows);
         // `NtCreateFile` does not resolve `..` in a name relative to a directory handle.
-        let made = if facts.climbs_above_start {
+        let made = if bun_paths::root(path).is_empty() && bun_paths::climbs_out(path) {
             super::open_dir_at_windows_a(dir, path.as_bytes(), options)
         } else {
-            let mut wbuf = bun_paths::w_path_buffer_pool::get();
-            let wpath = bun_paths::string_paths::to_nt_path(&mut wbuf, path.as_bytes());
-            super::open_dir_at_windows_nt_path(dir, wpath, options)
+            super::open_dir_at_windows_nt_path(dir, &super::nt_path(path, Tag::mkdir)?, options)
         };
         made.map(super::File::from_fd).map(drop)
+    }
+    /// For a call that removes or replaces what `path` names. `a\.` and `a\b\..` are not the entry `a`.
+    fn nt_path_of_entry(dir: Fd, path: &ZStr, syscall: Tag) -> Maybe<bun_paths::OSPath> {
+        if !matches!(bun_paths::basename(path), b"." | b"..") {
+            return super::nt_path(path, syscall);
+        }
+        let parent = bun_paths::dirname(path).map(bun_paths::Path::from);
+        match parent.map(|parent| super::exists_at_type(dir, &parent)) {
+            Some(Err(err)) if err.get_errno() == E::ENOENT => {
+                Err(Error::from_code(E::ENOENT, syscall))
+            }
+            _ => Err(Error::from_code(E::EINVAL, syscall)),
+        }
     }
     pub fn renameat(from_dir: impl AsFd, from: &ZStr, to_dir: impl AsFd, to: &ZStr) -> Maybe<()> {
         let from_dir = from_dir.as_fd();
         let to_dir = to_dir.as_fd();
-        let mut wf = bun_paths::w_path_buffer_pool::get();
-        let mut wt = bun_paths::w_path_buffer_pool::get();
-        let from_w = bun_paths::string_paths::to_nt_path(&mut wf, from.as_bytes());
-        let to_w = bun_paths::string_paths::to_nt_path(&mut wt, to.as_bytes());
-        super::windows::rename_at_w(from_dir, from_w, to_dir, to_w, true)
+        let from_w = match bun_paths::is_absolute(from) {
+            true => super::nt_path(from, Tag::rename)?,
+            // Opening it normalizes it.
+            false => super::win32_path(from, Tag::rename)?,
+        };
+        let to_w = nt_path_of_entry(to_dir, to, Tag::rename)?;
+        super::windows::rename_at_w(from_dir, &from_w, to_dir, &to_w, true)
     }
     pub(crate) fn renameat2(
         from_dir: Fd,
@@ -3945,15 +3581,11 @@ mod windows_impl {
         let _ = mode;
         renameat(from_dir, from, to_dir, to)
     }
-    pub fn unlinkat_with_flags(dir: Fd, path: &ZStr, flags: i32) -> Maybe<()> {
+    pub(crate) fn unlinkat_with_flags(dir: Fd, path: &ZStr, flags: i32) -> Maybe<()> {
         // Convert to NT path and call `DeleteFileBun`;
         // `remove_dir = flags & AT_REMOVEDIR != 0`.
-        // AT_REMOVEDIR on Windows = 0x200.
-        const AT_REMOVEDIR: i32 = 0x200;
-        let mut wbuf = bun_paths::w_path_buffer_pool::get();
-        let wpath = bun_paths::string_paths::to_nt_path(&mut wbuf, path.as_bytes());
         super::windows::DeleteFileBun(
-            wpath,
+            &nt_path_of_entry(dir, path, Tag::unlink)?,
             super::windows::DeleteFileOptions {
                 dir: if dir.is_valid() {
                     Some(dir.native())
@@ -3976,146 +3608,26 @@ mod windows_impl {
         mkdir_recursive_at_mode(dir, sub, 0o777)
     }
     pub fn mkdir_recursive_at_mode(dir: Fd, sub: &[u8], mode: Mode) -> Maybe<()> {
-        // `bun.makePath`. The component-splitting and
-        // back-then-forward walk live in `bun_paths::{ComponentIterator,
-        // make_path_with}` (`ComponentIterator`
-        // never yields a bare `"C:"` / `"\\server\share"` root, which is what
-        // broke the old forward-split impl for absolute paths fed by
-        // `bin::Linker::create_windows_shim`).
-        //
-        // What stays here is a `.`/`..` *pre-normalize* pass: our `mkdirat` below routes
-        // through bun's `to_nt_path` which only flips slashes, so a literal
-        // `"."`/`".."` ObjectName reaches `NtCreateFile` un-normalized — `.`
-        // → `OBJECT_NAME_NOT_FOUND` (ENOENT, not the EEXIST the walk expects)
-        // and `a\..\b` live-locks the walk. Normalizing here preserves the
-        // expected behavior (compile-outfile-subdirs.test.ts
-        // "works with . and .. in paths", outfile
-        // `./output/../output/./app.exe`).
-        use bun_paths::{ComponentIterator, MakePathStep, PathFormat, is_sep_any as is_sep};
-        if sub.is_empty() {
+        // `NtCreateFile` does not take `.` or `C:..` for a name.
+        let sub = bun_paths::Path::join(&[sub]);
+        let has_root = !bun_paths::root(&sub).is_empty();
+        if bun_paths::components(&sub).all(|name| name == b"." || (has_root && name == b"..")) {
             return Ok(());
         }
-        // Strip leading `./` (`.\`) and a bare `.` (bundler chunk paths are
-        // always `./<name>` — see `linker_context::writeOutputFilesToDisk`).
-        let mut sub = sub;
-        while sub.len() >= 2 && sub[0] == b'.' && is_sep(sub[1]) {
-            sub = &sub[2..];
-            while !sub.is_empty() && is_sep(sub[0]) {
-                sub = &sub[1..];
-            }
-        }
-        if sub.is_empty() || sub == b"." {
-            return Ok(());
-        }
-        let mut buf = bun_paths::path_buffer_pool::get();
-        if sub.len() >= buf.0.len() {
-            return Err(Error::new(E::ENAMETOOLONG, Tag::mkdir));
-        }
-
-        // Disk designator (`C:` / `C:\` / `\\server\share\`) is copied verbatim
-        // and never popped by `..`.
-        let root_end = bun_paths::resolve_path::windows_filesystem_root(sub).len();
-        buf.0[..root_end].copy_from_slice(&sub[..root_end]);
-        let mut w = root_end; // write cursor into buf
-        // Bytes in `buf[root_end..pinned_end]` are leading `..` segments that
-        // had nothing to pop (relative paths only) — a later `..` must not pop
-        // them (`removeDotDirsSanitized` keeps them too).
-        let mut pinned_end = root_end;
-        {
-            let mut i = root_end;
-            loop {
-                while i < sub.len() && is_sep(sub[i]) {
-                    i += 1;
-                }
-                if i >= sub.len() {
-                    break;
-                }
-                let start = i;
-                while i < sub.len() && !is_sep(sub[i]) {
-                    i += 1;
-                }
-                let comp = &sub[start..i];
-                if comp == b"." {
-                    continue;
-                }
-                if comp == b".." {
-                    if w > pinned_end {
-                        // Pop the last written component (single-`\`-separated,
-                        // so a back-scan to the previous `\` is exact).
-                        while w > pinned_end && buf.0[w - 1] != b'\\' {
-                            w -= 1;
-                        }
-                        if w > pinned_end {
-                            w -= 1;
-                        } // drop the separator too
-                        continue;
-                    }
-                    if root_end > 0 {
-                        continue;
-                    } // absolute: `..` at root is root
-                    // Relative with nothing to pop: keep `..` literally so
-                    // `mkdirat(dir, "..\foo")` still targets `dir`'s parent.
-                    if w > root_end {
-                        buf.0[w] = b'\\';
-                        w += 1;
-                    }
-                    buf.0[w] = b'.';
-                    buf.0[w + 1] = b'.';
-                    w += 2;
-                    pinned_end = w;
-                    continue;
-                }
-                if w > root_end {
-                    buf.0[w] = b'\\';
-                    w += 1;
-                }
-                buf.0[w..w + comp.len()].copy_from_slice(comp);
-                w += comp.len();
-            }
-        }
-        if w == root_end {
-            return Ok(());
-        } // fully cancelled (e.g. `a/..`)
-
-        // Walk the normalized result. `ComponentIterator::init(.windows)` only
-        // errors on namespace-prefixed / `\\\x` inputs — pathological for
-        // makePath (NtCreateFile rejects them anyway).
-        let it = ComponentIterator::init(&buf.0[..w], PathFormat::Windows)
-            .map_err(|_| Error::new(E::EINVAL, Tag::mkdir))?;
-        let mut z = bun_paths::path_buffer_pool::get();
-        bun_paths::make_path_with(it, |p| {
-            z.0[..p.len()].copy_from_slice(p);
-            match mkdirat(dir, ZStr::nul_terminate(&mut z, p.len()), mode) {
-                Ok(()) => Ok(MakePathStep::Created),
-                Err(e) if e.get_errno() == E::EEXIST => Ok(MakePathStep::Exists),
-                Err(e) if e.get_errno() == E::ENOENT => Ok(MakePathStep::NotFound(e)),
-                Err(e) => Err(e),
-            }
+        super::mkdir_recursive_with(sub.as_bytes(), |p| {
+            mkdirat(dir, &bun_paths::Path::from(p), mode)
         })
     }
     pub fn symlinkat(target: &ZStr, dirfd: impl AsFd, dest: &ZStr) -> Maybe<()> {
         let dirfd = dirfd.as_fd();
-        // Resolve `dest` against `dirfd`, then symlink via libuv.
-        let mut db = bun_paths::path_buffer_pool::get();
-        let d = super::get_fd_path(dirfd, &mut db)?;
-        let mut dj = bun_paths::path_buffer_pool::get();
-        let d_abs = bun_paths::resolve_path::join_string_buf_z::<bun_paths::platform::Windows>(
-            &mut dj.0,
-            &[d, dest.as_bytes()],
-        );
-        sys_uv::symlink_uv(target, d_abs, 0)
+        let dir = super::get_fd_path_owned(dirfd)?;
+        symlink(target, &bun_paths::Path::join(&[&dir, dest]))
     }
     pub fn readlinkat(fd: impl AsFd, path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
         let fd = fd.as_fd();
         // No `readlinkat` on Windows — resolve and call `readlink`.
-        let mut db = bun_paths::path_buffer_pool::get();
-        let d = super::get_fd_path(fd, &mut db)?;
-        let mut dj = bun_paths::path_buffer_pool::get();
-        let abs = bun_paths::resolve_path::join_string_buf_z::<bun_paths::platform::Windows>(
-            &mut dj.0,
-            &[d, path.as_bytes()],
-        );
-        readlink(abs, buf)
+        let dir = super::get_fd_path_owned(fd)?;
+        readlink(&bun_paths::Path::join(&[&dir, path]), buf)
     }
     pub fn fstatat(fd: impl AsFd, path: &ZStr) -> Maybe<Stat> {
         let fd = fd.as_fd();
@@ -4129,22 +3641,7 @@ mod windows_impl {
         // `(mode & W_OK) != 0` AND the file is read-only AND it is NOT a
         // directory, return `.err = EPERM`.
         const W_OK: i32 = 2;
-        // Longer than any path NT can address — reject up front instead of
-        // letting the wide conversion below fail-safe to a prefix-only path
-        // (mirrors `PathLikeExt`; see oven-sh/bun#27775,
-        // which handled `access` as one of its call sites). `path` may
-        // already carry a `\\?\` prefix (NodeFS::access routes through
-        // `slice_z`, which prepends it) — check the unprefixed form so the
-        // fit budget doesn't count the prefix twice and over-reject paths
-        // just under the limit.
-        if !bun_paths::string_paths::fits_in_wide_path_buffer(
-            bun_paths::string_paths::without_nt_prefix(path.as_bytes()),
-        ) {
-            return Err(Error::new(E::ENAMETOOLONG, Tag::access).with_path(path.as_bytes()));
-        }
-        let mut wbuf = bun_paths::w_path_buffer_pool::get();
-        let wpath = bun_paths::string_paths::to_kernel32_path(&mut wbuf, path.as_bytes());
-        let attrs = w::GetFileAttributesW(wpath)
+        let attrs = w::GetFileAttributesW(&super::long_path(path, Tag::access)?)
             .map_err(|err| Error::from_win32(err, Tag::access).with_path(path.as_bytes()))?;
         let is_readonly = (attrs & w::FILE_ATTRIBUTE_READONLY) != 0;
         let is_directory = (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -4164,25 +3661,6 @@ mod windows_impl {
             }
             Err(_) => Ok(false),
         }
-    }
-    pub fn utimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
-        let a = atime.sec as f64 + atime.nsec as f64 / 1e9;
-        let m = mtime.sec as f64 + mtime.nsec as f64 / 1e9;
-        let mut req = uv::fs_t::uninitialized();
-        let rc = unsafe {
-            uv::uv_fs_utime(
-                core::ptr::null_mut(),
-                &mut req,
-                path.as_ptr().cast::<_>(),
-                a,
-                m,
-                None,
-            )
-        };
-        if let Some(err) = rc.to_error(Tag::utime) {
-            return Err(err.with_path(path.as_bytes()));
-        }
-        Ok(())
     }
     pub fn exists_z(path: &ZStr) -> bool {
         // GetFileAttributesW != INVALID.
@@ -4204,8 +3682,9 @@ mod windows_impl {
         // system security policy and recognizes `.js/.lnk/.pif/.pl/.shs/.url/
         // .vbs/...` in addition to `.exe/.cmd/.bat/.com` . Do NOT hand-roll an extension whitelist —
         // PORTING.md §Forbidden bars re-implementing linked OS API surface.
-        let mut wbuf = bun_paths::w_path_buffer_pool::get();
-        let wpath = bun_paths::string_paths::to_w_path(&mut wbuf, path.as_bytes());
+        let Ok(wpath) = super::win32_path(path, Tag::access) else {
+            return false;
+        };
         // `bFromShellExecute = FALSE` so `.exe` files are included
         // (https://learn.microsoft.com/en-us/windows/win32/api/winsafer/nf-winsafer-saferiisexecutablefiletype).
         // SAFETY: FFI; wpath is NUL-terminated and valid for the call.
@@ -4214,7 +3693,7 @@ mod windows_impl {
     pub fn get_file_size(fd: Fd) -> Maybe<u64> {
         // GetFileSizeEx.
         let mut size: i64 = 0;
-        let ok = unsafe { w::kernel32::GetFileSizeEx(fd.native() as w::HANDLE, &mut size) };
+        let ok = w::kernel32::GetFileSizeEx(fd.native(), &mut size);
         if ok == 0 {
             return Err(Error::from_win32(w::Win32Error::get(), Tag::fstat).with_fd(fd));
         }
@@ -4222,41 +3701,21 @@ mod windows_impl {
         // negative LARGE_INTEGER never becomes ~18 EB after the i64→u64 cast.
         Ok(size.max(0) as u64)
     }
-    pub fn realpath<'a>(path: &ZStr, buf: &'a mut bun_core::PathBuffer) -> Maybe<&'a [u8]> {
-        // sys_uv.rs:216 — open + GetFinalPathNameByHandle (uv_fs_realpath edge cases).
-        let file = super::CloseOnDrop::new(open(path, O::RDONLY, 0)?);
-        super::get_fd_path(file.fd(), buf).map(|s| &*s)
-    }
     pub fn pipe() -> Maybe<[Fd; 2]> {
-        // uv_pipe(fds, 0, 0).
-        let mut fds: [uv::uv_file; 2] = [-1, -1];
-        let rc = unsafe { uv::uv_pipe(&mut fds, 0, 0) };
-        if let Some(err) = rc.to_error(Tag::pipe) {
-            return Err(err);
-        }
-        Ok([Fd::from_uv(fds[0]), Fd::from_uv(fds[1])])
+        use w::{PipeDirection::Inbound, PipeMode::Synchronous};
+        let pair = w::create_pipe_pair(Synchronous, Synchronous, Inbound)
+            .map_err(|er| Error::from_win32(er, Tag::pipe))?;
+        Ok([pair.ours, pair.theirs].map(|end| File::from(end).into_raw()))
     }
     pub fn isatty(fd: Fd) -> bool {
-        // `uv_guess_handle` takes a `uv_file` (CRT int fd); `fd.uv()` PANICS
-        // for HANDLE-backed (`FdKind::System`) Fds that are not stdio. Branch
-        // on the fd kind: uv-backed → libuv probe, HANDLE-backed →
-        // `GetFileType == FILE_TYPE_CHAR` (the canonical Win32 tty test, what
-        // `_isatty()` ultimately calls).
-        match fd.kind() {
-            FdKind::Uv => uv::uv_guess_handle(fd.uv()) == uv::UV_TTY,
-            FdKind::System => w::GetFileType(fd.native()) == w::FILE_TYPE_CHAR,
-        }
+        w::guess_handle(fd) == w::HandleKind::Tty
     }
     pub fn lseek(fd: Fd, offset: i64, whence: i32) -> Maybe<i64> {
-        // SetFilePointerEx.
         let mut new: i64 = 0;
-        let ok = unsafe {
-            w::SetFilePointerEx(fd.native() as w::HANDLE, offset, &mut new, whence as u32)
-        };
-        if ok == 0 {
-            return Err(Error::from_win32(w::Win32Error::get(), Tag::lseek).with_fd(fd));
+        match w::SetFilePointerEx(fd.native(), offset, &mut new, whence as u32) {
+            0 => Err(Error::from_win32(w::Win32Error::get(), Tag::lseek).with_fd(fd)),
+            _ => Ok(new),
         }
-        Ok(new)
     }
     /// `SetFilePointerEx(.., FILE_END)`
     /// returning the new offset as `usize`.
@@ -4264,12 +3723,10 @@ mod windows_impl {
         lseek(fd, 0, w::FILE_END as i32).map(|new| usize::try_from(new).expect("int cast"))
     }
     pub fn chdir(path: &ZStr) -> Maybe<()> {
-        // `SetCurrentDirectoryW(toWDirPath(..))`.
-        // `toWDirPath` appends a trailing backslash so e.g. `"C:"` is treated
-        // as the drive root, not the drive's saved cwd.
-        let mut wbuf = bun_paths::w_path_buffer_pool::get();
-        let wpath = bun_paths::string_paths::to_w_dir_path(&mut wbuf, path.as_bytes());
-        if unsafe { w::SetCurrentDirectoryW(wpath.as_ptr()) } == 0 {
+        let mut wpath = super::win32_path(path, Tag::chdir)?;
+        // So that `C:` is the root of the drive, and not its saved working directory.
+        wpath.push_trailing_sep();
+        if w::kernel32::SetCurrentDirectoryW((&*wpath).into()) == 0 {
             return Err(
                 Error::from_win32(w::Win32Error::get(), Tag::chdir).with_path(path.as_bytes())
             );
@@ -4280,42 +3737,15 @@ mod windows_impl {
         let mut buf = bun_paths::path_buffer_pool::get();
         chdir(super::get_fd_path_z(fd, &mut buf)?)
     }
-    pub fn umask(mode: Mode) -> Mode {
-        unsafe extern "C" {
-            safe fn _umask(m: core::ffi::c_int) -> core::ffi::c_int;
-        }
-        _umask(mode as core::ffi::c_int) as Mode
-    }
-    fn recv_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>], flags: i32) -> Maybe<usize> {
-        // Winsock `recv`. Winsock's `len` is a
-        // signed `int`, so clamp to `i32::MAX` (NOT `MAX_COUNT == u32::MAX`)
-        // before the `usize → i32` cast — otherwise ≥2 GiB buffers wrap to a
-        // negative length and Winsock fails with WSAEFAULT.
-        let len = buf.len().min(i32::MAX as usize) as i32;
-        let rc =
-            unsafe { w::ws2_32::recv(fd.native() as _, buf.as_mut_ptr().cast::<_>(), len, flags) };
-        if rc < 0 {
-            return Err(Error::from_win32(w::Win32Error::get(), Tag::recv).with_fd(fd));
-        }
-        Ok(rc as usize)
-    }
-    pub(crate) fn send(fd: Fd, buf: &[u8], flags: i32) -> Maybe<usize> {
-        // Winsock `send`. Clamp to `i32::MAX` so the
-        // `usize → i32` cast can't wrap to a negative length on huge buffers.
-        let len = buf.len().min(i32::MAX as usize) as i32;
-        let rc = unsafe { w::ws2_32::send(fd.native() as _, buf.as_ptr().cast::<_>(), len, flags) };
-        if rc < 0 {
-            return Err(Error::from_win32(w::Win32Error::get(), Tag::send).with_fd(fd));
-        }
-        Ok(rc as usize)
-    }
-    pub(crate) fn recv_non_block_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {
-        recv_uninit(fd, buf, 0)
-    }
-    pub fn send_non_block(fd: Fd, buf: &[u8]) -> Maybe<usize> {
-        send(fd, buf, 0)
-    }
     pub type FcntlInt = isize;
+    /// `fd` is a socket in non-blocking mode.
+    pub fn send_non_block(fd: Fd, buf: &[u8]) -> Maybe<usize> {
+        let len = buf.len().min(i32::MAX as usize) as i32;
+        // SAFETY: `buf` is readable for `len` bytes.
+        let sent = unsafe { w::ws2_32::send(fd.native() as _, buf.as_ptr().cast(), len, 0) };
+        usize::try_from(sent)
+            .map_err(|_| Error::from_win32(w::Win32Error::get(), Tag::send).with_fd(fd))
+    }
 }
 #[cfg(windows)]
 pub use windows_impl::*;
@@ -4338,6 +3768,17 @@ pub fn pread_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>, off: i64) -> Maybe<
     unsafe { pread_uninit(fd, cursor.as_mut(), off).inspect(|&n| _ = cursor.advance(n)) }
 }
 
+#[cfg(windows)]
+use windows::fs::{pread_no_restore, pwrite_no_restore};
+#[cfg(unix)]
+use {pread_uninit as pread_no_restore, pwrite as pwrite_no_restore};
+
+fn pread_no_restore_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>, off: i64) -> Maybe<usize> {
+    // SAFETY: as in `read_buf`.
+    unsafe { pread_no_restore(fd, cursor.as_mut(), off).inspect(|&n| _ = cursor.advance(n)) }
+}
+
+#[cfg(unix)]
 pub fn recv_non_block_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
     // SAFETY: as in `read_buf`.
     unsafe { recv_non_block_uninit(fd, cursor.as_mut()).inspect(|&n| _ = cursor.advance(n)) }
@@ -4427,11 +3868,9 @@ mod vectored {
 }
 
 /// `bun.sys.pwritev` — gather-write at `offset`. The write may be short.
+#[cfg(unix)]
 pub fn pwritev(fd: Fd, vecs: &[IoVec<'_>], offset: i64) -> Maybe<usize> {
-    #[cfg(unix)]
-    return vectored::pwritev(fd, vecs, offset).map_err(|e| Error::from_code_int(e, Tag::pwritev));
-    #[cfg(windows)]
-    return sys_uv::pwritev(fd, vecs, offset);
+    vectored::pwritev(fd, vecs, offset).map_err(|e| Error::from_code_int(e, Tag::pwritev))
 }
 
 /// `bun.sys.writev` — gather-write. Retries on EINTR
@@ -4466,14 +3905,12 @@ pub fn preadv(fd: Fd, vecs: &[IoVecMut<'_>], position: i64) -> Maybe<usize> {
 
 // ──────────────────────────────────────────────────────────────────────────
 // `bun.StatFS` / `bun.sys.statfs`.
-// On POSIX `bun.StatFS` aliases `struct statfs` (Linux/macOS/FreeBSD); on
-// Windows it is `uv_statfs_t` populated from `GetDiskFreeSpace` (handled in
-// `sys_uv`).
+// On POSIX `bun.StatFS` aliases `struct statfs` (Linux/macOS/FreeBSD).
 // ──────────────────────────────────────────────────────────────────────────
 #[cfg(unix)]
 pub type StatFS = libc::statfs;
-#[cfg(not(unix))]
-pub type StatFS = self::windows::libuv::uv_statfs_t;
+#[cfg(windows)]
+pub use windows::fs::StatFS;
 
 /// `bun.sys.statfs` — query filesystem stats for `path`. Retries on EINTR.
 ///
@@ -4517,6 +3954,10 @@ pub use bun_core::Timespec;
 /// `bun_sys::time::timestamp()` resolve without an extra dep.
 pub use bun_core::time;
 
+#[cfg(windows)]
+pub use windows::process_info::{self_process_memory_usage, self_process_peak_memory_usage};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     // safe: the out-param is a valid `&mut usize`; C++ only writes it and returns a status code.
     safe fn getRSS(rss: &mut usize) -> ::core::ffi::c_int;
@@ -4524,6 +3965,7 @@ unsafe extern "C" {
 }
 
 /// What `process.memoryUsage().rss` reports, in bytes (C++ `getRSS` in `BunProcess.cpp`), or `None` on failure.
+#[cfg(not(windows))]
 pub fn self_process_memory_usage() -> Option<usize> {
     let mut rss: usize = 0;
     if getRSS(&mut rss) != 0 {
@@ -4533,6 +3975,7 @@ pub fn self_process_memory_usage() -> Option<usize> {
 }
 
 /// High-water mark of [`self_process_memory_usage`], in bytes.
+#[cfg(not(windows))]
 pub fn self_process_peak_memory_usage() -> Option<usize> {
     let mut peak: usize = 0;
     if getPeakRSS(&mut peak) != 0 {
@@ -4547,7 +3990,7 @@ pub fn self_process_peak_memory_usage() -> Option<usize> {
 #[path = "PosixStat.rs"]
 pub mod posix_stat;
 pub use posix_stat::PosixStat;
-pub use posix_stat::{stat_atime, stat_birthtime, stat_ctime, stat_mtime};
+pub use posix_stat::{stat_atime, stat_mtime};
 
 /// `std::io::Write` adapter for `Fd` (used by `File::buffered_writer`).
 /// Port of `File.Writer = std.Io.GenericWriter(File, anyerror, stdIoWrite)`.
@@ -4564,7 +4007,7 @@ impl std::io::Write for FileWriter {
 // ──────────────────────────────────────────────────────────────────────────
 // Additional surface unblocked for dependents.
 // Symbols are real posix wrappers; Windows arms route
-// through the libuv/kernel32 layer in `windows_impl` above.
+// through `windows_impl` above.
 // ──────────────────────────────────────────────────────────────────────────
 
 /// `bun.sys.Error.Int` — backing integer for `errno`.
@@ -4647,8 +4090,6 @@ pub mod c {
         pub safe fn getuid() -> libc::uid_t;
         pub safe fn getgid() -> libc::gid_t;
     }
-    #[cfg(unix)]
-    pub use super::UTIME_NOW;
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -4930,14 +4371,10 @@ pub mod linux {
     pub struct E(pub(crate) u16);
     impl E {
         pub const SUCCESS: E = E(0);
-        pub const PERM: E = E(libc::EPERM as u16);
-        pub const NOENT: E = E(libc::ENOENT as u16);
         pub const INTR: E = E(libc::EINTR as u16);
         pub const AGAIN: E = E(libc::EAGAIN as u16);
-        pub const NOMEM: E = E(libc::ENOMEM as u16);
         pub const FAULT: E = E(libc::EFAULT as u16);
         pub const INVAL: E = E(libc::EINVAL as u16);
-        pub const NOSYS: E = E(libc::ENOSYS as u16);
         pub const TIMEDOUT: E = E(libc::ETIMEDOUT as u16);
         /// Decode a raw Linux syscall return (`-errno` on failure, ≥0 on success).
         #[inline]
@@ -4966,7 +4403,6 @@ pub mod linux {
         pub const PRI: u32 = libc::EPOLLPRI as u32;
         pub const ERR: u32 = libc::EPOLLERR as u32;
         pub const HUP: u32 = libc::EPOLLHUP as u32;
-        pub const RDHUP: u32 = libc::EPOLLRDHUP as u32;
         pub const ET: u32 = libc::EPOLLET as u32;
         pub const ONESHOT: u32 = libc::EPOLLONESHOT as u32;
         pub const CTL_ADD: i32 = libc::EPOLL_CTL_ADD;
@@ -5003,12 +4439,8 @@ pub mod linux {
 
     /// inotify mask flags (`IN_*`).
     pub mod IN {
-        pub const ACCESS: u32 = libc::IN_ACCESS;
         pub const MODIFY: u32 = libc::IN_MODIFY;
         pub const ATTRIB: u32 = libc::IN_ATTRIB;
-        pub const CLOSE_WRITE: u32 = libc::IN_CLOSE_WRITE;
-        pub const CLOSE_NOWRITE: u32 = libc::IN_CLOSE_NOWRITE;
-        pub const OPEN: u32 = libc::IN_OPEN;
         pub const MOVED_FROM: u32 = libc::IN_MOVED_FROM;
         pub const MOVED_TO: u32 = libc::IN_MOVED_TO;
         pub const CREATE: u32 = libc::IN_CREATE;
@@ -5016,15 +4448,11 @@ pub mod linux {
         pub const DELETE_SELF: u32 = libc::IN_DELETE_SELF;
         pub const MOVE_SELF: u32 = libc::IN_MOVE_SELF;
         pub const ONLYDIR: u32 = libc::IN_ONLYDIR;
-        pub const DONT_FOLLOW: u32 = libc::IN_DONT_FOLLOW;
         pub const EXCL_UNLINK: u32 = libc::IN_EXCL_UNLINK;
-        pub const MASK_ADD: u32 = libc::IN_MASK_ADD;
         pub const ISDIR: u32 = libc::IN_ISDIR;
-        pub const ONESHOT: u32 = libc::IN_ONESHOT;
         pub const IGNORED: u32 = libc::IN_IGNORED;
         pub const Q_OVERFLOW: u32 = libc::IN_Q_OVERFLOW;
         pub const CLOEXEC: c_int = libc::IN_CLOEXEC;
-        pub const NONBLOCK: c_int = libc::IN_NONBLOCK;
         use core::ffi::c_int;
     }
 
@@ -5217,11 +4645,7 @@ pub mod darwin {
     pub mod EVFILT {
         pub const READ: i16 = libc::EVFILT_READ;
         pub const WRITE: i16 = libc::EVFILT_WRITE;
-        pub const VNODE: i16 = libc::EVFILT_VNODE;
         pub const PROC: i16 = libc::EVFILT_PROC;
-        pub const SIGNAL: i16 = libc::EVFILT_SIGNAL;
-        pub const TIMER: i16 = libc::EVFILT_TIMER;
-        pub const USER: i16 = libc::EVFILT_USER;
         pub const MACHPORT: i16 = libc::EVFILT_MACHPORT;
         /// xnu-private filter used by libdispatch's `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
         /// Not in `<sys/event.h>` (only `<sys/event_private.h>`), so hard-code the value.
@@ -5232,32 +4656,16 @@ pub mod darwin {
         pub const ADD: u16 = libc::EV_ADD;
         pub const DELETE: u16 = libc::EV_DELETE;
         pub const ENABLE: u16 = libc::EV_ENABLE;
-        pub const DISABLE: u16 = libc::EV_DISABLE;
         pub const ONESHOT: u16 = libc::EV_ONESHOT;
         pub const CLEAR: u16 = libc::EV_CLEAR;
-        pub const RECEIPT: u16 = libc::EV_RECEIPT;
         pub const DISPATCH: u16 = libc::EV_DISPATCH;
-        pub const EOF: u16 = libc::EV_EOF;
         pub const ERROR: u16 = libc::EV_ERROR;
     }
     /// kqueue fflags (Darwin).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
-        pub const EXITSTATUS: u32 = libc::NOTE_EXITSTATUS;
-        pub const SIGNAL: u32 = libc::NOTE_SIGNAL;
-        pub const FORK: u32 = libc::NOTE_FORK;
-        pub const EXEC: u32 = libc::NOTE_EXEC;
-        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
-        pub const DELETE: u32 = libc::NOTE_DELETE;
-        pub const WRITE: u32 = libc::NOTE_WRITE;
-        pub const EXTEND: u32 = libc::NOTE_EXTEND;
-        pub const ATTRIB: u32 = libc::NOTE_ATTRIB;
-        pub const LINK: u32 = libc::NOTE_LINK;
-        pub const RENAME: u32 = libc::NOTE_RENAME;
-        pub const REVOKE: u32 = libc::NOTE_REVOKE;
         /// `EVFILT_MEMORYSTATUS` fflags (xnu `<sys/event_private.h>`). Values are
         /// ABI-stable; libdispatch depends on them for `DISPATCH_MEMORYPRESSURE_*`.
-        pub const MEMORYSTATUS_PRESSURE_NORMAL: u32 = 0x00000001;
         pub const MEMORYSTATUS_PRESSURE_WARN: u32 = 0x00000002;
         pub const MEMORYSTATUS_PRESSURE_CRITICAL: u32 = 0x00000004;
     }
@@ -5265,9 +4673,8 @@ pub mod darwin {
     /// match `c::E::INTR` etc. against `__ulock_*` return codes.
     pub use bun_errno::E;
 
-    /// Thin re-exports so `bun.darwin.ftruncate`/`bun.darwin.truncate` call
-    /// sites (blob/copy_file.rs) resolve without a direct `libc` dep.
-    pub use libc::{ftruncate, truncate};
+    /// So blob/copy_file.rs resolves it without a direct `libc` dep.
+    pub use libc::ftruncate;
 
     /// `bun.darwin.COPYFILE` — packed-u32 set of <copyfile.h> flags.
     /// Kept as a plain struct + `.bits()` so call sites can use field-init
@@ -5566,17 +4973,13 @@ impl DynLib {
     ///
     /// SAFETY: as [`Self::open_with_flags`].
     pub unsafe fn open(path: &[u8]) -> core::result::Result<Self, bun_errno::SystemErrno> {
-        let mut buf = bun_paths::path_buffer_pool::get();
-        // `std.DynLib.open` returns `error.NameTooLong`; never truncate (could
-        // dlopen a different library whose path is a prefix of the requested one).
-        if path.len() >= buf.0.len() {
+        // The loader copies the name to the stack.
+        if path.len() >= bun_paths::MAX_PATH_BYTES {
             return Err(bun_errno::SystemErrno::ENAMETOOLONG);
         }
-        let len = path.len();
-        buf.0[..len].copy_from_slice(path);
-        let z = ZStr::nul_terminate(&mut buf, len);
+        let path = bun_paths::Path::from(path);
         // SAFETY: the caller's contract.
-        unsafe { Self::open_with_flags(z, RTLD::LAZY) }.ok_or(bun_errno::SystemErrno::ENOENT)
+        unsafe { Self::open_with_flags(&path, RTLD::LAZY) }.ok_or(bun_errno::SystemErrno::ENOENT)
     }
     /// `dlopen(filename, flags)`. Windows → `LoadLibraryExW` (UTF-8 → UTF-16).
     ///
@@ -5588,16 +4991,15 @@ impl DynLib {
         #[cfg(windows)]
         let handle = {
             let _ = flags;
-            let mut wbuf = bun_paths::w_path_buffer_pool::get();
-            let wpath = bun_paths::string_paths::to_w_path(&mut wbuf, filename.as_bytes());
+            let wpath = win32_path(filename, Tag::open).ok()?;
             // As `uv_dlopen`: dependent DLLs resolve next to the module. Undefined for a relative path.
             const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
-            let dw_flags = if bun_paths::is_absolute_windows(filename.as_bytes()) {
+            let dw_flags = if bun_paths::is_absolute(filename.as_bytes()) {
                 LOAD_WITH_ALTERED_SEARCH_PATH
             } else {
                 0
             };
-            // SAFETY: `to_w_path` NUL-terminates `wbuf`; `hFile` is reserved (NULL). The caller answers for the library.
+            // SAFETY: `wpath` is NUL-terminated; `hFile` is reserved (NULL). The caller answers for the library.
             unsafe {
                 bun_windows_sys::kernel32::LoadLibraryExW(
                     wpath.as_ptr(),
@@ -5655,7 +5057,6 @@ pub mod RTLD {
     // Windows `LoadLibrary` ignores these; provided so cross-platform call
     // sites compile. Values match POSIX so any bitmask logic stays inert.
     pub const LAZY: i32 = 0x1;
-    pub const LOCAL: i32 = 0;
 }
 
 // ── open helpers (posix arms) ──
@@ -5666,14 +5067,7 @@ pub fn open_a(path: &[u8], flags: i32, perm: Mode) -> Maybe<Fd> {
 }
 /// `openatA` — like `openat` but takes a non-NUL-terminated slice.
 pub fn openat_a(dir: impl AsFd, path: &[u8], flags: i32, perm: Mode) -> Maybe<Fd> {
-    let dir = dir.as_fd();
-    let mut buf = bun_paths::path_buffer_pool::get();
-    if path.len() >= buf.0.len() {
-        return Err(Error::from_code_int(libc::ENAMETOOLONG, Tag::open).with_path(path));
-    }
-    buf.0[..path.len()].copy_from_slice(path);
-    let z = ZStr::nul_terminate(&mut buf, path.len());
-    openat(dir, z, flags, perm)
+    openat(dir.as_fd(), &bun_paths::Path::from(path), flags, perm)
 }
 /// `openatOSPath` — `openat` taking a platform-native path
 /// (`OSPathSliceZ` = `ZStr` on POSIX, `WStr` on Windows). On POSIX this is
@@ -5730,14 +5124,12 @@ pub fn symlink_running_executable(target: &ZStr, dest: &ZStr) -> Maybe<()> {
 /// Best-effort recursive delete of an absolute
 /// path. Routes through `Dir::delete_tree` on the parent directory.
 pub fn delete_tree_absolute(path: &[u8]) -> Maybe<()> {
-    let parent = bun_paths::resolve_path::dirname::<bun_paths::platform::Auto>(path);
-    let base = bun_paths::basename(path);
-    if parent.is_empty() || base.is_empty() {
+    let Some(parent) = bun_paths::dirname(path) else {
         // Nothing sensible to do (root or empty); silent success.
         return Ok(());
-    }
+    };
     let dir = open_dir_absolute(parent).map(Dir::from_fd)?;
-    dir.delete_tree(base)
+    dir.delete_tree(bun_paths::basename(path))
 }
 /// Windows variant skips `DELETE` access; on POSIX identical.
 pub fn open_dir_absolute_not_for_deleting_or_renaming(path: &[u8]) -> Maybe<Fd> {
@@ -5832,10 +5224,7 @@ impl Default for NormalizePathWindowsOpts {
 fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
     const SEP: u16 = b'\\' as u16;
     const DEVICE: &[u8] = b"\\Device\\";
-    if vol_rel.first() != Some(&SEP)
-        || vol_rel.len() >= nt.len()
-        || !bun_core::strings::has_suffix_t(nt, vol_rel)
-    {
+    if vol_rel.first() != Some(&SEP) || vol_rel.len() >= nt.len() || !nt.ends_with(vol_rel) {
         return None;
     }
     let device_len = nt.len() - vol_rel.len();
@@ -5884,12 +5273,21 @@ fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
 /// object name for `NtCreateFile` against `dir_fd`: absolute inputs become
 /// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names.
 #[cfg(windows)]
-pub fn normalize_path_windows<'a>(
-    dir_fd: Fd,
-    path: &[u16],
-    buf: &'a mut [u16],
-) -> Maybe<&'a bun_core::WStr> {
-    normalize_path_windows_opts(dir_fd, path, buf, NormalizePathWindowsOpts::default())
+pub fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_paths::OSPath> {
+    normalize_path_windows_opts(dir_fd, path, NormalizePathWindowsOpts::default())
+}
+
+/// Whether the `..` in `path` lead above where it starts. Nothing in it is a drive or a share.
+#[cfg(windows)]
+fn climbs_above_start(path: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    let step = |depth: usize, name: &[u16]| match name {
+        [] | [DOT] => Some(depth),
+        [DOT, DOT] => depth.checked_sub(1),
+        _ => Some(depth + 1),
+    };
+    let mut names = path.split(|&unit| bun_paths::is_sep(unit));
+    names.try_fold(0, step).is_none()
 }
 
 /// Like [`normalize_path_windows`]; `opts.add_nt_prefix = false` makes the
@@ -5897,145 +5295,67 @@ pub fn normalize_path_windows<'a>(
 /// multi-component relatives become `\\?\GLOBALROOT\Device\…`, and bare names
 /// pass through verbatim (Win32 resolves those against the cwd).
 #[cfg(windows)]
-pub fn normalize_path_windows_opts<'a>(
+pub fn normalize_path_windows_opts(
     dir_fd: Fd,
     path: &[u16],
-    buf: &'a mut [u16],
     opts: NormalizePathWindowsOpts,
-) -> Maybe<&'a bun_core::WStr> {
-    use bun_core::WStr;
+) -> Maybe<bun_paths::OSPath> {
+    use bun_core::w;
+    use bun_paths::{OSPath, PATH_MAX_WIDE, is_sep};
     let too_long = || Error::from_code(E::ENAMETOOLONG, Tag::open);
 
-    let mut path = path;
-    if bun_paths::is_absolute_windows_wtf16(path) {
-        // Three special-cases that must run BEFORE
-        // `normalizeStringGenericTZ`, otherwise device paths get mangled:
-        if path.len() >= 4 {
-            // (a) `…\nul` / `…\NUL` → literal NT object path `\??\NUL`.
-            const BS_NUL_LO: [u16; 4] = [b'\\' as u16, b'n' as u16, b'u' as u16, b'l' as u16];
-            const BS_NUL_UP: [u16; 4] = [b'\\' as u16, b'N' as u16, b'U' as u16, b'L' as u16];
-            let tail = &path[path.len() - 4..];
-            if tail == BS_NUL_LO || tail == BS_NUL_UP {
-                const NT_NUL: [u16; 7] = [
-                    b'\\' as u16,
-                    b'?' as u16,
-                    b'?' as u16,
-                    b'\\' as u16,
-                    b'N' as u16,
-                    b'U' as u16,
-                    b'L' as u16,
-                ];
-                if buf.len() <= NT_NUL.len() {
-                    return Err(too_long());
-                }
-                buf[..NT_NUL.len()].copy_from_slice(&NT_NUL);
-                buf[NT_NUL.len()] = 0;
-                return Ok(WStr::from_buf(&buf[..], NT_NUL.len()));
-            }
-            use bun_paths::is_sep_any_t as is_sep;
-            if is_sep(path[1]) && is_sep(path[3]) {
-                // (b) `\\.\…` device path → preserve verbatim so `\\.\pipe\foo`
-                // is not collapsed to `\pipe\foo` by the normalizer.
-                if path[2] == b'.' as u16 {
-                    if path.len() >= buf.len() {
-                        return Err(too_long());
-                    }
-                    buf[0] = b'\\' as u16;
-                    buf[1] = b'\\' as u16;
-                    buf[2] = b'.' as u16;
-                    buf[3] = b'\\' as u16;
-                    let rest = &path[4..];
-                    buf[4..4 + rest.len()].copy_from_slice(rest);
-                    buf[path.len()] = 0;
-                    return Ok(WStr::from_buf(&buf[..], path.len()));
-                }
-                // (c) `\??\…` / `\\?\…` already prefixed → strip the 4-u16
-                // prefix before re-normalizing to avoid a double `\??\`.
-                if path[2] == b'?' as u16 {
-                    path = &path[4..];
-                }
-            }
+    // Room for `\??\UNC\`.
+    if path.len() + 8 > PATH_MAX_WIDE {
+        return Err(too_long());
+    }
+    let mut out = OSPath::new();
+
+    if bun_paths::is_absolute(path) {
+        if path.ends_with(w!("\\nul")) || path.ends_with(w!("\\NUL")) {
+            out.set(w!("\\??\\NUL"));
+        } else if let [_, second, dot, fourth, rest @ ..] = path
+            && is_sep(*second)
+            && *dot == u16::from(b'.')
+            && is_sep(*fourth)
+        {
+            // `NtCreateFile` does not open a device path. The callers know it by this prefix.
+            out.set(w!("\\\\.\\"));
+            out.extend_from_slice(rest);
+        } else if opts.add_nt_prefix && bun_paths::is_fully_qualified(path) {
+            out.set(path);
+            out.make_nt_path();
+        } else {
+            out.resolve_in_place(&[path]);
+            out.strip_nt_prefix();
         }
-        if opts.add_nt_prefix {
-            // Absolute → add `\??\` (idempotent if already present), normalize
-            // separators/`.`/`..` and NUL-terminate.
-            // `nt_prefix_headroom = 8`: reject when `path.len >
-            // buf.len - nt_prefix_headroom`.
-            // `normalizeStringGenericTZ` performs no bounds checking of its
-            // own, so reserve room for `\??\` + trailing-`\` growth + NUL
-            // before calling it. NOTE: `to_nt_path16` is NOT a substitute here
-            // — it only normalizes slashes and leaves `.`/`..` segments in
-            // place, which `NtCreateFile` rejects (e.g. `\??\C:\dir\.` →
-            // OBJECT_NAME_NOT_FOUND).
-            if path.len() > buf.len().saturating_sub(8) {
-                return Err(too_long());
-            }
-            let norm = bun_paths::resolve_path::normalize_string_generic_tz::<
-                u16,
-                /*ALLOW_ABOVE_ROOT*/ false,
-                /*PRESERVE_TRAILING_SLASH*/ false,
-                /*ZERO_TERMINATE*/ true,
-                /*ADD_NT_PREFIX*/ true,
-            >(path, buf, b'\\' as u16, bun_paths::is_sep_any_t::<u16>);
-            let len = norm.len();
-            return Ok(WStr::from_buf(buf, len));
-        }
-        // `add_nt_prefix = false` — produce a Win32 path
-        // (no `\??\` object prefix) for callers that feed kernel32 APIs
-        // (CreateDirectoryW / CopyFileW). With .add_nt_prefix = false the
-        // normalizer can still grow the input by one u16 (trailing `\` after a
-        // bare UNC volume name) plus the NUL terminator.
-        if path.len() > buf.len().saturating_sub(2) {
-            return Err(too_long());
-        }
-        let norm = bun_paths::resolve_path::normalize_string_generic_tz::<
-            u16,
-            /*ALLOW_ABOVE_ROOT*/ false,
-            /*PRESERVE_TRAILING_SLASH*/ false,
-            /*ZERO_TERMINATE*/ true,
-            /*ADD_NT_PREFIX*/ false,
-        >(path, buf, b'\\' as u16, bun_paths::is_sep_any_t::<u16>);
-        let len = norm.len();
-        return Ok(WStr::from_buf(buf, len));
+        return Ok(out);
     }
 
     // Strip a leading drive letter (`C:`) on the relative part; the bypass
     // below still copies the original `path` verbatim.
-    let rel = if path.len() >= 2
-        && bun_paths::resolve_path::is_drive_letter_t::<u16>(path[0])
-        && path[1] == b':' as u16
-    {
-        &path[2..]
-    } else {
-        path
+    let rel = match path {
+        [letter, colon, rest @ ..]
+            if u8::try_from(*letter).is_ok_and(|letter| letter.is_ascii_alphabetic())
+                && *colon == u16::from(b':') =>
+        {
+            rest
+        }
+        _ => path,
     };
-
-    // Routing = any separator or `.`; clamp relevance = `..` resolving above
-    // the dirfd. One pass via the shared classifier.
-    let facts = bun_paths::classify_rel_t(rel, bun_paths::PathFormat::Windows);
-    let saw_sep_or_dot = facts.has_sep || facts.has_dot;
 
     // Relative path with no separators or `.` can be passed straight through
     // to `NtCreateFile` against `RootDirectory`.
-    if !saw_sep_or_dot {
-        if path.len() >= buf.len() {
-            return Err(too_long());
-        }
-        buf[..path.len()].copy_from_slice(path);
-        buf[path.len()] = 0;
-        // SAFETY: NUL written at buf[path.len()].
-        return Ok(WStr::from_buf(&buf[..], path.len()));
+    if !(rel.iter()).any(|&unit| is_sep(unit) || unit == u16::from(b'.')) {
+        out.set(path);
+        return Ok(out);
     }
+
+    let climbs_above_base = climbs_above_start(rel);
 
     // Otherwise: resolve `dir_fd` to its NT device path, join, normalize.
     // Win32 consumers (`add_nt_prefix = false`) get the `\\?\GLOBALROOT`
     // spelling of the same object — no mount manager, valid for kernel32.
     const GLOBALROOT: &[u16] = bun_core::w!("\\\\?\\GLOBALROOT");
-    let g = if opts.add_nt_prefix {
-        0
-    } else {
-        GLOBALROOT.len()
-    };
     let base_fd = if dir_fd.is_valid() {
         dir_fd.native()
     } else {
@@ -6053,17 +5373,19 @@ pub fn normalize_path_windows_opts<'a>(
         &mut base_buf.0[..],
     ) {
         Ok(p) => p,
-        Err(windows::GetFinalPathNameByHandleError::NameTooLong) => return Err(too_long()),
+        Err(windows::GetFinalPathNameByHandleError::NameTooLong) => {
+            return Err(too_long());
+        }
         // `E.BADFD` (errno 77 'file descriptor in bad state'),
         // not `EBADF` (9).
-        Err(_) => return Err(Error::from_code(E::BADFD, Tag::open)),
+        Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
     };
 
     // The volume boundary is only needed when `..` resolves above the dirfd:
     // the base suffix is kernel-normalized (pure depth), so within-tree
     // dotdots cannot reach any floor and any split yields identical output.
     let mut share_rooted = false;
-    let mut prefix_len = if !facts.climbs_above_start {
+    let mut prefix_len = if !climbs_above_base {
         base.len()
     } else {
         // The generic normalizer's `..` clamp knows drive/UNC roots, not
@@ -6078,8 +5400,10 @@ pub fn normalize_path_windows_opts<'a>(
             &mut rel_buf.0[..],
         ) {
             Ok(p) => p,
-            Err(windows::GetFinalPathNameByHandleError::NameTooLong) => return Err(too_long()),
-            Err(_) => return Err(Error::from_code(E::BADFD, Tag::open)),
+            Err(windows::GetFinalPathNameByHandleError::NameTooLong) => {
+                return Err(too_long());
+            }
+            Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
         };
         // A mis-placed boundary would resolve `..` to the wrong file; fail
         // loud when the two names don't compose (e.g. a rename race).
@@ -6088,7 +5412,7 @@ pub fn normalize_path_windows_opts<'a>(
                 share_rooted = rooted;
                 len
             }
-            None => return Err(Error::from_code(E::BADFD, Tag::open)),
+            None => return Err(Error::from_code(E::EBADFD, Tag::open)),
         }
     };
     // The `\Device\…` name of a volume-root handle ends in `\`; keep the
@@ -6096,75 +5420,32 @@ pub fn normalize_path_windows_opts<'a>(
     while prefix_len > 0 && base[prefix_len - 1] == b'\\' as u16 {
         prefix_len -= 1;
     }
-    // Post-trim on purpose: false for volume-root bases (the trim shortened
-    // the prefix), whose lone-separator suffix must survive (see below).
-    let whole_base = prefix_len == base.len();
-    let mut rest = &base[prefix_len..];
-    // Volume-root handles yield a trailing `\` — trim it so `joined` below
-    // starts with exactly one separator.
-    while rest.last() == Some(&(b'\\' as u16)) {
-        rest = &rest[..rest.len() - 1];
+    let (prefix, base_below_prefix) = base.split_at(prefix_len);
+    if !opts.add_nt_prefix {
+        out.set(GLOBALROOT);
     }
+    out.extend_from_slice(prefix);
+    let prefix_end = out.len();
 
-    // Unknown devices may multiplex namespaces (many mounts under one device
-    // root); a `..` that would touch the clamp floor cannot be clamped safely
-    // — fail loud. Allowlisted redirectors keep the silent share-root clamp.
-    if facts.climbs_above_start && !share_rooted {
-        const DOT: u16 = b'.' as u16;
-        let is_sep = |&c: &u16| bun_paths::is_sep_any_t(c);
-        let mut depth = 0isize;
-        for component in rest.split(is_sep).chain(rel.split(is_sep)) {
-            depth += match component {
-                [] | [DOT] => 0,
-                [DOT, DOT] => -1,
-                _ => 1,
-            };
-            if depth < 0 {
-                return Err(Error::from_code(E::EINVAL, Tag::open));
-            }
+    // `NtCreateFile` rejects `.` and `..`.
+    if climbs_above_base {
+        let below = OSPath::from_parts(&[w!("\\"), base_below_prefix, rel]);
+        // An unknown device may hold many mounts under its root, so `..` cannot be clamped there.
+        if !share_rooted && climbs_above_start(&below) {
+            return Err(Error::from_code(E::EINVAL, Tag::open));
         }
+        out.push_inside(&below);
+    } else {
+        out.push_inside(rel);
     }
-
-    let mut joined = bun_paths::w_path_buffer_pool::get();
-    let joined_len = rest.len() + 1 + rel.len();
-    // `buf` holds `\\?\GLOBALROOT` (Win32 output only) + the copied prefix +
-    // the normalized remainder (never longer than `joined_len`) + NUL; keep
-    // 8 u16 of headroom to stay conservative.
-    if joined_len > joined.0.len().saturating_sub(8)
-        || g + prefix_len + joined_len > buf.len().saturating_sub(8)
-    {
+    // After a bare device name, a separator selects the root directory over the volume device.
+    if out.len() == prefix_end && !base_below_prefix.is_empty() {
+        out.extend_from_slice(w!("\\"));
+    }
+    if out.len() >= PATH_MAX_WIDE {
         return Err(too_long());
     }
-    buf[..g].copy_from_slice(&GLOBALROOT[..g]);
-    buf[g..g + prefix_len].copy_from_slice(&base[..prefix_len]);
-    joined.0[..rest.len()].copy_from_slice(rest);
-    joined.0[rest.len()] = b'\\' as u16;
-    joined.0[rest.len() + 1..joined_len].copy_from_slice(rel);
-    // `joined` starts with `\`, flooring the normalizer's `..` clamp right
-    // after the copied prefix. `.`/`..` must be collapsed here — `NtCreateFile`
-    // rejects them (e.g. `…\.` → OBJECT_NAME_NOT_FOUND).
-    let sub_len = bun_paths::resolve_path::normalize_string_generic_tz::<
-        u16,
-        /*ALLOW_ABOVE_ROOT*/ false,
-        /*PRESERVE_TRAILING_SLASH*/ false,
-        /*ZERO_TERMINATE*/ true,
-        /*ADD_NT_PREFIX*/ false,
-    >(
-        &joined.0[..joined_len],
-        &mut buf[g + prefix_len..],
-        b'\\' as u16,
-        bun_paths::is_sep_any_t::<u16>,
-    )
-    .len();
-    // A lone-separator suffix means `rel` collapsed to nothing: drop it for a
-    // directory-path prefix, keep it for a bare device name where it selects
-    // the root directory over the volume device.
-    if sub_len == 1 && whole_base {
-        buf[g + prefix_len] = 0;
-        return Ok(WStr::from_buf(&buf[..], g + prefix_len));
-    }
-    // ZERO_TERMINATE wrote NUL at buf[g + prefix_len + sub_len].
-    Ok(WStr::from_buf(&buf[..], g + prefix_len + sub_len))
+    Ok(out)
 }
 
 /// Open a `\\.\…` device path via kernel32 `CreateFileW`
@@ -6248,19 +5529,15 @@ pub(crate) fn open_dir_at_windows_nt_path(
         && p[2] == b'.' as u16
         && p[3] == b'\\' as u16
     {
-        return open_windows_device_path(
-            path,
-            flags,
-            if options.op != WindowsOpenDirOp::OnlyOpen {
-                w::FILE_OPEN_IF
-            } else {
-                w::FILE_OPEN
-            },
-            w::FILE_DIRECTORY_FILE
-                | w::FILE_SYNCHRONOUS_IO_NONALERT
-                | windows::FILE_OPEN_FOR_BACKUP_INTENT
-                | open_reparse,
-        );
+        // `FILE_FLAG_OPEN_REPARSE_POINT` has the value of `FILE_OPEN_REPARSE_POINT`.
+        if let Ok(fd) = open_windows_device_path(path, flags, w::OPEN_EXISTING, open_reparse) {
+            let device = File::from_fd(fd);
+            if windows::GetFileType(fd.native()) != windows::FILE_TYPE_DISK {
+                return Ok(device.into_raw());
+            }
+        }
+        // What is on a disk gets the name that `unlinkat` and `renameat` give it.
+        return open_dir_at_windows_nt_path(dir_fd, &nt_path(p, Tag::open)?, options);
     }
 
     windows::NtCreateFile(
@@ -6342,27 +5619,75 @@ pub(crate) fn open_file_at_windows_nt_path(
     }
 }
 
-/// `normalizePathWindows(u8, …)` length-checks before
-/// `convertUTF8toUTF16InBuffer` because simdutf forwards only `output.ptr`
-/// (no output bounds checking). UTF-16 output length ≤ UTF-8 input byte
-/// length, so use `path.len()` as a cheap upper bound; on overflow compute
-/// the exact post-conversion length to avoid over-rejecting multi-byte
-/// inputs whose UTF-16 representation fits.
+/// `path` in UTF-16, with `\` for `/`.
 #[cfg(windows)]
-#[inline]
-fn convert_path_u8_to_u16<'a>(buf: &'a mut [u16], path: &[u8]) -> Maybe<&'a mut [u16]> {
-    if path.len() > buf.len() && bun_core::strings::element_length_utf8_into_utf16(path) > buf.len()
-    {
-        return Err(Error::from_code(E::ENAMETOOLONG, Tag::open));
+pub fn win32_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_paths::OSPath> {
+    os_path_with(path, syscall, |wide| {
+        bun_paths::to_native_in_place(wide.as_mut_slice())
+    })
+}
+
+/// [`win32_path`], but `C:\a` may be longer than `MAX_PATH`.
+#[cfg(windows)]
+pub fn long_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_paths::OSPath> {
+    os_path_with(path, syscall, |wide| {
+        let is_on_drive = bun_paths::is_absolute(path) && !bun_paths::has_leading_sep(path);
+        if is_on_drive || wide.starts_with(bun_core::w!("\\??\\")) {
+            let drive = wide[0];
+            wide.make_long_path();
+            wide.copy_trailing_sep_from(path);
+            if is_on_drive {
+                // A link stores its target, so `c:` has to read back as `c:`.
+                wide.as_mut_slice()["\\\\?\\".len()] = drive;
+            }
+        } else {
+            bun_paths::to_native_in_place(wide.as_mut_slice());
+        }
+    })
+}
+
+/// `path` for ntdll. A relative one stays relative.
+#[cfg(windows)]
+pub fn nt_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_paths::OSPath> {
+    os_path_with(path, syscall, bun_paths::OSPath::make_nt_path)
+}
+
+#[cfg(windows)]
+#[inline(always)]
+fn os_path_with<C: bun_paths::PathUnit>(
+    path: &[C],
+    syscall: Tag,
+    edit: impl FnOnce(&mut bun_paths::OSPath),
+) -> Maybe<bun_paths::OSPath> {
+    let mut wide = bun_paths::OSPath::from(path);
+    edit(&mut wide);
+    if wide.len() >= bun_paths::PATH_MAX_WIDE {
+        return Err(name_too_long(path, syscall));
     }
-    Ok(bun_core::convert_utf8_to_utf16_in_buffer(buf, path))
+    Ok(wide)
+}
+
+#[cfg(windows)]
+#[cold]
+fn name_too_long<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Error {
+    Error::from_code(E::ENAMETOOLONG, syscall).with_path(&bun_paths::Path::from(path))
+}
+
+/// Writes `path` to `buf` in UTF-8, without `\\?\`, and returns the length.
+#[cfg(windows)]
+fn write_path_from_windows(buf: &mut [u8], path: &[u16], syscall: Tag) -> Maybe<usize> {
+    let mut utf8 = bun_paths::Path::from(path);
+    utf8.strip_nt_prefix();
+    let Some(buf) = buf.get_mut(..=utf8.len()) else {
+        return Err(name_too_long(path, syscall));
+    };
+    buf.copy_from_slice(utf8.as_bytes_with_nul());
+    Ok(utf8.len())
 }
 
 #[cfg(windows)]
 pub fn open_dir_at_windows(dir_fd: Fd, path: &[u16], options: WindowsOpenDirOptions) -> Maybe<Fd> {
-    let mut wbuf = bun_paths::w_path_buffer_pool::get();
-    let norm = normalize_path_windows(dir_fd, path, &mut wbuf.0[..])?;
-    open_dir_at_windows_nt_path(dir_fd, norm, options)
+    open_dir_at_windows_nt_path(dir_fd, &normalize_path_windows(dir_fd, path)?, options)
 }
 #[cfg(windows)]
 #[inline(never)]
@@ -6371,23 +5696,11 @@ pub fn open_dir_at_windows_a(
     path: &[u8],
     options: WindowsOpenDirOptions,
 ) -> Maybe<Fd> {
-    let dir_fd = dir_fd.as_fd();
-    // `normalizePathWindows(u8, dirFd, path, wbuf, ..)`
-    // does the UTF-8→UTF-16 conversion internally and THEN
-    // applies the absolute/relative/device-path logic. Do the plain transcode
-    // here (no NT-prefix, no normalization) so relative inputs stay relative
-    // and resolve against `dir_fd`'s `RootDirectory`.
-    let mut wbuf = bun_paths::w_path_buffer_pool::get();
-    let wide = convert_path_u8_to_u16(&mut wbuf.0[..], path)?;
-    let mut buf2 = bun_paths::w_path_buffer_pool::get();
-    let norm = normalize_path_windows(dir_fd, wide, &mut buf2.0[..])?;
-    open_dir_at_windows_nt_path(dir_fd, norm, options)
+    open_dir_at_windows(dir_fd.as_fd(), &bun_paths::OSPath::from(path), options)
 }
 #[cfg(windows)]
 pub fn open_file_at_windows(dir_fd: Fd, path: &[u16], opts: NtCreateFileOptions) -> Maybe<Fd> {
-    let mut wbuf = bun_paths::w_path_buffer_pool::get();
-    let norm = normalize_path_windows(dir_fd, path, &mut wbuf.0[..])?;
-    open_file_at_windows_nt_path(dir_fd, norm, opts)
+    open_file_at_windows_nt_path(dir_fd, &normalize_path_windows(dir_fd, path)?, opts)
 }
 
 /// POSIX-flag → NtCreateFile
@@ -6409,11 +5722,7 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
         );
     }
 
-    let nonblock = (flags & O::NONBLOCK) != 0;
-
-    // Matches libuv fs__open: O_RDONLY asks for read access only. GENERIC_WRITE
-    // already includes FILE_WRITE_ATTRIBUTES for the write-mode branches; the
-    // fs.futimes path goes through uv_fs_futime which ReOpenFiles for it.
+    // GENERIC_WRITE includes FILE_WRITE_ATTRIBUTES.
     let mut access_mask: u32 = w::READ_CONTROL | w::SYNCHRONIZE;
     if (flags & O::RDWR) != 0 {
         access_mask |= w::GENERIC_READ | w::GENERIC_WRITE;
@@ -6442,17 +5751,10 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
         (false, _, false) => w::FILE_OPEN,
     };
 
-    let blocking_flag: u32 = if !nonblock {
-        w::FILE_SYNCHRONOUS_IO_NONALERT
-    } else {
-        0
-    };
-    let follow = (flags & O::NOFOLLOW) == 0;
-    let opts: u32 = if follow {
-        blocking_flag
-    } else {
-        blocking_flag | w::FILE_OPEN_REPARSE_POINT
-    };
+    let mut opts: u32 = w::FILE_SYNCHRONOUS_IO_NONALERT;
+    if (flags & O::NOFOLLOW) != 0 {
+        opts |= w::FILE_OPEN_REPARSE_POINT;
+    }
 
     let mut attributes: u32 = w::FILE_ATTRIBUTE_NORMAL;
     if (flags & O::CREAT) != 0 && (perm & 0x80) == 0 && perm != 0 {
@@ -6475,23 +5777,13 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
 /// `openatWindows` — UTF-16 input.
 #[cfg(windows)]
 pub fn openat_windows(dir: Fd, path: &[u16], flags: i32, perm: Mode) -> Maybe<Fd> {
-    let mut wbuf = bun_paths::w_path_buffer_pool::get();
-    let norm = normalize_path_windows(dir, path, &mut wbuf.0[..])?;
-    openat_windows_impl(dir, norm, flags, perm)
+    openat_windows_impl(dir, &normalize_path_windows(dir, path)?, flags, perm)
 }
 /// `openatWindowsA` — UTF-8 input.
 #[cfg(windows)]
 #[inline(never)]
 pub fn openat_windows_a(dir: impl AsFd, path: &[u8], flags: i32, perm: Mode) -> Maybe<Fd> {
-    let dir = dir.as_fd();
-    // `normalizePathWindows` does the
-    // UTF-8→UTF-16 conversion internally; mirror that with a plain transcode
-    // (no NT-prefix) so relative paths stay relative against `dir`.
-    let mut wbuf = bun_paths::w_path_buffer_pool::get();
-    let wide = convert_path_u8_to_u16(&mut wbuf.0[..], path)?;
-    let mut buf2 = bun_paths::w_path_buffer_pool::get();
-    let norm = normalize_path_windows(dir, wide, &mut buf2.0[..])?;
-    openat_windows_impl(dir, norm, flags, perm)
+    openat_windows(dir.as_fd(), &bun_paths::OSPath::from(path), flags, perm)
 }
 
 // ── existence checks ──
@@ -6513,10 +5805,7 @@ pub struct WindowsFileAttributes {
 #[cfg(windows)]
 pub fn get_file_attributes(path: &ZStr) -> Option<WindowsFileAttributes> {
     use bun_windows_sys::externs as w;
-    let mut wbuf = bun_paths::w_path_buffer_pool::get();
-    let wpath = bun_paths::string_paths::to_kernel32_path(&mut wbuf.0[..], path.as_bytes());
-    // Win32 API does file path normalization, so we do not need the valid path assertion here.
-    let dword = windows::GetFileAttributesW(wpath).ok()?;
+    let dword = windows::GetFileAttributesW(&long_path(path, Tag::access).ok()?).ok()?;
     Some(WindowsFileAttributes {
         is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
@@ -6614,9 +5903,7 @@ fn nt_query_attributes_at(dir: Fd, mut path: &[u16]) -> Maybe<u32> {
 #[cfg(windows)]
 pub fn get_file_attributes_at(dir: Fd, sub: &ZStr) -> Maybe<WindowsFileAttributes> {
     use bun_windows_sys::externs as w;
-    let mut wbuf = bun_paths::w_path_buffer_pool::get();
-    let path = bun_paths::string_paths::to_nt_path(&mut wbuf.0[..], sub.as_bytes()).as_slice();
-    let dword = nt_query_attributes_at(dir, path)?;
+    let dword = nt_query_attributes_at(dir, &nt_path(sub, Tag::access)?)?;
     Ok(WindowsFileAttributes {
         is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
@@ -6650,19 +5937,13 @@ pub fn exists_at_type(dir: Fd, sub: &ZStr) -> Maybe<ExistsAtType> {
     {
         // `NtQueryAttributesFile` against an OBJECT_ATTRIBUTES
         // built from the (optionally NT-prefixed) wide path.
-        let mut wbuf = bun_paths::w_path_buffer_pool::get();
-        let path = bun_paths::string_paths::to_nt_path(&mut wbuf.0[..], sub.as_bytes()).as_slice();
-        exists_at_type_nt(dir, path)
+        exists_at_type_nt(dir, &nt_path(sub, Tag::access)?)
     }
 }
-/// Wide-path arm of `exists_at_type`. Takes an already-wide path (Windows
-/// `OSPathSliceZ`) and routes through
-/// `toNTPath16` instead of re-widening from UTF-8.
+/// Wide-path arm of `exists_at_type`.
 #[cfg(windows)]
 pub(crate) fn exists_at_type_w(dir: Fd, sub: &[u16]) -> Maybe<ExistsAtType> {
-    let mut wbuf = bun_paths::w_path_buffer_pool::get();
-    let path = bun_paths::string_paths::to_nt_path16(&mut wbuf.0[..], sub).as_slice();
-    exists_at_type_nt(dir, path)
+    exists_at_type_nt(dir, &nt_path(sub, Tag::access)?)
 }
 /// `directoryExistsAt(dir, sub)`. ENOENT → `Ok(false)`.
 pub fn directory_exists_at(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
@@ -6720,12 +6001,6 @@ pub fn update_nonblocking(fd: Fd, nonblocking: bool) -> Maybe<()> {
         let _ = (fd, nonblocking);
         Ok(())
     }
-}
-/// `fcntl(F_DUPFD_CLOEXEC)` (POSIX) / `DuplicateHandle` (Win).
-/// `_flags` is ignored.
-#[inline]
-pub fn dup_with_flags(fd: Fd, _flags: i32) -> Maybe<Fd> {
-    dup(fd)
 }
 
 /// `lseek(fd, offset, SEEK_SET)`; result discarded.
@@ -6965,7 +6240,7 @@ pub fn darwin_user_temp_dir(out: &mut bun_paths::PathBuffer) -> Option<&[u8]> {
     // libc falls back to `$TMPDIR` and to `/var/tmp`.
     let st = stat(&bun_core::ZBox::from_bytes(dir)).ok()?;
     let is_private = st.st_uid == c::getuid() && st.st_mode & 0o077 == 0;
-    is_private.then(|| dir.strip_suffix(b"/").unwrap_or(dir))
+    is_private.then(|| bun_paths::without_trailing_sep(dir))
 }
 
 /// fd → absolute path. Linux: readlink `/proc/self/fd/N`;
@@ -7020,8 +6295,7 @@ pub fn get_fd_path<'a>(fd: Fd, out: &'a mut bun_paths::PathBuffer) -> Maybe<&'a 
             Ok(p) => p,
             Err(_) => return Err(Error::from_code(E::EBADF, Tag::GetFinalPathNameByHandle)),
         };
-        // Trust that Windows gives us valid UTF-16LE.
-        let len = bun_paths::string_paths::from_w_path(&mut out.0[..], wide_slice).len();
+        let len = write_path_from_windows(&mut out.0, wide_slice, Tag::GetFinalPathNameByHandle)?;
         return Ok(&mut out.0[..len]);
     }
     #[cfg(target_os = "freebsd")]
@@ -7057,11 +6331,15 @@ pub fn get_fd_path<'a>(fd: Fd, out: &'a mut bun_paths::PathBuffer) -> Maybe<&'a 
     }
 }
 
+/// [`get_fd_path`], returning an owned path.
+pub fn get_fd_path_owned(fd: Fd) -> Maybe<bun_paths::Path> {
+    let mut buf = bun_paths::path_buffer_pool::get();
+    Ok(bun_paths::Path::from(get_fd_path(fd, &mut buf)?))
+}
+
 /// fd → absolute wide path (Windows `GetFinalPathNameByHandleW`).
 /// `\\?\` prefix and `\\?\UNC\` are stripped. Higher-tier callers
-/// (`bun.getFdPathW`) re-export this. A libc/kernel32-only sibling lives at
-/// `bun_core::fd_path_raw_w` for T0/T1 callers that cannot depend on this
-/// crate.
+/// (`bun.getFdPathW`) re-export this.
 #[cfg(windows)]
 pub fn get_fd_path_w(fd: Fd, out: &mut [u16]) -> Maybe<&mut [u16]> {
     crate::windows::GetFinalPathNameByHandle(fd.native(), Default::default(), out).map_err(|e| {
@@ -7108,8 +6386,7 @@ pub unsafe fn environ<'a>() -> &'a [bun_core::CStrRef<'a>] {
 
 // ── moveFileZWithHandle ──
 
-/// `renameat`; on EISDIR removes the dest dir and retries; on EXDEV falls back
-/// to copy-then-unlink. Port of `bun.sys.moveFileZWithHandle`.
+/// `renameat`, or copy-then-unlink on EXDEV. Replaces an empty directory.
 pub fn move_file_z_with_handle(
     from_handle: Fd,
     from_dir: Fd,
@@ -7117,22 +6394,21 @@ pub fn move_file_z_with_handle(
     to_dir: Fd,
     destination: &ZStr,
 ) -> Maybe<()> {
-    match renameat(from_dir, filename, to_dir, destination) {
-        Ok(()) => Ok(()),
-        Err(e) if e.get_errno() == E::EISDIR => {
-            #[cfg(unix)]
-            // SAFETY: destination is NUL-terminated.
-            let _ = unsafe {
-                libc::unlinkat(to_dir.native(), destination.as_ptr(), libc::AT_REMOVEDIR)
-            };
-            renameat(from_dir, filename, to_dir, destination)
-        }
+    let attempt = || match renameat(from_dir, filename, to_dir, destination) {
         Err(e) if e.get_errno() == E::EXDEV => {
             copy_file_z_slow_with_handle(from_handle, to_dir, destination)?;
             let _ = unlinkat(from_dir, filename);
             Ok(())
         }
-        Err(e) => Err(e),
+        renamed => renamed,
+    };
+    match attempt() {
+        // Windows also reports a directory as `EPERM`.
+        Err(e) if e.get_errno() == E::EISDIR || (cfg!(windows) && e.get_errno() == E::EPERM) => {
+            let _ = rmdirat(to_dir, destination);
+            attempt()
+        }
+        moved => moved,
     }
 }
 
@@ -7164,18 +6440,43 @@ pub fn copy_file(in_: Fd, out: Fd) -> Maybe<()> {
     }
 }
 
+/// Walks up from `path` until `mkdir` does not say `ENOENT`, then back down. `EEXIST` is success, and a root is never made.
+pub fn mkdir_recursive_with<C: bun_paths::PathUnit>(
+    path: &[C],
+    mut mkdir: impl FnMut(&[C]) -> Maybe<()>,
+) -> Maybe<()> {
+    let path = bun_paths::without_trailing_sep(path);
+    let root_len = bun_paths::root(path).len();
+    let mut len = path.len();
+    // `ENOENT` again once its parent exists (a dangling symlink) can never succeed.
+    let mut last_not_found = None;
+    while len > root_len {
+        match mkdir(&path[..len]) {
+            Err(err) if err.get_errno() == E::ENOENT => {
+                let parent = bun_paths::ancestors(&path[..len])
+                    .nth(1)
+                    .unwrap_or_default();
+                if last_not_found.replace(len) == Some(len) || parent.len() <= root_len {
+                    return Err(err);
+                }
+                len = parent.len();
+            }
+            Err(err) if err.get_errno() != E::EEXIST => return Err(err),
+            _ if len == path.len() => break,
+            _ => {
+                let below = bun_paths::without_leading_sep(&path[len..]);
+                let name_len = below.iter().position(|&unit| bun_paths::is_sep(unit));
+                len = path.len() - below.len() + name_len.unwrap_or(below.len());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `bun.mkdirRecursive` — `make_path` cwd-relative, taking a slice.
 #[inline]
 pub fn mkdir_recursive(sub_path: &[u8]) -> Maybe<()> {
     mkdir_recursive_at(Fd::cwd(), sub_path)
-}
-/// Windows-only `makePath` over UTF-16. On POSIX, transcodes
-/// to UTF-8 and delegates to `mkdir_recursive_at`.
-pub(crate) fn make_path_w(dir: Fd, sub_path: &[u16]) -> Maybe<()> {
-    // Transcode UTF-16 → UTF-8, then call `makePath` (`mkdir_recursive_at`).
-    let mut buf = bun_paths::path_buffer_pool::get();
-    let utf8 = bun_paths::strings::from_w_path(&mut buf.0[..], sub_path);
-    mkdir_recursive_at(dir, utf8.as_bytes())
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -7284,11 +6585,6 @@ pub mod posix {
         Ok(())
     }
 
-    /// `uname(2)`. Returns a zeroed struct on the (POSIX-impossible) error
-    /// path so callers never observe uninitialised bytes.
-    #[cfg(unix)]
-    pub use bun_core::ffi::uname;
-
     /// `sysinfo(2)` (Linux).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[inline]
@@ -7316,10 +6612,6 @@ pub mod posix {
         // Windows literals live in `bun_windows_sys::ws2_32` (leaf tier-0); route
         // through it so the hardcoded `2/23` exists in exactly one place.
         #[cfg(windows)]
-        pub const UNSPEC: c_int = bun_windows_sys::ws2_32::AF_UNSPEC;
-        #[cfg(windows)]
-        pub const UNIX: c_int = bun_windows_sys::ws2_32::AF_UNIX;
-        #[cfg(windows)]
         pub const INET: c_int = bun_windows_sys::ws2_32::AF_INET;
         #[cfg(windows)]
         pub const INET6: c_int = bun_windows_sys::ws2_32::AF_INET6;
@@ -7329,22 +6621,11 @@ pub mod posix {
         pub const INET6: c_int = libc::AF_INET6;
     }
 
-    // ── INET6_ADDRSTRLEN (<netinet/in.h> / `ws2ipdef.h`) ──
-    // POSIX `netinet/in.h` = 46; Windows `ws2ipdef.h` = 65.
-    #[cfg(windows)]
-    pub const INET6_ADDRSTRLEN: usize = 65;
-    #[cfg(not(windows))]
-    pub const INET6_ADDRSTRLEN: usize = 46;
-
     // ── sockaddr family ──
+    #[cfg(windows)]
+    pub use bun_windows_sys::ws2_32::{sockaddr_in, sockaddr_in6, sockaddr_storage};
     #[cfg(unix)]
     pub use libc::{sockaddr_in, sockaddr_in6, sockaddr_storage};
-    // Route through `bun_libuv_sys` (not `bun_windows_sys::ws2_32`) so types
-    // returned by libuv APIs (`uv_udp_*`) are the
-    // *same* nominal type callers see via `bun_sys::posix::sockaddr_*` — Rust
-    // doesn't structurally unify two identical-layout `#[repr(C)]` structs.
-    #[cfg(windows)]
-    pub use bun_libuv_sys::{sockaddr_in, sockaddr_in6, sockaddr_storage};
 
     // ── access(2) mode bits ──
     // POSIX-standard values; libuv re-uses the same numbers on Windows
@@ -7361,11 +6642,6 @@ pub mod posix {
     #[inline]
     pub const fn s_islnk(m: u32) -> bool {
         (m & libc::S_IFMT as u32) == libc::S_IFLNK as u32
-    }
-    #[cfg(unix)]
-    #[inline]
-    pub const fn s_isdir(m: u32) -> bool {
-        (m & libc::S_IFMT as u32) == libc::S_IFDIR as u32
     }
 
     // ── signals ──
@@ -7389,14 +6665,6 @@ pub mod posix {
     pub use libc::timespec;
     #[cfg(unix)]
     pub use libc::timeval;
-
-    #[cfg(windows)]
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    pub struct timespec {
-        pub(crate) tv_sec: i64,
-        pub(crate) tv_nsec: i64,
-    }
 
     // ── poll ──
     #[cfg(unix)]
@@ -7437,8 +6705,6 @@ pub mod posix {
     #[repr(i32)]
     pub enum TCSA {
         Now = libc::TCSANOW,
-        Drain = libc::TCSADRAIN,
-        Flush = libc::TCSAFLUSH,
     }
     #[cfg(unix)]
     pub fn tcgetattr(fd: c_int) -> core::result::Result<Termios, super::Error> {
@@ -7483,7 +6749,9 @@ pub mod posix {
 
     // ── rmdir ──
 
-    /// The call that libuv makes. [`crate::rmdir`] is `unlinkat`.
+    #[cfg(windows)]
+    pub use crate::windows::fs::rmdir;
+    /// The call that Node.js makes. [`crate::rmdir`] is `unlinkat`.
     #[cfg(unix)]
     pub fn rmdir(path: &bun_core::ZStr) -> super::Maybe<()> {
         // SAFETY: `path` is NUL-terminated.
@@ -7510,8 +6778,6 @@ pub mod posix {
     #[repr(i32)]
     pub enum RlimitResource {
         NOFILE = libc::RLIMIT_NOFILE as _,
-        STACK = libc::RLIMIT_STACK as _,
-        CORE = libc::RLIMIT_CORE as _,
     }
     #[cfg(unix)]
     pub fn getrlimit(res: RlimitResource) -> core::result::Result<Rlimit, super::Error> {
@@ -7546,21 +6812,36 @@ pub mod posix {
 // Socket addresses and socket calls. The resolver is in `bun_dns`.
 // ──────────────────────────────────────────────────────────────────────────
 pub mod net {
+    use crate::{Fd, Maybe, Tag};
+    use bun_core::vec::BorrowedCursor;
+    use core::ffi::c_int;
     use core::fmt;
+    use core::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 
     // POSIX libc has `sockaddr_*` at the crate root; MSVC libc does not. Route
     // both through a private `sock` shim so the body below is target-agnostic.
     #[cfg(unix)]
     mod sock {
-        pub(super) use libc::{AF_INET, AF_INET6, sockaddr_storage};
+        pub(super) use crate::err_with;
+        pub(super) use libc::{
+            AF_INET, AF_INET6, bind, connect, getsockname, recvfrom, setsockopt, sockaddr_storage,
+            socklen_t,
+        };
     }
     #[cfg(windows)]
     mod sock {
-        // Same nominal type as `bun_sys::posix::sockaddr_storage` (see comment there).
-        pub(super) use bun_libuv_sys::sockaddr_storage;
-        pub(super) use bun_windows_sys::ws2_32::{AF_INET, AF_INET6};
+        use crate::windows::Win32Error;
+        use crate::{Error, Tag};
+        pub(super) use bun_windows_sys::ws2_32::{
+            AF_INET, AF_INET6, bind, connect, getsockname, recvfrom, setsockopt, sockaddr_storage,
+            socklen_t,
+        };
+
+        pub(super) fn err_with(tag: Tag) -> Error {
+            Error::from_win32(Win32Error::get(), tag)
+        }
     }
-    use sock::*;
+    use sock::{AF_INET, AF_INET6, err_with, sockaddr_storage, socklen_t};
 
     // ──────────────────────────────────────────────────────────────────────
     // `sockaddr_in` / `sockaddr_in6` with un-prefixed field names
@@ -7568,8 +6849,8 @@ pub mod net {
     // against this shape stay target-agnostic.
     //
     // Layout-identical to the C-named ground truth re-exported at
-    // `crate::posix::sockaddr_in[6]` (= `libc` on Unix, `ws2_32` via
-    // `bun_libuv_sys` on Windows) — asserted below. Kept as a *distinct*
+    // `crate::posix::sockaddr_in[6]` (= `libc` on Unix, `ws2_32` on
+    // Windows) — asserted below. Kept as a *distinct*
     // nominal type because the C structs use `sin_*`/`sin6_*` names AND nest
     // `in_addr`/`in6_addr`; Rust won't structurally unify.
     //
@@ -7666,7 +6947,7 @@ pub mod net {
         }
         pub fn from_ref(any: &sockaddr_storage) -> &Self {
             // SAFETY: `Address` is `#[repr(transparent)]` over `sockaddr_storage`. Safe code only gets one
-            // with every byte initialized, except from `PacketBuffer::get_peer` on Windows, where only
+            // with every byte initialized, except from `Packet::peer` on Windows, where only
             // the address is: that one must not be copied or passed to `as_bytes`.
             unsafe { &*core::ptr::from_ref(any).cast::<Self>() }
         }
@@ -7691,6 +6972,17 @@ pub mod net {
                     ..sockaddr_in6::ZEROED
                 })),
             }
+        }
+
+        /// `None` unless the family is `AF_INET` or `AF_INET6`.
+        pub fn to_socket_addr(&self) -> Option<SocketAddr> {
+            if let Some(v4) = self.as_in4() {
+                let ip = v4.addr.to_ne_bytes().into();
+                return Some(SocketAddrV4::new(ip, u16::from_be(v4.port)).into());
+            }
+            let v6 = self.as_in6()?;
+            let (port, flowinfo) = (u16::from_be(v6.port), u32::from_be(v6.flowinfo));
+            Some(SocketAddrV6::new(v6.addr.into(), port, flowinfo, v6.scope_id).into())
         }
 
         /// `None` unless the family is `AF_INET` or `AF_INET6`.
@@ -7774,34 +7066,126 @@ pub mod net {
     }
     impl fmt::Display for Address {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            if let Some(v4) = self.as_in4() {
-                let octets = v4.addr.to_ne_bytes();
-                write!(
-                    f,
-                    "{}.{}.{}.{}:{}",
-                    octets[0],
-                    octets[1],
-                    octets[2],
-                    octets[3],
-                    u16::from_be(v4.port)
-                )
-            } else if let Some(v6) = self.as_in6() {
-                // `SocketAddrV6`'s Display emits `[addr]:port` (with `%scope`
-                // when nonzero), matching Zig's `std.net.Ip6Address.format` —
-                // the shape `bun_core::fmt::format_ip` expects to strip.
-                fmt::Display::fmt(
-                    &std::net::SocketAddrV6::new(
-                        std::net::Ipv6Addr::from(v6.addr),
-                        u16::from_be(v6.port),
-                        u32::from_be(v6.flowinfo),
-                        v6.scope_id,
-                    ),
-                    f,
-                )
-            } else {
-                write!(f, "<addr family={}>", self.family())
+            match self.to_socket_addr() {
+                // `[addr%scope]:port` for IPv6 is the shape `bun_core::fmt::format_ip` expects to strip.
+                Some(address) => fmt::Display::fmt(&address, f),
+                None => write!(f, "<addr family={}>", self.family()),
             }
         }
+    }
+
+    /// Does not block, is not inherited, and closes when dropped.
+    pub struct Socket(Fd);
+
+    impl Socket {
+        #[cfg(unix)]
+        pub fn new(family: c_int, kind: c_int) -> Maybe<Self> {
+            #[cfg(not(target_os = "macos"))]
+            let kind = kind | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+            let this = Self(crate::move_above_stdio(socket(family, kind)?));
+            #[cfg(target_os = "macos")]
+            {
+                crate::fcntl(this.0, crate::Fcntl::SetFd, libc::FD_CLOEXEC as isize)?;
+                crate::fcntl(this.0, crate::Fcntl::SetFl, libc::O_NONBLOCK as isize)?;
+            }
+            Ok(this)
+        }
+
+        #[cfg(windows)]
+        pub fn new(family: c_int, kind: c_int) -> Maybe<Self> {
+            use bun_windows_sys::ws2_32 as ws;
+            ws::ensure_started();
+            let flags = ws::WSA_FLAG_OVERLAPPED | ws::WSA_FLAG_NO_HANDLE_INHERIT;
+            // SAFETY: no protocol info is given.
+            let socket = unsafe { ws::WSASocketW(family, kind, 0, core::ptr::null(), 0, flags) };
+            if socket == ws::INVALID_SOCKET {
+                return Err(err_with(Tag::socket));
+            }
+            let this = Self(Fd::from_system(socket as _));
+            // SAFETY: FIONBIO reads a `u_long`.
+            if unsafe { ws::ioctlsocket(socket, ws::FIONBIO, &mut 1) } != 0 {
+                return Err(err_with(Tag::socket));
+            }
+            Ok(this)
+        }
+
+        pub fn fd(&self) -> Fd {
+            self.0
+        }
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            // SAFETY: `self` owns it. A preloaded library that saw `socket` has to see this too.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let _ = unsafe { libc::close(self.0.native()) };
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+            let _ = crate::close(self.0);
+            // SAFETY: `self` owns it.
+            #[cfg(windows)]
+            let _ = unsafe { bun_windows_sys::ws2_32::closesocket(self.0.native() as _) };
+        }
+    }
+
+    /// `address` is the bytes of a `sockaddr_*`.
+    pub fn bind(fd: Fd, address: &[u8]) -> Maybe<()> {
+        let len = address.len() as socklen_t;
+        // SAFETY: bind(2) reads at most `len` bytes of `address`.
+        if unsafe { sock::bind(fd.native() as _, address.as_ptr().cast(), len) } != 0 {
+            return Err(err_with(Tag::bind2));
+        }
+        Ok(())
+    }
+
+    /// `address` is the bytes of a `sockaddr_*`. After `EINTR`, it goes on as after `EINPROGRESS`.
+    pub fn connect(fd: Fd, address: &[u8]) -> Maybe<()> {
+        let len = address.len() as socklen_t;
+        // SAFETY: connect(2) reads at most `len` bytes of `address`.
+        if unsafe { sock::connect(fd.native() as _, address.as_ptr().cast(), len) } != 0 {
+            return Err(err_with(Tag::connect2));
+        }
+        Ok(())
+    }
+
+    pub fn getsockname(fd: Fd) -> Maybe<Address> {
+        let mut any: sockaddr_storage = bun_core::ffi::zeroed();
+        let mut len = size_of::<sockaddr_storage>() as socklen_t;
+        // SAFETY: getsockname(2) writes at most `len` bytes into `any`.
+        if unsafe { sock::getsockname(fd.native() as _, (&raw mut any).cast(), &raw mut len) } != 0
+        {
+            return Err(err_with(Tag::getsockname));
+        }
+        Ok(Address { any })
+    }
+
+    pub fn setsockopt_int(fd: Fd, level: c_int, name: c_int, value: c_int) -> Maybe<()> {
+        let (value, len) = (&raw const value, size_of::<c_int>() as socklen_t);
+        // SAFETY: setsockopt(2) reads at most `len` bytes, too few for an option that holds a pointer.
+        if unsafe { sock::setsockopt(fd.native() as _, level, name, value.cast(), len) } != 0 {
+            return Err(err_with(Tag::setsockopt));
+        }
+        Ok(())
+    }
+
+    /// Returns the sender, which has no family if `fd` is a stream.
+    pub fn recvfrom_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>) -> Maybe<Address> {
+        let mut any: sockaddr_storage = bun_core::ffi::zeroed();
+        let mut len = size_of::<sockaddr_storage>() as socklen_t;
+        let capacity = cursor.capacity().min(c_int::MAX as usize);
+        // SAFETY: recvfrom(2) writes at most `len` bytes into `any`. It initializes as many bytes of
+        // `cursor` as it reports, at most `capacity`, and uninitializes none.
+        unsafe {
+            let received = sock::recvfrom(
+                fd.native() as _,
+                cursor.as_mut().as_mut_ptr().cast(),
+                capacity as _,
+                0,
+                (&raw mut any).cast(),
+                &raw mut len,
+            );
+            cursor.advance(usize::try_from(received).map_err(|_| err_with(Tag::recv))?);
+        }
+        Ok(Address { any })
     }
 
     #[cfg(unix)]
@@ -7821,16 +7205,6 @@ pub mod net {
                 return Err(err_with(Tag::socket));
             }
             Ok(Fd::from_native(fd))
-        }
-
-        /// `address` is the bytes of a `sockaddr_*`.
-        pub fn bind(fd: Fd, address: &[u8]) -> Maybe<()> {
-            let len = address.len() as socklen_t;
-            // SAFETY: bind(2) reads at most `len` bytes of `address`.
-            if unsafe { libc::bind(fd.native(), address.as_ptr().cast(), len) } != 0 {
-                return Err(err_with(Tag::bind2));
-            }
-            Ok(())
         }
 
         pub fn listen(fd: Fd, backlog: c_int) -> Maybe<()> {
@@ -7875,28 +7249,6 @@ pub mod net {
             // SAFETY: it writes at most `IF_NAMESIZE` bytes.
             let name = unsafe { libc::if_indextoname(index, buf.as_mut_ptr().cast()) };
             (!name.is_null()).then(|| bun_core::slice_to_nul(buf))
-        }
-
-        pub fn getsockname(fd: Fd) -> Maybe<Address> {
-            let mut any: sockaddr_storage = bun_core::ffi::zeroed();
-            let mut len = size_of::<sockaddr_storage>() as socklen_t;
-            // SAFETY: getsockname(2) writes at most `len` bytes into `any`.
-            if unsafe { libc::getsockname(fd.native(), (&raw mut any).cast(), &raw mut len) } != 0 {
-                return Err(err_with(Tag::getsockname));
-            }
-            Ok(Address { any })
-        }
-
-        pub fn setsockopt_int(fd: Fd, level: c_int, name: c_int, value: c_int) -> Maybe<()> {
-            let len = size_of::<c_int>() as socklen_t;
-            // SAFETY: setsockopt(2) reads at most `len` bytes, too few for an option that holds a pointer.
-            let rc = unsafe {
-                libc::setsockopt(fd.native(), level, name, (&raw const value).cast(), len)
-            };
-            if rc != 0 {
-                return Err(err_with(Tag::setsockopt));
-            }
-            Ok(())
         }
 
         pub fn getifaddrs() -> Maybe<IfAddrList> {
@@ -8117,29 +7469,19 @@ pub mod freebsd {
         pub const WRITE: i16 = libc::EVFILT_WRITE;
         pub const VNODE: i16 = libc::EVFILT_VNODE;
         pub const PROC: i16 = libc::EVFILT_PROC;
-        pub const SIGNAL: i16 = libc::EVFILT_SIGNAL;
-        pub const TIMER: i16 = libc::EVFILT_TIMER;
-        pub const USER: i16 = libc::EVFILT_USER;
     }
     /// kqueue event flags (FreeBSD).
     pub mod EV {
         pub const ADD: u16 = libc::EV_ADD;
         pub const DELETE: u16 = libc::EV_DELETE;
         pub const ENABLE: u16 = libc::EV_ENABLE;
-        pub const DISABLE: u16 = libc::EV_DISABLE;
         pub const ONESHOT: u16 = libc::EV_ONESHOT;
         pub const CLEAR: u16 = libc::EV_CLEAR;
-        pub const RECEIPT: u16 = libc::EV_RECEIPT;
         pub const DISPATCH: u16 = libc::EV_DISPATCH;
-        pub const EOF: u16 = libc::EV_EOF;
-        pub const ERROR: u16 = libc::EV_ERROR;
     }
     /// kqueue fflags (FreeBSD).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
-        pub const FORK: u32 = libc::NOTE_FORK;
-        pub const EXEC: u32 = libc::NOTE_EXEC;
-        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
         pub const DELETE: u32 = libc::NOTE_DELETE;
         pub const WRITE: u32 = libc::NOTE_WRITE;
         pub const EXTEND: u32 = libc::NOTE_EXTEND;
@@ -8187,11 +7529,6 @@ impl CloseOnDrop {
     pub fn into_raw(self) -> Fd {
         core::mem::ManuallyDrop::new(self).0
     }
-    /// As [`File::make_lib_uv_owned_for_syscall`].
-    pub fn make_lib_uv_owned_for_syscall(mut self, syscall_tag: Tag) -> Maybe<Self> {
-        self.0 = self.0.make_lib_uv_owned_for_syscall(syscall_tag)?;
-        Ok(self)
-    }
 }
 impl From<File> for CloseOnDrop {
     fn from(file: File) -> Self {
@@ -8214,39 +7551,19 @@ impl Drop for CloseOnDrop {
 /// `make_path` / `make_open_path` helpers reachable as a module.
 pub mod make_path {
     use super::*;
+    use bun_core::strings::CodeUnits;
     #[inline]
     pub fn make_open_path(dir: &Dir, sub_path: &[u8], opts: OpenDirOptions) -> Maybe<Dir> {
         dir.make_open_path(sub_path, opts)
     }
 
-    /// Dispatch trait for `make_path::<T>` over `u8` (POSIX) / `u16` (Windows).
-    /// `makePath` taking `OSPathSlice`. Extends the
-    /// canonical [`bun_paths::PathChar`] with the one syscall-dispatch hook.
-    pub trait MakePathUnit: bun_paths::PathChar {
-        fn make_path_at(dir: Fd, sub: &[Self]) -> Maybe<()>;
-    }
-    impl MakePathUnit for u8 {
-        #[inline]
-        fn make_path_at(dir: Fd, sub: &[u8]) -> Maybe<()> {
-            mkdir_recursive_at(dir, sub)
-        }
-    }
-    impl MakePathUnit for u16 {
-        #[inline]
-        fn make_path_at(dir: Fd, sub: &[u16]) -> Maybe<()> {
-            make_path_w(dir, sub)
-        }
-    }
-    /// `bun.makePath` — `mkdir -p` relative to `dir`, generic over path-char
-    /// width so callers can pass `OSPathChar` slices unchanged.
+    /// `mkdir -p` relative to `dir`.
     #[inline]
-    pub fn make_path<T: MakePathUnit>(dir: &Dir, sub_path: &[T]) -> Maybe<()> {
-        T::make_path_at(dir.fd, sub_path)
-    }
-    /// Explicit UTF-16 form (Windows). On POSIX transcodes via `make_path_w`.
-    #[inline]
-    pub fn make_path_u16(dir: &Dir, sub_path: &[u16]) -> Maybe<()> {
-        make_path_w(dir.fd, sub_path)
+    pub fn make_path<C: bun_paths::PathUnit>(dir: &Dir, sub_path: &[C]) -> Maybe<()> {
+        match C::units(sub_path) {
+            CodeUnits::U8(path) => mkdir_recursive_at(dir.fd, path),
+            CodeUnits::U16(path) => mkdir_recursive_at(dir.fd, &bun_paths::Path::from(path)),
+        }
     }
 }
 /// `WindowsSymlinkOptions` — Windows-only flag struct
@@ -8280,15 +7597,10 @@ impl WindowsSymlinkOptions {
 // ──────────────────────────────────────────────────────────────────────────
 #[cfg(windows)]
 mod win_symlink_impl {
-    use super::{E, Error, Maybe, Tag, WindowsSymlinkOptions, ZStr, sys_uv, windows};
+    use super::{E, Error, Maybe, Tag, WindowsSymlinkOptions, ZStr, windows};
     use bun_core::WStr;
     use core::sync::atomic::{AtomicU32, Ordering};
-
-    // `CreateSymbolicLinkW` `dwFlags` bits (winbase.h). Not currently exported
-    // by `bun_windows_sys`; spell them locally so we don't widen the leaf
-    // crate's surface for two constants.
-    const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 0x1;
-    const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 0x2;
+    use windows::{SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY};
 
     /// `WindowsSymlinkOptions.symlink_flags` — process-global, starts
     /// with `ALLOW_UNPRIVILEGED_CREATE` and is cleared on `INVALID_PARAMETER`
@@ -8323,10 +7635,7 @@ mod win_symlink_impl {
     pub fn symlink_w(dest: &WStr, target: &WStr, options: WindowsSymlinkOptions) -> Maybe<()> {
         loop {
             let flags = options.flags();
-            // SAFETY: both inputs are NUL-terminated wide strings.
-            let rc = unsafe { windows::CreateSymbolicLinkW(dest.as_ptr(), target.as_ptr(), flags) };
-            if rc == 0 {
-                let win_err = windows::Win32Error::get();
+            if let Err(win_err) = windows::CreateSymbolicLinkW(dest, target, flags) {
                 if win_err == windows::Win32Error::INVALID_PARAMETER
                     && (flags & SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0
                 {
@@ -8337,7 +7646,7 @@ mod win_symlink_impl {
                 // Only ENOENT/EEXIST keep `has_failed_to_create_symlink`
                 // unset; every other failure flips the sticky bit so
                 // `symlinkOrJunction` falls through to junctions next time.
-                if !matches!(err.get_errno(), E::NOENT | E::EXIST) {
+                if !matches!(err.get_errno(), E::ENOENT | E::EEXIST) {
                     WindowsSymlinkOptions::set_has_failed_to_create_symlink(true);
                 }
                 return Err(err);
@@ -8348,7 +7657,7 @@ mod win_symlink_impl {
 
     /// `symlinkOrJunction`. Tries `CreateSymbolicLinkW`
     /// (directory flavour) first; on failure other than ENOENT/EEXIST falls
-    /// back to a libuv junction. `abs_fallback_junction_target = None` says
+    /// back to a junction. `abs_fallback_junction_target = None` says
     /// `target` is already absolute and reusable for the junction.
     pub fn symlink_or_junction(
         dest: &ZStr,
@@ -8356,57 +7665,33 @@ mod win_symlink_impl {
         abs_fallback_junction_target: Option<&ZStr>,
     ) -> Maybe<()> {
         if !WindowsSymlinkOptions::has_failed_to_create_symlink() {
-            let mut sym16 = bun_paths::w_path_buffer_pool::get();
-            let mut target16 = bun_paths::w_path_buffer_pool::get();
-            let sym_path = bun_paths::string_paths::to_w_path_normalize_auto_extend(
-                &mut sym16[..],
-                dest.as_bytes(),
-            );
-            let target_path = bun_paths::string_paths::to_w_path_normalize_auto_extend(
-                &mut target16[..],
-                target.as_bytes(),
-            );
             match symlink_w(
-                sym_path,
-                target_path,
+                &super::long_path(bun_paths::without_trailing_sep(dest), Tag::symlink)?,
+                &super::long_path(bun_paths::without_trailing_sep(target), Tag::symlink)?,
                 WindowsSymlinkOptions { directory: true },
             ) {
                 Ok(()) => return Ok(()),
                 Err(err) => match err.get_errno() {
                     // EEXIST/ENOENT: surface the symlink error; junctions
                     // would hit the same condition.
-                    E::EXIST | E::NOENT => return Err(err),
+                    E::EEXIST | E::ENOENT => return Err(err),
                     // anything else: fall through to junction.
                     _ => {}
                 },
             }
         }
-        sys_uv::symlink_uv(
-            abs_fallback_junction_target.unwrap_or(target),
-            dest,
-            bun_libuv_sys::UV_FS_SYMLINK_JUNCTION,
-        )
+        windows::create_junction(abs_fallback_junction_target.unwrap_or(target), dest)
     }
 
     /// `unlinkW` — `DeleteFileW` with errno mapping.
     pub fn unlink_w(from: &WStr) -> Maybe<()> {
-        // SAFETY: `from` is NUL-terminated.
-        let rc = unsafe { windows::DeleteFileW(from.as_ptr()) };
-        if rc == 0 {
-            return Err(Error::from_win32(windows::Win32Error::get(), Tag::unlink));
-        }
-        Ok(())
+        windows::DeleteFileW(from).map_err(|err| Error::from_win32(err, Tag::unlink))
     }
 
     /// `mkdirOSPath` (Windows arm) — `CreateDirectoryW` with
     /// errno mapping. Named `mkdir_w` for parity with `unlink_w`/`symlink_w`.
     pub fn mkdir_w(path: &WStr) -> Maybe<()> {
-        // SAFETY: `path` is NUL-terminated; null security attributes.
-        let rc = unsafe { windows::CreateDirectoryW(path.as_ptr(), core::ptr::null_mut()) };
-        if rc == 0 {
-            return Err(Error::from_win32(windows::Win32Error::get(), Tag::mkdir));
-        }
-        Ok(())
+        windows::CreateDirectoryW(path).map_err(|err| Error::from_win32(err, Tag::mkdir))
     }
 }
 #[cfg(windows)]
@@ -8424,10 +7709,6 @@ pub fn link_w(src: &bun_core::WStr, dest: &bun_core::WStr) -> Maybe<()> {
 pub fn rmdir(to: &ZStr) -> Maybe<()> {
     rmdirat(Fd::cwd(), to)
 }
-
-/// Type-style alias so callers can write `bun_sys::MakePath::make_path::<T>(..)`
-/// (the `bun.MakePath` namespace re-export).
-pub use make_path as MakePath;
 
 // ──────────────────────────────────────────────────────────────────────────
 // open helpers (additional)
@@ -8475,15 +7756,78 @@ pub fn iterate_dir(dir: Fd) -> dir_iterator::WrappedIterator {
     dir_iterator::iterate(dir)
 }
 /// `bun.sys.exists`. Non-NUL-terminated convenience over
-/// [`exists_z`]: copies into a stack `PathBuffer`, NUL-terminates, then
+/// [`exists_z`]: copies and NUL-terminates, then
 /// `access(path, F_OK)` (POSIX) / `GetFileAttributesW` (Windows).
 pub fn exists(path: &[u8]) -> bool {
-    let mut buf = bun_paths::path_buffer_pool::get();
-    if path.len() >= buf.0.len() {
-        return false;
+    exists_z(&bun_paths::Path::from(path))
+}
+/// `path` if `dir` has it or it has a NUL, or else with `/` for `\`. An absolute one keeps the part that exists. `\a` is `./a`.
+pub fn existing_spelling(dir: Fd, path: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use bun_core::strings;
+    let last = strings::last_index_of_char(path, b'\\').filter(|_| cfg!(not(windows)));
+    let Some(last) = last.filter(|_| !strings::contains_char(path, 0)) else {
+        return path.into();
+    };
+    let end_of_name = |at: usize| {
+        strings::index_of_char_usize(&path[at..], b'/').map_or(path.len(), |len| at + len)
+    };
+    let exists = |path: &[u8]| exists_at(dir, &bun_paths::Path::join(&[path]));
+    if !bun_paths::is_absolute(path) {
+        // A `..` behind that name cancels it, so ask for the name too.
+        return match exists(&path[..end_of_name(last)]) && exists(path) {
+            true => path.into(),
+            false => bun_paths::from_portable(path),
+        };
     }
-    buf.0[..path.len()].copy_from_slice(path);
-    exists_z(ZStr::nul_terminate(&mut buf, path.len()))
+    // Anyone who can add a name could put `..\a` in the way of `../a`.
+    let is_name = |prefix: &[u8]| {
+        !bun_paths::portable::has_dot_dot(bun_paths::basename(prefix))
+            || getcwd_alloc().is_ok_and(|cwd| bun_paths::strip_prefix(&cwd, prefix).is_some())
+    };
+    let mut kept = 0;
+    while let Some(at) = strings::index_of_char_usize(&path[kept..], b'\\') {
+        let end = end_of_name(kept + at);
+        if end >= bun_core::MAX_PATH_BYTES || !is_name(&path[..end]) || !exists(&path[..end]) {
+            // `/\a` does not become `//a`, which can be a URL.
+            let (kept, rest) = path.split_at(kept.max(usize::from(path.starts_with(b"//"))));
+            let rest = strings::replace_char(rest, b'\\', b'/');
+            return [kept, b"/", strings::trim_left(&rest, b"/")]
+                .concat()
+                .into();
+        }
+        kept = end;
+    }
+    path.into()
+}
+/// What `convert` makes of a relative `path`, and [`existing_spelling`] of an absolute one.
+pub fn converted_spelling(
+    path: &[u8],
+    convert: fn(&[u8]) -> std::borrow::Cow<'_, [u8]>,
+) -> std::borrow::Cow<'_, [u8]> {
+    match bun_paths::is_absolute(path) {
+        true => existing_spelling(Fd::cwd(), path),
+        false => convert(path),
+    }
+}
+/// [`converted_spelling`] for what was typed in `base`, or `path` if only that is there.
+pub fn typed_spelling<'a>(
+    base: &[u8],
+    path: &'a [u8],
+    convert: fn(&[u8]) -> std::borrow::Cow<'_, [u8]>,
+) -> std::borrow::Cow<'a, [u8]> {
+    use bun_paths::Path;
+    use std::borrow::Cow::{Borrowed, Owned};
+    match converted_spelling(path, convert) {
+        Owned(converted)
+            if !bun_paths::is_absolute(&converted)
+                && !exists_z(&Path::resolve(&[base, &converted]))
+                && let Borrowed(_) =
+                    existing_spelling(Fd::cwd(), &Path::from_parts(&[base, path])) =>
+        {
+            Borrowed(path)
+        }
+        converted => converted,
+    }
 }
 /// `moveFileZ`. Routes through
 /// [`renameat_concurrently_without_fallback`] (renameat2 NOREPLACE → EXCHANGE →
@@ -8534,83 +7878,30 @@ pub(crate) fn copy_file_z_slow_with_handle(
     let st = fstat(in_handle)?;
     // Unlink dest first — fixes ETXTBUSY on Linux.
     let _ = unlinkat(to_dir, destination);
-    let dst = CloseOnDrop::new(openat(
+    let dst = Tmpfile::open(
         to_dir,
         destination,
         O::WRONLY | O::CREAT | O::CLOEXEC | O::TRUNC,
         0o644,
-    )?);
+    )?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // Preallocation is best-effort.
-        let _ = safe_libc::fallocate(dst.fd().native(), 0, 0, st.st_size);
+        let _ = safe_libc::fallocate(dst.file.fd().native(), 0, 0, st.st_size);
     }
     let _ = lseek(in_handle, 0, libc::SEEK_SET);
-    let r = copy_file(in_handle, dst.fd());
-    // Only stamp mode/owner on success; on copy error the
-    // partially-written dest keeps its openat() defaults.
+    copy_file(in_handle, dst.file.fd())?;
     #[cfg(unix)]
-    if r.is_ok() {
-        let _ = safe_libc::fchmod(dst.fd().native(), st.st_mode);
-        let _ = safe_libc::fchown(dst.fd().native(), st.st_uid, st.st_gid);
+    {
+        let _ = safe_libc::fchmod(dst.file.fd().native(), st.st_mode);
+        let _ = safe_libc::fchown(dst.file.fd().native(), st.st_uid, st.st_gid);
     }
-    r
-}
-/// `renameatZ` alias (bun_install reaches for it as the NUL-terminated form).
-#[inline]
-pub fn renameat_z(from_dir: impl AsFd, from: &ZStr, to_dir: impl AsFd, to: &ZStr) -> Maybe<()> {
-    let from_dir = from_dir.as_fd();
-    let to_dir = to_dir.as_fd();
-    renameat(from_dir, from, to_dir, to)
+    dst.keep();
+    Ok(())
 }
 
-/// Option struct for [`renameat_concurrently`];
-/// callers can build it inline.
-#[derive(Default, Clone, Copy)]
-pub struct RenameatConcurrentlyOptions {
-    pub move_fallback: bool,
-}
-/// Alias: `bun_install` call sites spell this `RenameOptions`.
-pub type RenameOptions = RenameatConcurrentlyOptions;
-
-/// `moveFileZSlowMaybe`. Thin wrapper
-/// (`renameatConcurrently` falls back through here).
-#[inline]
-pub(crate) fn move_file_z_slow_maybe(
-    from_dir: Fd,
-    filename: &ZStr,
-    to_dir: Fd,
-    destination: &ZStr,
-) -> Maybe<()> {
-    move_file_z_slow(from_dir, filename, to_dir, destination)
-}
-
-/// `renameatConcurrently`. Tries an atomic NOREPLACE rename,
-/// then EXCHANGE, then a racy delete-tree + rename. With `move_fallback` set,
-/// an EXDEV result falls through to a slow open/copy.
+/// Tries an atomic NOREPLACE rename, then EXCHANGE, then a racy delete-tree + rename.
 /// After an EXCHANGE, `from` holds the tree that was at `to`.
-pub fn renameat_concurrently(
-    from_dir_fd: Fd,
-    from: &ZStr,
-    to_dir_fd: Fd,
-    to: &ZStr,
-    opts: RenameatConcurrentlyOptions,
-) -> Maybe<()> {
-    match renameat_concurrently_without_fallback(from_dir_fd, from, to_dir_fd, to) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if opts.move_fallback && e.get_errno() == E::EXDEV {
-                bun_core::output::debug_warn(
-                    "renameatConcurrently() failed with E.XDEV, falling back to moveFileZSlowMaybe()",
-                );
-                return move_file_z_slow_maybe(from_dir_fd, from, to_dir_fd, to);
-            }
-            Err(e)
-        }
-    }
-}
-
-/// `renameatConcurrentlyWithoutFallback`.
 pub(crate) fn renameat_concurrently_without_fallback(
     from_dir_fd: Fd,
     from: &ZStr,
@@ -8685,7 +7976,7 @@ pub fn eventfd(initval: u32, flags: i32) -> Maybe<Fd> {
 // This is the minimal shape: `Buffer` data + `Path` target → openat+write+close.
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Data payload for `write_file_with_path_buffer`.
+/// Data payload for `write_file`.
 pub enum WriteFileData<'a> {
     Buffer { buffer: &'a [u8] },
     // T6 adds `String { value, encoding }` / `ArrayBuffer { .. }`.
@@ -8725,24 +8016,16 @@ impl<'a> Default for WriteFileArgs<'a> {
         }
     }
 }
-/// `NodeFS::writeFileWithPathBuffer` — sync `openat(CREAT|TRUNC)` + write_all.
-/// `path_buf` is a scratch buffer for NUL-terminating the relative path.
-pub fn write_file_with_path_buffer(
-    path_buf: &mut bun_paths::PathBuffer,
-    args: &WriteFileArgs<'_>,
-) -> Maybe<usize> {
+/// Sync `openat(CREAT|TRUNC)` + write_all.
+pub fn write_file(args: &WriteFileArgs<'_>) -> Maybe<usize> {
     let WriteFileData::Buffer { buffer } = args.data;
     let opened;
     let file: &File = match &args.file {
         PathOrFileDescriptor::Fd(fd) => File::borrow(fd),
         PathOrFileDescriptor::Path(bytes) => {
-            if bytes.len() >= path_buf.0.len() {
-                return Err(Error::from_code_int(libc::ENAMETOOLONG, Tag::open).with_path(bytes));
-            }
-            path_buf.0[..bytes.len()].copy_from_slice(bytes);
-            let z = ZStr::nul_terminate(path_buf, bytes.len());
+            let path = bun_paths::Path::from(bytes);
             let flags = O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC;
-            opened = CloseOnDrop::new(openat(args.dirfd, z, flags, args.mode)?);
+            opened = CloseOnDrop::new(openat(args.dirfd, &path, flags, args.mode)?);
             &opened
         }
     };
@@ -8754,11 +8037,12 @@ pub fn write_file_with_path_buffer(
 /// full env-override chain lives in `bun_install`; this is the
 /// fallback so the symbol resolves at T1. Returns an owned path (caller frees).
 pub fn fetch_cache_directory_path() -> Vec<u8> {
+    use bun_paths::portable::from_portable_rooted;
     if let Some(v) = bun_core::getenv_z(bun_core::zstr!("BUN_INSTALL_CACHE_DIR")) {
-        return v.to_vec();
+        return from_portable_rooted(v).into_owned();
     }
     if let Some(home) = bun_core::getenv_z(bun_core::zstr!("HOME")) {
-        let mut p = home.to_vec();
+        let mut p = from_portable_rooted(home).into_owned();
         p.extend_from_slice(b"/.bun/install/cache");
         return p;
     }
@@ -8809,18 +8093,10 @@ fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
 }
 #[cfg(windows)]
 fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
-    let mut info: windows::CONSOLE_SCREEN_BUFFER_INFO = bun_core::ffi::zeroed();
-    // SAFETY: `info` is a valid out-pointer for the duration of the call; a
-    // handle that is not a console makes the call fail rather than misbehave.
-    let rc = unsafe { windows::kernel32::GetConsoleScreenBufferInfo(fd.native(), &raw mut info) };
-    if rc == windows::FALSE {
-        return None;
-    }
-    // `srWindow` is the visible part of the (possibly much taller) screen buffer.
-    let window = info.srWindow;
+    let (col, row) = windows::console::window_size(fd.native())?;
     Some(bun_core::Winsize {
-        row: u16::try_from(i32::from(window.Bottom) - i32::from(window.Top) + 1).ok()?,
-        col: u16::try_from(i32::from(window.Right) - i32::from(window.Left) + 1).ok()?,
+        row,
+        col,
         xpixel: 0,
         ypixel: 0,
     })
@@ -8830,13 +8106,14 @@ fn sink_tty_winsize(_fd: Fd) -> Option<bun_core::Winsize> {
     None
 }
 
-// Backs `bun_core::OutputSink[Sys]` — stderr/mkdir/open/write.
+// Backs `bun_core::OutputSink[Sys]` — stderr/open/write.
 bun_core::link_impl_OutputSink! {
     Sys for extern () => |_this| {
         stderr() => bun_core::output::File(Fd::stderr()),
-        make_path(cwd, dir) => mkdir_recursive_at(cwd, dir).map_err(|_| bun_core::Error::Unexpected),
         create_file(cwd, path) =>
-            openat_a(cwd, path, O::WRONLY | O::CREAT | O::TRUNC, 0o664).map_err(|_| bun_core::Error::Unexpected),
+            File::make_openat(cwd, path, O::WRONLY | O::CREAT | O::TRUNC, 0o664)
+                .map(File::into_raw)
+                .map_err(|_| bun_core::Error::Unexpected),
         write_all_quiet(fd, bytes) => write_all_to_stdio(fd, bytes).is_ok(),
         tty_winsize(fd) => sink_tty_winsize(fd),
         is_terminal(fd) => isatty(fd),
@@ -8870,14 +8147,11 @@ mod owned_handle_tests {
         let to_dir = open_dir_at(root, b"to").expect("open to");
 
         // The dest `to/sub` exists, so the rename must `delete_tree` it first.
-        renameat_concurrently(
+        renameat_concurrently_without_fallback(
             root,
             bun_core::zstr!("from/sub"),
             to_dir,
             bun_core::zstr!("sub"),
-            RenameatConcurrentlyOptions {
-                move_fallback: true,
-            },
         )
         .expect("rename");
 
@@ -8894,6 +8168,43 @@ mod owned_handle_tests {
     }
 }
 
+#[cfg(test)]
+mod mkdir_recursive_tests {
+    use super::*;
+
+    #[test]
+    fn stops_below_a_dangling_link() {
+        let mut calls = 0;
+        let result = mkdir_recursive_with(b"/t/dangling/x", |path| {
+            calls += 1;
+            assert!(calls < 100);
+            let errno = match path {
+                b"/t/dangling/x" => E::ENOENT,
+                _ => E::EEXIST,
+            };
+            Err(Error::from_code(errno, Tag::mkdir))
+        });
+        assert_eq!(result.unwrap_err().get_errno(), E::ENOENT);
+    }
+
+    #[test]
+    fn makes_the_parents_first() {
+        let mut made = vec![b"/t".to_vec()];
+        let result = mkdir_recursive_with(b"/t/a/b/", |path| {
+            if !made
+                .iter()
+                .any(|it| Some(&it[..]) == bun_paths::dirname(path))
+            {
+                return Err(Error::from_code(E::ENOENT, Tag::mkdir));
+            }
+            made.push(path.to_vec());
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(made, [&b"/t"[..], b"/t/a", b"/t/a/b"]);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod normalize_path_windows_tests {
     use super::*;
@@ -8904,17 +8215,14 @@ mod normalize_path_windows_tests {
     }
 
     fn normalize(dir: Fd, path: &str) -> String {
-        let mut buf = bun_paths::w_path_buffer_pool::get();
-        let norm = normalize_path_windows(dir, &wide(path), &mut buf.0[..]).expect(path);
+        let norm = normalize_path_windows(dir, &wide(path)).expect(path);
         String::from_utf16(norm.as_slice()).unwrap()
     }
 
     fn normalize_opts(dir: Fd, path: &str, add_nt_prefix: bool) -> String {
-        let mut buf = bun_paths::w_path_buffer_pool::get();
         let norm = normalize_path_windows_opts(
             dir,
             &wide(path),
-            &mut buf.0[..],
             NormalizePathWindowsOpts { add_nt_prefix },
         )
         .expect(path);
@@ -8922,8 +8230,7 @@ mod normalize_path_windows_tests {
     }
 
     fn normalize_err(dir: Fd, path: &str) -> Error {
-        let mut buf = bun_paths::w_path_buffer_pool::get();
-        match normalize_path_windows(dir, &wide(path), &mut buf.0[..]) {
+        match normalize_path_windows(dir, &wide(path)) {
             Ok(p) => panic!(
                 "expected error for {path}, got {}",
                 String::from_utf16_lossy(p.as_slice())
@@ -8937,8 +8244,7 @@ mod normalize_path_windows_tests {
     /// counting components after `\Device\` would overcount there.
     fn floor_depth(dir: Fd) -> usize {
         for k in 1..64 {
-            let mut buf = bun_paths::w_path_buffer_pool::get();
-            if normalize_path_windows(dir, &wide(&"..\\".repeat(k)), &mut buf.0[..]).is_err() {
+            if normalize_path_windows(dir, &wide(&"..\\".repeat(k))).is_err() {
                 return k - 1;
             }
         }
@@ -9370,17 +8676,10 @@ mod normalize_path_windows_tests {
         let tree = TempTree::new("nt_norm_bound");
         let dir = open_dir_handle(&tree.0);
         let base_len = wide(&normalize(dir.fd(), ".")).len();
-        let rel = "a\\b";
-        // `..`-free path: prefix = whole base, `joined` = `\` + rel, and the
-        // function reserves 8 u16 of headroom.
-        let needed = base_len + 1 + rel.len() + 8;
-        let mut exact = vec![0u16; needed];
-        assert!(normalize_path_windows(dir.fd(), &wide(rel), &mut exact[..]).is_ok());
-        let mut small = vec![0u16; needed - 1];
-        let err = match normalize_path_windows(dir.fd(), &wide(rel), &mut small[..]) {
-            Ok(p) => panic!("expected ENAMETOOLONG, got {:?}", p.as_slice()),
-            Err(e) => e,
-        };
+        let longest = bun_paths::PATH_MAX_WIDE - 1 - (base_len + 1);
+        let rel = |len: usize| format!("a\\{}", "b".repeat(len - 2));
+        assert!(normalize_path_windows(dir.fd(), &wide(&rel(longest))).is_ok());
+        let err = normalize_err(dir.fd(), &rel(longest + 1));
         assert_eq!(err.get_errno(), E::ENAMETOOLONG);
     }
 
@@ -9401,7 +8700,7 @@ mod normalize_path_windows_tests {
             )
             .expect("open NUL"),
         );
-        assert_eq!(normalize_err(nul.fd(), ".\\x").get_errno(), E::BADFD);
+        assert_eq!(normalize_err(nul.fd(), ".\\x").get_errno(), E::EBADFD);
     }
 
     #[test]

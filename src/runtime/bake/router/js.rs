@@ -1,7 +1,5 @@
 //! `JSFrameworkRouter`: a JS class for testing the router.
 
-use bun_paths::strings;
-
 use bun_alloc::{AllocError, Arena};
 use bun_collections::BoundedArray;
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -33,7 +31,7 @@ impl JSFrameworkRouter {
         let options = options.to_js();
         if !options.is_object() {
             return Err(global.throw_invalid_arguments(format_args!(
-                "FrameworkRouter needs an object as it's first argument",
+                "FrameworkRouter needs an object as its first argument",
             )));
         }
 
@@ -47,13 +45,10 @@ impl JSFrameworkRouter {
             global,
         )?;
 
-        let abs_root: Box<[u8]> = strings::without_trailing_slash(paths::resolve_path::join_abs::<
-            paths::platform::Auto,
-        >(
-            bun_resolver::fs::FileSystem::get().top_level_dir(),
-            root.slice(),
-        ))
-        .into();
+        let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
+        let abs_root: Box<[u8]> = paths::Path::resolve(&[top_level_dir, root.slice()])
+            .as_bytes()
+            .into();
 
         let types: Box<[Type]> = Box::new([Type {
             abs_root: abs_root.clone(),

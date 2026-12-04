@@ -46,9 +46,10 @@ const guessHandleType = internalDgram.guessHandleType;
 const kOwnerSymbol = Symbol("owner symbol");
 const async_id_symbol = Symbol("async_id_symbol");
 
-const { throwNotImplemented, ErrnoException, ExceptionWithHostPort } = require("internal/shared");
+const { throwNotImplemented, ErrnoException, ExceptionWithHostPort, builtinChannel } = require("internal/shared");
 const {
   validateString,
+  validateStringWithoutNullBytes,
   validateNumber,
   validateFunction,
   validatePort,
@@ -327,9 +328,18 @@ interface UDPHandle {
   [kOwnerSymbol]?: $Node.DgramSocket;
 }
 
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/dgram.js#L31-L42
+function defaultLookup(address: string, family: number, callback: LookupCallback) {
+  if (isIP(address) === family) {
+    process.nextTick(callback, null, address, family);
+    return;
+  }
+  return require("node:dns").lookup(address, family, callback);
+}
+
 function newHandle(type: string, lookup: LookupFunction | undefined) {
   if (lookup === undefined) {
-    lookup = require("node:dns").lookup as LookupFunction;
+    lookup = defaultLookup;
   } else {
     validateFunction(lookup, "lookup");
   }
@@ -540,7 +550,7 @@ function onMessage(nread: number, handle: UDPHandle, buf: Buffer, rinfo: RemoteI
   self.emit("message", buf, rinfo);
 }
 
-let udpSocketChannel: ReturnType<typeof import("./diagnostics_channel").default.channel> | undefined;
+const udpSocketChannel = builtinChannel("udp.socket");
 
 function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?: MessageListener) {
   EventEmitter.$call(this);
@@ -611,9 +621,6 @@ function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?:
       this.once("close", disposable[SymbolDispose]);
     }
   }
-  if (!udpSocketChannel) {
-    udpSocketChannel = require("node:diagnostics_channel").channel("udp.socket");
-  }
   if (udpSocketChannel.hasSubscribers) {
     udpSocketChannel.publish({
       socket: this,
@@ -678,6 +685,7 @@ function bufferSize(self: $Node.DgramSocket, size: number, buffer: boolean) {
 Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , callback */) {
   // bind(cb): a function first argument is the callback, not a port.
   let port = typeof port_ === "function" ? null : port_;
+  let address = port !== null && typeof port === "object" ? port.address : address_;
 
   healthCheck(this);
   const state = this[kStateSymbol];
@@ -685,6 +693,8 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
   if (state.bindState !== BIND_STATE_UNBOUND) {
     throw $ERR_SOCKET_ALREADY_BOUND();
   }
+
+  if (typeof address === "string") validateStringWithoutNullBytes(address, "address");
 
   state.bindState = BIND_STATE_BINDING;
 
@@ -735,16 +745,13 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
     return this;
   }
 
-  let address;
-  let exclusive;
+  let exclusive = false;
 
   if (port !== null && typeof port === "object") {
-    address = port.address || "";
     exclusive = !!port.exclusive;
     port = port.port;
-  } else {
-    address = typeof address_ === "function" ? "" : address_;
-    exclusive = false;
+  } else if (typeof address === "function") {
+    address = "";
   }
 
   // Defaulting address for bind to all interfaces
@@ -960,7 +967,7 @@ Socket.prototype.connect = function (this: $Node.DgramSocket, port, address, cal
     address = "";
   }
 
-  validateString(address, "address");
+  validateStringWithoutNullBytes(address, "address");
 
   const state = this[kStateSymbol];
 
@@ -1189,7 +1196,7 @@ Socket.prototype.send = function (this: $Node.DgramSocket, buffer, offset, lengt
     callback = address;
     address = undefined;
   } else if (address != null) {
-    validateString(address, "address");
+    validateStringWithoutNullBytes(address, "address");
   }
 
   healthCheck(this);

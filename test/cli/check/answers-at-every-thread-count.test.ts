@@ -264,6 +264,22 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       `${file}(${line},33): error TS2304: Cannot find name 'x'.`,
     ]),
   },
+  "a missing name in a `@type` tag that only an earlier file reads": {
+    files: {
+      "a.js": "import('./b');\n/** @type {typeof x} */\nexports.y = 1;\n",
+      "b.js": "const a = require('./a');\na.y;\n",
+      "c.js":
+        "import('./d');\nclass C {\n  constructor() {\n    /** @type {{ a: typeof z }} */\n    this.p = {};\n  }\n}\nexports.C = C;\n",
+      "d.js": "const c = require('./c');\nnew c.C().p.q;\n",
+    },
+    options: { allowJs: true, checkJs: true },
+    errors: [
+      "a.js(2,19): error TS2304: Cannot find name 'x'.",
+      "c.js(4,28): error TS2304: Cannot find name 'z'.",
+      "c.js(5,5): error TS2741: Property 'a' is missing in type '{}' but required in type '{ a: any; }'.",
+      "d.js(2,13): error TS2339: Property 'q' does not exist on type '{ a: any; }'.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

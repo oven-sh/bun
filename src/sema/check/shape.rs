@@ -4179,10 +4179,30 @@ impl<'p, 's> Checker<'p, 's> {
                 origin: Origin::ObjectLiteral(file, e, ..),
                 ..
             } => {
-                if let ExprKind::Object(props) = self.hir(file)[e].kind {
-                    for p in props.iter() {
+                let hir = self.hir(file);
+                let ExprKind::Object(props) = hir[e].kind else {
+                    return;
+                };
+                let mut may_repeat = props.len() > 1;
+                for p in props.iter() {
+                    if !matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand) {
                         self.resolve_member_of_literal(file, p, is_widening);
+                        continue;
                     }
+                    let member = self.type_of_literal_prop(file, p);
+                    if !self.contains_object_or_array_literal(member) {
+                        continue;
+                    }
+                    if may_repeat {
+                        if let Some(named) = self.named_members_if_names_repeat(file, props) {
+                            for p in named {
+                                self.resolve_member_of_literal(file, p, is_widening);
+                            }
+                            return;
+                        }
+                        may_repeat = false;
+                    }
+                    self.resolve_spread_symbols_in(member, is_widening);
                 }
             }
             TypeData::Synth(shape) => {
@@ -4210,6 +4230,43 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => {}
         }
+    }
+
+    /// `getNamedMembers` of the `propertiesTable` of an object literal with the members `props`. `None` if each has a name
+    /// of its own. The last member of a name stays, and comes where the first one does.
+    fn named_members_if_names_repeat(
+        &mut self,
+        file: FileId,
+        props: Span<PropId>,
+    ) -> Option<Vec<PropId>> {
+        let hir = self.hir(file);
+        let is_accessor = |p: PropId| matches!(hir[p].kind, PropKind::Getter | PropKind::Setter);
+        let has_many = props.len() > 8;
+        let mut indexes = FxHashMap::<Atom, usize>::default();
+        let mut names = SmallVec::<[Option<Atom>; 8]>::new();
+        let mut named = SmallVec::<[PropId; 8]>::new();
+        for p in props.iter() {
+            let name = self.name_of_literal_member(file, p);
+            let first = match name {
+                None => None,
+                Some(name) if has_many => {
+                    let index = *indexes.entry(name).or_insert(named.len());
+                    (index < named.len()).then_some(index)
+                }
+                Some(_) => names.iter().position(|&other| other == name),
+            };
+            match first {
+                // The two accessors of a symbol.
+                Some(first) if !is_accessor(p) || !is_accessor(named[first]) => named[first] = p,
+                _ => {
+                    named.push(p);
+                    if !has_many {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        (named.len() < props.len()).then(|| named.into_vec())
     }
 
     /// `resolve_spread_symbols` for the property declared by `p`, a member of an object literal.
@@ -4261,10 +4318,14 @@ impl<'p, 's> Checker<'p, 's> {
         !later.any(|q| self.name_of_literal_member(file, q) == name)
     }
 
+    fn contains_object_or_array_literal(&self, ty: TypeId) -> bool {
+        let flags = self.types().object_flags(ty);
+        flags.contains(ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+    }
+
     /// Continues `resolve_spread_symbols` with `member`, a property's type.
     fn resolve_spread_symbols_in(&mut self, member: TypeId, is_widening: bool) {
-        let flags = self.types().object_flags(member);
-        if !flags.contains(ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL) {
+        if !self.contains_object_or_array_literal(member) {
             return;
         }
         if is_widening {

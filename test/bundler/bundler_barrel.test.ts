@@ -2575,6 +2575,22 @@ describe("bundler", () => {
       target: "node",
       run: sharedReaderRuns,
     });
+    // Here the statement and the module that it initializes are in two chunks:
+    // d imports "pkg/lib.js" directly, so that file is in a chunk of a, b, c and
+    // d. The chunk of "/shared.js" imports that chunk for the symbols it reads.
+    // Only the statement's dependency makes it load the barrel's chunk.
+    itBundled("barrel/ExportStarOfLazyModuleSplittingStatementInOtherChunkThanItsModule", {
+      files: {
+        ...sharedReader,
+        ...star,
+        "/d.js": `import { computed } from "pkg/lib.js";\nconsole.log("d", computed);`,
+      },
+      entryPoints: ["/a.js", "/b.js", "/c.js", "/d.js"],
+      splitting: true,
+      outdir: "/out",
+      target: "node",
+      run: [...sharedReaderRuns, { file: "/out/d.js", stdout: "d 500" }],
+    });
     // The same with an own export of the barrel that a and b use. This one is
     // right without the statement's dependency, for a and b.
     itBundled("barrel/ExportStarOfLazyModuleSplittingReaderInSharedChunkOwnExport", {

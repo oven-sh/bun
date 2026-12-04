@@ -26,6 +26,7 @@ interface Options {
   encoding?: string;
   objectMode?: boolean;
   writableObjectMode?: boolean;
+  decodeStrings?: boolean;
 }
 const reject: Options = { rejectGarbageAfterEnd: true };
 type Stream = zlib.Inflate & {
@@ -33,6 +34,7 @@ type Stream = zlib.Inflate & {
   _rejectGarbageAfterEnd: boolean;
   _finishFlushFlag: number;
   _processChunk(chunk: Buffer, flushFlag: number): Buffer;
+  _processChunk(chunk: Buffer, flushFlag: number, callback: (error?: NodeJS.ErrnoException) => void): void;
 };
 interface Decoder {
   name: string;
@@ -178,7 +180,7 @@ describe("rejectGarbageAfterEnd: true", () => {
         }
       });
 
-      // end() gives its callback the error of the stream whatever the driver does. A write() shows what the driver gives.
+      // end() gives its callback the error of the stream whatever the driver does. A write() shows the driver's first call.
       test("the write that left trailing input gets the error, from a stream that is destroyed by then", async () => {
         const stream = decoder.create({ ...reject, autoDestroy: false });
         const seen = await new Promise(resolve => {
@@ -188,6 +190,20 @@ describe("rejectGarbageAfterEnd: true", () => {
           });
         });
         assert.deepStrictEqual(seen, decoder.frames ? "not called" : [trailingJunk.code, true, null]);
+      });
+
+      // Writable drops a second call of a write callback on a destroyed stream. Here no Writable is in between.
+      test("_processChunk() with a callback gets the error, and one call", async () => {
+        const stream = decoder.create(reject);
+        const calls: string[] = [];
+        await new Promise(resolve => {
+          stream.on("error", () => {}).on("close", () => setImmediate(resolve));
+          stream._processChunk(Buffer.concat([a, junk]), stream._finishFlushFlag, error => {
+            calls.push(error ? String(error.code) : "ok");
+            setImmediate(resolve);
+          });
+        });
+        assert.deepStrictEqual(calls, decoder.frames ? [] : [trailingJunk.code]);
       });
 
       test("reset() keeps the option", async () => {
@@ -360,23 +376,32 @@ describe("validation", () => {
     }
   });
 
-  // ZlibBase copies the own enumerable keys of options that set `encoding`, `objectMode` or `writableObjectMode`, and
-  // stores its flag from the copy. gzip and zstd get their native flag from the options as given. Node.js does both:
-  // https://github.com/nodejs/node/blob/v26.12.1/lib/zlib.js#L270-L305
-  test("an inherited option is off in the JS driver when ZlibBase copies the options", async () => {
-    for (const extra of [{ encoding: "utf8" }, { objectMode: true }, { writableObjectMode: true }] as Options[]) {
-      const copied = (): Options => Object.assign(Object.create(reject), extra);
-      for (const decoder of decoders) {
-        const input = Buffer.concat([decoder.compress("a"), junk]);
-        assert.strictEqual(decoder.create(copied())._rejectGarbageAfterEnd, false);
-        if (decoder.frames) await assertFails(decoder, input, copied(), trailingJunk);
-        else await assertDecodes(decoder, input, copied(), "a");
-      }
-      // The gzip decoder does not go on to the second member, and the JS driver does not refuse it.
-      const members = Buffer.concat([gunzip.compress("a"), gunzip.compress("b")]);
-      await assertDecodes(gunzip, members, copied(), "a");
-      await assertFails(gunzip, members, { ...reject, ...extra }, trailingJunk);
+  // Node.js copies the own enumerable keys of options that set `encoding`, `objectMode`, `writableObjectMode` or
+  // `decodeStrings: false`, and stores the flag of the JS driver from the copy. gzip and zstd get their native flag
+  // from the options as given: https://github.com/nodejs/node/blob/v26.12.1/lib/zlib.js#L270-L305
+  async function assertOffInTheCopy(extra: Options) {
+    const copied = (): Options => Object.assign(Object.create(reject), extra);
+    for (const decoder of decoders) {
+      const input = Buffer.concat([decoder.compress("a"), junk]);
+      assert.strictEqual(decoder.create(copied())._rejectGarbageAfterEnd, false);
+      if (decoder.frames) await assertFails(decoder, input, copied(), trailingJunk);
+      else await assertDecodes(decoder, input, copied(), "a");
     }
+    // The gzip decoder does not go on to the second member, and the JS driver does not refuse it.
+    const members = Buffer.concat([gunzip.compress("a"), gunzip.compress("b")]);
+    await assertDecodes(gunzip, members, copied(), "a");
+    await assertFails(gunzip, members, { ...reject, ...extra }, trailingJunk);
+  }
+
+  test("an inherited option is off in the JS driver when ZlibBase copies the options", async () => {
+    await assertOffInTheCopy({ encoding: "utf8" });
+    await assertOffInTheCopy({ objectMode: true });
+    await assertOffInTheCopy({ writableObjectMode: true });
+  });
+
+  // Bun: ZlibBase does not copy the options for `decodeStrings: false`, so there the option stays on.
+  test("and when the options have decodeStrings: false", { todo: true }, async () => {
+    await assertOffInTheCopy({ decodeStrings: false });
   });
 
   // The JS driver reads the property at each write. The native flag of gzip and zstd is fixed at construction.

@@ -596,22 +596,48 @@ fn threads_for_sources_read() -> usize {
     THREADS_FOR_ANY_PROGRAM + SOURCE_BYTES_READ.load(Ordering::Relaxed) / SOURCE_BYTES_PER_THREAD
 }
 
+static BUILDS_NOW: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct BuildNow;
+
+impl BuildNow {
+    pub(crate) fn begin() -> BuildNow {
+        BUILDS_NOW.fetch_add(1, Ordering::AcqRel);
+        BuildNow
+    }
+}
+
+impl Drop for BuildNow {
+    fn drop(&mut self) {
+        BUILDS_NOW.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// From now on the dedicated pool starts no more threads than there is source text for: `THREADS_FOR_ANY_PROGRAM`, and one more for every `SOURCE_BYTES_PER_THREAD` reported to `did_read_source` since this call.
-pub fn fit_threads_to_sources() {
+pub fn fit_threads_to_sources() -> ChosenThreads {
+    let build = BuildNow::begin();
     SOURCE_BYTES_READ.store(0, Ordering::Relaxed);
     FITS_THREADS_TO_SOURCES.store(true, Ordering::Relaxed);
     if let Some(pool) = dedicated_pool() {
         pool.limit_threads(THREADS_FOR_ANY_PROGRAM);
     }
+    ChosenThreads {
+        count: 0,
+        _build: build,
+    }
 }
 
-/// The threads of a build whose thread count somebody chose. The builds of a process share the dedicated pool: it starts no more
+/// The threads of a build whose thread count somebody chose, or 0 if nobody did. The builds of a process share the dedicated pool: it starts no more
 /// threads than those that have not ended chose together.
-pub struct ChosenThreads(usize);
+pub struct ChosenThreads {
+    count: usize,
+    _build: BuildNow,
+}
 
 impl ChosenThreads {
     /// Undoes `fit_threads_to_sources`.
     pub fn new(count: NonZeroUsize) -> ChosenThreads {
+        let build = BuildNow::begin();
         FITS_THREADS_TO_SOURCES.store(false, Ordering::Relaxed);
         let mut chosen = CHOSEN_THREADS.lock();
         *chosen += count.get();
@@ -619,14 +645,20 @@ impl ChosenThreads {
             pool.allow_threads(*chosen);
             pool.limit_threads(*chosen);
         }
-        ChosenThreads(count.get())
+        ChosenThreads {
+            count: count.get(),
+            _build: build,
+        }
     }
 }
 
 impl Drop for ChosenThreads {
     fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
         let mut chosen = CHOSEN_THREADS.lock();
-        *chosen -= self.0;
+        *chosen -= self.count;
         if let Some(pool) = dedicated_pool()
             && *chosen != 0
         {
@@ -659,6 +691,7 @@ pub fn did_read_source(bytes: usize) {
 pub(crate) struct PoolOfChecks {
     pool: &'static bun_threading::ThreadPool,
     allowed: Guarded<usize>,
+    is_of_builds: bool,
 }
 
 impl PoolOfChecks {
@@ -666,11 +699,29 @@ impl PoolOfChecks {
         PoolOfChecks {
             pool,
             allowed: Guarded::new(0),
+            is_of_builds: false,
         }
     }
 
+    pub(crate) fn of_builds(pool: &'static bun_threading::ThreadPool) -> PoolOfChecks {
+        PoolOfChecks {
+            is_of_builds: true,
+            ..PoolOfChecks::new(pool)
+        }
+    }
+
+    /// While a build runs, its own limit stands, and a check only allows more.
+    fn may_limit(&self) -> bool {
+        !self.is_of_builds || BUILDS_NOW.load(Ordering::Acquire) == 0
+    }
+
+    /// Of the pool that `region_pool` returns now, which is another one after the first build.
     fn get() -> Option<&'static PoolOfChecks> {
         static POOL: OnceLock<Option<PoolOfChecks>> = OnceLock::new();
+        static POOL_OF_BUILDS: OnceLock<PoolOfChecks> = OnceLock::new();
+        if let Some(pool) = LOWERING_POOL.get().filter(|_| !cfg!(test)) {
+            return Some(POOL_OF_BUILDS.get_or_init(|| PoolOfChecks::of_builds(pool)));
+        }
         let pool = POOL.get_or_init(|| {
             let is_new = dedicated_pool().is_none();
             use_dedicated_pool("Bun Check");
@@ -691,7 +742,7 @@ impl AllowedThreads {
         if let Some(pool) = pool {
             let mut allowed = pool.allowed.lock();
             *allowed += threads;
-            match *allowed == threads {
+            match *allowed == threads && pool.may_limit() {
                 true => pool.pool.limit_threads(threads),
                 false => pool.pool.allow_threads(*allowed),
             }
@@ -727,6 +778,7 @@ impl Drop for AllowedThreads {
         // `Relaxed`: nothing else refers to `self` any more.
         *allowed -= self.threads.load(Ordering::Relaxed);
         match *allowed == 0 {
+            _ if !pool.may_limit() => {}
             true => pool.pool.allow_threads(usize::MAX),
             false => pool.pool.limit_threads(*allowed),
         }
@@ -2172,7 +2224,11 @@ pub fn check_provided_then<R>(
             disk.fitted = Some(FittedThreads::new(pool));
             None
         }
-        (false, _) => Some(AllowedThreads::new(pool, threads)),
+        (false, _) => {
+            // A build that asks for a check passes its own number of threads.
+            let pool = pool.filter(|pool| pool.may_limit());
+            Some(AllowedThreads::new(pool, threads))
+        }
     };
     let runs_now = RunsNow::begin();
     if disk.io_pool().is_some() {

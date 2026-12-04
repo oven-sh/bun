@@ -587,9 +587,9 @@ impl Disk {
     }
 
     fn did_read(&self, bytes: usize) {
-        crate::did_read_source(bytes);
-        if let Some(fitted) = &self.fitted {
-            fitted.did_read(bytes);
+        match &self.fitted {
+            Some(fitted) => fitted.did_read(bytes),
+            None => crate::did_read_source(bytes),
         }
     }
 

@@ -201,6 +201,32 @@ mod tests {
     }
 
     #[test]
+    fn a_check_limits_the_pool_of_builds_only_while_no_build_runs() {
+        set_up_output();
+        const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;
+        let pool = pool_of_at_most(64);
+        let checks: &'static crate::PoolOfChecks =
+            Box::leak(Box::new(crate::PoolOfChecks::of_builds(pool)));
+        let build = crate::BuildNow::begin();
+        pool.limit_threads(4);
+        let check = crate::FittedThreads::new(Some(checks));
+        assert_eq!(pool.allowed_threads(), FOR_ANY);
+        check.did_read(3 * crate::FittedThreads::SOURCE_BYTES_PER_THREAD);
+        assert_eq!(pool.allowed_threads(), FOR_ANY + 3);
+        drop(check);
+        assert_eq!(pool.allowed_threads(), FOR_ANY + 3);
+        pool.allow_threads(32);
+        let check = crate::FittedThreads::new(Some(checks));
+        assert_eq!(pool.allowed_threads(), 32);
+        drop(check);
+        drop(build);
+        let check = crate::FittedThreads::new(Some(checks));
+        assert_eq!(pool.allowed_threads(), FOR_ANY);
+        drop(check);
+        assert_eq!(pool.allowed_threads(), pool.max_threads());
+    }
+
+    #[test]
     fn threads_join_a_region_as_its_check_reads_more() {
         const MORE: usize = 5;
         let wanted = crate::FittedThreads::FOR_ANY_CHECK + MORE;

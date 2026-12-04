@@ -711,13 +711,10 @@ impl<'a> Build<'a> {
         self.clock.start(Stage::Load);
         let mut steps = StepClock::new(Stage::Load);
         let options = self.options;
-        self.chosen_threads = match options.aot.thread_count {
-            None => {
-                fit_threads_to_sources();
-                None
-            }
-            Some(_) => Some(ChosenThreads::new(self.threads)),
-        };
+        self.chosen_threads = Some(match options.aot.thread_count {
+            None => fit_threads_to_sources(),
+            Some(_) => ChosenThreads::new(self.threads),
+        });
         let disk = create_disk(options, self.threads);
         let application_session = sessions.application;
         let atoms = Interner::new_in(application_session);

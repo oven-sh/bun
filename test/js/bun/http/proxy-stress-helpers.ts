@@ -17,7 +17,7 @@ import net from "node:net";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import { once } from "node:events";
-import { tls as tlsCert } from "harness";
+import { isAndroid, isLinux, tls as tlsCert } from "harness";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Environment hygiene: ambient HTTP_PROXY / NO_PROXY on CI hosts will reroute
@@ -721,6 +721,20 @@ export interface DeadPort {
  * `listen(0)`, and not listening, so `connect()` to it is refused. Do not
  * simplify to bind-then-close: that frees the port into exactly the pool
  * `listen(0)` draws from, and a sibling `test.concurrent` will take it.
+ *
+ * On Linux, a later `connect()` to a port that an earlier `connect()` picked
+ * can get that same port as its source port. The socket then connects to
+ * itself (about 1 in 14k dials): the dial that the test needs refused
+ * succeeds, and the socket reads back what it writes. So on Linux the holder
+ * `bind()`s its port before it connects (`localAddress`). Linux does not give
+ * a port that `bind()` picked to a `connect()`.
+ *
+ * Keep `localAddress` to Linux. That cure is a property of Linux's port
+ * allocator, and Bun sets `SO_REUSEADDR` for the `bind()`. With it, FreeBSD
+ * can pick a port that a wildcard listener holds, and that port is not dead.
+ *
+ * Do not return `sink`'s port instead. On Windows, `listen(0)` hands out the
+ * port of a closed listener while its accepted socket is still open.
  */
 export async function deadPort(): Promise<DeadPort> {
   let accepted: net.Socket | undefined;
@@ -730,7 +744,12 @@ export async function deadPort(): Promise<DeadPort> {
   });
   sink.listen(0, "127.0.0.1");
   await once(sink, "listening");
-  const holder = net.connect({ host: "127.0.0.1", port: (sink.address() as net.AddressInfo).port });
+  const holder = net.connect({
+    host: "127.0.0.1",
+    port: (sink.address() as net.AddressInfo).port,
+    // Android runs the Linux kernel.
+    localAddress: isLinux || isAndroid ? "127.0.0.1" : undefined,
+  });
   holder.on("error", () => {});
   await once(holder, "connect");
   const port = (holder.address() as net.AddressInfo).port;

@@ -914,6 +914,7 @@ impl<'s> Program<'s> {
             loop_values: Vec::new(),
             unmarked_rejections: 0,
             interrupted_barrier: None,
+            interrupted_cycle_at: 0,
             non_circular_returns: Vec::new(),
             any_returns_in_resolution: 0,
             comparisons_waiting_for_returns: Vec::new(),
@@ -2329,6 +2330,8 @@ pub struct Checker<'p, 's> {
     /// The index and the serial of the outermost barrier in progress that a cycle hasn't been marked for, and the serial of the
     /// innermost frame at the last such cycle.
     interrupted_barrier: Option<(usize, u64, u64)>,
+    /// The last query at which a cycle wasn't marked because of `is_interrupted_since`.
+    interrupted_cycle_at: u64,
     /// The index in `stack` from which a query counts as in progress.
     resolution_start: usize,
     /// Number of times frames were marked non-cacheable for any reason except `mark_tainted_by_pattern_from`.
@@ -4471,6 +4474,13 @@ impl<'p, 's> Checker<'p, 's> {
             })
     }
 
+    /// The index of `interrupted_barrier` if it's still there.
+    fn interrupted_barrier_in_progress(&self) -> Option<usize> {
+        let (barrier, serial, _) = self.interrupted_barrier?;
+        let frame = self.frames.get(barrier)?;
+        (frame.serial == serial).then_some(barrier)
+    }
+
     /// `pushTypeResolution` when the query is already in progress at `i`. Every resolution from
     /// there up is in the cycle and resolves to `any`. Returns false and marks nothing if
     /// TypeScript doesn't search that far down, or wouldn't have made the query.
@@ -4491,6 +4501,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if self.is_interrupted_since(i) {
             self.unmarked_rejections += 1;
+            self.interrupted_cycle_at = self.work;
             return false;
         }
         // Nearly every member of one cycle is a member of the cycle before.
@@ -5594,6 +5605,12 @@ impl<'p, 's> Checker<'p, 's> {
             Some(from) if !flow => depth.max(from.saturating_sub(1)),
             _ => depth,
         });
+        // TypeScript makes another query instead of the one behind the barrier, and that one marks the cycle.
+        let barrier = match !is_behind_barrier && self.interrupted_cycle_at >= frame.serial {
+            true => self.interrupted_barrier_in_progress(),
+            false => None,
+        };
+        let scope = scope.map(|depth| barrier.map_or(depth, |barrier| depth.max(barrier)));
         if !frame.circular
             && let Some(depth) = scope
             && let Some(scope) = self.frames.get(depth)
@@ -5689,6 +5706,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if entry.event_bits & 8 != 0 {
             self.rejected_at = self.work;
+        }
+        if (self.interrupted_barrier_in_progress()).is_some_and(|barrier| barrier <= depth) {
+            self.interrupted_cycle_at = self.work;
         }
         // The counters that guard the other memo tables change if they changed then.
         let is_early_limit =

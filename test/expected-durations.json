@@ -52621,6 +52621,10 @@
     "windows": 220,
     "windows-aarch64": 220
   },
+  "cli/check/misplaced-import-aliases.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/modules-imported-in-two-modes.test.ts": {
     "default": 80,
     "asan": 470,
@@ -52648,6 +52652,10 @@
     "musl": 70,
     "windows": 120,
     "windows-aarch64": 140
+  },
+  "cli/check/names-not-found-in-later-entry-points.test.ts": {
+    "default": 500,
+    "asan": 2000
   },
   "cli/check/names-of-type-predicates.test.ts": {
     "default": 190,

@@ -1,0 +1,206 @@
+// Import aliases where they aren't allowed, beside names that aren't found.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { run } from "../../aot/harness/run";
+
+const compilerOptions = {
+  strict: true,
+  noEmit: true,
+  target: "esnext",
+  module: "esnext",
+  moduleResolution: "bundler",
+  lib: ["esnext"],
+  types: [],
+  skipLibCheck: true,
+};
+const misplaced = "error TS1232: An import declaration can only be used at the top level of a namespace or module.";
+
+// The errors are those of TypeScript 7.0.2.
+test.concurrent.each<[string, string, string[]]>([
+  [
+    "a name that only lacks its class, in a static block",
+    `class C {
+  static {
+    for (;;) import v = w;
+    arguments;
+  }
+}
+`,
+    [
+      `main.ts(3,14): ${misplaced}`,
+      "main.ts(4,5): error TS2662: Cannot find name 'arguments'. Did you mean the static member 'C.arguments'?",
+    ],
+  ],
+  [
+    "a static member and an instance member",
+    `class C {
+  static own = 1;
+  field = 1;
+  static {
+    for (;;) import v = w;
+    own;
+  }
+  method() {
+    for (;;) import v = w;
+    field;
+  }
+}
+`,
+    [
+      `main.ts(5,14): ${misplaced}`,
+      "main.ts(6,5): error TS2662: Cannot find name 'own'. Did you mean the static member 'C.own'?",
+      `main.ts(9,14): ${misplaced}`,
+      "main.ts(10,5): error TS2663: Cannot find name 'field'. Did you mean the instance member 'this.field'?",
+    ],
+  ],
+  [
+    "a name in the constraint of a type parameter, and the base of a class",
+    `declare function d(): void;
+function f<T extends ReturnType<typeof missing>>() {
+  switch (1 as number) {
+    case 1:
+      @d()
+      class C extends Missing {}
+    default:
+      import v = C.a;
+  }
+}
+`,
+    [
+      "main.ts(2,40): error TS2304: Cannot find name 'missing'.",
+      "main.ts(5,8): error TS1238: Unable to resolve signature of class decorator when called as an expression.",
+      "main.ts(6,23): error TS2304: Cannot find name 'Missing'.",
+      `main.ts(8,7): ${misplaced}`,
+      "main.ts(8,18): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+    ],
+  ],
+  [
+    "an enum with a member that is the alias",
+    `function f() {
+  while (missing) enum E { B = v }
+  switch (other) {
+    case 1:
+      import v = E.a;
+  }
+}
+`,
+    [
+      "main.ts(2,10): error TS2304: Cannot find name 'missing'.",
+      "main.ts(3,11): error TS2304: Cannot find name 'other'.",
+      `main.ts(5,7): ${misplaced}`,
+      "main.ts(5,7): error TS2303: Circular definition of import alias 'v'.",
+      "main.ts(5,20): error TS2694: Namespace 'E' has no exported member 'a'.",
+    ],
+  ],
+  [
+    "the same in a static block",
+    `class C {
+  static {
+    if (missing) {
+      enum E { A = v as A }
+      while (true) import v = E.a;
+    }
+    if (() => other) {}
+  }
+}
+`,
+    [
+      "main.ts(3,9): error TS2304: Cannot find name 'missing'.",
+      `main.ts(5,20): ${misplaced}`,
+      "main.ts(5,20): error TS2303: Circular definition of import alias 'v'.",
+      "main.ts(5,33): error TS2694: Namespace 'E' has no exported member 'a'.",
+      "main.ts(7,9): error TS2872: This kind of expression is always truthy.",
+      "main.ts(7,15): error TS2304: Cannot find name 'other'.",
+    ],
+  ],
+  [
+    "an enum that needs the missing name for a value, and a misplaced default export",
+    `export {};
+enum E7 { A, B = missing as any }
+{ export default E7.a; }
+`,
+    [
+      "main.ts(2,18): error TS2304: Cannot find name 'missing'.",
+      "main.ts(3,3): error TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(3,21): error TS2551: Property 'a' does not exist on type 'typeof E7'. Did you mean 'A'?",
+    ],
+  ],
+  [
+    "a missing name in an export, asked for by an import of the file itself",
+    `import * as self from "./main";
+{
+  class C extends Missing {}
+  import v = C.a;
+}
+export { other };
+`,
+    [
+      "main.ts(3,19): error TS2304: Cannot find name 'Missing'.",
+      "main.ts(4,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+      "main.ts(6,10): error TS2304: Cannot find name 'other'.",
+    ],
+  ],
+  [
+    "a missing name in an export before the class",
+    `export { other };
+{
+  class C extends Missing {}
+  import v = C.a;
+}
+`,
+    [
+      "main.ts(1,10): error TS2304: Cannot find name 'other'.",
+      "main.ts(3,19): error TS2304: Cannot find name 'Missing'.",
+      "main.ts(4,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+    ],
+  ],
+  [
+    "a missing name in an import before the class",
+    `import q = Other.a;
+{
+  class C extends Missing {}
+  import v = C.a;
+}
+export {};
+`,
+    [
+      "main.ts(1,12): error TS2503: Cannot find namespace 'Other'.",
+      "main.ts(3,19): error TS2304: Cannot find name 'Missing'.",
+      "main.ts(4,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+    ],
+  ],
+  [
+    "a missing name in an export after the class",
+    `{
+  class C extends Missing {}
+  import v = C.a;
+}
+export { other };
+`,
+    [
+      "main.ts(2,9): error TS2310: Type 'C' recursively references itself as a base type.",
+      "main.ts(2,9): error TS2506: 'C' is referenced directly or indirectly in its own base expression.",
+      "main.ts(2,19): error TS2304: Cannot find name 'Missing'.",
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(3,3): error TS2303: Circular definition of import alias 'v'.",
+      "main.ts(3,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+      "main.ts(5,10): error TS2304: Cannot find name 'other'.",
+    ],
+  ],
+])("%s", async (_, text, errors) => {
+  using dir = tempDir("check-misplaced-import-aliases", {
+    "main.ts": text,
+    "tsconfig.json": JSON.stringify({ compilerOptions }),
+  });
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  const told = (stdout + stderr).matchAll(/^main\.ts\((\d+),(\d+)\): error .*$/gm);
+  const sorted = [...told].sort((a, b) => +a[1] - +b[1] || +a[2] - +b[2] || (a[0] < b[0] ? -1 : 1));
+  expect(sorted.map(([line]) => line)).toEqual(errors);
+  expect(exitCode).toBe(1);
+});

@@ -503,11 +503,6 @@ impl<'s> Task<'s> {
         }
     }
 
-    /// True if every earlier file in program order is final, or this task has checked it.
-    pub(super) fn is_first_in_order(&self) -> bool {
-        self.is_first_in_order.get() || self.is_trusted
-    }
-
     /// For a cycle whose members are `stack[from..]`, in a task that isn't discarded because of it.
     #[inline(never)]
     fn keep_results_of_cycle(&self, from: usize) {

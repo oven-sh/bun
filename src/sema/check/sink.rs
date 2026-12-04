@@ -597,7 +597,7 @@ impl Checker<'_, '_> {
         self.task.commit_only_between_files();
         let is_late = |visited: FileId| !self.is_checked_no_later_than(visited, file);
         if self.task.file.is_some_and(is_late)
-            && !self.task.is_first_in_order()
+            && !self.task.is_trusted_about_every_cycle()
             && !self.is_reported_for_good(file)
         {
             self.task.discard_until_imports_are_checked();

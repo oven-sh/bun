@@ -1546,7 +1546,7 @@ impl Checker<'_, '_> {
             self.keep_until_checked();
         }
         self.keep_unreached_jsdoc_until_checked(file, hir[e].pos);
-        self.note_look_at_export_equals(file);
+        self.note_look_for_identifier(file, e, name);
         if self.task.file == Some(file) {
             let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
             let key = (file, hir[e].pos);
@@ -2487,6 +2487,69 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// `note_look_for_suggestion` for the identifier `e`, which doesn't resolve to a value.
+    fn note_look_for_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let (files, bound) = (self.files(), self.bound(file));
+        if self.task.file != Some(file)
+            || self.discards_errors_of_export_equals.is_some()
+            || files
+                .export(files.file_symbol(file), known::export_equals)
+                .is_none()
+        {
+            return;
+        }
+        let scope = [&bound.free_idents[..], &bound.alias_idents[..]]
+            .into_iter()
+            .find_map(|idents| {
+                let i = idents.binary_search_by_key(&e, |ident| ident.0).ok()?;
+                Some(idents[i].1)
+            });
+        // There's no suggestion for a name that has another meaning, or that needs a library.
+        let text = self.atoms().bytes(name);
+        if let Some(scope) = scope
+            && !SUGGESTED_LIBS.contains_key(text)
+            && !super::errors_enums_names::is_primitive_type_name(text)
+            && (files.resolve_name(file, scope, name, SymFlags::all())).is_none()
+        {
+            let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+            self.note_look_for_suggestion(file, scope, name, meaning);
+        }
+    }
+
+    /// `getSuggestedSymbolForNonexistentSymbol` for `name` resolves the `export =` of `file`, unless it finds a suggestion
+    /// before it gets to the exports.
+    fn note_look_for_suggestion(
+        &mut self,
+        file: FileId,
+        scope: ScopeId,
+        name: Atom,
+        meaning: SymFlags,
+    ) {
+        if self.task.file != Some(file) || self.discards_errors_of_export_equals.is_some() {
+            return;
+        }
+        let files = self.files();
+        let Some(alias) = files.export(files.file_symbol(file), known::export_equals) else {
+            return;
+        };
+        let text = self.atoms().bytes(name);
+        let mut lookup = AliasInReach {
+            checker: self,
+            alias,
+            is_reached: false,
+        };
+        let _ = files.suggested_symbol_for_nonexistent_symbol(
+            Some((file, scope)),
+            (name, text),
+            meaning,
+            &mut lookup,
+            SuggestionGlobals::Skipped(None),
+        );
+        if lookup.is_reached {
+            self.note_look_at_export_equals(file);
+        }
+    }
+
     /// The error `resolveEntityName` reports for `names`, which don't resolve. `meaning` is the meaning required of the
     /// last name.
     pub(super) fn report_unresolved_entity_name(
@@ -2496,7 +2559,6 @@ impl Checker<'_, '_> {
         names: Span<NameId>,
         meaning: SymFlags,
     ) {
-        self.note_look_at_export_equals(file);
         let hir = self.hir(file);
         let Some(first) = names.iter().next() else {
             return;
@@ -2812,6 +2874,9 @@ impl Checker<'_, '_> {
             return self.new_diagnostic(at, name_not_found_message, &args);
         }
         // `getSuggestedSymbolForNonexistentSymbol`
+        if let Some((file, scope)) = location {
+            self.note_look_for_suggestion(file, scope, name, meaning);
+        }
         let Some((suggestion, leads_to_export)) =
             spelling_suggestion_in_scope(self, location, name, meaning)
         else {
@@ -3222,6 +3287,32 @@ impl Checker<'_, '_> {
                 files.flags(files.unknown_symbol)
             }
         })
+    }
+}
+
+/// The lookup of `note_look_for_suggestion`.
+struct AliasInReach<'a, 'p, 's> {
+    checker: &'a mut Checker<'p, 's>,
+    alias: Sym,
+    is_reached: bool,
+}
+
+impl crate::program::EntityNameLookup for AliasInReach<'_, '_, '_> {
+    fn get_symbol(&mut self, table_symbol: Option<Sym>, meaning: SymFlags) -> Option<Sym> {
+        self.checker.get_symbol(table_symbol, meaning)
+    }
+
+    fn resolve_alias(&mut self, alias: Sym) -> Option<Sym> {
+        crate::program::EntityNameLookup::resolve_alias(self.checker, alias)
+    }
+}
+
+impl SuggestionLookup for AliasInReach<'_, '_, '_> {
+    fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
+        let files = self.checker.files();
+        self.is_reached |= candidate == self.alias;
+        let target = files.resolve_alias(candidate);
+        Some(files.flags(target.unwrap_or(files.unknown_symbol)))
     }
 }
 

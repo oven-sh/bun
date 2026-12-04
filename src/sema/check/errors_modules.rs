@@ -1546,6 +1546,15 @@ impl Checker<'_, '_> {
     /// import, or a file that's checked earlier, which is in an import cycle with it then. `None` if the type of something
     /// that they import may do it.
     pub(super) fn is_export_equals_resolved_by_import(&self, file: FileId) -> Option<bool> {
+        self.is_export_equals_resolved_by_import_of(file, |_| true)
+    }
+
+    /// `is_export_equals_resolved_by_import`, by an import of a file that `is_included`.
+    fn is_export_equals_resolved_by_import_of(
+        &self,
+        file: FileId,
+        is_included: impl Fn(FileId) -> bool,
+    ) -> Option<bool> {
         let (files, alone) = (self.files(), [file]);
         let components = &files.components;
         let component = (components.of_file.get(file.idx()))
@@ -1571,7 +1580,7 @@ impl Checker<'_, '_> {
         let mut checked = component
             .iter()
             .copied()
-            .filter(|&it| self.is_checked_no_later_than(it, file));
+            .filter(|&it| is_included(it) && self.is_checked_no_later_than(it, file));
         if checked.clone().any(leads) {
             return Some(true);
         }
@@ -1737,6 +1746,18 @@ impl Checker<'_, '_> {
             )
             && let StmtKind::ExportAssign(e) = self.hir(file)[s].kind
         {
+            // Nothing is discarded where an earlier file resolves it, unless that file discards it.
+            let is_met = |(root, _): (ExprId, Atom)| {
+                self.was_discarded_by_earlier_file((file, self.hir(file)[root].pos))
+            };
+            if !self
+                .name_of_misplaced_export_equals(file)
+                .is_some_and(is_met)
+                && self.is_export_equals_resolved_by_import_of(file, |it| it != file) == Some(true)
+            {
+                self.discards_errors_of_export_equals = Some(false);
+                return;
+            }
             self.never_check(self.start_of(file, e), self.end_of_expr(file, e));
         }
     }

@@ -248,6 +248,9 @@ pub(super) struct Relater {
     /// Each type with its push number. See `is_at_least_as_new`.
     pub(super) source_stack: Vec<(TypeId, u32)>,
     pub(super) target_stack: Vec<(TypeId, u32)>,
+    /// What the comparisons in progress compare without pushing it on its stack, as members of unions, each with the
+    /// number that it would have there.
+    not_pushed: Vec<(TypeId, u32)>,
     /// An `OnStack` for each entry in a prefix of each stack, filled in by `is_last_deeply_nested`.
     source_identities: Vec<OnStack>,
     target_identities: Vec<OnStack>,
@@ -307,6 +310,7 @@ impl Relater {
             maybe_keys_set: FxHashSet::default(),
             source_stack: Vec::new(),
             target_stack: Vec::new(),
+            not_pushed: Vec::new(),
             source_identities: Vec::new(),
             target_identities: Vec::new(),
             expanding: 0,
@@ -1552,6 +1556,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         r.source_stack.clear();
         r.target_stack.clear();
+        r.not_pushed.clear();
         r.source_identities.clear();
         r.target_identities.clear();
         r.expanding = 0;
@@ -4887,12 +4892,14 @@ impl<'p, 's> Checker<'p, 's> {
                 )
             {
                 let is_among_aliases =
-                    self.is_among_declared_aliases(&r.source_stack, r.first_scope);
+                    self.is_among_declared_aliases(&r.source_stack, &r.not_pushed, r.first_scope);
                 r.expanding |= match is_among_aliases {
                     true => REC_SOURCE << REC_AMONG_ALIASES,
                     false => REC_SOURCE,
                 };
             }
+        } else {
+            r.not_pushed.push((source, push + 1));
         }
         if recursion & REC_TARGET != 0 {
             r.target_stack.push((target, push));
@@ -4905,12 +4912,14 @@ impl<'p, 's> Checker<'p, 's> {
                 )
             {
                 let is_among_aliases =
-                    self.is_among_declared_aliases(&r.target_stack, r.first_scope);
+                    self.is_among_declared_aliases(&r.target_stack, &r.not_pushed, r.first_scope);
                 r.expanding |= match is_among_aliases {
                     true => REC_TARGET << REC_AMONG_ALIASES,
                     false => REC_TARGET,
                 };
             }
+        } else {
+            r.not_pushed.push((target, push));
         }
         let save_reliability = std::mem::replace(&mut self.reliability, 0);
         let result = if r.expanding & REC_BOTH != 0
@@ -4944,12 +4953,16 @@ impl<'p, 's> Checker<'p, 's> {
             if r.source_identities.len() > r.source_stack.len() {
                 r.source_identities.truncate(r.source_stack.len());
             }
+        } else {
+            r.not_pushed.pop();
         }
         if recursion & REC_TARGET != 0 {
             r.target_stack.pop();
             if r.target_identities.len() > r.target_stack.len() {
                 r.target_identities.truncate(r.target_stack.len());
             }
+        } else {
+            r.not_pushed.pop();
         }
         r.expanding = save_expanding;
         if result.holds() {
@@ -5313,23 +5326,29 @@ impl<'p, 's> Checker<'p, 's> {
     /// What isn't from such a declaration, as the types of the outermost comparison, is fine if it isn't nested deeply.
     #[cold]
     #[inline(never)]
-    fn is_among_declared_aliases(&self, stack: &[(TypeId, u32)], first_scope: u64) -> bool {
+    fn is_among_declared_aliases(
+        &self,
+        stack: &[(TypeId, u32)],
+        not_pushed: &[(TypeId, u32)],
+        first_scope: u64,
+    ) -> bool {
         let declared = &self.references_of_declared_aliases;
         let is_declared = |t| declared.get(&t).is_some_and(|&noted| noted >= first_scope);
         let is_other_reference = |&&(t, _): &&(TypeId, u32)| {
             matches!(self.data(t), TypeData::Ref { .. } | TypeData::Tuple { .. }) && !is_declared(t)
         };
-        let Some((&(t, _), below)) = stack.split_last() else {
+        let Some((&(t, at), below)) = stack.split_last() else {
             return false;
         };
-        // A type literal or a union is nested in itself.
+        // A type literal or a union is nested in itself. A source's number is odd, a target's even.
+        let before = below.iter().rfind(|below| below.0 == t);
+        let is_since = |number| before.is_none_or(|before| number > before.1);
         let is_nested_by_declared = match self.data(t) {
             TypeData::Union(_) => true,
             TypeData::Anon { mapper, .. } => *mapper == MapperId::IDENTITY,
             _ => false,
-        } && (below.iter().rev())
-            .take_while(|below| below.0 != t)
-            .any(|below| is_declared(below.0));
+        } && (below.iter().chain(not_pushed))
+            .any(|&(t, number)| number % 2 == at % 2 && is_since(number) && is_declared(t));
         (is_nested_by_declared || is_declared(t))
             && !self.answers_lowering
             && stack.iter().filter(is_other_reference).count() < 3

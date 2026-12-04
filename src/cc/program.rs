@@ -253,6 +253,7 @@ pub(crate) struct Global {
     /// A packed structure may have some.
     pub(crate) misplaces_vectors: bool,
     pub(crate) intrinsics: Option<crate::intrinsic::Index>,
+    pub(crate) generics: Option<crate::intrinsic::Index>,
     /// Zero if there is none.
     pub(crate) features_of_machine: Features,
     pub(crate) has_always_inline: bool,

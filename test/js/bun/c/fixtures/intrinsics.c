@@ -202,7 +202,150 @@ static void check(void) {
   if (__builtin_cpu_supports("x86-64-v4")) avx512();
 }
 #else
-static void check(void) { CHECK(uint32_t, castagnoli(0, clamp(1, 0, 0), 8), 0); }
+#include <arm_acle.h>
+#include <arm_neon.h>
+
+static inline __attribute__((always_inline)) uint32x4_t rotate(uint32x4_t x, const int by) {
+  return vsriq_n_u32(vshlq_n_u32(x, by), x, 32 - by);
+}
+
+NOINLINE static void integers(void) {
+  int8x16_t x8 = vld1q_s8(a.i8), y8 = vld1q_s8(b.i8);
+  uint8x16_t u8 = vld1q_u8(a.u8), v8 = vld1q_u8(b.u8), w8 = vld1q_u8(c.u8);
+  int16x8_t x16 = vld1q_s16(a.i16), y16 = vld1q_s16(b.i16), z16 = vld1q_s16(c.i16);
+  uint32x4_t u32 = vld1q_u32(a.u32), v32 = vld1q_u32(b.u32);
+  uint64x2_t u64 = vld1q_u64(a.u64), v64 = vld1q_u64(b.u64);
+  CHECK(int8_t, vqaddq_s8(x8, y8), clamp(a.i8[i] + b.i8[i], -128, 127));
+  CHECK(uint8_t, vrhaddq_u8(u8, v8), (a.u8[i] + b.u8[i] + 1) / 2);
+  CHECK(uint8_t, vabdq_u8(u8, v8), a.u8[i] > b.u8[i] ? a.u8[i] - b.u8[i] : b.u8[i] - a.u8[i]);
+  CHECK(uint8_t, vbslq_u8(w8, u8, v8), (c.u8[i] & a.u8[i]) | (~c.u8[i] & b.u8[i]));
+  CHECK(uint8_t, vbicq_u8(u8, v8), a.u8[i] & ~b.u8[i]);
+  CHECK(uint8_t, vmvnq_u8(u8), ~a.u8[i]);
+  CHECK(uint8_t, vcntq_u8(u8), __builtin_popcount(a.u8[i]));
+  CHECK(uint8_t, vcleq_u8(u8, v8), a.u8[i] <= b.u8[i] ? 255 : 0);
+  CHECK(uint8_t, vcltzq_s8(x8), a.i8[i] < 0 ? 255 : 0);
+  CHECK(uint8_t, vextq_u8(u8, v8, 5), i < 11 ? a.u8[i + 5] : b.u8[i - 11]);
+  CHECK(uint32_t, vextq_u32(u32, v32, 3), i < 1 ? a.u32[3] : b.u32[i - 1]);
+  CHECK(int16_t, vmlaq_s16(z16, x16, y16), c.i16[i] + a.i16[i] * b.i16[i]);
+  CHECK(int16_t, vmulq_n_s16(x16, b.i16[3]), a.i16[i] * b.i16[3]);
+  CHECK(int16_t, vmlsq_laneq_s16(z16, x16, y16, 6), c.i16[i] - a.i16[i] * b.i16[6]);
+  CHECK(uint32_t, vmulq_lane_u32(u32, vget_high_u32(v32), 1), a.u32[i] * b.u32[3]);
+  CHECK(int32_t, vmull_s16(vget_low_s16(x16), vget_high_s16(y16)), a.i16[i] * b.i16[i + 4]);
+  CHECK(int32_t, vmull_high_n_s16(x16, b.i16[0]), a.i16[i + 4] * b.i16[0]);
+  CHECK(uint64_t, vmlal_high_u32(u64, u32, v32), a.u64[i] + (uint64_t)a.u32[i + 2] * b.u32[i + 2]);
+  CHECK(uint16_t, vaddw_u8(vld1q_u16(a.u16), vld1_u8(b.u8)), a.u16[i] + b.u8[i]);
+  CHECK(int16_t, vmovl_high_s8(x8), a.i8[i + 8]);
+  CHECK(uint16_t, vshll_n_u8(vget_low_u8(u8), 3), a.u8[i] << 3);
+  CHECK(uint16_t, vshll_n_u8(vget_low_u8(u8), 8), a.u8[i] << 8);
+  CHECK(int8_t, vqmovn_s16(x16), clamp(a.i16[i], -128, 127));
+  CHECK(uint8_t, vqmovun_high_s16(vget_low_u8(v8), x16), i < 8 ? b.u8[i] : clamp(a.i16[i - 8], 0, 255));
+  CHECK(int8_t, vshrn_n_s16(x16, 4), a.i16[i] >> 4);
+  CHECK(int16_t, vrshrq_n_s16(x16, 3), (a.i16[i] + 4) >> 3);
+  CHECK(int16_t, vsraq_n_s16(x16, y16, 2), a.i16[i] + (b.i16[i] >> 2));
+  CHECK(uint32_t, vshlq_u32(u32, vdupq_n_s32(-7)), a.u32[i] >> 7);
+  CHECK(uint32_t, rotate(u32, 9), a.u32[i] << 9 | a.u32[i] >> 23);
+  CHECK(int16_t, vpaddlq_s8(x8), a.i8[2 * i] + a.i8[2 * i + 1]);
+  CHECK(uint32_t, vpaddq_u32(u32, v32), (i < 2 ? &a : &b)->u32[i % 2 * 2] + (i < 2 ? &a : &b)->u32[i % 2 * 2 + 1]);
+  CHECK(uint32_t, vaddvq_u32(u32), a.u32[0] + a.u32[1] + a.u32[2] + a.u32[3]);
+  CHECK(uint32_t, vaddv_u32(vget_low_u32(u32)), a.u32[0] + a.u32[1]);
+  CHECK(uint64_t, vaddvq_u64(u64), a.u64[0] + a.u64[1]);
+  CHECK(int32_t, vaddlv_s16(vget_low_s16(x16)), a.i16[0] + a.i16[1] + a.i16[2] + a.i16[3]);
+  CHECK(uint8_t, vmaxvq_u8(vsetq_lane_u8(255, u8, 9)), 255);
+  CHECK(int8_t, vminvq_s8(vsetq_lane_s8(-128, x8, 3)), -128);
+  CHECK(uint64_t, vceqq_u64(u64, vcopyq_laneq_u64(v64, 1, u64, 1)), i ? -1 : 0);
+  CHECK(uint64_t, vadd_u64(vget_low_u64(u64), vget_high_u64(v64)), a.u64[0] + b.u64[1]);
+  CHECK(uint64_t, veor_u64(vcreate_u64(a.u64[2]), vdup_n_u64(b.u64[2])), a.u64[2] ^ b.u64[2]);
+  CHECK(int8_t, vqaddb_s8(a.i8[0], b.i8[0]), clamp(a.i8[0] + b.i8[0], -128, 127));
+  CHECK(int16_t, vqmovns_s32(a.i32[0] >> 14), clamp(a.i32[0] >> 14, -32768, 32767));
+  CHECK(int64_t, vshrd_n_s64(a.i64[0], 9), a.i64[0] >> 9);
+  CHECK(int, (int)vgetq_lane_s8(x8, 13), a.i8[13]);
+  CHECK(int, (int)vgetq_lane_u16(vreinterpretq_u16_s8(x8), 5), a.u16[5]);
+  CHECK(int16_t, vdupq_laneq_s16(x16, 7), a.i16[7]);
+  CHECK(uint8_t, vrev32q_u8(u8), a.u8[i ^ 3]);
+  CHECK(int16_t, vzip2q_s16(x16, y16), (i & 1 ? &b : &a)->i16[4 + i / 2]);
+  CHECK(int16_t, vuzpq_s16(x16, y16), (i % 8 < 4 ? &a : &b)->i16[i % 4 * 2 + i / 8]);
+  CHECK(uint32_t, vtrnq_u32(u32, v32), (i & 1 ? &b : &a)->u32[(i & 2) + i / 4]);
+  CHECK(uint32_t, vcombine_u32(vget_high_u32(u32), vget_low_u32(v32)), i < 2 ? a.u32[i + 2] : b.u32[i - 2]);
+}
+
+NOINLINE static void floats(void) {
+  float32x4_t f = vld1q_f32(fa), g = vld1q_f32(fb), h = vld1q_f32(fc);
+  float64x2_t d = vld1q_f64(da), e = vld1q_f64(db);
+  CHECK(float, vfmaq_f32(h, f, g), fc[i] + fa[i] * fb[i]);
+  CHECK(float, vfmsq_laneq_f32(h, f, g, 2), fc[i] - fa[i] * fb[2]);
+  CHECK(float, vmlaq_n_f32(h, f, fb[5]), fc[i] + fa[i] * fb[5]);
+  CHECK(float, vmulq_n_f32(f, fb[1]), fa[i] * fb[1]);
+  CHECK(float, vdivq_f32(g, f), fb[i] / fa[i]);
+  CHECK(float, vmaxq_f32(f, g), fa[i] > fb[i] ? fa[i] : fb[i]);
+  CHECK(float, vsqrtq_f32(vmulq_f32(f, f)), fa[i] < 0 ? -fa[i] : fa[i]);
+  CHECK(float, vrndmq_f32(f), a.i8[i] >> 2);
+  CHECK(float, vaddvq_f32(f), fa[0] + fa[1] + fa[2] + fa[3]);
+  CHECK(float, vgetq_lane_f32(vsetq_lane_f32(fb[7], f, 2), 2), fb[7]);
+  CHECK(float, vmuls_laneq_f32(fa[9], g, 3), fa[9] * fb[3]);
+  CHECK(uint32_t, vcagtq_f32(f, g), __builtin_fabsf(fa[i]) > __builtin_fabsf(fb[i]) ? -1 : 0);
+  CHECK(int32_t, vcvtq_s32_f32(f), (int)fa[i]);
+  CHECK(int32_t, vcvtq_n_s32_f32(f, 3), fa[i] * 8);
+  CHECK(int32_t, vcvtms_s32_f32(fa[4]), a.i8[4] >> 2);
+  CHECK(float, vcvtq_f32_u32(vdupq_n_u32(a.u16[0])), a.u16[0]);
+  CHECK(double, vcvt_high_f64_f32(f), fa[i + 2]);
+  CHECK(float, vcvt_high_f32_f64(vget_low_f32(f), d), i < 2 ? fa[i] : da[i - 2]);
+  CHECK(float, vcvt_f32_f16(vcvt_f16_f32(f)), fa[i]);
+  CHECK(double, vfmaq_laneq_f64(d, e, d, 1), da[i] + db[i] * da[1]);
+  CHECK(double, vfma_f64(vget_low_f64(d), vget_high_f64(d), vget_low_f64(e)), da[0] + da[1] * db[0]);
+  CHECK(double, vpaddd_f64(d), da[0] + da[1]);
+}
+
+NOINLINE static uint8x16x3_t backwards(uint8x16x3_t it) { return (uint8x16x3_t){{it.val[2], it.val[1], it.val[0]}}; }
+
+NOINLINE static void structures(void) {
+  union data out = c;
+  uint8x16_t index = vandq_u8(vld1q_u8(c.u8), vdupq_n_u8(0x4f));
+  uint8x8_t few = vand_u8(vld1_u8(c.u8), vdup_n_u8(31)), other = vld1_u8(b.u8);
+  CHECK(uint16_t, vld2q_u16(a.u16), a.u16[i % 8 * 2 + i / 8]);
+  CHECK(uint8_t, backwards(vld3q_u8(a.u8)), a.u8[i % 16 * 3 + 2 - i / 16]);
+  CHECK(uint32_t, vld4q_u32(a.u32), a.u32[i % 4 * 4 + i / 4]);
+  CHECK(uint32_t, vld2_dup_u32(a.u32), a.u32[i / 2]);
+  CHECK(uint64_t, vld3_u64(a.u64), a.u64[i]);
+  CHECK(uint32_t, vld2q_lane_u32(a.u32, vld1q_u32_x2(b.u32), 1), i % 4 == 1 ? a.u32[i / 4] : b.u32[i]);
+  CHECK(uint16_t, vld1q_dup_u16(a.u16 + 1), a.u16[1]);
+  CHECK(uint16_t, vld1q_lane_u16(a.u16, vld1q_u16(b.u16), 3), i == 3 ? a.u16[0] : b.u16[i]);
+  vst4q_u8(out.u8, vld1q_u8_x4(a.u8));
+  CHECK(uint8_t, out, a.u8[i % 4 * 16 + i / 4]);
+  vst1q_u32_x3(out.u32 + 1, vld1q_u32_x3(b.u32));
+  vst1q_lane_u32(out.u32, vld1q_u32(b.u32), 2);
+  vst3q_lane_u32(out.u32 + 13, vld1q_u32_x3(a.u32), 1);
+  CHECK(uint32_t, out, i == 0 ? b.u32[2] : i < 13 ? b.u32[i - 1] : a.u32[(i - 13) * 4 + 1]);
+  CHECK(uint8_t, vqtbl1q_u8(vld1q_u8(a.u8), index), index[i] < 16 ? a.u8[index[i]] : 0);
+  CHECK(uint8_t, vqtbl4q_u8(vld1q_u8_x4(a.u8), vaddq_u8(index, vdupq_n_u8(48))), index[i] < 16 ? a.u8[index[i] + 48] : 0);
+  CHECK(uint8_t, vqtbl3q_u8(vld1q_u8_x3(a.u8), vaddq_u8(index, vdupq_n_u8(30))), index[i] < 16 ? a.u8[index[i] + 30] : 0);
+  CHECK(uint8_t, vqtbx2q_u8(vld1q_u8(b.u8), vld1q_u8_x2(a.u8), index), index[i] < 32 ? a.u8[index[i]] : b.u8[i]);
+  CHECK(uint8_t, vtbl3_u8(vld1_u8_x3(a.u8), few), few[i] < 24 ? a.u8[few[i]] : 0);
+  CHECK(uint8_t, vtbx1_u8(other, vld1_u8(a.u8), few), few[i] < 8 ? a.u8[few[i]] : b.u8[i]);
+  CHECK(uint8_t, vtbx3_u8(other, vld1_u8_x3(a.u8), few), few[i] < 24 ? a.u8[few[i]] : b.u8[i]);
+}
+
+NOINLINE static void cryptography(void) {
+  uint8x16_t x = vld1q_u8(a.u8), key = vld1q_u8(b.u8), zero = vdupq_n_u8(0);
+  CHECK(uint8_t, vaesdq_u8(vaesimcq_u8(vaesmcq_u8(vaeseq_u8(x, key))), zero), a.u8[i] ^ b.u8[i]);
+  CHECK(uint64_t, vmull_p64(a.u64[0], 0x10001), i ? a.u64[0] >> 48 : a.u64[0] ^ a.u64[0] << 16);
+  CHECK(uint32_t, vsha1h_u32(a.u32[0]), a.u32[0] << 30 | a.u32[0] >> 2);
+}
+
+static void check(void) {
+  integers();
+  floats();
+  structures();
+  if (__builtin_cpu_supports("aes") && __builtin_cpu_supports("sha2")) cryptography();
+  CHECK(uint32_t, __crc32cd(a.u32[0], b.u64[0]), castagnoli(a.u32[0], b.u64[0], 64));
+  CHECK(uint32_t, __crc32cb(a.u32[0], b.u8[0]), castagnoli(a.u32[0], b.u8[0], 8));
+  CHECK(uint32_t, __rbit(__rbit(a.u32[0]) & 0xffff), a.u32[0] & 0xffff0000);
+  CHECK(uint64_t, __rev16ll(a.u64[0]), (a.u64[0] >> 8 & 0x00ff00ff00ff00ff) | (a.u64[0] & 0x00ff00ff00ff00ff) << 8);
+  CHECK(uint32_t, __clz(a.u32[0] & 0), 32);
+  CHECK(uint32_t, __clsll(a.i64[0] >> 20), __builtin_clrsbll(a.i64[0] >> 20));
+  CHECK(uint32_t, __ror(a.u32[0], b.u32[0]), ((uint64_t)a.u32[0] << 32 | a.u32[0]) >> b.u32[0] % 32);
+  CHECK(uint32_t, __arm_rsr("fpcr") >> 22 & 3, 0);
+  __dmb(11), __isb(15), __yield(), __pldx(1, 0, 0, &a);
+}
 #endif
 
 int main(void) {

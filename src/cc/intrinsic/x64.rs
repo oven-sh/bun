@@ -15,7 +15,6 @@ use crate::features::{AVX, AVX512VL};
 use crate::target::Target;
 
 static TABLE: &[u8] = include_bytes!("x64.txt");
-const NAMES: &[u8] = b"abcdefg";
 
 #[derive(Copy, Clone, PartialEq)]
 enum Mask {
@@ -351,11 +350,8 @@ pub(super) fn make(
         shape.result = vector(["char", "short", "int", "long long"][lane], bytes);
     }
     let function = |types: &[&[u8]]| {
-        let parameters: Vec<String> = (types[1..].iter().zip(NAMES))
-            .map(|(it, &name)| format!("{} {}", shape.type_of(it, converts), name as char))
-            .collect();
-        let none = if parameters.is_empty() { "void" } else { "" };
-        format!("{}({none}{})", shape.result, parameters.join(","))
+        let parameters = types[1..].iter().map(|it| shape.type_of(it, converts));
+        type_of_function(&shape.result, parameters)
     };
 
     let letter = [b"bwdq"[shape.size.ilog2() as usize]];
@@ -418,17 +414,8 @@ pub(super) fn make(
         _ => {}
     }
 
-    let (letters, text) = split_at_char(row.body, b' ');
-    let is_for_operand = |c: &&u8| bun_highway::index_of_char(b"=&_rRo0tmMin", **c).is_some();
-    let (mut letters, mut flags): (Vec<u8>, Vec<u8>) = (
-        letters.iter().filter(is_for_operand).copied().collect(),
-        letters
-            .iter()
-            .filter(|c| !is_for_operand(c))
-            .copied()
-            .collect(),
-    );
-    let mut text = text.unwrap_or_default().to_vec();
+    let (mut letters, mut flags, text) = parts_of_description(row.body);
+    let mut text = text.to_vec();
     if width > 16 || mask != Mask::None || rounds || word[0] == b'v' || matches!(kind, b'h' | b'b')
     {
         let prefix: &[u8] = if word[0] == b'v' { b"" } else { b"v" };
@@ -496,5 +483,9 @@ pub(super) fn make(
         replaced(&flags, b'#', &letter),
         shape.expand(&text).into_bytes(),
     );
-    Some(Made::Instruction(function(&types), [letters, flags, text]))
+    Some(Made::Instruction(
+        function(&types),
+        [letters, flags, text],
+        0,
+    ))
 }

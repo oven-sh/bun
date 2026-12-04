@@ -106,6 +106,10 @@ impl Tu {
                     self.cuts[c].copied = true;
                     self.cuts[c].bad |= to.is_some_and(|t| t.0 == c);
                     skip[1] = d.b;
+                    if let Some((other, at)) = to {
+                        let both = [[c, off, other, at, d.c], [other, at, c, off, d.c]];
+                        self.copies_between_cuts.extend(both);
+                    }
                 }
             }
             CALL if d.x & CALL_MULTI != 0 => {
@@ -123,6 +127,32 @@ impl Tu {
         each_child!(d, self.ir.extra, |c| if c != skip[0] && c != skip[1] {
             self.survey_cuts(c)
         });
+    }
+    /// What is only passed on is cut like where it comes from or goes to.
+    fn spread_vectors(&mut self) {
+        let copies = core::mem::take(&mut self.copies_between_cuts);
+        for &[from, off, to, at, size] in copies.iter().chain(copies.iter().rev()) {
+            let (known, other) = (self.cuts[from], self.cuts[to]);
+            if known.vectors == [0; 3] || known.bad || other.bad || (off | at) % 16 != 0 {
+                continue;
+            }
+            for i in (0..size).step_by(16) {
+                let starts = |it: &u128| it >> ((off + i) >> known.shift) & 1 != 0;
+                let Some(widest) = known.vectors.iter().rposition(starts) else {
+                    continue;
+                };
+                let (mt, bytes) = (V128 + widest as u8, 16 << widest);
+                let range = bits((at + i) >> other.shift, (at + i + bytes) >> other.shift);
+                if i + bytes <= size
+                    && (at + i) % bytes == 0
+                    && other.brought >= mt
+                    && !other.is_askew
+                    && (other.floats | other.ints) & range == 0
+                {
+                    self.touch(to, at + i, bytes, mt);
+                }
+            }
+        }
     }
     fn plan(&mut self, c: u32) {
         let cut = self.cuts[c];
@@ -664,6 +694,7 @@ impl Tu {
                 _ => self.survey_cuts(s.a),
             }
         }
+        self.spread_vectors();
         for c in 0..self.cuts.n() {
             if self.cuts[c].bad {
                 self.ir.vars[self.cuts[c].var].addrs = 0

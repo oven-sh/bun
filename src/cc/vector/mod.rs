@@ -76,7 +76,7 @@ impl Tu {
     }
 
     /// Where a value of this type is at hand.
-    fn features_with(&self, ty: u8) -> Features {
+    pub(crate) fn features_with(&self, ty: u8) -> Features {
         self.features_asked_for()
             | self.g.features_of_machine
             | match ty {
@@ -157,7 +157,7 @@ impl Tu {
         (self.element_of(vector)).filter(|_| !self.is_half(self.t(vector).base))
     }
 
-    fn integer_of_size(&self, size: i64) -> Ty {
+    pub(crate) fn integer_of_size(&self, size: i64) -> Ty {
         match size {
             1 => T_SCHAR,
             2 => T_SHORT,

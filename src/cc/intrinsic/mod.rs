@@ -1,4 +1,6 @@
 //! `_mm_add_ps`, `vaddq_f32` and the like, which no header declares.
+mod arm64;
+mod generic;
 mod x64;
 
 use crate::expr::*;
@@ -13,6 +15,7 @@ use crate::util::{lossy, sort_indices};
 use crate::*;
 
 const MOST_PARAMETERS: usize = MOST_OPERANDS_OF_INSN;
+const NAMES: &[u8] = b"abcdefg";
 
 /// The hash of the name of each entry, where the entry is, and where the line above it is.
 #[derive(Default)]
@@ -98,8 +101,8 @@ fn name_with_word(table: &'static [u8], word: &[u8]) -> Option<&'static [u8]> {
 
 /// What a row comes to for one name.
 enum Made {
-    /// The type of the function, a letter for the result and for each parameter, flags, and the text.
-    Instruction(String, [Vec<u8>; 3]),
+    /// The type of the function, a letter for the result and for each parameter, flags, and the text. A bit for each of them that is in a vector register, whatever its type.
+    Instruction(String, [Vec<u8>; 3], u8),
     /// The type and the body.
     Function(String, String),
     /// The type of a function from the vector of elements to the result.
@@ -114,8 +117,8 @@ enum Order {
 
 #[derive(Copy, Clone)]
 enum Kind {
-    /// The pattern, and the parameter that becomes the first operand.
-    Instruction(u32, u32),
+    /// The pattern, the parameter that becomes the first operand, and the bits.
+    Instruction(u32, u32, u8),
     Function(u32),
     List(Order),
 }
@@ -124,6 +127,23 @@ enum Kind {
 pub(crate) struct State {
     /// By the name.
     known: Vec<(u32, Features, Ty, Kind)>,
+    /// The hash and the place of what has been added to the text.
+    texts: Vec<[u32; 2]>,
+}
+
+fn type_of_function(result: &str, parameters: impl Iterator<Item = String>) -> String {
+    let named = (parameters.zip(NAMES)).map(|(it, &name)| format!("{it} {}", name as char));
+    let named: Vec<String> = named.collect();
+    let none = if named.is_empty() { "void" } else { "" };
+    format!("{result}({none}{})", named.join(","))
+}
+
+/// The letters for the result and the operands, the flags and the text.
+fn parts_of_description(all: &[u8]) -> (Vec<u8>, Vec<u8>, &[u8]) {
+    let (letters, text) = split_at_char(all, b' ');
+    let is_for_operand = |c: &u8| bun_highway::index_of_char(b"=&_rRo0tmMin", *c).is_some();
+    let (letters, flags) = letters.iter().copied().partition(is_for_operand);
+    (letters, flags, text.unwrap_or_default())
 }
 
 /// With other numbers for the operands.
@@ -154,14 +174,21 @@ fn replaced(text: &[u8], c: u8, with: &[u8]) -> Vec<u8> {
 }
 
 impl Tu {
+    /// Zero if the header has not been read.
+    fn end_of_neon(&mut self) -> u32 {
+        let name = self.intern_str(b"__bun_cc_end_of_neon");
+        self.idents[name].sym
+    }
+
     fn make_intrinsic(&mut self, id: u32, features: Features) -> Option<Made> {
+        let has_neon = self.end_of_neon() != 0;
         let (name, target) = (
             self.idents[id].name(&self.long_names),
             self.g.options.target,
         );
         match target.arch {
             Arch::X64 => x64::make(&mut self.g.intrinsics, name, features, target),
-            Arch::Arm64 => None,
+            Arch::Arm64 => arm64::make(&mut self.g.intrinsics, name, has_neon, target),
         }
     }
 
@@ -181,7 +208,22 @@ impl Tu {
             && self.is_intrinsic(id)
     }
 
-    /// Sees nothing of the program.
+    fn place_of_text(&mut self, text: &[u8]) -> u32 {
+        let (key, known) = (hash(text), &mut self.intrinsics.texts);
+        let at = known.partition_point(|it| it[0] < key);
+        let is_there = |it: &&[u32; 2]| {
+            let rest = self.g.text[it[1] as usize..].strip_prefix(text);
+            it[0] == key && matches!(rest, Some([0, ..]))
+        };
+        if let Some(it) = known.get(at).filter(is_there) {
+            return it[1];
+        }
+        let place = self.g.text.add(&[text]);
+        known.insert(at, [key, place]);
+        place
+    }
+
+    /// Sees nothing of the program but types.
     fn body_with(&mut self, text: &[u8]) -> Body {
         // What the lexer knows about the end of the text is no longer true.
         self.block = 0;
@@ -192,11 +234,11 @@ impl Tu {
         }
         Body {
             tu: self.index,
-            p: self.g.text.add(&[text]) as usize,
+            p: self.place_of_text(text) as usize,
             bytes: text.len() as u32 - 1,
             file: self.file,
             dir: self.dir,
-            syms: last_predefined + 1,
+            syms: last_predefined.max(self.end_of_neon()) + 1,
             presumed: self.presumed,
             ..Body::NONE
         }
@@ -213,7 +255,7 @@ impl Tu {
 
     fn read_intrinsic(&mut self, made: Made) -> Res<(Ty, Kind)> {
         Ok(match made {
-            Made::Instruction(ty, [mut letters, flags, text]) => {
+            Made::Instruction(ty, [mut letters, flags, text], moved) => {
                 let first = (1..letters.len()).find(|&i| matches!(letters[i], b't' | b'0'));
                 let first = first.unwrap_or(1).min(letters.len() - 1);
                 letters[1.min(first)..=first].rotate_right((first > 1) as usize);
@@ -229,7 +271,7 @@ impl Tu {
                 };
                 (
                     self.type_in_text(&ty)?,
-                    Kind::Instruction(pattern, first as u32),
+                    Kind::Instruction(pattern, first as u32, moved),
                 )
             }
             Made::Function(ty, body) => {
@@ -261,7 +303,9 @@ impl Tu {
             }
         };
         match kind {
-            Kind::Instruction(pattern, first) => self.call_of_instruction(ty, pattern, first),
+            Kind::Instruction(pattern, first, moved) => {
+                self.call_of_instruction(ty, pattern, first, moved)
+            }
             Kind::List(order) => self.call_with_elements(ty, order),
             Kind::Function(body) => {
                 let is_in_code = self.depth != 0 && self.in_static == 0;
@@ -274,7 +318,7 @@ impl Tu {
         .map(Some)
     }
 
-    fn call_of_instruction(&mut self, ty: Ty, pattern: u32, first: u32) -> Res<Ex> {
+    fn call_of_instruction(&mut self, ty: Ty, pattern: u32, first: u32, moved: u8) -> Res<Ex> {
         let (f, base, mut slots) = (*self.t(ty), self.args.n(), [0; MOST_PARAMETERS]);
         self.next()?;
         for i in 0..f.n {
@@ -284,7 +328,10 @@ impl Tu {
                 self.expect(lex::COMMA)?;
             }
             let e = self.assignment()?;
-            let n = self.conv(e, self.params[f.first + i].ty)?;
+            let mut n = self.conv(e, self.params[f.first + i].ty)?;
+            if moved >> (i + 1) & 1 != 0 && self.nd(n).ty <= I64 {
+                n = self.same_bits(n, self.nd(n).ty + 2);
+            }
             slots[i as usize] = self.hold(n);
             self.args.push(n);
         }
@@ -299,6 +346,10 @@ impl Tu {
             self.args.slice_mut(base, base + first).rotate_right(1);
         }
         let mt = self.t(f.base).mt;
+        if moved & 1 != 0 && mt <= I64 {
+            let n = self.instruction_from(pattern, vt_of(mt) + 2, base);
+            return Ok(rvx(self.lane(n, mt, 0), f.base));
+        }
         let n = self.instruction_from(pattern, vt_of(mt), base);
         Ok(rvx(if mt < I32 { self.ext(mt, n) } else { n }, f.base))
     }

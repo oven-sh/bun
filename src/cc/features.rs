@@ -19,6 +19,8 @@ pub(crate) const AVX512DQ: Features = 16;
 pub(crate) const AVX512VL: Features = 32;
 pub(crate) const F16C: Features = 64;
 pub(crate) const AVX512FP16: Features = 128;
+pub(crate) const FMA: Features = 256;
+pub(crate) const SSE4_1: Features = 512;
 pub(crate) const FP16: Features = 1;
 
 /// Each with what it implies. The macro has the name in capitals.
@@ -32,6 +34,7 @@ const OF_X64: &[&str] = &[
     "f16c avx",
     "avx512fp16 avx512bw",
     "fma avx",
+    "sse4.1 ssse3",
     "abm lzcnt popcnt",
     "adx",
     "aes",
@@ -67,7 +70,6 @@ const OF_X64: &[&str] = &[
     "sahf",
     "sha",
     "sse3",
-    "sse4.1 ssse3",
     "sse4.2 sse4.1 crc32 popcnt",
     "sse4a sse3",
     "ssse3 sse3",

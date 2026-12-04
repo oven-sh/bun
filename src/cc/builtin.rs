@@ -1,4 +1,5 @@
 use crate::expr::*;
+use crate::features::{FMA, SSE4_1};
 use crate::float::LongDouble;
 use crate::ir::{self, *};
 use crate::lex::{self, *};
@@ -12,27 +13,29 @@ macro_rules! builtins { ($($($n:ident)? $s:literal),* $(,)?) => {
     pub(crate) const BUILTINS: &[&str] = &[$($s),*];
 } }
 builtins! {
-    EXPECT "__builtin_expect", CONSTANT_P "__builtin_constant_p", OFFSETOF "__builtin_offsetof", VA_START "__builtin_va_start", VA_ARG "__builtin_va_arg", VA_END "__builtin_va_end", VA_COPY "__builtin_va_copy",
-    COMPATIBLE "__builtin_types_compatible_p", CHOOSE "__builtin_choose_expr", UNREACHABLE "__builtin_unreachable", TRAP_ "__builtin_trap", ALLOCA_ "__builtin_alloca",
-    FRAME "__builtin_frame_address", RETURN "__builtin_return_address", PREFETCH_ "__builtin_prefetch", ASSUME_ALIGNED "__builtin_assume_aligned", OBJECT_SIZE "__builtin_object_size",
+    EXPECT "__builtin_expect", EXPECT_WITH "__builtin_expect_with_probability", ADDRESS_OF "__builtin_addressof", BIT_CAST "__builtin_bit_cast", UNWIND_INIT "__builtin_unwind_init",
+    CONSTANT_P "__builtin_constant_p", OFFSETOF "__builtin_offsetof", VA_START "__builtin_va_start", C23_VA_START "__builtin_c23_va_start", VA_ARG "__builtin_va_arg", VA_END "__builtin_va_end", VA_COPY "__builtin_va_copy",
+    COMPATIBLE "__builtin_types_compatible_p", CHOOSE "__builtin_choose_expr", UNREACHABLE "__builtin_unreachable", TRAP_ "__builtin_trap", ALLOCA_ "__builtin_alloca", ALLOCA_UNINITIALIZED "__builtin_alloca_uninitialized",
+    FRAME "__builtin_frame_address", RETURN "__builtin_return_address", PREFETCH_ "__builtin_prefetch", ASSUME_ALIGNED "__builtin_assume_aligned", OBJECT_SIZE "__builtin_object_size", DYNAMIC_OBJECT_SIZE "__builtin_dynamic_object_size",
     CLZ_ "__builtin_clz", "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
     "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll", "__builtin_parity", "__builtin_parityl", "__builtin_parityll",
     "__builtin_ffs", "__builtin_ffsl", "__builtin_ffsll", "__builtin_clrsb", "__builtin_clrsbl", CLRSBLL "__builtin_clrsbll",
     BSWAP16 "__builtin_bswap16", "__builtin_bswap32", BSWAP64 "__builtin_bswap64",
     ADD_O "__builtin_add_overflow", "__builtin_sub_overflow", MUL_O "__builtin_mul_overflow", "__builtin_add_overflow_p", "__builtin_sub_overflow_p", MUL_OP "__builtin_mul_overflow_p",
-    INF "__builtin_inf", "__builtin_inff", "__builtin_infl", "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall", NAN "__builtin_nan", "__builtin_nanf", NANL "__builtin_nanl",
+    INF "__builtin_inf", "__builtin_inff", "__builtin_infl", "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall", NAN "__builtin_nan", "__builtin_nanf", "__builtin_nanl",
+    NANS "__builtin_nans", "__builtin_nansf", NANSL "__builtin_nansl",
     ISNAN "__builtin_isnan", ISINF "__builtin_isinf", ISFINITE "__builtin_isfinite", ISNORMAL "__builtin_isnormal", ISINF_SIGN "__builtin_isinf_sign", SIGNBIT "__builtin_signbit", "__builtin_signbitf", SIGNBITL "__builtin_signbitl",
     ISGREATER "__builtin_isgreater", "__builtin_isgreaterequal", "__builtin_isless", "__builtin_islessequal", ISLESSGREATER "__builtin_islessgreater", ISUNORDERED "__builtin_isunordered",
-    SETJMP "__builtin_setjmp", LONGJMP "__builtin_longjmp", CLASSIFY "__builtin_classify_type", CLEAR_CACHE "__builtin___clear_cache", EXTRACT_RETURN "__builtin_extract_return_addr", CF_STRING "__builtin___CFStringMakeConstantString",
+    SETJMP "__builtin_setjmp", LONGJMP "__builtin_longjmp", CLASSIFY "__builtin_classify_type", CLEAR_CACHE "__builtin___clear_cache", EXTRACT_RETURN "__builtin_extract_return_addr", FROB_RETURN "__builtin_frob_return_addr", CF_STRING "__builtin___CFStringMakeConstantString",
     CPU_INIT "__builtin_cpu_init", CPU_SUPPORTS "__builtin_cpu_supports", NONTEMPORAL_LOAD "__builtin_nontemporal_load", NONTEMPORAL_STORE "__builtin_nontemporal_store",
     SHUFFLEVECTOR "__builtin_shufflevector", SHUFFLE "__builtin_shuffle", CONVERTVECTOR "__builtin_convertvector",
-    A_LOAD_N "__atomic_load_n", A_STORE_N "__atomic_store_n", A_XCHG_N "__atomic_exchange_n", A_CAS_N "__atomic_compare_exchange_n", A_LOAD "__atomic_load", A_STORE "__atomic_store", A_XCHG "__atomic_exchange", A_CAS "__atomic_compare_exchange",
+    A_LOAD_N "__atomic_load_n", A_STORE_N "__atomic_store_n", A_XCHG_N "__atomic_exchange_n", A_CAS_N "__atomic_compare_exchange_n",
     A_FETCH_ADD "__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_fetch_and", "__atomic_fetch_or", "__atomic_fetch_xor",
     "__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_and_fetch", "__atomic_or_fetch", "__atomic_xor_fetch",
     "__sync_fetch_and_add", "__sync_fetch_and_sub", "__sync_fetch_and_and", "__sync_fetch_and_or", "__sync_fetch_and_xor",
-    "__sync_add_and_fetch", "__sync_sub_and_fetch", "__sync_and_and_fetch", "__sync_or_and_fetch", S_XOR_FETCH "__sync_xor_and_fetch",
-    A_THREAD_FENCE "__atomic_thread_fence", A_SIGNAL_FENCE "__atomic_signal_fence", S_SYNC "__sync_synchronize", S_BOOL_CAS "__sync_bool_compare_and_swap", S_VAL_CAS "__sync_val_compare_and_swap",
-    S_TAS "__sync_lock_test_and_set", S_RELEASE "__sync_lock_release", A_TAS "__atomic_test_and_set", A_CLEAR "__atomic_clear", "__atomic_always_lock_free", "__atomic_is_lock_free",
+    "__sync_add_and_fetch", "__sync_sub_and_fetch", "__sync_and_and_fetch", "__sync_or_and_fetch", "__sync_xor_and_fetch",
+    S_BOOL_CAS "__sync_bool_compare_and_swap", S_VAL_CAS "__sync_val_compare_and_swap", S_TAS "__sync_lock_test_and_set", S_RELEASE "__sync_lock_release",
+    A_THREAD_FENCE "__atomic_thread_fence", A_SIGNAL_FENCE "__atomic_signal_fence", S_SYNC "__sync_synchronize", A_TAS "__atomic_test_and_set", A_CLEAR "__atomic_clear", "__atomic_always_lock_free",
 }
 const RELAXED: i64 = 0;
 const RELEASE: i64 = 3;
@@ -47,13 +50,24 @@ const L_FABS: u8 = 105;
 const L_SQRT: u8 = 106;
 const L_ALLOCA: u8 = 107;
 pub(crate) const L_SETJMP: u8 = 108;
+const L_FLOOR: u8 = 109;
+const L_CEIL: u8 = 110;
+const L_TRUNC: u8 = 111;
+const L_RINT: u8 = 112;
+const L_NEARBYINT: u8 = 113;
+const L_ROUNDEVEN: u8 = 114;
+const L_ROUND: u8 = 115;
+const L_FMAX: u8 = 116;
+const L_FMIN: u8 = 117;
+const L_FMA: u8 = 118;
+const L_COPYSIGN: u8 = 119;
 // Microsoft's, which no library has.
-const L_RETURN_ADDRESS: u8 = 109;
-const L_PLACE_OF_RETURN_ADDRESS: u8 = 110;
-const L_ALLOCA_OF_MICROSOFT: u8 = 111;
-const L_EXCEPTION_INFO: u8 = 112;
-const L_EXCEPTION_CODE: u8 = 113;
-const L_ABNORMAL_TERMINATION: u8 = 114;
+const L_RETURN_ADDRESS: u8 = 120;
+const L_PLACE_OF_RETURN_ADDRESS: u8 = 121;
+const L_ALLOCA_OF_MICROSOFT: u8 = 122;
+const L_EXCEPTION_INFO: u8 = 123;
+const L_EXCEPTION_CODE: u8 = 124;
+const L_ABNORMAL_TERMINATION: u8 = 125;
 pub(crate) static LIBC: &[(&str, u8)] = &[
     ("memcpy", L_MEMCPY),
     ("memmove", L_MEMMOVE),
@@ -67,6 +81,28 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("fabsl", L_FABS),
     ("sqrt", L_SQRT),
     ("sqrtf", L_SQRT),
+    ("floor", L_FLOOR),
+    ("floorf", L_FLOOR),
+    ("ceil", L_CEIL),
+    ("ceilf", L_CEIL),
+    ("trunc", L_TRUNC),
+    ("truncf", L_TRUNC),
+    ("rint", L_RINT),
+    ("rintf", L_RINT),
+    ("nearbyint", L_NEARBYINT),
+    ("nearbyintf", L_NEARBYINT),
+    ("roundeven", L_ROUNDEVEN),
+    ("roundevenf", L_ROUNDEVEN),
+    ("round", L_ROUND),
+    ("roundf", L_ROUND),
+    ("fmax", L_FMAX),
+    ("fmaxf", L_FMAX),
+    ("fmin", L_FMIN),
+    ("fminf", L_FMIN),
+    ("fma", L_FMA),
+    ("fmaf", L_FMA),
+    ("copysign", L_COPYSIGN),
+    ("copysignf", L_COPYSIGN),
     ("alloca", L_ALLOCA),
     ("_alloca", L_ALLOCA_OF_MICROSOFT),
     ("_ReturnAddress", L_RETURN_ADDRESS),
@@ -86,19 +122,91 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
 static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:pzz realloc:ppz free:vp alloca:pz memcpy:pppz memccpy:pppiz mempcpy:pppz memmove:pppz memset:ppiz memcmp:ippz memchr:ppiz bcmp:ippz bcopy:vppz bzero:vpz \
     strlen:zc strnlen:zcz strcpy:ccc stpcpy:ccc strncpy:cccz stpncpy:cccz strlcpy:zccz strlcat:zccz strcat:ccc strncat:cccz strcmp:icc strncmp:iccz strcasecmp:icc strncasecmp:iccz strchr:cci strrchr:cci index:cci rindex:cci strstr:ccc strpbrk:ccc strspn:zcc strcspn:zcc strdup:cc strndup:ccz \
     printf:ic. sprintf:icc. snprintf:iczc. fprintf:ipc. vprintf:icV vsprintf:iccV vsnprintf:iczcV vfprintf:ipcV sscanf:icc. puts:ic putchar:ii fputs:icp fputc:iip fwrite:zpzzp \
-    abs:ii labs:ll llabs:LL imaxabs:LL ffs:ii isdigit:ii isprint:ii isalpha:ii isspace:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi \
-    fabs:dd fabsf:ff fabsl:DD sqrt:dd sqrtf:ff sqrtl:DD floor:dd floorf:ff floorl:DD ceil:dd ceilf:ff ceill:DD trunc:dd truncf:ff truncl:DD round:dd roundf:ff rint:dd rintf:ff nearbyint:dd \
-    sin:dd sinf:ff cos:dd cosf:ff tan:dd exp:dd expf:ff log:dd logf:ff log2:dd log10:dd pow:ddd powf:fff atan:dd atan2:ddd fmod:ddd fmodf:fff copysign:ddd copysignf:fff copysignl:DDD fmax:ddd fmin:ddd fmaxf:fff fminf:fff \
-    fma:dddd fmaf:ffff ldexp:ddi frexp:ddp modf:ddp lrint:ld lround:ld scalbn:ddi finite:id finitef:if finitel:iD isnanf:if isnanl:iD isinff:if isinfl:iD ";
+    scanf:ic. fscanf:ipc. vscanf:icV vsscanf:iccV vfscanf:ipcV putc:iip putc_unlocked:iip putchar_unlocked:ii fputc_unlocked:iip fputs_unlocked:icp fwrite_unlocked:zpzzp strftime:zczcp \
+    aligned_alloc:pzz posix_memalign:ipzz wcslen:zp wcscmp:ipp wcsncmp:ippz wcschr:wpi wmemchr:wpiz wmemcmp:ippz wmemcpy:wppz wmemmove:wppz fork:i execv:icp execvp:icp execve:icpp execl:icc. execlp:icc. execle:icc. \
+    abs:ii labs:ll llabs:LL imaxabs:LL ffs:ii isalnum:ii isalpha:ii isascii:ii isblank:ii iscntrl:ii isdigit:ii isgraph:ii islower:ii isprint:ii ispunct:ii isspace:ii isupper:ii isxdigit:ii \
+    toascii:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi fegetround:i fesetround:ii feclearexcept:ii feraiseexcept:ii fetestexcept:ii __bun_cc_lock:vp __bun_cc_unlock:vp ";
+/// With `f` or `l` behind the name, `d` stands for `float` or `long double`.
+static FAMILIES: &str = " acos:dd acosh:dd asin:dd asinh:dd atan:dd atanh:dd cbrt:dd ceil:dd cos:dd cosh:dd erf:dd erfc:dd exp:dd exp10:dd exp2:dd expm1:dd fabs:dd floor:dd gamma:dd j0:dd j1:dd lgamma:dd \
+    log:dd log10:dd log1p:dd log2:dd logb:dd nearbyint:dd pow10:dd rint:dd round:dd roundeven:dd significand:dd sin:dd sinh:dd sqrt:dd tan:dd tanh:dd tgamma:dd trunc:dd y0:dd y1:dd \
+    atan2:ddd copysign:ddd drem:ddd fdim:ddd fmax:ddd fmaximum:ddd fmaximum_num:ddd fmin:ddd fminimum:ddd fminimum_num:ddd fmod:ddd hypot:ddd nextafter:ddd pow:ddd remainder:ddd scalb:ddd \
+    fma:dddd frexp:ddp modf:ddp remquo:dddp ldexp:ddi scalbn:ddi scalbln:ddl nexttoward:ddD jn:did yn:did sincos:vdpp ilogb:id finite:id isinf:id isnan:id lrint:ld lround:ld llrint:Ld llround:Ld ";
 
 impl Tu {
     pub(crate) fn is_builtin(&mut self, id: u32) -> bool {
+        if let Some((other, _)) = self.for_other_type(id) {
+            return self.is_builtin(other);
+        }
+        let name = self.name(id).strip_prefix(b"__builtin_");
         self.syms[self.idents[id].sym].kind == SY_BUILTIN
+            || name.is_some_and(|it| Self::signature(Self::without_checks(it).0).is_some())
+            || (name.is_some() && self.is_defined(id))
+            || self.is_generic(id)
             || self.is_intrinsic(id)
-            || self
-                .name(id)
-                .strip_prefix(b"__builtin_")
-                .is_some_and(|n| Self::signature(Self::without_checks(n).0).is_some())
+    }
+    /// What `__builtin_sqrtf32` and `__atomic_load_4` come to, and the type that the name has told.
+    fn for_other_type(&mut self, id: u32) -> Option<(u32, Ty)> {
+        let name = self.name(id);
+        let (stem, suffix, ty): (_, &[u8], _) = if name.starts_with(b"__builtin_") {
+            let (stem, suffix) = name.split_at(bun_highway::last_index_of_char(name, b'f')?);
+            match suffix {
+                b"f16" if matches!(stem, b"__builtin_modf" | b"__builtin_sincos") => return None,
+                b"f16" => (stem, b"f", T_HALF),
+                b"f32" => (stem, b"f", T_FLOAT),
+                b"f64" | b"f32x" => (stem, b"", T_DOUBLE),
+                b"f64x" => (stem, b"l", T_LDOUBLE),
+                _ => return None,
+            }
+        } else if name.starts_with(b"__atomic_") || name.starts_with(b"__sync_") {
+            let (stem, suffix) = name.split_at(bun_highway::last_index_of_char(name, b'_')?);
+            let sizes: [&[u8]; 5] = [b"_1", b"_2", b"_4", b"_8", b"_16"];
+            let size = 1 << sizes.iter().position(|it| *it == suffix)?;
+            let moves = [&b"_load"[..], b"_store", b"_exchange"];
+            let moves = moves.iter().any(|it| stem.ends_with(it));
+            let ty = self.integer_of_size(size) + 4;
+            (stem, if moves { b"_n" } else { b"" }, ty)
+        } else {
+            return None;
+        };
+        let name = [stem, suffix].concat();
+        let other = self.intern_str(&name);
+        let s = &self.syms[self.idents[other].sym];
+        let has_no_size = self.is_int(ty) && s.kind == SY_BUILTIN && s.v > S_RELEASE;
+        (!has_no_size).then_some((other, ty))
+    }
+    /// The name has been read, and the parenthesis comes next.
+    #[cold]
+    pub(crate) fn rare_builtin(&mut self, id: u32) -> Res<Option<Ex>> {
+        if self.is_generic(id) {
+            self.next()?;
+            let e = self.call_of_generic(id, Vec::new())?;
+            self.expect(RP)?;
+            return Ok(Some(e));
+        }
+        let Some((other, ty)) = self.for_other_type(id) else {
+            return Ok(None);
+        };
+        let s = self.syms[self.lookup(other)];
+        let e = if !self.is_float(ty) && !self.is_half(ty) {
+            self.next()?;
+            let p = rvx(self.kept_pointer_arg()?.n, self.ptr_to(ty));
+            let e = match s.kind {
+                SY_BUILTIN => self.atomic_builtin(other, s.v, p)?,
+                _ => self.call_of_generic(other, vec![p])?,
+            };
+            self.expect(RP)?;
+            return Ok(Some(e));
+        } else if s.kind == SY_BUILTIN {
+            self.builtin(other, s.v)?
+        } else if let Some(function) = self.library_function(other) {
+            self.call(function)?
+        } else {
+            return self.rare_builtin(other);
+        };
+        match e.k == E_RV && e.ty == T_FLOAT {
+            true => self.cast(e, ty).map(Some),
+            false => Ok(Some(e)),
+        }
     }
     /// What `__memcpy_chk` and the like come to, and where the arguments are that it does without. Zero for the last one.
     fn without_checks(name: &[u8]) -> (&[u8], Option<i64>) {
@@ -115,24 +223,43 @@ impl Tu {
         };
         (plain, Some(dropped))
     }
-    fn signature(name: &[u8]) -> Option<&'static [u8]> {
-        let key = format!(" {}:", lossy(name));
-        let rest = &SIGNATURES.as_bytes()
-            [bun_highway::memmem(SIGNATURES.as_bytes(), key.as_bytes())? + key.len()..];
-        Some(&rest[..bun_highway::index_of_char(rest, b' ').unwrap_or(rest.len())])
+    /// And what `d` stands for.
+    fn signature(name: &[u8]) -> Option<(&'static [u8], Ty)> {
+        let find = |table: &'static str, name: &[u8]| {
+            let key = [b" ", name, b":"].concat();
+            let rest =
+                &table.as_bytes()[bun_highway::memmem(table.as_bytes(), &key)? + key.len()..];
+            Some(&rest[..bun_highway::index_of_char(rest, b' ').unwrap_or(rest.len())])
+        };
+        if let Some(it) = find(SIGNATURES, name).or_else(|| find(FAMILIES, name)) {
+            return Some((it, T_DOUBLE));
+        }
+        match name {
+            [stem @ .., b'f'] => Some((find(FAMILIES, stem)?, T_FLOAT)),
+            [stem @ .., b'l'] => Some((find(FAMILIES, stem)?, T_LDOUBLE)),
+            _ => None,
+        }
     }
     #[cold]
     pub(crate) fn library_function(&mut self, id: u32) -> Option<Ex> {
         let full = self.name(id).to_vec();
         let name = full.strip_prefix(b"__builtin_").unwrap_or(&full);
-        let (name, dropped) = Self::without_checks(name);
-        let sig = Self::signature(name)?;
+        let (mut name, dropped) = Self::without_checks(name);
+        let (sig, real) = Self::signature(name)?;
+        // Microsoft's headers define these.
+        if self.g.options.target.follows_microsoft() {
+            if matches!(name, b"frexpf" | b"ldexpf" | b"hypotf") {
+                return None;
+            }
+            name = &name[..name.len() - (real == T_LDOUBLE) as usize];
+        }
         let plain = if name.len() == full.len() {
             id
         } else {
             self.intern_str(name)
         };
         let (charp, list) = (self.ptr_to(T_CHAR), self.adjust_parameter(self.t_valist));
+        let wide = self.ptr_to(self.t_wchar);
         let of = |s: &Self, c: u8| match c {
             b'v' => T_VOID,
             b'i' => T_INT,
@@ -142,8 +269,8 @@ impl Tu {
             b'p' => s.t_voidp,
             b'c' => charp,
             b'V' => list,
-            b'd' => T_DOUBLE,
-            b'f' => T_FLOAT,
+            b'w' => wide,
+            b'd' => real,
             _ => T_LDOUBLE,
         };
         let ty = self.new_type(KFUNC, AGG, 1, 1, of(self, sig[0]));
@@ -187,7 +314,7 @@ impl Tu {
     }
     /// A call that is better done in place.
     #[inline(never)]
-    pub(crate) fn libc_call(&mut self, id: u32, base: u32) -> Res<Option<Ex>> {
+    pub(crate) fn libc_call(&mut self, id: u32, base: u32, result: u8) -> Res<Option<Ex>> {
         if self.syms[self.lookup(id)].fl & SF_STATIC != 0
             || match self.idents[id].special {
                 ..L_RETURN_ADDRESS => self.g.options.no_builtin,
@@ -253,7 +380,9 @@ impl Tu {
             (k @ (L_FABS | L_SQRT), 1)
                 if self.nd(arg(self, 0)).ty >= F32
                     && (k == L_FABS
-                        || (self.may_leave_errno() && self.nd(arg(self, 0)).ty != F80)) =>
+                        || (self.may_leave_errno()
+                            && self.nd(arg(self, 0)).ty != F80
+                            && self.nd(arg(self, 0)).op != FCONST)) =>
             {
                 let a = arg(self, 0);
                 let vt = self.nd(a).ty;
@@ -263,6 +392,14 @@ impl Tu {
                     self.un(if k == L_FABS { FABS } else { SQRT }, vt, 0, a)
                 };
                 Some(rvx(r, T_FLOAT + (vt - F32) as u32 * 4))
+            }
+            (k @ (L_SQRT | L_FLOOR..=L_COPYSIGN), 1..=3) => {
+                let args = [0, 1, 2].map(|i| arg(self, i.min(n - 1)));
+                let vt = F64 - self.name(id).ends_with(b"f") as u8;
+                (result == vt && args.iter().all(|&it| self.nd(it).ty == vt))
+                    .then(|| self.math_in_place(k, vt, &args[..n as usize]))
+                    .flatten()
+                    .map(|it| rvx(it, T_FLOAT + (vt - F32) as u32 * 4))
             }
             (k @ (L_RETURN_ADDRESS | L_PLACE_OF_RETURN_ADDRESS), 0) => {
                 self.f.flags |= FN_FRAME;
@@ -297,6 +434,54 @@ impl Tu {
             }
             _ => None,
         })
+    }
+    fn math_in_place(&mut self, k: u8, vt: u8, args: &[u32]) -> Option<u32> {
+        if let (L_COPYSIGN, &[a, b]) = (k, args) {
+            let sign = if vt == F32 { i32::MIN as i64 } else { i64::MIN };
+            let (rest, sign) = (self.iconst(vt - 2, !sign), self.iconst(vt - 2, sign));
+            let (a, b) = (self.raw_bits(a), self.raw_bits(b));
+            let (a, b) = (
+                self.bin(AND, vt - 2, a, rest),
+                self.bin(AND, vt - 2, b, sign),
+            );
+            let bits = self.bin(OR, vt - 2, a, b);
+            return Some(self.from_bits(bits, vt));
+        }
+        let is_number = |&n: &u32| self.nd(n).op == FCONST && !self.fval(n).is_nan();
+        if args.iter().all(is_number) {
+            let (x, last) = (self.fval(args[0]), self.fval(args[args.len() - 1]));
+            let v = match (k, args.len()) {
+                (L_SQRT, 1) if x >= 0.0 => x.sqrt(),
+                (L_FLOOR, 1) => x.floor(),
+                (L_CEIL, 1) => x.ceil(),
+                (L_TRUNC, 1) => x.trunc(),
+                (L_ROUNDEVEN, 1) => x.round_ties_even(),
+                (L_ROUND, 1) => x.round(),
+                (L_FMAX, 2) if x != last => x.max(last),
+                (L_FMIN, 2) if x != last => x.min(last),
+                _ => f64::NAN,
+            };
+            if !v.is_nan() {
+                return Some(self.fconst(vt, v));
+            }
+        }
+        let (features, r) = (self.features_with(vt), if vt == F32 { 's' } else { 'd' });
+        let text = match (self.g.options.target.arch, k, args.len()) {
+            (Arch::X64, L_FLOOR..=L_ROUNDEVEN, 1) if features & SSE4_1 != 0 => {
+                let how = [9, 10, 11, 4, 12, 8][(k - L_FLOOR) as usize];
+                format!("=0 ~rounds{r} ${how},%1,[%1,]%0")
+            }
+            (Arch::X64, L_FMA, 3) if features & FMA != 0 => format!("=trr vfmadd213s{r} %3,%2,%0"),
+            (Arch::Arm64, L_FLOOR..=L_ROUND, 1) => {
+                let how = b"mpzxina"[(k - L_FLOOR) as usize] as char;
+                format!("=r frint{how} %{r}0,%{r}1")
+            }
+            (Arch::Arm64, L_FMAX, 2) => format!("=rr fmaxnm %{r}0,%{r}1,%{r}2"),
+            (Arch::Arm64, L_FMIN, 2) => format!("=rr fminnm %{r}0,%{r}1,%{r}2"),
+            (Arch::Arm64, L_FMA, 3) => format!("=rrr fmadd %{r}0,%{r}1,%{r}2,%{r}3"),
+            _ => return None,
+        };
+        Some(self.insn(vt, &text, args))
     }
     /// A variable whose bytes are copied as a whole can stay in a register.
     fn move_variable(&mut self, d: u32, s: u32, size: i64) -> Option<u32> {
@@ -389,14 +574,6 @@ impl Tu {
         self.eat(lex::COMMA)?;
         Ok(self.address_of(e)?.n)
     }
-    /// To what one instruction reads or writes.
-    extern "C" fn pointer_to_word(&mut self) -> Res<Ex> {
-        let e = self.kept_pointer_arg()?;
-        if self.t(self.t(e.ty).base).mt > I64 {
-            return self.err("unsupported: atomic of this type");
-        }
-        Ok(e)
-    }
     /// The strongest if it is not known.
     fn order_arg(&mut self) -> Res<i64> {
         let e = self.arg()?;
@@ -413,6 +590,16 @@ impl Tu {
         }
         Ok(())
     }
+    fn long_like(&self, ty: Ty) -> Ty {
+        T_LLONG + self.is_unsigned(ty) as u32 * 4
+    }
+    /// What a bit-field keeps of a value.
+    fn lowest_bits(&mut self, e: Ex, width: u8) -> Res<Ex> {
+        let unused = rvx(self.iconst(I32, 64 - width as i64), T_INT);
+        let e = self.cast(e, self.long_like(e.ty))?;
+        let e = self.binop(lex::SHL, e, unused)?;
+        self.binop(lex::SHR, e, unused)
+    }
     extern "C" fn overflow(&mut self, k: u8, store: bool) -> Res<Ex> {
         let (a, b) = (self.kept_arg()?, self.kept_arg()?);
         let r = self.assignment()?;
@@ -428,14 +615,36 @@ impl Tu {
         } else {
             declared & !3
         };
-        if self.is_wide(ty) || a.k == E_PAIR || b.k == E_PAIR || width != 0 {
-            return self.err("unsupported: overflow check of this width");
+        if !self.is_int(ty) || !self.is_int(a.ty) || !self.is_int(b.ty) {
+            return self.err("integer required");
+        } else if self.is_wide(ty) || a.k == E_PAIR || b.k == E_PAIR {
+            let to = match store {
+                true => self.stash(r.n),
+                false => self.address_of_temp(ty),
+            };
+            let name: &[u8] = match k {
+                PLUS => b"__bun_cc_add_overflow",
+                MINUS => b"__bun_cc_sub_overflow",
+                _ => b"__bun_cc_mul_overflow",
+            };
+            let args = vec![a, b, rvx(to, self.ptr_to(ty))];
+            let mut e = self.apply_generic(name, None, args)?;
+            if width != 0 {
+                e = self.kept_value(e)?;
+                let whole = self.rv(memx(to, ty))?;
+                let (whole, long) = (self.kept_value(whole)?, self.long_like(ty));
+                let (part, whole) = (self.lowest_bits(whole, width)?, self.cast(whole, long)?);
+                let differs = self.binop(NE, part, whole)?;
+                e = self.binop(BAR, e, differs)?;
+            }
+            return self.cast(e, T_BOOL);
         }
         let narrow = |s: &Self, t: Ty| s.t(t).mt <= I32;
         let (val, flag);
         if narrow(self, a.ty)
             && narrow(self, b.ty)
             && narrow(self, ty)
+            && width == 0
             && !(k == STAR && self.is_unsigned(a.ty) && self.is_unsigned(b.ty))
         {
             let (x, y) = (self.cast(a, T_LLONG)?, self.cast(b, T_LLONG)?);
@@ -448,7 +657,11 @@ impl Tu {
             let (x, y) = (self.to_wide(a, T_I128)?, self.to_wide(b, T_I128)?);
             let w = self.wide_binop(k, x, y, T_I128)?;
             val = self.cast(w, ty)?;
-            let back = self.to_wide(val, T_I128)?;
+            let mut kept = val;
+            if width != 0 {
+                kept = self.lowest_bits(val, width)?;
+            }
+            let back = self.to_wide(kept, T_I128)?;
             flag = self.wide_binop(NE, back, w, T_I128)?.n;
         }
         if store {
@@ -460,11 +673,8 @@ impl Tu {
         Ok(rvx(flag, T_BOOL))
     }
     extern "C" fn atomic(&mut self, p: Ex, v: Ex, op: u8) -> Res<Ex> {
-        let ty = self.t(p.ty).base & !3;
+        let ty = self.without_atomic(self.t(p.ty).base);
         let mt = self.t(ty).mt;
-        if mt > I64 {
-            return self.err("unsupported: atomic of this type");
-        }
         let v = self.conv(v, ty)?;
         Ok(rvx(
             self.mk2(
@@ -492,21 +702,69 @@ impl Tu {
         );
         self.stash(old)
     }
-    /// An integer type of the same size, for what is moved about atomically.
-    extern "C" fn as_bits(&mut self, p: Ex) -> Res<Ex> {
-        let ty = match self.t(self.t(p.ty).base).size {
-            1 => T_UCHAR,
-            2 => T_USHORT,
-            4 => T_UINT,
-            8 => T_ULLONG,
-            _ => return self.err("unsupported: atomic of this size"),
+    fn bit_cast(&mut self, e: Ex, ty: Ty) -> Res<Ex> {
+        let e = self.rounded(e)?;
+        let (from, to) = (*self.t(e.ty), *self.t(ty));
+        if from.size != to.size || from.kind == KVOID || to.kind == KARRAY {
+            return self.err("the types differ in size");
+        } else if from.mt.max(to.mt) < AGG && from.mt != F80 && to.mt != F80 {
+            let n = self.same_bits(e.n, to.mt);
+            return Ok(rvx(if to.mt < I32 { self.ext(to.mt, n) } else { n }, ty));
+        }
+        let room = self.address_of_temp(ty);
+        let s = self.assign(memx(room, self.without_atomic(e.ty)), e)?;
+        self.discard(s)?;
+        self.rv(Ex {
+            fl: X_TEMP,
+            ..memx(room, ty)
+        })
+    }
+    fn not_a_number(&mut self, ty: Ty, is_quiet: bool) -> Res<Ex> {
+        if self.tok.k() != STR {
+            let (text, mt) = (self.pointer_arg()?, self.t(ty).mt);
+            let name = ["nanf", "nan", "nanl"][(mt - F32) as usize];
+            return Ok(rvx(self.call_runtime(name, mt, &[text.n]), ty));
+        }
+        let mut text = Vec::new();
+        self.string_bytes(&mut text)?;
+        let (digits, radix) = match &text[..text.len().saturating_sub(1)] {
+            [b'0', b'x' | b'X', digits @ ..] => (digits, 16),
+            [b'0', digits @ ..] => (digits, 8),
+            digits => (digits, 10),
         };
-        Ok(rvx(p.n, self.ptr_to(ty)))
+        let payload = u128::from_str_radix(&lossy(digits), radix).unwrap_or(0);
+        let mt = self.t(ty).mt;
+        if is_quiet && payload == 0 {
+            return Ok(rvx(self.fconst(mt, f64::from_bits(0x7ff8 << 48)), ty));
+        }
+        let (quiet, infinity): (u128, u128) = match (mt, self.g.options.target.arch) {
+            (F32, _) => (1 << 22, 0xff << 23),
+            (F64, _) => (1 << 51, 0x7ff << 52),
+            (_, Arch::X64) => (1 << 62, 0xffff << 63),
+            (_, Arch::Arm64) => (1 << 111, 0x7fff << 112),
+        };
+        let bits = match payload & (quiet - 1) {
+            payload if is_quiet => infinity | quiet | payload,
+            0 => infinity | quiet >> 1,
+            payload => infinity | payload,
+        };
+        if mt == F80 {
+            let at = self.literal(&bits.to_le_bytes(), 16);
+            let at = self.gaddr(0, at as i64);
+            return Ok(rvx(self.load(F80, at, false), ty));
+        }
+        let bits = self.iconst(mt - 2, bits as i64);
+        Ok(rvx(self.from_bits(bits, mt), ty))
     }
     #[inline(never)]
-    pub(crate) extern "C" fn builtin(&mut self, _id: u32, b: u32) -> Res<Ex> {
+    pub(crate) extern "C" fn builtin(&mut self, id: u32, b: u32) -> Res<Ex> {
         self.expect(LP)?;
-        let e = self.builtin_value(b)?;
+        let e = if (A_LOAD_N..=S_RELEASE).contains(&b) {
+            let p = self.kept_pointer_arg()?;
+            self.atomic_builtin(id, b, p)?
+        } else {
+            self.builtin_value(b)?
+        };
         self.expect(RP)?;
         Ok(e)
     }
@@ -514,7 +772,7 @@ impl Tu {
         let int = |s: &mut Self, v: i64| rvx(s.iconst(I32, v), T_INT);
         let void = |n| rvx(n, T_VOID);
         match b {
-            EXPECT => {
+            EXPECT | EXPECT_WITH => {
                 let e = self.assignment()?;
                 self.expect(lex::COMMA)?;
                 let c = self.arg()?;
@@ -526,6 +784,7 @@ impl Tu {
                     X_UNLIKELY
                 };
                 self.discard(c)?;
+                self.drop_args()?;
                 if e.k == E_COND {
                     return Ok(Ex { fl: hint, ..e });
                 }
@@ -540,6 +799,20 @@ impl Tu {
                     fl: hint,
                     ..self.cast(e, T_LONG)?
                 })
+            }
+            ADDRESS_OF => {
+                let e = self.assignment()?;
+                self.address_of(e)
+            }
+            BIT_CAST => {
+                let ty = self.type_name()?;
+                self.expect(lex::COMMA)?;
+                let e = self.arg()?;
+                self.bit_cast(e, ty & !3)
+            }
+            UNWIND_INIT => {
+                self.f.flags |= FN_SAVE_ALL | FN_NO_TIER;
+                Ok(void(0))
             }
             CONSTANT_P => {
                 let (mark, folds) = (self.mark(), self.f.folds);
@@ -579,7 +852,7 @@ impl Tu {
                 let e = self.postfix(memx(z, ty))?;
                 Ok(rvx(e.n, self.t_size))
             }
-            VA_START => {
+            VA_START | C23_VA_START => {
                 if self.f.flags & FN_VARARG == 0 {
                     return self.err("va_start in a function without variable arguments");
                 }
@@ -649,7 +922,7 @@ impl Tu {
                 0,
                 0,
             ))),
-            ALLOCA_ => {
+            ALLOCA_ | ALLOCA_UNINITIALIZED => {
                 let e = self.arg()?;
                 let n = self.conv(e, T_ULLONG)?;
                 Ok(rvx(self.alloca(n), self.t_voidp))
@@ -685,13 +958,13 @@ impl Tu {
                     0,
                 )))
             }
-            ASSUME_ALIGNED | EXTRACT_RETURN => {
+            ASSUME_ALIGNED | EXTRACT_RETURN | FROB_RETURN => {
                 let p = self.arg()?;
                 let p = self.conv(p, T_ULLONG)?;
                 self.drop_args()?;
                 Ok(rvx(p, self.t_voidp))
             }
-            OBJECT_SIZE => {
+            OBJECT_SIZE | DYNAMIC_OBJECT_SIZE => {
                 let mark = self.mark();
                 self.arg()?;
                 self.rewind(mark);
@@ -756,7 +1029,11 @@ impl Tu {
                 Ok(rvx(r, T_INT))
             }
             BSWAP16..=BSWAP64 => {
-                let ty = [T_USHORT, T_UINT, self.t_size][(b - BSWAP16) as usize];
+                let long = match self.g.options.target.system {
+                    System::MacOs => T_ULLONG,
+                    _ => self.t_size,
+                };
+                let ty = [T_USHORT, T_UINT, long][(b - BSWAP16) as usize];
                 let e = self.arg()?;
                 let n = self.conv(e, ty)?;
                 let mt = self.t(ty).mt;
@@ -770,20 +1047,12 @@ impl Tu {
             ADD_O..=MUL_OP => {
                 self.overflow([PLUS, MINUS, STAR][((b - ADD_O) % 3) as usize], b <= MUL_O)
             }
-            INF..=NANL => {
-                self.drop_args()?;
+            INF..=NANSL => {
                 let ty = [T_DOUBLE, T_FLOAT, T_LDOUBLE][((b - INF) % 3) as usize];
-                Ok(rvx(
-                    self.fconst(
-                        self.t(ty).mt,
-                        if b >= NAN {
-                            f64::from_bits(0x7ff8 << 48)
-                        } else {
-                            f64::INFINITY
-                        },
-                    ),
-                    ty,
-                ))
+                if b >= NAN {
+                    return self.not_a_number(ty, b < NANS);
+                }
+                Ok(rvx(self.fconst(self.t(ty).mt, f64::INFINITY), ty))
             }
             ISNAN..=ISINF_SIGN => {
                 let (mut e, mut smallest) = (self.kept_arg()?, f32::MIN_POSITIVE as f64);
@@ -890,11 +1159,41 @@ impl Tu {
                 Ok(int(self, c))
             }
             CF_STRING => self.string_of_core_foundation(),
+            A_THREAD_FENCE | S_SYNC => {
+                self.drop_args()?;
+                Ok(void(self.mk(FENCE, VOID, F_SIDE, 1, 0, 0, 0)))
+            }
+            A_CLEAR | A_TAS => {
+                let p = rvx(self.pointer_arg()?.n, self.ptr_to(T_UCHAR));
+                self.drop_args()?;
+                let v = int(self, (b == A_TAS) as i64);
+                let old = self.atomic(p, v, NOP)?;
+                self.cast(old, if b == A_TAS { T_BOOL } else { T_VOID })
+            }
+            _ => {
+                let size = self.const_int()?;
+                self.expect(lex::COMMA)?;
+                let mark = self.mark();
+                let p = self.arg()?;
+                self.rewind(mark);
+                let object = self.t(self.t(p.ty).base);
+                let is_aligned =
+                    self.kind(p.ty) != KPTR || object.kind == KVOID || object.align as i64 >= size;
+                let yes = is_aligned && matches!(size, 1 | 2 | 4 | 8 | 16);
+                Ok(rvx(self.iconst(I32, yes as i64), T_BOOL))
+            }
+        }
+    }
+    /// The first argument has been read.
+    extern "C" fn atomic_builtin(&mut self, id: u32, b: u32, p: Ex) -> Res<Ex> {
+        let ty = self.without_atomic(self.t(p.ty).base);
+        let mt = self.t(ty).mt;
+        if mt > I64 || self.kind(ty) > KPTR {
+            return self.call_of_generic(id, vec![p]);
+        }
+        match b {
             A_LOAD_N => {
-                let (p, order) = (self.pointer_to_word()?, self.order_arg()?);
-                let ty = self.t(p.ty).base & !3;
-                let mt = self.t(ty).mt;
-                let n = if order == RELAXED {
+                let n = if self.order_arg()? == RELAXED {
                     self.load(mt, p.n, true)
                 } else {
                     self.load_atomic(mt, p.n)
@@ -902,63 +1201,26 @@ impl Tu {
                 Ok(rvx(n, ty))
             }
             A_STORE_N => {
-                let (p, v, order) = (self.pointer_to_word()?, self.arg()?, self.order_arg()?);
-                let ty = self.t(p.ty).base & !3;
-                let (mt, v) = (self.t(ty).mt, self.conv(v, ty)?);
-                Ok(void(if order == RELAXED {
+                let (v, order) = (self.arg()?, self.order_arg()?);
+                let v = self.conv(v, ty)?;
+                let n = if order == RELAXED {
                     self.store(mt, p.n, v, true)
                 } else {
                     self.store_atomic(mt, p.n, v, order == RELEASE)
-                }))
+                };
+                Ok(rvx(n, T_VOID))
             }
             A_XCHG_N | S_TAS => {
-                let (p, v) = (self.pointer_to_word()?, self.arg()?);
+                let v = self.arg()?;
                 self.drop_args()?;
                 self.atomic(p, v, NOP)
             }
-            A_LOAD | A_STORE | A_XCHG => {
-                let (p, q) = (self.kept_pointer_arg()?, self.kept_pointer_arg()?);
-                let (p, r) = (
-                    self.as_bits(p)?,
-                    if b == A_XCHG {
-                        self.kept_pointer_arg()?
-                    } else {
-                        q
-                    },
-                );
+            A_CAS_N => {
+                let (e, d) = (self.kept_pointer_arg()?, self.kept_arg()?);
                 self.drop_args()?;
-                let ty = self.t(p.ty).base;
-                let old = if b == A_LOAD {
-                    rvx(self.load_atomic(self.t(ty).mt, p.n), ty)
-                } else {
-                    self.atomic(p, memx(q.n, ty), NOP)?
-                };
-                Ok(void(if b == A_STORE {
-                    old.n
-                } else {
-                    self.assign(memx(r.n, ty), old)?.n
-                }))
-            }
-            A_CAS_N | A_CAS => {
-                let (p, e, d) = if b == A_CAS {
-                    (
-                        self.kept_pointer_arg()?,
-                        self.kept_pointer_arg()?,
-                        self.kept_pointer_arg()?,
-                    )
-                } else {
-                    (
-                        self.pointer_to_word()?,
-                        self.kept_pointer_arg()?,
-                        self.kept_arg()?,
-                    )
-                };
-                self.drop_args()?;
-                let p = if b == A_CAS { self.as_bits(p)? } else { p };
-                let ty = self.t(p.ty).base & !3;
                 let want = self.rv(memx(e.n, ty))?.n;
                 let want = self.stash(want);
-                let d = self.conv(if b == A_CAS { memx(d.n, ty) } else { d }, ty)?;
+                let d = self.conv(d, ty)?;
                 let d = self.stash(d);
                 let old = self.cas(p, want, d);
                 let (ok, done) = (self.cmp(C_EQ, old, want), self.label());
@@ -969,8 +1231,8 @@ impl Tu {
                 Ok(rvx(ok, T_BOOL))
             }
             S_BOOL_CAS | S_VAL_CAS => {
-                let (p, e, d) = (self.pointer_to_word()?, self.kept_arg()?, self.kept_arg()?);
-                let ty = self.t(p.ty).base & !3;
+                let (e, d) = (self.kept_arg()?, self.kept_arg()?);
+                self.drop_args()?;
                 let (e, d) = (self.conv(e, ty)?, self.conv(d, ty)?);
                 let (e, d) = (self.stash(e), self.stash(d));
                 let old = self.cas(p, e, d);
@@ -980,47 +1242,23 @@ impl Tu {
                     rvx(self.cmp(C_EQ, old, e), T_BOOL)
                 })
             }
-            A_FETCH_ADD..=S_XOR_FETCH => {
+            S_RELEASE => {
+                self.drop_args()?;
+                let zero = self.iconst(vt_of(mt), 0);
+                Ok(rvx(self.store_atomic(mt, p.n, zero, true), T_VOID))
+            }
+            _ => {
                 let i = b - A_FETCH_ADD;
                 let op = [ADD, SUB, AND, OR, XOR][(i % 5) as usize];
-                let (p, v) = (self.pointer_to_word()?, self.kept_arg()?);
+                let v = self.kept_arg()?;
                 self.drop_args()?;
                 let old = self.atomic(p, v, op)?;
                 if i / 5 % 2 == 0 {
                     return Ok(old);
                 }
-                let v = self.conv(v, old.ty)?;
-                let (vt, mt) = (self.nd(v).ty, self.t(old.ty).mt);
+                let (v, vt) = (self.conv(v, ty)?, vt_of(mt));
                 let n = self.bin(op, vt, old.n, v);
-                Ok(rvx(if mt < I32 { self.ext(mt, n) } else { n }, old.ty))
-            }
-            A_THREAD_FENCE | S_SYNC => {
-                self.drop_args()?;
-                Ok(void(self.mk(FENCE, VOID, F_SIDE, 1, 0, 0, 0)))
-            }
-            S_RELEASE | A_CLEAR | A_TAS => {
-                let mut p = if b == S_RELEASE {
-                    self.pointer_to_word()?
-                } else {
-                    self.pointer_arg()?
-                };
-                self.drop_args()?;
-                if b != S_RELEASE {
-                    p.ty = self.ptr_to(T_UCHAR);
-                }
-                let v = int(self, (b == A_TAS) as i64);
-                let old = self.atomic(p, v, NOP)?;
-                if b == A_TAS {
-                    self.cast(old, T_BOOL)
-                } else {
-                    Ok(void(old.n))
-                }
-            }
-            _ => {
-                let size = self.const_int()?;
-                self.eat(lex::COMMA)?;
-                self.drop_args()?;
-                Ok(int(self, (size <= 8) as i64))
+                Ok(rvx(if mt < I32 { self.ext(mt, n) } else { n }, ty))
             }
         }
     }

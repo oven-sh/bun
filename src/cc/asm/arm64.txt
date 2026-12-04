@@ -411,11 +411,11 @@ src/cc/asm/arm64.rs says what the letters mean. Of the forms that fit, the first
 = Vd.T Vn.T Vm.T -h
  fmaxnm:0e400400 fmla:0e400c00 fadd:0e401400 fmulx:0e401c00 fcmeq:0e402400 fmax:0e403400 frecps:0e403c00 fminnm:0ec00400 fmls:0ec00c00 fsub:0ec01400
  famax:0ec01c00 fmin:0ec03400 frsqrts:0ec03c00 fmaxnmp:2e400400 faddp:2e401400 fmul:2e401c00 fcmge:2e402400 facge:2e402c00 fmaxp:2e403400
- fdiv:2e403c00 fminnmp:2ec00400 fabd:2ec01400 famin:2ec01c00 fcmgt:2ec02400 facgt:2ec02c00 fminp:2ec03400
+ fdiv:2e403c00 fminnmp:2ec00400 fabd:2ec01400 famin:2ec01c00 fcmgt:2ec02400 facgt:2ec02c00 fminp:2ec03400 fscale:2ec03c00
 = Vd.T Vn.T Vm.T ^sd
  fmaxnm:0e20c400 fmla:0e20cc00 fadd:0e20d400 fmulx:0e20dc00 fcmeq:0e20e400 fmax:0e20f400 frecps:0e20fc00 fminnm:0ea0c400 fmls:0ea0cc00 fsub:0ea0d400
  famax:0ea0dc00 fmin:0ea0f400 frsqrts:0ea0fc00 fmaxnmp:2e20c400 faddp:2e20d400 fmul:2e20dc00 fcmge:2e20e400 facge:2e20ec00 fmaxp:2e20f400
- fdiv:2e20fc00 fminnmp:2ea0c400 fabd:2ea0d400 famin:2ea0dc00 fcmgt:2ea0e400 facgt:2ea0ec00 fminp:2ea0f400
+ fdiv:2e20fc00 fminnmp:2ea0c400 fabd:2ea0d400 famin:2ea0dc00 fcmgt:2ea0e400 facgt:2ea0ec00 fminp:2ea0f400 fscale:2ea0fc00
 = Vd.T Vn.T -h
  frintn:0e798800 frintm:0e799800 fcvtns:0e79a800 fcvtms:0e79b800 fcvtas:0e79c800 scvtf:0e79d800 fabs:0ef8f800 frintp:0ef98800 frintz:0ef99800
  fcvtps:0ef9a800 fcvtzs:0ef9b800 frecpe:0ef9d800 frinta:2e798800 frintx:2e799800 fcvtnu:2e79a800 fcvtmu:2e79b800 fcvtau:2e79c800 ucvtf:2e79d800

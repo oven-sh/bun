@@ -18,6 +18,8 @@ const CL_MEM: u8 = 5;
 const CL_SSE_UP: u8 = 6;
 /// Up to four floating point numbers or vectors of one type, each in a register: their number less one in two bits, and the type in three.
 pub(crate) const ABI_FLOATS: u8 = 0x20;
+/// Their `parts` are those of a copy in which each has four bytes.
+pub(crate) const ABI_HALVES: u8 = ABI_FLOATS | 7 << 2;
 pub(crate) const ABI_MEM: u8 = 0x40;
 pub(crate) const ABI_X87: u8 = 0x41;
 const ABI_KNOWN: u8 = 0x80;
@@ -28,7 +30,7 @@ pub(crate) fn parts(abi: u8) -> impl Iterator<Item = (u32, u8)> + Clone {
     let (count, float) = if abi >= ABI_MEM {
         (0, VOID)
     } else if abi >= ABI_FLOATS {
-        ((abi & 3) + 1, F32 + (abi >> 2 & 7))
+        ((abi & 3) + 1, F32 + (abi >> 2 & 7) % 7)
     } else {
         (2, VOID)
     };
@@ -249,7 +251,7 @@ impl Tu {
         let (mut mt, mut count) = (VOID, 0);
         match t.kind {
             _ if !steps.take() => return None,
-            KFLOAT..=KLDOUBLE => return Some((t.mt, 1)),
+            KFLOAT..=KLDOUBLE | KHALF => return Some((t.mt, 1)),
             KVECTOR if matches!(t.mt, F64 | V128) => return Some((t.mt | IS_VECTOR, 1)),
             KARRAY if t.len > 0 => {
                 (mt, count) = self.floats_in(t.base, steps)?;
@@ -293,6 +295,7 @@ impl Tu {
             }
         } else if self.convention != SystemV {
             match self.floats_in(ty, &mut Steps::new()) {
+                Some((U16, count @ 1..)) => ABI_HALVES | (count as u8 - 1),
                 Some((mt, count @ 1..)) => {
                     ABI_FLOATS | ((mt & !IS_VECTOR) - F32) << 2 | (count as u8 - 1)
                 }
@@ -313,6 +316,22 @@ impl Tu {
         };
         self.tm(ty).abi = abi | ABI_KNOWN;
         abi
+    }
+    pub(crate) fn room_for_halves(&mut self) -> u32 {
+        self.expr_scope();
+        self.new_var(AGG, 16, 8)
+    }
+    /// Both addresses are simple, and each comes with the distance between the numbers.
+    pub(crate) fn move_halves(&mut self, abi: u8, to: (u32, i64), from: (u32, i64)) {
+        for i in 0..=(abi & 3) as i64 {
+            let (place, source) = (
+                self.add_off(to.0, i * to.1),
+                self.add_off(from.0, i * from.1),
+            );
+            let bits = self.load(U16, source, false);
+            let s = self.store(if to.1 == 4 { I32 } else { U16 }, place, bits, false);
+            self.eval(s);
+        }
     }
     /// On x64 Windows an __int128 comes back in one vector register, which is left to the code generators.
     pub(crate) fn classify_result(&mut self, ty: Ty) -> u8 {
@@ -567,7 +586,10 @@ impl Tu {
             let first = self.stash(from);
             self.expr_scope();
             let gathered = self.new_var(AGG, 64, 16);
-            for (i, (off, mt)) in parts(abi).enumerate() {
+            for (i, (mut off, mut mt)) in parts(abi).enumerate() {
+                if abi >= ABI_HALVES {
+                    (off, mt) = (off / 2, U16);
+                }
                 let a = self.add_off(first, i as i64 * step);
                 let (v, to) = (self.load(mt, a, false), self.laddr(gathered, off as i32));
                 let s = self.store(mt, to, v, false);

@@ -1,4 +1,5 @@
 use crate::ir::*;
+use crate::target::System;
 use crate::{Res, Tu};
 
 /// Index << 2 | qualifiers.
@@ -244,6 +245,57 @@ impl Tu {
             return ty;
         }
         self.types.add(t) << 2 | ty & 3
+    }
+    pub(crate) fn atomic_type(&mut self, ty: Ty) -> Res<Ty> {
+        let t = *self.t(ty);
+        if matches!(t.kind, KVOID | KARRAY | KVLA | KFUNC) {
+            return self.err("this type cannot be atomic");
+        } else if t.fl & TF_ATOMIC != 0 {
+            return Ok(ty);
+        }
+        let atomic = self.types.add(Type { ptr: [0; 4], ..t }) << 2 | ty & 3;
+        self.make_atomic(atomic);
+        if t.size < 0 {
+            self.atomic_but_incomplete.push(atomic);
+        }
+        Ok(atomic)
+    }
+    fn make_atomic(&mut self, ty: Ty) {
+        let follows_gcc = matches!(
+            self.g.options.target.system,
+            System::LinuxGnu | System::LinuxMusl
+        );
+        let t = self.tm(ty);
+        t.fl |= TF_ATOMIC;
+        if let 1..=16 = t.size {
+            let size = (t.size as u32).next_power_of_two();
+            if size as i64 == t.size || !follows_gcc {
+                (t.size, t.align, t.abi) = (size as i64, t.align.max(size), 0);
+            }
+        }
+    }
+    #[cold]
+    pub(crate) fn complete_atomic_types(&mut self, record: Ty) {
+        for atomic in core::mem::take(&mut self.atomic_but_incomplete) {
+            let Type { origin, ptr, .. } = *self.t(atomic);
+            if origin == record >> 2 {
+                *self.tm(atomic) = Type {
+                    ptr,
+                    ..*self.t(record)
+                };
+                self.make_atomic(atomic);
+            } else {
+                self.atomic_but_incomplete.push(atomic);
+            }
+        }
+    }
+    /// And without qualifiers.
+    pub(crate) fn without_atomic(&self, ty: Ty) -> Ty {
+        let t = self.t(ty);
+        match t.fl & TF_ATOMIC {
+            0 => ty & !3,
+            _ => t.origin << 2,
+        }
     }
     #[inline(always)]
     pub(crate) fn is_int(&self, ty: Ty) -> bool {

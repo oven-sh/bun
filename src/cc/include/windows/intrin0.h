@@ -69,6 +69,10 @@ __bun_cc_all_interlocked()
 }
 __forceinline unsigned long _byteswap_ulong(unsigned long v) { return __builtin_bswap32(v); }
 __forceinline unsigned long long _byteswap_uint64(unsigned long long v) { return __builtin_bswap64(v); }
+__forceinline unsigned char _InterlockedCompareExchange128(long long volatile* p, long long high, long long low, long long* expected)
+{
+    return __atomic_compare_exchange_n((__int128*)p, (__int128*)expected, (unsigned __int128)high << 64 | (unsigned long long)low, 0, 5, 5);
+}
 __forceinline long long __mulh(long long a, long long b) { return (__int128)a * b >> 64; }
 __forceinline unsigned long long __umulh(unsigned long long a, unsigned long long b) { return (unsigned __int128)a * b >> 64; }
 

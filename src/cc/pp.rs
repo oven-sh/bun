@@ -101,15 +101,16 @@ specials! {
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($dir:literal: $($name:literal),*;)*) => { static OWN: &[(&[u8], &[u8])] = &[$($(($name.as_bytes(), include_bytes!(concat!($dir, $name)))),*),*]; } }
 own! {
-    "include/": "AvailabilityInternalLegacy.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
+    "include/": "AvailabilityInternalLegacy.h", "arm_acle.h", "arm_neon.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
         "windows/crtdefs.h", "windows/excpt.h", "windows/intrin.h", "windows/intrin0.h", "windows/setjmp.h", "windows/vadefs.h", "windows/vcruntime.h", "windows/vcruntime_new_debug.h", "windows/vcruntime_startup.h", "windows/vcruntime_string.h";
     "../runtime/napi/": "js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h";
 }
 fn own_header(name: &[u8]) -> Option<&'static [u8]> {
     let of_node = name.strip_prefix(b"node/");
     let is_of_node = |it: &&[u8]| it.starts_with(b"node_") || it.starts_with(b"js_");
-    let name = match of_node.filter(is_of_node).unwrap_or(name) {
+    let name: &[u8] = match of_node.filter(is_of_node).unwrap_or(name) {
         name if is_part_of_immintrin(name) => b"#include <immintrin.h>\n",
+        b"arm_fp16.h" | b"arm_bf16.h" | b"arm64_neon.h" => b"#include <arm_neon.h>\n",
         name => return Some(OWN.iter().find(|header| header.0 == name)?.1),
     };
     Some(name)
@@ -155,6 +156,7 @@ fn is_feature(name: &[u8]) -> bool {
             | b"attribute_unavailable_with_message"
             | b"c_alignas"
             | b"c_alignof"
+            | b"c_atomic"
             | b"c_generic_selections"
             | b"c_static_assert"
             | b"c_thread_local"
@@ -317,7 +319,7 @@ impl Tu {
         }
         m
     }
-    fn is_defined(&self, id: u32) -> bool {
+    pub(crate) fn is_defined(&self, id: u32) -> bool {
         self.macros[self.mac_of(self.idents[id].mac)].kind != M_UNDEF
     }
     pub(crate) fn add_macro(&mut self, id: u32, kind: u8, at: u32) {

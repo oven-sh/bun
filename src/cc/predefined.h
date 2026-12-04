@@ -255,15 +255,34 @@
 #define __AARCH64EL__ 1
 #define __AARCH64_CMODEL_SMALL__ 1
 #define __ARM_64BIT_STATE 1
+#define __ARM_ACLE 200
 #define __ARM_ALIGN_MAX_STACK_PWR 4
 #define __ARM_ARCH 8
 #define __ARM_ARCH_ISA_A64 1
 #define __ARM_ARCH_PROFILE 'A'
+#define __ARM_FEATURE_CLZ 1
+#define __ARM_FEATURE_DIRECTED_ROUNDING 1
+#define __ARM_FEATURE_DIV 1
+#define __ARM_FEATURE_FMA 1
+#define __ARM_FEATURE_IDIV 1
+#define __ARM_FEATURE_LDREX 0xF
+#define __ARM_FEATURE_NUMERIC_MAXMIN 1
 #define __ARM_FEATURE_UNALIGNED 1
 #define __ARM_FP 0xE
+#define __ARM_FP16_ARGS 1
+#define __ARM_FP16_FORMAT_IEEE 1
+#define __ARM_NEON 1
+#define __ARM_NEON_FP 0xE
 #define __ARM_PCS_AAPCS64 1
 #define __ARM_SIZEOF_MINIMAL_ENUM 4
 #define __ARM_SIZEOF_WCHAR_T 4
+#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_16 1
+#define __builtin_arm_rsr64(name) ({ __UINT64_TYPE__ __v; __asm__ volatile("mrs %0," name : "=r"(__v)); __v; })
+#define __builtin_arm_rsr(name) ((unsigned)__builtin_arm_rsr64(name))
+#define __builtin_arm_rsrp(name) ((void*)__builtin_arm_rsr64(name))
+#define __builtin_arm_wsr64(name, v) ({ __asm__ volatile("msr " name ",%0" : : "r"((__UINT64_TYPE__)(v))); })
+#define __builtin_arm_wsr(name, v) __builtin_arm_wsr64(name, (unsigned)(v))
+#define __builtin_arm_wsrp(name, v) __builtin_arm_wsr64(name, v)
 #endif
 #ifdef __linux__
 #define __ELF__ 1
@@ -354,6 +373,7 @@
 #define __SIZEOF_LONG_DOUBLE__ 8
 #endif
 #if defined __aarch64__ && defined __APPLE__
+#define __ARM_NEON__ 1
 #define __BIGGEST_ALIGNMENT__ 8
 #define __arm64 1
 #define __arm64__ 1
@@ -379,8 +399,16 @@
 #define __WCHAR_TYPE__ int
 #endif
 #ifndef __ASSEMBLER__
+#define __builtin_FILE() ((const char*)__FILE__)
+#define __builtin_FUNCTION() ((const char*)__func__)
+#define __builtin_LINE() __LINE__
 typedef __int128 __int128_t;
 typedef unsigned __int128 __uint128_t;
+typedef float _Float32;
+typedef double _Float64, _Float32x;
+#if __LDBL_MANT_DIG__ > 53
+typedef long double _Float64x;
+#endif
 typedef float _Float16 __attribute__((__mode__(HF)));
 typedef float __bf16 __attribute__((__mode__(BF)));
 typedef float __fp16 __attribute__((__mode__(fp16)));

@@ -57,13 +57,13 @@ impl Tu {
 
     pub(super) fn compute_on_arm64(&mut self, k: u8, e: Element, a: u32, b: u32) -> Option<u32> {
         let (a, b) = if matches!(k, LT | LE) { (b, a) } else { (a, b) };
+        let bytes = MT_SIZE[self.nd(a).ty as usize] as usize;
         let name = match (k, e.is_float()) {
             (AMP, _) => return Some(self.neon("and", 1, a, b)),
             (BAR, _) => return Some(self.neon("orr", 1, a, b)),
             (CARET, _)
-                if self
-                    .bytes_of_constant(b)
-                    .is_some_and(|it| it[..16] == [255; 16]) =>
+                if (self.bytes_of_constant(b))
+                    .is_some_and(|it| it[..bytes] == [255; 16][..bytes]) =>
             {
                 return Some(self.neon1("mvn", 1, a));
             }

@@ -144,7 +144,7 @@ impl Tu {
         let number = (last.op == CONST).then_some(last.b as usize);
         let lanes = (size_of(d.ty) as usize / size).max(1);
         let is_part = effects & MEANING == MEANS_EXTRACT;
-        if is_part && ty >= V128 && number.is_some_and(|it| it % lanes == 0) {
+        if is_part && ty >= F32 && number.is_some_and(|it| it % lanes == 0) {
             return Some(self.same_bits(first, ty));
         }
         if d.op == LOAD && d.fl & F_VOL == 0 && (is_part || (ty < d.ty && effects & MEANING == 0)) {

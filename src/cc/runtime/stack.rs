@@ -3,7 +3,7 @@ use crate::backend;
 use crate::cpu::DefaultRounding;
 use crate::os::{Stack, Undisturbed, at_fork};
 use bun_cc::Diagnostic;
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 #[allow(
     clippy::disallowed_types,
@@ -25,11 +25,19 @@ struct HeldAcrossFork(UnsafeCell<Option<Held>>);
 unsafe impl Sync for HeldAcrossFork {}
 static HELD_ACROSS_FORK: HeldAcrossFork = HeldAcrossFork(UnsafeCell::new(None));
 
+thread_local! {
+    static IS_IN_THE_COMPILER: Cell<bool> = const { Cell::new(false) };
+}
+
 fn lock() -> Held {
     STACK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 extern "C" fn before_fork() {
+    // The report of a crash is sent by a child.
+    if IS_IN_THE_COMPILER.get() {
+        return;
+    }
     let held = lock();
     // SAFETY: the lock is held.
     unsafe { *HELD_ACROSS_FORK.0.get() = Some(held) };
@@ -120,6 +128,7 @@ fn run_on_stack(mut stack: Held, work: &mut dyn FnMut(usize)) {
     let Some(stack) = stack.as_mut() else {
         return;
     };
+    IS_IN_THE_COMPILER.set(true);
     let bottom = stack.bottom();
     let mut run: &mut dyn FnMut() = &mut || work(bottom.addr() + BYTES_KEPT_FREE);
     // SAFETY: the stack belongs to the holder of the lock.
@@ -132,4 +141,5 @@ fn run_on_stack(mut stack: Held, work: &mut dyn FnMut(usize)) {
         #[cfg(bun_asan)]
         __sanitizer_finish_switch_fiber(fake_stack, core::ptr::null_mut(), core::ptr::null_mut());
     }
+    IS_IN_THE_COMPILER.set(false);
 }

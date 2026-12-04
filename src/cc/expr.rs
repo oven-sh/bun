@@ -258,32 +258,33 @@ impl Tu {
         }
         self.un(BITCAST, mt, 0, n)
     }
+    /// With the strongest order.
+    #[cold]
+    fn access_atomic(&mut self, name: &[u8], l: Ex, value: Option<Ex>) -> Res<Ex> {
+        let (p, order) = (self.address_of(l)?, rvx(self.iconst(I32, 5), T_INT));
+        let args = [Some(self.kept_value(p)?), value, Some(order)];
+        self.apply_generic(name, None, args.into_iter().flatten().collect())
+    }
+    #[cold]
+    extern "C" fn store_large_atomic(&mut self, l: Ex, r: Ex) -> Res<Ex> {
+        let l = memx(self.stash(l.n), l.ty);
+        let r = self.cast(r, self.without_atomic(l.ty))?;
+        let r = self.kept_value(r)?;
+        let s = self.access_atomic(b"__atomic_store_n", l, Some(r))?;
+        self.discard(s)?;
+        Ok(Ex { fl: X_TEMP, ..r })
+    }
     /// For what no instruction does.
     #[cold]
-    extern "C" fn update_atomic(&mut self, l: Ex, k: u8, mut r: Ex, post: bool) -> Res<Ex> {
-        let (ty, mt) = (l.ty & !3, self.t(l.ty).mt);
-        let (bits, addr) = (as_integer(mt), self.stash(l.n));
-        if r.k == E_RV {
-            r.n = self.stash(r.n);
-        }
-        let (seen, again) = (self.temp(vt_of(bits)), self.label());
-        let first = self.load(bits, addr, true);
-        let first = self.set_var(seen, first);
-        self.eval(first);
-        self.ir.back[again] = 1;
-        self.place(again);
-        let expected = self.var_node(seen);
-        let expected = self.stash(expected);
-        let old = self.bits_as(mt, expected);
-        let new = self.binop(k, rvx(old, ty), r)?;
-        let new = self.conv(new, ty)?;
-        let new = self.stash(new);
-        let (desired, fl) = (self.bits_as(bits, new), F_SIDE | F_TRAP | 0x30);
-        let found = self.mk(CMPXCHG, vt_of(bits), fl, bits, addr, expected, desired);
-        let found = self.set_var(seen, found);
-        let has_changed = self.cmp(C_NE, found, expected);
-        self.stmt(S_BRT, 0, has_changed, again);
-        Ok(rvx(if post { old } else { new }, ty))
+    extern "C" fn update_atomic(&mut self, l: Ex, k: u8, r: Ex, post: bool) -> Res<Ex> {
+        let p = self.address_of(l)?;
+        let args = vec![self.kept_value(p)?, self.kept_value(r)?];
+        let new = format!("o.y{}b", SPELL[k as usize]);
+        let name: &[u8] = match post {
+            true => b"__bun_cc_fetch_update",
+            false => b"__bun_cc_update_fetch",
+        };
+        self.apply_generic(name, Some(new.as_bytes()), args)
     }
     pub(crate) fn store(&mut self, mt: u8, addr: u32, val: u32, vol: bool) -> u32 {
         let ty = self.nd(val).ty;
@@ -460,24 +461,20 @@ impl Tu {
             let (x, y) = (*self.nd(a), *self.nd(b));
             if (x.op == ir::SHL && y.op == ir::SHR) || (x.op == ir::SHR && y.op == ir::SHL) {
                 let (p, q) = (self.nd(x.a), self.nd(y.a));
-                if p.op == VAR
-                    && q.op == VAR
-                    && p.a == q.a
-                    && p.fl == 0
-                    && self.is_const(x.b)
-                    && self.is_const(y.b)
-                    && self.nd(x.b).b as u64 + self.nd(y.b).b as u64
-                        == if ty == I64 { 64 } else { 32 }
-                {
-                    return self.mk2(
-                        if x.op == ir::SHL { ROL } else { ROR },
-                        ty,
-                        0,
-                        0,
-                        x.a,
-                        x.b,
-                        0,
-                    );
+                if p.op == VAR && q.op == VAR && p.a == q.a && p.fl == 0 {
+                    let bits = if ty == I64 { 64 } else { 32 };
+                    let (kept, op) = match (self.nd(x.b), self.nd(y.b)) {
+                        (m, n) if m.op == CONST && n.op == CONST => {
+                            (m.b as u64 + n.b as u64 == bits as u64).then_some(x)
+                        }
+                        _ => self.rotation_by_variable(x, y, bits),
+                    }
+                    .map_or((x, NOP), |it| {
+                        (it, if it.op == ir::SHL { ROL } else { ROR })
+                    });
+                    if op != NOP {
+                        return self.mk2(op, ty, 0, 0, kept.a, kept.b, 0);
+                    }
                 }
             }
         }
@@ -488,6 +485,33 @@ impl Tu {
         };
         let fl = self.fl2(a, b) | trap;
         self.mk(op, ty, fl, 0, a, b, 0)
+    }
+    /// The one of two shifts whose direction and distance are to be kept.
+    #[cold]
+    fn rotation_by_variable(&self, x: Node, y: Node, bits: i64) -> Option<Node> {
+        let bare = |mut n: u32| loop {
+            let d = *self.nd(n);
+            match d.op {
+                TRUNC => n = d.a,
+                AND if self.is_const(d.b) && self.nd(d.b).imm() == bits - 1 => n = d.a,
+                _ => return d,
+            }
+        };
+        let negates = |shift: Node, other: Node| {
+            let (d, v) = (bare(shift.b), bare(other.b));
+            let of = match d.op {
+                NEG => d.a,
+                SUB if self.is_const(d.a) && self.nd(d.a).imm() % bits == 0 => d.b,
+                _ => return false,
+            };
+            v.op == VAR && v.fl == 0 && bare(of).op == VAR && bare(of).a == v.a
+        };
+        let (plain, negated) = match negates(x, y) {
+            true => (y, x),
+            false => (x, y),
+        };
+        let has_to_go_right = self.g.options.target.arch == Arch::Arm64 && plain.op == ir::SHL;
+        negates(negated, plain).then_some(if has_to_go_right { negated } else { plain })
     }
     pub(crate) fn cmp(&mut self, mut cc: u8, mut a: u32, mut b: u32) -> u32 {
         let (x, y) = (*self.nd(a), *self.nd(b));
@@ -627,10 +651,13 @@ impl Tu {
         if e.k == E_MEM {
             let t = self.t(e.ty);
             let (mt, kind, base) = (t.mt, t.kind, t.base);
-            if mt < AGG {
-                if t.fl & TF_ATOMIC != 0 {
-                    return Ok(rvx(self.load_atomic(mt, e.n), e.ty & !3));
+            if t.fl & TF_ATOMIC != 0 && (mt < AGG || e.fl & X_TEMP == 0) {
+                if mt > F64 {
+                    return self.access_atomic(b"__atomic_load_n", e, None);
                 }
+                return Ok(rvx(self.load_atomic(mt, e.n), self.without_atomic(e.ty)));
+            }
+            if mt < AGG {
                 let vol = e.ty & Q_VOL != 0;
                 if e.fl & X_BITFIELD != 0 {
                     let n = self.load_unit(e.aux as u8, e.n, vol);
@@ -1654,6 +1681,9 @@ impl Tu {
         }
         let t = self.t(l.ty);
         let (mt, size, atomic) = (t.mt, t.size, t.fl & TF_ATOMIC != 0);
+        if atomic && mt > F64 {
+            return self.store_large_atomic(l, r);
+        }
         if mt < AGG {
             let v = self.conv(r, l.ty)?;
             if l.fl & X_BITFIELD != 0 {
@@ -1663,7 +1693,7 @@ impl Tu {
             if atomic {
                 let (v1, v2) = self.twice(v);
                 let s = self.store_atomic(mt, l.n, v1, false);
-                return Ok(rvx(self.comma(s, v2), l.ty & !3));
+                return Ok(rvx(self.comma(s, v2), self.without_atomic(l.ty)));
             }
             return Ok(rvx(self.store(mt, l.n, v, l.ty & Q_VOL != 0), l.ty & !3));
         }
@@ -1698,7 +1728,7 @@ impl Tu {
             return self.err("lvalue required");
         }
         let t = *self.t(ty);
-        if t.kind == KVECTOR || l.k == E_VAR {
+        if (t.kind == KVECTOR && t.fl & TF_ATOMIC == 0) || l.k == E_VAR {
             return self.update_vector(l, k, r, post);
         }
         let vol = l.ty & Q_VOL != 0;
@@ -1725,7 +1755,7 @@ impl Tu {
                 _ => OR,
             };
             if t.fl & TF_ATOMIC != 0 {
-                let (v1, v2) = self.twice(v);
+                let (ty, (v1, v2)) = (self.without_atomic(ty), self.twice(v));
                 let old = self.mk2(ATOMIC, vt, F_SIDE | 0x30, t.mt, l.n, v1, op as u32);
                 if post {
                     return Ok(rvx(old, ty));
@@ -2100,6 +2130,14 @@ impl Tu {
         let a = self.gaddr(0, g as i64);
         self.load(F80, a, false)
     }
+    fn long_double_number(&mut self, at: u32) -> Ex {
+        let literal = Literal::at(&self.g.text[at as usize..]);
+        let Some(format) = self.g.options.target.long_double() else {
+            return rvx(self.fconst(F64, literal.to_f64()), T_LDOUBLE);
+        };
+        let v = literal.to_long_double(format);
+        rvx(self.long_double(format, v), T_LDOUBLE)
+    }
     #[inline(never)]
     extern "C" fn float_number(&mut self, at: u32) -> Res<Ex> {
         let literal = Literal::at(&self.g.text[at as usize..]);
@@ -2112,19 +2150,27 @@ impl Tu {
             b'b' if [next | 32, third, fourth] == *b"f16" && !is_id(fifth) => {
                 Ok(rvx(self.iconst(I32, literal.to_half(true) as i64), T_BRAIN))
             }
+            b'f' if matches!(&[next, third], b"32" | b"64") => {
+                let ty = match (next, fourth) {
+                    (b'6', b'x') if !is_id(fifth) => return Ok(self.long_double_number(at)),
+                    (_, b'x') if !is_id(fifth) => T_DOUBLE,
+                    _ if is_id(fourth) => return self.err("bad number"),
+                    (b'3', _) => T_FLOAT,
+                    _ => T_DOUBLE,
+                };
+                let v = match ty {
+                    T_FLOAT => literal.to_f32() as f64,
+                    _ => literal.to_f64(),
+                };
+                Ok(rvx(self.fconst(self.t(ty).mt, v), ty))
+            }
             b'f' | b'l' if is_id(next) => self.err(if matches!(next | 32, b'i' | b'j') {
                 "unsupported: complex numbers"
             } else {
                 "bad number"
             }),
             b'f' => Ok(rvx(self.fconst(F32, literal.to_f32() as f64), T_FLOAT)),
-            b'l' => {
-                let Some(format) = self.g.options.target.long_double() else {
-                    return Ok(rvx(self.fconst(F64, literal.to_f64()), T_LDOUBLE));
-                };
-                let v = literal.to_long_double(format);
-                Ok(rvx(self.long_double(format, v), T_LDOUBLE))
-            }
+            b'l' => Ok(self.long_double_number(at)),
             b'i' | b'j' => self.err("unsupported: complex numbers"),
             _ if is_id(suffix) => self.err("bad number"),
             _ => Ok(rvx(self.fconst(F64, literal.to_f64()), T_DOUBLE)),
@@ -2244,20 +2290,26 @@ impl Tu {
             SY_BUILTIN => self.builtin(id, s.v),
             SY_TLS => Ok(self.thread_local(si)),
             SY_REGISTER => Ok(self.global_register(s.v as u8, s.ty)),
+            SY_VALUE => Ok(Self::value_named(&s)),
             _ => self.undeclared(name),
         }
     }
     #[cold]
     extern "C" fn undeclared(&mut self, name: Tok) -> Res<Ex> {
         let id = name.v();
-        if let Some(e) = self.library_function(id) {
+        let is_called = self.tok.k() == LP;
+        if (is_called || self.name(id).starts_with(b"__builtin_"))
+            && let Some(e) = self.library_function(id)
+        {
             return Ok(e);
         }
-        if self.tok.k() != LP {
+        if !is_called {
             let message = format!("{} is not declared", lossy(self.name(id)));
             return self.err_at(At::Previous(name), &message);
         }
-        if let Some(e) = self.intrinsic(id)? {
+        if let Some(e) = self.rare_builtin(id)? {
+            return Ok(e);
+        } else if let Some(e) = self.intrinsic(id)? {
             return Ok(e);
         }
         let ty = self.new_type(KFUNC, AGG, 1, 1, T_INT);
@@ -2337,8 +2389,14 @@ impl Tu {
         };
         self.load(mt, a, false)
     }
-    /// An address from which every eightbyte can be read whole, for any number of uses.
-    pub(crate) extern "C" fn whole_pieces(&mut self, e: Ex) -> u32 {
+    /// An address from which each of the `parts` can be read whole, for any number of uses.
+    pub(crate) extern "C" fn whole_pieces(&mut self, e: Ex, abi: u8) -> u32 {
+        if abi >= ABI_HALVES {
+            let (from, room) = (self.stash(e.n), self.room_for_halves());
+            let spread = self.laddr(room, 0);
+            self.move_halves(abi, (spread, 4), (from, 2));
+            return spread;
+        }
         let size = self.t(e.ty).size;
         if matches!(size % 8, 0 | 1 | 2 | 4) {
             return if self.is_simple(e.n) {
@@ -2367,7 +2425,7 @@ impl Tu {
                     .extend(&[a.n, A_STACK | at, a.aux, A_STACK | (at + 8)]);
             }
             Passed::InRegisters(abi) => {
-                let addr = self.whole_pieces(a);
+                let addr = self.whole_pieces(a, abi);
                 for part in parts(abi) {
                     let n = self.piece(addr, part, size);
                     self.args.extend(&[n, places.scalar(part.1)]);
@@ -2394,7 +2452,7 @@ impl Tu {
         }
         Ok(())
     }
-    extern "C" fn call(&mut self, callee: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn call(&mut self, callee: Ex) -> Res<Ex> {
         let f = self.rv(callee)?;
         let fty = self.t(f.ty).base;
         if self.kind(f.ty) != KPTR || self.kind(fty) != KFUNC {
@@ -2419,7 +2477,9 @@ impl Tu {
         let (mut result, mut abi, mut in_memory) = (0, 0, 0);
         if rmt == AGG {
             abi = self.classify_result(ret);
-            if abi != ABI_MEM {
+            if (ABI_HALVES..ABI_MEM).contains(&abi) {
+                result = self.room_for_halves();
+            } else if abi != ABI_MEM {
                 result = self.temp_agg(ret);
                 self.ir.vars[result].align = self.ir.vars[result].align.min(16);
             } else {
@@ -2518,7 +2578,7 @@ impl Tu {
             && self.idents[callee.aux].special >= crate::builtin::LIBC0
             && rmt != AGG
         {
-            if let Some(e) = self.libc_call(callee.aux, base)? {
+            if let Some(e) = self.libc_call(callee.aux, base, rmt)? {
                 self.args.truncate(base);
                 return Ok(e);
             }
@@ -2560,7 +2620,10 @@ impl Tu {
             places.stack,
             places.fpr,
             result,
-            abi,
+            match abi {
+                ABI_HALVES..ABI_MEM => ABI_FLOATS | abi & 3,
+                _ => abi,
+            },
         );
         if stack_pointer != 0 {
             let back = self.mk(SPRESTORE, VOID, F_SIDE | 0x10, 0, stack_pointer, 0, 0);
@@ -2573,11 +2636,15 @@ impl Tu {
         }
         if rmt == AGG {
             self.eval(n);
-            let at = if result != 0 {
+            let mut at = if result != 0 {
                 self.laddr(result, 0)
             } else {
                 in_memory
             };
+            if (ABI_HALVES..ABI_MEM).contains(&abi) {
+                let spread = core::mem::replace(&mut at, self.address_of_temp(ret));
+                self.move_halves(abi, (at, 2), (spread, 4));
+            }
             let e = Ex {
                 fl: X_TEMP,
                 ..memx(at, ret)

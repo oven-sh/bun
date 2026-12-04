@@ -144,6 +144,11 @@ pub(crate) struct Reading {
     f: FnState,
     stacks: Option<(UVec<pp::Ctx>, UVec<u8>, UVec<pp::Frame>)>,
 }
+impl Reading {
+    pub(crate) fn keep_state_of_function(&mut self, f: &FnState) {
+        self.f = *f;
+    }
+}
 const WEIGHT: u32 = 16;
 const MOST_LEVELS_OF_OPERANDS: u32 = if cfg!(debug_assertions) { 2000 } else { 20_000 };
 
@@ -764,10 +769,11 @@ impl Tu {
                     } else if parts(abi).next().is_none() {
                         self.discard(e)?;
                     } else {
-                        let at = if t.size <= 8 && matches!(t.size, 1 | 2 | 4 | 8) {
+                        let is_read_once = abi < ABI_HALVES && parts(abi).count() == 1;
+                        let at = if is_read_once && matches!(t.size, 1 | 2 | 4 | 8) {
                             e.n
                         } else {
-                            self.whole_pieces(e)
+                            self.whole_pieces(e, abi)
                         };
                         let values = core::iter::once(&mut a).chain(&mut more);
                         for (value, part) in values.zip(parts(abi)) {
@@ -1223,6 +1229,13 @@ impl Tu {
             match passed {
                 None => self.args.extend(&[v, 0, 0, AGG as u32]),
                 Some(Passed::InRegisters(abi)) => {
+                    let mut v = v;
+                    if abi >= ABI_HALVES {
+                        let (to, room) = (self.laddr(v, 0), self.named_var(AGG, 16, 8));
+                        let spread = self.laddr(room, 0);
+                        self.move_halves(abi, (to, 2), (spread, 4));
+                        v = room;
+                    }
                     for (off, mt) in parts(abi) {
                         self.args.extend(&[v, places.scalar(mt), off, mt as u32]);
                     }

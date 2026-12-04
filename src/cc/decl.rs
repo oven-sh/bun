@@ -118,6 +118,8 @@ struct Layout {
     align_of_members: u64,
     insists_on: u64,
 }
+/// Among its qualifiers.
+const ATOMIC_POINTER: u32 = 4;
 #[derive(Copy, Clone)]
 pub(crate) enum DeclOp {
     Pointer {
@@ -347,7 +349,9 @@ impl Tu {
                 size => T_FLOAT + size / 8 * 4,
             },
         };
-        if mode & MODE_OF_VECTOR == 0 {
+        if mode & MODE_OF_VECTOR == 0 && t.fl & TF_ATOMIC != 0 {
+            return self.atomic_type(scalar | ty & 3);
+        } else if mode & MODE_OF_VECTOR == 0 {
             return Ok(scalar | ty & 3);
         }
         let (size, mut len) = (self.t(scalar).size.max(1), at.size_of_vector as i64);
@@ -425,7 +429,7 @@ impl Tu {
                         self.unevaluated(false)?.ty
                     };
                     if k == K_TYPEOF_UNQUAL {
-                        s.ty &= !3;
+                        s.ty = self.without_atomic(s.ty);
                     }
                     if self.tok.k() != RP {
                         return self.err("')' expected");
@@ -492,12 +496,8 @@ impl Tu {
                 T_INT + u
             };
         }
-        if atomic && (F80..AGG).contains(&self.t(s.ty).mt) {
-            return self.err("unsupported: atomic of this type");
-        }
-        if atomic && self.t(s.ty).mt < AGG {
-            s.ty = self.clone_type(s.ty);
-            self.tm(s.ty).fl |= TF_ATOMIC;
+        if atomic {
+            s.ty = self.atomic_type(s.ty)?;
         }
         if s.at.mode != 0 {
             s.ty = self.apply_mode(s.ty, &mut s.at)?;
@@ -647,6 +647,9 @@ impl Tu {
         if at.fl & A_TRANSPARENT != 0 {
             t.fl |= TF_TRANSPARENT;
         }
+        if !self.atomic_but_incomplete.is_empty() {
+            self.complete_atomic_types(ty);
+        }
         Ok(ty)
     }
     /// Places the members that lie on the stack from `base` on.
@@ -720,6 +723,7 @@ impl Tu {
         }
         let t = self.t(ty);
         match t.kind {
+            KSTRUCT | KUNION if t.fl & TF_ATOMIC != 0 => t.align as u64,
             KSTRUCT | KUNION => self.types[t.origin].align as u64,
             _ => t.size.max(1) as u64,
         }
@@ -965,7 +969,8 @@ impl Tu {
             match self.tok.k() {
                 K_CONST => q |= Q_CONST,
                 K_VOLATILE => q |= Q_VOL,
-                K_RESTRICT | K_ATOMIC => {}
+                K_ATOMIC => q |= ATOMIC_POINTER,
+                K_RESTRICT => {}
                 K_ATTRIBUTE => {
                     self.attributes(at)?;
                     continue;
@@ -975,10 +980,19 @@ impl Tu {
             self.next()?;
         }
     }
+    #[inline(always)]
+    fn qualified_pointer(&mut self, to: Ty, qualifiers: u32) -> Res<Ty> {
+        let pointer = self.ptr_to(to);
+        if qualifiers >= ATOMIC_POINTER {
+            return Ok(self.atomic_type(pointer)? | qualifiers & 3);
+        }
+        Ok(pointer | qualifiers)
+    }
     pub(crate) fn declarator(&mut self, mut ty: Ty, name: &mut u32, at: &mut Attr) -> Res<Ty> {
         while self.tok.k() == STAR {
             self.next()?;
-            ty = self.ptr_to(ty) | self.pointer_qualifiers(at)?;
+            let qualifiers = self.pointer_qualifiers(at)?;
+            ty = self.qualified_pointer(ty, qualifiers)?;
         }
         if self.tok.k() == IDENT {
             *name = self.tok.v();
@@ -992,14 +1006,14 @@ impl Tu {
         while self.ops.n() > mark {
             ty = match self.ops.pop() {
                 DeclOp::PointerOf32Bits => T_INT,
-                DeclOp::Pointer { qualifiers } => self.ptr_to(ty) | qualifiers,
+                DeclOp::Pointer { qualifiers } => self.qualified_pointer(ty, qualifiers)?,
                 DeclOp::Block { qualifiers } => {
                     if self.kind(ty) != KFUNC {
                         return self.err("a block needs the type of a function");
                     }
                     let block = self.new_type(KPTR, I64, 8, 8, ty);
                     self.tm(block).fl = TF_UNSIGNED | TF_BLOCK;
-                    block | qualifiers
+                    block | qualifiers & 3
                 }
                 DeclOp::Array { len } => self.array_of(ty, len)?,
                 DeclOp::VariableArray { len } => {
@@ -1018,12 +1032,12 @@ impl Tu {
     /// Pushes the derivations so that the last one applies first.
     fn declarator_ops(&mut self, name: &mut u32, at: &mut Attr) -> Res {
         self.check_depth()?;
-        let (mut stars, mut quals, mut are_narrow, mut are_blocks) = (0, 0u64, 0u32, 0u32);
+        let (mut stars, mut quals, mut are_narrow, mut are_blocks) = (0, 0u128, 0u32, 0u32);
         self.attributes(at)?;
         while matches!(self.tok.k(), STAR | CARET) {
             are_blocks = are_blocks << 1 | (self.tok.k() == CARET) as u32;
             self.next()?;
-            quals = quals << 2 | self.pointer_qualifiers(at)? as u64;
+            quals = quals << 3 | self.pointer_qualifiers(at)? as u128;
             are_narrow = are_narrow << 1 | (at.fl & A_PTR32 != 0) as u32;
             at.fl &= !A_PTR32;
             stars += 1;
@@ -1089,13 +1103,13 @@ impl Tu {
             return self.err("too many levels of pointers in one declarator");
         }
         for _ in 0..stars {
-            let qualifiers = (quals & 3) as u32;
+            let qualifiers = (quals & 7) as u32;
             self.ops.push(match (are_narrow & 1, are_blocks & 1) {
                 (0, 0) => DeclOp::Pointer { qualifiers },
                 (0, _) => DeclOp::Block { qualifiers },
                 _ => DeclOp::PointerOf32Bits,
             });
-            (quals, are_narrow, are_blocks) = (quals >> 2, are_narrow >> 1, are_blocks >> 1);
+            (quals, are_narrow, are_blocks) = (quals >> 3, are_narrow >> 1, are_blocks >> 1);
         }
         Ok(())
     }

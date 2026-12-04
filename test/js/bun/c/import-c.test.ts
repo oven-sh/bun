@@ -577,6 +577,8 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       'void f(void) {\n  asm("nop");\n  int x;\n  asm(".error \\"stop\\"");\n}',
       'asm(".text");\nasm(".data\\n.long 1f");\nint x;',
       '#pragma comment(lib, "broken.S")',
+      "int f(void *p) {\n  return __builtin_stdc_bit_width(*p);\n}",
+      "_Atomic struct { int a; } s;\nvoid f(void) {\n  s += 1;\n}",
     ];
     const { stdout, exitCode } = await run(
       {
@@ -605,7 +607,9 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       1:21 could not find "/dev/zero"
       4:3 stop in \`.error "stop"\`
       2:1 this is no address, or a label is missing
-      3:3 unknown directive in \`.what\`"
+      3:3 unknown directive in \`.what\`
+      2:37 bad arguments for __builtin_stdc_bit_width
+      3:9 bad operands"
     `);
     expect(exitCode).toBe(0);
   });
@@ -643,6 +647,24 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["void variable", "int main(void) { void x = 0; }", "incomplete type"],
     ["incomplete static", "int main(void) { static struct s x; }", "incomplete type"],
     ["unordered integers", "int f(int x) { return __builtin_isunordered(x, x); }", "floating point number required"],
+    ["too few arguments for a builtin", "int f(void) { return __builtin_clzg(); }", "bad arguments for __builtin_clzg"],
+    ["atomic load of no object", "void f(void *p) { __atomic_load_n(p, 0); }", "bad arguments for __atomic_load_n"],
+    ["atomic array", "_Atomic(int[2]) a;", "this type cannot be atomic"],
+    ["bits of another size", "int f(char c) { return __builtin_bit_cast(int, c); }", "the types differ in size"],
+    ["vector of structures", "struct s { int a; } v __attribute__((vector_size(16)));", "bad type of vector elements"],
+    ["huge vector", "int v __attribute__((vector_size(1ll << 40)));", "bad size of a vector"],
+    [
+      "vectors of different sizes",
+      "int a __attribute__((vector_size(16))), b __attribute__((vector_size(32))); void f(void) { a += b; }",
+      "the vectors",
+    ],
+    [
+      "intrinsic without a constant",
+      isArm64
+        ? "#include <arm_neon.h>\nint f(int32x4_t v, int i) { return vgetq_lane_s32(v, i); }"
+        : "#include <immintrin.h>\n__m128i f(__m128i v, int i) { return _mm_shuffle_epi32(v, i); }",
+      "has to be constant",
+    ],
     ["cleanup by a variable", "void f(void) { int x __attribute__((cleanup(x))); }", "cleanup takes a function"],
     ["shift of a struct", "struct s { int a; } v; int main(void) { v >>= 1; }", "invalid operands"],
     ["tag of another kind", "struct s { int a; }; enum s { a };", "the tag has been declared differently"],

@@ -1,0 +1,285 @@
+Intrinsics for ARM64, in the format of x64.txt. src/cc/intrinsic/arm64.rs says what the letters mean.
+
+vvv >($T)(($U)a+($U)b)
+ Iadd !IXDadd
+vvv >($T)(($U)a-($U)b)
+ Isub !IXDsub
+vvv >a^b
+ IPadd eor
+vvv >a&b
+ and
+vvv >a|b
+ orr
+vv >~a
+ mvn
+vvv =rr @ %0.B,%1.B,%2.B
+ bic orn XDand XDorr XDeor IPXDadd:eor
+vvvv =rrr @ %0.B,%1.B,%2.B,%3.B
+ bcax eor3
+vuvv =trr bsl %0.B,%2.B,%3.B
+ bsl
+vvv =rr @ %0,%1,%2
+ IXDadd IXDsub Fadd:fadd Fsub:fsub div:fdiv mul Pmul:pmul Fmul:fmul mulx:fmulx abd:*abd hadd:*hadd hsub:*hsub rhadd:*rhadd qadd:*qadd qsub:*qsub
+ max:*max min:*min maxnm:fmaxnm minnm:fminnm amax:famax amin:famin padd:addp Fpadd:faddp pmax:*maxp pmin:*minp pmaxnm:fmaxnmp pminnm:fminnmp
+ qdmulh:sqdmulh qrdmulh:sqrdmulh recps:frecps rsqrts:frsqrts trn1 trn2 uzp1 uzp2 zip1 zip2 rax1 sm4ekey
+vvi =rr @ %0,%1,%2
+ shl:*shl qshl:*qshl rshl:*rshl qrshl:*qrshl scale:fscale
+vvv =rr fcadd %0,%1,%2,#@
+ cadd_rot90:90 cadd_rot270:270
+vvvv =trr fcmla %0,%2,%3,#@
+ cmla:0/0 cmla_rot90:90/0 cmla_rot180:180/0 cmla_rot270:270/0
+vvvv =trr @ %0,%2,%3
+ aba:*aba mla mls fma:fmla fms:fmls qrdmlah:sqrdmlah qrdmlsh:sqrdmlsh sha1su0 sha256su1 sha512su1 sm3partw1 sm3partw2
+vvvv =rrr @ %0,%2,%3,%1
+ Afma:fmadd Afms:fmsub
+vvvv >a@b*c
+ Fmla:+ Fmls:-
+vvve >a@b*c
+ Fmla_n:+ Fmls_n:-
+vvvxl >a@b*vget$L_lane_$t(c,d)
+ Fmla_lane:+ Fmls_lane:-
+vvvv =rrr sm3ss1 %0,%1,%2,%3
+ sm3ss1
+vvvvl =trri @ %0,%2,%3.s[%c4]
+ sm3tt1a sm3tt1b sm3tt2a sm3tt2b
+vvvv =trr @ %q0,%q2,%3
+ sha256h sha256h2 sha512h sha512h2
+vvev =trr @ %q0,%2,%3
+ sha1c sha1m sha1p
+ee =r sha1h %0,%1
+ sha1h
+vvvl =rri xar %0,%1,%2,%3
+ xar
+vvv =tr @ %0,%2
+ aesd aese sha1su1 sha256su0 sha512su0 sm4e
+vvi =tr usqadd %0,%2
+ sqadd
+vvu =tr suqadd %0,%2
+ uqadd
+vv =r @ %0,%1
+ abs Fabs:fabs neg Fneg:fneg qabs:sqabs qneg:sqneg clz cnt rbit rev16 rev32 rev64 recpe:*recpe rsqrte:*rsqrte recpx:frecpx sqrt:fsqrt aesimc aesmc
+ rnd:frintz rnda:frinta rndi:frinti rndm:frintm rndn:frintn rndp:frintp rndx:frintx
+ rnd32x:frint32x rnd32z:frint32z rnd64x:frint64x rnd64z:frint64z
+iv =r cls %0,%1
+ cls
+uvv =rr @ %0,%1,%2
+ ceq:cmeq Fceq:fcmeq cge:cmge Ucge:cmhs Fcge:fcmge cgt:cmgt Ucgt:cmhi Fcgt:fcmgt cage:facge cagt:facgt tst:cmtst
+uvv =rr @ %0,%2,%1
+ cle:cmge Ucle:cmhs Fcle:fcmge clt:cmgt Uclt:cmhi Fclt:fcmgt cale:facge calt:facgt
+uv =r @ %0,%1,#0
+ ceqz:cmeq cgez:cmge cgtz:cmgt clez:cmle cltz:cmlt
+uv =r @ %0,%1,#0.0
+ Fceqz:fcmeq Fcgez:fcmge Fcgtz:fcmgt Fclez:fcmle Fcltz:fcmlt
+vvl =ri @ %0,%1,%2
+ shl_n:shl shr_n:*shr rshr_n:*rshr qshl_n:*qshl
+uvl =ri sqshlu %0,%1,%2
+ qshlu_n
+vvvl =tri @ %0,%2,%3
+ sra_n:*sra rsra_n:*rsra sli_n:sli sri_n:sri
+vvvl =rri ext %0.B,%1.B,%2.B,#%c3*$s
+ ext
+
+wdd =rr @ %0,%1,%2
+ abdl:*abdl addl:*addl subl:*subl mull:*mull qdmull:sqdmull
+wwd =rr @ %0,%1,%2
+ addw:*addw subw:*subw
+wwdd =trr @ %0,%2,%3
+ abal:*abal mlal:*mlal mlsl:*mlsl qdmlal:sqdmlal qdmlsl:sqdmlsl
+wd =r @ %0,%1
+ movl:*xtl ^cvt_ff:fcvtl
+wdl =ri .if %c2==$n;shll$h %0,%1,%2;.else;@ %0,%1,%2;.endif
+ shll_n:*shll
+nq =r @ %0,%1
+ movn:xtn qmovn:*qxtn -cvt_ff:fcvtn cvtx_ff:fcvtxn
+mq =r @ %0,%1
+ qmovun:sqxtun
+nqq =rr @ %0,%1,%2
+ addhn subhn raddhn rsubhn
+nql =ri @ %0,%1,%2
+ shrn_n:shrn rshrn_n:rshrn qshrn_n:*qshrn qrshrn_n:*qrshrn
+mql =ri @ %0,%1,%2
+ qshrun_n:sqshrun qrshrun_n:sqrshrun
+Wv =r @ %0.T,%1
+ paddl:*addlp
+WWv =tr @ %0.T,%2
+ padal:*adalp
+vvcc =trr @ %0,%2,%3
+ dot:*dot/4 mmla:*mmla
+vvyz =trr @ %0,%2,%3
+ usdot/4 usmmla
+vvzy =trr sudot %0,%2,%3
+ sudot/4
+vvbb =trr @ %0,%2,%3
+ bfdot/4 bfmlalb bfmlalt bfmmla
+ffvv =trr @ %0,%2.H,%3.H
+ fmlal_low:fmlal fmlal_high:fmlal2 fmlsl_low:fmlsl fmlsl_high:fmlsl2
+oee >($T)vmull_lanes_p64(a,b)
+ PXmull
+oqq >($T)vmull_lanes_high_p64(a,b)
+ PXmull_high
+qee =rr pmull %0.1q,%1.1d,%2.1d
+ mull_lanes
+qqq =rr pmull2 %0.1q,%1,%2
+ mull_lanes_high
+
+ev =r @ %0,%1
+ addv Xaddv:addp FXaddv:faddp FWDaddv:faddp maxv:*maxv minv:*minv maxnmv:fmaxnmv minnmv:fminnmv FXmaxv:fmaxp FWDmaxv:fmaxp FXminv:fminp FWDminv:fminp
+ Xmaxnmv:fmaxnmp WDmaxnmv:fmaxnmp Xminnmv:fminnmp WDminnmv:fminnmp padds:faddp pmaxs:fmaxp pmins:fminp pmaxnms:fmaxnmp pminnms:fminnmp
+eq =r @ %0,%1
+ paddd:addp Fpaddd:faddp pmaxqd:fmaxp pminqd:fminp pmaxnmqd:fmaxnmp pminnmqd:fminnmp
+ev =r @ %0.2s,%1,%1
+ WDaddv:addp WDmaxv:*maxp WDminv:*minp
+ev =r faddp %S.4s,%1,%1;faddp %0,%S.2s
+ FWQaddv
+Ev =r @ %0,%1
+ addlv:*addlv
+Ev =r @ %0.1d,%1
+ WDaddlv:*addlp
+
+rv =r @ %0,%1
+ cvt_fi:*cvtf cvt_if:fcvtz* cvta_if:fcvta* cvtm_if:fcvtm* cvtn_if:fcvtn* cvtp_if:fcvtp* !cvt_bf:bfcvt
+rv =r @ %e0,%1
+ ^cvt_if:fcvtz* ^cvta_if:fcvta* ^cvtm_if:fcvtm* ^cvtn_if:fcvtn* ^cvtp_if:fcvtp* -cvt_if:fcvtz* -cvta_if:fcvta* -cvtm_if:fcvtm* -cvtn_if:fcvtn* -cvtp_if:fcvtp*
+rv =r @ %0,%e1
+ !cvt_fi:*cvtf
+rvl =ri @ %0,%1,%2
+ cvt_n_fi:*cvtf cvt_n_if:fcvtz*
+rvl =ri @ %h0,%h1,%2
+ -cvt_n_fi:*cvtf ^cvt_n_if:fcvtz*
+sq =r bfcvtn %0,%1
+ cvt_bf
+rq =r bfcvtn %0.4h,%1
+ cvt_low_bf
+rrq =tr bfcvtn2 %0,%2
+ cvt_high_bf
+Rd =r shll %0,%1,#16
+ cvt_fb
+Rq =r shll %0,%1.4h,#16
+ cvt_low_fb
+Rq =r shll2 %0,%1,#16
+ cvt_high_fb
+rv >a
+ cvta_fb
+rv =tk 
+ reinterpret
+rv >($T)a
+ Oreinterpret
+dQ =tk 
+ create
+dq =tk 
+ get_low
+dq =r mov %d0,%1.d[1]
+ get_high
+qdd =tRjq mov %0.d[1],%2.d[0]
+ combine
+ve =rs# dup %0,%e1
+ dup_n mov_n
+ve =rs# dup %0,%1.E[0]
+ FWdup_n FXdup_n FWmov_n FXmov_n
+ve =tk 
+ XDdup_n XDmov_n FXDdup_n FXDmov_n
+vxl =ri dup %0,%1.E[%c2]
+ dup_lane
+evl =rie# umov %e0,%1.E[%c2]
+ get_lane
+evl =rie# mov %0,%1.E[%c2]
+ FWget_lane FXget_lane
+exl >vget$L_lane_$t(a,b)
+ dupb_lane duph_lane dups_lane dupd_lane
+vevl =rtip# mov %0.E[%c3],%e1
+ set_lane
+vevl =Rtip# mov %0.E[%c3],%1.E[0]
+ FWset_lane FXset_lane
+vvlxl =tiri mov %0.E[%c2],%3.E[%c4]
+ copy_lane
+v2vv >($T){{v@1$q_$t(a,b),v@2$q_$t(a,b)}}
+ trn uzp zip
+
+vp >*($T*)a
+ ld1 ldr
+v#p >($T){{$<(($V*)a)[?]$>}}
+ ld1_x# Ald#
+_pv >*($V*)a=b
+ st1 str
+_pv# >$<(($V*)a)[?]=b.val[?]$>
+ st1_x# Ast#
+vp =m ld1r {%0.T},%1
+ ld1_dup
+vpvl =mti @ {%0.E}[%c3],%1
+ ld1_lane:ld1
+_pvl _Mri @ {%2.E}[%c3],%1
+ st1_lane:st1
+vpvl >vreinterpret$q_$t_u64(vset$q_lane_u64(__atomic_load_n((unsigned long long*)a,2),vreinterpret$q_u64_$t(b),c))
+ ldap1_lane
+_pvl >__atomic_store_n((unsigned long long*)a,vget$q_lane_u64(vreinterpret$q_u64_$t(b),c),3)
+ stl1_lane
+v#p {register $V $<x? __asm__("v2!")$>;__asm__("ld$# {$<v2!.$A$>},%[m]":$<"=w"(x?)$>:[m]"Q"(*(char(*)[$#*sizeof x0])a));return($T){{$<x?$>}};}
+ ld#
+v#p {register $V $<x? __asm__("v2!")$>;__asm__("ld$#r {$<v2!.$A$>},%[m]":$<"=w"(x?)$>:[m]"Q"(*(char(*)[$#*$s])a));return($T){{$<x?$>}};}
+ ld#_dup
+v#pv#l {register $V $<x? __asm__("v2!")=b.val[?]$>;__asm__("ld$# {$<v2!.$E$>}[%[n]],%[m]":$<"+w"(x?)$>:[m]"Q"(*(char(*)[$#*$s])a),[n]"i"(c));return($T){{$<x?$>}};}
+ ld#_lane
+_pv# {register $V $<x? __asm__("v2!")=b.val[?]$>;__asm__("st$# {$<v2!.$A$>},%0":"=Q"(*(char(*)[sizeof b])a):$<"w"(x?)$>);}
+ st#
+_pv#l {register $V $<x? __asm__("v2!")=b.val[?]$>;__asm__("st$# {$<v2!.$E$>}[%1],%0":"=Q"(*(char(*)[$#*$s])a):"i"(c),$<"w"(x?)$>);}
+ st#_lane
+
+vqu =rr tbl %0,{%1},%2
+ qtbl1
+vvqu =trr tbx %0,{%2},%3
+ qtbx1
+vq#u {$T r;register uint8x16_t $<x? __asm__("v2!")=a.val[?]$>;__asm__("tbl %0.$A,{$<v2!.16b$>},%1.$A":"=w"(r):"w"(b),$<"w"(x?)$>);return r;}
+ qtbl#
+vvq#u {register uint8x16_t $<x? __asm__("v2!")=b.val[?]$>;__asm__("tbx %0.$A,{$<v2!.16b$>},%1.$A":"+w"(a):"w"(c),$<"w"(x?)$>);return a;}
+ qtbx#
+vvv >vqtbl1_$t(vcombine_$t(a,($T){0}),b)
+ tbl1
+vv2v >vqtbl1_$t(vcombine_$t(a.val[0],a.val[1]),b)
+ tbl2
+vv3v >vqtbl2_u8((uint8x16x2_t){{vcombine_u8(a.val[0],a.val[1]),vcombine_u8(a.val[2],($T){0})}},b)
+ tbl3
+vv4v >vqtbl2_u8((uint8x16x2_t){{vcombine_u8(a.val[0],a.val[1]),vcombine_u8(a.val[2],a.val[3])}},b)
+ tbl4
+vvvv >vbsl_$t(vclt_u8(c,vdup_n_u8(8)),vtbl1_$t(b,c),a)
+ tbx1
+vvv2v >vqtbx1_$t(a,vcombine_$t(b.val[0],b.val[1]),c)
+ tbx2
+vvv3v >vbsl_$t(vclt_u8(c,vdup_n_u8(24)),vtbl3_$t(b,c),a)
+ tbx3
+vvv4v >vqtbx2_u8(a,(uint8x16x2_t){{vcombine_u8(b.val[0],b.val[1]),vcombine_u8(b.val[2],b.val[3])}},c)
+ tbx4
+
+LLL =rr @ %w0,%w1,%w2
+ .crc32b .crc32h .crc32w .crc32cb .crc32ch .crc32cw
+LLQ =rr @ %w0,%w1,%x2
+ .crc32d:crc32x .crc32cd:crc32cx .crc32x .crc32cx
+LL =r @ %w0,%w1
+ .rbit .cls .rev16 .rev
+QQ =r @ %x0,%x1
+ .rbit64:rbit .rbitll:rbit .rev16ll:rev16 .revll:rev
+LQ =r @ %x0,%x1
+ .cls64:cls .clsll:cls .clz64:clz .clzll:clz
+LL =r clz %w0,%w1
+ .clz
+_ _v @
+ .nop .yield .wfe .wfi .sev .sevl .clrex
+_l _iv @ %1
+ .dmb .dsb .isb .hint
+_p >__builtin_prefetch(a)
+ .pld .pli
+_pllll _miiiiv prfm #%c2*16+8-%c5*8+%c3*2+%c4,%1
+ .prefetch
+lG =r fjcvtzs %w0,%1
+ .jcvt .jcvtzs
+FF =r @ %0,%1
+ .rintnf:frintn .rint32xf:frint32x .rint32zf:frint32z .rint64xf:frint64x .rint64zf:frint64z
+GG =r @ %0,%1
+ .rintn:frintn .rint32x:frint32x .rint32z:frint32z .rint64x:frint64x .rint64z:frint64z
+lp {int r;__asm__ volatile("mrs %0,@\ncset %w1,eq":"=r"(*(unsigned long long*)a),"=r"(r)::"cc");return r;}
+ .rndr:s3_3_c2_c4_0 .rndrrs:s3_3_c2_c4_1
+Q =v mrs %x0,@
+ .get_fpcr64:fpcr .get_fpsr64:fpsr
+L =v mrs %x0,@
+ .get_fpcr:fpcr .get_fpsr:fpsr
+_Q _rv msr @,%x1
+ .set_fpcr64:fpcr .set_fpsr64:fpsr .set_fpcr:fpcr .set_fpsr:fpsr

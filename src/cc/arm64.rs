@@ -1326,8 +1326,8 @@ impl<'a> Gen<'a> {
     fn shift(&mut self, d: &Node, hint: u8) -> u8 {
         let (ty, bits) = (d.ty, bits_of(d.ty));
         let Some(c) = self.constant(d.b) else {
-            debug_assert!(d.op <= SAR);
-            let ins = wide(ty) | LSLV | ((d.op - SHL) as u32) << 10;
+            debug_assert!(d.op != ROL);
+            let ins = wide(ty) | LSLV | ((d.op - SHL).min(3) as u32) << 10;
             return self.binary(ins, ty, self.low(d.a), self.low(d.b), hint);
         };
         let (c, x) = (c as u32 & (bits - 1), self.n(d.a));

@@ -17,6 +17,7 @@ pub(crate) const SY_TAG: u8 = 7;
 pub(crate) const SY_REGISTER: u8 = 8;
 pub(crate) const SY_BUILTIN: u8 = 9;
 pub(crate) const SY_TLS: u8 = 10;
+pub(crate) const SY_VALUE: u8 = 11; // an argument of a builtin function
 pub(crate) const SF_STATIC: u8 = 1;
 pub(crate) const SF_NORETURN: u8 = 2;
 pub(crate) const SF_TWICE: u8 = 4;
@@ -148,12 +149,15 @@ pub(crate) struct Tu {
     pub(crate) subst: UVec<u32>,
     pub(crate) cuts: UVec<sroa::Cut>,
     pub(crate) pieces: UVec<sroa::Piece>,
+    /// Two of `cuts` with offsets, and a size.
+    pub(crate) copies_between_cuts: Vec<[u32; 5]>,
     pub(crate) named: UVec<u32>,
     pub(crate) named_base: u32,
     pub(crate) user_labels: UVec<u32>,
     pub(crate) asm: asm::State,
     pub(crate) vectors: vector::State,
     pub(crate) intrinsics: crate::intrinsic::State,
+    pub(crate) atomic_but_incomplete: Vec<Ty>,
     pub(crate) features: features::State,
     /// The variables that lie somewhat behind their place in the frame.
     pub(crate) realigned: Vec<u32>,
@@ -257,12 +261,14 @@ impl Tu {
             subst: UVec::new(64),
             cuts: UVec::new(8),
             pieces: UVec::new(16),
+            copies_between_cuts: Vec::new(),
             named: UVec::new(32),
             named_base: 0,
             user_labels: UVec::new(8),
             asm: asm::State::default(),
             vectors: vector::State::default(),
             intrinsics: crate::intrinsic::State::default(),
+            atomic_but_incomplete: Vec::new(),
             realigned: Vec::new(),
         });
         tu.g.tus.push(None);

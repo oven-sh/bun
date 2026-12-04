@@ -296,6 +296,17 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(2,14): error TS2322: Type '{ a: (y?: T) => void; }' is not assignable to type 'number'.",
     ],
   },
+  "a misplaced export that an earlier file reads through an import that adds no file": {
+    files: {
+      "a.tsx": "// @ts-ignore: no --jsx\nimport * as m from './b';\nm.default;\n",
+      "b.tsx": "export {};\n{\n  export default (void (x.#p));\n}\n",
+    },
+    errors: [
+      "b.tsx(3,25): error TS2304: Cannot find name 'x'.",
+      "b.tsx(3,27): error TS18016: Private identifiers are not allowed outside class bodies.",
+      "b.tsx(3,3): error TS1258: A default export must be at the top level of a file or module declaration.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

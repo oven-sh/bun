@@ -1510,7 +1510,11 @@ impl<'p, 's> Checker<'p, 's> {
                     return None;
                 };
                 self.report_discarded_errors_of(file, e);
-                let ty = self.type_of_expr(file, e);
+                // A message of the check that's in progress prints this type.
+                let ty = match self.is_in_flight(Query::Expr(file, e)) {
+                    true => self.check_expression_uncached(file, e, CheckMode::TYPE_ONLY),
+                    false => self.type_of_expr(file, e),
+                };
                 let ty = self.regular(ty);
                 self.get_widened_type(ty)
             }

@@ -1670,9 +1670,9 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
 
     switch (operation) {
     case JSPromiseRejectionOperation::Reject:
-        // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
-        // decided now, in the context it is rejected in, and travels with it.
-        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise, Bun::moduleGraphRejecting(globalObj));
+        // The async context it is rejected in travels with it: its handlers run in it, and it
+        // says whose rejection this is (a Bun.ModuleGraph's or the global object's).
+        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise);
         break;
     case JSPromiseRejectionOperation::Handle:
         // Reported as unhandled before it got this handler: queue the rejectionHandled event.
@@ -4051,7 +4051,10 @@ RefPtr<Performance> GlobalObject::performance()
     return m_performance;
 }
 
-extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
+// Calls the handlers of an unhandled rejection. Returns what is left to do once they have run.
+extern "C" uint8_t Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
+// Does it: the microtask checkpoint, and the report of a rejection no handler took.
+extern "C" void Bun__finishRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, uint8_t whatIsLeft);
 
 void GlobalObject::handleRejectedPromises()
 {
@@ -4065,9 +4068,20 @@ void GlobalObject::handleRejectedPromises()
         // the same pattern JSC's VM::didExhaustMicrotaskQueue and WebCore's
         // RejectedPromiseTracker use.
         JSC::MarkedArgumentBuffer promises;
-        JSC::MarkedArgumentBuffer rejectionOwners;
-        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, rejectionOwners);
-        RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed());
+        JSC::MarkedArgumentBuffer asyncContexts;
+        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, asyncContexts);
+        RELEASE_ASSERT(!promises.hasOverflowed() && !asyncContexts.hasOverflowed());
+        // False: the VM is terminating.
+        auto reportWhatEscaped = [&]() {
+            auto ex = scope.exception();
+            if (!ex) [[likely]]
+                return true;
+            if (virtual_machine.isTerminationException(ex)) [[unlikely]]
+                return false;
+            (void)scope.tryClearException();
+            this->reportUncaughtExceptionAtEventLoop(this, ex);
+            return true;
+        };
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
@@ -4075,13 +4089,20 @@ void GlobalObject::handleRejectedPromises()
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             m_aboutToBeNotifiedRejectedPromises.markReported(this, promise);
 
-            Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
-            if (auto ex = scope.exception()) {
-                if (virtual_machine.isTerminationException(ex)) [[unlikely]]
-                    return;
-                (void)scope.tryClearException();
-                this->reportUncaughtExceptionAtEventLoop(this, ex);
+            JSC::JSValue asyncContext = asyncContexts.at(i);
+            auto* rejectionOwner = Bun::moduleGraphRejecting(this, asyncContext);
+            uint8_t whatIsLeft;
+            {
+                // Only the handlers: the microtask checkpoint after them, the default report and the
+                // test runner's next step are not the rejection's, and run once this is over.
+                Bun::RejectionHandlersScope inContextOfRejection(this, asyncContext);
+                whatIsLeft = Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwner ? JSValue(rejectionOwner) : jsNull()));
             }
+            if (!reportWhatEscaped()) [[unlikely]]
+                return;
+            Bun__finishRejectedPromise(this, promise, whatIsLeft);
+            if (!reportWhatEscaped()) [[unlikely]]
+                return;
         }
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.

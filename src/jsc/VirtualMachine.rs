@@ -669,6 +669,20 @@ pub enum GCLevel {
     Aggressive = 2,
 }
 
+/// What `VirtualMachine::finish_unhandled_rejection` does for an unhandled rejection whose
+/// handlers `VirtualMachine::call_unhandled_rejection_handlers` has called.
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AfterRejectionHandlers {
+    Nothing = 0,
+    /// The microtask checkpoint.
+    Drain = 1,
+    /// No handler took it: count it, and give it to the test runner or the printing handler.
+    Report = 2,
+    /// `Drain`, then `Report` unless the checkpoint ended the VM.
+    DrainThenReport = 3,
+}
+
 pub struct UnhandledRejectionScope {
     pub ctx: Option<*mut c_void>,
     pub(crate) on_unhandled_rejection: OnUnhandledRejection,
@@ -4049,53 +4063,54 @@ impl VirtualMachine {
     ) {
         // Reported as it happens: it belongs to the context that is current.
         let owner = Bun__ModuleGraph__rejecting(global_object);
-        self.unhandled_rejection_owned(global_object, reason, promise, owner);
+        let what_is_left =
+            self.call_unhandled_rejection_handlers(global_object, reason, promise, owner);
+        self.finish_unhandled_rejection(global_object, reason, what_is_left);
     }
 
+    /// Calls the handlers of an unhandled rejection: the owner's `onError`, the
+    /// `'unhandledRejection'` listeners, and what the `--unhandled-rejections` mode adds
+    /// (`'uncaughtException'`, the warning). The tracker queue calls this in the async context the
+    /// promise was rejected in, and [`finish_unhandled_rejection`](Self::finish_unhandled_rejection)
+    /// after it has put the previous one back: nothing here drains microtasks or starts work that is
+    /// not a handler's.
+    ///
     /// `owner`: the `Bun.ModuleGraph` in whose context the promise was rejected (its `onError`
-    /// takes it), or null. The tracker queue reports after the fact, so it decided when it happened.
-    pub fn unhandled_rejection_owned(
+    /// takes it), or null.
+    pub fn call_unhandled_rejection_handlers(
         &self,
         global_object: &JSGlobalObject,
         reason: JSValue,
         promise: JSValue,
         owner: JSValue,
-    ) {
+    ) -> AfterRejectionHandlers {
+        use AfterRejectionHandlers as Left;
         use bun_options_types::schema::api::UnhandledRejections as Mode;
 
         if self.is_shutting_down() || !self.script_allowed() || reason.is_termination_exception() {
             bun_core::debug_warn!("unhandledRejection during shutdown.");
-            return;
+            return Left::Nothing;
         }
 
         if owner.is_cell()
             && Bun__ModuleGraph__handleUnhandledRejection(global_object, reason, owner)
         {
-            let _ = self.event_loop().drain_microtasks();
-            return;
+            return Left::Drain;
         }
 
-        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
-            if self.is_running_vitest_entry.get()
-                && Bun__handleUnhandledRejection(global_object, reason, promise) > 0
-            {
-                let _ = self.event_loop().drain_microtasks();
-                return;
-            }
-            self.unhandled_error_counter.update(|n| n + 1);
-            (self.on_unhandled_rejection.get())(self, global_object, reason);
-            return;
-        }
-
-        // Each arm drains microtasks on exit — hoisted into a closure.
-        let drain = |this: &Self| {
-            let _ = this.event_loop().drain_microtasks();
-        };
         // Wrapper over the `Bun__handleUnhandledRejection` FFI call (returns
         // whether a JS handler claimed it). Captures `global_object` / `reason`
-        // / `promise` so the six branches below stay concise.
+        // / `promise` so the branches below stay concise.
         let handle_unhandled =
             || -> bool { Bun__handleUnhandledRejection(global_object, reason, promise) > 0 };
+
+        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
+            if self.is_running_vitest_entry.get() && handle_unhandled() {
+                return Left::Drain;
+            }
+            return Left::Report;
+        }
+
         let emit_warning = |this: &Self| {
             let r = jsc::from_js_host_call_generic(global_object, || {
                 Bun__promises__emitUnhandledRejectionWarning(global_object, reason, promise)
@@ -4110,56 +4125,68 @@ impl VirtualMachine {
         match self.unhandled_rejections_mode() {
             Mode::Bun => {
                 if handle_unhandled() {
-                    return;
+                    Left::Nothing
+                } else {
+                    Left::Report
                 }
-                // continue to default handler
             }
             Mode::None => {
                 let _ = handle_unhandled();
-                drain(self);
-                return; // ignore the unhandled rejection
+                Left::Drain // ignore the unhandled rejection
             }
             Mode::Warn => {
                 let _ = handle_unhandled();
                 emit_warning(self);
-                drain(self);
-                return;
+                Left::Drain
             }
             Mode::WarnWithErrorCode => {
-                let handled = handle_unhandled();
-                if !handled {
+                if !handle_unhandled() {
                     emit_warning(self);
                     self.exit_handler.exit_code.set(1);
                 }
-                drain(self);
-                if handled {
-                    return;
-                }
-                return;
+                Left::Drain
             }
             Mode::Strict => {
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
                 let _ = self.uncaught_exception(global_object, wrapped, true);
-                let handled = handle_unhandled();
-                if !handled {
+                if !handle_unhandled() {
                     emit_warning(self);
                 }
-                drain(self);
-                return;
+                Left::Drain
             }
             Mode::Throw => {
                 if handle_unhandled() {
-                    drain(self);
-                    return;
+                    return Left::Drain;
                 }
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
                 if self.uncaught_exception(global_object, wrapped, true) {
-                    drain(self);
-                    return;
+                    return Left::Drain;
                 }
-                // continue to default handler — but RETURN if this drain
-                // errors (the VM is dead; don't bump the counter or invoke the
-                // handler).
+                Left::DrainThenReport
+            }
+        }
+    }
+
+    /// What [`call_unhandled_rejection_handlers`](Self::call_unhandled_rejection_handlers) left to
+    /// do: the microtask checkpoint after the handlers, and the default report (the counter, and
+    /// the test runner's or the printing handler) of a rejection none of them took.
+    pub fn finish_unhandled_rejection(
+        &self,
+        global_object: &JSGlobalObject,
+        reason: JSValue,
+        what_is_left: AfterRejectionHandlers,
+    ) {
+        use AfterRejectionHandlers as Left;
+        match what_is_left {
+            Left::Nothing => return,
+            Left::Drain => {
+                let _ = self.event_loop().drain_microtasks();
+                return;
+            }
+            Left::Report => {}
+            Left::DrainThenReport => {
+                // RETURN if this drain errors (the VM is dead; don't bump the
+                // counter or invoke the handler).
                 if self.event_loop().drain_microtasks().is_err() {
                     return;
                 }

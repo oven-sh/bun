@@ -1714,6 +1714,80 @@ describe("Bun.ModuleGraph — an error belongs to the context it happens in, wha
     expect(exitCode).toBe(0);
   });
 
+  // The handlers of an unhandled rejection run in the async context it was rejected in. That context is
+  // inside the graph: the process's handlers keep its AsyncLocalStorage stores, and still run as the host.
+  test("the process's unhandledRejection and warning listeners read the stores a graph's rejection had, in the host's context", async () => {
+    using d = tempDir("module-graph-rejection-stores", {
+      "tenant.mjs": `export const rejects = () => { Promise.reject(new Error("rejected")); };`,
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const als = new AsyncLocalStorage();
+        const told = [];
+        const where = () => Bun.ModuleGraph.current === undefined ? "the host's context" : "a graph's context";
+        let started = 0, ran = 0;
+        // What a listener starts is the host's: it is still there after the graph that failed is disposed.
+        const handle = kind => () => {
+          told.push(kind + " in " + where() + ", store: " + als.getStore());
+          started++;
+          setTimeout(() => { told.push("what the " + kind + " listener started ran in " + where() + ", store: " + als.getStore()); ran++; }, 20);
+        };
+        process.on("unhandledRejection", handle("unhandledRejection"));
+        process.on("warning", warning => { if (warning.name === "UnhandledPromiseRejectionWarning") handle("warning")(); });
+        const until = async condition => { while (!condition()) await new Promise(resolve => setImmediate(resolve)); };
+        const graph = new Bun.ModuleGraph();   // no onError anywhere: the process's handlers take it
+        const tenant = await graph.import(import.meta.dir + "/tenant.mjs");
+        als.run("the request's", () => graph.run(() => tenant.rejects()));
+        await until(() => started === 3);
+        graph.dispose();
+        await until(() => ran === 3);
+        console.log(JSON.stringify(told.sort(), null, 1));
+        process.exit(0);
+      `,
+    });
+    const { stdout, exitCode } = await runBun(["--unhandled-rejections=warn", "main.mjs"], { cwd: String(d) });
+    expect(JSON.parse(stdout)).toEqual([
+      "unhandledRejection in the host's context, store: the request's",
+      "warning in the host's context, store: the request's",
+      "warning in the host's context, store: the request's",
+      "what the unhandledRejection listener started ran in the host's context, store: the request's",
+      "what the warning listener started ran in the host's context, store: the request's",
+      "what the warning listener started ran in the host's context, store: the request's",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a graph's onError reads the stores its rejection had, and what it throws is reported outside them", async () => {
+    using d = tempDir("module-graph-rejection-stores-onerror", {
+      "tenant.mjs": `export const rejects = () => { Promise.reject(new Error("rejected")); };`,
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const als = new AsyncLocalStorage();
+        const where = () => Bun.ModuleGraph.current === undefined ? "the host's context" : "a graph's context";
+        process.on("uncaughtException", error => {
+          console.log("uncaughtException of '" + error.message + "' in " + where() + ", store: " + als.getStore());
+          process.exit(0);
+        });
+        const graph = new Bun.ModuleGraph({
+          onError(error, kind) {
+            console.log("onError of '" + error.message + "' (" + kind + ") in " + where() + ", store: " + als.getStore());
+            throw new Error("thrown by onError");
+          },
+        });
+        const tenant = await graph.import(import.meta.dir + "/tenant.mjs");
+        als.run("the request's", () => graph.run(() => tenant.rejects()));
+        await new Promise(() => {});
+      `,
+    });
+    expect(await runBun(["main.mjs"], { cwd: String(d) })).toEqual({
+      stdout: [
+        "onError of 'rejected' (unhandledRejection) in the host's context, store: the request's",
+        "uncaughtException of 'thrown by onError' in the host's context, store: undefined",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("createRequire() and new Module() belong to the context they are called in", async () => {
     using d = tempDir("module-graph-node-module-context", {
       "who.cjs": `module.exports = typeof TENANT === "undefined" ? "the host's" : "the graph's";`,

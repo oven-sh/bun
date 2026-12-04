@@ -131,8 +131,8 @@ JSC::JSObject* createAsyncContextFrame(Zig::GlobalObject*, JSC::JSObject* storag
 // ── Which graph ──────────────────────────────────────────────────────────────────────
 // The graph `loader` is the loader of; null for the global object's own.
 JSModuleGraph* moduleGraphOfLoader(JSC::JSGlobalObject*, JSC::JSModuleLoader*);
-// promiseRejectionTracker: the graph whose onError a promise rejected now is reported to, or null.
-JSModuleGraph* moduleGraphRejecting(Zig::GlobalObject*);
+// The graph whose onError a promise rejected in `asyncContext` is reported to, or null.
+JSModuleGraph* moduleGraphRejecting(Zig::GlobalObject*, JSC::JSValue asyncContext);
 // The innermost graph that the current async context is inside of; null in the host's.
 JSModuleGraph* currentModuleGraph(Zig::GlobalObject*);
 // The graph of the module that `function` was defined in, or null if it isn't in a graph.

@@ -1,5 +1,6 @@
 #include "root.h"
 #include "RejectedPromiseQueue.h"
+#include "ZigGlobalObject.h"
 #include <JavaScriptCore/JSCellInlines.h>
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/JSWeakSet.h>
@@ -35,14 +36,14 @@ void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromi
     reported->add(vm, promise);
 }
 
-void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer& promises, JSC::MarkedArgumentBuffer& rejectionOwners)
+void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer& promises, JSC::MarkedArgumentBuffer& asyncContexts)
 {
     WTF::Locker locker { owner->cellLock() };
     for (Entry& entry : m_entries) {
         if (isHandled(entry))
             continue;
         promises.append(entry.promise.get());
-        rejectionOwners.append(entry.rejectionOwner.get());
+        asyncContexts.append(entry.asyncContext.get());
     }
     m_entries.clear();
 }
@@ -75,7 +76,7 @@ void RejectedPromiseQueue::visit(JSC::JSCell* owner, Visitor& visitor)
     for (auto* entries : { &m_entries, &m_held }) {
         for (auto& entry : *entries) {
             visitor.append(entry.promise);
-            visitor.append(entry.rejectionOwner);
+            visitor.append(entry.asyncContext);
         }
     }
     visitor.append(m_reported);
@@ -83,5 +84,43 @@ void RejectedPromiseQueue::visit(JSC::JSCell* owner, Visitor& visitor)
 
 template void RejectedPromiseQueue::visit(JSC::JSCell*, JSC::AbstractSlotVisitor&);
 template void RejectedPromiseQueue::visit(JSC::JSCell*, JSC::SlotVisitor&);
+
+RejectionHandlersScope::RejectionHandlersScope(Zig::GlobalObject* globalObject, JSC::JSValue asyncContext)
+    : m_globalObject(globalObject)
+    , m_outer(globalObject->m_rejectionHandlersScope)
+    , m_previous(globalObject->m_asyncContextData.get()->getInternalField(0))
+{
+    globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
+    globalObject->m_rejectionHandlersScope = this;
+}
+
+RejectionHandlersScope::~RejectionHandlersScope()
+{
+    m_globalObject->m_rejectionHandlersScope = m_outer;
+    m_globalObject->m_asyncContextData.get()->putInternalField(m_globalObject->vm(), 0, m_previous);
+}
+
+OutsideRejectionHandlersScope::OutsideRejectionHandlersScope(JSC::JSGlobalObject* lexicalGlobalObject)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto* handlersScope = globalObject->m_rejectionHandlersScope;
+    if (!handlersScope) [[likely]]
+        return;
+    m_globalObject = globalObject;
+    m_handlersScope = handlersScope;
+    auto* asyncContextData = globalObject->m_asyncContextData.get();
+    m_handlersContext = asyncContextData->getInternalField(0);
+    asyncContextData->putInternalField(globalObject->vm(), 0, handlersScope->m_previous);
+    // What the report runs is not one of the rejection's handlers.
+    globalObject->m_rejectionHandlersScope = nullptr;
+}
+
+OutsideRejectionHandlersScope::~OutsideRejectionHandlersScope()
+{
+    if (!m_globalObject) [[likely]]
+        return;
+    m_globalObject->m_rejectionHandlersScope = m_handlersScope;
+    m_globalObject->m_asyncContextData.get()->putInternalField(m_globalObject->vm(), 0, m_handlersContext);
+}
 
 } // namespace Bun

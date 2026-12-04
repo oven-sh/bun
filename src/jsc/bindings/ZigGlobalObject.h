@@ -316,6 +316,8 @@ public:
     uint8_t drainMicrotasks();
 
     void handleRejectedPromises();
+    // The innermost one on the stack; null outside handleRejectedPromises()'s calls of a rejection's handlers.
+    Bun::RejectionHandlersScope* m_rejectionHandlersScope { nullptr };
     size_t holdRejectedPromises() { return m_aboutToBeNotifiedRejectedPromises.hold(this); }
     void releaseRejectedPromises(size_t mark) { m_aboutToBeNotifiedRejectedPromises.release(this, mark); }
     ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
@@ -703,8 +705,9 @@ private:
     DOMGuardedObjectSet m_guardedObjects WTF_GUARDED_BY_LOCK(m_gcLock);
 
     // Promises rejected while they had no handler, awaiting handleRejectedPromises()
-    // after the microtask drain, each with whose rejection it is as decided when it
-    // happened: a Bun.ModuleGraph, or null for the global object's own code.
+    // after the microtask drain, each with the async context it was rejected in: its
+    // handlers run in it, and it says whose rejection it is (a Bun.ModuleGraph's, or the
+    // global object's own code's).
     // Guarded by cellLock() (visited on the GC thread).
     Bun::RejectedPromiseQueue m_aboutToBeNotifiedRejectedPromises;
 

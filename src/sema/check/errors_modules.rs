@@ -1509,6 +1509,44 @@ impl Checker<'_, '_> {
         self.check_import_attributes(cx, s, spec, is_type_only);
     }
 
+    /// `checkExternalModuleExports` resolves the `export =` of the file, which `checkExportAssignment` doesn't get to if
+    /// it's misplaced.
+    pub(super) fn resolve_misplaced_export_equals(&mut self, file: FileId) {
+        // `leave_unvisited`
+        if self.never_checked.borrow().is_empty() {
+            return;
+        }
+        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
+        let Some(sym) = files.export(files.file_symbol(file), known::export_equals) else {
+            return;
+        };
+        let Some((of, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(sym) else {
+            return;
+        };
+        if of != file
+            || matches!(bound.parent_of_stmt(s), Parent::File)
+            || files.resolve_alias(sym).is_some()
+        {
+            return;
+        }
+        let StmtKind::ExportAssign(e) = hir[s].kind else {
+            return;
+        };
+        let mut root = e;
+        while let ExprKind::Dot { obj, .. } = hir[root].kind {
+            root = obj;
+        }
+        if let (ExprKind::Ident(name), Some(&scope)) = (hir[root].kind, bound.expr_scope.get(&e))
+            && name != known::globalThis
+            && !files
+                .resolve_name(file, scope, name, SymFlags::all())
+                .is_some_and(|found| files.flags(found).contains(SymFlags::ALIAS))
+        {
+            let is_checked = !bound.is_unchecked(root.idx());
+            self.report_unresolved_identifier_if(file, root, name, is_checked);
+        }
+    }
+
     /// `checkExportAssignment`
     fn modules_export_assignment(
         &mut self,

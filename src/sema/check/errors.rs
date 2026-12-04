@@ -462,6 +462,7 @@ impl Checker<'_, '_> {
         self.produce_type_not_iterable_errors(logged);
         self.report_unresolved_identifiers();
         self.remove_diagnostics_in_dead_code(file, &dead_code);
+        self.resolve_misplaced_export_equals(file);
         self.report_early_errors(file);
         // `GetDeclarationDiagnostics`: no comment directive suppresses these, and plain JavaScript gets them too. A
         // diagnostic located in another file goes to that file's buffer at the next commit.
@@ -2067,7 +2068,7 @@ impl Checker<'_, '_> {
 
     /// `is_checked` selects which identifiers are reported: those that `checkSourceFile` resolves if true, those that
     /// it doesn't if false.
-    fn report_unresolved_identifier_if(
+    pub(super) fn report_unresolved_identifier_if(
         &mut self,
         file: FileId,
         e: ExprId,

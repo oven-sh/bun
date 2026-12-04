@@ -1,9 +1,10 @@
-use crate::abi::BYTES_OF_HOME_ON_WINDOWS;
+use crate::abi::{BYTES_OF_HOME_ON_WINDOWS, parts};
+use crate::asm::{Bound, HAS_TO_BE_CONSTANT, Manner};
 use crate::frame::{Registers, Side, Variables};
 use crate::ir::*;
 use crate::link::*;
 use crate::program::Tuning;
-use crate::target::Convention;
+use crate::target::{Arch, Convention};
 use crate::util::*;
 use core::mem::take;
 
@@ -41,6 +42,7 @@ static SYSTEM_V: Rules = Rules {
         between_calls: [0x07c0, 0x7f00_0000],
         of_no_argument: [0x0400, 0x7f00_0000],
         saved: [0xf008, 0],
+        widest_saved: I64,
         weight_worth_saving: [40; 2],
         of_argument: |place| SYSTEM_V.register_of(place),
     },
@@ -56,6 +58,7 @@ static WINDOWS: Rules = Rules {
         between_calls: [0x0700, 0x0010_0000],
         of_no_argument: [0x0400, 0x0010_0000],
         saved: [0xf0c8, 0xffc0_0000],
+        widest_saved: V128,
         weight_worth_saving: [40; 2],
         of_argument: |place| WINDOWS.register_of(place),
     },
@@ -139,6 +142,21 @@ impl Op {
         }
     }
 }
+fn bound(o: Op, ty: u8) -> Bound {
+    Bound {
+        kind: match o.k {
+            K_REG => B_REGISTER,
+            K_IMM => B_NUMBER,
+            _ if o.base == RIP => B_NEAR,
+            _ => B_MEMORY,
+        },
+        ty,
+        register: o.base,
+        index: o.index,
+        scale: if o.index == RSP { 0 } else { o.scale + 1 },
+        value: if o.base == RIP { 0 } else { o.disp as i64 },
+    }
+}
 #[inline(always)]
 fn wide(ty: u8) -> u8 {
     if ty == I64 { W } else { 0 }
@@ -154,10 +172,11 @@ const PF2: u32 = 0xf2 << 16;
 const PF3: u32 = 0xf3 << 16;
 const BYTE_REG: u32 = 1 << 24;
 const BYTE_RM: u32 = 2 << 24;
+const BITS_256: u32 = 4 << 24;
 const IMM8: u32 = 1 << 28;
 const IMM16: u32 = 2 << 28;
 const IMM32: u32 = 4 << 28;
-static LOADS: [u32; 8] = [
+static LOADS: [u32; 11] = [
     E0F | 0xbe | BYTE_RM,
     E0F | 0xb6 | BYTE_RM,
     E0F | 0xbf,
@@ -166,8 +185,11 @@ static LOADS: [u32; 8] = [
     0x8b,
     PF3 | E0F | 0x10,
     PF2 | E0F | 0x10,
+    0,
+    E0F | 0x10,
+    BITS_256 | E0F | 0x10,
 ];
-static STORES: [u32; 8] = [
+static STORES: [u32; 11] = [
     0x88 | BYTE_REG,
     0x88 | BYTE_REG,
     P66 | 0x89,
@@ -176,6 +198,9 @@ static STORES: [u32; 8] = [
     0x89,
     PF3 | E0F | 0x11,
     PF2 | E0F | 0x11,
+    0,
+    E0F | 0x11,
+    BITS_256 | E0F | 0x11,
 ];
 #[inline(always)]
 fn alu_code(op: u8) -> u8 {
@@ -191,6 +216,25 @@ fn alu_code(op: u8) -> u8 {
 #[inline(always)]
 fn sse(ty: u8) -> u32 {
     E0F | if ty == F32 { PF3 } else { PF2 }
+}
+
+/// For an instruction of SSE.
+#[cold]
+fn prefix_of_vex(opc: u32, rex: u8, r: u8) -> [u8; 3] {
+    let reads_destination = matches!(opc as u8, 0x2a | 0x51..=0x5f | 0x76);
+    let source = if reads_destination { r & 15 } else { 0 };
+    let prefix = match (opc >> 16) as u8 {
+        0 => 0,
+        0x66 => 1,
+        0xf3 => 2,
+        _ => 3,
+    };
+    let length = (opc & BITS_256 != 0) as u8;
+    [
+        0xc4,
+        (!rex & 7) << 5 | 1,
+        (rex & W) << 4 | (source ^ 15) << 3 | length << 2 | prefix,
+    ]
 }
 
 /// What stays from one function to the next.
@@ -223,6 +267,11 @@ struct Gen<'a> {
     fp: u8,
     live: bool,
     failed: bool,
+    has_vex: bool,
+    /// The type of the widest vectors if they have upper halves, which instructions without VEX have to wait for, or else zero.
+    widest: u8,
+    /// Not zero if all instructions of SSE are to have VEX.
+    avoids_sse: u32,
     flags_pc: usize,
     flags_reg: u8,
     spill: i32,
@@ -246,6 +295,8 @@ struct Gen<'a> {
 /// In a word of a program that is interrupted at a computed `goto`: its target.
 pub(crate) const REGISTER_OF_TARGET: u8 = RAX;
 pub(crate) const FIRST_FPR: u8 = XMM0;
+/// From the first of these words: vectors of more than 128 bits, 64 bytes apart.
+pub(crate) const OFFSET_OF_WIDE_VECTORS: i64 = 19 * 8;
 
 /// `jmp [slot]`, and what the slot leads to at first: `push g; jmp first_call`.
 pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
@@ -328,6 +379,13 @@ impl Generator {
             fp: 0,
             live: false,
             failed: false,
+            has_vex: f.flags & FN_VEX != 0,
+            avoids_sse: (f.flags & FN_VEX != 0) as u32 * (f.flags & (FN_256 | FN_512)),
+            widest: match f.flags & (FN_256 | FN_512) {
+                0 => 0,
+                FN_256 => V256,
+                _ => V512,
+            },
             flags_pc: usize::MAX,
             flags_reg: 0,
             spill: 0,
@@ -412,7 +470,7 @@ impl<'a> Gen<'a> {
     }
     #[inline(never)]
     fn rm(&mut self, opc: u32, w: u8, r: u8, o: Op) {
-        let here = self.here();
+        let (here, takes_vex) = (self.here(), self.avoids_sse | opc & BITS_256);
         let code = self.room::<16>();
         let prefix = (opc >> 16) as u8;
         code[0] = prefix;
@@ -424,6 +482,13 @@ impl<'a> Gen<'a> {
         p += (rex != 0 || force) as usize;
         code[p] = 0x0f;
         p += (opc & 0xff00 != 0) as usize;
+        if takes_vex != 0
+            && opc & 0xff00 != 0
+            && matches!(opc as u8, 0x10 | 0x11 | 0x28..=0x2f | 0x50..=0x7f)
+        {
+            *chunk_mut(code, 0) = prefix_of_vex(opc, rex, r);
+            p = 3;
+        }
         code[p] = opc as u8;
         p += 1;
         let r = (r & 7) << 3;
@@ -462,9 +527,17 @@ impl<'a> Gen<'a> {
     fn mov(&mut self, ty: u8, d: u8, s: u8) {
         if ty <= I64 {
             self.rr(0x8b, wide(ty), d, s)
-        } else {
+        } else if ty <= V128 {
             self.rm(E0F | 0x28, 0, d, reg(s))
+        } else {
+            self.load(ty, d, reg(s))
         }
+    }
+    #[cold]
+    fn move_512_bits(&mut self, description: &[u8], r: u8, o: Op) {
+        let pattern = self.link.patterns.described_by(description, Arch::X64);
+        let bound = [reg(r), o].map(|it| bound(it, V512));
+        self.put_together(pattern.expect("makes sense"), &bound, o);
     }
     fn mov_imm(&mut self, d: u8, v: i64, ty: u8, keep_flags: bool) {
         if v == 0 && !keep_flags {
@@ -484,9 +557,15 @@ impl<'a> Gen<'a> {
     }
     #[inline(always)]
     fn load(&mut self, mt: u8, d: u8, m: Op) {
+        if mt == V512 {
+            return self.move_512_bits(b"=o vmovups %1,%0", d, m);
+        }
         self.rm(LOADS[mt as usize], wide(mt), d, m);
     }
     fn store(&mut self, mt: u8, m: Op, v: Op) {
+        if mt == V512 {
+            return self.move_512_bits(b"_rM vmovups %1,%2", v.base, m);
+        }
         if v.k != K_IMM {
             return self.rm(STORES[mt as usize], wide(mt), v.base, m);
         }
@@ -703,7 +782,7 @@ impl<'a> Gen<'a> {
             self.rm(0xdb, 0, 7, s);
             return s;
         }
-        let s = self.slot(8);
+        let s = self.slot(MT_SIZE[ty as usize].max(8) as i32);
         self.store(ty, s, reg(r));
         self.release(reg(r));
         s
@@ -786,7 +865,7 @@ impl<'a> Gen<'a> {
                 }
             }
             LOAD if d.x >= I32 && d.x != F80 => self.addr(d.a),
-            FCONST if d.ty != F80 => self.constant(d),
+            FCONST if d.ty <= F64 => self.constant(d),
             _ => reg(self.val(n, hint)),
         }
     }
@@ -1544,7 +1623,7 @@ impl<'a> Gen<'a> {
             STORE => {
                 let b = self.narrow(d.x, d.b);
                 let y = self.n(b);
-                if y.op == FCONST && y.imm() == 0 && d.x != F80 {
+                if y.op == FCONST && y.imm() == 0 && d.x <= F64 {
                     let m = self.addr(d.a);
                     self.store(d.x, m, imm(0));
                     return self.release(m);
@@ -1902,7 +1981,20 @@ impl<'a> Gen<'a> {
             FCONST => {
                 let r = self.dst(d.ty, hint);
                 if d.imm() == 0 {
-                    self.rm(E0F | 0x57, 0, r, reg(r));
+                    let bits = if d.ty > V128 { BITS_256 } else { 0 };
+                    self.rm(bits | E0F | 0x57, 0, r, reg(r));
+                } else if d.ty == V512 {
+                    self.move_512_bits(b"=r vpternlogd $255,%0,%0,%0", r, reg(r));
+                } else if d.ty == V256 {
+                    // vcmptrueps, since AVX has no integers of this width
+                    self.rm(BITS_256 | E0F | 0x57, 0, r, reg(r));
+                    let [a, b, c] = prefix_of_vex(BITS_256 | 0x57, r >> 3 & 1 | r >> 1 & 4, r);
+                    self.bytes(
+                        u64::from_le_bytes([a, b, c, 0xc2, 0xc0 | ((r & 7) * 9), 15, 0, 0]),
+                        6,
+                    );
+                } else if d.ty == V128 {
+                    self.rm(P66 | E0F | 0x76, 0, r, reg(r));
                 } else {
                     let m = self.constant(d);
                     self.load(d.ty, r, m);
@@ -2075,12 +2167,163 @@ impl<'a> Gen<'a> {
                 r
             }
             ASM => self.val(d.a, hint),
+            INSN => self.instruction(d, hint),
             ATOMIC | CMPXCHG => self.atomic(d, temp),
             NOP => NONE,
             _ => {
                 self.effect(n);
                 NONE
             }
+        }
+    }
+    /// `near` is the operand that may lie near the code.
+    fn put_together(&mut self, pattern: u32, bound: &[Bound], near: Op) {
+        let manner = Manner {
+            has_vex: self.has_vex,
+            scratch_vector: self.rules.scratch,
+            scratch_integer: R11,
+        };
+        match self.link.encode(pattern, bound, manner) {
+            Ok((bytes, distance_at)) => {
+                let (start, end) = (self.pc, self.pc + bytes.len());
+                if end > self.code.len() {
+                    self.code.resize(end + (1 << 14), 0);
+                }
+                self.code[start..end].copy_from_slice(bytes);
+                self.pc = end;
+                if distance_at != 0 {
+                    let distance = (near.disp as u32).wrapping_sub(self.here());
+                    let place = chunk_mut(&mut self.code, start + distance_at as usize);
+                    *place = (distance.wrapping_add(u32::from_le_bytes(*place))).to_le_bytes();
+                }
+            }
+            Err(message) => self.link.fail(message),
+        }
+    }
+    /// Where an instruction can read the value without a register.
+    fn place_to_read(&mut self, x: &Node) -> Option<Op> {
+        match x.op {
+            LOAD if x.fl & F_VOL == 0 && (x.c == ALIGNED || self.has_vex || x.x != V128) => {
+                (x.x >= I32).then(|| self.addr(x.a))
+            }
+            VAR if self.var(x.a).reg == NOREG && x.x >= I32 => {
+                let v = self.var(x.a);
+                (self.has_vex || x.x != V128 || (self.fp == RBP && v.off % 16 == 0))
+                    .then(|| mem(self.fp, v.off))
+            }
+            _ => None,
+        }
+    }
+    #[inline(never)]
+    fn instruction(&mut self, d: &Node, hint: u8) -> u8 {
+        let (p, count) = (self.link.patterns.at(d.a), d.c as usize);
+        if p.effects & P_KEEPS_BITS != 0 {
+            return self.val(self.x(d.b), hint);
+        }
+        let mut at = [imm(0); MOST_OPERANDS_OF_INSN];
+        let (mut types, mut hows) = ([0; MOST_OPERANDS_OF_INSN], [0; MOST_OPERANDS_OF_INSN]);
+        let mut kept = [None; MOST_OPERANDS_OF_INSN];
+        let (mut is_tied, mut is_apart) = (false, false);
+        for i in operands_in_order(self.nodes, self.extra, d) {
+            let n = self.x(d.b + i as u32);
+            let (x, how) = (self.n(n), self.link.patterns.how(p, p.results + i as u32));
+            let continues = how & H_CONTINUES != 0 && !(how & H_UNLESS_VEX != 0 && self.has_vex);
+            is_tied |= continues;
+            is_apart |= how & H_APART != 0;
+            (types[i], hows[i]) = (x.ty, how);
+            if how & H_NUMBER != 0 && x.op == CONST {
+                at[i] = imm(x.b as i32);
+                continue;
+            } else if how & (H_NUMBER | H_OR_REGISTER) == H_NUMBER {
+                self.link.fail(HAS_TO_BE_CONSTANT.into());
+                return NONE;
+            }
+            for j in 0..count {
+                let o = at[j];
+                if !(self.is_temp(o.base) || self.is_temp(o.index)) || kept[j].is_some() {
+                    continue;
+                }
+                if !self.crowds(x) {
+                    at[j] = if self.spare(I64) == 0 {
+                        self.collapse(o)
+                    } else {
+                        o
+                    };
+                } else if o.k == K_REG {
+                    kept[j] = Some(self.spill_reg(types[j], o.base));
+                } else if hows[j] & H_MEMORY != 0 {
+                    self.lea(W, R11, o);
+                    self.release(o);
+                    kept[j] = Some(self.spill_reg(I64, R11));
+                } else {
+                    self.release(o);
+                    let r = self.load_any(types[j], NONE, o);
+                    kept[j] = Some(self.spill_reg(types[j], r));
+                }
+            }
+            at[i] = if how & H_MEMORY != 0 {
+                let m = self.addr(n);
+                if m.base == RIP {
+                    let r = self.alloc(I64);
+                    self.lea(W, r, m);
+                    mem(r, 0)
+                } else {
+                    m
+                }
+            } else if how & H_OR_MEMORY != 0
+                && let Some(m) = self.place_to_read(x)
+            {
+                m
+            } else {
+                let is_wanted = continues && self.is_temp(hint);
+                reg(self.val(n, if is_wanted { hint } else { NONE }))
+            };
+        }
+        for (i, s) in kept.into_iter().enumerate() {
+            if let Some(s) = s {
+                let r = self.load_any(types[i], NONE, s);
+                at[i] = if hows[i] & H_MEMORY != 0 {
+                    mem(r, 0)
+                } else {
+                    reg(r)
+                };
+            }
+        }
+        let may_be_lost = |o: Op| o.k == K_REG && (self.is_temp(o.base) || o.base == hint);
+        if is_tied && p.effects & P_COMMUTES != 0 && !may_be_lost(at[0]) && may_be_lost(at[1]) {
+            at.swap(0, 1);
+        }
+        let others = is_tied as usize..count;
+        let is_read = at[others.clone()].iter().any(|it| it.uses(hint));
+        let (mut r, if_unused) = (NONE, if is_read { NONE } else { hint });
+        if is_tied {
+            r = at[0].base;
+            if !self.is_temp(r) && r != if is_apart { if_unused } else { hint } {
+                r = self.dst(d.ty, if_unused);
+                self.mov(types[0], r, at[0].base);
+                at[0] = reg(r);
+            }
+        } else if p.results != 0 && (is_apart || self.link.patterns.how(p, 0) & H_APART != 0) {
+            r = self.dst(d.ty, if_unused);
+        }
+        at[others].iter().for_each(|&it| self.release(it));
+        if p.results != 0 && r == NONE {
+            r = self.dst(d.ty, hint);
+        }
+        let mut all = [bound(reg(r), d.ty); 1 + MOST_OPERANDS_OF_INSN];
+        for i in 0..count {
+            all[1 + i] = bound(at[i], types[i]);
+        }
+        let near = at.into_iter().find(|it| it.base == RIP);
+        let all = &all[1 - p.results as usize..1 + count];
+        self.put_together(d.a, all, near.unwrap_or(at[0]));
+        r
+    }
+    /// What may have been compiled without VEX is about to run.
+    #[inline(always)]
+    fn clear_upper_halves(&mut self) {
+        if self.avoids_sse != 0 {
+            self.bytes(0x77f8c5, 3);
         }
     }
     fn atomic(&mut self, d: &Node, hint: u8) -> u8 {
@@ -2344,6 +2587,7 @@ impl<'a> Gen<'a> {
             self.pass_pair(d.a, d.b);
             self.mov_imm(self.rules.arguments[2], d.c as i64, I32, false);
             let g = self.link.global(b"memcpy", true);
+            self.clear_upper_halves();
             return self.call_symbol(g);
         }
         let (x, y) = (self.n(d.a), self.n(d.b));
@@ -2373,6 +2617,7 @@ impl<'a> Gen<'a> {
             self.mov_imm(arguments[1], 0, I32, false);
             self.mov_imm(arguments[2], d.c as i64, I32, false);
             let g = self.link.global(b"memset", true);
+            self.clear_upper_halves();
             return self.call_symbol(g);
         }
         let m = self.addr(d.a);
@@ -2479,6 +2724,11 @@ impl<'a> Gen<'a> {
         if d.x & CALL_VARARG != 0 {
             self.mov_imm(RAX, self.x(d.b + 1) as i64, I32, false);
         }
+        let is_wide =
+            |i| self.x(first + i * 2 + 1) < A_STACK && self.n(self.x(first + i * 2)).ty > V128;
+        if self.widest != 0 && !(0..count).any(is_wide) {
+            self.clear_upper_halves();
+        }
         match target {
             Some(o) if o.k == K_IMM => {
                 self.load_op(I64, R11, o);
@@ -2498,15 +2748,14 @@ impl<'a> Gen<'a> {
         }
         if d.x & CALL_PAIR != 0 {
             let (abi, mut gpr, mut fpr) = (self.x(d.b + 3), RAX, XMM0);
-            for (v, class) in [(self.x(d.b + 2), abi & 3), (abi >> 8, abi >> 2 & 3)] {
-                if class != 0 {
-                    let from = if class == 1 {
-                        std::mem::replace(&mut gpr, RDX)
-                    } else {
-                        std::mem::replace(&mut fpr, XMM0 + 1)
-                    };
-                    self.put(*self.var(v), from);
-                }
+            for (off, mt) in parts(abi as u8) {
+                let from = if mt == I64 {
+                    std::mem::replace(&mut gpr, RDX)
+                } else {
+                    std::mem::replace(&mut fpr, XMM0 + 1)
+                };
+                let v = if off == 0 { self.x(d.b + 2) } else { abi >> 8 };
+                self.put(*self.var(v), from);
             }
             return NONE;
         }
@@ -2520,16 +2769,13 @@ impl<'a> Gen<'a> {
                 return NONE;
             }
             let (mut gpr, mut fpr) = (RAX, XMM0);
-            for i in 0..2 {
-                match abi >> (i * 2) & 3 {
-                    1 => self.store(I64, m.plus(i * 8), reg(std::mem::replace(&mut gpr, RDX))),
-                    2 => self.store(
-                        F64,
-                        m.plus(i * 8),
-                        reg(std::mem::replace(&mut fpr, XMM0 + 1)),
-                    ),
-                    _ => {}
-                }
+            for (off, mt) in parts(abi) {
+                let from = if mt == I64 {
+                    std::mem::replace(&mut gpr, RDX)
+                } else {
+                    std::mem::replace(&mut fpr, XMM0 + 1)
+                };
+                self.store(mt, m.plus(off as i32), reg(from));
             }
             return NONE;
         }
@@ -2544,11 +2790,11 @@ impl<'a> Gen<'a> {
     }
 
     // ---- statements
-    /// Eight bytes from a register of either kind.
+    /// Eight bytes from a register of either kind, or a vector.
     fn put(&mut self, v: Var, from: u8) {
         if v.reg == NOREG {
             self.store(
-                if from < XMM0 { I64 } else { F64 },
+                if from < XMM0 { I64 } else { v.mt.max(F64) },
                 mem(self.fp, v.off),
                 reg(from),
             );
@@ -2777,6 +3023,25 @@ impl<'a> Gen<'a> {
         self.alu(5, I32, mem(RIP, self.counter as i32), imm(amount));
         self.bytes(0x880f, 6);
         self.cold.push([self.here() - 4, id]);
+    }
+    /// The way into the compiler only sees to 128 bits.
+    fn keep_wide_vectors(&mut self, is_ahead: bool) {
+        if self.avoids_sse == 0 {
+            return;
+        }
+        if is_ahead {
+            self.lea(W, RSP, mem(RSP, -16 * 64));
+        }
+        for i in 0..16 {
+            match is_ahead {
+                true => self.store(self.widest, mem(RSP, i * 64), reg(XMM0 + i as u8)),
+                false => self.load(self.widest, XMM0 + i as u8, mem(RSP, i * 64)),
+            }
+        }
+        match is_ahead {
+            true => self.clear_upper_halves(),
+            false => self.lea(W, RSP, mem(RSP, 16 * 64)),
+        }
     }
     fn variables<'b>(&'b mut self, f: &'b FnIr) -> Variables<'b> {
         Variables {
@@ -3029,6 +3294,9 @@ impl<'a> Gen<'a> {
                     }
                     self.free = self.pool;
                     if self.live {
+                        if self.n(s.a).ty <= V128 || s.a == 0 {
+                            self.clear_upper_halves();
+                        }
                         if s.x == ENDS_HANDLER {
                             self.load(I64, RSP, mem(RBP, self.vars[s.b].off));
                             self.bytes(0xc35d, 2);
@@ -3109,12 +3377,14 @@ impl<'a> Gen<'a> {
             // Pushes what has become hot and where to go on.
             self.patch(at, self.here());
             debug_assert!(self.fp == RBP || id == 0);
+            self.keep_wide_vectors(true);
             self.bytes(0x68 | (id as u64) << 8, 5);
             self.bytes(0x68 | (f.func as u64) << 8, 5);
             self.bytes(
                 0xe8 | (counter_ran_out.wrapping_sub(self.here() + 5) as u64) << 8,
                 5,
             );
+            self.keep_wide_vectors(false);
             self.bytes(
                 0xe9 | ((at + 4).wrapping_sub(self.here() + 5) as u64) << 8,
                 5,

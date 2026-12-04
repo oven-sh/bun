@@ -24,6 +24,8 @@ builtins! {
     ISNAN "__builtin_isnan", ISINF "__builtin_isinf", ISFINITE "__builtin_isfinite", ISNORMAL "__builtin_isnormal", ISINF_SIGN "__builtin_isinf_sign", SIGNBIT "__builtin_signbit", "__builtin_signbitf", SIGNBITL "__builtin_signbitl",
     ISGREATER "__builtin_isgreater", "__builtin_isgreaterequal", "__builtin_isless", "__builtin_islessequal", ISLESSGREATER "__builtin_islessgreater", ISUNORDERED "__builtin_isunordered",
     SETJMP "__builtin_setjmp", LONGJMP "__builtin_longjmp", CLASSIFY "__builtin_classify_type", CLEAR_CACHE "__builtin___clear_cache", EXTRACT_RETURN "__builtin_extract_return_addr", CF_STRING "__builtin___CFStringMakeConstantString",
+    CPU_INIT "__builtin_cpu_init", CPU_SUPPORTS "__builtin_cpu_supports", NONTEMPORAL_LOAD "__builtin_nontemporal_load", NONTEMPORAL_STORE "__builtin_nontemporal_store",
+    SHUFFLEVECTOR "__builtin_shufflevector", SHUFFLE "__builtin_shuffle", CONVERTVECTOR "__builtin_convertvector",
     A_LOAD_N "__atomic_load_n", A_STORE_N "__atomic_store_n", A_XCHG_N "__atomic_exchange_n", A_CAS_N "__atomic_compare_exchange_n", A_LOAD "__atomic_load", A_STORE "__atomic_store", A_XCHG "__atomic_exchange", A_CAS "__atomic_compare_exchange",
     A_FETCH_ADD "__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_fetch_and", "__atomic_fetch_or", "__atomic_fetch_xor",
     "__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_and_fetch", "__atomic_or_fetch", "__atomic_xor_fetch",
@@ -90,8 +92,9 @@ static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:p
     fma:dddd fmaf:ffff ldexp:ddi frexp:ddp modf:ddp lrint:ld lround:ld scalbn:ddi finite:id finitef:if finitel:iD isnanf:if isnanl:iD isinff:if isinfl:iD ";
 
 impl Tu {
-    pub(crate) fn is_builtin(&self, id: u32) -> bool {
+    pub(crate) fn is_builtin(&mut self, id: u32) -> bool {
         self.syms[self.idents[id].sym].kind == SY_BUILTIN
+            || self.is_intrinsic(id)
             || self
                 .name(id)
                 .strip_prefix(b"__builtin_")
@@ -344,13 +347,13 @@ impl Tu {
             y,
         )
     }
-    extern "C" fn arg(&mut self) -> Res<Ex> {
+    pub(crate) extern "C" fn arg(&mut self) -> Res<Ex> {
         let e = self.assignment()?;
         let e = self.rv(e)?;
         self.eat(lex::COMMA)?;
         Ok(e)
     }
-    extern "C" fn kept_arg(&mut self) -> Res<Ex> {
+    pub(crate) extern "C" fn kept_arg(&mut self) -> Res<Ex> {
         let mut e = self.arg()?;
         if e.k == E_RV {
             e.n = self.stash(e.n);
@@ -548,6 +551,26 @@ impl Tu {
                     && !is_folded
                     && (d.op == CONST || d.op == FCONST || (d.op == GADDR && d.a == 0));
                 Ok(int(self, yes as i64))
+            }
+            CPU_INIT => Ok(int(self, 0)),
+            CPU_SUPPORTS => self.cpu_supports(),
+            NONTEMPORAL_LOAD => {
+                let p = self.pointer_arg()?;
+                let e = self.deref(p)?;
+                self.rv(e)
+            }
+            NONTEMPORAL_STORE => {
+                let (value, p) = (self.kept_arg()?, self.pointer_arg()?);
+                let to = self.deref(p)?;
+                let e = self.assign(to, value)?;
+                self.cast(e, T_VOID)
+            }
+            SHUFFLEVECTOR => self.shufflevector(),
+            SHUFFLE => self.shuffle_by_vector(),
+            CONVERTVECTOR => {
+                let e = self.arg()?;
+                let ty = self.type_name()?;
+                self.convert_vector(e, ty)
             }
             OFFSETOF => {
                 let ty = self.type_name()?;
@@ -763,7 +786,15 @@ impl Tu {
                 ))
             }
             ISNAN..=ISINF_SIGN => {
-                let e = self.kept_arg()?;
+                let (mut e, mut smallest) = (self.kept_arg()?, f32::MIN_POSITIVE as f64);
+                if self.is_half(e.ty) {
+                    if self.t(e.ty).base != T_BRAIN {
+                        smallest = 1.0 / 16384.0;
+                    }
+                    e = self.rounded(e)?;
+                    e = self.half_as_float(e);
+                    e.n = self.stash(e.n);
+                }
                 if !self.is_float(e.ty) {
                     return self.err("floating point number required");
                 }
@@ -781,7 +812,7 @@ impl Tu {
                             self.fconst(
                                 vt,
                                 if vt == F32 {
-                                    f32::MIN_POSITIVE as f64
+                                    smallest
                                 } else {
                                     f64::MIN_POSITIVE
                                 },
@@ -807,6 +838,7 @@ impl Tu {
             ISGREATER..=ISUNORDERED => {
                 let (x, y) = (self.kept_arg()?, self.kept_arg()?);
                 let ty = self.common_type(x.ty, y.ty)?;
+                let ty = if self.is_half(ty) { T_FLOAT } else { ty };
                 if !self.is_float(ty) {
                     return self.err("floating point number required");
                 }
@@ -848,9 +880,10 @@ impl Tu {
                 self.rewind(mark);
                 let c = match self.kind(ty) {
                     KPTR => 5,
-                    KFLOAT..=KLDOUBLE => 8,
+                    KFLOAT..=KLDOUBLE | KHALF => 8,
                     KSTRUCT => 12,
                     KUNION => 13,
+                    KVECTOR => 19,
                     KVOID => 0,
                     _ => 1,
                 };

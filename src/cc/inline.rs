@@ -47,6 +47,12 @@ macro_rules! each_child {
                     $body
                 }
             }
+            INSN => {
+                for i in 0..$d.c {
+                    let $child = $extra[$d.b + i];
+                    $body
+                }
+            }
             SELECT | CMPXCHG => {
                 for $child in [$d.a, $d.b, $d.c] {
                     $body
@@ -122,7 +128,8 @@ impl Tu {
         if b.state & (B_BUSY | B_REFUSED) != 0 {
             return Ok(None);
         }
-        if b.template == 0 {
+        let tier = self.g.tier.is_optimizing as usize;
+        if b.templates[tier] == 0 {
             if self.g.templates_being_read == MOST_TEMPLATES_BEING_READ {
                 return Ok(None);
             }
@@ -141,10 +148,10 @@ impl Tu {
                 return Ok(None);
             }
             self.g.templates.push(Arc::new(t));
-            self.g.bodies[body].template = self.g.templates.len() as u32;
+            self.g.bodies[body].templates[tier] = self.g.templates.len() as u32;
         }
         Ok(Some(Arc::clone(
-            &self.g.templates[self.g.bodies[body].template as usize - 1],
+            &self.g.templates[self.g.bodies[body].templates[tier] as usize - 1],
         )))
     }
     /// A declaration may disagree with the definition, above all in another translation unit.
@@ -169,9 +176,9 @@ impl Tu {
             self.g.spare.pop().unwrap_or_else(Ir::with_room),
         );
         let labels = self.g.link.labels.n();
-        let state = self.begin_late(&b)?;
+        let (features, state) = (self.f.features, self.begin_late(&b)?);
         self.begin_toplevel();
-        self.f.template = true;
+        (self.f.template, self.f.features) = (true, features);
         let f = self.function_body(b.sym, b.ty, body)?;
         self.end_late(state);
         self.g.link.labels.truncate(labels);
@@ -211,7 +218,9 @@ impl Tu {
             return Ok(None);
         }
         // What has never run may have errors, which are not to end the program.
-        if self.g.tier.is_optimizing && s.fl & G_DEFINED == 0 && self.g.bodies[s.body].template == 0
+        if self.g.tier.is_optimizing
+            && s.fl & G_DEFINED == 0
+            && self.g.bodies[s.body].templates == [0; 2]
         {
             return Ok(None);
         }
@@ -222,6 +231,7 @@ impl Tu {
         let (b, o) = (self.g.bodies[body], self.g.tuning);
         let unit = self.unit(b.tu);
         let (fl, reserved) = (unit.syms[b.sym].fl, unit.asm.reserved);
+        let missing = unit.features_for(b.sym) & !(self.f.features | self.g.features_of_machine);
         let limit = if fl & SF_ALWAYS_INLINE != 0 {
             o.inline_always
         } else {
@@ -229,6 +239,7 @@ impl Tu {
         };
         let may_have_to = fl & SF_ALWAYS_INLINE != 0 && self.may_need_constants();
         if fl & SF_NOINLINE != 0
+            || (missing != 0 && fl & SF_ALWAYS_INLINE == 0)
             || (!may_have_to && (b.bytes > limit.saturating_mul(24) || b.size > limit))
             || reserved & !self.asm.reserved != 0
             || self.depth == 0
@@ -238,9 +249,16 @@ impl Tu {
             return Ok(None);
         }
         let unwelcome = if o.counts { FN_LOOPS } else { 0 }
-            | if self.g.tier.is_optimizing { FN_ASM } else { 0 };
+            | if self.g.tier.is_optimizing {
+                FN_NO_TIER
+            } else {
+                0
+            };
+        let first = (self.g.templates).get((b.templates[0] as usize).wrapping_sub(1));
+        let flags = first.map_or(0, |it| it.f.flags);
         Ok(self.template_of(body)?.filter(|t| {
-            t.f.flags & FN_NEEDS_CONSTANTS != 0 || (t.size <= limit && t.f.flags & unwelcome == 0)
+            (t.f.flags | flags) & FN_NEEDS_CONSTANTS != 0
+                || (t.size <= limit && t.f.flags & unwelcome == 0)
         }))
     }
     pub(crate) extern "C" fn inline_call(&mut self, t: &Template, fty: Ty) -> Res<Ex> {
@@ -313,7 +331,9 @@ impl Tu {
                 let d = *self.nd(n);
                 let fixed = uses & WRITTEN == 0 && self.ir.vars[new].fl & V_VOLATILE == 0;
                 if fixed
-                    && (matches!(d.op, CONST | FCONST | LADDR | GADDR) || (uses == ONCE && i < 16))
+                    && (matches!(d.op, CONST | FCONST | LADDR | GADDR)
+                        || (uses == ONCE && i < 16)
+                        || (d.ty > F80 && self.bytes_of_constant(n).is_some()))
                 {
                     self.subst[map + v] = n;
                     if i < 16 {
@@ -586,6 +606,17 @@ impl Tu {
                 }
                 self.copy_of_asm(d.a, &nodes, &labels)
             }
+            INSN => {
+                let base = self.args.n();
+                each_child!(d, c.t.ir.extra, |it| {
+                    let n = self.clone_node(c, it);
+                    self.args.push(n)
+                });
+                for i in 1..self.g.link.patterns.at(d.a).results {
+                    (self.args).push(c.t.ir.extra[d.b + d.c + i - 1] + c.var0);
+                }
+                self.instruction_from(d.a, d.ty, base)
+            }
             SELECT | CMPXCHG => {
                 let (a, x, y) = (
                     self.clone_node(c, d.a),
@@ -629,7 +660,16 @@ impl Tu {
                 let a = self.clone_node(c, d.a);
                 match d.op {
                     LOAD if d.c == ORDERED => self.load_atomic(d.x, a),
-                    LOAD => self.load(d.x, a, d.fl & F_VOL != 0),
+                    LOAD => {
+                        if d.fl & F_VOL == 0
+                            && let Some(known) = self.constant_at(d.x, a)
+                        {
+                            return known;
+                        }
+                        let n = self.load(d.x, a, d.fl & F_VOL != 0);
+                        self.ir.nodes[n].c = d.c;
+                        n
+                    }
                     I2F..=F2F => self.convert(d.op, d.ty, a),
                     EXT => self.ext(d.x, a),
                     SEXT | ZEXT => self.widen(a, d.op == ZEXT),

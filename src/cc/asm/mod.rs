@@ -3,8 +3,10 @@ mod arm64;
 mod constraint;
 mod directive;
 mod expr;
+mod late;
 mod layout;
 mod macros;
+mod pattern;
 mod statement;
 mod text;
 mod unit;
@@ -18,6 +20,11 @@ use crate::util::lossy;
 use expr::{Operator, Value};
 use text::{Lower, Text, is_in_name, length_of_character, length_of_string};
 
+pub use pattern::{Bound, Manner};
+pub(crate) use pattern::{
+    HAS_TO_BE_CONSTANT, MEANING, MEANS_EXTRACT, MEANS_FIRST, MEANS_INSERT, MEANS_JOIN, MEANS_SPLAT,
+    Patterns, SHIFT_OF_SIZE,
+};
 pub(crate) use statement::Statement;
 pub(crate) use unit::{State, is_assembly};
 
@@ -151,6 +158,24 @@ struct Shared {
     numbers: Vec<(Vec<u8>, i64)>,
     x64: x64::State,
     arm64: arm64::State,
+}
+
+impl Shared {
+    fn is_untouched(&self) -> bool {
+        self.macros.is_empty()
+            && self.numbers.is_empty()
+            && !(self.alternate_macros || self.x64.is_intel || self.arm64.has_aliases())
+    }
+
+    fn with_tables_of(mut other: Shared) -> Shared {
+        other.x64.is_intel = false;
+        other.arm64.forget_aliases();
+        Shared {
+            x64: other.x64,
+            arm64: other.arm64,
+            ..Shared::default()
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq)]

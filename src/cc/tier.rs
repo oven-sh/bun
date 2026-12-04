@@ -48,6 +48,7 @@ struct Home {
     mt: u8,
     reg: u8,
     addressed: bool,
+    is_realigned: bool,
 }
 /// Code that takes over at a place in the middle of a function.
 #[derive(Copy, Clone)]
@@ -126,6 +127,7 @@ impl Tu {
                             mt: d.mt,
                             reg: d.reg,
                             addressed: false,
+                            is_realigned: false,
                         });
                     }
                 }
@@ -137,6 +139,7 @@ impl Tu {
                     mt: d.mt,
                     reg: d.reg,
                     addressed: d.fl & (V_ADDR | V_VOLATILE) != 0,
+                    is_realigned: self.realigned.contains(&v),
                 });
             }
         }
@@ -193,10 +196,17 @@ impl Tu {
             let h = self.g.tier.homes[i as usize];
             let v = self.named[self.named_base + h.named];
             let d = self.ir.vars[v];
-            let from = if h.reg == NOREG {
+            let from = if h.is_realigned {
+                let end = self.add_off(frame, (h.at + d.align as i32 - 1) as i64);
+                let mask = self.iconst(I64, -(d.align as i64));
+                self.bin(AND, I64, end, mask)
+            } else if h.reg == NOREG {
                 self.add_off(frame, h.at as i64)
             } else if h.reg < first_fpr {
                 self.add_off(gprs, h.reg as i64 * 8)
+            } else if h.mt > V128 {
+                let number = (h.reg - first_fpr) as i64;
+                self.add_off(gprs, x64::OFFSET_OF_WIDE_VECTORS + number * 64)
             } else {
                 self.add_off(fprs, (h.reg - first_fpr) as i64 * 16)
             };
@@ -214,6 +224,9 @@ impl Tu {
             };
             let at = self.stmt(S_EVAL, 0, n, 0);
             if h.addressed {
+                if !h.is_realigned {
+                    self.ir.vars[v].align = d.align.min(16);
+                }
                 shared.push((v, at - old, h.at));
             }
         }
@@ -254,6 +267,7 @@ impl Tu {
                 self.ir.stmts[at].op = S_NOP;
             }
         }
+        self.realign(&mut f);
         (f.var1, f.label1) = (self.ir.vars.n(), self.ir.alias.n());
         self.finish_linking()?;
         let (l, labels) = (&mut self.g.link, &mut self.g.tier.labels);
@@ -332,7 +346,7 @@ impl Tu {
             if sym.fl & G_OPTIMIZED == 0 && !self.replace(g)? {
                 return Ok(0);
             }
-            if place == 0 {
+            if place == 0 && b.flags & (FN_256 | FN_512) == 0 {
                 *resume_at = self.g.link.syms[g].addr;
             }
             return Ok(0);

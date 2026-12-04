@@ -1,0 +1,399 @@
+//! What a processor can do beyond what all of its kind can.
+use crate::expr::*;
+use crate::ir::{I32, I64, U8};
+use crate::lex::*;
+use crate::pp::{M_OBJ, M_UNDEF};
+use crate::program::Options;
+use crate::target::{Arch, System, Target};
+use crate::types::T_INT;
+use crate::*;
+use std::sync::OnceLock;
+
+pub(crate) type Features = u128;
+
+pub(crate) const AVX: Features = 1;
+pub(crate) const AVX2: Features = 2;
+pub(crate) const AVX512F: Features = 4;
+pub(crate) const AVX512BW: Features = 8;
+pub(crate) const AVX512DQ: Features = 16;
+pub(crate) const AVX512VL: Features = 32;
+pub(crate) const F16C: Features = 64;
+pub(crate) const AVX512FP16: Features = 128;
+pub(crate) const FP16: Features = 1;
+
+/// Each with what it implies. The macro has the name in capitals.
+const OF_X64: &[&str] = &[
+    "avx sse4.2 xsave",
+    "avx2 avx",
+    "avx512f avx2 f16c fma",
+    "avx512bw avx512f",
+    "avx512dq avx512f",
+    "avx512vl avx512f",
+    "f16c avx",
+    "avx512fp16 avx512bw",
+    "fma avx",
+    "abm lzcnt popcnt",
+    "adx",
+    "aes",
+    "avx512bf16 avx512bw",
+    "avx512bitalg avx512bw",
+    "avx512cd avx512f",
+    "avx512ifma avx512f",
+    "avx512vbmi avx512bw",
+    "avx512vbmi2 avx512bw",
+    "avx512vnni avx512f",
+    "avx512vp2intersect avx512f",
+    "avx512vpopcntdq avx512f",
+    "avxifma avx2",
+    "avxvnni avx2",
+    "bmi",
+    "bmi2",
+    "clflushopt",
+    "clwb",
+    "crc32",
+    "cx16",
+    "fma4 avx sse4a",
+    "fsgsbase",
+    "gfni",
+    "lzcnt",
+    "movbe",
+    "pclmul",
+    "popcnt",
+    "prfchw",
+    "rdpid",
+    "rdrnd",
+    "rdseed",
+    "rtm",
+    "sahf",
+    "sha",
+    "sse3",
+    "sse4.1 ssse3",
+    "sse4.2 sse4.1 crc32 popcnt",
+    "sse4a sse3",
+    "ssse3 sse3",
+    "tbm",
+    "vaes avx aes",
+    "vpclmulqdq avx pclmul",
+    "xop fma4",
+    "xsave",
+    "xsavec xsave",
+    "xsaveopt xsave",
+    "xsaves xsave",
+];
+const PROCESSORS_OF_X64: &[&str] = &[
+    "sse4 sse4.2",
+    "core2 ssse3 cx16 sahf",
+    "x86-64-v2 sse4.2 cx16 sahf",
+    "x86-64-v3 x86-64-v2 avx2 bmi bmi2 f16c fma lzcnt movbe",
+    "x86-64-v4 x86-64-v3 avx512bw avx512cd avx512dq avx512vl",
+    "nehalem x86-64-v2",
+    "corei7 nehalem",
+    "westmere nehalem pclmul",
+    "sandybridge westmere avx xsaveopt",
+    "corei7-avx sandybridge",
+    "ivybridge sandybridge f16c fsgsbase rdrnd",
+    "core-avx-i ivybridge",
+    "haswell ivybridge x86-64-v3",
+    "core-avx2 haswell",
+    "broadwell haswell adx prfchw rdseed",
+    "skylake broadwell aes clflushopt xsavec xsaves",
+    "alderlake skylake avxvnni clwb gfni rdpid sha vaes vpclmulqdq",
+    "skylake-avx512 skylake x86-64-v4 clwb",
+    "skx skylake-avx512",
+    "cascadelake skylake-avx512 avx512vnni",
+    "cannonlake skylake x86-64-v4 avx512ifma avx512vbmi sha",
+    "icelake-client cannonlake avx512bitalg avx512vbmi2 avx512vnni avx512vpopcntdq gfni rdpid vaes vpclmulqdq",
+    "icelake-server icelake-client clwb",
+    "tigerlake icelake-server avx512vp2intersect",
+    "sapphirerapids icelake-server avx512bf16 avx512fp16 avxvnni",
+    "znver1 skylake sha sse4a",
+    "znver2 znver1 clwb rdpid",
+    "znver3 znver2 vaes vpclmulqdq",
+    "znver4 znver3 icelake-server avx512bf16",
+    "znver5 znver4 avx512vp2intersect avxvnni",
+];
+/// The macros have capitals, and lack `__ARM_FEATURE_`.
+const OF_ARM64: &[&str] = &[
+    "fp16 FP16_SCALAR_ARITHMETIC FP16_VECTOR_ARITHMETIC",
+    "crc CRC32",
+    "aes AES",
+    "bf16 BF16 BF16_SCALAR_ARITHMETIC BF16_VECTOR_ARITHMETIC",
+    "crypto aes sha2 CRYPTO",
+    "dotprod DOTPROD",
+    "fcma COMPLEX",
+    "fp16fml fp16 FP16_FML",
+    "frintts FRINT",
+    "i8mm MATMUL_INT8",
+    "jscvt JCVT",
+    "lse ATOMICS",
+    "rcpc RCPC",
+    "rdm QRDMX",
+    "sha2 SHA2",
+    "sha3 sha2 SHA3 SHA512",
+    "sm4 SM3 SM4",
+];
+const PROCESSORS_OF_ARM64: &[&str] = &[
+    "rdma rdm",
+    "armv8.1-a crc lse rdm",
+    "armv8.2-a armv8.1-a",
+    "armv8.3-a armv8.2-a fcma jscvt rcpc",
+    "armv8.4-a armv8.3-a dotprod",
+    "armv8.5-a armv8.4-a frintts",
+    "armv8.6-a armv8.5-a bf16 i8mm",
+    "armv9-a armv8.5-a fp16",
+    "cortex-a53 crc",
+    "cortex-a72 crc",
+    "cortex-a76 armv8.2-a dotprod fp16 rcpc",
+    "neoverse-n1 cortex-a76",
+    "neoverse-v1 armv8.4-a bf16 fp16fml i8mm",
+    "apple-m1 armv8.4-a crypto fp16fml frintts sha3",
+    "apple-m2 apple-m1 bf16 i8mm",
+    "apple-m3 apple-m2",
+    "apple-m4 apple-m3",
+];
+
+fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let is_in_word = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
+    (text.chunk_by(move |a, b| is_in_word(a) == is_in_word(b))).filter(move |it| is_in_word(&it[0]))
+}
+
+fn tables(arch: Arch) -> [&'static [&'static str]; 2] {
+    match arch {
+        Arch::X64 => [OF_X64, PROCESSORS_OF_X64],
+        Arch::Arm64 => [OF_ARM64, PROCESSORS_OF_ARM64],
+    }
+}
+
+/// With all that they imply.
+fn named(name: &[u8], arch: Arch) -> Features {
+    let [features, processors] = tables(arch);
+    for (i, line) in features.iter().chain(processors).enumerate() {
+        let mut words = words(line.as_bytes());
+        if words.next() == Some(name) {
+            let own = if i < features.len() { 1 << i } else { 0 };
+            return words.fold(own, |all, it| all | named(it, arch));
+        }
+    }
+    0
+}
+
+/// `list` is something like `arch=haswell,no-bmi` or `armv8-a+crc`.
+pub(crate) fn changed_by(list: &[u8], mut features: Features, arch: Arch) -> Features {
+    let mut is_tuning = false;
+    for word in words(list) {
+        let without = (word.strip_prefix(b"no-")).or_else(|| word.strip_prefix(b"no"));
+        if core::mem::replace(&mut is_tuning, word == b"tune") {
+            continue;
+        }
+        let Some(name) = without else {
+            features |= named(word, arch);
+            continue;
+        };
+        let is_own = |line: &&str| words(line.as_bytes()).next() == Some(name);
+        let own = tables(arch)[0].iter().position(is_own);
+        for (i, line) in tables(arch)[0].iter().enumerate() {
+            let implied = words(line.as_bytes())
+                .next()
+                .map_or(0, |it| named(it, arch));
+            if own.is_some_and(|own| implied >> own & 1 != 0) {
+                features &= !(1 << i);
+            }
+        }
+    }
+    features
+}
+
+fn macros_for(features: Features, arch: Arch) -> impl Iterator<Item = Vec<u8>> {
+    let lines = tables(arch)[0].iter().enumerate();
+    let lines = lines.filter(move |it| features >> it.0 & 1 != 0);
+    lines.flat_map(move |(_, line)| -> Vec<Vec<u8>> {
+        let mut words = words(line.as_bytes());
+        match (arch, words.next().unwrap_or_default()) {
+            (Arch::X64, b"cx16") => vec![b"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16".into()],
+            (Arch::X64, b"sahf") => vec![b"__LAHF_SAHF__".into()],
+            (Arch::X64, name) => {
+                let name = name.iter().map(|c| match c {
+                    b'.' => b'_',
+                    _ => c.to_ascii_uppercase(),
+                });
+                vec![[b"__", &name.collect::<Vec<_>>()[..], b"__"].concat()]
+            }
+            (Arch::Arm64, _) => (words.filter(|it| it[0].is_ascii_uppercase()))
+                .map(|it| [b"__ARM_FEATURE_", it].concat())
+                .collect(),
+        }
+    })
+}
+
+/// What Bun itself cannot do without.
+pub(crate) fn of_target(target: Target) -> Features {
+    let name: &[u8] = match (target.arch, target.system) {
+        (Arch::X64, _) => b"nehalem",
+        (_, System::MacOs) => b"apple-m1",
+        _ => b"crc",
+    };
+    named(name, target.arch)
+}
+
+pub(crate) fn of_this_machine() -> Features {
+    macro_rules! detected { ($is:ident: $($theirs:tt $($ours:literal)?),*) => {
+        [$((std::arch::$is!($theirs), [$($ours,)? $theirs][0])),*]
+    } }
+    #[cfg(target_arch = "x86_64")]
+    let all = detected!(is_x86_feature_detected:
+        "adx", "aes", "avx", "avx2", "avx512bf16", "avx512bitalg", "avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512fp16", "avx512ifma",
+        "avx512vbmi", "avx512vbmi2", "avx512vl", "avx512vnni", "avx512vp2intersect", "avx512vpopcntdq", "avxifma", "avxvnni", "bmi1" "bmi", "bmi2",
+        "f16c", "fma", "gfni", "lzcnt", "movbe", "pclmulqdq" "pclmul", "rdrand" "rdrnd", "rdseed", "rtm", "sha", "sse4a", "tbm", "vaes",
+        "vpclmulqdq", "xsave", "xsavec", "xsaveopt", "xsaves");
+    #[cfg(target_arch = "aarch64")]
+    let all = detected!(is_aarch64_feature_detected:
+        "aes", "bf16", "dotprod", "fcma", "fhm" "fp16fml", "fp16", "frintts", "i8mm", "jsconv" "jscvt", "lse", "rcpc", "rdm", "sha2", "sha3", "sm4");
+    (all.into_iter().filter(|it| it.0)).fold(of_target(Target::HOST), |all, it| {
+        all | named(it.1.as_bytes(), Target::HOST.arch)
+    })
+}
+
+pub extern "C" fn this_machine_has(low: u64, high: u64) -> bool {
+    static ALL: OnceLock<Features> = OnceLock::new();
+    ((high as Features) << 64 | low as Features) & !*ALL.get_or_init(of_this_machine) == 0
+}
+
+impl Options {
+    /// What follows `-m`.
+    pub(crate) fn take_flag_for_machine(&mut self, flag: &[u8]) {
+        if !matches!(flag, b"arch=native" | b"cpu=native") {
+            self.features = changed_by(flag, self.features, self.target.arch);
+        } else if self.target == Target::HOST {
+            self.features |= of_this_machine();
+        }
+    }
+
+    pub(crate) fn definitions_for_features(&self) -> Vec<u8> {
+        let lines = macros_for(self.features, self.target.arch);
+        lines
+            .flat_map(|name| [b"#define ", &name[..], b" 1\n"].concat())
+            .collect()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    /// For what is declared from here on.
+    pub(crate) now: Features,
+    pushed: Vec<Features>,
+    of_functions: Vec<(u32, Features)>,
+}
+
+impl State {
+    pub(crate) fn new(now: Features) -> State {
+        State {
+            now,
+            ..State::default()
+        }
+    }
+}
+
+impl Tu {
+    #[inline(always)]
+    pub(crate) fn note_features(&mut self, sym: u32, asked_for: u32) {
+        if asked_for != 0 || self.features.now != self.g.options.features {
+            self.note_other_features(sym, asked_for);
+        }
+    }
+
+    #[cold]
+    fn note_other_features(&mut self, sym: u32, asked_for: u32) {
+        let list = if asked_for != 0 {
+            self.name(asked_for)
+        } else {
+            b""
+        };
+        let features = changed_by(list, self.features_for(sym), self.g.options.target.arch);
+        (self.features.of_functions).push((sym, features | self.features.now));
+    }
+
+    pub(crate) fn cpu_supports(&mut self) -> Res<Ex> {
+        let mut names = Vec::new();
+        if self.tok.k() != STR {
+            return self.err("string required");
+        }
+        self.string_bytes(&mut names)?;
+        names.pop();
+        let (arch, mut wanted) = (self.g.options.target.arch, 0);
+        for name in words(&names) {
+            let is_common = matches!(
+                name,
+                b"cmov"
+                    | b"cx8"
+                    | b"fxsave"
+                    | b"lm"
+                    | b"mmx"
+                    | b"sse"
+                    | b"sse2"
+                    | b"x86-64"
+                    | b"fp"
+                    | b"simd"
+            );
+            wanted |= match named(name, arch) {
+                0 if !is_common => Features::MAX,
+                known => known,
+            };
+        }
+        let n = match self.g.features_of_machine {
+            0 if wanted != 0 && wanted != Features::MAX => {
+                let halves = [wanted, wanted >> 64].map(|it| self.iconst(I64, it as i64));
+                let n = self.call_runtime("__bun_cc_machine_has", I32, &halves);
+                self.ext(U8, n)
+            }
+            all => self.iconst(I32, (wanted & !all == 0) as i64),
+        };
+        Ok(rvx(n, T_INT))
+    }
+
+    pub(crate) fn features_for(&self, sym: u32) -> Features {
+        let known = self.features.of_functions.iter().rfind(|it| it.0 == sym);
+        known.map_or(self.g.options.features, |it| it.1)
+    }
+
+    fn change_features(&mut self, to: Features, changes_macros: bool) {
+        let (from, arch) = (self.features.now, self.g.options.target.arch);
+        self.features.now = to;
+        for (changed, kind) in [(to & !from, M_OBJ), (from & !to, M_UNDEF)] {
+            for name in macros_for(changed, arch).filter(|_| changes_macros) {
+                let definition = self.g.text.add(&[&name, b" 1\n"]);
+                let (name, value) = self.lex_ident(definition as usize);
+                self.add_macro(name, kind, value as u32);
+            }
+        }
+    }
+
+    /// Behind `#pragma GCC` or `#pragma clang`.
+    #[cold]
+    pub(crate) fn pragma_for_features(&mut self, is_of_gcc: bool) {
+        let (mut names, mut list) = (Vec::new(), Vec::new());
+        loop {
+            let t = self.lex_d();
+            match t.k() {
+                EOL => break,
+                STR => list.extend([&self.unquoted(t)[..], b","].concat()),
+                KW0.. | IDENT => names.extend([self.spell(t), b" "].concat()),
+                _ => {}
+            }
+        }
+        let (now, arch) = (self.features.now, self.g.options.target.arch);
+        if self.mac_limit != u32::MAX {
+            return;
+        }
+        if names == b"push_options " || names.starts_with(b"attribute push ") {
+            self.features.pushed.push(now);
+        }
+        if names == b"pop_options " || names == b"attribute pop " {
+            let former = self.features.pushed.pop();
+            self.change_features(former.unwrap_or(now), is_of_gcc);
+        } else if names == b"reset_options " {
+            self.change_features(self.g.options.features, is_of_gcc);
+        } else if words(&names).any(|it| matches!(it, b"target" | b"__target__")) {
+            self.change_features(changed_by(&list, now, arch), is_of_gcc);
+        }
+    }
+}

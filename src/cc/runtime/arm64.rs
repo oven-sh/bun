@@ -46,7 +46,7 @@ pub(crate) unsafe extern "C" fn call_on_stack(
 /// The first call of a function. On the stack: the context, the function.
 #[rustfmt::skip]
 #[unsafe(naked)]
-pub(crate) unsafe extern "C" fn first_call() {
+unsafe extern "C" fn first_call() {
     naked_asm!(
         "stp x29, x30, [sp, #-224]!", "mov x29, sp",
         "stp x0, x1, [sp, #16]", "stp x2, x3, [sp, #32]", "stp x4, x5, [sp, #48]", "stp x6, x7, [sp, #64]", "str x8, [sp, #80]",
@@ -56,6 +56,10 @@ pub(crate) unsafe extern "C" fn first_call() {
         "ldp x0, x1, [sp, #16]", "ldp x2, x3, [sp, #32]", "ldp x4, x5, [sp, #48]", "ldp x6, x7, [sp, #64]", "ldr x8, [sp, #80]",
         "ldp x29, x30, [sp], #240", "br x16",
     )
+}
+
+pub(crate) fn address_for_first_calls() -> u64 {
+    first_call as *const () as u64
 }
 
 /// What `counter_ran_out` has on the stack.
@@ -98,6 +102,7 @@ pub(crate) unsafe extern "C" fn counter_ran_out() {
         "mov x16, x0", "mov x0, sp", "add x1, sp, #272", "mov x2, x29", "blr x16", "b 3f",
         "2:",
         "ldp q0, q1, [sp, #272]", "ldp q2, q3, [sp, #304]", "ldp q4, q5, [sp, #336]", "ldp q6, q7, [sp, #368]",
+        "ldp q8, q9, [sp, #400]", "ldp q10, q11, [sp, #432]", "ldp q12, q13, [sp, #464]", "ldp q14, q15, [sp, #496]",
         "ldp q16, q17, [sp, #528]", "ldp q18, q19, [sp, #560]", "ldp q20, q21, [sp, #592]", "ldp q22, q23, [sp, #624]",
         "ldp q24, q25, [sp, #656]", "ldp q26, q27, [sp, #688]", "ldp q28, q29, [sp, #720]",
         "ldp x0, x1, [sp]", "ldp x2, x3, [sp, #16]", "ldp x4, x5, [sp, #32]", "ldp x6, x7, [sp, #48]",

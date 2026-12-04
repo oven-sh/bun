@@ -92,7 +92,7 @@ macro_rules! specials { ($($n:ident $s:literal),* $(,)?) => {
 specials! {
     D_DEFINE "define", D_UNDEF "undef", D_INCLUDE "include", D_INCLUDE_NEXT "include_next", D_IF "if", D_IFDEF "ifdef", D_IFNDEF "ifndef", D_ELIF "elif", D_ELSE "else", D_ENDIF "endif",
     D_ELIFDEF "elifdef", D_ELIFNDEF "elifndef", D_LINE "line", D_ERROR "error", D_WARNING "warning", D_PRAGMA "pragma", D_IDENT "ident", S_DEFINED "defined", S_VA_ARGS "__VA_ARGS__", S_VA_OPT "__VA_OPT__",
-    S_ONCE "once", S_PACK "pack", S_PUSH "push", S_POP "pop", S_PUSH_MACRO "push_macro", S_POP_MACRO "pop_macro", S_COMMENT "comment", S_DATA_SEG "data_seg", S_CONST_SEG "const_seg",
+    S_ONCE "once", S_PACK "pack", S_PUSH "push", S_POP "pop", S_PUSH_MACRO "push_macro", S_POP_MACRO "pop_macro", S_COMMENT "comment", S_DATA_SEG "data_seg", S_CONST_SEG "const_seg", S_GCC "GCC", S_CLANG "clang",
     S_TRY "__try", S_EXCEPT "__except", S_FINALLY "__finally", S_LEAVE "__leave",
     B_FILE "__FILE__", B_LINE "__LINE__", B_COUNTER "__COUNTER__", B_PRAGMA "_Pragma", B_HAS_INCLUDE "__has_include", B_HAS_INCLUDE_NEXT "__has_include_next", B_HAS_BUILTIN "__has_builtin",
     B_HAS_ATTRIBUTE "__has_attribute", B_HAS_FEATURE "__has_feature", B_HAS_EXTENSION "__has_extension", B_HAS_C_ATTRIBUTE "__has_c_attribute", B_BASE_FILE "__BASE_FILE__", B_INCLUDE_LEVEL "__INCLUDE_LEVEL__",
@@ -101,15 +101,49 @@ specials! {
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($dir:literal: $($name:literal),*;)*) => { static OWN: &[(&[u8], &[u8])] = &[$($(($name.as_bytes(), include_bytes!(concat!($dir, $name)))),*),*]; } }
 own! {
-    "include/": "AvailabilityInternalLegacy.h", "float.h", "iso646.h", "limits.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
-        "windows/crtdefs.h", "windows/excpt.h", "windows/intrin.h", "windows/setjmp.h", "windows/vadefs.h", "windows/vcruntime.h", "windows/vcruntime_new_debug.h", "windows/vcruntime_startup.h", "windows/vcruntime_string.h";
+    "include/": "AvailabilityInternalLegacy.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
+        "windows/crtdefs.h", "windows/excpt.h", "windows/intrin.h", "windows/intrin0.h", "windows/setjmp.h", "windows/vadefs.h", "windows/vcruntime.h", "windows/vcruntime_new_debug.h", "windows/vcruntime_startup.h", "windows/vcruntime_string.h";
     "../runtime/napi/": "js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h";
 }
 fn own_header(name: &[u8]) -> Option<&'static [u8]> {
     let of_node = name.strip_prefix(b"node/");
     let is_of_node = |it: &&[u8]| it.starts_with(b"node_") || it.starts_with(b"js_");
-    let name = of_node.filter(is_of_node).unwrap_or(name);
-    Some(OWN.iter().find(|header| header.0 == name)?.1)
+    let name = match of_node.filter(is_of_node).unwrap_or(name) {
+        name if is_part_of_immintrin(name) => b"#include <immintrin.h>\n",
+        name => return Some(OWN.iter().find(|header| header.0 == name)?.1),
+    };
+    Some(name)
+}
+fn is_part_of_immintrin(name: &[u8]) -> bool {
+    matches!(
+        name.strip_suffix(b"intrin.h").unwrap_or_default(),
+        [b'a', b'v', b'x', ..]
+            | b"adx"
+            | b"amm"
+            | b"bmi"
+            | b"bmi2"
+            | b"emm"
+            | b"f16c"
+            | b"fma"
+            | b"fma4"
+            | b"ia32"
+            | b"lzcnt"
+            | b"mm"
+            | b"nmm"
+            | b"pmm"
+            | b"popcnt"
+            | b"prfchw"
+            | b"rdseed"
+            | b"sha"
+            | b"smm"
+            | b"tmm"
+            | b"wmm"
+            | b"x86"
+            | b"x86gpr"
+            | b"xmm"
+            | b"xop"
+            | b"xsave"
+    )
 }
 fn is_feature(name: &[u8]) -> bool {
     let bare = name
@@ -1016,7 +1050,7 @@ impl Tu {
         })
     }
 
-    fn unquoted(&self, string: Tok) -> Vec<u8> {
+    pub(crate) fn unquoted(&self, string: Tok) -> Vec<u8> {
         let mut literal = self.spell(string).iter().skip_while(|&&c| c != b'"');
         let mut text = Vec::new();
         literal.next();
@@ -1476,6 +1510,7 @@ impl Tu {
                         self.add_macro(id, m.kind, m.src);
                     }
                 }
+                sp @ (S_GCC | S_CLANG) => self.pragma_for_features(sp == S_GCC),
                 S_PACK => {
                     self.lex_d();
                     let mut t = self.lex_d();

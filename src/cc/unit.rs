@@ -5,7 +5,7 @@ use crate::program::{Global, Res};
 use crate::target::Convention;
 use crate::types::*;
 use crate::util::*;
-use crate::{asm, builtin, decl, init, sroa, stmt};
+use crate::{asm, builtin, decl, features, init, sroa, stmt, vector};
 
 pub(crate) const SY_TYPEDEF: u8 = 1;
 pub(crate) const SY_ENUM: u8 = 2;
@@ -152,6 +152,11 @@ pub(crate) struct Tu {
     pub(crate) named_base: u32,
     pub(crate) user_labels: UVec<u32>,
     pub(crate) asm: asm::State,
+    pub(crate) vectors: vector::State,
+    pub(crate) intrinsics: crate::intrinsic::State,
+    pub(crate) features: features::State,
+    /// The variables that lie somewhat behind their place in the frame.
+    pub(crate) realigned: Vec<u32>,
 }
 
 impl Tu {
@@ -168,6 +173,7 @@ impl Tu {
             index: g.tus.len() as u32,
             convention: g.options.target.convention(),
             pack: g.options.pack,
+            features: features::State::new(g.options.features),
             g,
             p: 0,
             cp: 0,
@@ -255,6 +261,9 @@ impl Tu {
             named_base: 0,
             user_labels: UVec::new(8),
             asm: asm::State::default(),
+            vectors: vector::State::default(),
+            intrinsics: crate::intrinsic::State::default(),
+            realigned: Vec::new(),
         });
         tu.g.tus.push(None);
         tu.toks.resize(tu.sbase, Tok::END);

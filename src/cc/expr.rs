@@ -210,7 +210,7 @@ impl Tu {
         self.mk(LADDR, I64, 0, 0, v, off as u32, 0)
     }
     #[inline(always)]
-    fn escapes(&mut self, n: u32) {
+    pub(crate) fn escapes(&mut self, n: u32) {
         if self.nd(n).op == LADDR {
             let v = self.nd(n).a;
             self.ir.vars[v].fl |= V_ESCAPES;
@@ -343,7 +343,7 @@ impl Tu {
         }
     }
     #[inline(never)]
-    fn fold(&mut self, op: u8, ty: u8, a: i64, b: i64) -> Option<i64> {
+    pub(crate) fn fold(&mut self, op: u8, ty: u8, a: i64, b: i64) -> Option<i64> {
         let w = ty == I64;
         let (ua, ub) = if w {
             (a as u64, b as u64)
@@ -608,21 +608,9 @@ impl Tu {
             t.align.max(8),
         )
     }
-    /// The frame itself is aligned to 16 bytes.
     pub(crate) fn address_of_temp(&mut self, ty: Ty) -> u32 {
-        let (size, align) = (self.t(ty).size as u32, self.t(ty).align);
-        if align <= 16 {
-            let v = self.temp_agg(ty);
-            return self.laddr(v, 0);
-        }
-        self.expr_scope();
-        let room = self.new_var(AGG, size + align, 16);
-        let (end, mask) = (
-            self.laddr(room, align as i32 - 1),
-            self.iconst(I64, -(align as i64)),
-        );
-        let aligned = self.mk2(AND, I64, 0, 0, end, mask, 0);
-        self.stash(aligned)
+        let v = self.temp_agg(ty);
+        self.laddr(v, 0)
     }
 
     // ---- values
@@ -653,7 +641,14 @@ impl Tu {
                 {
                     return Ok(rvx(n, e.ty & !3));
                 }
-                return Ok(rvx(self.load(mt, e.n, vol), e.ty & !3));
+                let t = self.t(e.ty);
+                let is_aligned =
+                    mt >= V128 && t.align as i64 >= t.size && !self.g.misplaces_vectors;
+                let n = self.load(mt, e.n, vol);
+                if is_aligned {
+                    self.ir.nodes[n].c = ALIGNED;
+                }
+                return Ok(rvx(n, e.ty & !3));
             }
             return Ok(match kind {
                 KARRAY | KVLA => {
@@ -693,7 +688,7 @@ impl Tu {
         }
         Ok(e)
     }
-    fn constant_at(&mut self, mt: u8, address: u32) -> Option<u32> {
+    pub(crate) fn constant_at(&mut self, mt: u8, address: u32) -> Option<u32> {
         let (d, l) = (*self.nd(address), &mut self.g.link);
         if d.op != GADDR || l.syms[d.a].fl & G_CONSTANT == 0 || mt > F64 {
             return None;
@@ -846,8 +841,12 @@ impl Tu {
             return Ok(self.bin(OR, I64, e.n, e.aux));
         }
         let ty = self.nd(e.n).ty;
+        if ty == I32 && self.is_half(e.ty) {
+            let all_but_sign = self.iconst(I32, 0x7fff);
+            return Ok(self.bin(AND, I32, e.n, all_but_sign));
+        }
         if ty >= F32 {
-            if ty > F80 || e.k != E_RV {
+            if ty > F80 || e.k != E_RV || self.is_vector(e.ty) {
                 return self.err("scalar required");
             }
             let z = self.fconst(ty, 0.0);
@@ -956,6 +955,12 @@ impl Tu {
             f.fl & TF_UNSIGNED != 0,
             t.fl & TF_UNSIGNED != 0,
         );
+        if tk.max(f.kind) >= KVECTOR {
+            if tk == KVECTOR || f.kind == KVECTOR {
+                return Ok(self.cast_vector(e, to)?.n);
+            }
+            return self.conv_with_half(e, to);
+        }
         if tk == KBOOL {
             let n = self.truth(e)?;
             let z = self.iconst(self.nd(n).ty, 0);
@@ -1048,6 +1053,7 @@ impl Tu {
                 }
                 Ok(rvx(e.n, T_VOID))
             }
+            KVECTOR => self.cast_vector(e, to),
             KI128 | KU128 => self.to_wide(e, to),
             KSTRUCT | KUNION => {
                 let e = self.rv(e)?;
@@ -1092,6 +1098,9 @@ impl Tu {
     pub(crate) fn common_type(&mut self, a: Ty, b: Ty) -> Res<Ty> {
         let (x, y) = (self.kind(a), self.kind(b));
         if x > KLDOUBLE || y > KLDOUBLE || x == KVOID || y == KVOID {
+            if x == KHALF || y == KHALF {
+                return self.common_type_with_half(a, b);
+            }
             return self.err("arithmetic type required");
         }
         let (hi, lo) = (x.max(y).max(KINT), x.min(y));
@@ -1100,7 +1109,7 @@ impl Tu {
     }
 
     // ---- operators
-    extern "C" fn ptr_add(&mut self, p: Ex, i: Ex, op: u8) -> Res<Ex> {
+    pub(crate) extern "C" fn ptr_add(&mut self, p: Ex, i: Ex, op: u8) -> Res<Ex> {
         let base = self.t(p.ty).base;
         let i = if self.t(i.ty).mt == I64 {
             i.n
@@ -1123,7 +1132,14 @@ impl Tu {
     }
     pub(crate) extern "C" fn binop(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
         let (lk, rk) = (self.kind(l.ty), self.kind(r.ty));
-        if lk == KPTR || rk == KPTR {
+        if lk.max(rk) >= KPTR {
+            if lk == KVECTOR || rk == KVECTOR {
+                return self.binop_of_vectors(k, l, r);
+            } else if lk == KHALF || rk == KHALF {
+                return self.binop_with_half(k, l, r);
+            } else if lk != KPTR && rk != KPTR {
+                return self.err("invalid operands");
+            }
             return match k {
                 PLUS => {
                     if lk == KPTR {
@@ -1413,7 +1429,9 @@ impl Tu {
                     } | (p | q) & 3,
                 )
             })
-        } else if x == KPTR || x >= KSTRUCT {
+        } else if y == KVECTOR {
+            Ok(b.ty)
+        } else if x == KPTR || (KSTRUCT..=KVECTOR).contains(&x) {
             Ok(a.ty)
         } else if y == KPTR {
             Ok(b.ty)
@@ -1485,6 +1503,9 @@ impl Tu {
         let b = self.arm(Self::conditional)?;
         let ty = self.cond_type(a, b)?;
         let mt = self.t(ty).mt;
+        if mt == AGG && (a.k != E_MEM || b.k != E_MEM) && !self.is_wide(ty) {
+            return self.err("the operands do not go together");
+        }
         let (first, result);
         if mt == VOID {
             first = if a.k == E_PAIR { 0 } else { a.n };
@@ -1649,7 +1670,7 @@ impl Tu {
         if self.is_wide(l.ty) {
             return self.store_wide(l, r);
         }
-        if !self.is_record(l.ty) || size < 0 {
+        if !(self.is_record(l.ty) || self.is_vector(l.ty)) || size < 0 {
             return self.err("not assignable");
         }
         let r = self.cast(r, l.ty)?;
@@ -1663,7 +1684,7 @@ impl Tu {
     /// `l op= r`, or with `post` the same that yields the old value.
     pub(crate) extern "C" fn assign_op(&mut self, l: Ex, k: u8, r: Ex, post: bool) -> Res<Ex> {
         let ty = l.ty & !3;
-        if l.k == E_VAR {
+        if l.k == E_VAR && !(post && self.kind(ty) >= KVECTOR) {
             let old = self.rv(l)?;
             let new = self.binop(k, old, r)?;
             let new = self.conv(new, ty)?;
@@ -1673,10 +1694,13 @@ impl Tu {
             }
             return Ok(rvx(s, ty));
         }
-        if l.k != E_MEM {
+        if l.k != E_MEM && l.k != E_VAR {
             return self.err("lvalue required");
         }
         let t = *self.t(ty);
+        if t.kind == KVECTOR || l.k == E_VAR {
+            return self.update_vector(l, k, r, post);
+        }
         let vol = l.ty & Q_VOL != 0;
         if l.fl & X_BITFIELD == 0
             && (!vol || t.fl & TF_ATOMIC != 0)
@@ -1684,6 +1708,7 @@ impl Tu {
             && t.kind != KBOOL
             && matches!(k, PLUS | MINUS | AMP | CARET | BAR)
             && self.t(r.ty).mt <= I64
+            && t.kind.max(self.kind(r.ty)) < KVECTOR
         {
             let vt = vt_of(t.mt);
             let v = if t.kind == KPTR {
@@ -1758,7 +1783,7 @@ impl Tu {
         }
         Ok(res)
     }
-    extern "C" fn deref(&mut self, e: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn deref(&mut self, e: Ex) -> Res<Ex> {
         let t = self.t(e.ty);
         if t.kind != KPTR {
             return self.err("pointer required");
@@ -1772,11 +1797,19 @@ impl Tu {
                 self.escapes(e.n);
                 Ok(rvx(e.n, self.ptr_to(e.ty)))
             }
+            E_RV if e.fl & X_TEMP != 0 => {
+                let object = self.object_for_literal(e);
+                self.address_of(object)
+            }
             _ => self.err("lvalue required"),
         }
     }
     pub(crate) extern "C" fn type_of(&mut self, e: Ex) -> Ty {
-        if e.k == E_COND { T_INT } else { e.ty }
+        match self.t(e.ty) {
+            _ if e.k == E_COND => T_INT,
+            t if t.kind == KHALF && t.mt == F32 => t.base,
+            _ => e.ty,
+        }
     }
     /// The type of an operand that is not evaluated.
     pub(crate) extern "C" fn unevaluated(&mut self, unary: bool) -> Res<Ex> {
@@ -1920,7 +1953,19 @@ impl Tu {
             MINUS | TILDE | PLUS => {
                 self.next()?;
                 let e = self.unary()?;
-                let e = self.promote(e)?;
+                let mut e = self.promote(e)?;
+                if self.is_vector(e.ty) {
+                    return self.unop_of_vector(k, e);
+                } else if self.is_half(e.ty) && k != TILDE {
+                    if self.t(e.ty).base != T_FP16 {
+                        return Ok(if k == PLUS {
+                            e
+                        } else {
+                            self.negative_of_half(e)
+                        });
+                    }
+                    e = self.half_as_float(e);
+                }
                 if self.kind(e.ty) > if k == TILDE { KU128 } else { KLDOUBLE } {
                     return self.err("invalid operand");
                 }
@@ -2058,8 +2103,15 @@ impl Tu {
     #[inline(never)]
     extern "C" fn float_number(&mut self, at: u32) -> Res<Ex> {
         let literal = Literal::at(&self.g.text[at as usize..]);
-        let &[suffix, next] = chunk(&self.g.text, at as usize + literal.len());
+        let &[suffix, next, third, fourth, fifth] =
+            chunk(&self.g.text, at as usize + literal.len());
         match suffix | 32 {
+            b'f' if [next, third] == *b"16" && !is_id(fourth) => {
+                Ok(rvx(self.iconst(I32, literal.to_half(false) as i64), T_HALF))
+            }
+            b'b' if [next | 32, third, fourth] == *b"f16" && !is_id(fifth) => {
+                Ok(rvx(self.iconst(I32, literal.to_half(true) as i64), T_BRAIN))
+            }
             b'f' | b'l' if is_id(next) => self.err(if matches!(next | 32, b'i' | b'j') {
                 "unsupported: complex numbers"
             } else {
@@ -2205,6 +2257,9 @@ impl Tu {
             let message = format!("{} is not declared", lossy(self.name(id)));
             return self.err_at(At::Previous(name), &message);
         }
+        if let Some(e) = self.intrinsic(id)? {
+            return Ok(e);
+        }
         let ty = self.new_type(KFUNC, AGG, 1, 1, T_INT);
         self.tm(ty).fl = TF_OLD;
         let si = self.declare_global(id, ty, K_EXTERN, 0);
@@ -2223,7 +2278,10 @@ impl Tu {
                         e = self.deref(e)?;
                     }
                     self.next()?;
-                    if !self.is_record(e.ty) || e.k != E_MEM {
+                    if e.k != E_COND && self.is_vector(e.ty) {
+                        e = self.member_of_vector(e)?;
+                        continue;
+                    } else if !self.is_record(e.ty) || e.k != E_MEM {
                         return self.err("struct or union required");
                     }
                     let m = self.identifier()?;
@@ -2240,6 +2298,7 @@ impl Tu {
                     };
                 }
                 LP => e = self.call(e)?,
+                LB if e.k != E_COND && self.is_vector(e.ty) => e = self.subscript_of_vector(e)?,
                 LB => {
                     e = self.rv(e)?;
                     let slot = self.hold(e.n);
@@ -2362,6 +2421,7 @@ impl Tu {
             abi = self.classify_result(ret);
             if abi != ABI_MEM {
                 result = self.temp_agg(ret);
+                self.ir.vars[result].align = self.ir.vars[result].align.min(16);
             } else {
                 in_memory = self.address_of_temp(ret);
                 self.args.extend(&[in_memory, places.address_of_result()]);
@@ -2400,10 +2460,9 @@ impl Tu {
                     places.begin_unnamed();
                 }
                 a = self.promote(a)?;
-                if self.kind(a.ty) == KFLOAT {
-                    T_DOUBLE
-                } else {
-                    a.ty
+                match *self.t(a.ty) {
+                    t if t.kind == KFLOAT || (t.kind, t.base) == (KHALF, T_FP16) => T_DOUBLE,
+                    _ => self.type_of(a),
                 }
             };
             let mut mt = self.t(pty).mt;
@@ -2421,12 +2480,18 @@ impl Tu {
                 }
                 slot = u32::MAX;
             }
-            if mt > I64 && mt < AGG && places.floats != Floats::OwnRegisters {
-                (n, mt) = self.pass_float_like_integer(n, mt, &places);
-            }
             if mt < AGG {
+                if self.kind(pty) >= KVECTOR {
+                    (n, mt) = self.rare_argument(n, pty, &places);
+                }
+                if mt > I64 && mt < V128 && places.floats != Floats::OwnRegisters {
+                    (n, mt) = self.pass_float_like_integer(n, mt, &places);
+                }
                 held = self.args.add(n);
-                self.args.push(places.scalar(mt));
+                self.args.push(match self.kind(pty) >= KVECTOR {
+                    true => self.place_of_rare_argument(pty, mt, &mut places),
+                    false => places.scalar(mt),
+                });
                 slot = self.hold(n);
             } else {
                 self.pass_aggregate(a, &mut places)?;
@@ -2476,6 +2541,10 @@ impl Tu {
         if rmt == AGG && abi != ABI_MEM {
             x |= CALL_MULTI;
         }
+        let comes_as = match self.kind(ret) {
+            KVECTOR.. => self.type_in_calls(ret),
+            _ => rmt,
+        };
         let mut stack_pointer = 0;
         if places.align > 16 {
             (target, stack_pointer) = (self.stash(target), self.align_stack(base, &mut places));
@@ -2484,7 +2553,10 @@ impl Tu {
             target,
             base,
             x,
-            if rmt == AGG { VOID } else { vt_of(rmt) },
+            match comes_as {
+                AGG => VOID,
+                mt => vt_of(mt),
+            },
             places.stack,
             places.fpr,
             result,
@@ -2516,6 +2588,9 @@ impl Tu {
                 e
             });
         }
+        if comes_as != rmt {
+            n = self.same_bits(n, rmt);
+        }
         Ok(rvx(
             if rmt < I32 {
                 self.un(EXT, I32, rmt, n)
@@ -2532,6 +2607,21 @@ impl Tu {
         self.args.extend(&[block, places.scalar(I64)]);
         let invoke = self.add_off(block, 16);
         self.load(I64, invoke, false)
+    }
+    #[cold]
+    fn rare_argument(&mut self, n: u32, ty: Ty, places: &Places) -> (u32, u8) {
+        if self.is_vector_by_reference(ty) {
+            return (self.address_of_copy(n, ty), I64);
+        }
+        let mt = self.type_of_argument(ty, places);
+        (self.same_bits(n, mt), mt)
+    }
+    fn address_of_copy(&mut self, n: u32, ty: Ty) -> u32 {
+        let room = if self.t(ty).size < 16 { T_U128 } else { ty };
+        let copy = self.address_of_temp(room);
+        self.escapes(copy);
+        let s = self.store(self.t(ty).mt, copy, n, false);
+        self.comma(s, copy)
     }
     #[cold]
     fn pass_float_like_integer(&mut self, n: u32, mt: u8, places: &Places) -> (u32, u8) {

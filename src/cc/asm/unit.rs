@@ -23,6 +23,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Whether it means the same whatever has been read ahead of it, if it means anything.
+    pub(super) fn reads_as_it_is(&self, text: &[u8]) -> bool {
+        let it = &self.shared;
+        !(it.alternate_macros || it.x64.is_intel || it.arm64.has_aliases())
+            && (it.macros.iter()).all(|it| bun_highway::memmem(text, it.name()).is_none())
+    }
+
     /// A definition need not repeat it.
     #[inline(always)]
     pub(crate) fn note_if_naked(&mut self, sym: u32, at: &mut Attr) {

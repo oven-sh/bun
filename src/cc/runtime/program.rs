@@ -110,7 +110,7 @@ impl Program {
             machine = Some(Machine {
                 memory: Box::new(memory),
                 backend: backend.map(|it| Box::new(it) as _),
-                first_call: cpu::first_call as *const () as u64,
+                first_call: cpu::address_for_first_calls(),
                 counter_ran_out: cpu::counter_ran_out as *const () as u64,
                 context: Arc::as_ptr(&context) as u64,
             });

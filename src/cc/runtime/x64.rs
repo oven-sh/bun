@@ -45,7 +45,7 @@ pub(crate) unsafe extern "C" fn call_on_stack(
 #[cfg(unix)]
 #[rustfmt::skip]
 #[unsafe(naked)]
-pub(crate) unsafe extern "C" fn first_call() {
+unsafe extern "C" fn first_call() {
     naked_asm!(
         "push rbp", "mov rbp, rsp", "push rdi", "push rsi", "push rdx", "push rcx", "push r8", "push r9", "push rax", "push r10", "sub rsp, 136",
         "movups [rsp], xmm0", "movups [rsp+16], xmm1", "movups [rsp+32], xmm2", "movups [rsp+48], xmm3",
@@ -57,10 +57,33 @@ pub(crate) unsafe extern "C" fn first_call() {
     )
 }
 
+/// The same where arguments may have more than 128 bits. Upper halves that have been clear come back as such.
+#[cfg(unix)]
+#[rustfmt::skip]
+#[unsafe(naked)]
+unsafe extern "C" fn first_call_with_avx() {
+    naked_asm!(
+        "push rbp", "mov rbp, rsp", "push rdi", "push rsi", "push rdx", "push rcx", "push r8", "push r9", "push rax", "push r10",
+        "sub rsp, 1728", "and rsp, -64", "lea rdi, [rsp+512]", "mov ecx, 8", "xor eax, eax", "rep stosq",
+        "mov eax, 0x46", "xor edx, edx", "xsave [rsp]", "vzeroupper",
+        "mov rdi, r11", "mov esi, [rbp+8]", "call [r11]", "mov r11, rax",
+        "mov eax, 0x46", "xor edx, edx", "xrstor [rsp]", "lea rsp, [rbp-64]",
+        "pop r10", "pop rax", "pop r9", "pop r8", "pop rcx", "pop rdx", "pop rsi", "pop rdi", "pop rbp", "add rsp, 8", "jmp r11",
+    )
+}
+
+pub(crate) fn address_for_first_calls() -> u64 {
+    #[cfg(unix)]
+    if is_x86_feature_detected!("avx") {
+        return first_call_with_avx as *const () as u64;
+    }
+    first_call as *const () as u64
+}
+
 #[cfg(windows)]
 #[rustfmt::skip]
 #[unsafe(naked)]
-pub(crate) unsafe extern "C" fn first_call() {
+unsafe extern "C" fn first_call() {
     naked_asm!(
         "push rbp", "mov rbp, rsp", "push rcx", "push rdx", "push r8", "push r9", "sub rsp, 104",
         "movups [rsp+32], xmm0", "movups [rsp+48], xmm1", "movups [rsp+64], xmm2", "movups [rsp+80], xmm3",
@@ -185,11 +208,6 @@ unsafe extern "C" fn thread_information() {
     naked_asm!("mov rax, gs:[0x30]", "ret")
 }
 
-#[unsafe(naked)]
-unsafe extern "C" fn rdtsc() {
-    naked_asm!("rdtsc", "shl rdx, 32", "or rax, rdx", "ret")
-}
-
 /// Constants are folded with rounding to nearest, whatever the program has set.
 pub(crate) struct DefaultRounding {
     mxcsr: u32,
@@ -235,7 +253,6 @@ pub(crate) fn make_visible_as_code(_: *const u8, _: usize) {}
 
 pub(crate) fn helper(name: &[u8]) -> *const () {
     match name {
-        b"__bun_cc_rdtsc" => rdtsc as *const (),
         #[cfg(windows)]
         b"__bun_cc_thread_information" => thread_information as *const (),
         _ => core::ptr::null(),

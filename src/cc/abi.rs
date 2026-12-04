@@ -2,6 +2,7 @@
 use crate::expr::*;
 use crate::ir::*;
 use crate::target::Convention::{self, *};
+use crate::target::System;
 use crate::types::*;
 use crate::util::align_up;
 use crate::{Res, Tu};
@@ -14,18 +15,20 @@ const CL_SSE: u8 = 2;
 const CL_X87: u8 = 3;
 const CL_X87_UP: u8 = 4;
 const CL_MEM: u8 = 5;
-/// Up to four floating point numbers of one type, each in a register: their number less one, and the type in two bits each.
+const CL_SSE_UP: u8 = 6;
+/// Up to four floating point numbers or vectors of one type, each in a register: their number less one in two bits, and the type in three.
 pub(crate) const ABI_FLOATS: u8 = 0x20;
 pub(crate) const ABI_MEM: u8 = 0x40;
 pub(crate) const ABI_X87: u8 = 0x41;
 const ABI_KNOWN: u8 = 0x80;
+const IS_VECTOR: u8 = 0x80;
 
 /// The offset and the type of what each register holds.
 pub(crate) fn parts(abi: u8) -> impl Iterator<Item = (u32, u8)> + Clone {
     let (count, float) = if abi >= ABI_MEM {
         (0, VOID)
     } else if abi >= ABI_FLOATS {
-        ((abi & 3) + 1, F32 + (abi >> 2 & 3))
+        ((abi & 3) + 1, F32 + (abi >> 2 & 7))
     } else {
         (2, VOID)
     };
@@ -43,6 +46,7 @@ fn merge(a: u8, b: u8) -> u8 {
         (CL_NONE, it) | (it, CL_NONE) => it,
         (CL_MEM, _) | (_, CL_MEM) => CL_MEM,
         (CL_INT, _) | (_, CL_INT) => CL_INT,
+        (CL_SSE, CL_SSE_UP) | (CL_SSE_UP, CL_SSE) => CL_SSE,
         _ => CL_MEM,
     }
 }
@@ -68,7 +72,8 @@ pub(crate) struct Places {
     fprs: u32,
     /// One if an argument takes up its position in both kinds of registers.
     of_other_kind: u32,
-    widest_in_fpr: u8,
+    /// A bit for each type.
+    in_fpr: u16,
     pub(crate) floats: Floats,
     /// What lies on the stack takes no more than its size.
     packs: bool,
@@ -100,7 +105,7 @@ impl Places {
             fprs,
             of_other_kind: (convention == WindowsX64) as u32,
             floats: Floats::OwnRegisters,
-            widest_in_fpr: if convention == SystemV { F64 } else { F80 },
+            in_fpr: !(((convention == SystemV) as u16) << F80),
             packs: convention == AppleArm64,
             convention,
         }
@@ -137,6 +142,7 @@ impl Places {
         } else if self.convention == WindowsX64 {
             self.floats = Floats::LikeIntegers;
         }
+        self.in_fpr &= !(1 << V256 | 1 << V512);
     }
     #[inline(always)]
     pub(crate) fn scalar(&mut self, mt: u8) -> u32 {
@@ -146,11 +152,14 @@ impl Places {
                 self.fpr += self.of_other_kind;
                 return A_GPR | (self.gpr - 1);
             }
-        } else if mt <= self.widest_in_fpr && self.fpr < self.fprs {
+        } else if self.in_fpr >> mt & 1 != 0 && self.fpr < self.fprs {
             self.fpr += 1;
             self.gpr += self.of_other_kind;
             return A_FPR | (self.fpr - 1);
         }
+        self.on_stack(mt)
+    }
+    fn on_stack(&mut self, mt: u8) -> u32 {
         let size = MT_SIZE[mt as usize].max(if self.packs { 1 } else { 8 }) as u32;
         A_STACK | self.room(size, size) | if size < 4 { size * A_BYTE } else { 0 }
     }
@@ -169,15 +178,15 @@ impl Tu {
     pub(crate) fn places(&self) -> Places {
         Places::new(self.convention)
     }
-    /// The classes of the two eightbytes.
-    fn classes_of(&self, ty: Ty, off: u32, steps: &mut Steps) -> [u8; 2] {
+    /// The classes of the eightbytes.
+    fn classes_of(&self, ty: Ty, off: u32, steps: &mut Steps) -> [u8; 8] {
         let t = self.t(ty);
         let align = if t.mt < AGG { t.size as u32 } else { t.align };
         if !steps.take() || !off.is_multiple_of(align) {
-            return [CL_MEM; 2];
+            return [CL_MEM; 8];
         }
-        let mut all = [CL_NONE; 2];
-        let mut add = |of: [u8; 2]| all = [merge(all[0], of[0]), merge(all[1], of[1])];
+        let (mut all, first) = ([CL_NONE; 8], (off / 8) as usize);
+        let mut add = |of: [u8; 8]| all = core::array::from_fn(|i| merge(all[i], of[i]));
         match t.kind {
             KARRAY if t.size <= 0 => {}
             KSTRUCT | KUNION => {
@@ -186,7 +195,10 @@ impl Tu {
                         add(self.classes_of(m.ty, off + m.off, steps));
                     } else if m.name != 0 {
                         let bit = (off + m.off) * 8 + m.bfo as u32;
-                        add([bit < 64, bit + m.bfw as u32 > 64].map(|is_in| is_in as u8 * CL_INT));
+                        let range = bit / 64..(bit + m.bfw as u32).div_ceil(64);
+                        add(core::array::from_fn(|i| {
+                            range.contains(&(i as u32)) as u8 * CL_INT
+                        }));
                     }
                 }
             }
@@ -195,13 +207,28 @@ impl Tu {
                     add(self.classes_of(t.base, at, steps));
                 }
             }
-            KLDOUBLE => return [CL_X87, CL_X87_UP],
-            KI128 | KU128 => return [CL_INT; 2],
-            KFLOAT | KDOUBLE => all[(off / 8) as usize] = CL_SSE,
-            _ => all[(off / 8) as usize] = CL_INT,
+            KLDOUBLE => [all[first], all[first + 1]] = [CL_X87, CL_X87_UP],
+            KI128 | KU128 => [all[first], all[first + 1]] = [CL_INT; 2],
+            KFLOAT | KDOUBLE | KHALF => all[first] = CL_SSE,
+            KVECTOR if t.mt == AGG || self.is_sole_double(ty) => return [CL_MEM; 8],
+            KVECTOR if self.type_in_calls(ty) >= F32 => {
+                all[first..first + (t.size as usize).div_ceil(8)].fill(CL_SSE_UP);
+                all[first] = CL_SSE;
+            }
+            _ => all[first] = CL_INT,
         }
-        if all[1] == CL_MEM || (all[1] == CL_X87_UP && all[0] != CL_X87) {
+        let is_vector = || {
+            let eightbytes = &all[first..first + (t.size as usize).div_ceil(8)];
+            eightbytes[0] == CL_SSE && eightbytes[1..].iter().all(|&it| it == CL_SSE_UP)
+        };
+        if all[1] == CL_MEM
+            || (all[1] == CL_X87_UP && all[0] != CL_X87)
+            || (t.size > 16 && !is_vector())
+        {
             all[0] = CL_MEM;
+        }
+        if all[1] == CL_SSE_UP && all[0] != CL_SSE {
+            all[1] = CL_SSE;
         }
         all
     }
@@ -223,6 +250,7 @@ impl Tu {
         match t.kind {
             _ if !steps.take() => return None,
             KFLOAT..=KLDOUBLE => return Some((t.mt, 1)),
+            KVECTOR if matches!(t.mt, F64 | V128) => return Some((t.mt | IS_VECTOR, 1)),
             KARRAY if t.len > 0 => {
                 (mt, count) = self.floats_in(t.base, steps)?;
                 count = count.checked_mul(t.len)?;
@@ -247,7 +275,8 @@ impl Tu {
             }
             _ => return None,
         }
-        (count <= 4 && count * MT_SIZE[mt as usize] as i64 == t.size).then_some((mt, count))
+        let size = MT_SIZE[(mt & !IS_VECTOR) as usize] as i64;
+        (count <= 4 && count * size == t.size).then_some((mt, count))
     }
     /// How a struct, a union or an __int128 is passed.
     pub(crate) fn classify(&mut self, ty: Ty) -> u8 {
@@ -264,18 +293,21 @@ impl Tu {
             }
         } else if self.convention != SystemV {
             match self.floats_in(ty, &mut Steps::new()) {
-                Some((mt, count @ 1..)) => ABI_FLOATS | (mt - F32) << 2 | (count as u8 - 1),
+                Some((mt, count @ 1..)) => {
+                    ABI_FLOATS | ((mt & !IS_VECTOR) - F32) << 2 | (count as u8 - 1)
+                }
                 _ if t.size == 0 || self.is_empty(ty, &mut Steps::new()) => CL_NONE,
                 _ if t.size > 16 => ABI_MEM,
                 _ if t.size > 8 => CL_INT | CL_INT << 2,
                 _ => CL_INT,
             }
-        } else if t.size > 16 {
+        } else if t.size > 16 && t.size != 32 && t.size != 64 {
             ABI_MEM
         } else {
             match self.classes_of(ty, 0, &mut Steps::new()) {
-                [CL_X87, CL_X87_UP] => ABI_X87,
-                [low @ ..=CL_SSE, high] => low | high << 2,
+                [CL_X87, CL_X87_UP, ..] => ABI_X87,
+                [CL_SSE, CL_SSE_UP, ..] => ABI_FLOATS | (V128 + (t.size / 32) as u8 - F32) << 2,
+                [low @ ..=CL_SSE, high, ..] => low | high << 2,
                 _ => ABI_MEM,
             }
         };
@@ -289,6 +321,50 @@ impl Tu {
         }
         self.classify(ty)
     }
+    /// The type of the register in which a value is passed.
+    pub(crate) fn type_in_calls(&self, ty: Ty) -> u8 {
+        let t = self.t(ty);
+        let system = self.g.options.target.system;
+        match (t.kind, t.mt, self.convention) {
+            (KHALF, ..) => F32,
+            (KVECTOR, ..=I32, SystemV) if self.is_half(t.base) && system != System::MacOs => F32,
+            (KVECTOR, F64, SystemV | WindowsX64) if t.len == 1 && self.is_int(t.base) => {
+                if matches!(system, System::MacOs | System::Windows) {
+                    I64
+                } else {
+                    F64
+                }
+            }
+            _ => t.mt,
+        }
+    }
+    pub(crate) fn type_of_argument(&self, ty: Ty, places: &Places) -> u8 {
+        match self.is_half(ty) && places.packs && places.fpr == places.fprs {
+            true => U16,
+            false => self.type_in_calls(ty),
+        }
+    }
+    fn is_sole_double(&self, vector: Ty) -> bool {
+        let t = self.t(vector);
+        self.convention == SystemV && t.mt == F64 && self.kind(t.base) == KDOUBLE
+    }
+    /// For a vector or a number of 16 bits, which is passed as a value of type `mt`.
+    #[cold]
+    pub(crate) fn place_of_rare_argument(&self, ty: Ty, mt: u8, places: &mut Places) -> u32 {
+        match self.kind(ty) {
+            KHALF if mt == U16 => places.on_stack(mt),
+            KVECTOR if self.is_sole_double(ty) => places.on_stack(mt),
+            _ => places.scalar(mt),
+        }
+    }
+    /// Though it is a value, which comes back in a register.
+    pub(crate) fn is_vector_by_reference(&self, ty: Ty) -> bool {
+        let t = self.t(ty);
+        self.convention == WindowsX64
+            && t.kind == KVECTOR
+            && t.mt > I64
+            && t.size > self.t(t.base).size
+    }
     /// On the stack. An aggregate has been classified.
     fn alignment_of_argument(&self, ty: Ty) -> u32 {
         let t = self.t(ty);
@@ -296,8 +372,10 @@ impl Tu {
             t.align_of_members as u32
         } else if self.convention == Aapcs {
             t.size as u32
-        } else if (ABI_FLOATS..ABI_MEM).contains(&(t.abi & !ABI_KNOWN)) {
-            8
+        } else if self.convention != SystemV
+            && (ABI_FLOATS..ABI_MEM).contains(&(t.abi & !ABI_KNOWN))
+        {
+            parts(t.abi & !ABI_KNOWN).fold(8, |_, part| MT_SIZE[part.1 as usize] as u32)
         } else {
             t.align
         };
@@ -341,7 +419,11 @@ impl Tu {
         } else if matches!(p.convention, Aapcs | WindowsArm64) && gprs != 0 && align == 16 {
             p.gpr += p.gpr & 1;
         }
-        if abi < ABI_MEM && p.gpr + gprs <= p.gprs && p.fpr + fprs <= p.fprs {
+        if abi < ABI_MEM
+            && p.gpr + gprs <= p.gprs
+            && p.fpr + fprs <= p.fprs
+            && parts(abi).all(|part| p.in_fpr >> part.1 & 1 != 0)
+        {
             return Passed::InRegisters(abi);
         }
         if p.convention != SystemV && gprs != 0 {
@@ -499,15 +581,22 @@ impl Tu {
     pub(crate) extern "C" fn va_arg(&mut self, ap: u32, ty: Ty) -> Res<Ex> {
         self.require_object_type(ty)?;
         let t = *self.t(ty);
-        let abi = match (t.mt, self.convention) {
+        let abi = match (self.type_in_calls(ty), self.convention) {
+            _ if self.is_vector_by_reference(ty) => ABI_MEM,
+            _ if t.kind == KVECTOR && self.is_sole_double(ty) => ABI_MEM,
+            (AGG, SystemV) => match self.classify(ty) {
+                ABI_FLOATS..ABI_MEM if t.size == 16 => CL_SSE,
+                ABI_FLOATS..ABI_MEM => ABI_MEM,
+                abi => abi,
+            },
             (AGG, WindowsArm64) => self.classify_by_size(ty),
             (AGG, _) => self.classify(ty),
             (..=I64, _) => CL_INT,
-            (F80, SystemV) => ABI_MEM,
+            (F80 | V256 | V512, SystemV) => ABI_MEM,
             (_, SystemV) => CL_SSE,
             (mt, _) => ABI_FLOATS | (mt - F32) << 2,
         };
-        if t.mt == AGG && abi == ABI_MEM && self.convention != SystemV {
+        if abi == ABI_MEM && self.convention != SystemV {
             let address = self.va_arg(ap, self.t_voidp)?;
             let address = self.rv(address)?.n;
             return Ok(Ex {

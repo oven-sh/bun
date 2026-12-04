@@ -56,4 +56,4 @@ typedef _Bool __vcrt_bool;
 #endif
 #define _UNALIGNED
 #define __crt_countof(a) (sizeof(a) / sizeof((a)[0]))
-#include <intrin.h>
+#include <intrin0.h>

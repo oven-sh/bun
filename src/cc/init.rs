@@ -73,6 +73,13 @@ impl Tu {
     #[cold]
     fn write_rare(&mut self, p: u32, mt: u8, n: u32) -> Res {
         let mut d = *self.nd(n);
+        if mt >= V128 || d.op == BITCAST || (d.op == LOAD && mt != F80) {
+            let Some(bytes) = self.bytes_of_constant(n) else {
+                return self.err("initializer is not constant");
+            };
+            (self.g.link).write(p, &bytes[..MT_SIZE[mt as usize] as usize]);
+            return Ok(());
+        }
         if mt == F80 || d.op == F2F {
             let (format, n) = (
                 self.g.options.target.long_double(),
@@ -103,7 +110,7 @@ impl Tu {
         }
         Ok(())
     }
-    fn eval_long_double(&mut self, format: Format, n: u32) -> Option<LongDouble> {
+    pub(crate) fn eval_long_double(&mut self, format: Format, n: u32) -> Option<LongDouble> {
         if self.stack_is_exhausted() {
             return None;
         }
@@ -249,7 +256,7 @@ impl Tu {
                 .wrapping_sub(self.g.link.base);
             if e.k != E_MEM
                 || t.size < 0
-                || !self.compatible(e.ty & !3, ty & !3)
+                || !(self.compatible(e.ty & !3, ty & !3) || t.kind == KVECTOR)
                 || from >= (BYTES_OF_PROGRAM as i64 - t.size) as u64
             {
                 return self.err("bad initializer");
@@ -263,7 +270,7 @@ impl Tu {
     }
     fn element(&mut self, l: Level) -> (Ty, i64, Member) {
         let t = self.t(l.ty);
-        if t.kind == KARRAY {
+        if matches!(t.kind, KARRAY | KVECTOR) {
             let base = t.base | l.ty & 3;
             return (
                 base,
@@ -278,7 +285,7 @@ impl Tu {
     fn has_element(&mut self) -> bool {
         let l = *self.levels.last();
         let t = *self.t(l.ty);
-        if t.kind == KARRAY {
+        if matches!(t.kind, KARRAY | KVECTOR) {
             return t.len < 0 || l.i < t.len;
         }
         let mut i = l.i as u32;
@@ -383,7 +390,14 @@ impl Tu {
         }
         self.next()?;
         let t = *self.t(ty);
-        if t.mt < AGG || self.is_wide(ty) {
+        if t.kind == KVECTOR
+            && t.mt < AGG
+            && (d.at == 0 || self.g.options.target.follows_microsoft())
+        {
+            let e = self.vector_in_braces(ty)?;
+            return self.init_store(d, ty, off, m, e);
+        }
+        if (t.mt < AGG && t.kind != KVECTOR) || self.is_wide(ty) {
             if self.tok.k() == RC {
                 let z = rvx(self.iconst(I32, 0), T_INT);
                 self.init_store(d, ty, off, m, z)?;
@@ -448,7 +462,9 @@ impl Tu {
                 loop {
                     let k = self.kind(ety);
                     if k < KARRAY
+                        || k == KHALF
                         || self.is_char_array(ety, e)
+                        || (k == KVECTOR && e.k != E_COND && self.is_vector(e.ty))
                         || (k != KARRAY && e.k == E_MEM && self.compatible(ety & !3, e.ty & !3))
                     {
                         break;
@@ -562,6 +578,13 @@ impl Tu {
     }
     pub(crate) extern "C" fn local_init(&mut self, l: Ex) -> Res<Ty> {
         let t = *self.t(l.ty);
+        if l.k == E_VAR && t.kind == KVECTOR {
+            self.next()?;
+            let e = self.vector_in_braces(l.ty)?;
+            let s = self.assign(l, e)?;
+            self.discard(s)?;
+            return Ok(l.ty);
+        }
         if l.k == E_VAR {
             let mut depth = 0;
             while self.eat(LC)? {
@@ -646,12 +669,24 @@ impl Tu {
         let t = *self.t(ty);
         if self.depth == 0 || self.in_static != 0 {
             let g = self.g.link.local(b"", false);
+            let noted = self.g.link.noted();
             let ty = self.static_init(g, ty, t.align)?;
+            if t.kind == KVECTOR && noted == self.g.link.noted() {
+                self.g.link.syms[g].fl |= G_CONSTANT;
+            }
             return Ok(memx(self.gaddr(g, 0), ty));
+        }
+        if t.kind == KVECTOR && t.mt < AGG {
+            self.next()?;
+            let value = self.vector_in_braces(ty)?;
+            return Ok(Ex {
+                fl: X_TEMP,
+                ..value
+            });
         }
         self.require_initializable_type(ty)?;
         self.take_from_frame(t.size)?;
-        let v = self.block_var(AGG, t.size.max(0) as u32, t.align.min(16));
+        let v = self.block_var(AGG, t.size.max(0) as u32, t.align);
         let l = memx(self.laddr(v, 0), ty);
         let ty = self.local_init(l)?;
         Ok(Ex { ty, ..l })

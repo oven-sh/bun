@@ -14,11 +14,12 @@ macro_rules! attrs { ($($($n:ident)? $s:literal),* $(,)?) => {
     pub(crate) const ATTRIBUTES: &[&str] = &[$($s, concat!("__", $s, "__")),*];
 } }
 attrs! {
-    AT_ALIGNED "aligned", AT_PACKED "packed", AT_NORETURN "noreturn", AT_ALWAYS_INLINE "always_inline", AT_NOINLINE "noinline", AT_WEAK "weak", AT_ALIAS "alias",
-    AT_CONSTRUCTOR "constructor", AT_DESTRUCTOR "destructor", AT_CLEANUP "cleanup", AT_MODE "mode", AT_VECTOR_SIZE "vector_size", AT_TRANSPARENT "transparent_union",
+    AT_ALIGNED "aligned", AT_PACKED "packed", AT_NORETURN "noreturn", AT_ALWAYS_INLINE "always_inline", AT_NOINLINE "noinline", AT_NOIPA "noipa", AT_WEAK "weak", AT_ALIAS "alias",
+    AT_CONSTRUCTOR "constructor", AT_DESTRUCTOR "destructor", AT_CLEANUP "cleanup", AT_MODE "mode", AT_VECTOR_SIZE "vector_size", AT_EXT_VECTOR "ext_vector_type",
+    AT_NEON_VECTOR "neon_vector_type", AT_NEON_POLYVECTOR "neon_polyvector_type", AT_TARGET "target", AT_TRANSPARENT "transparent_union",
     AT_TWICE "returns_twice", AT_GNU_INLINE "gnu_inline", "unused", AT_USED "used", "fallthrough", "format", "cold", "hot",
     "may_alias", "visibility", "deprecated", "pure", "nonnull", "warn_unused_result", AT_MS_STRUCT "ms_struct", AT_GCC_STRUCT "gcc_struct", AT_SSO "scalar_storage_order",
-    AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_NAKED "naked", AT_PTR32 "ptr32", AT_ALLOCATE "allocate", AT_SECTION "section", AT_MS_ABI "ms_abi", AT_SYSV_ABI "sysv_abi",
+    AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_NAKED "naked", AT_PTR32 "ptr32", AT_NEEDS_AVX "needs_avx", AT_ALLOCATE "allocate", AT_SECTION "section", AT_MS_ABI "ms_abi", AT_SYSV_ABI "sysv_abi",
 }
 const _: () = assert!(
     crate::pp::SPECIALS.len() < ATTR0 as usize
@@ -45,6 +46,12 @@ const A_PTR32: u32 = 1 << 16;
 pub(crate) const A_NAKED: u32 = 1 << 17;
 const A_MS_STRUCT: u32 = 1 << 18;
 const A_GCC_STRUCT: u32 = 1 << 19;
+const A_COUNTS_ELEMENTS: u32 = 1 << 20;
+const A_NEEDS_AVX: u32 = 1 << 21;
+const A_SPREADS: u32 = 1 << 22;
+/// In `mode`, beside the number of bytes.
+const MODE_OF_FLOAT: u8 = 32;
+const MODE_OF_VECTOR: u8 = 64;
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct Attr {
@@ -55,6 +62,9 @@ pub(crate) struct Attr {
     pub(crate) asm_name: u32,
     pub(crate) section: Option<Section>,
     pub(crate) mode: u8,
+    /// In bytes, or in elements.
+    pub(crate) size_of_vector: u16,
+    pub(crate) target: u32,
     pub(crate) priority: Option<NonZeroU16>,
 }
 /// Only those make a difference in which the system finds functions to call.
@@ -130,7 +140,7 @@ pub(crate) enum DeclOp {
 impl Tu {
     pub(crate) fn knows_attribute(&self, id: u32) -> bool {
         let s = self.idents[id].special;
-        s >= ATTR0 && s < AT_SSO && s != AT_VECTOR_SIZE
+        s >= ATTR0 && s < AT_SSO
     }
     #[inline(always)]
     pub(crate) fn starts_type(&self, t: Tok) -> bool {
@@ -189,7 +199,7 @@ impl Tu {
                     AT_PACKED => at.fl |= A_PACKED,
                     AT_NORETURN => at.fl |= A_NORETURN,
                     AT_ALWAYS_INLINE => at.fl |= A_ALWAYS_INLINE,
-                    AT_NOINLINE => at.fl |= A_NOINLINE,
+                    AT_NOINLINE | AT_NOIPA => at.fl |= A_NOINLINE,
                     AT_WEAK | AT_SELECTANY => at.fl |= A_WEAK,
                     AT_THREAD => at.fl |= A_THREAD,
                     AT_PTR32 => at.fl |= A_PTR32,
@@ -232,7 +242,22 @@ impl Tu {
                         self.expect(LP)?;
                         let n = self.identifier()?;
                         let n = self.name(n);
-                        at.mode = match n.strip_prefix(b"__").unwrap_or(n) {
+                        let mut n = n.strip_prefix(b"__").unwrap_or(n);
+                        if let [b'V', rest @ ..] = n {
+                            let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+                            at.size_of_vector = lossy(&rest[..digits]).parse().unwrap_or(0);
+                            at.fl |= A_COUNTS_ELEMENTS;
+                            at.mode |= MODE_OF_VECTOR;
+                            n = &rest[digits..];
+                        }
+                        at.mode |= match n {
+                            [b'H', b'F', ..] => MODE_OF_FLOAT,
+                            [b'B', b'F', ..] => MODE_OF_FLOAT | 1,
+                            b"fp16" => MODE_OF_FLOAT | 2,
+                            [b'S', b'F', ..] => MODE_OF_FLOAT | 4,
+                            [b'D', b'F', ..] => MODE_OF_FLOAT | 8,
+                            [b'X', b'F', ..] => MODE_OF_FLOAT | 16,
+                            [b'u', b'n', ..] | [b'l', b'i', ..] => 8,
                             [b'Q', b'I', ..] | [b'b', b'y', ..] => 1,
                             [b'H', b'I', ..] => 2,
                             [b'S', b'I', ..] => 4,
@@ -243,7 +268,28 @@ impl Tu {
                         self.next()?;
                         self.expect(RP)?;
                     }
-                    AT_VECTOR_SIZE => return self.err("unsupported: vector types"),
+                    AT_VECTOR_SIZE | AT_EXT_VECTOR | AT_NEON_VECTOR | AT_NEON_POLYVECTOR => {
+                        self.expect(LP)?;
+                        let Ok(size) = self.const_int()?.try_into() else {
+                            return self.err("bad size of a vector");
+                        };
+                        at.size_of_vector = size;
+                        at.mode |= MODE_OF_VECTOR;
+                        at.fl |= ((sp != AT_VECTOR_SIZE) as u32 * A_COUNTS_ELEMENTS)
+                            | ((sp == AT_EXT_VECTOR) as u32 * A_SPREADS);
+                        self.expect(RP)?;
+                    }
+                    AT_NEEDS_AVX => at.fl |= A_NEEDS_AVX,
+                    AT_TARGET => {
+                        self.expect(LP)?;
+                        let mut names = Vec::new();
+                        while self.tok.k() == STR {
+                            self.string_bytes(&mut names)?;
+                            self.eat(lex::COMMA)?;
+                        }
+                        at.target = self.intern_str(&names);
+                        self.expect(RP)?;
+                    }
                     AT_MS_STRUCT => at.fl |= A_MS_STRUCT,
                     AT_GCC_STRUCT => at.fl |= A_GCC_STRUCT,
                     AT_MS_ABI | AT_SYSV_ABI
@@ -265,16 +311,58 @@ impl Tu {
         }
         Ok(())
     }
-    fn apply_mode(&mut self, ty: Ty, mode: u8) -> Ty {
-        let u = self.is_unsigned(ty) as u32 * 4;
-        (match mode {
-            1 => T_SCHAR,
-            2 => T_SHORT,
-            4 => T_INT,
-            8 => self.t_ptrdiff,
-            _ => T_I128,
-        } + u)
-            | ty & 3
+    /// To what a pointer points to, an array consists of or a function returns.
+    #[cold]
+    fn apply_mode(&mut self, ty: Ty, at: &mut Attr) -> Res<Ty> {
+        self.check_depth()?;
+        let t = *self.t(ty);
+        if at.mode & MODE_OF_VECTOR != 0 && (KPTR..=KFUNC).contains(&t.kind) && !self.is_record(ty)
+        {
+            let base = self.apply_mode(t.base, at)?;
+            let new = match t.kind {
+                KPTR => self.ptr_to(base),
+                KARRAY => self.array_of(base, t.len)?,
+                KVLA => return self.err("unsupported: this way to declare vectors"),
+                _ => {
+                    let function = self.clone_type(ty);
+                    self.tm(function).base = base;
+                    function
+                }
+            };
+            return Ok(new | ty & 3);
+        }
+        let (mode, u) = (
+            core::mem::take(&mut at.mode),
+            self.is_unsigned(ty) as u32 * 4,
+        );
+        let scalar = match mode & !MODE_OF_VECTOR {
+            0 => ty & !3,
+            1 => T_SCHAR + u,
+            2 => T_SHORT + u,
+            4 => T_INT + u,
+            8 => self.t_ptrdiff + u,
+            16 => T_I128 + u,
+            float => match (float & !MODE_OF_FLOAT) as u32 {
+                half @ ..3 => T_HALF + half * 8,
+                size => T_FLOAT + size / 8 * 4,
+            },
+        };
+        if mode & MODE_OF_VECTOR == 0 {
+            return Ok(scalar | ty & 3);
+        }
+        let (size, mut len) = (self.t(scalar).size.max(1), at.size_of_vector as i64);
+        if at.fl & A_COUNTS_ELEMENTS == 0 {
+            len = if len % size == 0 { len / size } else { 0 };
+            if len.count_ones() != 1 {
+                return self.err("bad size of a vector");
+            }
+        }
+        let mut vector = self.vector_of(scalar, len, at.fl & A_NEEDS_AVX != 0)?;
+        if at.fl & A_SPREADS != 0 {
+            vector = self.clone_type(vector);
+            self.tm(vector).fl |= TF_SPREADS;
+        }
+        Ok(vector | ty & 3)
     }
     fn aligned_type(&mut self, ty: Ty, align: u32) -> Ty {
         let t = self.clone_type(ty);
@@ -404,7 +492,7 @@ impl Tu {
                 T_INT + u
             };
         }
-        if atomic && self.t(s.ty).mt == F80 {
+        if atomic && (F80..AGG).contains(&self.t(s.ty).mt) {
             return self.err("unsupported: atomic of this type");
         }
         if atomic && self.t(s.ty).mt < AGG {
@@ -412,8 +500,7 @@ impl Tu {
             self.tm(s.ty).fl |= TF_ATOMIC;
         }
         if s.at.mode != 0 {
-            s.ty = self.apply_mode(s.ty, s.at.mode);
-            s.at.mode = 0;
+            s.ty = self.apply_mode(s.ty, &mut s.at)?;
         }
         s.ty |= q;
         Ok(s)
@@ -487,7 +574,7 @@ impl Tu {
                 }
                 self.attributes(&mut mat)?;
                 if mat.mode != 0 {
-                    mty = self.apply_mode(mty, mat.mode);
+                    mty = self.apply_mode(mty, &mut mat)?;
                 }
                 if self.kind(mty) == KVLA {
                     return self.err("unsupported: variable length member");
@@ -574,6 +661,7 @@ impl Tu {
             if pack != 0 {
                 a = a.min(pack);
             }
+            self.g.misplaces_vectors |= t.align >= 16 && a < t.align as u64;
             let bytes = t.size.max(0) as u64;
             if is_union {
                 bit = 0;
@@ -1089,7 +1177,7 @@ impl Tu {
                     break;
                 }
                 if s.at.mode != 0 {
-                    ty = self.apply_mode(ty, s.at.mode);
+                    ty = self.apply_mode(ty, &mut s.at)?;
                 }
                 let mut ty = self.adjust_parameter(ty);
                 if self.t(ty).fl & TF_TRANSPARENT != 0 && name == 0 {
@@ -1120,7 +1208,11 @@ impl Tu {
         if self.tok.k() == RP || self.tok.k() == lex::COMMA {
             return Ok(s.ty);
         }
-        self.declarator(s.ty, &mut 0, &mut s.at)
+        let ty = self.declarator(s.ty, &mut 0, &mut s.at)?;
+        if s.at.mode != 0 {
+            return self.apply_mode(ty, &mut s.at);
+        }
+        Ok(ty)
     }
 
     /// The symbol of something with linkage. At file scope a name has one symbol, however often it is declared.
@@ -1224,7 +1316,7 @@ impl Tu {
             }
         }
         if at.mode != 0 {
-            *ty = self.apply_mode(*ty, at.mode);
+            *ty = self.apply_mode(*ty, at)?;
         }
         Ok(())
     }
@@ -1423,7 +1515,7 @@ impl Tu {
                 self.typedef(name, ty, &at);
             } else if s.storage == K_REGISTER {
                 self.declare_global_register(name, ty, at.asm_name)?;
-            } else {
+            } else if !self.only_announces_intrinsic(name) {
                 let fl = self.sym_flags(name, &at, s.storage);
                 let is_fn = self.kind(ty) == KFUNC;
                 if is_fn && self.t(ty).fl & TF_OLD != 0 && self.t(ty).nall != 0 {
@@ -1440,6 +1532,9 @@ impl Tu {
                     }
                 }
                 self.asm.note_if_naked(sym, &mut at);
+                if is_fn {
+                    self.note_features(sym, at.target);
+                }
                 if at.alias != 0 {
                     let g = self.gsym_of(sym);
                     let target = self.idents[at.alias].sym;
@@ -1534,16 +1629,8 @@ impl Tu {
         let align = t.align.max(align);
         self.require_initializable_type(ty)?;
         self.take_from_frame(t.size)?;
-        if align > 16 && t.size >= 0 {
-            let raw = self.named_var(AGG, t.size as u32 + align, 16);
-            let a = self.laddr(raw, align as i32 - 1);
-            let m = self.iconst(I64, -(align as i64));
-            let a = self.mk2(AND, I64, 0, 0, a, m, 0);
-            let v = self.named_var(I64, 8, 8);
-            let s = self.set_var(v, a);
-            self.eval(s);
-            self.declare(name, SY_VLA, ty, v);
-            return Ok(memx(self.var_node(v), ty));
+        if align > 16 {
+            self.take_from_frame(align as i64)?;
         }
         let v = self.named_var(t.mt, t.size.max(0) as u32, align);
         if t.mt < AGG && t.fl & TF_ATOMIC == 0 {
@@ -1606,6 +1693,7 @@ impl Tu {
                 let block = self.f.scope;
                 let e = self.assignment()?;
                 let e = self.rv(e)?;
+                let e = self.rounded(e)?;
                 let inner = std::mem::replace(&mut self.f.scope, block);
                 let l = self.declare_local(name, e.ty | ty & 3, at.align)?;
                 self.f.scope = inner;

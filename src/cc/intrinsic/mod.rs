@@ -1,0 +1,320 @@
+//! `_mm_add_ps`, `vaddq_f32` and the like, which no header declares.
+mod x64;
+
+use crate::expr::*;
+use crate::features::Features;
+use crate::ir::*;
+use crate::lex::{self, *};
+use crate::link::hash;
+use crate::stmt::Body;
+use crate::target::Arch;
+use crate::types::*;
+use crate::util::{lossy, sort_indices};
+use crate::*;
+
+const MOST_PARAMETERS: usize = MOST_OPERANDS_OF_INSN;
+
+/// The hash of the name of each entry, where the entry is, and where the line above it is.
+#[derive(Default)]
+pub(crate) struct Index(Vec<[u32; 3]>);
+
+#[derive(Copy, Clone)]
+struct Row {
+    signature: &'static [u8],
+    body: &'static [u8],
+    word: Option<&'static [u8]>,
+    size: Option<u32>,
+}
+
+fn is_mark(c: u8) -> bool {
+    c.is_ascii_uppercase() || matches!(c, b'-' | b'!' | b'^')
+}
+
+fn split_at_char(text: &[u8], c: u8) -> (&[u8], Option<&[u8]>) {
+    match bun_highway::index_of_char(text, c) {
+        Some(at) => (&text[..at], Some(&text[at + 1..])),
+        None => (text, None),
+    }
+}
+
+/// The marks, the name, the word and the size.
+fn parts_of_entry(rest: &[u8]) -> (&[u8], &[u8], Option<&[u8]>, Option<u32>) {
+    let entry = &rest[..rest.iter().take_while(|&&c| c > b' ').count()];
+    let (entry, size) = match entry {
+        [entry @ .., b'/', digit] => (entry, Some((digit - b'0') as u32)),
+        _ => (entry, None),
+    };
+    let (name, word) = split_at_char(entry, b':');
+    let (marks, name) = name.split_at(name.iter().take_while(|&&c| is_mark(c)).count());
+    (marks, name, word, size)
+}
+
+impl Index {
+    fn of(table: &[u8]) -> Index {
+        let (mut all, mut header, mut at) = (Vec::with_capacity(table.len() / 16), 0, 0);
+        while let (line, Some(_)) = split_at_char(&table[at..], b'\n') {
+            if line.starts_with(b" ") {
+                let blanks = (0..line.len()).filter(|&i| line[i] == b' ');
+                all.extend(blanks.map(|i| {
+                    let name = parts_of_entry(&line[i + 1..]).1;
+                    [hash(name), (at + i + 1) as u32, header]
+                }));
+            } else {
+                header = at as u32;
+            }
+            at += line.len() + 1;
+        }
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        sort_indices(&mut order, &|i| all[i][0] as u64);
+        Index(order.into_iter().map(|i| all[i]).collect())
+    }
+
+    /// Of the entries whose marks are all right, the one that has the most.
+    fn find(&self, table: &'static [u8], name: &[u8], holds: &dyn Fn(u8) -> bool) -> Option<Row> {
+        let key = hash(name);
+        let rest = &self.0[self.0.partition_point(|it| it[0] < key)..];
+        let (header, (_, _, word, size)) = (rest.iter().take_while(|it| it[0] == key))
+            .map(|it| (it[2], parts_of_entry(&table[it[1] as usize..])))
+            .filter(|(_, it)| it.1 == name && it.0.iter().all(|&mark| holds(mark)))
+            .max_by_key(|(_, it)| it.0.len())?;
+        let line = split_at_char(&table[header as usize..], b'\n').0;
+        let (signature, body) = split_at_char(line, b' ');
+        Some(Row {
+            signature,
+            body: body.unwrap_or_default(),
+            word,
+            size,
+        })
+    }
+}
+
+/// The first one.
+fn name_with_word(table: &'static [u8], word: &[u8]) -> Option<&'static [u8]> {
+    b" \n/".iter().find_map(|&end| {
+        let ahead = &table[..bun_highway::memmem(table, &[b":", word, &[end]].concat())?];
+        Some(parts_of_entry(&ahead[bun_highway::last_index_of_char(ahead, b' ')? + 1..]).1)
+    })
+}
+
+/// What a row comes to for one name.
+enum Made {
+    /// The type of the function, a letter for the result and for each parameter, flags, and the text.
+    Instruction(String, [Vec<u8>; 3]),
+    /// The type and the body.
+    Function(String, String),
+    /// The type of a function from the vector of elements to the result.
+    List(String, Order),
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum Order {
+    LowestFirst,
+    HighestFirst,
+}
+
+#[derive(Copy, Clone)]
+enum Kind {
+    /// The pattern, and the parameter that becomes the first operand.
+    Instruction(u32, u32),
+    Function(u32),
+    List(Order),
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    /// By the name.
+    known: Vec<(u32, Features, Ty, Kind)>,
+}
+
+/// With other numbers for the operands.
+fn renumbered(text: &[u8], new: &dyn Fn(u8) -> u8) -> Vec<u8> {
+    let mut all = text.to_vec();
+    let mut at = 0;
+    while let Some(found) = bun_highway::index_of_char(&all[at..], b'%') {
+        at += found + 1;
+        match all[at..] {
+            [b'%', ..] => at += 1,
+            [digit @ b'1'..=b'9', ..] => all[at] = new(digit - b'0') + b'0',
+            [_, digit @ b'1'..=b'9', ..] => all[at + 1] = new(digit - b'0') + b'0',
+            _ => {}
+        }
+    }
+    all
+}
+
+fn replaced(text: &[u8], c: u8, with: &[u8]) -> Vec<u8> {
+    let (mut all, mut rest) = (Vec::with_capacity(text.len() + with.len()), text);
+    while let (ahead, Some(behind)) = split_at_char(rest, c) {
+        all.extend(ahead);
+        all.extend(with);
+        rest = behind;
+    }
+    all.extend(rest);
+    all
+}
+
+impl Tu {
+    fn make_intrinsic(&mut self, id: u32, features: Features) -> Option<Made> {
+        let (name, target) = (
+            self.idents[id].name(&self.long_names),
+            self.g.options.target,
+        );
+        match target.arch {
+            Arch::X64 => x64::make(&mut self.g.intrinsics, name, features, target),
+            Arch::Arm64 => None,
+        }
+    }
+
+    pub(crate) fn is_intrinsic(&mut self, id: u32) -> bool {
+        self.make_intrinsic(id, 0).is_some()
+    }
+
+    /// Microsoft's headers declare what they use.
+    pub(crate) fn only_announces_intrinsic(&mut self, id: u32) -> bool {
+        self.g.options.target.follows_microsoft()
+            && self.tok.k() == SEMI
+            && matches!(
+                self.name(id),
+                [b'_', b'm', b'm' | b'_', ..] | [b'_', b'_', b'r', ..] | [b'_', b'x', ..]
+            )
+            && self.lookup(id) == 0
+            && self.is_intrinsic(id)
+    }
+
+    /// Sees nothing of the program.
+    fn body_with(&mut self, text: &[u8]) -> Body {
+        // What the lexer knows about the end of the text is no longer true.
+        self.block = 0;
+        let mut last_predefined = self.intern_str(b"__fp16");
+        last_predefined = self.idents[last_predefined].sym;
+        while self.syms[last_predefined].prev != 0 {
+            last_predefined = self.syms[last_predefined].prev;
+        }
+        Body {
+            tu: self.index,
+            p: self.g.text.add(&[text]) as usize,
+            bytes: text.len() as u32 - 1,
+            file: self.file,
+            dir: self.dir,
+            syms: last_predefined + 1,
+            presumed: self.presumed,
+            ..Body::NONE
+        }
+    }
+
+    fn type_in_text(&mut self, text: &str) -> Res<Ty> {
+        let body = self.body_with(&[text.as_bytes(), b";"].concat());
+        let outer = self.begin_late(&body)?;
+        self.next()?;
+        let ty = self.type_name()?;
+        self.end_late(outer);
+        Ok(ty)
+    }
+
+    fn read_intrinsic(&mut self, made: Made) -> Res<(Ty, Kind)> {
+        Ok(match made {
+            Made::Instruction(ty, [mut letters, flags, text]) => {
+                let first = (1..letters.len()).find(|&i| matches!(letters[i], b't' | b'0'));
+                let first = first.unwrap_or(1).min(letters.len() - 1);
+                letters[1.min(first)..=first].rotate_right((first > 1) as usize);
+                let first = first as u8;
+                let text = renumbered(&text, &|it| match it {
+                    _ if it == first => 1,
+                    _ => it + (it < first) as u8,
+                });
+                let description = [&letters[..], &flags, b" ", &text].concat();
+                let arch = self.g.options.target.arch;
+                let Some(pattern) = self.g.link.patterns.described_by(&description, arch) else {
+                    return self.err("there is no such instruction");
+                };
+                (
+                    self.type_in_text(&ty)?,
+                    Kind::Instruction(pattern, first as u32),
+                )
+            }
+            Made::Function(ty, body) => {
+                let ty = self.type_in_text(&ty)?;
+                let body = Body {
+                    ty,
+                    ..self.body_with(&body.as_bytes()[1..])
+                };
+                (ty, Kind::Function(self.g.bodies.add(body)))
+            }
+            Made::List(ty, order) => (self.type_in_text(&ty)?, Kind::List(order)),
+        })
+    }
+
+    /// The name has been read, and the parenthesis comes next.
+    pub(crate) fn intrinsic(&mut self, id: u32) -> Res<Option<Ex>> {
+        let features = self.f.features | self.g.features_of_machine;
+        let known = &self.intrinsics.known;
+        let at = known.partition_point(|it| (it.0, it.1) < (id, features));
+        let (ty, kind) = match known.get(at) {
+            Some(it) if (it.0, it.1) == (id, features) => (it.2, it.3),
+            _ => {
+                let Some(made) = self.make_intrinsic(id, features) else {
+                    return Ok(None);
+                };
+                let (ty, kind) = self.read_intrinsic(made)?;
+                self.intrinsics.known.insert(at, (id, features, ty, kind));
+                (ty, kind)
+            }
+        };
+        match kind {
+            Kind::Instruction(pattern, first) => self.call_of_instruction(ty, pattern, first),
+            Kind::List(order) => self.call_with_elements(ty, order),
+            Kind::Function(body) => {
+                let is_in_code = self.depth != 0 && self.in_static == 0;
+                match self.template_of(body)?.filter(|_| is_in_code) {
+                    Some(template) => self.inline_call(&template, ty),
+                    None => self.err(&format!("{} cannot be used here", lossy(self.name(id)))),
+                }
+            }
+        }
+        .map(Some)
+    }
+
+    fn call_of_instruction(&mut self, ty: Ty, pattern: u32, first: u32) -> Res<Ex> {
+        let (f, base, mut slots) = (*self.t(ty), self.args.n(), [0; MOST_PARAMETERS]);
+        self.next()?;
+        for i in 0..f.n {
+            if self.tok.k() == RP {
+                return self.err("too few arguments");
+            } else if i != 0 {
+                self.expect(lex::COMMA)?;
+            }
+            let e = self.assignment()?;
+            let n = self.conv(e, self.params[f.first + i].ty)?;
+            slots[i as usize] = self.hold(n);
+            self.args.push(n);
+        }
+        if self.tok.k() == lex::COMMA {
+            return self.err("too many arguments");
+        }
+        self.expect(RP)?;
+        for i in (0..f.n).rev() {
+            self.args[base + i] = self.release(slots[i as usize], self.args[base + i]);
+        }
+        if first > 1 {
+            self.args.slice_mut(base, base + first).rotate_right(1);
+        }
+        let mt = self.t(f.base).mt;
+        let n = self.instruction_from(pattern, vt_of(mt), base);
+        Ok(rvx(if mt < I32 { self.ext(mt, n) } else { n }, f.base))
+    }
+
+    fn call_with_elements(&mut self, ty: Ty, order: Order) -> Res<Ex> {
+        let f = *self.t(ty);
+        let vector = self.params[f.first].ty;
+        self.next()?;
+        let mut elements = self.list_of_elements(RP)?;
+        if elements.len() as i64 != self.t(vector).len {
+            return self.err("wrong number of arguments");
+        }
+        if order == Order::HighestFirst {
+            elements.reverse();
+        }
+        let e = self.vector_from(vector, &elements)?;
+        self.cast_vector(e, f.base)
+    }
+}

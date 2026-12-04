@@ -30,7 +30,7 @@ pub(crate) struct Statement {
 }
 
 #[derive(Clone, Default)]
-enum Form {
+pub(super) enum Form {
     #[default]
     Undecided,
     Constant(u8),
@@ -40,36 +40,40 @@ enum Form {
     Register(u8),
     Pair(u8, u8),
     SameAs(usize),
+    /// The number in the pattern, and of a register whether it is a general one.
+    Late(u8, Option<bool>),
 }
 
-struct Operand {
+pub(super) struct Operand {
     name: u32,
-    constraint: Vec<u8>,
-    e: Ex,
-    is_output: bool,
+    pub(super) constraint: Vec<u8>,
+    pub(super) e: Ex,
+    pub(super) is_output: bool,
     /// What an output holds at first.
-    first: Option<Ex>,
+    pub(super) first: Option<Ex>,
 }
 
 #[derive(Default)]
-struct Parsed {
-    text: Vec<u8>,
+pub(super) struct Parsed {
+    pub(super) text: Vec<u8>,
     is_basic: bool,
-    operands: Vec<Operand>,
-    clobbered: Set,
-    labels: Vec<u32>,
+    pub(super) is_volatile: bool,
+    pub(super) operands: Vec<Operand>,
+    pub(super) clobbered: Set,
+    pub(super) clobbers_memory: bool,
+    pub(super) labels: Vec<u32>,
 }
 
 #[derive(Copy, Clone, PartialEq)]
-enum Use {
+pub(super) enum Use {
     Read,
     Written,
     Both,
 }
 
-struct Lowering {
-    registers: &'static Registers,
-    arch: Arch,
+pub(super) struct Lowering {
+    pub(super) registers: &'static Registers,
+    pub(super) arch: Arch,
     /// By what is read, and by what is written.
     taken: [Set; 2],
     changes_frame_pointer: bool,
@@ -89,7 +93,7 @@ struct Lowering {
 }
 
 impl Lowering {
-    fn take(&mut self, among: Set, how: Use, is_pair: bool) -> Option<u8> {
+    pub(super) fn take(&mut self, among: Set, how: Use, is_pair: bool) -> Option<u8> {
         let with_neighbor = |free: Set| {
             if is_pair {
                 free & free >> 1 & 0x5555_5555
@@ -110,7 +114,7 @@ impl Lowering {
         Some(it)
     }
 
-    fn note(&mut self, set: Set, how: Use) {
+    pub(super) fn note(&mut self, set: Set, how: Use) {
         self.taken[0] |= if how == Use::Written { 0 } else { set };
         self.taken[1] |= if how == Use::Read { 0 } else { set };
     }
@@ -179,13 +183,16 @@ fn extend_with_given(text: &mut Vec<u8>, more: &str) {
 impl Tu {
     fn read_asm(&mut self) -> Res<Parsed> {
         self.next()?;
+        let mut is_volatile = false;
         while matches!(self.tok.k(), K_VOLATILE | K_INLINE | K_GOTO | K_CONST) {
+            is_volatile |= self.tok.k() == K_VOLATILE;
             self.next()?;
         }
         self.expect(LP)?;
         let mut it = Parsed {
             text: self.text_of_asm()?,
             is_basic: self.tok.k() != COLON,
+            is_volatile,
             ..Parsed::default()
         };
         for part in 0..4 {
@@ -198,6 +205,7 @@ impl Tu {
                     it.operands.push(operand);
                 } else if part == 2 {
                     let name = self.text_of_asm()?;
+                    it.clobbers_memory |= name == b"memory";
                     match register_named(&name, self.g.options.target.arch) {
                         Some(register) => it.clobbered |= one(register),
                         None if matches!(
@@ -275,6 +283,7 @@ impl Tu {
         if e.k == E_COND {
             e = self.rv(e)?;
         }
+        e = self.rounded(e)?;
         if matches!(e.k, E_RV | E_MEM) && self.nd(e.n).fl & F_SIDE != 0 {
             e.n = self.stash(e.n);
         }
@@ -329,7 +338,7 @@ impl Tu {
         Ok(())
     }
 
-    fn pinned(&self, e: Ex) -> Option<u8> {
+    pub(super) fn pinned(&self, e: Ex) -> Option<u8> {
         let v = match e.k {
             E_VAR => e.n,
             E_MEM if self.nd(e.n).op == LADDR && self.nd(e.n).b == 0 => self.nd(e.n).a,
@@ -415,7 +424,7 @@ impl Tu {
         }
     }
 
-    fn index_of_operand(&self, name: &[u8], operands: &[Operand]) -> Option<usize> {
+    pub(super) fn index_of_operand(&self, name: &[u8], operands: &[Operand]) -> Option<usize> {
         let named = || {
             operands
                 .iter()
@@ -424,7 +433,7 @@ impl Tu {
         lossy(name).parse().ok().or_else(named)
     }
 
-    fn value_or_initializer(&mut self, e: Ex) -> Res<Ex> {
+    pub(super) fn value_or_initializer(&mut self, e: Ex) -> Res<Ex> {
         if e.k == E_VAR && e.ty & 3 == Q_CONST {
             let set = self
                 .ir
@@ -442,7 +451,7 @@ impl Tu {
     }
 
     /// The value, if it is one that the text can have.
-    fn constant_for(&mut self, it: &Operand, allowed: &Allowed<'_>) -> Res<Option<u32>> {
+    pub(super) fn constant_for(&mut self, it: &Operand, allowed: &Allowed<'_>) -> Res<Option<u32>> {
         let is_address = matches!(self.kind(it.e.ty), KARRAY | KFUNC);
         if it.is_output
             || !(it.e.k == E_RV
@@ -465,7 +474,7 @@ impl Tu {
     }
 
     /// The first alternative that suits all operands, or else the last one.
-    fn choose_alternative<'a>(
+    pub(super) fn choose_alternative<'a>(
         &mut self,
         constraints: &'a [Vec<u8>],
         operands: &[Operand],
@@ -534,7 +543,7 @@ impl Tu {
         }
         let link = &self.g.link;
         Ok(match d.op {
-            LADDR if !l.changes_frame_pointer => (
+            LADDR if !l.changes_frame_pointer && self.ir.vars[d.a].align <= 16 => (
                 0,
                 format!("+{}(%rbp)", given('v', l.node(address) as usize)),
             ),
@@ -573,7 +582,7 @@ impl Tu {
     }
 
     /// A small structure as a number.
-    fn as_scalar(&self, e: Ex) -> Ex {
+    pub(super) fn as_scalar(&self, e: Ex) -> Ex {
         match self.t(e.ty).size {
             size @ (1 | 2 | 4 | 8) if self.is_record(e.ty) => memx(
                 e.n,
@@ -608,7 +617,10 @@ impl Tu {
             return Ok(());
         }
         let ty = self.nd(value.n).ty;
-        if l.registers.of_variables & one(register) != 0 && value.k == E_RV && ty <= F64 {
+        if l.registers.of_variables & one(register) != 0
+            && value.k == E_RV
+            && (ty <= F64 || (register >= VECTOR0 && ty != F80))
+        {
             let n = match register < VECTOR0 {
                 true => self.raw_bits(value.n),
                 false => self.bits_as(if ty < F32 { ty + 2 } else { ty }, value.n),
@@ -635,7 +647,9 @@ impl Tu {
         if register == l.registers.stack_pointer {
             let n = self.mk(SPSAVE, I64, F_SIDE | 0x10, 0, 0, 0, 0);
             l.results.push((to, rvx(n, to.ty & !3)));
-        } else if l.registers.of_variables & one(register) != 0 && mt <= F64 {
+        } else if l.registers.of_variables & one(register) != 0
+            && (mt <= F64 || (register >= VECTOR0 && (V128..AGG).contains(&mt)))
+        {
             let vt = vt_of(mt);
             let held = match (register < VECTOR0, vt < F32) {
                 (true, false) => vt - 2,
@@ -649,7 +663,7 @@ impl Tu {
             let v = self.temp(held);
             l.outputs.push((register, v));
             let n = self.var_node(v);
-            let n = self.bits_as(mt, n);
+            let n = self.bits_as(vt, n);
             let n = if mt < I32 { self.ext(mt, n) } else { n };
             l.results.push((to, rvx(n, to.ty & !3)));
         } else {
@@ -902,6 +916,12 @@ impl Tu {
             ahead: String::new(),
             behind: String::new(),
         };
+        if self.g.tier.is_optimizing {
+            if !self.lower_asm_late(it, l)? {
+                self.f.flags |= FN_NO_TIER;
+            }
+            return Ok(());
+        }
         let constraints: Vec<Vec<u8>> =
             it.operands.iter().map(|it| it.constraint.clone()).collect();
         let mut allowed = self.choose_alternative(&constraints, &it.operands)?;
@@ -987,11 +1007,21 @@ impl Tu {
         };
         let name = match (form, modifier) {
             (_, b'z' | b'Z') if arch == Arch::X64 => {
-                let of_float = matches!(form, Form::Memory(..)) && self.is_float(e.ty);
+                let of_float =
+                    matches!(form, Form::Memory(..) | Form::Late(_, None)) && self.is_float(e.ty);
                 let suffixes = if of_float { b"--slt" } else { b"bwlq-" };
                 (*suffixes.get(size.trailing_zeros() as usize)? as char).into()
             }
             (&Form::Constant(node), _) => return Some(vec![HOLE, node, modifier]),
+            (&Form::Late(number, Some(is_general)), 0) if arch == Arch::X64 => {
+                let by_size = if is_general { b"bwkq---" } else { b"xxxxxtg" };
+                return Some(vec![
+                    HOLE,
+                    number,
+                    *by_size.get(size.trailing_zeros() as usize)?,
+                ]);
+            }
+            (&Form::Late(number, _), _) => return Some(vec![HOLE, number, modifier]),
             (&Form::Label(number), 0) if arch == Arch::X64 => format!("${}", given('l', number)),
             (&Form::Label(number), _) => given('l', number),
             (Form::Memory(offset, base), b'H') => name_of_memory(offset + 8, base, arch),
@@ -1009,7 +1039,7 @@ impl Tu {
         Some(text)
     }
 
-    fn text_with_operands(
+    pub(super) fn text_with_operands(
         &mut self,
         it: &Parsed,
         forms: &[Form],
@@ -1131,7 +1161,7 @@ impl Tu {
         }
         // There can only be one of what has a name.
         if code.as_ref().is_ok_and(Assembled::names_code) {
-            self.f.flags |= FN_FRAME;
+            self.f.flags |= FN_FRAME | FN_NO_TIER;
         }
         let all = &mut self.g.link.statements;
         all.push(Statement {
@@ -1143,7 +1173,7 @@ impl Tu {
     }
 
     fn node_for_statement(&mut self, statement: u32, nodes: &[u32], labels: &[u32]) -> u32 {
-        self.f.flags |= FN_ASM | FN_NO_TIER;
+        self.f.flags |= FN_ASM | if labels.is_empty() { 0 } else { FN_NO_TIER };
         let at = self.ir.extra.add(labels.len() as u32);
         self.ir.extra.extend(nodes);
         self.ir.extra.extend(labels);
@@ -1159,6 +1189,9 @@ impl Tu {
     }
 
     fn node_for_text(&mut self, text: &[u8], origin: u32, nodes: &[u32], labels: &[u32]) -> u32 {
+        if self.g.tier.is_optimizing {
+            return self.plain_text_late(text);
+        }
         let statement = self.add_statement(self.index, text, origin, nodes);
         self.node_for_statement(statement, nodes, labels)
     }

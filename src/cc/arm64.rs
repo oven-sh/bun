@@ -1,4 +1,5 @@
 use crate::abi::parts;
+use crate::asm::{Bound, HAS_TO_BE_CONSTANT, Manner};
 use crate::float::{Format, LongDouble};
 use crate::frame::{Registers, Side, Variables};
 use crate::ir::*;
@@ -29,6 +30,7 @@ static REGISTERS: Registers = Registers {
     between_calls: [0xe0ff, 0x03ff_00ff << 32],
     of_no_argument: [0xe000, 0x03ff << 48],
     saved: [0x1ff8_0000, 0xff << 40],
+    widest_saved: F64,
     weight_worth_saving: [32, 24],
     of_argument: arg_reg,
 };
@@ -109,7 +111,7 @@ const STLXR: u32 = 0x0800_fc00;
 const FMOV: u32 = 0x1e20_4000;
 const FMOV_TO_GPR: u32 = 0x1e26_0000;
 const FMOV_FROM_GPR: u32 = 0x1e27_0000;
-static LOADS: [u32; 9] = [
+static LOADS: [u32; 10] = [
     0x39c0_0000,
     0x3940_0000,
     0x79c0_0000,
@@ -119,6 +121,7 @@ static LOADS: [u32; 9] = [
     0xbd40_0000,
     0xfd40_0000,
     0x3dc0_0000,
+    0x3dc0_0000,
 ];
 static LOADS_TO_64_BITS: [u32; 5] = [
     0x3980_0000,
@@ -127,7 +130,7 @@ static LOADS_TO_64_BITS: [u32; 5] = [
     0x7940_0000,
     0xb980_0000,
 ];
-static STORES: [u32; 9] = [
+static STORES: [u32; 10] = [
     0x3900_0000,
     0x3900_0000,
     0x7900_0000,
@@ -136,6 +139,7 @@ static STORES: [u32; 9] = [
     0xf900_0000,
     0xbd00_0000,
     0xfd00_0000,
+    0x3d80_0000,
     0x3d80_0000,
 ];
 /// By the logarithm of the size.
@@ -146,7 +150,7 @@ static STORES_OF_VECTORS: [u32; 5] = [
     0xfd00_0000,
     0x3d80_0000,
 ];
-static LOG_OF_SIZE: [u8; 9] = [0, 0, 1, 1, 2, 3, 2, 3, 4];
+static LOG_OF_SIZE: [u8; 10] = [0, 0, 1, 1, 2, 3, 2, 3, 4, 4];
 
 #[inline(always)]
 fn wide(ty: u8) -> u32 {
@@ -456,7 +460,7 @@ impl<'a> Gen<'a> {
     fn mov(&mut self, ty: u8, d: u8, s: u8) {
         match ty {
             ..=I64 => self.rrr(wide(ty) | ORR_REG, d, ZR, s),
-            F80 => self.rrr(0x4ea0_1c00, d, s, s),
+            F80.. => self.rrr(0x4ea0_1c00, d, s, s),
             _ => self.rr(FMOV | double(ty), d, s),
         }
     }
@@ -767,7 +771,7 @@ impl<'a> Gen<'a> {
         }
     }
     fn spill_reg(&mut self, ty: u8, r: u8) -> Mem {
-        let s = self.slot(if ty == F80 { 16 } else { 8 });
+        let s = self.slot(if ty >= F80 { 16 } else { 8 });
         self.store(ty, s, r);
         self.release(r);
         s
@@ -1476,7 +1480,7 @@ impl<'a> Gen<'a> {
             STORE if d.c != ORDERED => {
                 let b = self.narrow(d.x, d.b);
                 let y = self.n(b);
-                if y.op == FCONST && y.imm() == 0 && d.x != F80 {
+                if y.op == FCONST && y.imm() == 0 && d.x <= F64 {
                     let m = self.addr_once(d.a, d.x);
                     self.store(d.x - 2, m, ZR);
                     return self.release_address(m);
@@ -1730,6 +1734,8 @@ impl<'a> Gen<'a> {
         let (r, bits) = (self.dst(d.ty, hint), d.imm() as u64);
         if bits == 0 {
             self.rr(0x2f00_e400, r, 0);
+        } else if d.ty == V128 {
+            self.rr(0x6f07_e7e0, r, 0);
         } else if d.ty != F80 && bits << 16 == 0 && matches!(bits >> 54 & 0x1ff, 0xff | 0x100) {
             let imm = (bits >> 56 & 0x80 | bits >> 48 & 0x7f) as u32;
             self.rr(0x1e20_1000 | double(d.ty) | imm << 13, r, 0);
@@ -1879,6 +1885,7 @@ impl<'a> Gen<'a> {
                 r
             }
             ASM => self.val(d.a, hint),
+            INSN => self.instruction(d, hint),
             LOAD => {
                 let size = (LOG_OF_SIZE[d.x as usize] as u32) << 30;
                 let r = self.unary(LDAR | size, d.ty, d.a, hint);
@@ -1892,6 +1899,91 @@ impl<'a> Gen<'a> {
                 NONE
             }
         }
+    }
+    #[inline(never)]
+    fn instruction(&mut self, d: &Node, hint: u8) -> u8 {
+        let (p, count) = (self.link.patterns.at(d.a), d.c as usize);
+        if p.effects & P_KEEPS_BITS != 0 {
+            return self.val(self.x(d.b), hint);
+        }
+        let mut bound = [Bound::default(); 1 + MOST_OPERANDS_OF_INSN];
+        let (result, operands) = bound.split_at_mut(1);
+        let mut kept = [None; MOST_OPERANDS_OF_INSN];
+        let (mut is_tied, mut is_apart) = (false, false);
+        for i in operands_in_order(self.nodes, self.extra, d) {
+            let n = self.x(d.b + i as u32);
+            let (x, how) = (self.n(n), self.link.patterns.how(p, p.results + i as u32));
+            is_tied |= how & H_CONTINUES != 0;
+            is_apart |= how & H_APART != 0;
+            if how & H_NUMBER != 0 && x.op == CONST {
+                (operands[i].kind, operands[i].value) = (B_NUMBER, x.imm());
+                continue;
+            } else if how & (H_NUMBER | H_OR_REGISTER) == H_NUMBER {
+                self.link.fail(HAS_TO_BE_CONSTANT.into());
+                return NONE;
+            }
+            for (it, kept) in operands.iter().zip(&mut kept) {
+                if it.ty != 0 && kept.is_none() && !Self::is_leaf(x) && self.crowds(x, it.register)
+                {
+                    *kept = Some(self.spill_reg(it.ty, it.register));
+                }
+            }
+            let continues = how & H_CONTINUES != 0;
+            operands[i] = Bound {
+                kind: if how & H_MEMORY != 0 {
+                    B_MEMORY
+                } else {
+                    B_REGISTER
+                },
+                ty: x.ty,
+                register: self.val(n, if continues { self.if_temp(hint) } else { NONE }),
+                ..Bound::default()
+            };
+        }
+        for (it, kept) in operands.iter_mut().zip(kept) {
+            if let Some(m) = kept {
+                it.register = self.load_any(it.ty, NONE, m);
+            }
+        }
+        let registers = |among: &[Bound]| {
+            let held = among.iter().filter(|it| it.ty != 0);
+            held.fold(0, |all, it| all | bit(it.register))
+        };
+        let (mut r, others) = (NONE, registers(&operands[is_tied as usize..]));
+        let if_unused = if others & bit(hint) != 0 { NONE } else { hint };
+        if is_tied {
+            r = operands[0].register;
+            if !self.is_temp(r) && r != if is_apart { if_unused } else { hint } {
+                r = self.dst(d.ty, if_unused);
+                self.mov(operands[0].ty, r, operands[0].register);
+                operands[0].register = r;
+            }
+        } else if p.results != 0 && (is_apart || self.link.patterns.how(p, 0) & H_APART != 0) {
+            r = self.dst(d.ty, if_unused);
+        }
+        self.free |= others & self.pool;
+        if p.results != 0 && r == NONE {
+            r = self.dst(d.ty, hint);
+        }
+        (result[0].ty, result[0].register) = (d.ty, r);
+        let manner = Manner {
+            has_vex: false,
+            scratch_vector: V31,
+            scratch_integer: X16,
+        };
+        let bound = &bound[1 - p.results as usize..1 + count];
+        match self.link.encode(d.a, bound, manner) {
+            Ok((bytes, _)) => {
+                let end = self.pc + bytes.len();
+                if end > self.code.len() {
+                    self.code.resize(end + (1 << 14), 0);
+                }
+                self.code[self.pc..end].copy_from_slice(bytes);
+                self.pc = end;
+            }
+            Err(message) => self.link.fail(message),
+        }
+        r
     }
     fn extend_sign(&mut self, mt: u8, r: u8) {
         if mt == I8 || mt == I16 {
@@ -2476,7 +2568,7 @@ impl<'a> Gen<'a> {
         }
         // A register is written when its argument has been moved away.
         let (mut sources, mut moved) = (waiting, NONE);
-        let aside = |r: u8| if r < V0 { (I64, X16) } else { (F64, V31) };
+        let aside = |r: u8| if r < V0 { (I64, X16) } else { (V128, V31) };
         while waiting != 0 {
             let (before, mut left) = (waiting, waiting);
             while left != 0 {

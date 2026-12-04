@@ -191,6 +191,7 @@ pub struct Link {
     pub(crate) libraries: Vec<Vec<u8>>,
     pub(crate) objects: object::State,
     pub(crate) statements: Vec<asm::Statement>,
+    pub(crate) patterns: asm::Patterns,
     /// Of the function that is being generated: the node, and where its code lies.
     pub(crate) statements_placed: Vec<[u32; 2]>,
     pub(crate) search: library::Search,
@@ -555,6 +556,9 @@ impl Link {
         let at = self.bump(LITERALS, bytes.len() as u64, align);
         self.write(at, bytes);
         at
+    }
+    pub(crate) fn holds_literals(&self, at: u32, size: u32) -> bool {
+        at >= AREAS[LITERALS] && at.saturating_add(size) <= self.top[LITERALS]
     }
     /// Stays where it is, however often a body is read.
     pub(crate) fn string(&mut self, bytes: &[u8], align: u64) -> u32 {

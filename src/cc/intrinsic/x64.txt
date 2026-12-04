@@ -1,0 +1,753 @@
+Intrinsics for x64. A line that starts with a letter has the types of the result and the parameters, and then either the description
+of an instruction or C. The entries below it are name:word/size of a lane. src/cc/intrinsic/x64.rs says what the letters mean.
+
+vvv =0oc ~@ %2,[%1,]%0
+ add_epi#:padd# adds_epi#:padds# adds_epu#:paddus# add_p*:add* mul_p*:mul* and_p*:and* or_p*:or* xor_p*:xor*
+ and_si+:pand or_si+:por xor_si+:pxor Zand_si+:vpandq Zor_si+:vporq Zxor_si+:vpxorq and_epi#:vpand# or_epi#:vpor# xor_epi#:vpxor#
+ avg_epu#:pavg# cmpeq_epi#:pcmpeq# cmpeq_p*:cmpeq* cmpneq_p*:cmpneq* cmpord_p*:cmpord* cmpunord_p*:cmpunord*
+ max_epi#:pmaxs# max_epu#:pmaxu# min_epi#:pmins# min_epu#:pminu#
+ max_epi64:vpmaxsq max_epu64:vpmaxuq min_epi64:vpminsq min_epu64:vpminuq
+ mul_epi32:pmuldq/8 mul_epu32:pmuludq/8 mulhi_epi16:pmulhw mulhi_epu16:pmulhuw mulhrs_epi16:pmulhrsw mullo_epi#:pmull#
+ mullo_epi64:vpmullq madd_epi16:pmaddwd/4 sad_epu8:psadbw/8 gf2p8mul_epi8:gf2p8mulb
+vvv =0o ~@ %2,[%1,]%0
+ sub_epi#:psub# subs_epi#:psubs# subs_epu#:psubus# add_s*:add* mul_s*:mul* sub_*:sub* div_*:div* max_*:max* min_*:min*
+ andnot_p*:andn* andnot_si+:pandn Zandnot_si+:vpandnq andnot_epi#:vpandn# addsub_p*:addsub* hadd_p*:hadd* hsub_p*:hsub*
+ hadd_epi#:phadd# hadds_epi16:phaddsw hsub_epi#:phsub# hsubs_epi16:phsubsw cmpgt_epi#:pcmpgt# maddubs_epi16:pmaddubsw
+ cmpeq_s*:cmpeq* cmpneq_s*:cmpneq* cmpord_s*:cmpord* cmpunord_s*:cmpunord* cmplt_*:cmplt* cmple_*:cmple* cmpnlt_*:cmpnlt*
+ cmpnle_*:cmpnle* packs_epi16:packsswb/1 packs_epi32:packssdw/2 packus_epi16:packuswb/1 packus_epi32:packusdw/2
+ unpackhi_epi8:punpckhbw unpackhi_epi16:punpckhwd unpackhi_epi32:punpckhdq unpackhi_epi64:punpckhqdq unpackhi_p*:unpckh*
+ unpacklo_epi8:punpcklbw unpacklo_epi16:punpcklwd unpacklo_epi32:punpckldq unpacklo_epi64:punpcklqdq unpacklo_p*:unpckl*
+ shuffle_epi8:pshufb sign_epi#:psign# sqrt_s*:sqrt* rcp_sh:vrcpsh rsqrt_sh:vrsqrtsh rcp14_s*:vrcp14* rsqrt14_s*:vrsqrt14*
+ getexp_s*:vgetexp* scalef_*:vscalef* sllv_epi#:vpsllv# srlv_epi#:vpsrlv# srav_epi#:vpsrav# rolv_epi#:vprolv# rorv_epi#:vprorv#
+ aesdec_si128:aesdec aesdeclast_si128:aesdeclast aesenc_si128:aesenc aesenclast_si128:aesenclast
+ aesdec_epi128:vaesdec aesdeclast_epi128:vaesdeclast aesenc_epi128:vaesenc aesenclast_epi128:vaesenclast
+ permutexvar_epi#:vperm# multishift_epi64_epi8:vpmultishiftqb sm4key4_epi32:vsm4key4 sm4rnds4_epi32:vsm4rnds4
+ rot_epi#:vprot# sha_epi#:vpsha# shl_epi#:vpshl#
+ comeq_epi#:vpcomeq# comneq_epi#:vpcomneq# comlt_epi#:vpcomlt# comle_epi#:vpcomle# comgt_epi#:vpcomgt# comge_epi#:vpcomge#
+ comeq_epu#:vpcomequ# comneq_epu#:vpcomnequ# comlt_epu#:vpcomltu# comle_epu#:vpcomleu# comgt_epu#:vpcomgtu# comge_epu#:vpcomgeu#
+ comfalse_epi#:vpcomfalse# comtrue_epi#:vpcomtrue# comfalse_epu#:vpcomfalseu# comtrue_epu#:vpcomtrueu#
+vvv =0r ~@ %2,[%1,]%0
+ move_s*:mov* movehl_ps:movhlps movelh_ps:movlhps
+vvv =tr @ %2,%0
+ sha1msg1_epu32:sha1msg1 sha1msg2_epu32:sha1msg2 sha1nexte_epu32:sha1nexte sha256msg1_epu32:sha256msg1
+ sha256msg2_epu32:sha256msg2 sha512msg2_epi64:vsha512msg2
+vvv =rr vfrcz@ %2,%S;vmov@ %S,%1,%0
+ frcz_s*:*
+iii =tr @ %2,%0
+ extract_si64:extrq insert_si64:insertq
+vvvx =tr @ %2,%0
+ sha512msg1_epi64:vsha512msg1
+vvvvx =trr @ %3,%2,%0
+ sha512rnds2_epi64:vsha512rnds2
+vvv &rr @ %2,%1,%0
+ fmul_pch:vfmulcph mul_pch:vfmulcph fcmul_pch:vfcmulcph cmul_pch:vfcmulcph
+ fmul_sch:vfmulcsh mul_sch:vfmulcsh fcmul_sch:vfcmulcsh cmul_sch:vfcmulcsh
+vvv >$_@(b,a)
+ cmpgt_p*:cmplt_$s cmpge_p*:cmple_$s cmpngt_p*:cmpnlt_$s cmpnge_p*:cmpnle_$s cmplt_epi#:cmpgt_$s
+vvv >$_move_$s(a,$_@(b,a))
+ cmpgt_s*:cmplt_$s cmpge_s*:cmple_$s cmpngt_s*:cmpnlt_$s cmpnge_s*:cmpnle_$s
+vvv >($D)a*($D)b
+ mullox_epi64 mullo_epi8
+vvix =0o ~@ %2,[%1,]%0
+ sll_epi#:psll# srl_epi#:psrl# sra_epi#:psra# sra_epi64:vpsraq
+vvi =ro @ %2,%1,%0
+ permutevar_p*:vpermil*
+viv =ro @ %2,%1,%0
+ permutexvar_p*:vperm* permutexvar_ph:vpermw
+vvi =or @ %1,%2,%0
+ permutevar8x32_epi32:vpermd permutevar8x32_ps:vpermps
+vvs =0o ~@ %2,[%1,]%0
+ cvtss_sd:cvtss2sd cvtss_sh:vcvtss2sh
+vvd =0o ~@ %2,[%1,]%0
+ cvtsd_ss:cvtsd2ss cvtsd_sh:vcvtsd2sh
+vvh =ro @ %2,%1,%0
+ cvtsh_*:vcvtsh2*
+vvl =0o ~@ %2,[%1,]%0
+ cvtsi32_*:cvtsi2*l cvti32_*:vcvtsi2*l cvtu32_*:vcvtusi2*l
+ssl =0o ~@ %2,[%1,]%0
+ cvt_si2ss:cvtsi2ssl
+vvq =0o ~@ %2,[%1,]%0
+ cvtsi64_*:cvtsi2*q cvtsi64x_*:cvtsi2*q cvti64_*:vcvtsi2*q cvtu64_*:vcvtusi2*q
+vss =ro @ %2,%1,%0
+ cvtne2ps_pbh:vcvtne2ps2bf16 cvtx2ps_ph:vcvt2ps2phx
+vhh =ro @ %2,%1,%0
+ cvt2ph_bf8:vcvt2ph2bf8/1 cvt2ph_hf8:vcvt2ph2hf8/1 cvts_2ph_bf8:vcvt2ph2bf8s/1 cvts_2ph_hf8:vcvt2ph2hf8s/1
+~i1i2h =ro @ %2,%1,%0
+ cvtbiasph_bf8:vcvtbiasph2bf8 cvtbiasph_hf8:vcvtbiasph2hf8 cvts_biasph_bf8:vcvtbiasph2bf8s cvts_biasph_hf8:vcvtbiasph2hf8s
+vv =o ~@ %1,%0
+ abs_epi#:pabs# abs_epi64:vpabsq sqrt_p*:sqrt* rcp_p*:rcp* rsqrt_p*:rsqrt* rcp14_p*:vrcp14* rsqrt14_p*:vrsqrt14* getexp_p*:vgetexp*
+ conflict_epi#:vpconflict# lzcnt_epi#:vplzcnt# popcnt_epi#:vpopcnt# movedup_pd:movddup movehdup_ps:movshdup moveldup_ps:movsldup
+ aesimc_si128:aesimc minpos_epu16:phminposuw mov_epi#:vmovdqu$n mov_p*:vmovu* expand_epi#:vpexpand# expand_p*:vexpand*
+ broadcastsd_pd:movddup frcz_p*:vfrcz* hsubw_epi8:vphsubbw hsubd_epi16:vphsubwd hsubq_epi32:vphsubdq
+ haddw_epi#:vphadd#w haddd_epi#:vphadd#d haddq_epi#:vphadd#q haddw_epu#:vphaddu#w haddd_epu#:vphaddu#d haddq_epu#:vphaddu#q
+vv =r @ %1,%0
+ compress_epi#:vpcompress# compress_p*:vcompress*
+vv =0 ~@ %1,[%1,]%0
+ -sqrt_ss:sqrtss rcp_ss:rcpss rsqrt_ss:rsqrtss
+vv =o ~@ $1,%1,%0
+ floor_p*:round* Zfloor_p*:vrndscale*
+vv =o ~@ $2,%1,%0
+ ceil_p*:round* Zceil_p*:vrndscale*
+vvv =0o ~@ $1,%2,[%1,]%0
+ floor_s*:round*
+vvv =0o ~@ $2,%2,[%1,]%0
+ ceil_s*:round*
+vv >($D)a&($u)(~0ull>>65-$n)
+ abs_p*
+vv >($D)a^1u<<31
+ conj_pch
+vvx =os# @ %1,%0
+ broadcastb_epi8:vpbroadcastb broadcastw_epi16:vpbroadcastw broadcastd_epi32:vpbroadcastd broadcastq_epi64:vpbroadcastq
+ broadcastss_ps:vbroadcastss Ybroadcastsd_pd:vbroadcastsd Zbroadcastsd_pd:vbroadcastsd
+vvx =o @ %1,%0
+ broadcast_f32x2:vbroadcastf32x2 broadcast_i32x2:vbroadcasti32x2
+vvx =rsx @ $0,%.1,%.1,%0
+ broadcast_f32x4:vshuff32x4 broadcast_f64x2:vshuff64x2 broadcast_i32x4:vshufi32x4 broadcast_i64x2:vshufi64x2
+vvy =rsy @ $68,%.1,%.1,%0
+ broadcast_f32x8:vshuff32x4 broadcast_f64x4:vshuff64x2 broadcast_i32x8:vshufi32x4 broadcast_i64x4:vshufi64x2
+iyix =rsx vinserti128 $1,%1,%t1,%0
+ broadcastsi128_si256
+vvl =oi ~@ %2,%1,%0
+ shuffle_epi32:pshufd shufflehi_epi16:pshufhw shufflelo_epi16:pshuflw round_p*:round* aeskeygenassist_si128:aeskeygenassist
+ permute_p*:vpermil* permute4x64_epi64:vpermq permute4x64_pd:vpermpd permutex_epi64:vpermq permutex_pd:vpermpd
+ roundscale_p*:vrndscale* reduce_p*:vreduce* rol_epi#:vprol# ror_epi#:vpror# roti_epi#:vprot#
+vvl =0i ~@ %u2,[%1,]%0
+ slli_si+:pslldq srli_si+:psrldq bslli_si128:pslldq bsrli_si128:psrldq bslli_epi128:pslldq bsrli_epi128:psrldq
+vvl =0n ~@ %u2,[%1,]%0|~movd %k2,%xS;~@ %xS,[%1,]%0
+ slli_epi#:psll# srli_epi#:psrl# srai_epi#:psra# srai_epi64:vpsraq
+vvvl =0oi ~@ %3,%2,[%1,]%0
+ alignr_epi8:palignr alignr_epi#:valign# shuffle_p*:shuf* blend_p*:blend* blend_epi16:pblendw blend_epi32:vpblendd dp_p*:dp*
+ mpsadbw_epu8:mpsadbw/2 dbsad_epu8:vdbpsadbw/2 round_s*:round* roundscale_s*:vrndscale* reduce_s*:vreduce* cmp_*:vcmp*
+ clmulepi64_si128:pclmulqdq clmulepi64_epi128:vpclmulqdq range_*:vrange* minmax_*:vminmax* shldi_epi#:vpshld# shrdi_epi#:vpshrd#
+ permute2f128_p*:vperm2f128 permute2f128_si256:vperm2f128 permute2x128_si256:vperm2i128
+ shuffle_f32x4:vshuff32x4 shuffle_f64x2:vshuff64x2 shuffle_i32x4:vshufi32x4 shuffle_i64x2:vshufi64x2
+ gf2p8affine_epi64_epi8:gf2p8affineqb gf2p8affineinv_epi64_epi8:gf2p8affineinvqb com_epi#:vpcom# com_epu#:vpcomu#
+vvvl =0ri ~@ %3,%2,[%1,]%0
+ insert_ps:insertps
+vvvl =tri @ %3,%2,%0
+ sha1rnds4_epu32:sha1rnds4
+vvll =oii @ $%c3*4+%c2,%1,%0
+ getmant_p*:vgetmant*
+vvvll =roii @ $%c4*4+%c3,%2,%1,%0
+ getmant_s*:vgetmant*
+iill =tii extrq %3,%2,%0
+ extracti_si64
+iiill =trii insertq %4,%3,%2,%0
+ inserti_si64
+vvvv =tro @ %3,%2,%0
+ fmadd_*:vfmadd213* fmsub_*:vfmsub213* fnmadd_*:vfnmadd213* fnmsub_*:vfnmsub213* fmaddsub_*:vfmaddsub213* fmsubadd_*:vfmsubadd213*
+ dpbusd_epi32:vpdpbusd dpbusds_epi32:vpdpbusds dpwssd_epi32:vpdpwssd dpwssds_epi32:vpdpwssds
+ dpbssd_epi32:vpdpbssd dpbssds_epi32:vpdpbssds dpbsud_epi32:vpdpbsud dpbsuds_epi32:vpdpbsuds dpbuud_epi32:vpdpbuud
+ dpbuuds_epi32:vpdpbuuds dpwsud_epi32:vpdpwsud dpwsuds_epi32:vpdpwsuds dpwusd_epi32:vpdpwusd dpwusds_epi32:vpdpwusds
+ dpwuud_epi32:vpdpwuud dpwuuds_epi32:vpdpwuuds madd52hi_epu64:vpmadd52huq madd52lo_epu64:vpmadd52luq shldv_epi#:vpshldv#
+ shrdv_epi#:vpshrdv# permutex2var_epi#:vpermt2# sm3msg1_epi32:vsm3msg1 sm3msg2_epi32:vsm3msg2
+vvvv =tro {vex} @ %3,%2,%0
+ dpbusd_avx_epi32:vpdpbusd dpbusds_avx_epi32:vpdpbusds dpwssd_avx_epi32:vpdpwssd dpwssds_avx_epi32:vpdpwssds
+ dpwsud_avx_epi32:vpdpwsud dpwsuds_avx_epi32:vpdpwsuds dpwusd_avx_epi32:vpdpwusd dpwusds_avx_epi32:vpdpwusds
+ dpwuud_avx_epi32:vpdpwuud dpwuuds_avx_epi32:vpdpwuuds madd52hi_avx_epu64:vpmadd52huq madd52lo_avx_epu64:vpmadd52luq
+ ^dpbusd_epi32:vpdpbusd ^dpbusds_epi32:vpdpbusds ^dpwssd_epi32:vpdpwssd ^dpwssds_epi32:vpdpwssds
+ ^madd52hi_epu64:vpmadd52huq ^madd52lo_epu64:vpmadd52luq
+vvvv =rot @ %2,%1,%0
+ -fmadd_p*:vfmadd231* -fmsub_p*:vfmsub231* -fnmadd_p*:vfnmadd231* -fnmsub_p*:vfnmsub231* -fmaddsub_p*:vfmaddsub231*
+ -fmsubadd_p*:vfmsubadd231*
+vvvvk =rotr kmov^ %4,%%k1;@ %2,%1,%0{%%k1}
+ mask3_fmadd_*:vfmadd231* mask3_fmsub_*:vfmsub231* mask3_fnmadd_*:vfnmadd231* mask3_fnmsub_*:vfnmsub231*
+ mask3_fmaddsub_*:vfmaddsub231* mask3_fmsubadd_*:vfmsubadd231*
+vvvv =RRt @ %2,%1,%0
+ fmadd_pch:vfmaddcph fcmadd_pch:vfcmaddcph fmadd_sch:vfmaddcsh fcmadd_sch:vfcmaddcsh
+vvvvk =RRtr kmov^ %4,%%k1;@ %2,%1,%0{%%k1}
+ mask3_fmadd_pch:vfmaddcph mask3_fcmadd_pch:vfcmaddcph
+vvvvk =RRtr kmovw %4,%%k1;vmovaps %0,%S;@ %2,%1,%S{%%k1};vmovss %S,%0,%0
+ mask3_fmadd_sch:vfmaddcsh mask3_fcmadd_sch:vfcmaddcsh
+vvkvv =RrRt kmov^ %2,%%k1;@ %3,%1,%0{%%k1};vblendmps %0,%1,%0{%%k1}
+ mask_fmadd_pch:vfmaddcph mask_fcmadd_pch:vfcmaddcph
+vvkvv =RrRt kmovw %2,%%k1;@ %3,%1,%0{%%k1};knotw %%k1,%%k1;vmovss %1,%0,%0{%%k1}
+ mask_fmadd_sch:vfmaddcsh mask_fcmadd_sch:vfcmaddcsh
+vviv =tro @ %3,%2,%0
+ permutex2var_p*:vpermt2* permutex2var_ph:vpermt2w
+vvikv =rtro kmov^ %3,%%k1;@ %4,%1,%0{%%k1}
+ mask2_permutex2var_epi#:vpermi2# mask2_permutex2var_p*:vpermi2*
+vvbb =tro @ %3,%2,%0
+ dpbf16_ps:vdpbf16ps
+vvhh =tro @ %3,%2,%0
+ dpph_ps:vdpphps
+vvvvl =troi @ %4,%3,%2,%0
+ ternarylogic_epi#:vpternlog# sm3rnds2_epi32:vsm3rnds2
+vvvil =troi @ %4,%3,%2,%0
+ fixupimm_*:vfixupimm*
+vvvv =ror @ %3,%2,%1,%0
+ blendv_epi8:vpblendvb blendv_p*:vblendv* cmov_si+:vpcmov perm_epi8:vpperm
+ macc_*:vfmadd* msub_*:vfmsub* nmacc_*:vfnmadd* nmsub_*:vfnmsub* maddsub_*:vfmaddsub* msubadd_*:vfmsubadd*
+ macc_epi#:vpmacs## maccs_epi#:vpmacss## maccd_epi16:vpmacswd maccsd_epi16:vpmacsswd macchi_epi32:vpmacsdqh macclo_epi32:vpmacsdql
+ maccshi_epi32:vpmacssdqh maccslo_epi32:vpmacssdql maddd_epi16:vpmadcswd maddsd_epi16:vpmadcsswd
+vvvil =rori @ %4,%3,%2,%1,%0
+ permute2_p*:vpermil2*
+vvvv {__asm__("@ %2,%1,%0":"+x"(a):"x"(b),"Yz"(c));return a;}
+ X!blendv_epi8:pblendvb X!blendv_p*:blendv* sha256rnds2_epu32:sha256rnds2
+vkvv =rro kmov^ %1,%%k1;@ %3,%2,%0{%%k1}
+ mask_blend_epi#:vpblendm# mask_blend_p*:vblendm* mask_blend_ph:vpblendmw
+
+~vi1 =o ~@ %1,%0
+ cvtepi8_epi#:pmovsxb# cvtepu8_epi#:pmovzxb# cvthf8_ph:vcvthf82ph
+~vi1 >$_slli_epi16($_cvtepi8_epi16(a),8)
+ cvtbf8_ph
+~vi2 =o ~@ %1,%0
+ cvtepi16_epi#:pmovsxw# cvtepu16_epi#:pmovzxw# cvtepi16_ph:vcvtw2ph cvtepu16_ph:vcvtuw2ph cvtph_ps:vcvtph2ps
+~vi2 =r @ %1,%0
+ cvtepi16_epi8:vpmovwb cvtsepi16_epi8:vpmovswb cvtusepi16_epi8:vpmovuswb
+~vi4 =o ~@ %1,%0
+ cvtepi32_epi64:pmovsxdq cvtepu32_epi64:pmovzxdq cvtepi32_p*:cvtdq2* cvtepu32_p*:vcvtudq2*
+~vi4 =r @ %1,%0
+ cvtepi32_epi#:vpmovd# cvtsepi32_epi#:vpmovsd# cvtusepi32_epi#:vpmovusd# cvtepi32_ph:vcvtdq2ph cvtepu32_ph:vcvtudq2ph
+~vi8 =r @ %1,%0
+ cvtepi64_epi#:vpmovq# cvtsepi64_epi#:vpmovsq# cvtusepi64_epi#:vpmovusq# cvtepi64_p*:vcvtqq2* cvtepu64_p*:vcvtuqq2*
+~_pi2 _Mr @ %2,%1
+ cvtepi16_storeu_epi8:vpmovwb cvtsepi16_storeu_epi8:vpmovswb cvtusepi16_storeu_epi8:vpmovuswb
+~_pi4 _Mr @ %2,%1
+ cvtepi32_storeu_epi#:vpmovd# cvtsepi32_storeu_epi#:vpmovsd# cvtusepi32_storeu_epi#:vpmovusd#
+~_pi8 _Mr @ %2,%1
+ cvtepi64_storeu_epi#:vpmovq# cvtsepi64_storeu_epi#:vpmovsq# cvtusepi64_storeu_epi#:vpmovusq#
+~vs =o ~@ %1,%0
+ cvtps_epi32:cvtps2dq cvttps_epi32:cvttps2dq cvtps_pd:cvtps2pd cvtps_epi64:vcvtps2qq cvttps_epi64:vcvttps2qq
+ cvtps_epu#:vcvtps2u#q cvttps_epu#:vcvttps2u#q cvtts_ps_epi#:vcvttps2#qs cvtts_ps_epu#:vcvttps2u#qs
+ ipcvts_ps_epi8:vcvtps2ibs/4 ipcvts_ps_epu8:vcvtps2iubs/4 ipcvtts_ps_epi8:vcvttps2ibs/4 ipcvtts_ps_epu8:vcvttps2iubs/4
+~vs =r @ %1,%0
+ cvtxps_ph:vcvtps2phx cvtneps_pbh:vcvtneps2bf16
+~vs =r {vex} @ %1,%0
+ cvtneps_avx_pbh:vcvtneps2bf16 ^cvtneps_pbh:vcvtneps2bf16
+~i2sl =ri vcvtps2ph %2,%1,%0
+ cvtps_ph cvt_roundps_ph
+~vd =r ~@ %1,%0
+ cvtpd_epi32:cvtpd2dq cvttpd_epi32:cvttpd2dq cvtpd_p*:cvtpd2* cvtpd_epi64:vcvtpd2qq cvttpd_epi64:vcvttpd2qq
+ cvtpd_epu#:vcvtpd2u#q cvttpd_epu#:vcvttpd2u#q cvtts_pd_epi#:vcvttpd2#qs cvtts_pd_epu#:vcvttpd2u#qs
+~vh =r @ %1,%0
+ cvtph_epi#:vcvtph2#q cvtph_epu#:vcvtph2u#q cvttph_epi#:vcvttph2#q cvttph_epu#:vcvttph2u#q cvtph_epi16:vcvtph2w
+ cvtph_epu16:vcvtph2uw cvttph_epi16:vcvttph2w cvttph_epu16:vcvttph2uw cvtph_pd:vcvtph2pd cvtxph_ps:vcvtph2psx
+ cvtph_bf8:vcvtph2bf8/1 cvtph_hf8:vcvtph2hf8/1 cvts_ph_bf8:vcvtph2bf8s/1 cvts_ph_hf8:vcvtph2hf8s/1
+ ipcvts_ph_epi8:vcvtph2ibs/2 ipcvts_ph_epu8:vcvtph2iubs/2 ipcvtts_ph_epi8:vcvttph2ibs/2 ipcvtts_ph_epu8:vcvttph2iubs/2
+~vb =o @ %1,%0
+ ipcvts_bf16_epi8:vcvtbf162ibs/2 ipcvts_bf16_epu8:vcvtbf162iubs/2 ipcvtts_bf16_epi8:vcvttbf162ibs/2 ipcvtts_bf16_epu8:vcvttbf162iubs/2
+~vb >$_slli_epi32($_cvtepi16_epi32(a),16)
+ cvtpbh_ps
+vi =r @ %t1,%0
+ cvtepi32lo_pd:vcvtdq2pd cvtepu32lo_pd:vcvtudq2pd cvtpslo_pd:vcvtps2pd
+vd =r vcvtpd2ps %1,%t0
+ cvtpd_pslo
+es =o ~@ %1,%0
+ cvtss_si#:cvtss2si cvttss_si#:cvttss2si cvtss_i#:vcvtss2si cvttss_i#:vcvttss2si
+ cvtss_u#:vcvtss2usi cvttss_u#:vcvttss2usi cvtts_ss_epi#:vcvttss2sis cvtts_ss_epu#:vcvttss2usis
+ cvtts_ss_si#:vcvttss2sis cvtts_ss_i#:vcvttss2sis cvtts_ss_u#:vcvttss2usis
+ls =o ~@ %1,%0
+ cvt_ss2si:cvtss2si cvtt_ss2si:cvttss2si
+ed =o ~@ %1,%0
+ cvtsd_si#:cvtsd2si cvttsd_si#:cvttsd2si cvtsd_i#:vcvtsd2si cvttsd_i#:vcvttsd2si cvtsd_u#:vcvtsd2usi cvttsd_u#:vcvttsd2usi
+ cvtts_sd_epi#:vcvttsd2sis cvtts_sd_epu#:vcvttsd2usis cvtts_sd_si#:vcvttsd2sis cvtts_sd_i#:vcvttsd2sis cvtts_sd_u#:vcvttsd2usis
+eh =o @ %1,%0
+ cvtsh_i#:vcvtsh2si cvttsh_i#:vcvttsh2si cvtsh_u#:vcvtsh2usi cvttsh_u#:vcvttsh2usi
+fW >_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(a)))
+ _cvtsh_ss
+Wfl >_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(a),b))
+ _cvtss_sh
+fB >a
+ cvtsbh_ss
+Bf >_mm_cvtneps_pbh(_mm_set_ss(a))[0]
+ cvtness_sbh
+
+vs =tk
+ castps_* castps_si+
+vd =tk
+ castpd_* castpd_si+
+vh =tk
+ castph_* castph_si+
+vb =tk
+ castbf16_* castbf16_si+
+vi =tk
+ castsi128_* castsi256_* castsi512_*
+vvx =tk
+ castps128_ps256 castps128_ps512 castpd128_pd256 castpd128_pd512 castph128_ph256 castph128_ph512 castsi128_si+
+ castbf16128_pbh256 castbf16128_pbh512
+vvy =tk
+ castps256_ps512 castpd256_pd512 castph256_ph512 castsi256_si512 castbf16256_pbh512
+vxv =tk
+ castps256_ps128 castps512_ps128 castpd256_pd128 castpd512_pd128 castph256_ph128 castph512_ph128 castsi256_si128 castsi512_si128
+ castbf16256_pbh128 castbf16512_pbh128
+vyv =tk
+ castps512_ps256 castpd512_pd256 castph512_ph256 castsi512_si256 castbf16512_pbh256
+vvx =rfx vmovaps %1,%x0
+ zextps128_ps256 zextps128_ps512 zextpd128_pd256 zextpd128_pd512 zextph128_ph256 zextph128_ph512 zextsi128_si+
+ zextbf16128_pbh256 zextbf16128_pbh512
+vvy =rfy vmovaps %1,%t0
+ zextps256_ps512 zextpd256_pd512 zextph256_ph512 zextsi256_si512 zextbf16256_pbh512
+vxvl =riex @ %2,%1,%0
+ extractf128_p*:vextractf128 extractf128_si256:vextractf128 extracti128_si256:vextracti128
+ extractf32x4_ps:vextractf32x4 extractf64x2_pd:vextractf64x2 extracti32x4_epi32:vextracti32x4 extracti64x2_epi64:vextracti64x2
+vyvl =riey @ %2,%1,%0
+ extractf32x8_ps:vextractf32x8 extractf64x4_pd:vextractf64x4 extracti32x8_epi32:vextracti32x8 extracti64x4_epi64:vextracti64x4
+vvvxl =roipx @ %3,%2,%1,%0
+ insertf128_p*:vinsertf128 insertf128_si256:vinsertf128 inserti128_si256:vinserti128
+ insertf32x4:vinsertf32x4 insertf64x2:vinsertf64x2 inserti32x4:vinserti32x4 inserti64x2:vinserti64x2
+vvvyl =roipy @ %3,%2,%1,%0
+ insertf32x8:vinsertf32x8 insertf64x4:vinsertf64x4 inserti32x8:vinserti32x8 inserti64x4:vinserti64x4
+lvl =rie# ~pextr# %2,%1,%0
+ extract_epi# extract_ps
+qvl =rieq ~pextrq %2,%1,%0
+ extract_epi64
+lvl >_mm_$o($_extractf128_si256(a,b*2/$N&1),b&$N/2-1)
+ Yextract_epi#
+qvl >_mm_$o($_extractf128_si256(a,b/2&1),b&1)
+ Yextract_epi64
+vvll =0rip# ~pinsr# %3,%2,[%1,]%0
+ insert_epi#
+vvql =0oipq ~pinsrq %3,%2,[%1,]%0
+ insert_epi64
+vvll >$_insertf128_si256(a,_mm_$o($_extractf128_si256(a,c*2/$N&1),b,c&$N/2-1),c*2/$N&1)
+ Yinsert_epi#
+vvql >$_insertf128_si256(a,_mm_$o($_extractf128_si256(a,c/2&1),b,c&1),c/2&1)
+ Yinsert_epi64
+ev >(($E)a)[0]
+ cvtsi128_si# cvtsi256_si32 cvtsi512_si32 cvtss_f32 cvtsd_f64 cvtsh_h cvtsbh_bf16
+ve >($E){a}
+ set_s* cvtsi16_si128/2 cvtsi32_si128/4 cvtsi64_si128/8 cvtsi64x_si128/8
+vv =rfq ~movq %1,%0
+ move_epi64
+vv >($E){(($E)a)[0]}
+ move_epi#
+vE
+ set_epi# set_p*
+vF
+ setr_epi# setr_p*
+ve >($X)a
+ set1_epi# set1_p* set_ps1 set_pd1
+veeee >$_broadcast_f32x4(_mm_set_$s(a,b,c,d))
+ set4_epi32 set4_ps
+veeee >$_broadcast_f64x4(_mm256_@(a,b,c,d))
+ set4_epi64:set_epi64x set4_pd:set_pd
+veeee >$_set4_$s(d,c,b,a)
+ setr4_epi# setr4_p*
+vvxvx =rojx vinsertf128 $1,%2,%t1,%0
+ setr_m128 setr_m128d setr_m128i
+vvxvx >$_setr_m128(b,a)
+ set_m128 set_m128d set_m128i
+v >($T){0}
+ setzero_p* setzero_si+ setzero_epi32 undefined_p* undefined_si+ undefined_epi32
+s >($T){0}
+ setzero undefined
+
+vp >*($T*)a
+ -load_p* -load_epi# load_si+
+vp {typedef $V __attribute__((__aligned__(1)))u;return*(u*)a;}
+ -loadu_p* -loadu_epi# loadu_si+
+vp >($E){*($e*)a}
+ -load_s* loadu_si# loadl_epi64
+vp >($X)*($e*)a
+ load1_p* load_ps1 load_pd1 loaddup_pd broadcast_s*
+vp =m ~@ %1,%0
+ load_p*:vmova* load_s*:vmov* load_epi#:vmovdqa$n loadu_p*:vmovu* loadu_epi#:vmovdqu$n expandloadu_epi#:vpexpand#
+ expandloadu_p*:vexpand* lddqu_si+:lddqu stream_load_si+:movntdqa loadrs_epi#:vmovrs# broadcast_p*:vbroadcastf128
+ bcstnebf16_ps:vbcstnebf162ps bcstnesh_ps:vbcstnesh2ps cvtneebf16_ps:vcvtneebf162ps cvtneeph_ps:vcvtneeph2ps
+ cvtneobf16_ps:vcvtneobf162ps cvtneoph_ps:vcvtneoph2ps
+vvp =0m ~@ %2,[%1,]%0
+ loadh_pd:movhpd loadl_pd:movlpd
+ssp =0m ~@ %2,[%1,]%0
+ loadh_pi:movhps loadl_pi:movlps
+vp {$T b=*($T*)a;return $_shuffle_$s(b,b,@);}
+ loadr_ps:27 loadr_pd:1
+vpp >$_setr_m128(_mm_loadu_ps(b),_mm_loadu_ps(a))
+ loadu2_m128 loadu2_m128d loadu2_m128i
+vpi =mr @ %1,%2,%0
+ maskload_epi#:vpmaskmov# maskload_p*:vmaskmov*
+_pv >*($V*)a=b
+ -store_p* -store_epi# store_si+
+_pv {typedef $V __attribute__((__aligned__(1)))u;*(u*)a=b;}
+ -storeu_p* -storeu_epi# storeu_si+
+_pv >*($e*)a=(($E)b)[0]
+ -store_s* storeu_si# storel_epi64 storel_pd
+_pv _Mr ~@ %2,%1
+ store_p*:vmova* store_s*:vmov* store_epi#:vmovdqa$n storeu_p*:vmovu* storeu_epi#:vmovdqu$n compressstoreu_epi#:vpcompress#
+ compressstoreu_p*:vcompress* storeh_pd:movhpd storeh_pi:movhps storel_pi:movlps stream_p*:movnt* stream_si+:movntdq
+_pv _Mr @ %2,%1
+ stream_s*:movnt*
+_pv >*($V*)a=$_shuffle_$s(b,b,@)
+ storer_ps:27 storer_pd:1 store1_p*:0 store_ps1:0 store_pd1:0
+_ppv {_mm_storeu_ps(b,$_castps256_ps128(c));_mm_storeu_ps(a,$_extractf128_ps(c,1));}
+ storeu2_m128 storeu2_m128d storeu2_m128i
+_piv _Mrr @ %3,%2,%1
+ maskstore_epi#:vpmaskmov# maskstore_p*:vmaskmov*
+_vvp {__asm__ volatile("$vmaskmovdqu %1,%0"::"x"(a),"x"(b),"D"(c):"memory");}
+ maskmoveu_si128
+
+~vpi4l &rril vpcmpeqd %S,%S,%S;vpxor %x0,%x0,%x0;@ %S,(%1,%2,%c3),%0
+ i32gather_epi#:vpgatherd# i32gather_p*:vgatherd*
+~vpi8l &rril vpcmpeqd %S,%S,%S;vpxor %x0,%x0,%x0;@ %S,(%1,%2,%c3),%0
+ i64gather_epi64:vpgatherqq i64gather_pd:vgatherqpd
+~vpi8l &rril vpcmpeqd %xS,%xS,%xS;vpxor %x0,%x0,%x0;@ %xS,(%1,%2,%c3),%0
+ i64gather_epi32:vpgatherqd i64gather_ps:vgatherqps
+~vvpi4vl =trRril vmovaps %4,%S;@ %S,(%2,%3,%c5),%0
+ mask_i32gather_epi#:vpgatherd# mask_i32gather_p*:vgatherd*
+~vvpi8vl =trRril vmovaps %4,%S;@ %S,(%2,%3,%c5),%0
+ mask_i64gather_epi64:vpgatherqq mask_i64gather_pd:vgatherqpd
+~vvpi8vl =trRril vmovaps %4,%xS;@ %xS,(%2,%3,%c5),%0
+ mask_i64gather_epi32:vpgatherqd mask_i64gather_ps:vgatherqps
+~vi4pl &rril kxnorw %%k1,%%k1,%%k1;vpxor %x0,%x0,%x0;@ (%2,%1,%c3),%0{%%k1}
+ Zi32gather_epi#:vpgatherd# Zi32gather_p*:vgatherd*
+~vi8pl &rril kxnorw %%k1,%%k1,%%k1;vpxor %x0,%x0,%x0;@ (%2,%1,%c3),%0{%%k1}
+ Zi64gather_epi32:vpgatherqd Zi64gather_epi64:vpgatherqq Zi64gather_ps:vgatherqps Zi64gather_pd:vgatherqpd
+~vvki4pl =trRril kmovw %2,%%k1;@ (%4,%3,%c5),%0{%%k1}
+ Zmask_i32gather_epi#:vpgatherd# Zmask_i32gather_p*:vgatherd* mmask_i32gather_epi#:vpgatherd# mmask_i32gather_p*:vgatherd*
+~vvki8pl =trRril kmovw %2,%%k1;@ (%4,%3,%c5),%0{%%k1}
+ Zmask_i64gather_epi32:vpgatherqd Zmask_i64gather_epi64:vpgatherqq Zmask_i64gather_ps:vgatherqps Zmask_i64gather_pd:vgatherqpd
+ mmask_i64gather_epi#:vpgatherq# mmask_i64gather_p*:vgatherq*
+vipl >$_i32gather_$s($_castsi512_si256(a),b,c)
+ i32logather_epi64 i32logather_pd
+vvkipl >$_mask_i32gather_$s(a,b,$_castsi512_si256(c),d,e)
+ mask_i32logather_epi64 mask_i32logather_pd
+_pivl >$_i32scatter_$s(a,$_castsi512_si256(b),c,d)
+ i32loscatter_epi64 i32loscatter_pd
+_pkivl >$_mask_i32scatter_$s(a,b,$_castsi512_si256(c),d,e)
+ mask_i32loscatter_epi64 mask_i32loscatter_pd
+~_pi4vl _rrriv @ %3,(%1,%2,%c4)
+ i32scatter_epi#:vpscatterd# i32scatter_p*:vscatterd*
+~_pi8vl _rrriv @ %3,(%1,%2,%c4)
+ i64scatter_epi#:vpscatterq# i64scatter_p*:vscatterq*
+~_pi4vl >$_mask_$o(a,-1,b,c,d)
+ -i32scatter_epi# -i32scatter_p*
+~_pi8vl >$_mask_$o(a,-1,b,c,d)
+ -i64scatter_epi# -i64scatter_p*
+
+kvv =ro @ %2,%1,%%k1?;kmov^ %%k1,%0
+ cmpeq_epi#_mask:vpcmpeq# cmpneq_epi#_mask:vpcmpneq# cmplt_epi#_mask:vpcmplt# cmple_epi#_mask:vpcmple# cmpgt_epi#_mask:vpcmpgt#
+ cmpge_epi#_mask:vpcmpnlt# cmpeq_epu#_mask:vpcmpeq# cmpneq_epu#_mask:vpcmpneq# cmplt_epu#_mask:vpcmpltu#
+ cmple_epu#_mask:vpcmpleu# cmpgt_epu#_mask:vpcmpnleu# cmpge_epu#_mask:vpcmpnltu# cmpeq_*_mask:vcmpeq* cmpneq_*_mask:vcmpneq*
+ cmplt_*_mask:vcmplt* cmple_*_mask:vcmple* cmpnlt_*_mask:vcmpnlt* cmpnle_*_mask:vcmpnle* cmpord_*_mask:vcmpord*
+ cmpunord_*_mask:vcmpunord* test_epi#_mask:vptestm# testn_epi#_mask:vptestnm# bitshuffle_epi64_mask:vpshufbitqmb/1
+kvvl =roi @ %3,%2,%1,%%k1?;kmov^ %%k1,%0
+ cmp_epi#_mask:vpcmp# cmp_epu#_mask:vpcmpu# cmp_*_mask:vcmp*
+lvvl =roi @ %3,%2,%1,%%k1;kmovw %%k1,%0
+ comi_s*:vcmp*
+kvl =ri @ %2,%1,%%k1?;kmov^ %%k1,%0
+ fpclass_*_mask:vfpclass*
+kv =r vpmov#2m %1,%%k1;kmov^ %%k1,%0
+ movepi8_mask/1 movepi16_mask/2 movepi32_mask/4 movepi64_mask/8
+vk =r kmov^ %1,%%k1;@ %%k1,%0
+ movm_epi#:vpmovm2# broadcastmb_epi64:vpbroadcastmb2q
+vW =r kmovw %1,%%k1;vpbroadcastmw2d %%k1,%0
+ broadcastmw_epi32
+_vvpp _roMM vp2intersect# %2,%1,%%k2;kmovb %%k2,%3;kmovb %%k3,%4
+ 2intersect_epi#
+_vvpp _roMM vp2intersectd %2,%1,%%k2;kmovw %%k2,%3;kmovw %%k3,%4
+ Z2intersect_epi32
+lv =r ~@ %1,%0
+ movemask_epi8:pmovmskb movemask_p*:movmsk*
+lvv =ro ~@ %2,%1;sete %b0;movzbl %b0,%0
+ testz_si+:ptest .ptestz128:ptest testz_p*:vtest* test_all_zeros:ptest
+lvv =ro ~@ %2,%1;setb %b0;movzbl %b0,%0
+ testc_si+:ptest .ptestc128:ptest testc_p*:vtest*
+lvv =ro ~@ %2,%1;seta %b0;movzbl %b0,%0
+ testnzc_si+:ptest .ptestnzc128:ptest testnzc_p*:vtest* test_mix_ones_zeros:ptest comigt_*:comi* ucomigt_*:ucomi*
+lvv =ro ~@ %2,%1;setae %b0;movzbl %b0,%0
+ comige_*:comi* ucomige_*:ucomi*
+lvv =or ~@ %1,%2;seta %b0;movzbl %b0,%0
+ comilt_*:comi* ucomilt_*:ucomi*
+lvv =or ~@ %1,%2;setae %b0;movzbl %b0,%0
+ comile_*:comi* ucomile_*:ucomi*
+lvv =rr ~@ %2,%1;sete %b0;setnp %bR;and %bR,%b0;movzbl %b0,%0
+ comieq_*:comi* ucomieq_*:ucomi*
+lvv =rr ~@ %2,%1;setne %b0;setp %bR;or %bR,%b0;movzbl %b0,%0
+ comineq_*:comi* ucomineq_*:ucomi*
+lv >_mm_testc_si128(a,_mm_set1_epi32(-1))
+ test_all_ones
+lvvl {int r;__asm__("$vpcmpistri %3,%2,%1":"=c"(r):"x"(a),"x"(b),"i"(c));return r;}
+ cmpistri .pcmpistri128
+vvvl {$T r;__asm__("$vpcmpistrm %3,%2,%1":"=Yz"(r):"x"(a),"x"(b),"i"(c));return r;}
+ cmpistrm .pcmpistrm128
+lvvl {int r;__asm__("$vpcmpistri %3,%2,%1;set@ %b0;movzbl %b0,%0":"=c"(r):"x"(a),"x"(b),"i"(c));return r;}
+ cmpistra:a cmpistrc:c cmpistro:o cmpistrs:s cmpistrz:z
+lvlvll {int r;__asm__("$vpcmpestri %3,%2,%1":"=c"(r):"x"(a),"x"(c),"i"(e),"a"(b),"d"(d));return r;}
+ cmpestri .pcmpestri128
+vvlvll {$T r;__asm__("$vpcmpestrm %3,%2,%1":"=Yz"(r):"x"(a),"x"(c),"i"(e),"a"(b),"d"(d));return r;}
+ cmpestrm .pcmpestrm128
+lvlvll {int r;__asm__("$vpcmpestri %3,%2,%1;set@ %b0;movzbl %b0,%0":"=c"(r):"x"(a),"x"(c),"i"(e),"a"(b),"d"(d));return r;}
+ cmpestra:a cmpestrc:c cmpestro:o cmpestrs:s cmpestrz:z
+
+ev {a=$_@(a,$_bsrli_si128(a,8));if($n<64)a=$_@(a,$_bsrli_si128(a,4));if($n<32)a=$_@(a,$_bsrli_si128(a,2));if($n<16)a=$_@(a,$_bsrli_si128(a,1));return(($E)a)[0];}
+ reduce_add_epi#:add_$s reduce_mul_epi#:mullo_$s reduce_and_epi#:and_si128 reduce_or_epi#:or_si128 reduce_max_epi#:max_$s
+ reduce_min_epi#:min_$s reduce_max_epu#:max_$s reduce_min_epu#:min_$s reduce_add_p*:add_$s reduce_mul_p*:mul_$s
+ reduce_max_p*:max_$s reduce_min_p*:min_$s
+ev >_mm_$o(_mm_@($_extractf128_si256(a,1),$_castsi256_si128(a)))
+ Yreduce_add_epi#:add_$s Yreduce_mul_epi#:mullo_$s Yreduce_and_epi#:and_si128 Yreduce_or_epi#:or_si128 Yreduce_max_epi#:max_$s
+ Yreduce_min_epi#:min_$s Yreduce_max_epu#:max_$s Yreduce_min_epu#:min_$s Yreduce_add_p*:add_$s Yreduce_mul_p*:mul_$s
+ Yreduce_max_p*:max_$s Yreduce_min_p*:min_$s
+ev {a=$_@(a,$_shuffle_i64x2(a,a,78));a=$_@(a,$_shuffle_i64x2(a,a,177));a=$_@(a,$_shuffle_epi32(a,78));if($n<64)a=$_@(a,$_shuffle_epi32(a,177));if($n<32)a=$_@(a,$_shufflelo_epi16(a,177));return(($E)a)[0];}
+ Zreduce_add_epi#:add_$s Zreduce_mul_epi32:mullo_$s Zreduce_mul_epi64:mullox_$s Zreduce_and_epi#:and_$s Zreduce_or_epi#:or_$s
+ Zreduce_max_epi#:max_$s Zreduce_min_epi#:min_$s Zreduce_max_epu#:max_$s Zreduce_min_epu#:min_$s Zreduce_add_p*:add_$s
+ Zreduce_mul_p*:mul_$s Zreduce_max_p*:max_$s Zreduce_min_p*:min_$s
+ekv >$_$o($_mask_mov_epi$n(($X)(@),a,b))
+ mask_reduce_add_epi#:0 mask_reduce_mul_epi#:1 mask_reduce_and_epi#:-1 mask_reduce_or_epi#:0 mask_reduce_max_epi#:1ull<<$n-1
+ mask_reduce_min_epi#:~(1ull<<$n-1) mask_reduce_max_epu#:0 mask_reduce_min_epu#:-1 mask_reduce_add_p*:0 mask_reduce_mul_p*:1
+ mask_reduce_max_p*:-__builtin_inf() mask_reduce_min_p*:__builtin_inf()
+
+uuu >@
+ _kand_mask#:a&b _kandn_mask#:~a&b _kor_mask#:a|b _kxor_mask#:a^b _kxnor_mask#:~(a^b) _kadd_mask#:a+b
+ kand:a&b/2 kandn:~a&b/2 kor:a|b/2 kxor:a^b/2 kxnor:~(a^b)/2
+uuu >a<<$n/2|b&($u)-1>>$n/2
+ _kunpackb_mask16 _kunpackw_mask32 _kunpackd_mask64 kunpackb/2 kunpackw/4 kunpackd/8
+uu >@
+ _knot_mask#:~a knot:~a/2 kmov:a/2 _cvtmask64_u64:a _cvtu64_mask64:a
+uL >a
+ _cvtu32_mask# int2mask/2
+Lu >a
+ _cvtmask8_u32/1 _cvtmask16_u32/2 _cvtmask32_u32
+lu >a
+ mask2int/2
+uuL >(b&255)<$n?@:0
+ _kshiftli_mask#:a<<(b&255) _kshiftri_mask#:a>>(b&255)
+up >*($u*)a
+ _load_mask#
+_pu >*($u*)a=b
+ _store_mask#
+Cuu >@
+ _kortestz_mask#_u8:!(a|b) _kortestc_mask#_u8:!($u)~(a|b) _ktestz_mask#_u8:!(a&b) _ktestc_mask#_u8:!(~a&b)
+luu >@
+ kortestz:!(a|b)/2 kortestc:!($u)~(a|b)/2
+Cuup >*(char*)c=_@c_$s_u8(a,b),_@z_$s_u8(a,b)
+ _kortest_mask#_u8:kortest _ktest_mask#_u8:ktest
+
+mmm =0r ~@ %2,[%1,]%0
+ add_pi#:padd# add_si64:paddq adds_pi#:padds# adds_pu#:paddus# sub_pi#:psub# sub_si64:psubq subs_pi#:psubs# subs_pu#:psubus#
+ and_si64:pand andnot_si64:pandn or_si64:por xor_si64:pxor avg_pu#:pavg# cmpeq_pi#:pcmpeq# cmpgt_pi#:pcmpgt# max_pi16:pmaxsw
+ max_pu8:pmaxub min_pi16:pminsw min_pu8:pminub madd_pi16:pmaddwd/4 maddubs_pi16:pmaddubsw mul_su32:pmuludq/8 mulhi_pi16:pmulhw
+ mulhi_pu16:pmulhuw mulhrs_pi16:pmulhrsw mullo_pi16:pmullw sad_pu8:psadbw/8 sign_pi#:psign# sll_pi#:psll# srl_pi#:psrl#
+ sra_pi#:psra# sll_si64:psllq srl_si64:psrlq unpacklo_pi8:punpcklbw unpacklo_pi16:punpcklwd unpacklo_pi32:punpckldq
+ _m_paddb _m_paddw _m_paddd _m_paddsb _m_paddsw _m_paddusb _m_paddusw _m_psubb _m_psubw _m_psubd _m_psubsb _m_psubsw _m_psubusb
+ _m_psubusw _m_pmaddwd _m_pmulhw _m_pmullw _m_psllw _m_pslld _m_psllq _m_psraw _m_psrad _m_psrlw _m_psrld _m_psrlq _m_pand _m_pandn
+ _m_por _m_pxor _m_pcmpeqb _m_pcmpeqw _m_pcmpeqd _m_pcmpgtb _m_pcmpgtw _m_pcmpgtd _m_pmaxsw _m_pmaxub _m_pminsw _m_pminub
+ _m_pmulhuw _m_pavgb _m_pavgw _m_psadbw _m_punpcklbw _m_punpcklwd _m_punpckldq
+mmm =0r ~punpcklqdq %2,[%1,]%0;~@ %0,[%0,]%0
+ packs_pi16:packsswb/1 packs_pi32:packssdw/2 packs_pu16:packuswb/1 _m_packsswb _m_packssdw _m_packuswb
+ hadd_pi#:phadd# hadds_pi16:phaddsw hsub_pi#:phsub# hsubs_pi16:phsubsw
+mmm =0r ~@ %2,[%1,]%0;~pshufd $238,%0,%0
+ unpackhi_pi8:punpcklbw unpackhi_pi16:punpcklwd unpackhi_pi32:punpckldq _m_punpckhbw:punpcklbw _m_punpckhwd:punpcklwd
+ _m_punpckhdq:punpckldq
+mmm =0R ~punpcklqdq %1,[%1,]%0;~pshufb %2,[%0,]%0
+ shuffle_pi8 .pshufb
+mmml =r0i ~punpcklqdq %1,[%2,]%0;~psrldq %u3,[%0,]%0
+ alignr_pi8
+mm =r ~@ %1,%0
+ abs_pi#:pabs# .pabsb .pabsw .pabsd
+mml =ri ~pshuflw %2,%1,%0
+ shuffle_pi16 _m_pshufw
+mml =0n ~@ %u2,[%1,]%0|~movd %k2,%S;~@ %S,[%1,]%0
+ slli_pi#:psll# srli_pi#:psrl# srai_pi#:psra# slli_si64:psllq srli_si64:psrlq _m_psllwi:psllw _m_pslldi:pslld _m_psllqi:psllq
+ _m_psrawi:psraw _m_psradi:psrad _m_psrlwi:psrlw _m_psrldi:psrld _m_psrlqi:psrlq
+lml =riew ~pextrw $%c2&3,%1,%0
+ extract_pi16 _m_pextrw
+mmll =0ripw ~pinsrw $%c3&3,%2,[%1,]%0
+ insert_pi16 _m_pinsrw
+lm =r ~pmovmskb %1,%0;movzbl %b0,%0
+ movemask_pi8 _m_pmovmskb
+mE
+ set_pi#
+mF
+ setr_pi#
+me >($X)a
+ set1_pi#
+m >($T){0}
+ setzero_si64
+mq >($T)a
+ cvtsi64_m64 cvtsi64x_si64 set_pi64x _m_from_int64
+mL >($T)(0ll+a)
+ cvtsi32_si64 _m_from_int
+qm >($T)a
+ cvtm64_si64 cvtsi64_si64x _m_to_int64
+lm >(long long)a
+ cvtsi64_si32 _m_to_int
+mi =tk
+ movepi64_pi64
+im =rfq ~movq %1,%0
+ movpi64_epi64
+imm =0rjq ~movlhps %2,[%1,]%0
+ Xsetr_epi64
+imm >$_setr_epi64(b,a)
+ Xset_epi64
+im >$_setr_epi64(a,a)
+ X-set1_epi64
+ssm =0r ~cvtdq2ps %2,%S;~movsd %S,[%1,]%0
+ cvtpi32_ps cvt_pi2ps
+dm =r ~cvtdq2pd %1,%0
+ cvtpi32_pd
+md =r ~@ %1,%0
+ cvtpd_pi32:cvtpd2dq cvttpd_pi32:cvttpd2dq
+ms =r ~movq %1,%0;~@ %0,%0
+ cvtps_pi32:cvtps2dq cvt_ps2pi:cvtps2dq cvttps_pi32:cvttps2dq cvtt_ps2pi:cvttps2dq
+sm >$_cvtepi32_ps($_cvt@_epi32($_movpi64_epi64(a)))
+ cvtpi8_ps:epi8 cvtpu8_ps:epu8 cvtpi16_ps:epi16 cvtpu16_ps:epu16
+smm >$_cvtepi32_ps($_setr_epi64(a,b))
+ cvtpi32x2_ps
+ms >$_movepi64_pi64($_packs_epi32($_cvtps_epi32(a),a))
+ cvtps_pi16
+ms >$_packs_pi16($_cvtps_pi16(a),($T){0})
+ cvtps_pi8
+_pm >_mm_stream_si64(a,(long long)b)
+ stream_pi
+_mmp {for(int i=0;i<8;i++)if(((char*)&b)[i]<0)((char*)c)[i]=((char*)&a)[i];}
+ maskmove_si64 _m_maskmovq
+
+_ _v @
+ pause __pause .pause lfence .lfence mfence .mfence sfence .sfence empty:emms _m_empty:emms .emms _serialize _xend .xend _xsusldtrk
+ _xresldtrk _clui _stui _wbinvd _wbnoinvd _saveprevssp _setssbsy _tile_release:tilerelease
+_ {__asm__ volatile("@":::"xmm0","xmm1","xmm2","xmm3","xmm4","xmm5","xmm6","xmm7","xmm8","xmm9","xmm10","xmm11","xmm12","xmm13","xmm14","xmm15");}
+ zeroupper:vzeroupper zeroall:vzeroall .vzeroupper .vzeroall
+_p _mv @ %1
+ clflush .clflush clflushopt clwb cldemote _cldemote _m_prefetchw _m_prefetch _m_prefetchit0 _m_prefetchit1 _fxsave _fxsave64 _rstorssp
+ _m_prefetchrs:prefetchrst2 _clrssbsy _tile_loadconfig:ldtilecfg _tile_storeconfig:sttilecfg
+_p {__asm__ volatile("@ (%0)"::"r"(a):"memory","xmm0","xmm1","xmm2","xmm3","xmm4","xmm5","xmm6","xmm7","xmm8","xmm9","xmm10","xmm11","xmm12","xmm13","xmm14","xmm15");}
+ _fxrstor _fxrstor64
+_pl _miv .if %c2&4;prefetchw %1;.elseif %c2==@;prefetcht0 %1;.elseif %c2==2;prefetcht1 %1;.elseif %c2;prefetcht2 %1;.else;prefetchnta %1;.endif
+ prefetch:3 Wprefetch:1
+_p _rv @ %1
+ _umonitor
+_u _rv @ %1
+ _writefsbase_u#:wrfsbase _writegsbase_u#:wrgsbase _senduipi/8 _ptwrite32:ptwrite/4 _ptwrite64:ptwrite/8
+_L _rv incsspq %q1
+ _inc_ssp _incsspq .incsspq
+_L _iv xabort %1
+ _xabort .xabort
+u =v @ %0
+ _readfsbase_u#:rdfsbase _readgsbase_u#:rdgsbase
+L =v rdpid %q0
+ _rdpid_u32 .rdpid
+Q =v xor %k0,%k0;rdsspq %0
+ _get_ssp _rdsspq_i64
+l =v @;setne %b0;movzbl %b0,%0
+ _xtest .xtest
+C =v testui;setc %b0
+ _testui
+_pe _Mrv @ %2,%1
+ stream_si#:movnti .movnti/4 .movnti64:movnti/8 _directstoreu_u#:movdiri _aadd_i#:aadd _aand_i#:aand _aor_i#:aor _axor_i#:axor
+_up _rMv @ %1,%2
+ _wrssd/4 _wrssq/8 _wrussd/4 _wrussq/8
+_pp _rmv movdir64b %2,%1
+ _movdir64b
+lpp =rmv @ %2,%1;sete %b0;movzbl %b0,%0
+ _enqcmd _enqcmds
+ep {$e r;__asm__("movrs (%1),%0":"=r"(r):"r"(a):"memory");return r;}
+ _movrs_i#
+uu =o @ %1,%0
+ _tzcnt_u#:tzcnt __tzcnt_u#:tzcnt .tzcnt_u#:tzcnt _lzcnt_u#:lzcnt .lzcnt_u#:lzcnt __lzcnt32:lzcnt/4 W__lzcnt:lzcnt/4 __lzcnt64:lzcnt/8
+ _blsi_u#:blsi __blsi_u#:blsi _blsmsk_u#:blsmsk __blsmsk_u#:blsmsk _blsr_u#:blsr __blsr_u#:blsr __blcfill_u#:blcfill
+ __blci_u#:blci __blcic_u#:blcic __blcmsk_u#:blcmsk __blcs_u#:blcs __blsfill_u#:blsfill __blsic_u#:blsic __t1mskc_u#:t1mskc
+ __tzmsk_u#:tzmsk
+eu =o tzcnt %1,%0
+ tzcnt_32/4 tzcnt_64/8
+WW =r @ %w1,%w0
+ _tzcnt_u16:tzcnt __tzcnt_u16:tzcnt .tzcnt_u16:tzcnt __lzcnt16:lzcnt .lzcnt_u16:lzcnt
+uuu =ro @ %2,%1,%0
+ _andn_u#:andn __andn_u#:andn _pdep_u#:pdep _pext_u#:pext .pdep_si:pdep/4 .pdep_di:pdep/8 .pext_si:pext/4 .pext_di:pext/8
+uuu =or @ %2,%1,%0
+ __bextr_u#:bextr _bextr2_u#:bextr .bextr_u#:bextr _bzhi_u#:bzhi .bzhi_si:bzhi/4 .bzhi_di:bzhi/8
+uuLL >__bextr_$s(a,b&255|(c&255)<<8)
+ _bextr_u#
+uuL =oi bextr %2,%1,%0
+ __bextri_u#
+uuup {unsigned __int128 r=(unsigned __int128)a*b;*($u*)c=r>>$n;return r;}
+ _mulx_u#
+CCuup {__asm__("addb $-1,%b1;@ %2,%0;setc %b1":"+r"(b),"+&r"(a):"r"(c));*($u*)d=b;return a;}
+ _addcarry_u#:adc _addcarryx_u#:adc _subborrow_u#:sbb .addcarryx_u#:adc .sbb_u#:sbb .subborrow_u#:sbb
+LLC =tr crc32b %b2,%0
+ crc32_u8 __crc32b .crc32qi
+LLW =tr crc32w %w2,%0
+ crc32_u16 __crc32w .crc32hi
+uuu =to crc32 %2,%0
+ crc32_u# __crc32d/4 __crc32q/8 .crc32si/4 .crc32di/8
+eu >__builtin_popcountll(a)
+ popcnt_u32/4 popcnt_u64/8 __popcntd/4 __popcntq/8 _popcnt32/4 _popcnt64/8
+le >__builtin_ctzll(a)
+ __bsfd/4 __bsfq/8 _bit_scan_forward/4
+lu >63-__builtin_clzll(a)
+ __bsrd/4 __bsrq/8 _bit_scan_reverse/4 .bsrsi/4 .bsrdi/8
+ee >__builtin_bswap$n(a)
+ __bswapd/4 __bswapq/8 _bswap/4 _bswap64/8
+uul >a<<(b&$n-1)|a>>(-b&$n-1)
+ __rolb/1 __rolw/2 __rold/4 __rolq/8 _rotwl/2 _rotl/4 _lrotl/8 .rolqi/1 .rolhi/2
+uul >a>>(b&$n-1)|a<<(-b&$n-1)
+ __rorb/1 __rorw/2 __rord/4 __rorq/8 _rotwr/2 _rotr/4 _lrotr/8 _rorx_u# .rorqi/1 .rorhi/2
+eeL >a<<(b&$n-1)
+ _shlx_u#
+eeL >a>>(b&$n-1)
+ _shrx_u# _sarx_i#
+Lf >((union{float a;int b;}){a}).b
+ _castf32_u32
+Qg >((union{double a;long long b;}){a}).b
+ _castf64_u64
+eu >((union{$u a;$e b;}){a}).b
+ _castu32_f32 _castu64_f64
+evl >(($E)a)[b]
+ .vec_ext_v8hi/2 .vec_ext_v4si/4 .vec_ext_v2di/8 .vec_ext_v4sf .vec_ext_v2df
+Cvl >(($E)a)[b]
+ .vec_ext_v16qi/1
+EEel {a[c]=b;return a;}
+ .vec_set_v16qi/1 .vec_set_v8hi/2 .vec_set_v4si/4 .vec_set_v2di/8
+Ep >_mm_loadu_si128(a)
+ .loaddqu/1
+_pE >_mm_storeu_si128(a,b)
+ .storedqu/1
+EEl >_mm_@_si128(a,b/8)
+ .pslldqi128:slli .psrldqi128:srli
+lp {unsigned x,b,c,d;__asm__("cpuid":"=a"(x),"=b"(b),"=c"(c),"=d"(d):"a"(0));return b==(!__builtin_strcmp(a,"intel")?0x756e6547:!__builtin_strcmp(a,"amd")?0x68747541:0);}
+ __builtin_cpu_is
+ep >__builtin_bswap$n(*($u*)a)
+ _loadbe_i# _load_be_u#
+_pe >*($u*)a=__builtin_bswap$n(b)
+ _storebe_i# _store_be_u#
+lp {$u r;int k;__asm__ volatile("@ %0":"=r"(r),"=`ccc"(k));*($u*)a=r;return k;}
+ _rdrand16_step:rdrand/2 _rdrand32_step:rdrand/4 _rdrand64_step:rdrand/8 _rdseed16_step:rdseed/2 _rdseed32_step:rdseed/4
+ _rdseed64_step:rdseed/8 .rdrand16_step:rdrand/2 .rdrand32_step:rdrand/4 .rdrand64_step:rdrand/8
+Q {unsigned a,d;__asm__ volatile("rdtsc":"=a"(a),"=d"(d));return($T)d<<32|a;}
+ __rdtsc _rdtsc .rdtsc
+Qp {unsigned b,d;__asm__ volatile("rdtscp":"=a"(b),"=d"(d),"=c"(*(int*)a));return($T)d<<32|b;}
+ __rdtscp _rdtscp .rdtscp
+QL {unsigned b,d;__asm__ volatile("@":"=a"(b),"=d"(d):"c"(a));return($T)d<<32|b;}
+ __rdpmc _rdpmc __readpmc:rdpmc .rdpmc _xgetbv .xgetbv __rdpru
+_LQ {__asm__ volatile("xsetbv"::"c"(a),"a"((int)b),"d"((int)(b>>32)));}
+ _xsetbv
+_pQ {__asm__ volatile("@ (%0)"::"r"(a),"a"((int)b),"d"((int)(b>>32)):"memory");}
+ _xsave _xsave64 _xsavec _xsavec64 _xsaveopt _xsaveopt64 _xsaves _xsaves64
+_pQ {__asm__ volatile("@ (%0)"::"r"(a),"a"((int)b),"d"((int)(b>>32)):"memory","xmm0","xmm1","xmm2","xmm3","xmm4","xmm5","xmm6","xmm7","xmm8","xmm9","xmm10","xmm11","xmm12","xmm13","xmm14","xmm15");}
+ _xrstor _xrstor64 _xrstors _xrstors64
+CLQ {char r;__asm__ volatile("@ %1":"=`ccc"(r):"r"(a),"a"((int)b),"d"((int)(b>>32)));return r;}
+ _umwait _tpause
+_pLL {__asm__ volatile("@"::"a"(a),"c"(b),"d"(c));}
+ monitor monitorx
+_LL {__asm__ volatile("mwait"::"c"(a),"a"(b));}
+ mwait
+_LLL {__asm__ volatile("mwaitx"::"c"(a),"a"(b),"b"(c));}
+ mwaitx
+_p {__asm__ volatile("clzero"::"a"(a):"memory");}
+ clzero
+_L {__asm__ volatile("hreset $0"::"a"(a));}
+ _hreset
+_Lp {__asm__ volatile("invpcid (%1),%q0"::"r"(0ll+a),"r"(b):"memory");}
+ _invpcid
+L {unsigned r;__asm__ volatile("rdpkru":"=a"(r):"c"(0):"rdx");return r;}
+ _rdpkru_u32
+_L {__asm__ volatile("wrpkru"::"a"(a),"c"(0),"d"(0):"memory");}
+ _wrpkru
+L {unsigned r=-1;__asm__ volatile("xbegin 1f;1:":"+a"(r)::"memory");return r;}
+ _xbegin .xbegin
+L {unsigned r;__asm__ volatile("$vstmxcsr %0":"=m"(r));return r;}
+ getcsr .stmxcsr
+_L {__asm__ volatile("$vldmxcsr %0"::"m"(a):"memory");}
+ setcsr .ldmxcsr
+Q {$T r;__asm__ volatile("leaq -128(%%rsp),%%rsp;pushfq;popq %0;leaq 128(%%rsp),%%rsp":"=r"(r));return r;}
+ __readeflags .readeflags_u64
+_Q {__asm__ volatile("leaq -128(%%rsp),%%rsp;pushq %0;popfq;leaq 128(%%rsp),%%rsp"::"r"(a));}
+ __writeeflags .writeeflags_u64
+_l _iv tilezero %%tmm%c1
+ _tile_zero
+_lpq _irrv @ (%2,%3,1),%%tmm%c1
+ _tile_loadd:tileloadd _tile_stream_loadd:tileloaddt1
+_lpq _irrv tilestored %%tmm%c1,(%2,%3,1)
+ _tile_stored
+_lll _iiiv @ %%tmm%c3,%%tmm%c2,%%tmm%c1
+ _tile_dpbssd:tdpbssd _tile_dpbsud:tdpbsud _tile_dpbusd:tdpbusd _tile_dpbuud:tdpbuud _tile_dpbf16ps:tdpbf16ps
+ _tile_dpfp16ps:tdpfp16ps _tile_cmmimfp16ps:tcmmimfp16ps _tile_cmmrlfp16ps:tcmmrlfp16ps

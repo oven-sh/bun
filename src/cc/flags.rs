@@ -65,6 +65,7 @@ impl Options {
     pub fn new(target: Target) -> Options {
         Options {
             target,
+            features: crate::features::of_target(target),
             ..Options::default()
         }
     }
@@ -122,7 +123,8 @@ impl Options {
                     let spaced = list.iter().map(|&c| if c == b',' { b' ' } else { c });
                     for_linker.extend(words(&spaced.collect::<Vec<_>>()));
                 }
-                [b'-', b'W' | b'O' | b'g' | b'm', ..] | [b'-', b'b', b't', ..] => {}
+                [b'-', b'm', flag @ ..] => self.take_flag_for_machine(flag),
+                [b'-', b'W' | b'O' | b'g', ..] | [b'-', b'b', b't', ..] => {}
                 [b'-', b'I', it @ ..] => self.include_dirs.push(value(it)?),
                 [b'-', b'F', it @ ..] => self.framework_dirs.push(value(it)?),
                 [b'-', b'L', it @ ..] => self.library_dirs.push(value(it)?),

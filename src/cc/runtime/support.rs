@@ -89,6 +89,10 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         b"__bun_cc_int128_to_float" => int128_to_float as *const (),
         b"__bun_cc_double_to_int128" => double_to_int128 as *const (),
         b"__bun_cc_long_double_to_int128" => long_double_to_int128 as *const (),
+        b"__bun_cc_machine_has" => bun_cc::this_machine_has as *const (),
+        b"__bun_cc_float_from_half" => bun_cc::float_from_half as *const (),
+        b"__bun_cc_half_from_double" => bun_cc::half_from_double as *const (),
+        b"__bun_cc_half_from_long_double" => bun_cc::half_from_long_double as *const (),
         _ => match cpu::helper(name) {
             own if own.is_null() => os::replacement_of(symbol, name),
             own => own,

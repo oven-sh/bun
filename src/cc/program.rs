@@ -1,4 +1,5 @@
 use crate::asm::is_assembly;
+use crate::features::{self, Features};
 use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
 use crate::lex::{Text, tidy};
 use crate::link::{BYTES_OF_PROGRAM, G_FUNC, G_OF_OBJECT, Link, hash};
@@ -146,6 +147,8 @@ pub struct Options {
     /// Read ahead of every file: what `-D`, `-U` and `-include` stand for.
     pub(crate) prelude: Vec<u8>,
     pub(crate) char_is_unsigned: Option<bool>,
+    /// Of the processor.
+    pub(crate) features: Features,
     pub(crate) common: bool,
     pub(crate) gnu89_inline: bool,
     pub(crate) ms_bitfields: bool,
@@ -246,6 +249,12 @@ pub(crate) struct Global {
     pub(crate) bodies: UVec<stmt::Body>,
     pub(crate) templates: Vec<Arc<inline::Template>>,
     pub(crate) templates_being_read: u32,
+    pub(crate) has_wide_vectors: bool,
+    /// A packed structure may have some.
+    pub(crate) misplaces_vectors: bool,
+    pub(crate) intrinsics: Option<crate::intrinsic::Index>,
+    /// Zero if there is none.
+    pub(crate) features_of_machine: Features,
     pub(crate) has_always_inline: bool,
     /// Some function may have to be inlined for the sake of its assembly, going by so much of the text.
     pub(crate) may_need_constants: bool,
@@ -394,6 +403,7 @@ impl Compiler {
             ways = Some((it.context, it.first_call, it.counter_ran_out));
         }
         let mut g = Global {
+            features_of_machine: ways.map_or(0, |_| features::of_this_machine()),
             link: Link::new(host, options.target, memory),
             options,
             backend,
@@ -410,7 +420,8 @@ impl Compiler {
             b"#define __GNUC_STDC_INLINE__ 1\n"
         };
         let ([arch, system], rest) = (o.target.macros(), include_bytes!("predefined.h"));
-        g.prelude = g.text.add(&[b"\n", arch, system, rest, inline, &o.prelude]);
+        let features = o.definitions_for_features();
+        g.prelude = (g.text).add(&[b"\n", arch, system, rest, inline, &features, &o.prelude]);
         g.first_system_dir = o.include_dirs.len() as i32;
         let mut own = vec![OWN_HEADERS.to_vec()];
         if o.target.follows_microsoft() {

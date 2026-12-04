@@ -22,6 +22,14 @@ impl State {
     pub(super) fn forget_alias(&mut self, name: &[u8]) {
         self.aliases.retain(|it| it[0] != name);
     }
+
+    pub(super) fn forget_aliases(&mut self) {
+        self.aliases.clear();
+    }
+
+    pub(super) fn has_aliases(&self) -> bool {
+        !self.aliases.is_empty()
+    }
 }
 
 #[derive(Copy, Clone)]

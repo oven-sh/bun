@@ -14,6 +14,12 @@ pub(crate) const KVLA: u8 = 20;
 pub(crate) const KSTRUCT: u8 = 21;
 pub(crate) const KUNION: u8 = 22;
 pub(crate) const KFUNC: u8 = 23;
+pub(crate) const KVECTOR: u8 = 24;
+pub(crate) const KHALF: u8 = 25;
+// Each of these two is followed by the type of what is yet to be rounded to it.
+pub(crate) const T_HALF: Ty = 18 << 2;
+pub(crate) const T_BRAIN: Ty = 20 << 2;
+pub(crate) const T_FP16: Ty = 22 << 2;
 
 pub(crate) const TF_UNSIGNED: u8 = 1;
 pub(crate) const TF_VARIADIC: u8 = 2;
@@ -23,6 +29,8 @@ pub(crate) const TF_ENUM: u8 = 16;
 /// Of a pointer.
 pub(crate) const TF_BLOCK: u8 = 32;
 pub(crate) const TF_TRANSPARENT: u8 = 64;
+/// Of a vector: a scalar that is converted to it goes to every element.
+pub(crate) const TF_SPREADS: u8 = 128;
 
 #[derive(Copy, Clone)]
 pub(crate) struct Type {
@@ -137,6 +145,15 @@ impl Tu {
             let t = self.new_type(k, mt, size, size as u32, 0);
             self.tm(t).fl = u;
         }
+        for (mt, base) in [
+            (U16, T_HALF),
+            (F32, T_HALF),
+            (U16, T_BRAIN),
+            (F32, T_BRAIN),
+            (U16, T_FP16),
+        ] {
+            self.new_type(KHALF, mt, 2, 2, base);
+        }
         self.t_voidp = self.ptr_to(T_VOID);
         self.t_valist = self.type_of_unnamed_arguments();
         self.t_wchar = match target.characters_are_unsigned() {
@@ -245,6 +262,10 @@ impl Tu {
         self.t(ty).fl & TF_UNSIGNED != 0
     }
     #[inline(always)]
+    pub(crate) fn is_vector(&self, ty: Ty) -> bool {
+        self.kind(ty) == KVECTOR
+    }
+    #[inline(always)]
     pub(crate) fn is_record(&self, ty: Ty) -> bool {
         matches!(self.kind(ty), KSTRUCT | KUNION)
     }
@@ -278,6 +299,8 @@ impl Tu {
             KARRAY => {
                 (x.len < 0 || y.len < 0 || x.len == y.len) && self.alike(x.base, y.base, steps)
             }
+            KVECTOR => x.len == y.len && self.alike(x.base, y.base, steps),
+            KHALF => x.base == y.base,
             KSTRUCT | KUNION => x.origin == y.origin,
             KFUNC => {
                 self.alike(x.base & !3, y.base & !3, steps)

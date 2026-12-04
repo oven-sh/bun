@@ -22,6 +22,12 @@ pub(super) struct Macro {
     uses: u32,
 }
 
+impl Macro {
+    pub(super) fn name(&self) -> &[u8] {
+        &self.definition.name
+    }
+}
+
 #[derive(Copy, Clone, PartialEq)]
 pub(super) enum Block {
     Macro,

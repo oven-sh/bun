@@ -20,6 +20,8 @@ pub(crate) struct FnState {
     pub(crate) template: bool,
     pub(crate) at_statement: bool,
     pub(crate) flags: u32,
+    /// Of the processor.
+    pub(crate) features: features::Features,
     pub(crate) nlabels: u32,
     pub(crate) name: u32,
     pub(crate) param_base: u32,
@@ -90,7 +92,8 @@ pub(crate) struct Body {
     pub(crate) pack: u8,
     pub(crate) state: u8,
     pub(crate) bytes: u32,
-    pub(crate) template: u32,
+    /// For the baseline, and for the optimizing code generator.
+    pub(crate) templates: [u32; 2],
     pub(crate) statics: u32,
     pub(crate) counter: u32,
     pub(crate) size: u32,
@@ -119,7 +122,7 @@ impl Body {
         pack: 0,
         state: 0,
         bytes: 0,
-        template: 0,
+        templates: [0; 2],
         statics: 0,
         counter: 0,
         size: 0,
@@ -718,6 +721,9 @@ impl Tu {
                 self.discard(e)?;
             } else if t.mt < AGG {
                 a = self.conv(e, ret)?;
+                if t.kind >= KVECTOR && !self.f.template {
+                    a = self.same_bits(a, self.type_in_calls(ret));
+                }
                 // Both sides of a choice return on their own.
                 let ([v, slot, end], d) = (self.f.choice, *self.nd(a));
                 if d.op == VAR
@@ -1130,6 +1136,9 @@ impl Tu {
             scope0,
             ..FnIr::default()
         };
+        if sym != 0 {
+            self.f.features = self.features_for(sym);
+        }
         self.f.name = self.syms[sym].ident;
         self.f.ret = ft.base;
         let (syms, gotos) = (self.syms.n(), self.gotos.n());
@@ -1175,7 +1184,25 @@ impl Tu {
                     )?;
                     self.discard(s)?;
                 }
-                let place = places.scalar(if is_promoted { mt.max(I32) } else { mt });
+                if !template && self.is_vector_by_reference(p.ty) {
+                    (mt, v) = (I64, self.new_var(I64, 8, 8));
+                    let address = self.var_node(v);
+                    let s = self.assign(l, memx(address, p.ty))?;
+                    self.discard(s)?;
+                } else if t.kind >= KVECTOR && !template {
+                    mt = self.type_of_argument(p.ty, &places);
+                    if mt != t.mt {
+                        v = self.new_var(mt, 8, 8);
+                        let n = self.var_node(v);
+                        let n = self.lane(n, t.mt, 0);
+                        let s = self.assign(l, rvx(n, p.ty))?;
+                        self.discard(s)?;
+                    }
+                }
+                let place = match t.kind {
+                    KVECTOR.. => self.place_of_rare_argument(p.ty, mt, &mut places),
+                    _ => places.scalar(if is_promoted { mt.max(I32) } else { mt }),
+                };
                 self.args.extend(&[v, place, 0, mt as u32]);
                 continue;
             }
@@ -1190,7 +1217,7 @@ impl Tu {
                 continue;
             }
             let size = align_up(t.size as u64, 8) as u32;
-            let v = self.named_var(AGG, size, t.align.clamp(8, 16));
+            let v = self.named_var(AGG, size, t.align.max(8));
             self.ir.vars[v].fl |= V_ADDR;
             self.declare(p.name, SY_AGG, p.ty, v);
             match passed {
@@ -1252,6 +1279,9 @@ impl Tu {
         if self.ir.is_deeper_than(MOST_LEVELS_OF_OPERANDS) {
             self.f.flags |= FN_TOO_DEEP;
         }
+        if self.f.flags & (FN_NEEDS_CONSTANTS | FN_TOO_DEEP) == FN_NEEDS_CONSTANTS {
+            self.find_constants(&fir);
+        }
         self.user_labels.clear();
         if self.f.flags & FN_LABELADDR != 0 {
             for l in self.labels.slice(self.f.label_base, self.labels.n()) {
@@ -1281,6 +1311,12 @@ impl Tu {
             self.ir.nodes.n(),
         );
         self.g.bodies[body].state |= crate::inline::B_READ;
+        if self.g.has_wide_vectors {
+            self.note_wide_vectors(&fir);
+        }
+        if (self.f.features | self.g.features_of_machine) & features::AVX != 0 {
+            self.f.flags |= FN_VEX;
+        }
         fir.flags = self.f.flags;
         fir.out = self.f.out;
         Ok(fir)
@@ -1387,6 +1423,7 @@ impl Tu {
         self.g.bodies[body].size = self.ir.nodes.n() + self.ir.stmts.n();
         let all = fir.flags & FN_INLINED != 0;
         self.split(&mut fir, all);
+        self.realign(&mut fir);
         self.check_linking()?;
         self.g.generate(&mut self.ir, &fir);
         self.check_linking()?;

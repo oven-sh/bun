@@ -7,6 +7,8 @@ pub(crate) struct Registers {
     pub(crate) between_calls: [u64; 2],
     pub(crate) of_no_argument: [u64; 2],
     pub(crate) saved: [u64; 2],
+    /// Of what is saved as a whole.
+    pub(crate) widest_saved: u8,
     /// With an even number saved so far, and with an odd one.
     pub(crate) weight_worth_saving: [u32; 2],
     pub(crate) of_argument: fn(u32) -> u8,
@@ -93,7 +95,8 @@ impl Variables<'_> {
             for v in 1..f.var1 {
                 let d = &self.vars[v];
                 if d.fl & (V_ADDR | V_VOLATILE) == 0
-                    && d.mt <= F64
+                    && d.mt < AGG
+                    && d.mt != F80
                     && d.weight != 0
                     && d.reg == NOREG
                 {
@@ -119,7 +122,7 @@ impl Variables<'_> {
             } else if d.fl & V_SHORT != 0 {
                 room = !busy & registers.of_no_argument[class];
             }
-            if room == 0 {
+            if room == 0 && (d.mt <= registers.widest_saved || s.calls == 0) {
                 room = !busy & used & saved;
                 let is_odd = (used & saved).count_ones() & 1;
                 if room == 0 && d.weight >= registers.weight_worth_saving[is_odd as usize] {

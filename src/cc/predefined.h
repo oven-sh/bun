@@ -30,6 +30,21 @@
 #define __FLT_DENORM_MIN__ 1.40129846e-45F
 #define __FLT_DIG__ 6
 #define __FLT_EPSILON__ 1.19209290e-7F
+#define __FLT16_DECIMAL_DIG__ 5
+#define __FLT16_DENORM_MIN__ 5.9604644775390625e-8F16
+#define __FLT16_DIG__ 3
+#define __FLT16_EPSILON__ 9.765625e-4F16
+#define __FLT16_HAS_DENORM__ 1
+#define __FLT16_HAS_INFINITY__ 1
+#define __FLT16_HAS_QUIET_NAN__ 1
+#define __FLT16_MANT_DIG__ 11
+#define __FLT16_MAX_10_EXP__ 4
+#define __FLT16_MAX_EXP__ 16
+#define __FLT16_MAX__ 6.5504e+4F16
+#define __FLT16_MIN_10_EXP__ (-4)
+#define __FLT16_MIN_EXP__ (-13)
+#define __FLT16_MIN__ 6.103515625e-5F16
+#define __FLT16_NORM_MAX__ 6.5504e+4F16
 #define __FLT_HAS_DENORM__ 1
 #define __FLT_HAS_INFINITY__ 1
 #define __FLT_HAS_QUIET_NAN__ 1
@@ -226,7 +241,13 @@
 #define _stdcall
 #endif
 #ifdef __x86_64__
+#define __FXSR__ 1
+#define __MMX__ 1
 #define __REGISTER_PREFIX__
+#define __SSE2_MATH__ 1
+#define __SSE2__ 1
+#define __SSE_MATH__ 1
+#define __SSE__ 1
 #define __amd64 1
 #define __amd64__ 1
 #define __x86_64 1
@@ -360,7 +381,7 @@
 #ifndef __ASSEMBLER__
 typedef __int128 __int128_t;
 typedef unsigned __int128 __uint128_t;
-#ifdef __APPLE__
-typedef struct _Float16 _Float16;
-#endif
+typedef float _Float16 __attribute__((__mode__(HF)));
+typedef float __bf16 __attribute__((__mode__(BF)));
+typedef float __fp16 __attribute__((__mode__(fp16)));
 #endif

@@ -7,6 +7,14 @@ pub(crate) struct Format {
     bias: i32,
 }
 impl Format {
+    const HALF: Format = Format {
+        precision: 11,
+        bias: 15,
+    };
+    const BRAIN: Format = Format {
+        precision: 8,
+        bias: 127,
+    };
     const SINGLE: Format = Format {
         precision: 24,
         bias: 127,
@@ -71,6 +79,31 @@ impl Exact {
         let (biased, mantissa) = self.round(format);
         (biased as u64) << (format.precision - 1) | (mantissa & (format.one() - 1)) as u64
     }
+}
+
+pub extern "C" fn float_from_half(bits: u16) -> f32 {
+    let (sign, rest) = ((bits as u32 & 0x8000) << 16, bits as u32 & 0x7fff);
+    f32::from_bits(
+        sign | match rest {
+            ..0x400 => (rest as f32 / (1 << 24) as f32).to_bits(),
+            0x400..0x7c00 => (rest << 13) + (112 << 23),
+            0x7c00 => 0x7f80_0000,
+            _ => rest << 13 | 0x7fc0_0000,
+        },
+    )
+}
+
+pub extern "C" fn half_from_double(value: f64, is_brain: bool) -> u32 {
+    LongDouble::from_f64(Format::EXTENDED, value).to_half(is_brain) as u32
+}
+
+/// In the format of this machine.
+pub extern "C" fn half_from_long_double(bytes: &[u8; 16], is_brain: bool) -> u32 {
+    let format = match cfg!(target_arch = "x86_64") {
+        true => Format::EXTENDED,
+        false => Format::QUADRUPLE,
+    };
+    LongDouble::from_bytes(format, *bytes).to_half(is_brain) as u32
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -195,6 +228,14 @@ impl LongDouble {
     }
     pub(crate) fn to_f32(self) -> f32 {
         f32::from_bits(self.narrow(Format::SINGLE) as u32 | (self.is_negative() as u32) << 31)
+    }
+    pub(crate) fn to_half(self, is_brain: bool) -> u16 {
+        let format = if is_brain {
+            Format::BRAIN
+        } else {
+            Format::HALF
+        };
+        self.narrow(format) as u16 | self.top & 0x8000
     }
     fn nan_of(self, other: LongDouble) -> Option<LongDouble> {
         match (self.is_nan(), other.is_nan()) {
@@ -444,6 +485,13 @@ impl<'a> Literal<'a> {
     }
     fn decimal<T: core::str::FromStr>(&self) -> Option<T> {
         core::str::from_utf8(self.text).ok()?.parse().ok()
+    }
+    pub(crate) fn to_half(&self, is_brain: bool) -> u64 {
+        (self.exact()).ieee(if is_brain {
+            Format::BRAIN
+        } else {
+            Format::HALF
+        })
     }
     pub(crate) fn to_f32(&self) -> f32 {
         self.decimal()

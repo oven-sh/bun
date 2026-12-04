@@ -64,6 +64,12 @@ impl Tu {
         if e.k == E_PAIR {
             return Ok(pair(e.n, e.aux, to));
         }
+        if self.is_vector(e.ty) {
+            return self.cast_vector(e, to);
+        } else if self.is_half(e.ty) {
+            let e = self.half_as_float(e);
+            return self.to_wide(e, to);
+        }
         if self.is_float(e.ty) {
             if self.t(e.ty).mt != F80 {
                 let x = self.conv(e, T_DOUBLE)?;

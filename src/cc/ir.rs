@@ -1,4 +1,5 @@
 use crate::abi::{ABI_FLOATS, ABI_X87};
+use crate::asm::{Bound, Manner};
 use crate::util::*;
 
 macro_rules! consts { ($e:ident: $($n:ident),* $(,)?) => {
@@ -7,8 +8,8 @@ macro_rules! consts { ($e:ident: $($n:ident),* $(,)?) => {
     impl $e { const NAMES: &str = concat!($(stringify!($n), ","),*); }
 } }
 // How a value lies in memory. From I32 on these are also the types of values. F80 is `long double`, which has 128 bits on ARM64.
-consts! { Mt: I8, U8, I16, U16, I32, I64, F32, F64, F80, AGG, VOID }
-pub(crate) static MT_SIZE: [u8; 11] = [1, 1, 2, 2, 4, 8, 4, 8, 16, 0, 0];
+consts! { Mt: I8, U8, I16, U16, I32, I64, F32, F64, F80, V128, V256, V512, AGG, VOID }
+pub(crate) static MT_SIZE: [u8; 14] = [1, 1, 2, 2, 4, 8, 4, 8, 16, 16, 32, 64, 0, 0];
 #[inline(always)]
 pub(crate) fn vt_of(mt: u8) -> u8 {
     mt.max(I32)
@@ -17,7 +18,7 @@ consts! { Op:
     NOP, CONST, FCONST, VAR, LADDR, GADDR, LABELADDR, LOAD, STORE, SETVAR, POSTSET, RMW,
     ADD, SUB, MUL, DIV, UDIV, MOD, UMOD, AND, OR, XOR, SHL, SHR, SAR, ROL, ROR, MULHI, UMULHI,
     NEG, NOT, FABS, SQRT, CLZ, CTZ, POPCNT, BSWAP, CMP, EXT, SEXT, ZEXT, TRUNC, I2F, U2F, F2I, F2U, F2F, BITCAST,
-    SELECT, COMMA, CALL, COPY, ZERO, ALLOCA, SPSAVE, SPRESTORE, FRAMEADDR, ATOMIC, CMPXCHG, FENCE, TRAP, PREFETCH, ASM, OPAQUE,
+    SELECT, COMMA, CALL, COPY, ZERO, ALLOCA, SPSAVE, SPRESTORE, FRAMEADDR, ATOMIC, CMPXCHG, FENCE, TRAP, PREFETCH, ASM, INSN, OPAQUE,
 }
 consts! { Cc: C_EQ, C_NE, C_LT, C_GE, C_LE, C_GT, C_B, C_AE, C_BE, C_A, C_UNORD, C_ORD }
 /// On a comparison of floating point numbers: the opposite, which holds for NaN.
@@ -31,9 +32,36 @@ pub(crate) const F_VOL: u8 = 8;
 pub(crate) const F_POST: u8 = 8;
 /// In `c` of a volatile load or store: it acquires or releases.
 pub(crate) const ORDERED: u32 = 1;
+/// In `c` of the load of a vector: the address is a multiple of its size.
+pub(crate) const ALIGNED: u32 = 2;
 /// In `x` of `ASM`. `a` is the statement. In `extra` at `b`: the number of labels, `c` operands and the labels.
 pub(crate) const HAS_CODE: u8 = 1;
 pub(crate) const INHERITED: u8 = 7;
+
+// `INSN` has its pattern in `a`. In `extra` at `b`: `c` operands, and the variables for all results but the first.
+/// Where the text starts and ends, the effects, the number of results (and in the upper half that of operands) and the registers that are lost. What follows says how each result and each operand is passed.
+pub(crate) const WORDS_OF_PATTERN: u32 = 6;
+pub(crate) const P_READS: u32 = 1;
+pub(crate) const P_WRITES: u32 = 2;
+pub(crate) const P_STAYS: u32 = 4;
+pub(crate) const P_COMMUTES: u32 = 8;
+pub(crate) const P_TAKES_SCRATCH: u32 = 16;
+/// There is no code.
+pub(crate) const P_KEEPS_BITS: u32 = 32;
+/// In place of the number of a register.
+pub(crate) const H_ANY: u32 = 255;
+pub(crate) const H_NUMBER: u32 = 1 << 8;
+pub(crate) const H_OR_REGISTER: u32 = 1 << 9;
+pub(crate) const H_MEMORY: u32 = 1 << 10;
+pub(crate) const H_OR_MEMORY: u32 = 1 << 11;
+/// A result from all operands, an operand from all results.
+pub(crate) const H_APART: u32 = 1 << 12;
+/// In the register of the result that has the same number.
+pub(crate) const H_CONTINUES: u32 = 1 << 13;
+pub(crate) const H_UNLESS_VEX: u32 = 1 << 14;
+consts! { Bk: B_REGISTER, B_NUMBER, B_MEMORY, B_NEAR }
+/// Of what the baseline takes.
+pub(crate) const MOST_OPERANDS_OF_INSN: usize = 7;
 
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -168,6 +196,9 @@ pub(crate) const FN_ENTRY_POINT: u32 = 4096;
 pub(crate) const FN_ASM: u32 = 1 << 13; // scopes and variables may come with registers
 pub(crate) const FN_NAKED: u32 = 1 << 14;
 pub(crate) const FN_NEEDS_CONSTANTS: u32 = 1 << 15; // for arguments
+pub(crate) const FN_VEX: u32 = 1 << 16; // the processor has AVX
+pub(crate) const FN_256: u32 = 1 << 17; // holds vectors of so many bits
+pub(crate) const FN_512: u32 = 1 << 18;
 
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
@@ -194,6 +225,7 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
         (Op::NAMES, 0),
         (Cc::NAMES, "C_".len()),
         (St::NAMES, "S_".len()),
+        (Bk::NAMES, "B_".len()),
     ];
     let names = lists.into_iter().flat_map(|(list, prefix)| {
         list.as_bytes()
@@ -206,6 +238,8 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
         size_of::<Var>(),
         size_of::<Scope>(),
         size_of::<FnIr>(),
+        size_of::<Bound>(),
+        size_of::<Manner>(),
         size_of_input,
     ];
     let bits = [
@@ -224,6 +258,22 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
     ];
     let words = [
         ORDERED,
+        ALIGNED,
+        WORDS_OF_PATTERN,
+        P_READS,
+        P_WRITES,
+        P_STAYS,
+        P_COMMUTES,
+        P_TAKES_SCRATCH,
+        P_KEEPS_BITS,
+        H_ANY,
+        H_NUMBER,
+        H_OR_REGISTER,
+        H_MEMORY,
+        H_OR_MEMORY,
+        H_APART,
+        H_CONTINUES,
+        H_UNLESS_VEX,
         ABI_FLOATS as u32,
         ABI_X87 as u32,
         A_FPR,
@@ -233,6 +283,9 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
         FN_VARARG,
         FN_ALLOCA,
         FN_FRAME,
+        FN_VEX,
+        FN_256,
+        FN_512,
     ];
     names
         .map(|&c| (c | 0x20) as u32)
@@ -269,6 +322,24 @@ pub(crate) fn falls_into(stmts: &[Stmt], mut i: usize, l: u32) -> bool {
 pub(crate) fn labels_of_asm<'a>(extra: &'a UVec<u32>, d: &Node) -> &'a [u32] {
     let first = d.b + 1 + d.c;
     extra.slice(first, first + extra[d.b])
+}
+/// What takes the most registers comes first.
+pub(crate) fn operands_in_order(
+    nodes: &[Node],
+    extra: &UVec<u32>,
+    d: &Node,
+) -> impl Iterator<Item = usize> + use<> {
+    let mut order = [0; MOST_OPERANDS_OF_INSN];
+    for (i, &n) in extra.slice(d.b, d.b + d.c).iter().enumerate() {
+        let x = &nodes[n as usize];
+        let (key, mut at) = (((x.need() | (x.fl & F_CALL) << 4) as usize) << 8 | i, i);
+        while at != 0 && order[at - 1] >> 8 < key >> 8 {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        order[at] = key;
+    }
+    order.into_iter().take(d.c as usize).map(|key| key & 255)
 }
 /// The first value, the last one and the label.
 pub(crate) fn case(extra: &UVec<u32>, at: u32, i: u32) -> (i64, i64, u32) {

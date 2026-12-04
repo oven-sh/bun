@@ -46,7 +46,7 @@ test.skipIf(isWindows)("a module is imported while more sources than there are c
       const slow = paths.map(path => import(path));
       const answer = await untilOpened();
       console.log((await import("./other.mjs")).default);
-      answer("export default 'slow';");
+      await answer("export default 'slow';");
       console.log(...new Set((await Promise.all(slow)).map(module => module.default)));
     `,
   });

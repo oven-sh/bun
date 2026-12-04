@@ -2905,7 +2905,7 @@ test.skipIf(isWindows)(
       });
       const answer = await untilOpened();
       console.log((await import("./other.js")).default);
-      answer("slow();");
+      await answer("slow();");
       console.log((await (await slow).outputs[0].text()).match(/slow\\(\\)/g).length);
     `,
     });

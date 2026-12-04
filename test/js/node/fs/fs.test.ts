@@ -9818,7 +9818,7 @@ describe.concurrent("the work pool goes on", () => {
       ${useEverything}
       await util.promisify(crypto.pbkdf2)("a", "b", 1, 32, "sha256");
       console.log(finished);
-      answer("text");
+      await answer("text");
       console.log(...new Set(await Promise.all(reads)));
     `);
     expect(result).toEqual({ stdout: "0\ntext\n", stderr: "", exitCode: 0 });
@@ -9862,7 +9862,7 @@ describe.concurrent("the work pool goes on", () => {
       const reads = paths.map(path => fs.promises.readFile(path));
       const answer = await untilOpened();
       console.log(slowPoolCounts().threads >= paths.length);
-      answer("");
+      await answer("");
       await Promise.all(reads);
       while (slowPoolCounts().threads > 2) await Bun.sleep(1);
       console.log(slowPoolCounts().blocked, (await fs.promises.readFile("module.ts")).length);

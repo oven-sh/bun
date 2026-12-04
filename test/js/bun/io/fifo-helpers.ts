@@ -31,6 +31,21 @@ export async function untilOpenedForReading(path: string) {
   }
 }
 
+/** On macOS a read() that blocks can miss that the last writer has closed, also in Node.js. It sees the next one. */
+async function untilClosedByReader(path: string) {
+  const end = Date.now() + 30_000;
+  while (Date.now() < end) {
+    await Bun.sleep(1);
+    try {
+      fs.closeSync(fs.openSync(path, O_WRONLY | O_NONBLOCK));
+    } catch (e: any) {
+      if (e.code !== "ENXIO") throw e;
+      return;
+    }
+  }
+  throw new Error(`${path} is still open`);
+}
+
 /** FIFOs in `dir`, or named pipes on Windows. `untilOpened()` resolves to a function that lets all readers finish. */
 export async function silentPipes(dir: string, names: string[]) {
   if (process.platform !== "win32") {
@@ -38,7 +53,10 @@ export async function silentPipes(dir: string, names: string[]) {
     for (const path of paths) (fs.rmSync(path, { force: true }), mkfifo(path));
     const untilOpened = async () => {
       const writers = await Promise.all(paths.map(untilOpenedForReading));
-      return (text: string) => writers.forEach(fd => (fs.writeSync(fd, text), fs.closeSync(fd)));
+      return async (text: string) => {
+        writers.forEach(fd => (fs.writeSync(fd, text), fs.closeSync(fd)));
+        await Promise.all(paths.map(untilClosedByReader));
+      };
     };
     return { paths, untilOpened };
   }
@@ -48,7 +66,7 @@ export async function silentPipes(dir: string, names: string[]) {
   await Promise.all(servers.map(server => once(server, "listening")));
   const untilOpened = async () => {
     const writers = await connections;
-    return (text: string) => writers.forEach(([socket], i) => (socket.end(text), servers[i].close()));
+    return async (text: string) => writers.forEach(([socket], i) => (socket.end(text), servers[i].close()));
   };
   return { paths, untilOpened };
 }

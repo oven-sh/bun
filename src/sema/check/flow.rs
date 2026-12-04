@@ -7524,6 +7524,9 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_parameter_or_mutable_local_variable(file, symbol) {
             return false;
         }
+        if self.serialization_level != 0 {
+            self.look_up_assigned_names_in_message(file, symbol, e);
+        }
         let last = self.last_assignment_pos(file, symbol);
         let hir = self.hir(file);
         let pos = match hir.is_in_copied_factory(last) {

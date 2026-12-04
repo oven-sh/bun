@@ -1221,6 +1221,7 @@ impl<'s> Program<'s> {
             deferred_type_parameters: Vec::new(),
             unresolved_identifiers: Vec::new(),
             unknown_symbols: Default::default(),
+            functions_marked_in_messages: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
             errors_met_in_later_files: Default::default(),
@@ -2223,6 +2224,8 @@ pub struct Checker<'p, 's> {
     /// `links.resolvedSymbol == c.unknownSymbol` for identifiers in the file being checked, meaning
     /// the `onFailedToResolveSymbol` error has been created. `true` if it was also discarded.
     unknown_symbols: FxHashMap<ExprId, bool>,
+    /// The functions in the file being checked that `isPastLastAssignment` was called for while a type was printed.
+    functions_marked_in_messages: crate::util::FxHashSet<crate::node::Node>,
     /// The files in which this task has found an error since its last commit. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
     /// What the task adds to `Program::errors_met_by_earlier_files` when it commits.

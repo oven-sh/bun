@@ -331,6 +331,7 @@ impl Checker<'_, '_> {
         self.find_left_out_ranges(file);
         self.clear_dead_code_ranges();
         self.unknown_symbols.clear();
+        self.functions_marked_in_messages.clear();
         self.alias_targets_reported.clear();
         self.signatures_resolved_with_errors_discarded.clear();
         self.expressions_cached_with_errors_discarded.clear();
@@ -2232,6 +2233,7 @@ impl Checker<'_, '_> {
             if let ExprKind::Ident(name) = hir[e].kind
                 && is_never_checked(self, e)
                 && bound.get_assignment_target_kind(hir, e) != AssignmentKind::None
+                && self.unknown_symbols.get(&e) != Some(&true)
                 && matches!(self.resolve_identifier(file, e, name, true), Ok(None))
                 && !(name == known::arguments && bound.is_arguments_object(e))
             {
@@ -2296,6 +2298,93 @@ impl Checker<'_, '_> {
                 self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
             }
         }
+    }
+
+    /// `isPastLastAssignment` for `symbol` while a type is printed. The first time, `markNodeAssignments` looks up all names that are
+    /// assigned in the function that declares `symbol`. Two messages deep, `addDiagnostic` discards the errors of those that aren't
+    /// found, and nothing looks them up again.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn look_up_assigned_names_in_message(
+        &mut self,
+        file: FileId,
+        symbol: crate::bind::SymbolId,
+        reference: ExprId,
+    ) {
+        if self.task.file != Some(file) {
+            return;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let Some(function) = self.function_that_declares(file, symbol) else {
+            return;
+        };
+        let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
+        if !self.functions_marked_in_messages.insert(function) || !is_discarded {
+            return;
+        }
+        let marked = crate::util::FxHashSet::from_iter([function]);
+        let mut names = Vec::new();
+        for &(e, _) in bound.free_idents.iter() {
+            if let ExprKind::Ident(name) = hir[e].kind
+                && bound.get_assignment_target_kind(hir, e) != AssignmentKind::None
+                && !self.unknown_symbols.contains_key(&e)
+                && super::flow::is_marked(hir, &marked, hir.node(e))
+                && matches!(self.resolve_identifier(file, e, name, true), Ok(None))
+                && !(name == known::arguments && bound.is_arguments_object(e))
+            {
+                names.push((e, name));
+            }
+        }
+        if names.is_empty()
+            || self.is_parent_marked_in_message(file, function)
+            || self.is_marked_by_earlier_reference(file, function, reference)
+        {
+            return;
+        }
+        for (e, name) in names {
+            self.unknown_symbols.insert(e, true);
+            self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
+        }
+    }
+
+    /// `hasParentWithAssignmentsMarked`
+    fn is_parent_marked_in_message(&self, file: FileId, function: Node) -> bool {
+        let (hir, marked) = (self.hir(file), &self.functions_marked_in_messages);
+        hir.find_ancestor(hir.parent(function), |n| marked.contains(&n))
+            .is_some()
+    }
+
+    /// True if `markNodeAssignments` was called for `function`, or for a function around it, for an identifier above what's being
+    /// checked or for one before `reference` in the same function expression.
+    fn is_marked_by_earlier_reference(
+        &self,
+        file: FileId,
+        function: Node,
+        reference: ExprId,
+    ) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let start = match self.current_source_element {
+            Some(super::CurrentNode::Node(_, current)) => hir.start(current),
+            _ => 0,
+        };
+        let container = |e| self.get_control_flow_container(file, bound.parent_of_expr(e));
+        let around = container(reference);
+        (0..hir.exprs.len()).map(|i| ExprId(i as u32)).any(|e| {
+            let symbol = bound.symbol_of_expr(e);
+            matches!(hir[e].kind, ExprKind::Ident(_))
+                && symbol.is_some()
+                && hir[e].pos < hir[reference].pos.max(start)
+                && !bound.is_unchecked(e.idx())
+                && !self.is_never_checked(hir[e].pos)
+                && bound.get_assignment_target_kind(hir, e) != AssignmentKind::Definite
+                && (self.is_declared_without_initializer(file, e)
+                    || self.is_captured_with_outer_flow(file, symbol, e))
+                && (hir[e].pos < start && self.deferral_depth(file, e) == 0
+                    || hir[e].pos < hir[reference].pos && container(e) == around)
+                && self
+                    .function_that_declares(file, symbol)
+                    .is_some_and(|marked| hir.find_ancestor(function, |n| n == marked).is_some())
+        })
     }
 
     /// `MarkLinkedReferencesRecursively`, which `ImportElisionTransformer` runs before a file is emitted.

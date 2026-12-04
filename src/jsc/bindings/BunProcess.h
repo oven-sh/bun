@@ -21,6 +21,13 @@ using namespace JSC;
 extern "C" int getRSS(size_t* rss);
 extern "C" int getPeakRSS(size_t* peak);
 
+// Bytes. O(1). Only on the thread that owns the VM.
+struct HeapUsage {
+    size_t total;
+    size_t used;
+};
+HeapUsage heapUsage(JSC::VM&);
+
 #if OS(WINDOWS)
 inline constexpr char reportedLibuvVersion[] = STRINGIZE_VALUE_OF(UV_VERSION_MAJOR) "." STRINGIZE_VALUE_OF(UV_VERSION_MINOR) "." STRINGIZE_VALUE_OF(UV_VERSION_PATCH);
 #else

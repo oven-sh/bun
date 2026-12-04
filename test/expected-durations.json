@@ -8205,6 +8205,10 @@
     "default": 400,
     "asan": 2000
   },
+  "cli/check/names-in-jsdoc-types.test.ts": {
+    "default": 800,
+    "asan": 3500
+  },
   "cli/check/names-that-a-literal-assigns-twice.test.ts": {
     "default": 500,
     "asan": 2500

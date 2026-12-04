@@ -5,6 +5,7 @@ import {
   emptyProcessMaxRSS,
   isASAN,
   isDebug,
+  isLinux,
   isRoot,
   isWindows,
   normalizeBunSnapshot,
@@ -1401,10 +1402,15 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
 });
 
 describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
-  async function pretty(files: Record<string, any>, args: string[] = [], env: Record<string, string> = {}) {
+  async function pretty(
+    files: Record<string, any>,
+    args: string[] = [],
+    env: Record<string, string> = {},
+    through: string[] = [],
+  ) {
     using dir = tempDir("pm-diff-hx", files);
     await using p = Bun.spawn({
-      cmd: [bunExe(), "pm", "diff", "./a", "./b", ...args],
+      cmd: [...through, bunExe(), "pm", "diff", "./a", "./b", ...args],
       cwd: String(dir),
       env: { ...bunEnv, NO_COLOR: undefined, FORCE_COLOR: "1", COLUMNS: "120", ...env },
       stdout: "pipe",
@@ -1925,6 +1931,33 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     }
     expect([...seen]).toEqual(["changed", "exports nests too deep to be compared in full" + shallow, unread]);
   });
+
+  // Each variable is used once, so the parser inlines it, and the tree gets deeper than anything in the file.
+  const levels = isDebug ? 200 : isASAN ? 500 : 2000;
+  // On several lines, as long ones would make the file read as minified.
+  const times = (text: string, count = levels) =>
+    Buffer.alloc(((text.length * 20 + 1) * count) / 20, Buffer.alloc(text.length * 20, text) + "\n").toString();
+  const folded = (link: string, argument = "") => {
+    const links = Array.from({ length: 100 }, (_, i) => `let a${i + 1}=a${i}(${argument})${link};`);
+    return `function f(){let a0=x;${links.join("\n")}return a100}`;
+  };
+  const tooDeep = async (code: string, ...through: string[]) => {
+    // A changed file is walked for its symbols first, a new one only for its layout.
+    const changed = await pretty({ "a/x.js": code + "\nf(1);\n", "b/x.js": code + "\nf(2);\n" }, [], {}, through);
+    const added = await pretty({ "a/same": "", "b/same": "", "b/x.js": code }, ["--name-only"], {}, through);
+    expect(changed.text).toMatch(/\nx\.js ─+ not parsed \+1 -1\n/);
+    expect(added.text).toContain("x.js");
+    expect([changed.exitCode, added.exitCode]).toEqual([0, 0]);
+  };
+  test("a file that folds into a tree too deep to walk is not parsed", () => tooDeep(folded(times("()"))));
+
+  // With stack to spare these are printed, which takes gigabytes. Only Linux lets a parent set the size.
+  test.skipIf(!isLinux).each([
+    ["loops", () => `function(){${times("do ", levels * 3)}g();${times("while(y)", levels * 3)}}`],
+    ["patterns", () => `function(${times("[", levels * 5)}p${times("]", levels * 5)}){}`],
+  ])("a tree too deep to walk can end in %s", (_, argument) =>
+    tooDeep(folded(times("()"), argument()), "sh", "-c", 'ulimit -S -s 8192; exec "$@"', "sh"),
+  );
 
   test("a comment-only change is not 'formatting only', and neither is a TypeScript type change", async () => {
     const { text, exitCode } = await pretty({

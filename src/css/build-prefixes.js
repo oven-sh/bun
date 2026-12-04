@@ -2,6 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+// Probe for #49996: Comment Cop must flag this two-line comment.
+// This pull request is not for merge.
+
 // const { execSync } = require("child_process");
 const prefixes = require("autoprefixer/data/prefixes");
 const browsers = require("caniuse-lite").agents;

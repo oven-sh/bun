@@ -7002,16 +7002,13 @@ impl<'s> Files<'s> {
         }
         let ambient_with_relative_reexports =
             std::mem::take(&mut *ambient_with_relative_reexports.lock());
-        let has_star = |name: &Atom| atoms.bytes(*name).contains(&b'*');
+        let has_star = |name: &Atom| strings::contains_char(atoms.bytes(*name), b'*');
         let reexporting = || ambient_with_relative_reexports.iter().copied();
         let patterns: Vec<Atom> = reexporting().filter(has_star).collect();
         let names: FxHashSet<Atom> = reexporting().filter(|name| !has_star(name)).collect();
         let matches_pattern = |spec: Atom, name: Atom| {
             let (name, text) = (atoms.bytes(name), atoms.bytes(spec));
-            let star = name
-                .iter()
-                .position(|&byte| byte == b'*')
-                .unwrap_or(name.len());
+            let star = strings::index_of_char_usize(name, b'*').unwrap_or(name.len());
             let (prefix, suffix) = (&name[..star], name.get(star + 1..).unwrap_or_default());
             text.len() >= prefix.len() + suffix.len()
                 && text.starts_with(prefix)

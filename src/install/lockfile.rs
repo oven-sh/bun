@@ -3739,6 +3739,10 @@ impl Lockfile {
         if peers.is_empty() {
             return;
         }
+        let find = |name: &[u8]| peers.iter().find(|it| it.1.eq_ignore_ascii_case(name));
+        // A package also serves the peers below it that have the name in its package.json.
+        let peer_for = |name, id| find(name).or_else(|| find((!is_npm(id)).then(|| name_of(id))?));
+        others.retain(|&(.., name, id)| peer_for(name, id).is_some());
         let (own, others): (Vec<_>, Vec<_>) = others.into_iter().partition(|&(owner, dep, ..)| {
             self.is_local_declarer(owner)
                 || is_trusted(owner)
@@ -3750,17 +3754,14 @@ impl Lockfile {
             .chain(self.overrides.values().map(|rule| (rule, None)))
             .chain(self.catalogs.values().map(|entry| (entry, None)))
             .collect();
-        let find = |name: &[u8]| peers.iter().find(|it| it.1.eq_ignore_ascii_case(name));
         for (owner, dep, row, name, id) in others {
             // The same path leads to another place from another package.
             let is_path = matches!(dep.version.tag(), Tag::Folder | Tag::Symlink);
-            // A package also serves the peers below it that have the name in its package.json.
-            let inner = || find(name_of(id)).filter(|_| !is_npm(id));
-            if let Some(&(trusted, peer)) = find(name).or_else(inner)
+            if let Some(&(trusted, peer)) = peer_for(name, id)
                 && !asks_registry_for(dep, name)
                 && dep.version.tag() != Tag::Workspace
                 && !(is_path && self.is_overridden_dependency(row))
-                && !is_trusted(id)
+                && (is_path || !is_trusted(id))
                 && !allowed.iter().any(|&(it, target)| {
                     [name, peer].contains(&self.str(&it.name))
                         && (is_npm(id) && asks_registry_for(it, name_of(id))
@@ -3773,8 +3774,8 @@ impl Lockfile {
                     &[name_of(owner), peer, name_of(trusted)].map(bun_core::fmt::quote),
                 );
                 bun_core::note!(
-                    "to allow this, copy its entry {} to dependencies or overrides in package.json",
-                    bun_core::fmt::quote(name)
+                    "to allow this, copy its entry to overrides or resolutions in package.json as {}",
+                    bun_core::fmt::quote(&[name_of(owner), name].join(&b'>'))
                 );
                 Global::exit(1);
             }

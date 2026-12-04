@@ -2863,7 +2863,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
           errors: refused
             ? [
                 `error: "host" installs another package as "${name}", which is a peer dependency of the trusted package "${trusted}"`,
-                `note: to allow this, copy its entry "${entry}" to dependencies or overrides in package.json`,
+                `note: to allow this, copy its entry to overrides or resolutions in package.json as "host>${entry}"`,
               ]
             : [],
           ran: !refused,
@@ -2938,9 +2938,12 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
     await ctx.expectResult(["install"], {});
   });
 
-  test("is not for a folder of another dependency at the path of a folder of the project", async () => {
+  test.each([
+    ["has", ["addon"]],
+    ["trusts", ["addon", "peer"]],
+  ])("is not for a folder of another dependency at a path that the project %s", async (_, trustedDependencies) => {
     const host = { dependencies: { peer: "file:peer" }, files: { "peer/package.json": `{ "name": "peer" }` } };
-    using ctx = await setup(host, { dependencies: { ...both, ...host.dependencies } });
+    using ctx = await setup(host, { dependencies: { ...both, ...host.dependencies }, trustedDependencies });
     expect(await ctx.bun("install", "--lockfile-only")).toMatchObject({ exitCode: 0 });
     await ctx.expectResult(["install"], {});
   });
@@ -2980,6 +2983,26 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
     const dependencies = { ...both, host: `${ctx.registry}host-1.0.0.tgz` };
     await writeFile(ctx.packageJson, JSON.stringify({ dependencies, trustedDependencies: ["addon"] }));
     await ctx.expectResult(["install"], {});
+  });
+
+  test.each(["addon", "host"])("with %s in devDependencies and --production", async name => {
+    const { [name]: version, ...dependencies } = both as Record<string, string>;
+    const project = { dependencies, devDependencies: { [name]: version } };
+    using ctx = await setup({ dependencies: { peer: "npm:no-deps@1.0.0" } }, project);
+    expect(await ctx.bun("install", "--lockfile-only")).toMatchObject({ exitCode: 0 });
+    await ctx.expectResult(["install", "--production"], {});
+  });
+
+  test.each([
+    ["an alias", "overrides", () => alias.peer],
+    ["an alias", "resolutions", () => alias.peer],
+    ["a tarball", "overrides", () => url()],
+    ["a tarball", "resolutions", () => url()],
+  ])("can lead to %s that %s has as the note says", async (_, field, version) => {
+    const project = { dependencies: { ...both, peer: "1.0.0" }, [field]: { "host>peer": version() } };
+    using ctx = await setup({ dependencies: { peer: version() } }, project);
+    await ctx.expectResult(["install"]);
+    expect(await file(ctx.installed("peer", "package.json")).json()).toMatchObject({ name: "peer" });
   });
 
   test("in upper case", async () => {

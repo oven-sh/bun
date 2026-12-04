@@ -44,7 +44,7 @@ Bun is "default-secure": it only runs lifecycle scripts for packages on an allow
 
 After adding the package to `trustedDependencies`, run `bun install`. Bun reads the field, runs its lifecycle scripts and records the name in the lockfile. `bun install --frozen-lockfile` and `bun ci` run them only for packages they install, not for one that is already in `node_modules`. For a dependency installed under another name (`"alias": "npm:node-sass@^6.0.1"`), list the name of the package, not the alias.
 
-The install fails if a dependency that is not trusted installs another package under the name of a peer dependency of a trusted package, for example with an `npm:` alias or a URL. To allow it, add the same entry to `dependencies` or `overrides` in your `package.json`.
+The install fails if a dependency that is not trusted installs another package under the name of a peer dependency of a trusted package, for example with an `npm:` alias or a URL. To allow it, copy the entry to `overrides` in your `package.json`, with the key `"<dependency>><name>"`. That leaves your own dependency of that name as it is.
 
 A curated list of popular npm packages with lifecycle scripts is allowed by default. See [the full list](https://github.com/oven-sh/bun/blob/main/src/install/default-trusted-dependencies.txt).
 

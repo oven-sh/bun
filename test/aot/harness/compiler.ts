@@ -11,4 +11,4 @@ export const unsupported: string | undefined = /^error: --aot ((?:only supports|
     stderr: "pipe",
   }).stderr.toString(),
 )?.[1];
-if (unsupported) console.error(`SKIPPED: the tests of --aot in this file: ${unsupported}`);
+if (unsupported) console.error(`SKIPPED: the --aot tests in this file: ${unsupported}`);

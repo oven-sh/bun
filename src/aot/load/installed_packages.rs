@@ -162,8 +162,7 @@ impl<'h> InstalledPackages<'h> {
     pub(crate) fn name_of_package_with(&self, path: &[u8]) -> Option<Name> {
         let path = path_on_disk(path);
         let folders = self.folders_around(&path);
-        let has_manifest = |folder: &[u8]| self.host.is_file(&inside(folder, b"package.json"));
-        let package = find_package(&folders, has_manifest)?;
+        let package = find_package(&folders, |it| self.has_manifest(it))?;
         let below = &folders[..folders.partition_point(|it| it.len() > package.folder.len())];
         let name_below = || below.iter().rev().find_map(|it| self.name_in_manifest(it));
         if self.holds_project(package.folder) && name_below().is_some() {
@@ -183,6 +182,27 @@ impl<'h> InstalledPackages<'h> {
             Place::CachedBySource => self.name_in_manifest(package.folder),
         };
         Some(in_manifest.unwrap_or_else(|| printable(in_path)))
+    }
+
+    /// The package with `path` has a manifest, and none of the other files.
+    pub(crate) fn is_installed_apart_from<'p>(
+        &self,
+        path: &[u8],
+        mut others: impl Iterator<Item = &'p [u8]>,
+    ) -> bool {
+        let path = path_on_disk(path);
+        let folders = self.folders_around(&path);
+        let Some(package) = find_package(&folders, |it| self.has_manifest(it)) else {
+            return false;
+        };
+        let inside = &folders[..folders.partition_point(|it| it.len() >= package.folder.len())];
+        let is_case_sensitive = self.host.is_case_sensitive();
+        inside.iter().rev().any(|it| self.has_manifest(it))
+            && !others.any(|it| contains_path(package.folder, &path_on_disk(it), is_case_sensitive))
+    }
+
+    fn has_manifest(&self, folder: &[u8]) -> bool {
+        self.host.is_file(&inside(folder, b"package.json"))
     }
 
     pub(crate) fn name_of_linked_package_with(&self, path: &[u8]) -> Option<Name> {

@@ -443,6 +443,16 @@ fn uneven_frequencies_make_long_codes() {
 }
 
 #[test]
+fn symbols_are_counted_again_if_the_samples_were_misleading() {
+    let mut random = Random::new(1);
+    let byte = |at| if at % 98 < 24 { 1 } else { 64 } + random.below(63) as u8;
+    let input = (0..8600).map(byte).collect::<Vec<_>>();
+    let mut out = raw(&input, 1, 8);
+    assert!(out.len() < input.len() * 7 / 8);
+    check_stream(Container::Raw, &mut out, &[], &input);
+}
+
+#[test]
 fn what_does_not_compress_is_stored_with_any_window() {
     let input = Random::new(1).bytes(100_000);
     for (window_bits, strategy) in (9..=15).flat_map(|bits| [(bits, 0), (bits, 4)]) {

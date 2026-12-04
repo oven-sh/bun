@@ -123,8 +123,8 @@ enum Image {
 struct Side {
     /// Per original line (0-based).
     images: Vec<Image>,
-    /// The original lines and columns that carry a mapping (token starts that survived), sorted.
-    mapped: Vec<(u32, u32)>,
+    /// The original columns that carry a mapping (token starts that survived), by line and sorted.
+    mapped: Vec<u32>,
     /// Per original line and one more: where its part of `mapped` starts.
     first_mapped: Vec<u32>,
 }
@@ -155,17 +155,27 @@ impl Side {
                 });
             }
         }
-        let mut mapped: Vec<_> = (norm.map.iter())
-            .map(|m| (m.orig_line, m.orig_col))
-            .collect();
-        mapped.sort_unstable();
-        let mut at = 0;
-        let first_mapped = (0..=lines as u32).map(|line| {
-            at += mapped[at..].iter().take_while(|it| it.0 < line).count();
-            at as u32
-        });
+        // A counting sort by line. `first_mapped[line + 1]` is where the next column of `line` goes.
+        let on_a_line = || norm.map.iter().filter(|m| (m.orig_line as usize) < lines);
+        let mut first_mapped = vec![0u32; lines + 2];
+        for m in on_a_line() {
+            first_mapped[m.orig_line as usize + 2] += 1;
+        }
+        for line in 2..first_mapped.len() {
+            first_mapped[line] += first_mapped[line - 1];
+        }
+        let mut mapped = vec![0u32; first_mapped[lines + 1] as usize];
+        for m in on_a_line() {
+            let at = &mut first_mapped[m.orig_line as usize + 1];
+            mapped[*at as usize] = m.orig_col;
+            *at += 1;
+        }
+        first_mapped.pop();
+        for &[from, to] in first_mapped.array_windows() {
+            mapped[from as usize..to as usize].sort_unstable();
+        }
         Side {
-            first_mapped: first_mapped.collect(),
+            first_mapped,
             images,
             mapped,
         }
@@ -183,8 +193,8 @@ impl Side {
             return false;
         };
         let on_line = &self.mapped[from as usize..to as usize];
-        let first = on_line.partition_point(|it| (it.1 as usize) < lo);
-        on_line.get(first).is_some_and(|it| (it.1 as usize) < hi)
+        let first = on_line.partition_point(|&it| (it as usize) < lo);
+        on_line.get(first).is_some_and(|&it| (it as usize) < hi)
     }
 }
 

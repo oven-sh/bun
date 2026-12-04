@@ -91,6 +91,8 @@ enum State {
 pub struct Inflater {
     container: Container,
     window_bits: u8,
+    takes_window_from_header: bool,
+    keeps_to_window: bool,
     verifies_adler32: bool,
     ends_with_flush: bool,
     state: State,
@@ -192,6 +194,8 @@ impl Inflater {
         Self {
             container,
             window_bits: MAX_WINDOW_BITS,
+            takes_window_from_header: false,
+            keeps_to_window: false,
             verifies_adler32: true,
             ends_with_flush: false,
             state: State::Header,
@@ -232,7 +236,10 @@ impl Inflater {
             _ => return Err(Error::InvalidParameter),
         };
         match window_bits.unsigned_abs() % 16 {
-            0 => Ok(Self::new(container)),
+            0 => Ok(Self {
+                takes_window_from_header: true,
+                ..Self::new(container)
+            }),
             bits => Self::with_window_bits(container, bits as u8),
         }
     }
@@ -246,8 +253,9 @@ impl Inflater {
         self.verifies_adler32 = false;
     }
 
-    /// As a zlib stream does, however much room a call has. Until `reset()`.
-    pub(crate) fn keep_to_window(&mut self) {
+    /// And to that of a zlib header, however much room a call has, like zlib's `INFLATE_STRICT`. Until `reset()`.
+    pub fn keep_to_window(&mut self) {
+        self.keeps_to_window = true;
         self.max_distance = self.window_size();
     }
 
@@ -262,11 +270,13 @@ impl Inflater {
         self.held = HeldBits::default();
         self.is_last_block = false;
         self.checksum = Checksum::None;
+        self.keeps_to_window = false;
         self.max_distance = MAX_DISTANCE;
         self.history = 0;
         self.pending_distance = 0;
         self.run = None;
         self.window.clear();
+        self.note_window_bits(MAX_WINDOW_BITS);
     }
 
     /// The same, if that is going to take a while.
@@ -342,6 +352,12 @@ impl Inflater {
             self.wait_for_input();
         }
         Ok(status)
+    }
+
+    fn note_window_bits(&mut self, window_bits: u8) {
+        if self.takes_window_from_header && window_bits != self.window_bits {
+            (self.window_bits, self.window) = (window_bits, Window::new(1 << window_bits));
+        }
     }
 
     fn window_size(&self) -> usize {
@@ -676,8 +692,10 @@ impl Inflater {
         if window_bits > self.window_bits {
             return Err(Damage::WindowSize.into());
         }
-        // As with zlib's INFLATE_STRICT, which Node.js is built without.
-        self.max_distance = 1 << window_bits;
+        self.note_window_bits(window_bits);
+        if self.keeps_to_window {
+            self.max_distance = 1 << window_bits;
+        }
         if self.verifies_adler32 {
             self.checksum = Checksum::ZLIB;
         }

@@ -7,15 +7,14 @@
  * we ship the generated output as a patch so DirectBuild stays declarative.
  *
  * lsquic vendors xxhash (lsquic_xxhash.c) but never calls it directly —
- * it's only there for the ls-hpack/ls-qpack submodules, which we build
- * separately. We skip it to avoid duplicate XXH32/XXH64 with lshpack.
+ * it's only there for its submodules. lsqpack.c gets the copy it ships with.
  */
 
 import type { Dependency, DirectBuild } from "../source.ts";
-import { depBuildDir, depSourceDir } from "../source.ts";
-import { lsxpackDefines } from "./lshpack.ts";
+import { depSourceDir } from "../source.ts";
+import { lsxpackDefines } from "./lsqpack.ts";
 
-const LSQUIC_COMMIT = "f812ceb9529e26717df78c6064a2ff648b949f3e";
+const LSQUIC_COMMIT = "f52c00172e04f9b889ab9e28d21e5d1805133cfb";
 
 // gQUIC (Google QUIC, pre-IETF) sources are excluded — Bun only negotiates
 // IETF QUIC. The unconditional engine/global references to gQUIC vtables are
@@ -23,7 +22,6 @@ const LSQUIC_COMMIT = "f812ceb9529e26717df78c6064a2ff648b949f3e";
 // which lets --gc-sections drop ~175 KB of cert tables + handshake code.
 const liblsquic: string[] = [
   "ls-sfparser.c",
-  "lsquic_adaptive_cc.c",
   "lsquic_alarmset.c",
   "lsquic_arr.c",
   "lsquic_attq.c",
@@ -123,10 +121,8 @@ export const lsquic: Dependency = {
     // send_packets_out() leaked every packet already coalesced into the
     // current out_spec when encrypting a later one failed.
     "patches/lsquic/coalesce-batch-drop.patch",
-    // generate_connection_close_packet always used PNS_APP; pre-handshake
-    // there are no 1-RTT keys, so the CONNECTION_CLOSE could
-    // never be encrypted and the peer idled out instead of learning of the
-    // close. Select the PNS by handshake progress, as ngtcp2 does.
+    // A server reports the code of a CONNECTION_CLOSE it gets during the
+    // handshake, and decrypts one sent before a compatible version switch.
     "patches/lsquic/connection-close-pns.patch",
     // A connection that sent GOAWAY answered every new peer stream with
     // STOP_SENDING, unidirectional ones included. A client that opens its
@@ -153,31 +149,123 @@ export const lsquic: Dependency = {
     // and failed for a larger one. Such a block gets a heap buffer, sized from
     // the header list.
     "patches/lsquic/large-header-block.patch",
+    // lsquic_engine_packet_in() queues a connection even while the current pass
+    // is ticking it, or already has. The pass then ticked it again and linked
+    // it on its ticked list twice: an endless loop, or a failed assert in debug
+    // builds. It takes a handler that runs the event loop mid-pass (Bun.build()
+    // with an async plugin setup). The connection now waits for the next pass.
+    "patches/lsquic/tick-once-per-pass.patch",
+    // lsquic dropped every request to make a connection tickable while the
+    // engine was processing (ENPUB_PROC), no matter which connection it was
+    // for. When one connection's handler wrote to another connection's stream,
+    // the data waited for that connection's next alarm or packet, and was lost
+    // if the idle timeout came first. Only drop the request for a connection
+    // the engine looks at again anyway. Applies on top of tick-once-per-pass.
+    // On an lsquic bump, check that ci_tick() still has one call site and that
+    // every insert into conns_tickable still tests LSCONN_TICKABLE first.
+    "patches/lsquic/tickable-per-connection.patch",
+    // lsquic_stream_hold_window(): receive backpressure that keeps reading the
+    // stream and stops raising its receive limit. Data that
+    // lsquic_stream_wantread(s, 0) leaves in a stream also uses up the
+    // connection's window, and is dropped when the connection goes away.
+    "patches/lsquic/hold-stream-window.patch",
+    // ci_going_away() skips the GOAWAY write for a server connection that never
+    // carried a request, and with it the call that makes the connection
+    // tickable. Its CONNECTION_CLOSE then waited for the next alarm or packet,
+    // and so did a graceful server.stop().
+    "patches/lsquic/going-away-tickable.patch",
+    // lsquic_stream_is_finished(): inside on_close(), tells a stream that
+    // completed on its own from one that was torn down with its connection.
+    "patches/lsquic/stream-is-finished.patch",
+    // lsquic_conn_make_uni_stream() dropped a request made before the handshake
+    // finished. It now counts it, as it does for one that waits for stream
+    // credit. lsquic_conn_cancel_pending_uni_streams() takes a request back.
+    // Applies on top of node-quic-accessors.
+    "patches/lsquic/delayed-uni-streams.patch",
+    // on_datagram_status() reports each DATAGRAM frame as acknowledged, lost, or
+    // dropped before the send, under the id that on_dg_write gave it with
+    // lsquic_conn_set_datagram_id(). Applies on top of node-quic-accessors.
+    "patches/lsquic/datagram-ids.patch",
+    // A read shutdown queued STOP_SENDING without making the connection
+    // tickable. On a stream whose send side was done, the frame waited for the
+    // connection's next alarm or packet.
+    "patches/lsquic/stop-sending-tickable.patch",
+    // A resumed client seals the application packets it builds before its
+    // handshake is done with the 0-RTT keys. lsquic typed them Handshake, and
+    // fixed that up only where it wrote a STREAM frame. The server couldn't open
+    // a packet with only RESET_STREAM, STOP_SENDING or a BLOCKED frame, and the
+    // client kept resending it that way.
+    "patches/lsquic/zero-rtt-header-type.patch",
+    // A bidirectional stream's initial send limit was picked by the connection's
+    // role, not by who opened the stream (RFC 9000 section 18.2). The two agree
+    // only for a stream the client opens, the one kind HTTP/3 has. On a stream a
+    // node:quic server opens, each side sent up to the wrong window, and the
+    // receiver closed the connection with FLOW_CONTROL_ERROR. Also gives a
+    // unidirectional stream opened in 0-RTT the unidirectional limit when the
+    // handshake completes. litespeedtech/lsquic#629 (a draft) has both changes.
+    "patches/lsquic/stream-send-limit-by-initiator.patch",
+    // A client enforced a limit of es_max_streams_in (gQUIC's setting, 100) on the
+    // streams its server opens, and sized MAX_STREAMS credit from it, whatever
+    // limit it advertised. Below 50 it never returned credit. Above 100 it closed
+    // the connection on a stream it had allowed. Both roles also computed the
+    // limit in 32 bits, so 2^30 streams wrapped to 0.
+    "patches/lsquic/peer-stream-limits.patch",
+    // A server handshake runs in a mini conn, which had no context, so node:quic
+    // had to find a handshake's session again by peer address or by SSL address.
+    // on_new_mini_conn gives the mini conn its context before its first packet,
+    // promotion moves it to the full conn, and on_mini_conn_failed hands it back.
+    // es_handshake_to_strict makes es_handshake_to bound the whole handshake.
+    // Applies on top of node-quic-accessors and connection-close-pns.
+    "patches/lsquic/mini-conn-ctx.patch",
+    // lsquic_conn_local_transport_error(): lsquic_conn_status() has no error
+    // code, and it reports an error that fails the handshake, such as a TLS
+    // alert, as a version negotiation failure.
+    "patches/lsquic/local-transport-error.patch",
+    // lsquic_stream_force_reset_ext() resets the send side only, but it dropped a
+    // MAX_STREAM_DATA that was queued for the read side. The receive limit had
+    // already moved, so no later read queued the frame again and the peer stayed
+    // blocked. It takes a reset between lsquic_stream_hold_window(s, 0) and the
+    // next tick. Applies on top of node-quic-accessors.
+    "patches/lsquic/reset-keeps-window-update.patch",
+    // A header block sent while the end of the body was still in the stream's
+    // buffer went out inside the body's last DATA frame, with no HEADERS frame of
+    // its own. The peer read trailers as body bytes, or closed the connection
+    // when the block didn't fit in that frame's packet.
+    "patches/lsquic/headers-after-buffered-body.patch",
+    // A FIN in the middle of a DATA frame read as the end of the body. It is an
+    // H3_FRAME_ERROR, as lsquic already has it for every other frame type.
+    "patches/lsquic/fin-inside-data-frame.patch",
+    // STOP_SENDING drops the STREAM frames that are unsent or get lost, and got
+    // no RESET_STREAM in answer once the FIN was in one of them. The peer never
+    // learned the final size, so it kept the stream and its MAX_STREAMS credit
+    // until the connection ended. Applies on top of node-quic-accessors.
+    "patches/lsquic/stop-sending-after-fin.patch",
+    // lsquic_http1x_if.c includes the header of ls-hpack, a submodule for gQUIC,
+    // only for the lsxpack_header.h behind it.
+    "patches/lsquic/http1x-lsxpack-include.patch",
   ],
 
-  fetchDeps: ["zlib", "lshpack", "lsqpack", "boringssl"],
+  fetchDeps: ["lsqpack", "boringssl"],
 
   build: cfg => {
     const boringssl = depSourceDir(cfg, "boringssl");
-    const lshpackSrc = depSourceDir(cfg, "lshpack");
     const lsqpackSrc = depSourceDir(cfg, "lsqpack");
-    const zlibBuild = depBuildDir(cfg, "zlib");
-    const zlibSrc = depSourceDir(cfg, "zlib");
-    const needCompatQueue = cfg.abi === "musl";
     const spec: DirectBuild = {
       kind: "direct",
-      sources: [...liblsquic.map(s => "src/liblsquic/" + s), lsqpackSrc + "/lsqpack.c"],
+      sources: [
+        ...liblsquic.map(s => "src/liblsquic/" + s),
+        lsqpackSrc + "/lsqpack.c",
+        lsqpackSrc + "/deps/xxhash/xxhash.c",
+      ],
       includes: [
         "include",
         "src/liblsquic",
         boringssl + "/include",
-        lshpackSrc,
-        lshpackSrc + "/deps/xxhash",
         lsqpackSrc,
-        ...(cfg.windows ? ["wincompat", lsqpackSrc + "/wincompat"] : []),
-        zlibBuild,
-        zlibSrc,
-        ...(needCompatQueue ? [lshpackSrc + "/compat/queue"] : []),
+        lsqpackSrc + "/deps/xxhash",
+        ...(cfg.windows ? ["wincompat"] : []),
+        // Holds only <sys/queue.h>, which ships with glibc and BSD libc but not musl or win32.
+        ...(cfg.windows || cfg.abi === "musl" ? [lsqpackSrc + "/wincompat"] : []),
       ],
       defines: {
         ...lsxpackDefines,
@@ -185,9 +273,10 @@ export const lsquic: Dependency = {
         ...(cfg.windows ? { WIN32: 1, WIN32_LEAN_AND_MEAN: 1 } : {}),
         XXH_HEADER_NAME: "xxhash.h",
         // lsqpack.c defaults LS_QPACK_USE_LARGE_TABLES=1 internally; setting
-        // it here is defensive (mirrors lshpack.ts).
+        // it here keeps an upstream change of the default from silently
+        // disabling the bss-huff-tables patch.
         LS_QPACK_USE_LARGE_TABLES: 1,
-        LS_HPACK_BSS_LARGE_TABLES: 1,
+        LS_QPACK_BSS_LARGE_TABLES: 1,
         LSQPACK_ENC_LOGGER_HEADER: "lsquic_qpack_enc_logger.h",
         LSQPACK_DEC_LOGGER_HEADER: "lsquic_qpack_dec_logger.h",
         LSQUIC_DEBUG_NEXT_ADV_TICK: 0,

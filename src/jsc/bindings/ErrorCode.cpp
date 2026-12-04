@@ -31,7 +31,6 @@
 #include "JSDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include <atomic>
-#include <openssl/err.h>
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
 #include "KeyObject.h"
@@ -784,6 +783,17 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
             builder.append(view);
             return;
         }
+        // In an executable: util.inspect(value, { depth: -1 }) of a plain object, as in Node: its own custom inspect function runs, and nothing that it holds is printed.
+        if (vm.hasCompiledCode() && (cell->type() == JSC::FinalObjectType || cell->type() == JSC::CompiledObjectType)) {
+            auto customInspect = value.get(globalObject, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.util.inspect.custom"_s)));
+            RETURN_IF_EXCEPTION(scope, void());
+            if (!customInspect.isCallable()) {
+                auto description = describeObjectWithoutConstructorName(vm, globalObject, cell->getObject());
+                RETURN_IF_EXCEPTION(scope, void());
+                builder.append(description);
+                return;
+            }
+        }
     }
 
     //       value = lazyInternalUtilInspect().inspect(value, { colors: false });
@@ -799,7 +809,7 @@ extern "C" BunString Bun__ErrorCode__determineSpecificType(JSC::JSGlobalObject* 
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
     auto result = builder.finish(globalObject, scope);
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
-    return Bun::toStringRef(result);
+    return Bun::toStringRef(result).leak();
 }
 
 // Node's ERR_INVALID_ARG_VALUE renders the value with `util.inspect` ('w'),
@@ -813,7 +823,7 @@ extern "C" BunString Bun__ErrorCode__inspectForErrorMessage(JSC::JSGlobalObject*
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
     auto result = builder.finish(globalObject, scope);
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
-    return Bun::toStringRef(result);
+    return Bun::toStringRef(result).leak();
 }
 
 // Port of Node's addNumericalSeparator: groups digits in threes from the right
@@ -1997,14 +2007,6 @@ extern "C" JSC::EncodedJSValue Bun__createErrorWithCode(JSC::JSGlobalObject* glo
     return JSValue::encode(createError(globalObject, code, message->toWTFString(BunString::ZeroCopy)));
 }
 
-void throwBoringSSLError(JSGlobalObject* globalObject, JSC::ThrowScope& scope, int errorCode)
-{
-    char buf[256] = { 0 };
-    ERR_error_string_n(static_cast<uint32_t>(errorCode), buf, sizeof(buf));
-    auto message = String::fromUTF8(buf);
-    scope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_CRYPTO_INVALID_STATE, message));
-}
-
 void throwCryptoOperationFailed(JSGlobalObject* globalObject, JSC::ThrowScope& scope)
 {
     scope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_CRYPTO_OPERATION_FAILED, "Crypto operation failed"_s));
@@ -2059,6 +2061,9 @@ JSC::JSValue WebCore::toJS(JSC::JSGlobalObject* globalObject, CommonAbortReason 
     }
     case CommonAbortReason::ConnectionClosed: {
         return createDOMException(globalObject, ExceptionCode::AbortError, "The connection was closed."_s);
+    }
+    case CommonAbortReason::RequestBodyTooLarge: {
+        return createDOMException(globalObject, ExceptionCode::AbortError, "Request body exceeded maxRequestBodySize"_s);
     }
     default: {
         break;
@@ -2153,8 +2158,10 @@ static constexpr SimpleErrorMessage simpleErrorMessages[] = {
     { ErrorCode::ERR_HTTP2_INVALID_PSEUDOHEADER, 1, { "\""_s, "\" is an invalid pseudoheader or is used incorrectly"_s, ""_s } },
     { ErrorCode::ERR_HTTP2_STREAM_ERROR, 1, { "Stream closed with error code "_s, ""_s, ""_s } },
     { ErrorCode::ERR_HTTP2_SESSION_ERROR, 1, { "Session closed with error code "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_HTTP2_TOO_MANY_ORIGINS, 1, { "The server sent more ORIGIN frames than the allowed number of "_s, ""_s, ""_s } },
     { ErrorCode::ERR_HTTP2_PAYLOAD_FORBIDDEN, 1, { "Responses with "_s, " status must not have a payload"_s, ""_s } },
     { ErrorCode::ERR_HTTP2_INVALID_INFO_STATUS, 1, { "Invalid informational status code: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_HTTP2_UNSUPPORTED_PROTOCOL, 1, { "protocol \""_s, "\" is unsupported."_s, ""_s } },
     { ErrorCode::ERR_HTTP_INVALID_HEADER_VALUE, 2, { "Invalid value \""_s, "\" for header \""_s, "\""_s } },
     { ErrorCode::ERR_HTTP_HEADERS_SENT, 1, { "Cannot "_s, " headers after they are sent to the client"_s, ""_s } },
     { ErrorCode::ERR_UNESCAPED_CHARACTERS, 1, { ""_s, " contains unescaped characters"_s, ""_s } },
@@ -2173,6 +2180,12 @@ static constexpr SimpleErrorMessage simpleErrorMessages[] = {
     { ErrorCode::ERR_VM_MODULE_STATUS, 1, { "Module status "_s, ""_s, ""_s } },
     { ErrorCode::ERR_ZSTD_INVALID_PARAM, 1, { ""_s, " is not a valid zstd parameter"_s, ""_s } },
     { ErrorCode::ERR_INSPECTOR_COMMAND, 1, { "Inspector error "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ARCHIVE_TOO_LARGE, 1, { "ZIP archive structure exceeds the allowed size: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ENTRY_NOT_FOUND, 1, { "no such entry "_s, " in the archive"_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ENTRY_TOO_LARGE, 1, { "ZIP entry exceeds the allowed size: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_INVALID_ARCHIVE, 1, { "invalid ZIP archive: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_NOT_WRITABLE, 0, { "this archive was not opened for writing"_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_UNSUPPORTED_FEATURE, 1, { "unsupported ZIP feature: "_s, ""_s, ""_s } },
 };
 
 static JSC::EncodedJSValue makeSimpleErrorMessage(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, JSC::ThrowScope& scope, const SimpleErrorMessage& entry)
@@ -2681,6 +2694,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_TRAILER_INVALID, "Trailers are invalid with this transfer encoding"_s));
     case ErrorCode::ERR_HTTP_SOCKET_ASSIGNED:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_SOCKET_ASSIGNED, "ServerResponse has an already assigned socket"_s));
+    case ErrorCode::ERR_HTTP_SOCKET_ENCODING:
+        return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_SOCKET_ENCODING, "Changing the socket encoding is not allowed per RFC7230 Section 3."_s));
     case ErrorCode::ERR_STREAM_RELEASE_LOCK:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_STREAM_RELEASE_LOCK, "Stream reader cancelled via releaseLock()"_s));
     case ErrorCode::ERR_SOCKET_CONNECTION_TIMEOUT:

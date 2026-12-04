@@ -1,12 +1,12 @@
 ---
-title: "Get more of your program typed"
-sidebarTitle: "Typed percentage"
-description: "How to read bun compile --explain, and what to change for each cause it reports"
+title: "Find the lines that slow your program down"
+sidebarTitle: "Slow lines"
+description: "How to read bun compile --explain, and what to change for each entry"
 ---
 
 <Warning>Ahead-of-time compilation is experimental.</Warning>
 
-`bun compile --explain` lists the lines that slow your compiled code down, worst first, with a fix for each. Fix the first entry and run it again. Stop when the entries that are left aren't in hot code.
+`bun compile --explain` lists the lines that slow down your compiled code, worst first, with a fix for each. Fix the first warning and run it again. Stop when no warning is left. Your program works the same either way.
 
 `bun check --aot --explain` prints the same report without building.
 
@@ -32,311 +32,389 @@ bun compile ./main.ts --explain
 ```
 
 ```txt
+These lines make your compiled program slower, worst first. It works the same either way.
+
 7 | const saved: any = JSON.parse('{ "sku": "B-2", "price": 10 }');
                             ^
-note: 1. unknown-object: An object from untyped code is used as this type here, so it can have any shape.
+warn: The compiler can't tell what JSON.parse() returns
    at main.ts:7:25
 
-note: 1 of 1 untyped access
-note: 1 untyped operator
-note: about 100% of the time in untyped operations, by how often the compiler expects each to run
-note: types: 'Item'
-note: why (external-data): The value comes from outside the program (JSON.parse, response.json(), structuredClone, a message).
-note: fix: build a new object of this type from it where it enters typed code.
-note: https://bun.com/docs/compiler/explain#unknown-object
+11 | for (const item of items) total += item.price;
+                                        ^
+slow: This read needs an extra check on every iteration of a loop
+   at main.ts:11:36
+
+ fix: Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, push a copy of each item into a new array
+docs: https://bun.com/docs/compiler/explain#builtin-result
+
+
+50% of property accesses in your code run at full speed (1 of 2), not counting those that need no fix.
+1 warning: it slows down a loop. Fix it, then run this again.
 ```
 
-| Line                     | What it tells you                      |
-| ------------------------ | -------------------------------------- |
-| `1. unknown-object`      | The rank and the [cause](#causes)      |
-| `at`                     | Where the untyped value comes from     |
-| `1 of 1 untyped access`  | How many accesses the fix speeds up    |
-| `1 untyped operator`     | Operators on a value of unknown type   |
-| `3 indirect calls`       | Calls where the callee isn't known     |
-| `about 100% of the time` | The estimate the entries are sorted by |
-| `fix this too:`          | Another line that causes the same      |
-| `types:`                 | The types that the cause slows down    |
-| `why`                    | How the value got past TypeScript      |
-| `fix:`                   | What to change                         |
+| Line    | What it tells you                                                          |
+| ------- | -------------------------------------------------------------------------- |
+| `warn:` | This line slows down a loop, and the fix removes the slow code. Fix it     |
+| `note:` | It depends. The `fix:` line says when the change is worth it               |
+| `slow:` | The operation that suffers most, what it does extra and how often          |
+| `also:` | Other lines that get faster with the same fix                              |
+| `fix:`  | What to change                                                             |
+| `docs:` | The section of this page with [more about the entry](#what-each-one-means) |
 
-The location is where the untyped value starts, not where you use it. If `settings` comes from `JSON.parse` in one file, every read of `settings.panel.size` in any other file counts for that one line.
+An entry starts at the line where the compiler loses track of a value, which can be far from the slow code. Here the value comes from `JSON.parse`, and the slow code is the read of `item.price` four lines below.
 
-The estimate weighs each slow operation by how often the compiler expects it to run, so five accesses in an inner loop rank above a hundred at startup. It comes from the structure of your program. Nothing is measured.
+Apply the fix:
 
-An access can have more than one cause, so a fix can uncover the next one. When two lines cause the same slow operations independently, for example two loggers that print the same object, the entry is at the first line, says how many of its operations `stay untyped until other entries are fixed too`, and lists the other lines under `fix this too:` (`otherOrigins` in JSON, at most three per operation). `fixedByThisAlone` in JSON counts the operations that fixing the entry's own line is enough for.
+```ts
+items.push(saved); // [!code --]
+items.push({ sku: String(saved.sku), price: Number(saved.price) }); // [!code ++]
+```
 
-The report shows the first 20 entries, and `--explain=json` prints all of them.
+The report now ends with `Nothing to fix`. The two reads of `saved` are still lookups, but they run once.
+
+## What comes first, and what's left out
+
+Warnings come first, starting with the one whose fix speeds up the most operations in loops. The compiler doesn't run your code, so it can't tell which loop is hottest. To find out, [take a profile](/compiler/debugging#profiles).
+
+The report shows up to 20 entries. At most 5 of them are entries that only a package's author can fix. It leaves out code that needs no fix:
+
+- Code that runs once, like the top level of a file outside of loops.
+- Code that reads each outside value only once, because a copy would have to read it too.
+- Code that always runs next to something much slower, like an `await`, `console.log()` or file access.
+- Calls into Bun or Node.js, like `request.json()`, and objects of Bun's own classes.
+- Cheap checks.
+
+A `Not shown:` line counts what the report left out.
+
+A line of code usually gets one entry, because one change tends to fix all of it. When other lines may need the same change, the entry lists them after `It may take the same fix at`. Entries for code inside `eval()` or `new Function()` point at that call.
+
+## JSON
+
+`--explain=json` prints every entry, one object per line. The first line has the totals.
+
+| Member                   | What it holds                                                       |
+| ------------------------ | ------------------------------------------------------------------- |
+| `level`                  | `"warn"` or `"note"`, as in the text                                |
+| `runs`                   | How often the slow code runs: `"in-loop"`, `"per-call"` or `"once"` |
+| `file`, `line`, `column` | The place to change                                                 |
+| `message`, `fix`, `url`  | The first line of the entry, and its `fix:` and `docs:` lines       |
+| `uses`                   | The places that run slower, if the entry is at another place        |
+| `similar`                | Other places that may need the same fix                             |
+| `reason`, `why`          | What the compiler doesn't know, and how that came about             |
+| `withOtherCauses`        | How many operations need another fix as well                        |
 
 ## What is counted
 
-The report ends with the share of your property accesses that are typed. Code in `node_modules` gets a line of its own.
+The report ends with the share of property accesses that run at full speed. It skips slower accesses that [need no fix](#what-comes-first-and-whats-left-out), so it reaches 100% when nothing is left to do. Code in `node_modules` gets its own line. Workspace packages count as your code.
 
 ```txt
-Dependencies: 3.1% of property accesses are one load: 210 free, 1,320 tested, 5,244 by name (6,774)
-92.4% of property accesses are one load: 1,204 free, 61 tested, 38 by name (1,303)
+3.1% of property accesses in packages run at full speed (210 of 6,774), not counting those that need no fix.
+92.4% of property accesses in your code run at full speed (1,204 of 1,303), not counting those that need no fix.
 ```
 
-| Word      | The compiled code                     |
-| --------- | ------------------------------------- |
-| `free`    | One load or store at a fixed offset   |
-| `tested`  | A shape check, then the load or store |
-| `by name` | A lookup at run time                  |
+| In the text            | In JSON  | The compiled code                                               |
+| ---------------------- | -------- | --------------------------------------------------------------- |
+| `full speed`           | `free`   | One load or store at a fixed offset                             |
+| `needs an extra check` | `tested` | A check each time, such as of the shape, then the load or store |
+| `does a slow lookup`   | `byName` | A lookup at runtime                                             |
 
-Only `free` counts as typed. An access is `free` when the compiler knows every shape the object can have at that point, from your types or by tracking the object from where it's created. An `any` or a `.js` file doesn't break that by itself.
+A property access is a read, a write, an `in` test or a `delete`. Reading and writing array elements counts too, but `Map` operations don't.
 
-A property access is a read, a write, an `in` test or a `delete`. Method calls, array and `Map` operations, and calls like `console.log()` aren't counted. Properties of objects that Bun gives you, such as `req.params.id` or `process.env.PORT`, are counted and are always lookups. So a small server has a low percentage, which doesn't matter outside of hot code.
+An access runs at full speed when the compiler knows every shape the object can have at that point, either from your types or by tracking the object from where it's created. That works through `any` and in `.js` files too. If one check before a loop covers the accesses inside it, they count as full speed.
 
-Bun counts after optimization, so the total moves when you change code nearby. Watch the percentage.
+Aim for no warnings rather than 100%. Each access counts once, however often it runs, and notes lower the percentage too. Bun counts after optimization, so the total can move when you change nearby code. The first line of `--explain=json` has the full totals, and `needNoFix` says how many accesses the percentage skips.
 
 ## Other reports
 
-| Flag                             | Lists                                                                      |
-| -------------------------------- | -------------------------------------------------------------------------- |
-| `--explain=json`                 | Every entry, one JSON object per line                                      |
-| `--explain=guards`               | [Type guards that can fail](/compiler/debugging#find-the-guards-that-fail) |
-| `--explain=trim`                 | [What `--trim` kept, and why](/compiler/size#see-what-the-compiler-found)  |
-| `--explain=missed-optimizations` | Hot calls and loops that weren't optimized                                 |
-| `--explain=allocations`          | Where each object is allocated                                             |
+| Flag                    | Lists                                                       |
+| ----------------------- | ----------------------------------------------------------- |
+| `--explain=json`        | Every entry, one JSON object per line                       |
+| `--explain=guards`      | [Type guards that can fail at runtime](/compiler/debugging) |
+| `--explain=guards-json` | The same guards, one JSON object per line                   |
+| `--explain=trim`        | [What `--trim` kept, and why](/compiler/size)               |
+| `--explain=allocations` | Where objects are allocated                                 |
 
-You can pass `--explain` more than once. In `Bun.build`, `compile: { aotExplain: ["guards"] }` adds the lines to `result.logs`.
+You can pass `--explain` more than once. In `Bun.build`, `compile: { aotExplain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
 
-## Causes
+## What each one means
 
-The first line of an entry has one of these codes. The `why` line, if there is one, has a second.
-
-In the messages, untyped code is code that the compiler can't see: a [module loaded at run time](/compiler/compatibility#dynamic-imports), [code from a string](/compiler/compatibility#code-from-strings), or a native function that Bun has no description of. A `.js` file that's compiled with your program isn't untyped code.
-
-## Values from outside
-
-### unknown-object
-
-An object that the compiler didn't see being created is used as one of your types. Every access it can reach then needs a shape check. Take the value as `unknown`, check it, and build a new object from it.
-
-```ts
-function readConfig(value: unknown): Config {
-  if (typeof value !== "object" || value === null) throw new Error("config: not an object");
-  const { host, port } = value as Record<string, unknown>;
-  if (typeof host !== "string") throw new Error("config: host must be a string");
-  if (typeof port !== "number") throw new Error("config: port must be a number");
-  return { host, port };
-}
-
-const config: Config = JSON.parse(text); // [!code --]
-const config = readConfig(JSON.parse(text)); // [!code ++]
-```
-
-The reads inside `readConfig` are still lookups, but they run once, at the edge of your program. If a shape check is cheap enough for you, [declare the type where you parse](/compiler/types#declare-the-type-where-you-parse) so that the check passes. The entries below call a function like this one `readItem` or `readOrder`.
-
-### external-data
-
-The value comes from outside the program, through `JSON.parse`, `response.json()`, `structuredClone`, a message or a file loaded at run time. Check its fields and build a new object from them, as in [unknown-object](#unknown-object).
-
-### runtime-code
-
-The value comes from `eval`'d code or from a module loaded at run time. Keep that code away from the value, or build a new object from what it returns.
+The `docs:` line of an entry links to one of these sections.
 
 ### builtin-result
 
-The value is the result of a built-in function whose result type the compiler doesn't know. Narrow the result before you use it.
+A built-in function like `JSON.parse` returns an object that the compiler knows nothing about, whatever type you declare. Reads from it are lookups. If you mix it with your own objects, reads from those need a check too.
+
+Copy what you need into an object of your own, or into an instance of your class if that's what you mix it with. To validate the data too, take it as `unknown` and check each field.
+
+```ts
+function readItem(value: unknown): Item {
+  if (typeof value !== "object" || value === null) throw new Error("item: not an object");
+  const { sku, price } = value as Record<string, unknown>;
+  if (typeof sku !== "string") throw new Error("item: sku must be a string");
+  if (typeof price !== "number") throw new Error("item: price must be a number");
+  return { sku, price };
+}
+
+items.push(saved); // [!code --]
+items.push(readItem(saved)); // [!code ++]
+```
+
+For a list, push a copy of each item into a new array. The compiler doesn't know that a parsed value is an array, so it doesn't know what its `map` returns either.
+
+```ts
+const parsed: any[] = JSON.parse(text);
+const rows = parsed.map(row => ({ size: Number(row.size) })); // [!code --]
+const rows: { size: number }[] = []; // [!code ++]
+for (const row of parsed) rows.push({ size: Number(row.size) }); // [!code ++]
+```
+
+A copy gains nothing if your code reads each value only once, so the report skips that case. A copy also goes stale, so leave objects alone whose fields change while your loop runs, like a child process.
+
+The entry is a warning when the value gets mixed with your own objects, or when a loop reads fields like `row.size` from the same list many times. Otherwise it's a note, because the code may be fast already.
+
+If the slow line is an operator such as `+` or `<`, convert the value instead, once, where you get it.
+
+```ts
+const prefix = JSON.parse(text); // [!code --]
+const prefix = String(JSON.parse(text)); // [!code ++]
+for (const name of names) labels.push(prefix + name);
+```
+
+### call-result
+
+The compiler doesn't know what the function returns, as with rows from a database or code that loads at runtime. Your own function gets this entry when it returns a value of unknown type. The fix is the same as for [`builtin-result`](#builtin-result).
+
+### data-file
+
+The value comes from a JSON, TOML or YAML file that you import. The compiler doesn't follow the lists in it. The fix is the same as for [`builtin-result`](#builtin-result).
+
+```ts
+import config from "./config.json";
+const rows = config.rows; // [!code --]
+const rows: { price: number }[] = []; // [!code ++]
+for (const row of config.rows) rows.push({ price: Number(row.price) }); // [!code ++]
+```
+
+### property-read
+
+The value comes from a property of an object that isn't yours, like `process.env` or `process.argv`. If it doesn't change, read it once and convert it there. For a list, push each converted item into a new array.
+
+```ts
+for (let i = 0; i < 10; i++) total += Number(process.env.STEP); // [!code --]
+const step = Number(process.env.STEP); // [!code ++]
+for (let i = 0; i < 10; i++) total += step; // [!code ++]
+```
+
+A read like `object[name]` can return any property. A `Map` can be faster, as for [`computed-name`](#computed-name).
+
+### builtin-property
+
+The object belongs to Bun, Node.js or JavaScript itself, like a `Request`. Reading one of its properties is always a lookup. If the value is the same on each iteration, read it before the loop. Otherwise leave it.
+
+### unknown-object
+
+The compiler doesn't know the shape of the object, and can't point to the line where it lost track. Follow the value back to where it comes into your code.
+
+| The object                                                                                   | What to do                                                 |
+| -------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Comes from `JSON.parse`, `response.json()`, `eval` or a module loaded at runtime             | [Copy what you need](#builtin-result) into your own object |
+| Comes from `Array.from(list, convert)`                                                       | Fill a new array with `push()`                             |
+| Comes from an array that's filled by index, like `list[i] = value`                           | Fill the array with `push()`                               |
+| Is an instance of a class in some places and an object literal in others                     | Create all of them with the class                          |
+| Comes from Bun or Node.js, like `process.env` or `fs.statSync()`                             | Read what you need outside your loops                      |
+| Is an array, a string or a function that's used as an object type, like `{ length: number }` | Pass an object literal or a class instance                 |
 
 ### unknown-callee
 
-The compiler can't tell which function a call reaches, as in `handlers[name](request)`, so the result has no type. Call the function directly, or narrow the result.
+The compiler can't tell which function a call reaches, so the call is indirect. Call the function by name, with a static `import` if it's in another file. Calls into Bun or Node.js need no fix, so only `--explain=json` lists them.
 
-### unknown-callee-result
+### dynamic-import
 
-The value was returned by a call like the one in [unknown-callee](#unknown-callee). Give the callee a function type, or narrow the result.
-
-### declaration-only
-
-The type comes from a `declare` or a `.d.ts` file, and nothing checks that against the code. Narrow the value, or compile the package from [its typed source](/compiler/libraries).
-
-### caught-value
-
-Anything can be thrown, so a caught value has no type. Narrow it first, with `if (error instanceof Error)`.
-
-### untyped-collection
-
-Something untyped adds to this array, `Map` or `Set`, so its elements can be anything. Write `items.push(readItem(JSON.parse(line)))`, not `items.push(JSON.parse(line))`.
-
-## Objects you hand to other code
-
-The location is the statement that passes the object out. Everything the object leads to goes with it: the objects in its fields, their classes, and the methods of those classes. So one `console.log(state)` in a debug logger can be the location for accesses in many files. Print the fields you need, or a string.
-
-### passed-to-untyped-code
-
-You pass an object to code that the compiler can't see, which could add, delete or redefine its properties. One such call slows down every access to the type, so pass the fields instead: `plugin.publish(box.width, box.height)`.
-
-`Object.defineProperty(box, ...)` and `Object.create(box)` get this code too. Declare the property in the class, or use `extends`.
-
-### written-by-untyped-code
-
-Code that the compiler can't see can write to a field of this type, so the field may hold anything. Keep the object out of that code, or pass only the fields it needs.
-
-### written-by-runtime-code
-
-The same as [written-by-untyped-code](#written-by-untyped-code), on a `why` line.
-
-### read-from-shared-object
-
-You hand an object to code that the compiler can't see, so whatever you read from it afterwards has no type. Hand over a copy, or only the fields that code needs.
-
-### passed-to-builtin
-
-You pass the object to a built-in that may change its properties, such as `Object.assign(box, overrides)`. Assign the fields yourself, or pass a copy.
-
-### called-by-unknown-code
-
-You hand a function to code that the compiler can't see, which can call it with anything. Hand over a small wrapper that checks its arguments: `plugin.onOrder((body: unknown) => handleOrder(readOrder(body)))`.
-
-### called-by-runtime-code
-
-The same as [called-by-unknown-code](#called-by-unknown-code), on a `why` line.
-
-### called-by-builtin
-
-A built-in calls your function, the way `sort` calls its callback, so the arguments aren't proven. There's nothing to fix if the guard passes. It costs a few instructions.
-
-## Objects that change after they're created
-
-Changing one object slows down every access to its type, because any object of the type could be the one that changed.
-
-### property-added
-
-You add a property that the type doesn't declare, as in `(counter as any).label = "visits"`. Declare it in the class or the object type: `label?: string`.
-
-### field-deleted
-
-You delete a required property. Assign `undefined`, or declare the property optional. Deleting an optional property costs nothing.
-
-### computed-key-delete
-
-`delete object[key]` could delete any field. Keep data with computed keys in a `Map`, or delete a constant key.
-
-### computed-key-store
-
-`object[key] = value` could write any field. Use a `Map` or a `Record` type for data with computed keys.
-
-### store-through-unknown-object
-
-A store through an untyped object, such as `target.count = 0` where `target` is `any`, could write this field. Give `target` its type.
-
-### wrong-type-stored
-
-A field gets a value of another type, as in `(counter as any).count = "none"`. Store a value of the declared type, or widen the field to `number | string`.
-
-### property-redefined
-
-`Object.defineProperty` turns a property into something else, such as a getter. Declare the field, getter or setter in the class or the object literal.
-
-### frozen
-
-You call `Object.freeze`, `Object.seal` or `Object.preventExtensions` on an object that already exists. Freeze it where you create it, as in `Object.freeze({ host, port })`, or freeze a copy.
-
-### prototype-changed
-
-`Object.setPrototypeOf` changes the object's prototype. Create the object with the prototype it needs.
-
-### method-shadowed
-
-Assigning `counter.reset = ...` on an instance hides the method of the class. Declare `reset` as a field in the class.
-
-### lookup-may-change
-
-A method is replaced after the class is defined, as in `Counter.prototype.reset = ...`, so calls to it can't be resolved at build time. Put the final version in the class.
-
-### object-changed
-
-A `delete`, `Object.defineProperty`, `Object.setPrototypeOf` or `Object.freeze` changes an object of this type. The first line of the entry says which one.
-
-## Classes
-
-### builtin-base
-
-The class extends a built-in such as `Array` or `Error`. The built-in constructor allocates the instances, so their fields can't sit at fixed offsets. That's fine for error classes. For a class with many instances, hold the built-in object in a field instead.
-
-### untyped-base
-
-The class extends a class from code that the compiler can't see. Extend one of your own classes, or keep the other object in a field.
-
-### class-not-top-level
-
-The class is declared in a function or a loop, so every run creates a new class. Move it to the top level of the module.
-
-### other-new-target
-
-The class is constructed with a different `new.target`, through `Reflect.construct` or a subclass from untyped code. Construct it with `new`.
-
-### other-this
-
-The method can run with a different `this`, because it's read off its object and called later, or called with `call`, `apply` or `bind`. Pass `() => counter.reset()` instead of `counter.reset`.
-
-### read-before-init
-
-A field or variable can be read before it's initialized, for example by a method that the constructor calls too early. Initialize it in the declaration, or first in the constructor.
-
-## Loose types and casts
-
-### loose-type
-
-The value comes from `any`, `unknown`, `object`, `{}`, `Function` or a bare type parameter. Narrow it, or give the source a precise type.
-
-### unsound-cast
-
-An `as` cast changes the type and nothing checks it. Remove the cast, or narrow the value first. A cast to a wider type, such as `circle as Shape`, costs nothing.
-
-### suppressed-error
-
-A `@ts-ignore`, `@ts-expect-error` or `@ts-nocheck` hides a type error. Fix the error.
-
-### unchecked-value
-
-A value that nothing checked against its declared type reaches the access. The code on the `why` line says where it got past TypeScript.
-
-### unexpected-shape
-
-An object arrives with a shape that its declared type doesn't include, usually through a cast like `{ side: 2 } as unknown as Circle`. Trace it back from the entry's location.
-
-### not-a-plain-object
-
-An array, a function, a primitive or a built-in object is used as an object type. TypeScript allows that where the properties match, but the value keeps its own shape. Pass an object literal or a class instance.
-
-### no-fixed-layout
-
-The object is built by a function that the compiler found no fixed layout for. Create it with a class or an object literal.
-
-### element-may-be-missing
-
-The index may be out of bounds, or the array may have holes, so the read can give `undefined`. Check the index, or loop with `for...of`.
-
-### direct-eval
-
-A direct `eval()` in this scope can reassign the variable. Use `(0, eval)(code)`, or move the `eval` into another function.
-
-## Limits of the compiler
-
-### limit-reached
-
-The analysis hit a compiler limit and gave up. The `limit` line of the entry names it. Split the function or the type to get under it.
-
-The report ends with every limit the build hit. `left nothing untyped` means that no access, call or operator is slower because of that limit.
+The module comes from `import()`, or from a `require()` that the compiler can't follow, so it can't tell what the module exports. If you know the path, use a static `import`.
 
 ### lost-track
 
-The compiler stopped tracking the objects that reach this access. Give the value a declared type, or split the function.
+An operator such as `+`, `<` or `===` runs on a value whose type the compiler doesn't know. Check it with `typeof`, or convert it once, where you get it. For a `Date`, use `getTime()`. This is always a note: 32-bit integers are fast already, and a conversion takes time too.
 
-### analysis-disabled
+### outside-caller
 
-The build used `--aot-disable`, which is an option for working on the compiler. Build without it.
+You pass a function to code that the compiler can't see, and that code can call it with any values. Read what you need from the arguments once, at the start of the function, and convert it.
 
-### missed-optimization
+```ts
+function keep(key: string, held: any) {
+  nodes.push(held); // [!code --]
+  nodes.push(new Leaf(Number(held.size))); // [!code ++]
+  return held;
+}
+JSON.stringify(data, keep);
+```
 
-The compiler proved the types and still emitted the slow path. That isn't a problem in your code. Please [report it](https://github.com/oven-sh/bun/issues) and include the entry.
+If `bind()` gets the function, see [`bound-function`](#bound-function).
+
+### bound-function
+
+The compiler can't follow a function or an object through `bind()`. Write an arrow function.
+
+```ts
+const api = { add: counter.add.bind(counter) }; // [!code --]
+const api = { add: (value: number) => counter.add(value) }; // [!code ++]
+```
+
+### exposed-object
+
+You pass an object to code that the compiler can't see. That code can store anything in its fields, so each access to an object of that type needs a check. Pass on only the values that are needed. A spread doesn't help.
+
+```ts
+handler(account); // [!code --]
+handler({ ...account }); // [!code --]
+handler({ balance: account.balance }); // [!code ++]
+```
+
+`console.log()`, `structuredClone()`, `throw` and storing the object in an outside object expose it too. If the report can't find the line, the entry is a note. Look for calls that receive one of these objects.
+
+A cast of parsed data to one of your types has the same effect. Take the data as `unknown` or `any`, and copy it.
+
+```ts
+const parsed = (await response.json()) as User[]; // [!code --]
+const parsed = (await response.json()) as any[]; // [!code ++]
+const users: User[] = [];
+for (const user of parsed) users.push({ id: Number(user.id), name: String(user.name) });
+```
+
+A direct `eval` sees every object in its scope. Read the fields that you need before the loop.
+
+### exposed-variable
+
+Code that the compiler can't see, like a string passed to `eval`, can assign to the variable. Make it a `const`.
+
+### commonjs-exports
+
+Code that the compiler can't see has access to the `module` object of a CommonJS file, so `module.exports` can become anything. Make the file an ES module.
+
+```js
+module.exports = { step }; // [!code --]
+export { step }; // [!code ++]
+```
+
+### caught-exception
+
+A `catch` can receive any value. Reading from it is cheap compared to the `throw`. Mixing it with your own objects adds a check to every read from them, so keep it separate.
+
+```ts
+try {
+  items.push(load());
+} catch (error: any) {
+  items.push(error); // [!code --]
+  errors.push(error); // [!code ++]
+}
+```
+
+### other-value
+
+A variable, field or array that holds objects also gets a number, string or boolean. Use `null` for an empty value.
+
+```ts
+class Item {
+  next: Item | number = 0; // [!code --]
+  next: Item | null = null; // [!code ++]
+}
+```
+
+### other-builtin
+
+A variable, field or array that holds your own objects also gets a built-in value, like an array or a `Map`. Give that value its own variable or field, and don't add fields to it.
+
+### other-function
+
+A variable, field or array that holds your own objects also gets a function. Give the function its own variable or field.
+
+### array-argument
+
+`new Array(3)` has three empty slots, but `new Array("3")` has one element. If the argument may not be a number, it may become an element. Convert it: `new Array(Number(length))`.
+
+### many-shapes
+
+Too many kinds of objects reach one place for the compiler to tell them apart. Give them one class, or keep them apart.
+
+### many-functions
+
+More than one function can be called here, as with a list of callbacks. The call is indirect, which costs little. In a hot loop with a fixed set of functions, call each by its name in a `switch`.
+
+### changed-shape
+
+`delete`, `Object.assign`, `Object.defineProperty` and stores with a computed key can change the shape of an object. The compiler can't tell which object changed, so each access to that type needs a check. Declare every property up front and assign them one by one.
+
+```ts
+delete session.token; // [!code --]
+session.token = undefined; // [!code ++]
+```
+
+A getter or a setter in an object literal has the same effect. Use a class, where they run at full speed, or a plain property.
+
+If a package changes your object, pass it only the values that it needs, as for [`exposed-object`](#exposed-object).
+
+### missing-field
+
+Only some objects of this type have the field. Set it on every path of the constructor, or in every object literal.
+
+```js
+class Job {
+  constructor(id) {
+    if (id % 2) this.result = id; // [!code --]
+    this.result = id % 2 ? id : 0; // [!code ++]
+  }
+}
+```
+
+### computed-name
+
+The name of the property is only known at runtime, so the access is a lookup. A `Map` has to look up the key too, but it can be faster, especially with many keys.
+
+```ts
+counts[word] = (counts[word] ?? 0) + 1; // [!code --]
+counts.set(word, (counts.get(word) ?? 0) + 1); // [!code ++]
+```
+
+The same goes for `handlers[name]()`, `cache[key] = object` and `delete cache[key]`.
+
+### inheritance
+
+The class extends a built-in class like `Array`, `Error` or `EventEmitter`, or a class that the compiler can't see, so its fields have no fixed place. Hold an object of that class in a field instead. For an error class, leave it.
+
+```ts
+class Stack extends Array<number> {} // [!code --]
+class Stack {
+  items: number[] = [];
+} // [!code ++]
+```
+
+### decorator
+
+A decorator gets the class or one of its members, and can replace it. The compiler can't rely on the fields and methods that you wrote. Move what your loops use to a class without decorators. Where you need a decorated object, copy the values into it.
+
+```ts
+@entity // [!code --]
+class Point {
+  x = 0;
+}
+```
+
+### checked-element
+
+The index may be past the end of the array, or the array may have holes. The check costs little. Fill the array with `push()`, and loop over it with `for...of` or from 0 to its length.
+
+### checked-result
+
+A built-in function like `pop()` or `find()` almost always returns what you expect, but the compiler can't prove it. The check costs little. A loop, an index or plain assignments don't need it.
+
+### checked-keys
+
+A spread copies every property, and the object may have more than its type says. The check costs little. To avoid it, name the properties: `{ x: point.x, y: point.y }`.
+
+### static-field
+
+A static field is added to its class when the class is created. That happens once for a class at the top level of a file. A class inside a loop is created again on each iteration, so move it out.
 
 ### unknown
 
-The compiler recorded no reason for the slow path. Please [report it](https://github.com/oven-sh/bun/issues) and include the entry.
-
-### unclassified
-
-The same as [unknown](#unknown), on a `why` line.
+The compiler recorded no reason. That's a bug in Bun. [Report it](https://github.com/oven-sh/bun/issues) with the entry.

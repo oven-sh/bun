@@ -1,33 +1,32 @@
-use core::ffi::c_uint;
-
 use bun_boringssl_sys as boringssl;
 use bun_jsc::{JSGlobalObject, JSValue, Job, JobContext, JsResult, JsThread, Strong};
 
 use crate::node::{StringOrBuffer, ThreadIsolated};
 
-use crate::crypto::evp::{self, Algorithm};
-
 pub(crate) struct PBKDF2 {
     iteration_count: u32,
     pub length: usize,
-    algorithm: Algorithm,
+    digest: Digest,
 }
 
-pub(crate) fn algorithm_from_digest(
-    global_this: &JSGlobalObject,
-    digest: &[u8],
-) -> JsResult<Algorithm> {
-    match evp::lookup_ignore_case(digest) {
-        Some(Algorithm::Shake128 | Algorithm::Shake256) | None => {}
-        Some(algorithm) if algorithm.md().is_none() => {}
-        Some(algorithm) => return Ok(algorithm),
+type Digest = &'static boringssl::EVP_MD;
+
+unsafe extern "C" {
+    /// The lookup of `createHmac()` and the rest of `node:crypto`.
+    fn Bun__getDigestByName(name: *const u8, length: usize) -> Option<Digest>;
+}
+
+pub(crate) fn digest_by_name(global_this: &JSGlobalObject, name: &[u8]) -> JsResult<Digest> {
+    // SAFETY: `name` is valid for `name.len()` bytes, and the callee does not keep it.
+    match unsafe { Bun__getDigestByName(name.as_ptr(), name.len()) } {
+        Some(digest) => Ok(digest),
+        None => Err(global_this
+            .err(
+                bun_jsc::ErrorCode::CRYPTO_INVALID_DIGEST,
+                format_args!("Invalid digest: {}", bstr::BStr::new(name)),
+            )
+            .throw()),
     }
-    Err(global_this
-        .err(
-            bun_jsc::ErrorCode::CRYPTO_INVALID_DIGEST,
-            format_args!("Invalid digest: {}", bstr::BStr::new(digest)),
-        )
-        .throw())
 }
 
 impl PBKDF2 {
@@ -37,7 +36,7 @@ impl PBKDF2 {
         salt: &[u8],
         iteration_count: u32,
         length: usize,
-        algorithm: Algorithm,
+        digest: Digest,
     ) -> JsResult<Self> {
         if salt.len() > i32::MAX as usize {
             return Err(global_this.throw_invalid_arguments(format_args!("salt is too long")));
@@ -48,42 +47,19 @@ impl PBKDF2 {
         Ok(PBKDF2 {
             iteration_count,
             length,
-            algorithm,
+            digest,
         })
     }
 
     pub(crate) fn run(&self, password: &[u8], salt: &[u8], output: &mut [u8]) -> bool {
-        let algorithm = self.algorithm;
-        let iteration_count = self.iteration_count;
-        let length = self.length;
-
         output.fill(0);
-        debug_assert!(self.length <= output.len());
+        debug_assert!(self.length == output.len());
         // Node.js (OpenSSL) rejects a zero-length derivation; BoringSSL accepts it.
-        if length == 0 {
+        if output.is_empty() {
             return false;
         }
         boringssl::ERR_clear_error();
-        // SAFETY: password/salt point to valid slices for the given lengths;
-        // algorithm.md() returns a non-null EVP_MD; output is writable for `length` bytes.
-        let rc = unsafe {
-            boringssl::PKCS5_PBKDF2_HMAC(
-                if !password.is_empty() {
-                    password.as_ptr()
-                } else {
-                    core::ptr::null()
-                },
-                password.len(),
-                salt.as_ptr(),
-                salt.len(),
-                iteration_count as c_uint,
-                algorithm.md().unwrap(),
-                length,
-                output.as_mut_ptr(),
-            )
-        };
-
-        rc > 0
+        boringssl::pbkdf2_hmac(password, salt, self.iteration_count, self.digest, output)
     }
 }
 
@@ -130,7 +106,7 @@ impl JobContext for Pbkdf2Job {
 
     fn then(mut this: Self, js: Pbkdf2Js, cx: &JsThread<'_>) -> JsResult<()> {
         let global_this = cx.global();
-        let event_loop = global_this.bun_vm().event_loop_mut();
+        let event_loop = global_this.bun_vm().event_loop();
         let callback = js.callback.get();
         if this.err {
             let err = global_this.create_error_instance(format_args!("PBKDF2 derivation failed"));
@@ -144,10 +120,8 @@ impl JobContext for Pbkdf2Job {
             return Ok(());
         }
 
-        let output_slice = core::mem::take(&mut this.output);
-        debug_assert!(output_slice.len() == this.pbkdf2.length);
-        // Ownership transfers to JSC (freed via MarkedArrayBuffer_deallocator → mimalloc free).
-        match JSValue::create_buffer(global_this, output_slice.leak()) {
+        debug_assert!(this.output.len() == this.pbkdf2.length);
+        match JSValue::create_buffer(global_this, core::mem::take(&mut this.output)) {
             Ok(buffer_value) => event_loop.run_callback(
                 bun_event_loop::ContextId::NONE,
                 callback,

@@ -20,7 +20,7 @@
 
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { type Arch, agentUser, linuxAgentPaths, windowsAgentHome } from "../../agent.ts";
 import { BuildError } from "../error.ts";
 
@@ -52,9 +52,10 @@ export const imageRecordName = "bun-image.txt";
  * Where a bake puts what is not the operating system's to place (a binary in
  * /usr/local/bin is). Whatever looks for one of these imports it from here:
  * the build's sysroot lookups, the download cache, the step that runs Intel
- * SDE. Two readers cannot import it and say it again: scripts/agent.ts, which
- * runs on the machines by itself, and scripts/darwin-ci/guest/job.sh, which is
- * shell, both put the Linux and macOS `rust` directory's bin on PATH.
+ * SDE or qemu-user. Two readers cannot import it and say it again:
+ * scripts/agent.ts, which runs on the machines by itself, and
+ * scripts/darwin-ci/guest/job.sh, which is shell, both put the Linux and macOS
+ * `rust` directory's bin on PATH.
  *
  * The agent's user and its own directories (home, cache and logs) are not here
  * but in scripts/agent.ts, as `agentUser`, `linuxAgentPaths` and
@@ -75,6 +76,8 @@ export const locations = {
   bunNinja: { linux: "/opt/bun-ninja", darwin: "/opt/bun-ninja", windows: "C:\\Program Files\\bun-ninja" },
   /** Dependency sources for scripts/build/download.ts, fetched while the image is baked. */
   prefetch: { linux: "/opt/bun-prefetch", windows: "C:\\bun-prefetch" },
+  /** Linux: the emulator of the machine's own architecture. .buildkite/ci.ts names it in the verify-baseline steps. */
+  qemuUser: { x64: "/opt/qemu-user/qemu-x86_64", aarch64: "/opt/qemu-user/qemu-aarch64" },
   // What the build image cross-compiles with.
   androidNdk: "/opt/android-ndk",
   macosSdk: "/opt/macos-sdk",
@@ -204,7 +207,7 @@ export const pins = {
       "windows-x64": "88d8258dcf6ae4f7a80c7d1088e1f36fa7025a1cfd1343731b4ee6f385121fc0",
       "windows-aarch64": "de9f7d29ccd39efa59a3dda3ec363b396e09b92681229b9b8f6aaa4c84285e9c",
     },
-    channel: "nightly-2026-09-15",
+    channel: "nightly-2026-11-14",
     components: ["rust-src", "rustfmt", "clippy", "miri", "llvm-tools"],
     targets: [
       "aarch64-unknown-linux-gnu",
@@ -213,6 +216,7 @@ export const pins = {
       "x86_64-unknown-linux-musl",
       "aarch64-linux-android",
       "x86_64-linux-android",
+      "aarch64-unknown-freebsd",
       "x86_64-unknown-freebsd",
       "aarch64-apple-darwin",
       "x86_64-apple-darwin",
@@ -302,11 +306,11 @@ export const pins = {
   },
   muslSysroot: { alpineRelease },
   windowsSysroot: {
-    xwin: "0.9.0",
+    xwin: "0.10.0",
     // The .sha256 beside each file of the release.
     xwinSha256: {
-      x64: "31e1033f30608ba6b821d17f1461042bd54c23424813c9b4e9ae15b6d32fa4cd",
-      aarch64: "41466ca41e16fe7fc1b82a67babc7c3811021bf32de354b90b34d8c4edb153e2",
+      x64: "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88",
+      aarch64: "6d56d28537a86f37aa3d041318898f25ee3100c6b6ec332ad873c28faf37be23",
     },
     sdk: "10.0.26100",
     crt: "14.44.17.14",
@@ -343,6 +347,16 @@ export const pins = {
     sha256: {
       x64: "7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50",
       aarch64: "57fd79a7ece5fe501f351b9dd51a82fbee1ea8db65a8839db17f5c080245e99f",
+    },
+  },
+  // https://github.com/ziglang/qemu-static/releases, which is archived: 9.1.0 is its only release with a build for
+  // aarch64. Pinned because a qemu that emulates wrongly fails the baseline check at random, as 4.2 did (#34164).
+  qemuUser: {
+    version: "9.1.0",
+    // Of the files as they were when the pin was written: the release is older than GitHub's sums.
+    sha256: {
+      x64: "1ac92f632417d981810fda891e4a1b20f2d71f50f9ec705532afa8162b449c70",
+      aarch64: "5a82a96ac74932a802fb5753673beff27359faea8736286477b0bf2c268fd06d",
     },
   },
   // Windows only.
@@ -1534,6 +1548,34 @@ function age(image: LinuxImage): Tool {
   };
 }
 
+/**
+ * QEMU's user-mode emulator for the machine's own architecture: a verify-baseline step runs a build under it as
+ * the oldest CPU the build supports, to prove the build uses no newer instruction. It is in a directory of its
+ * own that is not on PATH, and the step names the file. The binary is static, so every distro gets the same one.
+ */
+function qemuUser(image: LinuxImage): Tool {
+  const { version, sha256 } = pins.qemuUser;
+  const cpu = cpuName[image.arch];
+  const root = `qemu-linux-${cpu}-${version}`;
+  const emulator = `${root}/bin/qemu-${cpu}`;
+  const to = locations.qemuUser[image.arch];
+  return {
+    name: "qemu-user",
+    identity: pinned(version),
+    steps: [
+      directory(dirname(to)),
+      ...executableFromArchive({
+        url: `https://github.com/ziglang/qemu-static/releases/download/${version}/${root}.tar.xz`,
+        sha256: sha256[image.arch],
+        kind: "tar.xz",
+        member: emulator,
+        extractOnly: emulator,
+        to,
+      }),
+    ],
+  };
+}
+
 /** Core files go to one directory the test runner collects from, and gdb reads them. */
 function coreDumps(image: LinuxImage): Tool {
   const cores = `/var/bun-cores-${image.distro}-${image.release}-${image.arch}`;
@@ -1565,6 +1607,29 @@ function coreDumps(image: LinuxImage): Tool {
 /** /tmp on the disk: a tmpfs /tmp counts against memory, and tests write a lot there. */
 function noTmpfs(): Tool {
   return { name: "no-tmpfs", identity: configuration, steps: [service("tmp.mount", "masked")] };
+}
+
+/** The SSH client without the server that the base image comes with. */
+function sshClient(image: LinuxImage): Tool {
+  const { distro } = image;
+  return {
+    name: "ssh-client",
+    identity: packageDatabase,
+    steps: [
+      ...(distro === "alpine"
+        ? [apkAdd(["openssh-client-default"]), service("sshd", "disabled"), apkDel(["openssh", "openssh-server-pam"])]
+        : [
+            ...(distro === "ubuntu"
+              ? [comment("Its removal restarts the server, so it goes first."), aptPurge(["ec2-instance-connect"])]
+              : []),
+            aptPurge(["openssh-server", "openssh-sftp-server"]),
+          ]),
+      remove(text`/etc/ssh/${glob("ssh_host_*")}`),
+      comment("cloud-init would make the server's host keys and write its configuration."),
+      directory("/etc/cloud/cloud.cfg.d"),
+      writeFile("/etc/cloud/cloud.cfg.d/99-ssh.cfg", ["ssh_genkeytypes: []", "ssh_pwauth: null"]),
+    ],
+  };
 }
 
 /**
@@ -1699,6 +1764,16 @@ function cleanup(image: LinuxImage): Tool {
       comment("Tells the disk which blocks are free, so the snapshot does not store them."),
       tolerate(run("fstrim", "--all")),
     ],
+  };
+}
+
+/** Last, so that no tool can bring the server back as a dependency. */
+function noSshServer(image: LinuxImage): Tool {
+  const servers = ["/usr/sbin/sshd", ...(image.distro === "alpine" ? ["/usr/sbin/sshd.pam"] : [])];
+  return {
+    name: "no-ssh-server",
+    identity: configuration,
+    steps: servers.map(server => failIfExists(server, "the SSH server is installed")),
   };
 }
 
@@ -2066,12 +2141,15 @@ export function tools(image: Image): readonly Tool[] {
     ...(apt && image.arch === "x64" ? [chrome()] : []),
     ...(apt ? [] : [pythonFuse()]),
     age(image),
+    qemuUser(image),
     coreDumps(image),
     ...(apt ? [noTmpfs()] : []),
+    sshClient(image),
     prefetch(image),
     agentService(),
     recordImage(image),
     cleanup(image),
+    noSshServer(image),
   ];
 }
 
@@ -2431,6 +2509,9 @@ const failUnlessNotEmpty =
       ? [`if (-not ${renderValue(value, c)}) { throw ${renderValue(text`bootstrap: ${message}`, c, true)} }`]
       : [`[ -n ${renderValue(value, c)} ] || { echo ${renderValue(text`bootstrap: ${message}`, c)} >&2; exit 1; }`];
 
+const failIfExists = (path: Value, message: Value): Step =>
+  ifExists(path, [c => [`echo ${renderValue(text`bootstrap: ${message}`, c)} >&2`, "exit 1"]]);
+
 const ifExists =
   (path: Value, steps: Step[]): Step =>
   c =>
@@ -2777,6 +2858,16 @@ const apkAdd =
     `apk add --no-cache --no-interactive --no-progress ${names.join(" ")}`,
   ];
 
+/** Removes the packages with their configuration. */
+const aptPurge =
+  (names: readonly string[]): Step =>
+  () => [`apt-get purge --yes ${names.join(" ")}`];
+
+/** Removes the packages, and what was only there for them. */
+const apkDel =
+  (names: readonly string[]): Step =>
+  () => [`apk del --no-interactive --no-progress ${names.join(" ")}`];
+
 const brewInstall =
   (names: readonly string[], options: { formula?: boolean } = {}): Step =>
   () => [`brew install --quiet ${options.formula ? "--formula " : ""}${names.join(" ")}`];
@@ -2843,7 +2934,7 @@ const addUserToGroup =
   (user: string, group: string): Step =>
   c => [isAlpine(c) ? `addgroup ${user} ${group}` : `usermod -aG ${group} ${user}`];
 
-/** `enabled`: starts with the machine. `started`: running now. `masked`, `disabled`: systemd only. */
+/** `enabled`, `disabled`: whether it starts with the machine. `started`: running now. `masked`: systemd only. */
 const service =
   (name: string, state: "enabled" | "started" | "masked" | "disabled"): Step =>
   c => {
@@ -2852,6 +2943,7 @@ const service =
         `systemctl ${{ enabled: "enable", started: "start", masked: "mask", disabled: "disable" }[state]} ${name}`,
       ];
     if (state === "enabled") return [`rc-update add ${name} default`];
+    if (state === "disabled") return [`rc-update del ${name} default`];
     if (state === "started") return [`rc-service ${name} start`];
     throw new Error(`OpenRC has no "${state}"`);
   };

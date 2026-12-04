@@ -26,6 +26,9 @@ const TASK_STACK: usize = 3 << 20;
 /// The same on a thread with `bun_sema_driver::WORKER_STACK_SIZE`, which the product checks on. What recurses between two
 /// looks at the stack has the rest.
 const TASK_STACK_OF_WORKER: usize = 24 << 20;
+
+/// The same on a thread with `bun_sema_driver::LAST_ROUND_STACK_SIZE`, for the files that need more.
+const TASK_STACK_OF_LAST_ROUND: usize = 252 << 20;
 const WORKER_STACK_LEFT_OVER: usize = 4 << 20;
 
 impl<'s> Checker<'_, 's> {
@@ -37,10 +40,15 @@ impl<'s> Checker<'_, 's> {
             "the thread has too little stack for a task"
         );
         self.stack_base = stack_pointer();
-        self.stack_limit = match left >= TASK_STACK_OF_WORKER + WORKER_STACK_LEFT_OVER {
-            true => TASK_STACK_OF_WORKER,
-            false => TASK_STACK,
-        };
+        let has = |limit: &usize| left >= limit + WORKER_STACK_LEFT_OVER;
+        let mut limits = [TASK_STACK_OF_LAST_ROUND, TASK_STACK_OF_WORKER].into_iter();
+        self.stack_limit = limits.find(has).unwrap_or(TASK_STACK);
+        self.has_stack_for_questions =
+            self.stack_limit != TASK_STACK && has(&(2 * self.stack_limit));
+    }
+
+    pub(super) fn has_stack_of_last_round(&self) -> bool {
+        self.stack_limit == TASK_STACK_OF_LAST_ROUND
     }
 
     /// Call this before `check_file`. `round` counts from 0, and no other task of the round has `index`. Without this
@@ -50,6 +58,8 @@ impl<'s> Checker<'_, 's> {
         self.task.own.set_sharing(Sharing::Publishes);
 
         self.order_dependent.clear();
+        self.has_uncommitted_measurement_cycle = false;
+        self.variances_awaiting_commit.get_mut().clear();
         self.fixed_length_asked_last = None;
         self.refused_instantiations_tried.clear();
     }
@@ -376,7 +386,8 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkTypeParameters`: 2300 2706.
     fn check_type_parameters(&mut self, file: FileId, type_params: Span<TypeParamId>) {
-        let (hir, symbols) = (self.hir(file), &self.bound(file).type_param_symbol);
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let symbols = &bound.type_param_symbol;
         let mut seen_default = false;
         for (index, tp) in type_params.iter().enumerate() {
             self.check_type_parameter(file, tp);
@@ -394,7 +405,10 @@ impl<'s> Checker<'_, 's> {
             }
             let symbol = symbols[tp.idx()];
             let mut earlier = type_params.iter().take(index);
-            if symbol.is_some() && earlier.any(|it| symbols[it.idx()] == symbol) {
+            if symbol.is_some()
+                && bound.symbol(symbol).decls.len() > 1
+                && earlier.any(|it| symbols[it.idx()] == symbol)
+            {
                 self.report_on_declaration_name(file, Decl::TypeParam(tp), 2300);
             }
         }
@@ -510,7 +524,8 @@ impl<'s> Checker<'_, 's> {
         if p != hir[func].this_param {
             // `checkExpressionCached(initializer)`: a loop that's being analyzed is hidden from it.
             let check = |c: &mut Self| {
-                let exits = c.check_name_and_initializer(file, node.pat, node.default, !has_body);
+                let (exits, _) =
+                    c.check_name_and_initializer(file, node.pat, node.default, !has_body);
                 if !exits {
                     c.check_parameter_initializer(file, p);
                 }
@@ -636,26 +651,27 @@ impl<'s> Checker<'_, 's> {
     /// The part of `checkVariableLikeDeclaration` from `node.Name()` to the initializer, for a
     /// parameter or a binding element. `is_bodiless` means the declaration belongs to a parameter
     /// of a function without a body. Returns true where tsgo reports TS2371 and returns early. The
-    /// caller reports it on its own node.
+    /// caller reports it on its own node. Also returns the result of `check_binding_name`.
     fn check_name_and_initializer(
         &mut self,
         file: FileId,
         name: PatId,
         initializer: ExprId,
         is_bodiless: bool,
-    ) -> bool {
+    ) -> (bool, Option<TypeId>) {
         let exits = is_bodiless && initializer.is_some();
         // Binding pattern elements are checked before the early return. An identifier's type is
         // resolved after it.
+        let mut type_of_name = None;
         if !exits || !matches!(self.hir(file)[name].kind, PatKind::Ident(_)) {
-            self.check_binding_name(file, name, is_bodiless);
+            type_of_name = self.check_binding_name(file, name, is_bodiless);
         }
         if exits || self.is_binding_pattern_in_ambient_or_type_node(file, name) {
             self.leave_unvisited(file, initializer);
         } else {
             self.check_expression(file, initializer);
         }
-        exits
+        (exits, type_of_name)
     }
 
     /// `IsBindingPattern(name) && isInAmbientOrTypeNode(node)`, for `name`'s declaration `node`. If
@@ -680,18 +696,26 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkVariableLikeDeclaration`, the part for `node.Name()`: a name, or the elements of a
-    /// pattern (`checkBindingElement`).
-    fn check_binding_name(&mut self, file: FileId, pat: PatId, is_bodiless: bool) {
+    /// pattern (`checkBindingElement`). Returns what `getTypeOfSymbol` returns for a name.
+    fn check_binding_name(
+        &mut self,
+        file: FileId,
+        pat: PatId,
+        is_bodiless: bool,
+    ) -> Option<TypeId> {
         if pat.is_none() || self.is_stack_low() {
-            return;
+            return None;
         }
         let hir = self.hir(file);
         match hir[pat].kind {
             PatKind::Missing => {}
             PatKind::Ident(name) => {
-                self.type_of_pat(file, pat);
+                let cuts = self.interruptions();
+                let ty = self.type_of_pat(file, pat);
+                let is_complete = cuts == self.interruptions();
                 self.report_on_circular_pat(file, pat);
                 self.check_collisions_for_declaration_name(file, pat, name);
+                return is_complete.then_some(ty);
             }
             PatKind::Object(props) => {
                 self.check_empty_binding_pattern(file, pat);
@@ -731,10 +755,12 @@ impl<'s> Checker<'_, 's> {
                     {
                         continue;
                     }
-                    if self.check_name_and_initializer(file, name, prop.default, is_bodiless) {
+                    let (exits, type_of_name) =
+                        self.check_name_and_initializer(file, name, prop.default, is_bodiless);
+                    if exits {
                         self.error(file, name, 2371, &[]);
                     }
-                    self.check_binding_element_initializer(file, hir[p].value, hir[p].default);
+                    self.check_binding_element_initializer(file, name, prop.default, type_of_name);
                 }
                 self.current_source_element = saved;
             }
@@ -761,19 +787,18 @@ impl<'s> Checker<'_, 's> {
                     {
                         continue;
                     }
-                    if self.check_name_and_initializer(
-                        file,
-                        hir[e].pat,
-                        hir[e].default,
-                        is_bodiless,
-                    ) {
-                        self.error(file, hir[e].pat, 2371, &[]);
+                    let (name, default) = (hir[e].pat, hir[e].default);
+                    let (exits, type_of_name) =
+                        self.check_name_and_initializer(file, name, default, is_bodiless);
+                    if exits {
+                        self.error(file, name, 2371, &[]);
                     }
-                    self.check_binding_element_initializer(file, hir[e].pat, hir[e].default);
+                    self.check_binding_element_initializer(file, name, default, type_of_name);
                 }
                 self.current_source_element = saved;
             }
         }
+        None
     }
 
     /// True if the pattern element `p` has a `PropertyName` and a name: `{ a: b }`, not `{ a }`.
@@ -846,7 +871,7 @@ impl<'s> Checker<'_, 's> {
             }
             return;
         }
-        self.check_binding_name(file, decl.pat, false);
+        let type_of_name = self.check_binding_name(file, decl.pat, false);
         // "Don't validate for-in initializer as it is already an error"
         if is_in_for_in {
             self.leave_unvisited(file, decl.init);
@@ -857,7 +882,7 @@ impl<'s> Checker<'_, 's> {
         } else {
             self.check_expression(file, decl.init);
         }
-        self.check_variable_initializer(file, d);
+        self.check_variable_initializer(file, d, type_of_name);
         if matches!(decl.kind, VarKind::Using | VarKind::AwaitUsing) {
             self.check_initializer_of_using_declaration(file, d);
         }
@@ -1188,6 +1213,38 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkSourceElement` for a type node.
+    /// `checkJSDocTypeIsInJsFile` for `?T`, `!T`, `T?` and `T!`: 17019 17020.
+    pub(super) fn report_jsdoc_type(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        class: DiagnosticClass,
+    ) {
+        let hir = self.hir(file);
+        let TypeNodeKind::JSDoc {
+            ty,
+            kind,
+            is_postfix,
+        } = hir[node].kind
+        else {
+            return;
+        };
+        if has_parse_diagnostics(hir) {
+            return;
+        }
+        let is_nullable = kind == JSDocTypeKind::Nullable;
+        let mut suggestion = self.type_from_node(file, ty);
+        // `getNullableType`
+        if is_nullable && !suggestion.is_never() && suggestion != TypeId::VOID {
+            let null: &[TypeId] = if is_postfix { &[] } else { &[TypeId::NULL] };
+            suggestion = self.union(&[&[suggestion, TypeId::UNDEFINED], null].concat());
+        }
+        let token = Arg::Text(if is_nullable { "?" } else { "!" });
+        let code = if is_postfix { 17019 } else { 17020 };
+        let arguments = [token, Arg::Type(suggestion)];
+        self.error(file, node, code, &arguments).class = class;
+    }
+
     pub(super) fn check_type_node(&mut self, file: FileId, node: TypeNodeId) {
         if node.is_none() || self.is_stack_low() {
             return;
@@ -1230,7 +1287,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_members(file, members);
                 let ty = self.type_from_node(file, node);
                 if (members.iter()).any(|m| hir[m].kind == MemberKind::IndexSignature) {
-                    self.check_index_constraints(file, ty, &[(file, members)], false, None);
+                    self.check_index_constraints(file, ty, Ok(&[(file, members)]), false, None);
                 }
                 // Another task may have stored `ty`.
                 self.get_members_of_type_literal(file, members);
@@ -1251,22 +1308,9 @@ impl<'s> Checker<'_, 's> {
                 ..
             } => {}
             // `checkJSDocType`: `checkJSDocTypeIsInJsFile`
-            TypeNodeKind::JSDoc {
-                ty,
-                kind,
-                is_postfix,
-            } => {
-                let is_nullable = kind == JSDocTypeKind::Nullable;
+            TypeNodeKind::JSDoc { ty, .. } => {
                 if !hir.is_js {
-                    let mut suggestion = self.type_from_node(file, ty);
-                    // `getNullableType`
-                    if is_nullable && !suggestion.is_never() && suggestion != TypeId::VOID {
-                        let null: &[TypeId] = if is_postfix { &[] } else { &[TypeId::NULL] };
-                        suggestion = self.union(&[&[suggestion, TypeId::UNDEFINED], null].concat());
-                    }
-                    let token = Arg::Text(if is_nullable { "?" } else { "!" });
-                    let code = if is_postfix { 17019 } else { 17020 };
-                    self.grammar_error_on_node(file, node, code, &[token, Arg::Type(suggestion)]);
+                    self.report_jsdoc_type(file, node, DiagnosticClass::TypeScriptGrammar);
                 }
                 self.check_type_node(file, ty);
             }

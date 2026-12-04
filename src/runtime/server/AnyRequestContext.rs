@@ -7,20 +7,18 @@ use bun_uws as uws;
 
 use crate::webcore::CookieMap;
 
-pub(crate) use super::request_context::AdditionalOnAbortCallback;
 use super::request_context::RequestContext;
-use super::{DebugHTTPSServer, DebugHTTPServer, HTTPSServer, HTTPServer};
 
 // The eight monomorphizations of `NewRequestContext` (ssl × debug × mux),
 // where mux = HTTP/2 or HTTP/3 (see `request_context::Req`).
-type HttpCtx = RequestContext<HTTPServer, false, false, false>;
-type HttpsCtx = RequestContext<HTTPSServer, true, false, false>;
-type DebugHttpCtx = RequestContext<DebugHTTPServer, false, true, false>;
-type DebugHttpsCtx = RequestContext<DebugHTTPSServer, true, true, false>;
-type HttpMuxCtx = RequestContext<HTTPServer, false, false, true>;
-type HttpsMuxCtx = RequestContext<HTTPSServer, true, false, true>;
-type DebugHttpMuxCtx = RequestContext<DebugHTTPServer, false, true, true>;
-type DebugHttpsMuxCtx = RequestContext<DebugHTTPSServer, true, true, true>;
+type HttpCtx = RequestContext<false, false, false>;
+type HttpsCtx = RequestContext<true, false, false>;
+type DebugHttpCtx = RequestContext<false, true, false>;
+type DebugHttpsCtx = RequestContext<true, true, false>;
+type HttpMuxCtx = RequestContext<false, false, true>;
+type HttpsMuxCtx = RequestContext<true, false, true>;
+type DebugHttpMuxCtx = RequestContext<false, true, true>;
+type DebugHttpsMuxCtx = RequestContext<true, true, true>;
 
 // The `bun_ptr::impl_tagged_ptr_union!` macro hits the orphan rule from
 // outside `bun_ptr`, so store `(tag: u8, ptr: *mut ())` as two fields.
@@ -55,6 +53,9 @@ impl AnyRequestContext {
     };
 }
 
+/// A ref on the context.
+pub(crate) struct AnyRequestContextRef(AnyRequestContext);
+
 /// Internal: maps each `RequestContext` monomorphization to its tag so
 /// `AnyRequestContext::init` is generic over the eight types without `TypeList`.
 pub trait CtxKind {
@@ -74,12 +75,8 @@ const fn ctx_tag_for(ssl: bool, dbg: bool, mux: bool) -> CtxTag {
     }
 }
 
-// Blanket impl over the const-generic params so any `Ctx: RequestCtx` (which
-// is always a `RequestContext<_, SSL, DBG, MUX>`) also satisfies `CtxKind`
-// without callers having to spell the eight concrete types.
-impl<ThisServer, const SSL: bool, const DBG: bool, const MUX: bool> CtxKind
-    for RequestContext<ThisServer, SSL, DBG, MUX>
-{
+// One impl over the const parameters, so that no caller spells the eight concrete types.
+impl<const SSL: bool, const DBG: bool, const MUX: bool> CtxKind for RequestContext<SSL, DBG, MUX> {
     const TAG: CtxTag = ctx_tag_for(SSL, DBG, MUX);
 }
 
@@ -125,9 +122,8 @@ macro_rules! dispatch {
             CtxTag::DebugHttpsMux => arm!(DebugHttpsMuxCtx),
         }
     }};
-    // Raw-pointer variant: hands the typed `*mut T` to `$body` without forming
-    // a `&mut` reborrow. Use when the callee may re-enter while an outer frame
-    // already holds `&mut Self` (borrow = ptr).
+    // Raw-pointer variant: hands the typed `*mut T` to `$body`. For `end_chunk`,
+    // which may release the context in its own frame.
     ($self:expr, $default:expr, ptr |$T:ident, $ptr:ident| $body:expr) => {{
         let this = $self;
         macro_rules! arm {
@@ -151,13 +147,34 @@ macro_rules! dispatch {
     }};
 }
 
+impl AnyRequestContextRef {
+    pub(super) fn new(ctx: AnyRequestContext) -> Self {
+        dispatch!(ctx, (), |_T, ctx| ctx.ref_());
+        Self(ctx)
+    }
+}
+
+impl core::ops::Deref for AnyRequestContextRef {
+    type Target = AnyRequestContext;
+    fn deref(&self) -> &AnyRequestContext {
+        &self.0
+    }
+}
+
+impl Drop for AnyRequestContextRef {
+    fn drop(&mut self) {
+        dispatch!(self.0, (), |_T, ctx| ctx.deref())
+    }
+}
+
 impl AnyRequestContext {
-    pub(crate) fn set_additional_on_abort_callback(self, cb: Option<AdditionalOnAbortCallback>) {
+    pub(crate) fn set_deferred_request(
+        self,
+        deferred: crate::bake::dev_server::deferred_request::Handle,
+    ) {
         dispatch!(self, (), |_T, ctx| {
-            if let Some(old) = ctx.additional_on_abort.replace(cb) {
-                debug_assert!(false, "additional_on_abort set twice");
-                old.deref();
-            }
+            let old = ctx.deferred_request.replace(Some(deferred));
+            debug_assert!(old.is_none(), "deferred_request set twice");
         })
     }
 
@@ -214,10 +231,6 @@ impl AnyRequestContext {
         })
     }
 
-    pub fn ref_(self) {
-        dispatch!(self, (), |_T, ctx| ctx.ref_())
-    }
-
     pub(crate) fn set_signal_aborted(self, reason: crate::server::jsc::CommonAbortReason) {
         dispatch!(self, (), |_T, ctx| ctx.set_signal_aborted(reason))
     }
@@ -225,14 +238,14 @@ impl AnyRequestContext {
     /// Address of the server that received this request. `None` once detached.
     pub(crate) fn server_ptr(self) -> Option<*const ()> {
         dispatch!(self, None, |_T, ctx| {
-            ctx.server
-                .get()
+            ctx.try_server()
                 .map(|server| server.as_const_ptr().cast::<()>())
         })
     }
 
-    pub fn deref(self) {
-        dispatch!(self, (), |_T, ctx| ctx.deref())
+    /// For a caller that answers the request by itself.
+    pub(crate) fn detach_response(self) {
+        dispatch!(self, (), |_T, ctx| drop(ctx.detach_response()))
     }
 
     pub(crate) fn end_with_internal_server_error(self) {
@@ -240,24 +253,15 @@ impl AnyRequestContext {
     }
 
     pub fn on_request_body_stream_drained(self) {
-        dispatch!(
-            self,
-            (),
-            ptr | T,
-            ptr | T::on_request_body_stream_drained(ptr)
-        )
+        dispatch!(self, (), |_T, ctx| ctx.on_request_body_stream_drained())
     }
 
     pub fn write_chunk(
         self,
-        data: &crate::webcore::streams::Result,
+        data: &crate::webcore::streams::Result<'_>,
     ) -> crate::webcore::streams::Writable {
-        dispatch!(
-            self,
-            crate::webcore::streams::Writable::Done,
-            ptr | T,
-            ptr | T::write_chunk(ptr, data)
-        )
+        dispatch!(self, crate::webcore::streams::Writable::Done, |_T, ctx| ctx
+            .write_chunk(data))
     }
 
     pub fn end_chunk(self, err: Option<&crate::webcore::streams::StreamError>) {

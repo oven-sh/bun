@@ -1,6 +1,6 @@
 #![allow(non_camel_case_types)]
 
-use core::ffi::{c_char, c_long, c_void};
+use core::ffi::{c_long, c_void};
 
 // `Option` below is the mimalloc `mi_option_t` enum, which shadows
 // `core::option::Option` in this module. Nullable fn-pointer params therefore
@@ -21,8 +21,6 @@ unsafe extern "C" {
     pub safe fn mi_good_size(size: usize) -> usize;
 }
 
-pub type mi_output_fun = extern "C" fn(*const c_char, *mut c_void);
-
 unsafe extern "C" {
     /// No preconditions.
     pub safe fn mi_collect(force: bool);
@@ -42,16 +40,16 @@ unsafe extern "C" {
     /// Awake again: take the heaps back from the scavenger, waiting for a sweep in progress to
     /// stop at its next page. A no-op on a thread that is not parked. No preconditions.
     pub safe fn mi_on_thread_idle_end();
-    pub fn mi_stats_print_out(out: core::option::Option<mi_output_fun>, arg: *mut c_void);
-    pub fn mi_process_info(
-        elapsed_msecs: *mut usize,
-        user_msecs: *mut usize,
-        system_msecs: *mut usize,
-        current_rss: *mut usize,
-        peak_rss: *mut usize,
-        current_commit: *mut usize,
-        peak_commit: *mut usize,
-        page_faults: *mut usize,
+    /// No preconditions; writes a number through each argument that is not `None`.
+    pub safe fn mi_process_info(
+        elapsed_msecs: core::option::Option<&mut usize>,
+        user_msecs: core::option::Option<&mut usize>,
+        system_msecs: core::option::Option<&mut usize>,
+        current_rss: core::option::Option<&mut usize>,
+        peak_rss: core::option::Option<&mut usize>,
+        current_commit: core::option::Option<&mut usize>,
+        peak_commit: core::option::Option<&mut usize>,
+        page_faults: core::option::Option<&mut usize>,
     );
     /// No preconditions; returns null on failure.
     pub safe fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void;
@@ -106,7 +104,8 @@ unsafe extern "C" {
         visitor: core::option::Option<mi_block_visit_fun>,
         arg: *mut c_void,
     ) -> bool;
-    pub fn mi_is_in_heap_region(p: *const c_void) -> bool;
+    /// No preconditions; looks the address up in the page map and never dereferences `p`.
+    pub safe fn mi_is_in_heap_region(p: *const c_void) -> bool;
 }
 
 // Named `Option` after mimalloc's `mi_option_t`; shadows `core::option::Option` in
@@ -165,7 +164,6 @@ unsafe extern "C" {
     // `mi_option_*` take only by-value `#[repr(C)]` enum + scalar args and
     // mutate mimalloc-internal global state; no pointer invariants → `safe fn`.
     pub safe fn mi_option_set(option: Option, value: c_long);
-    pub safe fn mi_option_set_default(option: Option, value: c_long);
     pub fn mi_malloc_usable_size(p: *const c_void) -> usize;
     pub fn mi_free_size(p: *mut c_void, size: usize);
     pub fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize);

@@ -22,41 +22,21 @@ import {
 } from "../scripts/build/ci-images/spec.ts";
 import {
   getBuildMetadata,
-  getCommit,
   getCommitMessage,
   getEnv,
-  getJson,
   getLastSuccessfulBuild,
   getPullRequestFiles,
-  getRepositoryUrl,
+  getReleaseVersion,
   getSecret,
   isBuildkite,
   isFork,
   isMainBranch,
   isMergeQueue,
-  isPullRequest,
-  parseGitUrl,
   startGroup,
   uploadArtifact,
 } from "../scripts/buildkite.ts";
+import { checkRelease } from "../scripts/check-release.ts";
 import { type ImageState, getImageState } from "../scripts/ci-image.ts";
-
-function parseGitRepository(url: string | URL): string | undefined {
-  const parsed = parseGitUrl(url);
-  if (parsed) {
-    const { hostname, pathname } = parsed;
-    if (hostname == "github.com") {
-      return pathname.slice(1);
-    }
-  }
-
-  return undefined;
-}
-
-function getRepository(): string | undefined {
-  const url = getRepositoryUrl();
-  return url ? parseGitRepository(url) : undefined;
-}
 
 function isBuildManual(): boolean | undefined {
   if (isBuildkite) {
@@ -68,6 +48,15 @@ function isBuildManual(): boolean | undefined {
   }
 
   return undefined;
+}
+
+function isReleaseBranch(): boolean {
+  return getReleaseVersion() !== undefined;
+}
+
+/** "New Build" on a release branch: signs what it builds and uploads it to draft releases. */
+function isReleaseBuild(): boolean {
+  return isReleaseBranch() && !!isBuildManual();
 }
 
 function parseBoolean(value = ""): boolean | undefined {
@@ -85,50 +74,6 @@ function setBuildMetadata(name: string, value: string): void {
   if (isBuildkite && output(["buildkite-agent", "meta-data", "set", name, value]) === undefined) {
     console.error(`Failed to set build meta-data '${name}'`);
   }
-}
-
-/** The fields of GitHub's "get the latest release" response that are read here. */
-interface GithubRelease {
-  tag_name: string;
-}
-
-/** The fields of GitHub's "compare two commits" response that are read here. */
-interface GithubComparison {
-  ahead_by?: unknown;
-}
-
-async function getCanaryRevision(): Promise<number> {
-  if (isPullRequest() || isFork()) {
-    return 1;
-  }
-
-  const repository = getRepository() || "oven-sh/bun";
-  const { error: releaseError, body: release } = await getJson(
-    new URL(`repos/${repository}/releases/latest`, getGithubApiUrl()),
-  );
-  if (releaseError) {
-    return 1;
-  }
-
-  const commit = getCommit();
-  const { tag_name: latest } = release as GithubRelease;
-  const { error: compareError, body: compare } = await getJson(
-    new URL(`repos/${repository}/compare/${latest}...${commit}`, getGithubApiUrl()),
-  );
-  if (compareError) {
-    return 1;
-  }
-
-  const { ahead_by: revision } = compare as GithubComparison;
-  if (typeof revision === "number") {
-    return revision;
-  }
-
-  return 1;
-}
-
-function getGithubApiUrl(): URL {
-  return new URL(process.env.GITHUB_API_URL || "https://api.github.com");
 }
 
 type Emoji = keyof typeof emojiMap;
@@ -225,6 +170,10 @@ type Platform = Target & {
   tier?: Tier;
   /** What a test platform runs in place of every test, in one shard. */
   tests?: string[];
+  /** What a test platform leaves out of every test. The rest fits in half the shards. */
+  excludeTests?: string[];
+  /** Debian and Ubuntu each run a part of test/aot (distroOfAotTest() in scripts/runner.node.ts), in as many shards as evens the two. */
+  shardsForPartOfAot?: number;
 };
 
 type AzureVmTier = "build" | "test";
@@ -287,8 +236,7 @@ const buildPlatforms: Platform[] = [
   // as macOS above. There is no native Windows build lane: the Windows fleet
   // only runs tests, signing, and baseline verification, against these
   // artifacts (see testPlatforms), and these are the Windows artifacts the
-  // release ships. x64 uses ThinLTO + cross-language LTO by default; arm64
-  // stays non-LTO (no windows-arm64-lto WebKit prebuilt, see config.ts).
+  // release ships.
   { os: "windows", arch: "x64", crossCompile: true, distro: "debian", release: "13" },
   { os: "windows", arch: "aarch64", crossCompile: true, distro: "debian", release: "13" },
 ];
@@ -303,15 +251,15 @@ const testPlatforms: Platform[] = [
   // The darwin test suite runs on real macOS agents against the Linux-built
   // artifacts from the `darwin-<arch>-build-bun` steps (the only darwin build
   // lanes — see buildPlatforms).
-  // These three version-specific lanes run on main and on opt-in (see
+  // These three version-specific lanes run on main, release branches and opt-in (see
   // darwinTestsEnabled). PR builds instead get one aarch64 lane that any mac
   // agent of that arch can take (prDarwinTestPlatforms), so the whole arm64
   // pool serves one PR lane and the whole x64 pool the other.
   { os: "darwin", arch: "aarch64", release: "26", tier: "latest" },
   { os: "darwin", arch: "aarch64", release: "14", tier: "previous" },
   { os: "darwin", arch: "x64", release: "14", tier: "latest" },
-  { os: "linux", arch: "aarch64", distro: "debian", release: "13", tier: "latest" },
-  { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest" },
+  { os: "linux", arch: "aarch64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
+  { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
   { os: "linux", arch: "x64", profile: "asan", distro: "debian", release: "13", tier: "latest" },
   // A Bun built with --hardened=on never reads the environment variables that tests steer Bun with, so it runs the tests
   // that are written for it. On any other build they skip themselves. The last never does.
@@ -332,15 +280,15 @@ const testPlatforms: Platform[] = [
       "aot/the-build-under-test",
     ],
   },
-  { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest" },
-  { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest" },
+  { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
+  { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
   { os: "linux", arch: "aarch64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
   { os: "linux", arch: "x64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
   { os: "windows", arch: "x64", release: "2019", tier: "oldest" },
   { os: "windows", arch: "aarch64", release: "11", tier: "latest" },
 ];
 
-/** Pull requests build and test the other profiles. main does not: nothing ships them. */
+/** Pull requests build and test the other profiles. main and release branches do not: nothing ships them. */
 const isInRelease = ({ profile }: Target) => profile !== "asan" && profile !== "hardened";
 
 function getPlatformKey(platform: Platform): string {
@@ -482,6 +430,9 @@ function getPriority(): number {
   if (isFork()) {
     return -1;
   }
+  if (isReleaseBranch()) {
+    return 3;
+  }
   if (isMainBranch()) {
     return 2;
   }
@@ -524,12 +475,8 @@ function getBuildAgent(platform: Platform): Ec2Agent {
   // Every build lane runs on the single debian-13 aarch64 host image
   // (buildHostPlatform) and cross-compiles to its target; the target's
   // os/arch only affect build args, not agent tags or image-name.
-  const { os, arch, abi, profile } = platform;
-  // Lanes without C/C++ LTO (see ltoDefault in scripts/build/config.ts) get 32 vCPUs. That was sized when rustc ran a
-  // fat LTO inside cargo beside the C++ compile (~20s lost to the overlap on 16); not re-measured since the link runs
-  // the Rust LTO.
-  const nonLto =
-    profile === "asan" || abi === "android" || os === "freebsd" || (os === "windows" && arch === "aarch64");
+  // Lanes without LTO (see ltoDefault in scripts/build/config.ts) get 32 vCPUs.
+  const nonLto = platform.profile === "asan";
   return getEc2Agent(buildHostPlatform, {
     // Replaces the c8g.4xlarge (C++) + r8g.2xlarge (cargo + ThinLTO link; r8g.4xlarge for asan) pair.
     instanceType: nonLto ? "r8g.8xlarge" : "r8g.4xlarge",
@@ -581,13 +528,15 @@ function getTestAgent(platform: Platform): Agent {
   }
 
   if (profile === "asan") {
-    // Same rationale as the aarch64 asan branch above.
+    // Same rationale as the aarch64 asan branch above. test/aot keeps every vCPU
+    // busy: one of r8a is a core, one of r7i half a core.
     return getEc2Agent(platform, {
-      instanceType: "r7i.2xlarge",
+      instanceType: "r8a.2xlarge",
     });
   }
+  // c8a is to c7i what r8a is to r7i. Alpine counts instructions, and trace-order orders the SIMD code that its processor picks.
   return getEc2Agent(platform, {
-    instanceType: musl ? "m7i.xlarge" : "c7i.xlarge",
+    instanceType: musl ? "m7i.xlarge" : platform.shardsForPartOfAot ? "c8a.xlarge" : "c7i.xlarge",
   });
 }
 
@@ -615,11 +564,7 @@ function getBuildArgs(target: Target, options: PipelineOptions): string {
   if (profile === "asan") args.push("--asan=on");
   if (profile === "hardened") args.push("--hardened=on");
 
-  // canary: options.canary can be number (revision count) or undefined
-  // (default on). Old system used CANARY_REVISION as a counter; build.ts
-  // has only on/off — disabled only when explicitly 0.
-  const canaryRev = typeof canary === "number" ? canary : 1;
-  if (canaryRev === 0) args.push("--canary=off");
+  if (canary === false) args.push("--canary=off");
 
   return args.join(" ");
 }
@@ -639,10 +584,10 @@ function getBuildCommand(target: Target, options: PipelineOptions): string {
  * deps + C++ + Rust + link on one agent.
  */
 function getBuildBunStep(platform: Platform, options: PipelineOptions): CommandStep {
-  const { arch } = platform;
-  // Best-effort nasm for x64 (BoringSSL win-x64, libjpeg-turbo SIMD); images bake it, and the build's own error is clearer.
+  const { os, arch } = platform;
+  // Best-effort nasm for BoringSSL's win-x64 assembly; images bake it, and the build's own error is clearer.
   const nasmSetup =
-    arch === "x64"
+    os === "windows" && arch === "x64"
       ? [
           "which nasm || (apt-get update -qq && apt-get install -y -qq nasm) || dnf install -y -q nasm || yum install -y -q nasm || brew install nasm || true",
         ]
@@ -700,22 +645,6 @@ function needsBaselineVerification(platform: Platform): boolean {
   return false;
 }
 
-// Ubuntu 20.04's qemu 4.2 mis-emulates concurrent atomics in same-arch user mode; after #34009
-// (mimalloc per-thread heaps) the SIMD baseline test segfaults/deadlocks in `_mi_theap_init`
-// ~10-20% of x64 runs and ~5% of aarch64 runs. qemu 9.1 is 40/40 green. Static-pie binaries.
-const PINNED_QEMU = {
-  x64: {
-    url: "https://github.com/ziglang/qemu-static/releases/download/9.1.0/qemu-linux-x86_64-9.1.0.tar.xz",
-    sha256: "1ac92f632417d981810fda891e4a1b20f2d71f50f9ec705532afa8162b449c70",
-    binary: "qemu-linux-x86_64-9.1.0/bin/qemu-x86_64",
-  },
-  aarch64: {
-    url: "https://github.com/ziglang/qemu-static/releases/download/9.1.0/qemu-linux-aarch64-9.1.0.tar.xz",
-    sha256: "5a82a96ac74932a802fb5753673beff27359faea8736286477b0bf2c268fd06d",
-    binary: "qemu-linux-aarch64-9.1.0/bin/qemu-aarch64",
-  },
-};
-
 /**
  * Returns the emulator binary name for the given platform.
  * Linux uses QEMU user-mode; Windows uses Intel SDE.
@@ -726,8 +655,8 @@ function getEmulatorBinary(platform: Platform): string {
   // downloadmirror.intel.com sits behind a bot challenge
   // that blocks non-browser clients, so it cannot be downloaded at job time.
   if (os === "windows") return `${locations.intelSde}\\sde.exe`;
-  // Fetched into the checkout root by the setup command below (see PINNED_QEMU).
-  return `./${PINNED_QEMU[arch].binary}`;
+  // Baked into every Linux image (the `qemuUser` tool): a download in the step failed whenever github.com did.
+  return locations.qemuUser[arch];
 }
 
 function hasWebKitChanges(options: PipelineOptions): boolean {
@@ -784,20 +713,11 @@ function getVerifyBaselineStep(platform: Platform, options: PipelineOptions): Co
           `buildkite-agent artifact download '${profileDir}.zip' . --step ${targetKey}-build-bun`,
           `unzip -o '${profileDir}.zip'`,
           `chmod +x ${profileDir}/${profileExe}`,
-          // Linux lanes pin a known-good qemu (see PINNED_QEMU). sha256 check makes a
-          // truncated/hijacked download a hard failure before anything runs under it.
-          ...(abi === "android"
-            ? [] // --skip-emulation: no emulator needed
-            : [
-                `curl -fsSL --retry 5 --connect-timeout 15 --max-time 120 -o ./qemu.tar.xz '${PINNED_QEMU[platform.arch].url}'`,
-                `echo '${PINNED_QEMU[platform.arch].sha256}  ./qemu.tar.xz' | sha256sum -c -`,
-                `tar -xJf ./qemu.tar.xz '${PINNED_QEMU[platform.arch].binary}'`,
-              ]),
         ];
 
   // verify-baseline is not a build lane: it stays on a host whose arch matches
-  // the TARGET so PINNED_QEMU's host-arch-specific static binaries keep working
-  // (the link agent is now always arm64 and can't run the x86_64-host qemu).
+  // the TARGET, because an image has the qemu-user of its own arch only
+  // (the link agent is now always arm64 and has no qemu-x86_64).
   const host = getVerifyBaselineHost(platform);
   const agents =
     os === "windows"
@@ -906,7 +826,9 @@ const cargoTestPlatform: Platform = { os: "linux", arch: "x64", distro: "debian"
  */
 function getCargoTestStep(buildId: string | undefined): CommandStep {
   const buildStep = `${getTargetKey(cargoTestPlatform)}-build-bun`;
-  const profileDir = `${getTargetTriplet(cargoTestPlatform)}-profile`;
+  const triplet = getTargetTriplet(cargoTestPlatform);
+  const profileDir = `${triplet}-profile`;
+  const from = `--step ${buildStep}${buildId ? ` --build ${buildId}` : ""}`;
   return {
     key: `${getPlatformKey(cargoTestPlatform)}-cargo-test`,
     label: `${getPlatformLabel(cargoTestPlatform)} - cargo-test`,
@@ -916,12 +838,27 @@ function getCargoTestStep(buildId: string | undefined): CommandStep {
     cancel_on_build_failing: isMergeQueue(),
     timeout_in_minutes: 30,
     command: [
-      `buildkite-agent artifact download '${profileDir}.zip' . --step ${buildStep}${buildId ? ` --build ${buildId}` : ""}`,
-      `unzip -o '${profileDir}.zip' '${profileDir}/testaot' '${profileDir}/bun-profile'`,
+      `buildkite-agent artifact download '${profileDir}.zip' . ${from}`,
+      `buildkite-agent artifact download 'test-tools-${triplet}.zip' . ${from}`,
+      `unzip -o '${profileDir}.zip' '${profileDir}/bun-profile'`,
+      `unzip -o 'test-tools-${triplet}.zip' '${profileDir}/testaot'`,
       `chmod +x ${profileDir}/testaot ${profileDir}/bun-profile`,
       // ($$ is a literal $ after pipeline-upload interpolation.)
       `TESTAOT="$$PWD/${profileDir}/testaot" BUN_UNDER_TEST="$$PWD/${profileDir}/bun-profile" bun run rust:test`,
     ],
+  };
+}
+
+/** The unit tests of the Rust crates that only run on Windows (scripts/rust-test.ts). They need nothing of the build. */
+function getWindowsCargoTestStep(platform: Platform): CommandStep {
+  return {
+    key: `${getPlatformKey(platform)}-cargo-test`,
+    label: `${getPlatformLabel(platform)} - cargo-test`,
+    agents: getTestAgent(platform),
+    retry: getRetry(),
+    cancel_on_build_failing: isMergeQueue(),
+    timeout_in_minutes: 15,
+    command: "pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 bun run rust:test",
   };
 }
 
@@ -949,6 +886,7 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // source-tree lints and build-script unit tests that never touch the built
     // binary; run in .github/workflows/source-lints.yml instead
     args.push("--exclude=internal/source-lints");
+    args.push(...(platform.excludeTests ?? []).map(test => `--exclude=${test}`));
   }
 
   const depends: string[] = [];
@@ -973,11 +911,20 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // connected at upload but drops off during the build wait, so the
     // step sits `scheduled` with nobody to take it. That holds only this
     // PR's own build, and a cancel clears it.
-    parallelism: platform.tier === "beta" || platform.tests ? 1 : os === "darwin" ? 4 : os === "windows" ? 8 : 20,
+    parallelism:
+      platform.tier === "beta" || platform.tests
+        ? 1
+        : os === "darwin"
+          ? platform.excludeTests
+            ? 2
+            : 4
+          : os === "windows"
+            ? 8
+            : (profile !== "asan" && platform.shardsForPartOfAot) || 20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
     // The beta lane runs the whole suite as one shard on one box (~35 min).
-    timeout_in_minutes:
-      platform.tier === "beta" ? 60 : profile === "asan" || os === "windows" || os === "darwin" ? 45 : 30,
+    // The runner ends a batch 5 minutes before the limit.
+    timeout_in_minutes: platform.tier === "beta" ? 60 : 45,
     env: {
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
       // Platform smoke check: runner.node.ts asserts the agent matches what
@@ -1098,6 +1045,16 @@ function getImageSteps(
 
 const windowsSignPlatform: Platform = { os: "windows", arch: "x64", release: "2019" };
 
+/** The zips of a build-bun step that are released: <triplet>-profile.zip and <triplet>.zip */
+function getBuildArtifacts(platforms: Platform[]): { artifact: string; step: string }[] {
+  return platforms.flatMap(platform =>
+    ["-profile.zip", ".zip"].map(suffix => ({
+      artifact: `${getTargetTriplet(platform)}${suffix}`,
+      step: `${getTargetKey(platform)}-build-bun`,
+    })),
+  );
+}
+
 /**
  * Batch-signs all Windows artifacts on an x64 agent (`windowsSignPlatform`).
  * DigiCert smctl is x64-only and silently fails under ARM64 emulation, so
@@ -1105,16 +1062,8 @@ const windowsSignPlatform: Platform = { os: "windows", arch: "x64", release: "20
  * signed zips with the same names so the release step picks them up
  * transparently.
  */
-function getWindowsSignStep(windowsPlatforms: Platform[], options: PipelineOptions): CommandStep {
-  // Each build-bun step produces two zips: <triplet>-profile.zip and <triplet>.zip
-  const artifacts: string[] = [];
-  const buildSteps: string[] = [];
-  for (const platform of windowsPlatforms) {
-    const triplet = getTargetTriplet(platform);
-    const stepKey = `${getTargetKey(platform)}-build-bun`;
-    artifacts.push(`${triplet}-profile.zip`, `${triplet}.zip`);
-    buildSteps.push(stepKey, stepKey);
-  }
+function getWindowsSignStep(windowsPlatforms: Platform[]): CommandStep {
+  const artifacts = getBuildArtifacts(windowsPlatforms);
 
   // The build platforms themselves are cross-compiled on Linux, so the agent
   // here is explicitly a native Windows box.
@@ -1130,9 +1079,23 @@ function getWindowsSignStep(windowsPlatforms: Platform[], options: PipelineOptio
     // smctl runs signtool.exe, which is only in PATH in a Visual Studio environment.
     command: [
       `pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 pwsh -NoProfile -File .\\.buildkite\\scripts\\sign-windows-artifacts.ps1 ` +
-        `-Artifacts ${artifacts.join(",")} ` +
-        `-BuildSteps ${buildSteps.join(",")}`,
+        `-Artifacts ${artifacts.map(({ artifact }) => artifact).join(",")} ` +
+        `-BuildSteps ${artifacts.map(({ step }) => step).join(",")}`,
     ],
+  };
+}
+
+/** Signs the macOS artifacts on a Buildkite-hosted Mac, and re-uploads the zips with the same names. */
+function getDarwinSignStep(darwinPlatforms: Platform[]): CommandStep {
+  const artifacts = getBuildArtifacts(darwinPlatforms).map(({ artifact, step }) => `${artifact}=${step}`);
+  return {
+    key: "darwin-sign",
+    label: `${getBuildkiteEmoji("darwin")} sign`,
+    depends_on: darwinPlatforms.map(p => `${getTargetKey(p)}-build-bun`),
+    agents: { queue: "release-darwin" },
+    retry: getRetry(),
+    timeout_in_minutes: 30,
+    command: `node .buildkite/scripts/sign-darwin-artifacts.ts ${artifacts.join(" ")}`,
   };
 }
 
@@ -1173,32 +1136,13 @@ function getBinarySizeStep(
 
 const BINARY_SIZE_THRESHOLD_MB = 0.5;
 
-function getReleaseStep(
-  releasePlatforms: Platform[],
-  options: PipelineOptions,
-  { signed = false }: { signed?: OptionFlag } = {},
-): CommandStep {
-  const { canary } = options;
-  const revision = typeof canary === "number" ? canary : 1;
-
-  // When signing ran, depend on windows-sign instead of the raw Windows builds
-  // so we wait for signed artifacts before releasing.
-  const depends_on = signed
-    ? [...releasePlatforms.filter(p => p.os !== "windows").map(p => `${getTargetKey(p)}-build-bun`), "windows-sign"]
-    : releasePlatforms.map(platform => `${getTargetKey(platform)}-build-bun`);
-
+function getReleaseStep(releasePlatforms: Platform[], kind: "canary" | "draft"): CommandStep {
   return {
     key: "release",
     label: getBuildkiteEmoji("rocket"),
     agents: getEc2Agent(buildHostPlatform, { instanceType: "c8g.large" }),
-    depends_on,
-    env: {
-      CANARY: revision,
-      // Tells upload-release.sh to fetch Windows zips from the sign step
-      // (same filenames, but the signed re-uploads are the ones we want).
-      WINDOWS_ARTIFACT_STEP: signed ? "windows-sign" : "",
-    },
-    command: ".buildkite/scripts/upload-release.sh",
+    depends_on: releasePlatforms.map(platform => `${getTargetKey(platform)}-build-bun`),
+    command: `node .buildkite/scripts/upload-release.ts ${kind}`,
   };
 }
 
@@ -1325,7 +1269,7 @@ interface PipelineOptions {
   skipTests?: OptionFlag;
   skipSizeCheck?: OptionFlag;
   forceBuilds?: OptionFlag;
-  canary?: number;
+  canary?: boolean;
   buildPlatforms?: Platform[];
   testPlatforms?: Platform[];
   testFiles?: string[] | undefined;
@@ -1360,7 +1304,7 @@ function getOptionsStep(): BlockStep {
       {
         key: "canary",
         select: "If building, is this a canary build?",
-        hint: "If you are building for a release, this should be false",
+        hint: "Releases are built from release/bun-vX.Y.Z branches, which do not ask",
         required: false,
         default: "true",
         options: booleanOptions,
@@ -1507,7 +1451,12 @@ function getSelectedPlatform(platforms: Map<string, Platform>, key: string): Pla
   return platform;
 }
 
-async function getPipelineOptions(): Promise<PipelineOptions | undefined> {
+function getPipelineOptions(): PipelineOptions | undefined {
+  if (isReleaseBuild()) {
+    checkRelease();
+    return { canary: false, buildPlatforms: buildPlatforms.filter(isInRelease), testPlatforms };
+  }
+
   const isManual = isBuildManual();
   if (isManual && !process.argv.includes("--apply")) {
     return;
@@ -1518,7 +1467,6 @@ async function getPipelineOptions(): Promise<PipelineOptions | undefined> {
     filteredBuildPlatforms = buildPlatforms.filter(isInRelease);
   }
 
-  const canary = await getCanaryRevision();
   const buildPlatformsMap = new Map(filteredBuildPlatforms.map(platform => [getTargetKey(platform), platform]));
   const testPlatformsMap = new Map(testPlatforms.map(platform => [getPlatformKey(platform), platform]));
 
@@ -1547,7 +1495,7 @@ async function getPipelineOptions(): Promise<PipelineOptions | undefined> {
     const buildPlatformKeys = parseArray(options["build-platforms"]);
     const testPlatformKeys = parseArray(options["test-platforms"]);
     return {
-      canary: parseBoolean(options.canary) ? canary : 0,
+      canary: !!parseBoolean(options.canary),
       skipBuilds: parseBoolean(options["skip-builds"]),
       forceBuilds: parseBoolean(options["force-builds"]),
       skipTests: parseBoolean(options["skip-tests"]),
@@ -1581,11 +1529,8 @@ async function getPipelineOptions(): Promise<PipelineOptions | undefined> {
     return false;
   };
 
-  const isCanary =
-    !parseBoolean(process.env.RELEASE || "false") && !/\[(release|build release|release build)\]/i.test(commitMessage);
-
   return {
-    canary: isCanary ? canary : 0,
+    canary: true,
     skipEverything: parseOption(/\[(skip ci|no ci)\]/i),
     skipBuilds: parseOption(/\[(skip builds?|no builds?|only tests?)\]/i),
     forceBuilds: parseOption(/\[(force builds?)\]/i),
@@ -1711,9 +1656,6 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   }
 
   const { buildPlatforms = [], testPlatforms = [] } = options;
-  // DigiCert charges per signature, so canary builds are never signed.
-  const windowsPlatforms = buildPlatforms.filter(p => p.os === "windows");
-  const signWindows = isMainBranch() && !options.canary && windowsPlatforms.length > 0;
 
   // A build makes sure every image of the spec exists, not only the ones its
   // own steps start from: which steps a build has depends on its options (a
@@ -1768,7 +1710,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     }
   }
 
-  const includeEveryProfile = !isMainBranch();
+  const includeEveryProfile = !isMainBranch() && !isReleaseBranch();
 
   // verify-baseline / trace-order: checks that run on a built binary on a
   // test-fleet host. They are drawn in that host's test group (or a
@@ -1871,10 +1813,20 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   // Untiered: any arm64 mac agent, whatever macOS it runs, can take it.
   const prDarwinTestPlatforms: Platform[] = [
     { os: "darwin", arch: "aarch64", release: "any" },
-    { os: "darwin", arch: "x64", release: "any" },
+    // There are 9 Intel machines for every PR, and a job that waits an hour for one expires and turns the build red.
+    // Linux x64 and macOS arm64 run what is left out here, and main runs all of it on Intel.
+    {
+      os: "darwin",
+      arch: "x64",
+      release: "any",
+      excludeTests: ["aot/", "cli/check/", "cli/lint/", "cli/format/"],
+    },
   ];
   const darwinTestsEnabled =
-    isMainBranch() || isBuildManual() || /\[(macos|darwin) tests?\]/i.test(getCommitMessage() ?? "");
+    isMainBranch() ||
+    isReleaseBranch() ||
+    isBuildManual() ||
+    /\[(macos|darwin) tests?\]/i.test(getCommitMessage() ?? "");
   // The macOS beta lane: a single home-hosted mini on the next macOS,
   // its own queue, soft-fail. PR builds get it only when that queue is
   // idle at upload time, so it is always busy while PRs flow and never
@@ -1917,6 +1869,18 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
             { key: getPlatformKey(cargoTestPlatform), group: getPlatformLabel(cargoTestPlatform), steps: [step] },
             ...getImageDependsOn(cargoTestPlatform, baking),
           ),
+          ...relevantTestPlatforms
+            .filter(({ os, profile = "release" }) => os === "windows" && profile === "release")
+            .map(platform =>
+              getStepWithDependsOn(
+                {
+                  key: getPlatformKey(platform),
+                  group: getPlatformLabel(platform),
+                  steps: [getWindowsCargoTestStep(platform)],
+                },
+                ...getImageDependsOn(platform, baking),
+              ),
+            ),
         );
       }
     }
@@ -1929,23 +1893,26 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   if (!buildId && strippedPlatforms.length) {
     steps.push(
       getBinarySizeStep(strippedPlatforms, options, {
-        recordOnly: isMainBranch(),
+        recordOnly: isMainBranch() || isReleaseBranch(),
         imageDependsOn: getImageDependsOn(buildHostPlatform, baking),
       }),
     );
   }
 
-  if (signWindows) {
-    steps.push(
-      getStepWithDependsOn(
-        getWindowsSignStep(windowsPlatforms, options),
-        ...getImageDependsOn(windowsSignPlatform, baking),
-      ),
+  // DigiCert charges per signature, so canary builds are never signed.
+  if (isReleaseBuild()) {
+    const windowsSign = getStepWithDependsOn(
+      getWindowsSignStep(buildPlatforms.filter(({ os }) => os === "windows")),
+      ...getImageDependsOn(windowsSignPlatform, baking),
     );
-  }
-
-  if (isMainBranch()) {
-    steps.push(getReleaseStep(buildPlatforms, options, { signed: signWindows }));
+    const darwinSign = getDarwinSignStep(buildPlatforms.filter(({ os }) => os === "darwin"));
+    steps.push(
+      windowsSign,
+      darwinSign,
+      getStepWithDependsOn(getReleaseStep(buildPlatforms, "draft"), windowsSign.key, darwinSign.key),
+    );
+  } else if (isMainBranch() && options.canary) {
+    steps.push(getReleaseStep(buildPlatforms, "canary"));
   }
 
   // Merge same-label groups into their first occurrence, keeping every
@@ -1971,7 +1938,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 
 async function main() {
   startGroup("Generating options...");
-  const options = await getPipelineOptions();
+  const options = getPipelineOptions();
   if (options) {
     console.log("Generated options:", options);
   }

@@ -1,5 +1,4 @@
-// Where the compiler's own tools are looked for. tools.ts goes by it for the tests, and ../run-parallel.ts, which is no test and has no
-// "harness", for the programs that ask the `jsc` shell what compiled code did. The head of tools.ts says what is looked for where.
+// Where the compiler's own tools are looked for. tools.ts and ../engine/testaot.ts go by it. The head of tools.ts says what is looked for where.
 // CI unpacks the tools for the tests that import this file: ../harness/tests-that-start-tools-of-the-engine.ts. Look for them through it alone.
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,15 +38,15 @@ export const whyNoScriptStarts = (
   { jsc, testaot, python, frontEnd }: Record<"jsc" | "testaot" | "python" | "frontEnd", string | null | undefined>,
 ) =>
   process.platform === "win32"
-    ? "the scripts of test/aot/shell are not tried on Windows"
+    ? "the scripts in test/aot/shell don't run on Windows"
     : unsupported
       ? unsupported
       : !jsc
-        ? `there is no jsc shell: not in $JSC, not beside ${bun}, not in build/release-local or build/release`
+        ? `jsc not found: $JSC is not set, and there is no jsc next to ${bun} or in build/release-local or build/release`
         : !testaot
-          ? `there is no testaot: not in $TESTAOT, not beside ${bun}, not in build/release-local or build/release`
+          ? `testaot not found: $TESTAOT is not set, and there is no testaot next to ${bun} or in build/release-local or build/release`
           : !python
             ? "python3 is not installed"
             : !frontEnd
-              ? "there is no front end: this Bun does not write the program (bun compile --aot-out=<file>), and $FRONT_END names none"
+              ? "no AOT front end: this Bun can't write the program with bun compile --aot-out=<file>, and $FRONT_END is not set"
               : undefined;

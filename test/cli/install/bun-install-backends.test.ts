@@ -11,6 +11,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -20,6 +21,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -690,4 +692,55 @@ describe("file: folder dependencies with the hoisted linker", () => {
       }
     }
   });
+});
+
+test.concurrent.skipIf(!isWindows).each(["hoisted", "isolated"])(
+  "copies the target of a symlink in a file: folder if it cannot be hard linked (%s)",
+  async linker => {
+    const { dir, projectDir, packageDir } = projectWithLocalPackage("folder-link-copied");
+    using _ = dir;
+    const target = join(projectDir, "target.txt");
+    writeFileSync(target, "copied");
+    // NTFS gives a file at most 1024 names.
+    mkdirSync(join(projectDir, "names"));
+    for (let i = 1; i < 1024; i++) linkSync(target, join(projectDir, "names", String(i)));
+    symlinkSync(target, join(packageDir, "link.txt"), "file");
+
+    const { stderr, exitCode } = await install(projectDir, null, { args: [`--linker=${linker}`] });
+    expect(stderr).not.toContain("error:");
+    const installed = join(projectDir, "node_modules", "pkg", "link.txt");
+    expect({ text: readFileSync(installed, "utf8"), names: statSync(installed).nlink }).toEqual({
+      text: "copied",
+      names: 1,
+    });
+    expect(exitCode).toBe(0);
+  },
+);
+
+// From a member that is a link, the root is found by $PWD, which has `typed` in it.
+test.skipIf(isWindows)("--backend symlink goes up from where the root really is", async () => {
+  using dir = tempDir("backend-symlink-linked-root", {
+    "real/root/package.json": JSON.stringify({ workspaces: ["packages/*"], dependencies: { lib: "file:../lib" } }),
+    "real/root/packages/.keep": "",
+    "real/lib/package.json": JSON.stringify({ name: "lib", version: "1.0.0" }),
+    "real/lib/index.js": "// real",
+    "typed/lib/package.json": JSON.stringify({ name: "lib", version: "1.0.0" }),
+    "member/package.json": JSON.stringify({ name: "member", version: "1.0.0" }),
+  });
+  symlinkSync(join(String(dir), "real", "root"), join(String(dir), "typed", "root"));
+  symlinkSync(join(String(dir), "member"), join(String(dir), "real", "root", "packages", "member"));
+  const cwd = join(String(dir), "typed", "root", "packages", "member");
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "install", "--linker", "hoisted", "--backend", "symlink"],
+    cwd,
+    env: { ...bunEnv, PWD: cwd, BUN_INSTALL_CACHE_DIR: join(String(dir), "cache") },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect(stderr).not.toContain("error");
+  expect(readFileSync(join(cwd, "..", "..", "node_modules", "lib", "index.js"), "utf8")).toBe("// real");
+  expect(exitCode).toBe(0);
 });

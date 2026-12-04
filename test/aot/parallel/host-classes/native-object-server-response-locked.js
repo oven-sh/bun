@@ -1,4 +1,4 @@
-// The native object behind a ServerResponse has no public name: a program reaches it only through a symbol of the library. Under --aot its prototype is locked like a built-in's: whoever replaces, adds, deletes or re-parents there is refused loudly, and the server goes on answering. The object itself stays free: an own property hides the prototype's member, for the library too.
+// The native object behind a ServerResponse has no public name: a program reaches it only through a symbol of the library. Under --aot its prototype is locked like a built-in's: whoever replaces, deletes or re-parents there is refused loudly, a new name is taken, and the server goes on answering. The object itself stays free: an own property hides the prototype's member, for the library too.
 "use strict";
 const http = require("node:http");
 const lines = [];
@@ -16,14 +16,14 @@ const server = http.createServer((req, res) => {
     attempt("store a method", () => { prototype.end = function () { return -1; }; return prototype.end === end; });
     attempt("store the same method", () => { prototype.end = end; return prototype.end === end; });
     attempt("Reflect.set", () => Reflect.set(prototype, "write", () => 0));
-    attempt("delete a member", () => delete prototype.cork);
+    attempt("delete a member", () => delete prototype.flushHeaders);
     attempt("Reflect.deleteProperty", () => Reflect.deleteProperty(prototype, "writeHead"));
     attempt("add a name", () => { prototype.added = 1; return "added" in prototype; });
     attempt("another parent", () => Object.setPrototypeOf(prototype, null) === prototype);
     attempt("the same parent", () => Object.setPrototypeOf(prototype, Object.getPrototypeOf(prototype)) === prototype);
     attempt("Reflect.setPrototypeOf", () => Reflect.setPrototypeOf(prototype, {}));
     attempt("Object.assign", () => Object.assign(prototype, { abort() {} }) === prototype);
-    attempt("as it was", () => Object.getOwnPropertyDescriptor(prototype, "flags").get === flags.get && prototype.end === end && "cork" in prototype && "writeHead" in prototype);
+    attempt("as it was", () => Object.getOwnPropertyDescriptor(prototype, "flags").get === flags.get && prototype.end === end && "flushHeaders" in prototype && "writeHead" in prototype);
   } else if (round === 2) {
     let reads = 0; const finished = Object.getOwnPropertyDescriptor(prototype, "finished").get;
     Object.defineProperty(handle, "finished", { get() { reads++; return finished.call(this); }, configurable: true });
@@ -49,7 +49,7 @@ store the same method: true
 Reflect.set: false
 delete a member: throws TypeError
 Reflect.deleteProperty: false
-add a name: throws TypeError
+add a name: true
 another parent: throws TypeError
 the same parent: true
 Reflect.setPrototypeOf: false

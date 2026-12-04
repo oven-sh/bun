@@ -16,6 +16,7 @@ import {
 } from "../../scripts/build/config.ts";
 import { computeFlags, linkerMapOutputs, linkerMapPath, writesLinkerMap } from "../../scripts/build/flags.ts";
 import { getProfile, profiles } from "../../scripts/build/profiles.ts";
+import { cargoBuildInvocation } from "../../scripts/build/rust.ts";
 
 const buildScript = join(import.meta.dirname, "..", "..", "scripts", "build.ts");
 
@@ -95,12 +96,21 @@ describe.skipIf(isWindows)("trimmable build config", () => {
   });
 
   test("with LTO, C is compiled so that each c-function of src/trim/features stays a function", () => {
-    const keepsFunction = "-force-attribute=us_nq_loop_drain:noinline";
+    const keepsFunction = "-force-attribute=us_quic_loop_process:noinline";
     const flagsOf = (partial: PartialConfig) => computeFlags(resolve({ ...linux, ...partial }));
     expect(flagsOf({ lto: true }).cflags).toContain(keepsFunction);
     expect(flagsOf({ lto: true }).cxxflags).not.toContain(keepsFunction);
     expect(flagsOf({ lto: false }).cflags).not.toContain(keepsFunction);
     expect(flagsOf({ lto: true, trimmable: false }).cflags).not.toContain(keepsFunction);
+  });
+
+  test("without LTO over the crates, rustc gives no section the names of two functions", () => {
+    const keepsFunctionsApart = "-Zmerge-functions=disabled";
+    const flagsOf = (partial: PartialConfig) =>
+      cargoBuildInvocation(resolve({ ...linux, lto: false, ...partial })).rustflags;
+    expect(flagsOf({ rustLto: false })).toContain(keepsFunctionsApart);
+    expect(flagsOf({ rustLto: true })).not.toContain(keepsFunctionsApart);
+    expect(flagsOf({ rustLto: false, trimmable: false })).not.toContain(keepsFunctionsApart);
   });
 
   test("is off unless asked for", () => {

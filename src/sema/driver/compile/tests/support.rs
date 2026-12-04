@@ -92,10 +92,6 @@ impl<T> CheckedBuild<T> {
             .chain(&self.program.diagnostics)
     }
 
-    pub(super) fn demoted_files(&self) -> Vec<FileId> {
-        self.roles.demoted.iter().map(|it| it.file).collect()
-    }
-
     pub(super) fn reported(&self, file: FileId, code: u32) -> Vec<(DiagnosticClass, Effect)> {
         self.diagnostics()
             .filter(|it| it.diagnostic.file == Some(file) && it.diagnostic.code == code)
@@ -188,6 +184,21 @@ pub(super) fn check_only(program: &TestProgram<'_, '_>) -> CheckedBuild<()> {
     check(program, &|_, _| ())
 }
 
+pub(super) fn check_whole_files(program: &TestProgram<'_, '_>) -> CheckedBuild<()> {
+    let (loaded, host, request) = (program.loaded, program.host, program.request);
+    let compiled_files = program.files().compiled_files();
+    let report = crate::check_whole_files(loaded, host, request, compiled_files);
+    CheckedBuild {
+        roles: keep_verified_roles(loaded, &[]),
+        program: CheckedProgram {
+            lowered: Vec::new(),
+            diagnostics: loaded.program_origins().apply_effects(report.diagnostics),
+            incomplete: report.incomplete,
+            rounds: report.rounds,
+        },
+    }
+}
+
 pub(super) fn project_disk(files: &[(&str, &str)], threads: usize) -> host::Disk {
     let defaults = [("tsconfig.json", TSCONFIG), ("globals.d.ts", GLOBAL_TYPES)];
     let mut already_read = host::AlreadyRead::default();
@@ -200,6 +211,7 @@ pub(super) fn project_disk(files: &[(&str, &str)], threads: usize) -> host::Disk
 pub(super) fn disk(threads: usize, already_read: host::AlreadyRead, root: &[u8]) -> host::Disk {
     static OUTPUT: Once = Once::new();
     OUTPUT.call_once(bun_core::output::stdio::init);
+    bun_core::Output::Source::configure_thread_no_js();
     host::Disk::with_already_read(threads, already_read, root)
 }
 
@@ -211,6 +223,37 @@ pub(super) fn with_program<R>(
 ) -> R {
     let (disk, code) = (project_disk(files, threads), CodeOptions::bun_run(PROJECT));
     try_load(&disk, &code, Roots::Written(entry_points), &[], |loaded| {
+        then(loaded.expect("load_program failed"))
+    })
+}
+
+pub(super) fn with_look_for_type_errors<R>(
+    files: &[(&str, &str)],
+    entry_points: &[&str],
+    then: impl FnOnce(&TestProgram<'_, '_>) -> R,
+) -> R {
+    let code = CodeOptions {
+        looks_for_type_errors: true,
+        ..CodeOptions::bun_run(PROJECT)
+    };
+    let roots = Roots::Written(entry_points);
+    try_load(&project_disk(files, 1), &code, roots, &[], |loaded| {
+        then(loaded.expect("load_program failed"))
+    })
+}
+
+pub(super) fn with_check_of_dependencies<R>(
+    files: &[(&str, &str)],
+    entry_points: &[&str],
+    then: impl FnOnce(&TestProgram<'_, '_>) -> R,
+) -> R {
+    let code = CodeOptions {
+        looks_for_type_errors: true,
+        checks_dependency_sources: true,
+        ..CodeOptions::bun_run(PROJECT)
+    };
+    let roots = Roots::Written(entry_points);
+    try_load(&project_disk(files, 1), &code, roots, &[], |loaded| {
         then(loaded.expect("load_program failed"))
     })
 }
@@ -287,14 +330,29 @@ pub(super) fn load_with_tsconfig_override<R>(
     files: &[(&str, &str)],
     entry_point: &str,
     tsconfig_override: &str,
+    builds_executable: bool,
     then: impl FnOnce(Result<&TestProgram<'_, '_>, LoadFailure>) -> R,
 ) -> R {
     let code = CodeOptions {
         tsconfig_override: Some(inside(PROJECT, tsconfig_override.as_bytes())),
+        builds_executable,
         ..CodeOptions::bun_run(PROJECT)
     };
     let entry_points = [entry_point];
     let roots = Roots::Written(&entry_points);
+    try_load(&project_disk(files, 1), &code, roots, &[], then)
+}
+
+pub(super) fn load_in_place<R>(
+    files: &[(&str, &str)],
+    working_directory: &[u8],
+    then: impl FnOnce(Result<&TestProgram<'_, '_>, LoadFailure>) -> R,
+) -> R {
+    let code = CodeOptions {
+        transpiles_by_working_directory: true,
+        ..CodeOptions::bun_run(working_directory)
+    };
+    let roots = Roots::Written(&["./main.ts"]);
     try_load(&project_disk(files, 1), &code, roots, &[], then)
 }
 
@@ -337,6 +395,8 @@ fn try_load<R>(
         threads: NonZeroUsize::new(host.threads()).unwrap_or(NonZeroUsize::MIN),
         progress: None,
         left_out_bodies: None,
+        discards_first_visits: false,
+        order: 1,
     };
     match load_program(&session, host, &request) {
         Ok(loaded) => then(Ok(&TestProgram {
@@ -442,17 +502,29 @@ pub(super) fn from_bun_check_without_configuration<T: Send + Sync>(
 
 macro_rules! delegate_host_to_disk {
     () => {
+        delegate_reads_to_disk!();
+        delegate_host_without_reads_to_disk!();
+    };
+}
+
+macro_rules! delegate_reads_to_disk {
+    () => {
         fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
             self.0.read(path)
         }
         fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
             self.0.read_source(path)
         }
-        fn origin(&self, path: &[u8]) -> usize {
-            self.0.origin(path)
-        }
         fn take_unreadable(&self) -> Vec<Vec<u8>> {
             self.0.take_unreadable()
+        }
+    };
+}
+
+macro_rules! delegate_host_without_reads_to_disk {
+    () => {
+        fn origin(&self, path: &[u8]) -> usize {
+            self.0.origin(path)
         }
         fn is_file(&self, path: &[u8]) -> bool {
             self.0.is_file(path)
@@ -578,6 +650,36 @@ impl CodeHost for ClaimsNodeFs<'_> {
     }
 }
 
+pub(super) struct CannotRead<'a>(&'a host::Disk, Vec<u8>, Guarded<Vec<Vec<u8>>>);
+
+impl<'a> CannotRead<'a> {
+    pub(super) fn new(disk: &'a host::Disk, path: &str) -> CannotRead<'a> {
+        let path = inside(PROJECT, path.as_bytes());
+        CannotRead(disk, path, Guarded::new(Vec::new()))
+    }
+}
+
+impl Host for CannotRead<'_> {
+    delegate_host_without_reads_to_disk!();
+
+    fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
+        (path != self.1).then(|| self.0.read(path)).flatten()
+    }
+    fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
+        self.read(path).unwrap_or_else(|| {
+            self.2.lock().push(path.to_vec());
+            Cow::default()
+        })
+    }
+    fn take_unreadable(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.2.lock())
+    }
+}
+
+impl CodeHost for CannotRead<'_> {
+    delegate_parsers_to_disk!();
+}
+
 pub(super) struct LacksBunTypes<'a>(pub &'a host::Disk);
 
 impl LacksBunTypes<'_> {
@@ -593,6 +695,24 @@ impl CodeHost for LacksBunTypes<'_> {
 
     fn declarations_in_place_of_bun_types(&self) -> Option<Vec<u8>> {
         Some(inside(PROJECT, Self::DECLARATIONS.as_bytes()))
+    }
+}
+
+pub(super) struct BringsBunTypes<'a>(pub &'a host::Disk);
+
+impl BringsBunTypes<'_> {
+    pub(super) const TYPE_ROOT: &'static str = "brought";
+}
+
+impl Host for BringsBunTypes<'_> {
+    delegate_host_to_disk!();
+}
+
+impl CodeHost for BringsBunTypes<'_> {
+    delegate_parsers_to_disk!();
+
+    fn type_root_in_place_of_bun_types(&self) -> Option<Vec<u8>> {
+        Some(inside(PROJECT, Self::TYPE_ROOT.as_bytes()))
     }
 }
 

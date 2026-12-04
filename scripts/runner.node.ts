@@ -82,6 +82,7 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
+import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
 
@@ -299,8 +300,8 @@ const buildsManyExecutables = (testPath: string) =>
     testPath.replaceAll("\\", "/"),
   );
 // Every test of the ahead-of-time compiler runs on every push, on x64 and on arm64. Two lanes share them, so that neither carries
-// all of it: Ubuntu runs the programs under test/aot/parallel and the test files that distroOfAotTest() names, which evens the two;
-// Debian runs the other test files. Nearly all that they cost is compiling,
+// all of it: Ubuntu runs the programs under test/aot/parallel and the test files that distroOfAotTest() names;
+// Debian runs the other test files. Their numbers of shards in .buildkite/ci.ts even the two. Nearly all that they cost is compiling,
 // and the compiler is deterministic. A test whose verdict hangs on what it makes of a program (listings, counts, pins, sizes,
 // reports, the errors of a build, the builds of frameworks and packages, what a program of the language alone prints) runs there
 // alone. What asks the system also runs on every lane with another system: musl, Windows, macOS. Debian and Ubuntu have one libc
@@ -326,7 +327,6 @@ const aotTestsThatAskTheSystem = [
   "aot/a-hardened-build",
   "aot/executable-memory-filter",
   "aot/compiled-code-mapping",
-  "aot/code-addresses-have-names",
   "aot/symbols-of-compiled-functions",
   "aot/packed-relocations",
   "aot/static-tls-size",
@@ -342,14 +342,13 @@ const aotTestsThatAskTheSystem = [
   "aot/exit-hooks-of-an-executable",
   "aot/time-zone-at-start",
   "aot/raw-mode-of-a-terminal",
-  "aot/perf/start",
+  "aot/the-listener-for-the-size-of-a-terminal",
   "aot/a-busy-caller-unbinds-no-child",
   "aot/programs-that-died-in-the-shell-on-one-platform",
   "aot/back-end-options-from-environment",
   "aot/program-handover",
   "aot/parallel/process/",
   "aot/parallel/globals/",
-  "aot/parallel/host-classes/process-env-read-fast-every-variable",
   // Workers and threads.
   "aot/workers-",
   "aot/a-program-that-starts-itself-as-a-worker-ends-every-time",
@@ -369,8 +368,6 @@ const aotTestsThatAskTheSystem = [
   "aot/the-folder-of-a-program-has-a-short-name",
   "aot/diagnostics-end-in-lf",
   "aot/absolute-path-missing-at-build",
-  "aot/a-file-that-is-saved-while-the-layers-of-a-test-run-are-built",
-  "aot/parallel/modules/all-kinds-path-starts-folder-executable",
   // Native code: addons, sockets, the engine's own tests.
   "aot/native-addons",
   "aot/napi-addon",
@@ -391,14 +388,12 @@ const aotTestsThatAskTheSystem = [
   "aot/heap-limit",
   "aot/a-heap-that-was-full",
   "aot/cell-cage-messages",
-  "aot/a-field-that-holds-undefined-outside-the-cell-fails-no-test",
   "aot/the-first-read-of-a-standard-stream-finds-no-room-on-the-stack",
   "aot/reading-a-property-of-null-throws-",
   "aot/native-fault-still-crashes",
   "aot/fault-inside-a-removed-range",
   "aot/crash-in-compiled-code",
   "aot/abort-is-reported",
-  "aot/uncaught-errors-show-the-frames-of-the-throw",
   "aot/memory-",
   "aot/small-program-memory",
   "aot/json-stringify-",
@@ -412,17 +407,15 @@ const aotTestsThatAskTheSystem = [
   "aot/commands-that-hold-too-much-memory-together-are-ended",
   "aot/no-leak-records-at-exit",
   "aot/the-marking-version-wraps",
-  // A Mac that is no virtual machine counts instructions too, and only there has it ever failed.
-  "aot/fields-created-by-name-cost-the-same-after-a-collection",
   "aot/under-zombie-mode-a-sweep-overwrites-dead-cells",
-  "aot/gc-verifier-reports-unmarked-cells",
   "aot/address-sanitizer-",
   "aot/parallel/gc/",
   "aot/parallel/stress/",
-  // Debian x64 holds its memory budgets, Alpine x64 its instruction budgets, macOS the growth of both.
+  // Alpine x64 counts their instructions, Debian x64 judges how their memory grows, macOS how the instructions of a build grow.
   "aot/build-scaling/",
-  // Programs of the language, a hundred to a build: cheap each, and together they go through the calling convention and
-  // the unwinding of the platform.
+  "aot/compiler/",
+  // Programs of the language: cheap each, and together they go through the calling convention and the unwinding of the
+  // platform.
   "aot/parallel/builtins/",
   "aot/parallel/calls/",
   "aot/parallel/errors/",
@@ -434,13 +427,8 @@ const aotTestsThatAskTheSystem = [
 const aotTestsThatAskAlpine = [
   "aot/a-proxy-above-a-prototype",
   "aot/analysis-scaling/",
-  "aot/engine/instruction-bounds",
-  "aot/fields-created-by-name-cost-the-same-after-a-collection",
-  "aot/long-functions-",
   "aot/long-generated-functions",
-  "aot/parsed-records-of-booleans",
   "aot/perf/",
-  "aot/typed-parse-key-order",
   "aot/load/unsupported-options",
 ];
 // Windows as well: there the compiler is built by another toolchain, which the listings hold against the others, and the library
@@ -448,36 +436,23 @@ const aotTestsThatAskAlpine = [
 const aotTestsThatAskWindows = [
   "aot/engine/ir-",
   "aot/the-table-of-section-headers-has-room-on-windows",
-  "aot/first-reads-by-name-avoid-the-lookup-of-the-runtime",
-  "aot/one-line-changes-little-1",
-  "aot/one-line-changes-little-2",
   "aot/asking-about-a-class-keeps-none-of-its-code",
   "aot/process-env-opens-nothing",
   "aot/a-build-that-stops-says-where",
   "aot/parallel/closed-world/names-of-the-host-bring-little-of-the-library",
-  "aot/parallel/soundness/members-bun-taken-values-unknown-names",
-  "aot/parallel/type-rules/log-build-continues-after-mismatch",
 ];
 // Under a sanitizer the compiler itself is what is tested, and a sanitizer finds by which code runs over which input, never by a
 // verdict. There every test runs but those that feed it nothing new: they compile one text again and again with a line or a flag
 // changed and compare what comes out, or read a number or a list off a report.
 const aotTestsThatFeedNothingNew = [
-  "aot/static-modules-one-odd-file",
-  "aot/one-line-changes-little-",
   "aot/tools/same-code-",
-  "aot/a-function-constructor-kept-under-a-computed-key-costs-the-analysis-a-fixed-amount",
-  "aot/a-name-read-on-an-object-nobody-follows-costs-the-analysis-a-fixed-amount",
-  "aot/an-object-that-leaves-late-costs-the-analysis-a-fixed-amount",
-  "aot/an-object-wrapped-key-by-key-costs-the-analysis-a-fixed-amount",
-  "aot/an-object-copied-from-whatever-is-handed-on-costs-the-analysis-a-bounded-amount",
   "aot/entry-points-begin-programs-of-their-own",
-  "aot/sabotages",
   "aot/audit-agrees-with-the-executable",
   "aot/transpiler-parity-",
   "aot/builtins/differential/",
   "aot/build-options",
   "aot/build-flags",
-  "aot/bun-build-takes-aot-disable-and-aot-heat",
+  "aot/aot-harden",
   "aot/strict-flag-refuses-as-without-aot",
   "aot/same-program-however-the-threads-fall",
   "aot/two-builds-give-the-same-bytes",
@@ -486,18 +461,13 @@ const aotTestsThatFeedNothingNew = [
   "aot/the-table-of-built-ins-lists-the-own-names-of-what-its-rows-make",
   "aot/names-of-unreached-code-in-executables",
   "aot/names-of-bindings-in-minified-executables",
-  "aot/methods-of-library-classes-nobody-calls",
   "aot/options-that-a-library-module-carries-out",
   "aot/library-modules-by-computed-name",
   "aot/members-of-bun-named-late",
-  "aot/small-programs-stay-closed",
   "aot/runtime-use-",
   "aot/trim-keeps-functions-handed-on",
   "aot/trim-report-",
-  "aot/later-awaits-avoid-runtime",
   "aot/program-handover",
-  // The driver compiles the same programs there.
-  "aot/counts-pinned-by-programs",
 ];
 // The engine's shell, its test program and its tests are packed beside Bun and are as large as Bun. They stay packed in a shard
 // that has none of the tests that start them: startsToolsOfTheEngine().
@@ -517,13 +487,11 @@ const linuxDistro = isLinux ? getDistro() : undefined;
 // Asked once: with glibc getAbi() starts `ldd`.
 const isMusl = getAbi() === "musl";
 const distroOfAotTest = (path: string) =>
-  /^aot\/(?:parallel\/|backend-packages\/|frameworks\/|trimmed-is-whole\/|one-line-changes-little)/.test(path)
-    ? "ubuntu"
-    : "debian";
+  /^aot\/(?:parallel\/|backend-packages\/|frameworks\/|trimmed-is-whole\/)/.test(path) ? "ubuntu" : "debian";
 const sharesAotTests = linuxDistro === "debian" || linuxDistro === "ubuntu";
 // Only these are split across the lanes. Every other test runs on every lane.
 const isSplitAcrossLanes = /^(?:aot|bundler\/trim-by-use)\//;
-// The second build of a program, with its types erased, asks the compiler, and is the same text again.
+// The builds of a program behind the first (test/aot/harness/ways.ts) ask the compiler, and are the same text again.
 const flagsOfAotDriver = (execPath: string) =>
   isCI && (hasSanitizer(execPath) || linuxDistro !== distroOfAotTest("aot/parallel/")) ? ["--no-erased"] : [];
 function runsOnThisLane(testPath: string, execPath: string) {
@@ -547,6 +515,18 @@ const bunFor = (execPath: string, testPath: string) =>
 // With AddressSanitizer what has failed is tried again on the Bun that has its debug information in it. An executable is a copy of it, so its reports too then name files, lines and inlined functions.
 const bunForTry = (execPath: string, testPath: string, attempt: number) =>
   attempt > 1 && basename(execPath).includes("asan") ? execPath : bunFor(execPath, testPath);
+// dumpSimulatedThrows calls backtrace() at the end of every ThrowScope. On Linux that needs unwind tables, which Bun is compiled without: it finds no frame.
+const validatesExceptionChecks = {
+  BUN_JSC_validateExceptionChecks: "1",
+  ...(!isLinux && { BUN_JSC_dumpSimulatedThrows: "1" }),
+};
+/** See bun-of-scripts.ts and program-alone.ts in test/aot/harness. An executable is 650 MB here, and the disk takes 125 MB a second. */
+function envOfAotTestUnderSanitizer(path: string): SpawnEnv {
+  // A bucket has one environment, and whether a file that may run in one does so goes by how the shards are dealt.
+  const buildsExecutables =
+    isParallelAllowlisted(path) || aotTestsThatAskTheSystem.some(beginning => path.startsWith(beginning));
+  return { AOT_BUN_OF_SCRIPTS: which(["bun"]), AOT_PROGRAMS_ALONE: buildsExecutables ? undefined : "1" };
+}
 const spawnTimeout = 5_000;
 const spawnBunTimeout = 20_000; // when running with ASAN/LSAN bun can take a bit longer to exit, not a bug.
 const testTimeout = 3 * 60_000;
@@ -564,12 +544,6 @@ function getNodeParallelTestTimeout(testPath: string): number {
   if (testPath.includes("test-cluster-")) return 60_000; // cluster IPC + socket-handle passing is process-heavy under runner concurrency
   if (testPath.includes("-docker-")) return 60_000;
   if (testPath.includes("test-stdin-pipe-large")) return 60_000; // pipes 1MB stdin->stdout through an extra child process; slow under runner concurrency
-  // test-fs-read-stream-pos.js exit condition is a pure timing race (writer must append
-  // between two consecutive ReadStream preads) with a 90s upstream safety timer; solo
-  // runtimes are ~1s on linux-x64 but 1-40s on Windows since #34834 raised its timer
-  // resolution, and aarch64 CI retries running alone have exceeded 20s (builds 85866,
-  // 85400). 120s lets the safety timer fire.
-  if (testPath.includes("test-fs-read-stream-pos")) return 120_000;
   if (!isCI) return 60_000; // everything slower in debug mode
   if (options.step?.includes("-asan-")) return 60_000;
   return 20_000;
@@ -1001,11 +975,27 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   // The AoT programs come first and no test runs beside them. Their driver gets a job per core: it and this runner only wait.
   const aotWidth = parallelism > 1 ? parallelism : Math.min(parallelSafeCap, availableParallelism());
 
-  type AotOutput = { exitCode: number | null; signal: string | null; stdout: string; stderr: string };
+  type AotOutput = {
+    exitCode: number | null;
+    signal: string | null;
+    stdout: string;
+    stderr: string;
+    overLimit?: string;
+  };
   type AotDriverLine =
     | { file: string; state: "compiling" }
     | { file: string; state: "pass"; compileMs: number; runMs: number; plainMs: number }
-    | { file: string; state: "fail"; stage: string; message: string; expected?: AotOutput; actual?: AotOutput }
+    | {
+        file: string;
+        state: "fail";
+        stage: string;
+        message: string;
+        expected?: AotOutput;
+        actual?: AotOutput;
+        buildAgain?: AotOutput;
+        expectedAgain?: AotOutput;
+        actualAgain?: AotOutput;
+      }
     | { file: string; state: "skip"; message: string };
   type AotVerdict = Exclude<AotDriverLine, { state: "compiling" }>;
 
@@ -1240,14 +1230,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         );
   const isParallelSafeTest = (testPath: string) => {
     const p = testPath.replaceAll("\\", "/");
-    if (!p.includes("js/node/test/parallel/") && !p.includes("js/bun/test/parallel/")) return false;
-    // test-fs-read-stream-pos.js arms a common.mustCallAtLeast per stream; under
-    // I/O-heavy neighbours (e.g. test-fs-read-stream-fd-leak) the 1ms append
-    // interval is starved long enough for a stream to catch cur == EOF and get
-    // zero 'data' events, failing the mustCallAtLeast check on exit. Run it in
-    // the serial phase so the writer keeps its 1ms cadence.
-    if (p.endsWith("test-fs-read-stream-pos.js")) return false;
-    return true;
+    return p.includes("js/node/test/parallel/") || p.includes("js/bun/test/parallel/");
   };
   console.log("parallel-safe width", parallelSafeWidth);
   const validationApplies = basename(execPath).includes("asan") || !isCI;
@@ -1275,10 +1258,10 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       let grouptitle = `${getAnsi("gray")}[${index}/${total}]${getAnsi("reset")} ${title}`;
       if (attempt > 1) grouptitle += ` ${getAnsi("gray")}[attempt #${attempt}]${getAnsi("reset")}`;
 
+      const startedAt = Date.now();
       if (concurrent && saysDuration) {
         // Where a further try begins. The title of the first alone would be taken for a file that took no time.
         if (attempt > 1) console.log(grouptitle);
-        const startedAt = Date.now();
         result = await fn(index);
         const seconds = ((Date.now() - startedAt) / 1000).toFixed(2);
         if (result.ok) console.log(`${grouptitle} ${getAnsi("gray")}(${seconds}s)${getAnsi("reset")}`);
@@ -1300,7 +1283,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         break;
       }
 
-      const color = attempt >= maxAttempts ? "red" : "yellow";
+      // A job that is ended at its limit does not say which file hung, so each further try may take less of what is left.
+      const isLastAttempt = attempt >= maxAttempts || Date.now() - startedAt > jobBudgetMs() / attempt;
+      const color = isLastAttempt ? "red" : "yellow";
       const label = `${getAnsi(color)}[${index}/${total}] ${title} - ${error}${getAnsi("reset")}`;
       if (concurrent) {
         // Don't open a group mid-phase: it would re-anchor the log viewer's
@@ -1317,7 +1302,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       failure ||= result;
       flaky ||= true;
 
-      if (attempt >= maxAttempts || isAlwaysFailure(error)) {
+      if (isLastAttempt || isAlwaysFailure(error)) {
         flaky = false;
         failedResults.push(failure);
         failedResultsTitles.push(title);
@@ -1488,6 +1473,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(testPath)) {
           env.BUN_JSC_validateExceptionChecks = "1";
+          // On Linux too: without it the first stream of test-fs-read-stream-pos.js ends just ahead of the timer of the second, which finds nothing to read.
           env.BUN_JSC_dumpSimulatedThrows = "1";
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateLeakSan(testPath)) {
@@ -1568,8 +1554,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       const perTestTimeout = Math.ceil(testTimeout / 2) * (isAsan ? 3 : 1);
       const env: SpawnEnv = {};
       if (validationApplies) {
-        env.BUN_JSC_validateExceptionChecks = "1";
-        env.BUN_JSC_dumpSimulatedThrows = "1";
+        Object.assign(env, validatesExceptionChecks);
         env.BUN_DESTRUCT_VM_ON_EXIT = "1";
         env.ASAN_OPTIONS = "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=1:abort_on_error=1";
         env.LSAN_OPTIONS = `malloc_context_size=30:print_suppressions=0:suppressions=${process.cwd()}/test/leaksan.supp`;
@@ -1727,11 +1712,11 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         ? []
         : [
             `${title}: ${output.signal ?? `exit code ${output.exitCode}`}`,
+            output.overLimit,
             output.stdout.trimEnd(),
             output.stderr.trimEnd(),
           ].filter(Boolean);
 
-    const aotProgramsSkipped = new Map<string, number>();
     const reportAotProgram = (testPath: string, verdict: AotVerdict) => {
       const title = join("test", testPath).replaceAll("\\", "/");
       const result: TestResult = {
@@ -1746,8 +1731,6 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       if (verdict.state === "skip") {
         console.log(`${getAnsi("gray")}[${++i}/${total}] ${title} - skipped: ${verdict.message}${getAnsi("reset")}`);
         okResults.push({ ...result, status: "skip" });
-        const why = verdict.message.startsWith("todo: ") ? "marked `// Todo:`" : verdict.message;
-        aotProgramsSkipped.set(why, (aotProgramsSkipped.get(why) ?? 0) + 1);
         return;
       }
       if (verdict.state === "pass") {
@@ -1763,6 +1746,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         "",
         ...describeAotOutput(`expected, from bun ${title}`, verdict.expected),
         ...describeAotOutput("actual, compiled ahead of time", verdict.actual),
+        ...describeAotOutput("the build behind the same frames", verdict.buildAgain),
+        ...describeAotOutput("expected, behind the same frames", verdict.expectedAgain),
+        ...describeAotOutput("actual, behind the same frames", verdict.actualAgain),
       ].join("\n");
       const failure = {
         ...result,
@@ -1861,17 +1847,6 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       startGroup(`Running ${parallelSafeTests.length} parallel-safe tests (${parallelSafeWidth}-wide)`);
     }
     await Promise.all(parallelSafeTests.map(t => parallelSafeLimit(() => runOneTest(t, parallelSafeWidth > 1))));
-    for (const [why, count] of aotProgramsSkipped) {
-      const line = `SKIPPED ${count} of ${aotPrograms.length} programs compiled ahead of time: ${why}`;
-      console.log(`${getAnsi("yellow")}${line}${getAnsi("reset")}`);
-      if (why.startsWith("marked ")) continue;
-      reportAnnotationToBuildkite({
-        context: "aot-programs-skipped",
-        label: "programs compiled ahead of time",
-        style: "warning",
-        content: `${escapeHtml(line)} <i>(on ${getBuildLabel()})</i>\n\n`,
-      });
-    }
   }
 
   if (vendorTests?.length) {
@@ -2499,6 +2474,8 @@ async function spawnBun(
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
   const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
+  // See test/aot/harness/without-installing-packages.ts.
+  mkdirSync(join(tmpdirPath, "node_modules"));
   const { username, homedir } = userInfo();
   const shellPath = getShell();
   const bunEnv: SpawnEnv = {
@@ -2514,6 +2491,7 @@ async function spawnBun(
     BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1",
     BUN_DEBUG_QUIET_LOGS: "1",
     BUN_DISABLE_SLOW_FILESYSTEM_WARNING: "1",
+    BUN_INTERNAL_CHECK_COMPRESSION: "1",
     BUN_GARBAGE_COLLECTOR_LEVEL: "1",
     BUN_JSC_randomIntegrityAuditRate: "1.0",
     BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
@@ -2705,14 +2683,14 @@ async function spawnBunTest(
   const isAsan = basename(execPath).includes("asan");
   const perTestTimeout = Math.ceil(timeout / 2) * (isAsan ? 3 : 1);
   const absPath = join(opts.cwd, testPath);
+  const pathInTests = relative(testsPath, absPath);
   const isReallyTest = isTestStrict(testPath) || absPath.includes("vendor");
   const args = opts.args ?? [];
 
   const testArgs = ["test", ...args, `--timeout=${perTestTimeout}`, "--reporter=dots"];
   // A test holds the executables that it has built until it ends, and `bun test` has twenty tests under way. More of them than
   // there are processors end no sooner: their executables only lie there together.
-  if (buildsManyExecutables(relative(testsPath, absPath)))
-    testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
+  if (buildsManyExecutables(pathInTests)) testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
 
   // This will be set if a JUnit file is generated
   let junitFilePath: string | null = null;
@@ -2736,11 +2714,12 @@ async function spawnBunTest(
 
   const env: SpawnEnv = {
     GITHUB_ACTIONS: "true", // always true so annotations are parsed
+    TEST_CASE_TIMEOUT: `${perTestTimeout}`, // for the limits that a file brings: test/aot/harness/default-timeout.ts
+    ...(isCI && isAsan && pathInTests.startsWith("aot/") && envOfAotTestUnderSanitizer(pathInTests)),
     ...opts.env,
   };
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(relative(cwd, absPath))) {
-    env.BUN_JSC_validateExceptionChecks = "1";
-    env.BUN_JSC_dumpSimulatedThrows = "1";
+    Object.assign(env, validatesExceptionChecks);
   }
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateLeakSan(relative(cwd, absPath))) {
     env.BUN_DESTRUCT_VM_ON_EXIT = "1";
@@ -2750,7 +2729,7 @@ async function spawnBunTest(
   }
   // A file that builds many executables is ended at its time limit in the middle of a build that keeps every processor busy,
   // or beside a server that it has started, and the next try begins seconds later.
-  if (basename(execPath).includes("asan") || buildsManyExecutables(relative(testsPath, absPath))) {
+  if (basename(execPath).includes("asan") || buildsManyExecutables(pathInTests)) {
     // ASAN test processes are slow and memory-heavy; if the bun test runner is
     // SIGKILLed (timeout, OOM) its spawned subprocesses keep running and pile
     // up, eventually OOM-killing the agent. --no-orphans makes every spawned
@@ -3177,7 +3156,10 @@ function getTests(cwd: string): string[] {
 interface Vendor {
   package: string;
   repository: string;
+  /** The release `commit` is of. */
   tag: string;
+  /** What is checked out. */
+  commit: string;
   packageManager?: string;
   testPath?: string;
   testRunner?: string;
@@ -3218,34 +3200,22 @@ async function getVendorTests(cwd: string): Promise<VendorTest[]> {
 
   return Promise.all(
     relevantVendors.map(
-      async ({ package: name, repository, tag, testPath, testExtensions, testRunner, packageManager, skipTests }) => {
+      async ({
+        package: name,
+        repository,
+        commit,
+        testPath,
+        testExtensions,
+        testRunner,
+        packageManager,
+        skipTests,
+      }) => {
         const vendorPath = join(cwd, "vendor", name);
 
-        if (!existsSync(vendorPath)) {
-          const { ok, error } = await spawnWithTimeout({
-            command: "git",
-            args: ["clone", "--depth", "1", "--single-branch", repository, vendorPath],
-            timeout: testTimeout,
-            cwd,
-          });
-          if (!ok) throw new Error(`failed to git clone vendor '${name}': ${error}`);
-        }
-
-        let { ok, error } = await spawnWithTimeout({
-          command: "git",
-          args: ["fetch", "--depth", "1", "origin", "tag", tag],
-          timeout: testTimeout,
-          cwd: vendorPath,
+        await checkoutVendor({ repository, commit, vendorPath }, async (...args) => {
+          const { ok, error } = await spawnWithTimeout({ command: "git", args, timeout: testTimeout, cwd });
+          if (!ok) throw new Error(`failed to git ${args.join(" ")} for vendor '${name}': ${error}`);
         });
-        if (!ok) throw new Error(`failed to fetch tag ${tag} for vendor '${name}': ${error}`);
-
-        ({ ok, error } = await spawnWithTimeout({
-          command: "git",
-          args: ["checkout", tag],
-          timeout: testTimeout,
-          cwd: vendorPath,
-        }));
-        if (!ok) throw new Error(`failed to checkout tag ${tag} for vendor '${name}': ${error}`);
 
         const packageJsonPath = join(vendorPath, "package.json");
         if (!existsSync(packageJsonPath)) {
@@ -3349,10 +3319,7 @@ function filesAtOnce(testPath: string) {
   return isInBucket ? 3 : 2;
 }
 
-/**
- * The programs under test/aot/parallel by the builds that hold them. A build compiles Bun's library once for up to a hundred programs:
- * dealt one by one, every shard would compile it for its few.
- */
+/** The programs under test/aot/parallel, each with what its builds take, as run-parallel.ts --deal prints them. */
 function getBuildsOfAotPrograms(execPath: string, testsPath: string, programs: string[]) {
   const folder = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "aot-programs-")));
   try {
@@ -3652,11 +3619,14 @@ async function getExecPathFromBuildkite(target: string, buildId?: string): Promi
       );
     }
 
-    zipPath = readdirSync(archives, { recursive: true, encoding: "utf-8" })
-      .filter(filename => /^bun.*\.zip$/i.test(filename))
-      .map(filename => join(archives, filename))
-      .sort((a, b) => Number(b.includes("profile")) - Number(a.includes("profile")))
-      .at(0);
+    // A download that failed can have left some of the archives.
+    if (!error) {
+      zipPath = readdirSync(archives, { recursive: true, encoding: "utf-8" })
+        .filter(filename => /^bun.*\.zip$/i.test(filename))
+        .map(filename => join(archives, filename))
+        .sort((a, b) => Number(b.includes("profile")) - Number(a.includes("profile")))
+        .at(0);
+    }
 
     if (zipPath) {
       break downloadLoop;
@@ -3675,14 +3645,22 @@ async function getExecPathFromBuildkite(target: string, buildId?: string): Promi
     .filter(filename => /^bun.*\.zip$/i.test(filename))
     .map(filename => join(archives, filename))
     .find(path => path !== archive);
+  const toolsArchive = readdirSync(archives, { encoding: "utf-8" })
+    .filter(filename => /^test-tools-.*\.zip$/.test(filename))
+    .map(filename => join(archives, filename))
+    .at(0);
+  // Two of the archives unpack into this folder, and unzip fails where another makes it first.
+  mkdirSync(join(releasePath, basename(archive, ".zip")), { recursive: true });
   // Side by side: each keeps one processor busy for seconds.
-  const [, strippedFolder] = await Promise.all([
-    unzip(archive, releasePath, { without: [...toolsOfTheEngine, ...linkerMaps] }),
+  const [strippedFolder] = await Promise.all([
     strippedArchive && unpackStripped(strippedArchive),
+    unzip(archive, releasePath, { without: linkerMaps }),
+    toolsArchive && unzip(toolsArchive, releasePath, { without: toolsOfTheEngine }),
   ]);
-  // An archive without them: the tests that start them say so.
+  // A build without them: the tests that start them say so.
   unpackToolsOfTheEngine = async isNeeded => {
-    if (isNeeded) await unzip(archive, releasePath, { only: toolsOfTheEngine }).catch(console.warn);
+    if (isNeeded && toolsArchive)
+      await unzip(toolsArchive, releasePath, { only: toolsOfTheEngine }).catch(console.warn);
     if (archives !== releasePath) rmSync(archives, { recursive: true, force: true });
   };
 

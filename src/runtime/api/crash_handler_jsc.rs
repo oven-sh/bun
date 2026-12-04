@@ -95,6 +95,24 @@ pub(crate) fn panic() {
     crash_handler::panic_impl(b"invoked crashByPanic() handler", None);
 }
 
+/// Through the hook of `std::panic`, as a failed `unwrap()` goes.
+pub(crate) fn rust_panic() {
+    crash_handler::suppress_core_dumps_if_necessary();
+    panic!("invoked rustPanic() handler");
+}
+
+/// Native code that calls itself until it meets the guard page below the stack of its thread.
+pub(crate) fn stack_overflow() {
+    #[inline(never)]
+    #[allow(unconditional_recursion)]
+    fn deeper(depth: usize) -> usize {
+        let room = core::hint::black_box([depth; 64]);
+        deeper(depth + 1) + room[0]
+    }
+    crash_handler::suppress_core_dumps_if_necessary();
+    core::hint::black_box(deeper(0));
+}
+
 pub(crate) fn abort() {
     crash_handler::suppress_core_dumps_if_necessary();
     // Under ASAN the POSIX signal handlers are not installed; invoke the
@@ -134,12 +152,9 @@ pub(crate) fn trap() {
     // int3 on x86_64 / brk on aarch64: both deliver SIGTRAP, matching the
     // instruction WTF's CRASH()/RELEASE_ASSERT emits.
     #[cfg(all(unix, target_arch = "x86_64"))]
-    // SAFETY: single trap instruction; no inputs/outputs.
-    unsafe {
-        core::arch::asm!("int3", options(nomem, nostack));
-    }
+    core::arch::breakpoint();
     #[cfg(all(unix, target_arch = "aarch64"))]
-    // SAFETY: single trap instruction; no inputs/outputs.
+    // SAFETY: single trap instruction; no inputs/outputs. `breakpoint()` emits `brk #0xf000`.
     unsafe {
         core::arch::asm!("brk #0", options(nomem, nostack));
     }

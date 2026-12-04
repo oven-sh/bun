@@ -10,54 +10,19 @@ use crate::generated_bindgen::{ffi, ffi_object};
 /// Reinterpret a user-supplied raw address (from `bun:ffi` JS land) as a
 /// JSC typed-array bytes deallocator. Centralized so the `usize → fn ptr`
 /// reinterpretation lives in one place.
-///
-/// # Safety
-/// `addr` must be either `0` or the address of a function with signature
-/// `extern "C" fn(*mut c_void, *mut c_void)`. This is user-supplied via
-/// `bun:ffi`; a bad value will crash when JSC invokes it.
 #[inline(always)]
-unsafe fn deallocator_from_addr(addr: usize) -> jsc::JSTypedArrayBytesDeallocator {
+fn deallocator_from_addr(addr: usize) -> jsc::JSTypedArrayBytesDeallocator {
     // SAFETY: `JSTypedArrayBytesDeallocator` is
     // `Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>`, which under
     // the null-pointer optimisation is layout-compatible with a single
     // pointer-sized word — exactly `usize` here. `0` round-trips to `None`.
+    // Any other word is a valid `unsafe fn` pointer.
     unsafe { core::mem::transmute::<usize, jsc::JSTypedArrayBytesDeallocator>(addr) }
 }
 
 /// Frees nothing. `JSBuffer__bufferFromPointerAndLengthAndDeinit` asserts a non-null
 /// deallocator for `len > 0`, so a borrowed view supplies this instead of `None`.
-unsafe extern "C" fn noop_bytes_deallocator(_ptr: *mut c_void, _ctx: *mut c_void) {}
-
-/// Unlike `JSValue::create_buffer` (which hard-codes `MarkedArrayBuffer_deallocator`),
-/// this passes the caller's deallocator through so FFI bytes are only freed when asked.
-#[inline]
-fn create_buffer_with_ctx(
-    global: &JSGlobalObject,
-    slice: &mut [u8],
-    ctx: *mut c_void,
-    callback: jsc::JSTypedArrayBytesDeallocator,
-) -> JsResult<JSValue> {
-    unsafe extern "C" {
-        fn JSBuffer__bufferFromPointerAndLengthAndDeinit(
-            global: *const JSGlobalObject,
-            ptr: *mut u8,
-            len: usize,
-            ctx: *mut c_void,
-            deallocator: jsc::JSTypedArrayBytesDeallocator,
-        ) -> JSValue;
-    }
-    // SAFETY: `global` is live; `slice` stays valid for the Buffer's lifetime.
-    // `callback` controls disposal (a no-op when the storage stays caller-owned).
-    jsc::call_zero_is_throw(global, || unsafe {
-        JSBuffer__bufferFromPointerAndLengthAndDeinit(
-            global,
-            slice.as_mut_ptr(),
-            slice.len(),
-            ctx,
-            callback,
-        )
-    })
-}
+extern "C" fn noop_bytes_deallocator(_ptr: *mut c_void, _ctx: *mut c_void) {}
 
 // ── Put helpers from ZigGeneratedCode.cpp; each installs a host fn over its `*__slowpath` export ──
 unsafe extern "C" {
@@ -637,8 +602,7 @@ pub(crate) fn to_array_buffer<'a>(
     let mut ctx: Option<*mut c_void> = None;
     if let Some(callback_value) = deallocator.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
 
             if let Some(ctx_value) = deallocator_context.map(JsLocal::to_js) {
                 if let Some(ctx_ptr) = get_cptr(ctx_value) {
@@ -656,8 +620,7 @@ pub(crate) fn to_array_buffer<'a>(
         }
     } else if let Some(callback_value) = deallocator_context.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
         } else if !callback_value.is_empty_or_undefined_or_null() {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Expected callback to be a C pointer (number or BigInt)"
@@ -665,18 +628,20 @@ pub(crate) fn to_array_buffer<'a>(
         }
     }
 
+    let array_buffer = ArrayBuffer {
+        ptr,
+        len,
+        byte_len: len,
+        typed_array_type: jsc::JSType::ArrayBuffer,
+        ..Default::default()
+    };
     // SAFETY: ptr/len came from get_ptr_slice; FFI-owned memory. The
     // `bun:ffi` user asserts the pointer stays valid for the object's
     // lifetime and that their finalization callback/ctx pair, if
     // provided, is sound to invoke once at GC — `toArrayBuffer(ptr,
     // ...)` is an inherently trusting FFI API.
     unsafe {
-        let slice = core::slice::from_raw_parts_mut(ptr, len);
-        ArrayBuffer::from_bytes(slice, jsc::JSType::ArrayBuffer).to_js_with_context(
-            global_this,
-            ctx.unwrap_or(core::ptr::null_mut()),
-            callback,
-        )
+        array_buffer.to_js_with_context(global_this, ctx.unwrap_or(core::ptr::null_mut()), callback)
     }
 }
 
@@ -688,6 +653,15 @@ pub(crate) fn to_buffer<'a>(
     deallocator_context: Option<JsLocal<'a>>,
     deallocator: Option<JsLocal<'a>>,
 ) -> JsResult<JSValue> {
+    unsafe extern "C" {
+        fn JSBuffer__bufferFromPointerAndLengthAndDeinit(
+            global: *const JSGlobalObject,
+            ptr: *mut u8,
+            len: usize,
+            ctx: *mut c_void,
+            deallocator: jsc::JSTypedArrayBytesDeallocator,
+        ) -> JSValue;
+    }
     let global_this = cx.global();
     let (ptr, len) = get_ptr_slice(
         global_this,
@@ -699,8 +673,7 @@ pub(crate) fn to_buffer<'a>(
     let mut ctx: Option<*mut c_void> = None;
     if let Some(callback_value) = deallocator.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
 
             if let Some(ctx_value) = deallocator_context.map(JsLocal::to_js) {
                 if let Some(ctx_ptr) = get_cptr(ctx_value) {
@@ -718,8 +691,7 @@ pub(crate) fn to_buffer<'a>(
         }
     } else if let Some(callback_value) = deallocator_context.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
         } else if !callback_value.is_empty_or_undefined_or_null() {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Expected callback to be a C pointer (number or BigInt)"
@@ -727,16 +699,22 @@ pub(crate) fn to_buffer<'a>(
         }
     }
 
-    // SAFETY: ptr/len came from get_ptr_slice; caller-owned FFI memory.
-    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
     // No finalizer means borrow: the noop deallocator keeps GC from freeing
     // caller-owned storage (oven-sh/bun#35405).
-    create_buffer_with_ctx(
-        global_this,
-        slice,
-        ctx.unwrap_or(core::ptr::null_mut()),
-        callback.or(Some(noop_bytes_deallocator)),
-    )
+    let callback = callback.or(Some(noop_bytes_deallocator));
+    // SAFETY: ptr/len came from get_ptr_slice; the `bun:ffi` user asserts that this
+    // caller-owned FFI memory stays valid for the Buffer's lifetime. `callback`
+    // controls disposal (a no-op when the storage stays caller-owned).
+    // The user also asserts that their callback is sound to invoke once with `ctx`.
+    jsc::call_zero_is_throw(global_this, || unsafe {
+        JSBuffer__bufferFromPointerAndLengthAndDeinit(
+            global_this,
+            ptr,
+            len,
+            ctx.unwrap_or(core::ptr::null_mut()),
+            callback,
+        )
+    })
 }
 
 pub(crate) fn getter(global_object: &JSGlobalObject, _: &JSObject) -> JSValue {

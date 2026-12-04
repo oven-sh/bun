@@ -23,6 +23,7 @@
 #include <JavaScriptCore/JSONObject.h>
 #include "wtf/SIMDUTF.h"
 #include <JavaScriptCore/ObjectConstructor.h>
+#include <JavaScriptCore/ProxyObject.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include "headers.h"
 #include "BunObject.h"
@@ -46,6 +47,7 @@
 #include "GeneratedCrypto.h"
 #include "GeneratedCryptoHasher.h"
 #include "GeneratedCsrfJsc.h"
+#include "GeneratedDiffObject.h"
 #include "GeneratedDns.h"
 #include "GeneratedDnsInternals.h"
 #include "GeneratedFetch.h"
@@ -133,7 +135,7 @@ JSC::EncodedJSValue flattenArrayOfBuffersIntoArrayBufferOrUint8Array(JSGlobalObj
 
     auto array = dynamicDowncast<JSC::JSArray>(arrayValue);
     if (!array) [[unlikely]] {
-        throwTypeError(lexicalGlobalObject, throwScope, "Argument must be an array"_s);
+        throwTypeError(lexicalGlobalObject, throwScope, "Bun.concatArrayBuffers() expects an array of ArrayBuffers and typed arrays"_s);
         return {};
     }
 
@@ -192,7 +194,7 @@ JSC::EncodedJSValue flattenArrayOfBuffersIntoArrayBufferOrUint8Array(JSGlobalObj
             any_buffer = true;
             byteLength += impl->byteLength();
         } else {
-            throwTypeError(lexicalGlobalObject, throwScope, "Expected TypedArray"_s);
+            throwTypeError(lexicalGlobalObject, throwScope, "Expected an ArrayBuffer or a typed array"_s);
             return {};
         }
     }
@@ -265,7 +267,7 @@ JSC_DEFINE_HOST_FUNCTION(functionConcatTypedArrays, (JSGlobalObject * globalObje
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     if (callFrame->argumentCount() < 1) [[unlikely]] {
-        throwTypeError(globalObject, throwScope, "Expected at least one argument"_s);
+        throwTypeError(globalObject, throwScope, "Bun.concatArrayBuffers() expects an array of ArrayBuffers and typed arrays"_s);
         return {};
     }
 
@@ -276,7 +278,7 @@ JSC_DEFINE_HOST_FUNCTION(functionConcatTypedArrays, (JSGlobalObject * globalObje
     if (!arg1.isUndefined() && arg1.isNumber()) {
         double number = arg1.asNumber();
         if (std::isnan(number) || number < 0) {
-            throwRangeError(globalObject, throwScope, "Maximum length must be >= 0"_s);
+            throwRangeError(globalObject, throwScope, "Bun.concatArrayBuffers() expects maxLength to be a number >= 0"_s);
             return {};
         }
         if (!std::isinf(number)) {
@@ -332,12 +334,18 @@ static JSValue createBunSql(VM& vm, Zig::GlobalObject* globalObject)
     JSValue sqlValue = BUN_REQUIRE_INTERNAL_MODULE(globalObject, BunSql, "Bun.sql", "default"_s);
 #if ENABLE(AOT)
     if (vm.hasCompiledCode() && scope.exception()) [[unlikely]] {
-        if (JSValue standIn = JSC::AOT::takeStandInForFunctionLeftOut(globalObject, { "sql"_s, 2 }, globalObject))
+        if (JSValue standIn = JSC::AOT::takeOmittedFunctionPlaceholder(globalObject, { "sql"_s, 2, true, false }, globalObject))
             return standIn;
     }
 #endif
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, sqlValue.getObject()->get(globalObject, vm.propertyNames->defaultKeyword));
+    return sqlValue;
+}
+
+// `--sql-preconnect` reads Bun.sql before the program runs. A program compiled ahead of time holds what stands behind it only where the program, or an option written into the executable, uses it.
+extern "C" bool Bun__canReadSqlAtStart(Zig::GlobalObject* globalObject)
+{
+    return ::Bun::DeclaredModuleLoad::canLoad(globalObject, ::Bun::InternalModuleRegistry::Field::BunSql);
 }
 
 static JSValue createBunSQLConstructor(VM& vm, Zig::GlobalObject* globalObject)
@@ -346,13 +354,12 @@ static JSValue createBunSQLConstructor(VM& vm, Zig::GlobalObject* globalObject)
     JSValue sqlValue = BUN_REQUIRE_INTERNAL_MODULE(globalObject, BunSql, "Bun.SQL", "SQL"_s);
 #if ENABLE(AOT)
     if (vm.hasCompiledCode() && scope.exception()) [[unlikely]] {
-        if (JSValue standIn = JSC::AOT::takeStandInForFunctionLeftOut(globalObject, { "SQL"_s, 0, true }, globalObject))
+        if (JSValue standIn = JSC::AOT::takeOmittedFunctionPlaceholder(globalObject, { "SQL"_s, 0, true }, globalObject))
             return standIn;
     }
 #endif
     RETURN_IF_EXCEPTION(scope, {});
-    auto clientData = WebCore::clientData(vm);
-    RELEASE_AND_RETURN(scope, sqlValue.getObject()->get(globalObject, clientData->builtinNames().SQLPublicName()));
+    return sqlValue;
 }
 
 JSValue constructBunFetchObject(VM& vm, JSObject* bunObject)
@@ -380,7 +387,9 @@ static JSValue createBunShell(VM& vm, Zig::GlobalObject* globalObject)
 #if ENABLE(AOT)
     // An executable of a program that never names `Bun.$` has no code for the function. It reads `process.env` when it runs, so that read is made here.
     if (vm.hasCompiledCode() && scope.exception()) [[unlikely]] {
-        if (JSValue standIn = JSC::AOT::takeStandInForFunctionLeftOut(globalObject, { "BunShell"_s, 1 }, globalObject)) {
+        if (JSValue standIn = JSC::AOT::takeOmittedFunctionPlaceholder(globalObject, { "BunShell"_s, 1 }, globalObject)) {
+            // Function.prototype is not above the function.
+            asObject(standIn)->setPrototypeDirect(vm, globalObject->objectPrototype());
             JSValue process = globalObject->get(globalObject, Identifier::fromString(vm, "process"_s));
             RETURN_IF_EXCEPTION(scope, {});
             process.get(globalObject, Identifier::fromString(vm, "env"_s));
@@ -422,8 +431,31 @@ static JSValue checkedBunObjectValue(VM& vm, JSObject* bunObject, JSValue (*crea
 }
 
 static JSValue constructBunShell(VM& vm, JSObject* bunObject) { return checkedBunObjectValue(vm, bunObject, createBunShell); }
-static JSValue defaultBunSQLObject(VM& vm, JSObject* bunObject) { return checkedBunObjectValue(vm, bunObject, createBunSql); }
-static JSValue constructBunSQLObject(VM& vm, JSObject* bunObject) { return checkedBunObjectValue(vm, bunObject, createBunSQLConstructor); }
+// The executable holds bun:sql, and not the native code that it calls while it loads. An executable without bun:sql refuses the read, trimmed or not.
+static bool readsRemovedSql(JSObject* bunObject)
+{
+    return JSC::isFeatureRemoved(Bun::Feature::Sql) && ::Bun::DeclaredModuleLoad::canLoad(defaultGlobalObject(bunObject->globalObject()), ::Bun::InternalModuleRegistry::Field::BunSql);
+}
+
+static JSValue defaultBunSQLObject(VM& vm, JSObject* bunObject)
+{
+    if (readsRemovedSql(bunObject)) [[unlikely]] {
+        // Both names read the same function.
+        for (auto name : { "sql"_s, "postgres"_s }) {
+            JSValue value = bunObject->getDirect(vm, Identifier::fromString(vm, name));
+            if (Bun::isRemovedSQLFunction(value))
+                return value;
+        }
+        return Bun::createRemovedSQLFunction(bunObject->globalObject(), "sql"_s, 2, false);
+    }
+    return checkedBunObjectValue(vm, bunObject, createBunSql);
+}
+static JSValue constructBunSQLObject(VM& vm, JSObject* bunObject)
+{
+    if (readsRemovedSql(bunObject)) [[unlikely]]
+        return Bun::createRemovedSQLFunction(bunObject->globalObject(), "SQL"_s, 0, true);
+    return checkedBunObjectValue(vm, bunObject, createBunSQLConstructor);
+}
 
 static JSValue constructDNSObject(VM& vm, JSObject* bunObject)
 {
@@ -434,6 +466,8 @@ static JSValue constructDNSObject(VM& vm, JSObject* bunObject)
     dnsObject->putDirectNativeFunction(vm, globalObject, vm.propertyNames->resolve, 2, JSC::removableFunction<Bun::Feature::Dns, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::DnsInternals::jsGlobalResolve>(), ImplementationVisibility::Public, NoIntrinsic,
         JSC::PropertyAttribute::DontDelete | 0);
     dnsObject->putDirectNativeFunction(vm, globalObject, JSC::Identifier::fromString(vm, "resolveSrv"_s), 2, JSC::removableFunction<Bun::Feature::Dns, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::DnsInternals::jsGlobalResolveSrv>(), ImplementationVisibility::Public, NoIntrinsic,
+        JSC::PropertyAttribute::DontDelete | 0);
+    dnsObject->putDirectNativeFunction(vm, globalObject, JSC::Identifier::fromString(vm, "resolveTlsa"_s), 2, JSC::removableFunction<Bun::Feature::Dns, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::DnsInternals::jsGlobalResolveTlsa>(), ImplementationVisibility::Public, NoIntrinsic,
         JSC::PropertyAttribute::DontDelete | 0);
     dnsObject->putDirectNativeFunction(vm, globalObject, JSC::Identifier::fromString(vm, "resolveTxt"_s), 2, JSC::removableFunction<Bun::Feature::Dns, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::DnsInternals::jsGlobalResolveTxt>(), ImplementationVisibility::Public, NoIntrinsic,
         JSC::PropertyAttribute::DontDelete | 0);
@@ -729,7 +763,7 @@ JSC_DEFINE_HOST_FUNCTION(functionBunSleep,
 
     if (!millisecondsValue.isNumber()) {
         auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-        JSC::throwTypeError(globalObject, scope, "sleep expects a number (milliseconds)"_s);
+        JSC::throwTypeError(globalObject, scope, "Bun.sleep() expects a number of milliseconds or a Date"_s);
         return {};
     }
 
@@ -746,7 +780,7 @@ JSC_DEFINE_HOST_FUNCTION(functionBunDeepEquals, (JSGlobalObject * globalObject, 
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (callFrame->argumentCount() < 2) {
-        throwTypeError(globalObject, scope, "Expected 2 values to compare"_s);
+        throwTypeError(globalObject, scope, "Bun.deepEquals() expects 2 values to compare"_s);
         return {};
     }
 
@@ -783,7 +817,7 @@ JSC_DEFINE_HOST_FUNCTION(functionBunDeepMatch, (JSGlobalObject * globalObject, J
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (callFrame->argumentCount() < 2) {
-        throwTypeError(globalObject, scope, "Expected 2 values to compare"_s);
+        throwTypeError(globalObject, scope, "Bun.deepMatch() expects 2 values to compare"_s);
         return {};
     }
 
@@ -791,7 +825,7 @@ JSC_DEFINE_HOST_FUNCTION(functionBunDeepMatch, (JSGlobalObject * globalObject, J
     JSC::JSValue object = callFrame->uncheckedArgument(1);
 
     if (!subset.isObject() || !object.isObject()) {
-        throwTypeError(globalObject, scope, "Expected 2 objects to match"_s);
+        throwTypeError(globalObject, scope, "Bun.deepMatch() expects 2 objects to compare"_s);
         return {};
     }
 
@@ -859,7 +893,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
             } else if (str == "jsc"_s) {
                 // do nothing
             } else {
-                throwTypeError(globalObject, throwScope, "Expected 'v8' or 'jsc' or undefined"_s);
+                throwTypeError(globalObject, throwScope, "Bun.generateHeapSnapshot() expects \"jsc\", \"v8\" or undefined as its first argument"_s);
                 return {};
             }
         }
@@ -874,7 +908,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
                 if (str == "arraybuffer"_s) {
                     useArrayBuffer = true;
                 } else {
-                    throwTypeError(globalObject, throwScope, "Expected 'arraybuffer' or undefined as second argument"_s);
+                    throwTypeError(globalObject, throwScope, "Bun.generateHeapSnapshot(\"v8\") expects \"arraybuffer\" or undefined as its second argument"_s);
                     return {};
                 }
             }
@@ -1034,6 +1068,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     deepEquals                                     functionBunDeepEquals                                               DontDelete|Function 2
     deepMatch                                      functionBunDeepMatch                                                DontDelete|Function 2
     deflateSync                                    Bun::Bindgen::Generated::BunObject::jsDeflateSync                   DontDelete|Function 1
+    diff                                           Bun::Bindgen::Generated::DiffObject::createDiff                     DontDelete|PropertyCallback
     dns                                            constructDNSObject                                                  ReadOnly|DontDelete|PropertyCallback
     enableANSIColors                               BunObject_lazyPropCb_wrap_enableANSIColors                          DontDelete|PropertyCallback
     env                                            constructEnvObject                                                  ReadOnly|DontDelete|PropertyCallback
@@ -1167,7 +1202,7 @@ static JSC_DEFINE_CUSTOM_SETTER(setBunObjectMain, (JSC::JSGlobalObject * globalO
     (void)propertyName;
     if (Bun::hasCompiledModules()) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-        Bun::willStorePathOfMainModule(defaultGlobalObject(globalObject), JSValue::decode(encodedValue));
+        Bun::willSetMainModulePath(defaultGlobalObject(globalObject), JSValue::decode(encodedValue));
         RETURN_IF_EXCEPTION(scope, false);
     }
     return BunObject_setter_main(globalObject, encodedValue);

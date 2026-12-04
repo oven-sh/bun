@@ -32,10 +32,12 @@ pub(super) enum Relation {
 
 impl Relation {
     /// `relation == assignableRelation || relation == comparableRelation`
+    #[inline]
     pub(super) fn is_lenient(self) -> bool {
         matches!(self, Relation::Assignable | Relation::Comparable)
     }
 
+    #[inline]
     pub(super) fn is_subtype(self) -> bool {
         matches!(self, Relation::Subtype | Relation::StrictSubtype)
     }
@@ -137,6 +139,12 @@ const GENERIC_KEY: u8 = 0x80;
 /// In place of the relation in a `Key`: the entry is the answer to a question of `aot::Queries` whether the first type is assignable to the second.
 const QUESTION_KEY: u8 = 3;
 
+#[derive(Copy, Clone)]
+pub(super) struct Question {
+    entries: i32,
+    literal: Option<(FileId, u32, u32)>,
+}
+
 impl Key {
     /// True if the hash includes a task-local id. Another task hashes the same two references differently, so the entry
     /// is useless to it.
@@ -165,6 +173,7 @@ impl MaybeLocal for Key {
 
 /// This can't use the tuple's implementation, because the halves of a hash aren't ids.
 impl Follow for Key {
+    #[inline]
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         let Key(source, target, flags) = *self;
         if flags & GENERIC_KEY == 0 {
@@ -176,6 +185,7 @@ impl Follow for Key {
         visitor.plain(&flags);
     }
 
+    #[inline]
     fn is_bound(&self, own: &OwnStore) -> bool {
         if self.2 & GENERIC_KEY == 0 {
             (self.0, self.1).is_bound(own)
@@ -276,6 +286,11 @@ pub(super) struct Relater {
     pub(super) error_chain: Chain,
     /// `relatedInfo`
     pub(super) related_info: Vec<Reported>,
+    /// Set for one call of `properties_related_to_ex`: members that the source lacks and that the brought declarations
+    /// alone have added to the target are reported last, so that what the program has done wrong by itself is found.
+    reports_brought_members_last: bool,
+    /// What that call answers: it has passed over such members.
+    lacks_brought_members: bool,
 }
 
 impl Relater {
@@ -307,10 +322,13 @@ impl Relater {
             head_message: None,
             error_chain: None,
             related_info: Vec::new(),
+            reports_brought_members_last: false,
+            lacks_brought_members: false,
         }
     }
 
     /// `r.relationCount = count`, at the start of a comparison.
+    #[inline]
     pub(super) fn set_relation_count(&mut self, count: i32) {
         self.relation_count = count;
         self.waits_for_commit_below = count - ENTRIES_SHARED_RIGHT_AWAY;
@@ -328,9 +346,18 @@ impl Relater {
     #[inline]
     fn push_maybe_key(&mut self, key: Key) {
         self.maybe_keys.push(key);
+        if !self.maybe_keys_set.is_empty()
+            || self.maybe_keys.len() > shortcuts::MAYBE_KEYS_LINEAR_LIMIT
+        {
+            self.add_to_maybe_keys_set(key);
+        }
+    }
+
+    #[inline(never)]
+    fn add_to_maybe_keys_set(&mut self, key: Key) {
         if !self.maybe_keys_set.is_empty() {
             self.maybe_keys_set.insert(key);
-        } else if self.maybe_keys.len() > shortcuts::MAYBE_KEYS_LINEAR_LIMIT {
+        } else {
             self.maybe_keys_set.extend(self.maybe_keys.iter().copied());
         }
     }
@@ -343,6 +370,15 @@ impl Relater {
         }
         Some(key)
     }
+
+    #[inline]
+    fn forget_maybe_keys_from(&mut self, start: usize) {
+        while self.maybe_keys.len() > start {
+            if self.pop_maybe_key().is_none() {
+                break;
+            }
+        }
+    }
 }
 
 /// The fallback of `getPropertyOfType` for properties that a type doesn't have itself: the global
@@ -353,6 +389,79 @@ pub(super) struct Inherited<'p> {
     /// The members of the first `requested` entries of `globals`.
     members: [Option<Members<'p>>; 3],
     requested: usize,
+}
+
+/// A member of a union that is the type of an object literal, as `create_reduced_union` asks about it.
+struct LiteralMember<'p> {
+    members: Members<'p>,
+    /// The names of the properties that it requires and that `Object` lacks. Whatever has no property of its own under one of
+    /// them lacks the property (`getUnmatchedProperty`), and then `properties_related_to_ex` ends every relation but identity
+    /// at its first question.
+    required: SmallVec<[Atom; 4]>,
+    /// False if every literal of the union has all of them.
+    may_be_lacked: bool,
+}
+
+/// The members of a union that are types of object literals, and which members each of them has to be held against.
+#[derive(Default)]
+pub(super) struct LiteralsOfUnion<'p> {
+    /// By the place of the member in the union. Empty where the literals are few: each is held against every member then,
+    /// which affects speed alone.
+    literals: Vec<Option<LiteralMember<'p>>>,
+    /// The places of the members that every literal is held against, ascending: those that are no literals, and the literals
+    /// that require nothing.
+    held_against_by_all: Vec<usize>,
+    /// By name, the places of the literals that are found under it, ascending. A literal is found under one of the names that
+    /// it requires: the one that the fewest of the literals have.
+    by_required_name: FxHashMap<Atom, Vec<usize>>,
+}
+
+impl LiteralsOfUnion<'_> {
+    const FEW: usize = 8;
+
+    /// True if both members are literals and the first lacks a property that the second requires.
+    pub(super) fn lacks_required_property(&self, source: usize, target: usize) -> bool {
+        let (Some(Some(source)), Some(Some(target))) =
+            (self.literals.get(source), self.literals.get(target))
+        else {
+            return false;
+        };
+        let has = |name: Atom| source.members.resolved.prop(name).is_some();
+        target.may_be_lacked && !target.required.iter().all(|&name| has(name))
+    }
+
+    /// The places of the members that the one at `place` has to be held against: it lacks a property that each other member
+    /// requires. `None`: all of them.
+    pub(super) fn held_against(&self, place: usize) -> Option<PlacesInOrder<'_>> {
+        let literal = self.literals.get(place)?.as_ref()?;
+        let mut lists: SmallVec<[&[usize]; 8]> = SmallVec::new();
+        lists.push(&self.held_against_by_all[..]);
+        let names = literal.members.shape().props.iter().map(|prop| prop.name);
+        lists.extend(names.filter_map(|name| Some(&self.by_required_name.get(&name)?[..])));
+        // Going through all the members costs less than stops at most of them. That affects speed alone.
+        let held: usize = lists.iter().map(|list| list.len()).sum();
+        if 2 * held > self.literals.len() {
+            return None;
+        }
+        Some(PlacesInOrder { lists })
+    }
+}
+
+/// Goes through ascending lists that share no place, in ascending order. Whoever stops early pays for what was taken.
+pub(super) struct PlacesInOrder<'a> {
+    lists: SmallVec<[&'a [usize]; 8]>,
+}
+
+impl Iterator for PlacesInOrder<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let heads = self.lists.iter_mut().filter(|list| !list.is_empty());
+        let first = heads.min_by_key(|list| list[0])?;
+        let (&place, rest) = first.split_first()?;
+        *first = rest;
+        Some(place)
+    }
 }
 
 /// Identity shared by all instantiations of one declaration.
@@ -410,6 +519,28 @@ struct StrippedTarget<'p> {
     count: usize,
     /// True if the source's constituents may be a mapping of the remaining ones.
     corresponds: bool,
+}
+
+/// A union with fewer members is searched for each type on its own. See `Checker::contains_type`.
+const MANY_TARGETS: usize = 512;
+
+/// One pass over the constituents of a large union, beside those of another. Both are in `CompareTypes` order.
+#[derive(Default)]
+struct LiteralWalk<'p> {
+    ahead: &'p [TypeId],
+    only_literals: bool,
+    /// All that is ahead, literals or not, until a type of the other union is not among it.
+    members: &'p [TypeId],
+}
+
+/// How many types `a` and `b` have in common from the start.
+fn common_prefix_len(a: &[TypeId], b: &[TypeId]) -> usize {
+    const BLOCK: usize = 32;
+    let (blocks_of_a, blocks_of_b) = (a.as_chunks::<BLOCK>().0, b.as_chunks::<BLOCK>().0);
+    let equal = blocks_of_a.iter().zip(blocks_of_b);
+    let from = BLOCK * equal.take_while(|(a, b)| a == b).count();
+    let rest = a[from..].iter().zip(&b[from..]);
+    from + rest.take_while(|(a, b)| a == b).count()
 }
 
 // Type kind predicates for callers that already have the `TypeData`.
@@ -688,6 +819,26 @@ impl<'p, 's> Checker<'p, 's> {
         data: &'p TypeData<'p>,
         writing: bool,
     ) -> (TypeId, &'p TypeData<'p>) {
+        if matches!(
+            data,
+            TypeData::Anon { .. }
+                | TypeData::Fns { .. }
+                | TypeData::Synth(_)
+                | TypeData::TypeParam(..)
+                | TypeData::Intrinsic(_)
+        ) {
+            return (ty, data);
+        }
+        self.normalized_as_of_other_kind(ty, data, writing)
+    }
+
+    #[inline(never)]
+    fn normalized_as_of_other_kind(
+        &mut self,
+        ty: TypeId,
+        data: &'p TypeData<'p>,
+        writing: bool,
+    ) -> (TypeId, &'p TypeData<'p>) {
         // `ObjectFlagsIdenticalBaseTypeCalculated`, and no equivalent base type.
         if is_normalized_kind(data)
             && (!matches!(data, TypeData::Ref { .. })
@@ -698,7 +849,16 @@ impl<'p, 's> Checker<'p, 's> {
         if matches!(data, TypeData::Union(_)) && !self.may_be_reduced(ty) {
             return (ty, data);
         }
-        let normalized = self.normalized(ty, writing);
+        let normalized = match data {
+            TypeData::Union(_) | TypeData::Intersection(_) => {
+                let simpler = self.normalized_union_or_intersection(ty, data, writing);
+                if simpler == ty {
+                    return (ty, data);
+                }
+                self.normalized(simpler, writing)
+            }
+            _ => self.normalized(ty, writing),
+        };
         if normalized == ty {
             return (ty, data);
         }
@@ -793,20 +953,41 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isEmptyResolvedType` of the resolved members of `ty`.
     fn is_empty_resolved_type(&mut self, ty: TypeId) -> bool {
-        !self.is_any_function_type(ty)
+        self.is_empty_resolved_type_as(ty, self.data(ty))
+    }
+
+    #[inline]
+    fn is_empty_resolved_type_as(&mut self, ty: TypeId, data: &TypeData) -> bool {
+        if self.class_members_by_name.is_on
+            && let Some(is_empty) = self.is_empty_unlisted_class(ty)
+        {
+            return is_empty;
+        }
+        !matches!(data, TypeData::Synth(shape) if Self::is_any_function_shape(shape))
             && (self.members(ty)).is_some_and(|m| Self::lists_nothing(m.whole_shape()))
     }
 
     /// `isEmptyObjectType`
     pub(super) fn is_empty_object_type(&mut self, ty: TypeId) -> bool {
         match self.data(ty) {
-            TypeData::Union(parts) => parts.iter().any(|&p| self.is_empty_object_type(p)),
+            TypeData::Union(parts) => {
+                let is_large = parts.len() >= unions::MANY_MEMBERS;
+                if is_large && let Some(&is_empty) = self.unions_with_empty_member.get(&ty) {
+                    return is_empty;
+                }
+                let is_empty = !self.has_only_unrelated_classes(ty)
+                    && parts.iter().any(|&p| self.is_empty_object_type(p));
+                if is_large && self.unresolved_members.is_empty() {
+                    self.unions_with_empty_member.insert(ty, is_empty);
+                }
+                is_empty
+            }
             TypeData::Intersection(parts) => parts.iter().all(|&p| self.is_empty_object_type(p)),
             _ if ty == TypeId::OBJECT => true,
             data => {
                 is_object_kind(data)
                     && !(is_mapped_kind(data) && self.is_generic(ty))
-                    && self.is_empty_resolved_type(ty)
+                    && self.is_empty_resolved_type_as(ty, data)
             }
         }
     }
@@ -929,6 +1110,7 @@ impl<'p, 's> Checker<'p, 's> {
         match members.resolved.prop(name) {
             Some(_) if self.is_type_only_member(ty, name) => None,
             Some(prop) => Some((prop, members.mapper)),
+            None if self.is_outside_inherited_names(name) => None,
             None => self.augmented_property(ty, inherited, name),
         }
     }
@@ -946,6 +1128,64 @@ impl<'p, 's> Checker<'p, 's> {
             (Some(union), ..) => self.get_property_of_type(union, name),
             (None, ty, members) => self.property_among(ty, &members, inherited, name),
         }
+    }
+
+    /// `None` if `ty` isn't the type of an object literal.
+    fn literal_member(&mut self, ty: TypeId) -> Option<LiteralMember<'p>> {
+        if !is_object_literal_kind(self.data(ty)) {
+            return None;
+        }
+        let members = self.members(ty)?;
+        // `anyFunctionType` has the properties of `Function` too.
+        let mut inherited = self.inherited_of(members.shape());
+        if inherited.count != 1 {
+            return None;
+        }
+        let mut required = SmallVec::new();
+        for tp in &members.shape().props {
+            if !tp.flags.contains(PropFlags::OPTIONAL)
+                && !self.is_static_private_name(tp)
+                && self.inherited_property(&mut inherited, tp.name).is_none()
+            {
+                required.push(tp.name);
+            }
+        }
+        Some(LiteralMember {
+            members,
+            required,
+            may_be_lacked: true,
+        })
+    }
+
+    pub(super) fn literals_of_union(&mut self, members: &[TypeId]) -> LiteralsOfUnion<'p> {
+        let mut found = LiteralsOfUnion::default();
+        let is_literal = |&&m: &&TypeId| is_object_literal_kind(self.data(m));
+        if members.len() <= LiteralsOfUnion::FEW
+            || members.iter().filter(is_literal).count() <= LiteralsOfUnion::FEW
+        {
+            return found;
+        }
+        found.literals = members.iter().map(|&m| self.literal_member(m)).collect();
+        let mut owners: FxHashMap<Atom, u32> = FxHashMap::default();
+        for literal in found.literals.iter().flatten() {
+            for prop in &literal.members.shape().props {
+                *owners.entry(prop.name).or_default() += 1;
+            }
+        }
+        let many = found.literals.iter().flatten().count() as u32;
+        for literal in found.literals.iter_mut().flatten() {
+            literal.may_be_lacked = literal.required.iter().any(|name| owners[name] < many);
+        }
+        for (place, literal) in found.literals.iter().enumerate() {
+            let required = literal
+                .iter()
+                .flat_map(|literal| literal.required.iter().copied());
+            match required.min_by_key(|name| owners[name]) {
+                Some(name) => found.by_required_name.entry(name).or_default().push(place),
+                None => found.held_against_by_all.push(place),
+            }
+        }
+        found
     }
 
     pub(super) fn inherited_of(&self, shape: &Listed) -> Inherited<'p> {
@@ -986,6 +1226,7 @@ impl<'p, 's> Checker<'p, 's> {
         match members.resolved.prop(name) {
             Some(_) if self.is_type_only_member(ty, name) => None,
             Some(prop) => Some((prop, members.mapper)),
+            None if self.is_outside_inherited_names(name) => None,
             None => {
                 let mut inherited = self.inherited_of(members.shape());
                 self.augmented_property(ty, &mut inherited, name)
@@ -1092,6 +1333,12 @@ impl<'p, 's> Checker<'p, 's> {
                 || name_set.is_some_and(|names| !names.contains(&name)))
     }
 
+    #[inline]
+    fn is_outside_inherited_names(&self, name: Atom) -> bool {
+        let n = name.0 as usize;
+        self.inherited_names[n / 64 % 4] & 1 << (n % 64) == 0 && self.inherited_names != [0; 4]
+    }
+
     fn inherited_property(
         &mut self,
         from: &mut Inherited<'p>,
@@ -1142,9 +1389,17 @@ impl<'p, 's> Checker<'p, 's> {
         if source == target {
             return true;
         }
-        if are_literals_of_one_kind(sd, td) {
+        if are_literals_of_one_kind(sd, td) || Self::are_enum_members_with_other_values(sd, td) {
             return false;
         }
+        if relation == Relation::Comparable
+            && entries_for_query.is_none()
+            && let Some(is_related) =
+                self.is_literal_comparable_to_union_of_units((source, sd), (target, td))
+        {
+            return is_related;
+        }
+        let are_objects = is_object_kind(sd) && is_object_kind(td);
         if relation != Relation::Identity {
             if relation == Relation::Comparable
                 && !target.is_never()
@@ -1153,16 +1408,22 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 return true;
             }
-        } else if (self.flags(source) | self.flags(target))
-            & (tf::UNION_OR_INTERSECTION | tf::INDEXED_ACCESS | tf::CONDITIONAL | tf::SUBSTITUTION)
-            == 0
-        {
-            // Types that may simplify to another form are excluded, so the flags are the same.
-            if self.flags(source) != self.flags(target) {
-                return false;
-            }
-            if self.flags(source) & tf::SINGLETON != 0 {
-                return true;
+        } else if !are_objects {
+            let (source_flags, target_flags) = (self.flags(source), self.flags(target));
+            if (source_flags | target_flags)
+                & (tf::UNION_OR_INTERSECTION
+                    | tf::INDEXED_ACCESS
+                    | tf::CONDITIONAL
+                    | tf::SUBSTITUTION)
+                == 0
+            {
+                // Types that may simplify to another form are excluded, so the flags are the same.
+                if source_flags != target_flags {
+                    return false;
+                }
+                if source_flags & tf::SINGLETON != 0 {
+                    return true;
+                }
             }
         }
         // `isRelatedToEx`: an object type is related to a primitive by a simple rule or not at all.
@@ -1173,7 +1434,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         let mut missed = None;
-        if is_object_kind(sd) && is_object_kind(td) {
+        if are_objects {
             let key = self.relation_key_as(source, sd, target, td, relation, STATE_NONE);
             if entries_for_query.is_none()
                 && let Some(entry) = self.known_relation(&key.0)
@@ -1201,6 +1462,7 @@ impl<'p, 's> Checker<'p, 's> {
                 missed,
                 is_trial,
                 entries_for_query,
+                STATE_NONE,
             );
             self.is_comparing_for_query = around;
             return is_related;
@@ -1221,20 +1483,18 @@ impl<'p, 's> Checker<'p, 's> {
         missed: Option<(Key, bool)>,
         is_trial: bool,
         entries_for_query: Option<i32>,
+        state: u8,
     ) -> bool {
-        let question = Key(source, target, QUESTION_KEY);
+        let question = || Key(source, target, QUESTION_KEY | state << 4);
         if entries_for_query.is_some()
-            && let Some(entry) = self.p.relations.get(&self.task, &question)
+            && let Some(entry) = self.p.relations.get(&self.task, &question())
         {
             self.relation_too_complex |= entry & COMPLEXITY_OVERFLOW != 0;
             return entry & SUCCEEDED != 0;
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0 && !is_trial {
-            let (key, _) = self.relation_key(source, target, relation, STATE_NONE, false);
+            let (key, _) = self.relation_key(source, target, relation, state, false);
             if let Some(&(under, is_related)) = self.relations_cut_short.get(&key)
                 && under == outermost
             {
@@ -1259,7 +1519,20 @@ impl<'p, 's> Checker<'p, 's> {
         r.top_key = missed;
         r.stores_failures_locally = is_trial;
         let scope = entries_for_query.map(|_| self.begin_scope());
-        let result = self.is_related_to_ex::<false>(&mut r, source, target, REC_BOTH, STATE_NONE);
+        let question_around = self.question_in_progress;
+        let relations_of_question_around = match (entries_for_query, question_around) {
+            (Some(_), Some(_)) => {
+                let own = self.spare_relations_of_query.pop().unwrap_or_default();
+                Some(std::mem::replace(&mut self.relations_of_query, own))
+            }
+            _ => None,
+        };
+        if let Some(entries) = entries_for_query {
+            let literal = self.span_of_object_literal(source);
+            self.question_in_progress = Some(Question { entries, literal });
+        }
+        let result = self.is_related_to_ex::<false>(&mut r, source, target, REC_BOTH, state);
+        self.question_in_progress = question_around;
         let stored = scope.and_then(|scope| self.end_scope(scope).ok());
         let is_for_query = std::mem::take(&mut r.is_for_query);
         let overflow = r.overflow;
@@ -1268,7 +1541,9 @@ impl<'p, 's> Checker<'p, 's> {
         let is_too_complex = overflow && has_run_out && self.cycles == r.cycles;
         let hit_cached_overflow = r.hit_cached_overflow;
         r.maybe_keys.clear();
-        r.maybe_keys_set.clear();
+        if !r.maybe_keys_set.is_empty() {
+            r.maybe_keys_set.clear();
+        }
         r.source_stack.clear();
         r.target_stack.clear();
         r.source_identities.clear();
@@ -1315,6 +1590,10 @@ impl<'p, 's> Checker<'p, 's> {
         let is_related = !overflow && result.holds();
         if is_for_query {
             self.forget_relations_of_query();
+            if let Some(around) = relations_of_question_around {
+                let own = std::mem::replace(&mut self.relations_of_query, around);
+                self.spare_relations_of_query.push(own);
+            }
             // Where the native stack runs low, or a cycle is found, depends on more than the two types.
             if let Some(stored) = stored
                 && self.cuts() == cuts
@@ -1325,17 +1604,68 @@ impl<'p, 's> Checker<'p, 's> {
                     false if !overflow => FAILED,
                     false => FAILED | COMPLEXITY_OVERFLOW,
                 };
-                self.insert_relation(question, entry, stored);
+                self.insert_relation(question(), entry, stored);
             }
         }
         // `checkTypeRelatedToEx` records an overflow "such that we don't attempt the overflowing operation
         // again". Where these limits are hit depends on the caller, so the record is private to this checker.
         if self.cuts() != cuts && !is_trial {
-            let (key, _) = self.relation_key(source, target, relation, STATE_NONE, false);
+            let (key, _) = self.relation_key(source, target, relation, state, false);
             self.relations_cut_short
                 .insert(key, (outermost, is_related));
         }
         is_related
+    }
+
+    fn span_of_object_literal(&self, ty: TypeId) -> Option<(FileId, u32, u32)> {
+        let (file, literal) = match *self.data(ty) {
+            TypeData::Anon {
+                origin: Origin::ObjectLiteral(file, literal, ..),
+                ..
+            } => (file, literal),
+            TypeData::Synth(ref shape) => {
+                let (file, _, literal) = shape.symbol_declared_at?;
+                (file, literal)
+            }
+            _ => return None,
+        };
+        let literal = self.hir(file).exprs.get(literal.idx())?;
+        Some((file, literal.pos, literal.end))
+    }
+
+    fn ask_about_nested_literal(
+        &mut self,
+        r: &mut Relater,
+        source: TypeId,
+        target: TypeId,
+        state: u8,
+    ) -> Option<Ternary> {
+        let Question { entries, literal } = self.question_in_progress?;
+        let (file, pos, end) = self.span_of_object_literal(source)?;
+        if let Some(around) = literal
+            && !(file == around.0
+                && around.1 <= pos
+                && end <= around.2
+                && (pos, end) != (around.1, around.2))
+        {
+            return None;
+        }
+        r.relation_count -= 1;
+        let too_complex_around = std::mem::replace(&mut self.relation_too_complex, false);
+        let is_related = self.check_type_related_to(
+            source,
+            target,
+            r.relation,
+            None,
+            false,
+            Some(entries),
+            state,
+        );
+        if std::mem::replace(&mut self.relation_too_complex, too_complex_around) {
+            r.overflow = true;
+            return Some(Ternary::FALSE);
+        }
+        Some(Ternary::of(is_related))
     }
 
     /// `isSimpleTypeRelatedTo`. `sd` and `td` are the `TypeData` of `s` and `t`.
@@ -1400,6 +1730,7 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         if s & t & tf::ENUM_LIKE != 0
+            && (s & t & (tf::ENUM | tf::UNION) != 0 || is_same_value)
             && let (Some(a), Some(b)) = (
                 self.symbol_of_enum_like(source),
                 self.symbol_of_enum_like(target),
@@ -1457,6 +1788,59 @@ impl<'p, 's> Checker<'p, 's> {
             (EnumValue::Number(a), EnumValue::Number(b)) => f64::from_bits(a) == f64::from_bits(b),
             _ => a == b,
         }
+    }
+
+    #[inline]
+    fn are_enum_members_with_other_values(source: &TypeData, target: &TypeData) -> bool {
+        matches!(
+            (source, target),
+            (TypeData::EnumLit { value: a, .. }, TypeData::EnumLit { value: b, .. })
+                if !Self::is_equal_value(*a, *b)
+        )
+    }
+
+    fn is_literal_comparable_to_union_of_units(
+        &self,
+        (source, sd): (TypeId, &'p TypeData<'p>),
+        (target, td): (TypeId, &'p TypeData<'p>),
+    ) -> Option<bool> {
+        let (union, members, literal, data) = match (sd, td) {
+            (TypeData::Union(members), data) => (source, members, target, data),
+            (data, TypeData::Union(members)) => (target, members, source, data),
+            _ => return None,
+        };
+        let is_enum_member = match data {
+            TypeData::StringLit { .. }
+            | TypeData::NumberLit { .. }
+            | TypeData::BigIntLit { .. }
+            | TypeData::BoolLit { .. } => false,
+            TypeData::EnumLit { .. } => true,
+            _ => return None,
+        };
+        let kinds = self.types().member_flags(union);
+        if kinds & !(tf::LITERAL | tf::ENUM_LITERAL | tf::NULLABLE) != 0
+            || kinds & tf::NULLABLE != 0 && !self.p.files.options.strict_null_checks
+            || !self.has_no_fresh_literal(union)
+            || self.may_be_reduced(union)
+        {
+            return None;
+        }
+        if self.contains_type(members, literal) {
+            return Some(true);
+        }
+        if is_enum_member || kinds & tf::ENUM_LITERAL != 0 {
+            let value = self.literal_value(literal);
+            let has_same_value = |&member: &TypeId| {
+                matches!(
+                    (value, self.literal_value(member)),
+                    (Some(a), Some(b)) if Self::is_equal_value(a, b)
+                )
+            };
+            if members.iter().any(has_same_value) {
+                return None;
+            }
+        }
+        Some(false)
     }
 
     /// `t.symbol`, of a type with `TypeFlagsEnumLike`.
@@ -1552,11 +1936,12 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn normalized(&mut self, ty: TypeId, writing: bool) -> TypeId {
         let mut t = ty;
         loop {
-            let n = match self.data(t) {
+            let data = self.data(t);
+            let n = match data {
                 // A union only changes if one of its members is an intersection.
                 TypeData::Union(_) if !self.may_be_reduced(t) => return t,
                 TypeData::Union(_) | TypeData::Intersection(_) => {
-                    self.normalized_union_or_intersection(t, writing)
+                    self.normalized_union_or_intersection(t, data, writing)
                 }
                 TypeData::IndexedAccess { .. } | TypeData::Cond { .. } => {
                     self.simplified(t, writing)
@@ -1594,12 +1979,17 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getNormalizedUnionOrIntersectionType`
-    fn normalized_union_or_intersection(&mut self, t: TypeId, writing: bool) -> TypeId {
+    fn normalized_union_or_intersection(
+        &mut self,
+        t: TypeId,
+        data: &'p TypeData<'p>,
+        writing: bool,
+    ) -> TypeId {
         let reduced = self.reduced(t);
         if reduced != t {
             return reduced;
         }
-        if let TypeData::Intersection(parts) = self.data(t) {
+        if let TypeData::Intersection(parts) = data {
             // `Partial<T>[K] & {}` is `T[K] & {}`.
             if !self.maybe_type_of_kind(t, tf::INSTANTIABLE) {
                 return t;
@@ -2572,6 +2962,20 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getTypeParameterModifiers`: the modifiers that any declaration of `sym` has on its type
     /// parameter `param`.
     pub(super) fn type_param_modifiers(&self, sym: Sym, param: TypeId) -> Flags {
+        let known = self
+            .modifiers_of_type_parameters
+            .borrow()
+            .get(&(sym, param))
+            .copied();
+        known.unwrap_or_else(|| {
+            let modifiers = self.find_type_param_modifiers(sym, param);
+            let mut known = self.modifiers_of_type_parameters.borrow_mut();
+            known.insert((sym, param), modifiers);
+            modifiers
+        })
+    }
+
+    fn find_type_param_modifiers(&self, sym: Sym, param: TypeId) -> Flags {
         let TypeData::TypeParam(of, id, ..) = *self.data(param) else {
             return Flags::empty();
         };
@@ -2639,6 +3043,18 @@ impl<'p, 's> Checker<'p, 's> {
         self.task.stop_writing_immediately();
     }
 
+    #[inline]
+    fn close_cycle_through_measurement(&mut self, sym: Sym) {
+        let measurements = &self.unfinished_measurements;
+        let is_inside = measurements
+            .last()
+            .is_some_and(|innermost| self.stack.len() > innermost.stack_height);
+        let of_sym = measurements.iter().rfind(|it| it.sym == sym);
+        if is_inside && let Some(&of_sym) = of_sym {
+            self.close_cycle_of_measurement(of_sym);
+        }
+    }
+
     /// `getVariancesWorker`. The caller's cache lookup of `sym` missed.
     fn variances_worker(&mut self, sym: Sym) -> &'s [u8] {
         if Some(sym) == self.global_type_of_arity(known::Array, 1)
@@ -2648,6 +3064,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if self.variances_marked_empty.contains(&sym) {
             self.note_variance_cycle();
+            self.close_cycle_through_measurement(sym);
             return &[];
         }
         // TypeScript 7.1: variances measured inside a cycle of generic types depend on which type was measured first.
@@ -2681,19 +3098,20 @@ impl<'p, 's> Checker<'p, 's> {
             // `links.variances = []VarianceFlags{}`: `sym` reads as empty until its in-progress measurement finishes.
             return known.unwrap_or_else(|| {
                 self.variances_marked_empty.push(sym);
+                self.close_cycle_through_measurement(sym);
                 &[]
             });
         }
         // This has the value from the first valid commit, and what finished measurements have
         // shared. See `commit::Claims`.
+        let measures_again = self.measures_again(sym);
         let serial = self.p.serial_variances.lock().get(&sym).copied();
-        if let Some(variances) = serial {
+        if let Some(variances) = serial
+            && !measures_again
+        {
             return self.take_shared_variances(sym, variances);
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0
             && let Some((under, known)) = self.variances_cut_short.get(&sym)
             && *under == outermost
@@ -2704,7 +3122,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // Only a thread that isn't measuring claims or waits. See `commit::Claims` for why.
         let mut has_claim = false;
-        if self.task.commits() && !self.in_variance_computation {
+        if self.task.commits() && !self.in_variance_computation && !measures_again {
             match self.p.claim_variances(sym, cuts == 0) {
                 VarianceClaim::Known(variances) => {
                     return self.take_shared_variances(sym, variances);
@@ -2715,6 +3133,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let before = self.sharing_blockers();
         self.variances_in_progress.push(sym);
+        self.unfinished_measurements.push(UnfinishedMeasurement {
+            sym,
+            stack_height: self.stack.len(),
+        });
         let was_computing = std::mem::replace(&mut self.in_variance_computation, true);
         // `resolutionStart`: resolutions in progress when the outermost variance computation began
         // are restarted if needed, and the computation in progress stops them from recursing
@@ -2725,6 +3147,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.resolution_start = self.stack.len();
         }
         let scope = self.begin_scope();
+        let any_returns = self.any_returns_in_resolution;
         let flags = self.files().flags(sym);
         let is_alias = flags.contains(SymFlags::TYPE_ALIAS)
             && !flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE);
@@ -2783,14 +3206,23 @@ impl<'p, 's> Checker<'p, 's> {
         self.in_variance_computation = was_computing;
         self.resolution_start = resolution_start;
         self.variances_in_progress.pop();
+        self.unfinished_measurements.pop();
         self.variances_marked_empty.retain(|&it| it != sym);
         // It stays allocated until the check ends, published or not. It's only a few bytes.
         let variances: &'s [u8] = self.arena.alloc_slice_copy(&variances);
         let mut is_open = false;
         // If a restart already measured `sym`, the loop above stopped early and `variances` is incomplete.
         let known = self.p.variances.get(&self.task, &sym);
+        let has_any_for_return =
+            self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
         let variances = match (self.end_scope(scope), known) {
             (Ok(_), Some(known)) => known,
+            (Err(_), None) if has_any_for_return && self.cuts() == cuts => {
+                self.has_uncommitted_measurement_cycle = true;
+                self.close_cycle(0);
+                self.variances_measured.push((sym, variances));
+                (self.p.variances).insert(&self.task, sym, variances, Stored::new())
+            }
             (Ok(stored), None) => {
                 self.variances_measured.push((sym, variances));
                 self.p.variances.insert(&self.task, sym, variances, stored)
@@ -2841,11 +3273,15 @@ impl<'p, 's> Checker<'p, 's> {
     ///
     /// `variances_measured` has what was stored since it began: the variances of `sym` and of the symbols
     /// measured inside it. Each is valid for every caller in this task (`end_scope`), which is what lets
-    /// the task commit it. It's shared now, with running tasks, only if both of these also hold:
+    /// the task commit it. It's shared now, with running tasks, only if all of these also hold:
     /// - Nothing was reported. A thread that takes the result doesn't evaluate the code that reported it.
     /// - Nothing was used that could make the next commit find this task invalid, and the task
     ///   isn't discarded. What such a task computed is dropped, and what's shared can't be
     ///   retracted. What happens to the task later doesn't matter, because the measurement is over.
+    /// - The task has committed every cycle through a measurement. A thread that takes the variances evaluates the query
+    ///   in the cycle with them and closes no cycle, so they wait for the commit that has the query's result.
+    ///   `share_variances_awaiting_commit` is the exception: if a limit discards the visit of the first file in program
+    ///   order that isn't checked yet, its commit won't come, and it shares the measurements that it has finished.
     ///
     /// A value that isn't shared is recorded (`OrderDependent`) as if every variance in it had been used.
     /// The next commit compares it with the entry in `serial_variances` at that point, and registers it
@@ -2853,8 +3289,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// register a different value, and it would go unnoticed that this task used its own.
     ///
     /// A thread that takes the flags instead of measuring misses out on two things:
-    /// - The entries of `relations` for the marker types and for what was compared inside. They're plain
-    ///   results, so a thread that needs one computes it. Each has its own `REPORTS_UNMEASURABLE` and
+    /// - The entries of `relations` for the marker types and for what was compared inside. Without such a cycle they're
+    ///   plain results, so a thread that needs one computes it. Each has its own `REPORTS_UNMEASURABLE` and
     ///   `REPORTS_UNRELIABLE`, every hit adds them to `reliability`, and the code that sets them checks
     ///   the type (`HAS_MARKER`), not whether a measurement is in progress. So a later measurement gets
     ///   the same marks from an entry as from the comparison. The only test of `in_variance_computation`,
@@ -2871,9 +3307,18 @@ impl<'p, 's> Checker<'p, 's> {
         let now = self.sharing_blockers();
         let reason = match () {
             _ if (now.0, now.1) != (before.0, before.1) => Some(NotShared::Diagnostic),
-            _ if now.2 != before.2 || self.task.was_discarded() => Some(NotShared::Notes),
+            _ if now.2 != before.2
+                || self.has_uncommitted_measurement_cycle
+                || self.task.overlaps_a_cycle_commit()
+                || self.task.was_discarded() =>
+            {
+                Some(NotShared::Notes)
+            }
             _ => None,
         };
+        if reason == Some(NotShared::Notes) && self.has_uncommitted_measurement_cycle {
+            self.note_variances_awaiting_commit();
+        }
         let measured = &self.variances_measured[..];
         let may_share = reason.is_none();
         // What was measured inside can be complete even if the outermost result isn't.
@@ -2895,6 +3340,39 @@ impl<'p, 's> Checker<'p, 's> {
                 inferred: 0,
             });
         }
+    }
+
+    fn note_variances_awaiting_commit(&mut self) {
+        let awaiting = self.variances_awaiting_commit.get_mut();
+        let uses_no_others =
+            (self.order_dependent.keys()).all(|noted| awaiting.iter().any(|(sym, _)| sym == noted));
+        if uses_no_others
+            && self.task.is_trusted_about_every_cycle()
+            && !self.task.overlaps_a_cycle_commit()
+            && !self.task.was_discarded()
+        {
+            awaiting.extend_from_slice(&self.variances_measured);
+        }
+    }
+
+    pub(super) fn share_variances_awaiting_commit(&self) {
+        let awaiting = self.variances_awaiting_commit.take();
+        if !awaiting.is_empty() && !self.task.is_trusted() && !self.task.was_discarded() {
+            self.p.share_variances(&awaiting, true, None);
+            if let Some(file) = self.task.file {
+                let mut by_file = self.p.variances_of_discarded_visits.lock();
+                by_file.extend(awaiting.iter().map(|&(sym, _)| (sym, file)));
+            }
+        }
+    }
+
+    /// True if a visit of this file that a limit discarded shared the variances of `sym`. The last visit measures them
+    /// again, because the queries in the measurement's cycles get their results from it.
+    fn measures_again(&self, sym: Sym) -> bool {
+        self.task.is_trusted()
+            && self.task.file.is_some_and(|file| {
+                self.p.variances_of_discarded_visits.lock().get(&sym) == Some(&file)
+            })
     }
 
     /// Call right after `relate_variances` on the type arguments `sources` and `targets` of `sym`.
@@ -3053,11 +3531,14 @@ impl<'p, 's> Checker<'p, 's> {
             return Ternary::TRUE;
         }
         if relation == Relation::Identity {
-            if self.flags(source) != self.flags(target) {
-                return Ternary::FALSE;
-            }
-            if self.flags(source) & tf::SINGLETON != 0 {
-                return Ternary::TRUE;
+            if !(is_object_kind(sd) && is_object_kind(td)) {
+                let flags = self.flags(source);
+                if flags != self.flags(target) {
+                    return Ternary::FALSE;
+                }
+                if flags & tf::SINGLETON != 0 {
+                    return Ternary::TRUE;
+                }
             }
             return self.recursive_type_related_to::<false>(
                 r, source, sd, target, td, STATE_NONE, recursion,
@@ -3086,7 +3567,8 @@ impl<'p, 's> Checker<'p, 's> {
                 td = self.data(target);
             }
         }
-        let are_distinct_literals = are_literals_of_one_kind(sd, td);
+        let are_distinct_literals =
+            are_literals_of_one_kind(sd, td) || Self::are_enum_members_with_other_values(sd, td);
         let error_reporter = REPORT.then_some(&mut *r);
         if !(is_from_related && source == original_source && target == original_target)
             && !are_distinct_literals
@@ -3099,6 +3581,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let source_is_structured_or_instantiable = is_structured_or_instantiable_kind(sd);
         if source_is_structured_or_instantiable || is_structured_or_instantiable_kind(td) {
+            if !REPORT
+                && r.is_for_query
+                && state & !STATE_REGULAR == 0
+                && is_object_literal_kind(sd)
+                && let Some(answer) = self.ask_about_nested_literal(r, source, target, state)
+            {
+                return answer;
+            }
             if state & (STATE_TARGET | STATE_REGULAR) == 0
                 && is_fresh_object_literal_kind(sd)
                 && self.has_excess_properties::<REPORT>(r, source, target)
@@ -3121,7 +3611,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && (relation != Relation::Comparable || self.is_unit(source))
                 && !(matches!(sd, TypeData::Ref { .. })
                     && self.is_reference_to_global(source, known::Object, 0))
-                && self.is_weak_type(target)
+                && self.is_weak_type_as(target, td)
                 && {
                     let apparent = self.reduced_apparent_type_as_object(source);
                     self.members(apparent)
@@ -3317,7 +3807,7 @@ impl<'p, 's> Checker<'p, 's> {
                             && let Some(owner) = self.bound(file).prop_owner[p.idx()].some()
                             && matches!(self.hir(file)[owner].kind, ExprKind::Jsx(_))
                         {
-                            let p = self.bound(file).declarations_of_literal_member(p)[0];
+                            let p = self.bound(file).first_declaration_of_literal_member(p);
                             let end = self.end_of_jsx_attr_name(file, p);
                             r.error_node = (file, self.hir(file)[p].pos, end);
                         }
@@ -3329,7 +3819,7 @@ impl<'p, 's> Checker<'p, 's> {
                     // `prop.ValueDeclaration`
                     let is_identifier = match Self::value_declaration(prop) {
                         Some(&PropSource::Literal(file, p)) if r.error_node.0 == file => {
-                            let p = self.bound(file).declarations_of_literal_member(p)[0];
+                            let p = self.bound(file).first_declaration_of_literal_member(p);
                             let (hir, prop_node) = (self.hir(file), &self.hir(file)[p]);
                             r.error_node = (file, prop_node.pos, self.end_of_prop_name(file, p));
                             matches!(prop_node.key, PropKey::Name(_))
@@ -3389,10 +3879,17 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `isTypeSubsetOf(globalObjectType, target)`
-    pub(super) fn contains_global_object_type(&self, target: TypeId) -> bool {
-        self.parts(target)
-            .iter()
-            .any(|&p| self.is_reference_to_global(p, known::Object, 0))
+    pub(super) fn contains_global_object_type(&mut self, target: TypeId) -> bool {
+        let is_large = self.has_many_members(target);
+        if is_large && let Some(&has_object) = self.unions_with_global_object.get(&target) {
+            return has_object;
+        }
+        let mut parts = self.parts(target).iter();
+        let has_object = parts.any(|&p| self.is_reference_to_global(p, known::Object, 0));
+        if is_large {
+            self.unions_with_global_object.insert(target, has_object);
+        }
+        has_object
     }
 
     /// `getTypeOfPropertyInType`
@@ -3479,6 +3976,14 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::Substitution { base, .. } => self.is_weak_type(*base),
             TypeData::Intersection(parts) => parts.iter().all(|&p| self.is_weak_type(p)),
             _ => false,
+        }
+    }
+
+    #[inline]
+    fn is_weak_type_as(&mut self, t: TypeId, data: &TypeData) -> bool {
+        match is_object_kind(data) {
+            true => self.members(t).is_some_and(|m| m.resolved.is_weak()),
+            false => self.is_weak_type(t),
         }
     }
 
@@ -3700,7 +4205,11 @@ impl<'p, 's> Checker<'p, 's> {
             count,
             corresponds,
         } = self.undefined_stripped_target_if_needed(sources, target);
-        for (i, &t) in sources.iter().enumerate() {
+        let (mut walk, in_common) = self.begin_literal_walk(sources, target);
+        for (i, &t) in sources.iter().enumerate().skip(in_common) {
+            if self.is_ahead(&mut walk, t) {
+                continue;
+            }
             // Many unions are mappings of one another, so the members at the same index are related.
             if corresponds {
                 let at = i % count;
@@ -3722,6 +4231,56 @@ impl<'p, 's> Checker<'p, 's> {
             result &= related;
         }
         result
+    }
+
+    /// The walk over the constituents of `target`, and how many of `sources` it begins with, which the walk is already past.
+    fn begin_literal_walk(&self, sources: &[TypeId], target: TypeId) -> (LiteralWalk<'p>, usize) {
+        let targets: &'p [TypeId] = match self.data(target) {
+            TypeData::Union(parts) if parts.len() >= MANY_TARGETS => parts,
+            _ => return (LiteralWalk::default(), 0),
+        };
+        let only_literals = self.types().member_flags(target) & !tf::LITERAL == 0;
+        let in_common = match only_literals {
+            true => common_prefix_len(sources, targets),
+            false => 0,
+        };
+        let walk = LiteralWalk {
+            ahead: &targets[in_common..],
+            only_literals,
+            members: targets,
+        };
+        (walk, in_common)
+    }
+
+    /// True if `walk` has `t` ahead of it. The members of a filtered union are met on one way through the union.
+    fn is_ahead(&self, walk: &mut LiteralWalk<'p>, t: TypeId) -> bool {
+        if self.is_literal_ahead(walk, t) {
+            return true;
+        }
+        let found = walk.members.iter().position(|&member| member == t);
+        walk.members = found.map_or(&[], |at| &walk.members[at + 1..]);
+        found.is_some()
+    }
+
+    /// True if `t` is a literal that `walk` has ahead of it. The walk moves behind `t`, or to where it would be.
+    #[inline]
+    fn is_literal_ahead(&self, walk: &mut LiteralWalk<'p>, t: TypeId) -> bool {
+        let Some((&first, rest)) = walk.ahead.split_first() else {
+            return false;
+        };
+        if walk.only_literals && first == t {
+            walk.ahead = rest;
+            return true;
+        }
+        if self.flags(t) & tf::LITERAL == 0 {
+            return false;
+        }
+        let (is_found, passed) = match self.binary_search_types(walk.ahead, t) {
+            Ok(at) => (true, at + 1),
+            Err(at) => (false, at),
+        };
+        walk.ahead = &walk.ahead[passed..];
+        is_found
     }
 
     /// `getUndefinedStrippedTargetIfNeeded`: `undefined`, which optionality adds, would break the
@@ -4032,7 +4591,7 @@ impl<'p, 's> Checker<'p, 's> {
         let is_reference =
             |data: &TypeData| matches!(data, TypeData::Ref { .. } | TypeData::Tuple { .. });
         if is_reference(sd) && is_reference(td) {
-            return self.relation_key(source, target, relation, state, false);
+            return self.relation_key_of_references(source, target, relation, state);
         }
         let flags = relation as u8 | state << 4;
         if relation == Relation::Identity && self.content_order(source, target).is_gt() {
@@ -4040,6 +4599,17 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             (Key(source, target, flags), false)
         }
+    }
+
+    #[inline(never)]
+    fn relation_key_of_references(
+        &mut self,
+        source: TypeId,
+        target: TypeId,
+        relation: Relation,
+        state: u8,
+    ) -> (Key, bool) {
+        self.relation_key(source, target, relation, state, false)
     }
 
     /// `writeGenericTypeReferences`. `flags` are the key's flags.
@@ -4084,6 +4654,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Returns the key of the comparison that `recursive_type_related_to` makes. `sd` and `td` are
     /// the `TypeData` of `source` and `target`.
+    #[inline]
     fn recursive_relation_key(
         &mut self,
         r: &mut Relater,
@@ -4199,6 +4770,7 @@ impl<'p, 's> Checker<'p, 's> {
         let variance_reads = self.in_progress_variance_reads;
         let scope = self.begin_scope();
         let cuts = self.comparisons_of_deeply_nested_types;
+        let any_returns = self.any_returns_in_resolution;
         r.push_maybe_key(key);
         let save_expanding = r.expanding;
         // A member of a union or a constraint is pushed on one stack only, so an index doesn't give the push order.
@@ -4245,17 +4817,26 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.task.hold_back();
         }
+        let has_any_for_return =
+            self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
         let stored = self.end_scope(scope).ok();
         let replaces = self.in_progress_variance_reads != variance_reads;
         let propagating = self.reliability;
+        if has_any_for_return && !r.is_for_query && !r.overflow {
+            self.keep_any_return_comparison(key, result, propagating);
+        }
         self.reliability |= save_reliability;
         if recursion & REC_SOURCE != 0 {
             r.source_stack.pop();
-            r.source_identities.truncate(r.source_stack.len());
+            if r.source_identities.len() > r.source_stack.len() {
+                r.source_identities.truncate(r.source_stack.len());
+            }
         }
         if recursion & REC_TARGET != 0 {
             r.target_stack.pop();
-            r.target_identities.truncate(r.target_stack.len());
+            if r.target_identities.len() > r.target_stack.len() {
+                r.target_identities.truncate(r.target_stack.len());
+            }
         }
         r.expanding = save_expanding;
         if result.holds() {
@@ -4305,7 +4886,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             r.relation_count -= 1;
-            self.reset_maybe_stack(r, maybe_start, propagating, MaybeKeys::Forgotten, stored);
+            r.forget_maybe_keys_from(maybe_start);
         }
         result
     }
@@ -4345,6 +4926,34 @@ impl<'p, 's> Checker<'p, 's> {
             self.insert_relation(key, entry, stored);
         } else {
             (self.p.relations).rewrite(&self.task, key, entry, stored);
+        }
+    }
+
+    /// `getNonCircularReturnTypeOfSignature`, for the comparisons of `r`.
+    fn return_type_to_compare(&mut self, r: &Relater, sig: SigId) -> TypeId {
+        if let Some(cached_type) = self.cached_return_type(sig) {
+            return cached_type;
+        }
+        let waiting = self.comparisons_waiting_for_returns.len();
+        (self.comparisons_waiting_for_returns).extend_from_slice(&r.maybe_keys);
+        let ty = self.non_circular_return_type_of_signature(sig);
+        self.comparisons_waiting_for_returns.truncate(waiting);
+        ty
+    }
+
+    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. Nothing
+    /// replaces the entry, unless that one compares the same types. It's only valid for the task, which began there.
+    #[cold]
+    #[inline(never)]
+    fn keep_any_return_comparison(&mut self, key: Key, result: Ternary, propagating: u8) {
+        let entry = match result {
+            Ternary::TRUE => SUCCEEDED,
+            _ if result.holds() => return,
+            _ => FAILED,
+        };
+        if !self.comparisons_waiting_for_returns.contains(&key) {
+            let entries = &mut self.relations_of_this_task;
+            entries.entry(key).or_insert(entry | propagating);
         }
     }
 
@@ -4463,6 +5072,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// that `t` is an instantiation of, each created later than the previous one. A homomorphic
     /// mapped type is as deeply nested as the type it's applied to. `stacks` are the source stack
     /// and the target stack, and `stack` is the source stack if `is_source`.
+    #[inline]
     pub(super) fn is_deeply_nested_type(
         &mut self,
         t: TypeId,
@@ -4470,7 +5080,8 @@ impl<'p, 's> Checker<'p, 's> {
         is_source: bool,
         max_depth: usize,
     ) -> bool {
-        self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth)
+        stacks[usize::from(!is_source)].len() >= max_depth
+            && self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth)
     }
 
     /// `isDeeplyNestedType(source, sourceStack, sourceDepth, 10)` for a conditional type. On the way into
@@ -4582,9 +5193,20 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         for &(on_stack, _) in &stack[identities.len()..] {
+            let identity = self.plain_recursion_identity(on_stack);
+            let may_match = if identity == NOT_PLAIN {
+                self.identities_that_may_match(on_stack)
+            } else if matches!(
+                self.data(on_stack),
+                TypeData::Ref { .. } | TypeData::Tuple { .. }
+            ) {
+                identity_bit(identity) | identity_bit((0, on_stack.0, 0))
+            } else {
+                identity_bit(identity)
+            };
             identities.push(OnStack {
-                identity: self.plain_recursion_identity(on_stack),
-                may_match: self.identities_that_may_match(on_stack),
+                identity,
+                may_match,
             });
         }
         let (
@@ -4784,7 +5406,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `data` is the `TypeData` of `t`.
     #[inline]
     fn recursion_identity_as(&self, t: TypeId, data: &TypeData) -> RecursionId {
-        self.recursion_identity_given(t, data, self.types().is_from_type_node(t))
+        let is_from_type_node = matches!(data, TypeData::Ref { .. } | TypeData::Tuple { .. })
+            && self.types().is_from_type_node(t);
+        self.recursion_identity_given(t, data, is_from_type_node)
     }
 
     /// `data` is the `TypeData` of `t`, `is_from_type_node` its `ObjectFlagsFromTypeNode`.
@@ -5226,7 +5850,7 @@ impl<'p, 's> Checker<'p, 's> {
         // For two instantiations of the same generic alias, relate the type arguments by variance.
         // tsgo limits alias variance probing to object and conditional source types. The target can
         // be any type with that alias, including a union.
-        if self.flags(source) & (tf::OBJECT | tf::CONDITIONAL) != 0
+        if (is_object_kind(sd) || matches!(sd, TypeData::EvolvingArray(_) | TypeData::Cond { .. }))
             && let Some((alias, source_args, target_args, true)) = self.same_alias(source, target)
             && {
                 let params = self.type_params_of_symbol(alias);
@@ -5977,6 +6601,9 @@ impl<'p, 's> Checker<'p, 's> {
         source_is_primitive: bool,
     ) -> Ternary {
         let mut both = None;
+        if REPORT {
+            r.reports_brought_members_last = true;
+        }
         let mut result = self.properties_related_to_ex::<REPORT>(
             r,
             source,
@@ -5987,15 +6614,26 @@ impl<'p, 's> Checker<'p, 's> {
             state,
             &mut both,
         );
+        let lacks_brought_members = REPORT && std::mem::take(&mut r.lacks_brought_members);
+        let target_members = match td {
+            TypeData::Synth(_) => None,
+            _ => both.map(|(_, tm)| tm),
+        };
+        let lacks_signatures =
+            |construct| target_members.is_some_and(|tm| !tm.has_signatures_of_kind(construct));
         if result.holds() {
-            result &= self.signatures_related_to_among::<REPORT>(
-                r, source, sd, target, td, false, state, both,
-            );
-            if result.holds() {
+            if !lacks_signatures(false) {
                 result &= self.signatures_related_to_among::<REPORT>(
-                    r, source, sd, target, td, true, state, both,
+                    r, source, sd, target, td, false, state, both,
                 );
-                if result.holds() {
+            }
+            if result.holds() {
+                if !lacks_signatures(true) {
+                    result &= self.signatures_related_to_among::<REPORT>(
+                        r, source, sd, target, td, true, state, both,
+                    );
+                }
+                if result.holds() && !both.is_some_and(|(_, tm)| tm.index_infos().is_empty()) {
                     result &= self.index_signatures_related_to_among::<REPORT>(
                         r,
                         source,
@@ -6006,6 +6644,9 @@ impl<'p, 's> Checker<'p, 's> {
                     );
                 }
             }
+        }
+        if lacks_brought_members && result.holds() {
+            return self.properties_related_to::<REPORT>(r, source, target, &[], false, state);
         }
         result
     }
@@ -6307,6 +6948,8 @@ impl<'p, 's> Checker<'p, 's> {
         state: u8,
         both: &mut Option<(Members<'p>, Members<'p>)>,
     ) -> Ternary {
+        let reports_brought_members_last =
+            REPORT && std::mem::take(&mut r.reports_brought_members_last);
         if r.relation == Relation::Identity {
             return self.properties_identical_to(r, source, target);
         }
@@ -6481,13 +7124,30 @@ impl<'p, 's> Checker<'p, 's> {
             Some(_) => self.synth(Shape::new_in(self.arena)),
             None => properties.unwrap_or(source),
         };
-        let (Some(sm), Some(tm)) = (self.members(has_properties), self.members(target)) else {
+        let unlisted = match properties {
+            None if !is_object_literal_kind(td) => self.declared_by_unlisted_class(source),
+            _ => None,
+        };
+        // The members of an intersection are its properties alone, and they are not handed back in `both`.
+        let asks_for_properties_alone = |tm: Members<'p>| match tm.shape().properties_of() {
+            Some(_) => matches!(td, TypeData::Intersection(_)),
+            None => tm.index_infos().is_empty(),
+        };
+        let (by_name, sm, tm) = match (unlisted, unlisted.and_then(|_| self.members(target))) {
+            (Some(_), Some(tm)) if asks_for_properties_alone(tm) => {
+                (Some(source), unlisted, Some(tm))
+            }
+            (Some(_), tm) => (by_name, self.members(has_properties), tm),
+            (None, _) => (by_name, self.members(has_properties), self.members(target)),
+        };
+        let (Some(sm), Some(tm)) = (sm, tm) else {
             return Ternary::FALSE;
         };
         // A cached shape doesn't change. An intersection has its signatures elsewhere.
         if self.provisional_shapes.len() == provisional
             && !self.is_intersection(has_properties)
-            && !self.is_intersection(target)
+            && !matches!(td, TypeData::Intersection(_))
+            && tm.shape().properties_of().is_none()
         {
             *both = Some((sm, tm));
         }
@@ -6502,6 +7162,7 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.is_tuple(source);
         let mut inherited = self.inherited_of(sm.shape());
         let source_lookup = (by_name, has_properties, sm);
+        let mut lacks_brought_members = false;
         // `getUnmatchedProperty`
         for tp in &tm.shape().props {
             if !(require_optional_properties || !tp.flags.contains(PropFlags::OPTIONAL))
@@ -6531,6 +7192,12 @@ impl<'p, 's> Checker<'p, 's> {
                     {
                         unmatched.push(tp);
                     }
+                }
+                if reports_brought_members_last
+                    && unmatched.iter().all(|prop| self.is_prop_brought(prop))
+                {
+                    lacks_brought_members = true;
+                    break;
                 }
                 let printed = self.printed_source(source);
                 self.report_unmatched_property(r, printed, target, &sm, &unmatched);
@@ -6562,7 +7229,7 @@ impl<'p, 's> Checker<'p, 's> {
             source
         };
         for tp in &tm.shape().props {
-            if excluded.contains(&tp.name)
+            if !excluded.is_empty() && excluded.contains(&tp.name)
                 || optionals_only && !tp.flags.contains(PropFlags::OPTIONAL)
                 || target_is_class && tp.name == known::prototype
             {
@@ -6591,6 +7258,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             result &= related;
         }
+        if REPORT {
+            r.lacks_brought_members = lacks_brought_members;
+        }
         result
     }
 
@@ -6610,7 +7280,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Same, for two properties that may be copies of a member. A spread copies a member with other modifiers, and the
     /// copy is another symbol.
     pub(super) fn is_same_uninstantiated_member(&mut self, a: &Prop, b: &Prop) -> bool {
-        let differing = (a.flags ^ b.flags).difference(PropFlags::THISLESS);
+        let differing = (a.flags ^ b.flags).difference(PropFlags::OF_INHERITANCE);
         differing.is_empty() && self.have_same_uninstantiated_symbol(a, b)
     }
 
@@ -6629,7 +7299,8 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         let (own_a, own_b) = (self.mapper_of_prop(a.0), self.mapper_of_prop(b.0));
-        let (a, b) = (self.compose(own_a, a.1), self.compose(own_b, b.1));
+        let a = self.compose_for_member(a.0, own_a, a.1);
+        let b = self.compose_for_member(b.0, own_b, b.1);
         // A mapper stores `H.this -> H.this`, which maps nothing.
         let types = &self.types();
         let changed_pairs = |m| types.mapping(m).iter().filter(|pair| pair.0 != pair.1);
@@ -6852,7 +7523,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.hir(file)[func].flags.contains(Flags::ABSTRACT)
             }
             // `someSignature`: a union signature is abstract if the signature of some member is.
-            SigData::Synth { ref of, .. } => {
+            SigData::Synth(SynthSig { of, .. }) => {
                 of.iter().any(|&part| self.is_abstract_signature(part))
             }
             // `cloneSignature` preserves the flags.
@@ -7261,7 +7932,7 @@ impl<'p, 's> Checker<'p, 's> {
         match *self.types().sig(sig) {
             // `cloneSignature` preserves the target.
             SigData::WithReturn { sig: inner, .. } => self.sig_target(inner),
-            SigData::Synth { ref of, .. } => match of[..] {
+            SigData::Synth(SynthSig { of, .. }) => match of[..] {
                 [only] => self.sig_target(only),
                 // `createUnionSignature`, `combineUnionOrIntersectionMemberSignatures`
                 _ => None,
@@ -7710,11 +8381,11 @@ impl<'p, 's> Checker<'p, 's> {
         if check_mode & IGNORE_RETURN_TYPES != 0 {
             return result;
         }
-        let target_return = self.non_circular_return_type_of_signature(target);
+        let target_return = self.return_type_to_compare(r, target);
         if target_return == TypeId::VOID || target_return == TypeId::ANY {
             return result;
         }
-        let source_return = self.non_circular_return_type_of_signature(source);
+        let source_return = self.return_type_to_compare(r, source);
         if let Some(expected) = self.sig_predicate(target) {
             match self.sig_predicate(source) {
                 Some(actual) => {

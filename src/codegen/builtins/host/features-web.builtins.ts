@@ -185,7 +185,6 @@ export default b.declarations(
   extendAll(["WebSocket", "HttpClient", "Events", "Bodies"], "Bun.WebView"),
   extendAll(["Bodies", "Headers", "WebStreams"], "WebAssembly.compileStreaming", "WebAssembly.instantiateStreaming"),
 
-  extendAll(["NodeBufferModule", "Base64Globals"], "node:buffer.atob", "node:buffer.btoa"),
   extendAll(["NodeBufferModule", "Bodies"], "node:buffer.resolveObjectURL"),
   extendAll(["WebCrypto"], ...nativeBindings("Cpp", "node_crypto_binding.cpp", "createNodeCryptoBinding")),
   extendAll(
@@ -201,7 +200,7 @@ export default b.declarations(
     ["InternalForTesting", "HttpClient"],
     ...nativeBindings("Bindgen", "headers_jsc.bind.ts", "h2LiveCounts"),
     ...nativeBindings("Bindgen", "headers_jsc.bind.ts", "h3LiveCounts"),
-    ...nativeBindings("Bindgen", "proxy_testing.bind.ts", "noProxyMatches", "parseURL", "proxyFor"),
+    ...nativeBindings("Bindgen", "proxy_testing.bind.ts", "noProxyMatches", "parseURL", "proxyFor", "tunnelLiveCount"),
   ),
   extendAll(["InternalForTesting", "WebStreams"], ...nativeBindings("Bindgen", "ByteStream.bind.ts", "cancelOnDrain")),
 );

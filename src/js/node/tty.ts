@@ -9,8 +9,8 @@ const {
   getWindowSize: _getWindowSize,
   rawModeStateSize,
 }: {
-  /** The errno, or 0. On Windows, for stdin: `(flag)`. */
-  setRawMode(fdOrFlag: number | boolean | null, flag?: boolean, state?: Uint8Array): number;
+  /** The errno, or 0. */
+  setRawMode(fd: number | null, flag: boolean, state: Uint8Array): number;
   isatty(fd: unknown): boolean;
   /** Fills `size` with [columns, rows]. */
   getWindowSize(fd: number | null, size: number[]): boolean;
@@ -34,7 +34,6 @@ declare global {
       isTTY: boolean;
       /** On `process.stdin`, which is a native readable. */
       $bunNativePtr?: $Bindgen.FileInternalReadableStreamSource;
-      $start(): void;
       [kRawModeState]?: Uint8Array;
       ref(): this;
       unref(): this;
@@ -61,7 +60,7 @@ function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
   if (!(this instanceof ReadStream)) {
     return new ReadStream(fd) as any;
   }
-  require("internal/fs/streams").ReadStream.$apply(this, ["", { fd }]);
+  require("internal/fs/streams").ReadStream.$apply(this as any, ["", { fd }]);
   this.isRaw = false;
   // Only set isTTY to true if the fd is actually a TTY
   this.isTTY = isatty(fd);
@@ -101,45 +100,16 @@ const prototypeOfReadStream = {
     Prototype.setRawMode = function (this: $Node.TTYReadStream, flag: boolean) {
       flag = !!flag;
 
-      // On windows, this goes through the stream handle itself, as it must call
-      // uv_tty_set_mode on the uv_tty_t.
-      //
-      // On POSIX, I tried to use the same approach, but it didn't work reliably,
-      // so we just use the file descriptor and use termios APIs directly.
-      if (process.platform === "win32") {
-        // Special case for stdin, as it has a shared uv_tty handle
-        // and it's stream is constructed differently
-        if (this.fd === 0) {
-          const err = ttySetMode(flag);
-          if (err) {
-            this.emit("error", new Error("setRawMode failed with errno: " + err));
-            return this;
-          }
-        } else {
-          const handle = this.$bunNativePtr;
-          if (!handle) {
-            this.emit("error", new Error("setRawMode failed because it was called on something that is not a TTY"));
-            return this;
-          }
+      if (process.platform === "win32" && this.fd !== 0) {
+        this.emit("error", new Error("setRawMode failed because it was called on something that is not a TTY"));
+        return this;
+      }
 
-          // If you call setRawMode before you call on('data'), the stream will
-          // not be constructed, leading to EBADF
-          // This corresponds to the `ensureConstructed` function in `native-readable.ts`
-          this.$start();
-
-          const err = handle.setRawMode(flag);
-          if (err) {
-            this.emit("error", err);
-            return this;
-          }
-        }
-      } else {
-        const state = (this[kRawModeState] ??= new Uint8Array(rawModeStateSize));
-        const err = ttySetMode(this.fd, flag, state);
-        if (err) {
-          this.emit("error", new Error("setRawMode failed with errno: " + err));
-          return this;
-        }
+      const state = (this[kRawModeState] ??= new Uint8Array(rawModeStateSize));
+      const err = ttySetMode(this.fd, flag, state);
+      if (err) {
+        this.emit("error", new Error("setRawMode failed with errno: " + err));
+        return this;
       }
 
       this.isRaw = flag;
@@ -164,7 +134,7 @@ type Self = $Node.TTYWriteStream;
 function WriteStream(this: Self, fd: number): void {
   if (!(this instanceof WriteStream)) return new WriteStream(fd) as any;
 
-  require("internal/fs/streams").WriteStream.$call(this, null, { fd, $fastPath: true, autoClose: false });
+  require("internal/fs/streams").WriteStream.$call(this as any, null, { fd, $fastPath: true, autoClose: false });
   this.columns = undefined;
   this.rows = undefined;
   this.isTTY = isatty(this.fd);
@@ -206,11 +176,11 @@ Object.defineProperty(WriteStream, "prototype", {
     };
 
     WriteStream.prototype.clearLine = function (this: $Node.TTYWriteStream, dir: number, cb?: DoneCallback) {
-      return require("internal/readline/callbacks").published.clearLine(this, dir, cb);
+      return (require("node:readline") as any).clearLine(this, dir, cb);
     };
 
     WriteStream.prototype.clearScreenDown = function (this: $Node.TTYWriteStream, cb?: DoneCallback) {
-      return require("internal/readline/callbacks").published.clearScreenDown(this, cb);
+      return (require("node:readline") as any).clearScreenDown(this, cb);
     };
 
     WriteStream.prototype.cursorTo = function (
@@ -219,7 +189,7 @@ Object.defineProperty(WriteStream, "prototype", {
       y?: number | DoneCallback,
       cb?: DoneCallback,
     ) {
-      return require("internal/readline/callbacks").published.cursorTo(this, x, y, cb);
+      return (require("node:readline") as any).cursorTo(this, x, y, cb);
     };
 
     // The `getColorDepth` API got inspired by multiple sources such as
@@ -254,7 +224,7 @@ Object.defineProperty(WriteStream, "prototype", {
       dy: number,
       cb?: DoneCallback,
     ) {
-      return require("internal/readline/callbacks").published.moveCursor(this, dx, dy, cb);
+      return (require("node:readline") as any).moveCursor(this, dx, dy, cb);
     };
 
     // Add Symbol.asyncIterator to make tty.WriteStream compatible with code

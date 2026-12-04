@@ -1,26 +1,27 @@
 use core::cell::Cell;
 use core::ffi::{c_uint, c_void};
 use core::ptr;
+use std::borrow::Cow;
 
 use bitflags::bitflags;
 use bstr::BStr;
 
-use bun_collections::VecExt;
-use bun_core::scoped_log;
+use bun_core::{scoped_log, strings};
 use bun_http::Method as HttpMethod;
+use bun_http1::request::{Field, parse_trailers};
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope, JsWrapper, StringOrJsBytes};
-use bun_ptr::AsCtxPtr;
+use bun_ptr::{AsCtxPtr, OptionCellExt as _, RefPtr};
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
 
 use crate::generated_bindgen::node_http_response::js_NodeHTTPResponse as js;
+use crate::node::types::Flavor;
 use crate::node::{Encoding, StringOrBuffer};
 use crate::server::jsc::{
     self, ErrorCode, JSGlobalObject, JSValue, JsResult, StrongOptional, VirtualMachine,
 };
-use crate::server::{AnyServer, AnyServerTag, HTTPStatusText, ServerWebSocket};
-use crate::webcore::AutoFlusher;
+use crate::server::{AnyServer, AnyServerTag, HTTPStatusText, PendingRequest, Served};
 
 bun_core::declare_scope!(NodeHTTPResponse, visible);
 
@@ -55,15 +56,6 @@ mod connection {
             self.0.get()
         }
 
-        /// A WebSocket adopts the socket. Only the current response can hand it over.
-        pub(super) fn take_for_upgrade(&self, flags: Flags) -> Option<uws::AnyResponse> {
-            if flags.contains(Flags::CURRENT) {
-                self.0.take()
-            } else {
-                None
-            }
-        }
-
         /// The socket closed, or the server socket took the connection back.
         pub(super) fn release(&self) {
             self.0.set(None);
@@ -82,11 +74,14 @@ pub(crate) struct NodeHTTPResponse {
 
     pub(crate) flags: Cell<Flags>,
 
-    pub poll_ref: JsCell<jsc::Ref>,
+    pub poll_ref: jsc::Ref,
 
     pub(crate) body_read_state: Cell<BodyReadState>,
-    pub(crate) body_read_ref: JsCell<jsc::Ref>,
-    pub(crate) promise: JsCell<StrongOptional>, // Strong.Optional
+    pub(crate) body_read_ref: jsc::Ref,
+    /// Held until `mark_request_as_done`.
+    pending_ref: Cell<Option<PendingRequest<RefPtr<Self>>>>,
+    /// What the handler returned, with the ref of the dispatch that waits for it.
+    pub(crate) promise: Cell<Option<(StrongOptional, RefPtr<Self>)>>,
     pub(crate) server: AnyServer,
 
     /// node:http: the raw trailer section that followed THIS request's chunked
@@ -94,10 +89,8 @@ pub(crate) struct NodeHTTPResponse {
     /// body finishes (still inside the parser), because a pipelined request's
     /// parse would otherwise overwrite it before this request's JS reads it.
     pub(crate) request_trailers: JsCell<Vec<u8>>,
-    /// The JS wrapper whose `ondata` slot was armed for THIS request body. `get_this_value()`
-    /// resolves through the socket's current response, which under pipelining is a different
-    /// one; delivering through it loses the body. Kept alive by req[kHandle]; cleared on finalize.
-    pub(crate) armed_this_value: Cell<JSValue>,
+    /// The JS wrapper. The server socket roots it for as long as `get_this_value()` returns it.
+    this_value: Cell<JSValue>,
     /// node:http: this request's header section captured at dispatch as
     /// [u32 nameLen][u32 valueLen][name][value]... so req.rawHeaders /
     /// req.headers materialize lazily instead of paying 2N JSStrings + a
@@ -113,7 +106,37 @@ pub(crate) struct NodeHTTPResponse {
     /// buffers the underlying ArrayBuffer is additionally `pin()`ed.
     pending_pinned_write_owner: JsCell<crate::node::StringOrBuffer<'static>>,
 
-    pub(crate) auto_flusher: JsCell<AutoFlusher>,
+    /// Held while the deferred flush is registered.
+    auto_flush_ref: Cell<Option<RefPtr<Self>>>,
+
+    held: JsCell<Option<Box<HeldOutput>>>,
+}
+
+/// What a response was given while an earlier one had the connection. `start()` makes the uWS calls with it that the response would have made.
+#[derive(Default)]
+struct HeldOutput {
+    parts: Vec<Held>,
+    len: usize,
+}
+
+enum Held {
+    Informational(Box<[u8]>),
+    Head { bytes: Vec<u8>, state: u32 },
+    FlushHeaders,
+    Trailers(Box<[u8]>),
+    Write(StringOrBuffer<'static>),
+    End(StringOrBuffer<'static>),
+}
+
+impl Held {
+    fn len(&self) -> usize {
+        match self {
+            Held::Informational(bytes) | Held::Trailers(bytes) => bytes.len(),
+            Held::Head { bytes, .. } => bytes.len(),
+            Held::FlushHeaders => 0,
+            Held::Write(bytes) | Held::End(bytes) => bytes.slice().len(),
+        }
+    }
 }
 
 bitflags! {
@@ -123,26 +146,22 @@ bitflags! {
         const SOCKET_CLOSED                       = 1 << 0;
         const REQUEST_HAS_COMPLETED               = 1 << 1;
         const ENDED                               = 1 << 2;
-        const UPGRADED                            = 1 << 3;
+        /// The call that emits 'request' hasn't returned, so no tick has run since the response was made.
+        const IN_LISTENER                         = 1 << 3;
         /// The server socket granted the connection to this response. A queued pipelined response waits for it.
         const CURRENT                             = 1 << 4;
+        /// Not stored: `get_flags()` reports `pending_ref` with it.
         const IS_REQUEST_PENDING                  = 1 << 5;
-        /// node:http handed this connection to a raw 'upgrade'/'connect'
-        /// tunnel (JSNodeHTTPServerSocket::upgradeToTunnelMode).
-        const TUNNELED                            = 1 << 8;
-        /// Its dispatch threw while it was queued (pipelining): advanceResponsePipeline decides at its turn.
-        const DISPATCH_THREW_WHILE_QUEUED         = 1 << 9;
+        /// A queued pipelined response that has not had the connection yet.
+        const HOLDS                               = 1 << 6;
+        /// See `update_parked`.
+        const PARKED                              = 1 << 7;
+        /// The dispatch of a queued response threw. It's sent if it has ended by its turn.
+        const DISPATCH_THREW                      = 1 << 8;
     }
 }
 
 const _: () = assert!(size_of::<Flags>() == 2);
-
-impl Default for Flags {
-    fn default() -> Self {
-        // is_request_pending defaults to true; all others false.
-        Flags::IS_REQUEST_PENDING
-    }
-}
 
 impl Flags {
     /// Did the user end the request?
@@ -168,42 +187,29 @@ pub(crate) enum BodyReadState {
     Complete = 2,
     /// The connection closed before the last chunk.
     Aborted = 3,
-    /// A WebSocket took the connection before the last chunk.
-    Upgraded = 4,
     /// The reader let go of the body before the last chunk.
     Detached = 5,
 }
 
 unsafe extern "C" {
-    // `socket` is the opaque uSockets handle from `AnyResponse::socket()`; C++
-    // only reads its ext slot. Module-private — the sole callers below pass a
-    // live handle, so no caller-side precondition remains.
-    safe fn Bun__getNodeHTTPResponseThisValue(is_ssl: bool, socket: *mut c_void) -> JSValue;
-    safe fn Bun__getNodeHTTPServerSocketThisValue(is_ssl: bool, socket: *mut c_void) -> JSValue;
-
-    // node:http flood prevention (JSNodeHTTPServerSocket.cpp): unsent response bytes and queued responses hold a paused socket.
-    safe fn Bun__NodeHTTP__onReadsPaused(ssl: core::ffi::c_int, socket: *mut c_void);
-    safe fn Bun__NodeHTTP__onReadsResumable(ssl: core::ffi::c_int, socket: *mut c_void);
+    // `socket` is the opaque uSockets handle from `AnyResponse::socket()`. Module-private: every caller passes a live one.
+    safe fn Bun__NodeHTTP__setResponseTrailers(
+        is_ssl: bool,
+        socket: *mut c_void,
+        trailers: *const u8,
+        length: usize,
+    );
+    // False unless `response` has waited longest for the connection.
+    safe fn Bun__NodeHTTP__startResponse(
+        is_ssl: bool,
+        socket: *mut c_void,
+        response: JSValue,
+    ) -> bool;
+    safe fn Bun__NodeHTTP__onRequestParked(ssl: core::ffi::c_int, socket: *mut c_void);
     // False when no read of this socket is being parsed.
     safe fn Bun__NodeHTTP__notifyWhenReadParsed(ssl: core::ffi::c_int, socket: *mut c_void)
     -> bool;
 
-    // Moves the connection's captured node:http request-trailer section out. `*out` points into
-    // a C++ thread-local valid until the next call on this thread; caller copies immediately.
-    // Returns 0 when nothing captured or socket closed.
-    safe fn Bun__NodeHTTP__takeRequestTrailerBytes(
-        is_ssl: bool,
-        socket: *mut c_void,
-        out: *mut *const u8,
-    ) -> usize;
-    // Parses a raw trailer section into a flat [name, value, ...] JSArray, or
-    // jsUndefined() when it contains no fields.
-    safe fn Bun__NodeHTTP__parseRequestTrailers(
-        global_object: &JSGlobalObject,
-        data: *const u8,
-        length: usize,
-        use_insecure_http_parser: bool,
-    ) -> JSValue;
     // Builds req.rawHeaders' flat [name, value, ...] JSArray from the header
     // bytes captured at dispatch ([u32 nameLen][u32 valueLen][name][value]...).
     // `headers` is req.headers if that was built first, for its value strings.
@@ -231,6 +237,24 @@ unsafe extern "C" {
         auto_header_bits: u32,
         keep_alive_timeout_secs: u32,
         response: *mut c_void,
+    );
+
+    safe fn NodeHTTPServer__renderHead(
+        global_object: &JSGlobalObject,
+        status: *const u8,
+        status_len: usize,
+        headers: JSValue,
+        auto_header_bits: u32,
+        keep_alive_timeout_secs: u32,
+        bytes: *mut c_void,
+        reserve: extern "C" fn(bytes: *mut c_void, len: usize) -> *mut u8,
+    ) -> u32;
+    safe fn NodeHTTPServer__sendHead(
+        is_ssl: bool,
+        response: *mut c_void,
+        head: *const u8,
+        length: usize,
+        state: u32,
     );
 
     safe fn NodeHTTPServer__bytesOfChunk(
@@ -263,24 +287,6 @@ unsafe extern "C" {
         keep_alive_timeout_secs: u32,
         response: *mut c_void,
     );
-}
-
-/// `VirtualMachine::get()` returns `*mut`; deref once for callers that need `&mut`.
-#[inline(always)]
-fn vm_get<'a>() -> &'a mut VirtualMachine {
-    // SAFETY: JS-thread only; the global VM pointer is non-null once the runtime is up.
-    VirtualMachine::get().as_mut()
-}
-
-/// `&mut` to this thread's VM for `Ref::ref/unref` etc. Takes `_global` for
-/// call-site symmetry but reads the thread-local directly:
-/// `VirtualMachine::as_mut()` ignores its receiver and re-reads the TLS slot,
-/// so routing through `global.bun_vm()` was pure overhead on the per-request
-/// path (`NodeHTTPResponse__createForJS` disasm showed the `bunVM` FFI result
-/// dropped on the floor).
-#[inline(always)]
-fn bun_vm_mut(_global: &JSGlobalObject) -> &mut VirtualMachine {
-    VirtualMachine::get_mut()
 }
 
 /// `globalObject.ERR(.CODE, msg, .{}).throw()` — the actual error-construction
@@ -346,12 +352,6 @@ fn on_drain_shim(this: *mut NodeHTTPResponse, off: u64, resp: uws::AnyResponse) 
     unsafe { (*this.cast_const()).on_drain(off, resp) }
 }
 
-// R-2: `HasAutoFlusher` (which requires `fn auto_flusher(&mut self)`) is no
-// longer implemented here — the deferred-task registration is inlined in
-// `register_auto_flush` / `unregister_auto_flush` below so the whole path is
-// `&self`. The `DeferredRepeatingTask` trampoline that the trait would have
-// generated is local. Body discharges its own preconditions; a safe
-// `extern "C" fn` coerces to the `DeferredRepeatingTask` pointer at `post_task`.
 extern "C" fn on_auto_flush_trampoline(ctx: *mut c_void) -> bool {
     // SAFETY: `ctx` is the `*const NodeHTTPResponse` registered by
     // `register_auto_flush`; `DeferredTaskQueue::run` feeds it back unchanged
@@ -449,34 +449,26 @@ impl NodeHTTPResponse {
     }
 
     pub(crate) fn get_this_value(&self) -> JSValue {
-        let flags = self.flags.get();
-        let Some(raw) = self.reader() else {
-            return JSValue::ZERO;
-        };
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
+        if self.reader().is_none() || self.flags.get().contains(Flags::SOCKET_CLOSED) {
             return JSValue::ZERO;
         }
-        Bun__getNodeHTTPResponseThisValue(any_response_is_ssl(&raw), raw.socket().cast())
+        self.this_value.get()
     }
 
-    /// Flags this response when it is not the connection's current response, and says so.
-    pub(crate) fn mark_dispatch_threw_if_queued(&self) -> bool {
-        let queued = !self.flags.get().contains(Flags::CURRENT);
-        if queued {
-            self.update_flags(|f| f.insert(Flags::DISPATCH_THREW_WHILE_QUEUED));
-        }
-        queued
+    /// Whether what this response is given has to wait for `start()`.
+    #[inline]
+    fn holds(&self) -> bool {
+        let over = Flags::SOCKET_CLOSED | Flags::REQUEST_HAS_COMPLETED;
+        self.flags.get().intersection(Flags::HOLDS | over) == Flags::HOLDS
     }
 
-    fn get_server_socket_value(&self) -> JSValue {
-        let flags = self.flags.get();
-        let Some(raw) = self.reader() else {
-            return JSValue::ZERO;
-        };
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
-            return JSValue::ZERO;
-        }
-        Bun__getNodeHTTPServerSocketThisValue(any_response_is_ssl(&raw), raw.socket().cast())
+    #[cold]
+    fn hold(&self, part: Held) {
+        self.held.with_mut(|held| {
+            let held = held.get_or_insert_default();
+            held.len += part.len();
+            held.parts.push(part);
+        });
     }
 
     /// Called at this request's body fin, still inside the parser: move the
@@ -485,25 +477,16 @@ impl NodeHTTPResponse {
     /// body's trailer section was captured for this exact message.
     fn capture_request_trailers(&self) {
         let flags = self.flags.get();
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
+        if flags.contains(Flags::SOCKET_CLOSED) {
             return;
         }
         let Some(raw) = self.reader() else {
             return;
         };
-        let mut ptr: *const u8 = std::ptr::null();
-        let length = Bun__NodeHTTP__takeRequestTrailerBytes(
-            any_response_is_ssl(&raw),
-            raw.socket().cast(),
-            &raw mut ptr,
-        );
-        if length == 0 {
-            return;
+        let trailers = raw.take_request_trailers();
+        if !trailers.is_empty() {
+            self.request_trailers.set(trailers);
         }
-        // SAFETY: C++ handed back a (ptr, length) into a thread-local it keeps
-        // alive until the next call on this thread; copy it out immediately.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, length) };
-        self.request_trailers.with_mut(|v| v.append_slice(bytes));
     }
 
     pub(crate) fn pause_socket(&self) {
@@ -512,146 +495,22 @@ impl NodeHTTPResponse {
         let Some(raw) = self.reader() else {
             return;
         };
-        if flags.contains(Flags::SOCKET_CLOSED)
-            || flags.contains(Flags::UPGRADED)
-            || raw.is_connect_request()
-        {
+        if flags.contains(Flags::SOCKET_CLOSED) {
             return;
         }
         raw.pause();
-    }
-
-    /* Pipelined flood prevention pauses READS on the connection, legal after the in-flight
-     * response has ended — so this intentionally skips doPause's ENDED/REQUEST_HAS_COMPLETED
-     * guards (those exist for request-body flow control). */
-    pub(crate) fn pause_reads(&self) {
-        let flags = self.flags.get();
-        let Some(raw) = self.reader() else {
-            return;
-        };
-        if flags.contains(Flags::SOCKET_CLOSED)
-            || flags.contains(Flags::UPGRADED)
-            || raw.is_connect_request()
-        {
-            return;
-        }
-        raw.pause();
-        Bun__NodeHTTP__onReadsPaused(
-            any_response_is_ssl(&raw) as core::ffi::c_int,
-            raw.socket().cast(),
-        );
+        self.update_parked();
     }
 
     fn resume_socket(&self) {
         scoped_log!(NodeHTTPResponse, "resumeSocket");
         let flags = self.flags.get();
-        let Some(raw) = self.reader() else {
-            return;
-        };
-        if flags.contains(Flags::SOCKET_CLOSED)
-            || flags.contains(Flags::UPGRADED)
-            || raw.is_connect_request()
+        if let Some(raw) = self.reader()
+            && !flags.contains(Flags::SOCKET_CLOSED)
         {
-            return;
+            raw.resume();
         }
-        // Not a bare resume: flood prevention can still hold the reads.
-        Bun__NodeHTTP__onReadsResumable(
-            any_response_is_ssl(&raw) as core::ffi::c_int,
-            raw.socket().cast(),
-        );
-    }
-
-    /// Whether this response can still be upgraded. Check before writing anything.
-    ///
-    /// `server` must be read last. JS can hold a response after its server was freed, but the
-    /// server stays alive while the connection is open (`NewServer::is_drained`).
-    pub(crate) fn can_upgrade(&self) -> bool {
-        !self
-            .flags
-            .get()
-            .intersects(Flags::ENDED | Flags::SOCKET_CLOSED)
-            && self.writer().is_some_and(|writer| writer.can_upgrade())
-            && !self.server.terminated()
-            && !self.get_server_socket_value().is_empty()
-    }
-
-    /// Upgrades the connection for the `ws` package, which has already negotiated and built
-    /// `handshake` (the full response head). Returns the `ServerWebSocket`, or `None` if the
-    /// upgrade failed, in which case nothing was written.
-    pub(crate) fn upgrade_for_ws_package(
-        &self,
-        global: &JSGlobalObject,
-        websocket: JSValue,
-        handlers: JSValue,
-        handshake: &[u8],
-        max_payload_length: u32,
-        auto_pong: bool,
-        skip_utf8_validation: bool,
-        deflate_params: Option<&uws_sys::response::PerMessageDeflateParams>,
-    ) -> JsResult<Option<JSValue>> {
-        if !self.can_upgrade() {
-            return Ok(None);
-        }
-        let server = self.server;
-        server.init_ws_package_handlers(global, handlers)?;
-        self.resume_socket();
-        if !self.can_upgrade() {
-            return Ok(None);
-        }
-        let Some(handler) = server.ws_package_handler() else {
-            return Ok(None);
-        };
-        let Some(context) = server.ws_package_context(
-            max_payload_length,
-            auto_pong,
-            skip_utf8_validation,
-            deflate_params.is_some(),
-        ) else {
-            return Ok(None);
-        };
-
-        let ws = ServerWebSocket::init_for_ws_package(handler.get(), websocket);
-        // SAFETY: `init` just stored `ws` inline in its JS wrapper, which `ws` keeps alive.
-        let ws_ref = unsafe { &*ws };
-
-        let armed_reader = self.armed_this_value.get();
-        let Some(raw_response) = self.connection.take_for_upgrade(self.flags.get()) else {
-            ws_ref.discard_unopened();
-            return Ok(None);
-        };
-        self.update_flags(|f| f.insert(Flags::UPGRADED));
-        let ended_unfinished_body = self.leave_pending(BodyReadState::Upgraded);
-        // Unref the poll_ref since the socket is now upgraded to WebSocket
-        // and will have its own lifecycle management
-        let vm = self.server.global_this().bun_vm().as_mut();
-        self.poll_ref.with_mut(|r| r.unref(vm));
-        // During the upgrade the connection counts as neither HTTP nor WebSocket. Hold a pending
-        // request so a stopped server doesn't drain if this is its last connection.
-        server.on_pending_request();
-        let upgraded = !raw_response
-            .upgrade_raw(
-                ws,
-                handshake,
-                deflate_params,
-                // S008: `WebSocketUpgradeContext` is an `opaque_ffi!` ZST — safe deref. The app owns it.
-                bun_opaque::opaque_deref_mut(context.as_ptr()),
-            )
-            .is_null();
-        server.on_request_complete();
-        if upgraded {
-            self.bytes_written
-                .set(self.bytes_written.get().saturating_add(handshake.len()));
-        } else {
-            ws_ref.discard_unopened();
-        }
-
-        // Last step: a reader that waits for the body gets its 'end', like Node 25 and older.
-        if ended_unfinished_body && !armed_reader.is_empty() {
-            let _guard = self.ref_guard();
-            self.on_data_or_aborted(b"", true, AbortEvent::None, armed_reader);
-        }
-
-        Ok(if upgraded { ws_ref.js_value() } else { None })
+        self.update_parked();
     }
 
     pub(crate) fn maybe_stop_reading_body(&self, this_value: JSValue) {
@@ -659,8 +518,6 @@ impl NodeHTTPResponse {
         // An ended response keeps a body that a reader is armed for: it completes at its last chunk.
         let stopped = if flags.contains(Flags::SOCKET_CLOSED) {
             Some(BodyReadState::Aborted)
-        } else if flags.contains(Flags::UPGRADED) {
-            Some(BodyReadState::Upgraded)
         } else if flags.contains(Flags::ENDED)
             && !js::on_data_get_cached(this_value).is_some_and(|cb| cb.is_cell())
         {
@@ -680,20 +537,76 @@ impl NodeHTTPResponse {
         if self.body_read_state.get() != BodyReadState::Pending {
             return false;
         }
-        let flags = self.flags.get();
-        if !flags.contains(Flags::UPGRADED) && !flags.contains(Flags::SOCKET_CLOSED) {
+        if !self.flags.get().contains(Flags::SOCKET_CLOSED) {
             self.release_body_slot();
         }
         self.body_read_state.set(to);
-        if self.body_read_ref.get().has {
-            self.body_read_ref.with_mut(|r| r.unref(vm_get()));
+        self.update_parked();
+        if self.body_read_ref.has.get() {
+            self.body_read_ref.unref(VirtualMachine::get());
         }
         true
+    }
+
+    /// Parks a request whose response is sent and whose body reads are paused. Like libuv after `uv_read_stop()`, it stops holding the event loop: https://github.com/libuv/libuv/blob/v1.51.0/src/unix/stream.c#L1465-L1477
+    #[uws::uws_callback(export = "Bun__NodeHTTPResponse_updateParked", no_catch)]
+    pub(crate) fn update_parked(&self) {
+        let flags = self.flags.get();
+        let pending = self.body_still_arriving();
+        let parked = pending
+            && flags.contains(Flags::REQUEST_HAS_COMPLETED)
+            && self
+                .reader()
+                .is_some_and(|raw| raw.is_paused() && raw.has_fully_drained());
+        if parked == flags.contains(Flags::PARKED) {
+            return;
+        }
+        self.update_flags(|f| f.toggle(Flags::PARKED));
+        self.server.note_request_parked(parked);
+        if parked {
+            self.body_read_ref.unref(VirtualMachine::get());
+            if let Some(raw) = self.reader() {
+                Bun__NodeHTTP__onRequestParked(
+                    any_response_is_ssl(&raw) as core::ffi::c_int,
+                    raw.socket().cast(),
+                );
+            }
+        } else if pending {
+            self.body_read_ref.r#ref(VirtualMachine::get());
+        }
     }
 
     fn mark_socket_closed(&self) {
         self.update_flags(|f| f.insert(Flags::SOCKET_CLOSED));
         self.leave_pending(BodyReadState::Aborted);
+    }
+
+    /// The call that emits 'request' threw. The connection closes behind this response.
+    #[cold]
+    pub(crate) fn on_dispatch_threw(&self) {
+        let flags = self.flags.get();
+        if !flags.contains(Flags::CURRENT) {
+            return self.update_flags(|f| f.insert(Flags::DISPATCH_THREW));
+        }
+        // An ended response that still drains completes from `on_drain()` or `on_abort()`.
+        if flags.contains(Flags::ENDED) {
+            return;
+        }
+        if !self.is_socket_closed_or_closing()
+            && !flags.contains(Flags::REQUEST_HAS_COMPLETED)
+            && let Some(raw_response) = self.writer()
+            && raw_response.state().is_response_pending()
+        {
+            if raw_response.state().is_http_status_called() {
+                raw_response.end_without_body(true);
+            } else if raw_response.has_fully_drained() {
+                raw_response.end_stream(true);
+            } else {
+                raw_response.abandon();
+            }
+        }
+        self.update_flags(|f| f.insert(Flags::ENDED));
+        self.on_request_complete();
     }
 
     /// uws's per-connection body handler slot is still this request's.
@@ -713,24 +626,13 @@ impl NodeHTTPResponse {
 
     fn should_request_be_pending(&self) -> bool {
         let flags = self.flags.get();
-        // Once the socket is closed or has been adopted by the WebSocket
-        // layer, the HTTP request/response cycle is over — no further uws
-        // callbacks will arrive on the connection to balance the
-        // IS_REQUEST_PENDING ref, so report not-pending so
-        // `mark_request_as_done()` can release it.
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
+        // No further uws callback comes for `pending_ref`, so `mark_request_as_done()` has to release it.
+        if flags.contains(Flags::SOCKET_CLOSED) {
             return false;
         }
 
         // The body keeps the request pending only while uws still owes it chunks.
         let body_pending = self.body_still_arriving();
-
-        // A raw 'upgrade'/'connect' tunnel handoff ends the HTTP exchange the
-        // same way, except an Upgrade carrying a body keeps parsing as HTTP
-        // until the body's fin chunk (the actual tunnel start).
-        if flags.contains(Flags::TUNNELED) {
-            return body_pending;
-        }
 
         if flags.contains(Flags::ENDED) {
             // Pending until the request body is read and the response body has drained.
@@ -742,44 +644,31 @@ impl NodeHTTPResponse {
 
     fn mark_request_as_done(&self) {
         scoped_log!(NodeHTTPResponse, "markRequestAsDone()");
-        self.update_flags(|f| f.remove(Flags::IS_REQUEST_PENDING));
+        let _pending_ref = self.pending_ref.take();
+        // After an abort the promise may never settle.
+        let _dispatch_ref = self.take_dispatch_ref();
 
-        // The async path (`on_node_http_request`) stashes the
-        // handler's pending promise here and registers `then2` reactions that
-        // are responsible for releasing the server-handler ref (one of the
-        // initial 3). When the request is torn down via abort/socket-close
-        // those reactions may never fire (the JS-side resolve chain is broken
-        // once the socket is gone), which would strand that ref forever and
-        // leak the whole `NodeHTTPResponse` allocation. Treat a still-held
-        // promise as the ownership token for that ref: drop the strong root
-        // and release the ref here. `on_resolve`/`on_reject` observe the
-        // empty slot and skip their own deref, so a late settlement is a
-        // no-op rather than a double release.
-        let had_async_promise = self.promise.with_mut(|p| {
-            let had = p.has();
-            p.deinit();
-            had
-        });
-
-        let vm = vm_get();
+        let vm = VirtualMachine::get();
         self.clear_on_data_callback(self.get_this_value(), vm.global());
+        debug_assert!(!self.flags.get().contains(Flags::PARKED));
         self.clear_pending_pinned_write(vm.global(), JSValue::ZERO);
+        drop(self.held.replace(None));
 
-        let server = self.server;
-        self.poll_ref.with_mut(|r| r.unref(vm));
+        self.poll_ref.unref(vm);
         self.unregister_auto_flush();
+    }
 
-        server.on_request_complete();
+    /// Unroots `promise`.
+    fn take_dispatch_ref(&self) -> Option<RefPtr<Self>> {
+        self.promise.take().map(|(_, dispatch_ref)| dispatch_ref)
+    }
 
-        if had_async_promise {
-            self.deref();
-        }
-        self.deref();
+    pub(crate) fn is_request_pending(&self) -> bool {
+        self.pending_ref.is_some()
     }
 
     pub(crate) fn mark_request_as_done_if_necessary(&self) {
-        if self.flags.get().contains(Flags::IS_REQUEST_PENDING) && !self.should_request_be_pending()
-        {
+        if self.is_request_pending() && !self.should_request_be_pending() {
             self.mark_request_as_done();
         }
     }
@@ -797,11 +686,8 @@ impl NodeHTTPResponse {
         if flags.contains(Flags::SOCKET_CLOSED) {
             return;
         }
-        // Don't overwrite WebSocket user data
-        if !flags.contains(Flags::UPGRADED) {
-            if let Some(raw_response) = self.reader() {
-                raw_response.on_timeout(on_timeout_shim, self.as_ctx_ptr());
-            }
+        if let Some(raw_response) = self.reader() {
+            raw_response.on_timeout(on_timeout_shim, self.as_ctx_ptr());
         }
     }
 
@@ -816,7 +702,7 @@ impl NodeHTTPResponse {
             return true;
         }
         // The connection outlives the socket of a done request: do not read it.
-        if flags.is_done() || flags.contains(Flags::UPGRADED) {
+        if flags.is_done() {
             return false;
         }
         self.reader()
@@ -828,11 +714,8 @@ impl NodeHTTPResponse {
         if self.is_socket_closed_or_closing() {
             flags.insert(Flags::SOCKET_CLOSED);
         }
+        flags.set(Flags::IS_REQUEST_PENDING, self.is_request_pending());
         flags.bits() as i32
-    }
-
-    pub(crate) fn get_aborted(&self) -> bool {
-        self.is_socket_closed_or_closing()
     }
 
     pub(crate) fn get_has_body(&self) -> i32 {
@@ -840,19 +723,21 @@ impl NodeHTTPResponse {
         match self.body_read_state.get() {
             BodyReadState::None => {}
             BodyReadState::Pending => result |= 1 << 1,
-            BodyReadState::Complete | BodyReadState::Upgraded | BodyReadState::Detached => {
-                result |= 1 << 2
-            }
+            BodyReadState::Complete | BodyReadState::Detached => result |= 1 << 2,
             BodyReadState::Aborted => result |= 1 << 3,
         }
 
         result
     }
 
+    #[uws::uws_callback(export = "Bun__NodeHTTPResponse_bufferedAmount", no_catch)]
     pub(crate) fn get_buffered_amount(&self) -> u64 {
         let flags = self.flags.get();
         if flags.contains(Flags::REQUEST_HAS_COMPLETED) || flags.contains(Flags::SOCKET_CLOSED) {
             return 0;
+        }
+        if flags.contains(Flags::HOLDS) {
+            return self.held.get().as_ref().map_or(0, |held| held.len as u64);
         }
         if let Some(raw_response) = self.reader() {
             return raw_response
@@ -860,18 +745,6 @@ impl NodeHTTPResponse {
                 .saturating_add(self.pending_pinned_write.get().remaining.len() as u64);
         }
         0
-    }
-
-    pub(crate) fn js_ref(&self) {
-        if !self.is_done() {
-            self.poll_ref.with_mut(|r| r.r#ref(vm_get()));
-        }
-    }
-
-    pub(crate) fn js_unref(&self) {
-        if !self.is_done() {
-            self.poll_ref.with_mut(|r| r.unref(vm_get()));
-        }
     }
 }
 
@@ -894,8 +767,8 @@ impl NodeHTTPResponse {
     pub(crate) fn write_head(
         &self,
         cx: &mut JsScope<'_>,
-        status_code: i32,
-        status_message: Option<&[u8]>,
+        status_code: u16,
+        status_message: Option<bun_core::String>,
         headers: JsLocal<'_>,
         auto_header_bits: u32,
         keep_alive_timeout_secs: u32,
@@ -906,7 +779,10 @@ impl NodeHTTPResponse {
         } else {
             JSValue::UNDEFINED
         };
-        let status_message_bytes: &[u8] = status_message.unwrap_or_default();
+        // The status line is Latin-1, like Node's.
+        let status_message = status_message.unwrap_or_default();
+        let status_message = latin1_of(&status_message);
+        let status_message_bytes: &[u8] = &status_message;
 
         if self.is_requested_completed_or_ended() {
             return err_throw(
@@ -916,20 +792,22 @@ impl NodeHTTPResponse {
             );
         }
 
-        let flags = self.flags.get();
-        let Some(raw_response) = self.writer() else {
-            // We haven't emitted the "close" event yet.
-            return Ok(());
-        };
-        if flags.contains(Flags::UPGRADED) || self.is_socket_closed_or_closing() {
+        if self.is_socket_closed_or_closing() {
             // We haven't emitted the "close" event yet.
             return Ok(());
         }
-
-        let state = raw_response.state();
-        handle_ended_if_necessary(state, global_object)?;
-
-        if state.is_http_status_called() {
+        let has_head = if let Some(raw_response) = self.writer() {
+            let state = raw_response.state();
+            handle_ended_if_necessary(state, global_object)?;
+            state.is_http_status_called()
+        } else {
+            self.held.get().as_ref().is_some_and(|held| {
+                held.parts
+                    .iter()
+                    .any(|part| matches!(part, Held::Head { .. }))
+            })
+        };
+        if has_head {
             return err_throw(
                 global_object,
                 ErrorCode::ERR_HTTP_HEADERS_SENT,
@@ -937,26 +815,22 @@ impl NodeHTTPResponse {
             );
         }
 
-        // Validate status message does not contain invalid characters (defense-in-depth
-        // against HTTP response splitting). Matches Node.js checkInvalidHeaderChar:
-        // rejects any char not in [\t\x20-\x7e\x80-\xff].
-        for &c in status_message_bytes {
-            if c != b'\t' && (c < 0x20 || c == 0x7f) {
-                return err_throw(
-                    global_object,
-                    ErrorCode::ERR_INVALID_CHAR,
-                    "Invalid character in statusMessage",
-                );
-            }
+        // ServerResponse checks earlier, and user code can run in between. Node's checkInvalidHeaderChar.
+        if status_message_bytes
+            .iter()
+            .any(|&c| c != b'\t' && (c < 0x20 || c == 0x7f))
+        {
+            return err_throw(
+                global_object,
+                ErrorCode::ERR_INVALID_CHAR,
+                "Invalid character in statusMessage",
+            );
         }
 
         'do_it: {
             if status_message_bytes.is_empty() {
-                if let Some(status_message) =
-                    HTTPStatusText::get(u16::try_from(status_code).expect("int cast"))
-                {
-                    write_head_internal(
-                        &raw_response,
+                if let Some(status_message) = HTTPStatusText::get(status_code) {
+                    self.send_head(
                         global_object,
                         status_message,
                         headers_object_value,
@@ -975,7 +849,7 @@ impl NodeHTTPResponse {
 
             // 256-byte stack buffer + plain memcpy. The previous Vec + write! +
             // BStr-Display path showed up at 0.54% incl in perf (core::fmt vtable
-            // + BStr UTF-8 chunk-validation). status_code is 100..=999 → always 3 digits.
+            // + BStr UTF-8 chunk-validation).
             let mut itoa_buf = bun_core::fmt::ItoaBuf::new();
             let code = bun_core::fmt::itoa(&mut itoa_buf, status_code);
             let n = code.len() + 1 + message.len();
@@ -985,8 +859,7 @@ impl NodeHTTPResponse {
                 stack_buf[..code.len()].copy_from_slice(code);
                 stack_buf[code.len()] = b' ';
                 stack_buf[code.len() + 1..n].copy_from_slice(message);
-                write_head_internal(
-                    &raw_response,
+                self.send_head(
                     global_object,
                     &stack_buf[..n],
                     headers_object_value,
@@ -999,8 +872,7 @@ impl NodeHTTPResponse {
                 heap.extend_from_slice(code);
                 heap.push(b' ');
                 heap.extend_from_slice(message);
-                write_head_internal(
-                    &raw_response,
+                self.send_head(
                     global_object,
                     &heap,
                     headers_object_value,
@@ -1022,8 +894,8 @@ impl NodeHTTPResponse {
         &self,
         this_value: JsWrapper<'_, Self>,
         cx: &mut JsScope<'_>,
-        status_code: i32,
-        status_message: Option<&[u8]>,
+        status_code: u16,
+        status_message: Option<bun_core::String>,
         headers: JsLocal<'_>,
         chunk: Option<StringOrJsBytes<'_>>,
         encoding: JsLocal<'_>,
@@ -1031,13 +903,66 @@ impl NodeHTTPResponse {
         auto_header_bits: u32,
         keep_alive_timeout_secs: u32,
     ) -> JsResult<JSValue> {
-        // Same gate as cork(): the old flow threw ERR_STREAM_ALREADY_FINISHED
-        // from cork() before either phase ran.
+        self.write_head_and::<true>(
+            this_value.to_js(),
+            cx,
+            status_code,
+            status_message,
+            headers,
+            chunk,
+            encoding,
+            JSValue::UNDEFINED,
+            strict_content_length,
+            auto_header_bits,
+            keep_alive_timeout_secs,
+        )
+    }
+
+    /// The first `res.write()`: the head and the chunk in one call, so every argument is converted before a byte is sent.
+    pub(crate) fn write_head_and_write(
+        &self,
+        cx: &mut JsScope<'_>,
+        status_code: u16,
+        status_message: Option<bun_core::String>,
+        headers: JsLocal<'_>,
+        chunk: Option<StringOrJsBytes<'_>>,
+        encoding: JsLocal<'_>,
+        callback: Option<JsLocal<'_, Callable>>,
+        strict_content_length: Option<f64>,
+        auto_header_bits: u32,
+        keep_alive_timeout_secs: u32,
+    ) -> JsResult<JSValue> {
+        self.write_head_and::<false>(
+            JSValue::ZERO,
+            cx,
+            status_code,
+            status_message,
+            headers,
+            chunk,
+            encoding,
+            callback.map_or(JSValue::UNDEFINED, JsLocal::to_js),
+            strict_content_length,
+            auto_header_bits,
+            keep_alive_timeout_secs,
+        )
+    }
+
+    fn write_head_and<const IS_END: bool>(
+        &self,
+        this_value: JSValue,
+        cx: &mut JsScope<'_>,
+        status_code: u16,
+        status_message: Option<bun_core::String>,
+        headers: JsLocal<'_>,
+        chunk: Option<StringOrJsBytes<'_>>,
+        encoding: JsLocal<'_>,
+        callback: JSValue,
+        strict_content_length: Option<f64>,
+        auto_header_bits: u32,
+        keep_alive_timeout_secs: u32,
+    ) -> JsResult<JSValue> {
         let flags = self.flags.get();
-        if flags.contains(Flags::REQUEST_HAS_COMPLETED)
-            || flags.contains(Flags::SOCKET_CLOSED)
-            || flags.contains(Flags::UPGRADED)
-        {
+        if flags.contains(Flags::REQUEST_HAS_COMPLETED) || flags.contains(Flags::SOCKET_CLOSED) {
             return err_throw(
                 cx.global(),
                 ErrorCode::ERR_STREAM_ALREADY_FINISHED,
@@ -1045,32 +970,35 @@ impl NodeHTTPResponse {
             );
         }
 
-        // BACKREF: same keep-alive pattern as cork() — either phase can reach
-        // JS (string coercions, drain callbacks), which could drop the last
-        // reference to this response mid-call.
-        let this = bun_ptr::BackRef::from(ptr::NonNull::from(self));
-        let _guard = self.ref_guard();
+        // Whatever throws, throws before the first byte of the head.
+        let chunk = Chunk::from_js(cx.global(), chunk, encoding.to_js())?;
+        self.check_content_length::<IS_END>(cx.global(), chunk.len(), strict_content_length)?;
 
-        if let Some(written) = this.write_whole_response(
-            this_value.to_js(),
-            cx.global(),
-            status_code,
-            status_message,
-            headers.to_js(),
-            WholeBody::Converted(chunk.as_ref()),
-            encoding.to_js(),
-            strict_content_length,
-            auto_header_bits,
-            keep_alive_timeout_secs,
-        ) {
+        if IS_END
+            && encoding.to_js().is_undefined_or_null()
+            && status_message
+                .as_ref()
+                .is_none_or(|message| message.is_8bit())
+            && let Some(written) = self.write_whole_response(
+                this_value,
+                cx.global(),
+                status_code,
+                status_message.as_ref().map(|message| message.latin1()),
+                headers.to_js(),
+                chunk.bytes.slice(),
+                None,
+                auto_header_bits,
+                keep_alive_timeout_secs,
+            )
+        {
             return Ok(written);
         }
 
-        let raw_response = this.writer();
+        let raw_response = self.writer();
         let mut result: JsResult<JSValue> = Ok(JSValue::UNDEFINED);
         {
             let run = || -> JsResult<JSValue> {
-                this.write_head(
+                self.write_head(
                     cx,
                     status_code,
                     status_message,
@@ -1078,23 +1006,10 @@ impl NodeHTTPResponse {
                     auto_header_bits,
                     keep_alive_timeout_secs,
                 )?;
-                this.resume_socket();
-                this.write_or_end::<true>(
-                    this_value.to_js(),
-                    cx.global(),
-                    chunk,
-                    encoding.to_js(),
-                    JSValue::UNDEFINED,
-                    strict_content_length,
-                )
+                self.send::<IS_END>(cx.global(), chunk, callback, None)
             };
             if let Some(raw_response) = raw_response {
-                raw_response.corked(|| {
-                    // Capture `this` so a `self`-derived pointer reaches the
-                    // FFI closure-data slot (see cork()'s R-2 note).
-                    let _escape = this;
-                    result = run();
-                });
+                raw_response.corked(|| result = run());
             } else {
                 result = run();
             }
@@ -1175,34 +1090,25 @@ impl NodeHTTPResponse {
         let flags = self.flags.get();
         if flags.contains(Flags::REQUEST_HAS_COMPLETED)
             || flags.contains(Flags::SOCKET_CLOSED)
-            || flags.contains(Flags::UPGRADED)
+            || !encoding.to_js().is_undefined_or_null()
         {
             return Ok(JSValue::UNDEFINED);
         }
 
-        let this = bun_ptr::BackRef::from(ptr::NonNull::from(self));
-        let _guard = self.ref_guard();
-        Ok(this
+        Ok(self
             .write_whole_response(
                 this_value.to_js(),
                 cx.global(),
-                status_code,
+                status_code as u16,
                 status_message,
                 headers.to_js(),
-                WholeBody::InPlace(body),
-                encoding.to_js(),
+                body,
                 strict_content_length,
                 auto_header_bits as u32,
                 keep_alive_timeout_secs as u32,
             )
             .unwrap_or(JSValue::UNDEFINED))
     }
-}
-
-#[derive(Clone, Copy)]
-enum WholeBody<'a, 'b> {
-    InPlace(&'a [u8]),
-    Converted(Option<&'a StringOrJsBytes<'b>>),
 }
 
 fn bytes_of_short_chunk<'a>(chunk: JSValue) -> Option<&'a [u8]> {
@@ -1226,41 +1132,37 @@ impl NodeHTTPResponse {
         &self,
         this_value: JSValue,
         global_object: &JSGlobalObject,
-        status_code: i32,
+        status_code: u16,
         status_message: Option<&[u8]>,
         headers: JSValue,
-        body: WholeBody<'_, '_>,
-        encoding: JSValue,
+        bytes: &[u8],
         strict_content_length: Option<f64>,
         auto_header_bits: u32,
         keep_alive_timeout_secs: u32,
     ) -> Option<JSValue> {
-        if !encoding.is_undefined_or_null() {
-            return None;
-        }
         let mut written_status = [0u8; 128];
         let status: &[u8] = match status_message {
-            None => HTTPStatusText::get(u16::try_from(status_code).expect("int cast"))?,
+            None => HTTPStatusText::get(status_code)?,
             Some(message) => {
+                let mut itoa_buf = bun_core::fmt::ItoaBuf::new();
+                let code = bun_core::fmt::itoa(&mut itoa_buf, status_code);
+                let start = code.len() + 1;
                 if message.is_empty()
-                    || message.len() > written_status.len() - 4
+                    || message.len() > written_status.len() - start
                     || !message.iter().all(|c| (0x20..=0x7e).contains(c))
                 {
                     return None;
                 }
-                let mut itoa_buf = bun_core::fmt::ItoaBuf::new();
-                written_status[..3]
-                    .copy_from_slice(bun_core::fmt::itoa(&mut itoa_buf, status_code));
-                written_status[3] = b' ';
-                written_status[4..4 + message.len()].copy_from_slice(message);
-                &written_status[..4 + message.len()]
+                written_status[..code.len()].copy_from_slice(code);
+                written_status[code.len()] = b' ';
+                written_status[start..start + message.len()].copy_from_slice(message);
+                &written_status[..start + message.len()]
             }
         };
 
         let flags = self.flags.get();
         let raw_response = self.writer()?;
         if flags.is_requested_completed_or_ended()
-            || flags.contains(Flags::UPGRADED)
             || self.is_socket_closed_or_closing()
             || self.pending_pinned_write.get().is_some()
         {
@@ -1276,24 +1178,6 @@ impl NodeHTTPResponse {
             uws::AnyResponse::H3(_) | uws::AnyResponse::H2(_) => return None,
         };
 
-        let utf8;
-        let buffer;
-        let bytes: &[u8] = match body {
-            WholeBody::InPlace(bytes) => bytes,
-            WholeBody::Converted(None) => &[],
-            WholeBody::Converted(Some(StringOrJsBytes::String(string))) => {
-                if string.length() > PINNED_WRITE_THRESHOLD {
-                    return None;
-                }
-                utf8 = string.to_utf8();
-                utf8.slice()
-            }
-            WholeBody::Converted(Some(StringOrJsBytes::Bytes(bytes))) => {
-                buffer =
-                    bun_jsc::MarkedArrayBuffer::from_array_buffer(global_object, bytes.to_js());
-                buffer.slice()
-            }
-        };
         let bytes_written = self.bytes_written.get().saturating_add(bytes.len());
         if strict_content_length
             .is_some_and(|length| bytes_written as u64 != (length as i64).max(0) as u64)
@@ -1333,60 +1217,84 @@ impl NodeHTTPResponse {
     }
 }
 
-fn write_head_internal(
-    response: &uws::AnyResponse,
-    global_object: &JSGlobalObject,
-    status_message: &[u8],
-    headers: JSValue,
-    auto_header_bits: u32,
-    keep_alive_timeout_secs: u32,
-) -> JsResult<()> {
-    scoped_log!(
-        NodeHTTPResponse,
-        "writeHeadInternal({})",
-        BStr::new(status_message)
-    );
-    type WriteHead =
-        extern "C" fn(&JSGlobalObject, *const u8, usize, JSValue, u32, u32, *mut c_void);
-    let (write_head, response): (WriteHead, *mut c_void) = match response {
-        uws::AnyResponse::TCP(tcp) => (NodeHTTPServer__writeHead_http, (*tcp).cast::<c_void>()),
-        uws::AnyResponse::SSL(ssl) => (NodeHTTPServer__writeHead_https, (*ssl).cast::<c_void>()),
-        uws::AnyResponse::H3(_) | uws::AnyResponse::H2(_) => {
-            bun_core::Output::panic(format_args!("node:http responses are always HTTP/1"));
-        }
-    };
-    bun_jsc::from_js_host_call_generic(global_object, || {
-        write_head(
-            global_object,
-            status_message.as_ptr(),
-            status_message.len(),
-            headers,
-            auto_header_bits,
-            keep_alive_timeout_secs,
-            response,
-        )
-    })
-}
-
 impl NodeHTTPResponse {
+    fn send_head(
+        &self,
+        global_object: &JSGlobalObject,
+        status: &[u8],
+        headers: JSValue,
+        auto_header_bits: u32,
+        keep_alive_timeout_secs: u32,
+    ) -> JsResult<()> {
+        scoped_log!(NodeHTTPResponse, "sendHead({})", BStr::new(status));
+        type WriteHead =
+            extern "C" fn(&JSGlobalObject, *const u8, usize, JSValue, u32, u32, *mut c_void);
+        let (write_head, response): (WriteHead, *mut c_void) = match self.writer() {
+            Some(uws::AnyResponse::TCP(tcp)) => (NodeHTTPServer__writeHead_http, tcp.cast()),
+            Some(uws::AnyResponse::SSL(ssl)) => (NodeHTTPServer__writeHead_https, ssl.cast()),
+            Some(uws::AnyResponse::H3(_) | uws::AnyResponse::H2(_)) => {
+                bun_core::Output::panic(format_args!("node:http responses are always HTTP/1"));
+            }
+            None if self.holds() => {
+                extern "C" fn reserve(bytes: *mut c_void, len: usize) -> *mut u8 {
+                    // SAFETY: the `bytes` below, which nothing else uses during the call.
+                    let bytes = unsafe { &mut *bytes.cast::<Vec<u8>>() };
+                    bytes.resize(len, 0);
+                    bytes.as_mut_ptr()
+                }
+                let mut bytes = Vec::<u8>::new();
+                let state = bun_jsc::from_js_host_call_generic(global_object, || {
+                    NodeHTTPServer__renderHead(
+                        global_object,
+                        status.as_ptr(),
+                        status.len(),
+                        headers,
+                        auto_header_bits,
+                        keep_alive_timeout_secs,
+                        (&raw mut bytes).cast(),
+                        reserve,
+                    )
+                })?;
+                self.hold(Held::Head { bytes, state });
+                return Ok(());
+            }
+            None => return Ok(()),
+        };
+        bun_jsc::from_js_host_call_generic(global_object, || {
+            write_head(
+                global_object,
+                status.as_ptr(),
+                status.len(),
+                headers,
+                auto_header_bits,
+                keep_alive_timeout_secs,
+                response,
+            )
+        })
+    }
+
     pub(crate) fn write_continue(&self, cx: &mut JsScope<'_>) -> JsResult<()> {
-        let global_object = cx.global();
+        self.send_informational(cx.global(), b"HTTP/1.1 100 Continue\r\n\r\n")
+    }
+
+    fn send_informational(&self, global_object: &JSGlobalObject, bytes: &[u8]) -> JsResult<()> {
         if self.is_done() || self.is_socket_closed_or_closing() {
             return Ok(());
         }
         let Some(raw_response) = self.writer() else {
+            if self.holds() {
+                self.hold(Held::Informational(bytes.into()));
+            }
             return Ok(());
         };
-        let state = raw_response.state();
-        handle_ended_if_necessary(state, global_object)?;
-
-        raw_response.write_continue();
+        handle_ended_if_necessary(raw_response.state(), global_object)?;
+        raw_response.write_informational(bytes);
+        // The socket is corked until the handler returns. Flush now: a 1xx is only useful ahead of the final response.
+        raw_response.send_corked();
         Ok(())
     }
 
-    // Writes a caller-built 1xx informational response block to the same
-    // AsyncSocket buffer writeStatus/end use, so a pipelined replay stays
-    // ordered ahead of the final response bytes (node:http _writeRaw).
+    /// A 1xx response that the caller rendered.
     pub(crate) fn write_informational(
         &self,
         cx: &mut JsScope<'_>,
@@ -1406,17 +1314,41 @@ impl NodeHTTPResponse {
 
         let string_or_buffer =
             StringOrBuffer::from_string_or_js_bytes(global_object, chunk, encoding);
-
-        if self.is_done() || self.is_socket_closed_or_closing() {
-            return Ok(());
-        }
-        let Some(raw_response) = self.writer() else {
-            return Ok(());
-        };
-        handle_ended_if_necessary(raw_response.state(), global_object)?;
-        raw_response.write_informational(string_or_buffer.slice());
-        Ok(())
+        self.send_informational(global_object, string_or_buffer.slice())
     }
+
+    /// `trailers`: "name: value\r\n" lines. They're Latin-1, like Node's, and `addTrailers()` has refused code units above 0xFF.
+    pub(crate) fn set_trailers(&self, trailers: &bun_core::String) {
+        if trailers.is_empty() || self.is_done() || self.is_socket_closed_or_closing() {
+            return;
+        }
+        let bytes = latin1_of(trailers);
+        if let Some(raw_response) = self.writer() {
+            set_response_trailers(raw_response, &bytes);
+        } else if self.holds() {
+            self.hold(Held::Trailers(bytes.into()));
+        }
+    }
+}
+
+fn set_response_trailers(raw_response: uws::AnyResponse, trailers: &[u8]) {
+    Bun__NodeHTTP__setResponseTrailers(
+        any_response_is_ssl(&raw_response),
+        raw_response.socket().cast(),
+        trailers.as_ptr(),
+        trailers.len(),
+    );
+}
+
+fn latin1_of(string: &bun_core::String) -> Cow<'_, [u8]> {
+    if string.is_8bit() {
+        return Cow::Borrowed(string.latin1());
+    }
+    string
+        .utf16()
+        .iter()
+        .map(|&unit| u8::try_from(unit).unwrap_or(b'?'))
+        .collect()
 }
 
 #[repr(u8)]
@@ -1434,7 +1366,7 @@ impl NodeHTTPResponse {
         if self.flags.get().contains(Flags::REQUEST_HAS_COMPLETED) {
             if EVENT == AbortEvent::Abort {
                 // The socket is gone — no further uws callback will arrive to
-                // balance the IS_REQUEST_PENDING ref. `on_request_complete()`
+                // release `pending_ref`. `on_request_complete()`
                 // can set REQUEST_HAS_COMPLETED while `body_read_state` is
                 // still `.pending` (a custom `ondata` reader keeps the body
                 // pending across `res.end()`, see `write_or_end`), in which case
@@ -1465,9 +1397,9 @@ impl NodeHTTPResponse {
         };
         if let Some(on_aborted) = js::on_aborted_get_cached(js_this) {
             if on_aborted.is_cell() {
-                let vm = vm_get();
+                let vm = VirtualMachine::get();
                 let global_this = vm.global();
-                let event_loop = vm.event_loop_ref();
+                let event_loop = vm.event_loop();
 
                 event_loop.run_callback(
                     bun_event_loop::ContextId::NONE,
@@ -1487,8 +1419,9 @@ impl NodeHTTPResponse {
             // Release the pin + owner + GC root atomically before any user JS
             // (on_data_or_aborted runs the ondata callback). Clearing the slot
             // alone would un-root `pinned_value` while it is still read later.
-            self.clear_pending_pinned_write(vm_get().global(), js_this);
-            self.on_data_or_aborted(b"", true, AbortEvent::Abort, js_this);
+            self.clear_pending_pinned_write(VirtualMachine::get().global(), js_this);
+            let callback = js::on_data_get_cached(js_this);
+            self.on_data_or_aborted(b"", true, AbortEvent::Abort, callback);
         }
 
         // The connection is released before the guard's release because
@@ -1516,16 +1449,11 @@ impl NodeHTTPResponse {
     pub(crate) fn on_read_parsed(&self) {
         // Same test as notify_when_read_parsed: a TLS close that waits for spilled bytes leaves the socket open.
         let flags = self.flags.get();
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
+        if flags.contains(Flags::SOCKET_CLOSED) {
             return;
         }
-        let armed = self.armed_this_value.get();
-        let this_value = if armed.is_empty() {
-            self.get_this_value()
-        } else {
-            armed
-        };
-        self.on_data_or_aborted(&[], false, AbortEvent::ReadParsed, this_value);
+        let callback = js::on_data_get_cached(self.get_this_value());
+        self.on_data_or_aborted(&[], false, AbortEvent::ReadParsed, callback);
     }
 
     pub(crate) fn notify_when_read_parsed(&self) -> bool {
@@ -1533,7 +1461,7 @@ impl NodeHTTPResponse {
         let Some(raw) = self.reader() else {
             return false;
         };
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
+        if flags.contains(Flags::SOCKET_CLOSED) {
             return false;
         }
         Bun__NodeHTTP__notifyWhenReadParsed(
@@ -1547,22 +1475,102 @@ impl NodeHTTPResponse {
         self.mark_socket_closed();
     }
 
-    /// The server socket makes this queued response the connection's current response.
-    #[uws::uws_callback(export = "Bun__NodeHTTPResponse_grantConnection", no_catch)]
-    pub(crate) fn grant_connection(&self) {
-        if self.reader().is_none() {
-            return;
+    /// The turn of a queued response: takes the connection, sends what it held, and calls `onwritable` if that leaves nothing to send. Returns false if it can't be sent.
+    pub(crate) fn start(&self, cx: &mut JsScope<'_>) -> JsResult<bool> {
+        let flags = self.flags.get();
+        if !self.holds() || (flags.contains(Flags::DISPATCH_THREW) && !flags.contains(Flags::ENDED))
+        {
+            return Ok(false);
         }
-        self.update_flags(|f| f.insert(Flags::CURRENT));
+        let Some(raw_response) = self.reader() else {
+            return Ok(false);
+        };
+        let js_this = self.this_value.get();
+        if !Bun__NodeHTTP__startResponse(
+            any_response_is_ssl(&raw_response),
+            raw_response.socket().cast(),
+            js_this,
+        ) {
+            return Ok(false);
+        }
+        self.update_flags(|f| {
+            f.remove(Flags::HOLDS);
+            f.insert(Flags::CURRENT);
+        });
+        let Some(held) = self.held.replace(None) else {
+            return Ok(true);
+        };
+        let global_object = cx.global();
+        let _guard = self.ref_guard();
+        let on_writable = js::on_writable_get_cached(js_this).filter(|cb| cb.is_cell());
+        raw_response.corked(|| {
+            for part in held.parts {
+                if self.flags.get().contains(Flags::SOCKET_CLOSED) {
+                    break;
+                }
+                match part {
+                    Held::Informational(bytes) => raw_response.write_informational(&bytes),
+                    Held::Head { bytes, state } => NodeHTTPServer__sendHead(
+                        any_response_is_ssl(&raw_response),
+                        raw_response.socket().cast(),
+                        bytes.as_ptr(),
+                        bytes.len(),
+                        state,
+                    ),
+                    Held::FlushHeaders => raw_response.flush_headers(false),
+                    Held::Trailers(bytes) => set_response_trailers(raw_response, &bytes),
+                    Held::Write(bytes) => {
+                        self.spill_pending_pinned_write(global_object);
+                        let chunk = Chunk {
+                            bytes,
+                            buffer_value: None,
+                        };
+                        self.send_chunk(js_this, global_object, chunk, JSValue::UNDEFINED);
+                    }
+                    Held::End(bytes) => {
+                        self.spill_pending_pinned_write(global_object);
+                        self.send_last_chunk(js_this, global_object, bytes.slice());
+                    }
+                }
+            }
+        });
+
+        let flags = self.flags.get();
+        if !flags.contains(Flags::REQUEST_HAS_COMPLETED) {
+            if !flags.contains(Flags::SOCKET_CLOSED) {
+                // While uWS parses this socket, the cork outlasts `corked()`.
+                raw_response.send_corked();
+            }
+            if self.flags.get().contains(Flags::SOCKET_CLOSED) {
+                return Ok(true);
+            }
+            if flags.contains(Flags::ENDED) || self.has_unflushed_write() {
+                if let Some(on_writable) = on_writable {
+                    js::on_writable_set_cached(js_this, global_object, on_writable);
+                }
+                raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
+                return Ok(true);
+            }
+            raw_response.clear_on_writable();
+        }
+        js::on_writable_set_cached(js_this, global_object, JSValue::ZERO);
+        if let Some(on_writable) = on_writable {
+            on_writable.call(
+                global_object,
+                JSValue::UNDEFINED,
+                &[JSValue::js_number_from_int32(0)],
+            )?;
+        }
+        Ok(true)
     }
 
-    /// `js_this` is this response's wrapper. `adopted`: a WebSocket has the socket, so nothing of it is touched.
+    /// `js_this` is this response's wrapper.
     #[uws::uws_callback(export = "Bun__NodeHTTPResponse_takeBackConnection", no_catch)]
     #[inline]
-    pub(crate) fn take_back_connection(&self, js_this: JSValue, adopted: bool) {
+    pub(crate) fn take_back_connection(&self, js_this: JSValue) {
         let flags = self.flags.get();
-        if flags.intersects(Flags::IS_REQUEST_PENDING | Flags::UPGRADED) {
-            return self.take_back_unfinished_connection(js_this, adopted);
+        if self.is_request_pending() {
+            return self.take_back_unfinished_connection(js_this);
         }
         // Finished, the case of each keep-alive request: `mark_request_as_done()` left nothing of it on the connection.
         self.connection.release();
@@ -1571,25 +1579,20 @@ impl NodeHTTPResponse {
 
     #[cold]
     #[inline(never)]
-    fn take_back_unfinished_connection(&self, js_this: JSValue, adopted: bool) {
+    fn take_back_unfinished_connection(&self, js_this: JSValue) {
         scoped_log!(NodeHTTPResponse, "takeBackConnection");
         let flags = self.flags.get();
-        if flags.contains(Flags::UPGRADED) {
-            // It handed the socket to the WebSocket itself.
-            return;
-        }
-
         let _guard = self.ref_guard();
         let global_object = self.server.global_this();
         let pinned = self.pending_pinned_write.get();
         if pinned.is_some() {
             // The bytes that a write() already counted go out before the next response.
-            if !adopted && let Some(raw_response) = self.writer() {
+            if let Some(raw_response) = self.writer() {
                 raw_response.spill_body(pinned.remaining());
             }
             self.clear_pending_pinned_write(global_object, js_this);
         }
-        if !adopted && let Some(raw_response) = self.reader() {
+        if let Some(raw_response) = self.reader() {
             raw_response.clear_handlers_of(self.as_ctx_ptr());
         }
         self.connection.release();
@@ -1604,14 +1607,6 @@ impl NodeHTTPResponse {
         } else {
             self.mark_request_as_done_if_necessary();
         }
-    }
-
-    /// Flag-only: the pending-request release happens deterministically in
-    /// the dispatch tail (`on_node_http_request*` in `mod.rs`) or, for an
-    /// Upgrade with a body, at the body's fin chunk.
-    #[uws::uws_callback(export = "Bun__NodeHTTPResponse_markTunneled", no_catch)]
-    pub(crate) fn mark_tunneled(&self) {
-        self.update_flags(|f| f.insert(Flags::TUNNELED));
     }
 
     /// A raw write or a FIN on the socket has to go out behind the zero-copy tail of an earlier `write()`.
@@ -1631,7 +1626,6 @@ impl NodeHTTPResponse {
         let ended = flags.contains(Flags::REQUEST_HAS_COMPLETED) || flags.contains(Flags::ENDED);
         if self.reader().is_none()
             || flags.contains(Flags::SOCKET_CLOSED)
-            || flags.contains(Flags::UPGRADED)
             || (ended && !self.body_still_arriving())
         {
             return false;
@@ -1649,7 +1643,6 @@ impl NodeHTTPResponse {
             && !flags.contains(Flags::REQUEST_HAS_COMPLETED)
             && !flags.contains(Flags::SOCKET_CLOSED)
             && !flags.contains(Flags::ENDED)
-            && !flags.contains(Flags::UPGRADED)
     }
 
     pub(crate) fn on_request_complete(&self) {
@@ -1658,8 +1651,9 @@ impl NodeHTTPResponse {
         }
         scoped_log!(NodeHTTPResponse, "onRequestComplete");
         self.update_flags(|f| f.insert(Flags::REQUEST_HAS_COMPLETED));
-        self.poll_ref.with_mut(|r| r.unref(vm_get()));
+        self.poll_ref.unref(VirtualMachine::get());
 
+        self.update_parked();
         self.mark_request_as_done_if_necessary();
     }
 }
@@ -1667,17 +1661,11 @@ impl NodeHTTPResponse {
 pub(crate) fn on_resolve(
     cx: &mut JsScope<'_>,
     _: JsLocal<'_>,
-    (this, wrapper): (&NodeHTTPResponse, JsLocal<'_>),
+    (this, wrapper): (&RefPtr<NodeHTTPResponse>, JsLocal<'_>),
 ) {
     scoped_log!(NodeHTTPResponse, "onResolve");
     let global_object = cx.global();
-    // `promise` non-empty is the ownership token for the server-handler ref;
-    // `mark_request_as_done` may have already released it on abort.
-    let had_promise = this.promise.with_mut(|p| {
-        let had = p.has();
-        p.deinit();
-        had
-    });
+    let _dispatch_ref = this.take_dispatch_ref();
     this.maybe_stop_reading_body(wrapper.to_js());
 
     let flags = this.flags.get();
@@ -1699,32 +1687,19 @@ pub(crate) fn on_resolve(
         }
         this.on_request_complete();
     }
-
-    if had_promise {
-        this.deref();
-    }
 }
 
 pub(crate) fn on_reject(
     cx: &mut JsScope<'_>,
     err: JsLocal<'_>,
-    (this, wrapper): (&NodeHTTPResponse, JsLocal<'_>),
+    (this, wrapper): (&RefPtr<NodeHTTPResponse>, JsLocal<'_>),
 ) {
     let global_object = cx.global();
-    // `promise` non-empty is the ownership token for the server-handler ref;
-    // `mark_request_as_done` may have already released it on abort.
-    let had_promise = this.promise.with_mut(|p| {
-        let had = p.has();
-        p.deinit();
-        had
-    });
+    let _dispatch_ref = this.take_dispatch_ref();
     this.maybe_stop_reading_body(wrapper.to_js());
 
     let flags = this.flags.get();
-    if !flags.contains(Flags::REQUEST_HAS_COMPLETED)
-        && !flags.contains(Flags::UPGRADED)
-        && !this.is_socket_closed_or_closing()
-    {
+    if !flags.contains(Flags::REQUEST_HAS_COMPLETED) && !this.is_socket_closed_or_closing() {
         let this_value = this.get_this_value();
         if !this_value.is_empty() {
             js::on_aborted_set_cached(this_value, global_object, JSValue::ZERO);
@@ -1745,22 +1720,79 @@ pub(crate) fn on_reject(
         this.on_request_complete();
     }
 
-    let _ = bun_vm_mut(global_object).uncaught_exception(global_object, err.to_js(), true);
-    if had_promise {
-        this.deref();
+    let _ = VirtualMachine::get().uncaught_exception(global_object, err.to_js(), true);
+}
+
+/// The chunk of a `write()` or an `end()`, once its encoding is known to be valid.
+struct Chunk {
+    bytes: StringOrBuffer<'static>,
+    /// The JS buffer `bytes` points into.
+    buffer_value: Option<JSValue>,
+}
+
+impl Chunk {
+    fn from_js(
+        global_object: &JSGlobalObject,
+        chunk: Option<StringOrJsBytes<'_>>,
+        encoding_value: JSValue,
+    ) -> JsResult<Self> {
+        let Some(chunk) = chunk else {
+            return Ok(Self {
+                bytes: StringOrBuffer::EMPTY,
+                buffer_value: None,
+            });
+        };
+        let buffer_value = match &chunk {
+            StringOrJsBytes::Bytes(bytes) => Some(bytes.to_js()),
+            StringOrJsBytes::String(_) => None,
+        };
+        let mut encoding = Encoding::Utf8;
+        // Like Writable.prototype.write: a falsy encoding means the default.
+        if !encoding_value.is_falsey() {
+            let known = if encoding_value.is_string() {
+                Encoding::from_js(encoding_value, global_object)?
+            } else {
+                None
+            };
+            encoding = match known {
+                Some(e) => e,
+                None => {
+                    let name = if encoding_value.is_string() {
+                        encoding_value.to_bun_string(global_object)?
+                    } else {
+                        JSGlobalObject::inspect_for_error_message(global_object, encoding_value)?
+                    };
+                    return Err(global_object
+                        .err(
+                            ErrorCode::UNKNOWN_ENCODING,
+                            format_args!("Unknown encoding: {}", name),
+                        )
+                        .throw());
+                }
+            };
+        }
+        Ok(Self {
+            bytes: StringOrBuffer::from_string_or_js_bytes(global_object, chunk, encoding),
+            buffer_value,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.slice().len()
     }
 }
 
 impl NodeHTTPResponse {
     pub(crate) fn abort(&self, cx: &mut JsScope<'_>) {
         let global_object = cx.global();
-        if self.is_done() {
+        // A queued response has nothing on the connection. The connection closes at its turn.
+        if self.is_done() || !self.flags.get().contains(Flags::CURRENT) {
             return;
         }
 
         // uws is parsing this socket: it delivers the rest of the read, then closes (on_abort runs then).
         if let Some(raw_response) = self.reader()
-            && raw_response.close_after_message_if_parsing()
+            && raw_response.close_after_message_if_parsing(self.wrote_only_in_this_tick())
         {
             return;
         }
@@ -1791,9 +1823,15 @@ impl NodeHTTPResponse {
         if let Some(raw_response) = self.writer() {
             raw_response.clear_on_writable();
             raw_response.clear_timeout();
-            raw_response.end_without_body(true);
+            raw_response.abandon();
         }
         self.on_request_complete();
+    }
+
+    /// Node corks the socket until the tick after a write, so a destroy in the same tick sends nothing. `flushHeaders()` isn't corked there.
+    fn wrote_only_in_this_tick(&self) -> bool {
+        let first_tick = Flags::IN_LISTENER | Flags::CURRENT;
+        self.flags.get().contains(first_tick) && self.auto_flush_ref.is_none()
     }
 
     fn get_bytes(&self, global_this: &JSGlobalObject, chunk: &[u8]) -> JSValue {
@@ -1805,31 +1843,37 @@ impl NodeHTTPResponse {
             Ok(b) => b,
             Err(err) => {
                 let exc = global_this.take_exception(err);
-                let _ = bun_vm_mut(global_this).uncaught_exception(global_this, exc, false);
+                let _ = VirtualMachine::get().uncaught_exception(global_this, exc, false);
                 JSValue::UNDEFINED
             }
         }
     }
 
-    fn on_data_or_aborted(&self, chunk: &[u8], last: bool, event: AbortEvent, this_value: JSValue) {
+    /// The caller of a `last` call holds a ref.
+    fn on_data_or_aborted(
+        &self,
+        chunk: &[u8],
+        last: bool,
+        event: AbortEvent,
+        callback: Option<JSValue>,
+    ) {
         scoped_log!(
             NodeHTTPResponse,
             "onDataOrAborted({}, {})",
             chunk.len(),
             last
         );
-        // On the last chunk, keep `self` alive across the JS callback below.
-        let _guard = last.then(|| self.ref_guard());
         if last && event == AbortEvent::None && self.body_read_state.get() == BodyReadState::Pending
         {
             self.body_read_state.set(BodyReadState::Complete);
+            self.update_parked();
         }
 
-        if let Some(callback) = js::on_data_get_cached(this_value) {
+        if let Some(callback) = callback {
             if callback.is_cell() {
-                let vm = vm_get();
+                let vm = VirtualMachine::get();
                 let global_this = vm.global();
-                let event_loop = vm.event_loop_ref();
+                let event_loop = vm.event_loop();
 
                 let bytes = self.get_bytes(global_this, chunk);
 
@@ -1849,8 +1893,8 @@ impl NodeHTTPResponse {
 
         // The callback can run 'end' -> autoDestroy -> `ondata = undefined`, which drops the ref first.
         if last {
-            if self.body_read_ref.get().has {
-                self.body_read_ref.with_mut(|r| r.unref(vm_get()));
+            if self.body_read_ref.has.get() {
+                self.body_read_ref.unref(VirtualMachine::get());
             }
             self.mark_request_as_done_if_necessary();
         }
@@ -1864,21 +1908,18 @@ impl NodeHTTPResponse {
             last as u8
         );
 
-        if last {
-            self.capture_request_trailers();
+        // Read once: a request that is destroyed over its last bytes is complete too.
+        let callback = js::on_data_get_cached(self.get_this_value());
+        if !last {
+            return self.on_data_or_aborted(chunk, false, AbortEvent::None, callback);
         }
-        // Deliver through the wrapper that armed ondata for THIS response's
-        // request; the socket-current wrapper is a different (already-finished)
-        // response while requests are pipelined.
-        let this_value = {
-            let armed = self.armed_this_value.get();
-            if armed.is_empty() {
-                self.get_this_value()
-            } else {
-                armed
-            }
-        };
-        self.on_data_or_aborted(chunk, last, AbortEvent::None, this_value);
+        self.capture_request_trailers();
+        let _guard = self.ref_guard();
+        if !chunk.is_empty() {
+            // Like llhttp's on_body and on_message_complete: ticks and promise jobs run between the last bytes and the end.
+            self.on_data_or_aborted(chunk, false, AbortEvent::None, callback);
+        }
+        self.on_data_or_aborted(b"", true, AbortEvent::None, callback);
     }
 
     /// Release the pin + GC root + byte owner taken by a zero-copy write.
@@ -1966,11 +2007,11 @@ impl NodeHTTPResponse {
         if !on_writable.is_cell() {
             return;
         }
-        let vm = vm_get();
+        let vm = VirtualMachine::get();
         let global_this = vm.global();
         js::on_writable_set_cached(this_value, global_this, JSValue::ZERO);
 
-        vm.event_loop_ref().run_callback(
+        vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             on_writable,
             global_this,
@@ -1983,7 +2024,7 @@ impl NodeHTTPResponse {
         scoped_log!(NodeHTTPResponse, "onDrain({})", offset);
 
         let flags = self.flags.get();
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
+        if flags.contains(Flags::SOCKET_CLOSED) {
             // return false means we don't have anything to drain
             return false;
         }
@@ -2021,6 +2062,10 @@ impl NodeHTTPResponse {
             }
             return true;
         }
+        if response.get_buffered_amount() > 0 {
+            // The kernel took the tail without the CRLF that ends its chunk.
+            return false;
+        }
 
         // Drained: disarm so onEnd's `onWritable != nullptr` probe does not see
         // a stale shim (callOnWritable would restore it); writes re-arm.
@@ -2045,62 +2090,50 @@ impl NodeHTTPResponse {
 
     fn write_or_end<const IS_END: bool>(
         &self,
-        this_value: JSValue,
         global_object: &JSGlobalObject,
         chunk: Option<StringOrJsBytes<'_>>,
-        mut encoding_value: JSValue,
+        encoding_value: JSValue,
         callback: JSValue,
         strict_content_length: Option<f64>,
     ) -> JsResult<JSValue> {
-        let callback_value: JSValue =
-            if !encoding_value.is_undefined_or_null() && encoding_value.is_callable() {
-                core::mem::replace(&mut encoding_value, JSValue::UNDEFINED)
-            } else {
-                callback
-            };
+        let chunk = Chunk::from_js(global_object, chunk, encoding_value)?;
+        self.send::<IS_END>(global_object, chunk, callback, strict_content_length)
+    }
 
-        let strict_content_length: Option<u64> =
-            strict_content_length.map(|length| (length as i64).max(0) as u64);
-
-        let buffer_value = match &chunk {
-            Some(StringOrJsBytes::Bytes(bytes)) => Some(bytes.to_js()),
-            _ => None,
+    fn check_content_length<const IS_END: bool>(
+        &self,
+        global_object: &JSGlobalObject,
+        chunk_len: usize,
+        strict_content_length: Option<f64>,
+    ) -> JsResult<()> {
+        let Some(content_length) = strict_content_length else {
+            return Ok(());
         };
-        let mut string_or_buffer = if let Some(chunk) = chunk {
-            let mut encoding = Encoding::Utf8;
-            // Like Writable.prototype.write: a falsy encoding means the default.
-            if !encoding_value.is_falsey() {
-                let known = if encoding_value.is_string() {
-                    Encoding::from_js(encoding_value, global_object)?
-                } else {
-                    None
-                };
-                encoding = match known {
-                    Some(e) => e,
-                    None => {
-                        let name = if encoding_value.is_string() {
-                            encoding_value.to_bun_string(global_object)?
-                        } else {
-                            JSGlobalObject::inspect_for_error_message(
-                                global_object,
-                                encoding_value,
-                            )?
-                        };
-                        return Err(global_object
-                            .err(
-                                ErrorCode::UNKNOWN_ENCODING,
-                                format_args!("Unknown encoding: {}", name),
-                            )
-                            .throw());
-                    }
-                };
-            }
-
-            StringOrBuffer::from_string_or_js_bytes(global_object, chunk, encoding)
+        let content_length = (content_length as i64).max(0) as u64;
+        let bytes_written = self.bytes_written.get() + chunk_len;
+        let mismatch = if IS_END {
+            bytes_written as u64 != content_length
         } else {
-            StringOrBuffer::EMPTY
+            bytes_written as u64 > content_length
         };
+        if mismatch {
+            return Err(err_throw_content_length_mismatch(
+                global_object,
+                bytes_written,
+                content_length,
+            ));
+        }
+        Ok(())
+    }
 
+    /// `strict_content_length` is `None` if the caller has checked it.
+    fn send<const IS_END: bool>(
+        &self,
+        global_object: &JSGlobalObject,
+        chunk: Chunk,
+        callback_value: JSValue,
+        strict_content_length: Option<f64>,
+    ) -> JsResult<JSValue> {
         if self.is_requested_completed_or_ended() {
             return err_throw(
                 global_object,
@@ -2110,17 +2143,15 @@ impl NodeHTTPResponse {
         }
 
         // Like Node's _writeRaw on a destroyed socket: 'close' has not been emitted yet, so the write is dropped.
-        if self.writer().is_none() || self.is_socket_closed_or_closing() {
+        let writer = self.writer();
+        if (writer.is_none() && !self.holds()) || self.is_socket_closed_or_closing() {
             return Ok(if IS_END {
                 JSValue::UNDEFINED
             } else {
                 JSValue::js_number_from_int32(0)
             });
         }
-
-        // Re-read the connection at each use site: methods that re-enter may release it.
-        let state = self.writer().unwrap().state();
-        if !state.is_response_pending() {
+        if writer.is_some_and(|raw_response| !raw_response.state().is_response_pending()) {
             return err_throw(
                 global_object,
                 ErrorCode::ERR_STREAM_WRITE_AFTER_END,
@@ -2128,62 +2159,38 @@ impl NodeHTTPResponse {
             );
         }
 
-        let bytes = string_or_buffer.slice();
-
-        if IS_END {
-            scoped_log!(
-                NodeHTTPResponse,
-                "end('{}', {})",
-                BStr::new(&bytes[..bytes.len().min(128)]),
-                bytes.len()
-            );
-        } else {
-            scoped_log!(
-                NodeHTTPResponse,
-                "write('{}', {})",
-                BStr::new(&bytes[..bytes.len().min(128)]),
-                bytes.len()
-            );
-        }
-        if let Some(content_length) = strict_content_length {
-            let bytes_written = self.bytes_written.get() + bytes.len();
-
-            let mismatch = if IS_END {
-                bytes_written as u64 != content_length
-            } else {
-                bytes_written as u64 > content_length
-            };
-            if mismatch {
-                return Err(err_throw_content_length_mismatch(
-                    global_object,
-                    bytes_written,
-                    content_length,
-                ));
-            }
-            self.bytes_written.set(bytes_written);
-        } else {
-            self.bytes_written
-                .set(self.bytes_written.get().saturating_add(bytes.len()));
-        }
-        let js_this = if !this_value.is_empty() {
-            this_value
-        } else {
-            self.get_this_value()
+        let len = chunk.len();
+        scoped_log!(
+            NodeHTTPResponse,
+            "{}('{}', {})",
+            if IS_END { "end" } else { "write" },
+            BStr::new(&chunk.bytes.slice()[..len.min(128)]),
+            len
+        );
+        self.check_content_length::<IS_END>(global_object, len, strict_content_length)?;
+        let Some(raw_response) = writer else {
+            return self.hold_chunk::<IS_END>(global_object, chunk);
         };
+        self.bytes_written
+            .set(self.bytes_written.get().saturating_add(len));
+        let js_this = self.get_this_value();
 
-        // An empty write looks flushed to uWS; WantMore would disarm the drain that is still owed.
-        if !IS_END && bytes.is_empty() && self.has_unflushed_write() {
-            if !callback_value.is_undefined() {
-                js::on_writable_set_cached(
-                    js_this,
-                    global_object,
-                    callback_value.with_async_context_if_needed(global_object),
-                );
-                let raw_response = self.writer().unwrap();
-                raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
+        if !IS_END && len == 0 {
+            // uWS skips an empty write, but Node's _send("") still ends the header section.
+            raw_response.flush_headers(false);
+            // An empty write looks flushed to uWS; WantMore would disarm the drain that is still owed.
+            if self.has_unflushed_write() {
+                if !callback_value.is_undefined() {
+                    js::on_writable_set_cached(
+                        js_this,
+                        global_object,
+                        callback_value.with_async_context_if_needed(global_object),
+                    );
+                    raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
+                }
+                // -0 would not read as negative (backpressure) in JS.
+                return Ok(JSValue::js_number_from_int32(-1));
             }
-            // -0 would not read as negative (backpressure) in JS.
-            return Ok(JSValue::js_number_from_int32(-1));
         }
 
         // A previous zero-copy write's tail must hit the wire before this one;
@@ -2191,126 +2198,176 @@ impl NodeHTTPResponse {
         // caller correctly waited for 'drain' (the tail was already consumed).
         self.spill_pending_pinned_write(global_object);
 
-        if IS_END {
-            if !this_value.is_empty() {
-                js::on_aborted_set_cached(this_value, global_object, JSValue::ZERO);
-            }
+        Ok(if IS_END {
+            self.send_last_chunk(js_this, global_object, chunk.bytes.slice())
+        } else {
+            self.send_chunk(js_this, global_object, chunk, callback_value)
+        })
+    }
 
-            let raw_response = self.writer().unwrap();
+    /// Answers like a socket that took nothing.
+    #[cold]
+    fn hold_chunk<const IS_END: bool>(
+        &self,
+        global_object: &JSGlobalObject,
+        chunk: Chunk,
+    ) -> JsResult<JSValue> {
+        let len = chunk.len();
+        let bytes = match chunk.buffer_value {
+            Some(buffer) => StringOrBuffer::buffer_from_js(global_object, buffer, Flavor::Async)?,
+            None => chunk.bytes,
+        };
+        self.bytes_written
+            .set(self.bytes_written.get().saturating_add(len));
+        if IS_END {
+            self.update_flags(|f| f.insert(Flags::ENDED));
+            self.hold(Held::End(bytes));
+        } else if len == 0 {
+            self.hold(Held::FlushHeaders);
+        } else {
+            self.hold(Held::Write(bytes));
+        }
+        Ok(JSValue::js_number(-(len as f64) - 1.0))
+    }
+
+    /// Returns `-(len + 1)` while bytes are still buffered. They keep the request in flight until `on_drain()`.
+    fn send_last_chunk(
+        &self,
+        js_this: JSValue,
+        global_object: &JSGlobalObject,
+        bytes: &[u8],
+    ) -> JSValue {
+        // A paused socket doesn't report the peer's FIN.
+        self.resume_socket();
+        if !js_this.is_empty() {
+            js::on_aborted_set_cached(js_this, global_object, JSValue::ZERO);
+        }
+        self.update_flags(|f| f.insert(Flags::ENDED));
+
+        // The connection is read again behind each call that can close the socket.
+        if let Some(raw_response) = self.writer()
+            && !self.flags.get().contains(Flags::SOCKET_CLOSED)
+        {
+            let state = raw_response.state();
             raw_response.clear_aborted();
             raw_response.clear_on_writable();
             raw_response.clear_timeout();
-            self.update_flags(|f| f.insert(Flags::ENDED));
-            let raw_response = self.writer().unwrap();
             if !state.is_http_write_called() || !bytes.is_empty() {
                 raw_response.end(bytes, state.is_http_connection_close());
             } else {
                 raw_response.end_stream(state.is_http_connection_close());
             }
+        }
 
-            // Still-buffered bytes keep the request in flight until on_drain; `-(len + 1)` says so.
-            if let Some(raw_response) = self.writer() {
-                if !self.flags.get().contains(Flags::SOCKET_CLOSED)
-                    && !raw_response.is_closed()
-                    && !raw_response.has_fully_drained()
-                {
-                    raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
-                    return Ok(JSValue::js_number(-(bytes.len() as f64) - 1.0));
-                }
+        if let Some(raw_response) = self.writer()
+            && !self.flags.get().contains(Flags::SOCKET_CLOSED)
+            && !raw_response.is_closed()
+            && !raw_response.has_fully_drained()
+        {
+            raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
+            return JSValue::js_number(-(bytes.len() as f64) - 1.0);
+        }
+        self.on_request_complete();
+
+        JSValue::js_number_from_uint64(bytes.len() as u64)
+    }
+
+    /// Returns a negative number if the socket didn't take all of it.
+    fn send_chunk(
+        &self,
+        js_this: JSValue,
+        global_object: &JSGlobalObject,
+        chunk: Chunk,
+        callback_value: JSValue,
+    ) -> JSValue {
+        let Chunk {
+            bytes: mut string_or_buffer,
+            buffer_value,
+        } = chunk;
+        let bytes = string_or_buffer.slice();
+        let Some(raw_response) = self.writer() else {
+            return JSValue::js_number_from_int32(0);
+        };
+
+        // Zero-copy path: for writes large enough to spill past the kernel
+        // send buffer, hold the user's bytes by reference (pinned
+        // ArrayBuffer or WTFStringImpl-backed slice) instead of copying
+        // the unwritten tail into the uWS backpressure std::string.
+        let bytes_len = bytes.len();
+        if bytes_len > PINNED_WRITE_THRESHOLD && bytes_len <= c_uint::MAX as usize {
+            scoped_log!(NodeHTTPResponse, "tryWriteBody({} bytes)", bytes_len);
+            let consumed = raw_response.try_write_body(bytes, true);
+            if consumed >= bytes_len {
+                Self::disarm_on_writable_unless_owed(raw_response, js_this, global_object);
+                return JSValue::js_number_from_uint64(bytes_len as u64);
             }
-            self.on_request_complete();
-
-            Ok(JSValue::js_number_from_uint64(bytes.len() as u64))
-        } else {
-            let raw_response = self.writer().unwrap();
-
-            // Zero-copy path: for writes large enough to spill past the kernel
-            // send buffer, hold the user's bytes by reference (pinned
-            // ArrayBuffer or WTFStringImpl-backed slice) instead of copying
-            // the unwritten tail into the uWS backpressure std::string.
-            let bytes_len = bytes.len();
-            if bytes_len > PINNED_WRITE_THRESHOLD && bytes_len <= c_uint::MAX as usize {
-                scoped_log!(NodeHTTPResponse, "tryWriteBody({} bytes)", bytes_len);
-                let consumed = raw_response.try_write_body(bytes, true);
-                if consumed >= bytes_len {
-                    Self::disarm_on_writable_unless_owed(raw_response, js_this, global_object);
-                    return Ok(JSValue::js_number_from_uint64(bytes_len as u64));
-                }
-                scoped_log!(
-                    NodeHTTPResponse,
-                    "tryWriteBody partial: {} / {}",
-                    consumed,
-                    bytes_len
-                );
-                // For buffers, pin so `transfer()` copies instead of detaching.
-                // If a pin can't keep the bytes mapped, copy them into the backpressure buffer instead.
-                let pinned_value = match buffer_value {
-                    Some(buffer_value) => match buffer_value.as_pinned_arraybuffer(global_object) {
-                        Some(ab) if ab.can_be_freed_while_pinned() => {
-                            ab.unpin();
-                            None
-                        }
-                        Some(ab) if ab.pinned => Some(buffer_value),
-                        Some(_) | None => Some(JSValue::ZERO),
-                    },
-                    None => Some(JSValue::ZERO),
-                };
-                if let Some(pinned_value) = pinned_value {
-                    let remaining = ptr::slice_from_raw_parts(
-                        // SAFETY: consumed < bytes_len, so the add is in-bounds.
-                        unsafe { bytes.as_ptr().add(consumed) },
-                        bytes_len - consumed,
-                    );
-                    // `string_or_buffer` owns the bytes (WTFStringImpl ref /
-                    // borrowed ArrayBuffer / encoded Vec); move it so it
-                    // outlives the write.
-                    drop(
-                        self.pending_pinned_write_owner
-                            .replace(core::mem::take(&mut string_or_buffer)),
-                    );
-                    self.pending_pinned_write.set(PendingPinnedWrite {
-                        remaining,
-                        pinned_value,
-                    });
-                    if let Some(buffer_value) = buffer_value {
-                        js::pending_write_buffer_set_cached(js_this, global_object, buffer_value);
+            let tail = &bytes[consumed..];
+            scoped_log!(
+                NodeHTTPResponse,
+                "tryWriteBody partial: {} / {}",
+                consumed,
+                bytes_len
+            );
+            // For buffers, pin so `transfer()` copies instead of detaching.
+            // If a pin can't keep the bytes mapped, copy them into the backpressure buffer instead.
+            let pinned_value = match buffer_value {
+                Some(buffer_value) => match buffer_value.as_pinned_arraybuffer(global_object) {
+                    Some(ab) if ab.can_be_freed_while_pinned() => {
+                        ab.unpin();
+                        None
                     }
+                    Some(ab) if ab.pinned => Some(buffer_value),
+                    Some(_) | None => Some(JSValue::ZERO),
+                },
+                None => Some(JSValue::ZERO),
+            };
+            if let Some(pinned_value) = pinned_value {
+                let remaining = ptr::from_ref(tail);
+                // `string_or_buffer` owns the bytes (WTFStringImpl ref /
+                // borrowed ArrayBuffer / encoded Vec); move it so it
+                // outlives the write.
+                drop(
+                    self.pending_pinned_write_owner
+                        .replace(core::mem::take(&mut string_or_buffer)),
+                );
+                self.pending_pinned_write.set(PendingPinnedWrite {
+                    remaining,
+                    pinned_value,
+                });
+                if let Some(buffer_value) = buffer_value {
+                    js::pending_write_buffer_set_cached(js_this, global_object, buffer_value);
+                }
+            } else {
+                raw_response.spill_body(tail);
+            }
+            js::on_writable_set_cached(
+                js_this,
+                global_object,
+                if callback_value.is_undefined() {
+                    JSValue::UNDEFINED
                 } else {
-                    raw_response.spill_body(&bytes[consumed..]);
-                }
-                js::on_writable_set_cached(
-                    js_this,
-                    global_object,
-                    if callback_value.is_undefined() {
-                        JSValue::UNDEFINED
-                    } else {
-                        callback_value.with_async_context_if_needed(global_object)
-                    },
-                );
-                raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
-                let clamped = i64::try_from(bytes_len.min(i64::MAX as usize)).expect("int cast");
-                return Ok(JSValue::js_number((-clamped) as f64));
+                    callback_value.with_async_context_if_needed(global_object)
+                },
+            );
+            raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
+            return JSValue::js_number(-(bytes_len as f64));
+        }
+
+        match raw_response.write(bytes) {
+            uws::WriteResult::WantMore(written) => {
+                Self::disarm_on_writable_unless_owed(raw_response, js_this, global_object);
+                JSValue::js_number_from_uint64(written as u64)
             }
-
-            match raw_response.write(bytes) {
-                uws::WriteResult::WantMore(written) => {
-                    Self::disarm_on_writable_unless_owed(raw_response, js_this, global_object);
-                    Ok(JSValue::js_number_from_uint64(written as u64))
+            uws::WriteResult::Backpressure(written) => {
+                if !callback_value.is_undefined() {
+                    js::on_writable_set_cached(
+                        js_this,
+                        global_object,
+                        callback_value.with_async_context_if_needed(global_object),
+                    );
+                    raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
                 }
-                uws::WriteResult::Backpressure(written) => {
-                    if !callback_value.is_undefined() {
-                        js::on_writable_set_cached(
-                            js_this,
-                            global_object,
-                            callback_value.with_async_context_if_needed(global_object),
-                        );
-                        raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
-                    }
-
-                    // The cast cannot fail: bounded by min().
-                    let clamped = i64::try_from(written.min(i64::MAX as usize)).expect("int cast");
-                    Ok(JSValue::js_number((-clamped) as f64))
-                }
+                JSValue::js_number(-(written as f64))
             }
         }
     }
@@ -2355,7 +2412,7 @@ impl NodeHTTPResponse {
 
     pub(crate) fn get_onabort(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
         let flags = self.flags.get();
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
+        if flags.contains(Flags::SOCKET_CLOSED) {
             return JSValue::UNDEFINED;
         }
         js::on_aborted_get_cached(this_value.to_js()).unwrap_or(JSValue::UNDEFINED)
@@ -2369,7 +2426,7 @@ impl NodeHTTPResponse {
     ) {
         let (this_value, global_object, value) = (this_value.to_js(), cx.global(), value.to_js());
         let flags = self.flags.get();
-        if flags.contains(Flags::SOCKET_CLOSED) || flags.contains(Flags::UPGRADED) {
+        if flags.contains(Flags::SOCKET_CLOSED) {
             return;
         }
 
@@ -2388,16 +2445,8 @@ impl NodeHTTPResponse {
         js::on_data_get_cached(this_value.to_js()).unwrap_or(JSValue::UNDEFINED)
     }
 
-    pub(crate) fn get_upgraded(&self) -> bool {
-        self.flags.get().contains(Flags::UPGRADED)
-    }
-
     fn clear_on_data_callback(&self, this_value: JSValue, global_object: &JSGlobalObject) {
         scoped_log!(NodeHTTPResponse, "clearOnDataCallback");
-        // Clear on the wrapper that armed ondata (see on_data): the parameter may
-        // be the socket-current wrapper, which is a different pipelined response.
-        let armed = self.armed_this_value.replace(JSValue::ZERO);
-        let this_value = if armed.is_empty() { this_value } else { armed };
         if self.body_read_state.get() != BodyReadState::None {
             if !this_value.is_empty() {
                 js::on_data_set_cached(this_value, global_object, JSValue::UNDEFINED);
@@ -2405,8 +2454,6 @@ impl NodeHTTPResponse {
             let flags = self.flags.get();
             self.leave_pending(if flags.contains(Flags::SOCKET_CLOSED) {
                 BodyReadState::Aborted
-            } else if flags.contains(Flags::UPGRADED) {
-                BodyReadState::Upgraded
             } else {
                 BodyReadState::Detached
             });
@@ -2427,10 +2474,8 @@ impl NodeHTTPResponse {
         if value.is_undefined_or_null()
             || flags.contains(Flags::SOCKET_CLOSED)
             || self.body_read_state.get() != BodyReadState::Pending
-            || flags.contains(Flags::UPGRADED)
         {
             js::on_data_set_cached(this_value, global_object, JSValue::UNDEFINED);
-            self.armed_this_value.set(JSValue::ZERO);
             if self.leave_pending(BodyReadState::Detached) {
                 self.mark_request_as_done_if_necessary();
             }
@@ -2442,13 +2487,12 @@ impl NodeHTTPResponse {
             global_object,
             value.with_async_context_if_needed(global_object),
         );
-        self.armed_this_value.set(this_value);
         if let Some(raw_response) = self.reader() {
             raw_response.on_data(on_data_shim, self.as_ctx_ptr());
         }
 
-        // `body_read_ref` is still held from create(): every unref also leaves `.pending`.
-        debug_assert!(self.body_read_ref.get().has);
+        // `body_read_ref` is still held from create(): every unref also leaves `.pending` or parks the request.
+        debug_assert!(self.body_read_ref.has.get() != flags.contains(Flags::PARKED));
     }
 
     pub(crate) fn write(
@@ -2460,7 +2504,6 @@ impl NodeHTTPResponse {
         strict_content_length: Option<f64>,
     ) -> JsResult<JSValue> {
         self.write_or_end::<false>(
-            JSValue::ZERO,
             cx.global(),
             chunk,
             encoding.to_js(),
@@ -2470,77 +2513,63 @@ impl NodeHTTPResponse {
     }
 
     fn on_auto_flush(&self) -> bool {
-        let flags = self.flags.get();
-        if !flags.contains(Flags::UPGRADED) && !self.is_socket_closed_or_closing() {
+        if !self.is_socket_closed_or_closing() {
             if let Some(raw_response) = self.writer() {
                 raw_response.uncork();
             }
         }
-        self.auto_flusher.get().registered.set(false);
-        self.deref();
+        self.auto_flush_ref.set(None);
         false
     }
 
-    // R-2: inlined `AutoFlusher::register_deferred_microtask_with_type_unchecked`
-    // — that helper now takes `&T`, but this type has its own
-    // `on_auto_flush_trampoline` (extra `self.ref_()`) so the inline body
-    // stays.
     fn register_auto_flush(&self) {
-        if self.auto_flusher.get().registered.get() {
+        if self.auto_flush_ref.is_some() {
             return;
         }
-        self.ref_();
-        debug_assert!(!self.auto_flusher.get().registered.get());
-        self.auto_flusher.get().registered.set(true);
+        self.auto_flush_ref.set(Some(self.ref_guard()));
         let ctx = ptr::NonNull::new(self.as_ctx_ptr().cast::<c_void>());
-        let found_existing = vm_get()
-            .event_loop_ref()
+        let found_existing = VirtualMachine::get()
+            .event_loop()
             .deferred_tasks
             .post_task(ctx, on_auto_flush_trampoline);
         debug_assert!(!found_existing);
     }
 
     fn unregister_auto_flush(&self) {
-        if !self.auto_flusher.get().registered.get() {
+        let Some(_auto_flush_ref) = self.auto_flush_ref.take() else {
             return;
-        }
-        debug_assert!(self.auto_flusher.get().registered.get());
+        };
         let ctx = ptr::NonNull::new(self.as_ctx_ptr().cast::<c_void>());
-        let removed = vm_get()
-            .event_loop_ref()
+        let removed = VirtualMachine::get()
+            .event_loop()
             .deferred_tasks
             .unregister_task(ctx);
         debug_assert!(removed);
-        self.auto_flusher.get().registered.set(false);
-        self.deref();
     }
 
     pub(crate) fn flush_headers(&self) {
-        let flags = self.flags.get();
-        if !flags.contains(Flags::UPGRADED) && !self.is_socket_closed_or_closing() {
+        if !self.is_socket_closed_or_closing() {
             if let Some(raw_response) = self.writer() {
                 // Don't flush immediately; queue a microtask to uncork the socket.
                 raw_response.flush_headers(false);
                 if raw_response.is_corked() {
                     self.register_auto_flush();
                 }
+            } else if self.holds() {
+                self.hold(Held::FlushHeaders);
             }
         }
     }
 
     pub(crate) fn end(
         &self,
-        this_value: JsWrapper<'_, Self>,
         cx: &mut JsScope<'_>,
         chunk: Option<StringOrJsBytes<'_>>,
         encoding: JsLocal<'_>,
         callback: Option<JsLocal<'_, Callable>>,
         strict_content_length: Option<f64>,
     ) -> JsResult<JSValue> {
-        // We dont wanna a paused socket when we call end, so is important to resume the socket
-        self.resume_socket();
         self.write_or_end::<true>(
-            this_value.to_js(),
             cx.global(),
             chunk,
             encoding.to_js(),
@@ -2587,28 +2616,27 @@ impl NodeHTTPResponse {
 
     /// `handle.takeRequestTrailers()` — this request's captured trailer section
     /// parsed into a flat [name, value, ...] array, or undefined. Consumes it.
-    pub(crate) fn take_request_trailers(
+    pub(crate) fn take_request_trailers<'a>(
         &self,
-        cx: &mut JsScope<'_>,
+        cx: &mut JsScope<'a>,
         use_insecure_http_parser: bool,
-    ) -> JsResult<JSValue> {
-        let global_object = cx.global();
+    ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
         let section = self.request_trailers.replace(Vec::new());
-        if section.is_empty() {
-            return Ok(JSValue::UNDEFINED);
-        }
         // Lenient (insecureHTTPParser) servers accept CTL bytes in trailer values on
         // the wire; parse them with the same leniency so they surface on req.trailers.
-        bun_jsc::call_zero_is_throw(global_object, || {
-            Bun__NodeHTTP__parseRequestTrailers(
-                global_object,
-                section.as_ptr(),
-                section.len(),
-                use_insecure_http_parser,
-            )
-        })
+        let fields = parse_trailers(&section, use_insecure_http_parser);
+        if fields.is_empty() {
+            return Ok(JsLocal::UNDEFINED);
+        }
+        let texts = fields.iter().flat_map(|field| [field.name, field.value]);
+        cx.heap
+            .create_array(texts, |heap, text| {
+                Ok(heap.create_latin1_string(text).as_value())
+            })
+            .map(JsLocal::as_value)
     }
 
+    #[uws::uws_callback(export = "Bun__NodeHTTPResponse_bytesWritten", no_catch)]
     pub(crate) fn get_bytes_written(&self) -> usize {
         self.bytes_written.get()
     }
@@ -2620,171 +2648,143 @@ impl NodeHTTPResponse {
         let Some(raw) = self.writer() else {
             return;
         };
-        if flags.contains(Flags::REQUEST_HAS_COMPLETED)
-            || flags.contains(Flags::SOCKET_CLOSED)
-            || flags.contains(Flags::UPGRADED)
-        {
+        if flags.contains(Flags::REQUEST_HAS_COMPLETED) || flags.contains(Flags::SOCKET_CLOSED) {
             return;
         }
 
         raw.timeout(seconds);
     }
 
-    pub(crate) fn cork(
-        &self,
-        cx: &mut JsScope<'_>,
-        callback: JsLocal<'_, Callable>,
-    ) -> JsResult<JSValue> {
-        let (global_object, callback) = (cx.global(), callback.to_js());
-
-        let flags = self.flags.get();
-        if flags.contains(Flags::REQUEST_HAS_COMPLETED)
-            || flags.contains(Flags::SOCKET_CLOSED)
-            || flags.contains(Flags::UPGRADED)
-        {
-            return err_throw(
-                global_object,
-                ErrorCode::ERR_STREAM_ALREADY_FINISHED,
-                "Stream is already ended",
-            );
-        }
-
-        let mut result: JsResult<JSValue> = Ok(JSValue::UNDEFINED);
-
-        // R-2: this method takes `&self`, so the `noalias` miscompile
-        // (b818e70e1c57) is structurally impossible — `&T` is `readonly`, not
-        // `noalias`, so re-entrant writes through other `&self` views are
-        // sound. No `black_box` launder is needed; it was a hard optimization
-        // barrier on the node:http hot path (`cork` runs on every `res.end()`)
-        // that forced `self` to memory and blocked inlining/regalloc of the
-        // cork prologue.
-        let this = bun_ptr::BackRef::from(ptr::NonNull::from(self));
-        // Keeps `self` alive across re-entry.
-        let _guard = self.ref_guard();
-
-        // Snapshot before re-entry; the handle is `Copy`.
-        let raw_response = this.writer();
-        if let Some(raw_response) = raw_response {
-            raw_response.corked(|| {
-                // Capture `this` so a `self`-derived pointer reaches the FFI
-                // closure-data slot (see the R-2 note above).
-                let _escape = this;
-                result = callback.call(global_object, JSValue::UNDEFINED, &[]);
-            });
-        } else {
-            result = callback.call(global_object, JSValue::UNDEFINED, &[]);
-        }
-
-        result
-    }
-
     pub(crate) fn finalize(&self) {
-        // The JS wrapper is being collected; drop the raw backref so a late
-        // body delivery cannot read through a dead cell.
-        self.armed_this_value.set(JSValue::ZERO);
-    }
-
-    #[inline]
-    fn ref_(&self) {
-        // SAFETY: `self` is live; only the interior-mutable count is touched.
-        unsafe { bun_ptr::RefCount::<Self>::ref_(self.as_ctx_ptr()) };
-    }
-
-    #[inline]
-    pub(crate) fn deref(&self) {
-        // SAFETY: `self` is the live heap allocation; every field is
-        // `Cell`/`JsCell`, so `Drop` writes only through interior-mutable
-        // storage. Callers do not touch `self` after this when it was the last ref.
-        unsafe { bun_ptr::RefCount::<Self>::deref(self.as_ctx_ptr()) };
+        self.this_value.set(JSValue::ZERO);
     }
 
     /// Hold a ref on `self` for the guard's lifetime (across re-entrant JS).
     #[inline]
-    fn ref_guard(&self) -> bun_ptr::RefPtr<Self> {
+    fn ref_guard(&self) -> RefPtr<Self> {
         // SAFETY: `self` is the live heap allocation.
-        unsafe { bun_ptr::RefPtr::init_ref(self.as_ctx_ptr()) }
+        unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
+    }
+}
+
+impl Served for RefPtr<NodeHTTPResponse> {
+    fn served_by(&self) -> Option<AnyServer> {
+        Some(self.server)
     }
 }
 
 impl Drop for NodeHTTPResponse {
     fn drop(&mut self) {
-        debug_assert!(!self.body_read_ref.get().has);
-        debug_assert!(!self.poll_ref.get().has);
+        debug_assert!(!self.body_read_ref.has.get());
+        debug_assert!(!self.poll_ref.has.get());
         debug_assert!(!self.pending_pinned_write.get().is_some());
         let flags = self.flags.get();
-        debug_assert!(!flags.contains(Flags::IS_REQUEST_PENDING));
-        debug_assert!(
-            flags.contains(Flags::SOCKET_CLOSED)
-                || flags.contains(Flags::REQUEST_HAS_COMPLETED)
-                // A tunneled response can be finalized while its socket lives.
-                || flags.contains(Flags::TUNNELED)
-        );
-
-        self.poll_ref.with_mut(|r| r.unref(vm_get()));
-        self.body_read_ref.with_mut(|r| r.unref(vm_get()));
-
-        self.promise.with_mut(|p| p.deinit());
+        debug_assert!(flags.intersects(Flags::SOCKET_CLOSED | Flags::REQUEST_HAS_COMPLETED));
     }
 }
 
-/// # Safety
-/// `response` is the pointer written to `node_response_ptr` by
-/// `NodeHTTPResponse__createForJS` earlier in the same dispatch and is live;
-/// `data`/`length` describe a caller-owned buffer valid for the call.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn NodeHTTPResponse__adoptRawRequestHeaders(
-    response: *mut NodeHTTPResponse,
-    data: *const u8,
-    length: usize,
-) {
-    // SAFETY: see the function-level contract above.
-    let response = unsafe { &*response };
-    // SAFETY: `data`/`length` describe a caller-owned buffer valid for the
-    // call (function-level contract above).
-    let bytes = unsafe { core::slice::from_raw_parts(data, length) };
-    response
-        .raw_request_headers
-        .with_mut(|v| v.append_slice(bytes));
+bitflags! {
+    /// DISPATCH_* in src/js/node/_http_server.ts.
+    struct Dispatch: u32 {
+        const CONNECTION_CLOSE      = 1 << 0;
+        const CONNECTION_UPGRADE    = 1 << 1;
+        const HAS_UPGRADE           = 1 << 2;
+        const HAS_HOST              = 1 << 3;
+        const HAS_EXPECT            = 1 << 4;
+        const EXPECT_CONTINUE       = 1 << 5;
+        const HAS_CONTENT_LENGTH    = 1 << 6;
+        const HAS_TRANSFER_ENCODING = 1 << 7;
+    }
+}
+
+/// `/(?:^|\W)100-continue(?:$|\W)/i`
+fn expects_continue(value: &[u8]) -> bool {
+    const TOKEN: &[u8] = b"100-continue";
+    const START: &[u8] = b"100-";
+    let is_word =
+        |byte: Option<&u8>| byte.is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    let mut from = 0;
+    while let Some(at) = strings::index_of(&value[from..], START) {
+        let (before, rest) = value.split_at(from + at);
+        if strings::has_prefix_case_insensitive(rest, TOKEN)
+            && !is_word(before.last())
+            && !is_word(rest.get(TOKEN.len()))
+        {
+            return true;
+        }
+        from += at + START.len();
+    }
+    false
+}
+
+/// The bytes for `raw_request_headers`, and what the dispatcher asks of them.
+fn capture_headers(request: &bun_http1::request::Request<'_>) -> (Vec<u8>, Dispatch) {
+    let mut bits = Dispatch::empty();
+    if request.has_in_connection_or_proxy_connection(b"close") || request.ends_connection() {
+        bits |= Dispatch::CONNECTION_CLOSE;
+    }
+    if request.has_in_connection_or_proxy_connection(b"upgrade") {
+        bits |= Dispatch::CONNECTION_UPGRADE;
+    }
+    let lengths = request
+        .fields()
+        .map(|field| 8 + field.name.len() + field.value.len());
+    let mut captured = Vec::with_capacity(lengths.sum());
+    for Field { name, value } in request.fields() {
+        captured.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        captured.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        captured.extend_from_slice(name);
+        captured.extend_from_slice(value);
+
+        if name.eq_ignore_ascii_case(b"host") {
+            bits |= Dispatch::HAS_HOST;
+        } else if name.eq_ignore_ascii_case(b"expect") {
+            bits |= Dispatch::HAS_EXPECT;
+            if expects_continue(value) {
+                bits |= Dispatch::EXPECT_CONTINUE;
+            }
+        } else if name.eq_ignore_ascii_case(b"upgrade") && !value.is_empty() {
+            bits |= Dispatch::HAS_UPGRADE;
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            bits |= Dispatch::HAS_CONTENT_LENGTH;
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            bits |= Dispatch::HAS_TRANSFER_ENCODING;
+        }
+    }
+    (captured, bits)
 }
 
 /// # Safety
-/// `has_body`, `request`, `response_ptr`, and `node_response_ptr`
-/// are provided by C++ NodeHTTPServer and must be valid for the duration of the
-/// call; `has_body` and `node_response_ptr` must be writable.
+/// The pointers are valid for the call, and `*node_response_ptr` is null.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
     any_server_tag: u64,
     global_object: &JSGlobalObject,
-    has_body: *mut bool,
+    has_body: &mut bool,
+    hands_off_head: &mut bool,
+    dispatch_bits: &mut u32,
     request: *mut uws_sys::Request,
     is_ssl: i32,
     response_ptr: *mut c_void,
     is_current: bool,
-    node_response_ptr: *mut *mut NodeHTTPResponse,
+    node_response_ptr: &mut Option<RefPtr<NodeHTTPResponse>>,
 ) -> JSValue {
-    // SAFETY: all pointers are provided by C++ NodeHTTPServer and are live for the call.
-    let has_body = unsafe { &mut *has_body };
     // S008: `uws::Request` is an `opaque_ffi!` ZST — safe deref.
     let request_ref = bun_opaque::opaque_deref(request.cast_const());
 
-    let vm = bun_vm_mut(global_object);
+    let vm = VirtualMachine::get();
     let method = HttpMethod::which(request_ref.method()).unwrap_or(HttpMethod::OPTIONS);
-    // Like llhttp, the framing decides, not the method. CONNECT has no body: the parser tunnels every byte after its head.
+    // Like llhttp, the framing decides, not the method. CONNECT has no body: no byte after its head is parsed.
     if method != HttpMethod::CONNECT {
-        let req_len: usize = 'brk: {
-            if let Some(content_length) = request_ref.header(b"content-length") {
-                scoped_log!(
-                    NodeHTTPResponse,
-                    "content-length: {}",
-                    BStr::new(content_length)
-                );
-                break 'brk bun_http_types::parse_content_length(content_length);
-            }
-            break 'brk 0;
-        };
-
-        *has_body = req_len > 0 || request_ref.has_transfer_encoding();
+        *has_body =
+            request_ref.content_length().unwrap_or(0) > 0 || request_ref.has_transfer_encoding();
     }
+
+    let (raw_request_headers, bits) = capture_headers(request_ref.parsed());
+    *dispatch_bits = bits.bits();
+    // To 'connect', or to 'upgrade' for a request with no body.
+    *hands_off_head = method == HttpMethod::CONNECT
+        || !*has_body && bits.contains(Dispatch::CONNECTION_UPGRADE | Dispatch::HAS_UPGRADE);
 
     let raw_response = if is_ssl != 0 {
         uws::AnyResponse::SSL(response_ptr.cast())
@@ -2792,11 +2792,8 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         uws::AnyResponse::TCP(response_ptr.cast())
     };
 
-    let response = bun_core::heap::into_raw(Box::new(NodeHTTPResponse {
-        // 1 - the HTTP response
-        // 1 - the JS object
-        // 1 - the Server handler.
-        ref_count: bun_ptr::RefCount::init_exact_refs(3),
+    let response = RefPtr::new(NodeHTTPResponse {
+        ref_count: bun_ptr::RefCount::init(),
         server: any_server_from_packed(any_server_tag),
         connection: connection::Connection::new(raw_response),
         body_read_state: Cell::new(if *has_body {
@@ -2805,32 +2802,33 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
             BodyReadState::None
         }),
         flags: Cell::new(if is_current {
-            Flags::default() | Flags::CURRENT
+            Flags::IN_LISTENER | Flags::CURRENT
         } else {
-            Flags::default()
+            Flags::IN_LISTENER | Flags::HOLDS
         }),
-        poll_ref: JsCell::new(jsc::Ref::default()),
-        body_read_ref: JsCell::new(jsc::Ref::default()),
-        promise: JsCell::new(StrongOptional::empty()),
+        poll_ref: jsc::Ref::default(),
+        body_read_ref: jsc::Ref::default(),
+        pending_ref: Cell::new(None),
+        promise: Cell::new(None),
         request_trailers: JsCell::new(Vec::new()),
-        armed_this_value: Cell::new(JSValue::ZERO),
-        raw_request_headers: JsCell::new(Vec::new()),
+        this_value: Cell::new(JSValue::ZERO),
+        raw_request_headers: JsCell::new(raw_request_headers),
         bytes_written: Cell::new(0),
         pending_pinned_write: Cell::new(PendingPinnedWrite::default()),
         pending_pinned_write_owner: JsCell::new(crate::node::StringOrBuffer::EMPTY),
-        auto_flusher: JsCell::new(AutoFlusher::default()),
-    }));
+        auto_flush_ref: Cell::new(None),
+        held: JsCell::new(None),
+    });
+    response
+        .pending_ref
+        .set(Some(PendingRequest::new(response.clone())));
 
-    // SAFETY: `response` was just allocated and leaked; we hold the only reference.
-    let response_ref = unsafe { &*response };
     if *has_body {
-        response_ref.body_read_ref.with_mut(|r| r.r#ref(vm));
+        response.body_read_ref.r#ref(vm);
     }
-    response_ref.poll_ref.with_mut(|r| r.r#ref(vm));
-    // SAFETY: `response` is a fresh `heap::alloc` heap payload; ownership of
-    // the +1 wrapper ref transfers to the GC.
-    let js_this = unsafe { NodeHTTPResponse::to_js_ptr(response, global_object) };
-    // SAFETY: out-param provided by caller.
-    unsafe { *node_response_ptr = response };
+    response.poll_ref.r#ref(vm);
+    let js_this = js::to_js(response.clone(), global_object);
+    response.this_value.set(js_this);
+    *node_response_ptr = Some(response);
     js_this
 }

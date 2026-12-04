@@ -38,30 +38,14 @@ mod c_abi_exports;
 // (`sys_epoll_pwait2`, …) reach the linker.
 use bun_platform as _;
 
+// Likewise, for the allocator, for ICU and for what its hook calls.
+use bun_global_allocator as _;
+use bun_icu as _;
+use bun_icu_data as _;
+
 use bun_core::Global;
 use bun_core::StackCheck;
 use bun_core::output;
-
-/// mimalloc as the process allocator.
-#[cfg(not(bun_asan))]
-#[global_allocator]
-static ALLOC: bun_alloc::Mimalloc = bun_alloc::Mimalloc;
-
-/// Under ASAN, use the system allocator so the interceptor sees every allocation.
-#[cfg(bun_asan)]
-#[global_allocator]
-static ALLOC: std::alloc::System = std::alloc::System;
-
-/// `alloc` calls this empty function before every allocation. rustc defines it only in the allocator shim it
-/// generates when rustc itself links the final artifact (`allocator_shim_contents`, rustc_codegen_ssa), as a
-/// tripwire against linking Rust libraries any other way (library/alloc/src/alloc.rs: "Make sure we don't
-/// accidentally allow omitting the allocator shim in stable code until it is actually stabilized"). This build
-/// links the rlibs itself, so it is defined here. Everything else a shim would hold already exists: the
-/// allocator symbols come from `#[global_allocator]` above, the allocation error handler from std.
-///
-/// A toolchain that renames the function (`_v2` → `_v3`) fails the link with an undefined symbol naming the new one.
-#[rustc_std_internal_symbol]
-fn __rust_no_alloc_shim_is_unstable_v2() {}
 
 /// ASAN runtime options override. Lives in the binary crate so it is a direct
 /// link input — the ASAN runtime weak-defines this symbol, and an rlib/archive
@@ -166,6 +150,9 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
         Bun__askForAddressSpaceToStart();
     }
 
+    #[cfg(windows)]
+    bun_sys::windows::configure_error_handling();
+
     // 0. Capture argv FIRST — before the crash handler, whose panic path
     //    dumps the command line via `bun_core::argv()`.
     //    SAFETY: `argc`/`argv` come from the C runtime; the argv block lives
@@ -182,8 +169,6 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
 
     // 1. Crash handler first so anything below gets a usable trace.
     bun_crash_handler::init();
-
-    use_mimalloc_in_dependencies();
 
     // SIGPIPE/SIGXFSZ → SIG_IGN.
     // SAFETY: `SIGPIPE`/`SIGXFSZ` are valid signal numbers and `SIG_IGN` is a
@@ -202,7 +187,8 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
         // `bun.handleOom(convertEnvToWTF8())` — converts the OS UTF-16 env
         // block to WTF-8 and publishes it via `bun_core::os::set_environ()`.
         // Without this, `Bun.env`/`process.env` see only `.env`-file vars.
-        bun_core::handle_oom(bun_sys::windows::env::convert_env_to_wtf8());
+        // SAFETY: no thread has been spawned yet.
+        bun_core::handle_oom(unsafe { bun_sys::windows::env::convert_env_to_wtf8() });
     }
 
     // 2/3. Allocator is static above; argv was captured at step 0; start_time
@@ -213,6 +199,9 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
     //    wires stdout/stderr `Source`s.
     output::stdio::init();
     let _flush = output::flush_guard();
+    // After stdio::init, which opens any missing standard handle.
+    #[cfg(windows)]
+    bun_sys::windows::disable_stdio_inheritance();
     // After stdio::init (fd 0 is open even if we were exec'd with it closed), before any thread.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pregrow_fd_table();
@@ -233,43 +222,5 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
 /// so grow it to 1024 now. Fails with EINVAL (and does nothing) past RLIMIT_NOFILE.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn pregrow_fd_table() {
-    if let Ok(fd) = bun_sys::dup_at_least(bun_sys::Fd::stdin(), 1023) {
-        let _ = bun_sys::close(fd);
-    }
-}
-
-/// Point the bundled C/C++ dependencies that have an allocator hook at
-/// mimalloc, so the whole process shares one allocator (and, on Windows, one
-/// policy for transient commit-limit failures instead of the UCRT heap's
-/// immediate NULL). Runs first thing in `main()`: these hooks only swap
-/// function pointers, so nothing may have allocated through the library yet.
-///
-/// The two dependencies not switched here:
-/// - c-ares: `ares_library_init_mem(.., mi_malloc, mi_free, mi_realloc)` in
-///   `bun_cares_sys`, because it is part of the (lazy) library init.
-/// - BoringSSL: link-time `OPENSSL_memory_alloc/free/get_size` and
-///   `OPENSSL_system_malloc/realloc/free` definitions in `bun_boringssl`
-///   (`BORINGSSL_REQUIRE_MEMORY_HOOKS`, off under ASAN).
-fn use_mimalloc_in_dependencies() {
-    // ICU: `u_setMemoryFunctions` (bun_icu_malloc.cpp; no-op under ASAN and
-    // on macOS, where ICU is the system libicucore).
-    unsafe extern "C" {
-        safe fn Bun__useMimallocForICU();
-    }
-    Bun__useMimallocForICU();
-
-    // libuv (only linked on Windows). Must precede the first uv call. Left on
-    // the CRT heap under ASAN like ICU and BoringSSL, so the sanitizer sees
-    // its allocations too (the global allocator is `System` there as well).
-    // SAFETY: mimalloc fns match the libuv allocator signatures; called
-    // exactly once before any uv handle is created.
-    #[cfg(all(windows, not(bun_asan)))]
-    unsafe {
-        let _ = bun_sys::windows::libuv::uv_replace_allocator(
-            Some(bun_alloc::mimalloc::mi_malloc),
-            Some(bun_alloc::mimalloc::mi_realloc),
-            Some(bun_alloc::mimalloc::mi_calloc),
-            Some(bun_alloc::mimalloc::mi_free),
-        );
-    }
+    let _ = bun_sys::dup_at_least(bun_sys::Fd::stdin(), 1023).map(bun_sys::CloseOnDrop::new);
 }

@@ -29,11 +29,6 @@
 //! * `[u8; 0]` → zero-sized, align-1, so `&Foo` carries no
 //!   `dereferenceable(N)` obligation (N = 0) and a non-null `*mut Foo` is
 //!   always valid to reborrow.
-//!
-//! Before this crate existed the body above was hand-typed ~180 times across
-//! ~100 files (plus three crate-local `macro_rules! opaque!` copies in
-//! `boringssl_sys`, `uws_sys`, and `uws`). [`opaque_ffi!`] is the single
-//! source of truth.
 #![no_std]
 
 /// Declare one or more opaque FFI handle types. See the [crate] docs for the
@@ -41,9 +36,7 @@
 ///
 /// ```ignore
 /// bun_opaque::opaque_ffi! {
-///     /// `struct ssl_st` (`typedef ... SSL`).
-///     pub struct SSL;
-///     pub struct BIO;
+///     pub struct Foo;
 /// }
 /// ```
 ///
@@ -52,7 +45,6 @@
 /// reaching into `_p` directly.
 #[macro_export]
 macro_rules! opaque_ffi {
-    // `pub struct Name;` form — preferred (reads like the decl it replaces).
     ($( $(#[$m:meta])* $v:vis struct $name:ident; )+) => {$(
         $(#[$m])*
         #[repr(C)]
@@ -67,17 +59,6 @@ macro_rules! opaque_ffi {
             #[inline(always)]
             pub fn opaque_ref<'a>(p: *const Self) -> &'a Self {
                 $crate::opaque_deref(p)
-            }
-            /// Unchecked `*const Self → &Self` for an opaque ZST handle on a
-            /// hot path where the caller guarantees non-null (e.g. JSC host-fn
-            /// entry points). See [`bun_opaque::opaque_deref_nn`].
-            ///
-            /// # Safety
-            /// `p` must be non-null.
-            #[inline(always)]
-            pub unsafe fn opaque_ref_nn<'a>(p: *const Self) -> &'a Self {
-                // SAFETY: forwarded to caller.
-                unsafe { $crate::opaque_deref_nn(p) }
             }
             /// Safe `*mut Self → &mut Self` for an opaque ZST handle. See
             /// [`bun_opaque::opaque_deref_mut`](crate::opaque_deref_mut) for
@@ -101,40 +82,62 @@ macro_rules! opaque_ffi {
             }
         }
     )+};
-    // Comma-list `pub Name, pub(super) Name2` form — kept for the
-    // `bun_core::opaque_extern!` re-export and the boringssl_sys wrapper.
-    ($( $(#[$m:meta])* $v:vis $name:ident ),+ $(,)?) => {
-        $crate::opaque_ffi! { $( $(#[$m])* $v struct $name; )+ }
-    };
+}
+
+/// [`opaque_ffi!`] without the constructors, and pointer-aligned so that [`opaque_deref`] rejects it too.
+#[macro_export]
+macro_rules! opaque_handle {
+    ($( $(#[$m:meta])* $v:vis struct $name:ident; )+) => {$(
+        $(#[$m])*
+        #[repr(C)]
+        $v struct $name {
+            _p: ::core::cell::UnsafeCell<[usize; 0]>,
+            _m: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,
+        }
+        impl $name {
+            #[inline(always)]
+            pub fn as_mut_ptr(&self) -> *mut Self {
+                self._p.get().cast::<Self>()
+            }
+        }
+    )+};
+}
+
+/// The owner of a handle, which `$free` releases on drop. `Option<$name>` is a nullable `$handle *`.
+#[macro_export]
+macro_rules! owned_handle {
+    ($( $(#[$m:meta])* $v:vis $name:ident($handle:ident) => $(#[$f:meta])* $free:ident; )+) => {$(
+        #[doc = ::core::concat!("Owns one `", ::core::stringify!($handle), "`.")]
+        $(#[$m])*
+        #[repr(transparent)]
+        $v struct $name(::core::ptr::NonNull<$handle>);
+
+        impl ::core::ops::Deref for $name {
+            type Target = $handle;
+            $(#[$f])*
+            fn deref(&self) -> &$handle {
+                // SAFETY: only C and the invoking module make one, of a handle that nothing frees
+                // while it has this owner.
+                unsafe { self.0.as_ref() }
+            }
+        }
+
+        impl ::core::ops::Drop for $name {
+            $(#[$f])*
+            fn drop(&mut self) {
+                // SAFETY: as in `deref`. What it owns is released once, here.
+                unsafe { $free(self.0.as_ptr()) }
+            }
+        }
+    )+};
 }
 
 // ───────────────────────────────────────────────────────────────────────────
 // FFI layout assertions
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Marker: `Self` is passed across `extern "C"` by value (or embedded in a
-/// type that is) and its Rust layout has been **statically verified** against
-/// the foreign side's `sizeof`/`alignof`. Implemented only via
-/// [`assert_ffi_layout!`]; never `impl` by hand.
-///
-/// Generic FFI helpers may bound on `T: FfiLayout` to refuse unaudited types
-/// at the *call* site, not just the *decl* site.
-///
-/// # Safety
-/// Implementing this trait asserts that `size_of::<Self>() == C_SIZE` and
-/// `align_of::<Self>() == C_ALIGN`, and that those constants match the C/C++
-/// declaration `Self` is paired with. The only sound way to discharge this
-/// obligation is via [`assert_ffi_layout!`], which `const`-asserts both.
-pub unsafe trait FfiLayout {
-    /// `sizeof(T)` on the C/C++ side. Equals `size_of::<Self>()` (asserted).
-    const C_SIZE: usize;
-    /// `alignof(T)` on the C/C++ side. Equals `align_of::<Self>()` (asserted).
-    const C_ALIGN: usize;
-}
-
 /// Compile-time-fail if `size_of::<$T>() != $size` or
-/// `align_of::<$T>() != $align`. Also implements [`FfiLayout`] for `$T`, so
-/// the assertion is the *only* way to acquire the marker.
+/// `align_of::<$T>() != $align`.
 ///
 /// ```ignore
 /// // Mirrors C++: static_assert(sizeof(BunString) == 24 && alignof == 8)
@@ -177,11 +180,6 @@ macro_rules! assert_ffi_layout {
                 );
             )+)?
         };
-        // SAFETY: the const-asserts above are the proof obligation.
-        unsafe impl $crate::FfiLayout for $T {
-            const C_SIZE: usize = $size;
-            const C_ALIGN: usize = $align;
-        }
     };
     // mirror-type form: assert against a bindgen'd C struct
     ($T:ty = $Mirror:ty $(; $($field:ident),+ $(,)?)?) => {
@@ -251,29 +249,8 @@ macro_rules! assert_ffi_discr {
 ///
 /// This is the single audited `unsafe` that backs every
 /// `Type::opaque_ref(ptr)` call generated by the macro (S008).
-///
-/// Hot paths where the foreign caller contractually guarantees non-null (JSC
-/// host-fn thunks, generated trampolines) should use
-/// [`opaque_deref_nn`] instead to elide the release-mode `testq; je <panic>`.
 #[inline(always)]
 pub fn opaque_deref<'a, T>(p: *const T) -> &'a T {
-    let p = ::core::ptr::NonNull::new(p.cast_mut()).unwrap_or_else(|| null_handle());
-    // SAFETY: non-null established above.
-    unsafe { opaque_deref_nn(p.as_ptr()) }
-}
-
-/// Unchecked `*const T → &T` for a `#[repr(C)]` zero-sized, align-1 opaque FFI
-/// handle. Identical to [`opaque_deref`] minus the release-mode null check
-/// (kept as `debug_assert!`). For hot FFI entry points where the C/C++ caller
-/// is known never to pass null — e.g. `JSC::JSGlobalObject*` / `JSC::CallFrame*`
-/// in host-function thunks, which JSC populates unconditionally — and the
-/// per-call `testq %reg; je <panic>` shows up in profiles.
-///
-/// # Safety
-/// `p` must be non-null. (Align-1 ZST means that is the *only* validity
-/// requirement; see [`opaque_deref`] for the full proof.)
-#[inline(always)]
-pub unsafe fn opaque_deref_nn<'a, T>(p: *const T) -> &'a T {
     const {
         assert!(
             ::core::mem::size_of::<T>() == 0,
@@ -286,12 +263,12 @@ pub unsafe fn opaque_deref_nn<'a, T>(p: *const T) -> &'a T {
             "opaque_deref: T must be align-1"
         )
     };
-    debug_assert!(!p.is_null(), "opaque_deref_nn: null FFI handle");
+    let p = ::core::ptr::NonNull::new(p.cast_mut()).unwrap_or_else(|| null_handle());
     // SAFETY: per the const-asserts above `T` is size-0 align-1, so any
-    // non-null `p` (caller precondition, debug-asserted) is dereferenceable
+    // non-null `p` (established above) is dereferenceable
     // for zero bytes and the resulting `&T` covers no memory → cannot alias
     // any Rust-visible bytes.
-    unsafe { &*p }
+    unsafe { p.as_ref() }
 }
 
 /// Safe `*mut T → &mut T` for a `#[repr(C)]` zero-sized, align-1 opaque FFI
@@ -300,17 +277,6 @@ pub unsafe fn opaque_deref_nn<'a, T>(p: *const T) -> &'a T {
 /// mutable borrow of zero bytes cannot overlap any other borrow).
 #[inline(always)]
 pub fn opaque_deref_mut<'a, T>(p: *mut T) -> &'a mut T {
-    let p = ::core::ptr::NonNull::new(p).unwrap_or_else(|| null_handle());
-    // SAFETY: non-null established above.
-    unsafe { opaque_deref_mut_nn(p.as_ptr()) }
-}
-
-/// Unchecked `*mut T → &mut T`. See [`opaque_deref_nn`] / [`opaque_deref_mut`].
-///
-/// # Safety
-/// `p` must be non-null.
-#[inline(always)]
-pub unsafe fn opaque_deref_mut_nn<'a, T>(p: *mut T) -> &'a mut T {
     const {
         assert!(
             ::core::mem::size_of::<T>() == 0,
@@ -323,9 +289,9 @@ pub unsafe fn opaque_deref_mut_nn<'a, T>(p: *mut T) -> &'a mut T {
             "opaque_deref_mut: T must be align-1"
         )
     };
-    debug_assert!(!p.is_null(), "opaque_deref_mut_nn: null FFI handle");
-    // SAFETY: see `opaque_deref_nn`; zero-byte `&mut` cannot alias.
-    unsafe { &mut *p }
+    let p = ::core::ptr::NonNull::new(p).unwrap_or_else(|| null_handle());
+    // SAFETY: non-null established above. See `opaque_deref`; zero-byte `&mut` cannot alias.
+    unsafe { &mut *p.as_ptr() }
 }
 
 /// `core`-only FFI slice/string primitives shared between `bun_core::ffi` and
@@ -345,13 +311,13 @@ pub mod ffi {
     ///
     /// # Safety
     /// `p` must be non-null and point to a NUL-terminated u16 sequence
-    /// readable up to and including the terminator.
+    /// readable up to and including the terminator. It can be unaligned.
     #[inline(always)]
     pub unsafe fn wcslen(p: *const u16) -> usize {
         debug_assert!(!p.is_null(), "ffi::wcslen: null pointer");
         let mut n = 0usize;
         // SAFETY: caller contract — non-null, NUL-terminated.
-        while unsafe { *p.add(n) } != 0 {
+        while unsafe { p.add(n).read_unaligned() } != 0 {
             n += 1;
         }
         n
@@ -361,7 +327,7 @@ pub mod ffi {
     /// as a `&[u16]`. Dominant shape at call sites.
     ///
     /// # Safety
-    /// Same contract as [`wcslen`]; the returned borrow must not outlive the
+    /// Same contract as [`wcslen`], and `p` is aligned; the returned borrow must not outlive the
     /// allocation backing `p`.
     #[inline(always)]
     pub unsafe fn wstr_units<'a>(p: *const u16) -> &'a [u16] {

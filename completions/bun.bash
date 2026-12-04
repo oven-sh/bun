@@ -159,7 +159,11 @@ _bun_completions() {
             return;;
     esac
 
-    case "${COMP_WORDS[1]}" in
+    # the first word is not a subcommand yet while it is being completed
+    local subcommand="${COMP_WORDS[1]}";
+    (( COMP_CWORD > 1 )) || subcommand="";
+
+    case "${subcommand}" in
         help|completions|--help|-h|-v|--version) return;;
         add|a)
             _long_short_completion \
@@ -200,11 +204,14 @@ _bun_completions() {
         x)
             COMPREPLY=( $(compgen -W "--bun --package --no-install --cwd --env-file --minimum-release-age --trust --verbose --silent --help -p -h" -- "${cur_word}") );
             return;;
+        build)
+            COMPREPLY=( $(compgen -f -W "--production --compile --compile-exec-argv --bytecode-order --compile-jit-policy --compile-autoload-dotenv --no-compile-autoload-dotenv --compile-autoload-bunfig --no-compile-autoload-bunfig --compile-autoload-tsconfig --no-compile-autoload-tsconfig --compile-autoload-package-json --no-compile-autoload-package-json --compile-executable-path --asset --aot --explain --aot-huge-heap --no-compile-function-source --compile-in-place --trim --trim-locales --obfuscate --compile-inspector --aot-allow-code-from-disk --aot-harden --disallow-code-generation-from-strings --aot-order --aot-record-order --bytecode --bytecode-depth --no-optimize-bytecode --watch --no-clear-screen --target --outdir --outfile --metafile --metafile-md --sourcemap --banner --footer --format --root --splitting --no-split-require --no-module-preload --min-chunk-size --public-path --external --allow-unresolved --reject-unresolved --packages --entry-naming --chunk-naming --asset-naming --react-fast-refresh --react-compiler --no-bundle --check --dts --library --emit-dce-annotations --no-deprecated-namespace-object-setters --minify --minify-syntax --minify-whitespace --minify-identifiers --keep-names --css-chunking --conditions --app --env --windows-hide-console --windows-icon --windows-title --windows-publisher --windows-version --windows-description --windows-copyright --main-fields --preserve-symlinks --preserve-symlinks-main --extension-order --tsconfig-override --define --drop --feature --loader --no-macros --jsx-factory --jsx-fragment --jsx-import-source --jsx-runtime --jsx-side-effects --ignore-dce-annotations --env-file --no-env-file --cwd --config --use-system-ca --use-openssl-ca --use-bundled-ca --help -e -d -l -c -h" -- "${cur_word}") );
+            return;;
         compile)
-            COMPREPLY=( $(compgen -f -W "--outfile --target --define --env --asset --external --minify --sourcemap --tsconfig-override --compile-exec-argv --disallow-code-generation-from-strings --explain --aot-log-type-mismatches --aot-huge-heap --aot-allow-code-from-disk --obfuscate --compile-inspector --compile-in-place --no-compile-function-source --no-aot --trim --trim-locales --library --outdir --no-script --cwd --help -h" -- "${cur_word}") );
+            COMPREPLY=( $(compgen -f -W "--outfile --target --define --env --asset --external --minify --sourcemap --tsconfig-override --compile-exec-argv --disallow-code-generation-from-strings --explain --aot-huge-heap --aot-allow-code-from-disk --aot-harden --aot-order --aot-record-order --obfuscate --compile-inspector --compile-in-place --no-compile-function-source --no-aot --trim --trim-locales --outdir --no-script --cwd --help -h" -- "${cur_word}") );
             return;;
         check)
-            COMPREPLY=( $(compgen -f -W "--project --pretty --build --no-pretty --all --threads --timing --cwd --no-script --aot --explain --define --help -p -b -h" -- "${cur_word}") );
+            COMPREPLY=( $(compgen -f -W "--project --pretty --build --no-pretty --all --threads --no-follow-imports --timing --cwd --no-script --aot --explain --define --help -p -b -h" -- "${cur_word}") );
             return;;
         lint)
             COMPREPLY=( $(compgen -f -W "--config --no-config-lookup --rule --rules --explain --init --global --no-inline-config --report-unused-disable-directives --print-config --doctor --allow-unsupported --staged --changed --ignore-pattern --ignore-path --no-ignore --ext --stdin --stdin-filename --list-files --no-error-on-unmatched-pattern --cwd --format --all --output-file --quiet --max-warnings --color --no-color --timing --fix --fix-dry-run --fix-type --fix-suggestions --fix-dangerously --type-aware --no-type-aware --tsconfig --type-check --infer-globals --no-infer-globals --threads --no-script --version --help --help-all --flavor --project --parser-options --parser --plugin --native-plugin-rules --no-native-plugin-rules --report-unused-disable-directives-severity --report-unused-inline-configs --no-warn-ignored --suppress-all --suppress-rule --suppressions-location --prune-suppressions --pass-on-unpruned-suppressions --pass-on-no-patterns --exit-on-fatal-error --concurrency --env-info --no-eslintrc --env --rulesdir --resolve-plugins-relative-to --allow --warn --deny --deny-warnings --silent --disable-nested-config --import-plugin --react-plugin --jsdoc-plugin --jest-plugin --vitest-plugin --jsx-a11y-plugin --nextjs-plugin --react-perf-plugin --promise-plugin --node-plugin --vue-plugin --disable-unicorn-plugin --disable-oxc-plugin --disable-typescript-plugin -c -f -o -v -h -p -A -W -D" -- "${cur_word}") );

@@ -180,9 +180,8 @@ describe("dns", () => {
   // The pending-host-cache slot holds a Box<[u8]> clone of the hostname so
   // concurrent lookups for the same name can coalesce. When process.exit()
   // tears the VM down (BUN_DESTRUCT_VM_ON_EXIT=1, set by the CI runner) while
-  // a libc getaddrinfo is still on the work pool, the Resolver is dropped
-  // with that slot still occupied. HiveArray used to skip Drop on its slots,
-  // so the hostname Box leaked. Only observable via LSan, so ASAN-only.
+  // a libc getaddrinfo is still on the work pool, the unfinished job has to
+  // free that slot. Only observable via LSan, so ASAN-only.
   test.skipIf(!isASAN || isWindows)(
     "pending-cache hostname is freed when VM tears down mid-lookup",
     async () => {
@@ -196,7 +195,7 @@ describe("dns", () => {
             server.listen(0, "127.0.0.1", () => {
               const port = server.address().port;
               // node:net's connect("localhost") routes through Bun.dns.lookup
-              // with the libc backend, which populates pending_host_cache_native.
+              // with the libc backend, which populates the native pending cache.
               for (let i = 0; i < 20; i++) {
                 const s = net.connect(port, "localhost");
                 s.on("error", () => {});
@@ -264,7 +263,6 @@ describe("dns", () => {
 
     test("triple with missing port (undefined) should not crash", () => {
       // undefined port coerces to 0, which is a valid int32
-      // @ts-expect-error
       expect(() => dns.setServers([[4, "8.8.8.8"]])).not.toThrow();
     });
 
@@ -287,7 +285,6 @@ describe("dns", () => {
       new TextDecoder("utf-16le").decode(new Uint8Array([...s].flatMap(c => [c.charCodeAt(0), 0])));
 
     test("lookupService() with a UTF-16 invalid address throws TypeError", () => {
-      // @ts-expect-error
       expect(() => Bun.dns.lookupService(utf16("1,2,3"), 443)).toThrow(
         `The "address" argument is invalid. Received type string ('1,2,3')`,
       );
@@ -296,7 +293,6 @@ describe("dns", () => {
     test("lookupService() with a UTF-16 valid address does not crash", async () => {
       // The reverse lookup result is environment-dependent; the assertion is
       // that the address parses (no synchronous throw) and nothing panics.
-      // @ts-expect-error
       await Bun.dns.lookupService(utf16("127.0.0.1"), 443).catch(() => {});
     });
 
@@ -310,9 +306,161 @@ describe("dns", () => {
     test("resolve() with a UTF-16 invalid record type throws TypeError", () => {
       // @ts-expect-error
       expect(() => Bun.dns.resolve("localhost", utf16("BOGUS"))).toThrow(
-        `The property "record" is invalid. Expected one of: A, AAAA, ANY, CAA, CNAME, MX, NAPTR, NS, PTR, SOA, SRV, TXT, received type string ('BOGUS')`,
+        `The property "record" is invalid. Expected one of: A, AAAA, ANY, CAA, CNAME, MX, NAPTR, NS, PTR, SOA, SRV, TLSA, TXT, received type string ('BOGUS')`,
       );
     });
+  });
+
+  // Replaces the function in the import table, like tools that redirect or filter name resolution.
+  describe.concurrent.skipIf(!isWindows)("with GetAddrInfoW hooked", () => {
+    async function run(script: string) {
+      using dir = tempDir("dns-hook", {
+        "hook.c": `
+          typedef unsigned short wchar;
+          static int (*original)(const wchar *, const wchar *, void *, void *);
+          static unsigned (*current_thread)(void);
+          static void (*sleep_ms)(unsigned);
+          static unsigned main_thread;
+          static int main_thread_calls;
+          static volatile char waiting[8], released;
+          static int hook(const wchar *name, const wchar *service, void *hints, void *result) {
+            static const wchar loopback[] = {'1', '2', '7', '.', '0', '.', '0', '.', '1', 0};
+            if (current_thread() == main_thread) main_thread_calls++;
+            if (name[0] == 'a') return 11002; /* WSATRY_AGAIN */
+            if (name[0] == 'w' && name[1] >= '0' && name[1] <= '7') {
+              waiting[name[1] - '0'] = 1;
+              while (!released) sleep_ms(1);
+            }
+            return original(loopback, service, hints, result);
+          }
+          void install(void **slot, void *function, void *get_current_thread, void *sleep) {
+            original = function;
+            current_thread = get_current_thread;
+            sleep_ms = sleep;
+            main_thread = current_thread();
+            *slot = hook;
+          }
+          int calls_on_main_thread(void) { return main_thread_calls; }
+          int waiting_calls(void) {
+            int count = 0;
+            for (int i = 0; i < 8; i++) count += waiting[i];
+            return count;
+          }
+          void release(void) { released = 1; }
+        `,
+        "main.js": `
+          const { cc, dlopen, read, CString } = require("bun:ffi");
+          const k32 = dlopen("kernel32.dll", {
+            GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+            VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+            GetCurrentThreadId: { returns: "u32" },
+            Sleep: { args: ["u32"] },
+          }).symbols;
+          const { GetAddrInfoW } = dlopen("ws2_32.dll", { GetAddrInfoW: {} }).symbols;
+          const hook = cc({
+            source: "hook.c",
+            symbols: {
+              install: { args: ["ptr", "ptr", "ptr", "ptr"] },
+              calls_on_main_thread: { returns: "i32" },
+              waiting_calls: { returns: "i32" },
+              release: {},
+            },
+          }).symbols;
+          const image = k32.GetModuleHandleW(null);
+          // Release builds delay-load ws2_32.dll.
+          for (const [directory, size, names, slots] of [[1, 20, 0, 16], [13, 32, 16, 12]]) {
+            const first = read.u32(image + read.u32(image, 0x3c) + 24 + 112 + directory * 8);
+            for (let library = image + first; first && read.u32(library, slots); library += size) {
+              for (let i = 0, name; (name = read.u64(image + read.u32(library, names), i)); i += 8) {
+                if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "GetAddrInfoW") continue;
+                const slot = image + read.u32(library, slots) + i;
+                k32.VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+                hook.install(slot, GetAddrInfoW.ptr, k32.GetCurrentThreadId.ptr, k32.Sleep.ptr);
+              }
+            }
+          }
+          const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("served") });
+          const socket = { data() {} };
+          const ways = {
+            lookup: name => require("dns").promises.lookup(name).then(result => result.address),
+            fetch: name => fetch("http://" + name + ":" + server.port).then(response => response.text()),
+            connect: name => Bun.connect({ hostname: name, port: server.port, socket }).then(it => (it.end(), "open")),
+          };
+          const all = name => Promise.all(Object.values(ways).map(way => way(name).catch(error => error.code)));
+          (async () => { ${script} })().then(result => console.log(JSON.stringify(result))).finally(() => server.stop(true));
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.js"],
+        env: { ...bunEnv, HTTP_PROXY: undefined, http_proxy: undefined, UV_THREADPOOL_SIZE: "2" },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      return { result: stdout && JSON.parse(stdout), exitCode };
+    }
+
+    test("names resolve to what the hook returns, off the main thread", async () => {
+      expect(await run(`return [await all("redirected.invalid"), hook.calls_on_main_thread()]`)).toEqual({
+        result: [["127.0.0.1", "served", "open"], 0],
+        exitCode: 0,
+      });
+    });
+
+    test("WSATRY_AGAIN is EAI_AGAIN", async () => {
+      expect(await run(`return ways.lookup("again.invalid").catch(error => error.code)`)).toEqual({
+        result: "EAI_AGAIN",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      ["lookup", "127.0.0.1"],
+      ["fetch", "served"],
+      ["connect", "open"],
+    ])("files can be read while %s waits", async (way, answer) => {
+      const script = `
+        let settled = 0;
+        const answers = Array.from({ length: 8 }, (_, i) =>
+          ways.${way}("w" + i + ".invalid").catch(error => error.code).finally(() => settled++),
+        );
+        while (!settled && hook.waiting_calls() < 2) await new Promise(setImmediate);
+        await require("fs").promises.readFile("hook.c");
+        const settledBeforeRelease = settled;
+        hook.release();
+        return [settledBeforeRelease, ...new Set(await Promise.all(answers))];
+      `;
+      expect(await run(script)).toEqual({ result: [0, answer], exitCode: 0 });
+    });
+  });
+
+  test.skipIf(!isWindows)("V4MAPPED is ignored unless the family is 6", async () => {
+    expect(await dns.lookup("0.0.0.0", { flags: dns.V4MAPPED })).toEqual([{ address: "0.0.0.0", family: 4, ttl: 0 }]);
+  });
+
+  test.skipIf(!isWindows)("lookup() works while the thread impersonates at identification level", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { ImpersonateSelf, RevertToSelf } = require("bun:ffi").dlopen("advapi32.dll", {
+           ImpersonateSelf: { args: ["i32"], returns: "i32" },
+           RevertToSelf: { returns: "i32" },
+         }).symbols;
+         await dns.promises.lookup("localhost");
+         if (!ImpersonateSelf(1)) throw new Error("ImpersonateSelf failed");
+         const result = await dns.promises.lookup(os.hostname()).then(() => "found", error => error.code);
+         RevertToSelf();
+         console.log(result);`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("found\n");
+    expect(exitCode).toBe(0);
   });
 
   // On macOS the system backend talks to mDNSResponder over a unix socket. These put a scripted responder
@@ -546,6 +694,18 @@ describe("dns", () => {
           ...queries("host.corp.example", baseFlags | suppressUnusable),
           ...queries("host.corp.example", baseFlags),
         ],
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent("a failed lookup() does not keep the event loop alive", async () => {
+      const script = `
+        import { getEventLoopStats } from "bun:internal-for-testing";
+        const code = await Bun.dns.lookup("host.corp.example").catch(e => e.code);
+        console.log(JSON.stringify({ code, loopActive: getEventLoopStats().loopActive }));
+      `;
+      expect(await exchange({}, script)).toMatchObject({
+        printed: { code: "DNS_ENOTFOUND", loopActive: false },
         exitCode: 0,
       });
     });

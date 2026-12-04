@@ -1,17 +1,23 @@
 use core::ffi::c_int;
-use core::ptr::null_mut;
+use core::net::IpAddr;
 
 use bun_boringssl_sys as ssl;
+use bun_core::SensitiveCString;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc};
+use bun_uws as uws;
 
 pub(super) struct TlsConfig {
     pub is_server: bool,
     pub alpn: Vec<u8>,
-    pub servername: Option<Vec<u8>>,
-    pub certs_pem: Vec<Vec<u8>>,
-    pub keys_pem: Vec<Vec<u8>>,
-    pub ca_pem: Vec<Vec<u8>>,
-    pub crl_pem: Vec<Vec<u8>>,
+    /// Ends with a NUL.
+    pub servername: Vec<u8>,
+    pub certs_pem: Vec<SensitiveCString>,
+    pub keys_pem: Vec<SensitiveCString>,
+    /// `None` is the default CA store.
+    pub ca_pem: Option<Vec<SensitiveCString>>,
+    /// `ca_pem` is the list of `tls.setDefaultCACertificates()`, which a server trusts and doesn't announce.
+    pub ca_is_default: bool,
+    pub crl_pem: Vec<SensitiveCString>,
     pub verify_peer_strict: bool,
     pub verify_hostname: bool,
     pub verify_client: bool,
@@ -42,14 +48,31 @@ fn collect_pem(global: &JSGlobalObject, value: JSValue) -> JsResult<Vec<Vec<u8>>
     if value.is_array() {
         let len = value.get_length(global)? as u32;
         for i in 0..len {
-            if let Some(bytes) = value_to_bytes(global, value.get_index(global, i)?)? {
-                out.push(bytes);
-            }
+            out.extend(value_to_bytes(global, value.get_index(global, i)?)?);
         }
-    } else if let Some(bytes) = value_to_bytes(global, value)? {
-        out.push(bytes);
+    } else {
+        out.extend(value_to_bytes(global, value)?);
     }
     Ok(out)
+}
+
+/// Returns each CRL of a PEM as its own entry, because `us_ssl_ctx_build_raw` reads one CRL per entry.
+fn split_crls(mut pem: &[u8]) -> Vec<SensitiveCString> {
+    const BEGIN: &[u8] = b"-----BEGIN X509 CRL-----";
+    let mut crls = Vec::new();
+    let mut after_begin = bun_core::strings::index_of(pem, BEGIN).map_or(0, |at| at + 1);
+    while let Some(next) = bun_core::strings::index_of(&pem[after_begin..], BEGIN) {
+        let (crl, rest) = pem.split_at(after_begin + next);
+        crls.push(SensitiveCString::new(crl));
+        pem = rest;
+        after_begin = 1;
+    }
+    crls.push(SensitiveCString::new(pem));
+    crls
+}
+
+fn c_strings(pems: &[Vec<u8>]) -> impl Iterator<Item = SensitiveCString> {
+    pems.iter().map(|pem| SensitiveCString::new(pem))
 }
 
 /// The TLS 1.3 cipher suites BoringSSL implements (RFC 8446 appendix B.4
@@ -58,8 +81,9 @@ const TLS13_AES_128_GCM_SHA256: &[u8] = b"TLS_AES_128_GCM_SHA256";
 const TLS13_AES_256_GCM_SHA384: &[u8] = b"TLS_AES_256_GCM_SHA384";
 const TLS13_CHACHA20_POLY1305_SHA256: &[u8] = b"TLS_CHACHA20_POLY1305_SHA256";
 
+// `node_quic_shim.c` asserts these, and the `SSL_EARLY_DATA_*` values below, against BoringSSL's headers.
 const SSL_COMPLIANCE_POLICY_FIPS_202205: c_int = 1;
-const SSL_COMPLIANCE_POLICY_WPA3_192_202304: c_int = 2;
+const SSL_COMPLIANCE_POLICY_WPA3_192_202304: c_int = 3;
 
 fn tls13_policy_for_ciphers(ciphers: &[u8]) -> Option<c_int> {
     let mut has_128 = false;
@@ -89,13 +113,24 @@ impl TlsConfig {
         tls: JSValue,
         is_server: bool,
     ) -> JsResult<Self> {
+        let mut given = bun_http::ssl_config::Builder::default();
+        if tls.is_object()
+            && let Some(v) = tls.get(global, "ca")?
+        {
+            given.ca = Some(c_strings(&collect_pem(global, v)?).collect());
+        }
+        let trust = global.bun_vm().tls_config(given, is_server);
         let mut config = TlsConfig {
             is_server,
             alpn: Vec::new(),
-            servername: None,
+            // As in Node: https://github.com/nodejs/node/blob/v26.5.0/src/quic/tlscontext.h#L182
+            servername: b"localhost\0".to_vec(),
             certs_pem: Vec::new(),
             keys_pem: Vec::new(),
-            ca_pem: Vec::new(),
+            ca_pem: trust
+                .ca_bytes()
+                .map(|certs| certs.map(SensitiveCString::new).collect()),
+            ca_is_default: trust.ca_is_default,
             crl_pem: Vec::new(),
             verify_peer_strict: false,
             verify_hostname: false,
@@ -113,7 +148,7 @@ impl TlsConfig {
                 config.alpn = bytes;
             }
         }
-        if let Some(v) = tls.get(global, "servername")?.filter(|v| v.is_string()) {
+        if let Some(v) = tls.get(global, "servername")? {
             let mut bytes = bun_core::String::from_js(v, global)?.to_owned_slice();
             if bun_core::strings::contains_char(&bytes, 0) {
                 return Err(global.throw_invalid_arguments(format_args!(
@@ -121,19 +156,19 @@ impl TlsConfig {
                 )));
             }
             bytes.push(0);
-            config.servername = Some(bytes);
+            config.servername = bytes;
         }
         if let Some(v) = tls.get(global, "certs")? {
-            config.certs_pem = collect_pem(global, v)?;
+            config.certs_pem = c_strings(&collect_pem(global, v)?).collect();
         }
         if let Some(v) = tls.get(global, "keys")? {
-            config.keys_pem = collect_pem(global, v)?;
-        }
-        if let Some(v) = tls.get(global, "ca")? {
-            config.ca_pem = collect_pem(global, v)?;
+            config.keys_pem = c_strings(&collect_pem(global, v)?).collect();
         }
         if let Some(v) = tls.get(global, "crl")? {
-            config.crl_pem = collect_pem(global, v)?;
+            config.crl_pem = collect_pem(global, v)?
+                .iter()
+                .flat_map(|pem| split_crls(pem))
+                .collect();
         }
         if let Some(v) = tls.get(global, "verifyPeerStrict")? {
             config.verify_peer_strict = v.to_boolean();
@@ -150,41 +185,24 @@ impl TlsConfig {
         if let Some(v) = tls.get(global, "enableEarlyData")? {
             config.enable_early_data = v.to_boolean();
         }
-        if let Some(v) = tls.get(global, "ciphers")?.filter(|v| v.is_string()) {
+        if let Some(v) = tls.get(global, "ciphers")? {
             config.ciphers = Some(bun_core::String::from_js(v, global)?.to_owned_slice());
         }
-        if let Some(v) = tls.get(global, "groups")?.filter(|v| v.is_string()) {
+        if let Some(v) = tls.get(global, "groups")? {
             let mut bytes = bun_core::String::from_js(v, global)?.to_owned_slice();
             bytes.push(0);
             config.groups = Some(bytes);
-        }
-        // Node defaults the servername to "localhost" when none is given
-        // (node/src/quic/tlscontext.h TLSContext::Options::servername).
-        if config.servername.is_none() {
-            config.servername = Some(b"localhost\0".to_vec());
         }
         Ok(config)
     }
 }
 
-pub(super) fn early_data_info(ssl_ptr: *mut ssl::SSL) -> (bool, bool) {
+pub(super) fn early_data_info(ssl: &ssl::SSL) -> (bool, bool) {
     const SSL_EARLY_DATA_UNKNOWN: c_int = 0;
     const SSL_EARLY_DATA_DISABLED: c_int = 1;
     const SSL_EARLY_DATA_NO_SESSION_OFFERED: c_int = 5;
-    unsafe extern "C" {
-        fn SSL_early_data_accepted(ssl: *const ssl::SSL) -> c_int;
-        fn SSL_get_early_data_reason(ssl: *const ssl::SSL) -> c_int;
-    }
-    if ssl_ptr.is_null() {
-        return (false, false);
-    }
-    // SAFETY: `ssl_ptr` is the live SSL for this handshake (caller contract).
-    let (accepted, reason) = unsafe {
-        (
-            SSL_early_data_accepted(ssl_ptr) != 0,
-            SSL_get_early_data_reason(ssl_ptr),
-        )
-    };
+    let accepted = ssl::SSL_early_data_accepted(ssl) != 0;
+    let reason = ssl::SSL_get_early_data_reason(ssl);
     let attempted = accepted
         || !matches!(
             reason,
@@ -204,56 +222,60 @@ pub(super) struct TlsContext {
         reason = "BoringSSL keeps the `arg` pointer (this Vec's header address) across ClientHellos, so the Vec must not move; the Box pins it"
     )]
     _alpn: Option<Box<Vec<u8>>>,
+    /// A client's. Its tickets carry it.
+    session_id_context: Option<[u8; 32]>,
 }
 
-unsafe extern "C" fn keylog_cb(ssl: *const ssl::SSL, line: *const core::ffi::c_char) {
-    if line.is_null() {
-        return;
+/// A resumed handshake checks no certificate, so this covers all that decides which server is accepted.
+fn client_session_id_context(
+    options: &uws::SocketContext::BunSocketContextOptions,
+    config: &TlsConfig,
+) -> [u8; 32] {
+    let mut id = options.digest();
+    let mut hasher = bun_sha_hmac::SHA256::init();
+    hasher.update(&id);
+    if config.ca_pem.is_none() {
+        hasher.update(bun_uws_sys::socket_context::c::us_get_default_ca_store_digest());
     }
-    // SAFETY: `line` is the NUL-terminated NSS key log line BoringSSL
-    // guarantees valid for this callback; the SSL → conn → session walk is
-    // safe because lsquic owns all three for the SSL's lifetime.
-    let bytes = unsafe { core::ffi::CStr::from_ptr(line).to_bytes().to_vec() };
-    // SAFETY: lsquic stored the conn on the SSL via SSL_set_app_data — but
-    // we can't rely on that index; use lsquic_ssl_to_conn instead.
-    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl.cast()) };
-    if conn.is_null() {
+    hasher.update(&[
+        u8::from(config.verify_peer_strict),
+        u8::from(config.verify_hostname),
+    ]);
+    hasher.update(&config.servername);
+    hasher.r#final(&mut id);
+    id
+}
+
+/// Returns the session of the lsquic conn that owns `ssl`, which must be live.
+unsafe fn session_of<'a>(ssl: *const ssl::SSL) -> Option<&'a super::session::QuicSession> {
+    // SAFETY: lsquic keeps the SSL -> conn link for as long as the SSL lives.
+    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl.cast()) }?;
+    let ctx = bun_lsquic_sys::lsquic_conn_get_ctx(conn);
+    // SAFETY: the ctx of a conn is null or its session (`NqVtable`).
+    unsafe { ctx.cast::<super::session::QuicSession>().as_ref() }
+}
+
+/// SAFETY: one of our engines is driving the handshake of `ssl`.
+unsafe extern "C" fn keylog_cb(ssl: *const ssl::SSL, line: bun_core::CStrRef<'_>) {
+    // SAFETY: BoringSSL passes the SSL of the handshake that made the line.
+    let Some(session) = (unsafe { session_of(ssl) }) else {
         return;
-    }
-    // SAFETY: as above.
-    let ctx = unsafe { bun_lsquic_sys::lsquic_conn_get_ctx(conn) };
-    if ctx.is_null() {
-        // SAFETY: peer_ctx is the Rust QuicEndpoint for every conn on it.
-        let peer_ctx = unsafe { bun_lsquic_sys::lsquic_conn_get_peer_ctx(conn, core::ptr::null()) };
-        if !peer_ctx.is_null() {
-            // SAFETY: as above.
-            let endpoint = unsafe { &*peer_ctx.cast::<super::endpoint::QuicEndpoint>() };
-            let mut local = core::ptr::null();
-            let mut peer = core::ptr::null();
-            // SAFETY: `conn` is live; out-params point at stack slots.
-            let peer_addr = if unsafe {
-                bun_lsquic_sys::lsquic_conn_get_sockaddr(
-                    conn,
-                    core::ptr::from_mut(&mut local),
-                    core::ptr::from_mut(&mut peer),
-                )
-            } == 0
-            {
-                super::endpoint::stored_addr_from_sockaddr(peer)
-            } else {
-                return;
-            };
-            endpoint.buffer_early_keylog(ssl.cast_mut().cast(), peer_addr, bytes);
-        }
-        return;
-    }
-    // SAFETY: ctx is the QuicSession (conn-ctx).
-    let session = unsafe { &*ctx.cast::<super::session::QuicSession>() };
+    };
+    let bytes = line.to_cstr().to_bytes().to_vec();
     session.push_event(super::session::SessionEvent::Keylog(bytes));
 }
 
+/// BoringSSL calls this once it has parsed a server handshake's ClientHello.
+unsafe extern "C" fn client_hello_cb(hello: *const ssl::SSL_CLIENT_HELLO) -> c_int {
+    // SAFETY: BoringSSL passes a live ClientHello, and `ssl` is the SSL of its handshake.
+    if let Some(session) = unsafe { session_of((*hello).ssl) } {
+        session.on_client_hello();
+    }
+    ssl::ssl_select_cert_success
+}
+
 unsafe extern "C" fn alpn_select_cb(
-    _ssl: *mut ssl::SSL,
+    _ssl: &ssl::SSL,
     out: *mut *const u8,
     outlen: *mut u8,
     inbuf: *const u8,
@@ -284,198 +306,67 @@ unsafe extern "C" fn alpn_select_cb(
     }
 }
 
-fn load_cert_chain(ctx: *mut ssl::SSL_CTX, pem: &[u8]) -> Result<(), &'static str> {
-    // SAFETY: `pem` is a live slice; the BIO copies what it parses.
-    unsafe {
-        let bio = ssl::BIO_new_mem_buf(pem.as_ptr().cast(), pem.len() as _);
-        if bio.is_null() {
-            return Err("failed to allocate BIO for certificate");
-        }
-        let leaf = ssl::PEM_read_bio_X509_AUX(bio, null_mut(), None, null_mut());
-        if leaf.is_null() {
-            ssl::BIO_free(bio);
-            return Err("failed to parse certificate PEM");
-        }
-        // `use_certificate` ups the X509's refcount.
-        if ssl::SSL_CTX_use_certificate(ctx, leaf) != 1 {
-            ssl::X509_free(leaf);
-            ssl::BIO_free(bio);
-            return Err("failed to install certificate");
-        }
-        ssl::X509_free(leaf);
-        loop {
-            let extra = ssl::PEM_read_bio_X509(bio, null_mut(), None, null_mut());
-            if extra.is_null() {
-                break;
-            }
-            // `add0_chain_cert` takes ownership (no refcount bump).
-            if ssl::SSL_CTX_add0_chain_cert(ctx, extra) != 1 {
-                ssl::X509_free(extra);
-                ssl::BIO_free(bio);
-                return Err("failed to add chain certificate");
-            }
-        }
-        ssl::ERR_clear_error();
-        ssl::BIO_free(bio);
-    }
-    Ok(())
-}
-
-fn load_private_key(ctx: *mut ssl::SSL_CTX, pem: &[u8]) -> Result<(), &'static str> {
-    // SAFETY: as above.
-    unsafe {
-        let bio = ssl::BIO_new_mem_buf(pem.as_ptr().cast(), pem.len() as _);
-        if bio.is_null() {
-            return Err("failed to allocate BIO for key");
-        }
-        let pkey = ssl::PEM_read_bio_PrivateKey(bio, null_mut(), None, null_mut());
-        ssl::BIO_free(bio);
-        if pkey.is_null() {
-            return Err("failed to parse private key PEM");
-        }
-        let ok = ssl::SSL_CTX_use_PrivateKey(ctx, pkey);
-        ssl::EVP_PKEY_free(pkey);
-        if ok != 1 {
-            return Err("failed to install private key");
-        }
-    }
-    Ok(())
-}
-
-const X509_V_FLAG_CRL_CHECK: core::ffi::c_ulong = 0x4;
-/// `X509_V_FLAG_CRL_CHECK_ALL` — also check intermediate CAs (Node sets both).
-const X509_V_FLAG_CRL_CHECK_ALL: core::ffi::c_ulong = 0x8;
-/// `X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS` (oven-sh/boringssl) — as every other Bun SSL_CTX: an expired CA in the
-/// trust set does not shadow the valid certificate for the same issuer that the peer sends.
-const X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS: core::ffi::c_ulong = 0x2000000;
-
-fn load_crl_store(ctx: *mut ssl::SSL_CTX, pem: &[u8]) -> Result<(), &'static str> {
-    // SAFETY: as above.
-    unsafe {
-        let store = ssl::SSL_CTX_get_cert_store(ctx);
-        let bio = ssl::BIO_new_mem_buf(pem.as_ptr().cast(), pem.len() as _);
-        if bio.is_null() {
-            return Err("failed to allocate BIO for CRL");
-        }
-        let mut added = 0;
-        loop {
-            let crl = ssl::PEM_read_bio_X509_CRL(bio, null_mut(), None, null_mut());
-            if crl.is_null() {
-                break;
-            }
-            let ok = ssl::X509_STORE_add_crl(store, crl);
-            ssl::X509_CRL_free(crl);
-            if ok != 1 {
-                ssl::ERR_clear_error();
-                ssl::BIO_free(bio);
-                return Err("failed to add CRL to trust store");
-            }
-            added += 1;
-        }
-        ssl::ERR_clear_error();
-        ssl::BIO_free(bio);
-        if added == 0 {
-            return Err("CRL PEM contained no revocation lists");
-        }
-        ssl::X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
-    }
-    Ok(())
-}
-
-fn load_ca_store(ctx: *mut ssl::SSL_CTX, pem: &[u8]) -> Result<(), &'static str> {
-    // SAFETY: as above.
-    unsafe {
-        let store = ssl::SSL_CTX_get_cert_store(ctx);
-        let bio = ssl::BIO_new_mem_buf(pem.as_ptr().cast(), pem.len() as _);
-        if bio.is_null() {
-            return Err("failed to allocate BIO for CA");
-        }
-        let mut added = 0;
-        loop {
-            let cert = ssl::PEM_read_bio_X509(bio, null_mut(), None, null_mut());
-            if cert.is_null() {
-                break;
-            }
-            let ok = ssl::X509_STORE_add_cert(store, cert);
-            ssl::X509_free(cert);
-            if ok != 1 {
-                ssl::ERR_clear_error();
-                ssl::BIO_free(bio);
-                return Err("failed to add CA certificate to trust store");
-            }
-            added += 1;
-        }
-        ssl::ERR_clear_error();
-        ssl::BIO_free(bio);
-        if added == 0 {
-            return Err("CA PEM contained no certificates");
-        }
-    }
-    Ok(())
-}
-
 impl TlsContext {
-    pub(super) fn new(config: &TlsConfig) -> Result<Self, &'static str> {
-        // SAFETY: each SSL_CTX call below is paired with the matching free on
-        // failure via Drop (the half-built `this` is dropped on early return).
-        unsafe {
-            let Some(owned) = ssl::OwnedSslCtx::from_raw(ssl::SSL_CTX_new(ssl::TLS_method()))
-            else {
-                return Err("failed to allocate SSL_CTX");
-            };
-            let ctx = owned.as_ptr();
-            let mut this = TlsContext {
-                ctx: owned,
-                _alpn: None,
-            };
+    /// Throws what Node throws: https://github.com/nodejs/node/blob/v26.5.0/src/quic/endpoint.cc#L1198-L1203
+    pub(super) fn new(global: &JSGlobalObject, config: &TlsConfig) -> JsResult<Self> {
+        Self::build(config).map_err(|reason| {
+            global
+                .err(
+                    bun_jsc::ErrorCode::INVALID_STATE,
+                    format_args!("Failed to create TLS context: {reason}"),
+                )
+                .throw()
+        })
+    }
 
+    fn build(config: &TlsConfig) -> Result<Self, &'static str> {
+        let mut err = uws::create_bun_socket_error_t::none;
+        let options = uws::SocketContext::BunSocketContextOptions {
+            cert: Some(&*config.certs_pem).into(),
+            key: Some(&*config.keys_pem).into(),
+            ca: config.ca_pem.as_deref().into(),
+            ca_is_default: i32::from(config.ca_is_default),
+            crl: Some(&*config.crl_pem).into(),
+            ssl_min_version: ssl::TLS1_3_VERSION.into(),
+            ssl_max_version: ssl::TLS1_3_VERSION.into(),
+            ..Default::default()
+        };
+        let session_id_context =
+            (!config.is_server).then(|| client_session_id_context(&options, config));
+        let built = match &session_id_context {
+            Some(id) => options.create_ssl_context_with_digest(id, &mut err),
+            None => options.create_ssl_context(&mut err),
+        };
+        let Some(owned) = built else {
+            // SAFETY: the options name no file, so it is no system error, and the other reasons are static.
+            let reason = unsafe { ssl::ERR_reason_error_string(ssl::ERR_get_error()) };
+            ssl::ERR_clear_error();
+            // Without a message of its own, the reason is BoringSSL's.
+            let reason = err.message().unwrap_or_else(|| reason.to_cstr().to_bytes());
+            return Err(core::str::from_utf8(reason).unwrap_or_default());
+        };
+        let ctx = owned.as_ptr();
+        let mut this = TlsContext {
+            ctx: owned,
+            _alpn: None,
+            session_id_context,
+        };
+        // SAFETY: `ctx` is live and nothing else has it yet. The pointers it's given are NUL-terminated or come with a length.
+        unsafe {
             if let Some(policy) = config.ciphers.as_deref().and_then(tls13_policy_for_ciphers) {
-                if ssl::SSL_CTX_set_compliance_policy(ctx, policy) != 1 {
+                // A policy also sets the versions and the signature algorithms.
+                if ssl::SSL_CTX_set_compliance_policy(ctx, policy) != 1
+                    || ssl::SSL_CTX_set_min_proto_version(ctx, ssl::TLS1_3_VERSION) != 1
+                    || ssl::SSL_CTX_set_max_proto_version(ctx, ssl::TLS1_3_VERSION) != 1
+                    || us_ssl_ctx_set_verify_signature_algorithms(ctx) != 1
+                {
                     return Err("failed to apply cipher policy");
                 }
             }
-            if ssl::SSL_CTX_set_min_proto_version(ctx, ssl::TLS1_3_VERSION) != 1
-                || ssl::SSL_CTX_set_max_proto_version(ctx, ssl::TLS1_3_VERSION) != 1
-            {
-                return Err("failed to pin TLS 1.3");
-            }
-            ssl::X509_VERIFY_PARAM_set_flags(
-                ssl::SSL_CTX_get0_param(ctx),
-                X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS,
-            );
-            if us_ssl_ctx_set_verify_signature_algorithms(ctx) != 1 {
-                return Err("failed to set the signature algorithms");
-            }
-            us_ssl_ctx_reject_blocked_keys(ctx);
             if let Some(groups) = &config.groups {
                 if ssl::SSL_CTX_set1_groups_list(ctx, groups.as_ptr().cast()) != 1 {
                     return Err("invalid TLS groups list");
                 }
-            }
-            if config.ca_pem.is_empty() {
-                ssl::SSL_CTX_set_default_verify_paths(ctx);
-            }
-
-            // Node pairs `certs[i]` with `keys[i]`.
-            for (i, pem) in config.certs_pem.iter().enumerate() {
-                if i > 0 {
-                    ssl::SSL_CTX_clear_chain_certs(ctx);
-                }
-                load_cert_chain(ctx, pem)?;
-                if let Some(key) = config.keys_pem.get(i) {
-                    load_private_key(ctx, key)?;
-                }
-            }
-            if config.certs_pem.is_empty() {
-                if let Some(key) = config.keys_pem.first() {
-                    load_private_key(ctx, key)?;
-                }
-            }
-            for pem in &config.ca_pem {
-                load_ca_store(ctx, pem)?;
-            }
-            for pem in &config.crl_pem {
-                load_crl_store(ctx, pem)?;
             }
 
             ssl::SSL_CTX_set_early_data_enabled(ctx, config.enable_early_data as c_int);
@@ -483,6 +374,7 @@ impl TlsContext {
                 ssl::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
             }
             if config.is_server {
+                ssl::SSL_CTX_set_select_certificate_cb(ctx, Some(client_hello_cb));
                 if config.verify_client {
                     // SSL_VERIFY_PEER alone matches Node's TLS 1.3 semantics (see QuicSession::maybe_report_handshake).
                     ssl::SSL_CTX_set_verify(ctx, ssl::SSL_VERIFY_PEER, None);
@@ -492,7 +384,7 @@ impl TlsContext {
                     // The callback's `arg` is the heap address of the boxed
                     // Vec (stable for the box's life, which is `this`'s).
                     ssl::SSL_CTX_set_alpn_select_cb(
-                        ctx,
+                        &this.ctx,
                         Some(alpn_select_cb),
                         (&raw const *alpn).cast_mut().cast(),
                     );
@@ -512,18 +404,26 @@ impl TlsContext {
                 };
                 ssl::SSL_CTX_set_verify(ctx, mode, None);
                 if config.verify_hostname {
-                    let Some(servername) = &config.servername else {
-                        return Err("verifyHostname requires a servername");
-                    };
-                    let host = servername.strip_suffix(b"\0").unwrap_or(servername);
+                    let host = &config.servername[..config.servername.len() - 1];
                     if host.is_empty() {
                         return Err("verifyHostname requires a non-empty servername");
                     }
                     let param = ssl::SSL_CTX_get0_param(ctx);
-                    if param.is_null()
-                        || ssl::X509_VERIFY_PARAM_set1_host(param, host.as_ptr().cast(), host.len())
-                            != 1
-                    {
+                    // BoringSSL's set1_host only matches DNS SANs. OpenSSL's SSL_set1_host, which Node calls, tries an IP first.
+                    let bound = match bun_core::ip_address::parse_strict(host) {
+                        Some(IpAddr::V4(ip)) => {
+                            ssl::X509_VERIFY_PARAM_set1_ip(param, ip.octets().as_ptr(), 4)
+                        }
+                        Some(IpAddr::V6(ip)) => {
+                            ssl::X509_VERIFY_PARAM_set1_ip(param, ip.octets().as_ptr(), 16)
+                        }
+                        None => ssl::X509_VERIFY_PARAM_set1_host(
+                            param,
+                            host.as_ptr().cast(),
+                            host.len(),
+                        ),
+                    };
+                    if bound != 1 {
                         return Err("failed to bind hostname for certificate verification");
                     }
                 }
@@ -538,46 +438,32 @@ impl TlsContext {
         self.ctx.as_ptr()
     }
 
-    pub(super) fn alpn_cstr(config: &TlsConfig) -> Vec<u8> {
-        if config.alpn.len() < 2 {
-            return Vec::new();
-        }
-        let n = config.alpn[0] as usize;
-        let mut out = config.alpn[1..1 + n.min(config.alpn.len() - 1)].to_vec();
-        out.push(0);
-        out
+    /// Whether a client with the same options got `ticket`: lsquic's version tag, format version and length, then the session.
+    pub(super) fn can_resume(&self, ticket: &[u8]) -> bool {
+        let Some((head, rest)) = ticket.split_first_chunk::<12>() else {
+            return false;
+        };
+        let len = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
+        let session = rest
+            .get(..len as usize)
+            .and_then(ssl::OwnedSslSession::from_der);
+        ssl::ERR_clear_error();
+        session
+            .zip(self.session_id_context)
+            .is_some_and(|(session, id)| session.id_context() == id)
     }
 }
 
-pub(super) fn negotiated_alpn(ssl: *mut ssl::SSL) -> Option<Vec<u8>> {
-    if ssl.is_null() {
-        return None;
-    }
-    let mut data: *const u8 = core::ptr::null();
-    let mut len: u32 = 0;
-    // SAFETY: lsquic guarantees the SSL outlives the conn.
-    unsafe {
-        ssl::SSL_get0_alpn_selected(
-            ssl,
-            core::ptr::from_mut(&mut data),
-            core::ptr::from_mut(&mut len),
-        )
-    };
-    if data.is_null() || len == 0 {
-        return None;
-    }
-    // SAFETY: BoringSSL guarantees `data[..len]` is valid until the SSL is
-    // freed.
-    Some(unsafe { core::slice::from_raw_parts(data, len as usize).to_vec() })
+pub(super) fn negotiated_alpn(ssl: &mut ssl::SSL) -> Option<Vec<u8>> {
+    let alpn = ssl.alpn_selected();
+    (!alpn.is_empty()).then(|| alpn.to_vec())
 }
 
 unsafe extern "C" {
     /// `X509_V_ERR_*` -> node's code name; see ncrypto.cpp.
-    safe fn Bun__X509__validationErrorCode(err: i32) -> *const core::ffi::c_char;
-    /// openssl.c: the signature algorithms every other TLS context of Bun accepts from a peer.
+    safe fn Bun__X509__validationErrorCode(err: i32) -> bun_core::CStrRef<'static>;
+    /// openssl.cpp: the signature algorithms every other TLS context of Bun accepts from a peer.
     fn us_ssl_ctx_set_verify_signature_algorithms(ctx: *mut ssl::SSL_CTX) -> c_int;
-    /// openssl.c: the blocked public keys every other TLS context of Bun rejects in a peer's chain.
-    fn us_ssl_ctx_reject_blocked_keys(ctx: *mut ssl::SSL_CTX);
 }
 
 /// node's `X509_V_ERR_UNSPECIFIED`, reported when a peer sent no certificate
@@ -587,33 +473,14 @@ pub(super) const X509_V_ERR_UNSPECIFIED: i32 = 1;
 /// The `(code name, reason)` pair node reports as
 /// `validationErrorCode` / `validationErrorReason`.
 pub(super) fn validation_error_strings(code: i32) -> (&'static str, &'static str) {
-    let name = Bun__X509__validationErrorCode(code);
-    let name = if name.is_null() {
-        "UNSPECIFIED"
-    } else {
-        // SAFETY: every arm of the C++ switch returns a string literal.
-        unsafe {
-            core::ffi::CStr::from_ptr(name)
-                .to_str()
-                .unwrap_or("UNSPECIFIED")
-        }
-    };
-    let s = ssl::X509_verify_cert_error_string(code as _);
-    let reason = if s.is_null() {
-        ""
-    } else {
-        // SAFETY: a static string owned by BoringSSL.
-        unsafe { core::ffi::CStr::from_ptr(s).to_str().unwrap_or("") }
-    };
-    (name, reason)
+    let name = Bun__X509__validationErrorCode(code).to_cstr();
+    let name = name.to_str().unwrap_or("UNSPECIFIED");
+    let reason = ssl::X509_verify_cert_error_string(code as _).to_cstr();
+    (name, reason.to_str().unwrap_or(""))
 }
 
-pub(super) fn validation_error(ssl: *mut ssl::SSL) -> Option<(&'static str, &'static str)> {
-    if ssl.is_null() {
-        return None;
-    }
-    // SAFETY: as above.
-    let code = unsafe { ssl::SSL_get_verify_result(ssl) };
+pub(super) fn validation_error(ssl: &ssl::SSL) -> Option<(&'static str, &'static str)> {
+    let code = ssl::SSL_get_verify_result(ssl);
     if code == 0 {
         return None;
     }
@@ -621,23 +488,13 @@ pub(super) fn validation_error(ssl: *mut ssl::SSL) -> Option<(&'static str, &'st
 }
 
 pub(super) fn ephemeral_key_info(
-    ssl: *mut ssl::SSL,
+    ssl: &ssl::SSL,
 ) -> Option<(&'static str, Option<&'static str>, u32)> {
-    if ssl.is_null() {
-        return None;
-    }
-    // SAFETY: as above.
-    let group = unsafe { ssl::SSL_get_group_id(ssl) };
+    let group = ssl::SSL_get_group_id(ssl);
     if group == 0 {
         return None;
     }
-    let name_ptr = ssl::SSL_get_group_name(group);
-    let name = if name_ptr.is_null() {
-        None
-    } else {
-        // SAFETY: a static string owned by BoringSSL.
-        unsafe { core::ffi::CStr::from_ptr(name_ptr).to_str().ok() }
-    };
+    let name = ssl::SSL_get_group_name(group).and_then(|name| name.to_cstr().to_str().ok());
     // Named-group sizes (RFC 8446 §4.2.7 / Node's GetEphemeralKey).
     let bits = match group {
         ssl::SSL_GROUP_X25519 => 253,
@@ -650,78 +507,13 @@ pub(super) fn ephemeral_key_info(
     Some(("ECDH", name, bits))
 }
 
-pub(super) fn local_certificate_der(ssl: *mut ssl::SSL) -> Option<Vec<u8>> {
-    if ssl.is_null() {
-        return None;
-    }
-    // `load_cert_chain` only installs certificates on the context. The context parses its
-    // leaf once, but `SSL_get_certificate` parses a copy for each SSL.
+pub(super) fn local_certificate_der(ssl: &ssl::SSL) -> Option<Vec<u8>> {
+    // The context parses its leaf once, but `SSL_get_certificate` parses a copy for each SSL.
     // SAFETY: returns a borrowed X509 owned by `ssl`'s context.
-    let cert = unsafe { ssl::SSL_CTX_get0_certificate(ssl::SSL_get_SSL_CTX(ssl)) };
-    if cert.is_null() {
-        return None;
-    }
-    let mut der: *mut u8 = null_mut();
-    // SAFETY: cert is live; i2d allocates.
-    let len = unsafe { ssl::i2d_X509(cert, core::ptr::from_mut(&mut der)) };
-    if len <= 0 || der.is_null() {
-        return None;
-    }
-    // SAFETY: i2d allocated `der[..len]`.
-    let bytes = unsafe { core::slice::from_raw_parts(der, len as usize).to_vec() };
-    // SAFETY: i2d's allocation is freed with OPENSSL_free.
-    unsafe { ssl::OPENSSL_free(der.cast()) };
-    Some(bytes)
+    let cert = unsafe { ssl::SSL_CTX_get0_certificate(ssl::SSL_get_SSL_CTX(ssl)).as_ref() }?;
+    Some(cert.to_der()?.to_vec())
 }
 
-pub(super) fn peer_certificate_der(ssl_ptr: *mut ssl::SSL) -> Option<Vec<u8>> {
-    if ssl_ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `ssl_ptr` is non-null (checked above) and live for this call;
-    // SSL_get_peer_certificate returns an owned +1 X509 reference we release
-    // below.
-    unsafe {
-        let cert = ssl::SSL_get_peer_certificate(ssl_ptr);
-        if cert.is_null() {
-            return None;
-        }
-        let mut der: *mut u8 = null_mut();
-        let len = ssl::i2d_X509(cert, core::ptr::from_mut(&mut der));
-        let result = if len > 0 && !der.is_null() {
-            let bytes = core::slice::from_raw_parts(der, len as usize).to_vec();
-            ssl::OPENSSL_free(der.cast());
-            Some(bytes)
-        } else {
-            None
-        };
-        ssl::X509_free(cert);
-        result
-    }
-}
-
-pub(super) fn leaf_certificate_der(stack: *mut core::ffi::c_void) -> Option<Vec<u8>> {
-    if stack.is_null() {
-        return None;
-    }
-    // SAFETY: lsquic returns a STACK_OF(X509)* the caller must free; the
-    // leaf is at index 0.
-    unsafe {
-        let cert = ssl::sk_X509_value(stack.cast(), 0);
-        let result = if cert.is_null() {
-            None
-        } else {
-            let mut der: *mut u8 = null_mut();
-            let len = ssl::i2d_X509(cert, core::ptr::from_mut(&mut der));
-            if len > 0 && !der.is_null() {
-                let bytes = core::slice::from_raw_parts(der, len as usize).to_vec();
-                ssl::OPENSSL_free(der.cast());
-                Some(bytes)
-            } else {
-                None
-            }
-        };
-        ssl::sk_X509_pop_free(stack.cast());
-        result
-    }
+pub(super) fn peer_certificate_der(ssl: &ssl::SSL) -> Option<Vec<u8>> {
+    Some(ssl.peer_certificate()?.to_der()?.to_vec())
 }

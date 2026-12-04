@@ -4,9 +4,8 @@ use bun_alloc::AllocError;
 use bun_boringssl_sys as boringssl;
 
 pub(crate) struct EVP {
-    pub ctx: boringssl::EVP_MD_CTX,
-    // FFI: BoringSSL EVP_MD singletons are static for the process lifetime.
-    md: *const boringssl::EVP_MD,
+    ctx: boringssl::EVP_MD_CTX,
+    md: &'static boringssl::EVP_MD,
     algorithm: Algorithm,
 }
 
@@ -120,6 +119,8 @@ bun_core::comptime_string_map! {
         b"sha512-224" => Algorithm::Sha512_224,
         b"sha-512256" => Algorithm::Sha512_256,
         b"sha512-256" => Algorithm::Sha512_256,
+        b"blake2b-512" => Algorithm::Blake2b512,
+        b"blake2s-256" => Algorithm::Blake2s256,
         b"sha-512/224" => Algorithm::Sha512_224,
         b"sha-512_224" => Algorithm::Sha512_224,
         b"sha-512/256" => Algorithm::Sha512_256,
@@ -150,18 +151,11 @@ impl EVP {
         self.algorithm
     }
 
-    /// # Safety
-    /// `md` must be a valid `EVP_MD` pointer (BoringSSL static singleton).
-    pub(crate) fn init(algorithm: Algorithm, md: *const boringssl::EVP_MD) -> EVP {
+    pub(crate) fn init(algorithm: Algorithm, md: &'static boringssl::EVP_MD) -> EVP {
         bun_boringssl::load();
 
         let mut ctx: boringssl::EVP_MD_CTX = bun_core::ffi::zeroed();
-        boringssl::EVP_MD_CTX_init(&mut ctx);
-        // SAFETY: FFI into BoringSSL; ctx is initialised above. md is
-        // caller-validated (a static singleton). BoringSSL never reads the `ENGINE`.
-        unsafe {
-            let _ = boringssl::EVP_DigestInit_ex(&raw mut ctx, md, core::ptr::null_mut());
-        }
+        let _ = boringssl::EVP_DigestInit(&mut ctx, md);
         EVP { ctx, md, algorithm }
     }
 
@@ -175,10 +169,10 @@ impl EVP {
         }
     }
 
-    pub(crate) fn hash(&mut self, input: &[u8], output: &mut [u8]) -> Option<u32> {
+    pub(crate) fn hash(&mut self, input: &[u8], output: &mut Digest) -> Option<u32> {
         boringssl::ERR_clear_error();
-        let mut outsize: c_uint = (output.len() as u16).min(self.size()) as c_uint;
-        // SAFETY: input/output point to valid slices of the given lengths; outsize bounded by output.len().
+        let mut outsize: c_uint = 0;
+        // SAFETY: `input` is valid for its length, and every digest fits in a `Digest`.
         // BoringSSL never reads the `ENGINE`.
         if unsafe {
             boringssl::EVP_Digest(
@@ -199,10 +193,14 @@ impl EVP {
 
     pub(crate) fn r#final<'a>(&mut self, output: &'a mut [u8]) -> &'a mut [u8] {
         boringssl::ERR_clear_error();
-        let mut outsize: u32 = (output.len() as u16).min(self.size()) as u32;
-        // SAFETY: output points to a valid mutable slice; outsize bounded by output.len().
+        let output = &mut output[..self.size() as usize];
+        // SAFETY: self.ctx is initialized with self.md, so this writes `size()` bytes.
         if unsafe {
-            boringssl::EVP_DigestFinal_ex(&raw mut self.ctx, output.as_mut_ptr(), &raw mut outsize)
+            boringssl::EVP_DigestFinal_ex(
+                &raw mut self.ctx,
+                output.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
         } != 1
         {
             return &mut output[..0];
@@ -210,7 +208,7 @@ impl EVP {
 
         self.reset();
 
-        &mut output[..outsize as usize]
+        output
     }
 
     pub(crate) fn update(&mut self, input: &[u8]) {
@@ -224,9 +222,7 @@ impl EVP {
     }
 
     pub(crate) fn size(&self) -> u16 {
-        // SAFETY: FFI into BoringSSL; self.ctx was initialized in init() and is valid for
-        // the lifetime of EVP.
-        unsafe { boringssl::EVP_MD_CTX_size(&raw const self.ctx) as u16 }
+        boringssl::EVP_MD_size(self.md) as u16
     }
 
     pub(crate) fn copy(&self) -> Result<EVP, AllocError> {
@@ -251,7 +247,7 @@ impl EVP {
             // SAFETY: FFI into BoringSSL; EVP_get_digestbyname expects a NUL-terminated
             // C string, which `tag_cstr()` guarantees.
             let md = unsafe { boringssl::EVP_get_digestbyname(algorithm.tag_cstr().as_ptr()) };
-            if !md.is_null() {
+            if let Some(md) = md {
                 return Some(EVP::init(algorithm, md));
             }
         }

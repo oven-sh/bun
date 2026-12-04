@@ -105,10 +105,7 @@ pub(crate) fn push_workspace_dependency(
         name_hash,
         behavior: Behavior::WORKSPACE,
         version: dependency::Version {
-            tag: dependency::VersionTag::Workspace,
-            value: dependency::Value {
-                workspace: sbuf!(this).append(path)?,
-            },
+            value: dependency::Value::Workspace(sbuf!(this).append(path)?),
             ..Default::default()
         },
     };
@@ -144,6 +141,7 @@ pub(crate) fn parse_manifest_bin(
 pub fn detect_and_load_other_lockfile(
     this: &mut Lockfile,
     dir: Fd,
+    dir_path: &[u8],
     manager: &mut PackageManager,
     log: &mut bun_ast::Log,
 ) -> LoadResult {
@@ -159,27 +157,25 @@ pub fn detect_and_load_other_lockfile(
         ("yarn.lock", zstr!("yarn.lock")),
         ("pnpm-lock.yaml", zstr!("pnpm-lock.yaml")),
     ] {
-        let Ok(file) = File::openat(dir, name_z, O::RDONLY, 0) else {
+        let Ok(data) = File::openat(dir, name_z, O::RDONLY, 0).and_then(|file| file.read_to_end())
+        else {
             continue;
         };
-        let Ok(data) = file.read_to_end() else {
-            continue;
-        };
-        found.push((name, name_z, file, data));
+        found.push((name, name_z, data));
     }
 
-    for (i, &(name, name_z, ref file, ref data)) in found.iter().enumerate() {
+    for (i, &(name, name_z, ref data)) in found.iter().enumerate() {
         // The name of the lockfile to try if this one cannot be migrated.
         let next = found.get(i + 1).map(|next| next.0);
-        let mut path_buf = bun_paths::path_buffer_pool::get();
         let migrate_result = match name {
             "yarn.lock" => yarn::migrate_yarn_lockfile(this, manager, log, data),
             "pnpm-lock.yaml" => migrate_pnpm_lockfile(this, manager, log, data),
             _ => {
-                let Ok(path) = bun_sys::get_fd_path(file.handle(), &mut path_buf) else {
+                let path = bun_paths::Path::resolve(&[dir_path, name.as_bytes()]);
+                let Ok(path) = path.check_len() else {
                     continue;
                 };
-                migrate_npm_lockfile(this, manager, log, data, path, dir, name, next)
+                migrate_npm_lockfile(this, manager, log, data, &path, dir, name, next)
             }
         };
         let err = match finish_migration(migrate_result, this, manager, log, &timer, name_z) {
@@ -274,7 +270,7 @@ fn finish_migration(
     if let Some(path) = crate::lockfile_real::join_top_level_dir(&[b"package.json"])
         && let crate::GetJsonResult::Entry(root) = manager
             .workspace_package_json_cache
-            .get_with_path(log, path.slice(), Default::default())
+            .get_with_path(log, &path, Default::default())
     {
         bun_core::handle_oom(crate::lockfile_real::package::append_patched_dependencies(
             lockfile,
@@ -288,7 +284,7 @@ fn finish_migration(
 
 fn print_errors_and_reset(manager: &PackageManager, log: &mut bun_ast::Log) {
     if !manager.options.log_level.is_silent() && log.has_errors() {
-        let _ = log.print(std::ptr::from_mut(Output::error_writer()));
+        let _ = log.print(Output::error_writer());
         Output::flush();
     }
     log.reset();
@@ -308,9 +304,6 @@ pub(crate) fn parse_root_overrides(
     }
     let root_package = *this.packages.get(0);
     let (mut builder, lf) = this.string_builder_split();
-    lf.overrides
-        .parse_count(manager, log, source, workspace_names, json, &mut builder);
-    builder.allocate()?;
     lf.overrides.parse_append(
         manager,
         lf.dependencies.as_slice(),
@@ -320,9 +313,7 @@ pub(crate) fn parse_root_overrides(
         workspace_names,
         json,
         &mut builder,
-    )?;
-    builder.clamp();
-    Ok(())
+    )
 }
 
 /// True when the migrator already printed the version warn/error + upgrade note, so lockfile-load reporters must stay quiet.
@@ -409,7 +400,7 @@ fn report_migrated(
     }
     if log.warnings > 0 && !log.has_errors() {
         Output::flush();
-        let _ = log.print(std::ptr::from_mut(Output::error_writer()));
+        let _ = log.print(Output::error_writer());
         log.reset();
     }
     Output::print_elapsed(timer.elapsed().as_nanos() as f64 / 1_000_000.0);
@@ -521,7 +512,6 @@ fn migrate_npm_lockfile(
                 NamesArray::Immutable(json_array.get(), json_array_loc),
                 &json_src,
                 wksp_loc,
-                None,
                 MissingWorkspace::Skip,
             )?;
             debug!("found {} workspace packages", workspace_packages_count);
@@ -580,7 +570,7 @@ pub(crate) fn warn_unlocked_dependencies(
             !dep.behavior.is_peer()
                 && !dep.behavior.is_optional()
                 && !dep.behavior.is_workspace()
-                && dep.version.tag != dependency::Tag::Workspace
+                && dep.version.tag() != dependency::Tag::Workspace
                 && lockfile.workspace_paths.get(&dep.name_hash).is_none()
         })
     };

@@ -381,11 +381,11 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
 #endif
 #endif
 
+    using MimallocString = std::unique_ptr<char, decltype([](char* string) { mi_free(string); })>;
     auto scope = DECLARE_THROW_SCOPE(vm);
     mi_collect(false);
-    if (char* json = mi_stats_get_json(0, nullptr)) {
-        JSValue parsed = JSONParse(globalObject, String::fromUTF8(json));
-        mi_free(json);
+    if (MimallocString json { mi_stats_get_json(0, nullptr) }) {
+        JSValue parsed = JSONParse(globalObject, String::fromUTF8(json.get()));
         RETURN_IF_EXCEPTION(scope, {});
         object->putDirect(vm, Identifier::fromString(vm, "mimalloc"_s),
             parsed.isEmpty() ? jsNull() : parsed);
@@ -408,9 +408,8 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
 #else
             const bool hashAddresses = true;
 #endif
-            if (char* json = mi_heap_dump_json(includeBlocks, hashAddresses)) {
-                JSValue parsed = JSONParse(globalObject, String::fromUTF8(json));
-                mi_free(json);
+            if (MimallocString json { mi_heap_dump_json(includeBlocks, hashAddresses) }) {
+                JSValue parsed = JSONParse(globalObject, String::fromUTF8(json.get()));
                 RETURN_IF_EXCEPTION(scope, {});
                 object->putDirect(vm, Identifier::fromString(vm, "mimallocDump"_s),
                     parsed.isEmpty() ? jsNull() : parsed);
@@ -771,7 +770,7 @@ JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, Ca
         JSObject* result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
         Bun::putDirectNamed(vm, result, "functions"_s, jsString(vm, topFunctions.toString()));
         Bun::putDirectNamed(vm, result, "bytecodes"_s, jsString(vm, byteCodes.toString()));
-        Bun::putDirectNamed(vm, result, "stackTraces"_s, stackTraces);
+        Bun::putDirectNamed(vm, result, "stackTraces"_s, stackTraces.isEmpty() ? jsNull() : stackTraces);
 
         return result;
     };

@@ -1,21 +1,23 @@
 use bun_sema::util::SharedSort;
 
 use super::ReportInput;
-use super::format::PathPrinter;
-use super::source_texts::ModuleLocator;
+use super::format::{PathPrinter, write_printable};
+use super::json::JsonWriter;
+use super::names::Names;
+use super::source_texts::{ModuleLocator, ModuleOrigin};
 use crate::diagnostics::SourcePosition;
 use crate::engine::{Position, SourceLocation, position_of};
 use crate::ir::ids::{FunctionId, ModuleId};
-use crate::link::{ModuleOrigin, ProgramNames};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum PathStyle {
+    #[cfg(test)]
     Native,
     Posix,
 }
 
 pub(super) struct Positions<'a> {
-    names: &'a ProgramNames,
+    names: Names<'a>,
     pub(super) locator: ModuleLocator<'a>,
     printer: PathPrinter,
     style: PathStyle,
@@ -25,7 +27,7 @@ pub(super) struct Positions<'a> {
 impl<'a> Positions<'a> {
     pub(super) fn new(input: &ReportInput<'a>, style: PathStyle) -> Positions<'a> {
         Positions {
-            names: input.names,
+            names: Names::new(input),
             locator: ModuleLocator::new(input.texts),
             printer: PathPrinter::new(),
             style,
@@ -51,6 +53,7 @@ impl<'a> Positions<'a> {
         let path = self.names.module_path(module);
         let path = match self.style {
             PathStyle::Posix => self.printer.posix_path(path),
+            #[cfg(test)]
             PathStyle::Native => {
                 let mut shown = Vec::new();
                 self.printer.write_path(&mut shown, path);
@@ -66,9 +69,8 @@ impl<'a> Positions<'a> {
     }
 }
 
-/// A report for users neither counts nor lists a site in one of Bun's own modules. A site without a location is in the module of its function.
 pub(super) fn is_listed_site(
-    names: &ProgramNames,
+    names: Names<'_>,
     location: SourceLocation,
     function: Option<FunctionId>,
 ) -> bool {
@@ -91,7 +93,6 @@ pub(super) fn resolve_ascending<T: Clone>(
         .enumerate()
         .filter_map(|(index, &position)| Some((position?, index)))
         .collect();
-    // Ascending, so the locator scans the text of each module once.
     order.shared_sort_unstable();
 
     let mut resolved: Vec<Option<T>> = vec![None; wanted.len()];
@@ -108,13 +109,30 @@ pub(super) fn resolve_ascending<T: Clone>(
     resolved
 }
 
-pub(super) fn write_shown_position(out: &mut Vec<u8>, position: Option<&SourcePosition>) {
+pub(super) fn text_of_position(position: Option<&SourcePosition>) -> Vec<u8> {
     let Some(position) = position else {
-        out.extend_from_slice(b"(no location)");
-        return;
+        return b"(no location)".to_vec();
     };
-    out.extend_from_slice(&position.path);
-    out.extend_from_slice(format!(":{}:{}", position.line, position.column).as_bytes());
+    let numbers = format!(":{}:{}", position.line, position.column);
+    [&position.path, numbers.as_bytes()].concat()
+}
+
+pub(super) fn write_shown_position(out: &mut Vec<u8>, position: Option<&SourcePosition>) {
+    write_printable(out, &text_of_position(position));
+}
+
+pub(super) fn write_position_members(
+    json: &mut JsonWriter,
+    position: Option<&SourcePosition>,
+    column_key: &str,
+) {
+    let (file, line, column) = match position {
+        Some(position) => (&position.path[..], position.line, position.column),
+        None => (&[][..], 0, 0),
+    };
+    json.string("file", file);
+    json.number("line", u64::from(line));
+    json.number(column_key, u64::from(column));
 }
 
 #[cfg(test)]
@@ -128,6 +146,12 @@ mod tests {
             module: ModuleId::new(module),
             offset,
         })
+    }
+
+    fn position_members(position: Option<&SourcePosition>, column_key: &str) -> BString {
+        let mut json = JsonWriter::object();
+        write_position_members(&mut json, position, column_key);
+        BString::from(json.finish())
     }
 
     #[test]
@@ -162,9 +186,44 @@ mod tests {
     }
 
     #[test]
+    fn shown_position_controls_no_terminal() {
+        let position = SourcePosition {
+            path: "a\n\x1b\u{202e}.ts".into(),
+            line: 1,
+            column: 2,
+        };
+        let mut out = Vec::new();
+        write_shown_position(&mut out, Some(&position));
+        assert_eq!(BString::from(out), r"a\n\x1b\u202e.ts:1:2");
+        let text = text_of_position(Some(&position));
+        assert_eq!(BString::from(text), "a\n\x1b\u{202e}.ts:1:2");
+    }
+
+    #[test]
     fn absent_position_prints_placeholder() {
         let mut out = Vec::new();
         write_shown_position(&mut out, None);
         assert_eq!(BString::from(out), "(no location)");
+    }
+
+    #[test]
+    fn present_position_has_three_members() {
+        let position = SourcePosition {
+            path: b"src/a.ts".to_vec(),
+            line: 3,
+            column: 5,
+        };
+        assert_eq!(
+            position_members(Some(&position), "column"),
+            r#"{"file":"src/a.ts","line":3,"column":5}"#
+        );
+    }
+
+    #[test]
+    fn absent_position_has_empty_file_and_zeros() {
+        assert_eq!(
+            position_members(None, "col"),
+            r#"{"file":"","line":0,"col":0}"#
+        );
     }
 }

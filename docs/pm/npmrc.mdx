@@ -130,13 +130,20 @@ Bun looks credentials up the way npm does. It takes the URL of the registry, wit
 //npm.example.com/:_authToken=...
 ```
 
-- All `.npmrc` files count as one: a key in `./.npmrc` replaces the same key in `~/.npmrc`.
+- A key in `./.npmrc` replaces the same key in `~/.npmrc`.
 - `:443` on an `https` URL and `:80` on an `http` URL are the same as no port.
-- A credential you set next to the registry URL wins over these lines: `token`, `username` and `password` in `bunfig.toml`, `user:password@` in a URL, and `BUN_CONFIG_TOKEN` / `NPM_CONFIG_TOKEN`. The one exception is a credential inside a `registry=` line of `.npmrc`, which a matching `//host/` line replaces, as in npm.
-- A tarball on the same origin as its registry gets the registry's credentials. A tarball anywhere else gets a credential only if `.npmrc` has a line for that URL and the URL is `https`. Bun never sends a registry's credentials to another host.
-- `publishConfig.registry` in `package.json` follows the tarball rule: it gets a `.npmrc` line only over `https`, and environment variables are not expanded in it.
-- Bun sends credentials to `http` and `https` URLs only. A registry URL with another scheme, or without one, fails before any request.
-- A credential that contains a newline or a NUL byte is an error, wherever it comes from.
+- A credential set together with the registry URL wins over these lines: `token`, `username` and `password` in `bunfig.toml`, `user:password@` in the URL, and `BUN_CONFIG_TOKEN` / `NPM_CONFIG_TOKEN`. The exception is a credential inside a `registry=` line of `.npmrc`, which a matching `//host/` line replaces, as in npm.
+
+Bun never sends a registry's credentials to another host. Tarballs get credentials like this:
+
+| Tarball                                                                                                                                                                 | Credentials                                          |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| A registry package's tarball, on the registry's origin                                                                                                                  | The registry's                                       |
+| A registry package's tarball on another origin                                                                                                                          | Only from a `.npmrc` line for that URL, over `https` |
+| A tarball URL that your project lists: as a dependency of the root, a workspace or a `file:` folder they depend on, or in `overrides`, a catalog or `packageExtensions` | As above, with the default registry as its registry  |
+| A tarball URL that only another package lists                                                                                                                           | None                                                 |
+
+Unlike npm, Bun doesn't use a scope's credentials for a tarball URL because of the name it's listed under. `publishConfig.registry` in `package.json` follows the tarball rule too: it only gets a `.npmrc` line over `https`, and environment variables aren't expanded in it.
 
 ### `link-workspace-packages`: Control workspace package installation
 

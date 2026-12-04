@@ -43,7 +43,9 @@
 #include <JavaScriptCore/LazyProperty.h>
 #include <JavaScriptCore/LazyPropertyInlines.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
+#include <wtf/Scope.h>
 #include "BunCompiledModules.h"
+#include "CodeGenerationFromStrings.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
 #include <JavaScriptCore/JSPromise.h>
@@ -206,8 +208,10 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSync(JSC::JSGlobalObje
     return result;
 }
 
+extern "C" JSC::EncodedJSValue ResolveMessage__createModuleNotFound(JSC::JSGlobalObject*, const BunString* specifier, const BunString* referrer, bool isForRequire);
+
 // require() hands a native addon to process.dlopen without asking the module loader, and it answers a module that has run from its cache.
-static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC::JSValue resolvedPath, JSC::JSValue from)
+static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC::JSValue resolvedPath, JSC::JSValue written, JSC::JSValue from)
 {
     if (!Bun::hasCompiledModules()) [[likely]]
         return;
@@ -215,16 +219,44 @@ static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC:
     auto resolved = resolvedPath.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, );
     if (auto module = Bun::compiledModuleForPath(resolved)) {
-        WTF::String pathOfAsker = from.isString() ? from.toWTFString(globalObject) : WTF::String();
+        if (Bun::isModuleRefusedByName(resolved)) [[unlikely]] {
+            JSC::throwException(globalObject, scope, Bun::createCodeGenerationFromStringsError(globalObject));
+            return;
+        }
+        WTF::String requesterPath = from.isString() ? from.toWTFString(globalObject) : WTF::String();
         RETURN_IF_EXCEPTION(scope, );
-        JSC::AOT::AskerOfModule asker(globalObject, pathOfAsker);
-        scope.release();
-        JSC::AOT::willAnswerWithModule(globalObject, *module);
+        // The asker chooses the words of the refusal alone.
+        JSC::AOT::ModuleRequesterScope requesterScope(globalObject, Bun::requesterForImporter(requesterPath));
+        if (Bun::runsCompiledModules() || isAbsolutePath(resolved) || Bun::isBuiltinModule(resolved) || !written.isString()) {
+            scope.release();
+            JSC::AOT::checkModuleAccess(globalObject, *module);
+            return;
+        }
+        // Only a plugin of the build gives this module a name, so `bun build --compile` finds nothing under it.
+        {
+            auto catchScope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
+            JSC::AOT::checkModuleAccess(globalObject, *module);
+            if (!catchScope.exception() || !catchScope.clearExceptionExceptTermination())
+                return;
+        }
+        WTF::String specifier = asString(written)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, );
+        BunString specifierString = Bun::toString(specifier);
+        BunString referrer = Bun::toString(requesterPath);
+        JSC::throwException(globalObject, scope, JSC::JSValue::decode(ResolveMessage__createModuleNotFound(globalObject, &specifierString, &referrer, true)));
         return;
     }
+    // Module._resolveFilename() answers with where the file lay when the program was built.
+    WTF::String known = Bun::pathInExecutable(resolved);
+    WTF::String specifier = written.isString() ? written.toWTFString(globalObject) : resolved;
+    RETURN_IF_EXCEPTION(scope, );
+    WTF::String importer = from.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    Bun::throwIfOnlyTyped(defaultGlobalObject(globalObject), known.isNull() ? resolved : known, specifier, importer, true);
+    RETURN_IF_EXCEPTION(scope, );
     size_t query = resolved.find('?');
     StringView path = query == notFound ? StringView(resolved) : StringView(resolved).left(static_cast<unsigned>(query));
-    if (!path.endsWith(".node"_s))
+    if (!path.endsWith(".node"_s) || Bun::letsTestRunLoadAddon(globalObject, resolved) || Bun::isFileInExecutable(resolved))
         return;
     if (JSValue error = Bun::errorIfCodeOutsideImageIsRefused(globalObject, Bun::ErrorCode::MODULE_NOT_FOUND, resolved))
         JSC::throwException(globalObject, scope, error);
@@ -255,6 +287,14 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
         RETURN_IF_EXCEPTION(scope, {});
     }
 
+    std::optional<bool> previousResolution;
+    if (Bun::hasCompiledModules()) [[unlikely]]
+        previousResolution = Bun::willResolveName(lexicalGlobalObject, parentModule);
+    auto restoreResolution = makeScopeExit([&] {
+        if (previousResolution) [[unlikely]]
+            Bun::didResolveName(lexicalGlobalObject, *previousResolution);
+    });
+
     if (globalObject->onLoadPlugins.hasVirtualModules()) {
         if (moduleName.isString()) {
             auto moduleString = moduleName.toWTFString(globalObject);
@@ -263,7 +303,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
             RETURN_IF_EXCEPTION(scope, {});
             if (auto resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(moduleString, fromString)) {
                 if (!isRequireDotResolve)
-                    resolvedString = Bun::keyOfImportByPackage(globalObject, resolvedString.value(), fromString, false);
+                    resolvedString = Bun::packageImportKey(globalObject, resolvedString.value(), fromString, false);
                 if (!isRequireDotResolve && !globalObject->onLoadPlugins.runningModuleMocks.isEmpty()) [[unlikely]]
                     return JSC::JSValue::encode(jsString(vm, Bun::keyOfImportWhileModuleMocksRun(globalObject, resolvedString.value(), fromString, false)));
                 if (moduleString == resolvedString.value())
@@ -310,7 +350,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
                         if (WTF::String known = Bun::pathInExecutable(str.data); !known.isNull() && Bun::compiledModuleForPath(known))
                             string = jsString(vm, known);
                     }
-                    throwIfResolvedFileIsRefused(lexicalGlobalObject, string, from);
+                    throwIfResolvedFileIsRefused(lexicalGlobalObject, string, moduleName, from);
                     RETURN_IF_EXCEPTION(scope, {});
                     return JSC::JSValue::encode(string);
                 }
@@ -336,48 +376,34 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
                     return {};
                 }
 
-                JSC::EncodedJSValue result = {};
-                WTF::Vector<BunString> paths;
+                WTF::Vector<Bun::OwnedString> paths;
                 for (size_t i = 0; i < userPathListArray->length(); ++i) {
                     JSValue path = userPathListArray->getIndex(globalObject, i);
-                    if (scope.exception()) [[unlikely]]
-                        goto cleanup;
-                    if (!path.isString()) {
-                        Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, makeString("paths["_s, i, "]"_s), "string"_s, path);
-                        goto cleanup;
-                    }
+                    RETURN_IF_EXCEPTION(scope, {});
+                    if (!path.isString())
+                        return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, makeString("paths["_s, i, "]"_s), "string"_s, path);
                     WTF::String pathStr = path.toWTFString(globalObject);
-                    if (scope.exception()) [[unlikely]]
-                        goto cleanup;
-                    BunString pathRef = Bun::toStringRef(pathStr);
-                    if (!Bun::tryAppendWithinLimit(paths, pathRef)) [[unlikely]] {
-                        pathRef.deref();
+                    RETURN_IF_EXCEPTION(scope, {});
+                    if (!Bun::tryAppendWithinLimit(paths, Bun::toStringRef(WTF::move(pathStr)))) [[unlikely]] {
                         throwOutOfMemoryError(globalObject, scope);
-                        goto cleanup;
+                        return {};
                     }
                 }
 
-                result = Bun__resolveSyncWithPaths(lexicalGlobalObject, JSC::JSValue::encode(moduleName), JSValue::encode(from), isESM, isRequireDotResolve, paths.begin(), paths.size());
-                if (scope.exception()) [[unlikely]]
-                    goto cleanup;
+                auto result = Bun__resolveSyncWithPaths(lexicalGlobalObject, JSC::JSValue::encode(moduleName), JSValue::encode(from), isESM, isRequireDotResolve, paths.begin(), paths.size());
+                RETURN_IF_EXCEPTION(scope, {});
 
                 if (!JSC::JSValue::decode(result).isString()) {
                     JSC::throwException(lexicalGlobalObject, scope, JSC::JSValue::decode(result));
-                    result = {};
-                    goto cleanup;
+                    return {};
                 }
 
                 if (!isRequireDotResolve) {
-                    throwIfResolvedFileIsRefused(lexicalGlobalObject, JSC::JSValue::decode(result), from);
-                    if (scope.exception()) [[unlikely]]
-                        result = {};
+                    throwIfResolvedFileIsRefused(lexicalGlobalObject, JSC::JSValue::decode(result), moduleName, from);
+                    RETURN_IF_EXCEPTION(scope, {});
                 }
 
-            cleanup:
-                for (auto& path : paths) {
-                    path.deref();
-                }
-                RELEASE_AND_RETURN(scope, result);
+                return result;
             } else {
                 Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "options.paths"_s, userPathList);
                 scope.release();
@@ -401,7 +427,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
     }
 
     if (!isESM && !isRequireDotResolve) {
-        throwIfResolvedFileIsRefused(lexicalGlobalObject, JSC::JSValue::decode(result), from);
+        throwIfResolvedFileIsRefused(lexicalGlobalObject, JSC::JSValue::decode(result), moduleName, from);
         RETURN_IF_EXCEPTION(scope, {});
     }
 
@@ -410,7 +436,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
         RETURN_IF_EXCEPTION(scope, {});
         auto fromString = from.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        String given = Bun::keyOfImportByPackage(globalObject, key, fromString, false);
+        String given = Bun::packageImportKey(globalObject, key, fromString, false);
         if (!globalObject->onLoadPlugins.runningModuleMocks.isEmpty())
             given = Bun::keyOfImportWhileModuleMocksRun(globalObject, given, fromString, false);
         if (given != key)
@@ -427,8 +453,8 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
     return result;
 }
 
-extern "C" bool Bun__resolveWithOnResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, BunString* query);
-extern "C" void Bun__importMetaResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, BunString* query);
+extern "C" bool Bun__resolveWithOnResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, Bun::OwnedString* query);
+extern "C" void Bun__importMetaResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, Bun::OwnedString* query);
 
 JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
     (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -497,7 +523,7 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
     auto a = Bun::toString(specifier);
     auto b = Bun::toString(fromWTFString);
     ErrorableString result;
-    BunString query = BunStringEmpty;
+    Bun::OwnedString query;
 
     // Try to resolve it to a relative file path. This path is not meant to throw module resolution errors.
     if (specifier.startsWith("./"_s) || specifier.startsWith("../"_s) || specifier.startsWith("/"_s) || specifier.startsWith("file://"_s)
@@ -790,6 +816,8 @@ void ImportMetaObject::finishCreation(VM& vm)
         auto* object = Bun::JSCommonJSModule::createBoundRequireFunction(init.vm, meta->globalObject(), path, meta->moduleGraph());
         RETURN_IF_EXCEPTION(scope, );
         ASSERT(object);
+        if (meta->isOfCompiledModule)
+            Bun::didCreateRequireOfCompiledModule(object);
         init.set(uncheckedDowncast<JSFunction>(object));
     });
     this->urlProperty.initLater([](const JSC::LazyProperty<JSC::JSObject, JSC::JSString>::Initializer& init) {

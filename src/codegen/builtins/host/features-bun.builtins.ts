@@ -45,6 +45,8 @@ const s3PathUses = (operand: b.OperandName) =>
 const usesWhenOptionsHave = (names: readonly string[], ...features: readonly b.FeatureName[]) =>
   features.flatMap(feature => names.map(name => ({ feature, when: b.whenOperandHasProperty("options", name) })));
 
+const writersOfExecutables = ["Check", "AotCompiler", "ImageCompiler", "JIT"] satisfies b.FeatureName[];
+
 // ServerConfig::from_js reads the TLS options from `tls`.
 const serverTlsOptions = ["tls", ...TLSOptions.names];
 
@@ -81,6 +83,11 @@ const bytes = b.union(
 
 // The store of the file keeps a path that is a buffer, and reads its bytes again when the file is opened.
 const pathOfAnyKind = [b.retained, b.readsContents(), b.runs("ToPrimitive")];
+// credentials_jsc.rs: an option that is no string is refused, and the message reads its constructor's name.
+const bagWithS3Options = (...names: readonly string[]) => [
+  ...b.optionBag([...names, ...s3Options]),
+  ...s3Options.map(name => b.memberStoredIn([name], b.nativeMemory)),
+];
 
 // An "s3://" path makes an S3File, whose prototype has members of its own in front of Blob.prototype.
 const newFile = b.union(b.instance("Blob"), b.instance("S3File")).fresh;
@@ -121,6 +128,13 @@ export default b.declarations(
     ["InternalForTesting", "TlsSockets"],
     ...nativeBindings("Bindgen", "SecureContext.bind.ts", "liveCount"),
     ...nativeBindings("Bindgen", "socket_body.bind.ts", "setSocketOptions"),
+    ...nativeBindings(
+      "Bindgen",
+      "socket_body.bind.ts",
+      "namedPipeLiveCount",
+      "sweepSocketTimers",
+      "upgradedDuplexLiveCount",
+    ),
   ),
   extendAll(
     ["InternalForTesting", "NodeFs"],
@@ -133,6 +147,7 @@ export default b.declarations(
     ),
   ),
   extendAll(["InternalForTesting", "FsStats"], ...nativeBindings("Bindgen", "Stat.bind.ts", "createStatsForIno")),
+  extendAll(["InternalForTesting", "Test"], ...nativeBindings("Bindgen", "FakeTimers.bind.ts", "fakeLibraryTimers")),
   extendAll(["InternalForTesting", "Buffer"], ...nativeBindings("Bindgen", "memory_pressure.bind.ts", "psiTrigger")),
 
   extendAll(
@@ -142,7 +157,10 @@ export default b.declarations(
     "bun:test/vitest",
     "%Expect%",
   ),
-  extendAll(["Test"], ...nativeBindings("Bindgen", "jest.bind.ts", "fileGeneration", "nodeTestMarkResult")),
+  extendAll(
+    ["Test"],
+    ...nativeBindings("Bindgen", "jest.bind.ts", "askedByCompiledTestFile", "fileGeneration", "nodeTestMarkResult"),
+  ),
   extendAll(
     bundlerFeatures,
     ...nativeBindings(
@@ -199,15 +217,15 @@ export default b.declarations(
       "printSource",
     ),
   ),
-  extendAll(["Ffi"], "bun:ffi", "%FFI%"),
+  extendAll(["Ffi"], "bun:ffi", "%FFI%", "%FFICallback%"),
 
   extendAll(["Plugin", ...runtimeTranspilerFeatures], "Bun.plugin"),
 
   extendAll(["FileSystemRouter", ...runtimeTranspilerFeatures], "Bun.FileSystemRouter"),
   extendAll(["FileSystemRouter"], "%MatchedRoute%"),
 
-  extendAll(["Cron", "ChildProcess"], "Bun.cron"),
-  extendAll(["Cron"], "%CronJob%"),
+  extendAll(["Cron", "ChildProcess", "Url"], "Bun.cron"),
+  extendAll(["Cron"], "%CronJob%", "%CronTick%"),
 
   extendAll(["Secrets"], ...withMembers("Bun.secrets", "delete", "get", "set")),
 
@@ -223,10 +241,11 @@ export default b.declarations(
   extendAll(["Yaml"], "Bun.YAML"),
   extendAll(["Toml", "Temporal"], "Bun.TOML"),
 
-  extendAll(["Archive", "LibdeflateCompressor", "Buffer"], "Bun.Archive"),
+  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "Buffer"], "Bun.Archive"),
   extendAll(["Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
 
   extendAll(["Semver"], "Bun.semver"),
+  extendAll(["Diff"], "Bun.diff"),
   extendAll(["Ansi", "StringWidth"], "Bun.sliceAnsi", "Bun.wrapAnsi"),
   extendAll(["EscapeHtml"], "Bun.escapeHTML"),
   extendAll(["Hash"], "Bun.hash"),
@@ -305,7 +324,20 @@ export default b.declarations(
 
   extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.Transpiler", "Bun.registerMacro"),
 
-  extendAll(bundlerFeatures, "Bun.build"),
+  // JSBundler.rs from_js(): `check` and `dts` enter the type checker. `compile`, and a `target` that starts with "bun-", enter the compiler, which checks types,
+  // or copy this executable for a program that runs on the JIT compilers. A plugin may change the options before they are read.
+  extendAll(
+    [
+      ...bundlerFeatures,
+      ...usesWhenOptionsHave(["check", "dts"], "Check"),
+      ...usesWhenOptionsHave(["compile", "plugins"], ...writersOfExecutables),
+      ...writersOfExecutables.map(feature => ({
+        feature,
+        when: b.whenPropertyOfOperandStartsWith("options", "target", "bun-"),
+      })),
+    ],
+    "Bun.build",
+  ),
   extendAll(["Bundler"], "%HTMLBundle%", "%FrameworkFileSystemRouter%", "%BuildArtifact%"),
 
   extendAll(nativeAddonFeatures, "process.dlopen"),
@@ -380,7 +412,8 @@ export default b.declarations(
   extendAll(
     ["Sockets"],
     "%Listener%",
-    ...nativeBindings("Bindgen", "socket_body.bind.ts", "getBufferedAmount", "isNamedPipeSocket"),
+    ...nativeBindings("Bindgen", "socket_body.bind.ts", "getBytesRead", "hasPendingRead", "isNamedPipeSocket"),
+    ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "httpConnectionOf"),
   ),
 
   extendAll(
@@ -402,15 +435,26 @@ export default b.declarations(
       "resolvePtr",
       "resolveSoa",
       "resolveSrv",
+      "resolveTlsa",
       "resolveTxt",
       "reverse",
       "setServers",
     ),
     "node:dns",
     "node:dns/promises",
-    "%DNSResolver%",
-    ...nativeBindings("Bindgen", "dns_internals.bind.ts", "getRuntimeDefaultResultOrderOption"),
-    ...nativeBindings("Bindgen", "dns_internals.bind.ts", "newResolver"),
+    "internal/dns",
+    "%ChannelWrap%",
+    ...nativeBindings(
+      "Bindgen",
+      "dns_internals.bind.ts",
+      "ChannelWrap",
+      "getRuntimeDefaultResultOrderOption",
+      "getaddrinfo",
+      "getnameinfo",
+      "globalChannel",
+      "preferAsyncStack",
+      "setConnectResultOrder",
+    ),
   ),
 
   extendAll(
@@ -448,6 +492,14 @@ export default b.declarations(
   extendAll(
     ["Tls"],
     ...nativeBindings("Bindgen", "Listener.bind.ts", "addServerName", "setSecureContext"),
+    ...nativeBindings("Bindgen", "SSLConfig.bind.ts", "protocolVersionCode"),
+    ...nativeBindings(
+      "Bindgen",
+      "node_tls_binding.bind.ts",
+      "getDefaultCA",
+      "getDefaultCACertificateTypes",
+      "setDefaultCA",
+    ),
     ...nativeBindings(
       "Bindgen",
       "socket_body.bind.ts",
@@ -460,6 +512,7 @@ export default b.declarations(
       "NodeTLS.cpp",
       "getBundledRootCertificates",
       "getExtraCACertificates",
+      "getOpenSSLDefaultCertificates",
       "getSystemCACertificates",
       "loadExtraCACertificates",
       "parseCACertificates",
@@ -500,7 +553,7 @@ export default b.declarations(
       capability: "js",
       throws: true,
       runsOnlyOperandCode: true,
-      uses: { path: pathOfAnyKind, options: b.hostOptionBag(["lastModified", ...s3Options]) },
+      uses: { path: pathOfAnyKind, options: bagWithS3Options("lastModified") },
       reads: [...viewHeaps, ...externalState],
       // A view that is kept as the path gets an ArrayBuffer, and its bytes move there.
       writes: ["TypedArrayStorage"],
@@ -517,7 +570,7 @@ export default b.declarations(
       returns: newPromiseOf(byteCountOrCopy),
       capability: "heap",
       throws: true,
-      uses: { destination: b.inspected, input: [b.readAsCharacters, b.readsContents()] },
+      uses: { destination: b.inspected, input: [b.readsContents()] },
       reads: externalState,
       writes: externalState,
       usesFeature: ["BunFile", ...s3PathUses("destination")],
@@ -535,7 +588,7 @@ export default b.declarations(
           b.readsContents(),
           b.runsTransitively("OwnValues", "PrototypeChain", "ToPrimitive", b.named("length")),
         ],
-        options: b.hostOptionBag(["createPath", "mode", ...s3Options]),
+        options: bagWithS3Options("createPath", "mode"),
       },
       reads: [...viewHeaps, ...externalState],
       writes: externalState,

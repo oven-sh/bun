@@ -1,9 +1,9 @@
 //! Resolves the paths an archive or a URL names without leaving a directory, whatever symlinks are on disk.
 
 use bun_core::{ZStr, strings};
-use bun_paths::path_buffer_pool;
+use bun_paths::{MAX_PATH_BYTES, Path, path_buffer_pool};
 
-use crate::{CloseOnDrop, E, Error, Fd, Maybe, Mode, O, Tag};
+use crate::{Dir, E, Error, Fd, Maybe, Mode, O, Tag};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Symlinks {
@@ -56,7 +56,7 @@ pub fn openat(dir: Fd, path: &ZStr, flags: i32, mode: Mode, symlinks: Symlinks) 
                 && matches!(err.get_errno(), E::ELOOP | E::ENOTDIR | E::EMLINK) => {}
         result => return result,
     }
-    let resolved = resolve_symlinks(dir, path, flags, symlinks)?;
+    let resolved = resolve_symlinks(dir, path, flags, symlinks, Missing::Last)?;
     open_without_symlinks(dir, ZStr::from_slice_with_nul(&resolved), flags, mode)
         .map_err(|e| e.with_path(path.as_bytes()))
 }
@@ -109,6 +109,11 @@ fn openat_by_kernel(
     }
 }
 
+/// To look names up in.
+pub fn open_dir(dir: Fd, path: &ZStr, symlinks: Symlinks) -> Maybe<Dir> {
+    openat(dir, path, SEARCH, 0, symlinks).map(Dir::from_fd)
+}
+
 pub fn mkdirat(dir: Fd, path: &[u8], mode: Mode, symlinks: Symlinks) -> Maybe<()> {
     in_parent(dir, path, symlinks, Tag::mkdir, |parent, name| {
         crate::mkdirat(parent, name, mode)
@@ -130,7 +135,7 @@ pub fn symlinkat_where_safe(
     target: &ZStr,
     dir: Fd,
     path: &[u8],
-    is_safe: impl FnOnce(&[u8]) -> bool,
+    is_safe: &dyn Fn(&[u8]) -> bool,
 ) -> Maybe<()> {
     let result = symlinkat(target, dir, path, Symlinks::Refuse);
     let (Err(err), Some(slash)) = (&result, strings::last_index_of_char(path, b'/')) else {
@@ -139,9 +144,8 @@ pub fn symlinkat_where_safe(
     if !matches!(err.get_errno(), E::ELOOP | E::ENOTDIR | E::EMLINK) {
         return result;
     }
-    let mut buf = path_buffer_pool::get();
-    let parent = z(&path[..slash], &mut buf.0, Tag::symlinkat)?;
-    let mut resolved = resolve_symlinks(dir, parent, 0, Symlinks::FollowInside)?;
+    let parent = z(&path[..slash], Tag::symlinkat)?;
+    let mut resolved = resolve_symlinks(dir, &parent, 0, Symlinks::FollowInside, Missing::Last)?;
     resolved.pop();
     resolved.extend_from_slice(&path[slash..]);
     if !is_safe(&resolved) {
@@ -167,19 +171,16 @@ fn in_parent<T>(
     tag: Tag,
     f: impl FnOnce(Fd, &ZStr) -> Maybe<T>,
 ) -> Maybe<T> {
-    let mut buf = path_buffer_pool::get();
     if symlinks == Symlinks::Follow {
-        return f(dir, z(path, &mut buf.0, tag)?);
+        return f(dir, &z(path, tag)?);
     }
     refuse_absolute_and_dot_dot(path, tag)?;
     let path = strings::trim_right(path, b"/");
     let Some(slash) = strings::last_index_of_char(path, b'/') else {
-        return f(dir, z(path, &mut buf.0, tag)?);
+        return f(dir, &z(path, tag)?);
     };
-    let parent = z(&path[..slash], &mut buf.0, tag)?;
-    let parent = openat(dir, parent, SEARCH, 0, symlinks)?;
-    let _close = CloseOnDrop::new(parent);
-    f(parent, z(&path[slash + 1..], &mut buf.0, tag)?).map_err(|e| e.with_path(path))
+    let parent = open_dir(dir, &z(&path[..slash], tag)?, symlinks)?;
+    f(parent.fd(), &z(&path[slash + 1..], tag)?).map_err(|e| e.with_path(path))
 }
 
 /// `O_NOFOLLOW` covers only the last component, so each one is opened by a call of its own.
@@ -189,9 +190,9 @@ fn open_component_by_component(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> 
     let mut names = strings::split(path.as_bytes(), b"/")
         .filter(|name| !name.is_empty())
         .peekable();
-    let mut current = dir;
-    let mut _close = None;
+    let mut opened: Option<Dir> = None;
     while let Some(name) = names.next() {
+        let current = opened.as_ref().map_or(dir, Dir::fd);
         if names.peek().is_none() {
             // `names` drops a last `/`, which the kernel takes to name a directory.
             let flags = match path.as_bytes().last() {
@@ -203,17 +204,39 @@ fn open_component_by_component(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> 
             };
             return crate::openat_a(current, name, flags | O::NOFOLLOW, mode).map_err(with_path);
         }
-        current = crate::openat_a(current, name, SEARCH | O::NOFOLLOW, 0).map_err(with_path)?;
-        _close = Some(CloseOnDrop::new(current));
+        let next = crate::openat_a(current, name, SEARCH | O::NOFOLLOW, 0).map_err(with_path)?;
+        opened = Some(Dir::from_fd(next));
     }
     Err(with_path(Error::from_code(E::ENOENT, Tag::open)))
 }
 
+/// Where [`make_path`] would make `path`, as long as the disk does not change. `.` for `dir` itself.
+pub fn real_path(dir: Fd, path: &[u8]) -> Maybe<Vec<u8>> {
+    let path = z(path, Tag::open)?;
+    let mut resolved = resolve_symlinks(dir, &path, 0, Symlinks::FollowInside, Missing::Any)?;
+    resolved.pop();
+    Ok(resolved)
+}
+
+/// Which names need not exist.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    Last,
+    Any,
+}
+
 /// `path` without its symlinks and with a NUL. Only what refuses symlinks may use it: the disk can change after this has read it.
-fn resolve_symlinks(dir: Fd, path: &ZStr, flags: i32, symlinks: Symlinks) -> Maybe<Vec<u8>> {
+fn resolve_symlinks(
+    dir: Fd,
+    path: &ZStr,
+    flags: i32,
+    symlinks: Symlinks,
+    missing: Missing,
+) -> Maybe<Vec<u8>> {
     fn read_link(dir: Fd, path: &mut Vec<u8>, target: &mut [u8]) -> Maybe<usize> {
+        let len = path.len();
         path.push(0);
-        let result = crate::readlinkat(dir, ZStr::from_slice_with_nul(path), target);
+        let result = crate::readlinkat(dir, ZStr::nul_terminate(path, len), target);
         path.pop();
         result
     }
@@ -261,10 +284,14 @@ fn resolve_symlinks(dir: Fd, path: &ZStr, flags: i32, symlinks: Symlinks) -> May
         }
         resolved.extend_from_slice(name);
         let last = strings::trim_left(after, b"/").is_empty();
+        let may_be_missing = last || missing == Missing::Any;
         let len = match read_link(dir, &mut resolved, &mut target_buf.0) {
             // `O_EXCL` is about the symlink itself.
             Ok(len) if !(last && exclusive) => len,
-            Err(err) if err.get_errno() != E::EINVAL && !(last && err.get_errno() == E::ENOENT) => {
+            Err(err)
+                if err.get_errno() != E::EINVAL
+                    && !(may_be_missing && err.get_errno() == E::ENOENT) =>
+            {
                 return Err(with_path(err));
             }
             _ => {
@@ -306,13 +333,12 @@ fn refuse_absolute_and_dot_dot(path: &[u8], tag: Tag) -> Maybe<()> {
     Ok(())
 }
 
-fn z<'a>(path: &[u8], buf: &'a mut [u8], tag: Tag) -> Maybe<&'a ZStr> {
-    if path.len() >= buf.len() {
+/// The kernel's limit also holds where the components are opened one by one.
+fn z(path: &[u8], tag: Tag) -> Maybe<Path> {
+    if path.len() >= MAX_PATH_BYTES {
         return Err(Error::from_code(E::ENAMETOOLONG, tag).with_path(path));
     }
-    buf[..path.len()].copy_from_slice(path);
-    buf[path.len()] = 0;
-    Ok(ZStr::from_buf(buf, path.len()))
+    Ok(Path::from(path))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -331,11 +357,8 @@ fn kernel_resolves_beneath(dir: Fd) -> Maybe<bool> {
     }
     let leave = || crate::openat(dir, bun_core::zstr!(".."), SEARCH | O_RESOLVE_BENEATH, 0);
     let known = kernel_may_resolve()
-        && match leave() {
-            Ok(fd) => {
-                let _ = crate::close(fd);
-                false
-            }
+        && match leave().map(crate::CloseOnDrop::new) {
+            Ok(_) => false,
             Err(err) => match i32::from(err.errno) {
                 ENOTCAPABLE => true,
                 // These say nothing about the flag, so they are not remembered.

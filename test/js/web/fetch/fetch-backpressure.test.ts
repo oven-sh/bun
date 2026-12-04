@@ -2,7 +2,7 @@
 // HTTP thread from buffering the entire response in memory.
 import { S3Client } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, forEachLine, isASAN, isDebug, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, forEachLine, isASAN, isDebug, isWindows, tempDir, tls, withoutAsanQuarantine } from "harness";
 import { once } from "node:events";
 import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
@@ -24,6 +24,15 @@ import {
   constants as zlibConstants,
   zstdCompressSync,
 } from "node:zlib";
+import {
+  Bits,
+  FIXED,
+  fixedDistanceCodes,
+  fixedLiteralCodes,
+  gzipHeader,
+  header,
+  putTokens,
+} from "../../node/zlib/zlib-golden/write";
 
 const CHUNK = 64 * 1024;
 const COUNT = 256; // 16 MiB
@@ -560,22 +569,35 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     };
   }
 
-  // Close-delimited, and the origin never closes: for the client this body does not end.
-  async function serveBomb(enc: Enc, secure: boolean) {
+  // Close-delimited. Unless `closes`, the origin never closes: for the client this body does not end.
+  async function serveBomb(enc: Enc, secure: boolean, closes = false) {
     const bomb = bombFor(enc);
     const handler = (s: import("node:net").Socket) => {
       s.on("error", () => {});
       s.once("data", () => {
         s.write(`HTTP/1.1 200 OK\r\nContent-Encoding: ${enc}\r\nConnection: close\r\n\r\n`);
-        s.write(bomb);
+        if (closes) s.end(bomb);
+        else s.write(bomb);
       });
     };
     const server = await listening(secure ? createTlsServer(tls, handler) : createTcpServer(handler));
     return { ...server, url: `${secure ? "https" : "http"}://127.0.0.1:${server.port}/` };
   }
 
-  // A CONNECT proxy that pipes both ways. bun does not pause a tunnelled socket, so the origin's
-  // bytes keep arriving while the reader is paused.
+  // An ambient NO_PROXY that lists 127.0.0.1 makes fetch() ignore its `proxy` option.
+  const env = {
+    ...bunEnv,
+    NO_PROXY: undefined,
+    no_proxy: undefined,
+    HTTP_PROXY: undefined,
+    http_proxy: undefined,
+    HTTPS_PROXY: undefined,
+    https_proxy: undefined,
+    ALL_PROXY: undefined,
+    all_proxy: undefined,
+  };
+
+  // A CONNECT proxy that pipes both ways.
   async function serveConnectProxy() {
     let connects = 0;
     const server = await listening(
@@ -626,10 +648,10 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     process.stdout.write(JSON.stringify({ got, peak, zeros }));
   `;
 
-  async function runClient(url: string, opts: object, script: string) {
+  async function runClient(url: string, opts: object, script: string, env?: Record<string, string>) {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", `const url=${JSON.stringify(url)};const opts=${JSON.stringify(opts)};${script}`],
-      env: bunEnv,
+      env: { ...bunEnv, ...env },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -672,6 +694,320 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     expectBounded(await runClient(server.url, opts, READ_A_LITTLE));
   });
 
+  test("through a CONNECT proxy: the origin stops writing while the reader is stalled, then resumes", async () => {
+    await using server = await serve("h1-tls", BIG);
+    await using proxy = await serveConnectProxy();
+    const res = await fetch(server.url, { ...fetchOpts("h1-tls"), proxy: { url: proxy.url, respectNoProxy: false } });
+    const reader = res.body!.getReader();
+    await reader.read();
+    const stalled = await server.settled();
+    expect(stalled).toBeLessThan(BODY);
+    const { foreign, ended } = await readUntilResumed(reader, server, stalled);
+    expect({ foreign, ended, connects: proxy.connects() }).toEqual({ foreign: 0, ended: false, connects: 1 });
+  });
+
+  test("gzip through a CONNECT proxy, and the origin closes: a reader that takes a little holds a little", async () => {
+    await using server = await serveBomb("gzip", true, true);
+    await using proxy = await serveConnectProxy();
+    const opts = { proxy: proxy.url, tls: { ca: tls.cert } };
+    expectBounded(await runClient(server.url, opts, READ_A_LITTLE));
+  });
+
+  // The whole body fits the stream's flow-control window, so it and END_STREAM arrive while the reader is paused.
+  test("gzip over HTTP/2: a reader that takes a little holds a little", async () => {
+    const server = createSecureServer({ ...tls, allowHTTP1: false });
+    server.on("stream", stream => {
+      stream.on("error", () => {});
+      stream.respond({ ":status": 200, "content-encoding": "gzip" });
+      stream.end(bombFor("gzip"));
+    });
+    await using origin = await listening(server);
+    const opts = { protocol: "http2", tls: { ca: tls.cert } };
+    expectBounded(await runClient(`https://127.0.0.1:${origin.port}/`, opts, READ_A_LITTLE));
+  });
+
+  // The whole body fits the stream's flow-control window, so it and its FIN arrive while the reader is paused.
+  test.skipIf(isWindows)("gzip over HTTP/3: a reader that takes a little holds a little", async () => {
+    const headers = { "content-encoding": "gzip" };
+    await using server = Bun.serve({
+      port: 0,
+      tls,
+      http3: true,
+      http1: false,
+      fetch: () => new Response(bombFor("gzip"), { headers }),
+    });
+    const opts = { protocol: "http3", tls: { rejectUnauthorized: false } };
+    expectBounded(await runClient(`https://127.0.0.1:${server.port}/`, opts, READ_A_LITTLE));
+  });
+
+  test.skipIf(isWindows)("gzip over HTTP/3: a reader that takes a little does not move the origin on", async () => {
+    const bomb = bombFor("gzip");
+    const { add, block, api } = progress(Infinity);
+    await using server = Bun.serve({
+      port: 0,
+      tls,
+      http3: true,
+      http1: false,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              add(bomb.length);
+              controller.enqueue(bomb);
+              block();
+            },
+          }),
+          { headers: { "content-encoding": "gzip" } },
+        ),
+    });
+    const res = await fetch(`https://127.0.0.1:${server.port}/`, { protocol: "http3", tls: { ca: tls.cert } });
+    // The origin has used up the 6 MiB window.
+    await api.wrote(6 * 1024 * 1024);
+    const stalled = await api.settled();
+    const reader = res.body!.getReader();
+    for (let total = 0; total < 8 * MARK;) total += (await reader.read()).value!.length;
+    expect((await api.settled()) - stalled).toBeLessThan(1024 * 1024);
+    await reader.cancel();
+    await server.stop(true);
+  });
+
+  // Once a program has said that it won't read the rest of a body, the client drops what it holds of it.
+  describe("a body that nobody will read is not decoded", () => {
+    const LIMIT = (DECODED / 4) * (isASAN || isDebug ? 3 : 2);
+    const OTHER_SIZE = 16 * 1024 * 1024;
+    const other = gzipSync(Buffer.alloc(OTHER_SIZE, "abcdefghij"), { level: 1 });
+    const respond = (headers: string, body: Buffer | string) =>
+      Buffer.concat([
+        Buffer.from(`HTTP/1.1 200 OK\r\n${headers}Content-Length: ${body.length}\r\n\r\n`),
+        Buffer.from(body),
+      ]);
+
+    // "/": the body. "whole": the response is complete. "open": its last byte never comes.
+    // "/other": another compressed body. "/after": "ok". "/closed": "ok" once a connection that carried the body has closed.
+    async function serveBody(enc: Enc, secure: boolean, framing: "whole" | "open") {
+      const response = respond(`Content-Encoding: ${enc}\r\n`, bombFor(enc));
+      const closed = Promise.withResolvers<void>();
+      let connections = 0;
+      const handler = (s: import("node:net").Socket) => {
+        connections++;
+        s.on("error", () => {});
+        s.on("data", async data => {
+          const path = data.toString("latin1").split(" ")[1];
+          if (path === "/other") return void s.write(respond("Content-Encoding: gzip\r\n", other));
+          if (path === "/closed") await closed.promise;
+          if (path !== "/") return void s.write(respond("", "ok"));
+          s.on("close", () => closed.resolve());
+          s.write(framing === "whole" ? response : response.subarray(0, -1));
+        });
+      };
+      const server = await listening(secure ? createTlsServer(tls, handler) : createTcpServer(handler));
+      return {
+        ...server,
+        url: `${secure ? "https" : "http"}://127.0.0.1:${server.port}/`,
+        connections: () => connections,
+      };
+    }
+
+    // The peak is the kernel's own, so no sample can miss a short rise. On Linux a child's maxRSS starts at its parent's.
+    const client = (giveUp: string) => /* js */ `
+      const { readFileSync } = require("node:fs");
+      const { stat } = require("node:fs/promises");
+      const peakRss = () =>
+        process.platform === "linux"
+          ? parseInt(/VmHWM:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1]) * 1024
+          : process.resourceUsage().maxRSS * 1024;
+      const base = peakRss();
+      let got = 0, zeros = true;
+      // Returns whether to read on.
+      const note = chunk => {
+        if (got === 0) zeros = !chunk.some(b => b !== 0);
+        got += chunk.byteLength;
+        return got < (1 << 20);
+      };
+      const take = async reader => {
+        while (note((await reader.read()).value));
+      };
+      // The HTTP thread handles what a program asks of it in order, so this answer comes after everything asked before it.
+      const ask = path => fetch(url + path, opts).then(res => res.text());
+      // After this the body waits for its reader, and the HTTP thread is at work on the other body for the
+      // rest of this turn of the loop. That makes the order of events the same in every run.
+      let otherBytes;
+      const settle = async () => {
+        const otherResponse = await fetch(url + "other", opts);
+        await ask("after");
+        otherBytes = otherResponse.bytes();
+      };
+      const extra = {};
+      ${giveUp}
+      const answer = await ask("after");
+      process.stdout.write(
+        JSON.stringify({ got, peak: peakRss() - base, zeros, answer, other: (await otherBytes)?.byteLength, ...extra }),
+      );
+    `;
+
+    const ways = {
+      "reader.cancel()": `
+        const reader = (await fetch(url, opts)).body.getReader();
+        await take(reader);
+        await settle();
+        reader.read();
+        await reader.cancel();`,
+      "body.cancel()": `
+        const res = await fetch(url, opts);
+        const reader = res.body.getReader();
+        await take(reader);
+        await settle();
+        reader.read();
+        reader.releaseLock();
+        await res.body.cancel();`,
+      "a for await loop that breaks": `
+        let settled = false;
+        for await (const chunk of (await fetch(url, opts)).body) {
+          if (note(chunk)) continue;
+          if (settled) break;
+          settled = true;
+          await settle();
+        }`,
+      "an AbortSignal": `
+        const controller = new AbortController();
+        const reader = (await fetch(url, { ...opts, signal: controller.signal })).body.getReader();
+        await take(reader);
+        await settle();
+        reader.read().catch(() => {});
+        controller.abort();`,
+      // Its own frame: after it returns nothing refers to the response. One collection per turn of the loop until the origin has seen the close.
+      "a dropped Response": `
+        await (async () => {
+          const reader = (await fetch(url, opts)).body.getReader();
+          await take(reader);
+          await settle();
+          await reader.read();
+          reader.releaseLock();
+        })();
+        let closed = false;
+        const seen = ask("closed").then(() => (closed = true));
+        while (!closed) {
+          await stat(process.execPath);
+          Bun.gc(true);
+        }
+        await seen;`,
+    };
+    type Way = keyof typeof ways;
+
+    async function expectDropped(url: string, opts: object, giveUp: string, settles = true) {
+      const { stderr, exitCode, peak, got, ...result } = await runClient(url, opts, client(giveUp));
+      expect(stderr).toBe("");
+      expect({
+        ...result,
+        got: got > 0,
+        peakUnder: peak < LIMIT || { peakMB: peak >> 20, limitMB: LIMIT >> 20 },
+      }).toEqual({ got: true, zeros: true, answer: "ok", other: settles ? OTHER_SIZE : undefined, peakUnder: true });
+      expect(exitCode).toBe(0);
+    }
+
+    test.each<[Way, Enc]>([
+      ["reader.cancel()", "gzip"],
+      ["reader.cancel()", "deflate"],
+      ["reader.cancel()", "br"],
+      ["reader.cancel()", "zstd"],
+      ["body.cancel()", "zstd"],
+      ["a for await loop that breaks", "zstd"],
+      ["an AbortSignal", "zstd"],
+    ])("%s, %s", async (way, enc) => {
+      await using server = await serveBody(enc, false, "whole");
+      await expectDropped(server.url, {}, ways[way]);
+    });
+
+    test.each<[Way]>([["reader.cancel()"], ["an AbortSignal"], ["a dropped Response"]])(
+      "%s while the response is still arriving closes the connection",
+      async way => {
+        await using server = await serveBody("zstd", false, "open");
+        await expectDropped(server.url, {}, ways[way] + `await ask("closed");`);
+      },
+    );
+
+    // Its framing showed that all of it had arrived, so the connection was free for the next request.
+    test("a response that had arrived whole leaves its connection to the next request", async () => {
+      await using server = await serveBody("zstd", false, "whole");
+      const giveUp = `
+        const reader = (await fetch(url, opts)).body.getReader();
+        await take(reader);
+        await reader.cancel();`;
+      await expectDropped(server.url, {}, giveUp, false);
+      expect(server.connections()).toBe(1);
+    });
+
+    // A turn of the loop between two reads makes the reader slower than the decoder.
+    test("bodies that the same program does read arrive whole", async () => {
+      await using server = await serveBody("zstd", false, "whole");
+      const readOthers = `
+        const md5 = () => new Bun.CryptoHasher("md5");
+        extra.text = md5().update(await (await fetch(url + "other", opts)).text()).digest("hex");
+        const hasher = md5();
+        extra.reads = 0;
+        for await (const chunk of (await fetch(url + "other", opts)).body) {
+          hasher.update(chunk);
+          extra.reads++;
+          await stat(process.execPath);
+        }
+        extra.reads = extra.reads > 1;
+        extra.streamed = hasher.digest("hex");`;
+      const result = await runClient(server.url, {}, client(ways["reader.cancel()"] + readOthers));
+      const digest = md5(Buffer.alloc(OTHER_SIZE, "abcdefghij"));
+      expect(result).toMatchObject({
+        answer: "ok",
+        other: OTHER_SIZE,
+        text: digest,
+        streamed: digest,
+        reads: true,
+        stderr: "",
+      });
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("over TLS", async () => {
+      await using server = await serveBody("zstd", true, "whole");
+      await expectDropped(server.url, { tls: { ca: tls.cert } }, ways["reader.cancel()"]);
+    });
+
+    test("through a CONNECT proxy", async () => {
+      await using server = await serveBody("zstd", true, "whole");
+      await using proxy = await serveConnectProxy();
+      await expectDropped(server.url, { proxy: proxy.url, tls: { ca: tls.cert } }, ways["reader.cancel()"]);
+    });
+
+    const bodyFor = (path: string): [string | undefined, Buffer | string] =>
+      path === "/" ? ["zstd", bombFor("zstd")] : path === "/other" ? ["gzip", other] : [undefined, "ok"];
+
+    test("over HTTP/2", async () => {
+      const server = createSecureServer({ ...tls, allowHTTP1: false });
+      server.on("stream", (stream, headers) => {
+        stream.on("error", () => {});
+        const [encoding, body] = bodyFor(headers[":path"]!);
+        stream.respond({ ":status": 200, ...(encoding && { "content-encoding": encoding }) });
+        stream.end(body);
+      });
+      await using origin = await listening(server);
+      const opts = { protocol: "http2", tls: { ca: tls.cert } };
+      await expectDropped(`https://127.0.0.1:${origin.port}/`, opts, ways["reader.cancel()"]);
+    });
+
+    test.skipIf(isWindows)("over HTTP/3", async () => {
+      await using server = Bun.serve({
+        port: 0,
+        tls,
+        http3: true,
+        http1: false,
+        fetch(req) {
+          const [encoding, body] = bodyFor(new URL(req.url).pathname);
+          return new Response(body, { headers: encoding ? { "content-encoding": encoding } : {} });
+        },
+      });
+      const opts = { protocol: "http3", tls: { ca: tls.cert } };
+      await expectDropped(`https://127.0.0.1:${server.port}/`, opts, ways["reader.cancel()"]);
+    });
+  });
+
   // A live stream: two flushed messages in one packet, then the origin goes quiet with the frame
   // open. The budget ends a pass inside the second message's last block, after zstd has taken
   // every input byte and while it still holds decoded output. No further packet will come to
@@ -711,6 +1047,39 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     while (total < 300_000) total += (await reader.read()).value!.byteLength;
     await reader.cancel();
     expect(total).toBe(300_000);
+  });
+
+  // The same, with a budget that ends in the last match of the packet.
+  test("gzip: output the decoder still holds arrives without another packet", async () => {
+    const matches = Math.ceil(MARK / 258);
+    const tokens = [7, ...Array(matches).fill({ length: 258, distance: 1 })];
+    const expected = Buffer.alloc(1 + matches * 258, 7);
+    const block = putTokens(header(new Bits(), FIXED, false), tokens, fixedLiteralCodes, fixedDistanceCodes);
+    const wire = Buffer.concat([gzipHeader(), block.end()]);
+    await using server = await listening(
+      createTcpServer(s => {
+        s.on("error", () => {});
+        s.once("data", () =>
+          s.write(
+            Buffer.concat([
+              Buffer.from(`HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n`),
+              Buffer.from(wire.length.toString(16) + "\r\n"),
+              wire,
+              Buffer.from("\r\n"),
+            ]),
+          ),
+        );
+      }),
+    );
+    const res = await fetch(`http://127.0.0.1:${server.port}/`);
+    const reader = res.body!.getReader();
+    const chunks: Uint8Array[] = [];
+    for (let total = 0; total < expected.length; total += chunks.at(-1)!.length) {
+      chunks.push((await reader.read()).value!);
+    }
+    await reader.cancel();
+    expect(chunks.at(-1)!.length).toBe(expected.length - MARK);
+    expect(expected.equals(Buffer.concat(chunks))).toBe(true);
   });
 
   // `await (await fetch(url)).text()` turns the consumer to BufferAll, possibly while the HTTP
@@ -856,10 +1225,10 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
   });
 
   // A gzip body that arrives whole, and whose trailer says it inflates to between 512 KB and
-  // 32 MB, is worth one exact-size libdeflate call instead of zlib passes. A reader's budget rules
-  // that call out, and such a body is usually here before anyone has said how the Response is
+  // 32 MB, is worth one pass into an allocation of that size. A reader's budget rules
+  // that pass out, and such a body is usually here before anyone has said how the Response is
   // read. So the client holds it undecoded until a consumer attaches: `.bytes()` gets the one
-  // call, a reader gets its passes.
+  // pass, a reader gets its passes.
   describe("a gzip body that arrived whole waits for its consumer", () => {
     const SIZE = 1024 * 1024 + 77;
     const raw = Buffer.alloc(SIZE, "alpha beta gamma delta lorem ipsum ");
@@ -882,10 +1251,12 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
           : wire;
       const requested = Promise.withResolvers<import("node:net").Socket>();
       const closed = Promise.withResolvers<void>();
+      let connections = 0;
       const handler = (s: import("node:net").Socket) => {
+        connections++;
         s.on("error", () => {});
         s.on("close", () => closed.resolve());
-        s.once("data", () => {
+        s.on("data", () => {
           s.write(when === "with the head" ? Buffer.concat([Buffer.from(head), body]) : head);
           requested.resolve(s);
         });
@@ -895,6 +1266,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
         ...server,
         url: `${secure ? "https" : "http"}://127.0.0.1:${server.port}/`,
         closed: closed.promise,
+        connections: () => connections,
         sendBody: async () => {
           const socket = await requested.promise;
           await new Promise<void>(written => socket.write(body, () => written()));
@@ -916,9 +1288,8 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       ],
     ];
 
-    // The libdeflate call logs "Decompressing N bytes with libdeflate", and every zlib pass
-    // "Decompressing N bytes". Only a debug build has the log.
-    test.skipIf(!isDebug)("res.bytes() inflates it in one libdeflate call", async () => {
+    // Every pass logs "Decompressing N bytes". Only a debug build has the log.
+    test.skipIf(!isDebug)("res.bytes() inflates it in one pass", async () => {
       await using server = await serveWhole("content-length", "with the head");
       const script = /* js */ `
         const bytes = await (await fetch(${JSON.stringify(server.url)})).bytes();
@@ -938,8 +1309,25 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
         passes: output.match(/Decompressing \d+ bytes.*/g),
       }).toEqual({
         result: [`RESULT ${SIZE} ${digest}`],
-        passes: [`Decompressing ${wire.length} bytes with libdeflate`],
+        passes: [`Decompressing ${wire.length} bytes`],
       });
+      expect(exitCode).toBe(0);
+    });
+
+    test.skipIf(!isDebug)("a shorter one takes one pass for a reader too", async () => {
+      const short = gzipSync(raw.subarray(0, 400 * 1024));
+      using server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(short, { headers: { "Content-Encoding": "gzip" } }),
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", `for await (const _ of (await fetch(${JSON.stringify(server.url.href)})).body);`],
+        env: { ...bunEnv, BUN_DEBUG_HTTPInternalState: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect((stdout + stderr).match(/Decompressing \d+ bytes.*/g)).toEqual([`Decompressing ${short.length} bytes`]);
       expect(exitCode).toBe(0);
     });
 
@@ -971,7 +1359,6 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       expect(await consume(res)).toBe(digest);
     });
 
-    // A tunnelled socket is never paused. The consumer's resume reaches the client all the same.
     test.each([
       ["res.bytes()", `[await (await fetch(url, opts)).bytes()]`],
       ["a streaming reader", `await Array.fromAsync((await fetch(url, opts)).body)`],
@@ -985,18 +1372,6 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
         const digest = new Bun.CryptoHasher("md5").update(body).digest("hex");
         process.stdout.write(JSON.stringify({ total: body.length, digest }));
       `;
-      // An ambient NO_PROXY that lists 127.0.0.1 makes fetch() ignore its `proxy` option.
-      const env = {
-        ...bunEnv,
-        NO_PROXY: undefined,
-        no_proxy: undefined,
-        HTTP_PROXY: undefined,
-        http_proxy: undefined,
-        HTTPS_PROXY: undefined,
-        https_proxy: undefined,
-        ALL_PROXY: undefined,
-        all_proxy: undefined,
-      };
       await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stdout, stderr, connects: proxy.connects() }).toEqual({
@@ -1007,8 +1382,20 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       expect(exitCode).toBe(0);
     });
 
-    // The socket of a held body is paused, so the client sees this close only once a consumer
-    // resumes it.
+    test.each(["content-length", "chunked"] as Framing[])(
+      "%s: a held body gives its connection back",
+      async framing => {
+        await using server = await serveWhole(framing, "with the head");
+        const held = await fetch(server.url);
+        const next = await fetch(server.url);
+        expect({
+          next: md5(await next.bytes()),
+          held: md5(await held.bytes()),
+          connections: server.connections(),
+        }).toEqual({ next: digest, held: digest, connections: 1 });
+      },
+    );
+
     test.each(consumers)("%s takes a held body after the origin closed the connection", async (_, consume) => {
       await using server = await serveWhole("content-length", "with the head");
       const res = await fetch(server.url);
@@ -1016,9 +1403,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       expect(await consume(res)).toBe(digest);
     });
 
-    // A tunnelled socket is never paused, so the close reaches the client while it still holds
-    // the body. `server.closed` settles once the client has closed its side, which is after it
-    // handled the end of the body. Only then does the consumer attach.
+    // `server.closed` settles once the client has closed its side. Only then does the consumer attach.
     test.each([
       ["res.bytes()", `[await res.bytes()]`],
       ["a streaming reader", `await Array.fromAsync(res.body)`],
@@ -1034,18 +1419,6 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
         const digest = new Bun.CryptoHasher("md5").update(body).digest("hex");
         process.stdout.write(JSON.stringify({ total: body.length, digest }) + "\\n");
       `;
-      // An ambient NO_PROXY that lists 127.0.0.1 makes fetch() ignore its `proxy` option.
-      const env = {
-        ...bunEnv,
-        NO_PROXY: undefined,
-        no_proxy: undefined,
-        HTTP_PROXY: undefined,
-        http_proxy: undefined,
-        HTTPS_PROXY: undefined,
-        https_proxy: undefined,
-        ALL_PROXY: undefined,
-        all_proxy: undefined,
-      };
       await using proc = Bun.spawn({
         cmd: [bunExe(), "-e", script],
         env,
@@ -1084,14 +1457,1000 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
     });
 
-    test("held, and its Response is collected: the fetch is aborted", async () => {
+    test("held, and its Response is collected: the request ends", async () => {
       await using server = await serveWhole("content-length", "with the head");
+      // A request keeps its session alive, and a session closes its connections when it's collected.
       // Its own frame, so that nothing on this one still refers to the response afterwards.
       async function abandon() {
-        expect((await fetch(server.url)).status).toBe(200);
+        expect((await new Bun.FetchSession().fetch(server.url)).status).toBe(200);
       }
       await abandon();
       await collectUntil(server.closed);
+    });
+
+    describe("held: it takes no request slot", () => {
+      async function expectAllHeads(url: string, opts: object) {
+        const script = /* js */ `
+          const responses = await Promise.all(Array.from({ length: 6 }, () => fetch(url, opts)));
+          const sizes = [];
+          for (const res of responses) sizes.push((await res.bytes()).length);
+          console.log(JSON.stringify({ sizes }));
+        `;
+        expect(await runClient(url, opts, script, { BUN_CONFIG_MAX_HTTP_REQUESTS: "2" })).toEqual({
+          sizes: Array(6).fill(SIZE),
+          stderr: "",
+          exitCode: 0,
+        });
+      }
+
+      test.each(["content-length", "chunked"] as Framing[])("%s", async framing => {
+        await using server = await serveWhole(framing, "with the head");
+        await expectAllHeads(server.url, {});
+      });
+
+      test("through a CONNECT proxy", async () => {
+        await using server = await serveWhole("content-length", "with the head", true);
+        await using proxy = await serveConnectProxy();
+        await expectAllHeads(server.url, { proxy: proxy.url, tls: { ca: tls.cert } });
+      });
+
+      test("over HTTP/2", async () => {
+        const server = createSecureServer({ ...tls, allowHTTP1: false });
+        server.on("stream", (stream: ServerHttp2Stream) => {
+          stream.on("error", () => {});
+          stream.respond({ ":status": 200, "content-encoding": "gzip" });
+          stream.end(wire);
+        });
+        await using origin = await listening(server);
+        await expectAllHeads(`https://127.0.0.1:${origin.port}/`, { protocol: "http2", tls: { ca: tls.cert } });
+      });
+
+      test.skipIf(isWindows)("over HTTP/3", async () => {
+        await using server = Bun.serve({
+          port: 0,
+          tls,
+          http3: true,
+          http1: false,
+          fetch: () => new Response(wire, { headers: { "content-encoding": "gzip" } }),
+        });
+        await expectAllHeads(`https://127.0.0.1:${server.port}/`, { protocol: "http3", tls: { ca: tls.cert } });
+      });
+    });
+  });
+
+  // The consumer sets the pace on every transport, and also once the transport is gone.
+  describe("however the response ends", () => {
+    const MIB = 1 << 20;
+    // More than a whole-body consumer gets in one turn of the HTTP thread.
+    const SIZE = 5 * MIB;
+    const repeat = (count: number, piece: Buffer, end: Buffer): Buffer[] => [...Array(count).fill(piece), end];
+    const mib = Buffer.alloc(MIB, 65);
+    // Less than one pass of the decoder.
+    const small = Buffer.alloc(MARK / 2, 65);
+    function withWrongCrc(member: Buffer) {
+      member[member.length - 8] ^= 1;
+      return member;
+    }
+    // All "A". When a damaged body fails shows how far the decoder has come.
+    const bodies: Record<string, () => [Enc, Buffer[]]> = {
+      whole: () => ["gzip", repeat(SIZE / small.length, gzipSync(small), gzipSync(""))],
+      wholeInOnePacket: () => ["zstd", repeat(SIZE / MIB, zstdCompressSync(mib), zstdCompressSync(""))],
+      damaged: () => ["gzip", repeat(SIZE / small.length, gzipSync(small), withWrongCrc(gzipSync("")))],
+      // The empty pieces give the HTTP thread the turns to get to the end.
+      damagedInOnePiece: () => ["gzip", [Buffer.concat(bodies.damaged()[1]), ...Array(4).fill(Buffer.alloc(0))]],
+      // About as long on the wire.
+      longerThanTheWindow: () => ["gzip", repeat(20, gzipSync(mib, { level: 0 }), gzipSync(""))],
+      // Its end is far enough out for everything else in a test to come first.
+      damagedFarOut: () => ["zstd", repeat(256, zstdCompressSync(mib), Buffer.from("not zstd"))],
+      inflatedInOneCall: () => ["gzip", [gzipSync(Buffer.alloc(24 * MIB, 65))]],
+      // By its last four bytes, one call would do.
+      notInflatedInOneCall: () => ["gzip", repeat(39, gzipSync(mib), gzipSync(mib))],
+    };
+    function bodyFor(path: string) {
+      const [enc, pieces] = bodies[path.split("/").at(-1)!]();
+      return { enc, pieces, wire: Buffer.concat(pieces) };
+    }
+
+    type Origin = AsyncDisposable & { url: string; opts: object; end: () => Promise<unknown> };
+    const insecure = { tls: { rejectUnauthorized: false } };
+
+    async function http1(
+      framing: Framing,
+      how: "reset" | "end" | "end of the tunnel" | "late body",
+      secure = how === "end of the tunnel",
+    ): Promise<Origin> {
+      const raw: import("node:net").Socket[] = [];
+      const answered: import("node:net").Socket[] = [];
+      const late: (() => void)[] = [];
+      const firstAnswer = Promise.withResolvers<void>();
+      const handler = (s: import("node:net").Socket) => {
+        s.on("error", () => {});
+        // A response that has arrived whole gives its connection to the next request.
+        s.on("data", request => {
+          const path = /^[A-Z]+ (\S+) HTTP/.exec(request.toString("latin1"))?.[1];
+          if (!path) return;
+          const { enc, wire } = bodyFor(path);
+          const [field, before, after] = {
+            "content-length": [`Content-Length: ${wire.length}`, "", ""],
+            "chunked": ["Transfer-Encoding: chunked", `${wire.length.toString(16)}\r\n`, "\r\n0\r\n\r\n"],
+            "close-delimited": ["Connection: close", "", ""],
+          }[framing];
+          const head = `HTTP/1.1 200 OK\r\nContent-Encoding: ${enc}\r\n${field}\r\n\r\n`;
+          const body = Buffer.concat([Buffer.from(before), wire, Buffer.from(after)]);
+          if (how === "late body") late.push(() => s.end(body));
+          // One write, so the body is with the client when it has the head.
+          s.write(how === "late body" ? head : Buffer.concat([Buffer.from(head), body]));
+          answered.push(s);
+          firstAnswer.resolve();
+        });
+      };
+      const server = secure ? createTlsServer(tls, handler) : createTcpServer(handler);
+      server.on("connection", s => raw.push(s));
+      const listener = await listening(server);
+      const proxy = how === "end of the tunnel" ? await serveConnectProxy() : undefined;
+      return {
+        url: `${secure ? "https" : "http"}://127.0.0.1:${listener.port}/`,
+        opts: { ...insecure, proxy: proxy?.url },
+        async end() {
+          await firstAnswer.promise;
+          if (how === "reset") for (const s of raw) s.resetAndDestroy();
+          else if (how === "end") for (const s of answered) s.end();
+          else if (how === "late body") for (const write of late) write();
+          // The proxy answers the close, unless the client has closed first.
+          else await Promise.all(answered.map(s => s.closed || new Promise(closed => s.once("close", closed).end())));
+        },
+        async [Symbol.asyncDispose]() {
+          await proxy?.[Symbol.asyncDispose]();
+          await listener[Symbol.asyncDispose]();
+        },
+      };
+    }
+
+    type StreamEnd = "content-length" | "end of the stream" | "open stream";
+
+    async function http2(how: StreamEnd, pieceByPiece = false): Promise<Origin> {
+      const late: [ServerHttp2Stream, Buffer[]][] = [];
+      const server = createSecureServer({ ...tls, allowHTTP1: false });
+      server.on("stream", (stream: ServerHttp2Stream, headers) => {
+        const { enc, pieces, wire } = bodyFor(headers[":path"]!);
+        stream.on("error", () => {});
+        stream.respond({
+          ":status": 200,
+          "content-encoding": enc,
+          ...(how === "content-length" ? { "content-length": wire.length } : {}),
+        });
+        if (pieceByPiece) late.push([stream, pieces]);
+        else if (how === "end of the stream") stream.end(wire);
+        else stream.write(wire);
+      });
+      const listener = await listening(server);
+      // The client has read a piece when it answers the PING behind it.
+      async function send([stream, pieces]: (typeof late)[number]) {
+        const session = stream.session!;
+        for (const piece of pieces) {
+          stream.write(piece);
+          await new Promise(answered => session.ping(answered));
+        }
+      }
+      return {
+        ...listener,
+        url: `https://127.0.0.1:${listener.port}/`,
+        opts: { ...insecure, protocol: "http2" },
+        end: () => Promise.all(late.map(send)),
+      };
+    }
+
+    async function http3(how: StreamEnd | "late end of the stream"): Promise<Origin> {
+      const late: ReadableStreamDefaultController[] = [];
+      const server = Bun.serve({
+        port: 0,
+        tls,
+        http3: true,
+        http1: false,
+        fetch(request) {
+          const { enc, wire } = bodyFor(request.url);
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(wire);
+              if (how === "end of the stream") controller.close();
+              if (how === "late end of the stream") late.push(controller);
+            },
+          });
+          return new Response(how === "content-length" ? wire : stream, { headers: { "content-encoding": enc } });
+        },
+      });
+      return {
+        url: server.url.href,
+        opts: { ...insecure, protocol: "http3" },
+        end: async () => late.forEach(controller => controller.close()),
+        [Symbol.asyncDispose]: () => server.stop(true),
+      };
+    }
+
+    // `ended()` has the origin end what it answered. It returns once another request is through,
+    // so the HTTP thread is past that. `read()` stops when the body ends or fails, or at `most`.
+    async function run(origin: Origin, script: string, extraEnv: object = {}) {
+      await using other = Bun.serve({ port: 0, fetch: () => new Response("other") });
+      const prelude = /* js */ `
+        const get = (path, more) => fetch(${JSON.stringify(origin.url)} + path, { ...${JSON.stringify(origin.opts)}, ...more });
+        const s3file = (key, endpoint = ${JSON.stringify(origin.url)}) =>
+          new Bun.S3Client({ accessKeyId: "t", secretAccessKey: "t", endpoint, bucket: "b" }).file(key);
+        const getOther = async () => (await fetch(${JSON.stringify(other.url.href)})).text();
+        async function ended() {
+          process.stdout.write("end\\n");
+          for await (const line of console) if (line === "go") break;
+          await getOther();
+        }
+        async function read(chunks, most = Infinity) {
+          let total = 0, foreign = 0, code;
+          try {
+            for await (const chunk of chunks) {
+              total += chunk.length;
+              if (!Buffer.alloc(chunk.length, 65).equals(chunk)) foreign++;
+              if (total >= most) break;
+            }
+          } catch (e) {
+            code = e.code;
+          }
+          return { total, foreign, code };
+        }
+        const report = result => process.stdout.write(JSON.stringify(result) + "\\n");
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", prelude + script],
+        env: { ...env, ...extraEnv },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stderr = proc.stderr.text();
+      const lines: string[] = [];
+      for await (const line of forEachLine(proc.stdout)) {
+        if (line === "end") {
+          await origin.end();
+          proc.stdin.write("go\n");
+          proc.stdin.end();
+        } else lines.push(line);
+      }
+      const exitCode = await proc.exited;
+      const result = lines.find(line => line.startsWith("{"));
+      if (!result) throw new Error(`client exited ${exitCode}: ${await stderr}`);
+      return { result: JSON.parse(result), stderr: await stderr, exitCode, lines };
+    }
+
+    const whole = { total: SIZE, foreign: 0 };
+    // What was decoded and not read yet is dropped with the error.
+    const mostOfIt = ({ total, ...rest }: { total: number }) => ({ most: total > SIZE - MIB || total, ...rest });
+
+    const origins: [string, () => Promise<Origin>][] = [
+      ["content-length, reset", () => http1("content-length", "reset")],
+      ["chunked, reset", () => http1("chunked", "reset")],
+      ["close-delimited, reset", () => http1("close-delimited", "reset")],
+      ["content-length, reset under TLS", () => http1("content-length", "reset", true)],
+      ["close-delimited, end", () => http1("close-delimited", "end")],
+      ["content-length, end of the tunnel", () => http1("content-length", "end of the tunnel")],
+      ["close-delimited, end of the tunnel", () => http1("close-delimited", "end of the tunnel")],
+      ["HTTP/2, content-length", () => http2("content-length")],
+      ["HTTP/2, content-length, piece by piece", () => http2("content-length", true)],
+      ["HTTP/2, end of the stream", () => http2("end of the stream")],
+      ["HTTP/2, open stream", () => http2("open stream")],
+      ["HTTP/3, content-length", () => http3("content-length")],
+      ["HTTP/3, end of the stream", () => http3("end of the stream")],
+      ["HTTP/3, open stream", () => http3("open stream")],
+    ];
+    describe.each(origins)("%s", (name, serve) => {
+      const isOpen = name.endsWith("open stream");
+      test.skipIf(isWindows && name.startsWith("HTTP/3"))("the body is decoded as it is read", async () => {
+        await using origin = await serve();
+        const { result, exitCode } = await run(
+          origin,
+          `const [damaged, streamed, buffered] = await Promise.all([get("damaged"), get("whole"), get("whole")]);
+           await ended();
+           report({
+             damaged: await read(damaged.body),
+             streamed: await read(streamed.body, ${isOpen ? SIZE : Infinity}),
+             buffered: ${isOpen ? "undefined" : "await read([await buffered.bytes()])"},
+           });`,
+        );
+        expect({ ...result, damaged: mostOfIt(result.damaged), exitCode }).toEqual({
+          damaged: { most: true, foreign: 0, code: "ZlibError" },
+          streamed: whole,
+          buffered: isOpen ? undefined : whole,
+          exitCode: 0,
+        });
+      });
+    });
+
+    describe.each(origins.filter(([name]) => /^(content-length, end of the tunnel|HTTP\/2, end)/.test(name)))(
+      "%s, body not read",
+      (_, serve) => {
+        test("the next request does not wait for it", async () => {
+          await using origin = await serve();
+          const { result, stderr, exitCode } = await run(
+            origin,
+            `const first = await get("whole");
+             await ended();
+             report({ first: await read(first.body), next: await read((await get("whole")).body) });`,
+            { BUN_CONFIG_MAX_HTTP_REQUESTS: "1" },
+          );
+          expect({ result, stderr, exitCode }).toEqual({
+            result: { first: whole, next: whole },
+            stderr: "",
+            exitCode: 0,
+          });
+        });
+
+        test("the upload is cancelled short of its length, and the body is still there", async () => {
+          await using origin = await serve();
+          const { result, stderr, exitCode } = await run(
+            origin,
+            `const cancelled = Promise.withResolvers();
+             const body = new ReadableStream({
+               start: controller => controller.enqueue(new Uint8Array(1)),
+               cancel: cancelled.resolve,
+             });
+             const res = await get("whole", { method: "POST", body, duplex: "half", headers: { "content-length": "2" } });
+             await ended();
+             await cancelled.promise;
+             await getOther();
+             report(await read(res.body));`,
+          );
+          expect({ result, stderr, exitCode }).toEqual({ result: whole, stderr: "", exitCode: 0 });
+        });
+
+        // terminate() waits until the HTTP thread has handed the request back.
+        test("the worker that fetched it terminates", async () => {
+          await using origin = await serve();
+          const { result, stderr, exitCode } = await run(
+            origin,
+            `import { once } from "node:events";
+             import { Worker } from "node:worker_threads";
+             const worker = new Worker(
+               \`const { parentPort, workerData } = require("node:worker_threads");
+                 parentPort.on("message", () => {});
+                 fetch(...workerData).then(res => parentPort.postMessage((globalThis.res = res).status));\`,
+               { eval: true, workerData: ${JSON.stringify([origin.url + "damaged", origin.opts])} },
+             );
+             const [status] = await once(worker, "message");
+             await ended();
+             await worker.terminate();
+             report({ status });`,
+          );
+          expect({ result, stderr, exitCode }).toEqual({ result: { status: 200 }, stderr: "", exitCode: 0 });
+        });
+      },
+    );
+
+    test("a body that is not read does not keep what was uploaded", async () => {
+      await using origin = await http2("end of the stream");
+      const { result, stderr, exitCode } = await run(
+        origin,
+        `const upload = Buffer.alloc(${16 * MIB}, 1);
+         const post = () => get("whole", { method: "POST", body: upload });
+         const rss = async () => (await getOther(), Bun.gc(true), process.memoryUsage.rss());
+         const kept = [await post()];
+         const before = await rss();
+         for (let i = 0; i < 8; i++) kept.push(await post());
+         report({ grown: (await rss()) - before, last: await read(kept.at(-1).body) });`,
+        withoutAsanQuarantine(env),
+      );
+      // The uploads are 128 MiB.
+      const most = (isASAN || isDebug ? 80 : 48) * MIB;
+      expect({ ...result, grown: result.grown < most || result.grown, stderr, exitCode }).toEqual({
+        grown: true,
+        last: whole,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      ["not read", ""],
+      ["not read to its end", "await res.body.getReader().read();"],
+    ])("a body that is %s counts towards the next collection", async (_, use) => {
+      await using origin = await http2("end of the stream");
+      const { result, stderr, exitCode } = await run(
+        origin,
+        `import { heapStats } from "bun:jsc";
+         const extra = () => heapStats().extraMemorySize - process.memoryUsage().arrayBuffers;
+         const before = extra();
+         for (let i = 0; i < 10; i++) {
+           const res = await get("whole");
+           ${use}
+         }
+         report({ MiB: (extra() - before) >> 20 });`,
+        { BUN_JSC_useGC: "0" },
+      );
+      // The last ones may still be on their way.
+      expect({ counted: result.MiB >= 8 || result.MiB, stderr, exitCode }).toEqual({
+        counted: true,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("the upload's cancel() may wait for a body that fails", async () => {
+      await using origin = await http2("content-length", true);
+      const { result, exitCode } = await run(
+        origin,
+        `import { runEventLoopUntil } from "bun:internal-for-testing";
+         import { readFileSync, writeSync } from "node:fs";
+         const body = new ReadableStream({
+           start: controller => controller.enqueue(new Uint8Array(1)),
+           cancel: () => runEventLoopUntil(bytes.then(code => report({ code }))),
+         });
+         const res = await get("damagedInOnePiece", { method: "POST", body, duplex: "half" });
+         const bytes = res.bytes().catch(e => e.code);
+         // Blocks, so the end of the stream and the failure are looked at together.
+         writeSync(1, "end\\n");
+         readFileSync(0);`,
+      );
+      expect({ result, exitCode }).toEqual({ result: { code: "ZlibError" }, exitCode: 0 });
+    });
+
+    test.each([
+      ["res.bytes()", `get("damagedFarOut").then(res => res.bytes())`],
+      ["s3file.bytes()", `s3file("damagedFarOut").bytes()`],
+    ])("the next request waits until %s is decoded", async (_, long) => {
+      await using origin = await http1("content-length", "end");
+      const { result, exitCode } = await run(
+        origin,
+        `report({ first: await Promise.race([${long}.catch(() => "long"), getOther()]) });
+         process.exit(0);`,
+        { BUN_CONFIG_MAX_HTTP_REQUESTS: "1" },
+      );
+      expect({ result, exitCode }).toEqual({ result: { first: "long" }, exitCode: 0 });
+    });
+
+    test.each([
+      ["with the head", () => http1("content-length", "end")],
+      ["later", () => http2("content-length", true)],
+    ])("the next request does not wait for the reader of a body that arrives %s", async (_, serve) => {
+      await using origin = await serve();
+      const { result, stderr, exitCode } = await run(
+        origin,
+        `const reader = (await get("whole")).body.getReader();
+         const first = reader.read();
+         await ended();
+         let total = (await first).value.length;
+         for (let r; !(r = await reader.read()).done; ) total += r.value.length;
+         report({ total });`,
+        { BUN_CONFIG_MAX_HTTP_REQUESTS: "1" },
+      );
+      expect({ result, stderr, exitCode }).toEqual({ result: { total: SIZE }, stderr: "", exitCode: 0 });
+    });
+
+    describe.each(origins.filter(([name]) => /^HTTP.., content-length$/.test(name)))("%s", (name, serve) => {
+      test.skipIf(isWindows && name.startsWith("HTTP/3"))("res.bytes() gets more than the window holds", async () => {
+        await using origin = await serve();
+        const { result, stderr, exitCode } = await run(
+          origin,
+          `const res = await get("longerThanTheWindow"); await getOther(); report(await read([await res.bytes()]));`,
+        );
+        expect({ result, stderr, exitCode }).toEqual({
+          result: { total: 20 * MIB, foreign: 0 },
+          stderr: "",
+          exitCode: 0,
+        });
+      });
+    });
+
+    test("a body that is read right away counts once towards the next collection", async () => {
+      await using origin = await http1("content-length", "end");
+      const { result, stderr, exitCode } = await run(
+        origin,
+        `import { heapStats } from "bun:jsc";
+         const extra = () => heapStats().extraMemorySize - process.memoryUsage().arrayBuffers;
+         const before = extra();
+         for (let i = 0; i < 10; i++) await (await get("whole")).bytes();
+         report({ MiB: (extra() - before) >> 20 });`,
+        { BUN_JSC_useGC: "0" },
+      );
+      expect({ result, stderr, exitCode }).toEqual({ result: { MiB: 0 }, stderr: "", exitCode: 0 });
+    });
+
+    // `far` occupies the HTTP thread, which then sends before it polls. Windows drops what it has received with the reset.
+    test.skipIf(isWindows)("the end of an early response is read after the upload ran into a reset", async () => {
+      await using origin = await http1("content-length", "end");
+      const { result, exitCode } = await run(
+        origin,
+        `import { once } from "node:events";
+         import { createServer } from "node:net";
+         const wire = await (await get("whole", { decompress: false })).bytes();
+         const head = "HTTP/1.1 200 OK\\r\\nContent-Encoding: gzip\\r\\nContent-Length: " + wire.length + "\\r\\n\\r\\n";
+         const peers = [], uploads = [], responses = [];
+         const server = createServer(socket =>
+           socket.once("data", () => {
+             peers.push(socket);
+             socket.write(Buffer.concat([Buffer.from(head), wire.subarray(0, -1)]));
+           }),
+         );
+         await once(server.listen(0, "127.0.0.1"), "listening");
+         for (let i = 0; i < 8; i++) {
+           const body = new ReadableStream({ start: controller => void uploads.push(controller) });
+           uploads[i].enqueue(new Uint8Array(1));
+           const url = "http://127.0.0.1:" + server.address().port;
+           responses.push(await fetch(url, { method: "POST", body, duplex: "half" }));
+         }
+         const far = await get("damagedFarOut");
+         for (const peer of peers) await new Promise(sent => peer.write(wire.subarray(-1), sent));
+         far.bytes().catch(() => {});
+         for (let i = 0; i < 8; i++) {
+           await getOther();
+           peers[i].resetAndDestroy();
+           uploads[i].enqueue(new Uint8Array(1));
+         }
+         await getOther();
+         report({ bodies: await Promise.all(responses.map(res => read(res.body))) });
+         process.exit(0);`,
+      );
+      expect({ result, exitCode }).toEqual({ result: { bodies: Array(8).fill(whole) }, exitCode: 0 });
+    });
+
+    // The stalled request shares its connection, and so its timer, with the body.
+    test("reading a held HTTP/2 body does not put off the timeout of another request", async () => {
+      const server = createSecureServer({ ...tls, allowHTTP1: false });
+      server.on("stream", (stream: ServerHttp2Stream, headers) => {
+        stream.on("error", () => {});
+        if (headers[":path"] === "/stalled") return;
+        stream.respond({ ":status": 200, "content-encoding": "zstd" });
+        stream.write(Buffer.concat(Array(1 << 14).fill(zstdCompressSync(mib))));
+      });
+      await using listener = await listening(server);
+      const { result, exitCode } = await run(
+        {
+          ...listener,
+          url: `https://127.0.0.1:${listener.port}/`,
+          opts: { ...insecure, protocol: "http2" },
+          end: async () => {},
+        },
+        `const reader = (await get("held")).body.getReader();
+         let code;
+         get("stalled").catch(e => (code = e.name));
+         while (!code) await reader.read().catch(() => {}), await Bun.sleep(5);
+         report({ code });
+         process.exit(0);`,
+        { BUN_CONFIG_HTTP_IDLE_TIMEOUT: "1" },
+      );
+      expect({ result, exitCode }).toEqual({ result: { code: "TimeoutError" }, exitCode: 0 });
+    }, 20_000);
+
+    test("an HTTP/2 origin that went quiet times out once the held body is read", async () => {
+      await using origin = await http2("open stream");
+      const { result, exitCode } = await run(
+        origin,
+        `const res = await get("whole");
+         await ended();
+         report({ code: await res.body.pipeTo(new WritableStream()).catch(e => e.name) });`,
+        { BUN_CONFIG_HTTP_IDLE_TIMEOUT: "1" },
+      );
+      expect({ result, exitCode }).toEqual({ result: { code: "TimeoutError" }, exitCode: 0 });
+    }, 20_000);
+
+    // A damaged body is reported on stderr once the decoder gets there. `busy` occupies the HTTP
+    // thread, which then finds the consumer's request for more and its withdrawal together.
+    test.each([
+      ["res.body.cancel()", `res.body.cancel();`],
+      ["abort() after reader.read()", `res.body.getReader().read().catch(() => {}); abort.abort();`],
+      ["abort() after res.bytes()", `res.bytes().catch(() => {}); abort.abort();`],
+    ])("%s ends the decoding", async (_, giveUp) => {
+      await using origin = await http1("content-length", "end");
+      const { result, stderr, exitCode } = await run(
+        origin,
+        `const abort = new AbortController();
+         const held = await get("inflatedInOneCall");
+         const res = await get("damagedFarOut", { signal: abort.signal });
+         const busy = held.bytes();
+         ${giveUp}
+         report({ busy: (await busy).length, other: await getOther() });`,
+      );
+      expect({ result, stderr, exitCode }).toEqual({
+        result: { busy: 24 * MIB, other: "other" },
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    // Bodies take turns, so the short one ends first though it was asked for last.
+    test.each([
+      [
+        "res.bytes()",
+        `const [far, res] = [await get("damagedFarOut"), await get("whole")];
+         const [long, short] = [far.bytes(), res.bytes()];`,
+      ],
+      [
+        "s3file.bytes()",
+        `import { once } from "node:events";
+         import { createServer } from "node:net";
+         const res = await get("whole");
+         const wire = await (await get("damagedFarOut", { decompress: false })).bytes();
+         const { promise: short, resolve } = Promise.withResolvers();
+         const bucket = createServer(socket =>
+           socket.once("data", () => {
+             const head = "HTTP/1.1 200 OK\\r\\nContent-Encoding: zstd\\r\\nContent-Length: " + wire.length + "\\r\\n\\r\\n";
+             socket.write(Buffer.concat([Buffer.from(head), wire]));
+             resolve(res.bytes());
+           }),
+         );
+         await once(bucket.listen(0, "127.0.0.1"), "listening");
+         const long = s3file("k", "http://127.0.0.1:" + bucket.address().port).bytes();`,
+      ],
+    ])("%s leaves room for another body", async (_, both) => {
+      await using origin = await http1("content-length", "end");
+      const { result, exitCode } = await run(
+        origin,
+        `${both}
+         report({ first: await Promise.race([short.then(bytes => bytes.length), long.catch(e => e.code)]) });
+         process.exit(0);`,
+      );
+      expect({ result, exitCode }).toEqual({ result: { first: SIZE }, exitCode: 0 });
+    });
+
+    test.each(["content-length", "chunked", "close-delimited"] as Framing[])(
+      "s3file.bytes() gets a whole %s body",
+      async framing => {
+        await using origin = await http1(framing, "end");
+        const { result, stderr, exitCode } = await run(
+          origin,
+          `const bytes = s3file("whole").bytes(); await ended(); report(await read([await bytes]));`,
+        );
+        expect({ result, stderr, exitCode }).toEqual({ result: whole, stderr: "", exitCode: 0 });
+      },
+    );
+
+    test("s3file.stream() is decoded as it is read after a reset", async () => {
+      await using origin = await http1("content-length", "reset");
+      const { result, exitCode } = await run(
+        origin,
+        `const stream = s3file("damaged").stream();
+         const reader = stream.getReader();
+         await reader.read();
+         reader.releaseLock();
+         await ended();
+         report(await read(stream));`,
+      );
+      expect({ ...mostOfIt(result), exitCode }).toEqual({ most: true, foreign: 0, code: "ZlibError", exitCode: 0 });
+    });
+
+    // The scopes log every pass, and every time reading from the socket starts again.
+    test.skipIf(!isDebug)("the socket is not read while there is input left to decode", async () => {
+      await using origin = await http1("close-delimited", "end");
+      const { result, lines, stderr, exitCode } = await run(
+        origin,
+        `const res = await get("whole"); await ended(); report(await read([await res.bytes()]));`,
+        { BUN_DEBUG_HTTPInternalState: "1", BUN_DEBUG_fetch: "1" },
+      );
+      const events = (lines.join("\n") + stderr).match(/Decompressing|resume receive/g)!;
+      expect({ result, passesBefore: events.indexOf("resume receive"), exitCode }).toEqual({
+        result: whole,
+        passesBefore: SIZE / MARK + 1,
+        exitCode: 0,
+      });
+    });
+
+    test.skipIf(!isDebug)("reading from the socket stops when a turn leaves input to decode", async () => {
+      await using origin = await http1("close-delimited", "late body");
+      const { result, lines, stderr, exitCode } = await run(
+        origin,
+        `const bytes = (await get("wholeInOnePacket")).bytes(); await ended(); report(await read([await bytes]));`,
+        { BUN_DEBUG_HTTPInternalState: "1", BUN_DEBUG_fetch: "1" },
+      );
+      const events = (lines.join("\n") + stderr).match(/Decompressing|pause receive/g)!;
+      expect({ result, passesBefore: events.indexOf("pause receive"), exitCode }).toEqual({
+        result: whole,
+        passesBefore: (4 * MIB) / MARK,
+        exitCode: 0,
+      });
+    });
+
+    test.skipIf(!isDebug)("only the first pass gets the room that one call would need", async () => {
+      await using origin = await http1("content-length", "end");
+      const { result, lines, stderr, exitCode } = await run(
+        origin,
+        `report(await read([await (await get("notInflatedInOneCall")).bytes()]));`,
+        { BUN_DEBUG_HTTPInternalState: "1" },
+      );
+      const passes = (lines.join("\n") + stderr).match(/Decompressing/g)!.length;
+      expect({ result, rest: passes > (8 * MIB) / MARK || passes, exitCode }).toEqual({
+        result: { total: 40 * MIB, foreign: 0 },
+        rest: true,
+        exitCode: 0,
+      });
+    });
+
+    // An endless body. The decoder fails long after it started, and before it gets to the filler.
+    async function endless(protocol: "http2" | "http3") {
+      const { enc, wire } = bodyFor("damagedFarOut");
+      const window = (protocol === "http2" ? 16 : 6) * MIB;
+      const { add, api } = progress(Infinity);
+      const next = () => {
+        const piece = api.sent() ? PAYLOAD : wire;
+        add(piece.length);
+        return piece;
+      };
+      const rest = {
+        opts: { ...insecure, protocol },
+        end: () => api.wrote(window),
+        pastTheWindow: () => api.sent() - window,
+      };
+      if (protocol === "http3") {
+        const server = Bun.serve({
+          port: 0,
+          tls,
+          http3: true,
+          http1: false,
+          fetch: () =>
+            new Response(new ReadableStream({ pull: controller => controller.enqueue(next()) }), {
+              headers: { "content-encoding": enc },
+            }),
+        });
+        return { ...rest, url: server.url.href, [Symbol.asyncDispose]: () => server.stop(true) };
+      }
+      const server = createSecureServer({ ...tls, allowHTTP1: false, maxSessionMemory: 64 });
+      server.on("stream", (stream: ServerHttp2Stream) => {
+        stream.on("error", () => {});
+        stream.respond({ ":status": 200, "content-encoding": enc });
+        (function push() {
+          while (stream.write(next()));
+          stream.once("drain", push);
+        })();
+      });
+      const listener = await listening(server);
+      return { ...rest, ...listener, url: `https://127.0.0.1:${listener.port}/` };
+    }
+
+    describe.each(["http2", "http3"] as const)("%s", protocol => {
+      test.skipIf(isWindows && protocol === "http3")(
+        "the origin is not asked for more while there is input left to decode",
+        async () => {
+          await using origin = await endless(protocol);
+          const { result, exitCode } = await run(
+            origin,
+            `const res = await get(""); await ended(); report({ code: await res.bytes().catch(e => e.code) });`,
+          );
+          const past = origin.pastTheWindow();
+          expect({ result, little: past < MARK || past, exitCode }).toEqual({
+            result: { code: "ZstdDecompressionError" },
+            little: true,
+            exitCode: 0,
+          });
+        },
+      );
+    });
+
+    // What arrives within the stream's window is taken out of the connection, decoded or not.
+    test.skipIf(isWindows)(
+      "the end of an HTTP/3 stream cancels the upload while there is input left to decode",
+      async () => {
+        await using origin = await http3("late end of the stream");
+        const { result, stderr, exitCode } = await run(
+          origin,
+          `const cancelled = Promise.withResolvers();
+         const body = new ReadableStream({
+           start: controller => controller.enqueue(new Uint8Array(1)),
+           cancel: cancelled.resolve,
+         });
+         const reader = (await get("wholeInOnePacket", { method: "POST", body, duplex: "half" })).body.getReader();
+         let total = (await reader.read()).value.length;
+         await ended();
+         await cancelled.promise;
+         for (let r; !(r = await reader.read()).done; ) total += r.value.length;
+         report({ total });`,
+        );
+        expect({ result, stderr, exitCode }).toEqual({ result: { total: SIZE }, stderr: "", exitCode: 0 });
+      },
+    );
+  });
+});
+
+// No collection runs in these clients, so no finalizer can give a slot back.
+describe.concurrent("fetch() gives the request slot of an unread body to the next request", () => {
+  async function run(script: string, url: string, opts: object = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `const url = ${JSON.stringify(url)}, opts = ${JSON.stringify(opts)};${script}`],
+      env: { ...bunEnv, BUN_CONFIG_MAX_HTTP_REQUESTS: "4", BUN_JSC_useGC: "0" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const printed = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+
+  async function serveRaw(response: Buffer[], onRequest: (path: string) => unknown = () => {}) {
+    const sockets = new Set<import("node:net").Socket>();
+    const origin = createTcpServer(socket => {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("data", data => {
+        onRequest(data.toString("latin1").split(" ")[1]);
+        socket.write(Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\n"), ...response]));
+      });
+    });
+    await once(origin.listen(0, "127.0.0.1"), "listening");
+    return {
+      url: `http://127.0.0.1:${(origin.address() as import("node:net").AddressInfo).port}/`,
+      [Symbol.dispose]() {
+        origin.close();
+        for (const socket of sockets) socket.destroy();
+      },
+    };
+  }
+
+  const STATUSES = /* js */ `
+    let ok = 0;
+    const count = ({ status }) => void (status === 200 && ok++);
+    for (let i = 0; i < 6; i++) count(await fetch(url, opts));
+    await Promise.all(Array.from({ length: 6 }, () => fetch(url, opts).then(count)));
+    // Looking at \`body\` isn't reading it.
+    for (let i = 0; i < 6; i++) {
+      const res = await fetch(url, opts);
+      if (res.body) count(res);
+    }
+    console.log(ok);
+    process.exit(0);
+  `;
+
+  const big = Buffer.alloc(1024 * 1024, "a");
+  const gzipped = gzipSync(Buffer.alloc(64 * 1024 * 1024));
+  const quiet = [Buffer.from("Content-Length: 100000\r\n\r\nonly this much")];
+  test.each<[string, Buffer[]]>([
+    ["larger than the receive buffer", [Buffer.from(`Content-Length: ${big.length}\r\n\r\n`), big]],
+    [
+      "compressed, and held undecoded",
+      [Buffer.from(`Content-Encoding: gzip\r\nContent-Length: ${gzipped.length}\r\n\r\n`), gzipped],
+    ],
+    ["cut off by an origin that went quiet", quiet],
+    [
+      "chunked, and larger than the receive buffer",
+      [
+        Buffer.from(`Transfer-Encoding: chunked\r\n\r\n${big.length.toString(16)}\r\n`),
+        big,
+        Buffer.from("\r\n0\r\n\r\n"),
+      ],
+    ],
+    [
+      "chunked, and cut off by an origin that went quiet",
+      [Buffer.from("Transfer-Encoding: chunked\r\n\r\n186a0\r\nonly this much")],
+    ],
+  ])("the dropped bodies are %s", async (_, response) => {
+    using origin = await serveRaw(response);
+    expect(await run(STATUSES, origin.url)).toEqual(printed("18\n"));
+  });
+
+  test("over HTTP/2, with fewer streams on a connection than there are bodies", async () => {
+    const server = createSecureServer({ ...tls, allowHTTP1: false, settings: { maxConcurrentStreams: 5 } });
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      stream.on("error", () => {});
+      stream.respond({ ":status": 200 });
+      stream.write("only this much");
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const url = `https://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/`;
+      expect(await run(STATUSES, url, { protocol: "http2", tls: { ca: tls.cert } })).toEqual(printed("18\n"));
+    } finally {
+      server.close();
+    }
+  });
+
+  test.skipIf(isWindows)("over HTTP/3", async () => {
+    using server = Bun.serve({
+      port: 0,
+      tls,
+      http3: true,
+      http1: false,
+      fetch: () => new Response(new ReadableStream({ start: controller => controller.enqueue(PAYLOAD) })),
+    });
+    const url = `https://127.0.0.1:${server.port}/`;
+    expect(await run(STATUSES, url, { protocol: "http3", tls: { ca: tls.cert } })).toEqual(printed("18\n"));
+  });
+
+  describe.each<[string, Buffer[]]>([
+    ["larger than the receive buffer", [Buffer.from(`Content-Length: ${big.length}\r\n\r\n`), big]],
+    ["cut off by an origin that went quiet", quiet],
+  ])("a body %s whose reader let go", (_, response) => {
+    test.each([
+      ["before it read", "res.body.getReader().releaseLock()"],
+      ["after a read", "const reader = res.body.getReader(); await reader.read(); reader.releaseLock()"],
+      ["by leaving a loop", "for await (const chunk of res.body.values({ preventCancel: true })) break"],
+    ])("%s", async (_, letGo) => {
+      using origin = await serveRaw(response);
+      const script = /* js */ `
+        let ok = 0;
+        for (let i = 0; i < 6; i++) {
+          const res = await fetch(url);
+          ${letGo};
+          ok++;
+        }
+        console.log(ok);
+        process.exit(0);
+      `;
+      expect(await run(script, origin.url)).toEqual(printed("6\n"));
+    });
+  });
+
+  test("the next reader gets the rest of a body whose first reader let go", async () => {
+    using origin = await serveRaw([Buffer.from(`Content-Length: ${big.length}\r\n\r\n`), big]);
+    const script = /* js */ `
+      let total = 0;
+      const responses = await Promise.all(
+        Array.from({ length: 9 }, async () => {
+          const res = await fetch(url);
+          const reader = res.body.getReader();
+          const { value } = await reader.read();
+          total += value.length;
+          reader.releaseLock();
+          return res;
+        }),
+      );
+      for (const res of responses) for await (const chunk of res.body) total += chunk.length;
+      console.log(total);
+    `;
+    expect(await run(script, origin.url)).toEqual(printed(`${9 * big.length}\n`));
+  });
+
+  test("bodies that are read after all the heads are in arrive whole", async () => {
+    using origin = await serveRaw([Buffer.from(`Content-Length: ${big.length}\r\n\r\n`), big]);
+    const script = /* js */ `
+      const responses = await Promise.all(Array.from({ length: 9 }, () => fetch(url)));
+      let total = 0;
+      for (const res of responses) total += (await res.bytes()).length;
+      console.log(total);
+    `;
+    expect(await run(script, origin.url)).toEqual(printed(`${9 * big.length}\n`));
+  });
+
+  // "/waits" can only start when a slot is free, and cancelling a body is what frees one. An aborted request
+  // fails without a slot, which shows that the HTTP thread has looked at everything that was queued before it.
+  describe.each(["right away", "in a later turn of the loop"])("a body that is taken %s holds its slot", when => {
+    test.each([
+      ["res.text()", "res.text().catch(() => {})"],
+      ["a reader", "res.body.getReader().read()"],
+      ["a second reader", "res.body.getReader().releaseLock(), res.body.getReader().read()"],
+      ["res.body.text()", "res.body.text().catch(() => {})"],
+      ["Bun.write()", "Bun.write(opts.file + i, res).catch(() => {})"],
+      ["Bun.serve()", "await forward(res)"],
+    ])("%s", async (_, take) => {
+      using dir = tempDir("fetch-slot-of-a-read-body", {});
+      const requests: string[] = [];
+      using origin = await serveRaw(quiet, path => path === "/aborted" || requests.push(path));
+      const script = /* js */ `
+        // Resolves when a client of the server has the first bytes.
+        function forward(res) {
+          const { port } = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(res.body) });
+          const socket = require("node:net").connect(port, "127.0.0.1");
+          socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+          return new Promise(resolve => socket.once("data", resolve));
+        }
+        const controller = new AbortController();
+        for (let i = 0; i < 4; i++) {
+          const res = await fetch(url + "taken", { signal: controller.signal });
+          ${when === "right away" ? "" : "await new Promise(setImmediate);"}
+          ${take};
+        }
+        async function settle() {
+          for (let i = 0; i < 4; i++) {
+            const probe = new AbortController();
+            const aborted = fetch(url + "aborted", { signal: probe.signal }).catch(() => {});
+            probe.abort();
+            await aborted;
+            await require("node:fs/promises").stat(process.execPath);
+          }
+        }
+        await settle();
+        let state = "waiting";
+        const waits = fetch(url + "waits").then(() => (state = "answered"));
+        await settle();
+        console.log(state);
+        controller.abort();
+        console.log(await waits);
+        process.exit(0);
+      `;
+      // Not stderr: a server reports the abort of a body that it's sending.
+      const { stdout, exitCode } = await run(script, origin.url, { file: join(String(dir), "body") });
+      expect({ stdout, exitCode }).toEqual({ stdout: "waiting\nanswered\n", exitCode: 0 });
+      expect(requests).toEqual(["/taken", "/taken", "/taken", "/taken", "/waits"]);
     });
   });
 });

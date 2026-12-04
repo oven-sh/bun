@@ -110,6 +110,12 @@ it("when prototype defines the same property, don't print the same property twic
   expect(Bun.inspect(obj).trim()).toBe('{\n  foo: "456",\n}'.trim());
 });
 
+it("every reference back to a native object is circular", () => {
+  const glob = new Bun.Glob("a");
+  Object.assign(glob, { a: glob, b: glob });
+  expect(Bun.inspect(glob, { depth: Infinity })).toStartWith("Glob {\n  a: [Circular],\n  b: [Circular],\n");
+});
+
 it("Blob inspect", () => {
   expect(Bun.inspect(new Blob(["123"]))).toBe(`Blob (3 bytes)`);
   expect(Bun.inspect(new Blob(["123".repeat(900)]))).toBe(`Blob (2.70 KB)`);
@@ -1403,27 +1409,26 @@ it("object property enumeration scales linearly with property count", () => {
     for (let i = 0; i < n; i++) o["p" + i] = i;
     return o;
   }
-  function timeInspect(o) {
+  function timeInspect(o, times) {
     const t0 = performance.now();
-    const out = Bun.inspect(o);
-    return { ms: performance.now() - t0, out };
+    for (let i = 0; i < times; i++) Bun.inspect(o);
+    return performance.now() - t0;
   }
 
   const small = makeWide(3000);
   const large = makeWide(30000);
 
   withoutAggressiveGC(() => {
-    Bun.inspect(small); // warm up
-    const s = timeInspect(small);
-    const l = timeInspect(large);
-
     // Output still lists every property (no behavior change).
-    expect(s.out.includes("p2999")).toBe(true);
-    expect(l.out.includes("p29999")).toBe(true);
+    expect(Bun.inspect(small).includes("p2999")).toBe(true);
+    expect(Bun.inspect(large).includes("p29999")).toBe(true);
 
     // Per-property cost must stay roughly constant as n grows 10x. The previous
     // Vector-based visited-property dedup was O(n^2), giving a ~9x ratio here.
-    expect(l.ms / 30000 / (s.ms / 3000)).toBeLessThan(3);
+    // A busy machine gets more rounds.
+    let ratio = Infinity;
+    for (let i = 0; i < 5 && ratio >= 3; i++) ratio = timeInspect(large, 1) / timeInspect(small, 10);
+    expect(ratio).toBeLessThan(3);
   });
 });
 

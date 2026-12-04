@@ -35,7 +35,7 @@ describe.concurrent("run-shell", () => {
       stdout: "pipe",
     });
     const stderr = await proc.stderr.text();
-    expect(stderr).toBe("error: Failed to run script.sh due to error Unexpected ')'\n");
+    expect(stderr).toBe("error: Failed to run script.sh: Unexpected ')'\n");
   });
 });
 

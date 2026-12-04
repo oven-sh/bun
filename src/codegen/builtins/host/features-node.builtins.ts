@@ -46,6 +46,24 @@ export default b.declarations(
     "%NativeZstd%",
     ...nativeBindings("Bindgen", "node_zlib_binding.bind.ts", "NativeZstd"),
   ),
+  extendAll(
+    ["NodeZlibZip", "LibdeflateCompressor", "ZstdCompressor", "Buffer"],
+    "%ZipEncoder%",
+    "%ZipIndex%",
+    "%ZipMember%",
+    "%ZipReader%",
+    "%ZipWriter%",
+    ...nativeBindings(
+      "Bindgen",
+      "node_zip_binding.bind.ts",
+      "createEncoder",
+      "createMember",
+      "createWriter",
+      "openIndex",
+      "openIndexSync",
+      "readIndex",
+    ),
+  ),
 
   extendAll(
     ["Histogram"],
@@ -90,18 +108,25 @@ export default b.declarations(
   extendAll(
     ["NodeFs", "FsStats", "Buffer"],
     "%NodeJSFS%",
-    ...nativeBindings("Bindgen", "node_fs_binding.bind.ts", "binding"),
+    ...nativeBindings(
+      "Bindgen",
+      "node_fs_binding.bind.ts",
+      "binding",
+      "appendFileSync",
+      "chmodSync",
+      "closeSync",
+      "existsSync",
+      "fstatSync",
+      "lstatSync",
+      "readFileSync",
+      "readdirSync",
+      "statSync",
+    ),
   ),
   extendAll(["NodeFs", "FsStats"], "%StatWatcher%"),
   extendAll(["NodeFs"], "%FSWatcher%"),
 
-  extendAll(
-    ["HttpParser"],
-    "node:_http_common",
-    "node:_http_client",
-    "node:_http_server",
-    "internal/http1_server_fallback",
-  ),
+  extendAll(["HttpParser"], "%HTTPParser%", "node:_http_common", "node:_http_client", "node:_http_server"),
 
   extendAll(["StringDecoder", "Buffer"], "node:string_decoder"),
 
@@ -129,14 +154,17 @@ export default b.declarations(
     ...nativeBindings(
       "Bindgen",
       "node_http_binding.bind.ts",
-      "getBunServerOpenCount",
+      "closedWithAllDataSent",
       "insecureHTTPParser",
       "getMaxHTTPHeaderSize",
       "sendWebSocketFrame",
+      "setBunServerSocketHandlers",
       "setMaxHTTPHeaderSize",
-      "upgradeNodeHTTPResponseToWebSocket",
+      "setServerAppFlags",
+      "setServerCustomOptions",
+      "setServerMaxHeadersCount",
+      "upgradeSocketToWebSocket",
     ),
-    ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "getBunServerAllClosedPromise"),
   ),
 
   extendAll(
@@ -204,6 +232,7 @@ export default b.declarations(
       "Bindgen",
       "node_util_binding.bind.ts",
       "assertEncodingValid",
+      "diffNumbers",
       "ecanceledErrorCode",
       "enobufsErrorCode",
       "etimedoutErrorCode",

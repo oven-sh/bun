@@ -25,6 +25,9 @@ pub(crate) fn fetch_type_error_string(value: bun_jsc::JSValue) -> &'static str {
 #[path = "fetch/FetchTasklet.rs"]
 pub(crate) mod fetch_tasklet;
 
+#[path = "fetch/FetchTrace.rs"]
+pub(crate) mod fetch_trace;
+
 #[path = "fetch/FetchRequestBodySink.rs"]
 pub(crate) mod fetch_request_body_sink;
 pub(crate) use self::fetch_request_body_sink::FetchRequestBodySink;
@@ -35,6 +38,10 @@ pub(crate) mod compress_body;
 #[path = "fetch/FetchSession.rs"]
 pub(crate) mod fetch_session;
 pub(crate) use self::fetch_session::FetchSession;
+
+#[path = "fetch/RequestInit.rs"]
+pub(crate) mod request_init;
+use self::request_init::{HeadersInit, InitSources, flag};
 
 #[path = "fetch/proxy_testing.rs"]
 pub(crate) mod proxy_testing;
@@ -48,45 +55,38 @@ use crate::webcore::jsc::{
 };
 use bun_core::{String as BunString, StringView, Tag as BunStringTag};
 use bun_http::http_request_body::StreamFraming;
-use bun_http::{self as http, FetchRedirect, Headers, HeadersExt as _, MimeType};
+use bun_http::{self as http, FetchRedirect, Headers};
 use bun_http_jsc::method_jsc;
-use bun_http_types::Method::Method;
+use bun_http_types::Method::{Method, OwnedMethod};
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::{HTTPHeaderName, StringJsc as _, SysErrorJsc as _, URLJsc as _};
-use bun_sys::FdExt as _;
+use bun_jsc::{HTTPHeaderName, StringJsc as _, URLJsc as _};
 // `FromJsEnum for FetchRedirect` lives in bun_http_jsc; importing the impl crate
 // brings the trait impl into scope for `JSValue::get_optional_enum::<FetchRedirect>`.
 use crate::node;
 use crate::node::types::PathLikeExt as _;
 use crate::node::types::{Encoding, PathOrFileDescriptor};
-use crate::webcore::blob::BlobExt as _;
-use crate::webcore::body::{Action as BodyValueLockedAction, InternalBlob, Value as BodyValue};
+use crate::webcore::blob::{BlobContentType, BlobExt as _};
+use crate::webcore::body::{BodyMixin, InternalBlob, Value as BodyValue};
 use crate::webcore::headers_ref::any_blob_content_type_opt;
 use crate::webcore::response::HeadersRef;
 use crate::webcore::s3::client as s3;
-use crate::webcore::{
-    AbortSignal, Blob, Body, FetchHeaders, ObjectURLRegistry, ReadableStream, Request, Response,
-};
+use crate::webcore::{Blob, Body, ObjectURLRegistry, ReadableStream, Request, Response};
 use crate::webcore::{blob, readable_stream, response};
 use bun_http_jsc as _;
 use bun_http_jsc::headers_jsc::from_fetch_headers;
 use bun_jsc::AbortSignalRef;
-#[cfg(windows)]
-use bun_paths::resolve_path::PosixToWinNormalizer;
-use bun_picohttp as picohttp;
-use bun_resolver::data_url::DataURL;
-use bun_s3_signing::{SignOptions, SignResult};
+use bun_paths::Path;
+use bun_ptr::RefPtr;
+use bun_resolver::data_url::{DataURL, FetchDataURL};
+use bun_s3_signing::SignOptions;
 use bun_url::PercentEncoding;
 use bun_url::URL as ZigURL;
 
 use self::fetch_tasklet::{FetchOptions, HTTPRequestBody};
 pub(crate) use self::fetch_tasklet::{
-    FetchTasklet, FetchTaskletDeinitHop, FetchTaskletRequestDrain,
+    FetchTasklet, FetchTaskletDeinitHop, FetchTaskletDelivered, FetchTaskletRequestDrain,
+    FetchTaskletTrace,
 };
-
-// ──────────────────────────────────────────────────────────────────────────
-// Local extension shims (upstream methods not yet ported / not in scope)
-// ──────────────────────────────────────────────────────────────────────────
 
 /// The `unix` option when it is a non-empty string.
 fn parse_unix(
@@ -106,11 +106,14 @@ fn parse_unix(
 /// The HTTP thread connects to the `unix` path later and the keep-alive pool
 /// keys on it, so a relative path is anchored to `cwd` at call time, unnormalized.
 fn absolute_unix_socket_path(cwd: &[u8], path: Vec<u8>) -> Box<[u8]> {
-    // Windows: bsd.c has no long-path fallback. Leading NUL: Linux abstract socket.
+    // Windows: bsd.cpp has no long-path fallback. Leading NUL: Linux abstract socket.
     if cfg!(windows) || path.first() == Some(&0) || bun_paths::is_absolute(&path) {
         return path.into_boxed_slice();
     }
-    bun_paths::join_sep_maybe_z::<false>(&[cwd, &path])
+    let mut absolute = bun_paths::Path::from(cwd);
+    absolute.push_trailing_sep();
+    absolute.extend_from_slice(&path);
+    absolute.as_bytes().into()
 }
 
 /// Build the refcounted `bun_s3_signing::S3Credentials` from the lower-tier
@@ -136,84 +139,115 @@ fn s3_credentials_for_fetch(global_this: &JSGlobalObject) -> bun_s3_signing::S3C
     s3_credentials_from_env(
         global_this
             .bun_vm()
-            .as_mut()
             .transpiler
+            .get()
             .env_mut()
             .get_s3_credentials(),
     )
-}
-
-/// `Blob.Any` accessor shim.
-trait AnyBlobExt {
-    fn blob(&self) -> &Blob;
-}
-impl AnyBlobExt for blob::Any {
-    fn blob(&self) -> &Blob {
-        match self {
-            blob::Any::Blob(b) => b,
-            _ => unreachable!("Blob.Any::blob() on non-Blob variant"),
-        }
-    }
-}
-
-/// `HTTPRequestBody` accessor shim missing from FetchTasklet.rs.
-trait HTTPRequestBodyExt {
-    fn any_blob(&self) -> &blob::Any;
-}
-impl HTTPRequestBodyExt for HTTPRequestBody {
-    fn any_blob(&self) -> &blob::Any {
-        match self {
-            HTTPRequestBody::AnyBlob(b) => b,
-            _ => unreachable!("HTTPRequestBody::any_blob() on non-AnyBlob"),
-        }
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
 // dataURLResponse
 // ──────────────────────────────────────────────────────────────────────────
 
-fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JSValue {
-    let blob = {
-        let url_utf8 = url.to_utf8();
-        match DataURL::parse_without_check(url_utf8.slice())
-            .ok()
-            .and_then(|data_url| {
-                let blob = Blob::init(data_url.decode_data().ok()?, global_this);
-                let mime_type = MimeType::MimeType::init(data_url.mime_type, true, None);
-                blob.content_type
-                    .set(crate::webcore::blob::BlobContentType::from(mime_type));
-                Some(blob)
-            }) {
-            Some(blob) => blob,
-            None => {
-                let err =
-                    global_this.create_error_instance(format_args!("failed to fetch the data URL"));
-                return JSPromise::rejected_promise(global_this, err).to_js();
-            }
-        }
+/// `url` is the serialized URL without its fragment.
+fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<JSValue> {
+    let Some(FetchDataURL { mime_type, body }) = DataURL::process_for_fetch(url.to_utf8().slice())
+    else {
+        let err = global_this.to_type_error(
+            jsc::ErrorCode::INVALID_URL,
+            format_args!("failed to fetch the data URL"),
+        );
+        return Ok(JSPromise::rejected_promise(global_this, err).to_js());
     };
 
-    let response = bun_core::heap::into_raw(Box::new(Response::init(
+    // Set `Content-Type` now. The lazy copy from the body's Blob is lost once the body is consumed.
+    let mut headers = HeadersRef::create_empty();
+    headers.put(
+        HTTPHeaderName::ContentType,
+        &StringView::borrow_utf8(&mime_type),
+        global_this,
+    )?;
+
+    let blob = Blob::init(body, global_this);
+    // `Blob.type` is lowercase.
+    blob.content_type
+        .set(BlobContentType::Owned(std::sync::Arc::from(
+            mime_type.to_ascii_lowercase(),
+        )));
+
+    let response = RefPtr::new(Response::init(
         response::Init {
             status_code: 200,
             status_text: BunString::create_atom(b"OK"),
+            headers: Some(headers),
             ..Default::default()
         },
         Body::new(BodyValue::Blob(blob)),
         url,
         false,
-    )));
+    ));
 
-    // Ownership of the boxed Response is transferred to the JS GC via
-    // `make_maybe_pooled` (which stores the raw `*mut Response` in the wrapper
-    // and finalizes it). Dropping a `Box<Response>` here would be a UAF.
-    JSPromise::resolved_promise_value(
+    Ok(JSPromise::resolved_promise_value(
         global_this,
-        // SAFETY: `response` is a freshly allocated heap `Response`; ownership
-        // transfers to JSC.
-        Response::make_maybe_pooled(global_this, response),
-    )
+        response.to_js(global_this),
+    ))
+}
+
+/// `fetch()` rejects with a `TypeError` that keeps the system error's `code`, `syscall` and `path`.
+fn system_type_error(err: &bun_sys::Error, global_this: &JSGlobalObject) -> JSValue {
+    jsc::SystemError::from(err.to_system_error()).to_type_error_instance(global_this)
+}
+
+/// A pipe or a socket that no `slice()` bounds. It can be slow to end, or never end.
+fn is_unbounded_pipe(body: &HTTPRequestBody) -> bool {
+    if cfg!(windows) || !body.needs_to_read_file() || body.blob().size.get() != blob::MAX_SIZE {
+        return false;
+    }
+    let store = body.store().expect("needs_to_read_file implies store");
+    // `stat`, not `open`: opening a FIFO blocks until it has a writer.
+    let stat = match &store.data.as_file().pathlike {
+        PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
+        PathOrFileDescriptor::Path(path) => {
+            bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
+        }
+    };
+    stat.is_ok_and(|stat| {
+        let mode = stat.st_mode as u32;
+        bun_sys::S::ISSOCK(mode) || (bun_sys::S::ISFIFO(mode) && can_poll_for_end_of_pipe(&stat))
+    })
+}
+
+/// With kqueue, a FIFO in the file system reads as ended until it has a writer, and macOS doesn't report that the last one left.
+fn can_poll_for_end_of_pipe(stat: &bun_sys::Stat) -> bool {
+    if cfg!(target_os = "macos") {
+        stat.st_dev == 0
+    } else if cfg!(target_os = "freebsd") {
+        stat.st_nlink == 0
+    } else {
+        true
+    }
+}
+
+/// Returns the `TypeError` that `fetch("file:...")` rejects with if reading `file_blob` can only fail.
+fn file_url_unreadable_error(file_blob: &Blob, global_this: &JSGlobalObject) -> Option<JSValue> {
+    // A file embedded in a standalone executable is a byte store and isn't on disk.
+    let blob::store::Data::File(file) = &file_blob.store()?.data else {
+        return None;
+    };
+    let PathOrFileDescriptor::Path(path) = &file.pathlike else {
+        return None;
+    };
+
+    // `stat`, not `open`: opening a FIFO blocks until it has a writer.
+    let err = match bun_sys::stat(path.slice_z(&mut bun_paths::Path::new())) {
+        Ok(stat) if bun_sys::S::ISDIR(stat.st_mode as _) => {
+            bun_sys::Error::from_code(bun_sys::E::EISDIR, bun_sys::Tag::read)
+        }
+        Ok(_) => return None,
+        Err(err) => err,
+    };
+    Some(system_type_error(&err.with_path(path.slice()), global_this))
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -243,33 +277,16 @@ pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> 
             .throw());
     }
 
-    // bun.handleOom(url_str.toOwnedSlice(...)) → to_owned_slice() aborts on OOM.
-    // `preconnect` takes a `URL<'static>` that borrows a `Box<[u8]>` href and
-    // assumes ownership when `is_url_owned == true` (it reconstructs the Box
-    // to free it). Hand the allocation off via `heap::alloc`.
-    let href_box: Box<[u8]> = url_str.to_owned_slice().into_boxed_slice();
-    let href_raw: *mut [u8] = bun_core::heap::into_raw(href_box);
-    // SAFETY: `href_raw` is a freshly-leaked Box<[u8]>; we either pass ownership
-    // to `preconnect` (which frees it) or reclaim it on the early-return paths.
-    let href: &'static [u8] = unsafe { &*href_raw };
-    let url = ZigURL::parse(href);
+    let href = url_str.to_owned_slice();
+    let url = ZigURL::parse(&href);
 
-    macro_rules! reclaim_href {
-        () => {
-            // SAFETY: paired with the `heap::alloc` above; not yet handed to preconnect.
-            drop(unsafe { bun_core::heap::take(href_raw) });
-        };
-    }
-
-    if !url.is_http() && !url.is_https() && !url.is_s3() {
-        reclaim_href!();
+    if !url.is_http() && !url.is_https() {
         return Err(
             global_object.throw_invalid_arguments(format_args!("URL must be HTTP or HTTPS"))
         );
     }
 
     if url.hostname.is_empty() {
-        reclaim_href!();
         return Err(global_object
             .err(
                 jsc::ErrorCode::INVALID_ARG_TYPE,
@@ -279,19 +296,15 @@ pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> 
     }
 
     if !url.has_valid_port() {
-        reclaim_href!();
         return Err(global_object.throw_invalid_arguments(format_args!("Invalid port")));
     }
 
-    // `preconnect` is a free fn in `bun_http::async_http`. Ownership
-    // of `href_raw` transfers here (`is_url_owned: true`).
-    // A request to an origin the environment proxies never dials it. One after `tls.DEFAULT_CIPHERS` was assigned does not use the default context.
+    // A request to an origin the environment proxies never dials it.
     let vm = VirtualMachine::get();
-    if vm.env_loader().get_http_proxy_for(&url).is_some() || vm.tls_default_ciphers().is_some() {
-        reclaim_href!();
+    if vm.env_loader().get_http_proxy_for(&url).is_some() {
         return Ok(());
     }
-    http::async_http::preconnect(url, true);
+    http::async_http::preconnect(href.into(), crate::socket::http_client_defaults(vm));
     Ok(())
 }
 
@@ -325,7 +338,7 @@ pub(crate) fn fetch(
     input: JsLocal<'_>,
     init: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    fetch_impl::<false>(cx.global(), input.to_js(), init.to_js(), None)
+    fetch_impl(cx.global(), input.to_js(), init.to_js(), None)
 }
 
 /// What `session.fetch` is bound from: `fetch()` with `this` as its session.
@@ -335,7 +348,7 @@ pub(crate) fn session_fetch(
     input: JsLocal<'_>,
     init: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    fetch_impl::<false>(
+    fetch_impl(
         cx.global(),
         input.to_js(),
         init.to_js(),
@@ -361,20 +374,19 @@ enum URLType {
 /// Nothing was queued yet: cancel a stream body with `reason` and reject with it.
 fn reject_before_send(
     global_this: &JSGlobalObject,
-    body: &mut HTTPRequestBody,
+    body: &HTTPRequestBody,
     reason: JSValue,
 ) -> JsResult<JSValue> {
-    if let HTTPRequestBody::ReadableStream(stream_ref) = &*body {
+    if let HTTPRequestBody::ReadableStream(stream_ref) = body {
         if let Some(stream) = stream_ref.get() {
             stream.cancel_with_reason(global_this, reason)?;
         }
     }
-    body.detach();
     Ok(JSPromise::rejected_promise(global_this, reason).to_js())
 }
 
 /// Shared implementation of fetch
-fn fetch_impl<const ALLOW_GET_BODY: bool>(
+fn fetch_impl(
     ctx: &JSGlobalObject,
     first_arg: JSValue,
     options: JSValue,
@@ -390,23 +402,13 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     jsc::mark_binding();
     let global_this = ctx;
     bun_core::analytics::Features::FETCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // SAFETY: `VirtualMachine::get()` returns the live thread-local VM pointer; it
-    // outlives this call frame.
-    let vm = VirtualMachine::get().as_mut();
+    let vm = VirtualMachine::get();
 
     let mut upgraded_connection = false;
-    let mut forced_protocol: Option<http::Protocol> = None;
-
-    let mut headers: Option<Headers> = None;
 
     let vm_verbose_fetch = vm.get_verbose_fetch();
 
-    let mut disable_timeout = false;
     let mut idle_timeout_seconds: Option<core::ffi::c_uint> = None;
-    let mut disable_keepalive = false;
-    let mut disable_decompression = false;
-    let mut compress: Option<compress_body::CompressOption> = None;
-    let mut max_redirects: Option<u8> = None;
     let mut verbose: http::HTTPVerboseLevel = if vm
         .log_ref()
         .is_some_and(|l| l.level.at_least(bun_ast::Level::Debug))
@@ -420,27 +422,10 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     }
 
     let mut proxy: Option<ZigURL> = None;
-    let mut redirect_type: FetchRedirect = FetchRedirect::Follow;
-    let signal: Option<AbortSignalRef>;
     let mut range: Option<bun_core::ZBox> = None;
-    let mut unix_socket_path: Box<[u8]> = Box::default();
 
-    // `url_proxy_buffer` gets reassigned while `url`/`proxy`
-    // still point into it (or into the buffer about to replace it). Detach the
-    // borrow-checker by parsing through a raw-pointer slice; the caller is
-    // responsible for keeping the backing allocation alive (it always becomes
-    // the new `url_proxy_buffer` before the old one is dropped).
-    macro_rules! parse_url_detached {
-        ($slice:expr) => {{
-            let s: &[u8] = $slice;
-            // SAFETY: `s` points into a Vec that is immediately adopted as
-            // `url_proxy_buffer` (or already is it); see note above.
-            ZigURL::parse(unsafe { bun_ptr::detach_lifetime(s) })
-        }};
-    }
     let mut url_type = URLType::Remote;
 
-    let mut ssl_config: Option<http::ssl_config::SharedPtr> = None;
     let mut reject_unauthorized = vm.get_tls_reject_unauthorized();
     let mut check_server_identity: JSValue = JSValue::ZERO;
 
@@ -454,27 +439,11 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
         break 'brk None;
     };
 
-    // kept as raw `*mut Request` because the body re-borrows it
-    // multiple times across long-lived option/init reads.
-    let request: Option<*mut Request> = 'brk: {
-        if first_arg.is_cell() {
-            if let Some(request_) = first_arg.as_direct::<Request>() {
-                break 'brk Some(request_);
-            }
-        }
-        break 'brk None;
-    };
-    // Helper macro: short-lived `&mut Request` reborrow of the optional pointer.
-    macro_rules! request_mut {
-        () => {
-            // SAFETY: `request` was obtained from a live JS-owned Request via
-            // `as_direct`; each reborrow is non-overlapping at the call site.
-            request.map(|p| unsafe { &mut *p })
-        };
-    }
+    let request = first_arg.as_direct::<Request>();
+    let request = request.as_deref();
 
     // If it's NOT a Request or a subclass of Request, treat the first argument as a URL.
-    let url_str_optional = if first_arg.as_::<Request>().is_none() {
+    let url_str_optional = if !first_arg.is::<Request>() {
         StringOrURL::from_js(first_arg, global_this)?
     } else {
         None
@@ -498,7 +467,7 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
             break 'extract_url str;
         }
 
-        if let Some(req) = request_mut!() {
+        if let Some(req) = request {
             let _ = req.ensure_url(); // bun.handleOom — aborts on OOM
             break 'extract_url req.url.get().clone();
         }
@@ -511,7 +480,11 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
             }
         }
 
-        break 'extract_url BunString::EMPTY;
+        let err = ctx.to_type_error(
+            jsc::ErrorCode::INVALID_URL,
+            format_args!("fetch() URL is invalid"),
+        );
+        return Ok(JSPromise::rejected_promise(global_this, err).to_js());
     };
 
     if url_str.is_empty() {
@@ -522,25 +495,27 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
         return Ok(JSPromise::rejected_promise(global_this, err).to_js());
     }
 
-    if url_str.starts_with_ascii(b"data:") {
-        return Ok(data_url_response(url_str, global_this));
+    // A fetch never uses the fragment, and `Response.url` excludes it.
+    let href = bun_url::href_from_string_without_fragment(&url_str);
+    if href.tag() == BunStringTag::Dead {
+        let err = ctx.to_type_error(
+            jsc::ErrorCode::INVALID_URL,
+            format_args!("fetch() URL is invalid"),
+        );
+        return Ok(JSPromise::rejected_promise(global_this, err).to_js());
     }
 
-    // `ZigURL::from_string` returns `OwnedURL` (owns href buffer); we
-    // immediately move that buffer into `url_proxy_buffer` and re-parse `url` to
-    // borrow it.
-    let owned_url = match ZigURL::from_string(&url_str) {
-        Ok(u) => u,
-        Err(_) => {
-            let err = ctx.to_type_error(
-                jsc::ErrorCode::INVALID_URL,
-                format_args!("fetch() URL is invalid"),
-            );
-            return Ok(JSPromise::rejected_promise(global_this, err).to_js());
-        }
-    };
-    let mut url_proxy_buffer = owned_url.into_href().into_vec();
-    let mut url = parse_url_detached!(&url_proxy_buffer[..]);
+    if href.starts_with_ascii(b"data:") {
+        return data_url_response(href, global_this);
+    }
+
+    // Move the href into `url_proxy_buffer` and re-parse `url` to borrow it.
+    let mut url_proxy_buffer = href.to_owned_slice();
+    if url_proxy_buffer.starts_with(b"s3:") {
+        // `#` is part of an S3 key.
+        url_proxy_buffer = bun_url::href_from_string(&url_str).to_owned_slice();
+    }
+    let mut url = ZigURL::parse(&url_proxy_buffer[..]);
     if url.is_file() {
         url_type = URLType::File;
     } else if url.is_blob() {
@@ -549,170 +524,100 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
 
     // **Start with the harmless ones.**
 
-    // "method"
-    let mut method = 'extract_method: {
-        if let Some(options) = options_object {
-            if let Some(method_) = options.fast_get_truthy(global_this, jsc::BuiltinName::method)? {
-                break 'extract_method method_jsc::from_js(global_this, method_)?;
-            }
-        }
-
-        if let Some(req) = request_mut!() {
-            break 'extract_method Some(req.method);
-        }
-
-        if let Some(req) = request_init_object {
-            if let Some(method_) = req.fast_get_truthy(global_this, jsc::BuiltinName::method)? {
-                break 'extract_method method_jsc::from_js(global_this, method_)?;
-            }
-        }
-
-        break 'extract_method None;
-    }
-    .unwrap_or(Method::GET);
-
-    // "decompress: boolean"
-    disable_decompression = 'extract_disable_decompression: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(decompression_value) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionDecompress)?
-                {
-                    if decompression_value.is_boolean() {
-                        break 'extract_disable_decompression !decompression_value.as_boolean();
-                    } else if decompression_value.is_number() {
-                        break 'extract_disable_decompression decompression_value.to_int32() == 0;
-                    }
-                }
-            }
-        }
-
-        break 'extract_disable_decompression disable_decompression;
+    let sources = InitSources {
+        init: options_object,
+        request,
+        object: request_init_object,
     };
 
-    // "compress: boolean | string | { encoding, level? }"
-    'extract_compress: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
+    // "method"
+    let mut method: OwnedMethod = sources
+        .member(
+            |object| match object.fast_get_truthy(global_this, jsc::BuiltinName::method)? {
+                Some(method) => method_jsc::request_method_from_js(global_this, method).map(Some),
+                None => Ok(None),
+            },
+            |req| Ok(Some(req.method.clone())),
+        )?
+        .unwrap_or_else(|| Method::GET.into());
 
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(compress_value) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionCompress)?
-                {
-                    if !compress_value.is_undefined() {
-                        compress = compress_body::from_js(global_this, compress_value)?;
-                        break 'extract_compress;
-                    }
-                }
-            }
-        }
-    }
+    // "decompress: boolean"
+    let disable_decompression = sources
+        .option(global_this, jsc::CommonString::FetchOptionDecompress, |v| {
+            Ok(flag(v))
+        })?
+        .is_some_and(|decompress| !decompress);
+
+    // "compress: boolean | string | { encoding, level? }"
+    let mut compress: Option<compress_body::CompressOption> = sources
+        .option(global_this, jsc::CommonString::FetchOptionCompress, |v| {
+            compress_body::from_js(global_this, v).map(Some)
+        })?
+        .flatten();
 
     // "maxRedirects: number"
-    'extract_max_redirects: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(value) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionMaxRedirects)?
-                {
-                    if !value.is_undefined_or_null() {
-                        if !value.is_number() {
-                            return Err(global_this.throw_invalid_arguments(format_args!(
-                                "fetch: 'maxRedirects' must be a non-negative integer"
-                            )));
-                        }
-                        let n = value.as_number();
-                        if n.is_nan() || n < 0.0 || n.fract() != 0.0 {
-                            return Err(global_this.throw_invalid_arguments(format_args!(
-                                "fetch: 'maxRedirects' must be a non-negative integer"
-                            )));
-                        }
-                        max_redirects = Some(n.min(126.0) as u8);
-                        break 'extract_max_redirects;
-                    }
-                }
+    let max_redirects: Option<u8> = sources.option(
+        global_this,
+        jsc::CommonString::FetchOptionMaxRedirects,
+        |value| {
+            if value.is_null() {
+                return Ok(None);
             }
-        }
-    }
+            let n = if value.is_number() {
+                value.as_number()
+            } else {
+                f64::NAN
+            };
+            if n.is_nan() || n < 0.0 || n.fract() != 0.0 {
+                return Err(global_this.throw_invalid_arguments(format_args!(
+                    "fetch: 'maxRedirects' must be a non-negative integer"
+                )));
+            }
+            Ok(Some(n.min(126.0) as u8))
+        },
+    )?;
 
     // "session: Bun.FetchSession"
-    let session_hold: Option<fetch_session::SessionHold> = 'extract_session: {
-        if let Some(bound) = bound_session {
-            break 'extract_session Some(fetch_session::SessionHold::from_js(global_this, bound)?);
-        }
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(value) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionSession)?
-                {
-                    if !value.is_undefined_or_null() {
-                        break 'extract_session Some(fetch_session::SessionHold::from_js(
-                            global_this,
-                            value,
-                        )?);
-                    }
+    let session_hold: Option<fetch_session::SessionHold> = match bound_session {
+        Some(bound) => Some(fetch_session::SessionHold::from_js(global_this, bound)?),
+        None => sources.option(
+            global_this,
+            jsc::CommonString::FetchOptionSession,
+            |value| {
+                if value.is_null() {
+                    return Ok(None);
                 }
-            }
-        }
-        break 'extract_session None;
+                fetch_session::SessionHold::from_js(global_this, value).map(Some)
+            },
+        )?,
     };
     let session = session_hold.as_ref();
 
     // "tls: TLSConfig". A request's `tls` replaces its session's as a whole.
     let mut request_has_tls = false;
-    ssl_config = 'extract_ssl_config: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(tls) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionTls)?
-                {
-                    if tls.is_object() {
-                        request_has_tls = true;
-                        let parsed = fetch_session::parse_tls(vm, global_this, tls)?;
-                        if let Some(reject) = parsed.reject_unauthorized {
-                            reject_unauthorized = reject;
-                        }
-                        if let Some(callback) = parsed.check_server_identity {
-                            check_server_identity = callback;
-                        }
-                        if parsed.ssl_config.is_some() {
-                            break 'extract_ssl_config parsed.ssl_config;
-                        }
-                    }
-                }
+    let mut ssl_config: Option<http::ssl_config::SharedPtr> =
+        sources.option(global_this, jsc::CommonString::FetchOptionTls, |tls| {
+            if !tls.is_object() {
+                return Ok(None);
             }
-        }
-
-        break 'extract_ssl_config ssl_config;
-    };
+            request_has_tls = true;
+            let parsed = fetch_session::parse_tls(global_this, tls)?;
+            if let Some(reject) = parsed.reject_unauthorized {
+                reject_unauthorized = reject;
+            }
+            if let Some(callback) = parsed.check_server_identity {
+                check_server_identity = callback;
+            }
+            Ok(parsed
+                .given
+                .map(|given| fetch_session::resolve_tls(vm, given)))
+        })?;
     // A per-request closure has no identity a pool key could compare.
     let bypass_pool = !check_server_identity.is_empty();
     // The session's callbacks stay on the session, which the request keeps alive.
     let mut session_check_server_identity = false;
     if let Some(session) = session.filter(|_| !request_has_tls) {
-        ssl_config = session.ssl_config();
+        ssl_config = session.ssl_config(vm);
         reject_unauthorized = session.reject_unauthorized().unwrap_or(reject_unauthorized);
         session_check_server_identity = session.check_server_identity().is_some();
     }
@@ -721,202 +626,122 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     }
 
     // unix: string | undefined
-    unix_socket_path = 'extract_unix_socket_path: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(socket_path) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionUnix)?
-                {
-                    if let Some(path) = parse_unix(vm, global_this, socket_path)? {
-                        break 'extract_unix_socket_path path;
-                    }
+    let mut unix_socket_path: Box<[u8]> = sources
+        .option(
+            global_this,
+            jsc::CommonString::FetchOptionUnix,
+            |socket_path| {
+                let path = parse_unix(vm, global_this, socket_path)?;
+                // Ignoring it would send the request to the URL's host over TCP.
+                if path.is_none() && !socket_path.is_string() && socket_path.to_boolean() {
+                    return Err(global_this
+                        .throw_invalid_arguments(format_args!("fetch: 'unix' must be a string")));
                 }
-            }
-        }
-        break 'extract_unix_socket_path unix_socket_path;
-    };
+                Ok(path)
+            },
+        )?
+        .unwrap_or_default();
     let request_has_unix = !unix_socket_path.is_empty();
 
     // protocol: "http2" | "h2" | "http1.1" | "h1" | undefined.
-    'extract_protocol: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(protocol_val) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionProtocol)?
-                {
-                    if protocol_val.is_string() {
-                        let str = protocol_val.to_js_string_view(global_this)?;
-                        if str.eq_ascii(b"http2") || str.eq_ascii(b"h2") {
-                            forced_protocol = Some(http::Protocol::Http2);
-                        } else if str.eq_ascii(b"http3") || str.eq_ascii(b"h3") {
-                            forced_protocol = Some(http::Protocol::Http3);
-                        } else if str.eq_ascii(b"http1.1") || str.eq_ascii(b"h1") {
-                            forced_protocol = Some(http::Protocol::Http1_1);
-                        } else {
-                            return Err(global_this.throw_invalid_arguments(
-                                format_args!("fetch: 'protocol' must be \"http2\", \"h2\", \"http3\", \"h3\", \"http1.1\", or \"h1\""),
-                            ));
-                        }
-                        break 'extract_protocol;
-                    }
-                }
+    let forced_protocol: Option<http::Protocol> = sources.option(
+        global_this,
+        jsc::CommonString::FetchOptionProtocol,
+        |protocol| {
+            if !protocol.is_string() {
+                return Ok(None);
             }
-        }
-    }
+            let str = protocol.to_js_string_view(global_this)?;
+            if str.eq_ascii(b"http2") || str.eq_ascii(b"h2") {
+                Ok(Some(http::Protocol::Http2))
+            } else if str.eq_ascii(b"http3") || str.eq_ascii(b"h3") {
+                Ok(Some(http::Protocol::Http3))
+            } else if str.eq_ascii(b"http1.1") || str.eq_ascii(b"h1") {
+                Ok(Some(http::Protocol::Http1_1))
+            } else {
+                Err(global_this.throw_invalid_arguments(format_args!(
+                    "fetch: 'protocol' must be \"http2\", \"h2\", \"http3\", \"h3\", \"http1.1\", or \"h1\""
+                )))
+            }
+        },
+    )?;
 
     // timeout: false | number | undefined
-    disable_timeout = 'extract_disable_timeout: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(timeout_value) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionTimeout)?
-                {
-                    if timeout_value.is_boolean() {
-                        break 'extract_disable_timeout !timeout_value.as_boolean();
-                    } else if timeout_value.is_number() {
-                        // A finite positive `timeout` (in ms) also governs the
-                        // socket idle deadline, overriding the global
-                        // `BUN_CONFIG_HTTP_IDLE_TIMEOUT` default.
-                        let ms = timeout_value.as_number();
-                        if ms.is_finite() && ms > 0.0 {
-                            idle_timeout_seconds =
-                                Some((ms / 1000.0).ceil().min(core::ffi::c_uint::MAX as f64)
-                                    as core::ffi::c_uint);
-                        }
-                        // `to_int32()` saturates ±Infinity (JSC's
-                        // `coerceJSValueDoubleTruncatingT`, not spec ToInt32),
-                        // so gate on `is_finite()` too so `{timeout: Infinity}`
-                        // disables the timer instead of silently falling back
-                        // to the global default.
-                        break 'extract_disable_timeout !ms.is_finite()
-                            || timeout_value.to_int32() == 0;
-                    }
+    let disable_timeout = sources
+        .option(
+            global_this,
+            jsc::CommonString::FetchOptionTimeout,
+            |timeout| {
+                if !timeout.is_number() {
+                    return Ok(flag(timeout).map(|enabled| !enabled));
                 }
-            }
-        }
-
-        break 'extract_disable_timeout disable_timeout;
-    };
+                // A finite positive `timeout` (in ms) also governs the socket idle deadline, instead of `BUN_CONFIG_HTTP_IDLE_TIMEOUT`.
+                let ms = timeout.as_number();
+                if ms.is_finite() && ms > 0.0 {
+                    idle_timeout_seconds =
+                        Some((ms / 1000.0).ceil().min(core::ffi::c_uint::MAX as f64)
+                            as core::ffi::c_uint);
+                }
+                // `to_int32()` saturates ±Infinity, which has to disable the timer like 0 does.
+                Ok(Some(!ms.is_finite() || timeout.to_int32() == 0))
+            },
+        )?
+        .unwrap_or(false);
 
     // redirect: "follow" | "error" | "manual" | undefined;
-    redirect_type = 'extract_redirect_type: {
-        // First, try to use the Request object's redirect if available
-        if let Some(req) = request_mut!() {
-            redirect_type = req.flags.redirect;
-        }
-
-        // Then check options/init objects which can override the Request's redirect
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(redirect_value) =
-                    obj.get_optional_enum::<FetchRedirect>(global_this, "redirect")?
-                {
-                    break 'extract_redirect_type redirect_value;
-                }
-            }
-        }
-
-        break 'extract_redirect_type redirect_type;
-    };
+    let redirect_type: FetchRedirect = sources
+        .member(
+            |object| object.get_optional_enum::<FetchRedirect>(global_this, "redirect"),
+            |req| Ok(Some(req.flags.redirect)),
+        )?
+        .unwrap_or(FetchRedirect::Follow);
 
     // keepalive: boolean | undefined; the session's setting is the default.
-    if session.is_some_and(|c| !c.keep_alive()) {
-        disable_keepalive = true;
-    }
-    disable_keepalive = 'extract_disable_keepalive: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(keepalive_value) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionKeepalive)?
-                {
-                    if keepalive_value.is_boolean() {
-                        break 'extract_disable_keepalive !keepalive_value.as_boolean();
-                    } else if keepalive_value.is_number() {
-                        break 'extract_disable_keepalive keepalive_value.to_int32() == 0;
-                    }
-                }
-            }
-        }
-
-        break 'extract_disable_keepalive disable_keepalive;
-    };
+    let disable_keepalive = sources
+        .option(global_this, jsc::CommonString::FetchOptionKeepalive, |v| {
+            Ok(flag(v))
+        })?
+        .map_or_else(
+            || session.is_some_and(|c| !c.keep_alive()),
+            |keepalive| !keepalive,
+        );
 
     // verbose: boolean | "curl" | undefined;
-    verbose = 'extract_verbose: {
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-
-        for obj in objects_to_try {
-            if !obj.is_empty() {
-                if let Some(verb) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionVerbose)?
-                {
-                    if verb.is_string() {
-                        if verb.to_js_string_view(global_this)?.eq_ascii(b"curl") {
-                            break 'extract_verbose http::HTTPVerboseLevel::Curl;
-                        }
-                    } else if verb.is_boolean() {
-                        break 'extract_verbose if verb.to_boolean() {
-                            http::HTTPVerboseLevel::Headers
-                        } else {
-                            http::HTTPVerboseLevel::None
-                        };
-                    }
-                }
-            }
-        }
-        break 'extract_verbose verbose;
-    };
+    if let Some(level) =
+        sources.option(global_this, jsc::CommonString::FetchOptionVerbose, |verb| {
+            Ok(if verb.is_string() {
+                verb.to_js_string_view(global_this)?
+                    .eq_ascii(b"curl")
+                    .then_some(http::HTTPVerboseLevel::Curl)
+            } else if verb.is_boolean() {
+                Some(if verb.to_boolean() {
+                    http::HTTPVerboseLevel::Headers
+                } else {
+                    http::HTTPVerboseLevel::None
+                })
+            } else {
+                None
+            })
+        })?
+    {
+        verbose = level;
+    }
 
     // proxy: string | URL | { url, headers?, respectNoProxy? } | false | undefined;
     let mut proxy_headers: Option<Headers> = None;
     let mut proxy_direct = false;
     let mut proxy_respects_no_proxy = true;
     {
-        let mut proxy_option: Option<fetch_session::ProxyOption> = None;
-        let objects_to_try = [
-            options_object.unwrap_or_default(),
-            request_init_object.unwrap_or_default(),
-        ];
-        for obj in objects_to_try {
-            if !obj.is_empty() && proxy_option.is_none() {
-                if let Some(proxy_arg) =
-                    obj.get_common_string(global_this, jsc::CommonString::FetchOptionProxy)?
-                {
-                    if let fetch_session::ProxyArg::Policy(policy) =
-                        fetch_session::parse_proxy(global_this, proxy_arg)?
-                    {
-                        proxy_option = Some(policy);
-                    }
-                }
-            }
-        }
+        let proxy_option: Option<fetch_session::ProxyOption> = sources.option(
+            global_this,
+            jsc::CommonString::FetchOptionProxy,
+            |proxy_arg| {
+                Ok(match fetch_session::parse_proxy(global_this, proxy_arg)? {
+                    fetch_session::ProxyArg::Policy(policy) => Some(policy),
+                    _ => None,
+                })
+            },
+        )?;
         // The request's own `unix` or `proxy` wins over whichever of the two
         // its session names; they cannot be combined.
         if let Some(session) = session {
@@ -948,9 +773,9 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                 buffer.extend_from_slice(&url_proxy_buffer);
                 buffer.extend_from_slice(&href);
                 let url_len = url.href.len();
-                url = parse_url_detached!(&buffer[0..url_len]);
-                proxy = Some(parse_url_detached!(&buffer[url_len..]));
                 url_proxy_buffer = buffer;
+                url = ZigURL::parse(&url_proxy_buffer[0..url_len]);
+                proxy = Some(ZigURL::parse(&url_proxy_buffer[url_len..]));
                 proxy_headers = headers;
                 proxy_respects_no_proxy = respect_no_proxy;
             }
@@ -960,51 +785,19 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     let pool = session.map(|c| c.pool()).unwrap_or_default();
 
     // signal: AbortSignal | null | undefined;
-    // WebIDL `AbortSignal?` member: present iff not undefined. A present `null`
-    // detaches (no fallback to the input Request's signal); a present non-null
-    // non-AbortSignal is a TypeError.
-    signal = 'extract_signal: {
-        if let Some(options) = options_object {
-            if let Some(signal_) = options.fast_get(global_this, jsc::BuiltinName::signal)? {
-                if signal_.is_null() {
-                    break 'extract_signal None;
-                }
-                if let Some(signal) = AbortSignal::ref_from_js(signal_) {
-                    break 'extract_signal Some(signal);
-                }
-                let err = ctx.to_type_error(
-                    jsc::ErrorCode::INVALID_ARG_TYPE,
-                    format_args!("signal is not of type AbortSignal."),
-                );
-                return Ok(JSPromise::rejected_promise(global_this, err).to_js());
-            }
-        }
-
-        if let Some(req) = request_mut!() {
-            if let Some(signal_) = req.abort_signal() {
-                break 'extract_signal Some(signal_.ref_());
-            }
-            break 'extract_signal None;
-        }
-
-        if let Some(options) = request_init_object {
-            if let Some(signal_) = options.fast_get(global_this, jsc::BuiltinName::signal)? {
-                if signal_.is_null() {
-                    break 'extract_signal None;
-                }
-                if let Some(signal) = AbortSignal::ref_from_js(signal_) {
-                    break 'extract_signal Some(signal);
-                }
-                let err = ctx.to_type_error(
-                    jsc::ErrorCode::INVALID_ARG_TYPE,
-                    format_args!("signal is not of type AbortSignal."),
-                );
-                return Ok(JSPromise::rejected_promise(global_this, err).to_js());
-            }
-        }
-
-        break 'extract_signal None;
-    };
+    let signal: Option<AbortSignalRef> = sources
+        .member(
+            |object| {
+                request_init::signal_member(global_this, object, || {
+                    global_this.throw_value(ctx.to_type_error(
+                        jsc::ErrorCode::INVALID_ARG_TYPE,
+                        format_args!("signal is not of type AbortSignal."),
+                    ))
+                })
+            },
+            |req| Ok(Some(req.abort_signal().map(|signal| signal.ref_()))),
+        )?
+        .flatten();
 
     // We do this 2nd to last instead of last so that if it's a FormData
     // object, we can still insert the boundary.
@@ -1018,175 +811,79 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     //
     // body: BodyInit | null | undefined;
     //
-    let mut body = 'extract_body: {
-        if let Some(options) = options_object {
-            if let Some(body__) = options.fast_get(global_this, jsc::BuiltinName::Body)? {
-                if !body__.is_undefined() {
-                    break 'extract_body Some(HTTPRequestBody::from_js(
-                        &ctx.js_thread(context),
-                        body__,
-                    )?);
+    let mut body = sources
+        .member(
+            |object| match object.fast_get(global_this, jsc::BuiltinName::Body)? {
+                Some(body) => HTTPRequestBody::from_js(&ctx.js_thread(context), body).map(Some),
+                None => Ok(None),
+            },
+            |req| {
+                if BodyMixin::body_unusable(req, global_this).is_some() {
+                    return Err(global_this
+                        .err(
+                            jsc::ErrorCode::BODY_ALREADY_USED,
+                            format_args!("Request body already used"),
+                        )
+                        .throw());
                 }
-            }
-        }
 
-        if let Some(req) = request_mut!() {
-            let body_value = req.get_body_value();
-            let already_used = match body_value {
-                BodyValue::Used => true,
-                BodyValue::Locked(locked) => {
-                    locked.action != BodyValueLockedAction::None
-                        || locked.is_disturbed::<Request>(global_this, first_arg)
-                }
-                _ => false,
-            };
-            if already_used {
-                return Err(global_this
-                    .err(
-                        jsc::ErrorCode::BODY_ALREADY_USED,
-                        format_args!("Request body already used"),
-                    )
-                    .throw());
-            }
-
-            body_value.to_blob_if_in_memory();
-            if matches!(*body_value, BodyValue::Locked(_)) {
-                if let Some(readable) = req.get_body_readable_stream() {
-                    if readable.is_disturbed(global_this) || readable.is_locked(global_this) {
-                        return Err(global_this
-                            .err(
-                                jsc::ErrorCode::BODY_ALREADY_USED,
-                                format_args!("Request body already used"),
-                            )
-                            .throw());
-                    }
-                    break 'extract_body Some(HTTPRequestBody::ReadableStream(
-                        readable_stream::Strong::init(readable, global_this),
-                    ));
-                }
+                BodyMixin::copy_content_type_to_headers(req, global_this)?;
                 let body_value = req.get_body_value();
-                if let BodyValue::Locked(locked) = body_value {
-                    if locked.readable.has() {
-                        break 'extract_body Some(HTTPRequestBody::ReadableStream(
-                            readable_stream::Strong::init(
-                                locked.readable.get().unwrap(),
-                                global_this,
-                            ),
-                        ));
+                body_value.to_blob_if_in_memory();
+                if matches!(*body_value, BodyValue::Locked(_)) {
+                    if let Some(readable) = req.get_body_readable_stream() {
+                        return Ok(Some(HTTPRequestBody::ReadableStream(
+                            readable_stream::Strong::init(readable, global_this),
+                        )));
                     }
-                }
-                let readable = body_value.to_readable_stream(&global_this.js_thread(context))?;
-                if !readable.is_empty_or_undefined_or_null() {
-                    if let BodyValue::Locked(locked) = body_value {
-                        if locked.readable.has() {
-                            break 'extract_body Some(HTTPRequestBody::ReadableStream(
-                                readable_stream::Strong::init(
-                                    locked.readable.get().unwrap(),
-                                    global_this,
-                                ),
-                            ));
+                    let body_value = req.get_body_value();
+                    let readable =
+                        body_value.to_readable_stream(&global_this.js_thread(context))?;
+                    if !readable.is_empty_or_undefined_or_null() {
+                        if let BodyValue::Locked(locked) = body_value {
+                            if locked.readable.has() {
+                                return Ok(Some(HTTPRequestBody::ReadableStream(
+                                    readable_stream::Strong::init(
+                                        locked.readable.get().unwrap(),
+                                        global_this,
+                                    ),
+                                )));
+                            }
                         }
                     }
                 }
-            }
 
-            break 'extract_body Some(HTTPRequestBody::AnyBlob(
-                req.get_body_value().use_as_any_blob(),
-            ));
-        }
-
-        if let Some(req) = request_init_object {
-            if let Some(body__) = req.fast_get(global_this, jsc::BuiltinName::Body)? {
-                if !body__.is_undefined() {
-                    break 'extract_body Some(HTTPRequestBody::from_js(
-                        &ctx.js_thread(context),
-                        body__,
-                    )?);
-                }
-            }
-        }
-
-        break 'extract_body None;
-    }
-    .unwrap_or_default();
-
-    // HTTPRequestBody::from_js() throws without returning Err; see Blob::from_dom_form_data
-    if global_this.has_exception() {
-        return Err(jsc::JsError::Thrown);
-    }
+                Ok(Some(HTTPRequestBody::AnyBlob(
+                    req.get_body_value().use_as_any_blob(),
+                )))
+            },
+        )?
+        .unwrap_or_default();
 
     // headers: Headers | undefined;
-    headers = 'extract_headers: {
-        // Holds the +1 from `create_from_js` until this block exits.
-        let mut created_headers: Option<HeadersRef> = None;
-
-        let fetch_headers: Option<*mut FetchHeaders> = 'brk: {
-            if let Some(options) = options_object {
-                if let Some(headers_value) =
-                    options.fast_get(global_this, jsc::BuiltinName::Headers)?
-                {
-                    if !headers_value.is_undefined() {
-                        if let Some(headers__) = FetchHeaders::cast(headers_value) {
-                            // `FetchHeaders` is an opaque ZST FFI handle (S008) — safe deref.
-                            if bun_opaque::opaque_deref_mut(headers__.as_ptr()).is_empty() {
-                                break 'brk None;
-                            }
-                            break 'brk Some(headers__.as_ptr());
-                        }
-
-                        if let Some(headers__) = HeadersRef::create_from_js(ctx, headers_value)? {
-                            break 'brk Some(created_headers.insert(headers__).as_ptr());
-                        }
-
-                        break 'brk None;
-                    }
-                }
-            }
-
-            if let Some(req) = request_mut!() {
-                if let Some(head) = req.get_fetch_headers_unless_empty() {
-                    break 'brk Some(head.as_ptr());
-                }
-                break 'brk None;
-            }
-
-            if let Some(options) = request_init_object {
-                if let Some(headers_value) =
-                    options.fast_get(global_this, jsc::BuiltinName::Headers)?
-                {
-                    if !headers_value.is_undefined() {
-                        if let Some(headers__) = FetchHeaders::cast(headers_value) {
-                            // `FetchHeaders` is an opaque ZST FFI handle (S008) — safe deref.
-                            if bun_opaque::opaque_deref_mut(headers__.as_ptr()).is_empty() {
-                                break 'brk None;
-                            }
-                            break 'brk Some(headers__.as_ptr());
-                        }
-
-                        if let Some(headers__) = HeadersRef::create_from_js(ctx, headers_value)? {
-                            break 'brk Some(created_headers.insert(headers__).as_ptr());
-                        }
-
-                        break 'brk None;
-                    }
-                }
-            }
-
-            break 'extract_headers headers;
-        };
-
-        let result = if let Some(headers_) = fetch_headers {
-            // `headers_` points to a live FetchHeaders (either JS-owned or
-            // refcounted via `created_headers` above). `FetchHeaders` is
-            // an opaque ZST FFI handle (S008) — safe `*mut → &mut` deref.
-            let headers_ref = bun_opaque::opaque_deref_mut(headers_);
+    let fetch_headers: Option<HeadersInit> = sources
+        .member(
+            |object| match object.fast_get(global_this, jsc::BuiltinName::Headers)? {
+                Some(headers) => HeadersInit::from_js(global_this, headers).map(Some),
+                None => Ok(None),
+            },
+            |req| {
+                Ok(Some(req.get_fetch_headers_unless_empty().and_then(
+                    |headers| core::ptr::NonNull::new(headers.as_ptr()).map(HeadersInit::Borrowed),
+                )))
+            },
+        )?
+        .flatten();
+    let mut headers: Option<Headers> = match &fetch_headers {
+        Some(fetch_headers) => {
+            let fetch_headers = fetch_headers.get();
             if url.is_s3() {
-                if let Some(range_) = headers_ref.fast_get(HTTPHeaderName::Range) {
+                if let Some(range_) = fetch_headers.fast_get(HTTPHeaderName::Range) {
                     range = Some(range_.to_owned_slice_z());
                 }
             }
 
-            if let Some(upgrade_) = headers_ref.fast_get(HTTPHeaderName::Upgrade) {
+            if let Some(upgrade_) = fetch_headers.fast_get(HTTPHeaderName::Upgrade) {
                 if http::upgrade_header_is_not_h2(upgrade_.to_utf8().slice()) {
                     upgraded_connection = true;
                 }
@@ -1194,15 +891,13 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
 
             Some(from_fetch_headers(
                 global_this,
-                Some(headers_ref),
+                Some(fetch_headers),
                 any_blob_content_type_opt(body.get_any_blob().map(|b| &*b)),
             )?)
-        } else {
-            headers
-        };
-
-        break 'extract_headers result;
+        }
+        None => None,
     };
+    drop(fetch_headers);
 
     if proxy.is_some() && !unix_socket_path.is_empty() {
         let err = ctx.to_type_error(
@@ -1270,7 +965,6 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                 return Ok(JSPromise::rejected_promise(global_this, err).to_js());
             }
         }
-        let mut path_buf = bun_paths::path_buffer_pool::get();
         let mut path_buf2 = bun_paths::path_buffer_pool::get();
         let decoded_len = match PercentEncoding::decode_into(
             &mut path_buf2[..],
@@ -1320,75 +1014,21 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                 }
             }
 
-            let temp_file_path: &[u8] = 'brk: {
-                if bun_paths::is_absolute(url_path_decoded) {
-                    #[cfg(windows)]
-                    {
-                        // pathname will start with / if is a absolute path on windows, so we remove before normalizing it
-                        let url_path_decoded = if url_path_decoded[0] == b'/' {
-                            &url_path_decoded[1..]
-                        } else {
-                            url_path_decoded
-                        };
-                        break 'brk match PosixToWinNormalizer::resolve_cwd_with_external_buf_z(
-                            &mut path_buf,
-                            url_path_decoded,
-                        ) {
-                            Ok(p) => p,
-                            Err(err) => {
-                                return Err(
-                                    global_this.throw_error(err, "Failed to resolve file url")
-                                );
-                            }
-                        };
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        break 'brk url_path_decoded;
-                    }
-                }
-
-                #[cfg(windows)]
-                let mut cwd_buf = bun_paths::path_buffer_pool::get();
-                #[cfg(windows)]
-                // `bun_sys::getcwd` returns the byte length written into
-                // `cwd_buf`; slice it here.
-                let cwd: &[u8] = match bun_sys::getcwd(&mut cwd_buf) {
-                    Ok(len) => &cwd_buf[..len],
-                    Err(err) => {
-                        return Err(global_this.throw_error(err, "Failed to resolve file url"));
-                    }
-                };
-                #[cfg(not(windows))]
-                let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
-
-                // SAFETY: bun_vm() returns the live thread-local VM pointer.
+            let mut file_path = if bun_paths::is_absolute(url_path_decoded) {
+                // On Windows the pathname is `/C:/a`.
+                let has_extra_slash = cfg!(windows) && url_path_decoded[0] == b'/';
+                Path::from(&url_path_decoded[usize::from(has_extra_slash)..])
+            } else {
                 // Relative to the folder of the entry module, or to the working directory when there
                 // is none (`bun bake`).
-                let parts: &[&[u8]] = match global_this.bun_vm().as_mut().main() {
-                    Some(main) => &[main, b"../", url_path_decoded],
-                    None => &[url_path_decoded],
-                };
-                let fullpath = bun_paths::resolve_path::join_abs_string_buf::<
-                    bun_paths::platform::Auto,
-                >(cwd, &mut path_buf, parts);
-                #[cfg(windows)]
-                {
-                    break 'brk match PosixToWinNormalizer::resolve_cwd_with_external_buf_z(
-                        &mut path_buf2,
-                        fullpath,
-                    ) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            return Err(global_this.throw_error(err, "Failed to resolve file url"));
-                        }
-                    };
-                }
-                #[cfg(not(windows))]
-                {
-                    break 'brk fullpath;
-                }
+                let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+                let main_dir = vm.main().map_or(&b""[..], bun_paths::dirname_or_root);
+                let mut path = Path::resolve(&[cwd, main_dir, url_path_decoded]);
+                path.copy_trailing_sep_from(url_path_decoded);
+                path
             };
+            file_path.add_current_drive();
+            let temp_file_path: &[u8] = &file_path;
 
             url_string = bun_url::file_url_from_string(&StringView::borrow_utf8(temp_file_path));
 
@@ -1399,10 +1039,14 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                 crate::webcore::node_types::PathLike::owned(temp_file_path.to_vec()),
             );
 
-            break 'blob Blob::find_or_create_file_from_path(&mut pathlike, global_this, true);
+            let file_blob = Blob::find_or_create_file_from_path(&mut pathlike, global_this, true);
+            if let Some(err) = file_url_unreadable_error(&file_blob, global_this) {
+                return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+            }
+            break 'blob file_blob;
         };
 
-        let response = bun_core::heap::into_raw(Box::new(Response::init(
+        let response = RefPtr::new(Response::init(
             response::Init {
                 status_code: 200,
                 ..Default::default()
@@ -1410,15 +1054,11 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
             Body::new(BodyValue::Blob(blob_to_use)),
             url_string,
             false,
-        )));
+        ));
 
-        // Ownership of the boxed Response transfers to the JS GC; see
-        // `data_url_response` for the rationale.
         return Ok(JSPromise::resolved_promise_value(
             global_this,
-            // SAFETY: `response` is a freshly allocated heap `Response`; ownership
-            // transfers to JSC.
-            Response::make_maybe_pooled(global_this, response),
+            response.to_js(global_this),
         ));
     }
 
@@ -1435,7 +1075,10 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     // WHATWG Fetch step 36 forbids a body for GET/HEAD; Bun additionally
     // rejects TRACE (RFC 9110 §9.3.8 "MUST NOT send content") since it does
     // not enforce forbidden methods. has_request_body() encodes exactly that.
-    if !ALLOW_GET_BODY && !method.has_request_body() && body.has_body() && !upgraded_connection {
+    if method.known().is_some_and(|verb| !verb.has_request_body())
+        && body.has_body()
+        && !upgraded_connection
+    {
         let err = global_this.to_type_error(
             jsc::ErrorCode::INVALID_ARG_VALUE,
             format_args!("fetch() request with GET/HEAD method cannot have body."),
@@ -1449,11 +1092,11 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     if let Some(sig) = &signal {
         if sig.aborted() {
             let reason = sig.js_reason(global_this);
-            return reject_before_send(global_this, &mut body, reason);
+            return reject_before_send(global_this, &body, reason);
         }
     }
 
-    if headers.is_none() && body.has_body() && body.has_content_type_from_user() {
+    if headers.is_none() && body.has_content_type_from_user() {
         headers = Some(from_fetch_headers(
             global_this,
             None,
@@ -1479,66 +1122,53 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     // `body` is mutated in place for the sendfile/readfile paths and then
     // *moved* into `FetchOptions`.
 
-    if body.is_s3() {
+    if body.is_s3() || (compress.is_none() && is_unbounded_pipe(&body)) {
         'prepare_body: {
-            // is a S3 file we can use chunked here
-
             if let Some(stream) = ReadableStream::from_js(
                 ReadableStream::from_blob_copy_ref(
                     &global_this.js_thread(context),
-                    body.any_blob().blob(),
+                    body.blob(),
                     s3::MultiPartUploadOptions::DEFAULT_PART_SIZE as crate::webcore::blob::SizeType,
                 )?,
                 global_this,
             )? {
-                let mut old = core::mem::replace(
-                    &mut body,
-                    HTTPRequestBody::ReadableStream(readable_stream::Strong::init(
-                        stream,
-                        global_this,
-                    )),
-                );
-                old.detach();
+                body = HTTPRequestBody::ReadableStream(readable_stream::Strong::init(
+                    stream,
+                    global_this,
+                ));
                 break 'prepare_body;
             }
             let rejected_value = JSPromise::rejected_promise(
                 global_this,
-                global_this.create_error_instance(format_args!("Failed to start s3 stream")),
+                global_this.create_error_instance(format_args!("Failed to start the body stream")),
             )
             .to_js();
-            body.detach();
             return Ok(rejected_value);
         }
     }
     if body.needs_to_read_file() {
         'prepare_body: {
-            // A local `PathBuffer` serves as NUL-termination scratch for
-            // `path.slice_z()` (the `vm.node_fs()` accessor is gated behind a
-            // jsc↔runtime cycle).
-            let mut open_path_buf = bun_paths::path_buffer_pool::get();
+            let mut open_path_buf = bun_paths::Path::new();
             let opened_fd_res: bun_sys::Result<bun_sys::Fd> = {
                 let store = body.store().expect("needs_to_read_file implies store");
                 match &store.data.as_file().pathlike {
                     PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
                     PathOrFileDescriptor::Path(path) => {
                         let zpath = path.slice_z(&mut open_path_buf);
-                        let flags = if cfg!(windows) {
-                            bun_sys::O::RDONLY
-                        } else {
-                            bun_sys::O::RDONLY | bun_sys::O::NOCTTY
-                        };
-                        bun_sys::open(zpath, flags, 0)
+                        let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
+                        // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
+                        bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
                     }
                 }
             };
 
-            let opened_fd = match opened_fd_res {
+            let opened_file = match opened_fd_res {
                 Err(err) => {
-                    let err_js = err.to_js(global_this);
+                    let err_js = system_type_error(&err, global_this);
                     let rejected_value = JSPromise::rejected_promise(global_this, err_js).to_js();
                     return Ok(rejected_value);
                 }
-                Ok(fd) => fd,
+                Ok(fd) => bun_sys::File::from_fd(fd),
             };
 
             // An explicit `compress` request always wins over the sendfile
@@ -1555,18 +1185,15 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                 && http::SendFile::is_eligible(&url)
             {
                 'use_sendfile: {
-                    let stat: bun_sys::Stat = match bun_sys::fstat(opened_fd) {
+                    let stat: bun_sys::Stat = match bun_sys::fstat(opened_file.fd()) {
                         Ok(result) => result,
                         // bail out for any reason
                         Err(_) => break 'use_sendfile,
                     };
 
-                    #[cfg(target_os = "macos")]
-                    {
-                        // macOS only supports regular files for sendfile()
-                        if !bun_sys::S::ISREG(stat.st_mode as u32) {
-                            break 'use_sendfile;
-                        }
+                    // A redirect sends the body again from its first byte, so the fd has to be seekable.
+                    if !bun_sys::S::ISREG(stat.st_mode as u32) {
+                        break 'use_sendfile;
                     }
 
                     // if it's < 32 KB, it's not worth it
@@ -1574,82 +1201,67 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                         break 'use_sendfile;
                     }
 
-                    let original_size = body.any_blob().blob().size.get();
+                    let original_size = body.blob().size.get();
                     let stat_size = blob::SizeType::try_from(stat.st_size).expect("int cast");
-                    let blob_offset = body.any_blob().blob().offset.get();
+                    let blob_offset = body.blob().offset.get();
 
                     // `http::SendFile` fields are `usize`; blob sizes/offsets
                     // are `blob::SizeType` (u64) — hence the `as usize` casts.
                     let mut sf = http::SendFile {
-                        fd: opened_fd,
+                        file: opened_file,
                         remain: (blob_offset + original_size) as usize,
                         offset: blob_offset as usize,
                         content_size: original_size.min(stat_size) as usize,
                     };
 
-                    if bun_sys::S::ISREG(stat.st_mode as u32) {
-                        let stat_size_usize = stat_size as usize;
-                        sf.offset = sf.offset.min(stat_size_usize);
-                        sf.remain = sf
-                            .remain
-                            .max(sf.offset)
-                            .min(stat_size_usize)
-                            .saturating_sub(sf.offset);
-                        // `remain` is now the exact byte count we will send (the slice
-                        // window clamped to the file); that is the Content-Length.
-                        sf.content_size = sf.remain;
+                    let stat_size_usize = stat_size as usize;
+                    sf.offset = sf.offset.min(stat_size_usize);
+                    sf.remain = sf
+                        .remain
+                        .max(sf.offset)
+                        .min(stat_size_usize)
+                        .saturating_sub(sf.offset);
+                    // `remain` is now the slice window clamped to the file, which is the Content-Length.
+                    sf.content_size = sf.remain;
+
+                    // macOS and FreeBSD read a sendfile(2) length of 0 as "until end of file".
+                    if sf.remain == 0 {
+                        body = HTTPRequestBody::default();
+                        break 'prepare_body;
                     }
-                    body.detach();
+
                     body = HTTPRequestBody::Sendfile(sf);
 
                     break 'prepare_body;
                 }
             }
 
-            // The sendfile path above moves `opened_fd` into `SendFile` (which
-            // owns its lifecycle and breaks out of `'prepare_body`). On this
-            // read-file path we are the sole owner of the fresh fd: `read_file`
-            // is handed it as an `Fd` and never takes ownership. Wrap it in an
-            // RAII guard so any future early return between here and the read
-            // can't leak it.
-            let opened_fd = scopeguard::guard(opened_fd, |fd| fd.close());
-
             // TODO: make this async + lazy
-            let blob_offset = body.any_blob().blob().offset.get();
-            let blob_size = body.any_blob().blob().size.get();
-            // The `vm.node_fs()` accessor is a jsc↔runtime cycle. `read_file`
-            // with an `Fd` path only touches `self.sync_error_buf` for
-            // path-variant inputs, so a fresh `NodeFS` is sufficient here.
+            let blob_offset = body.blob().offset.get();
+            let blob_size = body.blob().size.get();
             let mut node_fs = node::fs::NodeFS::default();
-            // `ReadFile` has `Drop`; can't use FRU `..Default::default()`.
-            let mut rf_args = node::fs::args::ReadFile::default();
-            rf_args.encoding = Encoding::Buffer;
-            rf_args.path = PathOrFileDescriptor::Fd(*opened_fd);
-            rf_args.offset = blob_offset;
-            rf_args.max_size = Some(blob_size);
+            let rf_args = node::fs::args::ReadFile {
+                encoding: Encoding::Buffer,
+                path: PathOrFileDescriptor::Fd(opened_file.fd()),
+                offset: blob_offset,
+                max_size: Some(blob_size),
+                ..Default::default()
+            };
             let res = node_fs.read_file(&rf_args, node::fs::Flavor::Sync);
 
-            // Eagerly close before constructing the (potentially large) JS
-            // result. Dropping the guard runs the close exactly once.
-            drop(opened_fd);
+            // Eagerly close before constructing the (potentially large) JS result.
+            drop(opened_file);
 
             match res {
                 Err(err) => {
-                    let rejected_value =
-                        JSPromise::rejected_promise(global_this, err.to_js(global_this)).to_js();
-                    body.detach();
+                    let err_js = system_type_error(&err, global_this);
+                    let rejected_value = JSPromise::rejected_promise(global_this, err_js).to_js();
                     return Ok(rejected_value);
                 }
-                Ok(mut result) => {
-                    body.detach();
+                Ok(result) => {
                     body = HTTPRequestBody::AnyBlob(blob::Any::from_owned_slice(
                         result.slice().to_vec(),
                     ));
-                    // StringOrBuffer::Drop is a no-op for Buffer; release the
-                    // readFile allocation now that the bytes are copied out.
-                    if let crate::node::types::StringOrBuffer::Buffer(buf) = &mut result {
-                        buf.destroy();
-                    }
                 }
             }
         }
@@ -1659,7 +1271,7 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     // ArrayBuffer/TypedArray, string) are handled; ReadableStream and sendfile
     // are skipped. S3 destinations replace the header set with a signed one,
     // so compression is skipped there too. The actual compression runs on the
-    // HTTP thread (HTTPClient::start) so it can reuse LibdeflateState's shared
+    // HTTP thread (HTTPClient::compress_body_for_send) so it can reuse CompressorState's shared
     // scratch buffer; here we only commit to it by appending Content-Encoding
     // and forwarding the option.
     if let Some(compress_opt) = &compress
@@ -1681,6 +1293,8 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
         compress = None;
     }
 
+    // Read before the S3 branch replaces `url_proxy_buffer`, which `proxy` borrows.
+    let has_proxy = proxy.is_some();
     if url.is_s3() {
         // get ENV config — `Transpiler::env_mut` is the safe accessor for the
         // process-singleton dotenv loader (set during init).
@@ -1730,7 +1344,7 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
             // we cannot direct stream to s3 we need to use multi part upload
             // `defer body.ReadableStream.deinit()` → Drop on `body` scope exit.
 
-            if method != Method::PUT && method != Method::POST {
+            if !matches!(method.known(), Some(Method::PUT | Method::POST)) {
                 return Ok(JSPromise::rejected_promise(
                     global_this,
                     global_this.create_error_instance(format_args!(
@@ -1742,47 +1356,22 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
             let promise = jsc::JSPromiseStrong::init(global_this);
             let promise_value = promise.value();
 
-            // `S3StreamWrapper.url` borrows `url_proxy_buffer`; box
-            // the buffer first (stable heap address) and re-parse so the
-            // detached-lifetime slices remain valid after the Vec → Box move.
-            let owned_buffer: Box<[u8]> = core::mem::take(&mut url_proxy_buffer).into_boxed_slice();
-            let url_len = url.href.len();
-            // SAFETY: `owned_buffer` is moved into `s3_stream` alongside the
-            // re-parsed URL; the slices stay valid for the buffer's lifetime.
-            let url_static =
-                ZigURL::parse(unsafe { bun_ptr::detach_lifetime(&owned_buffer[..url_len]) });
-            let s3_path = url_static.s3_path();
-
-            // Proxy href (if any) lives in the same buffer, immediately after `url`.
-            let proxy_url: Option<&[u8]> = if proxy.is_some() {
-                // SAFETY: see `url_static` SAFETY note above.
-                Some(unsafe { bun_ptr::detach_lifetime(&owned_buffer[url_len..]) })
+            let proxy_url: Option<&[u8]> = if let Some(proxy) = &proxy {
+                Some(proxy.href)
             } else if proxy_direct {
                 Some(b"")
             } else {
                 None
             };
 
-            let s3_stream = Box::new(S3StreamWrapper {
-                url: url_static,
-                _url_proxy_buffer: owned_buffer,
+            let s3_stream = S3StreamWrapper {
+                url: BunString::create_atom_if_possible(url.href),
                 promise,
-                global: global_this,
-            });
-            // Shim: erases both the payload type and the `Result` return when
-            // coercing to the `fn (S3UploadResult, *mut c_void)` callback shape.
-            fn s3_stream_wrapper_resolve(result: s3::S3UploadResult<'_>, ctx: *mut libc::c_void) {
-                // SAFETY: ctx was produced by `heap::alloc(s3_stream)` below; the
-                // 'static lifetime is a raw-pointer fiction (the pointee's real
-                // lifetime is managed by the resolve callback itself).
-                let _ = S3StreamWrapper::resolve(result, ctx.cast::<S3StreamWrapper<'static>>());
-            }
-            // `dupe()` heap-allocates a fresh intrusive-refcounted copy.
-            // `upload_stream` adopts the ref by value (no extra bump) and the
-            // MultiPartUpload derefs on completion.
+                global: jsc::GlobalRef::from(global_this),
+            };
             let _ = s3::upload_stream(
                 credentials_with_options.credentials.dupe(),
-                s3_path,
+                url.s3_path(),
                 readable_stream.get().unwrap(),
                 &global_this.js_thread(context),
                 credentials_with_options.options,
@@ -1793,20 +1382,29 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                 headers.as_ref().and_then(|h| h.get_content_encoding()),
                 proxy_url,
                 credentials_with_options.request_payer,
-                Some(s3_stream_wrapper_resolve),
-                bun_core::heap::into_raw(s3_stream).cast::<libc::c_void>(),
+                Some(Box::new(move |result| {
+                    let _ = s3_stream.resolve(result);
+                })),
             )?;
-            // url/url_proxy_buffer ownership moved into s3_stream above.
             return Ok(promise_value);
         }
-        if method == Method::POST {
-            method = Method::PUT;
-        }
+        let sign_method = match method.known() {
+            Some(Method::POST) => Method::PUT,
+            Some(verb) => verb,
+            None => {
+                return Ok(JSPromise::rejected_promise(
+                    global_this,
+                    s3::get_js_sign_error(bun_s3_signing::Error::InvalidMethod, global_this),
+                )
+                .to_js());
+            }
+        };
+        method = sign_method.into();
 
         let mut result = match credentials_with_options.credentials.sign_request::<false>(
             &SignOptions {
                 path: url.s3_path(),
-                method,
+                method: sign_method,
                 ..Default::default()
             },
             None,
@@ -1824,47 +1422,24 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
 
         if let Some(proxy_) = &proxy {
             // proxy and url are in the same buffer lets replace it
-            let old_buffer = core::mem::take(&mut url_proxy_buffer);
-            // `defer allocator.free(old_buffer)` → drop(old_buffer) at end of scope.
             let mut buffer = vec![0u8; result.url.len() + proxy_.href.len()];
             buffer[0..result.url.len()].copy_from_slice(&result.url);
             buffer[result.url.len()..].copy_from_slice(proxy_.href);
             url_proxy_buffer = buffer;
 
-            url = parse_url_detached!(&url_proxy_buffer[0..result.url.len()]);
-            proxy = Some(parse_url_detached!(&url_proxy_buffer[result.url.len()..]));
-            drop(old_buffer);
+            url = ZigURL::parse(&url_proxy_buffer[0..result.url.len()]);
         } else {
             // replace headers and url of the request
             // allocator.free(url_proxy_buffer) — old Vec dropped on reassign.
             url_proxy_buffer = core::mem::take(&mut result.url).into();
-            url = parse_url_detached!(&url_proxy_buffer[..]);
+            url = ZigURL::parse(&url_proxy_buffer[..]);
             // result.url = ""; — fetch now owns this (mem::take above)
         }
 
-        let content_type = headers.as_ref().and_then(|h| h.get_content_type());
-        let mut header_buffer: [picohttp::Header; SignResult::MAX_HEADERS + 1] =
-            [picohttp::Header::ZERO; SignResult::MAX_HEADERS + 1];
-
-        if let Some(range_) = &range {
-            let new_headers = result.mix_with_header(
-                &mut header_buffer,
-                picohttp::Header::new(b"range", range_.as_bytes()),
-            );
-            set_headers(&mut headers, new_headers);
-        } else if let Some(ct) = content_type {
-            if !ct.is_empty() {
-                let new_headers = result.mix_with_header(
-                    &mut header_buffer,
-                    picohttp::Header::new(b"Content-Type", ct),
-                );
-                set_headers(&mut headers, new_headers);
-            } else {
-                set_headers(&mut headers, result.headers());
-            }
-        } else {
-            set_headers(&mut headers, result.headers());
-        }
+        headers = Some(result.headers(
+            range.as_ref().map(|range| range.as_bytes()),
+            headers.as_ref().and_then(|h| h.get_content_type()),
+        ));
     }
 
     // Decided before anything is queued, so an unusable framing header rejects up front.
@@ -1886,7 +1461,7 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                             invalid.name
                         ),
                     );
-                    return reject_before_send(global_this, &mut body, err);
+                    return reject_before_send(global_this, &body, err);
                 }
             }
         };
@@ -1905,7 +1480,6 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     // slices may dangle after the conversion. Convert to `Box<[u8]>` first
     // (stable heap address), then re-parse the URLs from the boxed buffer.
     let url_len = url.href.len(); // fat-pointer len read; no deref
-    let has_proxy = proxy.is_some();
     let url_proxy_boxed: Box<[u8]> = core::mem::take(&mut url_proxy_buffer).into_boxed_slice();
     // SAFETY: `url_proxy_boxed` is moved into `FetchOptions` alongside the URLs
     // that borrow it; `FetchTasklet` keeps the buffer alive for as long as the
@@ -1923,10 +1497,11 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     } else {
         None
     };
+    let mut request_headers = headers.take().unwrap_or_default();
     let fetch_options = FetchOptions {
-        method,
+        method: method.to_ref(&mut request_headers),
         url: url_static,
-        headers: headers.take().unwrap_or_default(),
+        headers: request_headers,
         body,
         stream_framing,
         disable_keepalive,
@@ -1951,7 +1526,6 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
         ssl_config: ssl_config.take(),
         upgraded_connection,
         forced_protocol,
-        is_node_http_client: ALLOW_GET_BODY,
         compress,
         check_server_identity: if check_server_identity.is_empty_or_undefined_or_null() {
             jsc::strong::Optional::empty()
@@ -1965,15 +1539,14 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
         session_check_server_identity,
     };
 
-    let _ = FetchTasklet::queue(
+    FetchTasklet::queue(
         &global_this.js_thread(context),
         fetch_options,
         // Pass the Strong value instead of creating a new one, or else we
         // will leak it
         // see https://github.com/oven-sh/bun/issues/2985
         promise,
-    );
-    // `catch |err| bun.handleOom(err)` — FetchTasklet::queue aborts on OOM.
+    )?;
 
     // `body` has been *moved* into `FetchOptions`; the FetchTasklet now owns
     // the single live reference.
@@ -1982,79 +1555,54 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// S3 ReadableStream upload Wrapper — module level because Rust does not allow
-// `impl` blocks inside fn bodies for types referenced by external fn pointers.
+// S3 ReadableStream upload Wrapper
 // ──────────────────────────────────────────────────────────────────────────
 
-struct S3StreamWrapper<'a> {
+struct S3StreamWrapper {
     promise: jsc::JSPromiseStrong,
-    url: ZigURL<'a>,
-    _url_proxy_buffer: Box<[u8]>,
-    global: &'a JSGlobalObject,
+    url: BunString,
+    global: jsc::GlobalRef,
 }
 
-impl<'a> S3StreamWrapper<'a> {
-    fn resolve(result: s3::S3UploadResult, self_: *mut Self) -> JsResult<()> {
-        // SAFETY: self_ was created via heap::alloc in fetch_impl; we reclaim
-        // ownership here exactly once on the resolve callback.
-        let mut self_ = unsafe { bun_core::heap::take(self_) };
-        let global = self_.global;
-        // `defer bun.destroy(self)` + `defer free(url_proxy_buffer)` →
-        // Box<Self> and Box<[u8]> Drop at end of scope.
+impl S3StreamWrapper {
+    fn resolve(mut self, result: s3::S3UploadResult) -> JsResult<()> {
+        let global = &*self.global;
         match result {
             s3::S3UploadResult::Success => {
-                let response = Box::new(Response::init(
+                let response = RefPtr::new(Response::init(
                     response::Init {
                         method: Method::PUT,
                         status_code: 200,
                         ..Default::default()
                     },
                     Body::new(BodyValue::Empty),
-                    BunString::create_atom_if_possible(self_.url.href),
+                    self.url,
                     false,
                 ));
-                // SAFETY: `into_raw` yields a freshly allocated heap `Response`;
-                // ownership transfers to JSC.
-                let response_js =
-                    Response::make_maybe_pooled(global, bun_core::heap::into_raw(response));
+                let response_js = response.to_js(global);
                 response_js.ensure_still_alive();
-                self_.promise.resolve(global, response_js)?;
+                self.promise.resolve(global, response_js)?;
             }
             s3::S3UploadResult::Failure(err) => {
-                let response = Box::new(Response::init(
+                let response = RefPtr::new(Response::init(
                     response::Init {
                         method: Method::PUT,
                         status_code: 500,
                         status_text: BunString::create_atom_if_possible(err.code),
                         ..Default::default()
                     },
-                    Body::new(BodyValue::InternalBlob(InternalBlob {
-                        bytes: err.message.to_vec(),
-                        was_string: true,
-                    })),
-                    BunString::create_atom_if_possible(self_.url.href),
+                    Body::new(BodyValue::InternalBlob(InternalBlob::from_string_bytes(
+                        err.message.to_vec(),
+                    ))),
+                    self.url,
                     false,
                 ));
 
-                // SAFETY: `into_raw` yields a freshly allocated heap `Response`;
-                // ownership transfers to JSC.
-                let response_js =
-                    Response::make_maybe_pooled(global, bun_core::heap::into_raw(response));
+                let response_js = response.to_js(global);
                 response_js.ensure_still_alive();
-                self_.promise.resolve(global, response_js)?;
+                self.promise.resolve(global, response_js)?;
             }
         }
         Ok(())
     }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// setHeaders helper
-// ──────────────────────────────────────────────────────────────────────────
-
-fn set_headers(headers: &mut Option<Headers>, new_headers: &[picohttp::Header]) {
-    let old = headers.take();
-    *headers = Some(Headers::from_pico_http_headers(new_headers));
-    // `if (old) |*h| h.deinit()` → Drop on `old`.
-    drop(old);
 }

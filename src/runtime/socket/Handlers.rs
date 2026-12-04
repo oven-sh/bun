@@ -13,10 +13,11 @@ use bun_sys::Fd;
 use bun_uws as uws;
 
 use super::Listener as SocketListener;
+use super::SSLConfig;
 use super::SocketMode;
 use super::js_socket_handlers::{CALLBACK_COUNT, JSSocketHandlers};
 use super::listener::ListenerType;
-use super::{SSLConfig, SSLConfigFromJs};
+use super::ssl_config::ParsedTls;
 
 // ─── local shims (upstream-crate gaps) ──────────────────────────────────────
 unsafe extern "C" {
@@ -99,6 +100,13 @@ impl Handlers {
         self.cell.root(global)
     }
 
+    /// Keeps the cell alive for a frame that reads it after running JS: a `connect()` made there puts another cell in the wrapper's slot.
+    #[inline]
+    #[must_use = "the cell is collectable as soon as this drops"]
+    pub(crate) fn keep_cell_alive(&self) -> bun_jsc::EnsureStillAlive {
+        bun_jsc::EnsureStillAlive(self.cell())
+    }
+
     /// Records the listener that accepted these sockets (server mode only), or
     /// clears it when that listener is dropped.
     pub(crate) fn set_listener(&self, listener: Option<NonNull<SocketListener>>) {
@@ -151,6 +159,14 @@ impl Handlers {
     pub(crate) fn on_alpn_callback(&self) -> JSValue {
         self.cell.on_alpn_callback()
     }
+    pub(crate) fn on_write_complete(&self) -> JSValue {
+        self.cell.on_write_complete()
+    }
+
+    /// The context of the script that gave these handlers.
+    pub(crate) fn context(&self) -> bun_jsc::ContextId {
+        self.context
+    }
 
     /// Drops the `open` callback for every holder of this `Handlers` — a client
     /// socket does this after its first TLS handshake so renegotiations do not
@@ -193,16 +209,17 @@ impl Handlers {
     }
 
     /// Bumps `active_connections`, enters the JS event-loop scope, and returns
-    /// a [`Scope`] whose exit halves undo both. The scope holds its own `Rc`, so
+    /// a [`Scope`] whose exit halves undo both. The scope borrows the `Rc`, so
     /// a socket that closes and drops its reference mid-callback cannot free
     /// the `Handlers` the callback is still reading from.
     #[inline]
-    pub(crate) fn enter(self: &Rc<Self>) -> Scope {
+    pub(crate) fn enter(self: &Rc<Self>) -> Scope<'_> {
         self.mark_active();
         let context = self.vm.enter_context(self.context);
-        self.vm.event_loop_ref().enter();
+        self.vm.event_loop().enter();
         Scope {
-            handlers: Rc::clone(self),
+            handlers: self,
+            _cell: self.keep_cell_alive(),
             _context: context,
         }
     }
@@ -250,7 +267,7 @@ impl Handlers {
         if let Some(listener) = self.listener() {
             if matches!(listener.listener.get(), ListenerType::None) {
                 listener.abort_handle.leave();
-                listener.poll_ref.with_mut(|p| p.unref(bun_io::js_vm_ctx()));
+                listener.poll_ref.unref(bun_io::js_vm_ctx());
                 listener.this_value.with_mut(|r| r.downgrade());
                 listener
                     .strong_data
@@ -278,16 +295,13 @@ impl Handlers {
         let on_error = self.on_error();
 
         if on_error.is_empty() {
-            // SAFETY: `bun_vm()` is non-null for a Bun-owned global; single JS thread.
-            let _ =
-                global_object
-                    .bun_vm()
-                    .as_mut()
-                    .uncaught_exception(&global_object, args[1], false);
+            let _ = global_object
+                .bun_vm()
+                .uncaught_exception(&global_object, args[1], false);
             return Ok(());
         }
 
-        global_object.bun_vm().event_loop_mut().run_callback(
+        global_object.bun_vm().event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             on_error,
             &global_object,
@@ -295,6 +309,31 @@ impl Handlers {
             args,
         );
         Ok(())
+    }
+
+    /// Calls `callback(socket)` and routes what it throws to `call_error_handler`.
+    pub(crate) fn call_with_socket(&self, callback: JSValue, this_value: JSValue) -> JsResult<()> {
+        let global = self.global_object;
+        match callback.call(&global, this_value, &[this_value]) {
+            Ok(_) => Ok(()),
+            Err(err) => self.call_error_handler(this_value, &[this_value, global.take_error(err)]),
+        }
+    }
+
+    /// Calls `writeComplete(socket, status)`. What it throws is an uncaught exception, as in Node.
+    pub(crate) fn call_write_complete(&self, this_value: JSValue, status: core::ffi::c_int) {
+        let callback = self.on_write_complete();
+        if callback.is_empty() {
+            return;
+        }
+        let global = self.global_object;
+        global.bun_vm().event_loop().run_callback(
+            self.context,
+            callback,
+            &global,
+            this_value,
+            &[this_value, JSValue::js_number_from_int32(status)],
+        );
     }
 
     pub(crate) fn from_js(
@@ -366,6 +405,7 @@ impl Handlers {
         let on_keylog = validated_callback!(on_keylog, "onKeylog");
         let on_server_name = validated_callback!(on_server_name, "onServerName");
         let on_alpn_callback = validated_callback!(on_alpn_callback, "onALPNCallback");
+        let on_write_complete = validated_callback!(on_write_complete, "onWriteComplete");
 
         if on_data.is_empty() && on_writable.is_empty() {
             return Err(global_object.throw_invalid_arguments(format_args!(
@@ -387,6 +427,7 @@ impl Handlers {
             on_keylog,
             on_server_name,
             on_alpn_callback,
+            on_write_complete,
         ])
     }
 
@@ -415,23 +456,31 @@ impl Handlers {
         self.cell.set_callbacks(global_object, &wrapped);
         self.binary_type.set(reloaded.binary_type);
     }
+
+    /// Like [`apply_reload`](Self::apply_reload), but copies `source`'s callbacks, which are already context-wrapped.
+    pub(crate) fn copy_callbacks_from(&self, global_object: &JSGlobalObject, source: &Handlers) {
+        self.cell
+            .set_callbacks(global_object, &source.cell.callbacks());
+        self.binary_type.set(source.binary_type.get());
+    }
 }
 
-/// One in-flight dispatch into JS. Holds an `Rc` so the callbacks it is about
+/// One in-flight dispatch into JS. Borrows the caller's `Rc`, so the callbacks it is about
 /// to invoke outlive a `close()` from inside them.
-pub(crate) struct Scope {
-    pub(crate) handlers: Rc<Handlers>,
+pub(crate) struct Scope<'a> {
+    pub(crate) handlers: &'a Rc<Handlers>,
+    _cell: bun_jsc::EnsureStillAlive,
     _context: bun_jsc::virtual_machine::ContextScope<'static>,
 }
 
-impl Scope {
+impl Scope<'_> {
     /// The event-loop `exit()` half, balancing the `enter()` in
     /// [`Handlers::enter`]. Split from the `active_connections` bookkeeping
     /// because draining microtasks here can synchronously reconnect or
     /// `upgradeTLS` the socket, so the caller must observe the resulting
     /// `handlers` state before deciding whether to decrement.
     pub(crate) fn exit_event_loop(&self) {
-        self.handlers.vm.event_loop_ref().exit();
+        self.handlers.vm.event_loop().exit();
     }
 
     /// The `active_connections` half: decrements and, on reaching zero,
@@ -448,8 +497,13 @@ pub(crate) struct SocketConfig {
     pub(crate) hostname_or_unix: Utf8Bytes<'static>,
     pub(crate) port: Option<u16>,
     pub(crate) fd: Option<Fd>,
+    /// node:net sets the private `$fdIsWriteOnly`: `fd` is a pipe, a terminal or a socket that is only written to, in its own blocking mode.
+    pub(crate) fd_is_write_only: bool,
+    pub(crate) local_binding: Option<(Box<[u8]>, u16)>,
     pub(crate) ssl: Option<SSLConfig>,
     pub(crate) handlers: Rc<Handlers>,
+    /// No wrapper holds the cell of `handlers` yet.
+    _cell_root: Strong,
     pub(crate) default_data: JSValue,
     pub(crate) exclusive: bool,
     pub(crate) allow_half_open: bool,
@@ -457,6 +511,8 @@ pub(crate) struct SocketConfig {
     pub(crate) ipv6_only: bool,
     /// node:net's `pauseOnConnect`: the socket, or every accepted one, opens paused.
     pub(crate) pause_on_connect: bool,
+    /// node:net sets the private `$defaultTimeout` to false, because `net.Socket` keeps its own timer: an accepted socket then starts without the 120 second timeout.
+    pub(crate) default_timeout: bool,
 }
 
 impl SocketConfig {
@@ -471,9 +527,8 @@ impl SocketConfig {
             uws::LIBUS_LISTEN_DEFAULT
         };
 
-        if self.allow_half_open {
-            flags |= uws::LIBUS_SOCKET_ALLOW_HALF_OPEN;
-        }
+        // The loop never closes on a FIN. `NewSocket::on_end` applies `allow_half_open`.
+        flags |= uws::LIBUS_SOCKET_ALLOW_HALF_OPEN;
         if self.ipv6_only {
             flags |= uws::LIBUS_SOCKET_IPV6_ONLY;
         }
@@ -492,61 +547,58 @@ impl SocketConfig {
     ) -> JsResult<SocketConfig> {
         let mut result: SocketConfig = 'blk: {
             let ssl: Option<SSLConfig> = match &generated.tls {
-                SocketOptionsTLS::None => None,
-                SocketOptionsTLS::Boolean(b) => {
-                    if *b {
-                        Some(super::tls_true_defaults(vm, mode.is_server()))
-                    } else {
-                        None
-                    }
+                SocketOptionsTLS::None | SocketOptionsTLS::Boolean(false) => None,
+                SocketOptionsTLS::Boolean(true) => {
+                    Some(vm.tls_config(Default::default(), mode.is_server()))
                 }
                 SocketOptionsTLS::Object(ssl) => {
-                    SSLConfig::from_generated(vm, global, ssl, mode.is_server())?
+                    let parsed = ParsedTls::from_generated(vm, global, ssl, mode.is_server())?;
+                    // `Bun.listen({ tls: {} })` is plaintext. A client that passed an object asked for TLS.
+                    if mode.is_server() {
+                        parsed.or_none()
+                    } else {
+                        Some(parsed.or_defaults(vm))
+                    }
                 }
             };
+            let handlers = Handlers::from_generated(global, &generated.handlers, mode)?;
             break 'blk SocketConfig {
+                _cell_root: handlers.root_cell(global),
                 hostname_or_unix: Utf8Bytes::EMPTY,
                 port: None,
                 fd: generated.fd.map(|v| {
                     #[cfg(windows)]
-                    {
-                        Fd::from_system(v as u32 as usize as *mut core::ffi::c_void)
+                    if mode.is_server() || generated.fd_is_raw_socket {
+                        return Fd::from_system(v as u32 as usize as *mut core::ffi::c_void);
                     }
-                    #[cfg(not(windows))]
-                    {
-                        Fd::from_uv(v)
-                    }
+                    Fd::from_crt(v)
+                }),
+                fd_is_write_only: false,
+                local_binding: generated.local_address.map(|address| {
+                    let port = generated.local_port.unwrap_or(0.0).clamp(0.0, 65535.0) as u16;
+                    (address.into_utf8().into_vec().into_boxed_slice(), port)
                 }),
                 ssl,
-                handlers: Handlers::from_generated(global, &generated.handlers, mode)?,
+                handlers,
                 default_data: if generated.data.is_undefined() {
                     JSValue::ZERO
                 } else {
                     generated.data.to_js()
                 },
-                exclusive: false,
-                allow_half_open: false,
-                reuse_port: false,
-                ipv6_only: false,
-                pause_on_connect: false,
+                exclusive: generated.exclusive,
+                allow_half_open: generated.allow_half_open,
+                reuse_port: generated.reuse_port,
+                ipv6_only: generated.ipv6_only,
+                pause_on_connect: generated.pause_on_connect,
+                default_timeout: true,
             };
         };
         // On any `?` below, `result` drops and releases what it owns — no
         // manual error-path cleanup needed.
 
-        result.exclusive = generated.exclusive;
-        result.allow_half_open = generated.allow_half_open;
-        result.reuse_port = generated.reuse_port;
-        result.ipv6_only = generated.ipv6_only;
-        result.pause_on_connect = generated.pause_on_connect;
-
         if result.fd.is_some() {
             // If a user passes a file descriptor then prefer it over hostname or unix
         } else if let Some(unix) = generated.unix_ {
-            if unix.length() == 0 {
-                return Err(global
-                    .throw_invalid_arguments(format_args!("Expected a non-empty \"unix\" path")));
-            }
             result.hostname_or_unix = unix.into_utf8();
             let slice = result.hostname_or_unix.slice();
             if slice.starts_with(b"file://")
@@ -593,8 +645,15 @@ impl SocketConfig {
         global_object: &JSGlobalObject,
         mode: SocketMode,
     ) -> JsResult<SocketConfig> {
-        SocketOptions::from_js(global_object, opts, |generated| {
+        let mut config = SocketOptions::from_js(global_object, opts, |generated| {
             Self::from_generated(vm, global_object, generated, mode)
-        })
+        })?;
+        config.default_timeout = opts
+            .fast_get(global_object, bun_jsc::BuiltinName::defaultTimeout)?
+            .is_none_or(|value| value.to_boolean());
+        config.fd_is_write_only = opts
+            .fast_get(global_object, bun_jsc::BuiltinName::fdIsWriteOnly)?
+            .is_some_and(|value| value.to_boolean());
+        Ok(config)
     }
 }

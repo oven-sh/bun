@@ -3299,8 +3299,8 @@ test.concurrent("manifest cache will invalidate when registry changes", async ()
       JSON.stringify({
         name: "foo",
         dependencies: {
-          // is-number exists in our custom registry and in npm. Switching the registry should invalidate
-          // the manifest cache, the package could be a completely different package.
+          // Switching the registry should invalidate the manifest cache, the package could be a completely
+          // different package.
           "is-number": "2.0.0",
         },
       }),
@@ -3309,14 +3309,12 @@ test.concurrent("manifest cache will invalidate when registry changes", async ()
 
   // first install this package from registry
   await runBunInstall(env, packageDir);
-  const lockfile = await parseLockfile(packageDir);
-  for (const pkg of Object.values(lockfile.packages) as any) {
-    if (pkg.tag === "npm") {
-      expect(pkg.resolution.resolved).toContain(`http://localhost:${port}`);
-    }
-  }
+  expect(parseLockfile(packageDir).packages[1].resolution.resolved).toBe(
+    `http://localhost:${port}/is-number/-/is-number-2.0.0.tgz`,
+  );
 
-  // now use default registry
+  // now use another registry
+  using other = new TestRegistry().start();
   await Promise.all([
     rm(join(packageDir, "node_modules"), { force: true, recursive: true }),
     rm(join(packageDir, "bun.lockb"), { force: true }),
@@ -3325,18 +3323,17 @@ test.concurrent("manifest cache will invalidate when registry changes", async ()
       Bun.TOML.stringify({
         install: {
           cache: cacheDir,
+          registry: `http://localhost:${other.port}`,
+          saveTextLockfile: false,
         },
       }),
     ),
   ]);
 
   await runBunInstall(env, packageDir);
-  const npmLockfile = await parseLockfile(packageDir);
-  for (const pkg of Object.values(npmLockfile.packages) as any) {
-    if (pkg.tag === "npm") {
-      expect(pkg.resolution.resolved).not.toContain(`http://localhost:${port}`);
-    }
-  }
+  expect(parseLockfile(packageDir).packages[1].resolution.resolved).toBe(
+    `http://localhost:${other.port}/is-number/-/is-number-2.0.0.tgz`,
+  );
 });
 
 test.concurrent("dependency from root satisfies range from dependency", async () => {

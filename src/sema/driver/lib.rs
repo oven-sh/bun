@@ -2166,22 +2166,45 @@ fn line_text(text: &[u8], starts: &[u32], line: u32) -> Vec<u8> {
     line[..line.len().min(end.unwrap_or(line.len()))].to_vec()
 }
 
-static CHECKS_NOW: AtomicUsize = AtomicUsize::new(0);
-/// Whether a check that has run since the I/O threads last returned their free pages reads files on them.
-static USES_IO_POOL: AtomicBool = AtomicBool::new(false);
+pub(crate) struct ChecksNow {
+    count: usize,
+    /// Whether one of them, or one that has ended since the count was last 0, reads files on the I/O threads.
+    uses_io_pool: bool,
+}
 
-struct RunsNow;
-
-impl RunsNow {
-    fn begin() -> RunsNow {
-        CHECKS_NOW.fetch_add(1, Ordering::AcqRel);
-        RunsNow
+impl ChecksNow {
+    pub(crate) const fn none() -> Guarded<ChecksNow> {
+        Guarded::new(ChecksNow {
+            count: 0,
+            uses_io_pool: false,
+        })
     }
 }
 
-impl Drop for RunsNow {
+static CHECKS_NOW: Guarded<ChecksNow> = ChecksNow::none();
+
+pub(crate) struct RunsNow<'a>(&'a Guarded<ChecksNow>);
+
+impl<'a> RunsNow<'a> {
+    pub(crate) fn begin(checks: &'a Guarded<ChecksNow>, uses_io_pool: bool) -> RunsNow<'a> {
+        let mut now = checks.lock();
+        now.count += 1;
+        now.uses_io_pool |= uses_io_pool;
+        RunsNow(checks)
+    }
+
+    /// `Some` if it's the last, with whether the I/O threads have free pages to return.
+    pub(crate) fn end(self) -> Option<bool> {
+        let checks = std::mem::ManuallyDrop::new(self).0;
+        let mut now = checks.lock();
+        now.count -= 1;
+        (now.count == 0).then(|| std::mem::take(&mut now.uses_io_pool))
+    }
+}
+
+impl Drop for RunsNow<'_> {
     fn drop(&mut self) {
-        CHECKS_NOW.fetch_sub(1, Ordering::AcqRel);
+        self.0.lock().count -= 1;
     }
 }
 
@@ -2230,11 +2253,7 @@ pub fn check_provided_then<R>(
             Some(AllowedThreads::new(pool, threads))
         }
     };
-    let runs_now = RunsNow::begin();
-    if disk.io_pool().is_some() {
-        // `Relaxed`: `CHECKS_NOW` publishes it when this check ends.
-        USES_IO_POOL.store(true, Ordering::Relaxed);
-    }
+    let runs_now = RunsNow::begin(&CHECKS_NOW, disk.io_pool().is_some());
     if let Libs::Bundled(libs) = request.libs {
         disk.bundled_libs = Some(libs);
     }
@@ -2279,11 +2298,9 @@ pub fn check_provided_then<R>(
     drop(lent);
     disk.caches.idle.lock().clear();
     // The process continues, so the free pages are returned to the system.
-    drop(runs_now);
-    if CHECKS_NOW.load(Ordering::Acquire) == 0 {
+    if let Some(uses_io_pool) = runs_now.end() {
         release_free_pages_of(region_pool(), true);
-        // `Relaxed`: the load of `CHECKS_NOW` above saw the end of each check before it that uses the pool.
-        if USES_IO_POOL.swap(false, Ordering::Relaxed) {
+        if uses_io_pool {
             release_free_pages_of(bun_threading::io_thread_pool::get(), false);
         }
     }

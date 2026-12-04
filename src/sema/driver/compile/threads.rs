@@ -201,6 +201,32 @@ mod tests {
     }
 
     #[test]
+    fn a_check_that_begins_while_the_last_ends_keeps_its_release() {
+        let checks = crate::ChecksNow::none();
+        let first = crate::RunsNow::begin(&checks, true);
+        let second = crate::RunsNow::begin(&checks, false);
+        assert_eq!(first.end(), None);
+        assert_eq!(second.end(), Some(true));
+        let third = crate::RunsNow::begin(&checks, true);
+        assert_eq!(third.end(), Some(true));
+        assert_eq!(crate::RunsNow::begin(&checks, false).end(), Some(false));
+
+        let missed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        if crate::RunsNow::begin(&checks, true).end() == Some(false) {
+                            missed.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(missed.into_inner(), 0);
+    }
+
+    #[test]
     fn a_check_limits_the_pool_of_builds_only_while_no_build_runs() {
         set_up_output();
         const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;

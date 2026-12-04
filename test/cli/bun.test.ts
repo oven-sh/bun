@@ -853,17 +853,17 @@ describe("bun", () => {
 
     test.each([
       ["test", "--conditions app", "test", 0, "Usage: bun run "],
-      ["audit", "--conditions bun", "audit", 1, "Write --conditions=bun in BUN_OPTIONS"],
-      ["deploy", "--conditions bun", "deploy", 1, "Write --conditions=bun in BUN_OPTIONS"],
-      ["ci", "--conditions ci", "ci", 1, "Write --conditions=ci in BUN_OPTIONS"],
-      ["test", "--conditions bun", "--cwd test", 1, "Write --conditions=bun in BUN_OPTIONS"],
-      ["dev", "", "--cwd use dev", 1, "Write --cwd=use"],
-      ["dev", "", "--shell bun dev", 1, 'ModuleNotFound resolving "dev"'],
-      ["deploy", "", "--conditions bun deploy", 1, "Write --conditions=bun"],
-      ["deploy", "", "--cwd use deploy", 1, "Write --cwd=use"],
-      ["test", "", "--shell bun --if-present test", 1, "Write --shell=bun"],
-      ["test", "", "--conditions bun --cwd . test", 1, "Write --conditions=bun"],
-      ["test", "", "--cwd auth --cwd=. test", 1, "Write --cwd=auth"],
+      ["audit", "--conditions bun", "audit", 1, "write --conditions=bun in BUN_OPTIONS"],
+      ["deploy", "--conditions bun", "deploy", 1, "write --conditions=bun in BUN_OPTIONS"],
+      ["ci", "--conditions ci", "ci", 1, "write --conditions=ci in BUN_OPTIONS"],
+      ["test", "--conditions bun", "--cwd test", 1, "write --conditions=bun in BUN_OPTIONS"],
+      ["dev", "", "--cwd use dev", 1, "write --cwd=use"],
+      ["dev", "", "--shell bun dev", 1, 'Could not find the entry point "dev"'],
+      ["deploy", "", "--conditions bun deploy", 1, "write --conditions=bun"],
+      ["deploy", "", "--cwd use deploy", 1, "write --cwd=use"],
+      ["test", "", "--shell bun --if-present test", 1, "write --shell=bun"],
+      ["test", "", "--conditions bun --cwd . test", 1, "write --conditions=bun"],
+      ["test", "", "--cwd auth --cwd=. test", 1, "write --cwd=auth"],
     ])("the script %s does not start itself (BUN_OPTIONS=%j, %j)", async (name, BUN_OPTIONS, rest, starts, printed) => {
       const { stdout, stderr } = await run(["run", name], { BUN_OPTIONS }, { [name]: once(rest) });
       expect(stdout + stderr).toContain(printed);
@@ -944,7 +944,9 @@ describe("bun", () => {
       const { stdout, stderr, exitCode } = await run(args);
       expect({ stdout, stderr: stderr.replaceAll("\r\n", "\n") }).toEqual({
         stdout: "",
-        stderr: `error: "${value}" is the value of ${flag} and the name of a command\nnote: Write ${flag}=${value}\n`,
+        stderr:
+          `error: Can't tell what to run: "${value}" is both the value of ${flag} and the name of a command\n` +
+          `note: To use it as the value, write ${flag}=${value}\n`,
       });
       expect(exitCode).toBe(1);
     });

@@ -175,11 +175,16 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
         let (flag, value) = (bstr::BStr::new(flag), bstr::BStr::new(first));
         let place = if is_typed { "" } else { " in BUN_OPTIONS" };
         bun_core::pretty_errorln!(
-            "<r><red>error<r>: \"{}\" is the value of {} and the name of a command",
+            "<r><red>error<r>: Can't tell what to run: \"{}\" is both the value of {} and the name of a command",
             value,
             flag,
         );
-        bun_core::note!("Write <b>{}={}<r>{}", flag, value, place);
+        bun_core::note!(
+            "To use it as the value, write <b>{}={}<r>{}",
+            flag,
+            value,
+            place
+        );
         Global::exit(1)
     };
     let names_packages = names_packages(before);

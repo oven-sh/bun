@@ -71,3 +71,50 @@ pub(crate) fn encode(
 ) -> Result<Vec<u8>, codecs::Error> {
     bun_jpeg::encode(rgba, w, h, quality, progressive, icc_profile).map_err(encode_error)
 }
+
+#[derive(Copy, Clone)]
+pub(crate) struct Within {
+    pub(crate) max_bytes: u64,
+    pub(crate) try_quality_first: bool,
+}
+
+impl Within {
+    const BISECTIONS: u8 = 5;
+
+    /// The last encode that fits, or else the smallest. `quality` is from 1 to 100.
+    pub(crate) fn search(
+        self,
+        quality: u8,
+        encode: impl Fn(u8) -> Result<Vec<u8>, codecs::Error>,
+    ) -> Result<Vec<u8>, codecs::Error> {
+        let fits = |out: &[u8]| out.len() as u64 <= self.max_bytes;
+        let (mut low, mut high) = (1u8, quality);
+        let mut best: Option<Vec<u8>> = None;
+        if self.try_quality_first {
+            let out = encode(quality)?;
+            if fits(&out) {
+                return Ok(out);
+            }
+            best = Some(out);
+            high -= 1;
+        }
+        for _ in 0..Self::BISECTIONS {
+            if low > high {
+                break;
+            }
+            let middle = low.midpoint(high);
+            let out = encode(middle)?;
+            if fits(&out) {
+                low = middle + 1;
+                best = Some(out);
+            } else {
+                high = middle - 1;
+                // One that fits is smaller than this one.
+                if best.as_ref().is_none_or(|best| out.len() < best.len()) {
+                    best = Some(out);
+                }
+            }
+        }
+        best.ok_or(codecs::Error::EncodeFailed)
+    }
+}

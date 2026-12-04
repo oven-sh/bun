@@ -37,6 +37,8 @@ export const Image = b.class({
     /** Read-only after a pipeline has run; -1 before. */
     height: { getter: b.i32, pure: true },
     jpeg: chainableWithOptions,
+    /** jpeg() at a quality that fits `maxBytes`, found with one decode. */
+    jpegWithin: chainableWithOptions,
     metadata: terminal,
     modulate: chainableWithOptions,
     /** ThumbHash rendered as a PNG data: URL of at most 32px. */

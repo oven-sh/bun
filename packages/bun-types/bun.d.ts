@@ -10297,6 +10297,25 @@ declare module "bun" {
       /** Emit a progressive (multi-scan) JPEG. Default `false`. */
       progressive?: boolean;
     }): this;
+    /**
+     * Set output format to JPEG, at a quality that is looked for with one decode.
+     * After a try at `quality`, the qualities below it are bisected in at most
+     * five encodes, which need not reach either end. The result is the last
+     * encode that fits `maxBytes`, or else the smallest, **which is over it**.
+     */
+    jpegWithin(options: {
+      /** The limit on the encoded bytes, before any base64. */
+      maxBytes: number;
+      /** The top of the range. 1–100, default 80. */
+      quality?: number;
+      /**
+       * Encode at `quality` first, and stop there if that fits. With `false`,
+       * `quality` is only the top of the bisected range. Default `true`.
+       */
+      tryQualityFirst?: boolean;
+      /** Emit a progressive (multi-scan) JPEG. Default `false`. */
+      progressive?: boolean;
+    }): this;
     /** Set output format to PNG. */
     png(options?: {
       /** zlib level 0–9. */

@@ -109,6 +109,7 @@ Calling a format method sets the encode target; without one, Bun reuses the sour
 
 ```ts
 img.jpeg({ quality: 85 }); // 1–100, default 80
+img.jpegWithin({ maxBytes: 300_000, quality: 90 }); // one decode, up to six encodes; the smallest, over the limit, if none fits
 img.png({ compressionLevel: 6 }); // zlib level 0–9
 img.png({ palette: true, colors: 64, dither: true }); // indexed PNG
 img.webp({ quality: 80 });

@@ -425,6 +425,8 @@ pub(crate) struct EncodeOptions {
     pub(crate) dither: bool,
     /// JPEG only: emit a progressive scan script (coarse-to-fine render).
     pub(crate) progressive: bool,
+    /// JPEG only: look for a quality, up to `quality`, that fits a size.
+    pub(crate) within: Option<jpeg::Within>,
 }
 
 impl Default for EncodeOptions {
@@ -438,6 +440,7 @@ impl Default for EncodeOptions {
             colors: 256,
             dither: false,
             progressive: false,
+            within: None,
         }
     }
 }
@@ -455,7 +458,13 @@ pub(crate) fn encode(
     icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
     match opts.format {
-        Format::Jpeg => jpeg::encode(rgba, width, height, opts.quality, opts.progressive, icc),
+        Format::Jpeg => {
+            let at = |quality| jpeg::encode(rgba, width, height, quality, opts.progressive, icc);
+            match opts.within {
+                Some(within) => within.search(opts.quality, at),
+                None => at(opts.quality),
+            }
+        }
         // PNG carries iCCP on both truecolour and indexed images — quantise
         // operates on raw RGB numbers without converting colour spaces, so
         // the palette entries are still in the source space and need the

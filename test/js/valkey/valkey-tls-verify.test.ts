@@ -1,5 +1,5 @@
-import { runEventLoopUntil } from "bun:internal-for-testing";
 import { RedisClient } from "bun";
+import { runEventLoopUntil } from "bun:internal-for-testing";
 import { describe, expect, mock, test } from "bun:test";
 import { bunEnv, bunExe, isIPv6, isWindows, tls as localhostTls, nodeExe, tempDir } from "harness";
 import { once } from "node:events";

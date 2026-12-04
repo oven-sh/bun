@@ -80,7 +80,7 @@ mod tests {
     use super::*;
     use crate::for_each_parallel_in_runs;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Barrier, Once};
+    use std::sync::{Arc, Barrier, Once};
 
     fn set_up_output() {
         static OUTPUT: Once = Once::new();
@@ -250,6 +250,49 @@ mod tests {
         assert_eq!(pool.allowed_threads(), FOR_ANY);
         drop(check);
         assert_eq!(pool.allowed_threads(), pool.max_threads());
+    }
+
+    #[test]
+    fn a_queued_helper_does_not_keep_the_threads_of_its_check() {
+        set_up_output();
+        static HELPERS_MAY_RUN: AtomicBool = AtomicBool::new(false);
+        const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;
+        let pool = pool_of_at_most(1);
+        let checks: &'static crate::PoolOfChecks =
+            Box::leak(Box::new(crate::PoolOfChecks::new(pool)));
+        crate::POOL_OF_TEST.set(Some(pool));
+        schedule_on(pool, || {
+            wait_until(|| HELPERS_MAY_RUN.load(Ordering::SeqCst), "nobody let go")
+        });
+        let caches = ThreadCaches::default();
+        let region = crate::Region::new(&caches, 64, 1, &|_| {});
+        let fitted = crate::FittedThreads::new(Some(checks));
+        let end_of_check = crate::ReleaseThreads(Arc::clone(&fitted));
+        let joinable = Arc::new(crate::JoinableRegion {
+            region: std::ptr::from_ref(&region).cast::<crate::Region<'static>>(),
+            state: core::sync::atomic::AtomicU32::new(0),
+            helpers: crate::Helpers::Fitted {
+                fitted: Arc::clone(&fitted),
+                began: std::time::Instant::now(),
+                asked: AtomicUsize::new(1),
+                most: 8,
+            },
+        });
+        joinable.schedule_helpers(2);
+        joinable.close_and_wait_for_helpers();
+        drop(joinable);
+        let kept = Arc::downgrade(&fitted);
+        drop((end_of_check, fitted));
+        assert!(kept.strong_count() > 0, "no helper is queued");
+        assert_eq!(*checks.allowed.lock(), 0);
+        let later = crate::FittedThreads::new(Some(checks));
+        assert_eq!(*checks.allowed.lock(), FOR_ANY);
+        HELPERS_MAY_RUN.store(true, Ordering::SeqCst);
+        wait_until(|| kept.strong_count() == 0, "the helpers did not run");
+        assert_eq!(*checks.allowed.lock(), FOR_ANY);
+        drop(later);
+        assert_eq!(*checks.allowed.lock(), 0);
+        crate::POOL_OF_TEST.set(None);
     }
 
     #[test]

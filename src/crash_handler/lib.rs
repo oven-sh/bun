@@ -1296,9 +1296,8 @@ mod draft {
         } else if name == b"SyntaxError" {
             Output::err("SyntaxError", "An error occurred while parsing code", ());
         } else if name == b"CurrentWorkingDirectoryUnlinked" {
-            err_generic!(
-                "The current working directory was deleted, so that command didn't work. Please cd into a different directory and try again.",
-            );
+            err_generic!("The current working directory was deleted, so that command didn't work");
+            bun_core::note!("cd into another directory and try again");
         } else if name == b"SystemFdQuotaExceeded" {
             #[cfg(unix)]
             {
@@ -1434,9 +1433,10 @@ mod draft {
         } else if matches!(name, b"ENOENT" | b"FileNotFound") {
             Output::err(
                 "ENOENT",
-                "a file or folder that Bun needed does not exist, and this part of Bun does not say which one. Please report it at https://github.com/oven-sh/bun/issues",
+                "a file or folder that Bun needed does not exist, and this part of Bun does not say which one",
                 (),
             );
+            bun_core::note!("Report this at https://github.com/oven-sh/bun/issues");
         } else if name == b"MissingPackageJSON" {
             err_generic!("Bun could not find a package.json file to install from");
             bun_core::note!("Run \"bun init\" to initialize a project");
@@ -2534,9 +2534,7 @@ mod draft {
         #[cfg(target_arch = "x86_64")]
         {
             if is_ancient_cpu {
-                writer.write_all(
-                    b"CPU lacks AVX support. Please consider upgrading to a newer CPU.\n",
-                )?;
+                writer.write_all(b"CPU lacks AVX support. Consider upgrading to a newer CPU.\n")?;
             }
         }
         Ok(())

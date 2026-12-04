@@ -66,6 +66,7 @@ pub struct InternalLoopData {
     unresumable_sockets: Cell<*mut c_void>,
     scratch_trim_ns: Cell<i64>,
     scratch_has_grown: Cell<c_int>,
+    accept_retry_ns: Cell<i64>,
     connect_next_tick_ns: Cell<i64>,
 }
 

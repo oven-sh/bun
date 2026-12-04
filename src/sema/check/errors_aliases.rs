@@ -1316,8 +1316,10 @@ impl Checker<'_, '_> {
             let code = if uses_wildcard_types { 2580 } else { 2591 };
             self.error_at(at, code, &[Arg::Atom(spec)]);
         } else {
-            self.error_at(at, 2307, &[Arg::Atom(spec)]).subject =
-                DiagnosticSubject::ModuleSpecifier(spec);
+            let is_js = self.hir(file).is_js;
+            let reported = self.error_at(at, 2307, &[Arg::Atom(spec)]);
+            reported.subject = DiagnosticSubject::ModuleSpecifier(spec);
+            reported.is_dropped_by_first = is_js;
         }
         false
     }

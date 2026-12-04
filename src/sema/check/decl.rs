@@ -3564,7 +3564,20 @@ impl<'p, 's> Checker<'p, 's> {
             SymFlags::TYPE
         };
         let mode = files.mode_of_import(file, mode);
-        let inner_module_symbol = files.module_of_specifier_as(file, spec, mode)?;
+        let Some(inner_module_symbol) = files.module_of_specifier_as(file, spec, mode) else {
+            let range = hir[node].pos..hir[node].end;
+            let mut uses = hir.specifier_uses.iter();
+            if reports_errors
+                && hir.is_js
+                && let Some(used) = uses.find(|it| it.spec == spec && range.contains(&it.pos))
+            {
+                self.note_error_in(file);
+                if self.keep_unreached_jsdoc_until_checked(file, used.pos) {
+                    self.note_error_met_in_later_file(file, used.pos);
+                }
+            }
+            return None;
+        };
         let module_symbol = self.resolve_external_module_symbol(inner_module_symbol);
         if name.is_empty() {
             let flags = match module_symbol {

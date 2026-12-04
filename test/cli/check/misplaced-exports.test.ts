@@ -123,6 +123,33 @@ const b: number = o.m;
     ],
   ],
   [
+    "a method whose decorator is a generic call",
+    {},
+    `declare function same<T>(value: T): T;
+class C<T> {
+  @same(x => 1)
+  m(a: T) {
+    export default 1;
+  }
+  @Object.freeze(x => 1)
+  n() {
+    export default 1;
+  }
+  @same(x => x)
+  o<U>(a: U) {
+    export default 1;
+  }
+}
+`,
+    [
+      "main.ts(3,4): TS1270: Decorator function return type 'number' is not assignable to type 'void | ((a: T) => void)'.",
+      "main.ts(5,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(7,4): TS1270: Decorator function return type 'number' is not assignable to type 'void | (() => void)'.",
+      "main.ts(9,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(13,5): TS1258: A default export must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
     "a method with a legacy decorator",
     { experimentalDecorators: true },
     `class C {

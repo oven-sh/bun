@@ -315,6 +315,24 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(2,14): error TS2322: Type '{ a: (y?: T) => void; }' is not assignable to type 'number'.",
     ],
   },
+  "a name that isn't found while an import of the same file is being resolved": {
+    files: {
+      "b.js":
+        "missing.y;\nmodule.exports = { p: lost };\nconst { lost: l } = require('./a');\nconst { p: q } = require('./b');\nmodule.exports.v;\n",
+      "a.ts": "import * as m from './b';\nexport const x: unknown = m.y;\n",
+      "c.d.ts": "export { z } from './b';\ndeclare module '*.s' { const x: string; export default x; }\n",
+    },
+    options: { allowJs: true, checkJs: true },
+    errors: [
+      "b.js(1,1): error TS2304: Cannot find name 'missing'.",
+      "b.js(2,1): error TS7022: 'export=' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "b.js(2,23): error TS2304: Cannot find name 'lost'.",
+      "b.js(3,9): error TS2305: Module '\"./a\"' has no exported member 'lost'.",
+      "b.js(4,12): error TS2303: Circular definition of import alias 'q'.",
+      "b.js(4,9): error TS2305: Module '\"./b\"' has no exported member 'p'.",
+      "c.d.ts(1,10): error TS2305: Module '\"./b\"' has no exported member 'z'.",
+    ],
+  },
   "a misplaced export that an earlier file reads through an import that adds no file": {
     files: {
       "a.tsx": "// @ts-ignore: no --jsx\nimport * as m from './b';\nm.default;\n",

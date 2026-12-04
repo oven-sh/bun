@@ -1089,7 +1089,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
              * still fatal below; a plain recv failure is reported the same
              * way it is here, not treated as fatal. */
             int recv_error_surfaced = 0;
-            int recv_would_block_only = 0;
+            int recv_had_no_error = 0;
             if (error) {
                 struct msghdr eh; char ectrl[512]; char ebuf[1];
                 struct iovec eiov = { ebuf, sizeof(ebuf) };
@@ -1126,13 +1126,21 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
             const int run_recv = events & LIBUS_SOCKET_READABLE;
 #endif
             if (run_recv && !u->closed) {
+                const int packets_per_read = u->shared_fd ? 1 : LIBUS_UDP_RECV_COUNT;
+                int reads_left = LIBUS_UDP_MAX_READS * LIBUS_UDP_RECV_COUNT / packets_per_read;
 
                 do {
                     struct udp_recvbuf recvbuf;
                     bsd_udp_setup_recvbuf(&recvbuf, u->loop->data.recv_buf, LIBUS_RECV_BUFFER_LENGTH);
-                    int npackets = bsd_recvmmsg(us_poll_fd(p), &recvbuf, MSG_DONTWAIT, u->shared_fd ? 1 : LIBUS_UDP_RECV_COUNT);
+                    int npackets = bsd_recvmmsg(us_poll_fd(p), &recvbuf, MSG_DONTWAIT, packets_per_read);
                     if (npackets > 0) {
                         u->on_data(u, &recvbuf, npackets);
+                        if (--reads_left == 0) {
+#if defined(__linux__)
+                            recv_had_no_error = 1;
+#endif
+                            break;
+                        }
                     } else {
                         if (npackets == LIBUS_SOCKET_ERROR) {
                             if (!bsd_would_block()) {
@@ -1166,7 +1174,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             }
 #if defined(__linux__)
                             else {
-                                recv_would_block_only = 1;
+                                recv_had_no_error = 1;
                             }
 #endif
                         } else {
@@ -1197,12 +1205,12 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 
 #if defined(__linux__)
             /* Only close on EPOLLERR if we didn't surface the real errno
-             * via recvmmsg + on_recv_error above AND recv wasn't just
-             * EAGAIN (which means the error queue is already drained,
+             * via recvmmsg + on_recv_error above AND recv did fail
+             * (if not, the error is already taken,
              * leaving a residual EPOLLERR). Otherwise the socket stays
              * open so the user can keep sending/receiving after a
              * transient ICMP error. */
-            if (error && !recv_error_surfaced && !recv_would_block_only && !u->closed) {
+            if (error && !recv_error_surfaced && !recv_had_no_error && !u->closed) {
                 us_udp_socket_close(u);
             }
 #else

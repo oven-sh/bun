@@ -407,12 +407,7 @@ int bsd_socket_multicast_interface(LIBUS_SOCKET_DESCRIPTOR fd, const struct sock
 
     if (addr->ss_family == AF_INET) {
         const struct sockaddr_in *addr4 = (const struct sockaddr_in*) addr;
-        int first_octet = ntohl(addr4->sin_addr.s_addr) >> 24;
-        // 224.0.0.0 through 239.255.255.255 (224.0.0.0/4) are multicast addresses
-        // and thus not valid interface addresses.
-        if (!(224 <= first_octet && first_octet <= 239)) {
-            return setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &addr4->sin_addr, sizeof(addr4->sin_addr));
-        }
+        return setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &addr4->sin_addr, sizeof(addr4->sin_addr));
     }
 
     if (addr->ss_family == AF_INET6) {
@@ -517,8 +512,8 @@ int bsd_socket_set_source_specific_membership(LIBUS_SOCKET_DESCRIPTOR fd, const 
     return -1;
 }
 
-static int bsd_socket_ttl_any(LIBUS_SOCKET_DESCRIPTOR fd, int ttl, int ipv4, int ipv6) {
-    if (ttl < 1 || ttl > 255) {
+static int bsd_socket_ttl_any(LIBUS_SOCKET_DESCRIPTOR fd, int ttl, int min, int ipv4, int ipv6) {
+    if (ttl < min || ttl > 255) {
 #ifdef _WIN32
         WSASetLastError(WSAEINVAL);
 #endif
@@ -530,11 +525,17 @@ static int bsd_socket_ttl_any(LIBUS_SOCKET_DESCRIPTOR fd, int ttl, int ipv4, int
 }
 
 int bsd_socket_ttl_unicast(LIBUS_SOCKET_DESCRIPTOR fd, int ttl) {
-    return bsd_socket_ttl_any(fd, ttl, IP_TTL, IPV6_UNICAST_HOPS);
+    return bsd_socket_ttl_any(fd, ttl, 1, IP_TTL, IPV6_UNICAST_HOPS);
 }
 
 int bsd_socket_ttl_multicast(LIBUS_SOCKET_DESCRIPTOR fd, int ttl) {
-    return bsd_socket_ttl_any(fd, ttl, IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS);
+#ifdef _WIN32
+    /* https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/win/udp.c#L1005 */
+    const int min = -1;
+#else
+    const int min = 0;
+#endif
+    return bsd_socket_ttl_any(fd, ttl, min, IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS);
 }
 
 int bsd_socket_keepalive(LIBUS_SOCKET_DESCRIPTOR fd, int on, unsigned int delay) {
@@ -1755,24 +1756,48 @@ int bsd_bind_udp_fd(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int
     return 0;
 }
 
+struct bsd_udp_addresses {
+    struct addrinfo *first = NULL;
+
+    /* Returns what getaddrinfo() does. */
+    int resolve(const char *host, int port, int flags) {
+        /* glibc and musl refuse the name of an interface after an address that is not link-local (::1%lo). */
+        if (Bun__parseIpAddress(host, (uint16_t) port, &literal)) {
+            literal_info.ai_family = literal.ss_family;
+            literal_info.ai_socktype = SOCK_DGRAM;
+            literal_info.ai_addr = (struct sockaddr *) &literal;
+            literal_info.ai_addrlen = literal.ss_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+            first = &literal_info;
+            return 0;
+        }
+
+        struct addrinfo hints = {};
+        hints.ai_flags = flags;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_DGRAM;
+
+        char port_string[16];
+        snprintf(port_string, 16, "%d", port);
+
+        int status = bsd_getaddrinfo(host, port_string, &hints, &resolved);
+        first = resolved.get();
+        return status;
+    }
+
+private:
+    struct sockaddr_storage literal;
+    struct addrinfo literal_info = {};
+    bsd_addrinfo_ptr resolved;
+};
+
 us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err) {
     bsd_winsock_ensure();
     if (err != NULL) {
         *err = 0;
     }
 
-    struct addrinfo hints;
-    bsd_addrinfo_ptr result;
-    memset(&hints, 0, sizeof(struct addrinfo));
-
-    hints.ai_flags = AI_PASSIVE;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-
-    char port_string[16];
-    snprintf(port_string, 16, "%d", port);
-
-    int gai_result = bsd_getaddrinfo(host, port_string, &hints, &result);
+    bsd_udp_addresses addresses;
+    int gai_result = addresses.resolve(host, port, AI_PASSIVE);
     if (gai_result != 0) {
         if (err != NULL) {
             *err = -gai_result;
@@ -1782,14 +1807,14 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err)
 
     us_fd_t listenFd;
     struct addrinfo *listenAddr = NULL;
-    for (struct addrinfo *a = result.get(); a && !listenFd; a = a->ai_next) {
+    for (struct addrinfo *a = addresses.first; a && !listenFd; a = a->ai_next) {
         if (a->ai_family == AF_INET6) {
             listenFd = us_fd_t{bsd_create_socket(a->ai_family, a->ai_socktype, a->ai_protocol, err)};
             listenAddr = a;
         }
     }
 
-    for (struct addrinfo *a = result.get(); a && !listenFd; a = a->ai_next) {
+    for (struct addrinfo *a = addresses.first; a && !listenFd; a = a->ai_next) {
         if (a->ai_family == AF_INET) {
             listenFd = us_fd_t{bsd_create_socket(a->ai_family, a->ai_socktype, a->ai_protocol, err)};
             listenAddr = a;
@@ -1845,23 +1870,14 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err)
 
 int bsd_connect_udp_socket(LIBUS_SOCKET_DESCRIPTOR fd, const char *host, int port) {
     bsd_winsock_ensure();
-    struct addrinfo hints;
-    bsd_addrinfo_ptr result;
-    memset(&hints, 0, sizeof(struct addrinfo));
-
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-
-    char port_string[16];
-    snprintf(port_string, 16, "%d", port);
-
-    int gai_error = bsd_getaddrinfo(host, port_string, &hints, &result);
+    bsd_udp_addresses addresses;
+    int gai_error = addresses.resolve(host, port, 0);
 
     if (gai_error != 0) {
         return gai_error;
     }
 
-    for (struct addrinfo *rp = result.get(); rp != NULL; rp = rp->ai_next) {
+    for (struct addrinfo *rp = addresses.first; rp != NULL; rp = rp->ai_next) {
         if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
             return 0;
         }
@@ -1870,19 +1886,28 @@ int bsd_connect_udp_socket(LIBUS_SOCKET_DESCRIPTOR fd, const char *host, int por
     return (int)LIBUS_SOCKET_ERROR;
 }
 
+/* https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/unix/udp.c#L577-L650 */
 int bsd_disconnect_udp_socket(LIBUS_SOCKET_DESCRIPTOR fd) {
+#ifdef _WIN32
+    struct sockaddr_storage addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.ss_family = AF_UNSPEC;
+#else
     struct sockaddr addr;
     memset(&addr, 0, sizeof(addr));
     addr.sa_family = AF_UNSPEC;
+#endif
     #ifdef __APPLE__
     addr.sa_len = sizeof(addr);
     #endif
 
-    int res = connect(fd, &addr, sizeof(addr));
-    // EAFNOSUPPORT is harmless in this case - we just want to disconnect
+    int res = connect(fd, (struct sockaddr *) &addr, sizeof(addr));
+    // The BSDs disconnect first, and then refuse the address.
     if (res == 0 ||
 #ifdef _WIN32
     WSAGetLastError() == WSAEAFNOSUPPORT
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+    errno == EAFNOSUPPORT || errno == EINVAL
 #else
     errno == EAFNOSUPPORT
 #endif

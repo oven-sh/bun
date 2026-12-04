@@ -1275,6 +1275,7 @@ pub mod ws2_32 {
         pub fn bind(s: usize, name: *const sockaddr, len: socklen_t) -> c_int;
         pub fn connect(s: usize, name: *const sockaddr, len: socklen_t) -> c_int;
         pub fn getsockname(s: usize, name: *mut sockaddr, len: *mut socklen_t) -> c_int;
+        pub fn getpeername(s: usize, name: *mut sockaddr, len: *mut socklen_t) -> c_int;
         pub fn getsockopt(
             s: usize,
             level: c_int,

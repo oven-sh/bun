@@ -87,10 +87,9 @@ export function parseHandle(target: $Bindgen.Subprocess | null, serialized: $Nod
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js handleConversion['dgram.Socket'].got
       const dgram = require("node:dgram");
       const socket = new dgram.Socket(serialized.dgramType || "udp4");
-      socket.bind({ fd, exclusive: true }, () => {
-        emit(target, serialized.msg, socket);
-      });
-      return;
+      const handle = socket[require("internal/dgram").kStateSymbol].handle!;
+      handle.open(fd);
+      return () => socket.bind(handle, () => emit(target, serialized.msg, socket));
     }
     default: {
       throw new Error("failed to parse handle");

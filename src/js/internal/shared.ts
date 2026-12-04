@@ -49,10 +49,10 @@ function warnNotImplementedOnce(feature: string, issue?: number) {
 }
 
 class ExceptionWithHostPort extends Error {
-  errno: number;
-  syscall: string;
-  port?: number;
-  address: string;
+  declare errno: number;
+  declare syscall: string;
+  declare port?: number;
+  declare address: string;
 
   constructor(err: number, syscall: string, address: string, port?: number, additional?: string) {
     // TODO(joyeecheung): We have to use the type-checked
@@ -106,8 +106,8 @@ class ConnResetException extends Error {
 }
 
 class ErrnoException extends Error {
-  errno: number;
-  syscall: string;
+  declare errno: number;
+  declare syscall: string;
 
   // `util._errnoException` hands a program's arguments straight to this constructor.
   constructor(err: number, syscall: string, original?: unknown) {
@@ -487,6 +487,15 @@ const originals: {
     | undefined;
 } = { eventEmitter: undefined };
 
+// Not `emitter.domain`: node:http gives that of a request to its response, and programs keep host names there.
+const kDomain = Symbol("kDomain");
+function setDomainOf(emitter: object, value: $Node.Domain | null) {
+  Reflect.defineProperty(emitter, kDomain, { __proto__: null, configurable: true, value } as PropertyDescriptor);
+}
+function domainOf(emitter: object): $Node.Domain | null | undefined {
+  return emitter[kDomain];
+}
+
 export default {
   isStoppedModuleGraphRunning,
   kInternalAssertionSuffix,
@@ -517,6 +526,8 @@ export default {
 
   kHandle,
   kClusterOwner,
+  setDomainOf,
+  domainOf,
   kCapture,
   kShapeMode,
   kAutoDestroyed,

@@ -840,6 +840,60 @@ test("sendMany() sends every packet of a larger-than-one-batch call", async () =
   }
 });
 
+test("reading takes turns with the event loop", async () => {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  let received = 0;
+  let receivedInFirstTurn = Infinity;
+  using socket = await udpSocket({
+    hostname: "127.0.0.1",
+    socket: {
+      data(socket, data, port, address) {
+        if (received++ === 0) setImmediate(() => (receivedInFirstTurn = received));
+        if (received === 300) resolve();
+        else socket.send(data, port, address);
+      },
+      error: reject as any,
+    },
+  });
+  socket.send("a", socket.port, "127.0.0.1");
+  await promise;
+  expect(receivedInFirstTurn).toBeLessThan(300);
+});
+
+test.skipIf(!isIPv6())("hostname can have a zone that the address has no use for", async () => {
+  using peer = await udpSocket({ hostname: "::1" });
+  using socket = await udpSocket({ hostname: "::1%lo", connect: { hostname: "::1%lo", port: peer.port } });
+  expect([socket.address.address, socket.remoteAddress.address]).toEqual(["::1", "::1"]);
+});
+
+test("setMulticastTTL() takes 0", async () => {
+  using socket = await udpSocket({});
+  expect(socket.setMulticastTTL(0)).toBe(0);
+  expect(() => socket.setTTL(0)).toThrowWithCode(Error, "EINVAL");
+  for (const ttl of [undefined, null, "abc", "", {}, false, NaN, 0.5, 2 ** 32]) {
+    expect(() => socket.setMulticastTTL(ttl as number)).toThrowWithCode(Error, "EINVAL");
+  }
+});
+
+test.each([
+  ["addMembership", "239.1.2.3"],
+  ["dropMembership", "239.1.2.3"],
+  ["addSourceSpecificMembership", "10.0.0.1", "232.1.1.1"],
+  ["dropSourceSpecificMembership", "10.0.0.1", "232.1.1.1"],
+])("%s() takes an address for the interface", async (method, ...addresses) => {
+  using socket: any = await udpSocket({});
+  expect(() => socket[method](...addresses, "eth0")).toThrow(`EINVAL: invalid argument, setsockopt`);
+
+  const outcome = (...args: unknown[]) => {
+    try {
+      return socket[method](...addresses, ...args);
+    } catch (err: any) {
+      return err.code;
+    }
+  };
+  if (method.startsWith("drop")) expect([outcome(""), outcome(null)]).toEqual([outcome(), outcome()]);
+});
+
 test("udpSocket({ hostname }) does not leak the hostname", async () => {
   const code = /* js */ `
     const base = Buffer.alloc(200 * 1024, "a").toString();

@@ -1292,12 +1292,7 @@ declare namespace $Node {
   interface UDPSocketHandle {
     readonly hostname: string;
     readonly port: number;
-    readonly address: { address: string; family: string; port: number };
-    /** `undefined` while it is not connected. */
-    readonly remoteAddress?: { address: string; family: string; port: number };
     readonly closed: boolean;
-    /** `false`: the kernel's buffer is full, `drain` follows. Without `port` on a connected socket. */
-    send(data: string | ArrayBufferView | ArrayBufferLike, port?: number, address?: string): boolean;
     close(): void;
     ref(): void;
     unref(): void;

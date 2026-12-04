@@ -65,16 +65,29 @@ export const udpSocket = b.fn({
   rustPath: "crate::socket::udp_socket::UDPSocket::udp_socket",
 });
 
+/** As `udpSocket`, without the promise. `undefined` where that one never settles. */
+export const open = b.fn({
+  ...js,
+  args: { options: b.any },
+  returns: b.any,
+  rustPath: "crate::socket::udp_socket::UDPSocket::open",
+});
+/** 4, 6, or 0 for what libuv does not read as an address. */
+export const addressFamily = b.fn({ args: { address: b.string.utf8 }, returns: b.i32 });
+/** 0 or a libuv error. */
 export const connect = b.fn({
-  args: { socket: UDPSocket, host: b.string.loose, port: b.i32 },
-  capability: "js",
-  throws: true,
+  args: { socket: UDPSocket, address: b.string.utf8, port: b.u16, isIPv6: b.bool },
+  returns: b.i32,
 });
-export const disconnect = b.fn({
-  args: { socket: UDPSocket },
-  capability: "heap",
-  throws: true,
+/** 0 or a libuv error. */
+export const disconnect = b.fn({ args: { socket: UDPSocket }, returns: b.i32 });
+/** The length plus 1 if it is sent, 0 if `drain` follows, or a libuv error. Port 0 is the connected peer. */
+export const trySend = b.fn({
+  args: { socket: UDPSocket, data: b.bytes({ from: ["buffer"] }), port: b.u16, address: b.string.utf8, isIPv6: b.bool },
+  returns: b.i32,
 });
+export const getSockName = b.fn({ ...js, args: { socket: UDPSocket }, returns: b.any });
+export const getPeerName = b.fn({ ...js, args: { socket: UDPSocket }, returns: b.any });
 export const bufferSize = b.fn({
   args: { socket: UDPSocket, size: b.i32.wrap, isRecv: b.bool },
   returns: b.i32,

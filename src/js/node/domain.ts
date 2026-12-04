@@ -1,6 +1,8 @@
 // Import Events
 let EventEmitter: typeof import("./events").default | undefined;
 
+const { setDomainOf } = require("internal/shared");
+
 const ObjectDefineProperty = Object.defineProperty;
 
 type AnyFunction = (...args: any[]) => unknown;
@@ -58,9 +60,11 @@ domain.createDomain = domain.create = function () {
 
   d.add = function (emitter: $Node.EventEmitter) {
     emitter.on("error", emitError);
+    setDomainOf(emitter, d);
   };
   d.remove = function (emitter: $Node.EventEmitter) {
     emitter.removeListener("error", emitError);
+    setDomainOf(emitter, null);
   };
   d.bind = function (fn: AnyFunction) {
     return function () {

@@ -1,13 +1,13 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 
 use bun_core::ip_address::IpText;
 use bun_core::{String as BunString, Utf8Bytes};
 use bun_io::JsKeepAlive;
 use bun_jsc::JsCell;
 use bun_jsc::array_buffer::BinaryType;
-use bun_jsc::bindgen::{self, IntoError as _, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
+use bun_jsc::bindgen::{self, IntoError as _, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer, StringJsc, SysErrorJsc,
@@ -25,6 +25,7 @@ use libc::sockaddr_storage;
 
 use crate::api::SocketAddress;
 use crate::generated_bindgen::udp_socket::js_UDPSocket as js;
+use crate::socket::socket_address::scope_index;
 
 bun_output::declare_scope!(UdpSocket, visible);
 
@@ -132,6 +133,23 @@ extern "C" fn on_drain(socket: *mut uws::udp::Socket) {
     }
 }
 
+fn ip_with_zone(address: SocketAddr) -> BunString {
+    let ip = IpText::new(address.ip());
+    let id = match address {
+        SocketAddr::V6(address) if address.scope_id() != 0 => address.scope_id(),
+        _ => return BunString::clone_latin1(&ip),
+    };
+    #[cfg(not(windows))]
+    {
+        let mut buffer = [0u8; libc::IF_NAMESIZE];
+        if let Some(name) = bun_sys::net::if_indextoname(id, &mut buffer) {
+            let name = bstr::BStr::new(name);
+            return BunString::create_format(format_args!("{ip}%{name}"));
+        }
+    }
+    BunString::create_format(format_args!("{ip}%{id}"))
+}
+
 fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
     let udp_socket: &UDPSocket = UDPSocket::from_uws(socket);
     let _context = udp_socket.enter_owners_context();
@@ -162,33 +180,13 @@ fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
         let Some(peer) = peer.to_socket_addr().filter(|peer| peer.port() != 0) else {
             continue;
         };
-        let (ip, port, is_ipv6) = (IpText::new(peer.ip()), peer.port(), peer.is_ipv6());
-        let scope_id = match peer {
-            SocketAddr::V6(peer) if peer.scope_id() != 0 => Some(peer.scope_id()),
-            _ => None,
-        };
+        let (port, is_ipv6) = (peer.port(), peer.is_ipv6());
 
         let truncated = packet.is_truncated();
         // `slice`'s borrow ends at the `binary_type.to_js` copy below, before user JS runs.
         let slice = packet.payload();
 
-        #[allow(unused_labels)]
-        let hostname_string = if let Some(id) = scope_id {
-            'blk: {
-                #[cfg(not(windows))]
-                {
-                    let mut buffer = [0u8; libc::IF_NAMESIZE];
-                    if let Some(name) = bun_sys::net::if_indextoname(id, &mut buffer) {
-                        let name = bstr::BStr::new(name);
-                        break 'blk BunString::create_format(format_args!("{ip}%{name}"));
-                    }
-                }
-
-                BunString::create_format(format_args!("{ip}%{id}"))
-            }
-        } else {
-            BunString::clone_latin1(&ip)
-        };
+        let hostname_string = ip_with_zone(peer);
 
         let _entered = VirtualMachine::get().enter_event_loop_scope();
 
@@ -487,6 +485,15 @@ impl UDPSocket {
     }
 
     pub(crate) fn udp_socket(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
+        let socket = Self::open(cx, options)?;
+        Ok(if socket.is_undefined() {
+            bun_jsc::JSPromise::create(cx.global()).to_js()
+        } else {
+            bun_jsc::JSPromise::resolved_promise_value(cx.global(), socket)
+        })
+    }
+
+    pub(crate) fn open(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
         bun_output::scoped_log!(UdpSocket, "udpSocket");
         let cx = &cx.js_thread();
         let options = options.to_js();
@@ -494,7 +501,7 @@ impl UDPSocket {
         // What script of a disposed `Bun.ModuleGraph` opens is closed at once and reports nothing.
         // A socket that is closed from the queue can send before that: it is not bound at all.
         if cx.context().is_stopped() {
-            return Ok(bun_jsc::JSPromise::create(cx.global()).to_js());
+            return Ok(JSValue::UNDEFINED);
         }
 
         let this_value = Self {
@@ -667,10 +674,7 @@ impl UDPSocket {
         unsafe { bun_jsc::AbortHandle::arm_owner(this_ptr, cx.context()) };
         this_value.set_js_ref_strong(cx.global());
         this.poll_ref.ref_(bun_io::js_vm_ctx());
-        Ok(bun_jsc::JSPromise::resolved_promise_value(
-            cx.global(),
-            js_value,
-        ))
+        Ok(js_value)
     }
 
     pub(crate) fn call_error_handler(&self, this_value_: JSValue, err: JSValue) {
@@ -770,27 +774,22 @@ impl UDPSocket {
 
         let mut addr: sockaddr_storage = bun_core::ffi::zeroed();
         if !self.parse_addr(global_this, 0, multicast_address, &mut addr)? {
-            return Err(global_this.throw_value(
-                bun_sys::Error::from_code_int(
-                    SystemErrno::EINVAL as c_int,
-                    bun_sys::Tag::setsockopt,
-                )
-                .to_js(global_this),
-            ));
+            return Err(global_this.throw_value(invalid_argument().to_js(global_this)));
         }
 
         let mut interface: sockaddr_storage = bun_core::ffi::zeroed();
-        let iface = if !interface_address.is_undefined()
-            && self.parse_addr(global_this, 0, interface_address, &mut interface)?
-        {
+        let iface = if !interface_address.to_boolean() {
+            None
+        } else {
+            if !self.parse_addr(global_this, 0, interface_address, &mut interface)? {
+                return Err(global_this.throw_value(invalid_argument().to_js(global_this)));
+            }
             if addr.ss_family != interface.ss_family {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "Family mismatch between address and interface"
                 )));
             }
             Some(&interface)
-        } else {
-            None
         };
 
         // After the last `parse_addr`: its user `toString` may have closed this socket.
@@ -852,24 +851,12 @@ impl UDPSocket {
         // `assume_init()` on the full 128-byte storage would be UB.
         let mut source_addr: sockaddr_storage = bun_core::ffi::zeroed();
         if !self.parse_addr(global_this, 0, source_address, &mut source_addr)? {
-            return Err(global_this.throw_value(
-                bun_sys::Error::from_code_int(
-                    SystemErrno::EINVAL as c_int,
-                    bun_sys::Tag::setsockopt,
-                )
-                .to_js(global_this),
-            ));
+            return Err(global_this.throw_value(invalid_argument().to_js(global_this)));
         }
 
         let mut group_addr: sockaddr_storage = bun_core::ffi::zeroed();
         if !self.parse_addr(global_this, 0, group_address, &mut group_addr)? {
-            return Err(global_this.throw_value(
-                bun_sys::Error::from_code_int(
-                    SystemErrno::EINVAL as c_int,
-                    bun_sys::Tag::setsockopt,
-                )
-                .to_js(global_this),
-            ));
+            return Err(global_this.throw_value(invalid_argument().to_js(global_this)));
         }
 
         if source_addr.ss_family != group_addr.ss_family {
@@ -879,17 +866,18 @@ impl UDPSocket {
         }
 
         let mut interface: sockaddr_storage = bun_core::ffi::zeroed();
-        let iface = if !interface_address.is_undefined()
-            && self.parse_addr(global_this, 0, interface_address, &mut interface)?
-        {
+        let iface = if !interface_address.to_boolean() {
+            None
+        } else {
+            if !self.parse_addr(global_this, 0, interface_address, &mut interface)? {
+                return Err(global_this.throw_value(invalid_argument().to_js(global_this)));
+            }
             if source_addr.ss_family != interface.ss_family {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "Family mismatch among source, group and interface addresses"
                 )));
             }
             Some(&interface)
-        } else {
-            None
         };
 
         // After the last `parse_addr`: its user `toString` may have closed this socket.
@@ -1006,7 +994,11 @@ impl UDPSocket {
             return Err(global_this.throw_value(bad_fd().to_js(global_this)));
         }
 
+        let is_zero = ttl.is_number() && ttl.as_number() == 0.0;
         let ttl = ttl.coerce_to_i32(global_this)?;
+        if ttl == 0 && !is_zero {
+            return Err(global_this.throw_value(invalid_argument().to_js(global_this)));
+        }
         let Some(socket) = self.socket() else {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
@@ -1518,63 +1510,154 @@ impl Drop for UDPSocket {
     }
 }
 
-pub(crate) fn connect(
-    cx: &mut JsScope<'_>,
-    this: &UDPSocket,
-    host: &BunString,
-    port: i32,
-) -> JsResult<()> {
-    let global_this = cx.global();
-    if this.connect_info.get().is_some() {
-        return Err(global_this.throw(format_args!("Socket is already connected")));
+// ─── node:dgram's handle, which answers as libuv does ────────────────────────
+
+/// What `uv_ip4_addr` or `uv_ip6_addr` takes, and its zone.
+fn parse_uv_address(address: &[u8]) -> Option<(IpAddr, &[u8])> {
+    if let Some(ip) = ip_address::parse_strict(address) {
+        return Some((ip, b""));
     }
-
-    let Some(socket) = this.socket() else {
-        return Err(global_this.throw(format_args!("Socket is closed")));
-    };
-
-    let connect_host = host.to_owned_slice_z();
-    if !bun_dns::is_valid_hostname(connect_host.as_bytes()) {
-        return Err(
-            global_this.throw_value(crate::dns_jsc::answer_jsc::not_a_hostname_error(
-                global_this,
-                connect_host.as_bytes(),
-            )),
-        );
-    }
-
-    let port = u16::try_from(port).unwrap_or(0);
-
-    // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-    if uws::udp::Socket::opaque_mut(socket).connect(&connect_host, port as u32) == -1 {
-        return Err(global_this.throw(format_args!("Failed to connect socket")));
-    }
-    this.connect_info.set(Some(ConnectInfo { port }));
-
-    if let Some(this_value) = this.this_value.get().try_get() {
-        js::address_set_cached(this_value, global_this, JSValue::ZERO);
-        js::remote_address_set_cached(this_value, global_this, JSValue::ZERO);
-    }
-
-    Ok(())
+    let (ip, zone) = ip_address::parse_zoned_ipv6(address)?;
+    (!bun_core::strings::contains_char(zone, 0)).then_some((ip.into(), zone))
 }
 
-pub(crate) fn disconnect<'a>(heap: &JsHeap<'a>, this: &UDPSocket) -> bindgen::Result<'a, ()> {
-    if this.connect_info.get().is_none() {
-        return Err(heap.error(format_args!("Socket is not connected")));
+/// https://github.com/nodejs/node/blob/v26.12.1/src/udp_wrap.cc#L287-L299
+/// Unlike there, a zone can be a number on every platform: that is how `dns.lookup()` answers.
+pub(crate) fn sockaddr_for_family(address: &[u8], port: u16, is_ipv6: bool) -> Option<Address> {
+    let (ip, zone) = parse_uv_address(address).filter(|(ip, _)| ip.is_ipv6() == is_ipv6)?;
+    let mut address = Address::from_ip(ip, port);
+    address.set_scope_id(scope_index(zone));
+    Some(address)
+}
+
+pub(crate) fn address_family(address: &[u8]) -> i32 {
+    match parse_uv_address(address) {
+        Some((IpAddr::V4(_), _)) => 4,
+        Some((IpAddr::V6(_), _)) => 6,
+        None => 0,
     }
+}
 
-    let Some(socket) = this.socket() else {
-        return Err(heap.error(format_args!("Socket is closed")));
+pub(crate) fn connect(this: &UDPSocket, address: &[u8], port: u16, is_ipv6: bool) -> i32 {
+    let Some(address) = sockaddr_for_family(address, port, is_ipv6) else {
+        return uv_error(SystemErrno::EINVAL);
     };
+    if this.connect_info.get().is_some() {
+        return uv_error(SystemErrno::EISCONN);
+    }
+    let Some(fd) = this.native_fd() else {
+        return uv_error(SystemErrno::EBADF);
+    };
+    if let Err(err) = bun_sys::net::connect(fd, address.as_bytes()) {
+        return err.js_errno();
+    }
+    this.connect_info.set(Some(ConnectInfo { port }));
+    0
+}
 
+pub(crate) fn disconnect(this: &UDPSocket) -> i32 {
+    let Some(socket) = this.socket() else {
+        return uv_error(SystemErrno::EBADF);
+    };
     // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-    if uws::udp::Socket::opaque_mut(socket).disconnect() == -1 {
-        return Err(heap.error(format_args!("Failed to disconnect socket")));
+    let res = uws::udp::Socket::opaque_mut(socket).disconnect();
+    if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::connect) {
+        return err.js_errno();
     }
     this.connect_info.set(None);
+    0
+}
 
-    Ok(())
+pub(crate) fn try_send(
+    this: &UDPSocket,
+    data: &[u8],
+    port: u16,
+    address: &[u8],
+    is_ipv6: bool,
+) -> i32 {
+    let connected = this.connect_info.get().is_some();
+    let destination = if port == 0 {
+        if !connected {
+            return uv_error(SystemErrno::EDESTADDRREQ);
+        }
+        None
+    } else {
+        let Some(destination) = sockaddr_for_family(address, port, is_ipv6) else {
+            return uv_error(SystemErrno::EINVAL);
+        };
+        if connected {
+            return uv_error(SystemErrno::EISCONN);
+        }
+        #[cfg(windows)]
+        let destination = localhost_if_unspecified(destination);
+        Some(destination.into_storage())
+    };
+    let Some(socket) = this.socket() else {
+        return uv_error(SystemErrno::EBADF);
+    };
+    let destination = destination
+        .as_ref()
+        .map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast());
+    // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
+    let res =
+        uws::udp::Socket::opaque_mut(socket).send(&[data.as_ptr()], &[data.len()], &[destination]);
+    match get_us_error::<true>(res, bun_sys::Tag::send) {
+        Some(err) => err.js_errno(),
+        None if res == 0 => 0,
+        None => data.len() as i32 + 1,
+    }
+}
+
+/// https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/win/udp.c#L1135-L1140
+#[cfg(windows)]
+fn localhost_if_unspecified(address: Address) -> Address {
+    use core::net::{Ipv4Addr, Ipv6Addr};
+    match address.to_socket_addr() {
+        Some(SocketAddr::V4(it)) if it.ip().is_unspecified() => {
+            Address::from_ip(Ipv4Addr::LOCALHOST.into(), it.port())
+        }
+        Some(SocketAddr::V6(it)) if it.ip().is_unspecified() => {
+            Address::from_ip(Ipv6Addr::LOCALHOST.into(), it.port())
+        }
+        _ => address,
+    }
+}
+
+/// https://github.com/nodejs/node/blob/v26.12.1/src/tcp_wrap.cc#L638-L713
+fn address_to_js<'a>(
+    cx: &mut JsScope<'a>,
+    address: bun_sys::Result<Address>,
+) -> bindgen::Result<'a, JSValue> {
+    let mut address = address
+        .and_then(|address| address.to_socket_addr().ok_or_else(invalid_argument))
+        .map_err(|err| err.into_error(&cx.heap))?;
+    if let SocketAddr::V6(address) = &mut address
+        && !address.ip().is_unicast_link_local()
+    {
+        address.set_scope_id(0);
+    }
+    Ok(SocketAddress::create_dto(
+        cx.global(),
+        &ip_with_zone(address).to_utf8(),
+        address.port(),
+        address.is_ipv6(),
+    )?)
+}
+
+pub(crate) fn get_sock_name<'a>(
+    cx: &mut JsScope<'a>,
+    this: &UDPSocket,
+) -> bindgen::Result<'a, JSValue> {
+    let fd = this.native_fd().ok_or_else(bad_fd);
+    address_to_js(cx, fd.and_then(bun_sys::net::getsockname))
+}
+
+pub(crate) fn get_peer_name<'a>(
+    cx: &mut JsScope<'a>,
+    this: &UDPSocket,
+) -> bindgen::Result<'a, JSValue> {
+    let fd = this.native_fd().ok_or_else(bad_fd);
+    address_to_js(cx, fd.and_then(bun_sys::net::getpeername))
 }
 
 /// The resulting SO_RCVBUF/SO_SNDBUF value. `size == 0`
@@ -1597,6 +1680,14 @@ pub(crate) fn buffer_size(this: &UDPSocket, size: i32, is_recv: bool) -> bun_sys
 
 fn bad_fd() -> bun_sys::Error {
     bun_sys::Error::from_code_int(SystemErrno::EBADF as c_int, bun_sys::Tag::setsockopt)
+}
+
+fn invalid_argument() -> bun_sys::Error {
+    bun_sys::Error::from_code(SystemErrno::EINVAL, bun_sys::Tag::setsockopt)
+}
+
+fn uv_error(errno: SystemErrno) -> i32 {
+    bun_sys::Error::from_code(errno, bun_sys::Tag::TODO).js_errno()
 }
 
 // ─── Raw-descriptor helpers for node:dgram's internal UDP handle shim ────────
@@ -1885,21 +1976,7 @@ pub(crate) fn dgram_get_sock_name_fd<'a>(
     #[cfg(not(windows))]
     {
         let fd = dgram_known_fd(fd).map_err(|err| err.into_error(&cx.heap))?;
-        let addr = bun_sys::net::getsockname(bun_sys::Fd::from_native(fd)).map_err(|err| {
-            bun_sys::Error::from_code_int(err.errno.into(), bun_sys::Tag::open).into_error(&cx.heap)
-        })?;
-        let (bytes, port): (&[u8], u16) = if let Some(addr4) = addr.as_in4() {
-            (bun_core::bytes_of(&addr4.addr), u16::from_be(addr4.port))
-        } else if let Some(addr6) = addr.as_in6() {
-            (&addr6.addr, u16::from_be(addr6.port))
-        } else {
-            return Err(bun_sys::Error::from_code_int(
-                SystemErrno::EINVAL as c_int,
-                bun_sys::Tag::open,
-            )
-            .into_error(&cx.heap));
-        };
-        Ok(UDPSocket::create_sock_addr(cx.global(), bytes, port)?)
+        address_to_js(cx, bun_sys::net::getsockname(bun_sys::Fd::from_native(fd)))
     }
     #[cfg(windows)]
     {

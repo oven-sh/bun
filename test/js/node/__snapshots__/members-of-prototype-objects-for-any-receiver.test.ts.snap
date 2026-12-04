@@ -3642,10 +3642,22 @@ exports[`members of the prototype objects of node:dgram 1`] = `
 node:dgram.Socket.prototype bind("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
+node:dgram.Socket.prototype bindSync()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:dgram.Socket.prototype bindSync("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype connect()
   throws RangeError ERR_SOCKET_BAD_PORT: Port should be > 0 and < 65536. Received undefined <- every receiver
 node:dgram.Socket.prototype connect("a", 1)
   throws RangeError ERR_SOCKET_BAD_PORT: Port should be > 0 and < 65536. Received a <- every receiver
+node:dgram.Socket.prototype connectSync()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:dgram.Socket.prototype connectSync("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype disconnect()
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
@@ -3701,26 +3713,35 @@ node:dgram.Socket.prototype setMulticastLoopback("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype setMulticastInterface()
-  throws TypeError ERR_INVALID_ARG_TYPE: The "interfaceAddress" argument must be of type string. Received undefined <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype setMulticastInterface("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype addMembership()
-  throws TypeError ERR_MISSING_ARGS: The "multicastAddress" argument must be specified <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype addMembership("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "interfaceAddress" argument must be of type string. Received type number (1) <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype dropMembership()
-  throws TypeError ERR_MISSING_ARGS: The "multicastAddress" argument must be specified <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype dropMembership("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "interfaceAddress" argument must be of type string. Received type number (1) <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype addSourceSpecificMembership()
-  throws TypeError ERR_INVALID_ARG_TYPE: The "sourceAddress" argument must be of type string. Received undefined <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype addSourceSpecificMembership("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "groupAddress" argument must be of type string. Received type number (1) <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype dropSourceSpecificMembership()
-  throws TypeError ERR_INVALID_ARG_TYPE: The "sourceAddress" argument must be of type string. Received undefined <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype dropSourceSpecificMembership("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "groupAddress" argument must be of type string. Received type number (1) <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype ref()
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null

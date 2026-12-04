@@ -1,9 +1,21 @@
-import { describe, expect, jest, test } from "bun:test";
+import { dlopen } from "bun:ffi";
+import { exposedInternals } from "bun:internal-for-testing";
+import { describe, expect, jest, spyOn, test } from "bun:test";
 import { createSocket, type Socket, type SocketOptions } from "dgram";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 
-import { bunEnv, bunExe, bunRun, disableAggressiveGCScope, isWindows } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  disableAggressiveGCScope,
+  isIPv6,
+  isLinux,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+} from "harness";
 import path from "path";
 import { nodeDataCases } from "./testdata";
 
@@ -262,6 +274,43 @@ describe.skipIf(isWindows)("cluster", () => {
     expect(stdout).toStartWith("ok: all 4 workers adopted and released the shared descriptor ");
     expect(exitCode).toBe(0);
   }, 40_000);
+
+  test.each([["udp4", "127.0.0.1", "127.0.0.1"], ...(isIPv6() ? [["udp6", "::1%lo", "::1"]] : [])])(
+    "a worker binds %s to %s and a port that is a string",
+    async (type, address, expected) => {
+      using dir = tempDir("dgram-cluster-port", {
+        "index.js": `
+        const cluster = require("node:cluster");
+        const socket = require("node:dgram").createSocket({ type: "${type}", reuseAddr: true });
+        if (cluster.isPrimary) {
+          socket.bind(0, "${address}", () => {
+            cluster.fork({ PORT: socket.address().port }).on("exit", () => socket.close());
+          });
+        } else {
+          socket.bind(process.env.PORT, "${address}", () => {
+            console.log(socket.address().address, socket.address().port === Number(process.env.PORT));
+            cluster.worker.disconnect();
+          });
+        }
+      `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "index.js"],
+        cwd: String(dir),
+        env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${expected} true\n`, stderr: "", exitCode: 0 });
+    },
+  );
+});
+
+test("bind() does not go through Bun.udpSocket", async () => {
+  using udpSocket = spyOn(Bun, "udpSocket");
+  await using socket = createSocket("udp4");
+  await once(socket.bind(0, "127.0.0.1"), "listening");
+  expect(udpSocket).not.toHaveBeenCalled();
 });
 
 describe("after close()", () => {
@@ -411,6 +460,15 @@ test.skipIf(isWindows)("bind({ fd }) rejects a same-tick duplicate adoption", as
   wrap.close();
 });
 
+test.skipIf(isWindows)("bind({ fd }) is listening when it returns", async () => {
+  const wrap = exposedInternals["internal/dgram"]._createSocketHandle("127.0.0.1", 0, "udp4");
+  await using socket = createSocket("udp4");
+  const callback = jest.fn();
+  socket.bind({ fd: wrap.fd }, callback);
+  expect(callback).toHaveBeenCalledTimes(1);
+  expect(socket.address().address).toBe("127.0.0.1");
+});
+
 // The same guard lives in the native layer so `Bun.udpSocket({ fd })` cannot
 // adopt (and later double-close) a descriptor a live socket already owns.
 test.skipIf(isWindows)("Bun.udpSocket({ fd }) rejects a descriptor a live socket already adopted", async () => {
@@ -468,11 +526,7 @@ test.skipIf(isWindows)("connected send() failure reports Node's error shape", as
   });
 });
 
-// The default lookup is dns.lookup, which already answers such a name with
-// ENOTFOUND. A custom lookup can hand the raw string to the native connect,
-// which resolves it synchronously: the same check runs there too, and the
-// socket does not end up marked connected.
-test("connect() with a custom lookup that yields a name that cannot be a hostname reports getaddrinfo ENOTFOUND", async () => {
+test("connect() with a custom lookup that yields a name that cannot be a hostname reports EINVAL", async () => {
   const hostname = "this is not a hostname";
   const socket = createSocket({ type: "udp4", lookup: (address, _family, callback) => callback(null, address, 4) });
   const { promise: bound, resolve: onBound } = Promise.withResolvers<void>();
@@ -487,13 +541,13 @@ test("connect() with a custom lookup that yields a name that cannot be a hostnam
     connected = false;
   }
   socket.close();
-  const { name, code, syscall, hostname: errHostname, message } = err ?? {};
-  expect({ name, code, syscall, hostname: errHostname, message, connected }).toEqual({
+  const { name, code, syscall, address, message } = err ?? {};
+  expect({ name, code, syscall, address, message, connected }).toEqual({
     name: "Error",
-    code: "ENOTFOUND",
-    syscall: "getaddrinfo",
-    hostname,
-    message: `getaddrinfo ENOTFOUND ${hostname}`,
+    code: "EINVAL",
+    syscall: "connect",
+    address: hostname,
+    message: `connect EINVAL ${hostname}:1234`,
     connected: false,
   });
 });
@@ -759,9 +813,9 @@ test.skipIf(isWindows)("adopting a bound fd sets SO_REUSEADDR like uv_udp_open",
 });
 
 test("unconnected socket does not emit ICMP unreachable errors like Node", async () => {
-  const deadPort = await getDeadPort();
-
   const source = createSocket("udp4");
+  await once(source.bind(0, "127.0.0.1"), "listening");
+  const deadPort = await getDeadPort();
   const errors: Error[] = [];
   source.on("error", err => errors.push(err));
 
@@ -817,6 +871,25 @@ describe("an unconnected socket that has sent to a closed port", () => {
     }
     expect(events).toEqual(["a", "b"]);
   });
+
+  test.skipIf(!isLinux)("does not emit the queued error of a descriptor with IP_RECVERR", async () => {
+    using source = await bound();
+    await using target = createSocket("udp4");
+    const fd = await adopt(target, enableRecvErr);
+    const deadPort = await getDeadPort();
+    const errors: string[] = [];
+    target.on("error", err => errors.push(err.message));
+
+    // Connected, send() would reach the kernel at once. This one does in the next tick, before the loop polls.
+    target.send("hello", deadPort, "127.0.0.1");
+    expect(await new Promise(resolve => process.nextTick(() => resolve(hasError(fd, 3000))))).toBe(true);
+    for (let i = 0; i < 1000 && hasError(fd); i++) await new Promise(setImmediate);
+    expect(hasError(fd)).toBe(false);
+
+    source.send("a", target.address().port, "127.0.0.1");
+    expect(String((await once(target, "message"))[0])).toBe("a");
+    expect(errors).toEqual([]);
+  });
 });
 
 // Node/libuv report a send request that was still queued when the socket
@@ -849,18 +922,46 @@ test("close() completes a send still queued behind backpressure with ECANCELED",
   expect(err.message).toStartWith("send ECANCELED");
 });
 
-// handleDrain's break-on-renewed-backpressure → resume path, its per-entry
-// catch (a throwing entry completes as an error and the loop continues), and
+test.each([
+  ["EDESTADDRREQ", (socket: Socket) => socket.disconnect()],
+  ["EBADF", (_: Socket, handle: any) => handle.socket.close()],
+])("a send that is still queued when it cannot go out any more fails with %s", async (code, change) => {
+  await using socket = createSocket("udp4");
+  socket.connectSync(socket.bindSync({ address: "127.0.0.1" }).port);
+  const { handle } = socket[exposedInternals["internal/dgram"].kStateSymbol];
+  handle.sendQueue = [];
+
+  const { promise, resolve } = Promise.withResolvers<any>();
+  socket.send("queued", resolve);
+  change(socket, handle);
+  handle.drain();
+  expect((await promise).message).toBe(`send ${code}`);
+});
+
+test("a send that is queued keeps its length", async () => {
+  await using socket = createSocket("udp4");
+  socket.connectSync(socket.bindSync({ address: "127.0.0.1" }).port);
+  const { handle } = socket[exposedInternals["internal/dgram"].kStateSymbol];
+  handle.sendQueue = [];
+
+  const buffer = new ArrayBuffer(4, { maxByteLength: 12 });
+  socket.send(new Uint8Array(buffer));
+  buffer.resize(12);
+  handle.drain();
+  expect((await once(socket, "message"))[0]).toHaveLength(4);
+});
+
+// handleDrain's break-on-renewed-backpressure → resume path, a failing entry
+// (it completes as an error and the loop continues), and
 // the running-index bookkeeping. Native send is stubbed for a deterministic
-// accept/refuse/throw sequence via the same reach-in as the test above.
-test("handleDrain resumes after renewed backpressure and steps past a throwing entry", async () => {
+// accept/refuse/fail sequence via the same reach-in as the tests above.
+test("handleDrain resumes after renewed backpressure and steps past a failing entry", async () => {
   const { kStateSymbol } = require("bun:internal-for-testing").exposedInternals["internal/dgram"];
   const socket = createSocket("udp4");
   await new Promise<void>(resolve => socket.bind(0, "127.0.0.1", resolve));
   await new Promise<void>(resolve => socket.connect(socket.address().port, "127.0.0.1", resolve));
 
   const handle = socket[kStateSymbol].handle;
-  const realSocket = handle.socket;
   try {
     // Force the queued path: with sendQueue non-undefined every send() lands
     // behind it (handleSend's don't-jump-the-queue check).
@@ -883,8 +984,8 @@ test("handleDrain resumes after renewed backpressure and steps past a throwing e
     });
 
     // First drain: kernel accepts entry 0 and 1, then reports full again.
-    let script: (() => boolean)[] = [() => true, () => true, () => false];
-    handle.socket = { send: () => script.shift()!() };
+    let script = [1, 1, 0];
+    handle.trySend = () => script.shift();
     handle.drain();
     await Promise.all(done.slice(0, 2));
     expect(fired).toEqual([
@@ -900,23 +1001,17 @@ test("handleDrain resumes after renewed backpressure and steps past a throwing e
     // threshold; the still-queued entries stay behind them.
     expect(handle.sendQueue.map((e: any) => e?.length)).toEqual([undefined, undefined, 30, 40]);
 
-    // Second drain: entry 2 throws (a per-entry send failure completes that
+    // Second drain: entry 2 fails (a per-entry send failure completes that
     // request as an error and the loop continues); entry 3 succeeds.
-    const emsgsize = Object.assign(new Error("too big"), { code: "EMSGSIZE" });
-    script = [
-      () => {
-        throw emsgsize;
-      },
-      () => true,
-    ];
+    script = [process.binding("uv").UV_EMSGSIZE, 1];
     handle.drain();
     await Promise.all(done);
-    // Callbacks fired in FIFO send order across both drains, with entry 2's
-    // throw surfacing as a decorated send error.
+    // Callbacks fired in FIFO send order across both drains. Like Node's,
+    // they get the size of the message also with an error.
     expect(fired).toEqual([
       { i: 0, err: null, sent: 10 },
       { i: 1, err: null, sent: 20 },
-      { i: 2, err: "EMSGSIZE", sent: undefined },
+      { i: 2, err: "EMSGSIZE", sent: 30 },
       { i: 3, err: null, sent: 40 },
     ]);
     expect({
@@ -926,7 +1021,6 @@ test("handleDrain resumes after renewed backpressure and steps past a throwing e
       size: handle.queueSize,
     }).toEqual({ queue: undefined, head: 0, count: 0, size: 0 });
   } finally {
-    handle.socket = realSocket;
     socket.close();
   }
 });
@@ -941,65 +1035,67 @@ async function getDeadPort() {
   return deadPort;
 }
 
+async function adopt(socket: Socket, prepare?: (fd: number) => void): Promise<number> {
+  const wrap = exposedInternals["internal/dgram"]._createSocketHandle("127.0.0.1", 0, "udp4");
+  expect(typeof wrap).not.toBe("number");
+  prepare?.(wrap.fd);
+  const listening = once(socket, "listening");
+  socket.bind({ fd: wrap.fd });
+  await listening;
+  return wrap.fd;
+}
+
+function hasError(fd: number, timeoutMs = 0) {
+  const POLLERR = 8;
+  const libc = dlopen(libcPathForDlopen(), { poll: { args: ["ptr", "u64", "i32"], returns: "i32" } });
+  const pollfd = new Int32Array([fd, 0]);
+  libc.symbols.poll(pollfd, 1, timeoutMs);
+  libc.close();
+  return ((pollfd[1] >> 16) & POLLERR) !== 0;
+}
+
+function enableRecvErr(fd: number) {
+  const [IPPROTO_IP, IP_RECVERR] = [0, 11];
+  const libc = dlopen(libcPathForDlopen(), {
+    setsockopt: { args: ["i32", "i32", "i32", "ptr", "u32"], returns: "i32" },
+  });
+  expect(libc.symbols.setsockopt(fd, IPPROTO_IP, IP_RECVERR, new Int32Array([1]), 4)).toBe(0);
+  libc.close();
+}
+
 // A connected socket's ICMP error must be *emitted*, not treated as fatal.
 // On the BSDs there is no error queue, so the kernel only delivers it via the
-// next recvmsg failing with so_error. On Linux there is no IP_RECVERR, so the
-// error queue is empty and the kernel reports a bare EPOLLERR with no EPOLLIN.
-// Either way loop.c used to treat the failure as fatal and silently close the
-// socket; Node emits `recvmsg ECONNREFUSED` and keeps it open.
+// next recvmsg failing with so_error. On Linux the kernel reports a bare EPOLLERR
+// with no EPOLLIN, and the error queue is empty unless the descriptor came with IP_RECVERR.
+// Node emits `recvmsg ECONNREFUSED` and keeps the socket open.
 const icmpBindModes = {
   connected: async (socket: any) => {
     await new Promise<void>(resolve => socket.bind(0, "127.0.0.1", resolve));
   },
-  "adopted + connected": async (socket: any) => {
-    const { _createSocketHandle } = require("bun:internal-for-testing").exposedInternals["internal/dgram"];
-    const wrap = _createSocketHandle("127.0.0.1", 0, "udp4");
-    expect(typeof wrap).not.toBe("number");
-    const { promise, resolve } = Promise.withResolvers<void>();
-    socket.on("listening", resolve);
-    socket.bind({ fd: wrap.fd });
-    await promise;
-  },
+  "adopted + connected": (socket: Socket) => adopt(socket),
+  ...(isLinux && { "adopted with IP_RECVERR + connected": (socket: Socket) => adopt(socket, enableRecvErr) }),
 };
 for (const [kind, bind] of Object.entries(icmpBindModes)) {
   test.skipIf(isWindows)(`${kind} socket emits the ICMP error instead of silently dying`, async () => {
-    const { kStateSymbol } = require("bun:internal-for-testing").exposedInternals["internal/dgram"];
-    const deadPort = await getDeadPort();
-
-    const socket = createSocket("udp4");
-    const { promise: errored, resolve: onError } = Promise.withResolvers<any>();
-    socket.on("error", onError);
+    await using socket = createSocket("udp4");
+    let err: any;
+    socket.on("error", error => (err ??= error));
     await bind(socket);
-    await new Promise<void>(resolve => socket.connect(deadPort, "127.0.0.1", () => resolve()));
+    socket.connectSync(await getDeadPort());
 
-    // Keep sending until the queued ICMP error surfaces. If the native socket
-    // is silently closed instead, fail with that rather than a timeout.
-    const native = socket[kStateSymbol].handle.socket;
-    let stop = false;
-    const pump = (async () => {
-      while (!stop) {
-        if (native.closed) {
-          onError(new Error("native socket was silently closed instead of emitting 'error'"));
-          return;
-        }
-        try {
-          socket.send("x");
-        } catch {}
-        await Bun.sleep(10);
-      }
-    })();
+    const native = socket[exposedInternals["internal/dgram"].kStateSymbol].handle.socket;
+    for (let i = 0; i < 300 && !err && !native.closed; i++) {
+      socket.send("x");
+      await Bun.sleep(10);
+    }
 
-    const err = await errored;
-    stop = true;
-    await pump;
-    expect({ code: err.code, syscall: err.syscall, message: err.message }).toEqual({
+    expect({ closed: native.closed, stack: err?.stack.split("\n")[0], ...err }).toEqual({
+      closed: false,
+      stack: "Error: recvmsg ECONNREFUSED",
+      errno: process.binding("uv").UV_ECONNREFUSED,
       code: "ECONNREFUSED",
       syscall: "recvmsg",
-      message: "recvmsg ECONNREFUSED",
     });
-    // The socket stays usable after the error, like Node's.
-    expect(native.closed).toBe(false);
-    socket.close();
   });
 }
 

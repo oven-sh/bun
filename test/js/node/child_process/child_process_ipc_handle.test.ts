@@ -625,6 +625,34 @@ process.on('message', (m, socket) => {
     },
   );
 
+  test.concurrent.skipIf(isWindows)(
+    "a dgram.Socket keeps its descriptor if a 'listening' listener throws",
+    async () => {
+      using dir = tempDir("ipc-handle-dgram-throws", {
+        "parent.js": `
+const child = require('node:child_process').fork('child.js');
+const socket = require('node:dgram').createSocket('udp4').bind(0, '127.0.0.1', () => child.send('socket', socket));
+child.on('exit', () => socket.close());
+`,
+        "child.js": `
+let received;
+require('node:diagnostics_channel').subscribe('udp.socket', ({ socket }) => {
+  received = socket.on('listening', () => { throw new Error('boom'); });
+});
+process.on('uncaughtException', err => setImmediate(() => {
+  console.log(err.message, received.address().address);
+  received.close();
+  process.disconnect();
+}));
+process.on('message', () => console.log('message'));
+`,
+      });
+      await using proc = Bun.spawn({ cmd: [bunExe(), "parent.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "boom 127.0.0.1\n", stderr: "", exitCode: 0 });
+    },
+  );
+
   test.concurrent("received net.Socket has connecting=false and remoteAddress synchronously", async () => {
     using dir = tempDir("ipc-handle-connecting", {
       "parent.js": `

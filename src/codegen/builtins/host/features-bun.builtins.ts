@@ -351,6 +351,7 @@ export default b.declarations(
     ],
     "Bun.udpSocket",
   ),
+  extendAll(["Udp", "Buffer"], ...nativeBindings("Bindgen", "udp_socket.bind.ts", "open")),
   extendAll(
     ["Udp"],
     "node:dgram",
@@ -359,6 +360,7 @@ export default b.declarations(
     ...nativeBindings(
       "Bindgen",
       "udp_socket.bind.ts",
+      "addressFamily",
       "bufferSize",
       "connect",
       "dgramAdoptFd",
@@ -371,6 +373,9 @@ export default b.declarations(
       "dgramNewSocketFd",
       "disconnect",
       "getFd",
+      "getPeerName",
+      "getSockName",
+      "trySend",
     ),
   ),
 

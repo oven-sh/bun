@@ -66,19 +66,30 @@ describe("udpSocket() and a closed port", () => {
     return { port: socket.port, events, until, [Symbol.dispose]: () => socket.close() };
   }
 
+  // SIO_UDP_CONNRESET is off on Windows.
   test.skipIf(isWindows)("a connected socket gets ECONNREFUSED and stays open", async () => {
-    const { promise, resolve } = Promise.withResolvers<any>();
+    const codes: string[] = [];
     const peer = await udpSocket({ hostname });
-    const socket = await udpSocket({ connect: { hostname, port: peer.port }, socket: { error: resolve } });
+    using socket = await udpSocket({
+      connect: { hostname, port: peer.port },
+      socket: { error: (err: any) => void codes.push(err.code) },
+    });
     peer.close();
-    try {
-      socket.send("a");
-      expect((await promise).code).toBe("ECONNREFUSED");
-      expect(socket.closed).toBe(false);
-      expect(socket.send("b")).toBe(true);
-    } finally {
-      socket.close();
+    // macOS limits the rate of these replies, and send() can be first to see one.
+    let sentAfterError = false;
+    for (let i = 0; i < 300 && codes.length < 2; i++) {
+      try {
+        if (socket.send("a") && codes.length) sentAfterError = true;
+      } catch (err: any) {
+        if (err.code !== "ECONNREFUSED") throw err;
+      }
+      await Bun.sleep(10);
     }
+    expect({ codes, sentAfterError, closed: socket.closed }).toEqual({
+      codes: ["ECONNREFUSED", "ECONNREFUSED"],
+      sentAfterError: true,
+      closed: false,
+    });
   });
 
   test("an unconnected socket sends the next datagram", async () => {

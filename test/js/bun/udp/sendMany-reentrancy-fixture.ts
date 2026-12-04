@@ -42,13 +42,10 @@ const syncLookup: dgram.SocketOptions["lookup"] = (_host, opts: any, cb: any) =>
 };
 
 const target = dgram.createSocket({ type: "udp4", lookup: syncLookup });
-target.bind(0, "127.0.0.1");
-await once(target, "listening");
-const targetPort = target.address().port;
+const targetPort = target.bindSync({ address: "127.0.0.1" }).port;
 
 const sock = dgram.createSocket({ type: "udp4", lookup: syncLookup });
-sock.bind(0, "127.0.0.1");
-await once(sock, "listening");
+sock.bindSync({ address: "127.0.0.1" });
 
 let flipped = false;
 

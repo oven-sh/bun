@@ -2,7 +2,7 @@
 // connect() through an endpoint; a later connect in the other mode must fail
 // loudly instead of silently reusing an engine that cannot frame it.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isASAN, isLinux, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isGlibc, normalizeBunSnapshot, tempDir } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { readFileSync } from "node:fs";
@@ -359,7 +359,8 @@ describe("a handshake in flight", () => {
 
 // lsquic queues a stateless reset for retry when its send fails.
 describe("endpoint.close() with an unsent stateless reset", () => {
-  test.skipIf(!isASAN || !isLinux || !Bun.which("cc"))(
+  // musl declares sendmmsg() and struct msghdr differently.
+  test.skipIf(!isASAN || !isGlibc || !Bun.which("cc"))(
     "frees the reset's connection object",
     async () => {
       using dir = tempDir("quic-unsent-reset", {
@@ -424,7 +425,7 @@ describe("endpoint.close() with an unsent stateless reset", () => {
         cmd: [bunExe(), "-e", fixture],
         env: {
           ...bunEnv,
-          LD_PRELOAD: compileFixture(join(String(dir), "shim.c")),
+          LD_PRELOAD: [compileFixture(join(String(dir), "shim.c")), bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
           NODE_NO_WARNINGS: "1",
           BUN_DESTRUCT_VM_ON_EXIT: "1",
           ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),

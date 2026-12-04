@@ -398,6 +398,7 @@ pub(crate) fn cluster_raw_bind<'a>(
     }
     #[cfg(not(windows))]
     {
+        use crate::socket::udp_socket::sockaddr_for_family;
         use bun_sys::net::{Address, bind, getsockname, setsockopt_int, socket};
         use bun_sys::{CloseOnDrop, Fd};
         use core::ffi::c_int;
@@ -492,10 +493,9 @@ pub(crate) fn cluster_raw_bind<'a>(
                 return Ok(BindResult::Errno(-(libc::EINVAL)));
             };
 
-            let parsed = bun_core::ip_address::parse_strict(addr_bytes)
-                .filter(|ip| ip.is_ipv6() == (family == libc::AF_INET6));
-            let address = if let Some(ip) = parsed {
-                Address::from_ip(ip, port as u16)
+            let is_ipv6 = family == libc::AF_INET6;
+            let address = if let Some(it) = sockaddr_for_family(addr_bytes, port as u16, is_ipv6) {
+                it
             } else {
                 let mut hints: libc::addrinfo = bun_core::ffi::zeroed();
                 hints.ai_family = family;

@@ -1417,10 +1417,18 @@ dgram[Socket][prototype][bind] cew function
 dgram[Socket][prototype][bind]: function function name="" length=2 above=Function extensible=true
 dgram[Socket][prototype][bind][length] c-- number
 dgram[Socket][prototype][bind][name] c-- string
+dgram[Socket][prototype][bindSync] cew function
+dgram[Socket][prototype][bindSync]: function function name="" length=0 above=Function extensible=true
+dgram[Socket][prototype][bindSync][length] c-- number
+dgram[Socket][prototype][bindSync][name] c-- string
 dgram[Socket][prototype][connect] cew function
 dgram[Socket][prototype][connect]: function function name="" length=3 above=Function extensible=true
 dgram[Socket][prototype][connect][length] c-- number
 dgram[Socket][prototype][connect][name] c-- string
+dgram[Socket][prototype][connectSync] cew function
+dgram[Socket][prototype][connectSync]: function function name="" length=2 above=Function extensible=true
+dgram[Socket][prototype][connectSync][length] c-- number
+dgram[Socket][prototype][connectSync][name] c-- string
 dgram[Socket][prototype][disconnect] cew function
 dgram[Socket][prototype][disconnect]: function function name="" length=0 above=Function extensible=true
 dgram[Socket][prototype][disconnect][length] c-- number

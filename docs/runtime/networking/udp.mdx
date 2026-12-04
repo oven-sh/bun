@@ -79,7 +79,9 @@ client.send("Hello");
 
 Connections are implemented at the operating system level, so they can also improve performance.
 
-On Linux and macOS, a connected socket calls its `error` handler with `ECONNREFUSED` if the peer's port is closed. An unconnected socket gets no such error.
+On Linux and macOS, a connected socket learns that the peer's port is closed. It calls the `error` handler with `ECONNREFUSED`, unless the next send comes first: then `send` throws the error, and `sendMany` throws it or returns a smaller number. An unconnected socket gets no such error.
+
+Not every failure is reported. For example, Linux ignores a router's "host unreachable", "network unreachable" and "time exceeded" messages. Use a timeout to notice a peer that is gone.
 
 ### Send many packets at once using `sendMany()`
 

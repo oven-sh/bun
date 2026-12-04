@@ -1215,6 +1215,7 @@ impl Tag {
     #[cfg(not(windows))]
     pub(crate) const getifaddrs: Tag = Tag(116);
     pub(crate) const socket: Tag = Tag(117);
+    pub(crate) const getpeername: Tag = Tag(118);
     // `inotify_init1`/`inotify_add_watch` fold under the generic `.watch`
     // tag; `INotifyWatcher.rs` spells it `.inotify`. Alias to `.watch`
     // so the JS-facing `err.syscall == "watch"` string stays node-compatible.
@@ -1222,7 +1223,7 @@ impl Tag {
     /// The tag name — spelling is frozen (JS-facing
     /// `err.syscall` string; node-compat code matches on it).
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 118] = [
+        const NAMES: [&str; 119] = [
             "TODO",
             "dup",
             "access",
@@ -1342,6 +1343,7 @@ impl Tag {
             "getsockname",
             "getifaddrs",
             "socket",
+            "getpeername",
         ];
         NAMES.get(self.0 as usize).copied().unwrap_or("unknown")
     }
@@ -6824,8 +6826,8 @@ pub mod net {
     mod sock {
         pub(super) use crate::err_with;
         pub(super) use libc::{
-            AF_INET, AF_INET6, bind, connect, getsockname, recvfrom, setsockopt, sockaddr_storage,
-            socklen_t,
+            AF_INET, AF_INET6, bind, connect, getpeername, getsockname, recvfrom, setsockopt,
+            sockaddr_storage, socklen_t,
         };
     }
     #[cfg(windows)]
@@ -6833,8 +6835,8 @@ pub mod net {
         use crate::windows::Win32Error;
         use crate::{Error, Tag};
         pub(super) use bun_windows_sys::ws2_32::{
-            AF_INET, AF_INET6, bind, connect, getsockname, recvfrom, setsockopt, sockaddr_storage,
-            socklen_t,
+            AF_INET, AF_INET6, bind, connect, getpeername, getsockname, recvfrom, setsockopt,
+            sockaddr_storage, socklen_t,
         };
 
         pub(super) fn err_with(tag: Tag) -> Error {
@@ -7158,6 +7160,17 @@ pub mod net {
         Ok(Address { any })
     }
 
+    pub fn getpeername(fd: Fd) -> Maybe<Address> {
+        let mut any: sockaddr_storage = bun_core::ffi::zeroed();
+        let mut len = size_of::<sockaddr_storage>() as socklen_t;
+        // SAFETY: getpeername(2) writes at most `len` bytes into `any`.
+        if unsafe { sock::getpeername(fd.native() as _, (&raw mut any).cast(), &raw mut len) } != 0
+        {
+            return Err(err_with(Tag::getpeername));
+        }
+        Ok(Address { any })
+    }
+
     pub fn setsockopt_int(fd: Fd, level: c_int, name: c_int, value: c_int) -> Maybe<()> {
         let (value, len) = (&raw const value, size_of::<c_int>() as socklen_t);
         // SAFETY: setsockopt(2) reads at most `len` bytes, too few for an option that holds a pointer.
@@ -7192,7 +7205,7 @@ pub mod net {
     pub use posix_impl::*;
     #[cfg(unix)]
     mod posix_impl {
-        use super::{Address, sockaddr_storage};
+        use super::Address;
         use crate::{Fd, Maybe, Tag, err_with, safe_libc};
         use bun_core::ZStr;
         use core::ffi::{c_int, c_uint};
@@ -7233,10 +7246,7 @@ pub mod net {
         }
 
         pub fn is_connected(fd: Fd) -> bool {
-            let mut peer: sockaddr_storage = bun_core::ffi::zeroed();
-            let mut len = size_of::<sockaddr_storage>() as socklen_t;
-            // SAFETY: getpeername(2) writes at most `len` bytes into `peer`.
-            unsafe { libc::getpeername(fd.native(), (&raw mut peer).cast(), &raw mut len) == 0 }
+            super::getpeername(fd).is_ok()
         }
 
         /// 0 if no interface has that name.

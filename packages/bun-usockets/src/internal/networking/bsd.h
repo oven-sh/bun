@@ -57,6 +57,8 @@ struct bsd_addr_t {
 };
 
 #define LIBUS_UDP_RECV_COUNT (LIBUS_RECV_BUFFER_LENGTH / LIBUS_UDP_MAX_SIZE)
+/* Reads of LIBUS_UDP_RECV_COUNT for one event: https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/unix/udp.c#L299-L302 */
+#define LIBUS_UDP_MAX_READS 32
 
 #ifdef __cplusplus
 extern "C" {

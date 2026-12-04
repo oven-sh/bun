@@ -54,7 +54,7 @@ async function measureInstructions(files: number) {
   return Number(counted);
 }
 
-test.skipIf(!isLinux || isDebug || isASAN || !!without("a counter of instructions"))(
+test.skipIf(!isLinux || isDebug || isASAN || !!without("instruction counter"))(
   "instructions grow linearly with the number of test files",
   async () => {
     const few = await measureInstructions(300);

@@ -12,7 +12,7 @@ const program = `
   console.log(add(Number("2"), 3));
 `;
 
-test.skipIf(!isLinux || isASAN || !!without("a C compiler"))(
+test.skipIf(!isLinux || isASAN || !!without("C compiler"))(
   "a compiled program starts when the address it picks is in use",
   async () => {
     using dir = tempDir("aot-place-code", { "main.ts": program });

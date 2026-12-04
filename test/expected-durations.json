@@ -52634,6 +52634,10 @@
     "default": 500,
     "asan": 2000
   },
+  "cli/check/misplaced-module-statements.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/modules-imported-in-two-modes.test.ts": {
     "default": 80,
     "asan": 470,

@@ -9768,6 +9768,32 @@ export class C { run() { return tap(f.go(), x => { const p: never = x; }); } }
       expect(exitCode).toBe(1);
     });
 
+    // m0.ts is checked first. The call of `tap` is resolved a second time inside its first resolution, where `x02` is
+    // circular, so `a` is `any`. That stays until the first resolution is over, after the circular resolutions between
+    // the two. The first resolution alone would infer `any[]` from `x02`.
+    test("a parameter keeps the contextual type of a resolution inside the call's resolution after the circular resolutions between them", async () => {
+      using dir = project({
+        "m0.ts": `import { x11 } from "./m1";
+export declare function wrap<R>(h: () => R): R[];
+export declare function tap<T>(x: T, f?: (x: T) => void): T;
+export const x02 = wrap(() => x11());
+`,
+        "m1.ts": `import { tap, x02 } from "./m0";
+export const x11 = () => tap(x02, a => { const p: never = a; });
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toBe(
+        [
+          "m0.ts(4,14): error TS7022: 'x02' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+          "m0.ts(4,25): error TS7024: Function implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+          "m1.ts(2,14): error TS7023: 'x11' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+          "m1.ts(2,48): error TS2322: Type 'any' is not assignable to type 'never'.",
+        ].join("\n"),
+      );
+      expect(exitCode).toBe(1);
+    });
+
     test("a parameter of a callback in an object or an array keeps the contextual type that a resolution inside the call's resolution assigned", async () => {
       using dir = project({
         "a.ts": `import { C, D, E } from "./b";

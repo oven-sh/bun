@@ -1903,14 +1903,11 @@ impl<'s> Checker<'_, 's> {
                 if callee.is_none() || !matches!(hir[callee].kind, ExprKind::Super) {
                     self.check_type_nodes(file, hir.list_at(hir[c].type_args));
                 }
-                // `getCandidateForOverloadFailure` begins with `checkNodeDeferred(node)`.
-                if (self.p.call_diagnostics)
-                    .get_ref(&self.task, &(file, e))
-                    .is_some()
-                    || self.is_checking_in_flow_loop
-                        && (self.checked_in_flow_loop).contains_key(&Query::ExprInFlowLoop(file, e))
-                {
-                    self.check_node_deferred(file, e);
+                if self.is_call_deferred(file, e) {
+                    // For another file's call, see `publish_unstored_failures`.
+                    if self.task.file == Some(file) {
+                        self.check_node_deferred(file, e);
+                    }
                 } else if ty == TypeId::SILENT_NEVER && self.is_silent_never_signature(file, e) {
                     for x in hir.ids(hir[c].args) {
                         self.leave_unvisited(file, x);

@@ -274,6 +274,21 @@ struct ContextCheck {
     assigned_this: Option<TypeId>,
 }
 
+/// An entry of `Checker::context_checked_under`.
+#[derive(Copy, Clone)]
+struct KeptContextCheck {
+    /// The lowest tainted frame at the check, or the resolution of `keep_context_checks_for_enclosing_resolution`.
+    under: FrameId,
+    function: (FileId, FnId),
+    assigned: AssignedSignature,
+    /// See `ContextCheck::assigned_this`.
+    assigned_this: Option<TypeId>,
+    /// `signature.resolvedReturnType` of the first look, if `is_final` and the next request wouldn't compute another.
+    first_look_return: Option<TypeId>,
+    /// The check read a loop's temporary types, which no later check gets again: it's published when `under` is popped.
+    is_final: bool,
+}
+
 /// A stack in which no function is twice.
 #[derive(Default)]
 struct ContextChecks {
@@ -528,6 +543,8 @@ pub struct Program<'s> {
         ByNode<(FileId, ExprId), TypeId, buffered!(call_return_types, of expressions), &'s Session>,
     /// `links.deferredNodes` for a file that the task wasn't checking at the time. See `check_node_deferred`.
     deferred_nodes: ByNode<(FileId, ExprId), (), buffered!(deferred_nodes), &'s Session>,
+    /// Set by `Checker::publish_unstored_failures`. Until then `is_call_deferred` doesn't read `deferred_nodes`.
+    has_published_unstored_failures: std::sync::atomic::AtomicBool,
     /// `links.jsxFragmentType` of a source file.
     jsx_fragment_types: ByKey<FileId, TypeId, buffered!(jsx_fragment_types), &'s Session>,
     /// `getEffectiveFirstArgumentForJsxSignature` of the signature a JSX element is resolved to,
@@ -818,6 +835,7 @@ impl<'s> Program<'s> {
             calls: ByNode::new_in(&exprs, session),
             call_return_types: ByNode::new_in(&exprs, session),
             deferred_nodes: ByNode::new_in(&exprs, session),
+            has_published_unstored_failures: Default::default(),
             jsx_fragment_types: ByKey::new_in(session),
             blocks_too_large_for_flow_analysis: ByKey::new_in(session),
             jsx_attributes_types: ByNode::new_in(&exprs, session),
@@ -1300,6 +1318,7 @@ impl<'s> Program<'s> {
             signatures_resolved_within: Vec::new(),
             resolutions_with_unused_result: 0,
             errors_of_nested_resolutions: Vec::new(),
+            unstored_call_outcomes: Default::default(),
             restrictive_instantiations: Default::default(),
             unresolved_renamed_params: Default::default(),
             pinned_restrictive_instantiations: Default::default(),
@@ -2730,13 +2749,7 @@ pub struct Checker<'p, 's> {
     /// The functions whose first check isn't published because a frame in progress is tainted, with the index and
     /// serial of the lowest such frame. tsgo sets `NodeCheckFlagsContextChecked` and assigns the parameter types no
     /// matter what's in progress. So until that frame is popped, the function counts as checked, with that signature.
-    context_checked_under: Vec<(
-        usize,
-        u64,
-        (FileId, crate::hir::FnId),
-        AssignedSignature,
-        Option<TypeId>,
-    )>,
+    context_checked_under: Vec<KeptContextCheck>,
     /// The functions whose `this` parameter `type_of_this_parameter` is computing.
     this_parameters_in_progress: smallvec::SmallVec<[(FileId, crate::hir::FnId); 2]>,
     /// The function expressions whose `this` parameter is `any` because nothing says what it is.
@@ -2772,6 +2785,8 @@ pub struct Checker<'p, 's> {
     frames_with_result: std::cell::RefCell<Vec<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
+    /// Whether the last resolution here of a call failed, where no stored signature says it. See `is_call_deferred`.
+    unstored_call_outcomes: FxHashMap<(FileId, ExprId), bool>,
     /// During declaration emit: the indentation depth of the current line.
     declaration_indent: Option<usize>,
     /// `varianceTypeParameter`: its name.

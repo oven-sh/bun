@@ -2105,7 +2105,6 @@ describe.concurrent("bundledDependencies", () => {
           bundledDependencies,
         }),
         "node_modules/no-deps/package.json": JSON.stringify({ name: "no-deps", version: "1.0.0", bundled: true }),
-        ".gitignore": "!node_modules",
       });
       const tarball = await githubTarball("owner-bundled-install-test-7824752", files(["no-deps"]));
       using github = Bun.serve({

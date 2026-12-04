@@ -29,6 +29,7 @@ const script = /* js */ `
         socket.server = null;
       } else {
         socket._readableState = null;
+        server.keepAliveTimeout = 0;
       }
     }
     res.end("ok");

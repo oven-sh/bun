@@ -1429,11 +1429,21 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     TypeNodeKind::Typeof { expr, .. } if expr.is_some() => {
                         let first = first_identifier(hir, expr);
-                        let is_missing = self.bound(file).symbol_of_expr(first).is_none();
-                        if is_missing {
+                        let bound = self.bound(file);
+                        let symbol = bound.symbol_of_expr(first);
+                        if matches!(hir[first].kind, ExprKind::This) {
+                            true
+                        } else if symbol.is_none() {
+                            // What another file declares isn't inside `container`.
                             self.type_from_node(file, name);
+                            false
+                        } else {
+                            // `isNodeDescendantOf`
+                            (bound.symbol(symbol).decls.iter()).any(|&decl| {
+                                hir.find_ancestor(hir.node(decl), |it| it == container)
+                                    .is_some()
+                            })
                         }
-                        !is_missing && hir.kind(container) != Kind::MappedType
                     }
                     TypeNodeKind::Typeof { .. } => true,
                     _ => false,

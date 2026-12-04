@@ -52549,6 +52549,10 @@
     "windows": 160,
     "windows-aarch64": 190
   },
+  "cli/check/expressions-reached-by-messages.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/functions-handed-to-calls-in-their-own-results.test.ts": {
     "default": 110,
     "asan": 368,

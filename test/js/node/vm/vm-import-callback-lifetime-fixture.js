@@ -18,10 +18,15 @@ async function collectGarbage() {
   await collect(() => control.deref() === undefined);
 }
 
+// A registry that is collected itself calls nothing back, and a local that nothing reads again is no reference
+// across an await. So a registry that is only registered with is kept here.
+const registries = [];
+
 const N = 20;
 async function countAlive(build) {
   let finalized = 0;
   const registry = new FinalizationRegistry(() => finalized++);
+  registries.push(registry);
   for (let i = 0; i < N; i++) registry.register(await build(i), undefined);
   // The most recently used context stays alive until another one is used.
   vm.runInContext("1", vm.createContext({}));

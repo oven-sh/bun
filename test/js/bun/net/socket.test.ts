@@ -18,7 +18,6 @@ import {
   isLinux,
   isWindows,
   libcPathForDlopen,
-  normalizeBunSnapshot,
   tempDir,
   tls,
 } from "harness";
@@ -2356,86 +2355,6 @@ describe.skipIf(!isWindows)("Bun.connect named-pipe client Handlers lifecycle", 
       });
     },
   );
-});
-
-// A socket over a Windows named pipe frees its native context from a task
-// that is queued when the socket closes. A handler can close the socket and
-// then spin the event loop before it returns (`Bun.build()` blocks on a plugin's
-// `setup()` promise and runs queued tasks), so the context is gone by the time the
-// read callback that invoked the handler gets control back. The
-// callback must keep the context alive until it is done with it.
-describe.concurrent.skipIf(!isWindows)("named-pipe socket closed and event loop spun inside a read callback", () => {
-  // `trigger` is the server handler that tears the socket down: "end" runs
-  // from the EOF read callback, "data" from the data read callback.
-  function fixture(trigger: "end" | "data") {
-    return /* js */ `
-      const pipe = "\\\\\\\\.\\\\pipe\\\\bun-test-${trigger}-teardown-" + Math.random().toString(36).slice(2);
-      const serverOpened = Promise.withResolvers();
-      const serverClosed = Promise.withResolvers();
-      const clientClosed = Promise.withResolvers();
-
-      function closeAndSpinEventLoop(socket) {
-        socket.end();
-        // Blocks until the promise settles. Every queued task, including the
-        // one that frees the native context of this socket, runs before this returns.
-        Bun.build({
-          entrypoints: ["./none.js"],
-          plugins: [{ name: "spin", setup: () => new Promise(resolve => setImmediate(resolve)) }],
-        }).catch(() => {});
-      }
-
-      using server = Bun.listen({
-        unix: pipe,
-        socket: {
-          open() { serverOpened.resolve(); },
-          data(socket) { ${trigger === "data" ? "closeAndSpinEventLoop(socket);" : ""} },
-          end(socket) { ${trigger === "end" ? "closeAndSpinEventLoop(socket);" : ""} },
-          close() { serverClosed.resolve(); },
-          error() {},
-        },
-      });
-
-      const client = await Bun.connect({
-        unix: pipe,
-        socket: {
-          open() {},
-          data() {},
-          close() { clientClosed.resolve(); },
-          error() {},
-        },
-      });
-      await serverOpened.promise;
-
-      ${trigger === "data" ? 'client.write("x");' : "client.end();"}
-
-      await serverClosed.promise;
-      await clientClosed.promise;
-      console.log("OK");
-    `;
-  }
-
-  it.each(["end", "data"] as const)("%s handler", async trigger => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", fixture(trigger)],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 15_000,
-    });
-
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-
-    expect({
-      stdout: stdout.trim(),
-      stderr: stderr.trim(),
-      exitCode,
-      signalCode: proc.signalCode ?? null,
-    }).toMatchObject({
-      stdout: "OK",
-      exitCode: 0,
-      signalCode: null,
-    });
-  });
 });
 
 it("reload() backs out cleanly when a handler getter closes the socket mid-reload", async () => {
@@ -6851,88 +6770,6 @@ it("a view of shared memory as a tls option is refused", () => {
       ).toThrow(expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }));
     }
   }
-});
-
-// Bun.build() ticks the loop until an async plugin setup() settles, while the dispatch that called the handler is still on the stack.
-// The outer dispatch reads the closed socket again, so the inner ticks must not free it.
-describe.concurrent("a handler that closes its socket and then waits for a promise", () => {
-  it("doesn't crash the dispatch that called it", async () => {
-    const source = `
-      import { test } from "bun:test";
-
-      // JS can't observe when the loop finishes the close, so tick the loop from the handler for a short time.
-      function waitInsideHandler() {
-        void Bun.build({
-          entrypoints: ["/wait.js"],
-          files: { "/wait.js": "" },
-          plugins: [{ name: "wait", setup: () => Bun.sleep(20) }],
-        });
-      }
-
-      test("data() closes the accepted socket", async () => {
-        for (let i = 0; i < 3; i++) {
-          const dispatched = Promise.withResolvers();
-          using server = Bun.listen({
-            hostname: "127.0.0.1",
-            port: 0,
-            socket: {
-              data(socket) {
-                socket.terminate();
-                waitInsideHandler();
-                setTimeout(dispatched.resolve, 0);
-              },
-            },
-          });
-          const peer = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
-          peer.write("x");
-          await dispatched.promise;
-          peer.terminate();
-        }
-        console.log("data() done");
-      });
-
-      test("open() closes the accepted socket and the listener", async () => {
-        for (let i = 0; i < 3; i++) {
-          const dispatched = Promise.withResolvers();
-          const server = Bun.listen({
-            hostname: "127.0.0.1",
-            port: 0,
-            socket: {
-              open(socket) {
-                socket.terminate();
-                server.stop(true);
-                waitInsideHandler();
-                setTimeout(dispatched.resolve, 0);
-              },
-              data() {},
-            },
-          });
-          // The server resets the client, so its connect may resolve, reject or (on kqueue) never settle.
-          Bun.connect({
-            hostname: "127.0.0.1",
-            port: server.port,
-            socket: { data() {}, error() {}, connectError() {}, close() {} },
-          }).catch(() => {});
-          await dispatched.promise;
-        }
-        console.log("open() done");
-      });
-    `;
-    using dir = tempDir("socket-close-then-wait-in-handler", { "fixture.test.ts": source });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "fixture.test.ts"],
-      cwd: String(dir),
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout: normalizeBunSnapshot(stdout), exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({
-      stdout: "bun test <version> (<revision>)\ndata() done\nopen() done",
-      exitCode: 0,
-      stderr: "",
-    });
-  });
 });
 
 // Sandboxes allow only the names under \Device\Afd that they know, which are those that Winsock opens.

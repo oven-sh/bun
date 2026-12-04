@@ -449,7 +449,7 @@ impl Debugger {
 /// `BUN_INSPECT`, or a previous `inspector.open()`), when called off the main
 /// thread, or when the debugger thread could not be started.
 // HOST_EXPORT(Debugger__startNodeInspectorServer, c)
-pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: bool) -> bool {
+pub fn start_node_inspector_server(url: &mut BunString) -> bool {
     let this: &VirtualMachine = VirtualMachine::get();
     if !this.is_main_thread.get() {
         return false;
@@ -463,11 +463,6 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     let url_bytes: &'static [u8] = Box::leak(url.to_owned_slice().into_boxed_slice());
     let dbg: &'static Debugger = Box::leak(Box::new(Debugger {
         path_or_port: Some(url_bytes),
-        wait_for_connection: Cell::new(if wait_for_connection {
-            Wait::Forever
-        } else {
-            Wait::Off
-        }),
         protocol: Protocol::NodeInspector,
         ..Default::default()
     }));
@@ -493,49 +488,11 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     }
 
     // Install Bun's controller before any yield can let a client
-    // connectFrontend() to JSC's default one; the waiting path's later call
-    // from wait_for_debugger_if_necessary is then a bunControllerInstalled
-    // no-op that only handles the block.
+    // connectFrontend() to JSC's default one.
     Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+    bun_analytics::features::debugger.fetch_add(1, Ordering::Relaxed);
 
     true
-}
-
-/// `inspector.open(port, host, true)` / `inspector.waitForDebugger()` — block,
-/// ticking the event loop, until a frontend connects to the inspector.
-// HOST_EXPORT(Debugger__waitForNodeInspectorConnection, c)
-pub fn wait_for_node_inspector_connection() {
-    // Node blocks on every waitForDebugger() call for a fresh
-    // Runtime.runIfWaitingForDebugger, even if a frontend already resolved a
-    // previous wait — see test-inspector-wait-for-connection.js.
-    let this = VirtualMachine::get();
-    {
-        let Some(dbg) = this.debugger.get() else {
-            return;
-        };
-        if dbg.wait_for_connection.get() == Wait::Off {
-            // Mirror `create()`: the ref pairs with the unref in `did_connect`.
-            dbg.wait_for_connection.set(Wait::Forever);
-            dbg.poll_ref.ref_(js_vm_ctx());
-        }
-        dbg.must_block_until_connected.set(true);
-    }
-    Debugger::wait_for_debugger_if_necessary(this);
-}
-
-/// The debugger thread reported that `Bun.serve` failed (e.g. EADDRINUSE) —
-/// undo `create()`'s `poll_ref.ref_()` so the process can exit. Without this
-/// the ref leaks and the event loop never drains.
-// HOST_EXPORT(Debugger__abandonNodeInspectorWait, c)
-pub fn abandon_node_inspector_wait() {
-    let Some(dbg) = VirtualMachine::get().debugger.get() else {
-        return;
-    };
-    if dbg.wait_for_connection.get() != Wait::Off {
-        dbg.wait_for_connection.set(Wait::Off);
-        dbg.must_block_until_connected.set(false);
-        dbg.poll_ref.unref(js_vm_ctx());
-    }
 }
 
 // HOST_EXPORT(Debugger__didConnect, c)

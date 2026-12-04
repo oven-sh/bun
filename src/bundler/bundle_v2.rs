@@ -7605,7 +7605,7 @@ pub mod bv2_impl {
         pub(crate) default_alias_of: bun_ast::Ref,
         /// `Found` in the resolved exports of this file. `value.source_index`
         /// is another file if the export came through `export *`
-        /// (`LinkerGraph::export_star_statement`). Invalid otherwise.
+        /// (`LinkerGraph::export_star_statements`). Invalid otherwise.
         pub(crate) exporter: Index,
     }
 

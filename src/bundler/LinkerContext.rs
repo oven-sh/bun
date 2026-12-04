@@ -3497,8 +3497,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     // module also depends on the statement that initializes that module
                     if let Some(statement) = self
                         .export_star_statements
-                        .get(&(advanced.exporter.get(), next_tracker.import_ref))
-                        .copied()
+                        .get(advanced.exporter.get(), next_tracker.import_ref)
                     {
                         re_exports.push(statement);
                     }

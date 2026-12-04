@@ -412,7 +412,11 @@ impl LinkerContext<'_, '_> {
             let exp = resolved_exports.get(alias).unwrap();
             let mut exp_data = exp.data;
 
-            if let Some(statement) = self.graph.export_star_statement(id, exp_data.import_ref) {
+            if let Some(statement) = self
+                .graph
+                .export_star_statements
+                .get(id, exp_data.import_ref)
+            {
                 ns_export_dependencies.push(statement);
             }
 

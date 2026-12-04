@@ -402,7 +402,7 @@ fn chunks_of_export_star_statements(c: &LinkerContext, chunks: &[Chunk]) -> Vec<
         }
     }
     let mut statements = bun_collections::HashMap::<(u32, u32), ()>::default();
-    for statement in c.graph.export_star_statements.values() {
+    for statement in c.graph.export_star_statements.statements() {
         statements.insert((statement.source_index.get(), statement.part_index), ());
     }
     let parts = c.graph.ast.items_parts();

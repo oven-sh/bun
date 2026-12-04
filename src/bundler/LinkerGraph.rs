@@ -268,7 +268,33 @@ pub struct LinkerGraph<'a> {
     pub(crate) html_source_indices: Vec<u32>,
 }
 
-pub(crate) type ExportStarStatements = bun_collections::HashMap<(u32, Ref), Dependency>;
+/// See `LinkerGraph::export_star_statements`.
+#[derive(Default)]
+pub(crate) struct ExportStarStatements(bun_collections::HashMap<(u32, Ref), Dependency>);
+
+impl ExportStarStatements {
+    /// `symbol` is the export's `import_ref` in `file`'s resolved exports.
+    #[inline]
+    pub(crate) fn get(&self, file: u32, symbol: Ref) -> Option<Dependency> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&(file, symbol)).copied()
+    }
+
+    pub(crate) fn insert(&mut self, file: u32, symbol: Ref, statement: Dependency) {
+        self.0.insert((file, symbol), statement);
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn statements(&self) -> impl Iterator<Item = &Dependency> {
+        self.0.values()
+    }
+}
 
 impl Drop for LinkerGraph<'_> {
     fn drop(&mut self) {
@@ -297,16 +323,6 @@ impl<'a> LinkerGraph<'a> {
     #[inline]
     pub(crate) fn arena(&self) -> &'a Arena {
         self.bump
-    }
-
-    /// See `export_star_statements`. `symbol` is the export's `import_ref` in
-    /// `file`'s resolved exports.
-    #[inline]
-    pub(crate) fn export_star_statement(&self, file: u32, symbol: Ref) -> Option<Dependency> {
-        if self.export_star_statements.is_empty() {
-            return None;
-        }
-        self.export_star_statements.get(&(file, symbol)).copied()
     }
 
     pub(crate) fn new(bump: &'a Arena) -> Self {

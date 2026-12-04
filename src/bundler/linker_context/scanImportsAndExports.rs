@@ -930,8 +930,7 @@ pub(crate) fn scan_imports_and_exports(
                     if let Some(statement) = this
                         .graph
                         .export_star_statements
-                        .get(&(source_index, target_ref))
-                        .copied()
+                        .get(source_index, target_ref)
                     {
                         dependencies.push(statement);
                     }
@@ -1681,7 +1680,7 @@ impl ExportStarContext {
                     };
                     if let Some(statement) = init_statement {
                         self.statements
-                            .insert((target_id as u32, name.ref_), statement);
+                            .insert(target_id as u32, name.ref_, statement);
                     }
 
                     // Make sure the symbol is marked as imported so that code splitting

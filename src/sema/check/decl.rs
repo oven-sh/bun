@@ -2972,8 +2972,14 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_type_from_node(&mut self, file: FileId, node: TypeNodeId) -> TypeId {
+        let hir = self.hir(file);
+        // `checkWithStatement` doesn't check the body.
+        if !hir.with_bodies.is_empty() && hir.is_in_with(hir[node].pos) {
+            cold_path();
+            self.keep_until_checked();
+        }
         let q = Query::TypeNode(file, node);
-        let is_type_query = matches!(self.hir(file)[node].kind, TypeNodeKind::Typeof { .. });
+        let is_type_query = matches!(hir[node].kind, TypeNodeKind::Typeof { .. });
         // `getTypeFromTypeQueryNode` has no re-entrancy guard, and its operand is checked with
         // `flowLoopStack` as it is. A back edge of a loop that leads to the node again ends at that
         // loop, as in `recheck_in_flow_loop`.

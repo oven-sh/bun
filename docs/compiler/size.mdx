@@ -57,14 +57,8 @@ With `external-import` and `build-option`, `--trim` keeps almost every API. With
 ## Make it smaller
 
 - `--disallow-code-generation-from-strings` removes the parser and the interpreter. `eval` and `new Function` then throw.
-- `--trim-locales en,de` removes the `Intl` data for every other locale. A call that needs the data of another locale exits the process.
+- `--trim-locales en,de` removes the `Intl` data for every other locale. A call that needs that data exits the process with code 70.
 - `--no-compile-function-source` removes the source text of functions. `fn.toString()` then returns `[native code]`, and an error message [quotes less](/compiler/compatibility) of the code that failed.
-
-Without `--trim-locales`, Bun keeps the locales that your code passes as constants, as in `toLocaleString("de")`. One call with a computed locale, or with none, keeps them all. The flag has no effect on macOS, where Bun uses the system's ICU library.
-
-`Intl` uses its default locale in place of a locale that it doesn't support, such as `tl`. On Linux the default locale is `en-US`, so Bun keeps English for that constant. On Windows it is the display language, so Bun keeps all locales. The same goes for a locale that only `Intl.Collator` doesn't support, such as `eu`, if your code compares strings. A locale that Bun has no data for, such as `und`, keeps all locales on both. `--explain=trim` shows why English or all locales stay.
-
-With `--trim-locales`, the default locale is `en-US` on a system whose language was removed, also for `toLocaleUpperCase()` and `toLocaleLowerCase()`. List `en` if a call passes no locale, or a locale that Bun has no data for. Bun adds `en` when you list a locale such as `tl`. `Intl.supportedValuesOf("collation")` returns the collations of the locales that stay.
 
 ### Turn off code from strings
 
@@ -73,6 +67,39 @@ The most common blocker is a dependency that calls `new Function`. With [`--disa
 A library that tries `new Function` in a `try` block falls back to plain code. A library that needs generated code throws instead. To find out before you build, run your program with `bun --disallow-code-generation-from-strings`.
 
 As in Node.js, the flag doesn't cover `node:vm` and `module._compile`. Use `=strict` to turn those off too.
+
+### Keep fewer locales
+
+`--trim` keeps the locales that your code passes as constants. One call with a computed locale, or with none, keeps them all. So can a locale that `Intl` doesn't support. `--explain=trim` prints the locales, or why Bun keeps them all.
+
+```ts price.ts icon="/icons/typescript.svg"
+console.log(Number(process.argv[2]).toLocaleString("de"));
+```
+
+```bash terminal icon="terminal"
+bun check --aot --explain=trim ./price.ts
+```
+
+```txt
+aot: trim: locales: de
+```
+
+To pick the locales yourself, pass `--trim-locales`.
+
+```bash terminal icon="terminal"
+bun compile --trim-locales en,de ./price.ts
+```
+
+List `en` if a call passes no locale, or one that `Intl` doesn't support. These calls use the default locale.
+
+| System  | Default locale                                                     |
+| ------- | ------------------------------------------------------------------ |
+| Linux   | `en-US`                                                            |
+| Windows | The display language, or `en-US` if `--trim` removed that language |
+
+`toLocaleUpperCase()` and `toLocaleLowerCase()` use the default locale too. `Intl.supportedValuesOf("collation")` only returns the collations of the locales that stay.
+
+On macOS, Bun uses the system's ICU library, so `--trim-locales` has no effect.
 
 ## Using a removed feature
 

@@ -444,22 +444,22 @@ fn locale_line_says_what_stays_for_unsupported_tag() {
     let cases = [
         (
             LocaleFallback::English(tag("tl")),
-            "locales: eu, tl, and en because Intl can use en-US in place of tl (console.log) at src/a.ts:2:14",
+            "locales: eu, tl, and en because Intl can fall back to en-US for tl (console.log) at src/a.ts:2:14",
             LINE_2_COLUMN_14,
         ),
         (
             LocaleFallback::All(tag("tl")),
-            "locales: all, because Intl can use the system's locale in place of tl (console.log) at src/a.ts:2:14",
+            "locales: all, because Intl can fall back to the system's locale for tl (console.log) at src/a.ts:2:14",
             LINE_2_COLUMN_14,
         ),
         (
             LocaleFallback::AllForCollator(tag("eu")),
-            "locales: all, because Intl.Collator stays and can use the system's locale in place of eu (console.log) at src/a.ts:1:5",
+            "locales: all, because Intl.Collator is kept and can fall back to the system's locale for eu (console.log) at src/a.ts:1:5",
             LINE_1_COLUMN_5,
         ),
         (
             LocaleFallback::AllWithoutData(tag("eu")),
-            "locales: all, because there's no data for a locale named eu (console.log) at src/a.ts:1:5",
+            "locales: all, because Bun has no data for the locale eu (console.log) at src/a.ts:1:5",
             LINE_1_COLUMN_5,
         ),
     ];
@@ -470,7 +470,7 @@ fn locale_line_says_what_stays_for_unsupported_tag() {
         );
     }
     fixture.options.trim.locales = Some(vec![(&b"sh"[..]).into()]);
-    let text = "locales: sh: listed in compile.trim.locales, and en because Intl can use en-US in place of sh";
+    let text = "locales: sh: listed in compile.trim.locales, and en because Intl can fall back to en-US for sh";
     assert_eq!(
         text_with(&fixture, LocaleFallback::English(tag("sh"))),
         line(text, None)

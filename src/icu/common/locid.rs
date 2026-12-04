@@ -549,23 +549,18 @@ pub(crate) fn is_language_removed(locale: &Locale) -> Result<bool, UErrorCode> {
         U_ICUDATA_ZONE,
         U_ICUDATA_ALIAS,
     ];
-    let name = locale.get_base_name();
-    if name == b"en_US" {
+    let mut name = locale.get_base_name();
+    if matches!(name, b"en_US" | b"") {
         return Ok(false);
     }
-    let has_files = searches_files()?;
-    let lacks_file = || TREES.iter().any(|tree| ures_lacks_file(tree, name));
-    Ok(
-        match TREES.iter().find_map(|tree| ures_is_removed(tree, name)) {
-            Some(is_removed) => is_removed && (!has_files || lacks_file()),
-            // A language without data gets the text of en_US if the default locale was removed. Its plurals don't fit that.
-            None => {
-                let fallbacks = [default_locale().get_base_name(), b"en"];
-                let are_removed = fallbacks.map(|it| ures_is_removed(U_ICUDATA_CURR, it));
-                !has_files && are_removed == [Some(true), Some(false)]
-            }
-        },
-    )
+    let mut is_removed = TREES.iter().find_map(|tree| ures_is_removed(tree, name));
+    if is_removed.is_none() {
+        // A language without data gets its text from the default locale. All that formats text keeps this tree.
+        name = default_locale().get_base_name();
+        is_removed = ures_is_removed(U_ICUDATA_CURR, name);
+    }
+    Ok(is_removed == Some(true)
+        && (!searches_files()? || TREES.iter().any(|tree| ures_lacks_file(tree, name))))
 }
 
 /// Sets the host's locale if `id` is `None`. Does nothing if `id` is ill-formed.

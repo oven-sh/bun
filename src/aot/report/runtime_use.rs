@@ -301,7 +301,7 @@ fn locale_line(input: &ReportInput<'_>, positions: &mut Positions<'_>) -> Report
             };
             let is_key = builtin_of(record.builtin) == Some(BuiltinId::IntlSupportedValuesOf);
             let why: &[u8] = match record.kind {
-                _ if is_key => b"a call lists values that can come from any locale",
+                _ if is_key => b"a call lists supported values",
                 LocaleUseKind::HostDefault => b"a call passes no locale, so the system's applies",
                 LocaleUseKind::Unknown | LocaleUseKind::Constant => b"the locale isn't a constant",
             };
@@ -315,18 +315,16 @@ fn locale_line(input: &ReportInput<'_>, positions: &mut Positions<'_>) -> Report
 
 fn explain_fallback(fallback: &LocaleFallback) -> (&'static [u8], &LocaleTag) {
     match fallback {
-        LocaleFallback::English(tag) => (b", and en because Intl can use en-US in place of ", tag),
+        LocaleFallback::English(tag) => (b", and en because Intl can fall back to en-US for ", tag),
         LocaleFallback::All(tag) => (
-            b", because Intl can use the system's locale in place of ",
+            b", because Intl can fall back to the system's locale for ",
             tag,
         ),
         LocaleFallback::AllForCollator(tag) => (
-            b", because Intl.Collator stays and can use the system's locale in place of ",
+            b", because Intl.Collator is kept and can fall back to the system's locale for ",
             tag,
         ),
-        LocaleFallback::AllWithoutData(tag) => {
-            (b", because there's no data for a locale named ", tag)
-        }
+        LocaleFallback::AllWithoutData(tag) => (b", because Bun has no data for the locale ", tag),
     }
 }
 

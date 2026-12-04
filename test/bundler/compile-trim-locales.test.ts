@@ -49,6 +49,9 @@ console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFo
   "removed.ts": `console.log(new Date(0).toLocaleDateString(process.argv[2], { timeZone: "UTC" }));`,
 };
 
+// It is printed through C's stderr.
+const wasRemoved = `error: the locale data this program needs was removed by --trim. Add the locale to compile.trim.locales to keep it.${isWindows ? "\r\n" : "\n"}`;
+
 (canTrim ? describe.concurrent : describe.skip)("--trim-locales", () => {
   for (const flags of [[], ["--aot"]]) {
     const how = ["--compile", ...flags].join(" ");
@@ -116,8 +119,7 @@ console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFo
           }).toEqual({
             host,
             stdout: "",
-            // It is printed through C's stderr.
-            stderr: `error: the locale data this program needs was removed by --trim. Add the locale to compile.trim.locales to keep it.${isWindows ? "\r\n" : "\n"}`,
+            stderr: wasRemoved,
             exitCode: 70,
           });
         }
@@ -192,7 +194,7 @@ for (const tag of process.argv.slice(2)) {${formatsIn("tag")}
     expect(await run([executable, ...replaced], folder, english)).toEqual(
       await runWhole("arguments.ts", replaced, english),
     );
-    expect(await run([executable, "en"], folder, english)).toMatchObject({ exitCode: 70 });
+    expect(await run([executable, "en"], folder, english)).toMatchObject({ stderr: wasRemoved, exitCode: 70 });
   });
 
   test("--trim-locales=he,id,ro serves the old codes", async () => {
@@ -281,12 +283,8 @@ for (const tag of process.argv.slice(2)) {${formatsIn("tag")}
       const [{ executable }, { executable: noEnglish }] = await Promise.all([withEnglish(), withoutEnglish()]);
       const env = afterSetlocale("quz_PE", inLanguage("sv_SE.UTF-8"));
       expect(await run([executable, "xx"], folder, env)).toEqual(await runWhole("arguments.ts", ["xx"], english));
-      const { stdout, stderr, exitCode } = await run([noEnglish, "xx"], folder, env);
-      expect({ names: stdout.split("\n").slice(2, 5), stderr, exitCode }).toEqual({
-        names: ["2.00 EUR", "2 l", "de JP"],
-        stderr: "",
-        exitCode: 0,
-      });
+      expect(await run([noEnglish, "xx"], folder, env)).toMatchObject({ stderr: wasRemoved, exitCode: 70 });
+      expect(await run([noEnglish, "eu"], folder, env)).toEqual(await runWhole("arguments.ts", ["eu"], english));
     });
   });
 });

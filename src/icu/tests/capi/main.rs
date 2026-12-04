@@ -409,12 +409,12 @@ fn removed_languages() {
             c"sv@collation=trad",
             c"sv__EURO",
             c"sv-SE-variant1-variant2-variant3-variant4-variant5-variant6-variant7-variant8",
+            // They fall back to the default locale.
+            c"zz",
+            c"_SE",
         ],
     );
-    check_removed(
-        false,
-        &[c"en-US", c"fr-CA", c"de", c"zz", c"root", c"", c"_SE"],
-    );
+    check_removed(false, &[c"en-US", c"fr-CA", c"de", c"root", c"", c"und"]);
 }
 
 #[test]

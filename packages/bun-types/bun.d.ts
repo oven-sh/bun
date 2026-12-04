@@ -4006,9 +4006,7 @@ declare module "bun" {
      * if one of them isn't a constant. If a call needs the data of a locale that was removed, the
      * process exits with code 70. It has no effect on macOS, where Bun uses the system's ICU.
      *
-     * The default locale is `"en-US"` on Linux, and on a system whose language was removed. List
-     * `"en"` if a call passes no locale, or a locale that Bun has no data for. Bun adds `"en"` when
-     * you list a locale that `Intl` replaces by its default locale, such as `"tl"`.
+     * List `"en"` if a call passes no locale, or one that `Intl` doesn't support.
      *
      * Equivalent CLI flag: `--trim-locales`, which implies `--trim`
      */

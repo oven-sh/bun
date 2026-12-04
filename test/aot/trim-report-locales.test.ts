@@ -23,7 +23,7 @@ async function localesOf(text: string) {
     .map(line => line.slice(prefix.length));
 }
 const notConstant = "all, because the locale isn't a constant";
-const listsValues = "all, because a call lists values that can come from any locale";
+const listsValues = "all, because a call lists supported values";
 const leftOut = "all, because a call passes no locale, so the system's applies";
 
 describe.concurrent("locales", () => {
@@ -168,14 +168,14 @@ describe.concurrent("locales", () => {
     expect(await localesOf(text)).toEqual([locales]);
   });
 
-  // The default locale of Intl takes the place of these: the display language of Windows, en-US elsewhere.
+  // Intl falls back to its default locale: the display language on Windows, en-US elsewhere.
   const allFor = (service: string, tag: string) =>
-    `all, because ${service} can use the system's locale in place of ${tag}`;
+    `all, because ${service} can fall back to the system's locale for ${tag}`;
   test.skipIf(!!without("--trim support") || isMacOS).each([
     [
       "that Intl doesn't support",
       `console.log(process.pid.toLocaleString("tl"), process.pid.toLocaleString("de"));`,
-      (isWindows ? allFor("Intl", "tl") : "de, tl, and en because Intl can use en-US in place of tl") +
+      (isWindows ? allFor("Intl", "tl") : "de, tl, and en because Intl can fall back to en-US for tl") +
         " (Number.prototype.toLocaleString) at main.ts:2:40",
     ],
     [
@@ -186,12 +186,14 @@ describe.concurrent("locales", () => {
     [
       "without data",
       `console.log(process.pid.toLocaleString("zh-hakka"));`,
-      "all, because there's no data for a locale named hak (Number.prototype.toLocaleString) at main.ts:2:40",
+      "all, because Bun has no data for the locale hak (Number.prototype.toLocaleString) at main.ts:2:40",
     ],
     [
       "without a collator",
       `console.log(String(process.pid).localeCompare("b", "eu"));`,
-      isWindows ? allFor("Intl.Collator stays and", "eu") + " (String.prototype.localeCompare) at main.ts:2:52" : "eu",
+      isWindows
+        ? allFor("Intl.Collator is kept and", "eu") + " (String.prototype.localeCompare) at main.ts:2:52"
+        : "eu",
     ],
     ["without a collator, where nothing is compared", `console.log(process.pid.toLocaleString("eu"));`, "eu"],
     ["with a collator", `console.log(String(process.pid).localeCompare("b", "sv"));`, "sv"],

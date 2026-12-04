@@ -94,6 +94,7 @@ export function loadAndResolvePluginsForServe(
         onstart_promises_array,
         i === plugins.length - 1,
         false,
+        runSetupFn,
       ] satisfies Parameters<typeof runSetupFunction>);
     }
     if (onstart_promises_array !== undefined) {
@@ -151,15 +152,20 @@ export function runOnEndCallbacks(
  *
  * Any `onStart()` callbacks are invoked here and their promises appended to the `promises` array parameter.
  * The `promises` parameter remains undefined if no `onStart()` callbacks are defined.
+ * It is a promise if the plugin before has not finished: then `setup` runs once it has.
  */
 export function runSetupFunction(
   this: $Node.BundlerPlugin,
   setup: $Node.BundlerPlugin.Setup,
   config: $Node.BundlerPlugin.Config,
-  promises: Promise<unknown>[] | undefined,
+  promises: Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined,
   is_last: boolean,
   isBake: boolean,
+  runSetupFn: AnyFunction,
 ): Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined {
+  if ($isPromise<Promise<unknown>[] | undefined>(promises)) {
+    return promises.$then(promises => runSetupFn.$call(this, setup, config, promises, is_last, isBake, runSetupFn));
+  }
   type OnLoadCallback = $Node.BundlerPlugin.OnLoadCallback;
   type OnResolveCallback = $Node.BundlerPlugin.OnResolveCallback;
   this.promises = promises;

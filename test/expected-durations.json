@@ -11924,13 +11924,6 @@
     "windows": 100,
     "windows-aarch64": 200
   },
-  "js/bun/spawn/pidfd-exit-nested-tick.test.ts": {
-    "default": 100,
-    "asan": 100,
-    "musl": 100,
-    "windows": 100,
-    "windows-aarch64": 100
-  },
   "js/bun/spawn/readablestream-helpers.test.ts": {
     "default": 100,
     "asan": 910,

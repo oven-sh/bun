@@ -781,10 +781,10 @@ test.concurrent.each(["lazy", "async"])(
   },
 );
 
-// The same buffer, reached by the client alone: no server API call and no
-// nested event loop. The head is split, the request declares a body it never
-// sends, and `Connection: close` makes the completed response close the socket
-// inside the dispatch. The pending `req.text()` then rejects, and its handler
+// The same buffer, reached by the client alone: no server API call. The head is
+// split, the request declares a body it never sends, and
+// `Connection: close` makes the completed response close the socket inside the
+// dispatch. The pending `req.text()` then rejects, and its handler
 // reads a url and headers that the close already freed.
 test.concurrent("a split request head survives a Connection: close response on an unfinished body", async () => {
   expect(

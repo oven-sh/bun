@@ -1399,6 +1399,114 @@ describe("Bun.build", () => {
     }
   });
 
+  describe("a plugin setup() that is still pending", () => {
+    const input = { entrypoints: ["/a.js"], files: { "/a.js": "console.log(VALUE);" } };
+
+    test("returns at once and runs the remaining setups in order", async () => {
+      const events: string[] = [];
+      const step = async (name: string) => {
+        events.push(name);
+        await new Promise(setImmediate);
+        events.push(name + " done");
+      };
+      const build = Bun.build({
+        ...input,
+        plugins: [
+          {
+            name: "first",
+            async setup(build) {
+              build.onStart(() => step("onStart"));
+              await step("first");
+              build.config.define = { VALUE: "1" };
+            },
+          },
+          {
+            name: "second",
+            async setup(build) {
+              await step("second sees " + build.config.define!.VALUE);
+              build.config.define!.VALUE = "2";
+            },
+          },
+        ],
+      });
+      events.push("returned");
+      Bun.gc(true);
+      expect(await (await build).outputs[0].text()).toContain("console.log(2)");
+      expect(events).toEqual([
+        "onStart",
+        "first",
+        "returned",
+        "onStart done",
+        "first done",
+        "second sees 1",
+        "second sees 1 done",
+      ]);
+    });
+
+    test.each<[string, Bun.BunPlugin["setup"], string]>([
+      ["rejects", () => Promise.reject(new Error("from setup")), "from setup"],
+      ["waits for an onStart() that rejects", b => void b.onStart(() => Promise.reject(new Error("start"))), "start"],
+      ["makes the config invalid", async b => void (await 0, (b.config.format = "x" as any)), "format must be one of"],
+    ])("rejects the promise if it %s", async (_, setup, message) => {
+      const build = Bun.build({ ...input, plugins: [{ name: "p", setup }] });
+      await expect(build).rejects.toThrow(message);
+    });
+
+    test("skips the plugins after one that rejects", async () => {
+      let ran = false;
+      const build = Bun.build({
+        ...input,
+        plugins: [
+          { name: "first", setup: () => Promise.reject(new Error("from setup")) },
+          { name: "second", setup: () => void (ran = true) },
+        ],
+      });
+      await expect(build).rejects.toThrow("from setup");
+      expect(ran).toBe(false);
+    });
+
+    test("reads the plugin after it once it has finished", async () => {
+      const plugins: Bun.BunPlugin[] = [
+        { name: "first", setup: async build => void (await 0, (build.config.plugins[1] = { name: "" } as any)) },
+        { name: "second", setup() {} },
+      ];
+      await expect(Bun.build({ ...input, plugins })).rejects.toThrow("Expected plugin to have a non-empty name");
+    });
+
+    test.concurrent("does not call Promise.prototype.then", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `delete Promise.prototype.then;
+           const plugins = [{ name: "p", setup: () => new Promise(setImmediate) }];
+           console.log((await Bun.build({ ...${JSON.stringify(input)}, plugins })).success);`,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("does not keep the process alive or leak the plugin if it never settles", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `Bun.build({ entrypoints: ["/a.js"], plugins: [{ name: "p", setup: () => new Promise(() => {}) }] });
+           console.log(require("bun:jsc").heapStats().protectedObjectTypeCounts.BundlerPlugin ?? 0);`,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("0\n");
+      expect(exitCode).toBe(0);
+    });
+  });
+
   test.concurrent.each(["g", "y", "u", "s", "d"])("a /%s plugin filter matches every module", async flags => {
     using dir = tempDir("plugin-filter-flags", {
       "entry.ts": `import a from "virt:one"; import b from "virt:two"; import c from "virt:three"; console.log(a, b, c);`,

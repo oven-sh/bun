@@ -57,7 +57,7 @@ use bun_http_types::Method::Method;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{HTTPHeaderName, StringJsc as _, SysErrorJsc as _, URLJsc as _};
 // `FromJsEnum for FetchRedirect` lives in bun_http_jsc; importing the impl crate
-// brings the trait impl into scope for `JSValue::get_optional_enum::<FetchRedirect>`.
+// brings the trait impl into scope for `JSValue::get_optional_enum_common_string::<FetchRedirect>`.
 use crate::node;
 use crate::node::types::PathLikeExt as _;
 use crate::node::types::{Encoding, PathOrFileDescriptor};
@@ -769,9 +769,11 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
 
         for obj in objects_to_try {
             if !obj.is_empty() {
-                if let Some(redirect_value) =
-                    obj.get_optional_enum::<FetchRedirect>(global_this, "redirect")?
-                {
+                if let Some(redirect_value) = obj.get_optional_enum_common_string::<FetchRedirect>(
+                    global_this,
+                    jsc::CommonString::FetchOptionRedirect,
+                    "redirect",
+                )? {
                     break 'extract_redirect_type redirect_value;
                 }
             }

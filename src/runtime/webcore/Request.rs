@@ -83,10 +83,24 @@ pub(crate) struct Request {
     reported_estimated_size: Cell<usize>,
 }
 
-// A `#[repr(C)]` 4-byte struct for direct
-// field access — `Request` is only ever passed to C++ by **pointer**, so the absolute size is
-// not ABI-locked. `#[repr(C)]` + `assert_ffi_layout!` make the layout
-// deterministic and grep-discoverable.
+/// https://fetch.spec.whatwg.org/#requestcredentials
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum Credentials {
+    Omit,
+    SameOrigin,
+    Include,
+}
+
+bun_core::comptime_string_map! {
+    static CREDENTIALS: Credentials = {
+        b"omit" => Credentials::Omit,
+        b"same-origin" => Credentials::SameOrigin,
+        b"include" => Credentials::Include,
+    };
+}
+
+// C++ gets a `Request` by pointer only, so the size of `Flags` is not ABI-locked.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Flags {
@@ -94,9 +108,12 @@ pub(crate) struct Flags {
     pub(crate) cache: FetchCacheMode,
     pub(crate) mode: FetchRequestMode,
     pub(crate) https: bool,
+    pub(crate) credentials: Credentials,
 }
 
-bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3);
+bun_core::assert_ffi_layout!(Flags, 5, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3, credentials @ 4);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Request>() == 104);
 
 impl Default for Flags {
     fn default() -> Self {
@@ -105,6 +122,7 @@ impl Default for Flags {
             cache: FetchCacheMode::Default,
             mode: FetchRequestMode::Cors,
             https: false,
+            credentials: Credentials::SameOrigin,
         }
     }
 }
@@ -627,7 +645,12 @@ impl Request {
     }
 
     pub(crate) fn get_credentials(&self, cx: &mut JsScope<'_>) -> JSValue {
-        cx.global().common_strings().include()
+        match self.flags.credentials {
+            Credentials::Omit => bun_jsc::CommonString::FetchOmit,
+            Credentials::SameOrigin => bun_jsc::CommonString::FetchSameOrigin,
+            Credentials::Include => bun_jsc::CommonString::FetchInclude,
+        }
+        .to_js(cx.global())
     }
 
     pub(crate) fn get_destination(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -883,7 +906,7 @@ enum Fields {
     // Referrer,
     // ReferrerPolicy,
     Mode,
-    // Credentials,
+    Credentials,
     Redirect,
     Cache,
     // Integrity,
@@ -995,6 +1018,11 @@ impl Request {
                         fields.insert(Fields::Cache);
                     }
 
+                    if !fields.contains(Fields::Credentials) {
+                        req.flags.credentials = request.flags.credentials;
+                        fields.insert(Fields::Credentials);
+                    }
+
                     if !fields.contains(Fields::Mode) {
                         req.flags.mode = request.flags.mode;
                         fields.insert(Fields::Mode);
@@ -1061,7 +1089,10 @@ impl Request {
                     fields.insert(Fields::Body);
                     // The spec throws before it extracts the body. The message is Node's.
                     if crate::webcore::ReadableStream::is_readable_stream(body_) {
-                        let keepalive = value.get(cx.global(), "keepalive")?;
+                        let keepalive = value.get_common_string(
+                            cx.global(),
+                            bun_jsc::CommonString::FetchOptionKeepalive,
+                        )?;
                         if keepalive.is_some_and(JSValue::to_boolean) {
                             return Err(cx.global().throw_type_error(format_args!("keepalive")));
                         }
@@ -1163,8 +1194,12 @@ impl Request {
 
             // Extract redirect option
             if !fields.contains(Fields::Redirect) {
-                if let Some(redirect_value) =
-                    value.get_optional_enum::<FetchRedirect>(cx.global(), "redirect")?
+                if let Some(redirect_value) = value
+                    .get_optional_enum_common_string::<FetchRedirect>(
+                        cx.global(),
+                        bun_jsc::CommonString::FetchOptionRedirect,
+                        "redirect",
+                    )?
                 {
                     req.flags.redirect = redirect_value;
                     fields.insert(Fields::Redirect);
@@ -1173,18 +1208,41 @@ impl Request {
 
             // Extract cache option
             if !fields.contains(Fields::Cache) {
-                if let Some(cache_value) =
-                    value.get_optional_enum::<FetchCacheMode>(cx.global(), "cache")?
-                {
+                if let Some(cache_value) = value.get_optional_enum_common_string::<FetchCacheMode>(
+                    cx.global(),
+                    bun_jsc::CommonString::FetchOptionCache,
+                    "cache",
+                )? {
                     req.flags.cache = cache_value;
                     fields.insert(Fields::Cache);
                 }
             }
 
+            // Only undefined is absent, as for a WebIDL enum: null throws here, unlike its siblings.
+            if !fields.contains(Fields::Credentials) {
+                if let Some(credentials_value) = value
+                    .get_common_string(cx.global(), bun_jsc::CommonString::FetchOptionCredentials)?
+                {
+                    let given = BunString::from_js(credentials_value, cx.global())?.into_utf8();
+                    let Some(&credentials) = CREDENTIALS.get(given.slice()) else {
+                        return Err(cx.global().throw_invalid_arguments(format_args!(
+                            "credentials must be one of 'omit', 'same-origin' or 'include', got {}",
+                            bun_fmt::quote(given.slice())
+                        )));
+                    };
+                    req.flags.credentials = credentials;
+                    fields.insert(Fields::Credentials);
+                }
+            }
+
             // Extract mode option
             if !fields.contains(Fields::Mode) {
-                if let Some(mode_value) =
-                    value.get_optional_enum::<FetchRequestMode>(cx.global(), "mode")?
+                if let Some(mode_value) = value
+                    .get_optional_enum_common_string::<FetchRequestMode>(
+                        cx.global(),
+                        bun_jsc::CommonString::FetchOptionMode,
+                        "mode",
+                    )?
                 {
                     req.flags.mode = mode_value;
                     fields.insert(Fields::Mode);

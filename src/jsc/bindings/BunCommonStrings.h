@@ -9,6 +9,8 @@
     macro(binaryTypeBlob, blob) \
     macro(close, close) \
     macro(end, end) \
+    macro(fetchOptionMode, mode) \
+    macro(fetchOptionRedirect, redirect) \
     macro(flush, flush) \
     macro(write, write)
 
@@ -31,7 +33,9 @@
     macro(envHttpProxy, "http_proxy") \
     macro(envNO_PROXY, "NO_PROXY") \
     macro(envNoProxy, "no_proxy") \
+    macro(fetchOptionCache, "cache") \
     macro(fetchOptionCompress, "compress") \
+    macro(fetchOptionCredentials, "credentials") \
     macro(fetchOptionDecompress, "decompress") \
     macro(fetchOptionKeepalive, "keepalive") \
     macro(fetchOptionMaxRedirects, "maxRedirects") \
@@ -105,6 +109,7 @@
     macro(fetchNoCache, "no-cache") \
     macro(fetchNoCors, "no-cors") \
     macro(fetchNoStore, "no-store") \
+    macro(fetchOmit, "omit") \
     macro(fetchOnlyIfCached, "only-if-cached") \
     macro(fetchReload, "reload") \
     macro(fetchSameOrigin, "same-origin") \

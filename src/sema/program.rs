@@ -7332,6 +7332,28 @@ impl<'s> Files<'s> {
         });
         steps.end("merge beside components and tables of packages");
         files.components = components.lock().take().unwrap_or(Components::EMPTY);
+        // A file comes after what it imports, unless they import each other. An import that adds no file to the program
+        // (6142) is an exception, so whatever it leads to can be reached by the check of an earlier file.
+        if !options.orders_files_as_listed {
+            let rank = |file: FileId| files.ranks[file.idx()];
+            let component_of = |file: FileId| files.components.of_file.get(file.idx());
+            for &file in order {
+                let summary = &summaries[file.idx()];
+                let targets = &summary.targets[..summary.targets_of_declarations];
+                pending.extend(targets.iter().copied().filter(|&target| {
+                    rank(target) > rank(file)
+                        && rank(target) != u32::MAX
+                        && component_of(target) != component_of(file)
+                }));
+            }
+            while let Some(file) = pending.pop() {
+                if !std::mem::replace(&mut is_exposed[file.idx()], true) {
+                    files.modules[file.idx()].is_closed = false;
+                    let summary = &summaries[file.idx()];
+                    pending.extend(&summary.targets[..summary.targets_of_declarations]);
+                }
+            }
+        }
         if let Some((package_jsons, linked_directories)) = package_tables.lock().take() {
             (files.package_jsons, files.linked_directories) = (package_jsons, linked_directories);
         }

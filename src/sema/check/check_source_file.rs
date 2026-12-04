@@ -1567,7 +1567,26 @@ impl<'s> Checker<'_, 's> {
                     Parent::Module(m) => !matches!(hir[m].name, ModuleName::Ident(_)),
                     _ => false,
                 };
-                if is_visited {
+                if !is_visited && self.is_checked_to_resolve_export_equals(file, s, e) {
+                    // Nothing resolves it here, only what it's checked for does.
+                    let is_discarded = self.discards_errors_of_export_equals;
+                    self.check_expression(file, e);
+                    self.discards_errors_of_export_equals = is_discarded;
+                    // `checkDeferredNodes` has been called by then, unless an import of the file itself resolves it earlier.
+                    if let ExprKind::Class(class) = hir[e].kind
+                        && !self
+                            .files()
+                            .module(file)
+                            .imports
+                            .values()
+                            .any(|&it| it == file)
+                    {
+                        for member in hir[class].members.iter() {
+                            let end = self.end_of_node(file, hir.node(member));
+                            self.never_check(hir[member].name_pos, end);
+                        }
+                    }
+                } else if is_visited {
                     self.check_expression(file, e);
                     if matches!(hir[s].kind, StmtKind::ExportAssign(_)) {
                         self.check_grammar_export_equals(file, s);

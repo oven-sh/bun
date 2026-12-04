@@ -1517,6 +1517,50 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// `checkExternalModuleExports` resolves the `export =` of the file, and `getTargetOfAliasLikeExpression` checks a class
+    /// expression and a path that doesn't resolve. `checkExportAssignment` doesn't get to them if the statement `s` is
+    /// misplaced. `e` is its expression.
+    pub(super) fn is_checked_to_resolve_export_equals(
+        &self,
+        file: FileId,
+        s: StmtId,
+        e: ExprId,
+    ) -> bool {
+        let (hir, files) = (self.hir(file), self.files());
+        let is_class = match hir[e].kind {
+            ExprKind::Class(_) => true,
+            ExprKind::Dot { .. } => false,
+            _ => return false,
+        };
+        if !matches!(hir[s].kind, StmtKind::ExportAssign(_)) {
+            return false;
+        }
+        let Some(sym) = files.export(files.file_symbol(file), known::export_equals) else {
+            return false;
+        };
+        matches!(files.declaration_of_alias_symbol(sym), Some((of, Decl::ExportExpr(at))) if of == file && at == s)
+            && (is_class || is_entity_name_expression(hir, e) && files.resolve_alias(sym).is_none())
+    }
+
+    /// Removes what `is_checked_to_resolve_export_equals` reported, if the first call that resolves the `export =` discards it.
+    pub(super) fn discard_errors_of_export_equals(&mut self, file: FileId) {
+        if self.discards_errors_of_export_equals != Some(true) {
+            return;
+        }
+        let files = self.files();
+        if let Some(sym) = files.export(files.file_symbol(file), known::export_equals)
+            && let Some((of, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(sym)
+            && of == file
+            && !matches!(
+                self.bound(file).parent_of_stmt(s),
+                Parent::File | Parent::Module(_)
+            )
+            && let StmtKind::ExportAssign(e) = self.hir(file)[s].kind
+        {
+            self.never_check(self.start_of(file, e), self.end_of_expr(file, e));
+        }
+    }
+
     /// `checkExternalModuleExports` resolves the `export =` of the file, which `checkExportAssignment` doesn't get to if
     /// it's misplaced.
     pub(super) fn resolve_misplaced_export_equals(&mut self, file: FileId) {

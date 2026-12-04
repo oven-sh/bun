@@ -454,6 +454,7 @@ impl Checker<'_, '_> {
         let dead_code = self.never_check_dead_code(file);
         // `checkWithStatement`, `checkReturnStatement`, `checkExportAssignment`: removes diagnostics in the nodes they
         // never check, whichever check reported them.
+        self.discard_errors_of_export_equals(file);
         self.remove_diagnostics_in_unchecked_ranges(file);
         self.report_assigned_names_never_checked(file);
         // `MarkLinkedReferencesRecursively` visits those nodes too.

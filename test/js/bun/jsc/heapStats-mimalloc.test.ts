@@ -425,10 +425,20 @@ describe("heapStats() mimalloc integration", () => {
       const transfer = async () => {
         proc.stdin.write("transfer\n");
         await proc.stdin.flush();
-        return JSON.parse(new TextDecoder().decode((await reader.read()).value));
+        let line = "";
+        while (!line.endsWith("\n")) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("the child exited");
+          line += new TextDecoder().decode(value);
+        }
+        return JSON.parse(line);
       };
       const anonymous = async () =>
         Number(/^Anonymous:\s+(\d+) kB/m.exec(await Bun.file(`/proc/${proc.pid}/smaps_rollup`).text())![1]);
+
+      const pageSize = Number(
+        /^KernelPageSize:\s+(\d+) kB/m.exec(await Bun.file(`/proc/${proc.pid}/smaps`).text())![1],
+      );
 
       // A reading that comes more than a second after the transfer finds nothing left to give back: the next one may.
       let released = 0;
@@ -437,8 +447,8 @@ describe("heapStats() mimalloc integration", () => {
         const { largest, intact } = await transfer();
         let before = await anonymous();
         expect(intact).toBe(true);
-        // The first 32 KiB stay, and the kernel decides how much one read returns.
-        expected = largest - 40;
+        // The first 32 KiB stay, only whole pages leave, and the kernel decides how much one read returns.
+        expected = largest - 32 - 2 * pageSize;
         const started = performance.now();
         // The allocator gives back what the transfer freed in the meantime.
         while (performance.now() - started < 700) {

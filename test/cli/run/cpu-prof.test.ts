@@ -548,7 +548,7 @@ describe.concurrent("--cpu-prof", () => {
         stderr: "inherit",
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect(exitCode).toBe(0);
+      expect({ stdout, exitCode }).toEqual({ stdout: expect.any(String), exitCode: 0 });
       const read = (extension: string) => {
         const name = readdirSync(join(String(dir), "profiles")).find(name => name.endsWith(extension));
         return name && readFileSync(join(String(dir), "profiles", name), "utf-8");
@@ -721,13 +721,13 @@ describe.concurrent("--cpu-prof", () => {
       const profile = await runWithBothFormats(
         [],
         `const start = performance.now();
-         // Bun.build() runs the event loop until setup() has settled.
-         const built = Bun.build({ entrypoints: [import.meta.path], plugins: [{ name: "slow", setup: () => Bun.sleep(400) }] });
+         // This runs the event loop until the promise of the macro has settled.
+         new Bun.Transpiler().transformSync('import { sleep } from "bun" with { type: "macro" }; sleep(400);');
          console.log(performance.now() - start);
-         await built;
          wait(500);`,
       );
-      const blocked = Number(profile.stdout);
+      // Debug builds print "[macro] call sleep" first.
+      const blocked = Number(profile.stdout.trimEnd().split("\n").at(-1));
 
       expect(blocked).toBeGreaterThan(390);
       expect(profile.idle).toBeWithin(250, profile.duration - blocked);

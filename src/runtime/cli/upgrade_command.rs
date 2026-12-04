@@ -683,10 +683,17 @@ impl UpgradeCommand {
                 Global::exit(1);
             }
 
-            let save_dir_: sys::Dir = match filesystem.tmpdir() {
+            let mut tmpdir_path = bun_paths::Path::resolve_as_os(
+                filesystem.top_level_dir(),
+                fs::RealFS::tmpdir_path(),
+            );
+            let save_dir_: sys::Dir = match sys::Dir::open(&tmpdir_path) {
                 Ok(d) => d,
                 Err(err) => {
-                    Output::err_generic("Failed to open temporary directory: {}", (err.name(),));
+                    Output::err_generic(
+                        "Failed to open temporary directory: {}",
+                        (bstr::BStr::new(err.name()),),
+                    );
                     Global::exit(1);
                 }
             };
@@ -712,19 +719,8 @@ impl UpgradeCommand {
             };
             let save_dir: sys::Dir = save_dir_it;
 
-            // Reshaped for borrowck — use a stack-local PathBuffer instead of thread_local
-            let mut tmpdir_path_buf = bun_paths::path_buffer_pool::get();
-            let tmpdir_z = match sys::get_fd_path_z(save_dir.fd(), &mut tmpdir_path_buf) {
-                Ok(p) => p,
-                Err(err) => {
-                    Output::err_generic(
-                        "Failed to read temporary directory: {}",
-                        (bstr::BStr::new(err.name()),),
-                    );
-                    Global::exit(1);
-                }
-            };
-
+            tmpdir_path.push(&version_name);
+            let tmpdir_z: &ZStr = &tmpdir_path;
             let _ = sys::chdir(tmpdir_z);
 
             let tmpname: &ZStr = bun_core::zstr!("bun.zip");

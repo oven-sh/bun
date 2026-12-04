@@ -1,10 +1,9 @@
+import { drainMicrotasks } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
-import http2 from "node:http2";
+import { bunEnv, bunExe, tempDir, tls as tlsCert } from "harness";
 import tls from "node:tls";
 import {
   F,
-  H2Result,
   RawH2,
   T,
   baseHeaders,
@@ -13,6 +12,7 @@ import {
   frame,
   hpackLiteral,
   request,
+  sha256,
   startFixture,
 } from "./serve-http2-helpers";
 
@@ -42,13 +42,14 @@ describe("Bun.serve http2 + http3 on one port", () => {
     expect((await request(session, { ":path": "/reload" })).body.toString()).toBe("reloaded");
     expect((await request(session, { ":path": "/reloaded-route" })).body.toString()).toBe("after-reload");
     expect(await (await fetchH3(fx.port, "/reloaded-route")).text()).toBe("after-reload");
-    // graceful stop with one slow stream in flight on each transport
-    const slow2 = request(session, { ":path": "/slow?ms=300" });
-    const slow3 = fetchH3(fx.port, "/slow?ms=300").then(r => r.text());
+    // graceful stop with one stream open on each transport: h2's is ahead of /stop on its connection, h3's has answered
+    const closed = new Promise<void>(r => session.once("close", () => r()));
+    const open2 = request(session, { ":path": "/open-until-stop" });
+    const open3 = await fetchH3(fx.port, "/open-until-stop");
     expect((await request(session, { ":path": "/stop" })).body.toString()).toBe("stopping");
-    expect((await slow2).body.toString()).toBe("slow");
-    expect(await slow3).toBe("slow");
-    await new Promise<void>(r => session.once("close", () => r()));
+    expect((await open2).body.toString()).toBe("open,stopped");
+    expect(await open3.text()).toBe("open,stopped");
+    await closed;
   }, 30000);
 
   test("http1: false with both h2 and h3", async () => {
@@ -65,7 +66,76 @@ describe("Bun.serve http2 + http3 on one port", () => {
   });
 });
 
-describe("Bun.serve http2 lifecycle", () => {
+// The first chunk stalls, so the writable callback calls the second pull(), which releases every ref on
+// the request but the callback's own. Only an optimized build can fold that ref away.
+describe.each([true, false])("a request outlives the writable callback it ends in (development: %p)", development => {
+  // More than the initial HTTP/2 window, and several QUIC congestion windows.
+  const chunk = Buffer.alloc(1024 * 1024, "0123456789a");
+
+  async function readH2(port: number, secure: boolean, onStalled: () => void) {
+    const raw = await RawH2.connect(port, secure);
+    try {
+      raw.headers(1, baseHeaders("/"));
+      await raw.waitFor(f => f.type === T.DATA && f.streamId === 1);
+      onStalled();
+      const increment = Buffer.alloc(4);
+      increment.writeUInt32BE(chunk.length);
+      raw.write(frame(T.WINDOW_UPDATE, 0, 0, increment));
+      raw.write(frame(T.WINDOW_UPDATE, 0, 1, increment));
+      return await raw.body(1);
+    } finally {
+      raw.close();
+    }
+  }
+
+  async function readH3(port: number, _secure: boolean, onStalled: () => void) {
+    const res = await fetchH3(port, "/");
+    onStalled();
+    return await res.bytes();
+  }
+
+  test.each([
+    ["h2", true, readH2],
+    ["h2c", false, readH2],
+    ["h3", true, readH3],
+  ] as const)("%s", async (_name, secure, read) => {
+    let pulls = 0;
+    let pullsWhileStalled: number | undefined;
+    let pendingInCallback: number | undefined;
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      development,
+      tls: secure ? tlsCert : undefined,
+      http2: true,
+      http3: secure,
+      fetch: () =>
+        new Response(
+          new ReadableStream(
+            {
+              pull(controller) {
+                if (++pulls === 1) return controller.enqueue(chunk);
+                controller.close();
+                drainMicrotasks();
+                pendingInCallback = server.pendingRequests;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+    });
+
+    const body = await read(server.port!, secure, () => (pullsWhileStalled = pulls));
+    expect({ pullsWhileStalled, pendingInCallback, pendingAfter: server.pendingRequests, body: sha256(body) }).toEqual({
+      pullsWhileStalled: 1,
+      pendingInCallback: 1,
+      pendingAfter: 0,
+      body: sha256(chunk),
+    });
+  });
+});
+
+describe.concurrent("Bun.serve http2 lifecycle", () => {
   test("graceful stop: GOAWAY, in-flight stream completes, process exits", async () => {
     await using fx = await startFixture({ tls: true });
     const session = await connectH2(fx.port, true);
@@ -109,7 +179,7 @@ describe("Bun.serve http2 lifecycle", () => {
     await using fx = await startFixture({ tls: false });
     const raw = await RawH2.connect(fx.port, false);
     await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
-    raw.headers(1, baseHeaders("/slow?ms=300"));
+    raw.headers(1, baseHeaders("/echo", "POST"), F.END_HEADERS);
     raw.headers(3, baseHeaders("/stop"));
     const g = await raw.goaway();
     expect(g.code).toBe(0);
@@ -117,6 +187,7 @@ describe("Bun.serve http2 lifecycle", () => {
     raw.headers(5, baseHeaders("/echo", "POST"), F.END_HEADERS);
     raw.write(frame(T.DATA, 0, 5, Buffer.alloc(16384)));
     raw.write(frame(T.DATA, F.END_STREAM, 5, Buffer.alloc(16384)));
+    raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.from("slow")));
     expect((await raw.body(3)).toString()).toBe("stopping");
     expect((await raw.body(1)).toString()).toBe("slow");
     await raw.waitForClose();
@@ -126,23 +197,13 @@ describe("Bun.serve http2 lifecycle", () => {
   });
 
   test("a paused (slowly read) request body does not idle out the connection", async () => {
-    // usockets ticks timeouts in 4 s steps, so this needs real seconds.
+    // usockets ticks timeouts in 4 s steps, and with this timeout each tick closes whatever is not paused.
     await using fx = await startFixture({ tls: false, idleTimeout: 2 });
+    const tick = async () => (await RawH2.connect(fx.port, false)).waitForClose();
+    await tick();
     const session = await connectH2(fx.port, false);
-    const res = await new Promise<H2Result>((resolve, reject) => {
-      const r = session.request({ ":path": "/slow-read?ms=700", ":method": "POST" }, { endStream: false });
-      const chunks: Buffer[] = [];
-      let headers: http2.IncomingHttpHeaders = {};
-      r.on("response", h => (headers = h));
-      r.on("data", c => chunks.push(c));
-      r.on("end", () => resolve({ status: Number(headers[":status"]), headers, body: Buffer.concat(chunks) }));
-      r.on("error", reject);
-      // 12 × 512 KB; at 700 ms per delivered chunk the stream sits paused
-      // (window closed) for well over idleTimeout in total.
-      let i = 0;
-      const next = () => (i++ < 12 ? r.write(Buffer.alloc(512 * 1024), next) : r.end());
-      next();
-    });
+    const response = request(session, { ":path": "/paused-read", ":method": "POST" }, Buffer.alloc(12 * 512 * 1024));
+    const [res] = await Promise.all([response, tick().then(() => request(session, { ":path": "/release-late-read" }))]);
     expect(res.body.toString()).toBe(String(12 * 512 * 1024));
     session.close();
   }, 40000);
@@ -267,6 +328,17 @@ describe("Bun.serve http2 lifecycle", () => {
     expect(decodeStatus(h.payload)).toBe(431);
     raw.headers(3, baseHeaders("/hello"));
     expect((await raw.body(3)).toString()).toBe("hello");
+    raw.close();
+  });
+
+  test("a name and its value may take 64 KiB when --max-http-header-size allows for it", async () => {
+    await using fx = await startFixture({ tls: false, execArgv: ["--max-http-header-size=100000"] });
+    const field = (length: number): [string, string] => ["x-big", Buffer.alloc(length - 5, "c").toString()];
+    const raw = await RawH2.connect(fx.port, false);
+    raw.headers(1, [...baseHeaders("/hello"), field(65536)]);
+    expect((await raw.body(1)).toString()).toBe("hello");
+    raw.headers(3, [...baseHeaders("/hello"), field(65537)]);
+    expect(await raw.goaway()).toEqual({ lastStreamId: 1, code: 11 });
     raw.close();
   });
 

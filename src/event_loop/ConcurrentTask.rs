@@ -8,27 +8,13 @@
 //! If `auto_delete` is true, the task is automatically deallocated when it's finished.
 //! Otherwise, it's expected that the containing struct will deallocate the task.
 
-use crate::ManagedTask;
-use bun_threading::UnboundedQueue;
-use bun_threading::unbounded_queue::{Link, Linked};
+use core::mem::MaybeUninit;
 
-// ─── Module-level constructor forwarders ────────────────────────────────────
-// Several callers import this file
-// as a *module* (`use bun_jsc::ConcurrentTask;`) rather than the struct, so
-// `ConcurrentTask::create_from(x)` resolves as a free-function lookup, not an
-// inherent-method call. Provide thin module-level forwarders so both spellings
-// work — the struct's inherent methods remain the canonical impls below.
-#[inline]
-pub fn create(task: Task) -> core::ptr::NonNull<ConcurrentTask> {
-    ConcurrentTask::create(task)
-}
-#[inline]
-pub fn create_from<T: Taskable>(task: *mut T) -> core::ptr::NonNull<ConcurrentTask> {
-    ConcurrentTask::create_from(task)
-}
+use bun_ptr::Unique;
+use bun_threading::{Link, UnboundedQueue};
 
 // ─── Task (hot-dispatch tag+ptr, see PORTING.md §Dispatch) ──────────────────
-// Low tier (event_loop) stores `(tag, ptr)`; `bun_runtime::dispatch::run_task`
+// Low tier (event_loop) stores `(tag, payload)`; `bun_runtime::dispatch::run_task`
 // owns the `match` over ~96 variants. Tag constants live in
 // `crate::task_tag::*` below.
 #[repr(transparent)]
@@ -63,44 +49,53 @@ pub mod task_tag {
     }
     tags! {
         AnyTaskJob,               // bun_jsc::Job<C> (typed pool job, one erased tag)
-        AsyncModule,
-        BakeHotReloadEvent,       // bun.bake.DevServer.HotReloadEvent
-        BundleV2DeferredBatchTask, // bun.bundle_v2.DeferredBatchTask
+        BakePendingReloadEvent,   // bake::dev_server::PendingReloadEvent
+        BundleV2DeferredBatchTask, // bun_bundler::DeferredBatchTask::DeferredBatch
         BundleV2PluginResolve,    // bun.bundle_v2.Resolve (JS-thread hop)
         BundleV2PluginLoad,       // bun.bundle_v2.Load (JS-thread hop)
+        BundleV2PluginResolveAnswered, // bun.bundle_v2.Resolve (hop back to the bundle's loop)
+        BundleV2PluginLoadAnswered, // bun.bundle_v2.Load (hop back to the bundle's loop)
+        BundleV2PluginLoadDeferred, // bun.bundle_v2.Load (`.defer()` notice to the bundle's loop)
+        BundleV2ParseTaskResult,  // bun.bundle_v2.ParseTask.Result
+        ChromePipeEvent,
+        DnsAnswers,
         ShellYesTask,             // shell.Interpreter.Builtin.Yes.YesTask
-        Close,
         CppTask,
         DuplexUpgradeContext,
+        DuplexUpgradeContextFree,
         FetchTasklet,
         FetchTaskletDeinit,
         FetchTaskletPromiseSettle,
+        FetchTaskletRequestDrain,
+        FetchTaskletTrace,
         FSWatchTask,
-        GetAddrInfoLibuvComplete,
+        GraphContextStopAgain,
+        GraphContextStopAndFree,
+        DeadContextStopAgain,
+        HandledPromise,
         HotReloadTask,
-        WatchReloadTask,
+        HTMLRewriterBackgroundPull,
         JSBundleCompletionTask,
         JSCDeferredWorkTask,
-        ManagedTask,
-        NapiAsyncWork,            // napi_async_work
+        NapiAsyncWork,            // FinishedAsyncWork
         NapiFinalizerTask,
         NativePromiseContextDeferredDerefTask,
-        NativeBrotli,
-        NativeZlib,
-        NativeZstd,
-        Open,
-        PollPendingModulesTask,
         PosixSignalTask,
         MemoryPressureTask,
         ProcessWaiterThreadTask,
-        Read,
-        Readv,
         FlushPendingFileSinkTask,
+        RunTestsTask,
         RuntimeTranspilerStore,
         S3HttpDownloadStreamingTask,
         S3HttpSimpleTask,
+        S3RefusedRequest,
+        S3UploadWriterCollected,  // NetworkSink (its `writer()` was collected before `end()`)
         SendQueueDeferred,        // bun_runtime::ipc::SendQueue (close / after-close hop)
         ServerAllConnectionsClosedTask,
+        HTTPServerDeinit,
+        HTTPSServerDeinit,
+        DebugHTTPServerDeinit,
+        DebugHTTPSServerDeinit,
         ShellAsync,
         ShellCondExprStatTask,
         ShellCpTask,
@@ -112,59 +107,114 @@ pub mod task_tag {
         ShellRmDirTask,
         ShellRmTask,
         ShellTouchTask,
-        StatFS,
         StatWatcherTimerUpdate,
         StatWatcherHop,
         AsyncCpTask,
         ShellAsyncCpTask,
         StreamPending,
         ThreadSafeFunction,
+        ThreadSafeFunctionRefRequest,
+        UvHandleClose,            // an addon's uv_close
+        UvLoopDispatch,           // an addon's uv_async_send
+        UvWorkDone,               // work that an addon thread queued
         ValkeyDeferredClose,
         WindowsNamedPipeContext,
-        Write,
-        Writev,
     }
 }
 
-#[derive(Copy, Clone)]
+/// No `Drop`: a dropped task leaks its payload.
 pub struct Task {
-    pub tag: TaskTag,
-    pub ptr: *mut (),
+    tag: TaskTag,
+    payload: MaybeUninit<*mut ()>,
+    // [`Task::context`], in the padding `tag` leaves.
+    context: ContextId,
+}
+const _: () = assert!(core::mem::size_of::<Task>() == 2 * core::mem::size_of::<usize>());
+
+/// Identifies a script execution context within its VM (`bun_jsc` hands them out, counting up).
+/// What outlived its context (a pool job, a queued task, a timer that was not swept) holds an id
+/// no live context has.
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
+pub struct ContextId(u32);
+
+impl ContextId {
+    /// No script's context. Never handed out to one.
+    pub const NONE: ContextId = ContextId(0);
+
+    /// `VirtualMachine::dead_context`'s, in every VM. Never handed out to another: the
+    /// identifiers contexts are given count up from 1.
+    pub const DEAD: ContextId = ContextId(u32::MAX);
+
+    #[inline]
+    pub const fn from_raw(raw: u32) -> ContextId {
+        ContextId(raw)
+    }
 }
 
-/// What it takes to be queued as a [`Task`]: a tag, and how the task is
-/// freed when it will never run. Implement on every type that can be
-/// enqueued; the impl lives in whatever crate owns the type.
+/// What it takes to be queued as a [`Task`]: a tag, what the task owns, and how that is released unrun.
 ///
 /// A queued task ends one of two ways: it runs (`bun_runtime::dispatch::
 /// run_task`), or its VM stops before running it —
 /// [`release_unrun`](Self::release_unrun), required here so no type can be
 /// queued without having decided it. (A *weak* poster — `JsPoster` — can also
 /// get its task back unqueued once the VM has closed; that task never entered
-/// a queue and is the poster's own to free: [`ConcurrentTask::release_refused`].)
+/// a queue and is the poster's own to free.)
 ///
 /// Re-exported from `bun_jsc` for ergonomics, but defined here (lowest tier on
 /// the hot-dispatch list, see PORTING.md §Dispatch) so that
-/// [`Task::init`] can use it without a dep cycle.
-pub trait Taskable {
+/// [`Task::new`] can use it without a dep cycle.
+pub trait Taskable: 'static {
     /// The tag constant from [`task_tag`] for this type. Both this and the
     /// `bun_runtime::dispatch` match arms MUST agree.
     const TAG: TaskTag;
 
+    /// At most one word.
+    type Payload: 'static;
+
     /// The task is in its VM's queue and will never be dispatched (the VM is
     /// tearing down: script is forbidden and the loop no longer ticks). Free
     /// it and whatever it holds — keep-alives, JS handles, refs, buffers —
-    /// without running it. JS thread, JSC heap still alive. `this` is the
-    /// queued [`Task::ptr`] (for the tags whose `ptr` packs an integer, that
-    /// value). A type that can never be in a queue at that point says so here
+    /// without running it. JS thread, JSC heap still alive. A type that can never be in a queue at that point says so here
     /// with `unreachable!` and the reason.
-    ///
-    /// # Safety
-    /// `this` came off the queue under `Self::TAG` and is not used afterwards.
-    unsafe fn release_unrun(this: *mut Self);
+    fn release_unrun(payload: Self::Payload);
+
+    /// Whose script the task continues: the context that was current when the work was started.
+    /// Required, so that no type can be queued without having decided it: [`Task::new`] asks
+    /// when the task is made and the task carries the answer. The event loop runs the task inside
+    /// that context, and [releases it unrun](Self::release_unrun) if the context (a
+    /// `Bun.ModuleGraph`'s) has stopped. [`ContextId::NONE`]: no script's. The task runs whenever
+    /// the VM runs script, inside nothing: work that serves the whole realm, and a step of a
+    /// larger operation that enters its own context before it reaches script (the impl says
+    /// which, and where).
+    fn context(payload: &Self::Payload) -> ContextId;
+}
+
+/// The short form of [`Taskable`] for a type that is queued as a `Box`.
+pub trait BoxedTask: 'static {
+    const TAG: TaskTag;
+    fn release_unrun(self: Box<Self>);
+    fn context(&self) -> ContextId;
+}
+
+impl<T: BoxedTask> Taskable for T {
+    const TAG: TaskTag = <T as BoxedTask>::TAG;
+    type Payload = Box<T>;
+    fn release_unrun(task: Box<T>) {
+        task.release_unrun();
+    }
+    fn context(task: &Box<T>) -> ContextId {
+        task.context()
+    }
 }
 
 impl TaskTag {
+    /// A bundle asks its plugins to resolve or load something.
+    #[inline]
+    pub fn is_plugin_request(self) -> bool {
+        self == task_tag::BundleV2PluginResolve || self == task_tag::BundleV2PluginLoad
+    }
+
     /// The tag's identifier, for diagnostics.
     pub fn name(self) -> &'static str {
         task_tag::NAMES.get(self.0 as usize).copied().unwrap_or("?")
@@ -173,59 +223,78 @@ impl TaskTag {
 
 impl Task {
     #[inline]
-    pub const fn new(tag: TaskTag, ptr: *mut ()) -> Task {
-        Task { tag, ptr }
+    pub fn new<T: Taskable>(payload: T::Payload) -> Task {
+        const {
+            assert!(size_of::<T::Payload>() <= size_of::<*mut ()>());
+            assert!(align_of::<T::Payload>() <= align_of::<*mut ()>());
+        }
+        let mut task = Task {
+            tag: T::TAG,
+            payload: MaybeUninit::uninit(),
+            context: T::context(&payload),
+        };
+        // SAFETY: it fits, see above.
+        unsafe {
+            task.payload
+                .as_mut_ptr()
+                .cast::<T::Payload>()
+                .write(payload)
+        };
+        task
     }
 
-    /// The type→tag table is the [`Taskable`] trait; the per-type impl
-    /// supplies `T::TAG`.
-    // Takes `*mut T` directly; `&mut T` coerces at call sites.
     #[inline]
-    pub fn init<T: Taskable>(ptr: *mut T) -> Task {
-        Task::new(T::TAG, ptr.cast::<()>())
+    pub const fn tag(&self) -> TaskTag {
+        self.tag
     }
 
-    /// Build a [`Task`] from an owned `Box<T>`. The dispatch arm for `T::TAG`
-    /// is responsible for reclaiming the allocation (see
-    /// `bun_runtime::dispatch::run_task`). This is the typed entry point
-    /// callers use instead of open-coding `heap::alloc`.
+    /// Whose script the task continues: what its type's `context` said when the task
+    /// was made. The event loop checks it before it runs the task.
     #[inline]
-    pub fn from_boxed<T: Taskable>(task: Box<T>) -> Task {
-        Task::new(T::TAG, bun_core::heap::into_raw(task).cast::<()>())
+    pub const fn context(&self) -> ContextId {
+        self.context
+    }
+
+    #[inline]
+    pub fn from_boxed<T: BoxedTask>(task: Box<T>) -> Task {
+        Task::new::<T>(task)
+    }
+
+    /// # Safety
+    /// `self` came from `new::<T>`, and no bitwise copy of it is used.
+    #[inline]
+    pub unsafe fn into_payload<T: Taskable>(self) -> T::Payload {
+        debug_assert!(self.tag == T::TAG);
+        // SAFETY: fn contract.
+        unsafe { self.payload.as_ptr().cast::<T::Payload>().read() }
     }
 }
 
-// Taskable impls for the low-tier task wrappers defined in this crate.
-impl Taskable for crate::ManagedTask::ManagedTask {
-    const TAG: TaskTag = task_tag::ManagedTask;
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract — a queued ManagedTask is the heap box `new*` made.
-        unsafe { crate::ManagedTask::ManagedTask::release(this) }
-    }
-}
 // ────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
 pub struct ConcurrentTask {
-    pub task: Task,
-    /// Intrusive MPSC link for [`Queue`]. Plain `AtomicPtr` so the enqueue hot
-    /// path (`atomic_store_next`, called once per completed work-pool task via
-    /// `enqueue_task_concurrent`) is a single release-store — no read-modify-write.
-    pub next: Link<ConcurrentTask>,
+    task: Task,
+    next: Link<ConcurrentTask>,
     /// If `true`, the task is heap-owned and freed by the event loop after
     /// dispatch. Immutable after construction; read only on the consumer thread,
     /// so it does not need to share a word with the contended `next` link.
-    pub auto_delete: bool,
+    auto_delete: bool,
 }
 
 impl Default for ConcurrentTask {
     fn default() -> Self {
-        Self {
-            // SAFETY: all-zero is a valid bit pattern for `Task` (plain tag
-            // byte + raw pointer); caller must set a real task before use.
-            task: unsafe { bun_core::ffi::zeroed_unchecked() },
-            next: Link::new(),
-            auto_delete: false,
+        const {
+            Self {
+                // A placeholder: no queue takes a node before `in_place` has filled it.
+                task: Task {
+                    tag: TaskTag(0),
+                    payload: MaybeUninit::zeroed(),
+                    context: ContextId::NONE,
+                },
+                next: Link::new(),
+                auto_delete: false,
+            }
         }
     }
 }
@@ -234,7 +303,7 @@ impl Default for ConcurrentTask {
 // of `next`: `Task` is already two words here (tag is not packed into the
 // pointer), so the struct was never 16B, and profiling (build/create-next
 // benches) showed
-// the packed form costs a Relaxed load + OR on every `atomic_store_next` —
+// the packed form costs a Relaxed load + OR on every store of the link —
 // turning the MPSC enqueue's single release-store into a load-then-store on a
 // cache line that is bouncing between producer threads and the JS-thread
 // consumer. The extra word of padding is cheap; the contended RMW is not.
@@ -244,109 +313,153 @@ const _: () = assert!(
     "ConcurrentTask = Task + next ptr + auto_delete (padded)"
 );
 
-// SAFETY: `link()` always projects to the same embedded `next: Link<Self>`
-// field; `UnboundedQueue` only calls it with a valid, non-null, aligned `item`.
-// The blanket `impl<T: Linked> Node for T` supplies the four accessors as
-// straight `AtomicPtr` load/store — no bit-masking, no preservation load.
-unsafe impl Linked for ConcurrentTask {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const Link<Self> {
-        // SAFETY: caller (UnboundedQueue) guarantees `item` is valid; we only
-        // form a raw pointer to the field, no intermediate `&`/`&mut`.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
-pub type Queue = UnboundedQueue<ConcurrentTask>;
+bun_core::intrusive_field!(ConcurrentTask, next: Link<Self>);
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub enum AutoDeinit {
-    ManualDeinit,
-    AutoDeinit,
-}
+/// A node that is in no [`Queue`]. No `Drop`, as [`Task`].
+pub struct OwnedConcurrentTask(Unique<ConcurrentTask>);
 
 impl ConcurrentTask {
-    /// Heap-allocate a ConcurrentTask and return a raw pointer.
-    /// The pointer is intrusive (linked into `Queue`), so we use `heap::alloc` rather than `Box<T>`.
-    #[inline]
-    pub(crate) fn new(init: ConcurrentTask) -> *mut ConcurrentTask {
-        bun_core::heap::into_raw(Box::new(init))
-    }
-
-    pub fn create(task: Task) -> core::ptr::NonNull<ConcurrentTask> {
-        let raw = ConcurrentTask::new(ConcurrentTask {
-            task,
+    pub fn create<T: Taskable>(payload: T::Payload) -> OwnedConcurrentTask {
+        OwnedConcurrentTask(Unique::from(Box::new(ConcurrentTask {
+            task: Task::new::<T>(payload),
             next: Link::new(),
             auto_delete: true,
-        });
-        // SAFETY: `new` heap-allocates via `heap::into_raw` — never null.
-        unsafe { core::ptr::NonNull::new_unchecked(raw) }
+        })))
     }
 
-    pub fn create_from<T: Taskable>(task: *mut T) -> core::ptr::NonNull<ConcurrentTask> {
-        bun_core::mark_binding!();
-        Self::create(Task::init(task))
+    pub fn create_boxed<T: BoxedTask>(task: Box<T>) -> OwnedConcurrentTask {
+        Self::create::<T>(task)
     }
 
-    // callback returns `JsResult<()>` to match `ManagedTask::new`'s stored ABI;
-    // callers that have a `fn(*mut T)` should wrap it as `|p| { f(p); Ok(()) }` at the call site.
-    pub fn from_callback<T>(
-        ptr: *mut T,
-        callback: fn(*mut T) -> crate::JsResult<()>,
-    ) -> core::ptr::NonNull<ConcurrentTask> {
-        bun_core::mark_binding!();
-        Self::create(ManagedTask::ManagedTask::new(ptr, callback))
+    /// For a task that `node` returns a field of.
+    pub fn in_box<T: BoxedTask>(
+        task: Box<T>,
+        node: impl FnOnce(&mut T) -> &mut ConcurrentTask,
+    ) -> OwnedConcurrentTask {
+        let task = Task::from_boxed(task);
+        // SAFETY: the box that `task` owns, which nothing else can reach before `task` has left the node.
+        unsafe { Self::in_place(node(&mut *task.payload.assume_init().cast()), task) }
     }
 
-    pub fn from<T: Taskable>(
-        &mut self,
-        of: *mut T,
-        auto_deinit: AutoDeinit,
-    ) -> &mut ConcurrentTask {
-        bun_core::mark_binding!();
-        *self = ConcurrentTask {
-            task: Task::init(of),
-            next: Link::new(),
-            auto_delete: auto_deinit == AutoDeinit::AutoDeinit,
-        };
-        self
-    }
-
-    /// Consuming thread: unwrap the payload, freeing the carrier if it was
-    /// heap-allocated (`create*`); an intrusive carrier stays with its container.
-    ///
     /// # Safety
-    /// `this` came off a queue (or was never queued) and is not used afterwards.
-    pub unsafe fn into_task(this: core::ptr::NonNull<ConcurrentTask>) -> Task {
+    /// `node` is live, and nothing uses or frees it until `task` runs or is released.
+    pub unsafe fn in_place(node: *mut ConcurrentTask, task: Task) -> OwnedConcurrentTask {
         // SAFETY: fn contract.
         unsafe {
-            let (task, auto_delete) = (this.as_ref().task, this.as_ref().auto_delete());
-            if auto_delete {
-                drop(bun_core::heap::take(this.as_ptr()));
+            *node = ConcurrentTask {
+                task,
+                next: Link::new(),
+                auto_delete: false,
+            };
+            OwnedConcurrentTask(Unique::from_raw(node))
+        }
+    }
+}
+
+impl OwnedConcurrentTask {
+    pub fn tag(&self) -> TaskTag {
+        self.0.task.tag
+    }
+
+    /// Frees the node if `create` made it.
+    pub(crate) fn into_task(self) -> Task {
+        // SAFETY: nothing reads the node's copy of the task afterwards, and only `create` sets the flag.
+        unsafe {
+            let task = core::ptr::read(&raw const self.0.task);
+            if self.0.auto_delete {
+                bun_core::heap::destroy(self.0.into_raw());
             }
             task
         }
     }
+}
 
-    /// A weak poster got `task` back because the target VM has closed: free
-    /// it if it is a heap task (`create*`); an intrusive one belongs to its
-    /// container.
-    ///
-    /// # Safety
-    /// `task` was just refused and is not queued anywhere.
-    pub unsafe fn release_refused(task: core::ptr::NonNull<ConcurrentTask>) {
-        // SAFETY: fn contract.
-        let inner = unsafe { Self::into_task(task) };
-        // A callback task (`from_callback`, `ManagedTask::new*`) owns a heap
-        // `ManagedTask` behind `task.ptr` as well.
-        if inner.tag == crate::task_tag::ManagedTask {
-            // SAFETY: as above; refused ⇒ ours.
-            unsafe { crate::ManagedTask::ManagedTask::release(inner.ptr.cast()) };
+#[derive(Default)]
+pub struct Queue(UnboundedQueue<Unique<ConcurrentTask>>);
+
+impl Queue {
+    pub fn push(&self, OwnedConcurrentTask(node): OwnedConcurrentTask) {
+        self.0.push(node);
+    }
+
+    pub fn pop_batch(&self) -> impl ExactSizeIterator<Item = Task> + use<> {
+        (self.0.pop_batch()).map(|node| OwnedConcurrentTask(node).into_task())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct Level;
+    impl Taskable for Level {
+        const TAG: TaskTag = TaskTag(1);
+        type Payload = u8;
+        fn release_unrun(_: u8) {}
+        fn context(level: &u8) -> ContextId {
+            ContextId::from_raw((*level).into())
         }
     }
 
-    /// Returns whether this task should be automatically deallocated after execution.
-    #[inline]
-    pub fn auto_delete(&self) -> bool {
-        self.auto_delete
+    struct Boxed {
+        node: ConcurrentTask,
+        alive: Arc<()>,
+    }
+    impl BoxedTask for Boxed {
+        const TAG: TaskTag = TaskTag(2);
+        fn release_unrun(self: Box<Self>) {}
+        fn context(&self) -> ContextId {
+            ContextId::NONE
+        }
+    }
+
+    #[test]
+    fn payload_smaller_than_a_word() {
+        let task = Task::new::<Level>(7);
+        assert!(task.tag() == Level::TAG);
+        assert_eq!(task.context(), ContextId::from_raw(7));
+        // SAFETY: made above.
+        assert_eq!(unsafe { task.into_payload::<Level>() }, 7);
+    }
+
+    #[test]
+    fn queue_hands_over_what_other_threads_push() {
+        struct Shared(Queue);
+        // SAFETY: only `Boxed` goes through it.
+        unsafe impl Sync for Shared {}
+        let (shared, alive) = (&Shared(Queue::default()), Arc::new(()));
+        let boxed = || {
+            Box::new(Boxed {
+                node: ConcurrentTask::default(),
+                alive: Arc::clone(&alive),
+            })
+        };
+        let mut left = 4;
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    // The braces capture `shared`, not its field.
+                    let Shared(queue) = { shared };
+                    queue.push(ConcurrentTask::create_boxed(boxed()));
+                    queue.push(ConcurrentTask::in_box(boxed(), |task| &mut task.node));
+                });
+            }
+            while left > 0 {
+                for task in shared.0.pop_batch() {
+                    // SAFETY: nothing else is pushed.
+                    let task = unsafe { task.into_payload::<Boxed>() };
+                    assert!(Arc::ptr_eq(&task.alive, &alive));
+                    left -= 1;
+                }
+                std::thread::yield_now();
+            }
+        });
+        assert!(shared.0.is_empty());
+        assert_eq!(Arc::strong_count(&alive), 1);
     }
 }

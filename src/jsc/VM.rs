@@ -1,5 +1,3 @@
-use core::ffi::c_void;
-
 use crate::{JSGlobalObject, JSValue, JsError};
 
 // All JSC__VM__* shims take only a `JSC::VM*` (and at most a
@@ -9,30 +7,23 @@ use crate::{JSGlobalObject, JSValue, JsError};
 // aliasing (interior mutability; zero Rust-visible bytes). Declaring the
 // params as references and the fns as `safe fn` moves the validity proof into
 // the type signature and removes the per-call-site `unsafe { }` wrappers.
-// `holdAPILock` keeps a raw `*mut c_void` ctx (opaque round-trip; C++ never
-// dereferences it as Rust data) so it stays `unsafe fn`.
 unsafe extern "C" {
     safe fn JSC__VM__enableControlFlowProfiler(vm: &VM);
-    // safe: `VM` is an opaque `UnsafeCell`-backed ZST handle (`&` is ABI-identical
-    // to non-null `*const`); `ctx` is an opaque round-trip pointer C++ only forwards
-    // to `callback` (never dereferenced as Rust data) — same contract as
-    // `JSC__JSGlobalObject__queueMicrotaskCallback`.
-    safe fn JSC__VM__holdAPILock(
-        this: &VM,
-        ctx: *mut c_void,
-        callback: extern "C" fn(ctx: *mut c_void),
-    );
     safe fn JSC__VM__getAPILock(vm: &VM);
     safe fn JSC__VM__releaseAPILock(vm: &VM);
     safe fn JSC__VM__reportExtraMemory(vm: &VM, size: usize);
+    safe fn JSC__VM__reportExtraMemoryAllocated(vm: &VM, owner: JSValue, size: usize);
     safe fn JSC__VM__shrinkFootprint(vm: &VM);
     safe fn JSC__VM__runGC(vm: &VM, sync: bool) -> usize;
     safe fn JSC__VM__heapSize(vm: &VM) -> usize;
     safe fn JSC__VM__collectAsync(vm: &VM, full: bool);
     safe fn JSC__VM__collectAsyncIdle(vm: &VM);
+    safe fn JSC__VM__shrinkFootprintNow(vm: &VM) -> bool;
+    safe fn JSC__VM__setStartupJITDeferralScale(vm: &VM, scale: f64);
     safe fn JSC__VM__executionForbidden(vm: &VM) -> bool;
     safe fn JSC__VM__notifyNeedTermination(vm: &VM);
     safe fn JSC__VM__isEntered(vm: &VM) -> bool;
+    safe fn JSC__VM__isTerminatingScript(vm: &VM) -> bool;
     safe fn JSC__VM__terminationException(vm: &VM) -> JSValue;
     safe fn JSC__VM__throwError(vm: &VM, global_object: &JSGlobalObject, value: JSValue);
     safe fn JSC__VM__releaseWeakRefs(vm: &VM);
@@ -40,7 +31,7 @@ unsafe extern "C" {
     safe fn JSC__VM__blockBytesAllocated(vm: &VM) -> usize;
 }
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque handle to a `JSC::VM`.
     pub struct VM;
 }
@@ -55,21 +46,11 @@ impl VM {
         JSC__VM__enableControlFlowProfiler(self)
     }
 
-    /// deprecated in favor of `get_api_lock` to avoid an annoying callback wrapper
-    #[deprecated = "use get_api_lock"]
-    pub fn hold_api_lock(&self, ctx: *mut c_void, callback: extern "C" fn(ctx: *mut c_void)) {
-        JSC__VM__holdAPILock(self, ctx, callback)
-    }
-
     /// See `JSLock.h` in WebKit for more detail on how the API lock prevents races.
     pub fn get_api_lock(&self) -> Lock<'_> {
         JSC__VM__getAPILock(self);
         Lock { vm: self }
     }
-
-    // Note: `JSC__VM__deferGC` was removed from bindings.cpp in the
-    // WebKit-bump that introduced `JSC::DeferGC` RAII. Callers should use
-    // `holdAPILock`/`DeferGC` on the C++ side instead.
 
     pub fn report_extra_memory(&self, size: usize) {
         crate::mark_binding!();
@@ -81,6 +62,12 @@ impl VM {
     #[inline]
     pub fn deprecated_report_extra_memory(&self, size: usize) {
         self.report_extra_memory(size);
+    }
+
+    /// `Heap::reportExtraMemoryAllocated`, for memory that `owner` reports each time it is marked (`estimatedSize` in
+    /// bindgen). `owner` is `undefined` if the bytes are those of more than one object. This can collect.
+    pub fn report_extra_memory_allocated(&self, owner: JSValue, size: usize) {
+        JSC__VM__reportExtraMemoryAllocated(self, owner, size)
     }
 
     pub fn shrink_footprint(&self) {
@@ -105,6 +92,19 @@ impl VM {
         JSC__VM__collectAsyncIdle(self)
     }
 
+    /// Let go of what JSC gets back cheaply, of functions that have no linked code any more (an idle collection has found
+    /// them not running): unlinked bytecode it can decode again from a bytecode cache, the parser's caches. Nothing that
+    /// would have to be parsed again. The caller's next full collection frees it. `false`: nothing was done, because JS
+    /// is on the stack or a collection is under way (JSC would wait for it to finish).
+    pub(crate) fn shrink_footprint_now(&self) -> bool {
+        JSC__VM__shrinkFootprintNow(self)
+    }
+
+    /// Multiply JSC's LLInt->Baseline and Baseline->DFG tier-up thresholds by `scale` (1 = normal). Mutator thread only.
+    pub fn set_startup_jit_deferral_scale(&self, scale: f64) {
+        JSC__VM__setStartupJITDeferralScale(self, scale)
+    }
+
     pub fn execution_forbidden(&self) -> bool {
         JSC__VM__executionForbidden(self)
     }
@@ -122,16 +122,16 @@ impl VM {
         JSC__VM__isEntered(self)
     }
 
+    /// The script on the stack is unwinding from a termination, or will at the next check for
+    /// exceptions. This is not one.
+    pub fn is_terminating_script(&self) -> bool {
+        JSC__VM__isTerminatingScript(self)
+    }
+
     /// The VM's TerminationException cell (created on demand) — what a pending one reads as; inert
     /// until thrown.
     pub fn termination_exception(&self) -> JSValue {
         JSC__VM__terminationException(self)
-    }
-
-    /// Has termination been requested on this VM (worker.terminate(), or
-    /// teardown's forbidExecution)? JS thread.
-    pub fn has_termination_request(&self) -> bool {
-        crate::cpp::JSC__VM__hasTerminationRequest(self)
     }
 
     #[track_caller]

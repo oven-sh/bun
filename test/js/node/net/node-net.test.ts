@@ -1,11 +1,28 @@
 import { Socket as _BunSocket, TCPSocketListener } from "bun";
 import { heapStats } from "bun:jsc";
-import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, expectMaxObjectTypeCount, gc, isASAN, isDebug, isWindows, tmpdirSync } from "harness";
+import { describe, expect, it, jest } from "bun:test";
+import {
+  blackholePortSource,
+  bunEnv,
+  bunExe,
+  bunRun,
+  expectMaxObjectTypeCount,
+  gc,
+  isASAN,
+  isDebug,
+  isMusl,
+  isWindows,
+  tempDir,
+  tls as tlsCert,
+  tmpdirSync,
+} from "harness";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { getEventListeners, once } from "node:events";
 import fs from "node:fs";
 import {
+  type AddressInfo,
   BlockList,
   connect,
   createConnection,
@@ -14,10 +31,15 @@ import {
   isIPv4,
   isIPv6,
   Server,
+  setDefaultAutoSelectFamily,
+  setDefaultAutoSelectFamilyAttemptTimeout,
   Socket,
+  SocketAddress,
+  // @ts-expect-error legacy alias
   Stream,
 } from "node:net";
 import { join } from "node:path";
+import { connect as tlsConnect, TLSSocket } from "node:tls";
 
 const socket_domain = tmpdirSync();
 
@@ -107,6 +129,41 @@ describe("net.BlockList subnet rules", () => {
     v6.addSubnet("::", 0, "ipv6");
     expect(v6.check("8592:757c:efae:4e45::f", "ipv6")).toBe(true);
     expect(v6.check("1.2.3.4", "ipv4")).toBe(true);
+  });
+});
+
+describe("net.BlockList and an IPv6 zone id", () => {
+  it("check() matches on the address alone", () => {
+    const blockList = new BlockList();
+    blockList.addAddress("fe80::1", "ipv6");
+    blockList.addAddress("1.2.3.4");
+    expect(blockList.check("fe80::1%eth0", "ipv6")).toBe(true);
+    expect(blockList.check("fe80::1%", "ipv6")).toBe(true);
+    expect(blockList.check("::ffff:1.2.3.4%lo", "ipv6")).toBe(true);
+    expect(blockList.check(new SocketAddress({ address: "fe80::1%eth0", family: "ipv6" }))).toBe(true);
+    expect(blockList.check("fe80::2%eth0", "ipv6")).toBe(false);
+    expect(blockList.check("1.2.3.4%lo")).toBe(false);
+  });
+
+  it("a rule drops it", () => {
+    const blockList = new BlockList();
+    blockList.addAddress("fe80::9%eth0", "ipv6");
+    blockList.addRange("fe80::10%eth0", "fe80::20%eth1", "ipv6");
+    blockList.addSubnet("fd00::%eth0", 64, "ipv6");
+    expect(blockList.rules).toEqual([
+      "Subnet: IPv6 fd00::/64",
+      "Range: IPv6 fe80::10-fe80::20",
+      "Address: IPv6 fe80::9",
+    ]);
+    expect(new SocketAddress({ address: "fe80::9%eth0", family: "ipv6" }).address).toBe("fe80::9");
+  });
+
+  it("connect() refuses a blocked address", async () => {
+    const blockList = new BlockList();
+    blockList.addAddress("::1", "ipv6");
+    const socket = connect({ host: "::1%lo", port: 1, blockList });
+    const [error] = await once(socket, "error");
+    expect(error.code).toBe("ERR_IP_BLOCKED");
   });
 });
 
@@ -341,7 +398,7 @@ describe("net.Socket read", () => {
             port: server.port,
             onread: {
               buffer: Buffer.alloc(4096),
-              callback: (size, buf) => {
+              callback: (size, buf): any => {
                 data += buf.slice(0, size).toString("utf8");
               },
             },
@@ -465,8 +522,8 @@ describe("net.Socket write", () => {
 
   it("should allow reconnecting after end()", async () => {
     const server = new Server(socket => socket.end());
-    const port = await new Promise(resolve => {
-      server.once("listening", () => resolve(server.address().port));
+    const port = await new Promise<number>(resolve => {
+      server.once("listening", () => resolve((server.address() as import("node:net").AddressInfo).port));
       server.listen();
     });
 
@@ -476,10 +533,12 @@ describe("net.Socket write", () => {
 
     async function run() {
       return new Promise((resolve, reject) => {
+        // end() calls back before the socket is closed, and only a closed one connects again.
+        socket.once("close", resolve);
         socket.once("connect", (...args) => {
           socket.write("script\n", err => {
             if (err) return reject(err);
-            socket.end(() => setTimeout(resolve, 3));
+            socket.end();
           });
         });
         socket.connect(port, "127.0.0.1");
@@ -627,7 +686,7 @@ it("should handle connection error", done => {
   let errored = false;
 
   // @ts-ignore
-  const socket = connect(55555, "127.0.0.1", () => {
+  const socket = connect(1, "127.0.0.1", () => {
     done(new Error("Should not have connected"));
   });
 
@@ -637,11 +696,11 @@ it("should handle connection error", done => {
     }
     errored = true;
     expect(error).toBeDefined();
-    expect(error.message).toBe("connect ECONNREFUSED 127.0.0.1:55555");
+    expect(error.message).toBe("connect ECONNREFUSED 127.0.0.1:1");
     expect((error as any).code).toBe("ECONNREFUSED");
     expect((error as any).syscall).toBe("connect");
     expect((error as any).address).toBe("127.0.0.1");
-    expect((error as any).port).toBe(55555);
+    expect((error as any).port).toBe(1);
   });
 
   socket.on("connect", () => {
@@ -713,7 +772,7 @@ it.concurrent.each(["s.unref()", "s.pause()"])("%s survives an autoSelectFamily 
           const net = require("net");
           const lookup = (host, opts, cb) =>
             setTimeout(() => cb(null, [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }]), 10);
-          const s = net.connect({ host: "localhost", port: ${server.address().port}, autoSelectFamily: true, lookup });
+          const s = net.connect({ host: "localhost", port: ${(server.address() as import("node:net").AddressInfo).port}, autoSelectFamily: true, lookup });
           s.on("error", e => process.stdout.write("error " + e.code + "\\n"));
           s.on("connect", () => process.stdout.write("connected " + s.remoteAddress + "\\n"));
           ${call};
@@ -853,7 +912,7 @@ it("a connected socket is not flowing until the user reads from it", async () =>
   try {
     // events.once rejects these awaits if 'error' is emitted instead.
     await once(server.listen(0, "127.0.0.1"), "listening");
-    client = createConnection(server.address().port, "127.0.0.1");
+    client = createConnection((server.address() as import("node:net").AddressInfo).port, "127.0.0.1");
     await once(client, "connect");
     client.on("error", reject);
     expect(client.readableFlowing).toBeNull();
@@ -975,6 +1034,94 @@ it("should trigger error when aborted even if connection failed, and the signal 
   expect(err.cause?.name).toBe("TimeoutError");
 });
 
+describe.concurrent("'timeout' is emitted with a write that does not move", () => {
+  it("while the socket is connecting", async () => {
+    const neverAnswers = () => {};
+    const socket = connect({ host: "localhost", port: 1, lookup: neverAnswers });
+    try {
+      socket.write("x");
+      socket.setTimeout(1);
+      await once(socket, "timeout");
+      expect(socket.connecting).toBe(true);
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  it.each([
+    ["the TLS handshake gets no answer", tlsConnect as typeof connect, (socket: any) => socket.secureConnecting],
+    ["the peer does not read", connect, (socket: Socket) => socket.writableLength > 0],
+  ])("while %s", async (_, dial, isWaiting) => {
+    const accepted: Socket[] = [];
+    const server = createServer(socket => accepted.push(socket)).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = dial({ port: (server.address() as AddressInfo).port, host: "127.0.0.1" });
+    try {
+      await once(socket, "connect");
+      // The kernel takes only so much for a peer that does not read.
+      do socket.write(Buffer.alloc(16 * 1024 * 1024));
+      while (socket.writableLength === 0);
+      socket.setTimeout(1);
+      await once(socket, "timeout");
+      expect(isWaiting(socket)).toBe(true);
+    } finally {
+      socket.destroy();
+      for (const socket of accepted) socket.destroy();
+      server.close();
+    }
+  });
+});
+
+describe.each([
+  ["net", connect],
+  ["tls", tlsConnect as typeof connect],
+])("%s.connect()", (_, dial) => {
+  it("validates options.host before it calls options.lookup", () => {
+    const lookup = jest.fn();
+    for (const [host, code] of [
+      [1, "ERR_INVALID_ARG_TYPE"],
+      ["\0", "ERR_INVALID_ARG_VALUE"],
+      ["a\0b", "ERR_INVALID_ARG_VALUE"],
+    ]) {
+      for (const options of [{}, { lookup }]) {
+        expect(() => dial({ host, port: 0, ...options } as any)).toThrow(
+          expect.objectContaining({ code, message: expect.stringContaining("options.host") }),
+        );
+      }
+    }
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("destroys the socket that it does not return", async () => {
+    const { signal } = new AbortController();
+    const sockets: Socket[] = [];
+    const onSocket = ({ socket }: any) => void sockets.push(socket);
+    subscribe("net.client.socket", onSocket);
+    try {
+      expect(() => dial({ port: -1, signal })).toThrow(expect.objectContaining({ code: "ERR_SOCKET_BAD_PORT" }));
+    } finally {
+      unsubscribe("net.client.socket", onSocket);
+    }
+    expect(sockets.map(socket => socket.destroyed)).toEqual([true]);
+    await once(sockets[0], "close");
+    expect(getEventListeners(signal, "abort")).toEqual([]);
+  });
+
+  it("leaves options.handle open when it throws", () => {
+    const handle = { close: jest.fn() };
+    expect(() => dial({ port: -1, handle } as any)).toThrow(expect.objectContaining({ code: "ERR_SOCKET_BAD_PORT" }));
+    expect(handle.close).not.toHaveBeenCalled();
+  });
+
+  it("closes the socket when options.signal aborts, also without an 'error' listener", async () => {
+    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    dial({ host: "localhost", port: 0, lookup() {}, signal: controller.signal }).on("close", resolve);
+    controller.abort();
+    expect(await promise).toBe(true);
+  });
+});
+
 // Regression test for #30697: net.connect({ localPort, lookup }) on the
 // happy-eyeballs path must not throw a ReferenceError before the socket
 // is opened.
@@ -1076,7 +1223,7 @@ it.if(isWindows)(
     await test(`\\\\.\\pipe\\test\\${randomUUID()}`);
     gc(true);
     const before = heapStats().objectTypeCounts.TCPSocket || 0;
-    const batch = [];
+    const batch: Promise<void>[] = [];
     for (let i = 0; i < 100; i++) {
       batch.push(test(`\\\\.\\pipe\\test\\${randomUUID()}`));
       batch.push(test(`\\\\?\\pipe\\test\\${randomUUID()}`));
@@ -1252,22 +1399,249 @@ it.skipIf(isWindows)(
   60_000,
 );
 
-describe("Socket fd adoption", () => {
-  it("writes synchronously to an adopted fd and closes it (> 2) on destroy", async () => {
-    const path = join(tmpdirSync(), "adopted-fd.txt");
-    const fd = fs.openSync(path, "w");
-    const socket = new Socket({ fd, readable: false, writable: true });
-    await new Promise<void>((resolve, reject) => {
-      socket.on("close", () => resolve());
-      socket.on("error", reject);
-      socket.end("hello");
+// node only reaches readStart() from _read(), and read(0) never calls _read once
+// the readable side has ended, so a `readable: false` client leaves the peer's
+// bytes unread. Bun's handle reads unless stopped, and pushing those bytes into
+// the ended Readable raised ERR_STREAM_PUSH_AFTER_EOF.
+it("a client dialed with readable: false never reads and keeps writing", async () => {
+  const done = Promise.withResolvers<string>();
+  const server = createServer(socket => {
+    socket.on("error", done.reject);
+    socket.setEncoding("utf8");
+    let got = "";
+    socket.on("data", chunk => {
+      got += chunk;
+      if (got.endsWith("second\n")) done.resolve(got);
     });
-    expect(fs.readFileSync(path, "utf8")).toBe("hello");
-    // Sync fd writes must feed the byte counters (no native handle to do it).
-    expect(socket._bytesDispatched).toBe(5);
-    // The adopted fd must be released on destroy (node closes the wrapping
-    // libuv handle in the equivalent path).
-    expect(() => fs.fstatSync(fd)).toThrow();
+    socket.write("banner\n");
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const client = connect({
+      port: (server.address() as import("node:net").AddressInfo).port,
+      host: "127.0.0.1",
+      readable: false,
+    });
+    client.on("error", done.reject);
+    const events: string[] = [];
+    for (const name of ["data", "end", "close"]) client.on(name, () => events.push(name));
+    await once(client, "connect");
+    client.write("first\n");
+    // The banner is in flight the whole time; give the loop several turns to
+    // (wrongly) read it before the second write proves the socket still works.
+    for (let i = 0; i < 5; i++) await new Promise<void>(resolve => setImmediate(resolve));
+    client.resume();
+    client.write("second\n");
+    expect(await done.promise).toBe("first\nsecond\n");
+    expect({
+      events,
+      destroyed: client.destroyed,
+      readable: client.readable,
+      readableEnded: client.readableEnded,
+    }).toEqual({
+      events: [],
+      destroyed: false,
+      readable: false,
+      readableEnded: true,
+    });
+    client.destroy();
+    await once(client, "close");
+  } finally {
+    server.close();
+  }
+});
+
+// https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L830-L845
+it("an onread client dialed with readable: false still reads into its buffer", async () => {
+  const server = createServer(socket => socket.end("banner"));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const done = Promise.withResolvers<string>();
+    let got = "";
+    const client = connect({
+      port: (server.address() as import("node:net").AddressInfo).port,
+      host: "127.0.0.1",
+      readable: false,
+      onread: {
+        buffer: Buffer.alloc(64),
+        callback(n: number, buf: Buffer): any {
+          got += buf.toString("latin1", 0, n);
+          if (got === "banner") done.resolve(got);
+        },
+      },
+    });
+    const closed = once(client, "close");
+    client.on("error", done.reject);
+    client.on("close", () => done.reject(new Error(`closed after ${JSON.stringify(got)}`)));
+    expect(await done.promise).toBe("banner");
+    client.destroy();
+    await closed;
+  } finally {
+    server.close();
+  }
+});
+
+it("passes readable / writable through to the Duplex like node (a TLSSocket is always a full duplex)", () => {
+  // Values observed under node v26.3.0.
+  const a = new Socket({ readable: false });
+  const b = new Socket({ writable: false });
+  const c = new TLSSocket(undefined as any, { readable: false, writable: false } as any);
+  expect({
+    a: [a.readable, a.writable, a.readableEnded],
+    b: [b.readable, b.writable, b.writableEnded, b.writableFinished],
+    c: [c.readable, c.writable],
+  }).toEqual({
+    a: [false, true, true],
+    b: [true, false, true, true],
+    c: [true, true],
+  });
+});
+
+describe("Socket fd adoption", () => {
+  // A named pipe with both ends open in this process: the non-blocking read end
+  // is opened first so opening the write end does not block. The other fd kind
+  // node's `new Socket({ fd })` accepts besides TCP sockets is a pipe.
+  function openFifo(name: string) {
+    const path = join(tmpdirSync(), name);
+    execFileSync("mkfifo", [path]);
+    const rfd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const wfd = fs.openSync(path, "w");
+    return { rfd, wfd };
+  }
+  // Everything the (non-blocking) read end has right now; "" at EOF or when empty.
+  function drain(rfd: number) {
+    const chunk = Buffer.alloc(256);
+    let out = "";
+    for (;;) {
+      let n: number;
+      try {
+        n = fs.readSync(rfd, chunk);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "EAGAIN") break;
+        throw e;
+      }
+      if (n === 0) break;
+      out += chunk.toString("utf8", 0, n);
+    }
+    return out;
+  }
+  function fstatCode(fd: number) {
+    try {
+      fs.fstatSync(fd);
+      return "open";
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code;
+    }
+  }
+
+  it.skipIf(isWindows)("writes synchronously to an adopted pipe fd and closes it (> 2) on destroy", async () => {
+    const { rfd, wfd } = openFifo("adopted.fifo");
+    try {
+      const socket = new Socket({ fd: wfd, readable: false, writable: true });
+      await new Promise<void>((resolve, reject) => {
+        socket.on("close", () => resolve());
+        socket.on("error", reject);
+        socket.end("hello");
+      });
+      expect(drain(rfd)).toBe("hello");
+      // Sync fd writes must feed the byte counters (no native handle to do it).
+      expect((socket as any)._bytesDispatched).toBe(5);
+      // The adopted fd must be released on destroy (node closes the wrapping
+      // libuv handle in the equivalent path).
+      expect(fstatCode(wfd)).toBe("EBADF");
+    } finally {
+      fs.closeSync(rfd);
+    }
+  });
+
+  // Node's createHandle() wraps PIPE and TCP fds only; a regular file is
+  // ERR_INVALID_FD_TYPE there (process.stdout over a file is a SyncWriteStream,
+  // not a net.Socket).
+  it("rejects a regular-file fd with ERR_INVALID_FD_TYPE, like node", () => {
+    const fd = fs.openSync(join(tmpdirSync(), "not-a-pipe.txt"), "w");
+    try {
+      let error: any;
+      try {
+        new Socket({ fd, readable: false, writable: true });
+      } catch (e) {
+        error = e;
+      }
+      expect({ code: error?.code, message: error?.message }).toEqual({
+        code: "ERR_INVALID_FD_TYPE",
+        message: "Unsupported fd type: FILE",
+      });
+      expect(fstatCode(fd)).toBe("open");
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
+  // node wraps a piped stdout/stderr exactly this way (new Socket({ fd, readable:
+  // false, writable: true })). The readable side must start out finished without
+  // an 'end' event; emitting one let allowHalfOpen=false end the writable side,
+  // destroy the socket and close the fd one tick after construction.
+  it.skipIf(isWindows)("readable: false leaves the writable side and the adopted fd open", async () => {
+    const { rfd, wfd } = openFifo("write-only.fifo");
+    try {
+      const socket = new Socket({ fd: wfd, readable: false, writable: true });
+      const events: string[] = [];
+      for (const name of ["end", "finish", "close"]) socket.on(name, () => events.push(name));
+      socket.on("error", err => events.push(`error:${(err as NodeJS.ErrnoException).code}`));
+
+      // The teardown being guarded against ran purely on process.nextTick
+      // (end -> finish -> destroy -> close), so two immediate turns are past it.
+      await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
+      expect({
+        events,
+        destroyed: socket.destroyed,
+        fd: fstatCode(wfd),
+        flags: [socket.readable, socket.readableEnded, socket.writable],
+      }).toEqual({ events: [], destroyed: false, fd: "open", flags: [false, true, true] });
+
+      await new Promise<void>((resolve, reject) => socket.write("late", err => (err ? reject(err) : resolve())));
+      expect(drain(rfd)).toBe("late");
+      const closed = once(socket, "close");
+      socket.end();
+      await closed;
+      expect({ events, fd: fstatCode(wfd), eof: drain(rfd) }).toEqual({
+        events: ["finish", "close"],
+        fd: "EBADF",
+        eof: "",
+      });
+    } finally {
+      fs.closeSync(rfd);
+    }
+  });
+
+  it("a write-only socket over the process's piped stdout keeps delivering later writes", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          import net from "node:net";
+          const s = new net.Socket({ fd: 1, readable: false, writable: true });
+          const events = [];
+          for (const n of ["end", "finish", "close"]) s.on(n, () => events.push(n));
+          s.on("error", e => events.push("error:" + e.code));
+          s.write("now\\n");
+          setImmediate(() => setImmediate(() => {
+            s.write("late\\n", err => {
+              console.error(JSON.stringify({ events, destroyed: s.destroyed, cb: err ? err.code : null }));
+            });
+          }));
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, report: JSON.parse(stderr.trim().split("\n").pop()!), exitCode }).toEqual({
+      stdout: "now\nlate\n",
+      report: { events: [], destroyed: false, cb: null },
+      exitCode: 0,
+    });
   });
 
   it("throws ERR_INVALID_FD_TYPE for a writable fd that cannot be fstat'ed", () => {
@@ -1285,6 +1659,63 @@ describe("Socket fd adoption", () => {
     // No explicit writable: true -> no adoption, no fstat. child_process
     // extra stdio relies on this path (connect({ fd }) attaches natively).
     expect(() => new Socket({ fd: 0x7ffff })).not.toThrow();
+  });
+
+  // node's _writeGeneric restarts the idle timer before every write; the
+  // synchronous fd write path has no handle doing that for it.
+  it.skipIf(isWindows)("writes to an adopted fd restart the setTimeout() idle timer", async () => {
+    const { rfd, wfd } = openFifo("timeout.fifo");
+    const socket = new Socket({ fd: wfd, readable: false, writable: true });
+    try {
+      const idle = 500;
+      const writes: number[] = [];
+      const timeouts: number[] = [];
+      socket.on("timeout", () => timeouts.push(performance.now()));
+      socket.setTimeout(idle);
+      // Two full timeout periods of steady writes, then let it go idle.
+      for (let i = 0; i < 20; i++) {
+        writes.push(performance.now());
+        socket.write("x");
+        await Bun.sleep(50);
+      }
+      if (timeouts.length === 0) await once(socket, "timeout");
+      // Whenever 'timeout' fired, a full idle period had passed since the last
+      // write before it: each write restarted the timer. (A scheduler stall
+      // longer than `idle` between two writes is then a legitimate timeout, not
+      // a failure.) Without the restart the first one lands ~50ms after a write.
+      const gaps = timeouts.map(at => at - Math.max(...writes.filter(w => w <= at)));
+      expect(gaps.filter(gap => gap < idle * 0.9)).toEqual([]);
+      expect(drain(rfd)).toBe(Buffer.alloc(20, "x").toString());
+    } finally {
+      socket.destroy();
+      fs.closeSync(rfd);
+    }
+  });
+
+  // node copies the options ({ ...options }) before reading fd / readable /
+  // writable, so inherited properties never adopt anything (an own file fd
+  // would throw ERR_INVALID_FD_TYPE); the Duplex flags and the adoption
+  // decision must come from the same view.
+  it("ignores fd / readable / writable that are not own properties of the options", async () => {
+    const path = join(tmpdirSync(), "inherited-fd.txt");
+    const fd = fs.openSync(path, "w");
+    try {
+      const socket = new Socket(Object.create({ fd, readable: false, writable: true }));
+      const readableAfterConstruct = socket.readable;
+      socket.on("error", () => {});
+      const writeError = await new Promise<string | undefined>(resolve =>
+        socket.write("x", err => resolve((err as NodeJS.ErrnoException | null)?.code)),
+      );
+      // No handle and nothing adopted: the write fails the way node's does.
+      expect({ writeError, readableAfterConstruct, file: fs.readFileSync(path, "utf8") }).toEqual({
+        writeError: "ERR_SOCKET_CLOSED",
+        readableAfterConstruct: true,
+        file: "",
+      });
+      expect(fs.fstatSync(fd).isFile()).toBe(true);
+    } finally {
+      fs.closeSync(fd);
+    }
   });
 });
 
@@ -1659,7 +2090,7 @@ describe("paused socket whose peer sends RST", () => {
     try {
       await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
       const port = (server.address() as import("node:net").AddressInfo).port;
-      const c = connect({ port, host: "127.0.0.1", onread: { buffer: Buffer.alloc(16), callback: () => {} } });
+      const c = connect({ port, host: "127.0.0.1", onread: { buffer: Buffer.alloc(16), callback: (): any => {} } });
       c.on("error", e => errors.push(e));
       c.on("close", () => resolve());
       await once(c, "connect");
@@ -1672,6 +2103,118 @@ describe("paused socket whose peer sends RST", () => {
       server.close();
     }
     expect(errors.map(e => e.code)).not.toContain("ENOEXEC");
+  });
+});
+
+// The write side goes down with no socket error (the peer closes its fd, or another holder shuts it) behind unread bytes.
+describe.skipIf(isWindows)("unix socket whose write side goes down behind unread data", () => {
+  async function accepted(name: string, size: number, options?: { allowHalfOpen: boolean }) {
+    const path = join(socket_domain, name);
+    const server = createServer(options).listen(path);
+    await once(server, "listening");
+    const peer = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `require("net").connect(process.argv[1]).write(Buffer.alloc(${size}, "x"), () => process.exit(0))`,
+        path,
+      ],
+      env: bunEnv,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    const [socket] = (await once(server, "connection")) as [Socket];
+    server.close();
+    const events: string[] = [];
+    socket.on("error", (error: NodeJS.ErrnoException) => events.push(`error ${error.code}`));
+    socket.on("end", () => events.push("end"));
+    return { socket, events, exited: peer.exited };
+  }
+  // The bytes and EOF take one poll, the write side's EOF the next; four turns leave a margin.
+  async function pollAFewTimes() {
+    for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve));
+  }
+
+  it("a paused reader gets the bytes and 'end' after resume()", async () => {
+    const { socket, events, exited } = await accepted("closed-paused.sock", 100);
+    socket.pause();
+    socket.read(0);
+    await exited;
+    await pollAFewTimes();
+    let received = 0;
+    const closed = new Promise(resolve => (socket.destroyed ? resolve(null) : socket.once("close", resolve)));
+    socket.on("data", chunk => (received += chunk.length)).resume();
+    await closed;
+    expect({ received, events }).toEqual({ received: 100, events: ["end"] });
+  });
+
+  it("a reader slower than the peer gets every byte", async () => {
+    const size = 1024 * 1024;
+    const { socket, events } = await accepted("closed-slow.sock", size);
+    let received = 0;
+    try {
+      for await (const chunk of socket) {
+        received += chunk.length;
+        await Bun.sleep(1);
+      }
+    } catch {}
+    expect({ received, events }).toEqual({ received: size, events: ["end"] });
+  });
+
+  it("an allowHalfOpen reader gets 'end' and no error", async () => {
+    const { socket, events, exited } = await accepted("closed-half-open.sock", 100, { allowHalfOpen: true });
+    socket.resume();
+    await exited;
+    await pollAFewTimes();
+    socket.destroy();
+    expect(events).toEqual(["end"]);
+  });
+
+  it("reads go on after another holder of the fd shuts its write side down", async () => {
+    const path = join(socket_domain, "shared-fd.sock");
+    const server = createServer().listen(path);
+    await once(server, "listening");
+    const peer = connect({ path, allowHalfOpen: true }).resume();
+    const [socket] = (await once(server, "connection")) as [Socket];
+    server.close();
+    const events: string[] = [];
+    socket.on("error", (error: NodeJS.ErrnoException) => events.push(`error ${error.code}`));
+    socket.on("end", () => events.push("end"));
+    await Bun.spawn({
+      cmd: [bunExe(), "-e", `Bun.connect({ fd: 3, socket: { data() {} } }).then(s => (s.shutdown(), process.exit(0)))`],
+      env: bunEnv,
+      stdio: ["ignore", "inherit", "inherit", (socket as any)._handle.fd],
+    }).exited;
+    // Fill the stream's buffer so that reads stop (on macOS with a byte left in the kernel); resume() polls both ways.
+    socket.pause().read(0);
+    peer.write(Buffer.alloc(socket.readableHighWaterMark + 1));
+    while (socket.readableLength < socket.readableHighWaterMark || peer.writableLength) await pollAFewTimes();
+    let received = 0;
+    const closed = new Promise(resolve => socket.once("close", resolve));
+    socket.on("data", chunk => (received += chunk.length)).resume();
+    await pollAFewTimes();
+    peer.on("error", () => {}).end("tail");
+    await closed;
+    expect({ received, events }).toEqual({ received: socket.readableHighWaterMark + 5, events: ["end"] });
+  });
+
+  it("a reply sent just before the close is read while a write is stuck", async () => {
+    const path = join(socket_domain, "stuck-write.sock");
+    const server = createServer().listen(path);
+    await once(server, "listening");
+    const socket = connect(path);
+    const [peer] = (await once(server, "connection")) as [Socket];
+    server.close();
+    peer.pause();
+    let received = "";
+    socket.on("data", chunk => (received += chunk)).on("error", () => {});
+    const closed = new Promise(resolve => socket.once("close", resolve));
+    socket.write(Buffer.alloc(8 * 1024 * 1024));
+    await pollAFewTimes();
+    // Same tick, so the reply and the close arrive in one poll.
+    peer.write("reply");
+    peer.destroy();
+    await closed;
+    expect(received).toBe("reply");
   });
 });
 
@@ -1776,7 +2319,7 @@ describe.concurrent("pauseOnConnect", () => {
     server.on("connection", accepted.resolve);
     await once(server.listen(0, "127.0.0.1"), "listening");
     // Set after listen(): the listener was created without it, so this connection is stopped from JS.
-    server.pauseOnConnect = true;
+    (server as any).pauseOnConnect = true;
     try {
       const client = connect((server.address() as import("node:net").AddressInfo).port, "127.0.0.1");
       const [socket] = await Promise.all([accepted.promise, once(client, "connect")]);
@@ -1846,7 +2389,9 @@ describe("net.Server accepted-socket buffering", () => {
       await listening.promise;
       client = createConnection({ port: (server.address() as import("node:net").AddressInfo).port, host: "127.0.0.1" });
       client.on("error", received.reject);
-      await new Promise<void>((resolve, reject) => client!.end("hello", err => (err ? reject(err) : resolve())));
+      await new Promise<void>((resolve, reject) =>
+        client!.end("hello", (err?: Error) => (err ? reject(err) : resolve())),
+      );
       const buf = await received.promise;
       expect({ flowingAtConnection, data: buf?.toString() }).toEqual({ flowingAtConnection: null, data: "hello" });
     } finally {
@@ -1870,7 +2415,7 @@ describe("net.Server accepted-socket buffering", () => {
       await listening.promise;
       client = createConnection({ port: (server.address() as import("node:net").AddressInfo).port, host: "127.0.0.1" });
       client.on("error", received.reject);
-      while (!client._readableState?.ended && !client.destroyed) await new Promise<void>(r => setImmediate(r));
+      while (!(client as any)._readableState?.ended && !client.destroyed) await new Promise<void>(r => setImmediate(r));
       await new Promise<void>(r => setImmediate(r));
       await new Promise<void>(r => setImmediate(r));
       expect(client.destroyed).toBe(false);
@@ -1900,7 +2445,9 @@ describe("net.Server accepted-socket buffering", () => {
       await listening.promise;
       client = createConnection({ port: (server.address() as import("node:net").AddressInfo).port, host: "127.0.0.1" });
       client.on("error", received.reject);
-      await new Promise<void>((resolve, reject) => client!.end("hello", err => (err ? reject(err) : resolve())));
+      await new Promise<void>((resolve, reject) =>
+        client!.end("hello", (err?: Error) => (err ? reject(err) : resolve())),
+      );
       const data = await received.promise;
       expect(data).toBe("hello");
     } finally {
@@ -1936,7 +2483,7 @@ describe("net.Server accepted-socket buffering", () => {
       sock.on("close", hadError => events.push("close:" + hadError));
       // Wait for the peer FIN to mark the readable side ended, then let any
       // FIN-time lifecycle work settle before asserting the socket stayed open.
-      while (!sock._readableState?.ended && !sock.destroyed) await new Promise<void>(r => setImmediate(r));
+      while (!(sock as any)._readableState?.ended && !sock.destroyed) await new Promise<void>(r => setImmediate(r));
       await new Promise<void>(r => setImmediate(r));
       await new Promise<void>(r => setImmediate(r));
       expect({
@@ -2025,7 +2572,7 @@ describe("net.Socket onread with a zero-length buffer", () => {
         host: "127.0.0.1",
         onread: {
           buffer: kind === "static buffer" ? Buffer.alloc(0) : () => Buffer.alloc(0),
-          callback: () => reject(new Error("onread callback must not be invoked")),
+          callback: (): any => reject(new Error("onread callback must not be invoked")),
         },
       });
       socket.on("error", resolve);
@@ -2564,9 +3111,7 @@ it("onread: a swallowed throw does not drop the rest of the current native read"
   expect(exitCode).toBe(0);
 });
 
-// On Windows the native layer does not report fatal send errors yet (the WSA
-// error translation is a follow-up), so the write error never surfaces there.
-it.skipIf(isWindows)("a write after the peer reset the connection fails with a write error", async () => {
+it("a write after the peer reset the connection fails with a write error", async () => {
   const { promise, resolve, reject } = Promise.withResolvers<NodeJS.ErrnoException>();
   // resetAndDestroy() sends an RST (not a FIN); allowHalfOpen keeps the client's
   // writable side open like Node, so the failure must surface from the write
@@ -2589,11 +3134,136 @@ it.skipIf(isWindows)("a write after the peer reset the connection fails with a w
     };
     conn.on("connect", pump);
     const err = await promise;
-    expect(["EPIPE", "ECONNRESET", "ENOTCONN"]).toContain(err.code);
+    expect(["EPIPE", "ECONNRESET", "ENOTCONN"]).toContain(err.code!);
     expect(typeof err.errno).toBe("number");
   } finally {
     server.close();
   }
+});
+
+// Node hands a write that fails at once to the stream inside write() itself,
+// so write() returns false and the socket is errored in the same call. The
+// stream runs the write callbacks and destroys the socket on the next tick.
+// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/stream_base_commons.js#L158-L159
+describe("a write that fails at once", () => {
+  type ErrnoException = NodeJS.ErrnoException;
+
+  async function connectedPair(listenOptions: import("node:net").ListenOptions) {
+    const server = createServer();
+    await once(server.listen(listenOptions), "listening");
+    const address = server.address() as string | import("node:net").AddressInfo;
+    const accepted = once(server, "connection") as Promise<[Socket]>;
+    const client = typeof address === "string" ? connect(address) : connect(address.port, address.address);
+    const [[peer]] = await Promise.all([accepted, once(client, "connect")]);
+    peer.on("error", () => {});
+    return {
+      client,
+      peer,
+      [Symbol.dispose]() {
+        client.destroy();
+        peer.destroy();
+        server.close();
+      },
+    };
+  }
+
+  const stateOf = (conn: Socket) => ({
+    destroyed: conn.destroyed,
+    errored: (conn.errored as ErrnoException | null)?.code,
+    writable: conn.writable,
+    writableLength: conn.writableLength,
+  });
+
+  // Records the write callbacks, 'error' and 'close' of `conn` in order.
+  function eventLog(conn: Socket, until: "error" | "close") {
+    const events: string[] = [];
+    const settled = new Promise<void>(resolve => {
+      conn.on("error", (e: ErrnoException) => {
+        events.push(`error ${e.code} ${e.syscall}`);
+        if (until === "error") resolve();
+      });
+      conn.on("close", hadError => {
+        events.push(`close ${hadError}`);
+        resolve();
+      });
+    });
+    const written = (n: number) => (e?: ErrnoException | null) =>
+      void events.push(`write#${n} ${e?.code} ${e?.syscall}`);
+    return { events, settled, written };
+  }
+
+  // Writes twice in the current tick and records what the first write() left
+  // behind before it returned.
+  async function writeTwice(conn: Socket, until: "error" | "close") {
+    const { events, settled, written } = eventLog(conn, until);
+    const first = conn.write("x", written(1));
+    const afterFirst = stateOf(conn);
+    const second = conn.write("y", written(2));
+    await settled;
+    return { first, afterFirst, second, events };
+  }
+
+  function expectFailedInsideWrite(result: Awaited<ReturnType<typeof writeTwice>>, code: string, lastEvents: string[]) {
+    expect(result).toEqual({
+      first: false,
+      afterFirst: { destroyed: false, errored: code, writable: false, writableLength: 0 },
+      second: false,
+      events: [`write#1 ${code} write`, `write#2 ${code} write`, ...lastEvents],
+    });
+  }
+
+  // The peer dies and the client writes in the same tick, so the event loop
+  // gets no chance to report the dead peer as a read error first.
+  // Windows: a path listens on a named pipe, which has its own write path.
+  it.skipIf(isWindows)("returns false from write() on a unix socket whose peer closed", async () => {
+    using pair = await connectedPair({ path: join(socket_domain, "write-epipe.sock") });
+    // A unix socket learns that its peer is gone inside the peer's close(2).
+    pair.peer.destroy();
+    expectFailedInsideWrite(await writeTwice(pair.client, "close"), "EPIPE", ["error EPIPE write", "close true"]);
+  });
+
+  it("returns false from write() on a TCP socket whose peer reset the connection", async () => {
+    // Loopback does not promise that the RST is processed before the next
+    // send(2). A send that beats it succeeds and the reset surfaces as a read
+    // error, so take a fresh connection until the kernel rejects the send.
+    let result: Awaited<ReturnType<typeof writeTwice>>;
+    let attempts = 0;
+    do {
+      using pair = await connectedPair({ port: 0, host: "127.0.0.1" });
+      pair.peer.resetAndDestroy();
+      result = await writeTwice(pair.client, "close");
+    } while (!result.events[0].endsWith(" write") && ++attempts < 100);
+    // BSD kernels report a send after a received RST as EPIPE.
+    const code = result.events[0] === "write#1 EPIPE write" ? "EPIPE" : "ECONNRESET";
+    expectFailedInsideWrite(result, code, [`error ${code} write`, "close true"]);
+  });
+
+  // test-net-socket-write-after-close.js covers the error, not the return value.
+  it("returns false from write() on a socket whose handle was closed directly", async () => {
+    using pair = await connectedPair({ port: 0, host: "127.0.0.1" });
+    (pair.client as any)._handle.close();
+    const code = isWindows ? "EPIPE" : "EBADF";
+    expectFailedInsideWrite(await writeTwice(pair.client, "error"), code, [`error ${code} write`]);
+  });
+
+  // uncork() sends the corked writes through _writev, which ends in the same _write.
+  it("errors the socket inside uncork() when the corked writes fail at once", async () => {
+    using pair = await connectedPair({ port: 0, host: "127.0.0.1" });
+    const conn = pair.client;
+    (conn as any)._handle.close();
+    const code = isWindows ? "EPIPE" : "EBADF";
+    const { events, settled, written } = eventLog(conn, "error");
+    conn.cork();
+    const corked = [conn.write("x", written(1)), conn.write("y", written(2))];
+    conn.uncork();
+    const afterUncork = stateOf(conn);
+    await settled;
+    expect({ corked, afterUncork, events }).toEqual({
+      corked: [true, true],
+      afterUncork: { destroyed: false, errored: code, writable: false, writableLength: 0 },
+      events: [`write#1 ${code} write`, `write#2 ${code} write`, `error ${code} write`],
+    });
+  });
 });
 
 // libuv's uv__tcp_bind always sets SO_REUSEADDR on Unix, so Node can bind a
@@ -2657,6 +3327,219 @@ it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TI
   } finally {
     target.close();
   }
+});
+
+// https://github.com/oven-sh/bun/issues/32087
+// The writev fast path is `#[cfg(unix)]`, and on Windows the amount a send
+// accepts is machine dependent, so the buffered precondition cannot be built there.
+describe.skipIf(isWindows)("socket write while data is buffered natively", () => {
+  const blockUntil = /* js */ `
+    function blockUntil(file) {
+      for (const end = Date.now() + 60_000; !existsSync(file); Bun.sleepSync(1)) {
+        if (Date.now() > end) throw new Error("nobody wrote " + file);
+      }
+    }
+  `;
+
+  // Counts received bytes per fill value. It never reads while the client writes, or the kernel could take all of a
+  // write: it waits for the file "drain", reads as many bytes as that says, writes "drained", and waits for "rest".
+  const serverFixture = /* js */ `
+    import { existsSync, readFileSync, writeFileSync } from "node:fs";
+    import net from "node:net";
+    ${blockUntil}
+    const KNOWN = [0x61, 0x69, 0x73]; // 'a', 'i', 's'
+    const counts = { a: 0, i: 0, s: 0, other: 0 };
+    const runs = [];
+    let total = 0;
+    function scan(d) {
+      total += d.length;
+      let pos = 0;
+      while (pos < d.length) {
+        const byte = d[pos];
+        if (!KNOWN.includes(byte)) {
+          counts.other++;
+          pos++;
+          continue;
+        }
+        const ch = String.fromCharCode(byte);
+        let end = d.length;
+        for (const other of KNOWN) {
+          if (other === byte) continue;
+          const idx = d.indexOf(other, pos);
+          if (idx !== -1 && idx < end) end = idx;
+        }
+        counts[ch] += end - pos;
+        if (runs.length === 0 || runs[runs.length - 1] !== ch) runs.push(ch);
+        pos = end;
+      }
+    }
+    const server = net.createServer(c => {
+      c.on("data", scan);
+      let printed = false;
+      const done = () => {
+        if (printed) return;
+        printed = true;
+        console.log(JSON.stringify({ total, counts, runs }));
+        c.destroy();
+        server.close();
+      };
+      c.on("end", done);
+      c.on("close", done);
+      c.on("error", done);
+      blockUntil("drain");
+      const toDrain = Number(readFileSync("drain", "utf8"));
+      c.on("data", function stall() {
+        if (total < toDrain) return;
+        c.off("data", stall);
+        writeFileSync("drained", "");
+        blockUntil("rest");
+      });
+    });
+    server.listen(0, "127.0.0.1", () => {
+      console.log(JSON.stringify({ port: server.address().port }));
+    });
+  `;
+
+  // Calls Socket.prototype._write directly so a second write reaches the native
+  // layer while data is still buffered. A _write callback that does not fire
+  // synchronously means the chunk is now buffered natively.
+  const clientFixture = /* js */ `
+    import { existsSync, renameSync, writeFileSync } from "node:fs";
+    import net from "node:net";
+    ${blockUntil}
+    const drain = bytes => {
+      writeFileSync("drain.tmp", String(bytes));
+      renameSync("drain.tmp", "drain");
+    };
+    const phase = process.argv[2]; // "loss" | "dup"
+    const port = Number(process.argv[3]);
+    const sock = net.connect(port, "127.0.0.1", () => {
+      sock.setNoDelay(true);
+      const writeDirect = chunk => {
+        let fired = false;
+        sock._write(chunk, "buffer", () => {
+          fired = true;
+        });
+        return fired;
+      };
+      const sent = { a: 0, i: 0, s: 0, other: 0 };
+      let sawPartial = false;
+      let finalChunk;
+      if (phase === "loss") {
+        // A remainder far larger than one writev can take, so the next writev
+        // stops inside the old buffered data (written < buffered.len).
+        for (let attempt = 0; attempt < 8 && !sawPartial; attempt++) {
+          const A = Buffer.alloc(16 * 1024 * 1024, 0x61);
+          sawPartial = !writeDirect(A);
+          sent.a += A.length;
+        }
+        finalChunk = Buffer.alloc(64 * 1024, 0x73);
+        sent.s = finalChunk.length;
+      } else {
+        // Leave a small native remainder...
+        const C = Buffer.alloc(32 * 1024, 0x61);
+        for (let attempt = 0; attempt < 2048 && !sawPartial; attempt++) {
+          sawPartial = !writeDirect(C);
+          sent.a += C.length;
+        }
+        // ...then block the loop while the peer drains, so the next writev takes
+        // the whole remainder plus a prefix of the new chunk (written > buffered.len).
+        drain(sent.a - C.length);
+        blockUntil("drained");
+        finalChunk = Buffer.alloc(32 * 1024 * 1024, 0x69);
+        sent.i = finalChunk.length;
+      }
+      if (!sawPartial) {
+        console.error("precondition failed: no direct write left data in the native buffer");
+        sock.destroy();
+        process.exit(3);
+      }
+      // The bug site. The callback fires once the native buffer has drained,
+      // and end() must wait for that: _final calls shutdown(), which discards buffered bytes.
+      const { promise: flushed, resolve } = Promise.withResolvers();
+      sock._write(finalChunk, "buffer", () => resolve());
+      // bytesWritten counts flushed plus still-buffered bytes.
+      sent.bw = sock.bytesWritten;
+      writeFileSync("rest", "");
+      if (phase === "loss") drain(0);
+      flushed.then(() => {
+        console.log(JSON.stringify(sent));
+        sock.end();
+      });
+    });
+    sock.on("error", err => {
+      console.error("client socket error:", err);
+      process.exit(2);
+    });
+  `;
+
+  async function* lines(stream: ReadableStream<Uint8Array>) {
+    const decoder = new TextDecoder();
+    let buf = "";
+    for await (const chunk of stream) {
+      buf += decoder.decode(chunk, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) !== -1) {
+        yield buf.slice(0, i);
+        buf = buf.slice(i + 1);
+      }
+    }
+    if (buf.length) yield buf;
+  }
+
+  // "loss": the writev stops inside the old buffered data, the new chunk must be kept.
+  // "dup": the writev consumes the old data plus a prefix of the new chunk,
+  // that prefix must not be resent.
+  describe.each(["loss", "dup"] as const)("%s", phase => {
+    it("a partial writev keeps exactly the unsent suffix", async () => {
+      using dir = tempDir("writev-remainder", {
+        "server-fixture.mjs": serverFixture,
+        "client-fixture.mjs": clientFixture,
+      });
+
+      await using server = Bun.spawn({
+        cmd: [bunExe(), "server-fixture.mjs"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const serverStderr = server.stderr.text();
+      const serverLines = lines(server.stdout);
+      const portLine = await serverLines.next();
+      if (portLine.done) throw new Error(`server exited before printing its port: ${await serverStderr}`);
+      const { port } = JSON.parse(portLine.value);
+
+      await using client = Bun.spawn({
+        cmd: [bunExe(), "client-fixture.mjs", phase, String(port)],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [clientOut, clientErr, clientExit] = await Promise.all([
+        client.stdout.text(),
+        client.stderr.text(),
+        client.exited,
+      ]);
+      if (clientExit !== 0) throw new Error(`client failed (exit ${clientExit}): ${clientErr}`);
+      const sent = JSON.parse(clientOut.trim().split("\n").pop()!);
+
+      const resultLine = await serverLines.next();
+      if (resultLine.done) throw new Error(`server exited before printing its result: ${await serverStderr}`);
+      const result = JSON.parse(resultLine.value);
+
+      const totalSent = sent.a + sent.i + sent.s;
+      expect(result).toEqual({
+        total: totalSent,
+        counts: { a: sent.a, i: sent.i, s: sent.s, other: 0 },
+        runs: phase === "loss" ? ["a", "s"] : ["a", "i"],
+      });
+      // handle.bytesWritten is flushed bytes + natively buffered bytes, so it
+      // must equal the submitted total as soon as the writes return.
+      expect(sent.bw).toBe(totalSent);
+    }, 90_000);
+  });
 });
 
 // On Windows the connect-error path receives raw WSA codes (WSAECONNRESET,
@@ -2733,7 +3616,7 @@ describe.skipIf(!isWindows)("connect() error codes on Windows", () => {
       });
 
     const regularErr = await errFor(regular);
-    expect(["ENOTSOCK", "ECONNREFUSED"]).toContain(regularErr.code);
+    expect(["ENOTSOCK", "ECONNREFUSED"]).toContain(regularErr.code!);
 
     const missingErr = await errFor(missing);
     expect(missingErr.code).toBe("ENOENT");
@@ -2767,5 +3650,742 @@ describe("net.Server.listen({ fd })", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "EINVAL", stderr: "" });
     expect(exitCode).toBe(0);
+  });
+});
+
+// A throw from a user listener invoked synchronously from a native socket
+// dispatch must reach process.on('uncaughtException') the way Node reports it,
+// not be routed to the socket's 'error' event or silently dropped, and the
+// connection must stay alive so subsequent bytes are still delivered. The
+// listener-throw-*-fixture.js files run unchanged under node; the expected
+// event logs below are what Node v26.3.0 prints for them.
+describe.concurrent("uncaughtException from socket listeners", () => {
+  async function runFixture(name: string, env?: Record<string, string>) {
+    const { stdout, stderr, exitCode } = await bunRun(join(import.meta.dir, `listener-throw-${name}-fixture.js`), env);
+    return { stdout, exitCode, ...(exitCode === 0 ? {} : { stderr }) };
+  }
+  const tlsEnv = { TLS_FIXTURE: JSON.stringify(tlsCert) };
+
+  it("server-side 'data' listener throw reaches uncaughtException and the socket keeps reading", async () => {
+    expect(await runFixture("server-data")).toEqual({
+      stdout: JSON.stringify(["connection", "data:A", "uncaught:data-boom", "data:B", "close:false"]),
+      exitCode: 0,
+    });
+  });
+
+  it("client-side 'data' listener throw reaches uncaughtException and the socket keeps reading", async () => {
+    expect(await runFixture("client-data")).toEqual({
+      stdout: JSON.stringify(["data:A", "uncaught:data-boom", "data:B", "close:false"]),
+      exitCode: 0,
+    });
+  });
+
+  it("'connection' listener throw reaches uncaughtException and the accepted socket keeps reading", async () => {
+    expect(await runFixture("connection")).toEqual({
+      stdout: JSON.stringify(["connection", "uncaught:conn-boom", "data:A", "data:B", "close:false"]),
+      exitCode: 0,
+    });
+  });
+
+  // https://github.com/oven-sh/bun/issues/34064: the pg pool shape.
+  it("an unhandled 'error' emitted on another emitter from a 'data' listener reaches uncaughtException", async () => {
+    expect(await runFixture("foreign-emitter")).toEqual({
+      stdout: JSON.stringify(["uncaught:pool error", "close:false"]),
+      exitCode: 0,
+    });
+  });
+
+  it("server-side TLS 'data' listener throw reaches uncaughtException and the socket keeps reading", async () => {
+    expect(await runFixture("tls-server-data", tlsEnv)).toEqual({
+      stdout: JSON.stringify(["secureConnection", "data:A", "uncaught:data-boom", "data:B", "close:false"]),
+      exitCode: 0,
+    });
+  });
+
+  it("client-side TLS 'data' listener throw reaches uncaughtException and the socket keeps reading", async () => {
+    expect(await runFixture("tls-client-data", tlsEnv)).toEqual({
+      stdout: JSON.stringify(["data:A", "uncaught:data-boom", "data:B", "close:false"]),
+      exitCode: 0,
+    });
+  });
+
+  it("without an uncaughtException handler a throwing 'data' listener crashes the process", async () => {
+    const { stdout, stderr, exitCode } = await bunRun(join(import.meta.dir, "listener-throw-no-handler-fixture.js"));
+    expect(stdout).not.toContain("socket-error:");
+    expect(stderr).toContain("fatal-boom");
+    expect(exitCode).toBe(1);
+  });
+});
+
+// There is nothing to half-close yet. shutdown() used to mark the native socket as one that had
+// opened, so closing it raised a connection's events ('end') and the attempt never failed.
+it.skipIf(isWindows || isMusl)("closing a handle that was shut down while connecting fails its attempt", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      ${blackholePortSource}
+      const events = [];
+      const socket = net.connect({
+        port,
+        host: "blackhole.test",
+        autoSelectFamily: true,
+        lookup: (hostname, options, callback) =>
+          process.nextTick(callback, null, [{ address: "127.0.0.1", family: 4 }, { address: "127.0.0.2", family: 4 }]),
+      });
+      for (const name of ["connect", "end", "error"]) socket.on(name, () => events.push(name));
+      socket.on("connectionAttemptFailed", (ip, port, family, error) => events.push("connectionAttemptFailed " + error.code));
+      socket.on("close", () => {
+        console.log(events.join(","));
+        filler.destroy();
+      });
+      socket.once("connectionAttempt", () =>
+        setImmediate(() => {
+          socket._handle.shutdown();
+          socket.destroy();
+        }),
+      );
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "connectionAttemptFailed ECANCELED\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// Closing the connecting handle completes its request with ECANCELED. That belongs to the connect
+// that was given up, not to the one that follows.
+it.skipIf(isWindows || isMusl).each([
+  ["an address", `{ host: "127.0.0.1" }`, "connect,data"],
+  [
+    "several addresses",
+    `{
+      host: "blackhole.test",
+      autoSelectFamily: true,
+      lookup: (hostname, options, callback) =>
+        callback(null, [{ address: "127.0.0.1", family: 4 }, { address: "127.0.0.2", family: 4 }]),
+    }`,
+    "connectionAttemptFailed ECANCELED,connect,data",
+  ],
+])("a socket destroyed while connecting to %s can connect again at once", async (_, options, expected) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      ${blackholePortSource}
+      const events = [];
+      const server = net.createServer(connection => connection.end("hi")).listen(0, "127.0.0.1", () => {
+        const socket = new net.Socket();
+        for (const name of ["connect", "error"]) socket.on(name, () => events.push(name));
+        socket.on("connectionAttemptFailed", (ip, port, family, error) => events.push("connectionAttemptFailed " + error.code));
+        socket.on("data", () => {
+          events.push("data");
+          console.log(events.join(","));
+          socket.destroy();
+          server.close();
+          filler.destroy();
+        });
+        socket.once("connectionAttempt", () =>
+          // From a timer, so that no I/O is polled between this and the next setImmediate.
+          setTimeout(() => {
+            socket.destroy();
+            socket.connect({ ...${options}, port: server.address().port });
+          }, 0),
+        );
+        socket.connect({ ...${options}, port });
+      });
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+});
+
+it.each(Object.entries({ setDefaultAutoSelectFamily, setDefaultAutoSelectFamilyAttemptTimeout }))(
+  "net.%s() without an argument throws what it throws for undefined",
+  (_, set) => {
+    const thrownBy = (call: () => void) => {
+      try {
+        call();
+      } catch (error: any) {
+        return { name: error.name, code: error.code, message: error.message };
+      }
+    };
+    // @ts-expect-error
+    const thrown = thrownBy(() => set());
+    expect(thrown).toMatchObject({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" });
+    expect(thrown!.message).toMatch(/^The "value" argument must be of type (boolean|number)\. Received undefined$/);
+    // @ts-expect-error
+    expect(thrown).toEqual(thrownBy(() => set(undefined)));
+  },
+);
+
+describe.skipIf(!isWindows)("order of socket events on Windows", () => {
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+  async function listen(server: Server) {
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return (server.address() as AddressInfo).port;
+  }
+
+  it("a FIN queued behind the data is reported before immediates", async () => {
+    await using server = createServer(socket => socket.end("x"));
+    const client = connect(await listen(server), "127.0.0.1");
+    await once(client, "data");
+    await nextTurn();
+    const { readableEnded } = client;
+    client.destroy();
+    expect(readableEnded).toBe(true);
+  });
+
+  it("a reset during the data listener is reported before immediates", async () => {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    await using server = createServer(socket => {
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        client.resetAndDestroy();
+        // Nothing reports the arrival of the reset while this listener runs.
+        Bun.sleepSync(20);
+        setImmediate(() => resolve(socket.destroyed));
+      });
+    });
+    const client = connect(await listen(server), "127.0.0.1", () => setImmediate(() => client.write("x")));
+    expect(await promise).toBe(true);
+  });
+
+  it("immediates run after at most two reads of a socket", async () => {
+    const data = Buffer.alloc(16 << 20);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const readCounts = [0];
+    let received = 0;
+    await using server = createServer(socket =>
+      socket.on("data", chunk => {
+        if (readCounts[0]++ === 0) setImmediate(() => readCounts.unshift(0));
+        if ((received += chunk.length) === data.length) resolve();
+      }),
+    );
+    const client = connect(await listen(server), "127.0.0.1");
+    client.write(data);
+    await promise;
+    client.destroy();
+    expect(Math.max(...readCounts)).toBeLessThanOrEqual(2);
+  });
+
+  it("a paused socket that has ended keeps its data until resume() if the peer resets", async () => {
+    await using server = createServer({ allowHalfOpen: true });
+    const client = connect({ port: await listen(server), host: "127.0.0.1", allowHalfOpen: true });
+    client.on("error", () => {});
+    const [socket] = (await once(server, "connection")) as [Socket];
+    const events: string[] = [];
+    const closed = new Promise(resolve =>
+      socket.on("error", (error: NodeJS.ErrnoException) => events.push(error.code!)).on("close", resolve),
+    );
+    socket.pause().end();
+    client.write(Buffer.alloc(1 << 20));
+    while (socket.readableLength < socket.readableHighWaterMark) await nextTurn();
+    client.resetAndDestroy();
+    // The reset must have no effect yet, so there is no event to wait for.
+    for (let i = 0; i < 20; i++) await Bun.sleep(1);
+    socket.once("data", () => events.push("data")).resume();
+    await closed;
+    expect(events).toEqual(["data", "ECONNRESET"]);
+  });
+});
+
+describe.concurrent.skipIf(!isWindows)("named pipes", () => {
+  const pipeName = (suffix = "") => `\\\\.\\pipe\\bun-test-${randomUUID()}${suffix}`;
+  async function startPipeServer(onConnection: (socket: Socket) => void, name = pipeName()) {
+    const sockets = new Set<Socket>();
+    const server = createServer(socket => {
+      sockets.add(socket);
+      onConnection(socket);
+    });
+    await once(server.listen(name), "listening");
+    return {
+      name,
+      server,
+      [Symbol.dispose]() {
+        server.close();
+        for (const socket of sockets) socket.destroy();
+      },
+    };
+  }
+  const echo = (socket: Socket) => socket.on("error", () => {}).on("data", chunk => socket.write(chunk));
+  const readAll = async (socket: Socket) => Buffer.concat(await Array.fromAsync<Buffer>(socket));
+  async function roundTrip(name: string, message: string) {
+    const client = connect(name);
+    try {
+      client.write(message);
+      return String((await once(client, "data"))[0]);
+    } finally {
+      client.destroy();
+    }
+  }
+  async function runWithEnv(env: NodeJS.Dict<string>, script: string, ...args: string[]) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script, ...args],
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode, signalCode: proc.signalCode };
+  }
+  const run = (script: string, ...args: string[]) => runWithEnv(bunEnv, script, ...args);
+  const successResult = (stdout: string) => ({ stdout, stderr: "", exitCode: 0, signalCode: null });
+  const range = (n: number) => Array.from({ length: n }, (_, i) => String(i));
+
+  it("reads after the handle was paused and resumed while connecting", async () => {
+    using pipe = await startPipeServer(socket => socket.write("hi"));
+    const client = connect(pipe.name) as Socket & { _handle: { pause(): void; resume(): void } };
+    const data = once(client, "data");
+    client._handle.pause();
+    client._handle.resume();
+    expect(String(await data)).toBe("hi");
+    client.destroy();
+  });
+
+  it.serial("accepts 200 connections made in the same tick", async () => {
+    using pipe = await startPipeServer(echo);
+    expect(await Promise.all(range(200).map(i => roundTrip(pipe.name, i)))).toEqual(range(200));
+  });
+
+  it.serial("Bun.listen() accepts 200 concurrent Bun.connect() clients", async () => {
+    const unix = pipeName();
+    using _ = Bun.listen({ unix, socket: { data: (socket, data) => void socket.write(data) } });
+    const replies = range(200).map(i => {
+      const { promise, resolve, reject } = Promise.withResolvers<string>();
+      Bun.connect({
+        unix,
+        socket: {
+          open: socket => void socket.write(i),
+          data: (socket, data) => {
+            resolve(String(data));
+            socket.end();
+          },
+          close: () => reject(new Error("closed")),
+        },
+      }).catch(reject);
+      return promise;
+    });
+    expect(await Promise.all(replies)).toEqual(range(200));
+  });
+
+  it("accepts 16 synchronous opens before the event loop runs", async () => {
+    using pipe = await startPipeServer(socket => socket.on("error", () => {}).resume());
+    const fds: number[] = [];
+    using _ = { [Symbol.dispose]: () => fds.forEach(fd => fs.closeSync(fd)) };
+    expect(() => range(16).forEach(() => fds.push(fs.openSync(pipe.name, "r+")))).not.toThrow();
+  });
+
+  it("accepts connection bursts from several processes", async () => {
+    using pipe = await startPipeServer(echo);
+    const burstScript = `
+      let remaining = 50;
+      for (let i = 0; i < 50; i++) {
+        const client = require("net").connect(process.argv[1]);
+        client.once("data", data => { if (data == String(i)) remaining--; client.destroy(); }).write(String(i));
+      }
+      process.on("exit", () => console.log(remaining));
+    `;
+    expect(await Promise.all(range(4).map(() => run(burstScript, pipe.name)))).toEqual(
+      range(4).map(() => successResult("0\n")),
+    );
+  });
+
+  it.each([1, 20])("closes clients destroyed in the same tick as connect() (count: %d)", async count => {
+    using pipe = await startPipeServer(echo);
+    const events: string[] = [];
+    const closed = range(count).map(() => {
+      const client = connect(pipe.name);
+      client.on("connect", () => events.push("connect")).on("error", error => events.push(error.message));
+      client.write("unsent");
+      client.destroy();
+      return once(client, "close");
+    });
+    expect(await Promise.all(closed)).toEqual(range(count).map(() => [false]));
+    expect(events).toEqual([]);
+    expect(await roundTrip(pipe.name, "still here")).toBe("still here");
+  });
+
+  it("closes pending clients when the server closes", async () => {
+    using pipe = await startPipeServer(socket => socket.on("error", () => {}).destroy());
+    const errorCodes = range(20).map(() => {
+      const client = connect(pipe.name).resume();
+      const { promise, resolve } = Promise.withResolvers<string>();
+      let code = "none";
+      client.on("error", (error: any) => (code = error.code)).on("close", () => resolve(code));
+      return promise;
+    });
+    pipe.server.close();
+    expect((await Promise.all(errorCodes)).filter(code => !/^(none|ENOENT|EPIPE|ECONNRESET)$/.test(code))).toEqual([]);
+  });
+
+  it("releases the pipe name on close()", async () => {
+    const name = pipeName();
+    for (let i = 0; i < 5; i++) {
+      using pipe = await startPipeServer(echo, name);
+      expect(await roundTrip(name, `round ${i}`)).toBe(`round ${i}`);
+      pipe[Symbol.dispose]();
+      await once(pipe.server, "close");
+      expect((await once(connect(name), "error"))[0]).toMatchObject({ code: "ENOENT", syscall: "connect" });
+    }
+  });
+
+  it("keeps established connections open after server.close()", async () => {
+    using pipe = await startPipeServer(echo);
+    const client = connect(pipe.name);
+    try {
+      for (const message of ["before", "after"]) {
+        client.write(message);
+        expect(String((await once(client, "data"))[0])).toBe(message);
+        pipe.server.close();
+      }
+    } finally {
+      client.destroy();
+    }
+  });
+
+  it.each([
+    ["over 200 characters", Buffer.alloc(150, "n").toString()],
+    ["spaces and separators", " a b\\c/d"],
+    ["non-ASCII characters", "é世\u{1F600}"],
+  ])("supports names with %s", async (_, suffix) => {
+    using pipe = await startPipeServer(echo, pipeName(suffix));
+    expect(pipe.server.address()).toBe(pipe.name);
+    expect(await roundTrip(pipe.name, "hi")).toBe("hi");
+    expect(await roundTrip(pipe.name.replace("bun-test", "BUN-TEST"), "hi")).toBe("hi");
+  });
+
+  describe.each(["client", "server"])("%s side", side => {
+    /** Both ends of a new connection. `local` is the side under test. */
+    async function connectPair() {
+      const accepted = Promise.withResolvers<Socket>();
+      const pipe = await startPipeServer(accepted.resolve);
+      const client = connect(pipe.name);
+      const [server] = await Promise.all([accepted.promise, once(client, "connect")]);
+      return {
+        local: side === "client" ? client : server,
+        peer: side === "client" ? server : client,
+        [Symbol.dispose]() {
+          client.destroy();
+          pipe[Symbol.dispose]();
+        },
+      };
+    }
+    const payload = Buffer.alloc(2 * 1024 * 1024 + 1, "0123456789|");
+
+    it.each([0, 1, 65536, 65537, payload.length])("delivers %d bytes passed to end(), then EOF", async size => {
+      using sockets = await connectPair();
+      sockets.local.end(payload.subarray(0, size));
+      expect((await readAll(sockets.peer)).equals(payload.subarray(0, size))).toBe(true);
+    });
+
+    it("loses no data while the peer is paused", async () => {
+      using sockets = await connectPair();
+      sockets.peer.pause();
+      sockets.local.write(payload);
+      await new Promise(setImmediate);
+      sockets.local.end("tail");
+      expect((await readAll(sockets.peer)).equals(Buffer.concat([payload, Buffer.from("tail")]))).toBe(true);
+    });
+
+    it("delivers data received while paused after the peer closes", async () => {
+      using sockets = await connectPair();
+      sockets.local.pause();
+      sockets.peer.end("left behind");
+      await once(sockets.peer, "close");
+      expect(String(await readAll(sockets.local))).toBe("left behind");
+    });
+
+    it("destroy() settles a pending write", async () => {
+      using sockets = await connectPair();
+      sockets.peer.pause();
+      const written = new Promise(resolve => sockets.local.write(payload, resolve));
+      sockets.local.destroy();
+      await Promise.all([written, once(sockets.local, "close")]);
+      const received = await readAll(sockets.peer);
+      expect(received.equals(payload.subarray(0, received.length))).toBe(true);
+    });
+
+    it("closes when the peer is destroyed during a pending write", async () => {
+      using sockets = await connectPair();
+      sockets.peer.pause();
+      sockets.local.on("error", () => {}).write(payload);
+      const closed = new Promise(resolve => sockets.local.once("close", resolve));
+      sockets.peer.destroy();
+      await closed;
+    });
+
+    it("ignores an empty write", async () => {
+      using sockets = await connectPair();
+      await new Promise(resolve => sockets.local.write("", resolve));
+      sockets.local.end("after");
+      expect(String(await readAll(sockets.peer))).toBe("after");
+    });
+
+    // end() closes both directions of the pipe, so the reply fails with EPIPE.
+    it.todo("reads the reply that arrives after end()", async () => {
+      using sockets = await connectPair();
+      sockets.peer.once("data", () => sockets.peer.end("pong"));
+      sockets.local.end("ping");
+      expect(String(await readAll(sockets.local))).toBe("pong");
+    });
+  });
+
+  it("transfers data in both directions concurrently", async () => {
+    const size = 2 * 1024 * 1024;
+    const readPayload = (socket: Socket) => {
+      const { promise, resolve, reject } = Promise.withResolvers<Buffer>();
+      const chunks: Buffer[] = [];
+      let remaining = size;
+      socket.on("data", chunk => {
+        chunks.push(chunk as Buffer);
+        if ((remaining -= chunk.length) === 0) resolve(Buffer.concat(chunks));
+      });
+      socket.on("error", reject).on("close", () => reject(new Error("closed")));
+      return promise;
+    };
+    const serverReceived = Promise.withResolvers<Buffer>();
+    using pipe = await startPipeServer(socket => {
+      serverReceived.resolve(readPayload(socket));
+      socket.write(Buffer.alloc(size, "down|"));
+    });
+    const client = connect(pipe.name);
+    try {
+      client.write(Buffer.alloc(size, "up|"));
+      const [upload, download] = await Promise.all([serverReceived.promise, readPayload(client)]);
+      expect([upload.equals(Buffer.alloc(size, "up|")), download.equals(Buffer.alloc(size, "down|"))]).toEqual([
+        true,
+        true,
+      ]);
+    } finally {
+      client.destroy();
+    }
+  });
+
+  it("flushes a pending write on an unref'd socket before exit", async () => {
+    const received = Promise.withResolvers<Buffer>();
+    using pipe = await startPipeServer(socket => received.resolve(readAll(socket)));
+    const result = run(
+      `const client = require("net").connect(process.argv[1], () => client.unref().write(Buffer.alloc(1 << 20, "x")));`,
+      pipe.name,
+    );
+    expect((await received.promise).length).toBe(1 << 20);
+    expect(await result).toEqual(successResult(""));
+  });
+
+  describe("created with CreateNamedPipeW", () => {
+    const prelude = `
+      const net = require("net");
+      const { once } = require("events");
+      const k32 = require("bun:ffi").dlopen("kernel32.dll", {
+        CreateNamedPipeW: { args: ["ptr", "u32", "u32", "u32", "u32", "u32", "u32", "ptr"], returns: "i64" },
+        WriteFile: { args: ["i64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+        ReadFile: { args: ["i64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+        DisconnectNamedPipe: { args: ["i64"], returns: "i32" },
+        CloseHandle: { args: ["i64"], returns: "i32" },
+        GetProcessIoCounters: { args: ["i64", "ptr"], returns: "i32" },
+      }).symbols;
+      const PIPE_ACCESS_INBOUND = 1;
+      const PIPE_ACCESS_OUTBOUND = 2;
+      const PIPE_ACCESS_DUPLEX = 3;
+      const PIPE_TYPE_MESSAGE = 4;
+      const PIPE_READMODE_MESSAGE = 2;
+      const name = process.argv[1];
+      const byteCount = new Uint32Array(1);
+      const createPipe = (openMode, pipeMode = 0, path = name) =>
+        k32.CreateNamedPipeW(Buffer.from(path + "\\0", "utf16le"), openMode, pipeMode, 2, 200000, 200000, 0, null);
+      const writePipe = (handle, data) => k32.WriteFile(handle, Buffer.concat([data, Buffer.alloc(1)]), data.length, byteCount, null);
+      const readText = async socket => Buffer.concat(await Array.fromAsync(socket)).toString();
+    `;
+
+    it.each([
+      [
+        "client reads from a PIPE_ACCESS_OUTBOUND pipe",
+        `const handle = createPipe(PIPE_ACCESS_OUTBOUND);
+         const client = net.connect(name);
+         await once(client, "connect");
+         writePipe(handle, Buffer.from("down"));
+         k32.CloseHandle(handle);
+         console.log(await readText(client));`,
+        "down\n",
+      ],
+      [
+        "client reads empty and long messages from a message-mode pipe",
+        `const handle = createPipe(PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE);
+         const client = net.connect(name);
+         await once(client, "connect");
+         const received = readText(client);
+         for (const size of [0, 3, 0, 100000, 1]) {
+           writePipe(handle, Buffer.alloc(size, "m"));
+           await new Promise(setImmediate);
+         }
+         k32.CloseHandle(handle);
+         console.log((await received).length);`,
+        "100004\n",
+      ],
+      [
+        "DisconnectNamedPipe() closes the client",
+        `const handle = createPipe(PIPE_ACCESS_DUPLEX);
+         const client = net.connect(name).on("error", () => {}).resume();
+         await once(client, "connect");
+         const closed = new Promise(resolve => client.once("close", resolve));
+         k32.DisconnectNamedPipe(handle);
+         await closed;
+         console.log("closed");`,
+        "closed\n",
+      ],
+      [
+        "connect() waits on a busy pipe and fails with ENOENT once it is closed",
+        `const handle = createPipe(PIPE_ACCESS_DUPLEX);
+         const firstClientFd = require("fs").openSync(name, "r+");
+         const client = net.connect(name);
+         await new Promise(setImmediate);
+         console.log(client.connecting);
+         require("fs").closeSync(firstClientFd);
+         k32.CloseHandle(handle);
+         console.log((await once(client, "error"))[0].code);`,
+        "true\nENOENT\n",
+      ],
+      [
+        "connect() takes a free instance while another client waits",
+        `createPipe(PIPE_ACCESS_DUPLEX);
+         require("fs").openSync(name, "r+");
+         const waiting = net.connect(name);
+         await new Promise(setImmediate);
+         createPipe(PIPE_ACCESS_DUPLEX);
+         const client = net.connect(name);
+         await Promise.race([once(waiting, "connect"), once(client, "connect")]);
+         console.log(waiting.connecting, client.connecting);
+         waiting.destroy();
+         client.destroy();`,
+        "true false\n",
+      ],
+    ])("%s", async (_, script, expected) => {
+      expect(await run(prelude + script, pipeName())).toEqual(successResult(expected));
+    });
+
+    it("each connect() on a busy pipe has a timeout of its own", async () => {
+      const script = `
+        const timeout = Number(process.env.BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS);
+        const occupy = path => (createPipe(PIPE_ACCESS_DUPLEX, 0, path), require("fs").openSync(path, "r+"));
+        const report = async (label, failed, start = performance.now()) => {
+          await failed;
+          console.log(label, performance.now() - start >= timeout);
+        };
+        occupy(name);
+        occupy(name + "-other");
+        // The start times are the input, so each step has to let time pass.
+        const earlyFailed = once(net.connect(name), "error");
+        await Bun.sleep(timeout / 5);
+        const early = report("early, since an instance was free", earlyFailed);
+        occupy(name);
+        await Bun.sleep(timeout / 5);
+        const late = report("late", once(net.connect(name), "error"));
+        await Bun.sleep(timeout / 5);
+        await Promise.all([early, late, report("other pipe", once(net.connect(name + "-other"), "error"))]);
+      `;
+      const env = { ...bunEnv, BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS: "1000" };
+      expect(await runWithEnv(env, prelude + script, pipeName())).toEqual(
+        successResult("early, since an instance was free true\nlate true\nother pipe true\n"),
+      );
+    });
+
+    it("connect() stops retrying once a recreated pipe can be waited on", async () => {
+      const script = `
+        const countOtherOperations = () => {
+          const counters = new BigUint64Array(6);
+          k32.GetProcessIoCounters(-1, counters);
+          return Number(counters[2]);
+        };
+        const handle = createPipe(PIPE_ACCESS_DUPLEX);
+        const firstClientFd = require("fs").openSync(name, "r+");
+        const clients = [net.connect(name), net.connect(name)];
+        await new Promise(setImmediate);
+        require("fs").closeSync(firstClientFd);
+        k32.CloseHandle(handle);
+        createPipe(PIPE_ACCESS_DUPLEX);
+        await once(clients[0], "connect");
+        const before = countOtherOperations();
+        // Retries have no effect other than the system calls that accumulate over time.
+        await Bun.sleep(300);
+        console.log(countOtherOperations() - before < 10);
+        createPipe(PIPE_ACCESS_DUPLEX);
+        await once(clients[1], "connect");
+        for (const client of clients) client.destroy();
+      `;
+      expect(await run(prelude + script, pipeName())).toEqual(successResult("true\n"));
+    });
+
+    // Sandboxes that rename pipes repeat the request of WaitNamedPipeW, which has no event, routine or context.
+    it("connect() on a busy pipe works if the wait loses its optional arguments", async () => {
+      using dir = tempDir("pipe-wait-hooked", {
+        "hook.c": `
+          static int (*original)(void *, void *, void *, void *, void *, unsigned, void *, unsigned, void *, unsigned);
+          static int waits;
+          static int hook(void *file, void *event, void *routine, void *context, void *status, unsigned code, void *a, unsigned b, void *c, unsigned d) {
+            if (code == 0x110018 /* FSCTL_PIPE_WAIT */) waits++, event = routine = context = 0;
+            return original(file, event, routine, context, status, code, a, b, c, d);
+          }
+          void install(void **slot) {
+            original = *slot;
+            *slot = hook;
+          }
+          int count(void) { return waits; }
+        `,
+      });
+      const script = `
+        const { cc, dlopen, read, CString } = require("bun:ffi");
+        const { GetModuleHandleW, VirtualProtect } = dlopen("kernel32.dll", {
+          GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+          VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+        }).symbols;
+        const symbols = { install: { args: ["ptr"] }, count: { returns: "i32" } };
+        const { install, count } = cc({ source: process.argv[2], symbols }).symbols;
+        const image = GetModuleHandleW(null);
+        for (let library = image + read.u32(image + read.u32(image, 0x3c) + 144); read.u32(library, 16); library += 20) {
+          for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+            if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "NtFsControlFile") continue;
+            const slot = image + read.u32(library, 16) + i;
+            VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+            install(slot);
+          }
+        }
+        createPipe(PIPE_ACCESS_DUPLEX);
+        require("fs").openSync(name, "r+");
+        const clients = [net.connect(name), net.connect(name)];
+        await new Promise(setImmediate);
+        createPipe(PIPE_ACCESS_DUPLEX);
+        await once(clients[0], "connect");
+        console.log(count(), clients[1].connecting);
+        for (const client of clients) client.destroy();
+      `;
+      expect(await run(prelude + script, pipeName(), join(String(dir), "hook.c"))).toEqual(successResult("2 true\n"));
+    });
+
+    it("client writes to a PIPE_ACCESS_INBOUND pipe", async () => {
+      const script = `
+        const handle = createPipe(PIPE_ACCESS_INBOUND);
+        const client = net.connect(name);
+        await once(client, "connect");
+        await new Promise((resolve, reject) => client.on("error", reject).write("up", resolve));
+        const buffer = Buffer.alloc(8);
+        k32.ReadFile(handle, buffer, 8, byteCount, null);
+        console.log(buffer.toString("utf8", 0, byteCount[0]));
+        client.destroy();
+      `;
+      expect(await run(prelude + script, pipeName())).toEqual(successResult("up\n"));
+    });
   });
 });

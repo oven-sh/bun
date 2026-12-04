@@ -9,14 +9,12 @@
 //! Usage pattern:
 //!
 //! ```ignore
-//! ctx.ref_();
-//! let cell = native_promise_context::create(global, ctx);
+//! let cell = native_promise_context::create(global, ctx.clone(), JSValue::ZERO);
 //! promise.then_with_value(global, cell, on_resolve, on_reject)?;
 //!
-//! // In on_resolve/on_reject:
-//! let Some(ctx) = native_promise_context::take::<RequestContext>(arguments[1]) else { return; };
-//! // ... process ...
-//! ctx.deref_();
+//! // In on_resolve/on_reject, with `context: b.nativePromiseContext("crate::..::RequestContext")` in the schema:
+//! let Some(ctx) = context else { return; };
+//! // ... process; the ref drops with `ctx` ...
 //! ```
 
 use core::ffi::c_void;
@@ -25,9 +23,11 @@ use core::ptr::NonNull;
 use bun_event_loop::{Task, TaskTag, Taskable, task_tag};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue};
+use bun_ptr::{AnyRefCounted, RefPtr};
 
 use crate::api::html_rewriter;
 use crate::api::server;
+use crate::webcore::s3::multipart::NetworkSink;
 
 // Request contexts are a single generic
 // `NewRequestContext<ThisServer, SSL, DEBUG, MUX>`; alias the eight
@@ -53,7 +53,7 @@ type DebugHTTPSServerMuxRequestContext =
 /// storage beyond the JSCell header.
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq)]
-pub enum Tag {
+pub(crate) enum Tag {
     HTTPServerRequestContext,
     HTTPSServerRequestContext,
     DebugHTTPServerRequestContext,
@@ -64,12 +64,14 @@ pub enum Tag {
     DebugHTTPSServerMuxRequestContext,
     HTMLRewriterSuspension,
     /// Task-only tag (never a context cell): drops the last ref of a
-    /// `RewriterPipe` on behalf of `RewriterPipe::deref_outside_caller`.
+    /// `RewriterPipe` on behalf of a `PipePin`.
     HTMLRewriterPipeFree,
+    /// The pump of an S3 stream upload (`NetworkSink`).
+    S3UploadStream,
 }
 
 impl Tag {
-    pub const COUNT: usize = 10;
+    pub(crate) const COUNT: usize = 11;
 
     #[inline]
     const fn from_raw(n: u8) -> Tag {
@@ -84,6 +86,7 @@ impl Tag {
             7 => Tag::DebugHTTPSServerMuxRequestContext,
             8 => Tag::HTMLRewriterSuspension,
             9 => Tag::HTMLRewriterPipeFree,
+            10 => Tag::S3UploadStream,
             _ => unreachable!(),
         }
     }
@@ -91,7 +94,7 @@ impl Tag {
 
 /// Maps a concrete native type to its `Tag`, expressed as a compile-time
 /// mapping via a trait impl per type.
-pub(crate) trait NativePromiseContextType {
+pub(crate) trait NativePromiseContextType: AnyRefCounted {
     const TAG: Tag;
 }
 
@@ -112,17 +115,21 @@ const fn npc_tag_for(ssl: bool, dbg: bool, mux: bool) -> Tag {
 }
 impl<ThisServer, const SSL: bool, const DBG: bool, const MUX: bool> NativePromiseContextType
     for server::NewRequestContext<ThisServer, SSL, DBG, MUX>
+where
+    ThisServer: server::ServerLike + 'static,
 {
     const TAG: Tag = npc_tag_for(SSL, DBG, MUX);
 }
 impl NativePromiseContextType for html_rewriter::RewriterPipe {
     const TAG: Tag = Tag::HTMLRewriterSuspension;
 }
+impl NativePromiseContextType for NetworkSink {
+    const TAG: Tag = Tag::S3UploadStream;
+}
 
 // `&JSGlobalObject` is ABI-identical to a non-null pointer. `ctx` is stored
 // opaquely (never dereferenced by the C++ side), so the FFI itself has no
-// pointer-validity precondition — the ref-count contract is documented on
-// `create()` below, not on the FFI call.
+// pointer-validity precondition.
 unsafe extern "C" {
     safe fn Bun__NativePromiseContext__create(
         global: &JSGlobalObject,
@@ -131,26 +138,36 @@ unsafe extern "C" {
         held: JSValue,
     ) -> JSValue;
     safe fn Bun__NativePromiseContext__take(value: JSValue) -> *mut c_void;
+    safe fn Bun__NativePromiseContext__takeHeld(value: JSValue) -> JSValue;
 }
 
-/// The cell owns the caller's claim on `ctx` until `take()` transfers it back
+/// The cell owns `ctx` until `take()` transfers it back
 /// or GC runs the destructor (which defers to [`DeferredDerefTask`]). `held`
 /// is visited by the cell, so whatever GC object keeps `ctx` alive can ride
 /// along for as long as the promise can settle; pass `JSValue::ZERO` when
 /// nothing needs rooting.
 pub(crate) fn create<T: NativePromiseContextType>(
     global: &JSGlobalObject,
-    ctx: *mut T,
+    ctx: RefPtr<T>,
     held: JSValue,
 ) -> JSValue {
-    Bun__NativePromiseContext__create(global, ctx.cast::<c_void>(), T::TAG as u8, held)
+    Bun__NativePromiseContext__create(global, ctx.into_raw().cast(), T::TAG as u8, held)
 }
 
 /// Transfers the ref back to the caller and nulls the cell so the destructor
 /// is a no-op. Returns null if already taken (e.g., the connection aborted
 /// and the ref was released via the destructor on a prior GC cycle).
-pub(crate) fn take<T>(cell: JSValue) -> Option<NonNull<T>> {
-    NonNull::new(Bun__NativePromiseContext__take(cell).cast::<T>())
+///
+/// SAFETY: `cell` is a live cell that [`create`] made of a `T`.
+pub(crate) unsafe fn take<T: NativePromiseContextType>(cell: JSValue) -> Option<RefPtr<T>> {
+    let ctx = NonNull::new(Bun__NativePromiseContext__take(cell).cast::<T>())?;
+    // SAFETY: the ref that `create` gave the cell.
+    Some(unsafe { RefPtr::from_raw(ctx.as_ptr()) })
+}
+
+/// Clears the cell's `held` slot and returns its old value (`JSValue::ZERO` if it was empty).
+pub(crate) fn take_held(cell: JSValue) -> JSValue {
+    Bun__NativePromiseContext__takeHeld(cell)
 }
 
 /// Called from the C++ destructor when a cell is collected with a non-null
@@ -159,197 +176,134 @@ pub(crate) fn take<T>(cell: JSValue) -> Option<NonNull<T>> {
 ///
 /// The destructor runs during GC sweep, so it is NOT safe to do anything
 /// that might touch the JSC heap. RequestContext.deref() can trigger
-/// deinit() which detaches responses, unrefs bodies, and calls back into
+/// deinit() which aborts signals, unrefs bodies, and calls back into
 /// the server — all of which may unprotect JS values or allocate. We must
 /// defer that work to the event loop.
+///
+/// SAFETY: `ctx` and `tag` are what [`create`] gave the cell, which gives the ref up.
+#[inline(never)]
 #[unsafe(no_mangle)]
-extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u8) {
-    let tag = Tag::from_raw(tag);
-    clear_remembered_cell(ctx, tag);
-    DeferredDerefTask::schedule(ctx, tag);
+unsafe extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u8) {
+    bun_removable_features::removable_definition!(Serve, Bun__NativePromiseContext__destroy);
+    bun_removable_features::removable_definition!(HtmlRewriter, Bun__NativePromiseContext__destroy);
+    bun_removable_features::removable_definition!(S3Client, Bun__NativePromiseContext__destroy);
+    // SAFETY: fn contract.
+    let claim = unsafe { Claim::from_raw(ctx, Tag::from_raw(tag)) };
+    claim.clear_remembered_cell();
+    DeferredDerefTask::schedule(claim);
 }
 
-/// The cell dies with its claim intact, so the context's `promise_cell` field
-/// still points at it and is about to dangle. Clear it before `on_abort` can
-/// read it again. A plain field write, safe during sweep; the unreleased
-/// claim keeps `ctx` alive through this call.
-fn clear_remembered_cell(ctx: *mut c_void, tag: Tag) {
-    // SAFETY: `tag` names the concrete type `ctx` was created with, and the
-    // claim being released is a live ref on it.
-    unsafe {
-        match tag {
-            Tag::HTTPServerRequestContext => {
-                (*ctx.cast::<HTTPServerRequestContext>()).promise_cell_collected()
-            }
-            Tag::HTTPSServerRequestContext => {
-                (*ctx.cast::<HTTPSServerRequestContext>()).promise_cell_collected()
-            }
-            Tag::DebugHTTPServerRequestContext => {
-                (*ctx.cast::<DebugHTTPServerRequestContext>()).promise_cell_collected()
-            }
-            Tag::DebugHTTPSServerRequestContext => {
-                (*ctx.cast::<DebugHTTPSServerRequestContext>()).promise_cell_collected()
-            }
-            Tag::HTTPServerMuxRequestContext => {
-                (*ctx.cast::<HTTPServerMuxRequestContext>()).promise_cell_collected()
-            }
-            Tag::HTTPSServerMuxRequestContext => {
-                (*ctx.cast::<HTTPSServerMuxRequestContext>()).promise_cell_collected()
-            }
-            Tag::DebugHTTPServerMuxRequestContext => {
-                (*ctx.cast::<DebugHTTPServerMuxRequestContext>()).promise_cell_collected()
-            }
-            Tag::DebugHTTPSServerMuxRequestContext => {
-                (*ctx.cast::<DebugHTTPSServerMuxRequestContext>()).promise_cell_collected()
-            }
-            Tag::HTMLRewriterSuspension | Tag::HTMLRewriterPipeFree => {}
+macro_rules! claims {
+    ($($Request:ident),*; $($Tag:ident($Type:ty)),*) => {
+        /// One ref on what the [`Tag`] of the same name stands for.
+        pub(crate) enum Claim {
+            $($Request(RefPtr<$Request>),)*
+            $($Tag(RefPtr<$Type>),)*
         }
-    }
+
+        impl Claim {
+            /// SAFETY: `ctx` is a ref on what `tag` stands for, which the caller gives up.
+            unsafe fn from_raw(ctx: *mut c_void, tag: Tag) -> Self {
+                // SAFETY: fn contract.
+                unsafe {
+                    match tag {
+                        $(Tag::$Request => Self::$Request(RefPtr::from_raw(ctx.cast())),)*
+                        $(Tag::$Tag => Self::$Tag(RefPtr::from_raw(ctx.cast())),)*
+                    }
+                }
+            }
+
+            fn into_raw(self) -> (*mut c_void, Tag) {
+                match self {
+                    $(Self::$Request(ctx) => (ctx.into_raw().cast(), Tag::$Request),)*
+                    $(Self::$Tag(ctx) => (ctx.into_raw().cast(), Tag::$Tag),)*
+                }
+            }
+
+            /// `promise_cell` is about to dangle, and `on_abort` reads it. A plain field write, safe during sweep.
+            fn clear_remembered_cell(&self) {
+                match self {
+                    $(Self::$Request(ctx) => ctx.promise_cell_collected(),)*
+                    $(Self::$Tag(_) => {})*
+                }
+            }
+        }
+
+        $(const _: () = assert!(align_of::<$Request>() > DeferredDerefTask::TAG_MASK);)*
+        $(const _: () = assert!(align_of::<$Type>() > DeferredDerefTask::TAG_MASK);)*
+    };
+}
+claims! {
+    HTTPServerRequestContext,
+    HTTPSServerRequestContext,
+    DebugHTTPServerRequestContext,
+    DebugHTTPSServerRequestContext,
+    HTTPServerMuxRequestContext,
+    HTTPSServerMuxRequestContext,
+    DebugHTTPServerMuxRequestContext,
+    DebugHTTPSServerMuxRequestContext;
+    HTMLRewriterSuspension(html_rewriter::RewriterPipe),
+    HTMLRewriterPipeFree(html_rewriter::RewriterPipe),
+    S3UploadStream(NetworkSink)
 }
 
 /// Defers the GC-triggered deref to the next event-loop tick so it runs
 /// outside the sweep phase.
 ///
-/// Zero-allocation: the ctx pointer and our Tag are packed into the task's
-/// `ptr` slot (pointer in high bits, tag in low 4 bits — the target types
-/// are all 16-byte aligned, see their `#[repr(align(16))]`). See PosixSignalTask for the same trick with
-/// signal numbers.
-///
-/// Layout of `Task.ptr` (read back as `usize` in dispatch):
-///
-/// ```text
-/// bits 63..4           bits 3..0
-/// ┌────────────────────┬─────────┐
-/// │ ctx ptr (aligned)  │ our Tag │
-/// └────────────────────┴─────────┘
-/// ```
-///
-/// `Task` stores `{ tag, ptr }` as separate fields, so the discriminant is
-/// carried in `Task.tag` and only the ctx|Tag packing remains in `Task.ptr`.
-pub(crate) struct DeferredDerefTask;
+/// A [`Claim`] in one word: the tag is in the pointer's low bits.
+pub(crate) struct DeferredDerefTask(*mut c_void);
 
 impl Taskable for DeferredDerefTask {
     const TAG: TaskTag = task_tag::NativePromiseContextDeferredDerefTask;
-    /// `this` packs a context pointer and tag; the deref it defers is
-    /// script-free, so do it.
-    unsafe fn release_unrun(this: *mut Self) {
-        Self::run_from_js_thread(this as usize);
+    type Payload = Self;
+    /// The deref it defers is script-free, so do it.
+    fn release_unrun(task: Self) {
+        task.run_from_js_thread();
+    }
+    /// A deferred deref; calls no script.
+    fn context(_: &Self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
     }
 }
 
 impl DeferredDerefTask {
     const TAG_MASK: usize = 0b1111;
 
-    pub(crate) fn schedule(ctx: *mut c_void, tag: Tag) {
-        // SAFETY: called from the JS thread (GC sweep → C++ destructor); the
-        // thread-local VM is alive for the duration of this call.
+    pub(crate) fn schedule(claim: Claim) {
         let vm = VirtualMachine::get();
-        if vm.event_loop_ref().is_closed_for_tasks() {
+        if vm.event_loop().is_closed_for_tasks() {
             // Teardown has forbidden script and released the queue; from here on only GC destructors
             // (possibly mid-sweep in `~VM`) reach this, and theirs is the last use of `ctx` in that
             // frame. A worker's HTMLRewriter pipe would outlive it, so those refs are released now,
             // sweep-safe; a RequestContext's deref is not sweep-safe and dies with the VM instead.
-            match tag {
-                // SAFETY: the destroyed context held the suspension's ref on this live pipe.
-                Tag::HTMLRewriterSuspension => unsafe {
-                    html_rewriter::RewriterPipe::abandon_suspension(bun_ptr::BackRef::from(
-                        NonNull::new_unchecked(ctx.cast::<html_rewriter::RewriterPipe>()),
-                    ))
-                },
-                // SAFETY: the detached controller handed over the pipe's last ref (its destructor's
-                // trailing `finalize` is a no-op for this sink).
-                Tag::HTMLRewriterPipeFree => unsafe {
-                    <html_rewriter::RewriterPipe as bun_ptr::CellRefCounted>::deref_nn(
-                        NonNull::new_unchecked(ctx.cast::<html_rewriter::RewriterPipe>()),
-                    )
-                },
-                _ => {}
+            match claim {
+                Claim::HTMLRewriterSuspension(pipe) => pipe.abandon_suspension(),
+                Claim::HTMLRewriterPipeFree(pipe) => drop(pipe),
+                // The last ref only once the upload has finished and holds no JS value.
+                Claim::S3UploadStream(sink) => drop(sink),
+                request => {
+                    request.into_raw();
+                }
             }
             return;
         }
 
-        let addr = ctx as usize;
-        debug_assert!(addr & Self::TAG_MASK == 0);
-
-        // `Task` is a plain `{ tag, ptr }` pair (no bitfield packing), so
-        // build it directly — dispatch unpacks via `task.ptr as usize`.
-        let task = Task::new(
-            <DeferredDerefTask as Taskable>::TAG,
-            (addr | (tag as usize)) as *mut (),
-        );
-        // SAFETY: event_loop() returns the VM's owned EventLoop; we are the
-        // sole mutator on the JS thread here.
-        vm.event_loop_ref().enqueue_task(task);
+        let (ctx, tag) = claim.into_raw();
+        let task = Self(ctx.map_addr(|addr| addr | tag as usize));
+        vm.event_loop().enqueue_task(Task::new::<Self>(task));
     }
 
-    pub(crate) fn run_from_js_thread(packed_ptr: usize) {
-        let tag = Tag::from_raw((packed_ptr & Self::TAG_MASK) as u8);
-        let ctx = (packed_ptr & !Self::TAG_MASK) as *mut c_void;
-        // SAFETY: ctx was packed in `schedule` from a live, non-null pointer
-        // of the type indicated by `tag`, and this task owns one ref on it,
-        // released below (for the HTMLRewriter tags: the ref taken in
-        // `begin_suspension`, or the last ref handed over by
-        // `deref_outside_caller`). We are on the JS thread.
-        unsafe {
-            match tag {
-                Tag::HTTPServerRequestContext => (*ctx.cast::<HTTPServerRequestContext>()).deref(),
-                Tag::HTTPSServerRequestContext => {
-                    (*ctx.cast::<HTTPSServerRequestContext>()).deref()
-                }
-                Tag::DebugHTTPServerRequestContext => {
-                    (*ctx.cast::<DebugHTTPServerRequestContext>()).deref()
-                }
-                Tag::DebugHTTPSServerRequestContext => {
-                    (*ctx.cast::<DebugHTTPSServerRequestContext>()).deref()
-                }
-                Tag::HTTPServerMuxRequestContext => {
-                    (*ctx.cast::<HTTPServerMuxRequestContext>()).deref()
-                }
-                Tag::HTTPSServerMuxRequestContext => {
-                    (*ctx.cast::<HTTPSServerMuxRequestContext>()).deref()
-                }
-                Tag::DebugHTTPServerMuxRequestContext => {
-                    (*ctx.cast::<DebugHTTPServerMuxRequestContext>()).deref()
-                }
-                Tag::DebugHTTPSServerMuxRequestContext => {
-                    (*ctx.cast::<DebugHTTPSServerMuxRequestContext>()).deref()
-                }
-                Tag::HTMLRewriterSuspension => {
-                    let back = bun_ptr::BackRef::from(NonNull::new_unchecked(
-                        ctx.cast::<html_rewriter::RewriterPipe>(),
-                    ));
-                    html_rewriter::RewriterPipe::abandon_suspension(back);
-                }
-                Tag::HTMLRewriterPipeFree => {
-                    <html_rewriter::RewriterPipe as bun_ptr::CellRefCounted>::deref_nn(
-                        NonNull::new_unchecked(ctx.cast::<html_rewriter::RewriterPipe>()),
-                    );
-                }
-            }
+    pub(crate) fn run_from_js_thread(self) {
+        let tag = Tag::from_raw((self.0.addr() & Self::TAG_MASK) as u8);
+        let ctx = self.0.map_addr(|addr| addr & !Self::TAG_MASK);
+        // SAFETY: what `schedule` packed.
+        match unsafe { Claim::from_raw(ctx, tag) } {
+            Claim::HTMLRewriterSuspension(pipe) => pipe.abandon_suspension(),
+            // The pump's promise was collected unsettled: as a rejection with no reason.
+            Claim::S3UploadStream(sink) => sink.on_pump_rejected(JSValue::ZERO),
+            claim => drop(claim),
         }
     }
 }
 
-// Low 4 bits hold the tag; verify both capacity and alignment slack so adding
-// a tag or a packed field can't silently break the packing.
 const _: () = assert!(Tag::COUNT <= DeferredDerefTask::TAG_MASK + 1);
-const _: () =
-    assert!(core::mem::align_of::<HTTPServerRequestContext>() > DeferredDerefTask::TAG_MASK);
-const _: () =
-    assert!(core::mem::align_of::<HTTPSServerRequestContext>() > DeferredDerefTask::TAG_MASK);
-const _: () =
-    assert!(core::mem::align_of::<DebugHTTPServerRequestContext>() > DeferredDerefTask::TAG_MASK);
-const _: () =
-    assert!(core::mem::align_of::<DebugHTTPSServerRequestContext>() > DeferredDerefTask::TAG_MASK);
-const _: () =
-    assert!(core::mem::align_of::<HTTPServerMuxRequestContext>() > DeferredDerefTask::TAG_MASK);
-const _: () = assert!(
-    core::mem::align_of::<DebugHTTPSServerMuxRequestContext>() > DeferredDerefTask::TAG_MASK
-);
-const _: () =
-    assert!(core::mem::align_of::<HTTPSServerMuxRequestContext>() > DeferredDerefTask::TAG_MASK);
-const _: () = assert!(
-    core::mem::align_of::<DebugHTTPServerMuxRequestContext>() > DeferredDerefTask::TAG_MASK
-);
-const _: () =
-    assert!(core::mem::align_of::<html_rewriter::RewriterPipe>() > DeferredDerefTask::TAG_MASK);

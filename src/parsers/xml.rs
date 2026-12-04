@@ -30,8 +30,9 @@ use bun_alloc::ArenaVecExt as _;
 use bun_ast::expr::Data;
 use bun_ast::{self as ast, E, Expr, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_core::{StackCheck, strings};
-use bun_simdutf_sys::simdutf;
+use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
 use crate::xml_index::StructuralIndex;
 use crate::xml_index::byte_class::{CLASS_ALWAYS, CLASS_GT, CLASS_LT, CLASS_TAG, XML_BYTE_CLASS};
@@ -79,7 +80,7 @@ impl XML {
     /// into `E::ObjectJSON` / `E::ArrayJSON` rows whose tape (and every string
     /// that does not borrow the source) lives in `bump`.
     pub fn parse<'a>(
-        source: &'a Source,
+        source: &'a Source<'a>,
         log: &mut Log,
         bump: &'a Bump,
         options: Options,
@@ -92,7 +93,7 @@ impl XML {
     /// the strings in the result are UTF-16 as well. `source` is only what
     /// diagnostics are attributed to and what the length limit is checked on.
     pub fn parse_utf16<'a>(
-        source: &'a Source,
+        source: &'a Source<'a>,
         units: &'a [u16],
         log: &mut Log,
         bump: &'a Bump,
@@ -103,22 +104,21 @@ impl XML {
     }
 
     fn parse_units<'a, U: Unit>(
-        source: &'a Source,
+        source: &'a Source<'a>,
         contents: &'a [U],
         log: &mut Log,
         bump: &'a Bump,
         options: Options,
     ) -> crate::Result<Expr> {
         source.check_parseable_len(log, "XML document")?;
-        let mut tape = Tape::new_in(bump, core::mem::size_of_val(contents));
-        // SAFETY: see `Tape::object_from`.
-        unsafe { tape.tape.as_mut() }.encoding = if U::WIDE {
+        let encoding = if U::WIDE {
             E::StrEncoding::Utf16
         } else if options.encoding == InputEncoding::Latin1 {
             E::StrEncoding::Latin1
         } else {
             E::StrEncoding::Utf8
         };
+        let tape = Tape::new_in(bump, core::mem::size_of_val(contents), encoding);
         let result = if options.compact {
             Parser::new(source, contents, log, bump, options, CompactSink::new(tape))
                 .parse_document()
@@ -169,9 +169,20 @@ pub trait Unit: Copy + Eq + Ord + core::hash::Hash + Default + 'static {
     fn low(self) -> u8;
     fn value(self) -> u32;
     fn ascii(b: u8) -> Self;
+    /// A UTF-16 code unit as the unit type, which is `u16` wherever this is reached.
+    fn from_u16(u: u16) -> Self;
     /// The units' storage, for tape strings (whose encoding tag says how
     /// to read them back).
     fn bytes(units: &[Self]) -> &[u8];
+    /// Bytes (a transcoded document) as the unit type, which is `u8` wherever this is reached.
+    fn from_bytes(bytes: &[u8]) -> &[Self];
+    /// The highway structural-index kernel for this width.
+    fn structural_index_chunk(
+        chunk: &[Self],
+        base_offset: usize,
+        out: BorrowedCursor<'_, u32>,
+        state: &mut [u64; 3],
+    );
     /// The fixed keys of the two output shapes, in this unit type.
     const KEY_TEXT: &'static [Self];
     const KEY_NAME: &'static [Self];
@@ -197,8 +208,23 @@ impl Unit for u8 {
         b
     }
     #[inline(always)]
+    fn from_u16(_: u16) -> Self {
+        unreachable!("Unit::from_u16 on u8")
+    }
     fn bytes(units: &[Self]) -> &[u8] {
         units
+    }
+    #[inline(always)]
+    fn from_bytes(bytes: &[u8]) -> &[Self] {
+        bytes
+    }
+    fn structural_index_chunk(
+        chunk: &[Self],
+        base_offset: usize,
+        out: BorrowedCursor<'_, u32>,
+        state: &mut [u64; 3],
+    ) {
+        bun_highway::xml_structural_index_chunk(chunk, base_offset, out, state)
     }
     const KEY_TEXT: &'static [Self] = b"#text";
     const KEY_NAME: &'static [Self] = b"name";
@@ -242,8 +268,23 @@ impl Unit for u16 {
         u16::from(b)
     }
     #[inline(always)]
+    fn from_u16(u: u16) -> Self {
+        u
+    }
     fn bytes(units: &[Self]) -> &[u8] {
-        bytemuck::cast_slice(units)
+        bun_core::slice_as_bytes(units)
+    }
+    #[inline(always)]
+    fn from_bytes(_: &[u8]) -> &[Self] {
+        unreachable!("Unit::from_bytes on u16")
+    }
+    fn structural_index_chunk(
+        chunk: &[Self],
+        base_offset: usize,
+        out: BorrowedCursor<'_, u32>,
+        state: &mut [u64; 3],
+    ) {
+        bun_highway::xml_structural_index16_chunk(chunk, base_offset, out, state)
     }
     const KEY_TEXT: &'static [Self] = utf16!(b"#text");
     const KEY_NAME: &'static [Self] = utf16!(b"name");
@@ -252,13 +293,6 @@ impl Unit for u16 {
     const KEY_COMMENT: &'static [Self] = utf16!(b"comment");
     const KEY_TARGET: &'static [Self] = utf16!(b"target");
     const KEY_DATA: &'static [Self] = utf16!(b"data");
-}
-
-#[inline(always)]
-fn unit_from_u16<U: Unit>(u: u16) -> U {
-    debug_assert!(U::WIDE);
-    // SAFETY: only called when `U` is `u16` (`U::WIDE`).
-    unsafe { core::mem::transmute_copy(&u) }
 }
 
 /// `units` spell the ASCII `lit`.
@@ -284,10 +318,7 @@ fn starts_with_ascii<U: Unit>(units: &[U], lit: &[u8]) -> bool {
 /// The first occurrence of the ASCII `lit` in `units`.
 fn find_ascii<U: Unit>(units: &[U], lit: &[u8]) -> Option<usize> {
     if !U::WIDE {
-        // SAFETY: `!WIDE` units are bytes.
-        let bytes: &[u8] =
-            unsafe { core::slice::from_raw_parts(units.as_ptr().cast(), units.len()) };
-        return strings::index_of(bytes, lit);
+        return strings::index_of(U::bytes(units), lit);
     }
     let first = lit[0];
     let mut i = 0;
@@ -789,7 +820,7 @@ struct Scanner<'a, 'log, U: Unit> {
     tag_degraded: bool,
 
     bump: &'a Bump,
-    source: &'a Source,
+    source: &'a Source<'a>,
     log: &'log mut Log,
 }
 
@@ -1215,14 +1246,6 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         Ok(self.starts_with(b"<?xml") && is_ws(self.peek_at(self.pos + 5)))
     }
 
-    /// Bytes produced here (a transcoded document) as the unit type, which
-    /// is `u8` whenever this is reached.
-    fn units_of(bytes: &'a [u8]) -> &'a [U] {
-        assert!(!U::WIDE);
-        // SAFETY: `U` is `u8` (asserted).
-        unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len()) }
-    }
-
     /// The input must be valid UTF-8 (§4.3.3: malformed byte sequences are
     /// fatal). Run after the XML declaration — whose encoding may first
     /// cause the input to be transcoded — and before anything is decoded.
@@ -1258,16 +1281,13 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 }
             })
             .collect();
-        let len = simdutf::length::utf8::from::utf16::le(&units);
-        let slot = self.bump.alloc_uninit_slice::<u8>(len);
-        // SAFETY: simdutf only writes into `utf8`; only the `result.count` bytes it wrote are read.
-        let utf8: &'a mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(slot.as_mut_ptr().cast::<u8>(), len) };
-        let result = simdutf::convert::utf16::to::utf8::with_errors::le(&units, utf8);
+        let input = WithUtf8Len::utf16(&units);
+        let mut utf8 = BorrowedBuf::from(self.bump.alloc_uninit_slice::<u8>(input.utf8_len()));
+        let result = simdutf::convert::utf16::to::utf8::with_errors::le(input, utf8.unfilled());
         if !result.is_successful() {
             return Err(self.err(result.count * 2, "Invalid UTF-16"));
         }
-        self.src = Self::units_of(&utf8[..result.count]);
+        self.src = U::from_bytes(utf8.into_filled());
         self.pos = 0;
         self.transcoded = true;
         Ok(())
@@ -1332,7 +1352,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 ));
             }
             if let Some(utf8) = strings::to_utf8_from_latin1(U::bytes(&self.src[self.pos..])) {
-                self.src = Self::units_of(self.bump.alloc_slice_copy(&utf8));
+                self.src = U::from_bytes(self.bump.alloc_slice_copy(&utf8));
                 self.pos = 0;
                 self.content_start = usize::MAX;
                 self.transcoded = true;
@@ -1481,7 +1501,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         if U::WIDE {
             let mut tmp = [0u16; 2];
             for u in char::from_u32(cp).expect("a Char").encode_utf16(&mut tmp) {
-                buf.push(unit_from_u16::<U>(*u));
+                buf.push(U::from_u16(*u));
             }
             return Ok(());
         }
@@ -2476,9 +2496,10 @@ struct Tape<'a> {
 }
 
 impl<'a> Tape<'a> {
-    fn new_in(bump: &'a Bump, source_len: usize) -> Self {
+    fn new_in(bump: &'a Bump, source_len: usize, encoding: E::StrEncoding) -> Self {
         let alloc = E::TapeAlloc::Arena(core::ptr::NonNull::from(bump));
         let tape = bump.alloc(E::JsonTape::empty_in(alloc));
+        tape.encoding = encoding;
         // A first guess so typical documents do not regrow the tape (each
         // growth step copies it); bounded so a huge text-heavy input does
         // not reserve memory it will never use.
@@ -3121,7 +3142,7 @@ struct Parser<'a, 'log, U: Unit, S: Sink<'a, U>> {
 
 impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     fn new(
-        source: &'a Source,
+        source: &'a Source<'a>,
         contents: &'a [U],
         log: &'log mut Log,
         bump: &'a Bump,

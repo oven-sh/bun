@@ -1,4 +1,11 @@
 // have to use jsdoc type definitions because bundle-functions is based on regex
+/** What this file reads of a `dgram.Socket` (node/dgram.ts). */
+interface UDPSocket {
+  type: "udp4" | "udp6";
+}
+interface IpcSendOptions {
+  keepOpen?: boolean;
+}
 /**
  * @typedef {Object} Serialized
  * @property {"NODE_HANDLE"} cmd
@@ -12,7 +19,8 @@
  * @param {Handle} handle
  * @returns {[unknown, Serialized] | null}
  */
-export function serialize(message, handle, options) {
+// `handle` and `options` are the caller's second and third argument as they came. `options` can be the callback.
+export function serialize(message: unknown, handle: unknown, options: unknown) {
   const net = require("node:net");
   if (handle instanceof net.Server) {
     const native = handle._handle;
@@ -24,12 +32,12 @@ export function serialize(message, handle, options) {
     if (typeof handle[Symbol.for("::buntls::")] === "function") throw $ERR_INVALID_HANDLE_TYPE();
     const native = handle._handle;
     if (!native) return null;
-    if (!options?.keepOpen) {
+    if (!(options as IpcSendOptions | undefined)?.keepOpen) {
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L120-L148
       const { server } = handle;
       if (server) server._connections--;
       handle.setTimeout(0);
-      native.data = undefined;
+      (native as $Node.SocketHandle<unknown>).data = undefined;
       handle._handle = null;
     }
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Socket" }];
@@ -38,18 +46,19 @@ export function serialize(message, handle, options) {
     const { kStateSymbol } = require("internal/dgram");
     const native = handle[kStateSymbol]?.handle?.socket;
     if (!native) return null;
-    return [native, { cmd: "NODE_HANDLE", msg: message, type: "dgram.Socket", dgramType: handle.type }];
+    return [native, { cmd: "NODE_HANDLE", msg: message, type: "dgram.Socket", dgramType: (handle as UDPSocket).type }];
   }
   throw $ERR_INVALID_HANDLE_TYPE();
 }
 /**
  * @param {Serialized} serialized
- * @param {unknown} handle
- * @param {(handle: Handle) => void} emit
- * @returns {void}
+ * @returns {(() => void) | undefined} what delivers the message now, once the caller has let go of `fd`
  */
-export function parseHandle(target, serialized, fd) {
-  const emit = $newRustFunction("ipc.rs", "emitHandleIPCMessage", 3);
+export function parseHandle(target: $Bindgen.Subprocess | null, serialized: $Node.SerializedIPCHandle, fd: number) {
+  const emit: (target: $Bindgen.Subprocess | null, message: unknown, handle: object) => void = $bindgen(
+    "ipc_host.bind.ts",
+    "emitHandleIPCMessage",
+  );
   const net = require("node:net");
   // const dgram = require("node:dgram");
   switch (serialized.type) {
@@ -63,8 +72,7 @@ export function parseHandle(target, serialized, fd) {
     case "net.Socket": {
       const socket = new net.Socket({ readable: true, writable: true });
       socket.connect({ fd, fdIsRawSocket: true });
-      emit(target, serialized.msg, socket);
-      return;
+      return () => emit(target, serialized.msg, socket);
     }
     case "dgram.Native": {
       // A non-reading UDP handle (cluster-shared dgram socket): wrap the
@@ -72,13 +80,8 @@ export function parseHandle(target, serialized, fd) {
       const { UDP } = require("internal/dgram");
       const wrap = new UDP();
       const err = wrap.open(fd);
-      if (err) {
-        // The wrap only owns the descriptor on success; don't leak it.
-        require("node:fs").closeSync(fd);
-        throw new Error(`failed to open received dgram handle: ${err}`);
-      }
-      emit(target, serialized.msg, wrap);
-      return;
+      if (err) throw new Error(`failed to open received dgram handle: ${err}`);
+      return () => emit(target, serialized.msg, wrap);
     }
     case "dgram.Socket": {
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js handleConversion['dgram.Socket'].got
@@ -104,7 +107,7 @@ export function parseHandle(target, serialized, fd) {
  * @param {unknown} message
  * @returns {[unknown, unknown[]] | null}
  */
-export function tagAdvancedBuffers(message) {
+export function tagAdvancedBuffers(message: unknown) {
   return require("internal/serialization_buffers").tagBuffers(message);
 }
 
@@ -114,6 +117,6 @@ export function tagAdvancedBuffers(message) {
  * @param {unknown} envelope
  * @returns {unknown}
  */
-export function restoreAdvancedBuffers(envelope) {
+export function restoreAdvancedBuffers(envelope: unknown) {
   return require("internal/serialization_buffers").restoreBuffers(envelope);
 }

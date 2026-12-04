@@ -1,8 +1,21 @@
 import { spawnSync } from "bun";
-import { timerInternals } from "bun:internal-for-testing";
+import { getEventLoopStats, timerInternals } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, bunRun, isLinux, isWindows, tempDirWithFiles } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  isDebug,
+  isLinux,
+  isWindows,
+  tempDir,
+  tempDirWithFiles,
+  withoutAsanQuarantine,
+} from "harness";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { connect, createServer } from "node:net";
 import path from "node:path";
 
 it("setTimeout", async () => {
@@ -343,20 +356,22 @@ it("setImmediate -> fire -> unref -> ref does not keep the event loop alive", as
 });
 
 it("setTimeout should refresh N times", done => {
-  let count = 0;
+  const rounds = [];
   let timer = setTimeout(() => {
-    count++;
+    rounds.at(-1)?.push("refreshed");
+    if (rounds.length === 5) return;
+    // Timers run in the order of their deadlines, however late that is.
+    const round = [];
+    rounds.push(round);
+    setTimeout(() => round.push("sooner"), 9);
     expect(timer.refresh()).toBe(timer);
-  }, 50);
-
-  setTimeout(() => {
-    clearTimeout(timer);
-    try {
-      expect(count).toBeGreaterThanOrEqual(isWindows ? 4 : 5);
-    } finally {
+    setTimeout(() => {
+      round.push("later");
+      if (rounds[4]?.length !== 3) return;
+      expect(rounds).toEqual(Array(5).fill(["sooner", "refreshed", "later"]));
       done();
-    }
-  }, 300);
+    }, 11);
+  }, 10);
 });
 
 it("setTimeout if refreshed before run, should reschedule to run later", done => {
@@ -502,7 +517,8 @@ it.skipIf(!isLinux)("epoll_pwait fallback does not busy-spin on sub-ms timers", 
 // process.on(), which wakes the loop via eventfd and masks the bug), and
 // assert a 200 ms setTimeout still fires roughly on time.
 // https://man7.org/linux/man-pages/man7/signal.7.html (epoll_*wait is never
-// restarted by SA_RESTART)
+// restarted by SA_RESTART). The handler has SA_RESTART for LeakSanitizer, which
+// forks at exit and reads the status of a waitpid() it does not check for EINTR.
 describe.skipIf(!isLinux)("epoll EINTR retry accounts for elapsed time", () => {
   const src = `
 #include <signal.h>
@@ -511,7 +527,7 @@ describe.skipIf(!isLinux)("epoll EINTR retry accounts for elapsed time", () => {
 static void noop(int s) { (void) s; }
 __attribute__((constructor)) static void arm(void) {
     struct sigaction sa; memset(&sa, 0, sizeof sa);
-    sa.sa_handler = noop; sigemptyset(&sa.sa_mask); sa.sa_flags = 0;
+    sa.sa_handler = noop; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_RESTART;
     sigaction(SIGALRM, &sa, 0);
     struct itimerval itv;
     itv.it_interval.tv_sec = 0; itv.it_interval.tv_usec = 20000;
@@ -580,7 +596,7 @@ for (const mode of ["clear", "refresh", "repeat"]) {
   it(`setTimeout doesn't leak when ${mode} is called inside its own callback`, async () => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), path.join(import.meta.dir, "setTimeout-clear-in-callback-leak-fixture.js"), mode],
-      env: bunEnv,
+      env: withoutAsanQuarantine(bunEnv),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -696,6 +712,77 @@ it("clearTimeout with a numeric id is a no-op after a timeout promoted to an int
   expect(exitCode).toBe(0);
 });
 
+it.concurrent("timer ids past 2^31 and 2^32 are positive and unique", async () => {
+  const src = `
+    import { timerInternals } from "bun:internal-for-testing";
+    const result = {};
+
+    {
+      timerInternals.setNextTimerId(2 ** 31 - 1);
+      const timers = [0, 1, 2].map(() => setTimeout(() => {}, 1e6));
+      const ids = timers.map(Number);
+      clearTimeout(String(ids[0]));
+      clearTimeout(String(ids[1]));
+      clearTimeout(ids[2]);
+      result.pastInt32 = { ids, destroyed: timers.map(t => t._destroyed) };
+    }
+
+    {
+      const first = setInterval(() => {}, 1e6);
+      const id = +first;
+      timerInternals.setNextTimerId(2 ** 32 + id);
+      const second = setInterval(() => {}, 1e6);
+      const idDistance = +second - id;
+      clearInterval(id);
+      result.pastUint32 = { idDistance, destroyed: [first._destroyed, second._destroyed] };
+      clearInterval(second);
+    }
+
+    // A timeout that _repeat turned into an interval is still tracked in the timeout id map.
+    {
+      let other;
+      const id = await (async () => {
+        let fires = 0;
+        const { promise: secondFire, resolve } = Promise.withResolvers();
+        const timer = setTimeout(() => {
+          if (++fires === 2) resolve();
+        }, 1);
+        const id = +timer;
+        timer._repeat = 1;
+        await secondFire;
+        timerInternals.setNextTimerId(2 ** 32 + id);
+        other = setInterval(() => {}, 1e6);
+        +other;
+        clearInterval(timer);
+        return id;
+      })();
+      for (let i = 0; i < 3; i++) {
+        Bun.gc(true);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      clearTimeout(id);
+      clearInterval(id);
+      result.promotedTimeout = { otherIsAlive: !other._destroyed };
+      clearInterval(other);
+    }
+
+    console.log(JSON.stringify(result));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", src],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout)).toEqual({
+    pastInt32: { ids: [2147483647, 2147483648, 2147483649], destroyed: [true, true, true] },
+    pastUint32: { idDistance: 2 ** 32, destroyed: [true, false] },
+    promotedTimeout: { otherIsAlive: true },
+  });
+  expect(exitCode).toBe(0);
+});
+
 it("setTimeout(1) is not quantized to the ~15.6ms Windows system tick", async () => {
   // Subprocess so no other in-process work has raised the Windows tick
   // resolution; median of 50 so a single scheduler hiccup on a busy CI
@@ -732,6 +819,135 @@ it("setTimeout(1) is not quantized to the ~15.6ms Windows system tick", async ()
   expect(median).toBeLessThan(8);
   expect(min).toBeGreaterThanOrEqual(1);
   expect(exitCode).toBe(0);
+});
+
+// Not concurrent: some cases keep two threads busy, which would delay the timers of the others.
+it.skipIf(!isWindows).each([
+  ["the event loop is idle", ""],
+  [
+    "MessageChannel messages wake the event loop",
+    `const { port1, port2 } = new MessageChannel(); port2.onmessage = () => port1.postMessage(0); port1.postMessage(0);`,
+  ],
+  ["fs calls keep completing", `(async () => { for (;;) await require("fs").promises.stat("."); })();`],
+  ["an immediate is always queued", `setImmediate(function reschedule() { setImmediate(reschedule); });`],
+  ["a long timer is scheduled first", `setTimeout(() => {}, 1e6);`],
+  ["the thread blocks before each timer is scheduled", `globalThis.beforeTimer = () => Bun.sleepSync(3);`],
+])("timers fire neither early nor a system tick late when %s", async (_, setup) => {
+  const measureSource = `
+    ${setup}
+    (async () => {
+      const latenessMs = [];
+      for (const ms of [1, 2, 3, 5, 7, 15, 16, 17, 1, 2, 3, 5, 7, 31]) {
+        globalThis.beforeTimer?.();
+        const start = process.hrtime.bigint();
+        await new Promise(resolve => setTimeout(resolve, ms));
+        latenessMs.push(Number(process.hrtime.bigint() - start) / 1e6 - ms);
+      }
+      latenessMs.sort((a, b) => a - b);
+      report({ min: latenessMs[0], median: latenessMs[latenessMs.length >> 1] });
+    })();
+  `;
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { Worker } = require("worker_threads");
+       const worker = new Worker("const report = r => require('worker_threads').parentPort.postMessage(r);" + ${JSON.stringify(measureSource)}, { eval: true });
+       const workerResult = new Promise(resolve => worker.once("message", resolve));
+       const report = async mainResult => { console.log(JSON.stringify([mainResult, await workerResult])); process.exit(0); };
+       ${measureSource}`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  for (const { min, median } of JSON.parse(stdout)) {
+    expect(min).toBeGreaterThanOrEqual(0);
+    expect(median).toBeLessThan(isDebug ? 500 : 8);
+  }
+});
+
+describe.concurrent.skipIf(!isWindows)("the event loop does not busy-wait", () => {
+  const prelude = `
+    const fs = require("fs"), net = require("net"), { once } = require("events");
+    const pipePath = "\\\\\\\\.\\\\pipe\\\\bun-test-" + crypto.randomUUID(), tcpAddress = { port: 0, host: "127.0.0.1" };
+    const idleCmd = [process.execPath, "-e", "setTimeout(() => {}, 30_000)"], largeBuffer = Buffer.alloc(8 << 20);
+    async function connectPair(address) {
+      const server = net.createServer({ pauseOnConnect: true, allowHalfOpen: true });
+      await once(server.listen(address), "listening");
+      const client = net.connect({ ...(address === tcpAddress ? server.address() : { path: address }), host: "127.0.0.1", allowHalfOpen: true });
+      const [[accepted]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+      return [client.on("error", () => {}), accepted.on("error", () => {})];
+    }
+  `;
+  it.each([
+    ["pending timer", ``],
+    ["reading TCP sockets", `(await connectPair(tcpAddress)).forEach(socket => socket.resume())`],
+    ["paused TCP socket with unread data", `(await connectPair(tcpAddress))[0].write("data")`],
+    ["paused TCP socket after peer FIN", `(await connectPair(tcpAddress))[0].end()`],
+    ["paused TCP socket with unread data after peer FIN", `(await connectPair(tcpAddress))[0].end("data")`],
+    [
+      "half-open TCP socket after EOF",
+      `const [client, server] = await connectPair(tcpAddress); client.end(); await once(server.resume(), "end")`,
+    ],
+    [
+      "half-open TCP socket after EOF and peer close",
+      `const [client, server] = await connectPair(tcpAddress); client.end(); await once(server.resume(), "end"); client.destroy()`,
+    ],
+    [
+      "TCP socket with a blocked write",
+      `const [client] = await connectPair(tcpAddress); client.write(largeBuffer); client.write(largeBuffer); client.write(largeBuffer)`,
+    ],
+    [
+      "TCP socket with a blocked write after peer FIN",
+      `const [client, server] = await connectPair(tcpAddress); client.write(largeBuffer); client.write(largeBuffer); client.write(largeBuffer); server.end()`,
+    ],
+    [
+      "UDP socket after sending to a closed port",
+      `const closedSocket = await Bun.udpSocket({}), port = closedSocket.port; closedSocket.close(); (globalThis.udp = await Bun.udpSocket({ socket: { data() {}, error() {} } })).send("x", port, "127.0.0.1")`,
+    ],
+    ["reading named pipes", `(await connectPair(pipePath)).forEach(socket => socket.resume())`],
+    ["paused named pipe with unread data", `(await connectPair(pipePath))[0].write(largeBuffer)`],
+    ["paused named pipe with unread data after peer end()", `(await connectPair(pipePath))[0].end("data")`],
+    [
+      "subprocess with stdio pipes and IPC",
+      `const child = Bun.spawn(idleCmd, { stdio: ["pipe", "pipe", "pipe"], ipc() {} }); child.stdout.text(); child.stdin.write(largeBuffer); child.stdin.flush()`,
+    ],
+    ["reading stdin", `process.stdin.resume()`],
+    ["paused stdin", `process.stdin.resume(); await Bun.sleep(1); process.stdin.pause()`],
+    ["recursive fs.watch()", `fs.watch(".", { recursive: true }, () => {})`],
+    ["signal listeners", `process.on("SIGINT", () => {}).on("SIGWINCH", () => {})`],
+    ["after a Worker exits", `await once(new (require("worker_threads").Worker)("0", { eval: true }), "exit")`],
+    ["after spawnSync() with a timeout", `Bun.spawnSync(idleCmd, { timeout: 1 })`],
+  ])("%s", async (_, setup) => {
+    using dir = tempDir("event-loop-idle", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `${prelude}
+         ${setup};
+         await Bun.sleep(20);
+         const startUsage = process.threadCpuUsage();
+         // Measures the CPU time the thread uses over an idle window.
+         await Bun.sleep(400);
+         const { user, system } = process.threadCpuUsage(startUsage);
+         console.log((user + system) / 1000);
+         process.exit(0);`,
+      ],
+      cwd: String(dir),
+      env: bunEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    // Windows accounts CPU time in 15.6 ms ticks.
+    expect(Number(stdout)).toBeLessThan(100);
+  });
 });
 
 // Reading a timer's numeric id (`+t`, `${t}`, obj[t]=x, any Symbol.toPrimitive
@@ -786,4 +1002,307 @@ it("timer heap clock is monotonic, not wall-clock", () => {
   expect(t0).toBeGreaterThan(0);
   expect(t1).toBeGreaterThanOrEqual(t0);
   expect(t1).toBeLessThan(wallNow / 2);
+});
+
+describe("a delay of 0", () => {
+  it("does not wait for Node's minimum of 1 ms in bun test", async () => {
+    // The fastest, not the sum: a busy machine stretches some of them, and the minimum stretches all of them.
+    let fastest = Infinity;
+    for (let i = 0; i < 100; i++) {
+      const start = performance.now();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      fastest = Math.min(fastest, performance.now() - start);
+    }
+    expect(fastest).toBeLessThan(1);
+  });
+
+  // Tests start a request or a write, wait for a few delays of 0, and expect it to have ended by then.
+  it.each([
+    [
+      "a listening server",
+      async () => {
+        const server = createServer().listen(0, "127.0.0.1");
+        await once(server, "listening");
+        return () => once(server.close(), "close");
+      },
+    ],
+    [
+      "a request",
+      async () => {
+        const server = Bun.serve({ port: 0, fetch: () => new Promise(() => {}) });
+        const controller = new AbortController();
+        fetch(server.url, { signal: controller.signal }).catch(() => {});
+        return () => (controller.abort(), server.stop(true));
+      },
+    ],
+    [
+      "a child process",
+      async () => {
+        const child = spawn(bunExe(), ["-e", "process.stdin.resume()"], {
+          env: bunEnv,
+          stdio: ["pipe", "ignore", "ignore"],
+        });
+        await once(child, "spawn");
+        return () => (child.kill(), once(child, "exit"));
+      },
+    ],
+  ])("waits for Node's minimum of 1 ms while %s keeps the event loop alive", async (_, start) => {
+    const stop = await start();
+    const begin = performance.now();
+    for (let i = 0; i < 50; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    const elapsed = performance.now() - begin;
+    await stop();
+    expect(elapsed).toBeGreaterThanOrEqual(49);
+  });
+
+  it("still lets what was queued before it run first", async () => {
+    const seen = [];
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => seen.push("message");
+    await new Promise(resolve =>
+      setTimeout(() => {
+        port2.postMessage(0);
+        setImmediate(() => seen.push("immediate"));
+        setTimeout(() => {
+          seen.push("timer");
+          resolve();
+        }, 0);
+      }, 0),
+    );
+    port1.close();
+    expect(seen).toEqual(["message", "immediate", "timer"]);
+  });
+
+  // React's scheduler works in immediates, and Testing Library awaits a delay of 0 to let it finish.
+  it.each([
+    ["an immediate", run => void setImmediate(run)],
+    [
+      "a socket's callback",
+      run => {
+        const server = createServer(socket => socket.end("x")).listen(0, "127.0.0.1", () =>
+          connect(server.address().port, "127.0.0.1").once("data", run),
+        );
+        return () => server.close();
+      },
+    ],
+    ["a child process's exit", run => void spawn(bunExe(), ["--version"], { env: bunEnv }).once("exit", run)],
+  ])("set in %s, it still lets what was queued before it run first", async (_, from) => {
+    const seen = [];
+    const { port1, port2 } = new MessageChannel();
+    const { promise, resolve } = Promise.withResolvers();
+    const see = name => seen.push(name) === 3 && resolve();
+    let waited;
+    port1.onmessage = () => see("message");
+    const close = from(() => {
+      port2.postMessage(0);
+      setImmediate(see, "immediate");
+      const start = performance.now();
+      setTimeout(() => {
+        waited = performance.now() - start;
+        see("timer");
+      }, 0);
+    });
+    await promise;
+    port1.close();
+    close?.();
+    // After its 1 ms the timer is due, as in Node. A slow machine may take that long to get to the timers.
+    if (waited < 1) expect(seen).toEqual(["message", "immediate", "timer"]);
+    else expect(seen.toSorted()).toEqual(["immediate", "message", "timer"]);
+  });
+
+  it("set in an immediate, it does not wait", async () => {
+    let fastest = Infinity;
+    for (let i = 0; i < 100; i++) {
+      const start = await new Promise(resolve => setImmediate(() => setTimeout(resolve, 0, performance.now())));
+      fastest = Math.min(fastest, performance.now() - start);
+    }
+    expect(fastest).toBeLessThan(1);
+  });
+
+  it("set in an immediate, it does not wait, and still runs after the next immediate", async () => {
+    const orders = new Set();
+    let fastest = Infinity;
+    for (let i = 0; i < 100; i++) {
+      await new Promise(resolve =>
+        setImmediate(() => {
+          const order = [];
+          const see = name => order.push(name) === 2 && (orders.add(order.join(" < ")), resolve());
+          const start = performance.now();
+          setTimeout(() => {
+            const waited = performance.now() - start;
+            fastest = Math.min(fastest, waited);
+            see(waited < 1 ? "timer" : "due timer");
+          }, 0);
+          setImmediate(see, "immediate");
+        }),
+      );
+    }
+    // After its 1 ms the timer is due, on a slow machine also before the immediate.
+    expect(orders).not.toContain("timer < immediate");
+    expect(fastest).toBeLessThan(1);
+  });
+
+  it("runs with the timers that were set with it, before an immediate that the first of them queues", async () => {
+    const seen = [];
+    const { promise, resolve } = Promise.withResolvers();
+    setTimeout(() => {
+      seen.push("first");
+      setTimeout(() => (seen.push("set by the first"), resolve()), 0);
+      setImmediate(() => seen.push("immediate"));
+    }, 0);
+    setTimeout(() => seen.push("second"), 0);
+    setTimeout(() => seen.push("third"), 0);
+    await promise;
+    expect(seen).toEqual(["first", "second", "third", "immediate", "set by the first"]);
+  });
+
+  it("sleeps until the deadline that _idleStart has moved", async () => {
+    const { promise, resolve } = Promise.withResolvers();
+    const begin = performance.now();
+    const before = getEventLoopStats().iteration;
+    setTimeout(resolve, 0)._idleStart += 20;
+    await promise;
+    // `_idleStart` is in whole milliseconds. A loop that polls for the deadline turns thousands of times.
+    expect(performance.now() - begin).toBeGreaterThanOrEqual(19);
+    expect(getEventLoopStats().iteration - before).toBeLessThan(50);
+  });
+
+  it("runs with the timer whose _idleStart it was given, as Next.js groups timers", async () => {
+    const seen = [];
+    const { promise, resolve } = Promise.withResolvers();
+    const first = setTimeout(() => {
+      seen.push("first");
+      setImmediate(() => (seen.push("immediate"), resolve()));
+    }, 0);
+    setTimeout(() => seen.push("second"), 0)._idleStart = first._idleStart;
+    await promise;
+    expect(seen).toEqual(["first", "second", "immediate"]);
+  });
+
+  it("keeps its place among the timers, as in Node", async () => {
+    const seen = [];
+    setTimeout(() => seen.push("1 ms, set first"), 1);
+    setTimeout(() => seen.push("0 ms"), 0);
+    await new Promise(resolve => setTimeout(resolve, 1));
+    expect(seen).toEqual(["1 ms, set first", "0 ms"]);
+  });
+
+  it("is 1 ms for setInterval", async () => {
+    const start = performance.now();
+    let ticks = 0;
+    await new Promise(resolve => {
+      const interval = setInterval(() => {
+        if (++ticks < 20) return;
+        clearInterval(interval);
+        resolve();
+      }, 0);
+    });
+    expect(performance.now() - start).toBeGreaterThanOrEqual(19);
+  });
+
+  it("waits for the new interval after _repeat turns the timeout into an interval", async () => {
+    const start = performance.now();
+    let ticks = 0;
+    await new Promise(resolve => {
+      const timer = setTimeout(() => {
+        if (++ticks < 4) return;
+        clearInterval(timer);
+        resolve();
+      }, 0);
+      timer._repeat = 10;
+    });
+    expect(performance.now() - start).toBeGreaterThanOrEqual(29);
+  });
+
+  it("is 1 ms outside bun test", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const start = performance.now();
+         for (let i = 0; i < 50; i++) await new Promise(resolve => setTimeout(resolve, 0));
+         console.log(performance.now() - start >= 49);`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("true\n");
+    expect(exitCode).toBe(0);
+  });
+});
+
+it.skipIf(!isWindows)("one clock reading that is too high holds up at most the timer that it arms", async () => {
+  using dir = tempDir("timers-clock", {
+    "clock.c": `
+      static int (*query_counter)(long long *);
+      static unsigned (*current_thread)(void);
+      static unsigned main_thread;
+      static int countdown;
+      static int query_counter_with_fault(long long *counter) {
+        int result = query_counter(counter);
+        if (current_thread() == main_thread && --countdown == 0) *counter += 1LL << 35;
+        return result;
+      }
+      void install(void **slot, void *get_current_thread) {
+        current_thread = get_current_thread;
+        main_thread = current_thread();
+        query_counter = *slot;
+        *slot = query_counter_with_fault;
+      }
+      void fail_reading(int nth) { countdown = nth; }
+    `,
+    "main.js": `
+      const { cc, dlopen, read, CString } = require("bun:ffi");
+      const k32 = dlopen("kernel32.dll", {
+        GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+        VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+        GetCurrentThreadId: { returns: "u32" },
+      }).symbols;
+      const clock = cc({
+        source: "clock.c",
+        symbols: { install: { args: ["ptr", "ptr"] }, fail_reading: { args: ["i32"] } },
+      }).symbols;
+      const image = k32.GetModuleHandleW(null);
+      const importDirectory = image + read.u32(image + read.u32(image, 0x3c) + 24 + 112 + 8);
+      for (let library = importDirectory; read.u32(library, 16); library += 20) {
+        for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+          if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "QueryPerformanceCounter") continue;
+          const slot = image + read.u32(library, 16) + i;
+          k32.VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+          clock.install(slot, k32.GetCurrentThreadId.ptr);
+        }
+      }
+      (async () => {
+        for (let nth = 1; nth <= 30; nth++) {
+          const { promise, resolve } = Promise.withResolvers();
+          const timers = [0, 1].map(i => {
+            let ticks = 0;
+            return setTimeout(function tick() {
+              if (++ticks === 8) return resolve();
+              timers[i] = setTimeout(tick, 2);
+            }, 2);
+          });
+          let isDrained = false;
+          setImmediate(() => (isDrained = true));
+          clock.fail_reading(nth);
+          await promise;
+          timers.forEach(clearTimeout);
+          if (!isDrained) console.log("reading", nth);
+        }
+        console.log("done");
+      })();
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("done\n");
+  expect(exitCode).toBe(0);
 });

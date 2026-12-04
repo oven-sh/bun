@@ -14,7 +14,7 @@ test("mock.module throws TypeError for non-string first argument", () => {
 
 test("mock.module still works with valid string argument", async () => {
   mock.module("mock-module-non-string-test-fixture", () => ({ default: 42 }));
-  const m = await import("mock-module-non-string-test-fixture");
+  const m = await import("mock-module-non-string-test-fixture" as string);
   expect(m.default).toBe(42);
 });
 
@@ -63,9 +63,8 @@ test("mock.module throws TypeError without resolving when callback is missing", 
 
 test("mock.module does not run the resolver when callback is missing", async () => {
   // When auto-install is enabled and the specifier is a valid npm package name,
-  // the resolver reaches the package-manager path, reentrantly ticks the JS
-  // event loop, and blocks waiting on the registry. If the callback is missing
-  // we must throw before the resolver runs so none of that happens.
+  // the resolver reaches the package-manager path and blocks waiting on the
+  // registry. If the callback is missing we must throw before the resolver runs.
   let requests = 0;
   const { promise: gotRequest, resolve: onRequest } = Promise.withResolvers<void>();
   await using server = Bun.serve({
@@ -79,9 +78,9 @@ test("mock.module does not run the resolver when callback is missing", async () 
 
   using dir = tempDir("mock-module-no-callback-no-resolve", {
     "index.js": `
-      const { vi } = Bun.jest();
-      try { vi.mock("PbQ"); } catch (e) { console.error("ERR:", e.message); }
-      try { vi.mock("some-valid-pkg-name-abc123"); } catch (e) { console.error("ERR:", e.message); }
+      const { mock } = Bun.jest();
+      try { mock.module("PbQ"); } catch (e) { console.error("ERR:", e.message); }
+      try { mock.module("some-valid-pkg-name-abc123"); } catch (e) { console.error("ERR:", e.message); }
       Bun.gc(true);
       console.log("done");
     `,

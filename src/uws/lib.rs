@@ -1,27 +1,21 @@
+#![feature(core_io_borrowed_buf)]
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![warn(unused_must_use)]
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 
-use bun_core::ZStr;
+use bun_core::{CStrRef, ZStr};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Thin re-exports from uws_sys / runtime
 // ──────────────────────────────────────────────────────────────────────────
 // FFI types (`us_bun_verify_error_t`, `Opcode`, `SendStatus`, `SocketKind`,
-// `SocketGroup`, `ConnectResult`, listen-flag constants) are re-exported from
+// `SocketGroup`, `ConnectTarget`, listen-flag constants) are re-exported from
 // `bun_uws_sys` so this crate and `_sys` name the SAME `#[repr(C)]` types —
 // callers no longer shim-convert between two layout-identical structs.
-//
-// Safe raw-pointer wrappers (`NewSocketHandler`/`SocketTCP`/`SocketTLS`,
-// `InternalSocket`, `AnySocket`, `ConnectError`, `CloseKind`, owned
-// `SocketAddress`) stay defined here; `bun_uws_sys::socket` has lifetime-
-// bearing variants of the same names that are not yet reconciled.
 
-#[cfg(windows)]
-pub use bun_uws_sys::Timer;
 pub use bun_uws_sys::{
-    AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, RawWebSocket, Request,
-    WebSocketBehavior, us_socket_stream_buffer_t, us_socket_t, uws_res,
+    AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, WebSocketBehavior,
+    WebSocketUpgradeContext, us_socket_stream_buffer_t, us_socket_t, uws_res,
 };
 
 /// `#[uws_callback]` — wraps a `&self`/`&mut self` method in an `extern "C"`
@@ -31,21 +25,14 @@ pub use bun_uws_sys::{
 /// hook, so no `catch_unwind` wrapper is emitted.
 pub use bun_jsc_macros::uws_callback;
 pub use bun_uws_sys::response::State;
-pub use bun_uws_sys::{h2 as H2, h3 as H3, quic, socket_transfer, udp, vtable};
+pub use bun_uws_sys::{h3 as H3, quic, socket_group, socket_transfer, udp, vtable};
 pub type Socket = us_socket_t;
 
 /// Bare BoringSSL `SSL_CTX`. `SSL_CTX_up_ref`/`SSL_CTX_free` is the refcount;
 /// policy (verify mode, reneg limits) is encoded on the SSL_CTX itself via
-/// `us_ssl_ctx_from_options`, so there's no wrapper struct. `Option<*mut SslCtx>`
+/// `us_ssl_ctx_from_options`, so there's no wrapper struct. `Option<&SslCtx>`
 /// is what listen/connect/adopt take.
 pub type SslCtx = bun_boringssl::c::SSL_CTX;
-
-/// uWS C++ `WebSocketContext<SSL,true,UserData>*`. Only ever produced by the
-/// upgrade-handler thunk and round-tripped to `uws_res_upgrade`; Rust never
-/// dereferences it. Re-exported from `bun_uws_sys` so the trait
-/// `bun_uws_sys::web_socket::WebSocketUpgradeServer` and higher-tier callers
-/// (`bun_runtime::server`, `bake::dev_server`) all name the *same* opaque.
-pub use bun_uws_sys::WebSocketUpgradeContext;
 
 /// Recovers the concrete uWS response type from `*mut c_void` across the
 /// Rust→C++ boundary. Mirrors `UWSResponseKind` in headers-handwritten.h.
@@ -70,10 +57,15 @@ impl ResponseKind {
     }
 }
 
-pub const SHARED_COMPRESSOR: i32 = 1;
-pub const SHARED_DECOMPRESSOR: i32 = 256;
-pub const DEDICATED_DECOMPRESSOR: i32 = 3840;
-pub const DEDICATED_COMPRESSOR_3KB: i32 = 145;
+pub use bun_uws_sys::web_socket::{
+    DEDICATED_COMPRESSOR_3KB, SHARED_COMPRESSOR, SHARED_DECOMPRESSOR,
+};
+pub const DEDICATED_DECOMPRESSOR_2KB: i32 = 11 << 8;
+pub const DEDICATED_DECOMPRESSOR_4KB: i32 = 12 << 8;
+pub const DEDICATED_DECOMPRESSOR_8KB: i32 = 13 << 8;
+pub const DEDICATED_DECOMPRESSOR_16KB: i32 = 14 << 8;
+pub const DEDICATED_DECOMPRESSOR_32KB: i32 = 15 << 8;
+pub const DEDICATED_DECOMPRESSOR: i32 = DEDICATED_DECOMPRESSOR_32KB;
 pub const DEDICATED_COMPRESSOR_4KB: i32 = 146;
 pub const DEDICATED_COMPRESSOR_8KB: i32 = 163;
 pub const DEDICATED_COMPRESSOR_16KB: i32 = 180;
@@ -105,66 +97,64 @@ pub struct SocketAddress {
 
 pub use bun_uws_sys::loop_::free_thread_loop;
 
-/// # Safety
-/// `filename` and `error_msg` must be valid NUL-terminated C strings.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn BUN__warn__extra_ca_load_failed(
-    filename: *const c_char,
-    error_msg: *const c_char,
-) {
-    // SAFETY: caller contract guarantees valid NUL-terminated strings.
-    let filename = unsafe { bun_core::ffi::cstr(filename) };
-    // SAFETY: caller contract guarantees valid NUL-terminated strings.
-    let error_msg = unsafe { bun_core::ffi::cstr(error_msg) };
-    bun_core::warn!(
-        "ignoring extra certs from {}, load failed: {}",
-        bstr::BStr::new(filename.to_bytes()),
-        bstr::BStr::new(error_msg.to_bytes()),
+extern "C" fn BUN__warn__extra_ca_load_failed(filename: CStrRef<'_>, error_msg: CStrRef<'_>) {
+    // Node's wording: test-tls-env-bad-extra-ca.js matches on it.
+    bun_core::pretty_errorln!(
+        "Warning: Ignoring extra certs from `{}`, load failed: {}",
+        bstr::BStr::new(filename.to_cstr().to_bytes()),
+        bstr::BStr::new(error_msg.to_cstr().to_bytes()),
     );
+    // stderr is buffered per thread: without this a Worker drops the line and the main thread holds it until exit.
+    bun_core::Output::flush();
 }
 
 pub use bun_uws_sys::LIBUS_SOCKET_DESCRIPTOR;
 
 mod c {
     unsafe extern "C" {
-        // safe: no args; returns a process-static NUL-terminated cipher list.
-        pub(crate) safe fn us_get_default_ciphers() -> *const core::ffi::c_char;
+        pub(crate) safe fn us_get_default_ciphers() -> bun_core::CStrRef<'static>;
     }
 }
 
 pub fn get_default_ciphers() -> &'static ZStr {
-    // SAFETY: us_get_default_ciphers returns a static NUL-terminated string;
-    // bun_core::ffi::cstr computes the length, ZStr::from_raw rebuilds the
-    // length-carrying slice (excluding the NUL).
-    unsafe {
-        let p = c::us_get_default_ciphers();
-        let len = bun_core::ffi::cstr(p).to_bytes().len();
-        ZStr::from_raw(p.cast::<u8>(), len)
-    }
+    ZStr::from_cstr(c::us_get_default_ciphers().to_cstr())
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ssl_wrapper (moved down from bun_runtime::socket::ssl_wrapper for http_jsc)
 // ═══════════════════════════════════════════════════════════════════════════
+pub use ssl_wrapper::check_server_identity;
+
 pub mod ssl_wrapper {
-    use core::cell::Cell;
-    use core::ffi::{c_int, c_void};
+    use core::cell::{Cell, RefCell};
+    use core::ffi::{c_char, c_int, c_long, c_void};
+    use core::mem::MaybeUninit;
     use core::ptr::NonNull;
+    use std::collections::VecDeque;
+    use std::sync::OnceLock;
+
+    use bun_boringssl::ServerIdentity;
+    use bun_core::UnwrapOrOom;
+    use bun_core::vec::BorrowedBuf;
+    use bun_ptr::{AliasableBox, CellExt as _};
 
     // Re-export the canonical BoringSSL FFI surface; the lower-tier crate now
     // declares every symbol SSLWrapper needs, so the old local shim is gone.
     mod boring_sys {
         pub(super) use bun_boringssl::c::{
-            BIO_ctrl_pending, BIO_free, BIO_new, BIO_read, BIO_s_mem, BIO_set_mem_eof_return,
-            BIO_write, ERR_clear_error, OwnedSslCtx, SSL, SSL_CTX_get_verify_mode, SSL_ERROR_SSL,
+            BIO, BIO_CTRL_FLUSH, BIO_METHOD, BIO_TYPE_SOURCE_SINK, BIO_clear_retry_flags,
+            BIO_get_data, BIO_get_new_index, BIO_meth_new, BIO_meth_set_ctrl, BIO_meth_set_read,
+            BIO_meth_set_write, BIO_new, BIO_set_data, BIO_set_init, BIO_set_retry_read,
+            ERR_clear_error, OwnedSsl, OwnedSslCtx, OwnedSslSession, SSL, SSL_CTX, SSL_ERROR_SSL,
             SSL_ERROR_SYSCALL, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_RENEGOTIATE,
-            SSL_ERROR_WANT_WRITE, SSL_ERROR_ZERO_RETURN, SSL_RECEIVED_SHUTDOWN,
+            SSL_ERROR_WANT_WRITE, SSL_ERROR_ZERO_RETURN, SSL_RECEIVED_SHUTDOWN, SSL_SESSION,
             SSL_VERIFY_FAIL_IF_NO_PEER_CERT, SSL_VERIFY_NONE, SSL_VERIFY_PEER, SSL_do_handshake,
-            SSL_free, SSL_get_error, SSL_get_rbio, SSL_get_shutdown, SSL_get_wbio,
-            SSL_is_init_finished, SSL_new, SSL_pending, SSL_read, SSL_renegotiate,
-            SSL_set_accept_state, SSL_set_bio, SSL_set_connect_state, SSL_set_renegotiate_mode,
-            SSL_set_verify, SSL_set0_verify_cert_store, SSL_shutdown, SSL_write, X509_STORE,
-            X509_STORE_CTX, ssl_renegotiate_explicit, ssl_renegotiate_never,
+            SSL_get_error, SSL_get_shutdown, SSL_get_verify_result, SSL_is_init_finished, SSL_new,
+            SSL_pending, SSL_read, SSL_renegotiate, SSL_set_accept_state, SSL_set_bio,
+            SSL_set_connect_state, SSL_set_renegotiate_mode, SSL_set_session_id_context,
+            SSL_set_verify, SSL_shutdown, SSL_write, X509_STORE_CTX, ssl_renegotiate_explicit,
+            ssl_renegotiate_never,
         };
     }
 
@@ -172,7 +162,7 @@ pub mod ssl_wrapper {
 
     bun_core::define_scoped_log!(log, SSLWrapper, hidden);
 
-    // Mimics the behavior of openssl.c in uSockets, wrapping data that can be
+    // Mimics the behavior of openssl.cpp in uSockets, wrapping data that can be
     // received from anywhere (network, DuplexStream, etc).
     //
     // receive_data() is called when we receive data from the network
@@ -188,38 +178,143 @@ pub mod ssl_wrapper {
     // the network. write passes the encrypted data that we want to send to
     // the network. on_close is triggered when we want the network connection
     // to be closed (remember to flush before closing).
-    //
-    // Notes:
-    //   SSL_read()  reads unencrypted data which is stored in the input BIO.
-    //   SSL_write() writes unencrypted data into the output BIO.
-    //   BIO_write() writes encrypted data into the input BIO.
-    //   BIO_read()  reads encrypted data from the output BIO.
 
-    /// 64kb nice buffer size for SSL reads and writes, should be enough for
-    /// most cases. In reads we loop until we have no more data to read and in
-    /// writes we loop until we have no more data to write/backpressure.
+    /// 64kb nice buffer size for SSL reads: we loop until we have no more data to read.
     const BUFFER_SIZE: usize = 65536;
 
-    /// Stack scratch shared by `SSL_read` / `BIO_read` / the pending-event pops.
-    type IoBuffer = bun_core::vec::UninitBuf<BUFFER_SIZE>;
+    /// Stack scratch of `SSL_read`.
+    type IoBuffer = [MaybeUninit<u8>; BUFFER_SIZE];
+
+    /// A queue that empties with more capacity than this gives it back.
+    const QUEUE_RETAIN_LIMIT: usize = 2 * BUFFER_SIZE;
+
+    /// `SSL3_RT_MAX_PLAIN_LENGTH`
+    const MAX_RECORD_PLAINTEXT: usize = 16384;
+    /// `SSL3_RT_HEADER_LENGTH + SSL3_RT_SEND_MAX_ENCRYPTED_OVERHEAD`
+    const MAX_RECORD_OVERHEAD: usize = 5 + 88;
+
+    /// What the one BIO of the `SSL` reads and writes. No borrow spans an `SSL_*` call or a handler.
+    #[derive(Default)]
+    struct Ciphertext {
+        /// Sealed, not yet given to `Handler::write`.
+        outgoing: RefCell<Vec<u8>>,
+        /// From the peer, not yet read by BoringSSL.
+        incoming: RefCell<VecDeque<u8>>,
+    }
+
+    extern "C" fn bio_write(bio: &boring_sys::BIO, data: *const c_char, len: c_int) -> c_int {
+        let Ok(count) = usize::try_from(len) else {
+            return -1;
+        };
+        // SAFETY: `init_with_ctx` pointed this live BIO at the `Ciphertext` of the box that outlives it; BoringSSL passes `len` readable bytes.
+        let (ciphertext, data) = unsafe {
+            (
+                &*boring_sys::BIO_get_data(bio).cast::<Ciphertext>(),
+                core::slice::from_raw_parts(data.cast::<u8>(), count),
+            )
+        };
+        let mut outgoing = ciphertext.outgoing.borrow_mut();
+        outgoing.try_reserve(count).unwrap_or_oom();
+        outgoing.extend_from_slice(data);
+        len
+    }
+
+    extern "C" fn bio_read(bio: &boring_sys::BIO, out: *mut c_char, len: c_int) -> c_int {
+        boring_sys::BIO_clear_retry_flags(bio);
+        // SAFETY: as in `bio_write`.
+        let ciphertext = unsafe { &*boring_sys::BIO_get_data(bio).cast::<Ciphertext>() };
+        let mut incoming = ciphertext.incoming.borrow_mut();
+        // BoringSSL reads again for what lies past the point where the ring wraps.
+        let (front, _) = incoming.as_slices();
+        let count = front.len().min(usize::try_from(len).unwrap_or(0));
+        if count == 0 {
+            boring_sys::BIO_set_retry_read(bio);
+            return -1;
+        }
+        // SAFETY: BoringSSL passes `len` writable bytes of its own, and `count <= len`.
+        unsafe { core::ptr::copy_nonoverlapping(front.as_ptr(), out.cast::<u8>(), count) };
+        incoming.drain(..count);
+        if incoming.is_empty() && incoming.capacity() > QUEUE_RETAIN_LIMIT {
+            *incoming = VecDeque::new();
+        }
+        c_int::try_from(count).unwrap_or(len)
+    }
+
+    /// BoringSSL fails a flight whose `BIO_flush` reports 0.
+    extern "C" fn bio_ctrl(_: &boring_sys::BIO, cmd: c_int, _: c_long, _: *mut c_void) -> c_long {
+        c_long::from(cmd == boring_sys::BIO_CTRL_FLUSH)
+    }
+
+    fn bio_method() -> &'static boring_sys::BIO_METHOD {
+        static METHOD: OnceLock<&boring_sys::BIO_METHOD> = OnceLock::new();
+        METHOD.get_or_init(|| {
+            // A type of its own: see `us_ssl_is_socket` in openssl.cpp.
+            let r#type = boring_sys::BIO_get_new_index() | boring_sys::BIO_TYPE_SOURCE_SINK;
+            // SAFETY: the name is static, and a null `method` does not get past the check. It is never freed.
+            unsafe {
+                let method = boring_sys::BIO_meth_new(r#type, c"SSLWrapper".as_ptr());
+                if method.is_null() {
+                    bun_core::out_of_memory();
+                }
+                boring_sys::BIO_meth_set_write(method, Some(bio_write));
+                boring_sys::BIO_meth_set_read(method, Some(bio_read));
+                boring_sys::BIO_meth_set_ctrl(method, Some(bio_ctrl));
+                &*method
+            }
+        })
+    }
 
     /// Cap on peer-initiated TLS renegotiations per
     /// [`MAX_RENEGOTIATION_WINDOW`]. Mirrors the `us_reneg_policy` defaults in
-    /// the uSockets C path (openssl.c) and Node's
+    /// the uSockets C path (openssl.cpp) and Node's
     /// `CLIENT_RENEG_LIMIT`/`CLIENT_RENEG_WINDOW`. Unbounded renegotiation is
     /// a CPU DoS (CVE-2011-1473).
     const MAX_RENEGOTIATIONS: u8 = 3;
     /// See [`MAX_RENEGOTIATIONS`].
     const MAX_RENEGOTIATION_WINDOW: core::time::Duration = core::time::Duration::from_secs(600);
 
-    pub struct SSLWrapper<T: Copy> {
-        pub handlers: Cell<Handlers<T>>,
-        pub ssl: Cell<Option<NonNull<boring_sys::SSL>>>,
-        pub(crate) ctx: Cell<Option<boring_sys::OwnedSslCtx>>,
+    /// `US_SSL_FATAL_ERROR_REASON_MAX` in openssl.cpp.
+    const FATAL_ERROR_REASON_MAX: usize = 256;
+
+    /// What BoringSSL's callbacks read and write. The `SSL` points at it: see `us_ssl_set_wrapper`.
+    #[derive(Default)]
+    struct CallbackState {
+        inline_reject: Cell<bool>,
+        verify_failed: Cell<bool>,
+        identity_checked: Cell<bool>,
+        /// Points to the `&mut dyn Handler` of `do_handshake` while BoringSSL runs under it.
+        handler: Cell<*mut c_void>,
+        wants_session_and_keylog: Cell<bool>,
+        latest_session: Cell<Option<boring_sys::OwnedSslSession>>,
+        sessions: RefCell<VecDeque<Box<[u8]>>>,
+        keylog: RefCell<VecDeque<Box<[u8]>>>,
+    }
+
+    /// Boxed: the `SSL` holds a pointer to the state, so the state must not move.
+    pub struct SSLWrapper {
+        inner: AliasableBox<Inner>,
+    }
+
+    impl core::ops::Deref for SSLWrapper {
+        type Target = Inner;
+        #[inline]
+        fn deref(&self) -> &Inner {
+            &self.inner
+        }
+    }
+
+    pub struct Inner {
+        /// First: it points at `callbacks` and `ciphertext`, so it drops before them.
+        owned_ssl: Cell<Option<boring_sys::OwnedSsl>>,
+        callbacks: CallbackState,
+        /// `owned_ssl`, until `deinit`.
+        ssl: Cell<Option<NonNull<boring_sys::SSL>>>,
         pub flags: Flags,
+        is_read_shutdown: Cell<bool>,
         pub(crate) renegotiation_count: Cell<u8>,
         pub(crate) renegotiation_window_start: Cell<Option<std::time::Instant>>,
         traffic: Cell<Traffic>,
+        ciphertext: Ciphertext,
     }
 
     /// Re-entrancy state of [`SSLWrapper::handle_traffic`].
@@ -234,7 +329,7 @@ pub mod ssl_wrapper {
 
     /// CamelCase alias for callers that use the alternate spelling
     /// (e.g. `http_jsc`).
-    pub type SslWrapper<T> = SSLWrapper<T>;
+    pub type SslWrapper = SSLWrapper;
 
     #[repr(transparent)]
     #[derive(Default)]
@@ -286,7 +381,7 @@ pub mod ssl_wrapper {
         }
 
         #[inline]
-        pub(crate) fn received_ssl_shutdown(&self) -> bool {
+        pub fn received_ssl_shutdown(&self) -> bool {
             self.bits() & Self::RECEIVED_SSL_SHUTDOWN != 0
         }
         #[inline]
@@ -339,22 +434,38 @@ pub mod ssl_wrapper {
         HandshakeRenegotiationPending = 2,
     }
 
+    /// What `trigger_handshake_callback` reports.
     #[derive(Clone, Copy)]
-    pub struct Handlers<T: Copy> {
-        /// Backref to the parent (e.g. *mut HTTPClient / *mut WebSocketProxyTunnel / *mut UpgradedDuplex).
-        pub ctx: T,
-        pub on_open: fn(T),
-        pub on_handshake: fn(T, bool, us_bun_verify_error_t),
-        pub write: fn(T, &[u8]),
-        pub on_data: fn(T, &[u8]),
-        pub on_close: fn(T),
+    enum HandshakeOutcome<'a> {
+        /// A handshake or a renegotiation finished.
+        Established,
+        /// `set_inline_reject` stopped the handshake on the peer's chain.
+        InlineRejected,
+        /// `SSL_do_handshake` failed, or `SSL_read` on the established session. Carries the queued reason of a fatal failure.
+        HandshakeError(Option<&'a core::ffi::CStr>),
+        /// We closed before the first handshake finished.
+        Aborted,
+        /// The peer's close_notify ended the first handshake.
+        PeerClosed,
+    }
+
+    /// Gets the events of the call that it is passed to.
+    pub trait Handler {
+        fn on_open(&mut self);
+        fn on_handshake(&mut self, success: bool, ssl_error: us_bun_verify_error_t);
+        fn write(&mut self, data: &[u8]);
+        fn on_data(&mut self, data: &[u8]);
+        fn on_close(&mut self);
         /// A new resumable TLS session arrived (serialized SSL_SESSION bytes)
-        /// - node's `'session'` event. `None` opts the SSL out of session
-        /// parking entirely (fetch / WebSocket tunnels have no consumer).
-        pub on_session: Option<fn(T, &[u8])>,
+        /// - node's `'session'` event.
+        fn on_session(&mut self, _session: &[u8]) {}
         /// An NSS key-log line (with the trailing newline node appends) -
-        /// node's `'keylog'` event. Same opt-in rules as `on_session`.
-        pub on_keylog: Option<fn(T, &[u8])>,
+        /// node's `'keylog'` event.
+        fn on_keylog(&mut self, _line: &[u8]) {}
+        /// The name check of the verify step. `Unchecked`: the owner checks after the handshake.
+        fn server_identity(&mut self, _ssl: &mut boring_sys::SSL) -> ServerIdentity {
+            ServerIdentity::Unchecked
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
@@ -370,22 +481,17 @@ pub mod ssl_wrapper {
         WantWrite,
     }
 
-    impl<T: Copy> SSLWrapper<T> {
-        /// Takes ownership of `ctx` (dropped on `Err`).
+    impl SSLWrapper {
+        /// Drops `ctx`: the `SSL` holds a reference of its own.
         pub fn init_with_ctx(
             ctx: boring_sys::OwnedSslCtx,
             is_client: bool,
-            handlers: Handlers<T>,
         ) -> Result<Self, InitError> {
             bun_boringssl::load();
-            // SAFETY: ctx is a live SSL_CTX; SSL_new returns null on OOM.
-            let ssl = NonNull::new(unsafe { boring_sys::SSL_new(ctx.as_ptr()) })
-                .ok_or(InitError::OutOfMemory)?;
-            // errdefer BoringSSL.SSL_free(ssl) — FFI cleanup on early return
-            let ssl_guard = scopeguard::guard(ssl, |ssl| {
-                // SAFETY: ssl was created by SSL_new above and is solely owned by this guard until disarmed.
-                unsafe { boring_sys::SSL_free(ssl.as_ptr()) };
-            });
+            let owned_ssl = boring_sys::SSL_new(&ctx).ok_or(InitError::OutOfMemory)?;
+            let ssl = owned_ssl.as_non_null();
+            let bio =
+                boring_sys::BIO_new(bio_method()).unwrap_or_else(|| bun_core::out_of_memory());
 
             // OpenSSL enables TLS renegotiation by default and accepts
             // renegotiation requests from the peer transparently.
@@ -407,36 +513,13 @@ pub mod ssl_wrapper {
                     // between an HTTP request and response in (unpipelined)
                     // HTTP/1.1.
                     boring_sys::SSL_set_renegotiate_mode(
-                        ssl.as_ptr(),
+                        &owned_ssl,
                         boring_sys::ssl_renegotiate_explicit,
                     );
                     boring_sys::SSL_set_connect_state(ssl.as_ptr());
-                    // Mirror `us_internal_ssl_attach`: a SecureContext is
-                    // mode-neutral, so a `tls.connect()` without
-                    // `ca`/`requestCert` hands us a CTX with VERIFY_NONE and
-                    // no trust store. Clients must always run verification so
-                    // `verify_error` is real for the JS-side
-                    // `rejectUnauthorized` decision; load the shared system
-                    // roots per-SSL so a server using the same CTX never sees
-                    // CertificateRequest. (Pre-redesign this happened by
-                    // accident: net.ts forced `requestCert: true` after
-                    // `[buntls]` and `SSLConfig.fromJS` rebuilt the CTX with
-                    // roots from that.)
-                    if boring_sys::SSL_CTX_get_verify_mode(ctx.as_ptr())
-                        == boring_sys::SSL_VERIFY_NONE
-                    {
-                        boring_sys::SSL_set_verify(
-                            ssl.as_ptr(),
-                            boring_sys::SSL_VERIFY_PEER,
-                            Some(always_continue_verify),
-                        );
-                        if let Some(roots) = NonNull::new(us_get_shared_default_ca_store()) {
-                            let _ = boring_sys::SSL_set0_verify_cert_store(
-                                ssl.as_ptr(),
-                                roots.as_ptr(),
-                            );
-                        }
-                    }
+                    // A client keeps no session id context (see `us_internal_ssl_attach`).
+                    boring_sys::SSL_set_session_id_context(ssl.as_ptr(), core::ptr::null(), 0);
+                    us_internal_ssl_client_verify_defaults(ssl.as_ptr(), ctx.as_ptr());
                 } else {
                     // Set the renegotiation mode to never so that we can't
                     // renegotiate on the server side (security reasons).
@@ -445,57 +528,43 @@ pub mod ssl_wrapper {
                     // alert so that ClientHello messages cannot be used to
                     // flood a server and escape higher-level limits.)
                     boring_sys::SSL_set_renegotiate_mode(
-                        ssl.as_ptr(),
+                        &owned_ssl,
                         boring_sys::ssl_renegotiate_never,
                     );
                     boring_sys::SSL_set_accept_state(ssl.as_ptr());
                 }
             }
-            // SAFETY: BIO_s_mem returns a static method table; BIO_new returns null on OOM.
-            let input = NonNull::new(unsafe { boring_sys::BIO_new(boring_sys::BIO_s_mem()) })
-                .ok_or(InitError::OutOfMemory)?;
-            // errdefer _ = BoringSSL.BIO_free(input)
-            let input_guard = scopeguard::guard(input, |bio| {
-                // SAFETY: bio was created by BIO_new above and not yet transferred to SSL_set_bio.
-                unsafe {
-                    let _ = boring_sys::BIO_free(bio.as_ptr());
-                }
-            });
-            // SAFETY: same as above.
-            let output = NonNull::new(unsafe { boring_sys::BIO_new(boring_sys::BIO_s_mem()) })
-                .ok_or(InitError::OutOfMemory)?;
-            // Set the EOF return value to -1 so that we can detect when the BIO is empty using BIO_ctrl_pending
-            // SAFETY: input/output are valid BIOs we just created; ssl is valid.
-            unsafe {
-                let _ = boring_sys::BIO_set_mem_eof_return(input.as_ptr(), -1);
-                let _ = boring_sys::BIO_set_mem_eof_return(output.as_ptr(), -1);
-                // Set the input and output BIOs
-                boring_sys::SSL_set_bio(ssl.as_ptr(), input.as_ptr(), output.as_ptr());
-            }
-            // Ownership of input/output transferred to ssl via SSL_set_bio; disarm guards.
-            let _ = scopeguard::ScopeGuard::into_inner(input_guard);
-            let ssl = scopeguard::ScopeGuard::into_inner(ssl_guard);
-
-            // Opt into the parked new-session/keylog queues only when a
-            // handler will drain them (see `flush_pending_events`); the C
-            // callbacks skip un-opted SSLs entirely.
-            if handlers.on_session.is_some() || handlers.on_keylog.is_some() {
-                // SAFETY: `ssl` is the live SSL* created above.
-                unsafe { us_ssl_enable_pending_events(ssl.as_ptr()) };
-            }
+            drop(ctx);
 
             let flags = Flags::default();
             flags.set_is_client(is_client);
 
-            Ok(Self {
-                handlers: Cell::new(handlers),
+            let inner = AliasableBox::new(Inner {
+                owned_ssl: Cell::new(Some(owned_ssl)),
+                callbacks: CallbackState::default(),
                 flags,
-                ctx: Cell::new(Some(ctx)),
+                is_read_shutdown: Cell::new(false),
                 ssl: Cell::new(Some(ssl)),
                 renegotiation_count: Cell::new(0),
                 renegotiation_window_start: Cell::new(None),
                 traffic: Cell::new(Traffic::Idle),
-            })
+                ciphertext: Ciphertext::default(),
+            });
+            let this = Self { inner };
+            // SAFETY: `ssl` and `bio` are live; the fields of the box outlive both. One BIO for both ends gives `ssl` its one reference.
+            unsafe {
+                boring_sys::BIO_set_data(
+                    bio.as_ptr(),
+                    core::ptr::from_ref(&this.ciphertext).cast_mut().cast(),
+                );
+                boring_sys::BIO_set_init(bio.as_ptr(), 1);
+                boring_sys::SSL_set_bio(ssl.as_ptr(), bio.as_ptr(), bio.as_ptr());
+                us_ssl_set_wrapper(
+                    ssl.as_ptr(),
+                    core::ptr::from_ref(&this.callbacks).cast_mut().cast(),
+                )
+            };
+            Ok(this)
         }
 
         /// Tier-neutral constructor.
@@ -506,7 +575,6 @@ pub mod ssl_wrapper {
         pub fn init_from_options(
             ctx_opts: &crate::SocketContext::BunSocketContextOptions,
             is_client: bool,
-            handlers: Handlers<T>,
         ) -> Result<Self, InitError> {
             bun_boringssl::load();
 
@@ -514,23 +582,15 @@ pub mod ssl_wrapper {
             let Some(ssl_ctx) = ctx_opts.create_ssl_context(&mut err) else {
                 return Err(InitError::InvalidOptions);
             };
-            Self::init_with_ctx(ssl_ctx, is_client, handlers)
+            Self::init_with_ctx(ssl_ctx, is_client)
         }
 
-        /// Mirror `us_socket_adopt_tls`'s server-side `SSL_set_verify` override.
-        ///
-        /// `us_ssl_ctx_from_options` turns on `SSL_VERIFY_PEER |
-        /// SSL_VERIFY_FAIL_IF_NO_PEER_CERT` whenever the options carry a `ca`,
-        /// because for a server that flag is what decides whether a
-        /// CertificateRequest is sent. Node instead keys that off `requestCert`
-        /// alone, so a server given `ca` but no `requestCert` must not ask for
-        /// a client certificate. The real-fd upgrade path already corrects
-        /// this per-SSL; without the same correction a duplex-wrapped server
-        /// rejects every cert-less client with UNABLE_TO_GET_ISSUER_CERT.
-        ///
-        /// No-op for clients: their verify mode is set in `init_with_ctx` so
-        /// `verify_error` is populated for the JS `rejectUnauthorized`
-        /// decision.
+        /// `None` after `deinit`.
+        pub fn ssl(&self) -> Option<NonNull<boring_sys::SSL>> {
+            self.ssl.get()
+        }
+
+        /// As in `us_socket_adopt_tls`, a server's own `requestCert` / `rejectUnauthorized` replace the mode of the shared `SSL_CTX`. No-op for clients.
         pub fn set_server_verify(&self, request_cert: bool, reject_unauthorized: bool) {
             if self.flags.is_client() {
                 return;
@@ -546,29 +606,57 @@ pub mod ssl_wrapper {
             } else {
                 boring_sys::SSL_VERIFY_NONE
             };
-            // SAFETY: `ssl` is this wrapper's live `SSL*`, before any handshake
-            // byte has been processed. The callback always returns 1 so
-            // BoringSSL never aborts mid-flight; JS reads `verify_error` and
-            // decides.
-            unsafe {
-                boring_sys::SSL_set_verify(ssl.as_ptr(), mode, Some(always_continue_verify));
+            // SAFETY: `ssl` is this wrapper's live `SSL*`.
+            let ssl = unsafe { ssl.as_ref() };
+            boring_sys::SSL_set_verify(ssl, mode, Some(always_continue_verify));
+        }
+
+        /// Client whose `rejectUnauthorized` policy is on: refuse a bad server
+        /// chain during the handshake, before the client certificate goes out
+        /// (see the tripped check in `update_handshake_state`). Call it before
+        /// `start()`. No-op for servers.
+        pub fn set_inline_reject(&self) {
+            if !self.flags.is_client() {
+                return;
             }
+            let Some(ssl) = self.ssl.get() else { return };
+            self.callbacks.inline_reject.set(true);
+            // SAFETY: `ssl` is this wrapper's live `SSL*`.
+            let ssl = unsafe { ssl.as_ref() };
+            boring_sys::SSL_set_verify(
+                ssl,
+                boring_sys::SSL_VERIFY_PEER,
+                Some(record_verify_failure),
+            );
         }
 
-        pub fn start(&self) {
+        /// Parks sessions and key-log lines for `on_session`, `on_keylog` and `latest_session`. Call it before `start()`.
+        pub fn enable_session_and_keylog(&self) {
+            self.callbacks.wants_session_and_keylog.set(true);
+        }
+
+        /// The session most recently given to the new-session callback, borrowed.
+        pub fn latest_session(&self) -> *mut boring_sys::SSL_SESSION {
+            let session = self.callbacks.latest_session.take();
+            let borrowed = session
+                .as_ref()
+                .map_or(core::ptr::null_mut(), |session| session.as_ptr());
+            self.callbacks.latest_session.set(session);
+            borrowed
+        }
+
+        pub fn start(&self, handler: &mut dyn Handler) {
             // trigger the onOpen callback so the user can configure the SSL connection before first handshake
-            let handlers = self.handlers.get();
-            (handlers.on_open)(handlers.ctx);
+            handler.on_open();
             // start the handshake
-            self.handle_traffic();
+            self.handle_traffic(handler);
         }
 
-        pub fn start_with_payload(&self, payload: &[u8]) {
-            let handlers = self.handlers.get();
-            (handlers.on_open)(handlers.ctx);
-            self.receive_data(payload);
+        pub fn start_with_payload(&self, handler: &mut dyn Handler, payload: &[u8]) {
+            handler.on_open();
+            self.receive_data(handler, payload);
             // start the handshake
-            self.handle_traffic();
+            self.handle_traffic(handler);
         }
 
         /// Shutdown the read direction of the SSL (fake it just for convenience)
@@ -576,10 +664,7 @@ pub mod ssl_wrapper {
             // We cannot shutdown read in SSL, the read direction is closed by
             // the peer. So we just ignore the onData data, we still wanna to
             // wait until we received the shutdown.
-            fn dummy_on_data<T: Copy>(_: T, _: &[u8]) {}
-            let mut handlers = self.handlers.get();
-            handlers.on_data = dummy_on_data::<T>;
-            self.handlers.set(handlers);
+            self.is_read_shutdown.set(true);
         }
 
         /// Shutdown the write direction of the SSL and returns if we are
@@ -588,30 +673,16 @@ pub mod ssl_wrapper {
         /// complete the 2-step shutdown ASAP. Caution: never reuse a socket if
         /// fast_shutdown = true, this will also fully close both read and
         /// write directions.
-        pub fn shutdown(&self, fast_shutdown: bool) -> bool {
+        pub fn shutdown(&self, handler: &mut dyn Handler, fast_shutdown: bool) -> bool {
             let Some(ssl) = self.ssl.get() else {
                 return false;
             };
             // we already sent the ssl shutdown
             if self.flags.sent_ssl_shutdown() || self.flags.fatal_error() {
                 if fast_shutdown {
-                    // A fast shutdown is a full teardown — the owner calls it
-                    // right before detaching/freeing handlers.ctx (proxy tunnel
-                    // on response-complete; TLS-over-duplex on raw EOF).
-                    //
-                    // Run the close callback now, regardless of whether the
-                    // peer's close_notify has arrived: if it HAS (processed
-                    // mid handle_reading, which sets sent_ssl_shutdown before
-                    // flushing the final decrypted bytes), closed_notified may
-                    // still be unset and handle_reading's deferred
-                    // trigger_close_callback would otherwise fire on_close
-                    // into the freed ctx; if it has NOT (peer went away after
-                    // our shutdown), the TLS-over-duplex teardown chain
-                    // (UpgradedDuplex::on_close -> DuplexUpgradeContext::on_close
-                    // -> deinit) never runs and leaks the whole context graph.
-                    // trigger_close_callback is idempotent (closed_notified).
+                    // The owner tears down next, so run the close callback now (#31959).
                     self.flags.set_received_ssl_shutdown(true);
-                    self.trigger_close_callback();
+                    self.trigger_close_callback(handler);
                     // Do not read self after the close callback: the owner's
                     // teardown chain has started.
                     return true;
@@ -652,16 +723,16 @@ pub mod ssl_wrapper {
                     let _ = boring_sys::SSL_shutdown(ssl.as_ptr());
                 }
                 self.flags.set_received_ssl_shutdown(true);
+                self.handle_end_of_renegotiation(handler);
                 // Reset pending handshake because we are closed for sure now
-                if self.flags.handshake_state() != HandshakeState::HandshakeCompleted {
+                if self.flags.handshake_state() == HandshakeState::HandshakePending {
                     self.flags
                         .set_handshake_state(HandshakeState::HandshakeCompleted);
-                    let verify = self.get_verify_error();
-                    self.trigger_handshake_callback(false, verify);
+                    self.trigger_handshake_callback(handler, HandshakeOutcome::Aborted);
                 }
 
                 // we need to trigger close because we are not receiving a SSL_shutdown
-                self.trigger_close_callback();
+                self.trigger_close_callback(handler);
                 return false;
             }
 
@@ -669,57 +740,40 @@ pub mod ssl_wrapper {
             self.flags.set_sent_ssl_shutdown(ret >= 0);
             if ret < 0 {
                 // SAFETY: ssl is still valid.
-                let err = unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), ret) };
+                let err = boring_sys::SSL_get_error(unsafe { ssl.as_ref() }, ret);
                 boring_sys::ERR_clear_error();
 
                 if err == boring_sys::SSL_ERROR_SSL || err == boring_sys::SSL_ERROR_SYSCALL {
                     self.flags.set_fatal_error(true);
-                    self.trigger_close_callback();
+                    self.trigger_close_callback(handler);
                     return false;
                 }
             }
-            // SSL_shutdown only queues close_notify into the write BIO; nothing
-            // else pumps it on the memory-BIO paths (duplex / named pipe), so
-            // drain it now or the peer never sees our shutdown.
-            let mut buffer = IoBuffer::uninit();
-            self.handle_writing(&mut buffer);
+            // SSL_shutdown only queues close_notify, and nothing else hands it to the owner.
+            self.handle_writing(handler);
             ret == 1 // truly closed
         }
 
-        /// flush buffered data and returns amount of pending data to write
-        pub fn flush(&self) -> usize {
-            // handle_traffic may trigger a close callback which frees ssl,
-            // so we must not capture the ssl pointer before calling it.
-            self.handle_traffic();
-            let Some(ssl) = self.ssl.get() else { return 0 };
-            // SAFETY: ssl is a live SSL*; SSL_get_wbio returns the BIO bound in init_with_ctx.
-            unsafe { boring_sys::BIO_ctrl_pending(boring_sys::SSL_get_wbio(ssl.as_ptr())) }
+        /// flush buffered data
+        pub fn flush(&self, handler: &mut dyn Handler) {
+            self.handle_traffic(handler);
         }
 
-        /// Return if we have pending data to be read or write. Covers both
-        /// BIOs and `SSL_pending` — decrypted bytes of a partially-returned
-        /// record are buffered inside the SSL, invisible to either BIO.
+        /// Ciphertext is queued in either direction, or the SSL holds the rest of a partially-returned record.
         pub fn has_pending_data(&self) -> bool {
             let Some(ssl) = self.ssl.get() else {
                 return false;
             };
-            // SAFETY: ssl is a live SSL*; rbio/wbio bound in init_with_ctx.
-            unsafe {
-                boring_sys::SSL_pending(ssl.as_ptr()) > 0
-                    || boring_sys::BIO_ctrl_pending(boring_sys::SSL_get_wbio(ssl.as_ptr())) > 0
-                    || boring_sys::BIO_ctrl_pending(boring_sys::SSL_get_rbio(ssl.as_ptr())) > 0
-            }
+            // SAFETY: ssl is a live SSL*.
+            let decrypted = unsafe { boring_sys::SSL_pending(ssl.as_ptr()) };
+            decrypted > 0
+                || !self.ciphertext.outgoing.borrow().is_empty()
+                || self.has_pending_read()
         }
 
-        /// Return if we buffered data inside the BIO read buffer, not
-        /// necessarily will return data to read. This dont reflect
-        /// SSL_pending().
+        /// Ciphertext from the peer is queued. This dont reflect SSL_pending().
         fn has_pending_read(&self) -> bool {
-            let Some(ssl) = self.ssl.get() else {
-                return false;
-            };
-            // SAFETY: ssl is a live SSL*.
-            unsafe { boring_sys::BIO_ctrl_pending(boring_sys::SSL_get_rbio(ssl.as_ptr())) > 0 }
+            !self.ciphertext.incoming.borrow().is_empty()
         }
 
         /// We sent or received a shutdown (closing or closed)
@@ -735,29 +789,24 @@ pub mod ssl_wrapper {
         }
 
         /// Receive data from the network (encrypted data)
-        pub fn receive_data(&self, data: &[u8]) {
-            let Some(ssl) = self.ssl.get() else { return };
-
-            // SAFETY: ssl is a live SSL*; rbio bound in init_with_ctx.
-            let Some(input) = NonNull::new(unsafe { boring_sys::SSL_get_rbio(ssl.as_ptr()) })
-            else {
+        pub fn receive_data(&self, handler: &mut dyn Handler, data: &[u8]) {
+            if self.ssl.get().is_none() {
                 return;
-            };
-            // SAFETY: input is a valid BIO*; data is a valid &[u8] for len bytes.
-            let written = unsafe {
-                boring_sys::BIO_write(
-                    input.as_ptr(),
-                    data.as_ptr().cast::<c_void>(),
-                    c_int::try_from(data.len()).expect("int cast"),
-                )
-            };
-            if written > -1 {
-                self.handle_traffic();
             }
+            {
+                let mut incoming = self.ciphertext.incoming.borrow_mut();
+                incoming.try_reserve(data.len()).unwrap_or_oom();
+                incoming.extend(data);
+            }
+            self.handle_traffic(handler);
         }
 
         /// Send data to the network (unencrypted data)
-        pub fn write_data(&self, data: &[u8]) -> Result<usize, WriteDataError> {
+        pub fn write_data(
+            &self,
+            handler: &mut dyn Handler,
+            data: &[u8],
+        ) -> Result<usize, WriteDataError> {
             let Some(ssl) = self.ssl.get() else {
                 return Err(WriteDataError::ConnectionClosed);
             };
@@ -766,97 +815,131 @@ pub mod ssl_wrapper {
             if self.flags.sent_ssl_shutdown() {
                 return Err(WriteDataError::ConnectionClosed);
             }
+            // The fatal read closes once its callbacks return. A close from here
+            // would run the owner's `on_close` under one of them.
+            if self.flags.fatal_error() {
+                return Err(WriteDataError::ConnectionClosed);
+            }
 
             if data.is_empty() {
                 // just cycle through internal openssl's state
-                self.handle_traffic();
+                self.handle_traffic(handler);
                 return Ok(0);
             }
+            // SSL_write would drive the pending handshake itself, bypassing on_handshake.
+            if self.flags.handshake_state() == HandshakeState::HandshakePending {
+                self.handle_traffic(handler);
+                return Err(WriteDataError::WantRead);
+            }
+            let data = &data[..data.len().min(c_int::MAX as usize)];
+            // One growth for all the records of this write.
+            let records = data.len() / MAX_RECORD_PLAINTEXT + 1;
+            self.ciphertext
+                .outgoing
+                .borrow_mut()
+                .try_reserve(data.len() + records * MAX_RECORD_OVERHEAD)
+                .unwrap_or_oom();
             // SAFETY: ssl is a live SSL*; data is a valid &[u8] for len bytes.
             let written = unsafe {
                 boring_sys::SSL_write(
                     ssl.as_ptr(),
                     data.as_ptr().cast::<c_void>(),
-                    c_int::try_from(data.len()).expect("int cast"),
+                    data.len() as c_int,
                 )
             };
             if written <= 0 {
                 // SAFETY: ssl is still valid.
-                let err = unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), written) };
+                let err = boring_sys::SSL_get_error(unsafe { ssl.as_ref() }, written);
                 boring_sys::ERR_clear_error();
 
                 if err == boring_sys::SSL_ERROR_WANT_READ {
                     // we wanna read/write
-                    self.handle_traffic();
+                    self.handle_traffic(handler);
                     return Err(WriteDataError::WantRead);
                 }
                 if err == boring_sys::SSL_ERROR_WANT_WRITE {
                     // we wanna read/write
-                    self.handle_traffic();
+                    self.handle_traffic(handler);
                     return Err(WriteDataError::WantWrite);
                 }
                 // some bad error happened here we must close
                 self.flags.set_fatal_error(
                     err == boring_sys::SSL_ERROR_SSL || err == boring_sys::SSL_ERROR_SYSCALL,
                 );
-                self.trigger_close_callback();
+                self.trigger_close_callback(handler);
                 return Err(WriteDataError::ConnectionClosed);
             }
-            self.handle_traffic();
+            self.handle_traffic(handler);
             Ok(usize::try_from(written).expect("int cast"))
         }
 
         pub fn deinit(&self) {
             self.flags.set_closed_notified(true);
-            if let Some(ssl) = self.ssl.take() {
-                // SAFETY: ssl was created by SSL_new and is owned by self; SSL_free also frees the input and output BIOs.
-                unsafe { boring_sys::SSL_free(ssl.as_ptr()) };
+            self.ssl.set(None);
+            // A running pass can have BoringSSL on the stack (ALPNCallback): `handle_traffic` frees it.
+            if self.traffic.get() == Traffic::Idle {
+                self.owned_ssl.set(None);
             }
-            self.ctx.set(None);
         }
 
-        fn trigger_handshake_callback(&self, success: bool, result: us_bun_verify_error_t) {
+        fn trigger_handshake_callback(
+            &self,
+            handler: &mut dyn Handler,
+            outcome: HandshakeOutcome<'_>,
+        ) {
             if self.flags.closed_notified() {
                 return;
             }
+            let (success, result) = match outcome {
+                HandshakeOutcome::Established => (true, self.verify_error()),
+                HandshakeOutcome::InlineRejected | HandshakeOutcome::HandshakeError(None) => {
+                    (false, self.verify_error())
+                }
+                // The callback below copies `reason` before this borrow ends.
+                HandshakeOutcome::HandshakeError(Some(reason)) => (
+                    false,
+                    us_bun_verify_error_t {
+                        error_no: -71,
+                        code: c"EPROTO".as_ptr(),
+                        reason: reason.as_ptr(),
+                    },
+                ),
+                // node:tls reads a failure with no error after end() as its own close.
+                HandshakeOutcome::Aborted => (false, us_bun_verify_error_t::default()),
+                HandshakeOutcome::PeerClosed => (false, us_bun_verify_error_t::peer_disconnected()),
+            };
             self.flags.set_authorized(success);
             // trigger the handshake callback
-            let handlers = self.handlers.get();
-            (handlers.on_handshake)(handlers.ctx, success, result);
+            handler.on_handshake(success, result);
         }
 
-        fn trigger_wanna_write_callback(&self, data: &[u8]) {
+        fn trigger_wanna_write_callback(&self, handler: &mut dyn Handler, data: &[u8]) {
             if self.flags.closed_notified() {
                 return;
             }
             // trigger the write callback
-            let handlers = self.handlers.get();
-            (handlers.write)(handlers.ctx, data);
+            handler.write(data);
         }
 
-        fn trigger_data_callback(&self, data: &[u8]) {
-            if self.flags.closed_notified() {
+        fn trigger_data_callback(&self, handler: &mut dyn Handler, data: &[u8]) {
+            if self.flags.closed_notified() || self.is_read_shutdown.get() {
                 return;
             }
             // trigger the onData callback
-            let handlers = self.handlers.get();
-            (handlers.on_data)(handlers.ctx, data);
+            handler.on_data(data);
         }
 
-        fn trigger_close_callback(&self) {
+        fn trigger_close_callback(&self, handler: &mut dyn Handler) {
             if self.flags.closed_notified() {
                 return;
             }
             self.flags.set_closed_notified(true);
             // trigger the onClose callback
-            let handlers = self.handlers.get();
-            (handlers.on_close)(handlers.ctx);
+            handler.on_close();
         }
 
-        fn get_verify_error(&self) -> us_bun_verify_error_t {
-            if self.is_shutdown() {
-                return us_bun_verify_error_t::default();
-            }
+        /// The SSL's X509 verdict. Shutdown state does not change it.
+        fn verify_error(&self) -> us_bun_verify_error_t {
             let Some(ssl) = self.ssl.get() else {
                 return us_bun_verify_error_t::default();
             };
@@ -864,28 +947,42 @@ pub mod ssl_wrapper {
             unsafe { us_ssl_socket_verify_error_from_ssl(ssl.as_ptr()) }
         }
 
+        /// Why the `SSL_*` call that just returned failed. Clears the thread's queue.
+        fn take_queued_error(buf: &mut [u8; FATAL_ERROR_REASON_MAX]) -> Option<&core::ffi::CStr> {
+            // SAFETY: buf is a valid mutable buffer for `buf.len()` bytes.
+            if unsafe { us_ssl_take_error_reason(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+                return None;
+            }
+            core::ffi::CStr::from_bytes_until_nul(buf).ok()
+        }
+
+        /// BoringSSL verifies only in the first handshake, which only this call drives.
+        fn do_handshake(&self, ssl: &boring_sys::SSL, mut handler: &mut dyn Handler) -> c_int {
+            self.callbacks.handler.set((&raw mut handler).cast());
+            // SAFETY: `handle_traffic` runs one pass at a time, so this is not inside another.
+            let result = unsafe { boring_sys::SSL_do_handshake(ssl) };
+            self.callbacks.handler.set(core::ptr::null_mut());
+            result
+        }
+
         /// Update the handshake state. Returns true if we can call handle_reading.
-        fn update_handshake_state(&self) -> bool {
+        fn update_handshake_state(&self, ssl: &boring_sys::SSL, handler: &mut dyn Handler) -> bool {
             if self.flags.closed_notified() {
                 return false;
             }
-            let Some(ssl) = self.ssl.get() else {
-                return false;
-            };
 
-            // SAFETY: ssl is a live SSL*.
-            if unsafe { boring_sys::SSL_is_init_finished(ssl.as_ptr()) } != 0 {
+            if boring_sys::SSL_is_init_finished(ssl) != 0 {
                 // handshake already completed nothing to do here
-                // SAFETY: ssl is a live SSL*.
-                if (unsafe { boring_sys::SSL_get_shutdown(ssl.as_ptr()) }
-                    & boring_sys::SSL_RECEIVED_SHUTDOWN)
-                    != 0
-                {
+                debug_assert!(
+                    self.flags.handshake_state() != HandshakeState::HandshakePending,
+                    "the initial handshake completed outside update_handshake_state, unreported"
+                );
+                if boring_sys::SSL_get_shutdown(ssl) & boring_sys::SSL_RECEIVED_SHUTDOWN != 0 {
                     // we received a shutdown
                     self.flags.set_received_ssl_shutdown(true);
                     // 2-step shutdown
-                    let _ = self.shutdown(false);
-                    self.trigger_close_callback();
+                    let _ = self.shutdown(handler, false);
+                    self.trigger_close_callback(handler);
 
                     return false;
                 }
@@ -897,37 +994,65 @@ pub mod ssl_wrapper {
                 return true;
             }
 
-            // SAFETY: ssl is a live SSL*.
-            let result = unsafe { boring_sys::SSL_do_handshake(ssl.as_ptr()) };
+            let result = self.do_handshake(ssl, handler);
+
+            // A rejecting client (`set_inline_reject`) saw the server's chain
+            // fail. All output queued since that verdict is the flight that
+            // carries the client certificate. TLS 1.2 queues it before the
+            // server's Finished, so `on_handshake` would be too late to stop it.
+            // Only the final verdict rejects: an alternate chain can recover a per-depth failure.
+            if self.callbacks.inline_reject.get()
+                && self.callbacks.verify_failed.get()
+                && boring_sys::SSL_get_verify_result(ssl) != 0
+            {
+                boring_sys::ERR_clear_error();
+                // Not only skipped below: a re-entered `handle_traffic` flushes the queue and never gets here.
+                self.ciphertext.outgoing.borrow_mut().clear();
+                // The peer never gets our Finished, so it cannot read a close_notify.
+                self.flags.set_fatal_error(true);
+                self.flags
+                    .set_handshake_state(HandshakeState::HandshakeCompleted);
+                self.trigger_handshake_callback(handler, HandshakeOutcome::InlineRejected);
+                self.trigger_close_callback(handler);
+                return false;
+            }
 
             if result <= 0 {
-                // SAFETY: ssl is still valid.
-                let err = unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), result) };
-                boring_sys::ERR_clear_error();
+                let err = boring_sys::SSL_get_error(ssl, result);
+                let is_fatal =
+                    err == boring_sys::SSL_ERROR_SSL || err == boring_sys::SSL_ERROR_SYSCALL;
+                let mut reason_buf = [0u8; FATAL_ERROR_REASON_MAX];
+                let fatal_reason = Self::take_queued_error(&mut reason_buf).filter(|_| is_fatal);
                 if err == boring_sys::SSL_ERROR_ZERO_RETURN {
                     // Remotely-Initiated Shutdown
                     // See: https://www.openssl.org/docs/manmaster/man3/SSL_shutdown.html
                     self.flags.set_received_ssl_shutdown(true);
                     // 2-step shutdown
-                    let _ = self.shutdown(false);
-                    self.handle_end_of_renegotiation();
+                    let _ = self.shutdown(handler, false);
+                    if self.flags.handshake_state() == HandshakeState::HandshakePending {
+                        self.flags
+                            .set_handshake_state(HandshakeState::HandshakeCompleted);
+                        self.trigger_handshake_callback(handler, HandshakeOutcome::PeerClosed);
+                    }
+                    self.trigger_close_callback(handler);
                     return false;
                 }
                 // as far as I know these are the only errors we want to handle
                 if err != boring_sys::SSL_ERROR_WANT_READ && err != boring_sys::SSL_ERROR_WANT_WRITE
                 {
-                    // clear per thread error queue if it may contain something
-                    self.flags.set_fatal_error(
-                        err == boring_sys::SSL_ERROR_SSL || err == boring_sys::SSL_ERROR_SYSCALL,
-                    );
+                    self.flags.set_fatal_error(is_fatal);
 
                     self.flags
                         .set_handshake_state(HandshakeState::HandshakeCompleted);
-                    let verify = self.get_verify_error();
-                    self.trigger_handshake_callback(false, verify);
+                    // Our fatal alert leaves before the owner tears the transport down.
+                    self.handle_writing(handler);
+                    self.trigger_handshake_callback(
+                        handler,
+                        HandshakeOutcome::HandshakeError(fatal_reason),
+                    );
 
                     if self.flags.fatal_error() {
-                        self.trigger_close_callback();
+                        self.trigger_close_callback(handler);
                         return false;
                     }
                     return true;
@@ -940,66 +1065,73 @@ pub mod ssl_wrapper {
             // handshake completed
             self.flags
                 .set_handshake_state(HandshakeState::HandshakeCompleted);
-            let verify = self.get_verify_error();
-            self.trigger_handshake_callback(true, verify);
+            self.trigger_handshake_callback(handler, HandshakeOutcome::Established);
 
             true
+        }
+
+        fn is_renegotiating(&self) -> bool {
+            self.flags.handshake_state() == HandshakeState::HandshakeRenegotiationPending
         }
 
         /// Handle the end of a renegotiation if it was pending. This function
         /// is called when we receive a SSL_ERROR_ZERO_RETURN or successfully
         /// read data.
-        fn handle_end_of_renegotiation(&self) {
-            if self.flags.handshake_state() == HandshakeState::HandshakeRenegotiationPending
-                && (self.ssl.get().is_none()
-                    // SAFETY: ssl is Some and live in this branch.
-                    || unsafe { boring_sys::SSL_is_init_finished(self.ssl.get().unwrap().as_ptr()) }
-                        != 0)
+        fn handle_end_of_renegotiation(&self, handler: &mut dyn Handler) {
+            if self.is_renegotiating()
+                && self.ssl.get().is_none_or(|ssl| {
+                    // SAFETY: ssl is a live SSL*.
+                    boring_sys::SSL_is_init_finished(unsafe { ssl.as_ref() }) != 0
+                })
             {
                 // renegotiation ended successfully call on_handshake
                 self.flags
                     .set_handshake_state(HandshakeState::HandshakeCompleted);
-                let verify = self.get_verify_error();
-                self.trigger_handshake_callback(true, verify);
+                self.trigger_handshake_callback(handler, HandshakeOutcome::Established);
             }
         }
 
         /// Handle reading data. Returns true if we can call handle_writing.
-        fn handle_reading(&self, buffer: &mut IoBuffer) -> bool {
-            let mut read: usize = 0;
+        fn handle_reading(
+            &self,
+            ssl: &boring_sys::SSL,
+            handler: &mut dyn Handler,
+            buffer: &mut IoBuffer,
+        ) -> bool {
+            let mut buffer = BorrowedBuf::from(&mut buffer[..]);
 
             // read data from the input BIO
             loop {
                 log!("handleReading");
-                let Some(ssl) = self.ssl.get() else {
+                if self.ssl.get().is_none() {
                     return false;
-                };
+                }
 
-                // SAFETY: write-only view of the unfilled tail; SSL_read only stores into it.
-                let available = unsafe { &mut buffer.as_bytes_mut()[read..] };
-                // SAFETY: ssl is a live SSL*; available is a valid mutable slice.
+                let mut available = buffer.unfilled();
+                // SAFETY: `handle_traffic` runs one pass at a time. SSL_read writes at most the number
+                // of bytes it is given, and a positive result is how many it wrote.
                 let just_read = unsafe {
-                    boring_sys::SSL_read(
-                        ssl.as_ptr(),
-                        available.as_mut_ptr().cast::<c_void>(),
-                        c_int::try_from(available.len()).expect("int cast"),
-                    )
+                    let just_read = boring_sys::SSL_read(
+                        ssl,
+                        available.as_mut().as_mut_ptr().cast::<c_void>(),
+                        c_int::try_from(available.capacity()).expect("int cast"),
+                    );
+                    if just_read > 0 {
+                        available.advance(just_read as usize);
+                    }
+                    just_read
                 };
                 log!("just read {}", just_read);
                 if just_read <= 0 {
-                    // SAFETY: ssl is still valid.
-                    let err = unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), just_read) };
-                    boring_sys::ERR_clear_error();
+                    let err = boring_sys::SSL_get_error(ssl, just_read);
 
                     if err != boring_sys::SSL_ERROR_WANT_READ
                         && err != boring_sys::SSL_ERROR_WANT_WRITE
                     {
+                        let mut is_fatal = err == boring_sys::SSL_ERROR_SSL
+                            || err == boring_sys::SSL_ERROR_SYSCALL;
                         if err == boring_sys::SSL_ERROR_WANT_RENEGOTIATE {
-                            self.flags
-                                .set_handshake_state(HandshakeState::HandshakeRenegotiationPending);
-                            // An over-limit renegotiation request is treated
-                            // like a failed SSL_renegotiate(). The count
-                            // resets each MAX_RENEGOTIATION_WINDOW, matching
+                            // The count resets each MAX_RENEGOTIATION_WINDOW, matching
                             // the C path's `us_reneg_policy`.
                             let now = std::time::Instant::now();
                             match self.renegotiation_window_start.get() {
@@ -1010,131 +1142,120 @@ pub mod ssl_wrapper {
                                     self.renegotiation_count.set(0);
                                 }
                             }
-                            let renegotiation_allowed =
-                                self.renegotiation_count.get() < MAX_RENEGOTIATIONS;
+                            let over_limit = self.renegotiation_count.get() >= MAX_RENEGOTIATIONS;
                             self.renegotiation_count
                                 .set(self.renegotiation_count.get().saturating_add(1));
-                            // SAFETY: ssl is still valid.
-                            let renegotiated = renegotiation_allowed
-                                && unsafe { boring_sys::SSL_renegotiate(ssl.as_ptr()) } != 0;
-                            if !renegotiated {
-                                self.flags
-                                    .set_handshake_state(HandshakeState::HandshakeCompleted);
-                                // we failed to renegotiate
-                                let verify = self.get_verify_error();
-                                self.trigger_handshake_callback(false, verify);
-                                self.trigger_close_callback();
-                                return false;
+                            // BoringSSL refuses, so every refusal queues the same error.
+                            if over_limit {
+                                boring_sys::SSL_set_renegotiate_mode(
+                                    ssl,
+                                    boring_sys::ssl_renegotiate_never,
+                                );
                             }
-                            // ok, we are done here, we need to call SSL_read again
-                            // this dont mean that we are done with the handshake renegotiation
-                            // we need to call SSL_read again
-                            continue;
+                            if boring_sys::SSL_renegotiate(ssl) != 0 {
+                                self.flags.set_handshake_state(
+                                    HandshakeState::HandshakeRenegotiationPending,
+                                );
+                                // SSL_read drives the renegotiation.
+                                continue;
+                            }
+                            // After our own close_notify the request has no answer: that is the end of our close.
+                            if self.is_shutdown() {
+                                boring_sys::ERR_clear_error();
+                            }
+                            is_fatal = true;
                         } else if err == boring_sys::SSL_ERROR_ZERO_RETURN {
                             // Remotely-Initiated Shutdown
                             // See: https://www.openssl.org/docs/manmaster/man3/SSL_shutdown.html
                             self.flags.set_received_ssl_shutdown(true);
-                            // 2-step shutdown
-                            let _ = self.shutdown(false);
-                            self.handle_end_of_renegotiation();
+                            self.handle_end_of_renegotiation(handler);
                         }
-                        if err == boring_sys::SSL_ERROR_SSL || err == boring_sys::SSL_ERROR_SYSCALL
-                        {
+                        // Taken now: the callbacks below run JS, which can change the queue.
+                        let mut reason_buf = [0u8; FATAL_ERROR_REASON_MAX];
+                        let reason = Self::take_queued_error(&mut reason_buf).filter(|_| is_fatal);
+                        if is_fatal {
+                            // Before the data callback: an owner that is done there must not keep this wrapper.
                             self.flags.set_fatal_error(true);
+                            self.flags
+                                .set_handshake_state(HandshakeState::HandshakeCompleted);
                         }
 
-                        // flush the reading
-                        if read > 0 {
-                            log!("triggering data callback (read {})", read);
-                            // SAFETY: the SSL_read calls above wrote `[0..read]` contiguously.
-                            self.trigger_data_callback(unsafe { buffer.filled(read) });
-                            // The data callback may have closed the connection
-                            if self.ssl.get().is_none() || self.flags.closed_notified() {
-                                return false;
-                            }
-                        }
-                        // A NewSessionTicket/keylog line that rode in ahead of the
-                        // peer's close_notify is still parked; deliver it before the
-                        // close tears the wrapper down (mirrors the C ZERO_RETURN path).
-                        self.flush_pending_events(buffer);
-                        if self.ssl.get().is_none() || self.flags.closed_notified() {
+                        if !self.dispatch_read(handler, buffer.filled()) {
                             return false;
                         }
-                        self.trigger_close_callback();
+                        if err == boring_sys::SSL_ERROR_ZERO_RETURN {
+                            // 2-step shutdown, last: write_data fails once our close_notify is out.
+                            let _ = self.shutdown(handler, false);
+                        }
+                        if is_fatal {
+                            // Our fatal alert leaves before the owner tears the transport down.
+                            self.handle_writing(handler);
+                        }
+                        if reason.is_some() {
+                            self.trigger_handshake_callback(
+                                handler,
+                                HandshakeOutcome::HandshakeError(reason),
+                            );
+                        }
+                        // Whatever the owner did with the report.
+                        self.trigger_close_callback(handler);
                         return false;
                     } else {
                         log!("wanna read/write just break");
-                        // we wanna read/write just break
+                        boring_sys::ERR_clear_error();
+                        if self.is_renegotiating() {
+                            self.handle_end_of_renegotiation(handler);
+                        }
+                        if self.ssl.get().is_none() || self.flags.closed_notified() {
+                            return false;
+                        }
                         break;
                     }
                 }
 
-                self.handle_end_of_renegotiation();
+                if self.is_renegotiating() {
+                    self.handle_end_of_renegotiation(handler);
+                }
 
-                read += usize::try_from(just_read).expect("int cast");
-                if read == BUFFER_SIZE {
+                if buffer.len() == BUFFER_SIZE {
                     log!(
                         "triggering data callback (read {}) and resetting read buffer",
-                        read
+                        buffer.len()
                     );
                     // we filled the buffer
-                    // SAFETY: the SSL_read calls above wrote `[0..read]` contiguously.
-                    self.trigger_data_callback(unsafe { buffer.filled(read) });
-                    // The callback may have closed the connection - check before continuing
-                    // Check ssl first as a proxy for whether we were deinited
-                    if self.ssl.get().is_none() || self.flags.closed_notified() {
+                    if !self.dispatch_read(handler, buffer.filled()) {
                         return false;
                     }
-                    read = 0;
+                    buffer.clear();
                 }
             }
-            // we finished reading
-            if read > 0 {
-                log!("triggering data callback (read {})", read);
-                // SAFETY: the SSL_read calls above wrote `[0..read]` contiguously.
-                self.trigger_data_callback(unsafe { buffer.filled(read) });
-                // The callback may have closed the connection
-                // Check ssl first as a proxy for whether we were deinited
-                if self.ssl.get().is_none() || self.flags.closed_notified() {
-                    return false;
-                }
-            }
-            true
+            self.dispatch_read(handler, buffer.filled())
         }
 
-        fn handle_writing(&self, buffer: &mut IoBuffer) {
-            let mut read: usize = 0;
-            loop {
-                let Some(ssl) = self.ssl.get() else { return };
-                // SAFETY: ssl is a live SSL*; wbio bound in init_with_ctx.
-                let Some(output) = NonNull::new(unsafe { boring_sys::SSL_get_wbio(ssl.as_ptr()) })
-                else {
-                    return;
-                };
-                // SAFETY: write-only view of the unfilled tail; BIO_read only stores into it.
-                let available = unsafe { &mut buffer.as_bytes_mut()[read..] };
-                // SAFETY: output is a valid BIO*; available is a valid mutable slice.
-                let just_read = unsafe {
-                    boring_sys::BIO_read(
-                        output.as_ptr(),
-                        available.as_mut_ptr().cast::<c_void>(),
-                        c_int::try_from(available.len()).expect("int cast"),
-                    )
-                };
-                if just_read > 0 {
-                    read += usize::try_from(just_read).expect("int cast");
-                    if read == BUFFER_SIZE {
-                        // SAFETY: the BIO_read calls above wrote `[0..read]` contiguously.
-                        self.trigger_wanna_write_callback(unsafe { buffer.filled(read) });
-                        read = 0;
-                    }
-                } else {
-                    break;
-                }
+        /// Wire order: what `SSL_read` parked came before these bytes. False once a callback closed the wrapper.
+        fn dispatch_read(&self, handler: &mut dyn Handler, data: &[u8]) -> bool {
+            if self.has_pending_events() {
+                self.flush_pending_events(handler);
             }
-            if read > 0 {
-                // SAFETY: the BIO_read calls above wrote `[0..read]` contiguously.
-                self.trigger_wanna_write_callback(unsafe { buffer.filled(read) });
+            if !data.is_empty() && self.ssl.get().is_some() {
+                self.trigger_data_callback(handler, data);
+            }
+            self.ssl.get().is_some() && !self.flags.closed_notified()
+        }
+
+        /// This frame owns what it hands out: a write made from inside `write` queues behind it.
+        fn handle_writing(&self, handler: &mut dyn Handler) {
+            if self.ssl.get().is_none() {
+                return;
+            }
+            let mut pending = self.ciphertext.outgoing.take();
+            if !pending.is_empty() {
+                self.trigger_wanna_write_callback(handler, &pending);
+                pending.clear();
+            }
+            let mut outgoing = self.ciphertext.outgoing.borrow_mut();
+            if outgoing.capacity() == 0 && pending.capacity() <= QUEUE_RETAIN_LIMIT {
+                *outgoing = pending;
             }
         }
 
@@ -1143,156 +1264,191 @@ pub mod ssl_wrapper {
         /// ciphertext queued so far and schedules another pass; decrypting there
         /// would hand the owner the next chunk while it is still inside its
         /// callback for the previous one.
-        fn handle_traffic(&self) {
+        fn handle_traffic(&self, handler: &mut dyn Handler) {
             if self.traffic.get() != Traffic::Idle {
                 log!("handleTraffic re-entered, flushing and deferring to the outer pass");
-                let mut buffer = IoBuffer::uninit();
-                self.handle_writing(&mut buffer);
+                self.handle_writing(handler);
                 self.traffic.set(Traffic::RerunRequested);
                 return;
             }
+            let Some(ssl) = self.ssl.get() else { return };
             loop {
                 self.traffic.set(Traffic::Running);
-                self.traffic_pass();
+                // SAFETY: `deinit` does not free it while `traffic` is not `Idle`.
+                self.traffic_pass(unsafe { ssl.as_ref() }, handler);
                 if self.traffic.get() != Traffic::RerunRequested {
                     break;
                 }
             }
             self.traffic.set(Traffic::Idle);
+            if self.ssl.get().is_none() {
+                self.owned_ssl.set(None);
+            }
         }
 
-        fn traffic_pass(&self) {
+        /// Not inlined: a call that re-enters `handle_traffic` would pay for the 64 KiB frame.
+        #[inline(never)]
+        fn traffic_pass(&self, ssl: &boring_sys::SSL, handler: &mut dyn Handler) {
             // always handle the handshake first
-            if self.update_handshake_state() {
-                // shared stack buffer for reading and writing
-                // PERF: 64KiB on-stack array — verify stack-size headroom.
-                let mut buffer = IoBuffer::uninit();
-                // drain the input BIO first
-                self.handle_writing(&mut buffer);
+            if self.update_handshake_state(ssl, handler) {
+                // send what the handshake queued first
+                self.handle_writing(handler);
 
-                // drain the output BIO in loop, because read can trigger writing and vice versa
+                // PERF: 64KiB on-stack array — verify stack-size headroom.
+                let mut buffer = [const { MaybeUninit::uninit() }; BUFFER_SIZE];
+                // drain the incoming queue in loop, because read can trigger writing and vice versa
                 // Once a callback re-entered, the next pass takes over: the bytes it fed in
                 // may belong to the handshake, which only update_handshake_state reports.
                 while self.traffic.get() == Traffic::Running
                     && self.has_pending_read()
-                    && self.handle_reading(&mut buffer)
+                    && self.handle_reading(ssl, handler, &mut buffer)
                 {
                     // read data can trigger writing so we need to handle it
-                    self.handle_writing(&mut buffer);
+                    self.handle_writing(handler);
                 }
                 if self.traffic.get() != Traffic::Running {
                     return;
                 }
 
-                // The SSL_do_handshake/SSL_read calls above may have parked
-                // new-session tickets / keylog lines (BoringSSL surfaces them
-                // mid-read, where dispatching JS could free the SSL out from
-                // under the caller). The stack has unwound here, so hand them
-                // to the owner - same ordering as the C path's
-                // ssl_flush_pending_session: handshake/data callbacks first,
-                // then sessions.
-                self.flush_pending_events(&mut buffer);
+                // What SSL_do_handshake parked. `dispatch_read` hands over what SSL_read parks.
+                if self.has_pending_events() {
+                    self.flush_pending_events(handler);
+                }
+            } else {
+                debug_assert!(
+                    self.flags.closed_notified() || self.ssl.get().is_none(),
+                    "update_handshake_state stopped the pass and left the wrapper open"
+                );
             }
         }
 
-        /// Drain the parked new-session / keylog queues into the owner's
-        /// callbacks. Only SSLs whose handlers opted in ever park (see
-        /// `init_with_ctx`), so this is a no-op FFI probe otherwise. The
-        /// callbacks run JS which may close the wrapper; `self.ssl` is
-        /// re-checked between pops.
-        fn flush_pending_events(&self, buffer: &mut IoBuffer) {
-            if self.handlers.get().on_session.is_some() {
-                loop {
-                    let Some(ssl) = self.ssl.get() else { return };
-                    // SAFETY: ssl is live (checked above); buffer is writable
-                    // for BUFFER_SIZE bytes, which covers the 64 KB parking cap.
-                    let len = unsafe {
-                        us_ssl_pop_pending_session(
-                            ssl.as_ptr(),
-                            buffer.as_mut_ptr(),
-                            c_int::try_from(BUFFER_SIZE).expect("int cast"),
-                        )
-                    };
-                    if len <= 0 {
-                        break;
-                    }
-                    // SAFETY: the pop memcpy'd exactly `len` bytes into `[0..len]`.
-                    let entry = unsafe { buffer.filled(len as usize) };
-                    let handlers = self.handlers.get();
-                    if let Some(on_session) = handlers.on_session {
-                        on_session(handlers.ctx, entry);
-                    }
-                }
-            }
-            if self.handlers.get().on_keylog.is_some() {
-                loop {
-                    let Some(ssl) = self.ssl.get() else { return };
-                    // SAFETY: same as the session pop above; keylog entries
-                    // are capped at 4 KB+1, well within BUFFER_SIZE.
-                    let len = unsafe {
-                        us_ssl_pop_pending_keylog(
-                            ssl.as_ptr(),
-                            buffer.as_mut_ptr(),
-                            c_int::try_from(BUFFER_SIZE).expect("int cast"),
-                        )
-                    };
-                    if len <= 0 {
-                        break;
-                    }
-                    // SAFETY: the pop memcpy'd exactly `len` bytes into `[0..len]`.
-                    let entry = unsafe { buffer.filled(len as usize) };
-                    let handlers = self.handlers.get();
-                    if let Some(on_keylog) = handlers.on_keylog {
-                        on_keylog(handlers.ctx, entry);
-                    }
-                }
-            }
+        fn has_pending_events(&self) -> bool {
+            !self.callbacks.sessions.borrow().is_empty()
+                || !self.callbacks.keylog.borrow().is_empty()
         }
-    }
 
-    impl<T: Copy> Drop for SSLWrapper<T> {
-        fn drop(&mut self) {
-            self.deinit();
+        /// Hand the parked sessions and keylog lines to the owner. The callbacks run JS, which may close the wrapper.
+        fn flush_pending_events(&self, handler: &mut dyn Handler) {
+            while self.ssl.get().is_some() && !self.flags.closed_notified() {
+                let Some(entry) = self.callbacks.sessions.borrow_mut().pop_front() else {
+                    break;
+                };
+                handler.on_session(&entry);
+            }
+            while self.ssl.get().is_some() && !self.flags.closed_notified() {
+                let Some(entry) = self.callbacks.keylog.borrow_mut().pop_front() else {
+                    break;
+                };
+                handler.on_keylog(&entry);
+            }
         }
     }
 
     /// `us_verify_callback` equivalent — let the handshake complete regardless of
     /// verify result so JS reads `authorizationError` and `rejectUnauthorized`
     /// decides, instead of BoringSSL aborting mid-flight.
-    // Body is a constant `1` with no preconditions; the safe fn item still
-    // coerces to the `SSL_verify_cb` fn-pointer type at the `Some(..)` site.
-    extern "C" fn always_continue_verify(_: c_int, _: *mut boring_sys::X509_STORE_CTX) -> c_int {
+    extern "C" fn always_continue_verify(_: c_int, _: &boring_sys::X509_STORE_CTX) -> c_int {
         1
     }
 
+    /// `always_continue_verify` for a rejecting client: also remembers that the chain had an error.
+    extern "C" fn record_verify_failure(ok: c_int, ctx: &boring_sys::X509_STORE_CTX) -> c_int {
+        if ok == 0 {
+            // SAFETY: it is the store context of an `SSL` that `init_with_ctx` made.
+            let state = unsafe {
+                us_ssl_wrapper_from_verify(ctx)
+                    .cast::<CallbackState>()
+                    .as_ref()
+            };
+            if let Some(state) = state {
+                state.verify_failed.set(true);
+            }
+        }
+        1
+    }
+
+    /// openssl.cpp's name check of the verify step, for an `SSL` that no `us_socket_t` drives: a `US_IDENTITY_*` verdict.
+    #[unsafe(no_mangle)]
+    extern "C" fn us_ssl_wrapper_server_identity(
+        state: &CallbackState,
+        ssl: &mut boring_sys::SSL,
+    ) -> c_int {
+        let verdict = state.handler.with_taken(|handler| {
+            // SAFETY: `do_handshake` stores the address of its argument for as long as it is inside
+            // BoringSSL and does not use it. The cell is empty while this borrow is live.
+            unsafe { handler.cast::<&mut dyn Handler>().as_mut() }
+                .map_or(ServerIdentity::Unchecked, |h| h.server_identity(ssl))
+        });
+        state
+            .identity_checked
+            .set(verdict != ServerIdentity::Unchecked);
+        if verdict == ServerIdentity::Rejected {
+            state.verify_failed.set(true);
+        }
+        verdict as c_int
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn us_ssl_wrapper_identity_checked(state: &CallbackState) -> c_int {
+        c_int::from(state.identity_checked.get())
+    }
+
+    /// The name check after the handshake. The verify step's verdict stands when it gave one.
+    pub fn check_server_identity(ssl: &mut boring_sys::SSL, host: &[u8]) -> bool {
+        // SAFETY: `ssl` is live.
+        if unsafe { us_ssl_identity_checked(ssl) } != 0 {
+            return boring_sys::SSL_get_verify_result(ssl) == 0;
+        }
+        bun_boringssl::check_server_identity(ssl, host)
+    }
+
+    /// openssl.cpp's new-session callback, for an `SSL` that no `us_socket_t` drives.
+    #[unsafe(no_mangle)]
+    extern "C" fn us_ssl_wrapper_new_session(
+        state: &CallbackState,
+        session: &boring_sys::SSL_SESSION,
+    ) {
+        if !state.wants_session_and_keylog.get() {
+            return;
+        }
+        state
+            .latest_session
+            .set(Some(boring_sys::OwnedSslSession::retain(session)));
+        if let Some(der) = session.to_der().filter(|der| der.len() <= BUFFER_SIZE) {
+            state.sessions.borrow_mut().push_back(Box::from(&*der));
+        }
+    }
+
+    /// openssl.cpp's keylog callback, for an `SSL` that no `us_socket_t` drives.
+    #[unsafe(no_mangle)]
+    extern "C" fn us_ssl_wrapper_keylog(state: &CallbackState, line: *const c_char, len: usize) {
+        if !state.wants_session_and_keylog.get() {
+            return;
+        }
+        // SAFETY: openssl.cpp passes `len` readable bytes.
+        let line = unsafe { core::slice::from_raw_parts(line.cast::<u8>(), len) };
+        // Node appends the newline before it emits 'keylog'.
+        let entry = [line, b"\n"].concat().into_boxed_slice();
+        state.keylog.borrow_mut().push_back(entry);
+    }
+
     unsafe extern "C" {
-        /// Process-wide bundled root store from `root_certs.cpp` — built once and
-        /// up_ref'd per consumer so the ~150-cert load happens once total, not per
-        /// CTX. Returns null if root loading fails (treated as "no roots").
-        // safe: no args; idempotent lazy init reading a process global — no preconditions.
-        safe fn us_get_shared_default_ca_store() -> *mut boring_sys::X509_STORE;
+        /// openssl.cpp: the client half of `us_internal_ssl_attach`. `ssl` was made from `ctx`.
+        fn us_internal_ssl_client_verify_defaults(
+            ssl: *mut boring_sys::SSL,
+            ctx: *mut boring_sys::SSL_CTX,
+        );
         /// Implemented in uSockets C; reads
         /// `SSL_get_verify_result` and maps it onto the C `us_bun_verify_error_t`.
         fn us_ssl_socket_verify_error_from_ssl(ssl: *mut boring_sys::SSL) -> us_bun_verify_error_t;
-        /// Opt this SSL into the parked new-session/keylog queues
-        /// (openssl.c's `us_ssl_new_session_cb` / `us_ssl_keylog_cb` skip
-        /// SSLs without the marker).
-        // SAFETY (unsafe fn): `ssl` must be a live `SSL*`.
-        fn us_ssl_enable_pending_events(ssl: *mut boring_sys::SSL);
-        /// Pop the oldest parked session/keylog entry into `out`; returns the
-        /// entry length or 0 when the queue is empty.
-        // SAFETY (unsafe fn): `ssl` live; `out` writable for `out_cap` bytes.
-        fn us_ssl_pop_pending_session(
-            ssl: *mut boring_sys::SSL,
-            out: *mut u8,
-            out_cap: c_int,
-        ) -> c_int;
-        // SAFETY (unsafe fn): `ssl` live; `out` writable for `out_cap` bytes.
-        fn us_ssl_pop_pending_keylog(
-            ssl: *mut boring_sys::SSL,
-            out: *mut u8,
-            out_cap: c_int,
-        ) -> c_int;
+        /// openssl.cpp: 1 when the verify step of this handshake asked the owner for the server's name.
+        fn us_ssl_identity_checked(ssl: *mut boring_sys::SSL) -> c_int;
+        /// openssl.cpp: formats the reason into `reason[..length]`, NUL-terminated. 0 when nothing is queued.
+        fn us_ssl_take_error_reason(reason: *mut c_char, length: usize) -> c_int;
+        /// openssl.cpp: makes the callbacks of `ssl` go to `wrapper`. `wrapper` must outlive `ssl`.
+        fn us_ssl_set_wrapper(ssl: *mut boring_sys::SSL, wrapper: *mut c_void);
+        /// openssl.cpp: the pointer `us_ssl_set_wrapper` stored on the `SSL` that `ctx` verifies, or null.
+        fn us_ssl_wrapper_from_verify(ctx: &boring_sys::X509_STORE_CTX) -> *mut c_void;
     }
 }
 
@@ -1300,11 +1456,11 @@ pub mod ssl_wrapper {
 // Loop / InternalLoopData
 // ═══════════════════════════════════════════════════════════════════════════
 // Mirrors `struct us_internal_loop_data_t` (packages/bun-usockets/src/internal/
-// loop_data.h) and `struct us_loop_t` (epoll_kqueue.h / libuv.h). Re-exported
+// loop_data.h) and `struct us_loop_t` (epoll_kqueue.h / iocp.h). Re-exported
 // from bun_uws_sys so `bun_uws::Loop` and `bun_uws_sys::Loop` are the same
 // type (bun_io's EventLoopCtxVTable is typed against the uws_sys version).
-pub use bun_uws_sys::loop_::{LoopHandler, us_wakeup_loop};
-pub use bun_uws_sys::{InternalLoopData, Loop, NOW_NS_UNKNOWN};
+pub use bun_uws_sys::loop_::{us_internal_free_closed_sockets, us_wakeup_loop};
+pub use bun_uws_sys::{InternalLoopData, Loop, NOW_NS_UNKNOWN, ThreadLoop};
 
 /// Extension methods on the re-exported `bun_uws_sys::InternalLoopData` for the
 /// typed parent-loop accessors. The sys crate only stores tag+ptr; this tier
@@ -1331,9 +1487,10 @@ impl InternalLoopDataExt for InternalLoopData {
 // definition forced callers (e.g. `socket_body.rs` start_tls) to
 // `.cast::<bun_uws_sys::SocketGroup>()` between two layout-identical types.
 
-/// Alias for the per-group C vtable struct under its pre-merge name.
-pub use bun_uws_sys::socket_group::VTable as SocketGroupVTable;
-pub use bun_uws_sys::{ConnectResult, SocketGroup};
+pub use bun_uws_sys::{
+    AnySocketCell, ConnectTarget, InitializedGroup, ListenTarget, SocketCell, SocketGroup,
+    SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
+};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SocketContext::BunSocketContextOptions
@@ -1352,21 +1509,18 @@ pub use SocketContext as socket_context;
 /// C-name alias for `SocketContext::BunSocketContextOptions` — what
 /// `SSLConfig.asUSockets()` produces and `us_ssl_ctx_from_options` consumes.
 /// Higher tiers (http, runtime/socket) reference it under the C struct name.
-pub type us_bun_socket_context_options_t = SocketContext::BunSocketContextOptions;
+pub type us_bun_socket_context_options_t<'a> = SocketContext::BunSocketContextOptions<'a>;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SocketKind (a.k.a. DispatchKind) / CloseKind
+// SocketKind / CloseKind
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Re-exported from `bun_uws_sys` so dispatch tables in both crates agree on
 /// one `#[repr(u8)]` enum.
 pub use bun_uws_sys::SocketKind;
 
-/// Alias used by some callers (`websocket_client`, `sql_jsc`) that named
-/// the dispatch tag `DispatchKind`. Same enum.
-pub type DispatchKind = SocketKind;
-
 pub use bun_uws_sys::CloseCode;
+pub use bun_uws_sys::QueuedInput;
 /// Legacy alias — `bun_uws_sys::CloseCode` is the one canonical `#[repr(i32)]`
 /// enum (`normal`/`failure`/`fast_shutdown`, with `Normal`/`Failure`/
 /// `FastShutdown` associated-const aliases).
@@ -1380,44 +1534,8 @@ pub type CloseKind = CloseCode;
 // here again; an earlier "thin placeholder" that grew full bodies has been
 // deleted.
 pub use bun_uws_sys::socket::{
-    AnySocket, ConnectError, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
+    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
 };
-
-/// Runtime-tagged TCP/TLS socket with a `None` arm for the "no active socket"
-/// state. Used by proxy-tunnel layers (HTTP `ProxyTunnel`, WebSocket
-/// `WebSocketProxyTunnel`) where the inner socket may be either transport and
-/// may be detached. Distinct from [`AnySocket`] which has no `None` variant.
-pub enum MaybeAnySocket {
-    Tcp(SocketTCP),
-    Ssl(SocketTLS),
-    None,
-}
-
-impl MaybeAnySocket {
-    /// Convert a const-generic `NewSocketHandler<IS_SSL>` to the runtime-tagged
-    /// enum. `NewSocketHandler<true>` and `<false>` are layout-identical
-    /// (`#[derive(Copy)]` over a single `InternalSocket` field); only the const
-    /// generic differs.
-    #[inline]
-    pub fn from_generic<const IS_SSL: bool>(socket: NewSocketHandler<IS_SSL>) -> Self {
-        // `assume_ssl`/`assume_tcp` are safe field moves with a matching
-        // `debug_assert!(SSL)` — the const generic only gates `get_native_handle`.
-        if IS_SSL {
-            MaybeAnySocket::Ssl(socket.assume_ssl())
-        } else {
-            MaybeAnySocket::Tcp(socket.assume_tcp())
-        }
-    }
-
-    #[inline]
-    pub fn write(&self, data: &[u8]) -> i32 {
-        match self {
-            MaybeAnySocket::Tcp(s) => s.write(data),
-            MaybeAnySocket::Ssl(s) => s.write(data),
-            MaybeAnySocket::None => 0,
-        }
-    }
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AnyRequest / AnyResponse
@@ -1430,12 +1548,6 @@ impl MaybeAnySocket {
 /// Variants: `H1(*mut Request)`, `H3(*mut H3::Request)` (same field types as
 /// the previous local enum — both crates name `bun_uws_sys::{Request, h3::Request}`).
 pub use bun_uws_sys::AnyRequest;
-
-/// `uws::Response<SSL>` — re-exported from `bun_uws_sys` so callers get the full
-/// method surface (`write`/`end`/`try_end`/`on_aborted`/`on_writable`/...) without
-/// a separate local opaque. Both are `#[repr(C)]` zero-sized handles, so this is
-/// a pure namespace reconciliation.
-pub type Response<const SSL: bool> = bun_uws_sys::response::Response<SSL>;
 
 /// Transport-agnostic response handle. Re-exported from `bun_uws_sys` — the
 /// sys-crate version already carries the full dispatch impl (`write`, `end`,

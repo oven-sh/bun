@@ -14,10 +14,11 @@
     reason = "interops with vendored react_compiler_hir which uses std::collections"
 )]
 
-use std::collections::HashMap;
-use std::collections::HashSet;
+use crate::collections::FxHashMap as HashMap;
+use crate::collections::FxHashSet as HashSet;
 
 use crate::collections::IdMap;
+use crate::collections::sort_slice_by;
 use bun_alloc::{Arena, ArenaVec, AstAlloc, AstVec};
 use bun_ast::{
     self as ast, ArrayBinding, Binding, Case, Catch, E, Expr, ExprData, ExprNodeList, Finally, G,
@@ -111,6 +112,8 @@ pub(crate) struct Codegen<'h> {
     well_known: [Option<Ref>; WellKnown::COUNT],
     name_to_ref: HashMap<StoreStr, Ref>,
     label_to_ref: IdMap<BlockId, Ref>,
+    /// The temporaries holding an import that were printed once, which is the use `LoadGlobal` recorded.
+    printed_imports: HashSet<DeclarationId>,
 }
 
 impl<'h> Codegen<'h> {
@@ -120,11 +123,13 @@ impl<'h> Codegen<'h> {
             arena,
             id_to_ref: IdMap::new(),
             well_known: [None; WellKnown::COUNT],
-            name_to_ref: HashMap::new(),
+            name_to_ref: HashMap::default(),
             label_to_ref: IdMap::new(),
+            printed_imports: HashSet::default(),
         }
     }
 
+    /// The symbol for a name declared at module level ([`Host::new_generated`]).
     fn ref_for_name(&mut self, name: StoreStr) -> Ref {
         if let Some(&r) = self.name_to_ref.get(&name) {
             self.host.record_usage(r);
@@ -135,12 +140,23 @@ impl<'h> Codegen<'h> {
         r
     }
 
+    /// The symbol for a name the compiled function declares ([`Host::new_local`]).
+    fn ref_for_local(&mut self, name: StoreStr) -> Ref {
+        if let Some(&r) = self.name_to_ref.get(&name) {
+            self.host.record_usage(r);
+            return r;
+        }
+        let r = self.host.new_local(name.slice());
+        self.name_to_ref.insert(name, r);
+        r
+    }
+
     fn well_known(&mut self, w: WellKnown, name: &[u8]) -> Ref {
         if let Some(r) = self.well_known[w as usize] {
             self.host.record_usage(r);
             return r;
         }
-        let r = self.host.new_generated(name);
+        let r = self.host.new_local(name);
         self.well_known[w as usize] = Some(r);
         r
     }
@@ -201,7 +217,7 @@ impl<'h> Codegen<'h> {
         let mut cursor = std::io::Cursor::new(&mut buf[..]);
         write!(cursor, "bb{}", id.0).unwrap();
         let len = cursor.position() as usize;
-        let r = self.host.new_generated(&buf[..len]);
+        let r = self.host.new_local(&buf[..len]);
         self.label_to_ref.insert(id, r);
         r
     }
@@ -277,9 +293,12 @@ pub(crate) fn codegen_function(
         // Fast Refresh hash invalidation block — see `fast_refresh_state` above.
         let _ = fast_refresh_state;
 
-        let mut new_body = preface;
-        new_body.append(&mut compiled.body);
-        compiled.body = new_body;
+        // The body starts with the directives of the function. A directive only counts
+        // while it comes first, so the memo cache is declared after them.
+        let directive_count = leading_directive_count(&compiled.body);
+        compiled
+            .body
+            .splice(directive_count..directive_count, preface);
     }
 
     // Instrument forget: emit instrumentation call at the top of the function body
@@ -336,10 +355,12 @@ pub(crate) fn codegen_function(
                     test: if_test,
                     yes: expr_stmt(call, Loc::EMPTY),
                     no: None,
+                    else_loc: Loc::EMPTY,
                 },
                 Loc::EMPTY,
             );
-            compiled.body.insert(0, instrument_call);
+            let directive_count = leading_directive_count(&compiled.body);
+            compiled.body.insert(directive_count, instrument_call);
         }
     }
 
@@ -355,7 +376,12 @@ pub(crate) fn codegen_function(
 
         let identifiers = rename_variables(&mut reactive_fn_mut, cx.env);
         let mut outlined_cx = Context::new(cx.env, cx.cg, identifiers);
-        let codegen = codegen_reactive_function(&mut outlined_cx, &reactive_fn_mut)?;
+        let mut codegen = codegen_reactive_function(&mut outlined_cx, &reactive_fn_mut)?;
+        // Module level. `name_to_ref` gives the `Ref` the use site's `LoadGlobal` printed.
+        codegen.id = reactive_fn_mut.id.as_ref().map(|name| LocRef {
+            loc: convert_loc(reactive_fn_mut.loc),
+            ref_: cx.cg.ref_for_name(store_str(name.as_bytes())),
+        });
         outlined.push(OutlinedFunction {
             func: codegen,
             #[cfg(any(debug_assertions, bun_asan, feature = "fixtures"))]
@@ -394,11 +420,11 @@ impl<'a, 'h> Context<'a, 'h> {
             env,
             cg,
             next_cache_index: 0,
-            declarations: HashSet::new(),
+            declarations: HashSet::default(),
             temp: IdMap::new(),
             object_methods: IdMap::new(),
             unique_identifiers,
-            synthesized_names: HashMap::new(),
+            synthesized_names: HashMap::default(),
         }
     }
 
@@ -448,7 +474,7 @@ impl<'a, 'h> Context<'a, 'h> {
             return Err(unnamed_identifier_err(id.0));
         };
         let (IdentifierName::Named(s) | IdentifierName::Promoted(s)) = name;
-        let r = self.cg.ref_for_name(*s);
+        let r = self.cg.ref_for_local(*s);
         self.cg.id_to_ref.insert(id, r);
         Ok(r)
     }
@@ -502,16 +528,8 @@ fn codegen_reactive_function(
     let (memo_blocks, memo_values, pruned_memo_blocks, pruned_memo_values) =
         count_memo_blocks(func, cx.env);
 
-    let id = func.id.as_ref().map(|name| {
-        let r = cx.cg.ref_for_name(store_str(name.as_bytes()));
-        LocRef {
-            loc: convert_loc(func.loc),
-            ref_: r,
-        }
-    });
-
     Ok(CodegenFunction {
-        id,
+        id: None,
         #[cfg(any(debug_assertions, bun_asan, feature = "fixtures"))]
         name_hint: func.name_hint.clone(),
         params,
@@ -569,6 +587,9 @@ fn codegen_block_no_reset(
     cx: &mut Context,
     block: &ReactiveBlock,
 ) -> Result<Vec<Stmt>, CompilerError> {
+    if !cx.env.has_stack() {
+        return Err(crate::lowering::nested_too_deeply().into());
+    }
     let mut statements: Vec<Stmt> = Vec::new();
     for item in block {
         match item {
@@ -648,9 +669,10 @@ fn codegen_reactive_scope(
     let mut cache_load_exprs: Vec<Expr> = Vec::new();
     let mut cache_loads: Vec<(Ref, u32, Expr)> = Vec::new();
     let mut change_exprs: Vec<Expr> = Vec::new();
+    let mut values_before: Vec<Expr> = Vec::new();
 
     let mut deps = scope_deps;
-    deps.sort_unstable_by(|a, b| compare_scope_dependency(a, b, cx.env));
+    sort_slice_by(&mut deps, |a, b| compare_scope_dependency(a, b, cx.env));
 
     let cache_name = cx.synthesize_name("$");
     let cache_ref = cx
@@ -681,7 +703,24 @@ fn codegen_reactive_scope(
         );
         change_exprs.push(comparison);
 
-        let dep_value = codegen_dependency(cx, dep)?;
+        let mut dep_value = codegen_dependency(cx, dep)?;
+        let declaration = cx.env.identifiers[dep.identifier.0 as usize].declaration_id;
+        // Not in upstream: the scope assigns it, so it is kept as it was. Not stored at once: the scope may throw.
+        if scope_reassignments
+            .iter()
+            .any(|id| cx.env.identifiers[id.0 as usize].declaration_id == declaration)
+        {
+            let before = cx.alloc_cache_index();
+            values_before.push(Expr::init(
+                E::Binary {
+                    op: OpCode::BinAssign,
+                    left: cache_slot(before),
+                    right: dep_value,
+                },
+                loc,
+            ));
+            dep_value = cache_slot(before);
+        }
         cache_store_exprs.push(Expr::init(
             E::Binary {
                 op: OpCode::BinAssign,
@@ -695,7 +734,9 @@ fn codegen_reactive_scope(
     let mut first_output_index: Option<u32> = None;
 
     let mut decls = scope_decls;
-    decls.sort_unstable_by(|(_a, a), (_b, b)| compare_scope_declaration(a, b, cx.env));
+    sort_slice_by(&mut decls, |(_a, a), (_b, b)| {
+        compare_scope_declaration(a, b, cx.env)
+    });
 
     let mut output_declarators: Vec<G::Decl> = Vec::new();
     for (_ident_id, decl) in &decls {
@@ -775,6 +816,9 @@ fn codegen_reactive_scope(
     };
 
     let mut computation_block = codegen_block(cx, block)?;
+    if !values_before.is_empty() {
+        computation_block.insert(0, expr_stmt(comma_seq(values_before, loc), loc));
+    }
 
     for (name_ref, index, value) in &cache_loads {
         cache_store_exprs.push(Expr::init(
@@ -830,6 +874,7 @@ fn codegen_reactive_scope(
             test: test_condition,
             yes,
             no,
+            else_loc: Loc::EMPTY,
         },
         loc,
     );
@@ -865,6 +910,7 @@ fn codegen_reactive_scope(
                     loc,
                 ),
                 no: None,
+                else_loc: Loc::EMPTY,
             },
             loc,
         ));
@@ -964,6 +1010,7 @@ fn codegen_terminal(
                     test: test_expr,
                     yes: body_stmt(consequent_block, stmt_loc),
                     no: alternate_stmt,
+                    else_loc: Loc::EMPTY,
                 },
                 stmt_loc,
             )))
@@ -991,7 +1038,7 @@ fn codegen_terminal(
                     None => StmtNodeList::EMPTY,
                 };
                 switch_cases.push(Case {
-                    loc: stmt_loc,
+                    loc: convert_loc(case.loc),
                     value: test,
                     body: consequent,
                 });
@@ -1086,6 +1133,8 @@ fn codegen_terminal(
             block,
             handler_binding,
             handler,
+            handler_loc,
+            handler_body_loc,
             loc,
             ..
         } => {
@@ -1106,10 +1155,10 @@ fn codegen_terminal(
                     body_loc: stmt_loc,
                     body: leak_stmts(try_block),
                     catch: Some(Catch {
-                        loc: stmt_loc,
+                        loc: convert_loc(*handler_loc),
                         binding: catch_param,
                         body: leak_stmts(handler_block),
-                        body_loc: stmt_loc,
+                        body_loc: convert_loc(*handler_body_loc),
                     }),
                     finally: None,
                 },
@@ -1306,6 +1355,12 @@ fn codegen_for_init(cx: &mut Context, init: &ReactiveValue) -> Result<Option<Stm
         let mut declarators: G::DeclList = AstAlloc::vec();
         let mut kind = S::Kind::KConst;
         for instr in body {
+            // `for (;;)`: what is left of the `undefined` that lowering puts in place of an initializer. Upstream refuses it.
+            match instr.data {
+                StmtData::SEmpty(_) => continue,
+                StmtData::SExpr(it) if matches!(it.value.data, ExprData::EUndefined(_)) => continue,
+                _ => {}
+            }
             if let StmtData::SExpr(expr_stmt) = instr.data {
                 if let ExprData::EBinary(assign) = expr_stmt.value.data {
                     if assign.op == OpCode::BinAssign {
@@ -1347,10 +1402,7 @@ fn codegen_for_init(cx: &mut Context, init: &ReactiveValue) -> Result<Option<Stm
             }
         }
         if declarators.is_empty() {
-            return Err(invariant_err(
-                "Expected a variable declaration in for-init",
-                None,
-            ));
+            return Ok(None);
         }
         Ok(Some(Stmt::alloc(
             S::Local {
@@ -1476,7 +1528,7 @@ fn codegen_store_or_declare(
             lvalue, value: val, ..
         } => {
             let kind = lvalue.kind;
-            for place in crate::hir::visitors::each_pattern_operand(&lvalue.pattern) {
+            for place in crate::hir::visitors::pattern_operands(&lvalue.pattern) {
                 let ident = &cx.env.identifiers[place.identifier.0 as usize];
                 if kind != InstructionKind::Reassign && ident.name.is_none() {
                     cx.temp.insert(ident.declaration_id, None);
@@ -1598,22 +1650,13 @@ fn emit_store(
                 },
                 stmt_loc,
             );
-            if let Some(ref lvalue_place) = instr.lvalue {
-                let is_store_context = matches!(
-                    &instr.value,
-                    ReactiveValue::Instruction(InstructionValue::StoreContext { .. })
-                );
-                if !is_store_context {
-                    let ident = &cx.env.identifiers[lvalue_place.identifier.0 as usize];
-                    cx.temp.insert(ident.declaration_id, Some(expr));
+            if instr.lvalue.is_some() {
+                // Not in upstream: a promoted result is read by name from a later memo block.
+                let stmt = codegen_instruction(cx, instr, expr)?;
+                if matches!(stmt.data, StmtData::SEmpty(_)) {
                     return Ok(None);
-                } else {
-                    let stmt = codegen_instruction(cx, instr, expr)?;
-                    if matches!(stmt.data, StmtData::SEmpty(_)) {
-                        return Ok(None);
-                    }
-                    return Ok(Some(stmt));
                 }
+                return Ok(Some(stmt));
             }
             Ok(Some(expr_stmt(expr, stmt_loc)))
         }
@@ -1732,11 +1775,12 @@ fn codegen_instruction_value(
             value,
             ..
         } => {
-            let block_items: Vec<ReactiveStatement> = instructions
-                .iter()
-                .map(|i| ReactiveStatement::Instruction(i.clone()))
-                .collect();
-            let body = codegen_block_no_reset(cx, &block_items)?;
+            let mut body: Vec<Stmt> = Vec::with_capacity(instructions.len());
+            for instr in instructions {
+                if let Some(stmt) = codegen_instruction_nullable(cx, instr)? {
+                    body.push(stmt);
+                }
+            }
             let mut expressions: Vec<Expr> = Vec::new();
             for stmt in body {
                 match stmt.data {
@@ -1877,7 +1921,12 @@ fn codegen_base_instruction_value(
                 None => Ok(cx.cg.ident_expr(StoreStr::new(binding.name()), loc)),
             }
         }
-        InstructionValue::CallExpression { callee, args, .. } => {
+        InstructionValue::CallExpression {
+            callee,
+            args,
+            bun_kind,
+            ..
+        } => {
             let callee_expr = codegen_place_to_expression(cx, callee)?;
             let arguments = codegen_arguments(cx, args)?;
             if let ExprData::EImport(orig) = callee_expr.data {
@@ -1892,8 +1941,10 @@ fn codegen_base_instruction_value(
                     loc,
                 ));
             }
+            note_call_target(cx, callee_expr);
             let call_expr = Expr::init(
                 E::Call {
+                    kind: *bun_kind,
                     target: callee_expr,
                     args: arguments,
                     ..Default::default()
@@ -1912,6 +1963,7 @@ fn codegen_base_instruction_value(
             if !matches!(member_expr.data, ExprData::EDot(_) | ExprData::EIndex(_)) {
                 return Err(method_call_property_err(property.loc, member_expr));
             }
+            note_call_target(cx, member_expr);
             let arguments = codegen_arguments(cx, args)?;
             let call_expr = Expr::init(
                 E::Call {
@@ -1964,7 +2016,21 @@ fn codegen_base_instruction_value(
             object, property, ..
         } => {
             let obj = codegen_place_to_expression(cx, object)?;
-            Ok(property_access_expr(obj, property, loc, None))
+            let access = property_access_expr(obj, property, loc, None);
+            // As the visit pass does, so that the linker can bind `X.name` to the export of a namespace.
+            if let ExprData::EDot(mut dot) = access.data
+                && let ExprData::EImportIdentifier(_) = obj.data
+                && cx
+                    .env
+                    .import_property_targets
+                    .contains(&cx.env.identifiers[object.identifier.0 as usize].declaration_id)
+            {
+                dot.is_import_property_use = cx
+                    .cg
+                    .host
+                    .record_import_property_use(&obj, dot.name.slice());
+            }
+            Ok(access)
         }
         InstructionValue::PropertyStore {
             object,
@@ -2174,11 +2240,20 @@ fn codegen_base_instruction_value(
             expr_type,
             ..
         } => codegen_function_expression(cx, name, name_hint, lowered_func, *expr_type, loc),
-        InstructionValue::TaggedTemplateExpression { tag, value, .. } => {
+        InstructionValue::TaggedTemplateExpression {
+            tag,
+            value,
+            bun_kind,
+            ..
+        } => {
             let tag_expr = codegen_place_to_expression(cx, tag)?;
+            note_call_target(cx, tag_expr);
             Ok(Expr::init(
                 E::Template {
-                    tag: Some(tag_expr),
+                    tag: Some(E::TemplateTag {
+                        kind: *bun_kind,
+                        expr: tag_expr,
+                    }),
                     head: E::TemplateContents::Raw(value.raw),
                     parts: StoreSlice::EMPTY,
                 },
@@ -2227,6 +2302,9 @@ fn codegen_base_instruction_value(
             closing_loc,
         } => codegen_jsx_expression(cx, tag, props, children, *loc, *closing_loc),
         InstructionValue::JsxFragment { children, .. } => {
+            // Lowering only makes a `JsxFragment` of the automatic runtime's
+            // `Fragment` import; the classic `React.Fragment` is a plain tag.
+            debug_assert!(!cx.cg.host.is_jsx_classic());
             let mut child_elems: ExprNodeList = AstAlloc::vec_with_capacity(children.len());
             for child in children {
                 child_elems.push(codegen_jsx_element(cx, child)?);
@@ -2334,7 +2412,7 @@ fn codegen_function_expression(
                 fn_flags |= flags::Function::HasRestArg;
             }
             let fn_name = name.as_ref().map(|n| {
-                let r = cx.cg.ref_for_name(*n);
+                let r = cx.cg.ref_for_local(*n);
                 LocRef { loc, ref_: r }
             });
             Expr::init(
@@ -2568,6 +2646,31 @@ fn codegen_jsx_expression(
         }
     }
 
+    // Same shape choice as `visit_expr.rs::e_jsx_element`: the classic runtime,
+    // and `key` after a spread in the automatic one, is a `createElement` call
+    // whose `key` stays in the props.
+    let is_key_after_spread = props
+        .iter()
+        .skip_while(|attr| !matches!(attr, JsxAttribute::SpreadAttribute { .. }))
+        .any(|attr| match attr {
+            JsxAttribute::Attribute { name, .. } => name.slice() == b"key",
+            JsxAttribute::SpreadAttribute { .. } => false,
+        });
+    if cx.cg.host.is_jsx_classic() || is_key_after_spread {
+        let mut properties: G::PropertyList = AstAlloc::vec_with_capacity(props.len());
+        for attr in props {
+            properties.push(codegen_jsx_attribute(cx, attr)?);
+        }
+        return Ok(codegen_create_element_call(
+            cx,
+            tag_value,
+            properties,
+            child_nodes,
+            elem_loc,
+            close_loc,
+        ));
+    }
+
     let mut properties: G::PropertyList = AstAlloc::vec_with_capacity(props.len() + 1);
     let mut key_value: Option<Expr> = None;
     for attr in props {
@@ -2589,6 +2692,54 @@ fn codegen_jsx_expression(
         elem_loc,
         close_loc,
     ))
+}
+
+/// Build the `createElement(type, props | null, ...children)` call shape —
+/// mirrors `bun_js_parser::visit::visit_expr::e_jsx_element`: the callee is
+/// `options.jsx.factory` for the classic runtime and the auto-imported
+/// `createElement` for the automatic one.
+fn codegen_create_element_call(
+    cx: &mut Context,
+    tag_value: Expr,
+    properties: G::PropertyList,
+    children: ExprNodeList,
+    loc: Loc,
+    close_loc: Loc,
+) -> Expr {
+    let target = if cx.cg.host.is_jsx_classic() {
+        cx.cg.host.jsx_classic_factory(loc)
+    } else {
+        let target_ref = cx.cg.host.jsx_import(JsxImportKind::CreateElement);
+        cx.cg.host.record_usage(target_ref);
+        Expr::init(E::ImportIdentifier::new(target_ref, true), loc)
+    };
+
+    let mut args: ExprNodeList = AstAlloc::vec_with_capacity(2 + children.len());
+    args.push(tag_value);
+    args.push(if properties.is_empty() {
+        Expr::init(E::Null {}, loc)
+    } else {
+        Expr::init(
+            E::Object {
+                properties,
+                ..Default::default()
+            },
+            loc,
+        )
+    });
+    args.extend(children);
+
+    Expr::init(
+        E::Call {
+            target,
+            args,
+            can_be_unwrapped_if_unused: E::CallUnwrap::IfUnused,
+            was_jsx_element: true,
+            close_paren_loc: close_loc,
+            ..Default::default()
+        },
+        loc,
+    )
 }
 
 /// Build the automatic-runtime `jsx(type, props, key?)` / `jsxDEV(...)` call
@@ -2905,6 +3056,7 @@ fn codegen_object_pattern(
         b::Object {
             properties: StoreSlice::from_bump(properties),
             is_single_line: true,
+            close_brace_loc: Loc::EMPTY,
         },
         loc,
     ))
@@ -2917,8 +3069,14 @@ fn codegen_object_pattern(
 fn codegen_place_to_expression(cx: &mut Context, place: &Place) -> Result<Expr, CompilerError> {
     let ident = &cx.env.identifiers[place.identifier.0 as usize];
     if let Some(tmp) = cx.temp.get(ident.declaration_id) {
-        if let Some(val) = tmp {
-            return Ok(*val);
+        if let Some(val) = *tmp {
+            // `X.n += 1` prints `X` twice, so it is two uses.
+            if let ExprData::EImportIdentifier(import) = val.data
+                && !cx.cg.printed_imports.insert(ident.declaration_id)
+            {
+                cx.cg.host.record_usage(import.ref_);
+            }
+            return Ok(val);
         }
     }
     if ident.name.is_none() && !cx.temp.contains_key(ident.declaration_id) {
@@ -2932,6 +3090,18 @@ fn codegen_place_to_expression(cx: &mut Context, place: &Place) -> Result<Expr, 
     }
     let (r, _ident_loc) = convert_identifier(cx, place.identifier)?;
     Ok(Expr::init_identifier(r, convert_loc(place.loc)))
+}
+
+/// `X.name` is about to be printed as the target of a call: the linker decides whether it keeps `X` as `this`.
+fn note_call_target(cx: &mut Context, target: Expr) {
+    if let ExprData::EDot(dot) = target.data
+        && dot.is_import_property_use
+        && let ExprData::EImportIdentifier(import) = dot.target.data
+    {
+        cx.cg
+            .host
+            .record_import_property_call(import.ref_, dot.name.slice());
+    }
 }
 
 fn convert_identifier(
@@ -3134,6 +3304,12 @@ fn estring_utf8(s: &str) -> E::EString {
         let units: AstVec<u16> = AstAlloc::vec_from_iter(s.encode_utf16());
         E::EString::init_utf16(units.leak())
     }
+}
+
+fn leading_directive_count(body: &[Stmt]) -> usize {
+    body.iter()
+        .take_while(|stmt| matches!(stmt.data, StmtData::SDirective(_)))
+        .count()
 }
 
 #[inline]
@@ -3402,7 +3578,7 @@ fn compare_scope_dependency(
     b: &crate::hir::ReactiveScopeDependency,
     env: &Environment,
 ) -> std::cmp::Ordering {
-    dep_to_sort_key(a, env).cmp(&dep_to_sort_key(b, env))
+    bun_core::strings::order_utf16(&dep_to_sort_key(a, env), &dep_to_sort_key(b, env))
 }
 
 fn dep_to_sort_key(dep: &crate::hir::ReactiveScopeDependency, env: &Environment) -> Vec<u8> {
@@ -3435,7 +3611,7 @@ fn compare_scope_declaration(
     let mut buf_b = [0u8; 24];
     let ka = ident_sort_key(a.identifier, env, &mut buf_a);
     let kb = ident_sort_key(b.identifier, env, &mut buf_b);
-    ka.cmp(kb)
+    bun_core::strings::order_utf16(ka, kb)
 }
 
 fn ident_sort_key<'a>(id: IdentifierId, env: &'a Environment, buf: &'a mut [u8; 24]) -> &'a [u8] {
@@ -3506,6 +3682,7 @@ fn wrap_hook_call_with_guard(guard_ref: Ref, call_expr: Expr, before: u32, after
             finally: Some(Finally {
                 loc,
                 stmts: leak_stmts(vec![guard_call(after)]),
+                body_loc: loc,
             }),
         },
         loc,
@@ -3566,6 +3743,7 @@ fn create_function_body_hook_guard(
             finally: Some(Finally {
                 loc,
                 stmts: leak_stmts(vec![guard_call(after)]),
+                body_loc: loc,
             }),
         },
         loc,

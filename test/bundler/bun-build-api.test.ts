@@ -1,20 +1,23 @@
 import assert from "assert";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
   bunRun,
+  expectRssDeltaBelow,
   isASAN,
   isDebug,
-  isMacOS,
   isWindows,
+  MAX_PATH_BYTES,
+  substDrive,
   tempDir,
   tempDirWithFiles,
   tempDirWithFilesAnon,
 } from "harness";
 import path, { join } from "path";
 import { SourceMapConsumer } from "source-map";
+import { unsupported } from "../aot/harness/commands";
 import { buildNoThrow } from "./buildNoThrow";
 
 describe("Bun.build", () => {
@@ -44,6 +47,100 @@ describe("Bun.build", () => {
     expect(await build.outputs[0].text()).toEqualIgnoringWhitespace(".hello{color:#00f}.hi{color:red}\n");
   });
 
+  test.skipIf(isWindows)("outputs[].path keeps a backslash in outdir and naming", async () => {
+    using dir = tempDir("bun-build-api-backslash", { "entry.js": `console.log(1);` });
+
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      outdir: join(String(dir), "a\\b"),
+      naming: "c\\..\\[name].[ext]",
+    });
+
+    expect(outputs.map(output => output.path)).toEqual([join(String(dir), "a\\b", "c\\..\\entry.js")]);
+    expect(await outputs[0].text()).toContain("console.log(1);");
+  });
+
+  test.skipIf(isWindows)("a backslash in the name of a source does not lead a browser to another host", async () => {
+    using dir = tempDir("bun-build-api-backslash-source", {
+      "entry.js": `
+        import image from "./image.png";
+        console.log(image, import("./lazy.js"), import("./dir/a.js"), import("./root/host.js"), import("./second.js"));`,
+      "\\host\\image.png": "image",
+      "\\host\\lazy.js": "export default 1;",
+      "\\host/a.js": "export default 2;",
+      "\\/host.js": "export default 3;",
+      "\\host\\second.js": "export default 4;",
+    });
+    symlinkSync("\\host\\image.png", join(String(dir), "image.png"));
+    symlinkSync("\\host\\lazy.js", join(String(dir), "lazy.js"));
+    symlinkSync("\\host", join(String(dir), "dir"));
+    symlinkSync("\\", join(String(dir), "root"));
+    symlinkSync("\\host\\second.js", join(String(dir), "second.js"));
+
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js"), join(String(dir), "second.js")],
+      splitting: true,
+      publicPath: "/",
+      naming: { chunk: "[dir]/[name].[ext]", asset: "[name].[ext]" },
+    });
+
+    const text = await outputs.find(output => output.path.endsWith("entry.js"))!.text();
+    expect([...text.matchAll(/(?:=|import\()\s*"(\/.*?)"/g)].map(match => match[1]).sort()).toEqual([
+      "/%5Chost%5Csecond.js",
+      "/_/host.js",
+      "/_host/a.js",
+      "/_host_image.png",
+      "/_host_lazy.js",
+    ]);
+  });
+
+  test("process.chdir() during a build does not change the paths between outputs", async () => {
+    const files: Record<string, string> = { "a/.keep": "", "b/c/d/.keep": "" };
+    for (let i = 0; i < 100; i++) files[`src/lazy${i}.js`] = `export default ${i};`;
+    for (let page = 0; page < 20; page++) {
+      files[`src/pages/p${page}.js`] = Array.from({ length: 100 }, (_, i) => `import("../lazy${i}.js");`).join("\n");
+    }
+    files["build.js"] = `
+      const root = import.meta.dir;
+      const entrypoints = Array.from({ length: 20 }, (_, page) => root + "/src/pages/p" + page + ".js");
+      const specifiers = new Set();
+      for (let round = 0; round < ${isDebug ? 2 : 20}; round++) {
+        let done = false;
+        const build = Bun.build({ entrypoints, root: root + "/src", splitting: true, naming: { chunk: "chunks/[name].js" } });
+        build.finally(() => (done = true));
+        while (!done) {
+          for (let i = 0; i < 50; i++) process.chdir(root + (i % 2 ? "/a" : "/b/c/d"));
+          await new Promise(setImmediate);
+        }
+        for (const output of (await build).outputs)
+          for (const [, directory] of (await output.text()).matchAll(/import\\("(.*\\/)/g)) specifiers.add(directory);
+      }
+      console.log(...specifiers);
+    `;
+    using dir = tempDir("bun-build-api-chdir", files);
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("../chunks/");
+  });
+
+  test("a file imported by its default type and with { type: 'file' } is one output", async () => {
+    using dir = tempDir("bun-build-api-file-twice", {
+      "entry.ts": `
+        import a from "./data.wasm";
+        import b from "./data.wasm" with { type: "file" };
+        console.log(a, b);
+      `,
+      "data.wasm": "wasm",
+    });
+
+    const build = await Bun.build({ entrypoints: [join(String(dir), "entry.ts")], target: "bun" });
+
+    expect(build.outputs.map(output => output.kind)).toEqual(["entry-point", "asset"]);
+    const [, asset] = build.outputs;
+    const name = path.basename(asset.path);
+    expect(await asset.text()).toBe("wasm");
+    // Both imports name it.
+    expect((await build.outputs[0].text()).split(name)).toHaveLength(2 + 1);
+  });
+
   test("bytecode works", async () => {
     const dir = tempDirWithFiles("bun-build-api-bytecode", {
       "package.json": `{}`,
@@ -70,6 +167,70 @@ describe("Bun.build", () => {
     expect(build.outputs[0].kind).toBe("entry-point");
     expect(build.outputs[1].kind).toBe("bytecode");
     expect(await bunRun(build.outputs[0].path)).toSpawn("world");
+  });
+
+  // Bytecode is counted among the outputs before it is generated. JSC rejects this regular expression, which the
+  // bundler passes through, so the chunk ends up without bytecode: every other output must still be there.
+  describe.each(["in memory", "outdir"])("a chunk whose bytecode cannot be generated (%s)", form => {
+    const files = {
+      "package.json": `{}`,
+      "logo.png": "PNGDATA",
+      "data.bin": "BINDATA",
+    };
+    const unparseable = String.raw`/\p{NotAProperty}/u`;
+
+    test("keeps the other outputs", async () => {
+      using dir = tempDir("bun-build-api-bytecode-failed", {
+        ...files,
+        "index.js": `
+          const logo = require("./logo.png");
+          const data = require("./data.bin");
+          console.log(typeof logo, typeof data);
+          exports.bad = s => ${unparseable}.test(s);
+        `,
+      });
+      const build = await Bun.build({
+        entrypoints: [join(String(dir), "index.js")],
+        ...(form === "outdir" ? { outdir: join(String(dir), "out") } : {}),
+        target: "bun",
+        format: "cjs",
+        bytecode: true,
+        loader: { ".bin": "file" },
+      });
+      const outputs = await Promise.all(
+        build.outputs.map(async output => ({
+          kind: output?.kind,
+          text: output?.kind === "asset" ? await output.text() : "",
+        })),
+      );
+      expect(outputs.sort((a, b) => (a.kind + a.text).localeCompare(b.kind + b.text))).toEqual([
+        { kind: "asset", text: "BINDATA" },
+        { kind: "asset", text: "PNGDATA" },
+        { kind: "entry-point", text: "" },
+      ]);
+    });
+  });
+
+  // Bytecode is for JavaScript chunks: the CSS chunk of a JavaScript entry point is not one, and is not counted as one.
+  test("bytecode is not generated for the CSS chunk of an entry point", async () => {
+    using dir = tempDir("bun-build-api-bytecode-css", {
+      "logo.png": "PNGDATA",
+      "empty.css": "/* nothing */\n",
+      "index.js": `
+        import "./empty.css";
+        const logo = require("./logo.png");
+        console.log(typeof logo);
+      `,
+    });
+    const build = await Bun.build({
+      entrypoints: [join(String(dir), "index.js")],
+      outdir: join(String(dir), "out"),
+      target: "bun",
+      format: "cjs",
+      bytecode: true,
+    });
+    expect(build.outputs.map(output => output?.kind).sort()).toEqual(["asset", "asset", "bytecode", "entry-point"]);
+    expect(readdirSync(join(String(dir), "out")).filter(file => file.endsWith(".jsc"))).toEqual(["index.js.jsc"]);
   });
 
   const nestedSource = `
@@ -241,11 +402,11 @@ describe("Bun.build", () => {
         console.log(JSON.stringify({ base, after }));
       `,
     });
-    // Linux/Windows release, 20k functions: ~+65 MB without freeing the VM, about level with the baseline with it.
+    // Release, 20k functions: ~+65 MB without freeing the VM, about level with the baseline with it.
     // Debug/ASAN parse far slower and hold freed pages in quarantine, so they get a smaller module and only guard against
-    // gross retention. macOS reports +230-280 MB here even with the VM freed (the pages leave RSS lazily), so same there.
+    // gross retention.
     const slow = isASAN || isDebug;
-    const [functions, limit] = slow ? [3000, 400] : [20000, isMacOS ? 400 : 40];
+    const [functions, limit] = slow ? [3000, 400] : [20000, 40];
     await using proc = Bun.spawn({
       cmd: [bunExe(), "retained-fixture.ts", String(functions), String(limit)],
       env: bunEnv,
@@ -258,6 +419,137 @@ describe("Bun.build", () => {
     expect(exitCode).toBe(0);
     const { base, after } = JSON.parse(stdout);
     expect(after - base).toBeLessThanOrEqual(limit);
+  });
+
+  // A pool thread holds a build's ASTs until it tears its worker down; macOS and Windows read files on a second pool.
+  // The 250ms load outlasts an idle pool thread's first park (100ms, timed), so they are all parked for good at the end.
+  // With `aot` the compiler's own front end loads the files. It parses each file that may hold components on a worker of the bundler,
+  // which runs the React Compiler as a bundle does.
+  test.concurrent.each([
+    { env: {}, options: {} },
+    { env: { BUN_FEATURE_FLAG_FORCE_IO_POOL: "1" }, options: {} },
+    ...(unsupported ? [] : [{ env: {}, options: { compile: { aot: true, outfile: "./out" }, reactCompiler: true } }]),
+  ])(
+    "every pool thread a build ran on tears its worker down once the build is done %j",
+    async ({ env, options }) => {
+      const files: Record<string, string> = { "entry.js": `export * from "slow";\n` };
+      for (let i = 0; i < 32; i++) {
+        files[`m${i}.js`] =
+          `const useNumber = n => n;\nexport function f${i}(a, b) { for (let j = 0; j < b; j++) a += useNumber(j) ^ ${i}; return { a, b }; }\n`;
+        files["entry.js"] += `export * from "./m${i}.js";\n`;
+      }
+      files["worker-teardown-fixture.ts"] = /* ts */ `
+        import { bundlerWorkerLiveCount } from "bun:internal-for-testing";
+        let hadWorkers = false;
+        const slow = {
+          name: "slow",
+          setup(build) {
+            build.onResolve({ filter: /^slow$/ }, () => ({ path: "slow", namespace: "slow" }));
+            build.onLoad({ filter: /.*/, namespace: "slow" }, async () => {
+              await Bun.sleep(250);
+              hadWorkers = bundlerWorkerLiveCount() > 0;
+              return { contents: "export const slow = 1;", loader: "js" };
+            });
+          },
+        };
+        const options = JSON.parse(process.argv[2]);
+        if (!(await Bun.build({ entrypoints: ["./entry.js"], target: "bun", plugins: [slow], ...options })).success) throw new Error("build failed");
+        const deadline = Date.now() + 5000;
+        while (bundlerWorkerLiveCount() > 0 && Date.now() < deadline) await Bun.sleep(5);
+        console.log(hadWorkers, bundlerWorkerLiveCount());
+      `;
+      using dir = tempDir("bun-build-api-worker-teardown", files);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "worker-teardown-fixture.ts", JSON.stringify(options)],
+        env: { ...bunEnv, ...env },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("true 0\n");
+      expect(exitCode).toBe(0);
+    },
+    60_000,
+  );
+
+  test("ignores a corrupted or truncated .jsc sidecar", async () => {
+    using dir = tempDir("bun-build-api-bytecode-corrupt", {
+      "app.ts": `
+        const K: number = 83;
+        function f(x: number) { let s = 0; for (let j = 0; j < x; j++) s += (j * K) % 7; return s; }
+        class C { v = K; m() { return this.v * 3 + "-72"; } }
+        console.log("PROG", K, f(20), new C().m(), [1, 2, 3].map(n => n + K).join(","));
+      `,
+    });
+    const build = await Bun.build({
+      entrypoints: [join(dir, "app.ts")],
+      outdir: join(dir, "out"),
+      target: "bun",
+      bytecode: true,
+    });
+    expect(build.success).toBe(true);
+    const js = join(dir, "out", "app.js");
+    const jsc = js + ".jsc";
+    const pristine = readFileSync(jsc);
+    expect(pristine.length).toBeGreaterThan(256);
+
+    const run = async () => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), js],
+        env: { ...bunEnv, BUN_JSC_verboseDiskCache: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    };
+    const expected = "PROG 83 62 249-72 84,85,86\n";
+
+    // Sanity check: the intact sidecar is used.
+    let result = await run();
+    expect(result.stdout).toBe(expected);
+    expect(result.stderr).toContain("[Disk Cache] Cache hit");
+    expect(result.exitCode).toBe(0);
+
+    const variants: Array<[string, Buffer]> = [
+      ["truncated to 32 bytes", pristine.subarray(0, 32)],
+      ["truncated by one byte", pristine.subarray(0, pristine.length - 1)],
+      [
+        "one flipped byte",
+        (() => {
+          const b = Buffer.from(pristine);
+          b[pristine.length >> 1] ^= 0xff;
+          return b;
+        })(),
+      ],
+      [
+        "header smashed",
+        (() => {
+          const b = Buffer.from(pristine);
+          b.fill(0xff, 48, 160);
+          return b;
+        })(),
+      ],
+      ["trailing garbage", Buffer.concat([pristine, Buffer.from("garbage")])],
+    ];
+    for (const [name, bytes] of variants) {
+      writeFileSync(jsc, bytes);
+      result = await run();
+      expect({ name, stdout: result.stdout }).toEqual({ name, stdout: expected });
+      expect(result.stderr).not.toContain("[Disk Cache] Cache hit");
+      expect(result.exitCode).toBe(0);
+    }
+  });
+
+  test.skipIf(isWindows)("`sources` of a source map counts an outdir with a backslash as one directory", async () => {
+    using dir = tempDir("build-backslash-sources", { "entry.js": "console.log(1);" });
+    await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      outdir: join(String(dir), "o\\p"),
+      sourcemap: "external",
+    });
+    expect((await Bun.file(join(String(dir), "o\\p", "entry.js.map")).json()).sources).toEqual(["../entry.js"]);
   });
 
   test("passing undefined doesnt segfault", () => {
@@ -340,6 +632,39 @@ describe("Bun.build", () => {
       sourcemap: "external",
       external: ["@minecraft"],
     });
+  });
+
+  test.skipIf(isWindows)("fails the build when the bundler thread can't start", async () => {
+    const script = `
+      const fs = require("fs");
+      const fds = [];
+      const options = { entrypoints: ["/entry.js"], files: { "/entry.js": "console.log(1)" }, throw: false };
+      const failed = await Bun.build({
+        ...options,
+        // Bun.build reads this option after it opens the root directory, so run out of fds here.
+        get throw() {
+          try {
+            while (true) fds.push(fs.openSync("/dev/null", "r"));
+          } catch (e) {
+            if (e.code !== "EMFILE") throw e;
+          }
+          return false;
+        },
+      });
+      for (const fd of fds) fs.closeSync(fd);
+      const retried = await Bun.build(options);
+      console.log(JSON.stringify([failed.success, failed.logs.map(log => log.message), retried.success]));
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", 'ulimit -n 256 && exec "$0" -e "$1"', bunExe(), script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([false, ["Failed to start the bundler thread: EMFILE"], true]);
+    expect(exitCode).toBe(0);
   });
 
   test("invalid options throws", async () => {
@@ -584,6 +909,47 @@ describe("Bun.build", () => {
     expect(blob.loader).toBe("jsx");
     expect(blob.sourcemap).toBe(null);
     Bun.gc(true);
+  });
+
+  // [hash] is 8 characters (40 bits of the content hash); with a few thousand
+  // `--splitting` chunks two of them print the same name about once per
+  // million builds and the build fails with "Multiple files share the same
+  // output path". [hashN] prints N ≤ 13 characters; [hash13] carries all 64 bits.
+  test("[hashN] prints N characters of the content hash", async () => {
+    const dir = tempDirWithFiles("build-hash-width", {
+      "a.js": `export default "a" + (await import("./shared.js")).default;`,
+      "b.js": `export default "b" + (await import("./shared.js")).default;`,
+      "shared.js": `export default "shared";`,
+    });
+    const hashes = async (naming: string) => {
+      const build = await Bun.build({
+        entrypoints: [join(dir, "a.js"), join(dir, "b.js")],
+        splitting: true,
+        naming: { entry: `[name]-${naming}.[ext]`, chunk: `chunk-${naming}.[ext]` },
+      });
+      expect(build.success).toBe(true);
+      for (const output of build.outputs) {
+        expect(path.basename(output.path)).toEndWith(`-${output.hash}.js`);
+      }
+      return Object.fromEntries(
+        build.outputs.map(o => [path.basename(o.path).replace(/-[0-9a-z]+\.js$/, ""), o.hash!]),
+      );
+    };
+    // The naming template is itself part of the content hash, so values are
+    // only comparable within one template; check widths.
+    for (const [naming, width] of [
+      ["[hash]", 8],
+      ["[hash8]", 8],
+      ["[hash10]", 10],
+      ["[hash13]", 13],
+      ["[hash99]", 13],
+    ] as const) {
+      const h = await hashes(naming);
+      expect(Object.keys(h).sort()).toEqual(["a", "b", "chunk"]);
+      for (const value of Object.values(h)) {
+        expect(value).toMatch(new RegExp(`^[0-9a-z]{${width}}$`));
+      }
+    }
   });
 
   test("BuildArtifact properties + entry.naming", async () => {
@@ -898,6 +1264,90 @@ describe("Bun.build", () => {
     expect(x.logs[0].message).toContain("Maximum call stack size exceeded while generating code for this file");
   });
 
+  // The linker walks the graph on the bundler thread, which has a 2 MiB stack.
+  // Run Bun.build() in a child process so a stack overflow shows up as a signal exit.
+  const deepGraphTimeout = 60_000;
+  async function buildDeepGraphInChild(files: Record<string, string>, entrypoint: string) {
+    using dir = tempDir("build-api-deep-graph", {
+      ...files,
+      "build-deep-graph.ts": `
+        const result = await Bun.build({
+          entrypoints: [import.meta.dir + "/" + process.argv[2]],
+          outdir: import.meta.dir + "/out",
+          throw: false,
+        });
+        console.log(
+          JSON.stringify({
+            success: result.success,
+            logs: result.logs.map(log => log.message),
+            entryText: result.success ? await result.outputs[0].text() : undefined,
+          }),
+        );
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build-deep-graph.ts", entrypoint],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return JSON.parse(stdout) as { success: boolean; logs: string[]; entryText: string | undefined };
+  }
+
+  test.concurrent(
+    "bundles a chain of 3000 CSS @imports or fails with a build error",
+    async () => {
+      // The depth limit depends on the build, so accept either result.
+      const length = 3000;
+      const files: Record<string, string> = {};
+      for (let i = 0; i < length; i++) {
+        files[`c${i}.css`] = (i + 1 < length ? `@import "./c${i + 1}.css";\n` : "") + `.c${i} { color: red; }\n`;
+      }
+      const result = await buildDeepGraphInChild(files, "c0.css");
+      if (result.success) {
+        expect(result.logs).toEqual([]);
+        const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
+        expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
+      } else {
+        expect(result.logs).toEqual(['Maximum call stack size exceeded while following this "@import" chain']);
+      }
+    },
+    deepGraphTimeout,
+  );
+
+  test.concurrent("bundles a `composes` cycle that doesn't include the exported class", async () => {
+    const result = await buildDeepGraphInChild(
+      {
+        "styles.module.css": `.x { composes: b; }\n.b { composes: c; }\n.c { composes: b; }\n`,
+        "entry.js": `import styles from "./styles.module.css";\nconsole.log(styles.x);\n`,
+      },
+      "entry.js",
+    );
+    expect(result.logs).toEqual([]);
+    expect(result.entryText).toMatch(/x: "c_[\w-]+ b_[\w-]+ x_[\w-]+"/);
+    expect(result.entryText).toMatch(/b: "c_[\w-]+ b_[\w-]+"/);
+    expect(result.entryText).toMatch(/c: "b_[\w-]+ c_[\w-]+"/);
+  });
+
+  test.concurrent(
+    "bundles a chain of 2500 `export *` re-exports that ends in a CommonJS module",
+    async () => {
+      const length = 2500;
+      const files: Record<string, string> = { "entry.js": `import { v } from "./m0.js";\nconsole.log(v);\n` };
+      for (let i = 0; i < length; i++) {
+        files[`m${i}.js`] = i + 1 < length ? `export * from "./m${i + 1}.js";\n` : `module.exports = { v: "tail" };\n`;
+      }
+      const result = await buildDeepGraphInChild(files, "entry.js");
+      expect(result.logs).toEqual([]);
+      expect(result.success).toBe(true);
+    },
+    deepGraphTimeout,
+  );
+
   test.concurrent("warnings do not fail a build", async () => {
     const x = await Bun.build({
       entrypoints: [join(import.meta.dir, "./fixtures/jsx-warning/index.jsx")],
@@ -947,6 +1397,147 @@ describe("Bun.build", () => {
         });
       }).toThrow("Expected plugin to be an object");
     }
+  });
+
+  describe("a plugin setup() that is still pending", () => {
+    const input = { entrypoints: ["/a.js"], files: { "/a.js": "console.log(VALUE);" } };
+
+    test("returns at once and runs the remaining setups in order", async () => {
+      const events: string[] = [];
+      const step = async (name: string) => {
+        events.push(name);
+        await new Promise(setImmediate);
+        events.push(name + " done");
+      };
+      const build = Bun.build({
+        ...input,
+        plugins: [
+          {
+            name: "first",
+            async setup(build) {
+              build.onStart(() => step("onStart"));
+              await step("first");
+              build.config.define = { VALUE: "1" };
+            },
+          },
+          {
+            name: "second",
+            async setup(build) {
+              await step("second sees " + build.config.define!.VALUE);
+              build.config.define!.VALUE = "2";
+            },
+          },
+        ],
+      });
+      events.push("returned");
+      Bun.gc(true);
+      expect(await (await build).outputs[0].text()).toContain("console.log(2)");
+      expect(events).toEqual([
+        "onStart",
+        "first",
+        "returned",
+        "onStart done",
+        "first done",
+        "second sees 1",
+        "second sees 1 done",
+      ]);
+    });
+
+    test.each<[string, Bun.BunPlugin["setup"], string]>([
+      ["rejects", () => Promise.reject(new Error("from setup")), "from setup"],
+      ["waits for an onStart() that rejects", b => void b.onStart(() => Promise.reject(new Error("start"))), "start"],
+      ["makes the config invalid", async b => void (await 0, (b.config.format = "x" as any)), "format must be one of"],
+    ])("rejects the promise if it %s", async (_, setup, message) => {
+      const build = Bun.build({ ...input, plugins: [{ name: "p", setup }] });
+      await expect(build).rejects.toThrow(message);
+    });
+
+    test("skips the plugins after one that rejects", async () => {
+      let ran = false;
+      const build = Bun.build({
+        ...input,
+        plugins: [
+          { name: "first", setup: () => Promise.reject(new Error("from setup")) },
+          { name: "second", setup: () => void (ran = true) },
+        ],
+      });
+      await expect(build).rejects.toThrow("from setup");
+      expect(ran).toBe(false);
+    });
+
+    test("reads the plugin after it once it has finished", async () => {
+      const plugins: Bun.BunPlugin[] = [
+        { name: "first", setup: async build => void (await 0, (build.config.plugins[1] = { name: "" } as any)) },
+        { name: "second", setup() {} },
+      ];
+      await expect(Bun.build({ ...input, plugins })).rejects.toThrow("Expected plugin to have a non-empty name");
+    });
+
+    test.concurrent("does not call Promise.prototype.then", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `delete Promise.prototype.then;
+           const plugins = [{ name: "p", setup: () => new Promise(setImmediate) }];
+           console.log((await Bun.build({ ...${JSON.stringify(input)}, plugins })).success);`,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("does not keep the process alive or leak the plugin if it never settles", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `Bun.build({ entrypoints: ["/a.js"], plugins: [{ name: "p", setup: () => new Promise(() => {}) }] });
+           console.log(require("bun:jsc").heapStats().protectedObjectTypeCounts.BundlerPlugin ?? 0);`,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("0\n");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test.concurrent.each(["g", "y", "u", "s", "d"])("a /%s plugin filter matches every module", async flags => {
+    using dir = tempDir("plugin-filter-flags", {
+      "entry.ts": `import a from "virt:one"; import b from "virt:two"; import c from "virt:three"; console.log(a, b, c);`,
+    });
+    let resolves = 0;
+    let loads = 0;
+    const result = await Bun.build({
+      entrypoints: [join(String(dir), "entry.ts")],
+      throw: false,
+      plugins: [
+        {
+          name: "filter-flags",
+          setup(b) {
+            b.onResolve({ filter: new RegExp("^virt:", flags) }, args => {
+              resolves++;
+              return { path: args.path, namespace: "virt" };
+            });
+            b.onLoad({ filter: new RegExp("^virt:", flags), namespace: "virt" }, args => {
+              loads++;
+              return { contents: `export default ${JSON.stringify(args.path)};`, loader: "js" };
+            });
+          },
+        },
+      ],
+    });
+    expect({ success: result.success, resolves, loads, errors: result.logs.map(l => l.message) }).toEqual({
+      success: true,
+      resolves: 3,
+      loads: 3,
+      errors: [],
+    });
   });
 
   test.concurrent("hash considers cross chunk imports", async () => {
@@ -1388,6 +1979,60 @@ describe.concurrent("sourcemap positions", () => {
       }
     });
   });
+
+  // Chunk paths and split-require chunk ids are substituted into the output
+  // after printing; when the linker widens some `[hash]` names to keep them
+  // distinct, the substituted strings differ in length from one another and
+  // the mappings after them must still line up.
+  test("tokens after chunk paths whose [hash] names were widened", async () => {
+    const n = 40;
+    const files: Record<string, string> = {};
+    for (let i = 0; i < n; i++) files[`m${i}.js`] = `export const v = ${i};\n`;
+    const imports = Array.from({ length: n }, (_, i) => `import("./m${i}.js")`).join(", ");
+    const requires = Array.from({ length: n }, (_, i) => `require("./m${i}.js")`).join(", ");
+    const source = [
+      `export const mods = [${imports}, "__A__"];`,
+      `export const reqs = () => [${requires}, "__B__"];`,
+      `export function c1() { throw new Error("C"); }`,
+      ``,
+    ].join("\n");
+    files["in.js"] = source;
+    const dir = tempDirWithFiles("build-sourcemap-widened-hash", files);
+
+    const build = await Bun.build({
+      entrypoints: [join(dir, "in.js")],
+      outdir: join(dir, "out"),
+      splitting: true,
+      target: "bun",
+      naming: { entry: "[name].[ext]", chunk: "c[hash1].[ext]" },
+      sourcemap: "external",
+    });
+    expect(build.success).toBe(true);
+    const chunks = build.outputs.filter(o => o.kind === "chunk").map(o => path.basename(o.path));
+    expect(chunks.length).toBe(n);
+    expect(new Set(chunks).size).toBe(n);
+    // 40 names cannot all differ in one character of a 32-character alphabet.
+    expect(chunks.some(c => c.length > "cX.js".length)).toBe(true);
+
+    const entry = build.outputs.find(o => o.kind === "entry-point")!;
+    const generated = await entry.text();
+    for (const c of chunks) expect(generated).toContain(c);
+    const map = await build.outputs.find(o => o.kind === "sourcemap" && o.path === entry.path + ".map")!.json();
+
+    const lineColumn = (text: string, index: number) => {
+      const before = text.slice(0, index);
+      return { line: before.split("\n").length, column: index - (before.lastIndexOf("\n") + 1) };
+    };
+    await SourceMapConsumer.with(map, null, consumer => {
+      // "__A__" and "__B__" sit on the same generated line as, and after, the
+      // forty substituted chunk paths.
+      for (const token of ['"__A__"', '"__B__"', 'new Error("C")']) {
+        expect(generated.indexOf(token)).toBeGreaterThan(0);
+        const { line, column } = consumer.originalPositionFor(lineColumn(generated, generated.indexOf(token)));
+        expect({ token, line, column }).toEqual({ token, ...lineColumn(source, source.indexOf(token)) });
+      }
+    });
+  });
 });
 
 const originalCwd = process.cwd() + "";
@@ -1424,6 +2069,19 @@ export { greeting };`,
     } finally {
       process.chdir(originalCwd);
     }
+  });
+
+  test("a backslash separates, as in --tsconfig-override", async () => {
+    using dir = tempDir("tsconfig-api-backslash", {
+      "cfg/ts.json": JSON.stringify({ compilerOptions: { strict: false, paths: { which: ["../real.ts"] } } }),
+      "real.ts": `export default "real";`,
+      "index.ts": `export { default } from "which"; export let loose: number = null;`,
+    });
+    process.chdir(String(dir));
+    const { outputs } = await Bun.build({ entrypoints: ["./index.ts"], tsconfig: "./cfg\\ts.json", dts: true });
+    process.chdir(originalCwd);
+    expect(outputs.map(output => path.basename(output.path))).toContain("index.aot.ts");
+    expect(await outputs[0].text()).toContain(`"real"`);
   });
 
   test("should work from nested directories", async () => {
@@ -1489,6 +2147,107 @@ export { greeting };`,
     } finally {
       process.chdir(originalCwd);
     }
+  });
+
+  // The file has a name that is not looked for, and says something else than those that are.
+  test("is read in place of every tsconfig.json, by that build only", async () => {
+    const paths = (to: string) => JSON.stringify({ compilerOptions: { paths: { which: [to] } } });
+    const entry = `import { which } from "which";\nexport { which };\n`;
+    using dir = tempDir("tsconfig-api-in-place", {
+      "tsconfig.json": paths("./default.ts"),
+      "custom.json": paths("./custom.ts"),
+      "configs/extending.json": JSON.stringify({ extends: "../custom.json" }),
+      "default.ts": `export const which = "default";\n`,
+      "custom.ts": `export const which = "custom";\n`,
+      "a.ts": entry,
+      "pkg/tsconfig.json": paths("./own.ts"),
+      "pkg/own.ts": `export const which = "own";\n`,
+      "pkg/b.ts": entry,
+      "build.ts": `
+        const build = async (entry: string, tsconfig?: string) => {
+          const { success, outputs, logs } = await Bun.build({ entrypoints: [entry], tsconfig, throw: false });
+          if (!success) return logs.map(log => log.message.replace(/".*[\\\\/]/, '"'));
+          return /which = "(\\w+)"/.exec(await outputs[0].text())?.[1];
+        };
+        console.log(
+          JSON.stringify({
+            // The first to see "pkg".
+            first: await build("./pkg/b.ts", "./custom.json"),
+            without: [await build("./pkg/b.ts"), await build("./a.ts")],
+            with: [await build("./a.ts", "./custom.json"), await build("./a.ts", "pkg/tsconfig.json")],
+            extending: await build("./a.ts", "./configs/extending.json"),
+            // The "tsconfig.json" in it, as for "tsc -p".
+            directory: [await build("./a.ts", "pkg"), await build("./a.ts", "./pkg/"), await build("./a.ts", "configs")],
+            atOnce: await Promise.all([
+              build("./a.ts", "./custom.json"),
+              build("./a.ts"),
+              build("./pkg/b.ts", "./custom.json"),
+              build("./pkg/b.ts"),
+            ]),
+            imported: [(await import("./pkg/b.ts")).which, (await import("./a.ts")).which],
+            missing: await build("./a.ts", "./nowhere.json"),
+          }),
+        );
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+      stdout: {
+        first: "custom",
+        without: ["own", "default"],
+        with: ["custom", "own"],
+        extending: "custom",
+        directory: ["own", "own", [`Cannot find tsconfig file "tsconfig.json"`]],
+        atOnce: ["custom", "default", "custom", "own"],
+        imported: ["own", "default"],
+        missing: [`Cannot find tsconfig file "nowhere.json"`],
+      },
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // What is wrong with a file that is not read is not an error. Only the build sees "project".
+  test.each(["Bun.build", "bun build"])("%s: a tsconfig.json that is not read has no errors", async command => {
+    using dir = tempDir("tsconfig-api-broken", {
+      "project/tsconfig.json": `{ "compilerOptions": { "paths": `,
+      "project/custom.json": JSON.stringify({ compilerOptions: { paths: { which: ["./custom.ts"] } } }),
+      "project/custom.ts": `export const which = "custom";\n`,
+      "project/a.ts": `import { which } from "which";\nconsole.log(which);\n`,
+      "build.ts": `
+        const { outputs } = await Bun.build({ entrypoints: ["./project/a.ts"], tsconfig: "project/custom.json" });
+        console.log(await outputs[0].text());
+      `,
+    });
+    const cmd =
+      command === "Bun.build" ? ["build.ts"] : ["build", "--tsconfig-override=project/custom.json", "project/a.ts"];
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...cmd], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ bundled: /which = "(\w+)"/.exec(stdout)?.[1], stderr }).toEqual({ bundled: "custom", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(["5", '"text"', "[]"])("onEnd is not affected by Object.prototype.onEndCallbacks = %s", async value => {
+    using dir = tempDir("onend-object-prototype", {
+      "index.ts": `console.log("hello");`,
+      "build.ts": `
+        Object.prototype.onEndCallbacks = ${value};
+        const inherited = Object.prototype.onEndCallbacks;
+        const calls = [];
+        const plugin = name => ({ name, setup(builder) { builder.onEnd(result => { calls.push(name + ":" + result.success); }); } });
+        const withOnEnd = await Bun.build({ entrypoints: ["./index.ts"], plugins: [plugin("a"), plugin("b")] });
+        const withoutOnEnd = await Bun.build({ entrypoints: ["./index.ts"], plugins: [{ name: "c", setup() {} }] });
+        console.log(JSON.stringify({ calls, success: [withOnEnd.success, withoutOnEnd.success], inherited: inherited.length ?? null }));
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ out: JSON.parse(stdout.trim() || "null"), stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({
+      out: { calls: ["a:true", "b:true"], success: [true, true], inherited: JSON.parse(value).length ?? null },
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("onEnd fires before promise resolves with throw: true", async () => {
@@ -1693,7 +2452,7 @@ test.skipIf(!isDebug && !isASAN)(
     const dir = tempDirWithFiles("bun-build-inline-sourcemap-leak", {
       "entry.ts": "export const a = 1;\n/* " + Buffer.alloc(30 * 1024 * 1024, "x").toString() + " */\n",
       "run.ts": `
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const entry = process.argv[2];
         async function build() {
           const res = await Bun.build({ entrypoints: [entry], sourcemap: "inline" });
@@ -1728,6 +2487,24 @@ test.skipIf(!isDebug && !isASAN)(
   },
   120_000,
 );
+
+test("Bun.build does not leak its options when define is invalid", async () => {
+  const code = `
+    const banner = Buffer.alloc(8 * 1024 * 1024, "/").toString();
+    const options = { entrypoints: ["/a.js"], files: { "/a.js": "" }, banner, define: { a: "{{{" }, throw: false };
+    async function build(count) {
+      for (let i = 0; i < count; i++) {
+        if ((await Bun.build(options)).success) throw new Error("the define is not valid");
+      }
+      Bun.gc(true);
+      return process.memoryUsage.rss();
+    }
+    const before = await build(5);
+    console.log(JSON.stringify({ deltaMiB: ((await build(25)) - before) / 1024 / 1024 }));
+  `;
+  // One banner per build is 200 MiB.
+  await expectRssDeltaBelow(["-e", code], { release: 80, debug: 100 });
+});
 
 // Regression: src/js_printer/renamer.zig:592 `assignNamesRecursiveWithNumberScope`
 // walks a linear single-child scope chain in a `while(true)` loop, allocating a
@@ -1772,7 +2549,7 @@ test.skip("Bun.build NumberRenamer does not leak intermediate NumberScope.name_c
   const dir = tempDirWithFiles("bun-build-number-renamer-leak", {
     "entry.js": entry,
     "run.ts": `
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const entry = process.argv[2];
         async function build() {
           // No identifier minification → NumberRenamer path (not MinifyRenamer).
@@ -2017,6 +2794,40 @@ test("sourcemap sourcesContent is valid JSON when source contains C0 control cha
   expect(parsed.sourcesContent[0]).toBe(source);
 });
 
+test("Bun.build sees a file that was written after an earlier build listed the folder", async () => {
+  using dir = tempDir("build-sees-a-new-file", {
+    "first.js": `import "./held.js";`,
+    "held.js": ``,
+    "second.js": `import value from "./late.js"; console.log(value);`,
+  });
+  const listed = Promise.withResolvers<void>();
+  const written = Promise.withResolvers<void>();
+  const first = Bun.build({
+    entrypoints: [join(String(dir), "first.js")],
+    plugins: [
+      {
+        name: "hold",
+        setup(build) {
+          build.onLoad({ filter: /held\.js$/ }, async () => {
+            listed.resolve();
+            await written.promise;
+            return { contents: "", loader: "js" };
+          });
+        },
+      },
+    ],
+  });
+  await listed.promise;
+  writeFileSync(join(String(dir), "late.js"), "export default 1;");
+  // Queued while the first build still runs.
+  const second = Bun.build({ entrypoints: [join(String(dir), "second.js")], throw: false });
+  written.resolve();
+  expect((await first).success).toBe(true);
+  const { logs, success } = await second;
+  expect(logs.map(String)).toEqual([]);
+  expect(success).toBe(true);
+});
+
 // Bun.build's link step waited for the shared thread pool to go *idle* rather than for its
 // own tasks, so any unrelated pool work extended the build by its full duration — a
 // node:fs read parked on a FIFO nobody writes made every later build hang forever.
@@ -2078,4 +2889,158 @@ test.skipIf(isWindows)(
     expect(exitCode).toBe(0);
   },
   30_000,
+);
+
+describe.concurrent("Bun.build with a path longer than the path buffer", () => {
+  const components = Math.ceil((MAX_PATH_BYTES * 1.25) / 201);
+
+  async function run(script: string) {
+    using dir = tempDir("bun-build-long-path", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const long = Array(${components}).fill(Buffer.alloc(200, "a").toString()).join("/");\n${script}`,
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test("fails the build when an in-memory entry point's directory is too long", async () => {
+    const message = "ENAMETOOLONG: Failed to get full path for directory";
+    expect(
+      await run(`
+        const entry = "/" + long + "/entry.js";
+        const build = await Bun.build({ entrypoints: [entry], files: { [entry]: "console.log(123)" }, throw: false });
+        console.log(build.success, build.logs.map(log => log.message.slice(0, ${message.length})));
+      `),
+    ).toEqual({
+      stdout: `false [ "${message}" ]\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("builds in memory when a naming template expands to a path that is too long to open", async () => {
+    expect(
+      await run(`
+        const build = await Bun.build({
+          entrypoints: ["/entry.js"],
+          files: { "/entry.js": "import('/dynamic.js')", "/dynamic.js": "console.log(123)" },
+          naming: { entry: long + "/[name].[ext]", chunk: long + "/[name]-[hash].[ext]" },
+          splitting: true,
+          throw: false,
+        });
+        console.log(build.success, build.outputs.map(output => output.path.length > long.length));
+      `),
+    ).toEqual({ stdout: "true [ true, true ]\n", stderr: "", exitCode: 0 });
+  });
+
+  test("fails the build when a naming template expands to a path that is too long to write", async () => {
+    expect(
+      await run(`
+        const build = await Bun.build({
+          entrypoints: ["/entry.js"],
+          files: { "/entry.js": "console.log(123)" },
+          naming: long + "/[name].[ext]",
+          outdir: "out",
+          throw: false,
+        });
+        console.log(build.success, build.logs.map(log => /^Output path for .* is too long/.test(log.message)));
+      `),
+    ).toEqual({ stdout: "false [ true ]\n", stderr: "", exitCode: 0 });
+  });
+
+  // A build with assertions stops at the NUL.
+  test.skipIf(isWindows || isDebug || isASAN)("an outdir that is too long is refused behind a NUL too", async () => {
+    using dir = tempDir("bun-build-api-outdir-nul", { "entry.js": "" });
+    const outdir = join(String(dir), "x/y") + "\0" + Buffer.alloc(MAX_PATH_BYTES, "/a").toString();
+
+    const { success } = await Bun.build({ entrypoints: [join(String(dir), "entry.js")], outdir, throw: false });
+
+    expect(success).toBe(false);
+    expect(readdirSync(String(dir))).toEqual(["entry.js"]);
+  });
+
+  test("fails the build when compile.outfile is too long", async () => {
+    const { stdout, stderr, exitCode } = await run(`
+      const build = await Bun.build({
+        entrypoints: ["/entry.js"],
+        files: { "/entry.js": "console.log(123)" },
+        compile: { outfile: long },
+        throw: false,
+      });
+      console.log(build.success);
+    `);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
+  });
+});
+
+test("the hash in a chunk's name follows everything that the chunk reaches, through a chain and round a cycle", async () => {
+  const count = 24;
+  const files: Record<string, string> = { "apart.js": `export const value = "apart";` };
+  // The chain runs from the last file to the first, and the first closes the cycle.
+  const text = (i: number, value: number) =>
+    `export const value = ${value}; export const next = () => import("./m${i === 0 ? count - 1 : i - 1}.js");`;
+  for (let i = 0; i < count; i++) files[`m${i}.js`] = text(i, i);
+  using dir = tempDir("chunk-names-follow-what-is-reached", files);
+  const names = async () => {
+    const build = await Bun.build({
+      entrypoints: [`${dir}/m${count - 1}.js`, `${dir}/apart.js`],
+      splitting: true,
+      naming: "[name]-[hash].[ext]",
+    });
+    return build.outputs.map(output => output.path.replaceAll("\\", "/").split("/").pop()!).sort();
+  };
+  const first = await names();
+  const again = await names();
+  writeFileSync(`${dir}/m0.js`, text(0, -1));
+  const changed = await names();
+  // Besides the files in the cycle there are apart.js and a chunk of shared helpers; neither imports anything from the cycle.
+  expect(first).toHaveLength(count + 2);
+  expect(again).toEqual(first);
+  expect(first.filter(name => !changed.includes(name))).toHaveLength(count);
+  expect(changed).toContain(first.find(name => name.startsWith("apart-"))!);
+});
+
+test.concurrent.skipIf(!isWindows).each(["api", "cli", "--no-bundle"])(
+  "does not overwrite an entry point in the root of a drive that stands for a directory (%s)",
+  async how => {
+    const source = "console.log(1); // source\n";
+    using dir = tempDir("build-subst-drive", {
+      "top.js": source,
+      "build.js": `await Bun.build({ entrypoints: [process.argv[2]], outdir: "out" });`,
+    });
+    using drive = substDrive(String(dir));
+    const entry = join(drive.root, "top.js");
+    const args =
+      how === "api" ? ["build.js", entry] : ["build", entry, "--outdir=out", ...(how === "cli" ? [] : [how])];
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: drive.root, env: bunEnv, stderr: "pipe" });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(readFileSync(join(String(dir), "top.js"), "utf8")).toBe(source);
+    expect(readdirSync(join(String(dir), "out"))).toEqual(["top.js"]);
+    expect(exitCode).toBe(0);
+  },
+);
+
+test.skipIf(!isWindows)(
+  "[dir] of an asset on a drive that stands for a directory is relative to the root",
+  async () => {
+    using dir = tempDir("build-subst-drive-asset", {
+      "src/index.js": `import logo from "./img/logo.png"; console.log(logo);`,
+      "src/img/logo.png": "png",
+    });
+    using drive = substDrive(String(dir));
+    const { outputs } = await Bun.build({
+      entrypoints: [join(drive.root, "src", "index.js")],
+      naming: { asset: "[dir]/[name].[ext]" },
+    });
+    expect(outputs.map(output => path.normalize(output.path)).sort()).toEqual(["img\\logo.png", "index.js"]);
+  },
 );

@@ -6,6 +6,10 @@
 #include "BunClientData.h"
 #include "JSEventEmitter.h"
 
+#if OS(WINDOWS)
+#include <uv/version.h>
+#endif
+
 namespace Zig {
 class GlobalObject;
 }
@@ -13,7 +17,28 @@ class GlobalObject;
 namespace Bun {
 using namespace JSC;
 
+// Bytes. phys_footprint (Activity Monitor's number) on macOS, the resident set size elsewhere.
 extern "C" int getRSS(size_t* rss);
+extern "C" int getPeakRSS(size_t* peak);
+
+#if OS(WINDOWS)
+inline constexpr char reportedLibuvVersion[] = STRINGIZE_VALUE_OF(UV_VERSION_MAJOR) "." STRINGIZE_VALUE_OF(UV_VERSION_MINOR) "." STRINGIZE_VALUE_OF(UV_VERSION_PATCH);
+#else
+inline constexpr char reportedLibuvVersion[] = "1.48.0";
+#endif
+
+#if OS(WINDOWS)
+// Mirrors CpuUsage in src/sys/windows_format/cpu_time.rs. Times are in microseconds.
+struct CpuUsage {
+    uint64_t user { 0 };
+    uint64_t system { 0 };
+};
+static_assert(sizeof(CpuUsage) == 16);
+
+// Return 0 or a libuv error code.
+extern "C" int Bun__Process__getCpuUsage(CpuUsage*);
+extern "C" int Bun__Process__getThreadCpuUsage(CpuUsage*);
+#endif
 
 class Process : public WebCore::JSEventEmitter {
     using Base = WebCore::JSEventEmitter;
@@ -30,10 +55,10 @@ class Process : public WebCore::JSEventEmitter {
     WriteBarrier<JSObject> m_nextTickFunction;
     // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/internal/bootstrap/switches/does_own_process_state.js#L113-L116
     WriteBarrier<JSString> m_cachedCwd;
-    WriteBarrier<Unknown> m_argv;
-    WriteBarrier<Unknown> m_execArgv;
     // The JS warning printer (ProcessObjectInternals createOnWarning), built on the first warning.
     WriteBarrier<JSObject> m_onWarning;
+    // A function of the library: it hands native code what it kept for a tick. No tick runs once the process exits.
+    WriteBarrier<JSObject> m_runsWhenProcessExits;
 
     void installDefaultWarningListener(JSC::VM&);
 
@@ -70,7 +95,6 @@ public:
 
     JSValue constructNextTickFn(JSC::VM& vm, Zig::GlobalObject* globalObject);
     void queueNextTick(JSC::JSGlobalObject* globalObject, const ArgList& args);
-    void queueNextTick(JSC::JSGlobalObject* globalObject, JSValue);
     void queueNextTick(JSC::JSGlobalObject* globalObject, JSValue, JSValue);
 
     template<size_t NumArgs>
@@ -90,10 +114,7 @@ public:
     void clearCachedCwd() { m_cachedCwd.clear(); }
 
     JSValue getArgv(JSGlobalObject* globalObject);
-    void setArgv(JSGlobalObject* globalObject, JSValue argv);
-
     JSValue getExecArgv(JSGlobalObject* globalObject);
-    void setExecArgv(JSGlobalObject* globalObject, JSValue execArgv);
 
     static JSC::Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject,
         JSC::JSValue prototype)
@@ -131,6 +152,16 @@ public:
         return m_uncaughtExceptionCaptureCallback.get();
     }
 
+    inline void setRunsWhenProcessExits(JSC::JSObject* function)
+    {
+        m_runsWhenProcessExits.setMayBeNull(vm(), this, function);
+    }
+
+    inline JSC::JSObject* runsWhenProcessExits()
+    {
+        return m_runsWhenProcessExits.get();
+    }
+
     inline Structure* cpuUsageStructure() { return m_cpuUsageStructure.getInitializedOnMainThread(this); }
     inline Structure* resourceUsageStructure() { return m_resourceUsageStructure.getInitializedOnMainThread(this); }
     inline Structure* memoryUsageStructure() { return m_memoryUsageStructure.getInitializedOnMainThread(this); }
@@ -140,9 +171,19 @@ public:
 
 JSC_DECLARE_HOST_FUNCTION(Process_functionDlopen);
 
-// Routes its argument onto the uncaught-exception path. Used by the
-// process.nextTick drain and, via $newCppFunction, by the node-style
-// callback shims in src/js.
+// Routes its argument onto the uncaught-exception path. Used, via $newCppFunction, by the
+// node-style callback shims in src/js.
 JSC_DECLARE_HOST_FUNCTION(jsFunctionReportUncaughtException);
+
+JSC_DECLARE_HOST_FUNCTION(jsFunctionIsStandardOutputStream);
+
+// Its argument runs when the process or the worker starts to exit, in front of the 'exit' listeners and where none run. No program can list it.
+JSC_DECLARE_HOST_FUNCTION(jsFunctionRunWhenProcessExits);
+
+// node:events hands it EventEmitter.prototype, which goes above the native prototype of process.
+JSC_DECLARE_HOST_FUNCTION(jsFunctionMakeProcessInheritFrom);
+
+// process.cwd() as a JSString, cached on the process object until it changes.
+JSC::JSValue getCachedCwd(JSC::JSGlobalObject*);
 
 } // namespace Bun

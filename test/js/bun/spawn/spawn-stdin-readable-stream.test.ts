@@ -13,6 +13,7 @@ import {
   tempDir,
 } from "harness";
 import path from "node:path";
+import { asyncIterableBodyShapes, settled } from "../../web/streams/async-iterable-body-shapes";
 
 describe("spawn stdin ReadableStream", () => {
   test("basic ReadableStream as stdin", async () => {
@@ -153,6 +154,32 @@ describe("spawn stdin ReadableStream", () => {
 
     const text = await proc.stdout.text();
     expect(text).toBe("async pull 1\nasync pull 2\nasync pull 3\n");
+    expect(await proc.exited).toBe(0);
+  });
+
+  // A direct stream's pull() runs once; its promise resolving without close() is the end of
+  // stdin. Before, the pipe was closed without flushing what the sink had buffered since its
+  // last flush, so the child saw a truncated stdin with no error anywhere.
+  test("direct ReadableStream whose pull() resolves without close()", async () => {
+    const stream = new ReadableStream({
+      type: "direct",
+      async pull(controller) {
+        controller.write("hello");
+        // The sink flushes "hello" to the pipe before this resolves.
+        await new Promise(resolve => setImmediate(resolve));
+        controller.write(" ");
+        controller.write(new TextEncoder().encode("world"));
+      },
+    });
+
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", "process.stdin.pipe(process.stdout)"],
+      stdin: stream,
+      stdout: "pipe",
+      env: bunEnv,
+    });
+
+    expect(await proc.stdout.text()).toBe("hello world");
     expect(await proc.exited).toBe(0);
   });
 
@@ -412,7 +439,6 @@ describe("spawn stdin ReadableStream", () => {
   // When the child dies mid-write the sink's close path must tear down the
   // ReadableStream feeding it (for an async iterable, return the generator),
   // or the still-running pull keeps the parent's event loop alive forever.
-  // On Windows the libuv write-error path skipped that close notification.
   // https://github.com/oven-sh/bun/issues/33020
   async function expectParentExitsAfterChildDies(useIterator: boolean) {
     await using proc = Bun.spawn({
@@ -477,6 +503,47 @@ describe("spawn stdin ReadableStream", () => {
   test("parent exits after the child dies when stdin is a ReadableStream", async () => {
     await expectParentExitsAfterChildDies(false);
   });
+
+  // The child closes its stdin and lives on. Then the body gives its first chunk, and that write
+  // fails. The sink hands the error to the body, which is closed the way `for await` leaves an
+  // iterator: return(). The error is not thrown into it.
+  // Not on Windows: fs.closeSync(0) does nothing there (as in Node.js), so the child
+  // cannot close its stdin and live on.
+  describe.skipIf(isWindows).each(asyncIterableBodyShapes)(
+    "%s as stdin is closed with return() when the child closed its stdin before a chunk",
+    (_, make) => {
+      test.concurrent.each([
+        // A small write is buffered. Its failure comes back when the sink closes.
+        ["of 6 bytes", "chunk\n"],
+        // A large write goes straight to the pipe and fails at once.
+        ["of 64 KiB", Buffer.alloc(64 * 1024, "x")],
+      ])("%s", async (_, chunk) => {
+        const childClosedStdin = Promise.withResolvers<void>();
+        const shape = make({ chunk, start: childClosedStdin.promise });
+        await using proc = spawn({
+          cmd: [
+            bunExe(),
+            "-e",
+            `require("fs").closeSync(0);
+             console.log("closed");
+             setTimeout(() => {}, 30_000);`,
+          ],
+          stdin: new Response(shape.body),
+          stdout: "pipe",
+          stderr: "inherit",
+          env: bunEnv,
+        });
+        let stdout = "";
+        for await (const bytes of proc.stdout) {
+          stdout += new TextDecoder().decode(bytes);
+          if (stdout.includes("closed")) break;
+        }
+        expect(stdout).toContain("closed");
+        childClosedStdin.resolve();
+        expect(await settled(shape)).toEqual(shape.expected);
+      });
+    },
+  );
 
   test("ReadableStream with process that exits immediately", async () => {
     const stream = new ReadableStream({
@@ -800,6 +867,139 @@ describe("spawn stdin ReadableStream", () => {
     },
   );
 
+  // Bun.spawn fails if the stdin stream is already locked, and it must not consume or modify that stream.
+  describe("a locked stdin stream is still readable by the consumer that locked it", () => {
+    const prelude = `
+      const bytes = new TextEncoder().encode("hello");
+      const decode = chunk => new TextDecoder().decode(chunk);
+      // For a locked stream, either Bun.spawn throws or its stdin pump rejects. The last printed line shows which.
+      const refusals = [];
+      const threw = error => refusals.push("threw " + error?.code);
+      process.on("unhandledRejection", error => refusals.push("unhandledRejection " + error?.code));
+      process.on("exit", () => console.log(refusals.join(", ") || "not refused"));
+      const exe = process.execPath;
+      const cmd = [exe, "-e", ""];
+      const count = [exe, "-e", "console.log((await Bun.stdin.bytes()).length)"];
+      const pulled = () => new ReadableStream({ type: "bytes", pull(c) { c.enqueue(bytes.slice()); c.close(); } });
+      const spawnWithStdin = stream => {
+        try { Bun.spawn({ cmd, stdin: stream, stdout: "ignore", stderr: "ignore" }); } catch (error) { threw(error); }
+      };
+    `;
+    // These don't use top-level await, so the child still exits if a read never settles.
+    const owners: [owner: string, read: string, script: string][] = [
+      [
+        "a BYOB reader",
+        "hello",
+        `
+          const stream = pulled();
+          const reader = stream.getReader({ mode: "byob" });
+          spawnWithStdin(stream);
+          reader.read(new Uint8Array(16)).then(({ value }) => console.log(decode(value)));
+        `,
+      ],
+      [
+        "a default reader",
+        "hello",
+        `
+          const stream = new ReadableStream({ start(c) { c.enqueue(bytes.slice()); c.close(); } });
+          const reader = stream.getReader();
+          spawnWithStdin(stream);
+          reader.read().then(({ value }) => console.log(decode(value)));
+        `,
+      ],
+      [
+        // The stream is unlocked when the stdin option is validated. The getter locks it before the pump starts.
+        "text() called from a later option getter",
+        "hello",
+        `
+          const stream = pulled();
+          let text;
+          try {
+            Bun.spawn({ cmd, stdin: stream, get stdout() { text ??= stream.text(); return "ignore"; }, stderr: "ignore" });
+          } catch (error) { threw(error); }
+          text.then(value => console.log(value));
+        `,
+      ],
+      [
+        // The stream is another child's stdout, so attaching it would steal the native source from the reader.
+        // That child waits for its stdin to end: the bytes of a child that has ended are taken ahead of the getter.
+        "a reader that a later option getter acquires on a child's stdout",
+        "hello 0",
+        `
+          const writes = "await Bun.stdin.bytes(); await Bun.write(Bun.stdout, 'hello')";
+          const source = Bun.spawn({ cmd: [exe, "-e", writes], stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+          const stream = source.stdout;
+          let reader, refused;
+          try {
+            refused = Bun.spawn({ cmd: count, stdin: stream, get stdout() { reader ??= stream.getReader(); return "pipe"; }, stderr: "inherit" });
+          } catch (error) { threw(error); }
+          source.stdin.end();
+          (async () => {
+            let text = "";
+            for (let chunk; !(chunk = await reader.read()).done; ) text += decode(chunk.value);
+            console.log(text, refused ? (await refused.stdout.text()).trim() : 0);
+          })();
+        `,
+      ],
+    ];
+
+    test.concurrent.each(owners)("locked by %s", async (_owner, read, script) => {
+      await using proc = spawn({
+        cmd: [bunExe(), "-e", prelude + script],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      const lines = stdout.trim().split("\n");
+      expect({
+        read: lines.slice(0, -1).join("\n"),
+        refusal: lines.at(-1),
+        stderr,
+        exitCode,
+        signalCode: proc.signalCode,
+      }).toEqual({
+        read,
+        refusal: expect.stringMatching(/^(threw|unhandledRejection) ERR_INVALID_STATE$/),
+        stderr: "",
+        exitCode: 0,
+        signalCode: null,
+      });
+    });
+  });
+
+  // Bun.write() locks the process's stdin stream without starting its lazy source. A call that fails on that lock
+  // must not start the source either. Nothing reads the child's stdout until the child reports, so its write is
+  // still paused at that point.
+  test("process.stdin throws when Bun.write() has locked the stdin stream, and doesn't consume any bytes", async () => {
+    using dir = tempDir("spawn-stdin-lazy", { "in": Buffer.alloc(1 << 20, "a").toString() });
+    await using proc = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const written = Bun.write(Bun.stdout, Bun.stdin.stream());
+        let code;
+        try { process.stdin.resume(); } catch (error) { code = error.code; }
+        await Bun.write(Bun.stderr, String(code));
+        await written;
+      `,
+      ],
+      env: bunEnv,
+      stdin: Bun.file(path.join(String(dir), "in")),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const report = await proc.stderr.getReader().read();
+    const [stdout, exitCode] = await Promise.all([proc.stdout.bytes(), proc.exited]);
+    expect({ report: new TextDecoder().decode(report.value), length: stdout.length, exitCode }).toEqual({
+      report: "ERR_INVALID_STATE",
+      length: 1 << 20,
+      exitCode: 0,
+    });
+  });
+
   test("ReadableStream object type count", async () => {
     const iterations = isASAN
       ? // With ASAN, entire process gets killed. Likely an OOM or out of file
@@ -1056,12 +1256,7 @@ describe("spawn stdin ReadableStream", () => {
   // each stderr write's index on stdout (tiny, never fills its pipe); the parent
   // drains stdout concurrently and samples the child's progress while the
   // stderr reader is deliberately stalled.
-  //
-  // Windows: WindowsBufferedReader::on_read discards the on_read_chunk return
-  // value, so FileReader's highwater mark never propagates to uv_read_stop and
-  // the pipe drains at socket speed regardless of JS demand. Same limitation as
-  // the process-stdin.test.ts "pipe backpressure" suite; skipped there too.
-  test.skipIf(isWindows)("spawn stderr for-await applies backpressure to the writer", async () => {
+  test("spawn stderr for-await applies backpressure to the writer", async () => {
     const chunkSize = 64 * 1024;
     const chunkCount = 128; // 8 MB — well above the OS pipe + ByteStream buffers
     const totalBytes = chunkSize * chunkCount;
@@ -1131,4 +1326,41 @@ describe("spawn stdin ReadableStream", () => {
     expect(writerDone).toBe(true);
     expect(exitCode).toBe(0);
   });
+});
+
+test.concurrent.skipIf(!isWindows).each([
+  ["a stream", `spawn(new ReadableStream({ async pull(c) { await 1; c.enqueue(chunk); c.close(); } }))`],
+  ["a generator", `spawn(new Response((async function* () { yield chunk; })()))`],
+  ["close()", `const { stdin } = spawn("pipe"); stdin.write(chunk); stdin.write(chunk); stdin.close();`],
+])("a Worker that ends with a blocked write closes the stdin of its child (%s)", async (_, start) => {
+  using dir = tempDir("worker-blocked-stdin", {
+    "child.js": `
+      const socket = require("net").connect(+process.argv[2], "127.0.0.1");
+      socket.on("close", () => process.exit());
+      socket.once("data", () => process.stdin.on("end", () => socket.end("end")).resume());
+    `,
+    "main.js": `
+      const { Worker, isMainThread, workerData, parentPort } = require("worker_threads");
+      const { once } = require("events");
+      if (isMainThread) {
+        const server = require("net").createServer().listen(0, "127.0.0.1", async () => {
+          const worker = new Worker(__filename, { workerData: server.address().port });
+          const [[socket]] = await Promise.all([once(server, "connection"), once(worker, "message")]);
+          await worker.terminate();
+          socket.write("read");
+          console.log(String(await once(socket, "data")));
+          server.close();
+        });
+      } else {
+        const chunk = Buffer.alloc(1 << 20);
+        const spawn = stdin => Bun.spawn([process.execPath, "child.js", String(workerData)], { stdin });
+        ${start};
+        setImmediate(() => setImmediate(() => parentPort.postMessage(0)));
+        setInterval(() => {}, 1e6);
+      }
+    `,
+  });
+  await using proc = spawn({ cmd: [bunExe(), "main.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("end\n");
+  expect(await proc.exited).toBe(0);
 });

@@ -313,6 +313,40 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.js(8,19): error TS2304: Cannot find name 'z'.",
     ],
   },
+  "an error in a `@type` tag that two earlier files read, the first inside two messages": {
+    files: {
+      "b.js": [
+        "import('./a1');",
+        "import('./a2');",
+        "/** @type {X} */",
+        "exports.x = 1;",
+        "// @ts-expect-error",
+        "/** @type {Y} */",
+        "exports.y = 1;",
+        "/** @type {Array} */",
+        "exports.w = null;",
+        "/** @type {Z} */",
+        "exports.z = 1;",
+      ].join("\n"),
+      "a1.js": [
+        "const b = require('./b');",
+        ...Array.from(
+          { length: 100 },
+          (_, i) => `[${i}].map(x => ({ x, y: [x].filter(y => y > ${i}) })).map(x => x.y.length);`,
+        ),
+        "const { v } = () => class extends (function* () { yield [b.x, b.y, b.w]; }) {};",
+      ].join("\n"),
+      "a2.js": "const b = require('./b');\nb.x;\nb.y;\nb.w;\nb.z;\n",
+    },
+    options: { allowJs: true, checkJs: true },
+    errors: [
+      "a1.js(102,35): error TS2507: Type '() => Generator<any[], void, unknown>' is not a constructor function type.",
+      "a1.js(102,9): error TS2339: Property 'v' does not exist on type '() => typeof (Anonymous class)'.",
+      "b.js(10,12): error TS2304: Cannot find name 'Z'.",
+      "b.js(5,1): error TS2578: Unused '@ts-expect-error' directive.",
+      "b.js(9,1): error TS2322: Type 'null' is not assignable to type 'any[]'.",
+    ],
+  },
   "a thousand tags with a missing name in a file that a later file reads": {
     files: {
       "a.js": tags.map(({ text }) => text).join("\n"),

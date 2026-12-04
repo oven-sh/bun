@@ -4579,7 +4579,14 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.return_type_of_fn_uncached(file, func, CheckMode::empty());
         let left = self.leave(Query::Return(file, func));
         if self.left_a_cycle {
-            self.store_circular_return_type(file, func);
+            let stored = self.cycle_result();
+            // Overwrites the value of an inner evaluation above a `resolution_start` barrier, if
+            // one was stored.
+            let any = (TypeId::ANY, true);
+            self.p
+                .fn_return_types
+                .rewrite(&self.task, (file, func), any, stored);
+            self.report_circular_return_type(Some(Query::Return(file, func)), file, func);
             return TypeId::ANY;
         }
         // `getReturnTypeOfSignature`: `sig.resolvedReturnType` is assigned only if it's nil, and
@@ -4596,17 +4603,6 @@ impl<'p, 's> Checker<'p, 's> {
             Err(open) => self.cache_provisionally(Query::Return(file, func), u64::from(ty.0), open),
         }
         ty
-    }
-
-    #[cold]
-    pub(super) fn store_circular_return_type(&mut self, file: FileId, func: FnId) {
-        let stored = self.cycle_result();
-        // Overwrites the value of an inner evaluation above a `resolution_start` barrier, if one was stored.
-        let any = (TypeId::ANY, true);
-        self.p
-            .fn_return_types
-            .rewrite(&self.task, (file, func), any, stored);
-        self.report_circular_return_type(Some(Query::Return(file, func)), file, func);
     }
 
     /// True if running `checkExpression` on `node` again would have a different result or effect

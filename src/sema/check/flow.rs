@@ -201,7 +201,7 @@ pub(super) struct FlowMemo {
     stopping_calls: Vec<u64>,
     /// The functions whose `type_predicates_from_body` is being computed:
     /// `sig.resolvedTypePredicate = c.noTypePredicate`.
-    pub(super) type_predicates_in_progress: FxHashSet<(FileId, FnId)>,
+    type_predicates_in_progress: FxHashSet<(FileId, FnId)>,
     /// `flowNodePostSuper`
     flow_node_post_super: FxHashMap<(FileId, FlowId), bool>,
     /// `finalArrayType` of an evolving array type whose element type is a union.
@@ -10912,14 +10912,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline]
     fn resolve_return_type_before_predicate(&mut self, file: FileId, func: FnId) {
-        if self.is_half_of_stack_of_rings_in_use()
+        if self.is_half_of_stack_in_use()
             && self.takes_context(file, func).is_none()
             && !self.is_in_flight(Query::Return(file, func))
         {
             cold_path();
-            self.returns_before_predicates.push(self.stack.len());
             self.return_type_of_fn(file, func);
-            self.returns_before_predicates.pop();
         }
     }
 

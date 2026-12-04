@@ -458,9 +458,8 @@ pub const WORKER_STACK_SIZE: u32 = 8 * bun_threading::thread_pool::DEFAULT_THREA
 /// Whoever lowers walks the tree too and asks the checker from wherever it stands, so there is as much again for a question.
 pub const LOWERING_STACK_SIZE: u32 = 2 * WORKER_STACK_SIZE;
 
-/// For the last round, if a file in it needs more stack than a thread of the pool has. TypeScript's stack grows to 1 GB. A
-/// frame of ours is larger, and there is as much again for a question. The second is for a process that can't reserve that.
-const LAST_ROUND_STACK_SIZES: [usize; 2] = [2048 << 20, 512 << 20];
+/// For the last round, if a file in it needs more stack than a thread of the pool has. TypeScript's stack grows to 1 GB.
+const LAST_ROUND_STACK_SIZE: usize = 512 << 20;
 
 static INLINE_REGION_THREADS: Guarded<Vec<ThreadId>> = Guarded::new(Vec::new());
 
@@ -496,17 +495,15 @@ fn runs_regions_inline() -> bool {
         .contains(&std::thread::current().id())
 }
 
-/// Runs `work` on a thread with one of the `LAST_ROUND_STACK_SIZES`, or on a thread of the pool if there can be no such thread.
+/// Runs `work` on a thread with `LAST_ROUND_STACK_SIZE`, or on a thread of the pool if there can be no such thread.
 fn run_with_stack_of_last_round(host: &dyn Host, work: &(dyn Fn() + Sync)) {
-    let started = LAST_ROUND_STACK_SIZES.iter().any(|&size| {
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(size);
-            let started = thread.spawn_scoped(scope, || {
-                bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
-                host.run_regions_inline(&mut || work());
-            });
-            started.is_ok()
-        })
+    let started = std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(LAST_ROUND_STACK_SIZE);
+        let started = thread.spawn_scoped(scope, || {
+            bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
+            host.run_regions_inline(&mut || work());
+        });
+        started.is_ok()
     });
     if !started {
         host.parallel(1, &|_| work());

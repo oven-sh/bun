@@ -1361,7 +1361,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
             .and_then(ReadableStream::from_js_direct);
         let cloned = match self.get_body_value().stream_to_tee(cx, cached)? {
             None => self.get_body_value().dupe(cx.global()),
-            Some(readable) => match readable.tee(cx.global())? {
+            Some(readable) => match readable.tee(cx.global(), true)? {
                 Some((ours, theirs)) => {
                     if let Value::Locked(locked) = self.get_body_value() {
                         locked.readable.set(ours, cx.global());

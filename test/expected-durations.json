@@ -1624,6 +1624,10 @@
     "default": 7700,
     "asan": 12000
   },
+  "aot/code-import-with-type-of-unknown-ending.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/code-import-with-type-by-computed-name.test.ts": {
     "default": 5000,
     "asan": 20000

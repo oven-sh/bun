@@ -2549,7 +2549,7 @@ declare module "bun" {
      * ## DNS resolver client
      *
      * Bun supports three DNS resolvers:
-     * - `c-ares` - Uses the c-ares library to perform DNS resolution. This is the default on Linux.
+     * - `c-ares` - Uses Bun's own asynchronous resolver, which is modeled on the c-ares library. This is the default on Linux.
      * - `system` - Uses the system's non-blocking DNS resolver API if available, falls back to `getaddrinfo`. This is the default on macOS and the same as `getaddrinfo` on Linux.
      * - `getaddrinfo` - Uses the POSIX standard `getaddrinfo` function. Causes performance issues under concurrent loads.
      *
@@ -2591,25 +2591,144 @@ declare module "bun" {
          * situations, but it lacks support for mDNS (`*.local`,
          * `*.localhost` domains) along with some other advanced features. If
          * you run into issues using `c-ares`, try `system`. If the
-         * hostname ends with `.local` or `.localhost`, Bun automatically
-         * uses `system` instead of `c-ares`.
+         * hostname ends with `.local` or `.localhost`, or the system's
+         * configuration names no name server, Bun automatically uses
+         * `system` instead of `c-ares`.
          *
          * [`getaddrinfo`](https://man7.org/linux/man-pages/man3/getaddrinfo.3.html)
          * is the POSIX standard function for blocking DNS resolution. Bun runs
-         * it in Bun's thread pool, which is limited to `cpus / 2`, so many
-         * concurrent DNS lookups can pause other concurrent IO until the
-         * lookups finish.
+         * it on a limited number of threads of its own, so slow lookups can
+         * hold up other lookups, but not other I/O.
          *
          * On macOS, `"getaddrinfo"` shouldn't be necessary because
          * `"system"` uses the same API underneath (except non-blocking).
          *
-         * On Windows, libuv's non-blocking DNS resolver is used by default, and
-         * when specifying backends "system", "libc", or "getaddrinfo". The c-ares
-         * backend isn't supported on Windows.
+         * On Windows, `GetAddrInfoW` runs on the same threads. It is used by
+         * default, and when specifying backends "system", "libc", or "getaddrinfo".
          */
         backend?: "libc" | "c-ares" | "system" | "getaddrinfo";
       },
     ): Promise<DNSLookup[]>;
+
+    interface TlsaRecord {
+      certUsage: number;
+      selector: number;
+      match: number;
+      data: ArrayBuffer;
+    }
+
+    /** What {@link dns.resolve} returns for each record type */
+    interface Records {
+      A: import("node:dns").RecordWithTtl[];
+      AAAA: import("node:dns").RecordWithTtl[];
+      ANY: Array<import("node:dns").AnyRecord | (TlsaRecord & { type: "TLSA" })>;
+      CAA: import("node:dns").CaaRecord[];
+      CNAME: string[];
+      MX: import("node:dns").MxRecord[];
+      NAPTR: import("node:dns").NaptrRecord[];
+      NS: string[];
+      PTR: string[];
+      SOA: import("node:dns").SoaRecord;
+      SRV: import("node:dns").SrvRecord[];
+      TLSA: TlsaRecord[];
+      /** The strings of each record, decoded as UTF-8 */
+      TXT: string[][];
+    }
+
+    /**
+     * Ask the name servers for the records of `hostname`
+     *
+     * The `code` of an error is that of `node:dns` with `DNS_` in front, such as `"DNS_ENOTFOUND"`.
+     *
+     * @param hostname The name to ask for
+     * @param rrtype The record type. Default is `"A"`.
+     *
+     * @example
+     * ```js
+     * import { dns } from 'bun';
+     * console.log(await dns.resolve('example.com', 'MX'));
+     * // [{ exchange: "mail.example.com", priority: 10 }]
+     * ```
+     */
+    function resolve<Type extends keyof Records = "A">(hostname: string, rrtype?: Type): Promise<Records[Type]>;
+
+    /**
+     * Ask the name servers for all records of `hostname`. Many servers answer with some of them or none.
+     * See {@link dns.resolve}.
+     */
+    function resolveAny(hostname: string): Promise<Records["ANY"]>;
+    /**
+     * Ask the name servers for the `CAA` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveCaa(hostname: string): Promise<Records["CAA"]>;
+    /**
+     * Ask the name servers for the `CNAME` record of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveCname(hostname: string): Promise<Records["CNAME"]>;
+    /**
+     * Ask the name servers for the `MX` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveMx(hostname: string): Promise<Records["MX"]>;
+    /**
+     * Ask the name servers for the `NAPTR` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveNaptr(hostname: string): Promise<Records["NAPTR"]>;
+    /**
+     * Ask the name servers for the `NS` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveNs(hostname: string): Promise<Records["NS"]>;
+    /**
+     * Ask the name servers for the `PTR` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolvePtr(hostname: string): Promise<Records["PTR"]>;
+    /**
+     * Ask the name servers for the `SOA` record of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveSoa(hostname: string): Promise<Records["SOA"]>;
+    /**
+     * Ask the name servers for the `SRV` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveSrv(hostname: string): Promise<Records["SRV"]>;
+    /**
+     * Ask the name servers for the `TLSA` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveTlsa(hostname: string): Promise<Records["TLSA"]>;
+    /**
+     * Ask the name servers for the `TXT` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveTxt(hostname: string): Promise<Records["TXT"]>;
+
+    /**
+     * Look up the host names of an IPv4 or IPv6 address
+     */
+    function reverse(ip: string): Promise<string[]>;
+
+    /**
+     * Look up the host name of an address and the service name of a port, without blocking a thread
+     *
+     * @example
+     * ```js
+     * import { dns } from 'bun';
+     * console.log(await dns.lookupService('127.0.0.1', 22)); // ["localhost", "ssh"]
+     * ```
+     */
+    function lookupService(address: string, port: number): Promise<[hostname: string, service: string | undefined]>;
+
+    /**
+     * The name servers in use, such as `"1.1.1.1"` or `"[::1]:5353"`. `node:dns` uses the same ones.
+     */
+    function getServers(): string[];
+
+    /**
+     * Replace the name servers, for `node:dns` too
+     *
+     * @example
+     * ```js
+     * import { dns } from 'bun';
+     * dns.setServers([[4, '1.1.1.1', 53], [6, '2606:4700:4700::1111', 53]]);
+     * ```
+     */
+    function setServers(servers: ReadonlyArray<[family: 4 | 6, address: string, port?: number]>): void;
 
     /**
      * **Experimental API**
@@ -4051,10 +4170,9 @@ declare module "bun" {
     /**
      * With `aot`: reports to add to `BuildOutput.logs`, at level `"verbose"`.
      *
-     * - `"text"`: the code that compiled to a slow path, one entry per cause with a fix, worst first
-     * - `"json"`: the same, one JSON object per line
-     * - `"guards"`: every type guard that can fail at run time, why the compiler couldn't remove it,
-     *   and how to fix it
+     * - `"text"`: the lines that slow the compiled program down, worst first, with a fix for each
+     * - `"json"`: the same, one JSON object per line, including the lines that the text leaves out
+     * - `"guards"`: every type guard that can fail at run time, and what its failure costs
      * - `"guards-json"`: the same, one JSON object per line
      * - `"trim"`: which Bun and Node.js APIs the program uses, and why `trim` kept or removed each feature
      * - `"allocations"`: where each object is allocated (stack, heap or removed), and why
@@ -6033,12 +6151,36 @@ declare module "bun" {
       maxEditLength?: number | undefined;
     }
 
-    interface HunksOptions extends Options {
+    interface TextOptions extends Options {
+      /**
+       * Tokens match if they are equal after `toLowerCase()`. What is kept comes from the new text.
+       *
+       * @default false
+       */
+      ignoreCase?: boolean | undefined;
+    }
+
+    interface LinesOptions extends TextOptions {
+      /**
+       * Lines match if they are equal after `trim()`. What is kept comes from the new text.
+       *
+       * @default false
+       */
+      ignoreWhitespace?: boolean | undefined;
+      /**
+       * Replace each `\r\n` with `\n` in both texts first, like `diff --strip-trailing-cr`.
+       *
+       * @default false
+       */
+      stripTrailingCr?: boolean | undefined;
+    }
+
+    interface HunksOptions extends LinesOptions {
       /**
        * The number of unchanged lines before and after each change, like `diff -U`.
        * An integer from 0, or `Infinity` for the whole file.
        *
-       * @default 4
+       * @default 3
        */
       context?: number | undefined;
     }
@@ -6118,25 +6260,26 @@ declare module "bun" {
      * // ]
      * ```
      */
-    function lines(oldText: string, newText: string, options?: Options & { maxEditLength?: undefined }): Change[];
-    function lines(oldText: string, newText: string, options?: Options): Change[] | undefined;
+    function lines(oldText: string, newText: string, options?: LinesOptions & { maxEditLength?: undefined }): Change[];
+    function lines(oldText: string, newText: string, options?: LinesOptions): Change[] | undefined;
 
     /**
-     * Compare two strings word by word. A token is a word of Latin letters, digits and `_`,
-     * a run of spaces, a line ending, or any other single character.
+     * Compare two strings word by word. A token is a word of letters, digits and `_`, a run of spaces,
+     * a line ending, or any other single character. In scripts without spaces between words,
+     * like Chinese, Japanese and Thai, each character is a token.
      *
      * @returns The changes, or `undefined` if there are more than `maxEditLength` edits
      */
-    function words(oldText: string, newText: string, options?: Options & { maxEditLength?: undefined }): Change[];
-    function words(oldText: string, newText: string, options?: Options): Change[] | undefined;
+    function words(oldText: string, newText: string, options?: TextOptions & { maxEditLength?: undefined }): Change[];
+    function words(oldText: string, newText: string, options?: TextOptions): Change[] | undefined;
 
     /**
      * Compare two strings by Unicode code point.
      *
      * @returns The changes, or `undefined` if there are more than `maxEditLength` edits
      */
-    function chars(oldText: string, newText: string, options?: Options & { maxEditLength?: undefined }): Change[];
-    function chars(oldText: string, newText: string, options?: Options): Change[] | undefined;
+    function chars(oldText: string, newText: string, options?: TextOptions & { maxEditLength?: undefined }): Change[];
+    function chars(oldText: string, newText: string, options?: TextOptions): Change[] | undefined;
 
     /**
      * Compare two arrays element by element, with `===`.
@@ -6193,15 +6336,20 @@ declare module "bun" {
      * Apply a patch for one file to `source`.
      *
      * The lines that a hunk keeps and removes have to match exactly. If they don't match at
-     * `oldStart`, Bun uses the nearest line where they do. If `source` only has `\r\n` line
-     * endings and the patch only has `\n`, or the reverse, the patch is converted first.
+     * `oldStart`, Bun uses the nearest line where they do, within a limit on the steps of that search.
+     * If `source` only has `\r\n` line endings and the patch only has `\n`, or the reverse, the patch
+     * is converted first.
      *
-     * @param patch A unified diff, or hunks from {@link hunks} or {@link parsePatch}
-     * @returns The patched text, or `undefined` if a hunk does not match
-     * @throws SyntaxError if `patch` is a malformed unified diff
+     * @param patch A unified diff, a file from {@link parsePatch}, or hunks
+     * @returns The patched text
+     * @throws Error with the code `ERR_PATCH_DOES_NOT_APPLY` if a hunk does not match
+     * @throws SyntaxError if `patch` is not a unified diff, or is malformed
      * @throws TypeError if `patch` changes several files, or is a binary patch from `git diff`
      */
-    function applyPatch(source: string, patch: string | Pick<Hunk, "oldStart" | "lines">[]): string | undefined;
+    function applyPatch(
+      source: string,
+      patch: string | Pick<FilePatch, "hunks" | "isBinary"> | Pick<Hunk, "oldStart" | "lines">[],
+    ): string;
   }
 
   namespace unsafe {
@@ -8282,7 +8430,7 @@ declare module "bun" {
        * - POSIX: calls `setsid()` so the child starts a new session and becomes
        *   the process group leader. It can outlive the parent and receive
        *   signals independently of the parent’s terminal/process group.
-       * - Windows: sets `UV_PROCESS_DETACHED`, allowing the child to outlive
+       * - Windows: sets `DETACHED_PROCESS`, allowing the child to outlive
        *   the parent and receive signals independently.
        *
        * Note: stdio may keep the parent process alive. Pass `stdio: ["ignore",

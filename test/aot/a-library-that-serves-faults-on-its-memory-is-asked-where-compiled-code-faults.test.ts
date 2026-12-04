@@ -112,7 +112,7 @@ async function run(cmd: string[], cwd: string) {
 
 // On Linux the executable keeps the action that a library sets. A sanitizer's run time defines sigaction() itself.
 describe
-  .skipIf(!isLinux || isASAN || !!without("a C compiler"))
+  .skipIf(!isLinux || isASAN || !!without("C compiler"))
   .concurrent("a fault of compiled code on memory of a library", () => {
     const shared = tempDir("aot-a-library-serves-faults", { "pages.ts": program, "library.c": library });
     afterAll(() => shared[Symbol.dispose]());

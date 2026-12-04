@@ -1091,7 +1091,7 @@ private:
     // Building the hash table only pays off from about 45 names on.
     static constexpr size_t maxSizeToScan = 32;
     std::span<const Identifier> m_names;
-    UncheckedKeyHashSet<UniquedStringImpl*> m_set;
+    HashSet<UniquedStringImpl*> m_set;
 };
 
 static NEVER_INLINE bool unpairedPropertiesOfSecondEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSObject* o1, const PropertyNameArrayBuilder& names1, JSObject* o2, const PropertyNameArrayBuilder& names2, size_t inSameOrder)
@@ -2620,7 +2620,14 @@ bool Bun__deepMatch(
     }
 
     PropertyNameArrayBuilder subsetProps(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Include);
-    subsetObj->getPropertyNames(globalObject, subsetProps, DontEnumPropertiesMode::Exclude);
+#if ENABLE(AOT)
+    bool mayHavePrivateFieldsOfCompiledClasses = vm.aotState().someClassHasPrivateNames;
+    JSC::AOT::PropertyWalk::ObjectsOnChain chainOfSubset;
+    if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]]
+        JSC::AOT::PropertyWalk::getPropertyNames(globalObject, subsetObj, subsetProps, DontEnumPropertiesMode::Exclude, chainOfSubset);
+    else
+#endif
+        subsetObj->getPropertyNames(globalObject, subsetProps, DontEnumPropertiesMode::Exclude);
     RETURN_IF_EXCEPTION(throwScope, false);
 
     // TODO: add fast paths for:
@@ -2638,15 +2645,21 @@ bool Bun__deepMatch(
             return false;
         }
         PropertyNameArrayBuilder objProps(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Include);
-        obj->getPropertyNames(globalObject, objProps, DontEnumPropertiesMode::Exclude);
+#if ENABLE(AOT)
+        JSC::AOT::PropertyWalk::ObjectsOnChain chainOfObject;
+        if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]]
+            JSC::AOT::PropertyWalk::getPropertyNames(globalObject, obj, objProps, DontEnumPropertiesMode::Exclude, chainOfObject);
+        else
+#endif
+            obj->getPropertyNames(globalObject, objProps, DontEnumPropertiesMode::Exclude);
         RETURN_IF_EXCEPTION(throwScope, false);
         size_t objCount = objProps.size();
         size_t subsetCount = subsetProps.size();
 #if ENABLE(AOT)
-        if (vm.aotState().someClassHasPrivateNames) [[unlikely]] {
-            objCount += JSC::AOT::PropertyWalk::countPrivateFieldsOfCompiledClasses(globalObject, obj);
+        if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]] {
+            objCount += JSC::AOT::PropertyWalk::countPrivateFieldsOfCompiledClasses(globalObject, obj, chainOfObject);
             RETURN_IF_EXCEPTION(throwScope, false);
-            subsetCount += JSC::AOT::PropertyWalk::countPrivateFieldsOfCompiledClasses(globalObject, subsetObj);
+            subsetCount += JSC::AOT::PropertyWalk::countPrivateFieldsOfCompiledClasses(globalObject, subsetObj, chainOfSubset);
             RETURN_IF_EXCEPTION(throwScope, false);
         }
 #endif
@@ -2746,8 +2759,8 @@ bool Bun__deepMatch(
 
 #if ENABLE(AOT)
     // No list shows the private fields that compiled classes laid. The engine hands over what each holds, beside what the same field of the other object holds.
-    if (vm.aotState().someClassHasPrivateNames) [[unlikely]] {
-        bool matched = JSC::AOT::PropertyWalk::matchPrivateFieldsOfCompiledClasses(globalObject, obj, subsetObj, [&](JSValue prop, JSValue subsetProp) -> bool {
+    if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]] {
+        bool matched = JSC::AOT::PropertyWalk::matchPrivateFieldsOfCompiledClasses(globalObject, obj, subsetObj, chainOfSubset, [&](JSValue prop, JSValue subsetProp) -> bool {
             return matchesPrivateFieldOfCompiledClass<enableAsymmetricMatchers>(globalObject, throwScope, state, isMatchingObjectContaining, prop, subsetProp);
         });
         RETURN_IF_EXCEPTION(throwScope, false);
@@ -3040,36 +3053,10 @@ WebCore::FetchHeaders* WebCore__FetchHeaders__createFromHeaders(FfiSlice<StringP
     }
     return &headers.leakRef();
 }
-WebCore::FetchHeaders* WebCore__FetchHeaders__createFromUWS(void* arg1)
+extern "C++" {
+template<typename Request>
+static WebCore::FetchHeaders* createFetchHeadersFromRequest(Request* req)
 {
-    uWS::HttpRequest& req = *reinterpret_cast<uWS::HttpRequest*>(arg1);
-
-    auto headers = WebCore::FetchHeaders::create();
-
-    HTTPHeaderMap map = HTTPHeaderMap();
-
-    for (const auto& header : req) {
-        StringView nameView = StringView(std::span { reinterpret_cast<const Latin1Character*>(header.first.data()), header.first.length() });
-        std::span<Latin1Character> data;
-        auto value = String::createUninitialized(header.second.length(), data);
-        if (header.second.length() > 0)
-            memcpy(data.data(), header.second.data(), header.second.length());
-
-        HTTPHeaderName name;
-
-        if (WebCore::findHTTPHeaderName(nameView, name)) {
-            map.add(name, WTF::move(value));
-        } else {
-            map.addUncommonHeader(nameView.toString().isolatedCopy(), WTF::move(value));
-        }
-    }
-    headers->setInternalHeaders(WTF::move(map));
-    return &headers.leakRef();
-}
-WebCore::FetchHeaders* WebCore__FetchHeaders__createFromH3(void* arg1)
-{
-    auto* req = reinterpret_cast<uWS::Http3Request*>(arg1);
-
     auto headers = WebCore::FetchHeaders::create();
 
     HTTPHeaderMap map = HTTPHeaderMap();
@@ -3089,6 +3076,15 @@ WebCore::FetchHeaders* WebCore__FetchHeaders__createFromH3(void* arg1)
     });
     headers->setInternalHeaders(WTF::move(map));
     return &headers.leakRef();
+}
+}
+WebCore::FetchHeaders* WebCore__FetchHeaders__createFromUWS(void* arg1)
+{
+    return createFetchHeadersFromRequest(reinterpret_cast<uWS::HttpRequest*>(arg1));
+}
+WebCore::FetchHeaders* WebCore__FetchHeaders__createFromH3(void* arg1)
+{
+    return createFetchHeadersFromRequest(reinterpret_cast<uWS::Http3Request*>(arg1));
 }
 void WebCore__FetchHeaders__deref(WebCore::FetchHeaders* arg0)
 {
@@ -3185,7 +3181,7 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__unwrapBoxedPrimitive(JSGlobalObject
     return JSValue::encode(object);
 }
 
-extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue EncodedSlice__toJSONObject(const EncodedSlice* strPtr, JSC::JSGlobalObject* globalObject)
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue EncodedSlice__toJSONObject([[ZIG_NONNULL]] const EncodedSlice* strPtr, JSC::JSGlobalObject* globalObject)
 {
     ASSERT_NO_PENDING_EXCEPTION(globalObject);
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -3469,18 +3465,6 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
     }
 
     return std::numeric_limits<double>::infinity();
-}
-
-JSC::JSPromise* JSC__JSValue__asInternalPromise(JSC::EncodedJSValue JSValue0)
-{
-    JSC::JSValue value = JSC::JSValue::decode(JSValue0);
-    return dynamicDowncast<JSC::JSPromise>(value);
-}
-
-JSC::JSPromise* JSC__JSValue__asPromise(JSC::EncodedJSValue JSValue0)
-{
-    JSC::JSValue value = JSC::JSValue::decode(JSValue0);
-    return dynamicDowncast<JSC::JSPromise>(value);
 }
 
 JSC::EncodedJSValue JSC__JSValue__createInternalPromise(JSC::JSGlobalObject* globalObject)
@@ -3892,7 +3876,6 @@ JSC::JSObject* JSC__JSCell__getObject(JSC::JSCell* arg0)
 {
     return arg0->getObject();
 }
-unsigned char JSC__JSCell__getType(JSC::JSCell* arg0) { return arg0->type(); }
 
 JSC::JSObject* JSC__JSCell__toObject(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject)
 {
@@ -3927,6 +3910,7 @@ static_assert(WTF::StringImpl::flagIsAtom() == 16 && WTF::StringImpl::flagIsSymb
 static_assert(JSC::JSValue::ValueEmpty == 0 && JSC::JSValue::ValueNull == 0x2 && JSC::JSValue::ValueDeleted == 0x4 && JSC::JSValue::ValueFalse == 0x6 && JSC::JSValue::ValueTrue == 0x7 && JSC::JSValue::ValueUndefined == 0xa, "JSValue's immediates are mirrored in src/jsc/JSValue.rs and src/runtime/ffi/FFI.h");
 static_assert(JSC::JSValue::NumberTag == 0xfffe000000000000ll && JSC::JSValue::NotCellMask == 0xfffe000000000002ll && JSC::JSValue::DoubleEncodeOffset == 1ll << 49 && JSC::PNaNAsBits == 0x7ff8000000000000ull, "JSValue's number encoding is mirrored in src/jsc/JSValue.rs and src/runtime/ffi/FFI.h");
 static_assert(JSC::JSCell::typeInfoTypeOffset() == 5, "JSCell::m_type is read by JSValue::js_type in src/jsc/JSValue.rs");
+static_assert(JSC::JSCastingHelpers::InheritsTraits<JSC::JSPromise>::typeRange->rawValue() == (89 | (89 << 8)) && JSC::JSCastingHelpers::InheritsTraits<JSC::JSBigInt>::typeRange->rawValue() == (3 | (3 << 8)), "JSValue::as_promise and JSBigInt::from_js compare JSCell::m_type with one number");
 static_assert(static_cast<int>(JSC::CallFrameSlot::firstArgument) == 6, "CallFrameSlot::firstArgument is mirrored in src/jsc/sizes.rs");
 static_assert(sizeof(WTF::NumberToStringBuffer) == 124, "NumberToStringBuffer is mirrored in src/bun_core/fmt.rs");
 
@@ -3990,6 +3974,45 @@ extern "C" uint32_t JSC__JSString__firstCharacters(const JSC::JSString* string, 
             characters[count++] = leaf[i];
     }
     return count;
+}
+
+// How many pieces the rope has. 0 for no rope or a substring (resolving it copies nothing), more than `capacity` pieces, or a surrogate pair that may be split.
+extern "C" uint32_t JSC__JSString__leavesOfRope(const JSC::JSString* string, BunString* leaves, uint32_t capacity)
+{
+    if (!string->isRope() || string->isSubstring())
+        return 0;
+    static_assert(JSC::JSRopeString::CompactFibers::offsetOfLength() == 0 && JSC::JSRopeString::s_maxInternalRopeLength == 3);
+    // Not a LeafIterator over the whole rope, which goes all the way down a deep one for its first piece.
+    WTF::Vector<const JSC::JSString*, 16> pending;
+    pending.append(string);
+    uint32_t count = 0;
+    while (!pending.isEmpty()) {
+        // Each pending string has at least one piece.
+        if (count + pending.size() > capacity)
+            return 0;
+        const JSC::JSString* next = pending.takeLast();
+        if (next->isRope() && !next->isSubstring()) {
+            auto* cell = std::bit_cast<const uint8_t*>(next);
+            auto* fibers = std::bit_cast<const JSC::JSRopeString::CompactFibers*>(cell + JSC::JSRopeString::offsetOfLength());
+            auto fiber0 = *std::bit_cast<const uintptr_t*>(cell + JSC::JSString::offsetOfValue()) & JSC::JSRopeString::stringMask;
+            for (const JSC::JSString* fiber : { fibers->fiber2(), fibers->fiber1(), std::bit_cast<JSC::JSString*>(fiber0) }) {
+                if (fiber)
+                    pending.append(fiber);
+            }
+            continue;
+        }
+        WTF::StringView leaf = JSC::JSRopeString::LeafIterator { next }.next();
+        if (!pending.isEmpty() && !leaf.isEmpty() && U16_IS_LEAD(leaf[leaf.length() - 1]))
+            return 0;
+        leaves[count++] = Bun::toStringView(leaf);
+    }
+    return count;
+}
+
+// Another one after each collection. Until then, no string is made at the address of another.
+extern "C" uint32_t JSC__JSString__addressVersion(const JSC::JSString* string)
+{
+    return string->vm().heap.objectSpace().newlyAllocatedVersion();
 }
 
 extern "C" JSC::EncodedJSValue JSC__JSString__singleLatin1Character(JSC::JSGlobalObject* globalObject, uint8_t character)
@@ -4686,6 +4709,11 @@ JSC::JSPromise* JSC__JSPromise__resolvedPromise(JSC::JSGlobalObject* globalObjec
     promise->markAsHandled();
 }
 
+[[ZIG_EXPORT(nothrow)]] void JSC__JSPromise__pipeFrom(JSC::JSPromise* promise, JSC::JSGlobalObject* globalObject, JSC::JSPromise* from)
+{
+    promise->pipeFrom(JSC::getVM(globalObject), from);
+}
+
 #pragma mark - JSC::JSInternalPromise (now aliased to JSPromise)
 
 JSC::JSPromise* JSC__JSInternalPromise__create(JSC::JSGlobalObject* globalObject)
@@ -4797,12 +4825,6 @@ extern "C" void Bun__releaseRejectedPromises(Zig::GlobalObject* globalObject, si
 }
 
 #pragma mark - JSC::JSValue
-
-JSC::JSString* JSC__JSValue__asString(JSC::EncodedJSValue JSValue0)
-{
-    auto value = JSC::JSValue::decode(JSValue0);
-    return JSC::asString(value);
-};
 
 bool JSC__JSValue__eqlCell(JSC::EncodedJSValue JSValue0, JSC::JSCell* arg1)
 {
@@ -5608,33 +5630,6 @@ JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0)
 
 #pragma mark - JSC::VM
 
-// A mitigation, not an exact fix: zeroes a fixed amount of dead stack between the heap iteration and the collection in
-// JSC__VM__runGC. Zeroing dead stack cannot free anything live; the worst it can do is not help.
-//
-// What it is for: deleteAllUnlinkedCodeBlocks() stops the allocators to iterate the heap, and prologues under
-// MarkedBlock::Handle::stopAllocating() spill a register holding a free list's sentinel (the address of the first cell
-// allocated from its last interval, plus 1). The collector's frames are then built over those words without writing
-// every slot, and the conservative scan covers those frames, so that one cell, dead or not, survives the collection.
-// Nothing leaks (the next collection frees it), but a test that expects Bun.gc(true) to collect an object it just
-// dropped fails: node-sqlite.test.ts did on x64 ASAN. It has not been seen in a release build.
-//
-// The sizes: only the stack between JSC__VM__runGC and callWithCurrentThreadState(), where the collector captures the
-// stack, is scanned. Measured on x64, that is 0.6 KB in a release build and 1.8 KB under ASAN; the sizes below are a
-// few times that and nothing derives them from the collector's frames. If such a test fails again after the collector's
-// call path grows, measure again. The fix without a constant is to capture the stack before
-// deleteAllUnlinkedCodeBlocks() and have the collection use that capture as its conservative roots.
-static NEVER_INLINE SUPPRESS_ASAN void clearStackBelowCaller()
-{
-#if ASAN_ENABLED || ASSERT_ENABLED
-    constexpr size_t size = 16 * 1024;
-#else
-    constexpr size_t size = 2 * 1024;
-#endif
-    volatile char dead[size];
-    for (size_t i = 0; i < size; ++i)
-        dead[i] = 0;
-}
-
 size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {
     JSC::JSLockHolder lock(vm);
@@ -5652,15 +5647,12 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 
     if (sync) {
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
-        // What the call above left on the stack must not be scanned by the collection below; see the helper's comment.
-        clearStackBelowCaller();
         vm->heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
         malloc_zone_pressure_relief(nullptr, 0);
 #endif
     } else {
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::DeleteAllCodeIfNotCollecting);
-        clearStackBelowCaller();
         vm->heap.collectSync(JSC::CollectionScope::Full);
     }
 
@@ -5687,12 +5679,6 @@ NEVER_INLINE bool JSC__JSValue__isTerminationException(JSC::EncodedJSValue JSVal
 void JSC__VM__shrinkFootprint(JSC::VM* arg0)
 {
     arg0->shrinkFootprintWhenIdle();
-}
-
-void JSC__VM__holdAPILock(JSC::VM* arg0, void* ctx, void (*callback)(void* arg0))
-{
-    JSC::JSLockHolder locker(arg0);
-    callback(ctx);
 }
 
 // The following two functions are copied 1:1 from JSLockHolder to provide a
@@ -6386,7 +6372,7 @@ restart:
     properties.releaseData();
 }
 
-[[ZIG_EXPORT(check_slow)]] void JSC__JSValue__forEachProperty(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)([[ZIG_NONNULL]] JSC::JSGlobalObject* arg0, void* ctx, [[ZIG_NONNULL]] EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol))
+void JSC__JSValue__forEachProperty(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)(JSC::JSGlobalObject* arg0, void* ctx, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol))
 {
     JSC__JSValue__forEachPropertyImpl<false>(JSValue0, globalObject, arg2, iter, false);
 }
@@ -6507,7 +6493,7 @@ static void forEachPropertyOrderedImpl(JSC::EncodedJSValue JSValue0, JSC::JSGlob
     properties.releaseData();
 }
 
-[[ZIG_EXPORT(check_slow)]] void JSC__JSValue__forEachPropertyOrdered(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)([[ZIG_NONNULL]] JSC::JSGlobalObject* arg0, void* ctx, [[ZIG_NONNULL]] EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol))
+void JSC__JSValue__forEachPropertyOrdered(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)(JSC::JSGlobalObject* arg0, void* ctx, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol))
 {
     forEachPropertyOrderedImpl(JSValue0, globalObject, arg2, iter, false);
 }
@@ -6772,7 +6758,7 @@ CPP_DECL double JSC__JSValue__getUnixTimestamp(JSC::EncodedJSValue timeValue)
     return number;
 }
 
-extern "C" [[ZIG_EXPORT(check_slow)]] double Bun__parseDate(JSC::JSGlobalObject* globalObject, const BunString* str)
+extern "C" [[ZIG_EXPORT(check_slow)]] double Bun__parseDate(JSC::JSGlobalObject* globalObject, [[ZIG_NONNULL]] const BunString* str)
 {
     auto& vm = JSC::getVM(globalObject);
     return vm.dateCache.parseDate(globalObject, vm, str->toWTFString());
@@ -6785,7 +6771,7 @@ extern "C" [[ZIG_EXPORT(check_slow)]] double Bun__gregorianDateTimeToMS(JSC::JSG
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__msToGregorianDateTime(JSC::JSGlobalObject* globalObject, double ms, bool localTime,
-    int* year, int* month, int* day, int* hour, int* minute, int* second, int* weekday)
+    [[ZIG_NONNULL]] int* year, [[ZIG_NONNULL]] int* month, [[ZIG_NONNULL]] int* day, [[ZIG_NONNULL]] int* hour, [[ZIG_NONNULL]] int* minute, [[ZIG_NONNULL]] int* second, [[ZIG_NONNULL]] int* weekday)
 {
     auto& vm = JSC::getVM(globalObject);
     auto dt = vm.dateCache.msToGregorianDateTime(ms, localTime ? WTF::TimeType::LocalTime : WTF::TimeType::UTCTime);
@@ -6798,7 +6784,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__msToGregorianDateTime(JSC::JSGlobal
     *weekday = dt.weekDay();
 }
 
-extern "C" [[ZIG_EXPORT(nothrow)]] uint32_t Bun__resolveTimeZoneID(const uint8_t* name, size_t len)
+extern "C" [[ZIG_EXPORT(nothrow)]] uint32_t Bun__resolveTimeZoneID([[ZIG_NONNULL]] const uint8_t* name, size_t len)
 {
     auto id = JSC::intlResolveTimeZoneID(StringView { std::span(reinterpret_cast<const Latin1Character*>(name), len) });
     return id ? *id : std::numeric_limits<uint32_t>::max();
@@ -6840,7 +6826,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double Bun__gregorianDateTimeToMSInZone(JSC::
 // Materializes a date/time literal as a Temporal object through the same
 // paths `Temporal.*.from(string)` takes. `kind` mirrors the Rust
 // `bun_ast::E::TomlDateTimeKind` discriminants.
-extern "C" [[ZIG_EXPORT(zero_is_throw)]] EncodedJSValue Bun__Temporal__fromDateTimeLiteral(JSC::JSGlobalObject* globalObject, const uint8_t* text, size_t len, uint8_t kind)
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] EncodedJSValue Bun__Temporal__fromDateTimeLiteral(JSC::JSGlobalObject* globalObject, [[ZIG_NONNULL]] const uint8_t* text, size_t len, uint8_t kind)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -7570,13 +7556,13 @@ CPP_DECL [[ZIG_EXPORT(nothrow)]] unsigned int JSC__JSGlobalObject__getCallerLine
 // REPL evaluation function - evaluates JavaScript code in the global scope
 // Returns the result value, or undefined if an exception was thrown
 // If an exception is thrown, the exception value is stored in *exception
-extern "C" JSC::EncodedJSValue Bun__REPL__evaluate(
+extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__REPL__evaluate(
     JSC::JSGlobalObject* globalObject,
-    const unsigned char* sourcePtr,
+    [[ZIG_NONNULL]] const unsigned char* sourcePtr,
     size_t sourceLen,
-    const unsigned char* filenamePtr,
+    [[ZIG_NONNULL]] const unsigned char* filenamePtr,
     size_t filenameLen,
-    JSC::EncodedJSValue* exception)
+    [[ZIG_NONNULL]] JSC::EncodedJSValue* exception)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -7623,10 +7609,10 @@ extern "C" JSC::EncodedJSValue Bun__REPL__evaluate(
 
 // REPL completion function - gets completions for a partial property access
 // Returns an array of completion strings, or undefined if no completions
-extern "C" JSC::EncodedJSValue Bun__REPL__getCompletions(
+extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__REPL__getCompletions(
     JSC::JSGlobalObject* globalObject,
     JSC::EncodedJSValue targetValue,
-    const unsigned char* prefixPtr,
+    [[ZIG_NONNULL]] const unsigned char* prefixPtr,
     size_t prefixLen)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -7697,10 +7683,10 @@ extern "C" JSC::EncodedJSValue Bun__REPL__getCompletions(
 }
 
 // One `base.name` step of a completion chain: ordinary property semantics (primitives boxed, prototype chain, getters run), UTF-8 name; a miss or a throwing getter yields undefined.
-extern "C" JSC::EncodedJSValue Bun__REPL__getProperty(
+extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__REPL__getProperty(
     JSC::JSGlobalObject* globalObject,
     JSC::EncodedJSValue baseValue,
-    const unsigned char* namePtr,
+    [[ZIG_NONNULL]] const unsigned char* namePtr,
     size_t nameLen)
 {
     auto& vm = JSC::getVM(globalObject);

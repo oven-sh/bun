@@ -426,7 +426,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         Some(&sources[html_import as usize]),
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} is imported as an HTML page, but the build has no page of it",
+                            "{} is imported as an HTML page, but the browser build did not bundle it",
                             bun_core::fmt::quote(path.pretty)
                         ),
                     );
@@ -1126,7 +1126,8 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
             .collect();
         let mut batch = ThreadPoolLib::Batch::default();
         for task in &mut self.tasks {
-            batch.push(ThreadPoolLib::Batch::from(&raw mut task.task.task));
+            // SAFETY: `tasks` is left alone until the wait group is done, which `drop` waits for.
+            batch.push(unsafe { ThreadPoolLib::Batch::from(&raw mut task.task.task) });
         }
         batch
     }

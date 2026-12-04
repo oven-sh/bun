@@ -63,6 +63,17 @@ const ROWS: Row[] = [
   },
   { name: "Bun.file().text()", worker: `Bun.file(process.execPath).slice(0, 65536).text();`, ticket: "read_file.rs" },
   {
+    name: "Bun.write from a Buffer",
+    worker: `Bun.write(workerData.dir + "/out.bin", Buffer.alloc(1 << 20, 7));`,
+    ticket: "write_file.rs",
+  },
+  {
+    name: "Bun.write from a Bun.file()",
+    worker: `Bun.write(workerData.dir + "/out.bin", Bun.file(workerData.dir + "/in.bin"));`,
+    ticket: "copy_file.rs",
+    files: { "in.bin": "x" },
+  },
+  {
     // Same read job, different completion: the image's read chain is handed
     // ECANCELED at teardown and has to free itself.
     name: "Bun.Image(Bun.file()).metadata()",
@@ -430,22 +441,19 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
   test("a pool thread parked in read() holds the worker's teardown until it returns", async () => {
     using dir = tempDir("worker-terminate-waits", {});
     const fifo = path.join(String(dir), "fifo");
+    mkfifo(fifo);
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
         `
         const { Worker } = require("node:worker_threads");
-        const { execFileSync } = require("node:child_process");
-        const fifo = ${JSON.stringify(fifo)};
-        execFileSync("mkfifo", [fifo]);
         const w = new Worker(
-          'require("node:fs").readFile(require("node:worker_threads").workerData, () => {});' +
-          'require("node:worker_threads").parentPort.postMessage("reading");',
-          { eval: true, workerData: fifo },
+          'require("node:fs").readFile(require("node:worker_threads").workerData, () => {});',
+          { eval: true, workerData: ${JSON.stringify(fifo)} },
         );
         w.on("error", e => { console.error("worker error:", e); process.exitCode = 1; });
-        w.once("message", () => {
+        Bun.stdin.text().then(() => {
           w.terminate().then(code => console.log("exit code:", code));
           console.log("terminating");
         });
@@ -454,9 +462,22 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
       // The gate env also brings the debug build's outstanding-ticket report
       // forward (2s instead of 10s).
       env: { ...bunEnv, BUN_DEBUG_TEST_WORKER_TEARDOWN_GATE: "1" },
+      stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
     });
+    // A read that no thread has started yet is cancelled. This open fails until the other end is being opened.
+    let writer: number | undefined;
+    const deadline = Date.now() + 60_000;
+    while (writer === undefined && proc.exitCode === null) {
+      try {
+        writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+      } catch (error: any) {
+        if (error.code !== "ENXIO" || Date.now() > deadline) throw error;
+        await Bun.sleep(1);
+      }
+    }
+    proc.stdin.end();
     let stdout = "";
     let stderr = "";
     const out = proc.stdout.getReader();
@@ -493,8 +514,9 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
     }
     // ...it has not resolved, because the read has not returned.
     expect(stdout).toBe("terminating\n");
-    // Release the read: open the FIFO for writing and close it (EOF).
-    fs.closeSync(fs.openSync(fifo, "w"));
+    expect(proc.exitCode).toBeNull();
+    // Release the read (EOF).
+    fs.closeSync(writer!);
     await Promise.all([
       pump(
         out,

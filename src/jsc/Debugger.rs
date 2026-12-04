@@ -40,9 +40,6 @@ pub use crate::http_server_agent::HTTPServerAgent;
 /// use. `Debugger` only stores the slot — it never interprets either field.
 /// The fields are private so every outside access flows through the named
 /// accessors below, keeping the owning module's interpretation the only one.
-///
-/// Both fields are `Copy`, so `Cell<T>` gives interior mutability with zero
-/// `unsafe`.
 pub struct ErasedAgentSlot {
     agent: Cell<*mut c_void>,
     sequence: Cell<i32>,
@@ -55,10 +52,9 @@ impl ErasedAgentSlot {
         self.agent.get()
     }
 
-    /// Set the opaque agent pointer. Called by the slot owner's `HOST_EXPORT`
-    /// on domain enable/disable.
+    /// SAFETY: `ptr` is null or the agent of the slot's owner, and lives until the next call.
     #[inline]
-    pub fn set_agent_ptr(&self, ptr: *mut c_void) {
+    pub unsafe fn set_agent_ptr(&self, ptr: *mut c_void) {
         self.agent.set(ptr);
     }
 
@@ -245,35 +241,6 @@ impl Debugger {
             bun_core::Timespec { sec: 0, nsec: 0 }
         };
 
-        #[cfg(windows)]
-        {
-            // Arm a one-shot libuv timer that unrefs `poll_ref` after the
-            // delay (Windows lacks a working `tickWithTimeout`). TODO: remove
-            // this when tickWithTimeout actually works properly on Windows.
-            use bun_sys::windows::libuv as uv;
-            if wait == Wait::Shortly {
-                let uv_loop = this.uv_loop();
-                // SAFETY: `uv_loop` is a live initialized `uv_loop_t`.
-                unsafe { uv::uv_update_time(uv_loop) };
-                let mut timer = uv::Owned::<uv::Timer>::zeroed();
-                timer.init(uv_loop);
-
-                extern "C" fn on_debugger_timer(handle: *mut uv::Timer) {
-                    if let Some(d) = VirtualMachine::get().debugger.get() {
-                        d.poll_ref.unref(js_vm_ctx());
-                    }
-                    // SAFETY: the timer given up below, which fires once.
-                    drop(unsafe { uv::Owned::from_raw(handle) });
-                }
-                timer.start(
-                    WAIT_FOR_CONNECTION_DELAY_MS as u64,
-                    0,
-                    Some(on_debugger_timer),
-                );
-                let _ = timer.into_raw();
-            }
-        }
-
         while dbg.wait_for_connection.get() != Wait::Off {
             this.event_loop().tick();
             // Re-read after `tick()` — `Debugger__didConnect` may have flipped it.
@@ -291,16 +258,14 @@ impl Debugger {
                 }
                 Wait::Shortly => {
                     // Handle .incrementRefConcurrently
-                    #[cfg(unix)]
-                    {
-                        let pending_unref = this.take_pending_unref();
-                        if pending_unref > 0 {
-                            this.uws_loop().unref_count(pending_unref);
-                        }
+                    let pending_unref = this.take_pending_unref();
+                    if pending_unref > 0 {
+                        this.uws_loop().unref_count(pending_unref);
                     }
 
-                    this.uws_loop()
-                        .tick_with_timeout(Some(&deadline), bun_uws::NOW_NS_UNKNOWN);
+                    let now = bun_core::Timespec::now(bun_core::TimespecMockMode::ForceRealTime);
+                    let timeout = deadline.duration(&now.min_ignore_epoch(deadline));
+                    this.uws_loop().tick_with_timeout(Some(&timeout), now.ns());
 
                     if bun_core::Environment::ENABLE_LOGS {
                         bun_core::scoped_log!(
@@ -415,20 +380,10 @@ impl Debugger {
             .unwrap_or_else(|_| panic!("Failed to create Debugger VM"));
         vm.event_loop().ensure_waker();
 
-        extern "C" fn start_trampoline(ctx: *mut c_void) {
-            // SAFETY: `ctx` is `&mut slot` below; `hold_api_lock` calls this
-            // synchronously on the same frame.
-            let init = unsafe { (*ctx.cast::<Option<DebuggerThreadInit>>()).take() };
-            Debugger::start(init.expect("init"));
-        }
-        let mut slot = Some(init);
-        #[allow(deprecated)]
-        vm.global()
-            .vm()
-            .hold_api_lock((&raw mut slot).cast(), start_trampoline);
+        vm.run_with_api_lock(|| Debugger::start(init))
     }
 
-    /// Runs inside `holdAPILock` on the debugger thread. Publishes the
+    /// Runs under the API lock on the debugger thread. Publishes the
     /// inspector URL(s), wakes the futex the debuggee VM is blocked on, then
     /// spins this thread's event loop forever.
     fn start(init: DebuggerThreadInit) -> ! {
@@ -494,7 +449,7 @@ impl Debugger {
 /// `BUN_INSPECT`, or a previous `inspector.open()`), when called off the main
 /// thread, or when the debugger thread could not be started.
 // HOST_EXPORT(Debugger__startNodeInspectorServer, c)
-pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: bool) -> bool {
+pub fn start_node_inspector_server(url: &mut BunString) -> bool {
     let this: &VirtualMachine = VirtualMachine::get();
     if !this.is_main_thread.get() {
         return false;
@@ -508,11 +463,6 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     let url_bytes: &'static [u8] = Box::leak(url.to_owned_slice().into_boxed_slice());
     let dbg: &'static Debugger = Box::leak(Box::new(Debugger {
         path_or_port: Some(url_bytes),
-        wait_for_connection: Cell::new(if wait_for_connection {
-            Wait::Forever
-        } else {
-            Wait::Off
-        }),
         protocol: Protocol::NodeInspector,
         ..Default::default()
     }));
@@ -538,49 +488,11 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     }
 
     // Install Bun's controller before any yield can let a client
-    // connectFrontend() to JSC's default one; the waiting path's later call
-    // from wait_for_debugger_if_necessary is then a bunControllerInstalled
-    // no-op that only handles the block.
+    // connectFrontend() to JSC's default one.
     Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+    bun_analytics::features::debugger.fetch_add(1, Ordering::Relaxed);
 
     true
-}
-
-/// `inspector.open(port, host, true)` / `inspector.waitForDebugger()` — block,
-/// ticking the event loop, until a frontend connects to the inspector.
-// HOST_EXPORT(Debugger__waitForNodeInspectorConnection, c)
-pub fn wait_for_node_inspector_connection() {
-    // Node blocks on every waitForDebugger() call for a fresh
-    // Runtime.runIfWaitingForDebugger, even if a frontend already resolved a
-    // previous wait — see test-inspector-wait-for-connection.js.
-    let this = VirtualMachine::get();
-    {
-        let Some(dbg) = this.debugger.get() else {
-            return;
-        };
-        if dbg.wait_for_connection.get() == Wait::Off {
-            // Mirror `create()`: the ref pairs with the unref in `did_connect`.
-            dbg.wait_for_connection.set(Wait::Forever);
-            dbg.poll_ref.ref_(js_vm_ctx());
-        }
-        dbg.must_block_until_connected.set(true);
-    }
-    Debugger::wait_for_debugger_if_necessary(this);
-}
-
-/// The debugger thread reported that `Bun.serve` failed (e.g. EADDRINUSE) —
-/// undo `create()`'s `poll_ref.ref_()` so the process can exit. Without this
-/// the ref leaks and the event loop never drains.
-// HOST_EXPORT(Debugger__abandonNodeInspectorWait, c)
-pub fn abandon_node_inspector_wait() {
-    let Some(dbg) = VirtualMachine::get().debugger.get() else {
-        return;
-    };
-    if dbg.wait_for_connection.get() != Wait::Off {
-        dbg.wait_for_connection.set(Wait::Off);
-        dbg.must_block_until_connected.set(false);
-        dbg.poll_ref.unref(js_vm_ctx());
-    }
 }
 
 // HOST_EXPORT(Debugger__didConnect, c)
@@ -715,7 +627,7 @@ pub fn will_dispatch_async_call(global_object: &JSGlobalObject, call: AsyncCallT
 
 #[derive(Default)]
 pub struct TestReporterAgent {
-    handle: Cell<*mut TestReporterHandle>,
+    handle: Cell<*const TestReporterHandle>,
     /// Shared `describe`/`test` ID counter for both the live
     /// (`ScopeFunctions::call`) and retroactive reporting paths.
     pub next_test_id: Cell<i32>,
@@ -740,22 +652,22 @@ pub enum TestType {
     Describe = 1,
 }
 
-bun_opaque::opaque_ffi! { pub struct TestReporterHandle; }
+bun_opaque::opaque_handle! { pub struct TestReporterHandle; }
 
-// SAFETY (safe fn): `TestReporterHandle` is an `opaque_ffi!`
+// SAFETY (safe fn): `TestReporterHandle` is an `opaque_handle!`
 // ZST handle (`!Freeze` via `UnsafeCell`); `BunString` is a `#[repr(C)]`
 // in/out-param the C++ side reads/consumes in-place. Remaining args are
 // by-value scalars.
 unsafe extern "C" {
     safe fn Bun__TestReporterAgentReportTestFound(
-        agent: &mut TestReporterHandle,
+        agent: &TestReporterHandle,
         test_id: c_int,
         name: &BunString,
         item_type: TestType,
         parent_id: c_int,
     );
     safe fn Bun__TestReporterAgentReportTestFoundWithLocation(
-        agent: &mut TestReporterHandle,
+        agent: &TestReporterHandle,
         test_id: c_int,
         name: &BunString,
         item_type: TestType,
@@ -763,9 +675,9 @@ unsafe extern "C" {
         source_url: &BunString,
         line: c_int,
     );
-    safe fn Bun__TestReporterAgentReportTestStart(agent: &mut TestReporterHandle, test_id: c_int);
+    safe fn Bun__TestReporterAgentReportTestStart(agent: &TestReporterHandle, test_id: c_int);
     safe fn Bun__TestReporterAgentReportTestEnd(
-        agent: &mut TestReporterHandle,
+        agent: &TestReporterHandle,
         test_id: c_int,
         bun_test_status: TestStatus,
         elapsed: f64,
@@ -774,7 +686,7 @@ unsafe extern "C" {
 
 impl TestReporterHandle {
     pub(crate) fn report_test_found(
-        &mut self,
+        &self,
         test_id: i32,
         name: &BunString,
         item_type: TestType,
@@ -784,7 +696,7 @@ impl TestReporterHandle {
     }
 
     pub fn report_test_found_with_location(
-        &mut self,
+        &self,
         test_id: i32,
         name: &BunString,
         item_type: TestType,
@@ -797,12 +709,12 @@ impl TestReporterHandle {
         );
     }
 
-    pub(crate) fn report_test_start(&mut self, test_id: c_int) {
+    pub(crate) fn report_test_start(&self, test_id: c_int) {
         Bun__TestReporterAgentReportTestStart(self, test_id);
     }
 
     pub(crate) fn report_test_end(
-        &mut self,
+        &self,
         test_id: c_int,
         bun_test_status: TestStatus,
         elapsed: f64,
@@ -812,7 +724,8 @@ impl TestReporterHandle {
 }
 
 // HOST_EXPORT(Bun__TestReporterAgentEnable, c)
-pub fn test_reporter_agent_enable(agent: *mut TestReporterHandle) {
+/// SAFETY: `agent` lives until `test_reporter_agent_disable` is called.
+pub unsafe fn test_reporter_agent_enable(agent: &TestReporterHandle) {
     if let Some(dbg) = VirtualMachine::get().debugger.get() {
         bun_core::scoped_log!(TestReporterAgent, "enable");
         dbg.test_reporter_agent.handle.set(agent);
@@ -826,8 +739,7 @@ pub fn test_reporter_agent_enable(agent: *mut TestReporterHandle) {
         if let Some(hooks) = runtime_hooks() {
             dbg.test_reporter_agent.next_test_id.set(
                 (hooks.retroactively_report_discovered_tests)(
-                    // SAFETY: `handle` is the live C++ agent just stored above.
-                    unsafe { &mut *dbg.test_reporter_agent.handle.get() },
+                    agent,
                     dbg.test_reporter_agent.next_test_id.get(),
                 ),
             );
@@ -839,21 +751,15 @@ pub fn test_reporter_agent_enable(agent: *mut TestReporterHandle) {
 pub fn test_reporter_agent_disable(_agent: *mut TestReporterHandle) {
     if let Some(dbg) = VirtualMachine::get().debugger.get() {
         bun_core::scoped_log!(TestReporterAgent, "disable");
-        dbg.test_reporter_agent.handle.set(core::ptr::null_mut());
+        dbg.test_reporter_agent.handle.set(core::ptr::null());
     }
 }
 
 impl TestReporterAgent {
-    /// Safe `&mut TestReporterHandle` accessor — `handle` is a live C++
-    /// `Inspector::TestReporterAgent*` once the agent is enabled. Caller must
-    /// ensure `is_enabled()` (handle != null).
     #[inline]
-    fn handle_mut(&self) -> &mut TestReporterHandle {
-        debug_assert!(!self.handle.get().is_null());
-        // Caller contract — `is_enabled()` checked; handle is a live C++ heap
-        // allocation owned by the inspector backend. `TestReporterHandle` is an
-        // opaque ZST handle so the deref is the centralised `opaque_mut` proof.
-        TestReporterHandle::opaque_mut(self.handle.get())
+    fn handle(&self) -> &TestReporterHandle {
+        // SAFETY: contract of `test_reporter_agent_enable`.
+        unsafe { self.handle.get().as_ref() }.expect("the agent is enabled")
     }
 
     /// Caller must ensure that it is enabled first.
@@ -869,20 +775,20 @@ impl TestReporterAgent {
         parent_id: i32,
     ) {
         bun_core::scoped_log!(TestReporterAgent, "reportTestFound");
-        self.handle_mut()
+        self.handle()
             .report_test_found(test_id, name, item_type, parent_id);
     }
 
     /// Caller must ensure that it is enabled first.
     pub fn report_test_start(&self, test_id: i32) {
         bun_core::scoped_log!(TestReporterAgent, "reportTestStart");
-        self.handle_mut().report_test_start(test_id);
+        self.handle().report_test_start(test_id);
     }
 
     /// Caller must ensure that it is enabled first.
     pub fn report_test_end(&self, test_id: i32, bun_test_status: TestStatus, elapsed: f64) {
         bun_core::scoped_log!(TestReporterAgent, "reportTestEnd");
-        self.handle_mut()
+        self.handle()
             .report_test_end(test_id, bun_test_status, elapsed);
     }
 
@@ -895,23 +801,23 @@ impl TestReporterAgent {
 
 #[derive(Default)]
 pub struct LifecycleAgent {
-    handle: Cell<*mut LifecycleHandle>,
+    handle: Cell<*const LifecycleHandle>,
 }
 
-bun_opaque::opaque_ffi! { pub struct LifecycleHandle; }
+bun_opaque::opaque_handle! { pub struct LifecycleHandle; }
 
-// SAFETY (safe fn): `LifecycleHandle` is an `opaque_ffi!` ZST handle (`!Freeze`
+// SAFETY (safe fn): `LifecycleHandle` is an opaque ZST handle (`!Freeze`
 // via `UnsafeCell`); `ZigException` is a `#[repr(C)]` out-param the C++ side
 // reads/fills in-place.
 unsafe extern "C" {
     safe fn Bun__LifecycleAgentReportError(
-        agent: &mut LifecycleHandle,
+        agent: &LifecycleHandle,
         exception: &mut ZigException<'_>,
     );
 }
 
 impl LifecycleHandle {
-    pub(crate) fn report_error(&mut self, exception: &mut ZigException<'_>) {
+    pub(crate) fn report_error(&self, exception: &mut ZigException<'_>) {
         bun_removable_features::call_removable!(
             Inspector,
             ReturnDefault,
@@ -922,14 +828,15 @@ impl LifecycleHandle {
     }
 
     #[inline(never)]
-    fn report_error_to_agent(&mut self, exception: &mut ZigException<'_>) {
+    fn report_error_to_agent(&self, exception: &mut ZigException<'_>) {
         bun_core::scoped_log!(LifecycleAgent, "reportError");
         Bun__LifecycleAgentReportError(self, exception)
     }
 }
 
 // HOST_EXPORT(Bun__LifecycleAgentEnable, c)
-pub fn lifecycle_agent_enable(agent: *mut LifecycleHandle) {
+/// SAFETY: `agent` lives until `lifecycle_agent_disable` is called.
+pub unsafe fn lifecycle_agent_enable(agent: &LifecycleHandle) {
     if let Some(dbg) = VirtualMachine::get().debugger.get() {
         bun_core::scoped_log!(LifecycleAgent, "enable");
         dbg.lifecycle_reporter_agent.handle.set(agent);
@@ -940,24 +847,14 @@ pub fn lifecycle_agent_enable(agent: *mut LifecycleHandle) {
 pub fn lifecycle_agent_disable(_agent: *mut LifecycleHandle) {
     if let Some(dbg) = VirtualMachine::get().debugger.get() {
         bun_core::scoped_log!(LifecycleAgent, "disable");
-        dbg.lifecycle_reporter_agent
-            .handle
-            .set(core::ptr::null_mut());
+        dbg.lifecycle_reporter_agent.handle.set(core::ptr::null());
     }
 }
 
 impl LifecycleAgent {
-    /// Safe optional accessor — wraps the null check + raw deref.
-    #[inline]
-    fn handle_mut(&self) -> Option<&mut LifecycleHandle> {
-        // `handle` is null or a live C++ heap allocation owned by the inspector
-        // backend. `LifecycleHandle` is an opaque ZST handle so the deref is
-        // the centralised `opaque_mut` proof.
-        core::ptr::NonNull::new(self.handle.get()).map(|p| LifecycleHandle::opaque_mut(p.as_ptr()))
-    }
-
     pub(crate) fn report_error(&self, exception: &mut ZigException<'_>) {
-        if let Some(h) = self.handle_mut() {
+        // SAFETY: contract of `lifecycle_agent_enable`.
+        if let Some(h) = unsafe { self.handle.get().as_ref() } {
             h.report_error(exception);
         }
     }

@@ -6,7 +6,7 @@ use core::mem::ManuallyDrop;
 use bstr::BStr;
 use bun_core::{CStringList, EncodedSlice, ZBox, strings};
 use bun_cron::{Registration, Title};
-use bun_io::{BufferedReader, IoEvent, JsKeepAlive, Owner, PollTag, ReadResult};
+use bun_io::{BufferedReader, IoEvent, JsKeepAlive, Owner, PollTag, ReadResult, ReaderFlags};
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::bun_string_jsc::to_jsdomurl;
 use bun_jsc::call_frame::ArgumentsSlice;
@@ -19,10 +19,8 @@ use bun_paths::Path;
 use bun_ptr::RefPtr;
 use bun_removable_features::removable_body_behind_value;
 use bun_resolver::fs::FileSystem;
-use bun_sys::{self as sys, Fd, File};
-use scopeguard::ScopeGuard;
+use bun_sys::{self as sys, Fd};
 
-#[cfg(not(windows))]
 use crate::api::bun::process::SpawnResultExt as _;
 use crate::api::bun::process::{self as spawn, ProcessHandle, SpawnOptions, Status, Stdio};
 use crate::generated_bindgen::cron::CronPath;
@@ -143,7 +141,7 @@ enum Failure {
     Exited(u8),
     #[error("Process killed by signal {0}")]
     Signaled(u8),
-    #[error("Process error: {}", BStr::new(.0.name()))]
+    #[error("Failed to wait for the process: {}", BStr::new(.0.name()))]
     Wait(sys::Error),
     #[cfg(windows)]
     #[error("{}", BStr::new(.0))]
@@ -180,7 +178,7 @@ impl OsJobs {
                 for job in self.0.take() {
                     // The child outlives the VM, and the file is its input or the installed plist.
                     if let Some(file) = job.step.take().and_then(|(step, _)| step.into_file()) {
-                        ScopeGuard::into_inner(file);
+                        file.keep();
                     }
                 }
             });
@@ -265,11 +263,6 @@ impl OsJob {
             stderr: Stdio::Buffer,
             #[cfg(windows)]
             argv0: Some((&*schtasks).into()),
-            #[cfg(windows)]
-            windows: spawn::WindowsOptions {
-                loop_: event_loop,
-                ..Default::default()
-            },
             ..SpawnOptions::default()
         };
         #[cfg(unix)]
@@ -282,18 +275,14 @@ impl OsJob {
             .map_err(|err| Failure::Spawn(err.name()))?;
 
         let mut child = Child::OutputEnded(Ok(Vec::new()));
-        #[cfg(unix)]
-        if let Some(stdout) = spawned.stdout.take() {
-            use bun_io::PosixFlags;
-            (self.output).update_flags(|f| f.insert(PosixFlags::NONBLOCKING | PosixFlags::SOCKET));
-            let read = (self.output.start(bun_io::js_vm_ctx(), stdout.into(), true))
-                .map_err(|_| "Failed to start reading stdout")?;
+        if let Some(pipe) = spawned.stdout.take().or_else(|| spawned.stderr.take()) {
+            self.output
+                .update_flags(|f| f.insert(ReaderFlags::NONBLOCKING | ReaderFlags::SOCKET));
+            let read = self
+                .output
+                .start_exclusive_pipe(bun_io::js_vm_ctx(), pipe)
+                .map_err(|_| "Failed to start reading the output")?;
             child = (self.take_output(read)).map_or(Child::Running, Child::OutputEnded);
-        }
-        #[cfg(windows)]
-        if let spawn::WindowsStdioResult::Buffer(pipe) = spawned.stderr.take() {
-            (self.output.start_with_pipe(pipe)).map_err(|_| "Failed to start reading stderr")?;
-            child = Child::Running;
         }
         self.step.set(Some((step, child)));
         Ok(spawned.to_process_handle(event_loop))
@@ -391,8 +380,7 @@ fn after(step: Step, exit: Result<(), Failure>, output: sys::Result<Vec<u8>>) ->
     Err(failure)
 }
 
-/// A path that is unlinked when it drops.
-type OwnedFile = ScopeGuard<ZBox, fn(ZBox)>;
+type OwnedFile = sys::UnlinkOnDrop<ZBox>;
 
 fn write_file(
     path: &[u8],
@@ -400,11 +388,11 @@ fn write_file(
     contents: &[u8],
     [create_failed, write_failed]: [&'static str; 2],
 ) -> Result<OwnedFile, Failure> {
-    let owned: OwnedFile = scopeguard::guard(ZBox::from_bytes(path), |p| _ = sys::unlink(&p));
     let flags = sys::O::WRONLY | sys::O::CREAT | flag;
-    let file = File::openat(Fd::cwd(), owned.as_bytes(), flags, mode).map_err(|_| create_failed)?;
-    file.write_all(contents).map_err(|_| write_failed)?;
-    Ok(owned)
+    let tmp = sys::Tmpfile::open(Fd::cwd(), ZBox::from_bytes(path), flags, mode)
+        .map_err(|_| create_failed)?;
+    tmp.file.write_all(contents).map_err(|_| write_failed)?;
+    Ok(tmp.close())
 }
 
 /// Under a name that cannot be guessed.
@@ -545,7 +533,7 @@ mod backend {
         pub(super) fn next(self, _: &[u8]) -> Next {
             match self {
                 Step::BootoutOld(plist) => {
-                    let plist = ScopeGuard::into_inner(plist);
+                    let plist = plist.keep();
                     let domain = format!("gui/{}", sys::c::getuid());
                     let argv = [
                         b"/bin/launchctl",

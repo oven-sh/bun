@@ -3866,7 +3866,7 @@ it("development error log prints the request pathname verbatim", async () => {
   expect(exitCode).toBe(0);
 });
 
-// The HTTP parser shares HttpParser.h between Bun.serve and node:http. When a request
+// Bun.serve and node:http share the HTTP parser. When a request
 // handler tears the connection down from inside the request-body data callback, the
 // parser must stop consuming the rest of the TCP segment instead of routing a request
 // that was pipelined behind the body onto the already-closed socket.
@@ -5729,6 +5729,25 @@ it("Proxy-Connection: close does not end a Bun.serve connection", async () => {
     socket.on("data", chunk => (received += chunk));
     await once(socket, "close");
     expect(received.match(/\r\n\r\n\/[ab]/g)).toEqual(["\r\n\r\n/a", "\r\n\r\n/b"]);
+  } finally {
+    socket.destroy();
+  }
+});
+
+it.each([
+  ["in mixed case that reaches a handler has its name", "Post", /^HTTP\/1\.1 200 .*\r\n\r\nPOST$/s],
+  ["with a byte above 0x7f is a bad request", "P\u00d6ST", /^HTTP\/1\.1 400 Bad Request\r\n/],
+])("a method %s", async (_, method, expected) => {
+  const handler = (req: Request) => new Response(req.method);
+  // With two names for one parameter, the router has a route left for a method it does not know.
+  using server = serve({ port: 0, fetch: handler, routes: { "/u/:id": handler, "/u/:name": handler } });
+  const socket = connect(server.port!, "127.0.0.1");
+  try {
+    let received = "";
+    socket.on("data", chunk => (received += chunk));
+    socket.write(`${method} / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`);
+    await once(socket, "close");
+    expect(received).toMatch(expected);
   } finally {
     socket.destroy();
   }

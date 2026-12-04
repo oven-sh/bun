@@ -80,17 +80,6 @@ pub(crate) enum StringObjects {
     Reject,
 }
 
-/// What [`BlobOrStringOrBuffer`] parsing does with a file-backed `Blob`
-/// (`Bun.file(..)`). Nothing here reads the file: an allowed one is returned
-/// as [`BlobOrStringOrBuffer::Blob`] like an in-memory blob, and its `slice()`
-/// is empty.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum FileBlobs {
-    Allow,
-    /// Throws "File blob cannot be used here".
-    Reject,
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) enum BlobOrStringOrBuffer {
@@ -112,10 +101,9 @@ impl BlobOrStringOrBuffer {
         }
     }
 
-    pub(crate) fn from_js_maybe_file(
+    pub(crate) fn from_js(
         global: &JSGlobalObject,
         value: JSValue,
-        file_blobs: FileBlobs,
     ) -> JsResult<Option<BlobOrStringOrBuffer>> {
         // Check StringOrBuffer first because it's more common and cheaper.
         if let Some(str) = StringOrBuffer::from_js(global, value)? {
@@ -124,19 +112,12 @@ impl BlobOrStringOrBuffer {
         let Some(blob) = value.as_class_ref::<Blob>() else {
             return Ok(None);
         };
-        if file_blobs == FileBlobs::Reject && blob.needs_to_read_file() {
+        if blob.needs_to_read_file() {
             return Err(
                 global.throw_invalid_arguments(format_args!("File blob cannot be used here"))
             );
         }
         Ok(Some(Self::Blob(Box::new(blob.dupe()))))
-    }
-
-    pub(crate) fn from_js(
-        global: &JSGlobalObject,
-        value: JSValue,
-    ) -> JsResult<Option<BlobOrStringOrBuffer>> {
-        Self::from_js_maybe_file(global, value, FileBlobs::Reject)
     }
 
     pub(crate) fn from_js_with_encoding_value_allow_request_response(
@@ -926,7 +907,13 @@ impl PathLikeExt for PathLike<'_> {
                 .ok_or_else(|| ctx.throw_out_of_memory())?;
                 // The path is read after this call returns. By then a later argument's getter can
                 // shrink the buffer or grow its `WebAssembly.Memory`, which frees the pages.
-                if !buffer.copy_if_freeable_while_pinned(ctx) {
+                let is_ok =
+                    if cfg!(windows) && will_be_async && buffer.slice().len() < MAX_PATH_BYTES {
+                        buffer.snapshot(ctx)
+                    } else {
+                        buffer.copy_if_freeable_while_pinned(ctx)
+                    };
+                if !is_ok {
                     return Err(ctx.throw_out_of_memory());
                 }
                 Valid::path_buffer(buffer.slice(), ctx)?;
@@ -1493,7 +1480,9 @@ impl FileSystemFlags {
             // code that operates on bun.O flags works correctly.
             #[cfg(windows)]
             {
-                return Ok(Some(FileSystemFlags(bun_libuv_sys::O::to_bun_o(flags))));
+                return Ok(Some(FileSystemFlags(
+                    bun_sys::windows_format::open_flags::from_uv(flags),
+                )));
             }
             #[cfg(not(windows))]
             {
@@ -1661,7 +1650,7 @@ impl Dirent {
         global_object: &JSGlobalObject,
         cached_previous_path_jsvalue: Option<&mut *mut jsc::JSString>,
     ) -> JsResult<JSValue> {
-        use bun_libuv_sys::{
+        use bun_errno::uv::{
             UV_DIRENT_BLOCK, UV_DIRENT_CHAR, UV_DIRENT_DIR, UV_DIRENT_FIFO, UV_DIRENT_FILE,
             UV_DIRENT_LINK, UV_DIRENT_SOCKET, UV_DIRENT_UNKNOWN,
         };

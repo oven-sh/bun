@@ -13,7 +13,7 @@ export const highlightJavaScript = (code: string) => fmtBinding(code, "highlight
 export const highlightJavaScriptRedacted = (code: string) => fmtBinding(code, "highlight-javascript-redacted");
 export const escapePowershell = (code: string) => fmtBinding(code, "escape-powershell");
 
-export const canonicalizeIP = $bindgen("cares_jsc.bind.ts", "canonicalizeIP");
+export const canonicalizeIP = $bindgen("answer_jsc.bind.ts", "canonicalizeIP");
 
 // Process-wide additions to the public keys no certificate chain may hold (blocked_spkis.cpp). `hash` is the SHA-256 of
 // a DER SubjectPublicKeyInfo.
@@ -633,9 +633,14 @@ export const exposedInternals = {
   // Node's internal/fixed_queue module IS the FixedQueue class.
   "internal/fixed_queue": require("internal/fixed_queue").FixedQueue,
   "internal/assert/myers_diff": require("internal/assert/myers_diff"),
-  // Bun's internal/errors only carries aggregateTwoErrors; the ERR_* hierarchy
-  // is native, not a JS `codes` table, so nothing else is exposed here.
-  "internal/errors": require("internal/errors"),
+  // Bun's internal/errors only carries aggregateTwoErrors, and DNSException is in
+  // internal/dns; the ERR_* hierarchy is native, not a JS `codes` table.
+  "internal/errors": {
+    ...require("internal/errors"),
+    get DNSException() {
+      return require("internal/dns").DNSException;
+    },
+  },
   // normalizeEncoding wraps the same Rust binding node:crypto and the
   // webstream adapters call; the rest are node's own JS helpers, ported
   // verbatim from lib/internal/util.js where Bun has no native equivalent.
@@ -770,8 +775,8 @@ export function storedOutgoingHeaders(message: any): Record<string, [string, unk
 /**
  * The syscalls instrumented in bsd.cpp, plus non-syscall hooks whose failure
  * paths are otherwise unreachable without injection ("ssl_loop_buffer",
- * "poll_start", "session_buffer", "ssl_write"; see fault_inject.h for the per-hook
- * description). Arming anything else is rejected.
+ * "poll_start", "session_buffer", "ssl_write", "byte_stream_buffer"; see fault_inject.h for the
+ * per-hook description). Arming anything else is rejected.
  */
 export type SocketFaultSyscall =
   | "recv"
@@ -784,7 +789,8 @@ export type SocketFaultSyscall =
   | "ssl_loop_buffer"
   | "poll_start"
   | "session_buffer"
-  | "ssl_write";
+  | "ssl_write"
+  | "byte_stream_buffer";
 
 export type SocketFaultRule = {
   syscall: SocketFaultSyscall;
@@ -811,7 +817,7 @@ export type SocketFaultRule = {
   after?: number;
   /** fire this many times then disarm; -1 = forever. Default 1. */
   repeat?: number;
-  /** match only this fd; -1 (default) = any. Rejected for "ssl_loop_buffer" and "session_buffer", which have no fd. */
+  /** match only this fd; -1 (default) = any. Rejected for the buffers, which have no fd. */
   fd?: number;
 };
 
@@ -1001,7 +1007,7 @@ export const getEventLoopStats: () => {
   numPolls: number;
   loopActive: boolean;
   eventLoopAlive: boolean;
-  /** usockets/libuv loop iterations so far (us_internal_loop_pre count). */
+  /** usockets loop iterations so far (us_internal_loop_pre count). */
   iteration: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 
@@ -1009,8 +1015,6 @@ export const hostedGitInfo = {
   parseUrl: $bindgen("hosted_git_info_jsc.bind.ts", "parseUrl"),
   fromUrl: $bindgen("hosted_git_info_jsc.bind.ts", "fromUrl"),
 };
-
-export const translateUVErrorToE = $bindgen("error_jsc.bind.ts", "translateUVErrorToE");
 
 export const translateNtStatusToE = $bindgen("error_jsc.bind.ts", "translateNtStatusToE");
 

@@ -13,13 +13,13 @@ bun compile --trim ./server.ts
 
 The build prints the size of the executable and how much it removed. In `Bun.build`, the option is `compile: { trim: true }`.
 
-`bun compile` already leaves out the `bun` command line and the JIT compilers, unless your code passes `Bun.build` an option that needs them, like `compile`. `bun build --compile` keeps both, and `--trim` only removes the command line there.
+Even without `--trim`, `bun compile` leaves out the `bun` CLI and the JIT, unless your code calls `Bun.build` with an option that needs them, like `compile`. `bun build --compile` keeps both, and `--trim` only removes the CLI there.
 
 A trimmed executable doesn't read `bunfig.toml` at startup unless you pass `--compile-autoload-bunfig`.
 
 ## See what the compiler found
 
-`--trim` only removes what the compiler can prove you don't use. `--explain=trim` lists what it keeps and why. With `bun check --aot`, it builds nothing.
+`--trim` only removes what the compiler can prove you don't use. `--explain=trim` lists what it keeps and why. Pass it to `bun check --aot` to get the report without building.
 
 ```ts server.ts icon="/icons/typescript.svg"
 Bun.serve({
@@ -41,7 +41,7 @@ aot: trim: removed bun:sqlite and node:sqlite (sqlite): unused
 
 ## What blocks `--trim`
 
-If the report starts with `blocked by`, your program or a dependency could reach APIs that the compiler can't see, so `--trim` keeps more. The line says where.
+A `blocked by` line means that your program or a dependency can run code that the compiler can't see, so `--trim` keeps more.
 
 | `blocked by`      | Your program                                                                    |
 | ----------------- | ------------------------------------------------------------------------------- |
@@ -52,7 +52,7 @@ If the report starts with `blocked by`, your program or a dependency could reach
 | `external-import` | Imports an `--external` package or a URL                                        |
 | `build-option`    | Is built with `--compile-inspector`                                             |
 
-With the last two, `--trim` keeps almost every API. With the others, unused Bun and Node.js APIs are still removed.
+With `external-import` and `build-option`, `--trim` keeps almost every API. With the others, it still removes unused Bun and Node.js APIs.
 
 ## Make it smaller
 
@@ -64,25 +64,40 @@ Without `--trim-locales`, Bun keeps the locales that your code passes as constan
 
 ### Turn off code from strings
 
-A dependency that calls `new Function` is the most common reason `--trim` is blocked. With [`--disallow-code-generation-from-strings`](/runtime/code-generation-from-strings), those calls throw an `EvalError`, so they block nothing. A library that tries `new Function` in a `try` block falls back to plain code, and one that needs generated code throws at startup. `bun` takes the flag too, so you can find out which before you build.
+The most common blocker is a dependency that calls `new Function`. With [`--disallow-code-generation-from-strings`](/runtime/code-generation-from-strings), those calls throw an `EvalError` and stop blocking `--trim`.
 
-`node:vm` and `module._compile` still run code from strings with that flag, as in Node.js. With `=strict` they throw the `EvalError` too, and block nothing.
+A library that tries `new Function` in a `try` block falls back to plain code. A library that needs generated code throws instead. To find out before you build, run your program with `bun --disallow-code-generation-from-strings`.
+
+As in Node.js, the flag doesn't cover `node:vm` and `module._compile`. Use `=strict` to turn those off too.
 
 ## Using a removed feature
 
-Bun removes code, not names. `typeof HTMLRewriter` gives the same result as before. A call throws an `Error` with the code `ERR_FEATURE_REMOVED` and a message that says how to keep the feature.
+`--trim` removes code, not names, so `typeof HTMLRewriter` returns the same result as before. Calling a removed feature throws an `Error` with the code `ERR_FEATURE_REMOVED` and a message that says how to keep it. Importing a removed module, like `bun:sqlite`, throws `ERR_MODULE_NOT_FOUND`.
 
-Your program runs into this through a name that isn't known until run time, as in `Bun[name]()` or `globalThis[name]()`, and in code that the compiler never sees, like a string passed to `eval`. That code finds the APIs that the rest of your program uses.
+This happens when the compiler can't see which API you use: with a computed name like `Bun[name]()` or `globalThis[name]()`, or in a string passed to `eval`. That code can only count on the APIs that the rest of your program uses. `Intl`, `Temporal`, `WebAssembly` and the test runner also stay only if your code names them.
 
-For `Bun[name]()`, the parts of `Bun` that are written in JavaScript, like `Bun.$` and `Bun.sql`, are always kept, and others may be. A copy of the `Bun` you name, like `{ ...Bun }`, counts as a use. The test runner, `Intl`, `Temporal` and `WebAssembly` are kept only where your code names them.
+`bun test` runs your source files and can't find these errors, so test the executable itself.
 
-`bun test` runs your source files, so it can't find these errors. Test the executable itself.
+To keep or remove a feature yourself, use `Bun.build`. These options have no CLI flags.
 
-In `Bun.build`, `trim: { allow: ["color"] }` keeps a feature that only such code uses. `trim: { remove: ["sqlite"] }` takes a feature out even if your code uses it. Without `serve`, `listen()` in `node:http` emits an `"error"` event. Neither has a command-line flag.
+```ts build.ts icon="/icons/typescript.svg"
+await Bun.build({
+  entrypoints: ["./server.ts"],
+  compile: {
+    aot: true,
+    trim: {
+      allow: ["color"], // keep it, even if the compiler sees no use
+      remove: ["sqlite"], // remove it, even if your code uses it
+    },
+  },
+});
+```
+
+If you remove `serve`, `listen()` in `node:http` emits an `"error"` event instead of throwing.
 
 ### Feature names
 
-`allow` and `remove` take these names. Your editor completes them from the type `Bun.Build.TrimFeature`, and `--explain=trim` prints them in parentheses. Each size is roughly what the feature adds to a trimmed executable. No size means less than 0.1 MB.
+`allow` and `remove` take these names, which `--explain=trim` prints in parentheses. Each size is roughly what the feature adds to a trimmed executable. An empty cell means less than 0.1 MB.
 
 <Accordion title="All feature names">
 
@@ -126,7 +141,7 @@ In `Bun.build`, `trim: { allow: ["color"] }` keeps a feature that only such code
 | `fetch`          | Bun's HTTP client: `fetch()`, `Bun.fetch()` and `Bun.FetchSession`.                                                                                                                                                                                       | 0.3 MB    |             |
 | `serve`          | `Bun.serve()`, and the `node:http` and `node:https` servers, which are built on it.                                                                                                                                                                       | 0.4 MB    | 0.3 MB      |
 | `sockets`        | `Bun.listen()` and `Bun.connect()`, and everything that opens or accepts a connection through `node:net`: `net.connect()`, `net.createServer().listen()`, `node:tls`, `node:http2`, `http.request()` and `https.request()`.                               |           |             |
-| `dns`            | `Bun.dns` and `node:dns`.                                                                                                                                                                                                                                 | 0.3 MB    | 0.3 MB      |
+| `dns`            | `Bun.dns` and `node:dns`.                                                                                                                                                                                                                                 | 0.1 MB    | 0.1 MB      |
 | `http2`          | `node:http2`, and HTTP/2 and HTTP/3 in `Bun.serve()`.                                                                                                                                                                                                     | 0.3 MB    |             |
 | `http3`          | HTTP/3 in `Bun.serve()`, and `node:quic`.                                                                                                                                                                                                                 | 0.5 MB    |             |
 | `websocket`      | The `WebSocket` client.                                                                                                                                                                                                                                   | 0.2 MB    |             |

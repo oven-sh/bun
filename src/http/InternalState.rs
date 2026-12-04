@@ -2,13 +2,19 @@ use crate::Error;
 use bun_core::MutableString;
 use bun_core::Output;
 use bun_http1::{ChunkedDecoder, ResponseParser};
+use bun_zlib::inflate;
 
-use crate::{CertificateInfo, Decompressor, Encoding, HTTPRequestBody, HTTPResponseMetadata};
+use crate::{
+    CertificateInfo, Decompressor, Encoding, HTTPRequestBody, HTTPResponseMetadata,
+    UnfinishedStream,
+};
 
 bun_core::define_scoped_log!(log, HTTPInternalState, hidden);
 
-/// Bounds the allocation that an untrusted gzip trailer can ask libdeflate's exact-size call for.
+/// Bounds the allocation that an untrusted gzip trailer can ask for.
 pub(crate) const EXACT_SIZE_INFLATE_MAX: usize = 32 * 1024 * 1024;
+/// A gzip body that arrived whole and is shorter is inflated in one pass, however it is read.
+pub(crate) const WHOLE_INFLATE_BUDGET: usize = 512 * 1024;
 
 /// ISIZE, the last 4 bytes of a gzip stream: the decoded size of its last member, modulo 4 GB.
 fn gzip_trailer_size(buffer: &[u8]) -> Option<usize> {
@@ -78,8 +84,9 @@ pub struct InternalState<'a> {
 pub struct InternalStateFlags {
     pub(crate) allow_keepalive: bool,
     pub(crate) received_last_chunk: bool,
+    /// The body counts as received, but the transport ended abnormally.
+    pub(crate) was_cut_short: bool,
     pub(crate) is_redirect_pending: bool,
-    pub(crate) is_libdeflate_fast_path_disabled: bool,
     pub(crate) resend_request_body_on_redirect: bool,
     /// Set when the TLS handshake completed but the user-supplied JS
     /// `checkServerIdentity` callback has not yet approved the peer
@@ -112,8 +119,8 @@ impl InternalStateFlags {
         Self {
             allow_keepalive: true,
             received_last_chunk: false,
+            was_cut_short: false,
             is_redirect_pending: false,
-            is_libdeflate_fast_path_disabled: false,
             resend_request_body_on_redirect: false,
             is_waiting_for_cert_check: false,
             receive_paused: false,
@@ -219,18 +226,22 @@ impl<'a> InternalState<'a> {
         self.flags.decompress_output_pending
     }
 
-    /// A complete gzip body that is too long for a reader's budget, but not for one `bun_deflate` call.
-    pub(crate) fn wants_exact_size_inflate(&self) -> bool {
-        bun_core::feature_flags::is_libdeflate_enabled()
-            && self.encoding == Encoding::Gzip
-            && !self.flags.is_libdeflate_fast_path_disabled
-            && !self.flags.is_redirect_pending
+    fn has_whole_body_to_inflate(&self) -> bool {
+        matches!(self.encoding, Encoding::Gzip | Encoding::Deflate)
             && matches!(self.decompressor, Decompressor::None)
             && self.is_done()
-            && gzip_trailer_size(&self.compressed_body.list).is_some_and(|size| {
-                size > crate::http_thread::LIBDEFLATE_SHARED_BUFFER_LEN
-                    && size < EXACT_SIZE_INFLATE_MAX
-            })
+    }
+
+    /// What the trailer says, if `body` is all of a gzip body and that much may be allocated on its word.
+    fn whole_gzip_len(&self, body: &[u8]) -> Option<usize> {
+        let is_whole = self.encoding == Encoding::Gzip && self.has_whole_body_to_inflate();
+        gzip_trailer_size(body).filter(|&len| is_whole && len < EXACT_SIZE_INFLATE_MAX)
+    }
+
+    /// Of a complete gzip body that is not too long for one pass.
+    pub(crate) fn exact_inflated_len(&self) -> Option<usize> {
+        self.whole_gzip_len(&self.compressed_body.list)
+            .filter(|_| !self.flags.is_redirect_pending)
     }
 
     /// True when a socket close completes the body rather
@@ -247,12 +258,24 @@ impl<'a> InternalState<'a> {
         self.content_length.is_none() && self.response_stage == HTTPStage::Body
     }
 
+    /// The transport has no more bytes for this body.
+    pub(crate) fn end_body(&mut self, end: TransportEnd) {
+        if !core::mem::replace(&mut self.flags.received_last_chunk, true) {
+            // A chunked body only gets here from inside its trailer section.
+            self.flags.was_cut_short = self.is_chunked_encoding()
+                || (self.content_length.is_none() && end == TransportEnd::Failed);
+        }
+    }
+
     pub(crate) fn decompress_bytes(
         &mut self,
         buffer: &[u8],
         is_final_chunk: bool,
         max_output: usize,
+        unfinished: UnfinishedStream,
     ) -> Result<usize, Error> {
+        const FIRST_RESERVED_MAX: usize = 2 * 1024 * 1024;
+
         debug_assert!(self.compressed_body.list.is_empty());
         // A response that declared a Content-Encoding but sent zero body bytes
         // (e.g. an empty chunked gzip response) has nothing to decompress.
@@ -262,133 +285,54 @@ impl<'a> InternalState<'a> {
             return Ok(0);
         }
 
-        let mut still_needs_to_decompress = true;
+        log!("Decompressing {} bytes\n", buffer.len());
         let mut consumed = buffer.len();
+        let is_whole = is_final_chunk && self.has_whole_body_to_inflate();
+        if is_whole {
+            let claimed = self.whole_gzip_len(buffer).filter(|&len| len < max_output);
+            let max = claimed.unwrap_or(FIRST_RESERVED_MAX).min(max_output);
+            inflate::reserve_for(buffer, claimed.is_some(), &mut self.decoded_body.list, max)?;
+        } else if self.decoded_body.list.capacity() == 0 {
+            let min = (buffer.len() + buffer.len().div_ceil(2)).clamp(32, FIRST_RESERVED_MAX);
+            self.decoded_body.grow_by(min.min(max_output))?;
+        }
 
-        if bun_core::feature_flags::is_libdeflate_enabled() {
-            // Fast-path: decode in one call
-
-            'libdeflate: {
-                use bun_deflate::Output;
-                if !(is_final_chunk
-                    && !self.flags.is_libdeflate_fast_path_disabled
-                    && matches!(self.decompressor, Decompressor::None)
-                    && self.encoding.can_use_lib_deflate()
-                    && self.is_done())
-                {
-                    break 'libdeflate;
-                }
-                let decompress = match self.encoding {
-                    Encoding::Gzip => bun_deflate::gunzip,
-                    // `bun_deflate` does not read zlib streams.
-                    Encoding::Deflate if bun_zlib::inflate::has_zlib_header(buffer) => {
-                        break 'libdeflate;
-                    }
-                    Encoding::Deflate => bun_deflate::inflate,
-                    _ => unreachable!(),
-                };
-                self.flags.is_libdeflate_fast_path_disabled = true;
-
-                log!("Decompressing {} bytes with libdeflate\n", buffer.len());
-                let deflater = crate::http_thread().deflater();
-
-                // If we know that the stream is going to be larger than our
-                // pre-allocated buffer, then let's dynamically allocate the exact
-                // size.
-                if self.encoding == Encoding::Gzip
-                    && let Some(estimated_size) = gzip_trailer_size(buffer)
-                    && estimated_size > deflater.shared_buffer.len()
-                {
-                    if estimated_size > max_output {
-                        break 'libdeflate;
-                    }
-                    if estimated_size < EXACT_SIZE_INFLATE_MAX {
-                        self.decoded_body.list.clear();
-                        // A trailer can lie; the streaming path below allocates only what is really there.
-                        if self
-                            .decoded_body
-                            .list
-                            .try_reserve_exact(estimated_size)
-                            .is_err()
-                        {
-                            break 'libdeflate;
-                        }
-                        let output = Output::Vec {
-                            vec: &mut self.decoded_body.list,
-                            limit: estimated_size,
-                        };
-                        // `gunzip` decodes a single gzip member; unconsumed
-                        // input means this is a multi-member stream (RFC 1952
-                        // §2.2). Let the zlib path handle it.
-                        if decompress(buffer, output)
-                            .is_ok_and(|result| result.read == buffer.len())
-                        {
-                            still_needs_to_decompress = false;
-                        } else {
-                            self.decoded_body.list = Vec::new();
-                        }
-
-                        break 'libdeflate;
-                    }
-                }
-
-                // `gunzip` decodes a single member; unconsumed input means
-                // a multi-member gzip stream. Let the zlib path handle it.
-                if let Ok(result) =
-                    decompress(buffer, Output::Slice(&mut deflater.shared_buffer[..]))
-                    && result.read == buffer.len()
-                {
-                    if self
-                        .decoded_body
-                        .list
-                        .try_reserve_exact(result.written)
-                        .is_err()
-                    {
-                        return Err(bun_alloc::AllocError.into());
-                    }
-                    self.decoded_body
-                        .list
-                        .extend_from_slice(&deflater.shared_buffer[0..result.written]);
-                    still_needs_to_decompress = false;
+        let is_done = self.is_done();
+        match self.decompressor.decompress_chunk(
+            self.encoding,
+            buffer,
+            &mut self.decoded_body,
+            max_output,
+            is_done,
+            unfinished,
+        ) {
+            Ok(n) => consumed = n,
+            Err(err) => {
+                if err != crate::Error::ShortRead {
+                    bun_core::pretty_errorln!(
+                        "<r><red>Decompression error: {}<r>",
+                        bstr::BStr::new(err.name()),
+                    );
+                    Output::flush();
+                    return Err(err);
                 }
             }
         }
-
-        // Slow path, or brotli: use the .decompressor
-        if still_needs_to_decompress {
-            log!("Decompressing {} bytes\n", buffer.len());
-            if self.decoded_body.list.capacity() == 0 {
-                let min = ((buffer.len() as f64) * 1.5)
-                    .ceil()
-                    .min(1024.0 * 1024.0 * 2.0);
-                if let Err(err) = self
-                    .decoded_body
-                    .grow_by((min as usize).max(32).min(max_output))
-                {
-                    return Err(err.into());
-                }
-            }
-
-            let is_done = self.is_done();
-            match self.decompressor.decompress_chunk(
-                self.encoding,
-                buffer,
-                &mut self.decoded_body,
-                max_output,
-                is_done,
-            ) {
-                Ok(n) => consumed = n,
-                Err(err) => {
-                    if is_done || err != crate::Error::ShortRead {
-                        bun_core::pretty_errorln!(
-                            "<r><red>Decompression error: {}<r>",
-                            bstr::BStr::new(err.name()),
-                        );
-                        Output::flush();
-                        return Err(err);
-                    }
-                }
-            }
+        if self.flags.was_cut_short
+            && self.decoded_body.list.len() < max_output
+            && self.decompressor.is_mid_stream()
+        {
+            return Err(Error::ConnectionClosed);
+        }
+        // The consumer may keep the allocation.
+        let (list, mut exact) = (&mut self.decoded_body.list, Vec::new());
+        if is_whole
+            && !self.decompressor.is_mid_stream()
+            && list.capacity() - list.len() > list.len() / 8
+            && exact.try_reserve_exact(list.len()).is_ok()
+        {
+            exact.extend_from_slice(list);
+            *list = exact;
         }
 
         Ok(consumed)
@@ -399,6 +343,7 @@ impl<'a> InternalState<'a> {
         &mut self,
         is_final_chunk: bool,
         max_output: usize,
+        unfinished: UnfinishedStream,
     ) -> Result<bool, Error> {
         if self.flags.is_redirect_pending {
             return Ok(false);
@@ -408,8 +353,13 @@ impl<'a> InternalState<'a> {
             // `decompress_bytes` takes `&mut self`, so the bytes move out first.
             let mut buffer = core::mem::take(&mut self.compressed_body.list);
             let start = self.compressed_body_consumed;
-            let consumed =
-                start + self.decompress_bytes(&buffer[start..], is_final_chunk, max_output)?;
+            let consumed = start
+                + self.decompress_bytes(
+                    &buffer[start..],
+                    is_final_chunk,
+                    max_output,
+                    unfinished,
+                )?;
             let held = buffer.len() - consumed;
             // A decoder can hold output with no input left (brotli copy command, zstd flush).
             self.flags.decompress_output_pending = self.decoded_body.list.len() >= max_output
@@ -427,6 +377,12 @@ impl<'a> InternalState<'a> {
 
         Ok(!self.decoded_body.list.is_empty())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportEnd {
+    Clean,
+    Failed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 import type { Subprocess } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, withoutAsanQuarantine } from "harness";
 import { join } from "path";
 
 const payload = Buffer.alloc(512 * 1024, "1").toString("utf-8"); // decent size payload to test memory leak
@@ -147,7 +147,7 @@ describe.each([false, true])("request body leak (http2: %p)", http2 => {
     fixture = Bun.spawn(
       [bunExe(), "--smol", join(import.meta.dirname, "body-leak-test-fixture.ts"), ...(http2 ? ["--http2"] : [])],
       {
-        env: bunEnv,
+        env: withoutAsanQuarantine(bunEnv),
         stdout: "inherit",
         stderr: "inherit",
         stdin: "ignore",
@@ -189,10 +189,8 @@ describe.each([false, true])("request body leak (http2: %p)", http2 => {
         expect(report.peak_memory - report.start_memory).toBeLessThan(256 * 1024 * 1024);
         // acceptable memory leak
         expect(report.leak).toBeLessThanOrEqual(maxMemoryGrowth);
-        // ASAN quarantine + debug-assertions instrumentation inflate RSS;
-        // give the asan lane more headroom than a plain release build. The
-        // http2 variant also runs TLS, which adds ~200 MB of baseline under ASAN.
-        const ceilingMB = (isASAN ? 768 : 512) + (http2 ? 256 : 0);
+        // The http2 variant also runs TLS.
+        const ceilingMB = http2 ? 768 : 512;
         expect(report.end_memory).toBeLessThanOrEqual(ceilingMB * 1024 * 1024);
       },
       isDebug || isASAN ? 60_000 : 40_000,

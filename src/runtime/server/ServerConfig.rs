@@ -696,8 +696,6 @@ impl ServerConfig {
             };
             args.had_routes_object = true;
 
-            // SAFETY: `get_object()` returned Some, so the pointer is a live JSObject.
-            let static_obj: &bun_jsc::JSObject = unsafe { &*static_obj };
             let iter = JSPropertyIterator::init(
                 global,
                 static_obj,
@@ -1272,7 +1270,7 @@ impl ServerConfig {
             if !strings::is_all_ascii(&args.base_uri) {
                 args.base_uri = Box::default();
                 return Err(global.throw_invalid_arguments(format_args!(
-                    "Unicode baseURI must already be encoded for now.\nnew URL(baseuRI).toString() should do the trick.",
+                    "Unicode baseURI must already be encoded for now.\nnew URL(baseURI).toString() should do the trick.",
                 )));
             }
 
@@ -1330,9 +1328,6 @@ impl ServerConfig {
                         );
                     }
                 }
-                // `base_url` (and so `hostname`/`pathname`) borrow into the
-                // original allocation; drop the borrow before reassigning.
-                drop(base_url);
                 args.base_uri = buf.into_boxed_slice();
             }
         } else {

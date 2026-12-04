@@ -36,7 +36,7 @@ pub(crate) use self::library::{
     is_declaration_file, is_typed_file,
 };
 pub(crate) use self::printing::{
-    exit_with_failure, print_error_and_notes, print_failure, print_log, print_report_log,
+    exit_with_failure, print_error_and_notes, print_failure, print_log, print_report_messages,
     time_since_start, write_trimmed_size,
 };
 pub(crate) use self::stored_strings::print_stored_strings_and_exit;

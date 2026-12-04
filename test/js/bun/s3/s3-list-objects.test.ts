@@ -1,6 +1,7 @@
 import { randomUUIDv7, S3Client, S3Options } from "bun";
 import { afterAll, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, getSecret } from "harness";
+import { bunEnv, bunExe } from "harness";
+import { serve } from "s3-server";
 
 const options: S3Options = {
   accessKeyId: "test",
@@ -1263,15 +1264,10 @@ describe.concurrent("S3 - List Objects", () => {
   });
 });
 
-const optionsFromEnv: S3Options = {
-  accessKeyId: getSecret("S3_R2_ACCESS_KEY"),
-  secretAccessKey: getSecret("S3_R2_SECRET_KEY"),
-  endpoint: getSecret("S3_R2_ENDPOINT"),
-  bucket: getSecret("S3_R2_BUCKET"),
-};
-
-describe.skipIf(!optionsFromEnv.accessKeyId)("S3 - CI - List Objects", () => {
-  const bucket = new S3Client(optionsFromEnv);
+describe("S3 - List Objects of a server that stores them", () => {
+  const server = serve({ buckets: ["buntest"] });
+  afterAll(() => server.stop());
+  const bucket = new S3Client(server.clientOptions("buntest"));
 
   // Separate prefixes so the two tests below are fully isolated and can run concurrently.
   const keyPrefix = `${randomUUIDv7()}/`;
@@ -1284,15 +1280,6 @@ describe.skipIf(!optionsFromEnv.accessKeyId)("S3 - CI - List Objects", () => {
   const file_4 = `${keyPrefix2}file_a>b.txt`;
   const file_5 = `${keyPrefix2}file_a>c.txt`;
   const file_6 = `${keyPrefix2}file_a>d.txt`;
-
-  afterAll(async () => {
-    try {
-      // TODO replace with deleteObjects once merged
-      await Promise.all([file_1, file_2, file_3, file_4, file_5, file_6].map(async key => await bucket.delete(key)));
-    } catch (error) {
-      console.error(error);
-    }
-  });
 
   it.concurrent("should list objects with prefix, maxKeys and nextContinuationToken", async () => {
     await Promise.all([

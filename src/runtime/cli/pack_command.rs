@@ -19,7 +19,7 @@ use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::package_manager::workspace_package_json_cache as WorkspacePackageJSONCache;
 use bun_js_printer as js_printer;
 use bun_parsers::json as JSON;
-use bun_paths::{self as path, Path, SEP_STR, without_trailing_sep};
+use bun_paths::{self as path, Path, without_trailing_sep};
 use bun_sha_hmac::sha;
 use bun_sys::{self, CloseOnDrop, Dir, Fd, FdDirExt as _, File, dir_iterator as DirIterator};
 
@@ -332,6 +332,7 @@ fn iterate_included_project_tree(
     includes: &[Pattern<'_>],
     excludes: &[Pattern<'_>],
     root_dir: &Dir,
+    root_path: &[u8],
     log_level: LogLevel,
 ) -> Result<(), AllocError> {
     let mut dirs = vec![DirInfo(Dir::from_fd(root_dir.fd), Box::default(), 1)];
@@ -433,6 +434,7 @@ fn iterate_included_project_tree(
             bins,
             Some(excludes),
             included_dir_info,
+            (root_path, 0),
             log_level,
         )?;
     }
@@ -908,6 +910,7 @@ fn add_own_package(
                     &[],
                     Some(&[]),
                     DirInfo(dir, subpath.into(), depth),
+                    (real_path, subpath.len()),
                     log_level,
                 )?;
                 for file in files.into_paths() {
@@ -1013,6 +1016,8 @@ fn iterate_project_tree(
     bins: &[BinInfo],
     files_excludes: Option<&[Pattern<'_>]>,
     root_dir: DirInfo,
+    // Where the package is on disk, and the length of its own subpath.
+    (package_path, package_subpath_len): (&[u8], usize),
     log_level: LogLevel,
 ) -> Result<(), AllocError> {
     let root_depth = root_dir.2;
@@ -1039,7 +1044,8 @@ fn iterate_project_tree(
             ignores.pop();
         }
 
-        if let Some(patterns) = IgnorePatterns::read_from_disk(dir, dir_depth) {
+        let dir_path = [package_path, &dir_subpath[package_subpath_len..]];
+        if let Some(patterns) = IgnorePatterns::read_from_disk(dir, dir_path, dir_depth) {
             ignores.push(patterns);
         }
 
@@ -1447,6 +1453,7 @@ pub(crate) fn published_files(
                         &[],
                         None,
                         DirInfo(bin_dir, bin.path.as_bytes().into(), 2),
+                        (root_path, 0),
                         log_level,
                     )?;
                 }
@@ -1461,6 +1468,7 @@ pub(crate) fn published_files(
             &bins,
             None,
             DirInfo(Dir::from_fd(root_dir.fd), Box::default(), 1),
+            (root_path, 0),
             log_level,
         )?;
         return Ok((pack_queue, bins));
@@ -1493,6 +1501,7 @@ pub(crate) fn published_files(
         &includes,
         &excludes,
         root_dir,
+        root_path,
         log_level,
     )?;
     Ok((pack_queue, bins))
@@ -1650,7 +1659,7 @@ pub(crate) fn pack(
             return Err(PackError::OutOfMemory);
         }
         Output::err_generic(
-            "failed to run pack scripts due to error: {}\n",
+            "failed to run pack scripts: {}\n",
             format_args!("{}", err.name()),
         );
         Global::crash();
@@ -1906,11 +1915,9 @@ pub(crate) fn pack(
                 0,
             )
             .map(CloseOnDrop::new)
-            .and_then(|file| file.make_lib_uv_owned_for_syscall(bun_sys::Tag::open))
             .unwrap_or_else(|err| fail_file(err, "open", path));
 
-            let stat = bun_sys::sys_uv::fstat(file.fd())
-                .unwrap_or_else(|err| fail_file(err, "stat", path));
+            let stat = bun_sys::fstat(file.fd()).unwrap_or_else(|err| fail_file(err, "stat", path));
 
             pack_list.push(PackListEntry {
                 subpath: ZBox::from_bytes(path),
@@ -2159,14 +2166,11 @@ impl<'a> fmt::Display for TarballNameFormatter<'a> {
 
 /// The temporary file that `open_tarball` created. A failed pack can exit from many places, so an
 /// exit callback removes the file.
-static UNFINISHED_TARBALL: bun_core::Mutex<Option<(File, ZBox)>> = bun_core::Mutex::new(None);
+static UNFINISHED_TARBALL: bun_core::Mutex<Option<bun_sys::Tmpfile<Path>>> =
+    bun_core::Mutex::new(None);
 
 extern "C" fn remove_unfinished_tarball() {
-    if let Some((file, path)) = UNFINISHED_TARBALL.lock().take() {
-        // Windows cannot delete the file while it is open.
-        drop(file);
-        let _ = bun_sys::unlink(&path);
-    }
+    *UNFINISHED_TARBALL.lock() = None;
 }
 
 /// Creates a temporary file next to the destination, which `finish_tarball` renames over it. If
@@ -2193,32 +2197,34 @@ fn open_tarball(abs_tarball_dest: &ZStr, is_typed_filename: bool) -> Option<Fd> 
     let mut tmp = Path::from(abs_tarball_dest);
     tmp.set_basename(UNFINISHED_TARBALL_PREFIX);
     tmp.extend_from_slice(name);
-    let file = File::openat(
+    let tmp = bun_sys::Tmpfile::open(
         Fd::cwd(),
-        &tmp,
+        tmp,
         bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::EXCL | bun_sys::O::CLOEXEC,
         mode,
     )
     .ok()?;
-    let fd = file.fd();
-    *UNFINISHED_TARBALL.lock() = Some((file, tmp.to_zbox()));
+    let fd = tmp.file.fd();
+    *UNFINISHED_TARBALL.lock() = Some(tmp);
     Global::add_exit_callback(remove_unfinished_tarball);
     Some(fd)
 }
 
 fn finish_tarball(abs_tarball_dest: &ZStr, is_typed_filename: bool) {
-    let Some((file, tmp)) = UNFINISHED_TARBALL.lock().take() else {
+    let Some(tmp) = UNFINISHED_TARBALL.lock().take() else {
         return;
     };
     // Windows cannot rename the file while it is open.
-    drop(file);
+    let tmp = tmp.close();
     if bun_sys::rename(&tmp, abs_tarball_dest).is_ok() {
+        tmp.keep();
         return;
     }
     // A file that is a mount point, or another user's file in a sticky directory, cannot be
     // replaced but can still be written to.
     let tarball_bytes = File::read_from(Fd::cwd(), tmp.as_bytes());
-    let _ = bun_sys::unlink(&tmp);
+    // What follows can exit.
+    drop(tmp);
     match tarball_bytes {
         Ok(tarball_bytes) => {
             write_tarball_in_place(abs_tarball_dest, &tarball_bytes, is_typed_filename)
@@ -2746,26 +2752,17 @@ impl IgnorePatterns<'_> {
     /// Fatal, because otherwise the tarball would include the files that were supposed to be
     /// ignored.
     fn ignore_file_fail(
-        dir: &Dir,
+        [root, below_root]: [&[u8]; 2],
         ignore_kind: IgnorePatternsKind,
         action: &str,
         err: bun_sys::Error,
     ) -> ! {
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let dir_path: &[u8] = match bun_sys::get_fd_path(Fd::from_std_dir(dir), &mut buf) {
-            Ok(p) => &*p,
-            Err(_) => b"",
-        };
+        let name = <&str>::from(ignore_kind);
+        let path = Path::from_parts(&[root, below_root, name.as_bytes()]);
         Output::err(
             crate::Error::from(err),
-            "failed to {} {} at: \"{}{}{}\"",
-            (
-                action,
-                <&str>::from(ignore_kind),
-                bstr::BStr::new(without_trailing_sep(dir_path)),
-                SEP_STR,
-                <&str>::from(ignore_kind),
-            ),
+            "failed to {} {} at: \"{}\"",
+            (action, name, bstr::BStr::new(path.as_bytes())),
         );
         Global::crash();
     }
@@ -2799,7 +2796,11 @@ impl IgnorePatterns<'_> {
     }
 
     /// ignore files are always ignored, don't need to worry about opening or reading twice
-    fn read_from_disk(dir: &Dir, dir_depth: usize) -> Option<IgnorePatterns<'static>> {
+    fn read_from_disk(
+        dir: &Dir,
+        dir_path: [&[u8]; 2],
+        dir_depth: usize,
+    ) -> Option<IgnorePatterns<'static>> {
         let mut opened: Option<(File, IgnorePatternsKind)> = None;
         for kind in [IgnorePatternsKind::Npmignore, IgnorePatternsKind::Gitignore] {
             match dir.open_file(<&str>::from(kind).as_bytes(), bun_sys::O::RDONLY, 0) {
@@ -2808,14 +2809,14 @@ impl IgnorePatterns<'_> {
                     break;
                 }
                 Err(err) if err.get_errno() == bun_sys::E::ENOENT => {}
-                Err(err) => Self::ignore_file_fail(dir, kind, "open", err),
+                Err(err) => Self::ignore_file_fail(dir_path, kind, "open", err),
             }
         }
         let (ignore_file, ignore_kind) = opened?;
 
         let contents = ignore_file
             .read_to_end()
-            .unwrap_or_else(|err| Self::ignore_file_fail(dir, ignore_kind, "read", err));
+            .unwrap_or_else(|err| Self::ignore_file_fail(dir_path, ignore_kind, "read", err));
 
         let mut patterns: Vec<Pattern<'_>> = Vec::new();
         let mut has_rel_path = false;

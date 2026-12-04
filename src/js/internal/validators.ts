@@ -2,6 +2,7 @@ const { hideFromStack } = require("internal/shared");
 
 const RegExpPrototypeExec = RegExp.prototype.exec;
 const ArrayIsArray = Array.isArray;
+const StringPrototypeIncludes = String.prototype.includes;
 
 const tokenRegExp = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
 /**
@@ -77,6 +78,13 @@ function validateString(value: unknown, name: string): void {
   if (typeof value !== "string") throw $ERR_INVALID_ARG_TYPE(name, "string", value);
 }
 
+function validateStringWithoutNullBytes(value: unknown, name: string): void {
+  validateString(value, name);
+  if (StringPrototypeIncludes.$call(value, "\0")) {
+    throw $ERR_INVALID_ARG_VALUE(name, value, "must be a string without null bytes");
+  }
+}
+
 function validateFunction(value: unknown, name: string): void {
   if (typeof value !== "function") throw $ERR_INVALID_ARG_TYPE(name, "function", value);
 }
@@ -124,8 +132,14 @@ function getValidatedFsPath(p: string | Uint8Array | URL, propName: string = "pa
   throw $ERR_INVALID_ARG_TYPE(propName, ["string", "Buffer", "URL"], p);
 }
 
+/** A Buffer can have one byte more than the `Uint32Array` that a zlib handle reports to can count. */
+function clampZlibChunkSize(chunkSize: number): number {
+  const max = 2 ** 32 - 1;
+  return chunkSize > max && chunkSize <= max + 1 ? max : chunkSize;
+}
+
 hideFromStack(validateLinkHeaderValue);
-hideFromStack(validateString, validateFunction, validateBoolean);
+hideFromStack(validateString, validateStringWithoutNullBytes, validateFunction, validateBoolean);
 hideFromStack(getValidatedPath, getValidatedFsPath, throwIfNullBytesInFileName);
 
 // Must match jsFunction_validateObject in NodeValidator.cpp. The values are node's:
@@ -148,6 +162,7 @@ export default {
   ) => void,
   validateLinkHeaderValue: validateLinkHeaderValue,
   checkIsHttpToken: checkIsHttpToken,
+  clampZlibChunkSize,
   /** `(value, name, min, max)` */
   validateInteger: $bindgen("node_validators.bind.ts", "validateInteger") as (
     value: unknown,
@@ -164,6 +179,8 @@ export default {
   ) => void,
   /** `(value, name)` */
   validateString,
+  /** `(value, name)` */
+  validateStringWithoutNullBytes,
   /** `(number, name)` */
   validateFiniteNumber: $bindgen("node_validators.bind.ts", "validateFiniteNumber") as (
     number: unknown,

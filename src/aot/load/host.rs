@@ -14,7 +14,7 @@ use bun_resolve_builtins::Alias;
 use bun_sema::atom::Interner;
 use bun_sema::bind::Bound;
 use bun_sema::fold::Decisions;
-use bun_sema::hir::{self, CallId, ExprId, File, NodeData};
+use bun_sema::hir::{self, CallId, ExprId, ExprKind, File, NodeData, StmtId, StmtKind};
 use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{HostLoader, HostModuleId};
@@ -40,7 +40,9 @@ use crate::diagnostics::{
     FileDiagnostic, LoadMessages, log_diagnostic, range_of_node, syntax_errors_of,
 };
 use crate::load::builtin_uses::{self, BuiltinUseInput};
-use crate::load::bundled_commonjs::{blank_commonjs_wrapper, is_bundled_commonjs};
+use crate::load::bundled_commonjs::{
+    blank_commonjs_wrapper, blank_commonjs_wrapper_with_tail, is_bundled_commonjs,
+};
 use crate::load::compiler_declarations;
 use crate::load::contents::worker_entries::{
     count_highest_level_on_way, find_file_named_as_in_executable, find_file_on_way,
@@ -168,6 +170,26 @@ impl FileLeftOutByPattern {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct FileTakenByType {
+    pub folder_of_text: Vec<u8>,
+    pub start: Vec<u8>,
+    pub end: Vec<u8>,
+    pub written_type: Vec<u8>,
+    pub path: Vec<u8>,
+}
+
+impl FileTakenByType {
+    pub(crate) fn written_at(&self) -> [&[u8]; 4] {
+        [
+            &self.folder_of_text,
+            &self.start,
+            &self.end,
+            &self.written_type,
+        ]
+    }
+}
+
 pub(crate) struct LoadHost<'a> {
     disk: &'a Disk,
     input: LoadHostInput<'a>,
@@ -178,6 +200,8 @@ pub(crate) struct LoadHost<'a> {
     outfile: Option<Vec<u8>>,
     other_products: Vec<Vec<u8>>,
     files_left_out_by_patterns: Guarded<FxHashSet<FileLeftOutByPattern>>,
+    files_taken_by_types: Guarded<FxHashSet<FileTakenByType>>,
+    sizes_of_embedded_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -253,6 +277,7 @@ fn holds_statements_that_run(path: &[u8], text: &[u8]) -> bool {
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: false,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let hir = parse_for_compile(session.arena(), &parse_options, text, &atoms);
@@ -272,6 +297,7 @@ fn parses_as_program(name: &[u8], text: &[u8], loader: Loader) -> bool {
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: false,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let hir = parse_for_compile(session.arena(), &parse_options, text, &atoms);
@@ -293,6 +319,25 @@ fn is_javascript_too(typescript_options: &CompileParseOptions<'_>, text: &[u8]) 
     !hir.has_errors
         && !hir.ran_out_of_stack
         && diagnostics.all(|it| it.class != hir::DiagnosticClass::EarlyError)
+}
+
+fn find_tail_of_bundled_function(
+    options: &CompileParseOptions<'_>,
+    text: &[u8],
+) -> Option<std::ops::Range<usize>> {
+    let session = Session::new();
+    let atoms = Interner::new_in(&session);
+    let hir = parse_for_compile(session.arena(), options, text, &atoms);
+    let mut statements = hir.ids::<StmtId>(hir.body);
+    let (Some(statement), None) = (statements.next(), statements.next()) else {
+        return None;
+    };
+    let StmtKind::Expr(function) = hir[statement].kind else {
+        return None;
+    };
+    let is_whole =
+        syntax_errors_of(&hir).next().is_none() && matches!(hir[function].kind, ExprKind::Fn(_));
+    is_whole.then(|| hir[function].end as usize - 1..hir[statement].loc.end as usize)
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -421,6 +466,8 @@ impl<'a> LoadHost<'a> {
                 .map(|path| from_native(path))
                 .collect(),
             files_left_out_by_patterns: Guarded::new(FxHashSet::default()),
+            files_taken_by_types: Guarded::new(FxHashSet::default()),
+            sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -478,6 +525,24 @@ impl<'a> LoadHost<'a> {
         let mut files: Vec<FileLeftOutByPattern> = files.iter().cloned().collect();
         files.shared_sort_unstable();
         files
+    }
+
+    pub(crate) fn files_taken_by_types(&self) -> Vec<FileTakenByType> {
+        let files = self.files_taken_by_types.lock();
+        let mut files: Vec<FileTakenByType> = files.iter().cloned().collect();
+        files.shared_sort_unstable();
+        files
+    }
+
+    pub(crate) fn size_of_embedded_text(&self, path: &[u8]) -> usize {
+        if !self.is_background_read(path) {
+            let sizes = self.sizes_of_embedded_texts.lock();
+            return sizes.get(path).copied().unwrap_or(0);
+        }
+        match self.plugins.read_bytes(path, self.default_loader(path)) {
+            ModuleText::Text(contents) => contents.len(),
+            ModuleText::Deferred | ModuleText::Missing | ModuleText::Failed => 0,
+        }
     }
 
     pub(crate) fn display_path_of(&self, path: &[u8]) -> Box<[u8]> {
@@ -910,6 +975,12 @@ pub(crate) fn log_steps_of_load(project: &'static str) -> Option<Box<dyn FnMut(&
 impl Host for LoadHost<'_> {
     delegate_host_services_to_disk!(disk);
 
+    fn take_unreadable(&self) -> Vec<Vec<u8>> {
+        let mut paths = std::mem::take(&mut *self.unreadable.lock());
+        paths.extend(self.disk.take_unreadable());
+        paths
+    }
+
     fn log_steps_of_load(&self) -> Option<Box<dyn FnMut(&str) + '_>> {
         log_steps_of_load("")
     }
@@ -1234,7 +1305,20 @@ impl CodeHost for LoadHost<'_> {
         let directory = to_native(request.directory);
         let is_left_to_run_time = is_import
             && ((load.runs_tests && contains_char(request.specifier, b'?'))
-                || is_external(&load.externals, request.specifier, request.kind, directory));
+                || is_external(
+                    &load.externals,
+                    request.specifier,
+                    request.kind,
+                    directory,
+                    &|| {
+                        self.input.provider.is_named_by_tsconfig(&FileSearch {
+                            directory: request.directory,
+                            specifier: request.specifier,
+                            kind: request.kind,
+                            prefers_module_field: options.code.prefers_module_field,
+                        })
+                    },
+                ));
         match is_left_to_run_time {
             true => HostResolution::External {
                 specifier: request.specifier.to_vec(),
@@ -1366,6 +1450,25 @@ impl CodeHost for LoadHost<'_> {
                 needs_extension,
                 path: path.to_vec(),
             });
+    }
+
+    fn note_typed_file(&self, request: &ComputedCodeRequest<'_>, path: &[u8]) {
+        let Some(written_type) = request.site.type_attribute else {
+            return;
+        };
+        if !matches!(
+            Loader::from_string(written_type),
+            Some(Loader::Text | Loader::File)
+        ) {
+            return;
+        }
+        self.files_taken_by_types.lock().insert(FileTakenByType {
+            folder_of_text: request.site.folder.to_vec(),
+            start: request.prefix.to_vec(),
+            end: request.suffix.to_vec(),
+            written_type: written_type.to_vec(),
+            path: path.to_vec(),
+        });
     }
 
     fn create_module_from_data_url(&self, url: &[u8]) -> Option<Vec<u8>> {
@@ -1685,6 +1788,11 @@ impl CodeHost for LoadHost<'_> {
                 contents: bytes.as_deref().unwrap_or(text),
                 loader,
             };
+            if matches!(loader, Loader::Text | Loader::File) {
+                let mut sizes = self.sizes_of_embedded_texts.lock();
+                let size = sizes.entry(path.to_vec()).or_default();
+                *size = source.contents.len().max(*size);
+            }
             let said_of_text = LoadMessages::default();
             let (provider, messages) = (self.input.provider, &said_of_text);
             let parsed = parse_data_module(provider, messages, &source, arena, atoms);
@@ -1738,6 +1846,7 @@ impl CodeHost for LoadHost<'_> {
                         experimental_decorators: false,
                         every_file_is_a_module: false,
                         reads_jsdoc: false,
+                        accepts_legacy_octal: false,
                         ignores_pure_comments: false,
                     };
                     return ParsedCode {
@@ -1773,6 +1882,7 @@ impl CodeHost for LoadHost<'_> {
                 experimental_decorators: false,
                 every_file_is_a_module: false,
                 reads_jsdoc: false,
+                accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };
             return ParsedCode {
@@ -1796,16 +1906,27 @@ impl CodeHost for LoadHost<'_> {
                 && !script_kind.is_javascript(),
             every_file_is_a_module: request.options.module_detection == ModuleDetection::Force,
             reads_jsdoc: request.reads_jsdoc,
+            accepts_legacy_octal: load.runs_tests,
             ignores_pure_comments: self.input.options.removable.ignores_pure_annotations
                 || hir::find_transpiled_mark(text).is_some(),
         };
         let is_bundled_commonjs = is_bundled_commonjs(text);
-        let body_of_bundle = match is_bundled_commonjs {
+        let mut body_of_bundle = match is_bundled_commonjs {
             true => blank_commonjs_wrapper(text),
             false => None,
         };
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
         let mut hir = parse_for_compile(arena, &compile_options, parsed_text, atoms);
+        // A last line that begins with `//` may be a comment or the rest of a template, so then the parser finds the end.
+        if is_bundled_commonjs
+            && (body_of_bundle.is_none() || syntax_errors_of(&hir).next().is_some())
+            && let Some(tail) = find_tail_of_bundled_function(&compile_options, text)
+            && let Some(body) = blank_commonjs_wrapper_with_tail(text, tail)
+        {
+            hir = parse_for_compile(arena, &compile_options, &body, atoms);
+            body_of_bundle = Some(body);
+        }
+        let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
         let is_entry_text = self.plugins.loader_of_entry_text(path).is_some();
         let is_language_assumed = is_entry_text
             || (matches!(served_by, ServedBy::Disk)

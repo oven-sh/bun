@@ -64,7 +64,10 @@ impl ReplCommand {
         // post-init below, like run_command.rs.
         let dns_order = DnsOrder::from_string(&ctx.runtime_options.dns_result_order)
             .unwrap_or_else(|| {
-                bun_core::pretty_errorln!("<r><red>error<r><d>:<r> Invalid DNS result order.");
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r><d>:<r> Invalid --dns-result-order: \"{}\". Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
+                    bstr::BStr::new(&ctx.runtime_options.dns_result_order)
+                );
                 Global::exit(1);
             });
 
@@ -202,13 +205,10 @@ impl<'a, 'r> ReplRunner<'a, 'r> {
 
         // Set up require(), module, __filename, __dirname relative to cwd
         let cwd = bun_resolver::fs::FileSystem::get().top_level_dir_without_trailing_slash();
-        // SAFETY: cwd is a valid byte slice; FFI fn reads exactly `len` bytes.
         // C++ is `[[ZIG_EXPORT(check_slow)]]` → use the generated `bun_jsc::cpp` wrapper,
         // which opens a `TopExceptionScope` before the call (post-hoc `has_exception()`
         // would assert under `BUN_JSC_validateExceptionChecks=1`).
-        unsafe {
-            bun_jsc::cpp::Bun__REPL__setupGlobalRequire(global, cwd.as_ptr(), cwd.len())?;
-        }
+        bun_jsc::cpp::Bun__REPL__setupGlobalRequire(global, cwd)?;
 
         // Set timezone if specified
         // SAFETY: transpiler.env is a valid *mut Loader set during VM init.

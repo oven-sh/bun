@@ -16,7 +16,7 @@ use super::encode;
 use super::stream::Stream;
 use crate::h3_client as H3;
 use crate::http_thread::WriteMessageType;
-use crate::internal_state::HTTPStage;
+use crate::internal_state::{HTTPStage, TransportEnd};
 use crate::signals::Field as Signal;
 use crate::{HeaderResult, InFlightRequest, Protocol};
 
@@ -206,7 +206,7 @@ impl ClientSession {
         debug_assert!(core::ptr::eq(st.session.as_ptr(), self));
         let request_body_done = st.request_body_done;
         if let Some(qs) = st.qstream_mut() {
-            *qs.ext::<Stream>() = None;
+            *qs.ext() = None;
             // The success path can reach here while the request body is still
             // being written (server responded early). FIN would be a
             // content-length violation; RESET_STREAM(H3_REQUEST_CANCELLED)
@@ -293,10 +293,11 @@ impl ClientSession {
     }
 
     /// Runs from inside lsquic's process_conns via on_stream_{headers,data,close}.
-    /// `done` = the lsquic stream is gone; deliver whatever is buffered then
+    /// `end` = the response side of the stream is over; deliver whatever is buffered then
     /// detach. Mirrors H2's `ClientSession.deliverStream` so the HTTPClient state
     /// machine sees the same call sequence regardless of transport.
-    pub(crate) fn deliver(&mut self, stream: *mut Stream, done: bool) {
+    pub(crate) fn deliver(&mut self, stream: *mut Stream, end: Option<TransportEnd>) {
+        let done = end.is_some();
         let st = stream_mut(stream);
         let Some(mut client) = st.client.take() else {
             if done {
@@ -361,8 +362,8 @@ impl ClientSession {
         }
 
         if !st.body_buffer.is_empty() {
-            if done {
-                client.state.flags.received_last_chunk = true;
+            if let Some(end) = end {
+                client.state.end_body(end);
             }
             let report = match client.handle_response_body(st.body_buffer.as_slice(), false) {
                 Ok(r) => r,
@@ -388,9 +389,9 @@ impl ClientSession {
             return;
         }
 
-        if done {
+        if let Some(end) = end {
             self.detach(stream);
-            if let Err(err) = client.finalize_body_on_eof() {
+            if let Err(err) = client.finalize_body_on_eof(end) {
                 return client.fail(err);
             }
             return finish(client);
@@ -403,29 +404,15 @@ impl ClientSession {
 /// Upgrade a non-null `*mut quic::Socket` lsquic FFI handle to `&mut`.
 ///
 /// INVARIANT: every caller passes a non-null `quic::Socket` that lsquic owns
-/// and keeps live for the borrow's duration — either an `extern "C"` callback
+/// and keeps live for the borrow's duration — either the socket of a callback's
 /// argument (live for the callback), or a `ClientSession.qsocket` field (set
 /// by `ClientContext::connect`, valid until `on_conn_close`). The handle is an
 /// FFI-owned allocation distinct from any Rust struct holding it. All access
 /// is HTTP-thread-only, so the returned `&mut` is the sole live borrow.
-/// Centralises the raw `&mut *qs` upgrade shared by `callbacks::qsocket_arg`
-/// and `ClientSession::qsocket_mut`.
 #[inline(always)]
 pub(super) fn quic_socket_mut<'a>(qs: *mut quic::Socket) -> &'a mut quic::Socket {
     // SAFETY: see INVARIANT above.
     unsafe { &mut *qs }
-}
-
-/// Upgrade a non-null `*mut quic::Stream` lsquic FFI handle to `&mut`.
-///
-/// Same INVARIANT as [`quic_socket_mut`] — lsquic-owned, live for the
-/// borrow's duration (callback argument, or `Stream.qstream` set in
-/// `on_stream_open` and nulled in `on_stream_close` / `detach`), FFI
-/// allocation distinct from any Rust holder, HTTP-thread-only.
-#[inline(always)]
-pub(super) fn quic_stream_mut<'a>(s: *mut quic::Stream) -> &'a mut quic::Stream {
-    // SAFETY: see [`quic_socket_mut`] INVARIANT.
-    unsafe { &mut *s }
 }
 
 /// Upgrade a `*mut Stream` (a `self.pending` entry) to `&mut Stream`. Entries live

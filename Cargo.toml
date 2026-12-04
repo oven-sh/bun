@@ -16,6 +16,7 @@ members = [
   "src/install/windows-shim",
   "src/parsers",
   "src/io",
+  "src/iocp",
   "src/archive",
   "src/md",
   "src/paths",
@@ -54,7 +55,6 @@ members = [
   "src/threading",
   "src/valkey",
   "src/watcher",
-  "src/cares_sys",
   "src/clap",
   "src/clap_macros",
   "src/crash_handler",
@@ -62,6 +62,7 @@ members = [
   "src/csrf",
   "src/css_jsc",
   "src/dns",
+  "src/dns/client",
   "src/dotenv",
   "src/event_loop",
   "src/executable",
@@ -85,12 +86,12 @@ members = [
   "src/js_parser_jsc",
   "src/js_printer",
   "src/deflate",
-  "src/libuv_sys",
   "src/ast",
   "src/ast_jsc",
   "src/png",
   "src/jpeg",
   "src/webp",
+  "src/websocket",
   "src/s3_signing",
   "src/sql_jsc",
   "src/zlib",
@@ -400,6 +401,7 @@ bun_http = { path = "src/http" }
 bun_install = { path = "src/install" }
 bun_parsers = { path = "src/parsers" }
 bun_io = { path = "src/io" }
+bun_iocp = { path = "src/iocp" }
 bun_archive = { path = "src/archive" }
 bun_md = { path = "src/md" }
 bun_paths = { path = "src/paths" }
@@ -438,7 +440,6 @@ bun_tar = { path = "src/tar" }
 bun_threading = { path = "src/threading" }
 bun_valkey = { path = "src/valkey" }
 bun_watcher = { path = "src/watcher" }
-bun_cares_sys = { path = "src/cares_sys" }
 bun_clap = { path = "src/clap" }
 bun_clap_macros = { path = "src/clap_macros" }
 bun_crash_handler = { path = "src/crash_handler" }
@@ -446,6 +447,7 @@ bun_cron = { path = "src/cron" }
 bun_csrf = { path = "src/csrf" }
 bun_css_jsc = { path = "src/css_jsc" }
 bun_dns = { path = "src/dns" }
+bun_dns_client = { path = "src/dns/client" }
 bun_dotenv = { path = "src/dotenv" }
 bun_event_loop = { path = "src/event_loop" }
 bun_exe_format = { path = "src/exe_format" }
@@ -465,7 +467,6 @@ bun_js_parser = { path = "src/js_parser" }
 bun_js_parser_jsc = { path = "src/js_parser_jsc" }
 bun_js_printer = { path = "src/js_printer" }
 bun_deflate = { path = "src/deflate" }
-bun_libuv_sys = { path = "src/libuv_sys" }
 bun_ast = { path = "src/ast" }
 bun_ast_jsc = { path = "src/ast_jsc" }
 bun_png = { path = "src/png" }
@@ -524,6 +525,7 @@ bun_bunfig = { path = "src/bunfig" }
 bun_output = { path = "src/output" }
 bun_simdutf_sys = { path = "src/simdutf_sys" }
 bun_webp = { path = "src/webp" }
+bun_websocket = { path = "src/websocket" }
 bun_which = { path = "src/which" }
 
 # Loops over every byte of an image: unoptimized, a debug build takes seconds per megapixel. Assertions and overflow
@@ -546,6 +548,10 @@ opt-level = 3
 
 # Unoptimized, the default quality takes seconds for a few kilobytes.
 [profile.dev.package.bun_brotli]
+opt-level = 3
+
+# Runs for every byte that a WebSocket server receives.
+[profile.dev.package.bun_websocket]
 opt-level = 3
 
 # Runs for every line of a response head and every chunk of a body.

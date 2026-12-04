@@ -34,9 +34,9 @@ const buildTimeout = 300_000;
 const textAndJSON = ["--explain=guards", "--explain=guards-json"];
 const membersOfGuard = "aot file line col function failure copies type";
 const costOfFailure = {
-  leaves: "when it fails, the rest of the call runs in the function's slow version",
-  rejoins: "when it fails, only this operation is slower",
-  throws: "when it fails, the operation throws, as it does in plain JavaScript",
+  leaves: "runs slower",
+  rejoins: "only this one operation runs slower",
+  throws: "it throws, as in plain JavaScript. Nothing runs slower",
 };
 
 // A function that calls itself is never inlined, so it keeps entries of its own, whoever calls it.
@@ -136,25 +136,20 @@ const check = (files: Files, ...flags: string[]) => run(files, "check", "--aot",
 const compile = (files: Files, ...flags: string[]) => run(files, "compile", "./main.ts", ...flags);
 
 const at = ({ file, line, col }: Place) => `   at ${file}:${line}:${col}`;
-const withoutWording = (line: string) => line.replace(/^(note: (?:\d+\.|fix:)) .*$/, "$1");
 
-/** The lines of the entries that the JSON decides, without their wording, in the order in which they are printed. */
+/** The lines of the entries that the JSON decides, in the order in which they are printed. */
 const linesDecidedBy = (guards: Guard[]) =>
-  guards.flatMap((guard, index) => [
-    `note: ${index + 1}.`,
+  guards.flatMap(guard => [
+    `note: ${guard.type && guard.failure === "leaves" ? `If this isn't of type '${guard.type}', ` : "If this isn't of the expected type, "}${guard.failure === "leaves" ? `the rest of ${guard.function ? `${guard.function}()` : "this function"} ${costOfFailure.leaves}` : costOfFailure[guard.failure]}`,
     ...(guard.line > 0 ? [at(guard)] : []),
-    ...(guard.function ? [`note: in function '${guard.function}'`] : []),
-    ...(guard.type ? [`note: type '${guard.type}'`] : []),
-    `note: ${costOfFailure[guard.failure]}`,
-    "note: fix:",
   ]);
 
 function expectTextAndJSONToAgree({ lines, guards }: Report) {
   const [total, ...entries] = lines;
   const counted = `${guards.length} type guard${guards.length === 1 ? "" : "s"}`;
-  expect(total).toStartWith(`note: ${counted} can fail at run time. `);
+  expect(total).toStartWith(`${counted} can fail at run time. `);
   const decided = linesDecidedBy(guards);
-  expect(entries.map(withoutWording).filter(line => decided.includes(line))).toEqual(decided);
+  expect(entries.filter(line => decided.includes(line))).toEqual(decided);
 }
 
 async function explain(files: Files) {
@@ -220,7 +215,7 @@ describe.concurrent("--explain=guards", () => {
         const { stdout, lines } = await check(proven, ...textAndJSON);
         expect({ stdout: linesOf(stdout), lines }).toEqual({
           stdout: [],
-          lines: ["note: No type guard can fail at run time."],
+          lines: ["No type guard can fail at run time. Nothing to fix."],
         });
       }),
     buildTimeout,

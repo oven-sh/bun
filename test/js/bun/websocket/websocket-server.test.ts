@@ -638,14 +638,7 @@ describe("Server", () => {
     test("drain", done => ({
       backpressureLimit: 1,
       open(ws) {
-        const data = new Uint8Array(1 * 1024 * 1024);
-        // send data until backpressure is triggered
-        for (let i = 0; i < 10; i++) {
-          if (ws.send(data) < 1) {
-            // backpressure or dropped
-            break;
-          }
-        }
+        if (!sendUntilBackpressure(ws)) done(new Error("backpressure not triggered"));
       },
       drain(ws) {
         expect(ws).toBeDefined();
@@ -759,14 +752,7 @@ describe("Server", () => {
       open(ws) {
         const data = new Uint8Array(1 * 1024 * 1024);
         expect(ws.send(data.slice(0, 1))).toBe(1); // sent
-        let backpressure;
-        for (let i = 0; i < 10; i++) {
-          if (ws.send(data) === -1) {
-            backpressure = true;
-            break;
-          }
-        }
-        if (!backpressure) {
+        if (!sendUntilBackpressure(ws)) {
           done(new Error("backpressure not triggered"));
           return;
         }
@@ -788,12 +774,7 @@ describe("Server", () => {
       closeOnBackpressureLimit: true,
       backpressureLimit: 1,
       open(ws) {
-        const data = new Uint8Array(1 * 1024 * 1024);
-        let backpressure = false;
-        for (let i = 0; i < 10 && !backpressure; i++) {
-          backpressure = ws.send(data) === -1;
-        }
-        if (!backpressure) {
+        if (!sendUntilBackpressure(ws)) {
           done(new Error("backpressure not triggered"));
           return;
         }
@@ -802,7 +783,7 @@ describe("Server", () => {
           done(new Error("closed by the send that caused backpressure"));
           return;
         }
-        ws.send(data);
+        ws.send("over the limit");
       },
       close(_, code) {
         expect(code).toBe(1006);
@@ -1638,6 +1619,15 @@ describe("ServerWebSocket", () => {
   });
 });
 
+// The receive window of Windows grows to 16 MiB, and the client reads meanwhile.
+function sendUntilBackpressure(ws: ServerWebSocket<unknown>) {
+  const data = new Uint8Array(1024 * 1024);
+  for (let i = 0; i < 256; i++) {
+    if (ws.send(data) === -1) return true;
+  }
+  return false;
+}
+
 function test(
   label: string,
   fn: (
@@ -2132,6 +2122,8 @@ it("server.publish() keeps the topic alive while converting the message", async 
 // publish() fans out to N subscribers and must report backpressure/drops the
 // same way ws.send() does for a single socket.
 describe.concurrent("publish() return value reflects subscriber backpressure", () => {
+  const backpressureLimit = 64 * 1024;
+
   // One paused raw-TCP subscriber; the server-side handle is captured so the
   // test can compare publish() to send() on the same socket.
   async function withSlowSubscriber(
@@ -2142,7 +2134,7 @@ describe.concurrent("publish() return value reflects subscriber backpressure", (
     await using server = serve<string>({
       port: 0,
       websocket: {
-        backpressureLimit: 64 * 1024,
+        backpressureLimit,
         idleTimeout: 0,
         open(ws) {
           sockets[ws.data] = ws;
@@ -2212,18 +2204,15 @@ describe.concurrent("publish() return value reflects subscriber backpressure", (
     }
   }
 
-  function histogram(results: number[]) {
-    let positive = 0;
-    let dropped = 0;
-    let backpressure = 0;
-    let other = 0;
-    for (const r of results) {
-      if (r > 0) positive++;
-      else if (r === 0) dropped++;
-      else if (r === -1) backpressure++;
-      else other++;
-    }
-    return { positive, dropped, backpressure, other };
+  function expectDropsOverTheLimit(slow: ServerWebSocket<string>, publish: () => number) {
+    // The kernel takes megabytes first, and how many differs from run to run.
+    const results: number[] = [];
+    while (slow.getBufferedAmount() <= backpressureLimit && results.length < 20_000) results.push(publish());
+    expect({
+      undocumented: results.filter(result => !(result >= -1)),
+      publish: Array.from({ length: 100 }, publish).filter(result => result !== 0),
+      send: slow.send("probe"),
+    }).toEqual({ undocumented: [], publish: [], send: 0 });
   }
 
   it("returns 0 when the topic has no subscribers", async () => {
@@ -2253,37 +2242,14 @@ describe.concurrent("publish() return value reflects subscriber backpressure", (
     it(`server.publish() ${label} reports dropped / backpressure`, async () => {
       await withSlowSubscriber(({ server, slow }) => {
         const payload = Buffer.alloc(size, "x").toString();
-        // Enough iterations to blow well past backpressureLimit regardless of
-        // how much the kernel accepts before blocking.
-        const N = 1000;
-        const results: number[] = [];
-        for (let i = 0; i < N; i++) results.push(server.publish("t", payload));
-        const h = histogram(results);
-        // ws.send() on the same over-limit socket agrees the data is dropped;
-        // publish() must have reported the same for the majority of calls.
-        expect({ sendProbe: slow.send("probe"), histogram: h }).toEqual({
-          sendProbe: 0,
-          histogram: { ...h, other: 0 },
-        });
-        expect(h.dropped).toBeGreaterThan(0);
-        // Every call returned one of the documented values.
-        expect(h.positive + h.backpressure + h.dropped).toBe(N);
+        expectDropsOverTheLimit(slow, () => server.publish("t", payload));
       });
     });
 
     it(`ws.publish() ${label} reports dropped / backpressure`, async () => {
       await withSlowSubscriber(({ slow, sender }) => {
         const payload = Buffer.alloc(size, "x").toString();
-        const N = 1000;
-        const results: number[] = [];
-        for (let i = 0; i < N; i++) results.push(sender.publish("t", payload));
-        const h = histogram(results);
-        expect({ sendProbe: slow.send("probe"), histogram: h }).toEqual({
-          sendProbe: 0,
-          histogram: { ...h, other: 0 },
-        });
-        expect(h.dropped).toBeGreaterThan(0);
-        expect(h.positive + h.backpressure + h.dropped).toBe(N);
+        expectDropsOverTheLimit(slow, () => sender.publish("t", payload));
       });
     });
   }
@@ -3742,12 +3708,12 @@ describe.concurrent("ServerWebSocket argument validation", () => {
     expect(publish(10n, "no subscribers")).toBe(0);
 
     const thrown: [unknown[], string][] = [
-      [[], "Expected string"],
-      [["t"], "Missing argument"],
-      [[""], "Missing argument"],
-      [[undefined], "Expected string"],
-      [[undefined, "x"], "Expected string"],
-      [[null, "x"], "Expected string"],
+      [[], "server.publish() expects a topic string as its first argument"],
+      [["t"], "server.publish() expects a message as its second argument"],
+      [[""], "server.publish() expects a message as its second argument"],
+      [[undefined], "server.publish() expects a topic string as its first argument"],
+      [[undefined, "x"], "server.publish() expects a topic string as its first argument"],
+      [[null, "x"], "server.publish() expects a topic string as its first argument"],
       [["", "x"], "publish requires a topic string"],
       [[Symbol(), "x"], "Cannot convert a symbol to a string"],
       [[Symbol()], "Cannot convert a symbol to a string"],
@@ -3760,8 +3726,8 @@ describe.concurrent("ServerWebSocket argument validation", () => {
     using server = serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no") });
     const publish = server.publish.bind(server) as (...args: unknown[]) => number;
     expect([publish("t", "x"), publish("", "x"), publish(42, undefined, 1)]).toEqual([0, 0, 0]);
-    expect(() => publish(null, "x")).toThrow("Expected string");
-    expect(() => publish("t")).toThrow("Missing argument");
+    expect(() => publish(null, "x")).toThrow("server.publish() expects a topic string as its first argument");
+    expect(() => publish("t")).toThrow("server.publish() expects a message as its second argument");
   });
 });
 
@@ -3943,4 +3909,98 @@ describe.concurrent.each([
     client.socket.end(client.frame(OP.close, closePayload(4001)));
     await client.closed;
   });
+});
+
+it("a subscriber does not get what was published to a socket that was reset before it was sent", async () => {
+  const closed = Promise.withResolvers<void>();
+  let published = 0;
+  using server = serve<string>({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req, server) => void server.upgrade(req, { data: new URL(req.url).pathname }),
+    websocket: {
+      open: ws => void ws.subscribe(ws.data),
+      message(ws) {
+        published = server.publish("/private", "secret");
+        // A message waits under a 16-bit index.
+        const byte = new Uint8Array(1);
+        for (let i = 1; i < 65535; i++) server.publish("/busy", byte);
+        ws.send("done");
+      },
+      close: () => closed.resolve(),
+    },
+  });
+  using busy = await RawClient.upgrade(server.port!, { path: "/busy" });
+  using leaving = await RawClient.upgrade(server.port!, { path: "/private" });
+  using subscriber = await RawClient.upgrade(server.port!, { path: "/public" });
+  busy.socket.pause();
+  busy.text("go");
+  leaving.reset();
+  await closed.promise;
+  expect(published).toBe(6);
+  server.publish("/public", "one");
+  server.publish("/public", "two");
+  expect(await subscriber.nextFrames(2)).toEqual(['text "one"', 'text "two"']);
+});
+
+it("a long message does not overtake the short ones that were published before it", async () => {
+  using server = serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req, server) => void server.upgrade(req),
+    websocket: { open: ws => void ws.subscribe("topic"), message() {} },
+  });
+  using client = await RawClient.upgrade(server.port!);
+  for (const message of ["a", "b", Buffer.alloc(20000, "c").toString(), "d"]) server.publish("topic", message);
+  expect(await client.nextFrames(4)).toEqual(['text "a"', 'text "b"', "text 20000 bytes", 'text "d"']);
+});
+
+it("an open socket has the limits of the last reload()", async () => {
+  const options = (maxPayloadLength: number) => ({
+    fetch: (req: Request, server: Server<undefined>) => void server.upgrade(req),
+    websocket: { maxPayloadLength, message() {} },
+  });
+  using server = serve({ port: 0, hostname: "127.0.0.1", ...options(1) });
+  using client = await RawClient.upgrade(server.port!);
+  server.reload(options(2));
+  client.text("ab");
+  expect(await client.roundTrip()).toEqual([]);
+  client.text("abc");
+  expect(await client.next()).toBe('close 1009 "Received too big message"');
+});
+
+it.skipIf(!isWindows)("the process stays until a closed socket has sent its messages", async () => {
+  const script = `
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, server) => void server.upgrade(req),
+      websocket: {
+        open(ws) {
+          for (let i = 0; i < 10; i++) ws.send(Buffer.alloc(400_000));
+          ws.close();
+          server.stop();
+          setImmediate(() => console.log("closed"));
+        },
+        message() {},
+      },
+    });
+    console.log(server.port);`;
+  await using proc = spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+  const stdout = proc.stdout.getReader();
+  const port = Number(Buffer.from((await stdout.read()).value!));
+  const client = net.connect(port, "127.0.0.1").pause();
+  const closed = new Promise(resolve => client.on("error", () => {}).on("close", resolve));
+  client.write(
+    "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+  );
+  await stdout.read();
+  // The process must not exit, so there is no event to wait for.
+  await Promise.race([proc.exited, Bun.sleep(300)]);
+  let received = 0;
+  client.on("data", chunk => (received += chunk.length)).resume();
+  await closed;
+  expect(received).toBeGreaterThan(4_000_000);
+  expect(await proc.exited).toBe(0);
 });

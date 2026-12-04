@@ -51,6 +51,42 @@ describe("fs.watchFile", () => {
     expect(entries[0][1].size).toBe(0);
     expect(entries[0][1].mtimeMs).toBe(0);
   });
+  test("a watcher that starts right after another has stopped sees its file change", async () => {
+    const turns = 60;
+    // Several processes at once: in one of them the pass over the stopped watcher is under way when the next one starts.
+    const fixture = `
+      const fs = require("node:fs");
+      let seen = 0;
+      for (let turn = 0; turn < ${turns}; turn++) {
+        const file = process.pid + "-" + turn + ".txt";
+        fs.writeFileSync(file, "a");
+        let isChanged = false;
+        const listener = () => { isChanged = true; };
+        fs.watchFile(file, { interval: 5 }, listener);
+        for (let i = 0; i < 1000 && !isChanged; i++) {
+          fs.appendFileSync(file, "b");
+          await Bun.sleep(5);
+        }
+        if (isChanged) seen++;
+        fs.unwatchFile(file, listener);
+      }
+      console.log("seen " + seen);
+    `;
+    const results = await Promise.all(
+      Array.from({ length: 20 }, async () => {
+        await using child = Bun.spawn({
+          cmd: [bunExe(), "-e", fixture],
+          env: bunEnv,
+          cwd: testDir,
+          stdout: "pipe",
+          stderr: "inherit",
+        });
+        const [stdout, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
+        return { stdout: stdout.trim(), exitCode };
+      }),
+    );
+    expect(results).toEqual(Array(20).fill({ stdout: `seen ${turns}`, exitCode: 0 }));
+  }, 60_000);
   test("it watches a file", async () => {
     let { promise, resolve } = Promise.withResolvers<void>();
     let entries: any = [];
@@ -206,6 +242,48 @@ describe("fs.watchFile", () => {
     } finally {
       fs.unwatchFile(file);
     }
+  });
+
+  test.each([
+    ["no other watcher", 0],
+    ["a slower watcher", 1],
+  ])("a watcher that starts during a poll sees changes with %s open", async (_, open) => {
+    const fixture = /* js */ `
+      import fs from "node:fs";
+      const firstCall = (file, interval) => new Promise(resolve => fs.watchFile(file, { interval }, resolve));
+
+      // The more closed watchers there are, the longer the poll takes to drop them.
+      const files = Array.from({ length: 1500 }, (_, i) => "missing-" + i);
+      await Promise.all(files.map(file => firstCall(file, 1e6)));
+      await firstCall("missing", 5);
+      for (const file of [...files.splice(${open}), "missing"]) fs.unwatchFile(file);
+      Bun.gc(true);
+
+      setImmediate(() => {
+        fs.watchFile("created", { interval: 5 }, stats => {
+          if (stats.size === 0) return process.nextTick(fs.writeFileSync, "created", "a");
+          for (const file of [...files, "created"]) fs.unwatchFile(file);
+          console.log("changed");
+        });
+        // When this returns the poll is due, and the result of the first stat is waiting.
+        Bun.sleepSync(5);
+      });
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture],
+      env: bunEnv,
+      cwd: testDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout: "changed\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
   });
 
   test("StatWatcherScheduler stress test (1000 watchers with random times)", async () => {

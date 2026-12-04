@@ -52765,6 +52765,10 @@
     "windows": 150,
     "windows-aarch64": 190
   },
+  "cli/check/type-predicates-in-cycles.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/typedefs-found-in-themselves.test.ts": {
     "default": 200,
     "asan": 506,

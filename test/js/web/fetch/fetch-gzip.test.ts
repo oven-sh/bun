@@ -1574,3 +1574,23 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
     });
   });
 });
+
+it.each([
+  ["gzip", gzipSync],
+  ["br", (it: Buffer) => brotliCompressSync(it, { params: { 1: 2 } })],
+  ["zstd", zstdCompressSync],
+] as const)("a long %s body whose start is unlike the rest", async (coding, compress) => {
+  const [noise, zeros] = [crypto.getRandomValues(Buffer.alloc(1 << 20)), Buffer.alloc(4 << 20)];
+  for (const parts of [
+    [noise, zeros],
+    [zeros, noise],
+  ]) {
+    const body = Buffer.concat(parts);
+    const compressed = compress(body);
+    using server = Bun.serve({
+      port: 0,
+      fetch: () => new Response(compressed, { headers: { "Content-Encoding": coding } }),
+    });
+    expect(body.equals(await (await fetch(server.url)).bytes())).toBe(true);
+  }
+});

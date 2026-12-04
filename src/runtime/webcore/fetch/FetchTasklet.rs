@@ -145,6 +145,7 @@ bun_output::declare_scope!(FetchTasklet, visible);
 
 /// Upper bound on the Content-Length-driven `reserve_exact` in `store_result()`.
 const SCHEDULED_PRERESERVE_MAX: usize = 256 * 1024 * 1024;
+const GUESS_BEYOND_DOUBLING_MAX: usize = 32 * 1024 * 1024;
 
 use http::signals::BodyReceiveMode;
 
@@ -2642,26 +2643,39 @@ impl FetchTasklet {
             if body.is_empty() && !body_owned.is_empty() && scheduled.list.is_empty() {
                 scheduled.list = body_owned;
             } else {
-                // Grow to Content-Length once so the per-packet append below
-                // doesn't leave the ~2x doubling over-capacity that the
-                // ArrayBuffer would adopt. Only for a consumer that wants the whole body.
-                if task_ref.signal_store.body_receive_mode() == BodyReceiveMode::BufferAll {
-                    if let http::BodySize::ContentLength(n) = task_ref.result.body_size {
-                        if n > scheduled.list.capacity() {
-                            let additional = n
-                                .min(SCHEDULED_PRERESERVE_MAX)
-                                .saturating_sub(scheduled.list.len());
-                            let _ = scheduled.list.try_reserve_exact(additional);
-                        }
-                    }
-                }
                 let chunk = if body.is_empty() {
                     body_owned.as_slice()
                 } else {
                     body
                 };
+                // Grow to Content-Length once so the per-packet append below
+                // doesn't leave the ~2x doubling over-capacity that the
+                // ArrayBuffer would adopt. Only for a consumer that wants the whole body.
+                if task_ref.signal_store.body_receive_mode() == BodyReceiveMode::BufferAll {
+                    if let http::BodySize::ContentLength(n) = task_ref.result.body_size {
+                        let (n, len) = (n.min(SCHEDULED_PRERESERVE_MAX), scheduled.list.len());
+                        let needed = len + chunk.len();
+                        let likely = task_ref.result.likely_len_of_rest.map(|rest| {
+                            let rest = rest.clamp(needed / 2, needed + GUESS_BEYOND_DOUBLING_MAX);
+                            needed + if task_ref.result.has_more { rest } else { 0 }
+                        });
+                        if n.max(needed) > scheduled.list.capacity() {
+                            let additional = n.max(likely.unwrap_or(0)).saturating_sub(len);
+                            let _ = scheduled.list.try_reserve_exact(additional);
+                        }
+                    }
+                }
                 if scheduled.list.try_reserve(chunk.len()).is_ok() {
                     scheduled.list.extend_from_slice(chunk);
+                    let mut exact = Vec::new();
+                    if !task_ref.result.has_more
+                        && task_ref.result.likely_len_of_rest.is_some()
+                        && scheduled.list.len() < scheduled.list.capacity() / 2
+                        && exact.try_reserve_exact(scheduled.list.len()).is_ok()
+                    {
+                        exact.extend_from_slice(&scheduled.list);
+                        scheduled.list = exact;
+                    }
                 } else {
                     *scheduled = MutableString::default();
                     task_ref.is_out_of_memory = true;

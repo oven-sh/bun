@@ -1,6 +1,7 @@
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "bun";
 import { describe, expect, it, spyOn } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
+import { mkfifo } from "mkfifo";
 import * as buffer from "node:buffer";
 import { randomFillSync } from "node:crypto";
 import { once } from "node:events";
@@ -206,13 +207,13 @@ describe("zlib", () => {
       "every length up to 70":
         "2840 fbed1731, 2783 bfbc85d6, 2771 994affc5, 2759 72ab9c3a, 2747 7e3a2c93, 2735 ece7741b, 2723 89528bf1, 2711 e9583147, 2699 58bfee6e, 2687 f4d2b609, 2675 db3d7399, 2663 2d4af09f, 2651 81d48b08",
       "short text":
-        "16347 61afba6e, 8351 4c213612, 8351 4c213612, 8351 4c213612, 8351 4c213612, 8351 4c213612, 8351 4c213612, 8336 57ad7147, 8335 e82cff80, 8335 e82cff80, 8268 9dfb385e, 8256 2ab37ca6, 8254 2c7f6b0e",
+        "16347 61afba6e, 9175 ec1a938, 8351 4c213612, 8351 4c213612, 8351 4c213612, 8351 4c213612, 8351 4c213612, 8336 57ad7147, 8335 e82cff80, 8335 e82cff80, 8268 9dfb385e, 8256 2ab37ca6, 8254 2c7f6b0e",
       "text":
-        "150015 1bf9da53, 57559 ad95850d, 57559 ad95850d, 57559 ad95850d, 57559 ad95850d, 57559 ad95850d, 57559 ad95850d, 57688 d221c645, 57662 e6070231, 57662 e6070231, 53708 12f757f2, 53655 a11042a0, 53655 7aeb5314",
+        "150015 1bf9da53, 65218 aecc5335, 57559 ad95850d, 57559 ad95850d, 57559 ad95850d, 57559 ad95850d, 57559 ad95850d, 57688 d221c645, 57662 e6070231, 57662 e6070231, 53708 12f757f2, 53655 a11042a0, 53655 7aeb5314",
       "noise":
         "70315 51f6763b, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd, 70320 32d9eddd",
       "few literals":
-        "80020 4283f9ef, 37564 cda4bfdc, 37564 cda4bfdc, 37564 cda4bfdc, 37564 cda4bfdc, 37593 2af8500c, 37593 2af8500c, 37590 c29cfcd6, 37570 2af5375b, 37570 2af5375b, 37562 5485b467, 37562 84d690e2, 37562 84d690e2",
+        "80020 4283f9ef, 37559 d3afabaa, 37559 d3afabaa, 37559 d3afabaa, 37559 d3afabaa, 37588 4a42342d, 37588 4a42342d, 37586 cc32748e, 37570 2af5375b, 37570 2af5375b, 37562 b45b2218, 37562 84d690e2, 37562 84d690e2",
       "zeros":
         "400299 e534ed11, 408 69706306, 408 69706306, 408 69706306, 408 69706306, 408 69706306, 408 69706306, 408 69706306, 408 69706306, 408 69706306, 408 69706306, 408 69706306, 408 69706306",
       "runs":
@@ -220,9 +221,9 @@ describe("zlib", () => {
       "repeats":
         "180020 43dcb3cb, 18251 36a0d33b, 18245 dbb1081b, 18245 dbb1081b, 18245 dbb1081b, 18245 dbb1081b, 18245 dbb1081b, 18244 654e2717, 18245 d6df4156, 18245 d6df4156, 18183 6ff9b085, 18183 6ff9b085, 18176 58641e9d",
       "as far back as it gets":
-        "440040 2c93c3cf, 210576 b443cb73, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685",
+        "440040 2c93c3cf, 210735 c70cb2b2, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685, 210731 5824e685",
       "one kind after the other":
-        "264025 af96f3cd, 65269 8183d09f, 65172 ee00f0ef, 65172 ee00f0ef, 65172 ee00f0ef, 65172 ee00f0ef, 65172 ee00f0ef, 65008 728d8920, 65002 679e1f1f, 65002 679e1f1f, 62967 bb73be9f, 62803 853243cf, 62791 5822b39c",
+        "264025 af96f3cd, 67588 a5325a87, 65221 a17c54, 65221 a17c54, 65221 a17c54, 65221 a17c54, 65221 a17c54, 65058 66819bdb, 65051 642a071, 65051 642a071, 63068 3b791c49, 62914 fd2eadd5, 62903 227f1c85",
     };
 
     it.each(Object.keys(inputs))("compresses %s to the same bytes on every CPU", name => {
@@ -2200,5 +2201,207 @@ describe("deflate finds the matches", () => {
       return len;
     }
     expect(await lenAfter(random(3).bytes(20000))).toBeLessThan(1.05 * (await lenAfter("{}")));
+  });
+});
+
+it.skipIf(isWindows)("streams leave nothing but long work to the thread pool", async () => {
+  async function fixture() {
+    const [fs, zlib] = [require("node:fs"), require("node:zlib")];
+    const text = Buffer.from(Array.from({ length: 60000 }, (_, i) => (i * i) % 9973).join());
+    // One letter for each write: whether it got done while all threads were stuck.
+    async function where(stream, chunks, undo, expected) {
+      let [log, output] = ["", []];
+      stream.on("data", chunk => output.push(chunk));
+      for (const chunk of chunks) {
+        const stuck = ["a", "b"].map(fifo => fs.promises.readFile(fifo));
+        const writers = ["a", "b"].map(fifo => fs.openSync(fifo, "w"));
+        let isDone = false;
+        const written = new Promise(resolve => stream.write(chunk, resolve)).then(() => (isDone = true));
+        for (let i = 0; i < 8; i++) await new Promise(setImmediate);
+        log += isDone ? "." : "T";
+        writers.forEach(fd => fs.closeSync(fd));
+        await Promise.all([...stuck, written]);
+      }
+      await new Promise(resolve => stream.on("end", resolve).end());
+      console.log(stream.constructor.name, log, undo(Buffer.concat(output)).equals(expected));
+    }
+    const split = (all, len) =>
+      Array.from({ length: Math.ceil(all.length / len) }, (_, i) => all.subarray(i * len, i * len + len));
+    const compress = (stream, len, count, undo, all = text.subarray(0, len * count)) =>
+      where(stream, split(all, len), undo, all);
+    await compress(zlib.createGzip(), 10000, 9, zlib.gunzipSync);
+    await compress(zlib.createGzip(), 40000, 2, zlib.gunzipSync);
+    await compress(zlib.createBrotliCompress({ params: { 1: 5 } }), 16000, 9, zlib.brotliDecompressSync);
+    await compress(zlib.createZstdCompress(), 30000, 9, zlib.zstdDecompressSync);
+    await compress(zlib.createZstdCompress({ params: { 100: 9 } }), 30000, 5, zlib.zstdDecompressSync);
+    const [block, zeros] = [text.subarray(0, 40000), Buffer.alloc(1 << 18)];
+    const frame = zlib.zstdCompressSync(block);
+    await where(
+      zlib.createZstdDecompress(),
+      [frame.subarray(0, 50), frame.subarray(50, -1), frame.subarray(-1)],
+      it => it,
+      block,
+    );
+    await where(zlib.createZstdDecompress(), [zlib.zstdCompressSync(zeros)], it => it, zeros);
+    await where(zlib.createBrotliDecompress(), [zlib.brotliCompressSync(zeros, { params: { 1: 5 } })], it => it, zeros);
+    await where(zlib.createGunzip(), [zlib.gzipSync(zeros)], it => it, zeros);
+  }
+  using dir = tempDir("zlib-pool", {});
+  for (const fifo of ["a", "b"]) mkfifo(resolve(String(dir), fifo), 0o666);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `(${fixture})()`],
+    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+    cwd: String(dir),
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toMatchInlineSnapshot(`
+    "Gzip ...T...T. true
+    Gzip TT true
+    BrotliCompress ....T...T true
+    ZstdCompress ....T...T true
+    ZstdCompress T...T true
+    ZstdDecompress ... true
+    ZstdDecompress T true
+    BrotliDecompress T true
+    Gunzip T true
+    "
+  `);
+  expect(await proc.exited).toBe(0);
+});
+
+describe("input that a deflate stream puts aside", () => {
+  const noise = goldenInput("noise", 30000);
+  const collect = async stream => Buffer.concat(await stream.toArray());
+
+  it.each([4, 8])("is compressed when the stream ends without a flush, with memLevel %d", async memLevel => {
+    const options = { finishFlush: zlib.constants.Z_NO_FLUSH, memLevel };
+    expect(await collect(zlib.createDeflate(options).end(noise))).toEqual(zlib.deflateSync(noise, options));
+  });
+
+  it("is part of the block that parameters cannot change in", async () => {
+    const [stream, input] = [zlib.createDeflateRaw(), Buffer.alloc(20000, "abc")];
+    await new Promise(resolve => stream.write(input, resolve));
+    stream._handle.params(0, 0);
+    expect(await collect(stream.end())).toEqual(zlib.deflateRawSync(input));
+  });
+
+  it("is dropped by reset()", async () => {
+    const stream = zlib.createDeflateRaw();
+    await new Promise(resolve => stream.write(noise.subarray(0, 5000), resolve));
+    stream.reset();
+    expect(`${zlib.inflateRawSync(await collect(stream.end("new")))}`).toBe("new");
+  });
+});
+
+it.each([
+  [200, { windowBits: 9 }],
+  [200, { memLevel: 1 }],
+  [232, {}],
+])("level 1 does not store %d kinds of bytes with %j", (kinds, options) => {
+  const input = goldenInput("noise", 100000).map(byte => byte % kinds);
+  expect(zlib.deflateRawSync(input, { level: 1, ...options }).length).toBeLessThan(98500);
+});
+
+describe.concurrent("the callback of a convenience method", () => {
+  // Prints the calls after which `seen` got another context than the one that `run` made them in.
+  async function lost(setup) {
+    const script = `
+      const zlib = require("zlib");
+      let context, seen;
+      const within = (it, fn) => function () {
+        const before = context;
+        context = it;
+        try { return fn.apply(this, arguments); } finally { context = before; }
+      };
+      let run = (it, fn) => within(it, fn)(), callback = () => seen(context), limits = [undefined];
+      ${setup}
+      const pairs = ["gzip gunzip", "gzip unzip", "deflate inflate", "deflateRaw inflateRaw"];
+      pairs.push("brotliCompress brotliDecompress", "zstdCompress zstdDecompress");
+      let count = 0;
+      for (const [pack, unpack] of pairs.map(it => it.split(" ")))
+        for (const plain of [0, 10, 20000].map(size => Buffer.alloc(size, "abc")))
+          for (const [method, input] of [[pack, plain], [unpack, zlib[pack + "Sync"](plain)]])
+            for (const maxOutputLength of limits) {
+              const name = [method, plain.length, maxOutputLength].join();
+              const got = await new Promise(resolve => {
+                seen = resolve;
+                run(name, () => zlib[method](input, { params: {}, maxOutputLength }, callback));
+              });
+              if (got !== name) console.log(name);
+              count++;
+            }
+      console.log(count / limits.length);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    return await Promise.all([proc.stdout.text(), proc.exited]);
+  }
+
+  it("has the context of who wraps _transform(), like continuation-local-storage", async () => {
+    const setup = `
+      const nextTick = process.nextTick;
+      process.nextTick = (fn, ...args) => nextTick(within(context, fn), ...args);
+      for (const it of [zlib.Deflate, zlib.BrotliCompress, zlib.ZstdCompress]) {
+        const prototype = Object.getPrototypeOf(it.prototype), transform = prototype._transform;
+        prototype._transform = function (chunk, encoding, done) {
+          return transform.call(this, chunk, encoding, within(context, done));
+        };
+      }`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("has the context of who wraps on(), like zone.js", async () => {
+    const setup = `
+      const { prototype } = require("events"), on = prototype.on;
+      prototype.on = function (event, fn) {
+        return on.call(this, event, Object.assign(within(context, fn), { listener: fn.listener ?? fn }));
+      };
+      limits.push(5);`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("leaves its AsyncLocalStorage store to 'uncaughtException' listeners", async () => {
+    const setup = `
+      const storage = new (require("async_hooks").AsyncLocalStorage)();
+      run = (it, fn) => storage.run(it, fn);
+      callback = () => { throw new Error("thrown"); };
+      process.on("uncaughtException", () => seen(storage.getStore()));`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("gets what replacements of _transform() and push() make of the data", async () => {
+    const script = `
+      const zlib = require("zlib"), { _transform, push } = zlib.Inflate.prototype;
+      zlib.Deflate.prototype._transform = function (chunk, encoding, done) {
+        _transform.call(this, Buffer.from(String(chunk).toUpperCase()), encoding, done);
+      };
+      zlib.Inflate.prototype.push = function (chunk) {
+        return push.call(this, chunk && chunk.reverse());
+      };
+      zlib.deflate("abc", (_, packed) => zlib.inflate(packed, (_, plain) => console.log(String(plain))));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["CBA\n", 0]);
+  });
+
+  it.each([
+    ["_flush", `done => this._transform(more, "", () => original.call(this, done))`],
+    ["_final", `done => this._transform(more, "", () => original.call(this, done))`],
+    ["_transform", `(it, _, done) => original.call(this, it, _, () => original.call(this, it.subarray(2), _, done))`],
+    ["_write", `(it, _, done) => original.call(this, it, _, () => original.call(this, more, _, done))`],
+    ["end", `it => (this.write(it), original.call(this, more))`],
+  ])("gets the input that a replacement of %s() adds", async (method, replacement) => {
+    const script = `
+      const zlib = require("zlib"), original = zlib.Deflate.prototype.${method}, more = Buffer.from("c");
+      zlib.Deflate.prototype.${method} = function (...args) { return (${replacement})(...args); };
+      zlib.deflate("abc", (_, packed) => console.log(String(zlib.inflateSync(packed))));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["abcc\n", 0]);
+  });
+
+  it("comes after 'finish'", async () => {
+    const { promise, resolve } = Promise.withResolvers();
+    zlib.gzip("abc", function () {
+      resolve(this.writableFinished);
+    });
+    expect(await promise).toBe(true);
   });
 });

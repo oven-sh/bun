@@ -49,6 +49,8 @@ pub struct InternalState<'a> {
     pub(crate) compressed_body: MutableString,
     /// Prefix of `compressed_body` the decoder has already taken.
     compressed_body_consumed: usize,
+    total_decompressed: usize,
+    compression_ratio: Option<f32>,
     pub(crate) content_length: Option<usize>,
     /// How long the connection can be reused after this response, from its `Keep-Alive: timeout=N` header.
     pub(crate) keepalive_reuse_ms: Option<u32>,
@@ -150,6 +152,8 @@ impl Default for InternalState<'_> {
             decoded_body: MutableString::init_empty(),
             compressed_body: MutableString::init_empty(),
             compressed_body_consumed: 0,
+            total_decompressed: 0,
+            compression_ratio: None,
             content_length: None,
             keepalive_reuse_ms: None,
             total_body_received: 0,
@@ -256,6 +260,13 @@ impl<'a> InternalState<'a> {
         self.whole_gzip_len(&self.compressed_body.list)
     }
 
+    /// What is yet to be decompressed, rather more, if the rest of the body is like the start.
+    pub(crate) fn likely_len_of_rest(&self) -> Option<usize> {
+        let len = (self.content_length).filter(|_| !self.is_chunked_encoding())?;
+        let likely = len as f32 * (self.compression_ratio? * 1.25 - 0.15);
+        Some((likely as usize).saturating_sub(self.total_decompressed))
+    }
+
     /// True when a socket close completes the body rather
     /// than failing it: chunked decoder already in the trailers state, or a
     /// close-delimited response (no Content-Length, no Transfer-Encoding).
@@ -357,6 +368,7 @@ impl<'a> InternalState<'a> {
             // `decompress_bytes` takes `&mut self`, so the bytes move out first.
             let mut buffer = core::mem::take(&mut self.compressed_body.list);
             let start = self.compressed_body_consumed;
+            let len_before = self.decoded_body.list.len();
             let consumed = start
                 + self.decompress_bytes(
                     &buffer[start..],
@@ -364,10 +376,16 @@ impl<'a> InternalState<'a> {
                     max_output,
                     unfinished,
                 )?;
+            self.total_decompressed += self.decoded_body.list.len() - len_before;
             let held = buffer.len() - consumed;
             // A decoder can hold output with no input left (brotli copy command, zstd flush).
             self.flags.decompress_output_pending = self.decoded_body.list.len() >= max_output
                 && (held != 0 || self.decompressor.is_mid_stream());
+            // Brotli reads up to a window ahead.
+            if self.encoding != Encoding::Brotli || !self.flags.decompress_output_pending {
+                let read = self.total_body_received.saturating_sub(held).max(1);
+                self.compression_ratio = Some(self.total_decompressed as f32 / read as f32);
+            }
             // Shifting only once the taken prefix is the larger part moves each byte once.
             if consumed >= held {
                 buffer.drain(..consumed);

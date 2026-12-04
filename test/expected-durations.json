@@ -8185,6 +8185,10 @@
     "default": 500,
     "asan": 2500
   },
+  "cli/check/misplaced-export-equals-in-messages.test.ts": {
+    "default": 600,
+    "asan": 2500
+  },
   "cli/check/misplaced-export-equals.test.ts": {
     "default": 400,
     "asan": 2000

@@ -111,13 +111,6 @@ impl Program<'_> {
         let mut out = Vec::new();
         if let Some(semantic) = checked.semantic {
             out = semantic;
-            let met = self.names_met_by_earlier_files.lock();
-            if !met.is_empty() {
-                out.retain(|d| {
-                    !d.is_for_unresolved_name || !met.get(&(file, d.start)).is_some_and(|it| it.1)
-                });
-            }
-            drop(met);
             // Diagnostics for nodes `checkSourceFile` never reaches aren't reported, whichever task evaluated them.
             let is_checked = |d: &Reported| {
                 let mut never_checked = checked.never_checked.iter();
@@ -126,6 +119,14 @@ impl Program<'_> {
                     || !never_checked.any(|&(from, to)| (from..to).contains(&d.start))
             };
             out.extend(self.take_buffer(file).into_iter().filter(is_checked));
+            // The check of a file in between may have reported it before the first one committed.
+            let met = self.names_met_by_earlier_files.lock();
+            if !met.is_empty() {
+                out.retain(|d| {
+                    !d.is_for_unresolved_name || !met.get(&(file, d.start)).is_some_and(|it| it.1)
+                });
+            }
+            drop(met);
             if !checked.unused_private_members.is_empty() {
                 let referenced = self.properties_referenced_before.lock();
                 let mut unused = checked.unused_private_members;

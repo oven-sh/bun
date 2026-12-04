@@ -4206,9 +4206,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// True if `resolve_aliases_in_reach` comes before every resolution on the path from `stack[i]`.
     fn ends_at_reported_name(&self, i: usize) -> bool {
-        (self.resolving_aliases_in_reach.iter()).any(|&depth| {
-            depth > i && !self.stack[i..depth].iter().any(|&q| self.is_resolution(q))
-        })
+        (self.resolving_aliases_in_reach.iter())
+            .any(|&depth| depth > i && !self.stack[i..depth].iter().any(|&q| self.is_resolution(q)))
     }
 
     /// True if the first resolution on the path from `stack[i]` is a return type that

@@ -749,8 +749,9 @@ pub(crate) mod command {
 
         let starts_with_flag = argv.get(1).is_some_and(|it| it.starts_with(b"-"));
         if starts_with_flag {
-            match super::script_or_command::command_after_flags(first_arg_name) {
-                Some(it) => first_arg_name = it,
+            use super::script_or_command::{NAME_AFTER_FLAGS, command_after_flags};
+            match command_after_flags(first_arg_name) {
+                Some(it) => first_arg_name = NAME_AFTER_FLAGS.get_or_init(|| it),
                 None => return Tag::AutoCommand,
             }
         }

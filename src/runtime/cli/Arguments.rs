@@ -1331,10 +1331,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.args.absolute_working_dir = Some(cwd);
     ctx.positionals = slice_to_owned(args.positionals());
     if cmd == CommandTag::TestCommand {
-        match ctx.positionals.iter().position(|it| &**it == b"test") {
-            // `bun --shell bun test`: this table doesn't know that `bun` is the value of a flag.
+        match cli::script_or_command::count_before_command(args.positionals()) {
             Some(before) => drop(ctx.positionals.drain(..before)),
-            // `bun --coverage-dir test a.test.ts`
+            None if args.positionals().first().is_some_and(|it| *it == b"test") => {}
             None => ctx.positionals.insert(0, Box::from(&b"test"[..])),
         }
         let typed = ctx.positionals.len();
@@ -2510,7 +2509,7 @@ fn parse_build_command_options(
     let library = args.flag(b"--library");
     let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
     let before = cli::script_or_command::count_before_command(args.positionals());
-    ctx.positionals.drain(..before);
+    ctx.positionals.drain(..before.unwrap_or(0));
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {

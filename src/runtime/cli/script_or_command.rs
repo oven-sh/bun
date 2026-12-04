@@ -140,13 +140,17 @@ pub(crate) fn arguments_before(command: &[u8]) -> Vec<&'static [u8]> {
     args
 }
 
+/// What [`command_after_flags`] has found.
+pub(crate) static NAME_AFTER_FLAGS: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+
 /// How many of `positionals`, which are arguments of this process, stand before the command. In
 /// `bun --preload a.ts compile`, the parser of `compile` doesn't know that `a.ts` is the value of a flag.
-pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
-    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
-    let command = place_of_first_word(&args).map(|at| args[at]);
-    let is_command = |it: &&[u8]| command.is_some_and(|command| core::ptr::eq(command, *it));
-    positionals.iter().position(is_command).unwrap_or(0)
+/// `None`: it has taken the name for the value of one.
+pub(crate) fn count_before_command(positionals: &[&[u8]]) -> Option<usize> {
+    match NAME_AFTER_FLAGS.get() {
+        Some(name) => positionals.iter().position(|it| core::ptr::eq(*name, *it)),
+        None => Some(0),
+    }
 }
 
 /// The name of the command in a line that starts with flags, or `None` if the line names something to run. `first`, the
@@ -166,34 +170,38 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
         return word;
     }
     let names_packages = names_packages(before);
-    if let Some(name) = find_name_of(first, &args[1..], names_packages) {
+    if let Some(name) = find_name_of(first, &args, names_packages) {
         return Some(name);
+    }
+    // `bun --cwd test --timeout 100` can only be about tests. `bun --cwd build -e <code>` has nothing to bundle.
+    let has_word = || without_values(&args[1..]).any(|arg| !arg.starts_with(b"-"));
+    let is_own = |flag: &[u8]| own_flag(first, flag).is_some() && (!evaluates(flag) || has_word());
+    if without_values(typed(before)).any(is_own) {
+        return Some(first);
     }
     if without_values(before).any(asks_version) {
         return None;
     }
-    // `bun --cwd test --timeout 100` can only be about tests.
-    if without_values(before).any(|flag| is_only_of(first, flag)) {
-        return Some(first);
-    }
     let Some(name) = word else {
         // `bun --cwd test` runs the tests. The help in their place would exit with code 0.
-        return (first == b"test" && !without_values(before).any(evaluates)).then_some(first);
+        return (!without_values(before).any(evaluates)).then_some(first);
     };
     // As values, those four have never been taken for the command.
     let reads_like_command = is_command(first) && !can_be_script(first);
     let is_typed = typed(before).iter().any(|arg| core::ptr::eq(*arg, first));
-    let chooses_directory = || without_values(typed(before)).any(|arg| arg == b"--cwd");
     match command_named(name) {
         Tag::AutoCommand => None,
-        Tag::ReservedCommand if is_typed => None,
         Tag::RunCommand if reads_like_command => word,
         // `bun --filter app run dev` passes `dev` to the script `run`.
         Tag::RunCommand if names_packages => None,
         // `"test": "bun test"` would inherit a value in `BUN_OPTIONS`, and start itself.
         Tag::RunCommand if is_typed => word,
         // `bun --cwd <dir> build` runs a script.
-        _ if !reads_like_command || names_packages || chooses_directory() => None,
+        _ if !reads_like_command || names_packages || leaves_package(typed(before)) => None,
+        // So does `bun --title run build`.
+        _ if is_typed && first == b"run" => None,
+        // `bun --shell bun --sequential test unit` isn't about the test runner.
+        _ if is_typed && without_values(before).any(is_about_scripts) => Some(first),
         // It would take `-u <origin>` for `--update-snapshots`.
         Tag::TestCommand if without_values(before).any(|it| short_with_value(it) == Some(b'u')) => {
             Some(first)
@@ -208,10 +216,11 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
 /// The one of `args` that names the command `first` spells, as that command reads them. It has other flags than `bun`: `-p`
 /// has no value in `bun -p install`, and `--loglevel` has one in `bun --cwd ci --loglevel error install`.
 fn find_name_of(
-    first: &[u8],
+    first: &'static [u8],
     args: &[&'static [u8]],
     names_packages: bool,
 ) -> Option<&'static [u8]> {
+    use bun_clap::Values;
     let tag_of = |name: &[u8]| match command_named(name) {
         // `bun install <package>` is `bun add <package>`.
         Tag::AddCommand => Tag::InstallCommand,
@@ -220,48 +229,83 @@ fn find_name_of(
     let command = tag_of(first);
     let manages_packages =
         command.is_npm_related() || matches!(command, Tag::InfoCommand | Tag::WhyCommand);
-    let means_something_else = |flag: &[u8]| match short_with_value(flag) {
-        None | Some(b'F') => false,
-        Some(letter) => manages_packages || (command == Tag::TestCommand && letter == b'u'),
+    let can_have_value = |flag: &[u8]| {
+        manages_packages
+            && (is_foreign_flag(flag) || !matches!(short_with_value(flag), None | Some(b'F')))
+    };
+    let has_value = |flag: &[u8]| match own_flag(first, flag) {
+        Some(own) => {
+            matches!(own.takes_value, Values::One | Values::Many)
+                && name_of(flag) == flag
+                && (flag.starts_with(b"--") || flag.last() == own.names.short.as_ref())
+        }
+        None => has_value_in_next_argument(flag) && !can_have_value(flag),
     };
     // `bun --cwd test test` runs the tests, and `bun --filter test test` a script.
-    let counts_again = match command {
+    let mut counts_again = match command {
         Tag::AutoCommand | Tag::ReservedCommand | Tag::CreateCommand => false,
         _ => !names_packages || manages_packages,
     };
-    let mut args = args.iter().copied();
-    let mut can_be_value = false;
-    while let Some(arg) = args.next() {
+    let mut rest = args[1..].iter().copied();
+    let (mut before, mut name) = (&b""[..], None);
+    while let Some(arg) = rest.next() {
         if !arg.starts_with(b"-") || arg == b"-" {
             if core::ptr::eq(arg, first) || (counts_again && tag_of(arg) == command) {
                 return Some(arg);
             }
-            if !can_be_value {
+            if !can_have_value(before) {
                 return None;
             }
-        } else if has_value_in_next_argument(arg) && !means_something_else(arg) {
-            args.next();
+            // `bun --cwd ci --omit dev`
+            if is_foreign_flag(before) && typed(args).contains(&before) {
+                name = Some(first);
+            }
+        } else if has_value(arg) {
+            rest.next();
         }
-        can_be_value = is_foreign_flag(arg) || means_something_else(arg);
+        // `bun --cwd test --print <code> test` passes `test` to the code.
+        counts_again &= !evaluates(arg) || can_have_value(arg) || own_flag(first, arg).is_some();
+        before = arg;
     }
-    None
+    name
 }
 
-/// Whether `bun <command>` has `flag` and `bun` doesn't.
-fn is_only_of(command: &[u8], flag: &[u8]) -> bool {
-    let flags = match command_named(command) {
-        Tag::TestCommand => super::arguments::TEST_ONLY_PARAMS,
-        Tag::BuildCommand => super::arguments::BUILD_ONLY_PARAMS,
-        _ => return false,
+/// What `flag` is for `bun test` or `bun build`, if it's nothing or something else for `bun`.
+fn own_flag(command: &[u8], flag: &[u8]) -> Option<&'static super::arguments::ParamType> {
+    use bun_clap::Values;
+    let mut flags = match command_named(command) {
+        Tag::TestCommand => super::arguments::TEST_ONLY_PARAMS.iter(),
+        Tag::BuildCommand => super::arguments::BUILD_ONLY_PARAMS.iter(),
+        _ => return None,
     };
-    let is_it = |names: &bun_clap::Names| match name_of(flag) {
-        [b'-', b'-', long @ ..] => names.matches_long(long),
+    match name_of(flag) {
+        [b'-', b'-', long @ ..] => match values_of(&|names| names.matches_long(long)) {
+            // `--parallel=2`
+            Some(Values::None) if name_of(flag) != flag => {
+                flags.find(|it| it.names.matches_long(long))
+            }
+            Some(_) => None,
+            None => flags.find(|it| it.names.matches_long(long)),
+        },
         [b'-', shorts @ ..] => {
-            (names.short).is_some_and(|it| bun_core::strings::contains_char(shorts, it))
+            let values = |short: &u8| values_of(&|names| names.short == Some(*short));
+            let short = (shorts.iter()).find(|it| !matches!(values(it), Some(Values::None)))?;
+            flags.find(|it| it.names.short == Some(*short))
         }
-        _ => false,
+        _ => None,
+    }
+}
+
+/// Whether `--cwd <dir>` among `args` leads to another package than the one whose script can be running.
+fn leaves_package(args: &[&[u8]]) -> bool {
+    let package_json = |dir: &[u8]| {
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        let real = bun_sys::realpath(&directory_of_cwd(dir), &mut buffer).ok()?;
+        Some(nearest_package_json(real)?.1)
     };
-    is_foreign_flag(name_of(flag)) && flags.iter().any(|it| is_it(&it.names))
+    let cwd = args.array_windows().rfind(|[flag, _]| *flag == b"--cwd");
+    cwd.and_then(|[_, dir]| package_json(dir))
+        .is_some_and(|there| Some(there) != package_json(b"."))
 }
 
 /// Whether `arg` is a flag that `bun` doesn't have, so that the argument after it can be its value.

@@ -7341,7 +7341,8 @@ describe.concurrent("hoisting", async () => {
     async function peerWarningLines(dir: string, ...args: string[]) {
       const tmp = join(dir, ".bun-tmp");
       await using proc = spawn({
-        cmd: [bunExe(), "install", "--linker", linker, ...args],
+        // With --verbose the other backends print from other threads, on Windows into the middle of a warning.
+        cmd: [bunExe(), "install", "--linker", linker, "--backend", "copyfile", ...args],
         cwd: dir,
         stdout: "ignore",
         stderr: "pipe",

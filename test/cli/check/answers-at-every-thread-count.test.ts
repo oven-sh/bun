@@ -187,6 +187,49 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c22_3.ts(1,89): error TS2315: Type 'G23' is not generic.",
     ],
   },
+  "a mapped type in the body of a `with` statement": {
+    files: {
+      "a.ts": "export {};\n",
+      "b.ts": "with (v) {\n  var v: { [K in T]: 1 };\n}\n",
+    },
+    errors: [
+      "b.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "b.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "b.ts(1,7): error TS2454: Variable 'v' is used before being assigned.",
+      "b.ts(2,18): error TS2304: Cannot find name 'T'.",
+    ],
+  },
+  "a mapped type over the keys of a missing type in the body of a `with` statement": {
+    files: {
+      "a.ts": "if ([]) {\n}\n",
+      "b.ts": "declare var d: any;\nwith (d) {\n  var v: { [K in keyof T]: T[K] } = { ...d };\n}\nv;\n",
+      "c.ts": "with (w) {\n  var w: { [K in T]: K };\n}\n",
+    },
+    errors: [
+      "a.ts(1,5): error TS2872: This kind of expression is always truthy.",
+      "b.ts(2,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "b.ts(2,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "b.ts(3,24): error TS2304: Cannot find name 'T'.",
+      "c.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "c.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "c.ts(1,7): error TS2454: Variable 'w' is used before being assigned.",
+      "c.ts(2,18): error TS2304: Cannot find name 'T'.",
+    ],
+  },
+  "a name declared in the body of a `with` statement that a later file reads": {
+    files: {
+      "a.ts": "if ([]) {\n}\n",
+      "b.ts": "export {};\ndeclare global {\n  var q: typeof w;\n}\nwith (w) {\n  var w: { [K in T]: 1 };\n}\n",
+      "c.ts": "q.x;\n",
+    },
+    errors: [
+      "a.ts(1,5): error TS2872: This kind of expression is always truthy.",
+      "b.ts(5,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "b.ts(5,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "b.ts(5,7): error TS2454: Variable 'w' is used before being assigned.",
+      "b.ts(6,18): error TS2304: Cannot find name 'T'.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

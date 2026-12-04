@@ -52406,6 +52406,10 @@
     "windows": 200,
     "windows-aarch64": 220
   },
+  "cli/check/answers-at-every-thread-count.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/answers-that-no-shortcut-may-change.test.ts": {
     "default": 4200,
     "asan": 19200,

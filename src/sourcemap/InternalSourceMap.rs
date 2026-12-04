@@ -515,6 +515,10 @@ impl InternalSourceMap<'_> {
 
 impl InternalSourceMap<'_> {
     /// Every mapping, in generated order.
+    pub fn for_each(self, mut each: impl FnMut(Mapping)) {
+        self.for_each_state(|state| each(state.to_mapping()));
+    }
+
     fn for_each_state(self, mut each: impl FnMut(&State)) {
         for entry in self.sync_entries {
             let mut state = entry.get().to_state();

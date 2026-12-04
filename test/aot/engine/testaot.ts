@@ -88,12 +88,20 @@ export async function describeSilentCrash(
   return `no stderr output; ${coreDumps}; rerun under gdb:\n${backtrace.join("\n")}`;
 }
 
-export const whyNoTestaot = unsupported ?? (testaot ? undefined : "there is no testaot");
-export const whyNoEngineTests = whyNoTestaot ?? (engineTests ? undefined : "there is no folder aot-tests");
+export const whyNoTestaot =
+  unsupported ??
+  (testaot
+    ? undefined
+    : "testaot not found: $TESTAOT is not set, and there is no testaot next to the Bun under test or in build/release-local or build/release");
+export const whyNoEngineTests =
+  whyNoTestaot ??
+  (engineTests
+    ? undefined
+    : "the engine's tests were not found: $AOT_ENGINE_TESTS is not set, there is no aot-tests folder next to the Bun under test, and there is no Source/JavaScriptCore/aot/tests in $BUN_WEBKIT_PATH or vendor/WebKit");
 /** `run-in-shell` and the native tests start the `jsc` that lies beside `testaot`. */
 export const whyNoShell =
   whyNoTestaot ??
-  (existsSync(join(dirname(testaot!), "jsc" + suffix)) ? undefined : "there is no jsc in the folder of testaot");
+  (existsSync(join(dirname(testaot!), "jsc" + suffix)) ? undefined : `there is no jsc next to ${testaot}`);
 export const whyNoNativeTests = whyNoEngineTests ?? whyNoShell;
 
 export async function runTool(cmd: string[], cwd?: string, env: Record<string, string | undefined> = {}) {
@@ -254,4 +262,4 @@ export function nativeTests(part: number, parts: number) {
 }
 
 declare("testaot", () => whyNoTestaot);
-declare("the tests of the engine", () => whyNoNativeTests);
+declare("AOT engine tests", () => whyNoNativeTests);

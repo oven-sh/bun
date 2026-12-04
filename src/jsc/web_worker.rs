@@ -1574,9 +1574,11 @@ fn resolve_entry_point_specifier<'s>(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} resolving \"{}\" (entry point). It isn't in this executable, which only runs code that was compiled into it. If it is a file of your project, pass ./{} to bun compile as another entry point.",
-                        error,
-                        bstr::BStr::new(str),
+                        "{}. It isn't in this executable, which only runs code that was compiled into it. If it is a file of your project, pass ./{} to bun compile as another entry point.",
+                        bun_bundler::transpiler::EntryPointFailure {
+                            err: error,
+                            entry_point: str,
+                        },
                         bstr::BStr::new(below_root),
                     ),
                 );

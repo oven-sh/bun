@@ -639,7 +639,7 @@ fn read_order_file(path: &[u8], order_files: &mut Vec<u8>) -> bun_sys::Maybe<()>
         .peekable();
     if lines.peek().is_none_or(|&line| line != HEAD) {
         bun_core::warn!(
-            "--aot-order: {} is not an order file. Nothing is placed by it",
+            "--aot-order: {} is not an order file, so it has no effect",
             bstr::BStr::new(path),
         );
         return Ok(());
@@ -1195,7 +1195,7 @@ pub(crate) fn note_options_without_effect(ctx: &Context<'_>) {
         Some(api::SourceMapMode::Inline | api::SourceMapMode::Linked)
     ) {
         bun_core::note!(
-            "only --sourcemap=external has an effect with --aot: a compiled program reports the positions of its sources already"
+            "only --sourcemap=external has an effect with --aot: a compiled program already reports source positions"
         );
     }
     let options = &ctx.bundler_options;

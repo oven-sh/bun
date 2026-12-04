@@ -275,6 +275,7 @@ pub struct Sources {
     modules_named_at_run_time: Vec<RuntimeModule>,
     web_assembly_files: Vec<FileId>,
     entry_points_found_by_computed_names: Vec<FileId>,
+    found_entry_point_count: usize,
     manifest: &'static Manifest,
     holds_source_paths: Arc<AtomicBool>,
 }
@@ -380,6 +381,11 @@ impl Sources {
 
     pub fn entry_points(&self) -> &[EntryPoint] {
         &self.entry_points
+    }
+
+    /// They are the last ones of `Files::entry_points`.
+    pub fn found_entry_point_count(&self) -> usize {
+        self.found_entry_point_count
     }
 
     pub fn is_entry_point_found_by_computed_name(&self, file: FileId) -> bool {

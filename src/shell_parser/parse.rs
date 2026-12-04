@@ -1332,8 +1332,8 @@ impl<'bump> Parser<'bump> {
             None => {
                 if assigns.is_empty() {
                     self.add_error(format_args!(
-                        "expected a command or assignment but got: \"{}\"",
-                        <&'static str>::from(self.peek().tag())
+                        "expected a command or assignment but got: {}",
+                        bstr::BStr::new(self.peek().as_human_readable(self.strpool))
                     ))?;
                     return Err(ParseError::Expected.into());
                 }
@@ -2075,20 +2075,20 @@ impl Token {
             Token::Comma => b"`,`",
             Token::BraceEnd => b"`}`",
             Token::CmdSubstBegin => b"`$(`",
-            Token::CmdSubstQuoted => b"CmdSubstQuoted",
+            Token::CmdSubstQuoted => b"`\"$(`",
             Token::CmdSubstEnd => b"`)`",
             Token::OpenParen => b"`(`",
-            Token::CloseParen => b"`)",
+            Token::CloseParen => b"`)`",
             Token::Var(r) => &strpool[r.start as usize..r.end as usize],
             Token::VarArgv(n) => VARARGV_STRINGS[n as usize],
             Token::Text(r) => &strpool[r.start as usize..r.end as usize],
             Token::SingleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
             Token::DoubleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
-            Token::JSObjRef(_) => b"JSObjRef",
+            Token::JSObjRef(_) => b"a JavaScript object",
             Token::DoubleBracketOpen => b"[[",
             Token::DoubleBracketClose => b"]]",
-            Token::Delimit => b"Delimit",
-            Token::Eof => b"EOF",
+            Token::Delimit => b"whitespace",
+            Token::Eof => b"the end of the script",
         }
     }
 }
@@ -3360,7 +3360,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
 
     fn validate_js_string_ref_idx(&mut self, idx: usize) -> bool {
         if idx >= self.string_refs.len() {
-            self.add_error(b"Invalid JS string ref (out of bounds");
+            self.add_error(b"Invalid JS string ref (out of bounds)");
             return false;
         }
         true

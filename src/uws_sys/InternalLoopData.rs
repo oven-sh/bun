@@ -1,8 +1,6 @@
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 
-#[cfg(windows)]
-use crate::Timer;
 use crate::{ConnectingSocket, Loop, SocketGroup, udp, us_socket_t};
 
 /// Layout placeholder for the `mutex` field of `us_internal_loop_data_t`.
@@ -28,19 +26,16 @@ bun_opaque::opaque_ffi! {
 /// never reads it.
 #[repr(C)]
 pub struct InternalLoopData {
-    #[cfg(windows)]
-    sweep_timer: Cell<*mut Timer>,
-    #[cfg(not(windows))]
     sweep_next_tick_ns: Cell<i64>,
     sweep_timer_count: Cell<i32>,
+    sweep_tick: Cell<u32>,
+    sweep_time_ms: Cell<u64>,
+    accept_batches_ns: Cell<u64>,
     wakeup_async: Cell<*mut us_internal_async>,
     head: Cell<*mut SocketGroup>,
     quic_head: Cell<*mut c_void>,
+    quic_walk_depth: Cell<c_int>,
     quic_next_tick_us: Cell<i64>,
-    /// `us_nq_driver_s *` — node:quic's loop driver list.
-    pub(crate) nq_head: Cell<*mut c_void>,
-    #[cfg(windows)]
-    quic_timer: Cell<*mut Timer>,
     pub iterator: Cell<*mut SocketGroup>,
     recv_buf: Cell<*mut u8>,
     send_buf: Cell<*mut u8>,
@@ -71,6 +66,9 @@ pub struct InternalLoopData {
     num_unresumable_sockets: Cell<c_int>,
     /// `us_internal_unresumable_socket_t *`. Only `loop.c` reads or frees this list.
     unresumable_sockets: Cell<*mut c_void>,
+    accept_retry_ns: Cell<i64>,
+    num_lingering: Cell<usize>,
+    connect_next_tick_ns: Cell<i64>,
 }
 
 impl InternalLoopData {
@@ -80,14 +78,10 @@ impl InternalLoopData {
         self.head.get()
     }
 
-    /// When the QUIC engines next need a tick, if the loop has any.
+    /// A tick is on the stack, so one of its handlers may be too.
     #[inline]
-    pub fn quic_next_tick_us(&self) -> Option<i64> {
-        if self.quic_head.get().is_null() {
-            None
-        } else {
-            Some(self.quic_next_tick_us.get())
-        }
+    pub fn is_ticking(&self) -> bool {
+        self.tick_depth.get() > 0
     }
 
     #[inline]
@@ -97,6 +91,21 @@ impl InternalLoopData {
 
     pub(crate) fn should_enable_date_header_timer(&self) -> bool {
         self.sweep_timer_count.get() > 0
+    }
+
+    /// How many sockets the timeout sweep visits.
+    pub fn sweep_timer_count(&self) -> i32 {
+        self.sweep_timer_count.get()
+    }
+
+    /// When the next timeout sweep is due.
+    pub fn sweep_next_tick_ns(&self) -> i64 {
+        self.sweep_next_tick_ns.get()
+    }
+
+    /// Whether a pass over the loop's sockets is on the stack.
+    pub fn is_iterating(&self) -> bool {
+        !self.iterator.get().is_null() || !self.low_prio_iterator.get().is_null()
     }
 
     /// Tag values for `parent_tag`: 1 = `jsc::EventLoop`, 2 = `jsc::MiniEventLoop`.

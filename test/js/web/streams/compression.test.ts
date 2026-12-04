@@ -476,22 +476,40 @@ describe("CompressionStream and DecompressionStream", () => {
       expect(Buffer.compare(out, Buffer.from(big.buffer))).toBe(0);
     });
 
-    test("writing a 2MB chunk does not block the JS thread (setImmediate fires before the write settles)", async () => {
+    test.each([
+      ["a 2MB chunk is compressed on another thread", 2 * 1024 * 1024, "pending"],
+      ["a 64KB chunk is compressed on this thread", 64 * 1024, "fulfilled"],
+    ])("%s", async (_, size, status) => {
+      const cs = new CompressionStream("gzip");
+      const writer = cs.writable.getWriter();
+      const drained = cs.readable.pipeTo(new WritableStream({ write() {} }));
+
+      const written = writer.write(randomBytes(size));
+      // What another thread has done arrives through the event loop, which these do not return to.
+      for (let i = 0; i < 1000; i++) await Promise.resolve();
+      expect(Bun.peek.status(written)).toBe(status);
+
+      await writer.close();
+      await drained;
+    });
+
+    test("writing a 2MB chunk does not block the JS thread", async () => {
       const big = randomBytes(2 * 1024 * 1024);
       const cs = new CompressionStream("gzip");
       const writer = cs.writable.getWriter();
       const drained = cs.readable.pipeTo(new WritableStream({ write() {} }));
 
-      const order: string[] = [];
-      const writeP = writer.write(big).then(() => order.push("write"));
-      await new Promise<void>(r =>
-        setImmediate(() => {
-          order.push("immediate");
-          r();
-        }),
-      );
-      await writeP;
-      expect(order).toEqual(["immediate", "write"]);
+      // The least share of several writes: a busy machine can stop this thread in any of them.
+      let share = 1;
+      for (let i = 0; i < 5; i++) {
+        const start = performance.now();
+        const written = writer.write(big);
+        for (let i = 0; i < 100; i++) await Promise.resolve();
+        const blocked = performance.now() - start;
+        await written;
+        share = Math.min(share, blocked / (performance.now() - start));
+      }
+      expect(share).toBeLessThan(0.5);
 
       await writer.close();
       await drained;

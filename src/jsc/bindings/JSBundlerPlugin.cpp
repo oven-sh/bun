@@ -416,7 +416,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onBeforeParse, (JSC::JSGlobalOb
         return {};
     }
     void* dlopen_handle = napi_external->value();
-    UTF8CString utf8 = on_before_parse_symbol.utf8();
+    UTF8CString utf8 = makeUTF8CString(on_before_parse_symbol);
 
 #if OS(WINDOWS)
     void* on_before_parse_symbol_ptr = GetProcAddress((HMODULE)dlopen_handle, utf8.legacyCStringPointer());
@@ -695,6 +695,7 @@ extern "C" JSC::EncodedJSValue JSBundlerPlugin__runSetupFunction(
     arguments.append(JSValue::decode(encodedOnstartPromisesArray));
     arguments.append(JSValue::decode(encodedIsLast));
     arguments.append(JSValue::decode(encodedIsBake));
+    arguments.append(setupFunction);
     // setup() can be any callable, and a callable Proxy isn't a JSFunction.
     auto* setupObject = JSValue::decode(encodedSetupFunction).getObject();
     auto* lexicalGlobalObject = setupObject ? setupObject->globalObject() : plugin->globalObject();

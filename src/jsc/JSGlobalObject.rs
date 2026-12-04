@@ -302,6 +302,16 @@ impl JSGlobalObject {
         if id == u32::MAX { None } else { Some(id) }
     }
 
+    /// The `TimeZoneID` that `Date` goes by.
+    pub fn local_time_zone_id(&self) -> u32 {
+        crate::cpp::Bun__localTimeZoneID(self)
+    }
+
+    /// On any thread.
+    pub fn utc_offset_seconds_in_zone(ms: i64, tz_id: u32) -> i64 {
+        crate::cpp::Bun__utcOffsetNanosecondsInZone(ms, tz_id) / 1_000_000_000
+    }
+
     pub fn throw_todo(&self, msg: &[u8]) -> JsError {
         let err = EncodedSlice::utf8(msg).to_error_instance(self);
         let name_value = match BunString::static_("TODOError").to_js(self) {
@@ -587,7 +597,7 @@ impl JSGlobalObject {
     /// where `<actual>` is the JS `typeof` (or `"array"` for arrays).
     #[cold]
     #[inline(never)]
-    pub(crate) fn throw_invalid_property_type(
+    pub fn throw_invalid_property_type(
         &self,
         name: impl AsRef<[u8]>,
         expected_type: &str,
@@ -861,7 +871,7 @@ impl JSGlobalObject {
         // - We're incorrectly returning JSError from a function that did not throw.
         debug_assert!(err.name() != b"JSError");
 
-        self.throw(format_args!("{} {}", bstr::BStr::new(err.name()), fmt))
+        self.throw(format_args!("{}: {}", fmt, bstr::BStr::new(err.name())))
     }
 
     pub fn create_aggregate_error(
@@ -1067,8 +1077,15 @@ impl JSGlobalObject {
         crate::call_zero_is_throw(self, || ZigGlobalObject__readableStreamToJSON(self, value))
     }
 
-    pub fn readable_stream_to_blob(&self, value: JSValue) -> JsResult<JSValue> {
-        crate::call_zero_is_throw(self, || ZigGlobalObject__readableStreamToBlob(self, value))
+    /// `blob()` of a body that is a stream. `content_type` is its owner's, or undefined.
+    pub fn readable_stream_to_body_blob(
+        &self,
+        value: JSValue,
+        content_type: JSValue,
+    ) -> JsResult<JSValue> {
+        crate::call_zero_is_throw(self, || {
+            ZigGlobalObject__readableStreamToBodyBlob(self, value, content_type)
+        })
     }
 
     pub fn readable_stream_to_form_data(
@@ -1086,6 +1103,12 @@ impl JSGlobalObject {
     /// (which depends on `bun_jsc`), so this returns the raw pointer untyped.
     pub fn make_napi_env_for_ffi(&self) -> *mut c_void {
         ZigGlobalObject__makeNapiEnvForFFI(self)
+    }
+
+    /// Returns the `process.env` object, or `None` if JavaScript hasn't read `process.env` yet.
+    pub fn process_env_if_created(&self) -> Option<JSValue> {
+        let env = Bun__Process__getEnvObjectIfCreated(self);
+        (!env.is_empty()).then_some(env)
     }
 
     // returns false if it throws
@@ -1425,6 +1448,7 @@ unsafe extern "C" {
         path: &BunString,
     ) -> bool;
 
+    safe fn Bun__Process__getEnvObjectIfCreated(global_object: &JSGlobalObject) -> JSValue;
     safe fn Bun__Process__emitWarning(
         global_object: &JSGlobalObject,
         warning: JSValue,
@@ -1473,8 +1497,11 @@ unsafe extern "C" {
         value: JSValue,
         content_type: JSValue,
     ) -> JSValue;
-    safe fn ZigGlobalObject__readableStreamToBlob(this: &JSGlobalObject, value: JSValue)
-    -> JSValue;
+    safe fn ZigGlobalObject__readableStreamToBodyBlob(
+        this: &JSGlobalObject,
+        value: JSValue,
+        content_type: JSValue,
+    ) -> JSValue;
 
     safe fn ZigGlobalObject__makeNapiEnvForFFI(this: &JSGlobalObject) -> *mut c_void;
 

@@ -491,11 +491,15 @@ impl StringOrBuffer<'static> {
         encoding_value: JSValue,
         string_objects: StringObjects,
     ) -> JsResult<Option<Self>> {
-        let encoding: Encoding = 'brk: {
-            if !encoding_value.is_cell() {
-                break 'brk Encoding::Utf8;
-            }
-            break 'brk Encoding::from_js(encoding_value, global)?.unwrap_or(Encoding::Utf8);
+        // Bytes have no encoding, and node:net names one ("buffer") with every chunk. Anything but a string is still coerced.
+        let names_no_encoding = !encoding_value.is_cell()
+            || (encoding_value.is_string()
+                && value.is_cell()
+                && value.js_type().is_array_buffer_like());
+        let encoding = if names_no_encoding {
+            Encoding::Utf8
+        } else {
+            Encoding::from_js(encoding_value, global)?.unwrap_or(Encoding::Utf8)
         };
         Self::from_js_with_encoding_maybe_async(
             global,
@@ -907,7 +911,13 @@ impl PathLikeExt for PathLike<'_> {
                 .ok_or_else(|| ctx.throw_out_of_memory())?;
                 // The path is read after this call returns. By then a later argument's getter can
                 // shrink the buffer or grow its `WebAssembly.Memory`, which frees the pages.
-                if !buffer.copy_if_freeable_while_pinned(ctx) {
+                let is_ok =
+                    if cfg!(windows) && will_be_async && buffer.slice().len() < MAX_PATH_BYTES {
+                        buffer.snapshot(ctx)
+                    } else {
+                        buffer.copy_if_freeable_while_pinned(ctx)
+                    };
+                if !is_ok {
                     return Err(ctx.throw_out_of_memory());
                 }
                 Valid::path_buffer(buffer.slice(), ctx)?;
@@ -1474,7 +1484,9 @@ impl FileSystemFlags {
             // code that operates on bun.O flags works correctly.
             #[cfg(windows)]
             {
-                return Ok(Some(FileSystemFlags(bun_libuv_sys::O::to_bun_o(flags))));
+                return Ok(Some(FileSystemFlags(
+                    bun_sys::windows_format::open_flags::from_uv(flags),
+                )));
             }
             #[cfg(not(windows))]
             {
@@ -1639,7 +1651,7 @@ impl Dirent {
         global_object: &'a JSGlobalObject,
         cached_previous_path_jsvalue: &mut Option<&'a jsc::JSString>,
     ) -> JsResult<JSValue> {
-        use bun_libuv_sys::{
+        use bun_errno::uv::{
             UV_DIRENT_BLOCK, UV_DIRENT_CHAR, UV_DIRENT_DIR, UV_DIRENT_FIFO, UV_DIRENT_FILE,
             UV_DIRENT_LINK, UV_DIRENT_SOCKET, UV_DIRENT_UNKNOWN,
         };
@@ -1690,7 +1702,7 @@ impl PathOrBlob {
             ));
         };
         if let Some(blob) = arg.as_class_ref::<Blob>() {
-            return Ok(PathOrBlob::Blob(Box::new(blob.borrowed_view())));
+            return Ok(PathOrBlob::Blob(Box::new(blob.dupe())));
         }
         Err(ctx.throw_invalid_argument_type_value(
             b"destination",

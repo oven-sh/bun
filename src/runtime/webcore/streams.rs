@@ -304,7 +304,7 @@ impl WritablePending {
                 global,
                 context,
             } => {
-                // A sink settles a write from its own completion (a libuv write callback on
+                // A sink settles a write from its own completion (a write callback on
                 // Windows), not from a queued task: for the script that is writing.
                 let entered = global.bun_vm().enter_context(context);
                 Writable::fulfill_promise(
@@ -692,7 +692,6 @@ pub enum SourceHandle {
     /// The `'static` bound erases the `&JSGlobalObject` borrow carried in
     /// `Subprocess<'a>`; the pointed-at allocation outlives this handle.
     Subprocess(BackRef<crate::api::bun::subprocess::Subprocess<'static>>),
-    ShellWritable(BackRef<crate::shell::subproc::Writable, bun_ptr::Mut>),
     FetchResponseBody(BackRef<crate::webcore::fetch::fetch_tasklet::FetchTasklet, bun_ptr::Mut>),
     ServerRequestBody(crate::server::AnyRequestContext),
     S3DownloadBody(BackRef<crate::webcore::s3::client::S3DownloadStreamWrapper>),
@@ -751,12 +750,6 @@ impl SourceHandle {
             SourceHandle::Subprocess(p) => {
                 bun_removable_features::removable_body!(Spawn, Abort, { p.on_close(err) })
             }
-            SourceHandle::ShellWritable(mut p) => {
-                bun_removable_features::removable_body!(Shell, Abort, {
-                    // SAFETY: live backref; cleared before the pointee is freed.
-                    unsafe { p.get_mut() }.on_close(err)
-                })
-            }
             SourceHandle::FetchResponseBody(p) => {
                 bun_removable_features::removable_body!(HttpClient, Abort, {
                     p.on_stream_cancelled()
@@ -803,6 +796,16 @@ impl SourceHandle {
         }
     }
 
+    /// A rewrite whose input is over: it holds no upstream, and its end makes a used body readable again.
+    pub(crate) fn has_all_input(&self) -> bool {
+        match *self {
+            SourceHandle::HTMLRewriter(p) => {
+                removable_body_behind_value!(HtmlRewriter, { p.has_all_input() })
+            }
+            _ => false,
+        }
+    }
+
     fn close_js_controller(global: &JSGlobalObject, cpp: JSValue, reason: JSValue) {
         crate::dispatch::fold(ReadableSinkController::on_close(cpp, global, reason));
     }
@@ -835,7 +838,7 @@ impl SourceHandle {
                 p.on_cancel();
             }
             // Remaining variants leave `on_ready` at the trait default (no-op).
-            SourceHandle::Subprocess(_) | SourceHandle::ShellWritable(_) => {}
+            SourceHandle::Subprocess(_) => {}
         }
     }
 
@@ -852,9 +855,14 @@ impl SourceHandle {
             | SourceHandle::ByteStream(_)
             | SourceHandle::FileReader(_)
             | SourceHandle::Subprocess(_)
-            | SourceHandle::ShellWritable(_)
             | SourceHandle::HTMLRewriter(_)
             | SourceHandle::TestingCancelOnDrain(_) => {}
+        }
+    }
+
+    pub(crate) fn reader_lock_changed(self) {
+        if let SourceHandle::FetchResponseBody(p) = self {
+            p.sync_body_unread();
         }
     }
 
@@ -869,7 +877,6 @@ impl SourceHandle {
             | SourceHandle::ByteStream(_)
             | SourceHandle::FileReader(_)
             | SourceHandle::Subprocess(_)
-            | SourceHandle::ShellWritable(_)
             | SourceHandle::HTMLRewriter(_)
             | SourceHandle::TestingCancelOnDrain(_) => {}
         }
@@ -895,7 +902,7 @@ pub(crate) enum HTTPServerWritableState {
 /// `HTTPSResponseSink`) wraps this; the response itself is dispatched at
 /// runtime through `uws::AnyResponse`, so one instantiation serves HTTP/1.1,
 /// HTTP/2 and HTTP/3 alike.
-pub struct HTTPServerWritable<const SSL: bool> {
+pub(crate) struct HTTPServerWritable<const SSL: bool> {
     pub(crate) res: Option<uws::AnyResponse>,
     pub(crate) buffer: Vec<u8>,
     /// `finalize` or `Drop` returns it to `ByteListPool`.
@@ -1181,7 +1188,10 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // `res` is `Copy` (raw uWS handle); see the note in
         // `send_without_auto_flusher` re: holding it across `on_first_write`.
 
-        if self.requested_end && !res.state().is_http_write_called() {
+        // Over HTTP/1 the head can be out before the first byte of the body, and `try_end` continues either framing.
+        let can_try_end = matches!(res, uws::AnyResponse::SSL(_) | uws::AnyResponse::TCP(_))
+            || !res.state().is_http_write_called();
+        if self.requested_end && can_try_end {
             self.handle_first_write_if_necessary();
             let end_len = self.end_len;
             let success = res.try_end(&self.buffer[base..], end_len, false);
@@ -1451,7 +1461,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         bun_sys::Result::Ok(self.park_pending_flush(cx.global()))
     }
 
-    pub fn write(&mut self, data: &StreamResult<'_>) -> Writable {
+    pub(crate) fn write(&mut self, data: &StreamResult<'_>) -> Writable {
         if self.is_done() || self.requested_end {
             return Writable::Owned(0);
         }
@@ -1660,7 +1670,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     ///
     /// # Safety
     /// `this` must point at the live sink owned by the `RequestContext`.
-    pub(crate) unsafe fn abort(this: *mut Self) {
+    pub(crate) unsafe fn abort(this: *mut Self, reason: CommonAbortReason) {
         bun_core::scoped_log!(HTTPServerWritableLog, "onAborted()");
         // SAFETY: caller contract — `this` is live, and every access here is scoped
         // so no borrow spans the signal close below, which may free `*this`.
@@ -1676,7 +1686,14 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // no reference into the allocation may be live across the call.
         // SAFETY: as above; `source` is copied out before the close.
         let mut source = unsafe { (*this).source };
-        source.abort(CommonAbortReason::ConnectionClosed);
+        source.abort(reason);
+    }
+
+    /// Returns true if the sink ended the response, parked an `end()` or queued a flush. Each completes the head.
+    pub(crate) fn sends_head_itself(&self) -> bool {
+        self.ended_response
+            || self.requested_end
+            || (self.auto_flusher.registered.get() && !self.readable_slice().is_empty())
     }
 
     fn unregister_auto_flusher(&mut self) {
@@ -1746,7 +1763,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
     /// This can be called _many_ times for the same instance
     /// so it must zero out state instead of make it
-    pub fn finalize(&mut self) {
+    pub(crate) fn finalize(&mut self) {
         bun_core::scoped_log!(HTTPServerWritableLog, "finalize()");
         if !self.is_done() {
             self.unregister_auto_flusher();

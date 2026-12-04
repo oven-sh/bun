@@ -12,7 +12,18 @@ import {
   unlinkSync,
   writeFileSync,
 } from "fs";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tmpdirSync, waitForFileToExist } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  tempDir,
+  tls,
+  tmpdirSync,
+  waitForFileToExist,
+} from "harness";
 import { join } from "path";
 
 const timeout = isDebug ? Infinity : 10_000;
@@ -67,11 +78,11 @@ async function driveErrorReloadCycle(
 
       // Windows: writeHotFileAtomicSync's rm+rename has a brief gap where the
       // entry file doesn't exist. A reload that lands in it prints one of
-      // "Module not found" / "ENOENT reading" / "EPERM reading" (delete
+      // "Module not found" / "Could not read" with ENOENT or EPERM (delete
       // pending). Skip it; the rename's own watcher event drives the real
       // reload, so re-saving here would only race that. POSIX rename is
       // atomic, so these showing up there would be a real bug.
-      if (isWindows && /Module not found|\w+ reading "/.test(line)) continue;
+      if (isWindows && /Module not found|Could not read "/.test(line)) continue;
 
       // If we see the previous error repeated, the pending reload hasn't
       // taken effect yet. Re-save the file and put remaining unprocessed
@@ -927,10 +938,12 @@ it.each([
         });
       });
     `;
-  writeFileSync(join(String(dir), "main.js"), second);
+  // One event a save. Without "r+", writeFileSync() sets the length behind the write, and that can be a load of its own.
+  const save = (text: string) =>
+    writeFileSync(join(String(dir), "main.js"), text.padEnd(second.length), { flag: "r+" });
+  save(second);
   await line("collected");
-  // writeFileSync() cuts a longer file off behind the write: a load in between would read the rest of the second text.
-  writeFileSync(join(String(dir), "main.js"), `console.log("third load"); process.exit(0);`.padEnd(second.length));
+  save(`console.log("third load"); process.exit(0);`);
   await line("third load");
   const stderr = (await runner.stderr.text()).split("\n").filter(line => line && !line.startsWith("DEBUG: "));
   expect({ stdout: stdout.split("\n"), stderr }).toEqual({
@@ -1243,7 +1256,7 @@ it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exc
         for (let i = 1; i <= 2; i++) await fetch(new URL("/" + i, server.url));
         console.log("still running");
       })();
-      // The timers of a run stop at its first uncaught exception. On Windows, libuv goes on firing them.
+      // The timers of a run stop at its first uncaught exception. On Windows, they go on firing.
       if (process.platform !== "win32") setTimeout(() => process.exit(1), 1);
       throw new Error("from the entry point");
     `,
@@ -1266,6 +1279,27 @@ it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exc
     `setTimeout(() => {\n  console.log("timer fired");\n  process.exit(0);\n}, 1);\n`,
   );
   expect(await stdout("timer fired")).toBe(true);
+  expect(await runner.exited).toBe(0);
+});
+
+it.skipIf(!isWindows).each(["--hot", "--watch"])("%s keeps firing timers after an uncaught exception", async flag => {
+  using dir = tempDir("hot-uncaught-timers", {
+    "main.js": `
+      setTimeout(() => {
+        setTimeout(() => (console.log("timer fired"), process.exit(0)), 1);
+        throw new Error("from a timer");
+      }, 1);
+    `,
+  });
+  await using runner = spawn({
+    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "ignore",
+    stdin: "ignore",
+  });
+  expect(await runner.stdout.text()).toBe("timer fired\n");
   expect(await runner.exited).toBe(0);
 });
 
@@ -1331,3 +1365,258 @@ it("--hot does not emit beforeExit to the listeners of a failed run", async () =
   expect(await stdout("still running")).toBe(true);
   expect(await runner.exited).toBe(0);
 });
+
+// Yields complete lines, whatever the chunk boundaries are.
+async function* lines(stream: AsyncIterable<Uint8Array>) {
+  let buffered = "";
+  for await (const chunk of stream) {
+    const parts = (buffered + Buffer.from(chunk).toString()).split("\n");
+    buffered = parts.pop()!;
+    yield* parts;
+  }
+}
+
+// https://github.com/oven-sh/bun/issues/26036
+it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
+  "should let Bun.listen() take over the previous run's %s address",
+  async transport => {
+    const { key, cert } = tls;
+    const source = (comment: string) => `
+      const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
+      if (!globalThis.address) {
+        if (${JSON.stringify(transport)} === "unix") {
+          globalThis.address = { unix: "s.sock" };
+        } else {
+          const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+          globalThis.address = { hostname: "127.0.0.1", port: probe.port };
+          probe.stop(true);
+        }
+      }
+      Bun.listen({
+        ...globalThis.address,
+        tls: ${transport === "tls" ? JSON.stringify({ key, cert }) : "undefined"},
+        socket: {
+          open: socket => void socket.write("open " + generation + "\\n"),
+          data: socket => void socket.write("data " + generation + "\\n"),
+        },
+      });
+      console.log(JSON.stringify({ generation, ...globalThis.address }));
+      // ${comment}
+    `;
+    using dir = tempDir("hot-listen", { "index.ts": source("first") });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+
+    const runs = lines(runner.stdout);
+    const nextRun = async () => JSON.parse((await runs.next()).value!);
+
+    // Resolves once the server has greeted the connection.
+    async function connect(address: { unix: string } | { hostname: string; port: number }) {
+      while (true) {
+        const stream = new TransformStream<Uint8Array, Uint8Array>();
+        const writer = stream.writable.getWriter();
+        const socket = await Bun.connect({
+          ...("unix" in address ? { unix: join(String(dir), address.unix) } : address),
+          tls: transport === "tls" ? { ca: cert } : undefined,
+          socket: { data: (_socket, chunk) => void writer.write(chunk), close: () => void writer.close() },
+        }).catch(error => {
+          if (error.code !== "ECONNREFUSED") throw error;
+        });
+        // A TLS listener binds again on every run, so nothing listens for an instant. That run reports itself next.
+        if (!socket) {
+          await nextRun();
+          continue;
+        }
+        const replies = lines(stream.readable);
+        const nextReply = async () => (await replies.next()).value;
+        const greeting = await nextReply();
+        // Binding again also drops a connection the old listening socket hasn't accepted yet.
+        if (greeting !== undefined) return { socket, greeting, nextReply };
+      }
+    }
+
+    const { generation, ...address } = await nextRun();
+    expect(generation).toBe(1);
+    const first = await connect(address);
+    expect(first.greeting).toBe("open 1");
+
+    writeFileSync(join(String(dir), "index.ts"), source("second"));
+    expect((await nextRun()).generation).toBe(2);
+
+    // A watcher can report one write twice, so a later run may already have taken over.
+    const second = await connect(address);
+    expect(second.greeting).toMatch(/^open [2-9]$/);
+    first.socket.write("x");
+    expect(await first.nextReply()).toMatch(/^data [2-9]$/);
+
+    first.socket.end();
+    second.socket.end();
+  },
+  timeout,
+);
+
+it(
+  "should keep the previous run's Bun.listen() serving when the new one has a broken certificate",
+  async () => {
+    const source = (cert: string) => `
+      const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
+      if (!globalThis.port) {
+        const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        globalThis.port = probe.port;
+        probe.stop(true);
+      }
+      let threw = false;
+      try {
+        Bun.listen({
+          hostname: "127.0.0.1",
+          port: globalThis.port,
+          tls: ${JSON.stringify({ key: tls.key, cert })},
+          socket: { open: socket => void socket.end("run " + generation), data() {} },
+        });
+      } catch {
+        threw = true;
+      }
+      console.log(JSON.stringify({ port: globalThis.port, threw }));
+    `;
+    using dir = tempDir("hot-listen-broken", { "index.ts": source(tls.cert) });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    const { port, threw } = JSON.parse((await runs.next()).value!);
+    expect(threw).toBe(false);
+
+    const broken = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    writeFileSync(join(String(dir), "index.ts"), source(broken));
+    expect(JSON.parse((await runs.next()).value!).threw).toBe(true);
+
+    const { promise: greeting, resolve, reject } = Promise.withResolvers<string>();
+    await Bun.connect({
+      hostname: "127.0.0.1",
+      port,
+      tls: { ca: tls.cert },
+      socket: {
+        data: (_socket, chunk) => resolve(chunk.toString()),
+        error: (_socket, error) => reject(error),
+        close: () => reject(new Error("closed before the greeting")),
+      },
+    });
+    expect(await greeting).toBe("run 1");
+  },
+  timeout,
+);
+
+it.each([
+  ["net.Server", "net.Server"],
+  ["net.Server", "Bun.listen()"],
+  ["Bun.listen()", "net.Server"],
+])(
+  "should leave the previous run's %s its address when a %s asks for it",
+  async (first, second) => {
+    const source = (api: string) => `
+      import { once } from "node:events";
+      import net from "node:net";
+
+      const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
+      if (!globalThis.port) {
+        const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        globalThis.port = probe.port;
+        probe.stop(true);
+      }
+      const { port } = globalThis;
+      let code;
+      try {
+        if (${JSON.stringify(api)} === "net.Server") {
+          await once(net.createServer(socket => socket.end("run " + generation)).listen(port, "127.0.0.1"), "listening");
+        } else {
+          Bun.listen({ hostname: "127.0.0.1", port, socket: { open: socket => void socket.end("run " + generation), data() {} } });
+        }
+      } catch (error) {
+        code = error.code;
+      }
+      const [reply] = await once(net.connect(port, "127.0.0.1"), "data");
+      console.log(JSON.stringify({ code, reply: String(reply) }));
+    `;
+    using dir = tempDir("hot-listen-net", { "index.ts": source(first) });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    expect(JSON.parse((await runs.next()).value!)).toEqual({ reply: "run 1" });
+    writeFileSync(join(String(dir), "index.ts"), source(second) + "// second");
+    expect(JSON.parse((await runs.next()).value!)).toEqual({ code: "EADDRINUSE", reply: "run 1" });
+  },
+  timeout,
+);
+
+// How get-port, portfinder and detect-port look for a free port.
+it(
+  "should report EADDRINUSE when one --hot run listens on the same port twice",
+  async () => {
+    using dir = tempDir("hot-listen-twice", {
+      "index.ts": `
+        import { once } from "node:events";
+        import net from "node:net";
+
+        const free = net.createServer().listen(0, "127.0.0.1");
+        await once(free, "listening");
+        const { port } = free.address();
+        free.close();
+        await once(free, "close");
+
+        const app = net.createServer(socket => socket.end("app"));
+        await once(app.listen(port, "127.0.0.1"), "listening");
+
+        const probe = net.createServer();
+        const probed = await new Promise(resolve => {
+          probe.once("error", err => resolve(err.code));
+          probe.listen(port, "127.0.0.1", () => probe.close(() => resolve("free")));
+        });
+        const reply = await new Promise(resolve => {
+          const client = net.connect(port, "127.0.0.1");
+          client.on("data", data => resolve(data.toString()));
+          client.on("error", err => resolve(err.code));
+        });
+        app.close();
+
+        Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
+        let again = "free";
+        try {
+          Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
+        } catch (err) {
+          again = err.code;
+        }
+        console.log(JSON.stringify({ probed, reply, again }));
+        process.exit(0);
+      `,
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([runner.stdout.text(), runner.exited]);
+    expect(stdout).toBe(JSON.stringify({ probed: "EADDRINUSE", reply: "app", again: "EADDRINUSE" }) + "\n");
+    expect(exitCode).toBe(0);
+  },
+  timeout,
+);

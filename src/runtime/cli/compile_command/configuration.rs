@@ -5,7 +5,6 @@ use super::entry_points::{
     EntryPointError, NamedEntryPoint, find_default_entry_point, find_named_entry_point,
     find_package_name, is_script_without_extension,
 };
-use super::library::find_default_library_entry_points;
 use super::{BundlerInputs, CompileProduct, CompileRequest, ExecutableSettings, RequestOrigin};
 pub(super) use crate::cli::build_command::compile_outfile;
 use crate::cli::command::Context;
@@ -54,12 +53,6 @@ pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
         .absolute_working_dir
         .as_deref()
         .expect("Arguments::parse sets the working directory");
-    if ctx.bundler_options.library {
-        let found =
-            find_default_library_entry_points(working_directory, &ctx.bundler_options.outdir);
-        ctx.args.entry_points = found.unwrap_or_else(|error| error.exit());
-        return;
-    }
     match find_default_entry_point(working_directory) {
         Ok(found) => {
             ctx.args.entry_points = vec![found.path];
@@ -73,9 +66,6 @@ pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
 
 /// `bun compile rollup` compiles the file that `bun run rollup` runs.
 pub(super) fn use_installed_executable(ctx: &mut ContextData) {
-    if ctx.bundler_options.library {
-        return;
-    }
     let Some(written) = ctx.args.entry_points.first() else {
         return;
     };
@@ -159,14 +149,17 @@ fn note_installed_executable(working_directory: &[u8], name: &[u8], path: &[u8])
 fn exit_with_error(error: &EntryPointError) -> ! {
     let mut message = Vec::new();
     error.write_message(&mut message);
-    exit_without_entry_point(&message)
+    exit_without_entry_point("bun compile", "", &message)
 }
 
 #[cold]
-pub(super) fn exit_without_entry_point(message: &[u8]) -> ! {
+pub(super) fn exit_without_entry_point(command: &str, flags: &str, message: &[u8]) -> ! {
     Output::err_generic("{}", (bstr::BStr::new(message),));
     bun_core::pretty_error!(
-        "\nUsage:\n  <d>$<r> <b><green>bun compile<r> \\<entrypoint\\> <cyan>[...flags]<r>\n\nTo see full documentation:\n  <d>$<r> <b><green>bun compile<r> --help\n"
+        "\nUsage:\n  <d>$<r> <b><green>{}<r>{} \\<entrypoint\\> <cyan>[...flags]<r>\n\nTo see full documentation:\n  <d>$<r> <b><green>{}<r> --help\n",
+        command,
+        flags,
+        command
     );
     Output::flush();
     Global::exit(1);
@@ -495,9 +488,9 @@ fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'s
         Ok(d) => bun_sys::Dir { fd: d },
         Err(err) => {
             bun_core::pretty_errorln!(
-                "<r><red>{}<r> opening root directory {}",
-                bstr::BStr::new(err.name()),
+                "<r><red>error<r><d>:<r> could not open the root directory {}: {}",
                 bun_fmt::quote(path),
+                bstr::BStr::new(err.name()),
             );
             Global::exit(1);
         }
@@ -508,9 +501,9 @@ fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'s
         Ok(p) => &*p,
         Err(err) => {
             bun_core::pretty_errorln!(
-                "<r><red>{}<r> resolving root directory {}",
-                bstr::BStr::new(err.name()),
+                "<r><red>error<r><d>:<r> could not resolve the root directory {}: {}",
                 bun_fmt::quote(path),
+                bstr::BStr::new(err.name()),
             );
             Global::exit(1);
         }
@@ -551,6 +544,14 @@ fn finish(
 
     this_transpiler.sync_resolver_opts();
     this_transpiler.resolver.env_loader = NonNull::new(this_transpiler.env);
+
+    if (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place) {
+        let preserves_symlinks = match this_transpiler.env().get(b"NODE_PRESERVE_SYMLINKS") {
+            Some(value) => value == b"1",
+            None => ctx.args.preserve_symlinks == Some(true),
+        };
+        this_transpiler.resolver.opts.preserve_symlinks = preserves_symlinks;
+    }
 
     if ctx.bundler_options.production {
         this_transpiler.options.jsx.development = false;

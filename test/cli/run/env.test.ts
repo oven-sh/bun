@@ -769,7 +769,7 @@ describe.concurrent(".env that is not a regular file", () => {
     using dir = tempDir("dotenv-dir", { ...files, ".env/keep": "" });
 
     const install = await run(String(dir), "install");
-    expect(install.stderr).not.toContain("error loading .env file");
+    expect(install.stderr).not.toContain("could not load .env");
     expect(install.exitCode).toBe(0);
 
     const script = await run(String(dir), "index.ts");
@@ -787,7 +787,7 @@ describe.concurrent(".env that is not a regular file", () => {
     fs.symlinkSync("fifo", path.join(String(dir), ".env"));
 
     const install = await run(String(dir), "install");
-    expect(install.stderr).not.toContain("error loading .env file");
+    expect(install.stderr).not.toContain("could not load .env");
     expect(install.exitCode).toBe(0);
 
     const script = await run(String(dir), "index.ts");

@@ -452,9 +452,10 @@ test.concurrent.each(["http2", "http1.1"] as const)(
         await new Promise(resolve => res.write(Buffer.alloc(size), resolve));
         await fetch(fence.url);
       }
-      // Armed later, on a connection of its own, so it can't fire first.
+      // Armed later, on a connection of its own. The sweep that fails it can still be on its way to the first one.
       using session = new Bun.FetchSession();
       expect(await statusOrCode(fetch(url, { ...options, session }))).toBe("TimeoutError");
+      await fetch(fence.url);
       res.end();
       for (let chunk; !(chunk = await reader.read()).done;) total += chunk.value.length;
       expect(total).toBe(258 * 1024 + 2);

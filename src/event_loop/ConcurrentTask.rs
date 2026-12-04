@@ -61,10 +61,12 @@ pub mod task_tag {
         DnsAnswers,
         ShellYesTask,             // shell.Interpreter.Builtin.Yes.YesTask
         CppTask,
-        DuplexUpgradeContext,
-        DuplexUpgradeContextFree,
+        UpgradedDuplex,
+        UpgradedDuplexFree,
+        FdPipe,
         FetchTasklet,
         FetchTaskletDeinit,
+        FetchTaskletDelivered,
         FetchTaskletPromiseSettle,
         FetchTaskletRequestDrain,
         FetchTaskletTrace,
@@ -72,10 +74,12 @@ pub mod task_tag {
         GraphContextStopAgain,
         GraphContextStopAndFree,
         DeadContextStopAgain,
+        H2HeldInput,              // bun_runtime::api::H2FrameParser
         HandledPromise,
         HotReloadTask,
         HTMLRewriterBackgroundPull,
         JSBundleCompletionTask,
+        StuckBuildsProbe,
         JSCDeferredWorkTask,
         MacroInvocation,
         NapiAsyncWork,            // FinishedAsyncWork
@@ -113,13 +117,15 @@ pub mod task_tag {
         AsyncCpTask,
         ShellAsyncCpTask,
         StreamPending,
+        TCPSocketWriteCompletion, // bun_runtime::socket::DeferredWriteCompletion<false>
+        TLSSocketWriteCompletion, // bun_runtime::socket::DeferredWriteCompletion<true>
         ThreadSafeFunction,
         ThreadSafeFunctionRefRequest,
         UvHandleClose,            // an addon's uv_close
         UvLoopDispatch,           // an addon's uv_async_send
         UvWorkDone,               // work that an addon thread queued
         ValkeyDeferredClose,
-        WindowsNamedPipeContext,
+        WindowsNamedPipe,
     }
 }
 

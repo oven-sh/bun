@@ -372,6 +372,10 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--experimental-http3-fetch",
         runtime.experimental_http3_fetch,
     );
+    argv.option(
+        "--dns-result-order",
+        Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
+    );
     argv.flag("--no-addons", args.allow_addons == Some(false));
     argv.flag("--no-ffi-cc", args.allow_ffi_cc == Some(false));
     match bun_core::code_generation_from_strings_by_flags() {
@@ -598,6 +602,7 @@ fn run_files(
                 .bun_test_root
                 .reset_preload_for_test_isolation();
             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
         } else {
             Global::mimalloc_cleanup(false);
         }

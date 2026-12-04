@@ -1218,12 +1218,21 @@ pub(crate) mod internal {
     // interleaved (RFC 8305 §4) so an unroutable family can never fill all
     // the pending connect attempts. See #4938 / #33278.
     fn process_results<'a>(addrs: impl Iterator<Item = &'a [u8]> + Clone) -> Box<[ResultEntry]> {
-        let mut total = FamilyCounts::default();
+        let first_family = match Order::for_connect() {
+            Order::Ipv4first => Some(netc::AF_INET),
+            Order::Ipv6first => Some(netc::AF_INET6),
+            Order::Verbatim => None,
+        };
+        let counts = || FamilyCounts {
+            first_family,
+            ..Default::default()
+        };
+        let mut total = counts();
         for addr in addrs.clone() {
             total.add(addr, 0);
         }
         let mut results = ResultEntry::zeroed_slice(total.first + total.other);
-        let (mut placed, pairs) = (FamilyCounts::default(), total.first.min(total.other));
+        let (mut placed, pairs) = (counts(), total.first.min(total.other));
         for addr in addrs {
             results[placed.add(addr, pairs)].set_addr(addr);
         }
@@ -1679,6 +1688,26 @@ pub(crate) mod internal {
         prefetch(loop_.cast::<Loop>(), host, port);
     }
 
+    /// Invalidates every cache entry too: `process_results` packed them, or is about to, in the old order.
+    pub(crate) fn set_connect_order(order: Order) {
+        if Order::for_connect() == order {
+            return;
+        }
+        Order::set_for_connect(order);
+
+        let mut guard = global_cache().lock();
+        let mut i: usize = 0;
+        while let Some(entry) = guard.cache.get(i) {
+            entry.valid.store(false, Ordering::Relaxed);
+            if GlobalCache::is_unused(entry) {
+                // Swaps the last entry into slot `i`.
+                guard.delete_entry_at(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Writes a ref to `request`, for `Bun__addrinfo_freeRequest`. SAFETY: `loop_` is live.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn Bun__addrinfo_get(
@@ -1776,6 +1805,13 @@ pub(crate) mod internal {
 
     #[unsafe(no_mangle)]
     extern "C" fn Bun__addrinfo_setLastAddress(req: &Request, addr: &SockaddrStorage) {
+        // `ipv4first` and `ipv6first` name the family to dial first, whatever connected.
+        if Order::for_connect() != Order::Verbatim
+            && let Some(Ok(entries)) = req.result.get()
+            && entries[0].info.ai_family != c_int::from(addr.ss_family)
+        {
+            return;
+        }
         *req.last_address.lock() = Some(*addr);
     }
 
@@ -2581,15 +2617,34 @@ impl Resolver {
         Ok(promise)
     }
 
-    pub(crate) fn get_runtime_default_result_order_option() -> bun::String {
+    fn runtime_default_result_order() -> Order {
         // `VirtualMachine.dns_result_order` is stored as a raw `u8` (the jsc
         // crate cannot depend on this crate's `Order`); cast through Order's repr(u8).
-        let raw = VirtualMachine::get().dns_result_order.get();
-        let order = match raw {
+        match VirtualMachine::get().dns_result_order.get() {
             4 => Order::Ipv4first,
             6 => Order::Ipv6first,
             _ => Order::Verbatim,
-        };
-        bun::String::static_(<&'static str>::from(order))
+        }
+    }
+
+    pub(crate) fn get_runtime_default_result_order_option() -> bun::String {
+        bun::String::static_(<&'static str>::from(Self::runtime_default_result_order()))
+    }
+
+    pub(crate) fn set_connect_result_order(order: &[u8]) {
+        // The order and the DNS cache are process-wide, so a Worker must not change them for the other threads.
+        if !VirtualMachine::get().is_main_thread.get() {
+            return;
+        }
+        if let Some(order) = Order::from_string(order) {
+            internal::set_connect_order(order);
+        }
+    }
+
+    /// The `node:dns` of a new global starts from the default order.
+    pub(crate) fn reset_for_test_isolation(vm: &VirtualMachine) {
+        if !vm.test_isolation_state.shares_global.get() {
+            internal::set_connect_order(Self::runtime_default_result_order());
+        }
     }
 }

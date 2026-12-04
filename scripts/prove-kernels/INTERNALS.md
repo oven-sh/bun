@@ -99,4 +99,4 @@ Also assumed: the window does not straddle 2^63, the table of distances is not i
 
 ## The other codecs
 
-Argued and not checked: that what is proved for one of several tables, arrays or places holds for all, the models of the allocator and of `std::fill`, and the links from one module to another. The proofs depend on `-fwrapv` and `-fwrapv-pointer` where `scripts/build/flags.ts` has them.
+Argued and not checked: that what is proved for one of several tables, arrays or places holds for all, the models of the allocator and of `std::fill`, and the links from one module to another. The proofs depend on `-fwrapv` and `-fwrapv-pointer` where `prover/flags.json` has them.

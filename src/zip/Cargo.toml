@@ -20,6 +20,7 @@ bun_zlib.workspace = true
 bun_zstd.workspace = true
 
 [dev-dependencies]
+bun_deflate.workspace = true
 bun_highway = { workspace = true, features = ["test_support"] }
 
 [[test]]

@@ -738,15 +738,15 @@ describe("literals compress to the same bytes on every CPU", () => {
     40_000,
   ];
   it.each<[string, Parameters<typeof generate>[1], string]>([
-    ["below 64", below => below(1 + below(64)), "82ac7d99"],
+    ["below 64", below => below(1 + below(64)), "9e16bfa8"],
     ["from 64", below => 64 + below(1 + below(64)), "69fb7288"],
-    ["from 128", below => 128 + below(1 + below(64)), "23a6e89"],
-    ["from 192", below => 255 - below(1 + below(64)), "818c509e"],
+    ["from 128", below => 128 + below(1 + below(64)), "65b24856"],
+    ["from 192", below => 255 - below(1 + below(64)), "ee68972"],
     ["below 128", below => below(1 + below(128)), "3153d744"],
-    ["seldom from 64", below => (below(200) ? below(1 + below(64)) : 64 + below(192)), "f32999f2"],
-    ["seldom from 128", below => (below(200) ? 32 + below(1 + below(95)) : 128 + below(128)), "14db9f2d"],
-    ["long codes", below => below(1 + below(1 + below(256))), "b54cb29"],
-    ["a code of 1 bit", below => (below(16) < 9 ? 200 : below(256)), "e58dfbb0"],
+    ["seldom from 64", below => (below(200) ? below(1 + below(64)) : 64 + below(192)), "9be55c96"],
+    ["seldom from 128", below => (below(200) ? 32 + below(1 + below(95)) : 128 + below(128)), "b8dd43ab"],
+    ["long codes", below => below(1 + below(1 + below(256))), "7d0ac514"],
+    ["a code of 1 bit", below => (below(16) < 9 ? 200 : below(256)), "54f03807"],
     ["nothing to gain, and no room left", below => (below(140) ? below(256) : 200), "404d578e"],
   ])("%s", (_, byte, expected) => {
     // Short codes where the streams start and end.
@@ -765,7 +765,7 @@ describe("literals compress to the same bytes on every CPU", () => {
 
   it("a byte that only the last batch has", () => {
     const bytes = generate(3 * 3712 + 1, below => below(1 + below(64))).fill(255, -1);
-    expect(summary([3712, 0].map(less => zstdCompressSync(bytes.subarray(less), { level: 1 })))).toBe("756f7cbb");
+    expect(summary([3712, 0].map(less => zstdCompressSync(bytes.subarray(less), { level: 1 })))).toBe("a110c272");
   });
 
   it("where a block is split, before anything is known about matches", () => {

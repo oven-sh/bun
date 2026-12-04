@@ -2308,6 +2308,7 @@ dependencies = [
  "bun_alloc",
  "bun_collections",
  "bun_core",
+ "bun_deflate",
  "bun_highway",
  "bun_zlib",
  "bun_zstd",

@@ -474,6 +474,8 @@ pub struct HTTPClientResult<'a> {
     /// If chunked encoded this will represent the total received size (ignoring the chunk headers)
     /// If is not chunked encoded and Content-Length is not provided this will be unknown
     pub body_size: BodySize,
+    /// A guess at how much follows `body`, if that is decompressed.
+    pub likely_len_of_rest: Option<usize>,
     pub certificate_info: Option<CertificateInfo>,
     /// `errno` of the failed `connect(2)` when `fail` is `ConnectionRefused`; 0 otherwise.
     pub connect_errno: i32,
@@ -4041,6 +4043,7 @@ impl<'a> HTTPClient<'a> {
                     proxy_connect_response: None,
                     has_more: false,
                     body_size,
+                    likely_len_of_rest: None,
                     certificate_info: None,
                     can_stream,
                     is_http2: self.flags.protocol != Protocol::Http1_1,
@@ -4060,6 +4063,7 @@ impl<'a> HTTPClient<'a> {
             proxy_connect_response,
             has_more: false,
             body_size,
+            likely_len_of_rest: self.state.likely_len_of_rest(),
             certificate_info,
             can_stream,
             is_http2: self.flags.protocol != Protocol::Http1_1,

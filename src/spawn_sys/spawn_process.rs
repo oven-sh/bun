@@ -294,7 +294,7 @@ pub struct SpawnOptions<'a> {
     /// PDEATHSIG). Not exposed to JS yet.
     pub linux_pdeathsig: Option<u8>,
     /// Linux only. Directory fd of a cgroup the child starts inside
-    /// (`CLONE_INTO_CGROUP`, else a pre-exec `cgroup.procs` write). Caller owns the fd.
+    /// (`CLONE_INTO_CGROUP`, else a pre-exec write to `tasks` or `cgroup.procs`). Caller owns the fd.
     pub cgroup_fd: Option<Fd>,
     #[cfg(windows)]
     pub verbatim_arguments: bool,

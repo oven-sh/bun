@@ -36,6 +36,8 @@ const kFlushFlag = Symbol("kFlushFlag");
 const kAfterFlush = Symbol("kAfterFlush");
 const kError = Symbol("kError");
 const kFlushBound = Symbol("kFlushBound");
+const kAllInput = Symbol("kAllInput");
+const kHasWrittenAll = Symbol("kHasWrittenAll");
 
 const { zlib: constants } = process.binding("constants");
 // prettier-ignore
@@ -96,19 +98,6 @@ function isForHandleAlone(opts: ZlibOptions | undefined) {
 // What is wrong with a larger one shows when it is used.
 const kMaxChunkSizeAtOnce = 8 * 1024 * 1024;
 
-function zlibBufferOnAll(this: ZlibHandle, output?: Buffer, read?: number) {
-  const engine = this[owner_symbol];
-  const input = this.buffer;
-  this.buffer = null;
-  if (output === undefined) return zlibBufferInChunks(engine, input);
-  engine.close();
-  engine.bytesWritten = read!;
-  const callback = takeCallback(engine);
-  const max = engine._maxOutputLength;
-  if (output.byteLength > max) callback.$call(engine, $ERR_BUFFER_TOO_LARGE(max));
-  else callback.$call(engine, null, output);
-}
-
 function zlibBuffer(engine: $Node.ZlibBase, buffer: ZlibInput, callback: ZlibCallback, opts: ZlibOptions | undefined) {
   validateFunction(callback, "callback");
   // Streams do not support non-Uint8Array ArrayBufferViews yet. Convert it to a Buffer without copying.
@@ -120,26 +109,12 @@ function zlibBuffer(engine: $Node.ZlibBase, buffer: ZlibInput, callback: ZlibCal
   engine.buffers = null;
   engine.nread = 0;
   engine.cb = callback;
-  engine.on("error", zlibBufferOnError);
-  if (engine._chunkSize <= kMaxChunkSizeAtOnce && !engine._info && isForHandleAlone(opts)) {
+  if (engine._chunkSize <= kMaxChunkSizeAtOnce && !engine._info && isForHandleAlone(opts) && addsNoInput(engine)) {
     if (typeof buffer === "string") buffer = Buffer.from(buffer) as Buffer;
-    const handle = engine._handle!;
-    if (
-      isArrayBufferView(buffer) &&
-      !(buffer.buffer as ArrayBuffer).resizable &&
-      handle.writeAll(buffer, engine._maxOutputLength, zlibBufferOnAll)
-    ) {
-      handle.buffer = buffer;
-      return;
-    }
-    // The same bytes as at once: they depend on whether the encoder sees the end.
-    if (engine instanceof BrotliCompress) engine._defaultFlushFlag = engine._finishFlushFlag;
+    engine[kAllInput] = buffer as Buffer;
   }
-  zlibBufferInChunks(engine, buffer);
-}
-
-function zlibBufferInChunks(engine: $Node.ZlibBase, buffer: ZlibInput | null) {
   engine.on("data", zlibBufferOnData);
+  engine.on("error", zlibBufferOnError);
   engine.on("end", zlibBufferOnEnd);
   engine.end(buffer);
 }
@@ -303,6 +278,9 @@ declare global {
     interface ZlibBase extends Transform {
       [kError]: ZlibError | null;
       [kFlushBound]: number[];
+      /** The chunk that is known to be the only one. */
+      [kAllInput]: Buffer | undefined;
+      [kHasWrittenAll]: boolean;
       bytesWritten: number;
       _handle: ZlibHandle | null;
       _writeState: Uint32Array;
@@ -387,6 +365,8 @@ function ZlibBase(
 
   Transform.$apply(this, [{ autoDestroy: true, ...(opts as Omit<ZlibOptions, "flush"> | undefined) }]);
   this[kError] = null;
+  this[kAllInput] = undefined;
+  this[kHasWrittenAll] = false;
   this.bytesWritten = 0;
   this._handle = handle;
   handle[owner_symbol] = this;
@@ -499,7 +479,20 @@ ZlibBase.prototype._destroy = function (this: $Node.ZlibBase, err: Error | null,
   callback(err);
 };
 
-ZlibBase.prototype._transform = function (this: $Node.ZlibBase, chunk: Chunk, encoding: string, cb: () => void) {
+ZlibBase.prototype._transform = function (
+  this: $Node.ZlibBase,
+  chunk: Chunk,
+  encoding: string,
+  cb: (error?: Error) => void,
+) {
+  if (this[kHasWrittenAll])
+    return process.nextTick(cb, chunk.byteLength === 0 ? undefined : $ERR_STREAM_WRITE_AFTER_END());
+  const allInput = this[kAllInput];
+  if (allInput !== undefined) {
+    this[kAllInput] = undefined;
+    if (chunk === allInput) return processAll(this, chunk, cb);
+  }
+
   let flushFlag = this._defaultFlushFlag;
   // We use a 'fake' zero-length chunk to carry information about flushes from the public API to the actual stream implementation.
   if (typeof chunk[kFlushFlag] === "number") {
@@ -512,6 +505,18 @@ ZlibBase.prototype._transform = function (this: $Node.ZlibBase, chunk: Chunk, en
   }
   processChunk(this, chunk, flushFlag, cb);
 };
+
+const { _transform, _flush, _final } = ZlibBase.prototype;
+function addsNoInput(engine: $Node.ZlibBase) {
+  const { end, _write } = Transform.prototype;
+  return (
+    engine._transform === _transform &&
+    engine._flush === _flush &&
+    engine._final === _final &&
+    engine._write === _write &&
+    engine.end === end
+  );
+}
 
 ZlibBase.prototype._processChunk = function (this: $Node.ZlibBase, chunk: View, flushFlag: number, cb?: () => void) {
   // _processChunk() is left for backwards compatibility
@@ -644,6 +649,28 @@ function processChunk(self: $Node.ZlibBase, chunk: View, flushFlag: number, cb: 
     handle.availOutBefore, // out_len
     self._chunkSize, // next_out_len
   );
+}
+
+function processAll(self: $Node.ZlibBase, input: Buffer, cb: () => void) {
+  const handle = self._handle;
+  if (!(input.buffer as ArrayBuffer).resizable && handle?.writeAll(input, self._maxOutputLength, processAllCallback)) {
+    handle.buffer = input;
+    handle.cb = cb;
+  } else {
+    // The same bytes as at once: they depend on whether the encoder sees the end.
+    processChunk(self, input, self instanceof BrotliCompress ? self._finishFlushFlag : self._defaultFlushFlag, cb);
+  }
+}
+
+function processAllCallback(this: ZlibHandle, output?: Buffer, read?: number) {
+  const self = this[owner_symbol];
+  const input = this.buffer!;
+  this.buffer = null;
+  if (output === undefined) return processChunk(self, input, self._defaultFlushFlag, this.cb);
+  self[kHasWrittenAll] = true;
+  self.bytesWritten = read!;
+  if (output.byteLength !== 0) self.push(output);
+  this.cb();
 }
 
 function processCallback(this: ZlibHandle, uncounted = 0, fullChunk?: Buffer) {

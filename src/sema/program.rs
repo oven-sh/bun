@@ -261,9 +261,9 @@ pub struct Module<'s> {
     /// Only in a build. No file refers to it either, but lowering any file can read its declarations
     /// (`BuiltinTypeSymbols`). So it's no leaf, and its HIR is freed once every file is lowered.
     pub is_read_by_every_task: bool,
-    /// It imports from an ambient module that re-exports by a relative name (2439). Which names it imports is asked when that module
-    /// is checked: see `Checker::modules_is_imported_by_name`.
-    pub imports_from_relative_reexports: bool,
+    /// It imports from a file or an ambient module with an `export .. from` whose check doesn't resolve it (2439, 2858).
+    /// Which names it imports is asked when that's checked: see `Checker::modules_is_imported_by_name`.
+    pub imports_from_unresolved_reexports: bool,
     /// It adds no globally visible declarations, so it `is_leaf` if no file refers to it.
     adds_no_globals: bool,
     /// True if only files that import this module can refer to its declarations. Neither the module nor any file whose
@@ -307,6 +307,8 @@ pub struct TreeFacts {
     pub(crate) has_module_syntax: bool,
     has_commonjs_indicator: bool,
     pub(crate) has_export_stars: bool,
+    /// The body has an `is_reexport_with_invalid_attributes`.
+    has_reexports_with_invalid_attributes: bool,
     /// The length of `Bound::classes_of_private_names`.
     pub(crate) private_name_class_count: u32,
 }
@@ -321,9 +323,40 @@ impl TreeFacts {
             has_module_syntax: hir.has_module_syntax,
             has_commonjs_indicator: bound.commonjs_indicator.is_some(),
             has_export_stars: !bound.export_stars.is_empty(),
+            has_reexports_with_invalid_attributes: !hir.import_attributes.is_empty()
+                && hir
+                    .ids(hir.body)
+                    .any(|s| is_reexport_with_invalid_attributes(hir, s)),
             private_name_class_count: bound.classes_of_private_names.len() as u32,
         }
     }
+}
+
+/// `export .. from "a" with { type: 1 }`: an attribute isn't a string literal (2858).
+fn is_reexport_with_invalid_attributes(hir: &hir::File<'_>, s: StmtId) -> bool {
+    let is_reexport = match hir[s].kind {
+        StmtKind::ExportNamed(x) => hir[x].spec.is_some(),
+        StmtKind::ExportStar { spec, .. } => spec.is_some(),
+        _ => false,
+    };
+    if !is_reexport {
+        return false;
+    }
+    let within = hir[s].loc;
+    let is_string_literal = |value: ExprId| {
+        matches!(hir[value].kind, ExprKind::String(_))
+            && !is_parenthesized(hir, value)
+            // A template without substitutions is a `String` too.
+            && hir.text.get(hir[value].pos as usize) != Some(&b'`')
+    };
+    let mut all = hir.import_attributes.iter();
+    let attributes = all.find(|it| (within.pos..within.end).contains(&it.0));
+    attributes.is_some_and(|&(_, object)| match hir[object].kind {
+        ExprKind::Object(attributes) => attributes
+            .iter()
+            .any(|attribute| !is_string_literal(hir[attribute].value)),
+        _ => false,
+    })
 }
 
 /// The trees lie beside the `Module`, so that a `&Module` does not lead to them.
@@ -6798,9 +6831,12 @@ impl<'s> Files<'s> {
         let is_relative_name = |spec: Atom| is_relative(atoms.bytes(spec));
         let count = modules.len();
         let is_referred_to: Vec<AtomicBool> = (0..count).map(|_| AtomicBool::new(false)).collect();
-        // Ambient modules with `export .. from "./relative"` (2439). The other errors reported
-        // there depend on which files import from them (`Checker::modules_is_imported_by_name`).
-        let ambient_with_relative_reexports: Guarded<Vec<Atom>> = Guarded::new(Vec::new());
+        // Ambient modules with `export .. from "./relative"` (2439), and ambient modules and files with
+        // `export .. from "a" with { type: 1 }` (2858). The other errors reported there depend on which files import
+        // from them (`Checker::modules_is_imported_by_name`).
+        let ambient_with_unresolved_reexports: Guarded<Vec<Atom>> = Guarded::new(Vec::new());
+        let files_with_unresolved_reexports: Guarded<FxHashSet<FileId>> =
+            Guarded::new(Default::default());
         let has_type_only_stars = AtomicBool::new(false);
         let summaries: Vec<Guarded<Option<ModuleSummary<'s>>>> =
             (0..count).map(|_| Guarded::new(None)).collect();
@@ -6878,13 +6914,17 @@ impl<'s> Files<'s> {
                     continue;
                 };
                 let has_one = hir.ids(declared.body).any(|s| match hir[s].kind {
-                    StmtKind::ExportNamed(x) => is_relative_name(hir[x].spec),
-                    StmtKind::ExportStar { spec, .. } => is_relative_name(spec),
-                    _ => false,
+                    StmtKind::ExportNamed(x) if is_relative_name(hir[x].spec) => true,
+                    StmtKind::ExportStar { spec, .. } if is_relative_name(spec) => true,
+                    _ => is_reexport_with_invalid_attributes(hir, s),
                 });
                 if has_one {
-                    ambient_with_relative_reexports.lock().push(name);
+                    ambient_with_unresolved_reexports.lock().push(name);
                 }
+            }
+            if module.facts.has_reexports_with_invalid_attributes {
+                let file = FileId(at as u32);
+                files_with_unresolved_reexports.lock().insert(file);
             }
             // `getAlternativeContainingModules` searches the exports of every module of the
             // program for a symbol.
@@ -7000,10 +7040,12 @@ impl<'s> Files<'s> {
         for (target, source) in redirected_from {
             modules[target.idx()].project_reference_source = source;
         }
-        let ambient_with_relative_reexports =
-            std::mem::take(&mut *ambient_with_relative_reexports.lock());
+        let ambient_with_unresolved_reexports =
+            std::mem::take(&mut *ambient_with_unresolved_reexports.lock());
+        let files_with_unresolved_reexports =
+            std::mem::take(&mut *files_with_unresolved_reexports.lock());
         let has_star = |name: &Atom| strings::contains_char(atoms.bytes(*name), b'*');
-        let reexporting = || ambient_with_relative_reexports.iter().copied();
+        let reexporting = || ambient_with_unresolved_reexports.iter().copied();
         let patterns: Vec<Atom> = reexporting().filter(has_star).collect();
         let names: FxHashSet<Atom> = reexporting().filter(|name| !has_star(name)).collect();
         let matches_pattern = |spec: Atom, name: Atom| {
@@ -7014,22 +7056,27 @@ impl<'s> Files<'s> {
                 && text.starts_with(prefix)
                 && text.ends_with(suffix)
         };
-        let reexports_relatively = |spec: Atom| {
+        let is_reexporting = |spec: Atom| {
             names.contains(&spec) || patterns.iter().any(|&name| matches_pattern(spec, name))
         };
         let imports_from_one = |hir: &hir::File<'s>, bound: &Bound<'s>| match bound.is_unbound {
-            _ if ambient_with_relative_reexports.is_empty() => false,
+            _ if ambient_with_unresolved_reexports.is_empty() => false,
             // The tree of a module that waits may be gone. These are the names in its import and export statements.
-            true => bound.specifiers.iter().any(|&it| reexports_relatively(it)),
+            true => bound.specifiers.iter().any(|&it| is_reexporting(it)),
             false => {
-                hir.imports.iter().any(|it| reexports_relatively(it.spec))
-                    || hir.exports.iter().any(|it| reexports_relatively(it.spec))
+                hir.imports.iter().any(|it| is_reexporting(it.spec))
+                    || hir.exports.iter().any(|it| is_reexporting(it.spec))
             }
         };
-        if !ambient_with_relative_reexports.is_empty() {
+        if !ambient_with_unresolved_reexports.is_empty()
+            || !files_with_unresolved_reexports.is_empty()
+        {
             for module in &mut modules {
                 let trees = module.trees();
-                module.imports_from_relative_reexports = imports_from_one(&trees.hir, &trees.bound);
+                let mut imports = module.imports.values();
+                module.imports_from_unresolved_reexports = imports
+                    .any(|target| files_with_unresolved_reexports.contains(target))
+                    || imports_from_one(&trees.hir, &trees.bound);
             }
         }
         // `Files::new_symbol` adds symbols that no file declares to the first file's symbols, so
@@ -7037,8 +7084,7 @@ impl<'s> Files<'s> {
         for (i, summary) in summaries.iter().enumerate().skip(1) {
             if summary.may_be_leaf && !is_referred_to[i].load(Ordering::Relaxed) {
                 let module = &mut modules[i];
-                let trees = module.trees();
-                let imports_from_one = imports_from_one(&trees.hir, &trees.bound);
+                let imports_from_one = module.imports_from_unresolved_reexports;
                 module.is_leaf = !imports_from_one && !summary.lists_declarations_for_every_task;
                 module.is_read_by_every_task =
                     !imports_from_one && summary.lists_declarations_for_every_task;
@@ -7049,8 +7095,7 @@ impl<'s> Files<'s> {
             .zip(&modules)
             .filter(|it| it.0.may_be_unread);
         for (summary, module) in may_be_unread {
-            let trees = module.trees();
-            summary.is_unread_unless_reached = !imports_from_one(&trees.hir, &trees.bound);
+            summary.is_unread_unless_reached = !module.imports_from_unresolved_reexports;
         }
         // What is bound looks into what it refers to.
         let waits = |file: usize| {
@@ -8376,7 +8421,7 @@ impl<'s> Files<'s> {
             redirect_for_resolution,
             is_from_external_library: false,
             is_leaf: false,
-            imports_from_relative_reexports: false,
+            imports_from_unresolved_reexports: false,
             is_read_by_every_task: false,
             adds_no_globals,
             is_closed,

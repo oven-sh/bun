@@ -166,8 +166,6 @@ unsafe extern "C" {
     // `mi_option_*` take only by-value `#[repr(C)]` enum + scalar args and
     // mutate mimalloc-internal global state; no pointer invariants → `safe fn`.
     pub safe fn mi_option_set(option: Option, value: c_long);
-    /// The value, unless the environment or `mi_option_set` gave one.
-    pub safe fn mi_option_set_default(option: Option, value: c_long);
     /// In bytes, for an option in KiB.
     pub safe fn mi_option_get_size(option: Option) -> usize;
     pub fn mi_malloc_usable_size(p: *const c_void) -> usize;

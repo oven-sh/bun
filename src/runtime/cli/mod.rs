@@ -915,7 +915,11 @@ pub(crate) mod command {
     fn write_context_no_parse(log: &mut bun_ast::Log) -> &'static mut ContextData {
         // Here: every command that does work comes through once, before its first thread, and `bun --version` does not.
         if bun_core::is_gvisor() {
-            bun_jsc::garbage_collection_controller::keep_discards_whole();
+            unsafe extern "C" {
+                // ZigGlobalObject.cpp
+                safe fn Bun__keepDiscardsWhole();
+            }
+            Bun__keepDiscardsWhole();
         }
         // SAFETY: single-threaded CLI startup; first and only write to
         // `CONTEXT_DATA` for the process lifetime. `log` is the `&'static mut`

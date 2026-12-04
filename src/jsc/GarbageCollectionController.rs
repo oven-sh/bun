@@ -11,45 +11,6 @@ use crate::virtual_machine::VirtualMachine;
 
 const SLOW_REPEAT_INTERVAL_MS: i32 = 30_000;
 
-/// Set while mimalloc discards nothing below 2 MiB because Bun said so ([`keep_discards_whole`]).
-static DISCARDS_ARE_WHOLE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// For gVisor ([`bun_core::is_gvisor`]), before the first thread: mimalloc discards nothing below 2 MiB, the unit that
-/// gVisor's kernel backs memory in, and neither does what reads the size from mimalloc (`JSCInitialize` for the pages
-/// of a MarkedBlock, `bun_alloc::MimallocArena`). Not held to it: JIT code and WebAssembly memory, which JSC frees by
-/// the page.
-///
-/// The cost is memory: what is free inside such a unit stays resident. So it lasts until memory is short, which is
-/// where JSC's collector calls it critical (80% of the limit), seen when the idle timer below fires. From then on
-/// mimalloc gives memory back by the page, as it does on Linux, and the process can run into the host's limit on
-/// mappings again.
-///
-/// `MIMALLOC_ARENA_PURGE_MIN_SIZE` in the environment sets another size, which stays (`4KiB`: the system page; `2MiB`:
-/// this one, with memory short or not).
-#[cold]
-pub fn keep_discards_whole() {
-    use bun_alloc::mimalloc;
-    const SIZE_KIB: core::ffi::c_long = 2048;
-    let option = mimalloc::Option::minimal_purge_size;
-    let from_environment = mimalloc::mi_option_get_size(option);
-    mimalloc::mi_option_set_default(option, SIZE_KIB);
-    let is_ours =
-        from_environment == 0 && mimalloc::mi_option_get_size(option) == (SIZE_KIB as usize) << 10;
-    DISCARDS_ARE_WHOLE.store(is_ours, core::sync::atomic::Ordering::Relaxed);
-}
-
-#[cold]
-fn discard_by_the_page_if_memory_is_short() {
-    use core::sync::atomic::Ordering;
-    unsafe extern "C" {
-        safe fn Bun__isMemoryFootprintCritical() -> bool;
-    }
-    if Bun__isMemoryFootprintCritical() && DISCARDS_ARE_WHOLE.swap(false, Ordering::Relaxed) {
-        bun_alloc::mimalloc::mi_option_set(bun_alloc::mimalloc::Option::minimal_purge_size, 0);
-    }
-}
-
 pub struct GarbageCollectionController {
     pub gc_repeating_timer: EventLoopTimer,
     /// Written by every `perform_gc` caller, so the fast/slow comparison sees the last such call, not strictly the last fire; external callers are one-shot so worst case is one extra 30 s slow interval.
@@ -204,9 +165,6 @@ impl GarbageCollectionController {
     pub unsafe fn on_gc_repeating_timer(&self, vm: &VirtualMachine) {
         if self.disabled.get() {
             return;
-        }
-        if DISCARDS_ARE_WHOLE.load(core::sync::atomic::Ordering::Relaxed) {
-            discard_by_the_page_if_memory_is_short();
         }
         // Timer chatter in a parked app churns a few blocks per tick, a few MB per 30 s tick with nothing collecting in
         // between (a TUI at its prompt: 70-200 KB/s); real work grows the heap by far more (one request: 15 MB and up).

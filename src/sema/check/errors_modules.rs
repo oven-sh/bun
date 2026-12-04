@@ -929,11 +929,17 @@ impl Checker<'_, '_> {
             .iter()
             .take(until.saturating_add(1))
             .any(|&other| {
-                // The tree of any other file may be gone.
-                let has_tree =
-                    other == cx.file || files.module(other).imports_from_unresolved_reexports;
-                if !has_tree || !self.is_checked_no_later_than(other, cx.file) {
+                let importer = files.module(other);
+                if importer.is_leaf && other != cx.file
+                    || !self.is_checked_no_later_than(other, cx.file)
+                {
                     return false;
+                }
+                if other != cx.file && !importer.imports_from_relative_reexports {
+                    // It imports nothing from an ambient module that gets here. Which names it imports from this file isn't
+                    // known.
+                    return container.module.is_none()
+                        && importer.imports.values().any(|&it| it == cx.file);
                 }
                 let hir = self.hir(other);
                 let is_from_module = |spec: Atom| files.module_of_specifier(other, spec) == module;

@@ -278,7 +278,7 @@ impl<'s> ModuleCell<'s> {
     fn is_read_without_reference(&self) -> bool {
         self.is_read_by_every_task
             || !self.is_closed
-            || self.imports_from_unresolved_reexports
+            || self.imports_from_relative_reexports
             // Not `facts.has_export_stars`, which stays set after `free_tree`.
             || !self.trees().bound.export_stars.is_empty()
             || BuiltinTypeSymbols::can_list_declarations_of(&self.trees().hir)

@@ -137,22 +137,16 @@ const NEVER: u16 = u16::MAX;
 
 const THRIFTY: Effort = Effort {
     is_single: false,
+    is_hasty: false,
     is_narrow: false,
     short_len: 4,
     cut: 2,
+    wide_below: 0,
     narrow_from: 128,
     all_from: NEVER,
     second_from: 72,
     repeats_from: 40,
     records_from: 100,
-};
-
-const HASTY: Effort = Effort {
-    narrow_from: NEVER,
-    second_from: 130,
-    repeats_from: 80,
-    records_from: NEVER,
-    ..THRIFTY
 };
 
 const THOROUGH: Effort = Effort {
@@ -164,22 +158,38 @@ const THOROUGH: Effort = Effort {
     ..THRIFTY
 };
 
+#[rustfmt::skip]
+fn hasty_stages(level: i32, log: u32) -> Stages {
+    // Pairs as in `efforts`.
+    let (short_len, narrow_from, all_from, wide_below, short_log) = match (level, log) {
+        (1, ..=13) => ([4, 4], [40, 40], [NEVER; 2], 20, log - 1),
+        (1, 14) => ([4, 5], [40, 40], [NEVER; 2], 20, 12),
+        (1, 15 | 16) => ([6, 6], [50, 50], [NEVER; 2], 20, log - 1),
+        (1, 17 | 18) => ([6, 6], [50, 64], [NEVER; 2], 20, 15),
+        (1, _) => ([6, 7], [60, 96], [NEVER; 2], 26, 15),
+        (_, ..=13) => ([4, 4], [40, 40], [140, 140], 20, log - 1),
+        (_, 14) => ([4, 5], [40, 40], [150, NEVER], 20, 13),
+        (_, 15..=17) => ([4, 6], [30, 40], [NEVER; 2], 18, 15),
+        (_, 18) => ([4, 6], [30, 30], [NEVER; 2], 0, 16),
+        _ => ([6, 6], [30, 48], [160, NEVER], 24, 16),
+    };
+    let repeats_from = match log { ..=13 => [80, 80], 14 | 15 => [40, 64], _ => [40, 40] };
+    let effort = |[narrow_from, all_from, repeats_from]: [u16; 3], short_len, wide_below| {
+        Effort { is_single: true, is_hasty: true, short_len, wide_below, narrow_from, all_from, repeats_from, ..THRIFTY }
+    };
+    let (shares, [short_len, text_len]) = ([narrow_from, all_from, repeats_from], short_len);
+    let efforts = [effort(shares.map(|[it, _]| it), short_len, 0), effort(shares.map(|[_, it]| it), text_len, wide_below)];
+    Stages { efforts, logs: [12.min(log - 5), short_log] }
+}
+
 /// For matches within `len` bytes.
 #[rustfmt::skip]
 pub(crate) fn stages_for(level: i32, len: u64) -> Stages {
     let log = len.max(256).next_power_of_two().ilog2();
     let (effort, logs) = match (level, log) {
-        (1, ..=13) => (Effort { is_single: true, ..HASTY }, [log - 3, log - 1]),
-        (2, ..=13) => (Effort { is_single: true, all_from: 140, ..HASTY }, [log - 3, log - 1]),
+        (..=2, _) => return hasty_stages(level, log),
         (3, ..=13) => (Effort { is_single: true, all_from: 120, ..THRIFTY }, [log - 3, log]),
         (_, ..=11) => (Effort { is_single: true, ..THOROUGH }, [log - 3, log]),
-        (1, 14) => (HASTY, [11, 12]),
-        (1, 15 | 16) => (Effort { short_len: 6, cut: 0, all_from: 160, ..HASTY }, [log - 2, log - 1]),
-        (1, _) => (Effort { short_len: 6, ..HASTY }, [14, 15]),
-        (2, 14) => (Effort { all_from: 220, ..HASTY }, [11, 13]),
-        (2, 15..=17) => (Effort { second_from: 120, ..HASTY }, [log - 2, 14]),
-        (2, 18) => (Effort { second_from: 80, ..THRIFTY }, [16, 15]),
-        (2, _) => (Effort { short_len: 6, cut: 0, all_from: 150, second_from: 110, ..HASTY }, [15, 16]),
         (3, 14) => (Effort { narrow_from: NEVER, all_from: 220, second_from: 100, ..THRIFTY }, [11, 13]),
         (3, 15..=17) => (THRIFTY, [log - 2, log - 2]),
         (3, 18) => (Effort { all_from: 200, ..THRIFTY }, [16, 16]),
@@ -192,13 +202,13 @@ pub(crate) fn stages_for(level: i32, len: u64) -> Stages {
         _ => (THOROUGH, [log - 1, log]),
     };
     let mut text = Effort { narrow_from: NEVER, records_from: NEVER, repeats_from: 80.min(2 * effort.repeats_from), ..effort };
-    if level <= 3 && log >= 14 {
+    if level == 3 && log >= 14 {
         text.all_from = NEVER;
     }
     if log >= 15 {
-        text.second_from = effort.second_from.min(if level == 1 { 96 } else { 88 });
+        text.second_from = effort.second_from.min(88);
     }
-    if log >= if effort.is_narrow { 19 } else { 15 } || (level, log) == (1, 14) {
+    if log >= if effort.is_narrow { 19 } else { 15 } {
         (text.short_len, text.cut) = (effort.short_len.max(5), 2);
     }
     Stages { efforts: [effort, text], logs }

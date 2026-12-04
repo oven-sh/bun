@@ -195,8 +195,8 @@ source lint bans the `core::arch` intrinsics. A new kernel goes in
 `noUnify` in `scripts/build/unified.ts` has to list. Its safe wrapper goes in `src/highway/lib.rs`,
 or in a module of that crate if it brings types or code of its own (`webp.rs`, `checksums.rs`).
 The one exception is the assembly of the Brotli and zstd decoders in that crate: serial loops for
-which the compiler runs out of registers, each behind a CPU check, with a portable fallback. After a
-change to a compression kernel, run its proofs (`scripts/prove-kernels/README.md`).
+which the compiler runs out of registers, each behind a CPU check, with a portable fallback. CI proves
+the compression kernels that a change touches memory-safe (`scripts/prove-kernels/README.md`): update their specifications.
 
 ```rust
 use bun_core::strings;

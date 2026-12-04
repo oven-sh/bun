@@ -1,0 +1,15 @@
+40 brotli_commands
+3 brotli_(enter|lengths)
+0.01 brotli_panics
+0.15 brotli_(encoder|window)|checksums|zlib|deflate:
+0.1 brotli_quick:[a-z]
+0.4 brotli_quick
+10 inflate:write/
+4 \w+:replay
+1 deflate_parse
+5 zstd_encoder:build_table
+14 zstd_rust_pipeline:(x64:exact (run_portably|with_avx2)|arm64:exact kernel::run)
+0.15 zstd_rust|zstd_search
+16 zstd_sequences_exact:\w+:exact overlap
+2 zstd_sequences|zstd_literals_exact
+0.4 .

@@ -14,17 +14,17 @@ from collections import Counter
 from fnmatch import fnmatchcase
 from itertools import combinations
 
-from z3 import Or, ULE, Z3Exception, is_false
+from z3 import And, Or, ULE, Z3Exception, is_false
 
 import kernels
-from prover import difftest, monitor
+from prover import build, difftest, monitor, proved
 from prover.build import TARGETS, rust_object
 from prover.engine import NoProof, Run, Stuck
-from prover.solve import check, prove
+from prover.solve import check, check_each, efforts, prove
 
 
 def parallel(function, items, is_destructive=False):
-    """`(item, result)` in any order. Terms cannot be pickled, but forks inherit them."""
+    """`(item, result)` in any order. Terms cannot be pickled, but forks inherit them. Nor are they freed before the exit."""
     fork, pending, busy = multiprocessing.get_context("fork"), list(range(len(items)))[::-1], {}
 
     def work(pipe):
@@ -52,10 +52,13 @@ def parallel(function, items, is_destructive=False):
 
 
 class Proof:
+    # What else than its terms the truth of an obligation depends on.
+    meaning = ""
+    # By the id of a goal: ids of facts from which it follows. Instances and targets have most in common.
+    lemmas = {}
+
     def __init__(self, kernel):
         self.run = Run(kernel)
-        # By the id of a goal: ids of facts from which it follows.
-        self.lemmas = {}
 
     def decide(self, obligation):
         known = self.lemmas.setdefault(obligation.goal.get_id(), [])
@@ -73,12 +76,48 @@ class Proof:
             yield from zip(group, verdicts)
 
     def failures(self, only=""):
-        for it, verdict in self.verdicts(it for it in self.run.obligations if only in f"{it.where}: {it.what}"):
-            if verdict.result == "proved":
-                self.lemmas.setdefault(it.goal.get_id(), []).append(verdict)
-            else:
-                values = "".join(f"\n      {a} = {b:#x}" for a, b in sorted(verdict.counterexample.items()) if only)
-                yield f"{verdict.result}: {it.where}: {it.what}{values}"
+        key = lambda it: proved.claim(self.meaning, it.goal, it.facts)
+        unknown = [it for it in self.run.obligations if only in f"{it.where}: {it.what}" and not proved.has(key(it))]
+        for is_last in efforts():
+            pending, unknown = unknown, []
+            for it, verdict in self.verdicts(pending):
+                if verdict.result == "proved":
+                    self.lemmas.setdefault(it.goal.get_id(), []).append(verdict)
+                    proved.add(key(it))
+                    if verdict.seconds > 100:
+                        print(f"  slow: {it.where}: {it.what} ({verdict.seconds:.0f} s)", flush=True)
+                elif verdict.result == "unknown":
+                    unknown.append(it)
+                else:
+                    is_last, values = True, sorted(verdict.counterexample.items()) * bool(only)
+                    yield f"refuted: {it.where}: {it.what}" + "".join(f"\n      {a} = {b:#x}" for a, b in values)
+            for it in unknown:
+                if is_last:
+                    yield f"unknown: {it.where}: {it.what}"
+                else:
+                    print(f"  once more: {it.where}: {it.what}", flush=True)
+            unknown *= not is_last
+
+    def feasibilities(self, layout):
+        """`(path, result)`"""
+        key = lambda result, path, layout=And(layout): proved.claim(result, layout, path.facts)
+        results = {it: a for it in self.run.paths for a in ("sat", "unsat") if proved.has(key(a, it))}
+        pending = [it for it in self.run.paths if it not in results]
+        # It is faster to try one layout first, and neighbors have most facts in common.
+        simple = layout + [it.base == at << 32 for at, it in enumerate(self.run.regions, 1)]
+        follows = lambda path, others: any(path.facts.keys() < it.facts.keys() for it in others)
+        longest = [it for it in pending if not follows(it, pending)]
+        batches = [longest[at : at + 16] for at in range(0, len(longest), 16)]
+        for batch, found in parallel(lambda batch: check_each([it.facts for it in batch], simple, 20), batches):
+            results |= {a: b for a, b in zip(batch, found) if b == "sat"}
+        feasible = [a for a, b in results.items() if b == "sat"]
+        results |= {it: "sat" for it in pending if it not in results and follows(it, feasible)}
+        for _ in efforts():
+            rest = [it for it in pending if results.get(it, "unknown") == "unknown"]
+            results |= parallel(lambda path: check([*path.facts.values(), *layout])[0], rest)
+        for it in pending:
+            proved.add(key(results[it], it))
+        return results.items()
 
     def vacuities(self):
         """Code that is only safe because the assumptions contradict each other."""
@@ -86,7 +125,7 @@ class Proof:
         pairs = [(a, b) for a, b in combinations(run.regions, 2) if a.is_writable or b.is_writable]
         disjoint = [Or(ULE(a.end, b.base), ULE(b.end, a.base)) for a, b in pairs]
         reached, address = set(), code.start
-        for path, result in parallel(lambda path: check([*path.facts.values(), *disjoint])[0], run.paths):
+        for path, result in self.feasibilities(disjoint):
             if result == "sat":
                 reached |= {pc for pc, _ in path.seen}
                 continue
@@ -121,11 +160,34 @@ class Proof:
 
 
 def report(title, problems):
-    start, problems = time.time(), list(problems)
+    start, problems = time.time(), [print(f"    {it}", flush=True) for it in problems]
     print(f"  {title}: {'FAILED' if problems else 'ok'} ({time.time() - start:.0f} s)", flush=True)
-    for it in problems:
-        print(f"    {it}")
     return not problems
+
+
+def specifications(only=None):
+    names = [only] if only else [it.name for it in pkgutil.iter_modules(kernels.__path__)]
+    return [importlib.import_module(f"kernels.{it}") for it in names]
+
+
+def explored(name, proof, kernel):
+    """`None` if the specification does not fit."""
+    compiled = len(build.fingerprints)
+    try:
+        return proof(kernel)
+    except (NoProof, NotImplementedError) as error:
+        print(f"{name}: FAILED\n    no proof: {error!r}", flush=True)
+    finally:
+        assert len(build.fingerprints) == compiled, "ci.py only sees what is compiled to make the kernel"
+
+
+def missing_from(kernel, files):
+    return [it for it in files if not kernel.image.copies_in(it, kernel.isa, kernel.code)]
+
+
+def named(module):
+    for it in module.kernels() if hasattr(module, "kernels") else ():
+        yield f"{module.__name__[8:]}:{it.isa.__name__[7:]}:{it.name}", it
 
 
 def try_mutants(proof, pattern, sample):
@@ -140,6 +202,7 @@ def try_mutants(proof, pattern, sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", nargs="?", default="", help="a pattern for the names of the kernels")
+    parser.add_argument("--module", help="of kernels/, not to compile the code for all others")
     parser.add_argument("--only", default="", help="part of the names of obligations, to see counterexamples")
     parser.add_argument("--list", action="store_true", help="print the code")
     parser.add_argument("--binary", action="append", default=[], help="a file that has to have the same code")
@@ -148,19 +211,20 @@ def main():
     parser.add_argument("--sample", type=int, help="so many of the mutants")
     parser.add_argument("--monitor", choices=TARGETS, help="print a RUSTC_WRAPPER that has contracts checked")
     options, is_ok, compared = parser.parse_args(), True, set()
-    modules = [importlib.import_module(f"kernels.{it.name}") for it in pkgutil.iter_modules(kernels.__path__)]
+    modules = specifications(options.module)
     if arch := options.monitor:
         modules = [it for it in modules if hasattr(it, "SITES") and options.kernel in it.__name__]
         wanted = [it for module in modules for it in module.kernels() if it.isa.__name__.endswith(arch)]
         sites = {it.name: it for module in modules for it in module.SITES}
-        return print(monitor.build(arch, wanted, list(sites.values())))
+        return not print(monitor.build(arch, wanted, list(sites.values())))
     for module in modules:
-        if not hasattr(module, "kernels"):
-            continue
-        for kernel in module.kernels():
-            if not re.search(options.kernel, name := f"{module.__name__[8:]}:{kernel.isa.__name__[7:]}:{kernel.name}"):
+        for name, kernel in named(module):
+            if not re.search(options.kernel, name):
                 continue
-            proof, isa = Proof(kernel), kernel.isa
+            proof, isa = explored(name, Proof, kernel), kernel.isa
+            if not proof:
+                is_ok = False
+                continue
             run = proof.run
             print(f"{name}: {len(run.instructions)} instructions, {len(run.nodes)} cuts, {len(run.paths)} paths")
             if options.list:
@@ -171,19 +235,18 @@ def main():
             if options.only:
                 continue
             files = [kernel.image.reference, *map(rust_object, kernel.targets), *options.binary]
-            missing = (it for it in files if not kernel.image.copies_in(it, isa, kernel.code))
-            is_ok &= report(f"the code is in {', '.join(map(os.path.basename, files))}", missing)
+            is_ok &= report(f"the code is in {', '.join(map(os.path.basename, files))}", missing_from(kernel, files))
             new = {isa.relocated(it, 0, 0, 0).code: it for it in run.instructions.values()}
             is_ok &= report("all paths are feasible", proof.vacuities())
             new, harness = [it for code, it in new.items() if code not in compared], difftest.build_harness(isa)
             compared |= {isa.relocated(it, 0, 0, 0).code for it in new}
-            results = parallel(lambda it: difftest.difference(isa, harness, it, options.states), new)
+            results = parallel(lambda it: difftest.difference(isa, harness, it, options.states), new, True)
             wrong = (f"{it.text}: {difference}" for it, difference in results if difference)
             is_ok &= report(f"{len(new)} more encodings act like the processor", wrong)
             if options.mutants is not None:
                 try_mutants(proof, options.mutants, options.sample)
-    sys.exit(not is_ok)
+    return is_ok
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(not main())

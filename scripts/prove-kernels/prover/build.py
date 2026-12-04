@@ -1,5 +1,6 @@
 """Compiles the current sources, and finds the code, the statics and the layouts in the result."""
 
+import json
 import os
 import re
 import shutil
@@ -8,14 +9,17 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from functools import cache
+from itertools import islice
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
+from .proved import hashed
+
 ROOT = Path(__file__).resolve().parents[3]
 BUILD = Path(os.environ.get("PROVE_BUILD_DIR", ROOT / "build" / "prove-kernels"))
-# As in scripts/build/flags.ts.
-CPUS = {"x64": "-Ctarget-cpu=nehalem", "arm64": "-Ctarget-feature=+crc"}
+# test/internal/source-lints/prove-kernels-flags.test.ts compares them with those of the build.
+FLAGS = json.loads(Path(__file__).with_name("flags.json").read_text())
 TARGETS = {"x64": "x86_64-unknown-linux-gnu", "arm64": "aarch64-unknown-linux-gnu"}
 
 
@@ -99,6 +103,40 @@ def run(*command, **options):
     return done.stdout
 
 
+def compilers():
+    return run("rustc", "-V", cwd=ROOT) + run("clang", "-dumpversion")
+
+
+def head(lines, start):
+    """Of a function."""
+    return list(islice((it for it in islice(lines, start - 1, None) if not it.lstrip().startswith("//")), 3))
+
+
+# With the files that the code is from.
+fingerprints = {}
+
+
+def fingerprint(ir):
+    """Notes a hash of what proofs get to see of a file. Lines of the sources count by their text and order."""
+    text = Path(ir).read_text()
+    nodes, places = dict(re.findall(r"^(!\d+) = (.*)", text, re.M)), {}
+    field = lambda node, name: (re.search(rf'\b{name}: "?([^",)]*)', nodes[node]) or [0, 0])[1]
+    file_of = cache(lambda node: field(node, "file") or file_of(field(node, "scope")))
+    path = cache(lambda file: Path(field(file, "directory"), field(file, "filename")))
+    lines = cache(lambda file: file.read_text().split("\n") if file.exists() else [])
+    for node, it in nodes.items():
+        if re.match(r"(distinct )?!DI(Location|Subprogram)\(", it) and (line := int(field(node, "line"))):
+            places.setdefault((path(file_of(node)), line), []).append(node)
+    parts = [re.sub(r"^!\d+ = .*\n", "", text, flags=re.M)]
+    for (file, line), found in sorted(places.items()):
+        parts += [found, *(it.strip() for it in lines(file)[line - 1 : line])]
+        parts += head(lines(file), line) if any("Subprogram" in nodes[it] for it in found) else []
+    nodes |= dict.fromkeys(re.findall(r"(?:!srcloc |!llvm.ident = !\{)(!\d+)", text), "")
+    incidental = r'\b(line|column|scopeLine): [1-9]\d*|\b(checksum|producer): "[^"]*"|(?<=\w):\d+:\d+\)'
+    parts.append(re.sub(incidental, "", "\n".join(nodes.values())))
+    fingerprints[hashed(*parts).hex()] = {str(it[0]) for it in places}
+
+
 def patched_copy(out, probes, sites, source="src/highway", traps=None):
     """Returns a wrapper for rustc that takes it in place of `source`."""
     shutil.rmtree(out, ignore_errors=True)
@@ -115,22 +153,40 @@ def patched_copy(out, probes, sites, source="src/highway", traps=None):
             text = text.replace(old, new)
         file.write_text(text + probe.source())
     wrapper = out / "rustc.sh"
-    swap = f'case "$a" in {source}/lib.rs | */{source}/lib.rs) a={out}/src/lib.rs; set -- "$@" --cap-lints=allow;; esac'
+    swap = f'case "$a" in {source}/lib.rs | */{source}/lib.rs) a={out}/src/lib.rs; set -- "$@" --cap-lints=allow;;'
+    # It gets into all symbols, and cargo derives it from paths.
+    swap += " metadata=*) a=metadata=$CARGO_PKG_VERSION;; esac"
     wrapper.write_text(f'#!/bin/sh\nfor a; do shift; {swap}; set -- "$@" "$a"; done\nexec "$@"\n')
     wrapper.chmod(0o755)
     return wrapper
+
+
+def export_only(out, files):
+    """The modules with these files. What they do not need is left out, so that a change to it makes no difference."""
+    lib, wanted = out / "src" / "lib.rs", {re.match(r"\w+", it)[0] for it in files}
+    text = re.sub(rf"^pub (?!(mod|use) ({'|'.join(wanted)})\b)", "pub(crate) ", lib.read_text(), flags=re.M)
+    others = {it: {it} for it in re.findall(r"\bmod (\w+);", text)}
+    others |= {a: {a, *re.findall(r"\w+", b)} for a, b in re.findall(r"^pub\S* use (\w+)::([^;]*)", text, re.M)}
+    wanted |= {it for it in others if re.search(rf"^ .*\b{it}::", text, re.M)}
+    while wanted:
+        others = {a: b for a, b in others.items() if a not in wanted}
+        sources = [it for name in wanted for tail in (".rs", "/**/*.rs") for it in lib.parent.glob(name + tail)]
+        paths = re.findall(r"\bcrate::[^;(]*", "".join(it.read_text() for it in sources))
+        wanted = {a for a, b in others.items() if b & set(re.findall(r"\w+", " ".join(paths)))}
+    lib.write_text(re.sub(rf"^(pub\(crate\) )?(mod|use) ({'|'.join(others)})\b[^;]*;", "", text, flags=re.M))
 
 
 def rust_image(arch, probes, crate="bun_highway", source="src/highway"):
     """`crate` as cargo builds it for a release, from a copy of `source` with the probes."""
     out = BUILD / arch / crate
     wrapper = patched_copy(out, probes, [], source)
+    export_only(out, [it.file for it in probes])
     env = os.environ | {"RUSTC_WORKSPACE_WRAPPER": str(wrapper), "CARGO_TARGET_DIR": str(BUILD / "cargo")}
     cargo = ["cargo", "rustc", "-p", crate, "--lib", "--release", "--target", TARGETS[arch], "--"]
-    flags = ["-Cforce-frame-pointers=yes", "-Crelocation-model=static", CPUS[arch]]
+    flags = [*FLAGS["rustc"]["all"], FLAGS["rustc"][arch]]
     run(*cargo, *flags, f"--emit=llvm-ir={out}/crate.ll,obj={out}/rustc.o", cwd=ROOT, env=env)
     image = Image(arch, out / "crate.ll", out / "rustc.o")
-    baseline = run("rustc", "--print=cfg", "--target", TARGETS[arch], CPUS[arch], cwd=ROOT)
+    baseline = run("rustc", "--print=cfg", "--target", TARGETS[arch], flags[-1], cwd=ROOT)
     for features in image.features.values():
         features.update(re.findall(r'target_feature="(.*)"', baseline))
     for probe in probes:
@@ -190,6 +246,7 @@ class Image:
     def __init__(self, arch, ir, reference):
         """`reference` is the object that the compiler made of it."""
         self.values, self.reference = {}, reference
+        fingerprint(ir)
         lines = ir.read_text().split("\n")
         metadata = dict(it.split(" = ", 1) for it in lines if re.match(r"!\d+ = ", it))
         attributes = dict(it.split(" = ", 1) for it in lines if it.startswith("attributes #"))

@@ -2,7 +2,7 @@
 
 The hot loops of Bun's zlib, Brotli and zstd codecs are SIMD C++, assembly and `unsafe` Rust, without bounds checks. This tool proves that they do not need any.
 
-A test tries some inputs, and a fuzzer tries many. This covers **all** inputs, sizes and numbers of iterations, including those that take a hash collision or a race with another thread. Nothing here ships, and CI does not run it.
+A test tries some inputs, and a fuzzer tries many. This covers **all** inputs, sizes and numbers of iterations, including those that take a hash collision or a race with another thread. Nothing here ships. [CI](#in-ci) runs it for the kernels that a pull request changes.
 
 ## How it works
 
@@ -73,7 +73,7 @@ After a change to a file, run its row. Each covers x64 and arm64, and all SIMD t
 | `highway_deflate.cpp`                                                     | safe                                                                  | `./prove_ir.py '^deflate'`                                             | 3          |
 | `highway_zlib.cpp`, `highway_checksums.cpp`                               | safe                                                                  | `./prove_ir.py '^(zlib\|checksums)'`                                   | 0.3        |
 | `highway_inflate.cpp`                                                     | safe                                                                  | `./prove_ir.py '^inflate'`                                             | 3          |
-| `highway_brotli_quick.cpp` (quality 2-9)                                  | safe                                                                  | `./prove_ir.py '^brotli_quick'`                                        | 4          |
+| `highway_brotli_quick.cpp` (quality 0-9)                                  | safe                                                                  | `./prove_ir.py '^brotli_quick'`                                        | 4          |
 | `highway_brotli.cpp` (10-11)                                              | safe                                                                  | `./prove_ir.py '^brotli_encoder'`                                      | 0.2        |
 | `highway_zstd_stages.cpp` (level 1-4, entropy coding), `highway_zstd.cpp` | safe                                                                  | `./prove_ir.py '^zstd_(search\|encoder)'`                              | 3          |
 | `highway_zstd_ladder.cpp` (5-22)                                          | safe                                                                  | `./prove_ir.py '^zstd_ladder'`                                         | 4          |
@@ -87,7 +87,7 @@ After a change to a file, run its row. Each covers x64 and arm64, and all SIMD t
 - The safe Rust around the kernels (but for the row above), and the bindings in `src/runtime` and `src/http`.
 - That the Brotli 2-9 encoder never trips an `assert!` of its wrapper, and `Words::shared`, `Spare::size` and `Drop` in that.
 - Stack sizes, timing and speculative execution.
-- It compiles for Linux, with its own copy of the flags that matter (`prover/ir/build.py`), such as `-fwrapv`. Keep them in step with `scripts/build/flags.ts`.
+- Other systems than Linux, and the precompiled header. The flags are in `prover/flags.json`, which a source lint compares with those of the build.
 
 ## Why believe it
 
@@ -106,11 +106,28 @@ A green run is only as good as the prover (`prover/`, 9,000 lines), the solvers,
 On Linux x64, after `bun bd`, with LLVM's tools, `qemu-aarch64` and an arm64 sysroot in `/usr/aarch64-linux-gnu`:
 
 ```sh
-pip install z3-solver bitwuzla capstone pyelftools
-./prove_ir.py '^zlib:copy_match/x64'
+pip install -r requirements.txt
+./prove_ir.py '^zlib:copy_match/x64' --module zlib
 ```
 
-The argument is a regular expression for the names of kernels. The exit code is 0 if all is proved. `PROVE_TIMEOUT` (seconds for a query, the times above are with 600), `PROVE_BUILD_DIR` (one for each run at a time), `PROVE_SOLVER=z3` and `BUN_CODEGEN_DIR` change the defaults.
+The argument is a regular expression for the names of kernels. `--module` saves compiling what other files in `kernels/` are about. The exit code is 0 if all is proved. With `PROVE_CACHE=<directory>/<file>`, what has been proved once is not proved again. `PROVE_TIMEOUT` (seconds for a query), `PROVE_RETRIES`, `PROVE_BUILD_DIR` (one for each run at a time), `PROVE_SOLVER=z3` and `BUN_CODEGEN_DIR` change the defaults.
+
+## In CI
+
+`.github/workflows/prove-kernels.yml` runs `./ci.py plan`, then `./ci.py prove <shard>` on up to six machines. Both also work locally, and `PROVE_MODULES=<pattern>` narrows the plan.
+
+| Left out      | If it has been proved with the same                                                                         |
+| ------------- | ----------------------------------------------------------------------------------------------------------- |
+| A kernel      | LLVM IR, text of the lines that have code, specification, prover, compilers, solvers and version of Highway |
+| An obligation | formula, solvers and code that asks them (`DECIDERS` in `prover/proved.py`)                                 |
+
+So a comment costs only the plan, and a change to `prover/` or a compiler runs all kernels, but only asks the solvers what is new.
+
+- Runs hand the hashes on as artifacts, whose origin is known, unlike that of an entry in the cache of GitHub Actions. `main` and forks only take them from `main`. A branch in this repository also takes its own, so who can push can fake a green check, until `main` proves it again.
+- What is `unknown` is tried with four times the time, and then with z3. If it stays unknown the job fails. Running it again goes on from there.
+- `minutes.txt` has the time for a kernel, from the first pattern that matches. It only serves to balance the shards.
+- A weekly run covers what `paths` leaves out: `bun_core`, which the Brotli decoder uses, `Cargo.toml` and the headers of Ubuntu. "Run workflow" proves everything from scratch.
+- Most runners have no AVX-512. After adding such an instruction to the prover, run its row on a processor that has.
 
 ## When it fails
 

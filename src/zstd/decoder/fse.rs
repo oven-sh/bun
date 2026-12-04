@@ -122,22 +122,6 @@ pub(crate) struct Spread<const PADDED: usize> {
     pub(crate) stride: usize,
 }
 
-/// Each of `values`, less how many of the first `count` of `others` are below it.
-#[inline(always)]
-fn less_those_below(
-    values: &[i16; USED_MAX],
-    others: &[i16; USED_MAX],
-    count: usize,
-) -> [i16; USED_MAX] {
-    let mut results = *values;
-    for other in others.iter().take(count) {
-        for (result, value) in results.iter_mut().zip(values) {
-            *result = result.wrapping_sub((other < value).into());
-        }
-    }
-    results
-}
-
 impl<const PADDED: usize> Spread<PADDED> {
     const MAX: usize = PADDED - FILL;
     pub(crate) const EMPTY: Self = Self {
@@ -153,14 +137,16 @@ impl<const PADDED: usize> Spread<PADDED> {
         let step = fse_table_step(size);
         let inverse = step.wrapping_mul(2usize.wrapping_sub(step * step));
         self.stride = inverse.wrapping_mul(2usize.wrapping_sub(step.wrapping_mul(inverse)));
-        let mut start = 0usize;
+        let (mut rare, mut rare_len, mut start) = ([0; USED_MAX], 0usize, 0usize);
         for (symbol, &count) in counts.iter().enumerate() {
-            if count < 0 {
-                return self.fill_with_rare(counts, size);
-            }
-            let end = start.plus(count as usize);
+            *rare.at_mut(rare_len % USED_MAX) = symbol as u8;
+            rare_len = rare_len.plus((count < 0).into());
+            let end = start.plus(count.max(0) as usize);
             self.set(start, end, symbol as u8);
             start = end;
+        }
+        if let Some(rare @ [_, ..]) = rare.get(..rare_len) {
+            self.add_rare(counts, rare, size);
         }
     }
 
@@ -168,7 +154,7 @@ impl<const PADDED: usize> Spread<PADDED> {
     #[inline(always)]
     fn set(&mut self, mut start: usize, end: usize, symbol: u8) {
         loop {
-            let (_, rest) = self.symbols.split_at_mut(start % Self::MAX);
+            let (_, rest) = self.symbols.split_at_mut(start.min(Self::MAX));
             if let Some(symbols) = rest.first_chunk_mut() {
                 *symbols = [symbol; FILL];
             }
@@ -181,29 +167,74 @@ impl<const PADDED: usize> Spread<PADDED> {
 
     /// They get the last rows, which the others skip.
     #[inline(always)]
-    fn fill_with_rare(&mut self, counts: &[i16], size: usize) {
-        let ([mut common, mut rare], mut starts) = ([[0; USED_MAX]; 2], [0; USED_MAX]);
-        let (mut common_len, mut rare_len, mut rows) = (0usize, 0usize, 0i16);
-        for (symbol, &count) in counts.iter().enumerate() {
-            *common.at_mut(common_len % USED_MAX) = symbol as u8;
-            *rare.at_mut(rare_len % USED_MAX) = symbol as u8;
-            common_len = common_len.plus((count > 0).into());
-            rare_len = rare_len.plus((count < 0).into());
-            rows = rows.wrapping_add(count.max(0));
-            *starts.at_mut(common_len % USED_MAX) = rows;
+    fn add_rare(&mut self, counts: &[i16], rare: &[u8], size: usize) {
+        let stride = self.stride;
+        let places = (0..rare.len()).map(|index| (!index).wrapping_mul(stride) & (size - 1));
+        let (mut skipped, mut sum) = ([0u64; 8], 0);
+        for place in places.clone() {
+            *skipped.at_mut(place / 64) |= 1 << (place % 64);
         }
-        let place = |row: usize| (row as i16).wrapping_mul(self.stride as i16) & (size - 1) as i16;
-        let skipped = core::array::from_fn(|index| place(!index));
-        let common_rows_before = less_those_below(&skipped, &skipped, rare_len);
-        let lowered = less_those_below(&starts, &common_rows_before, rare_len);
-        let (mut start, ends) = (0, starts.iter().zip(&lowered).skip(1));
-        for (&symbol, (&end, &lowered)) in common.iter().zip(ends).take(common_len) {
-            let end = i32::from(end).times(2).minus(lowered.into()) as usize;
-            self.set(start, end, symbol);
+        let up_to = skipped.map(|it| {
+            sum = sum.plus(it.count_ones());
+            sum
+        });
+        let mut skips_by_symbol = [0u8; 128];
+        for place in places.clone() {
+            let from_here = (skipped.at(place / 64) >> (place % 64)).count_ones();
+            let without = place.minus(up_to.at(place / 64).minus(from_here) as usize);
+            let skips = skips_by_symbol.at_mut((*self.symbols.at(without % Self::MAX)).into());
+            *skips = skips.plus(1);
+        }
+        let mut start = 0usize;
+        for (symbol, (&count, skips)) in counts.iter().zip(skips_by_symbol).enumerate() {
+            let end = start.plus(count.max(0) as usize).plus(skips.into());
+            self.set(start, end, symbol as u8);
             start = end;
         }
-        for (&place, &symbol) in skipped.iter().zip(&rare).take(rare_len) {
-            *self.symbols.at_mut(place as usize % Self::MAX) = symbol;
+        for (place, &symbol) in places.zip(rare) {
+            *self.symbols.at_mut(place % Self::MAX) = symbol;
         }
+    }
+}
+
+#[test]
+#[expect(clippy::indexing_slicing, reason = "a test")]
+fn symbols_are_spread_as_in_the_rfc() {
+    let mut seed = 1u32;
+    let mut below = |limit: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % limit
+    };
+    for round in 0..if cfg!(miri) { 50 } else { 20_000 } {
+        let log = 5 + round % 5;
+        let (size, rare_in_8, unit) = (1 << log, below(9), 1 << below(7));
+        let (mut counts, mut left) = (vec![], size);
+        while left != 0 {
+            let count = match (counts.len(), below(8) < rare_in_8) {
+                (52, _) => left as i16,
+                (_, true) => -1,
+                _ => (unit * below(4)).min(left) as i16,
+            };
+            left -= usize::from(count.unsigned_abs());
+            counts.push(count);
+        }
+        let (mut expected, mut common, mut row) = (vec![0; size], size, 0);
+        for (symbol, _) in (0..).zip(&counts).filter(|(_, it)| **it < 0) {
+            common -= 1;
+            expected[common] = symbol;
+        }
+        for (symbol, &count) in (0..).zip(&counts) {
+            for _ in 0..count {
+                expected[row] = symbol;
+                row = (row + fse_table_step(size)) % size;
+                while row >= common {
+                    row = (row + fse_table_step(size)) % size;
+                }
+            }
+        }
+        let mut spread = Spread::<{ 512 + FILL }>::EMPTY;
+        spread.fill(&counts, log);
+        let rows = (0..size).map(|it| spread.symbols[it.wrapping_mul(spread.stride) % size]);
+        assert_eq!(rows.collect::<Vec<_>>(), expected, "{counts:?}");
     }
 }

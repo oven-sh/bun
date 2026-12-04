@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import z3
 from z3 import BitVec, BitVecVal, Bool, If
 
-from ..build import ROOT, TARGETS, run
+from .. import proved
+from ..build import ROOT, TARGETS, compilers, run
 from ..difftest import random_bytes
 from ..solve import check
 from ..values import Value, formula, known, variables
@@ -18,7 +19,7 @@ from .parse import Parser
 from .semantics import SEMANTICS, name_of, undefined
 from .state import State
 
-SLOT, SLOTS, OBJECT = 64, 4, 1 << 18
+SLOT, SLOTS, OBJECT = 64, 6, 1 << 18
 FEATURES = {"x64": "+avx2,+bmi,+bmi2,+lzcnt,+popcnt", "arm64": "+neon"}
 AVX512 = ",+avx512bw,+avx512vl,+avx512vbmi,+avx512vbmi2"
 EMULATORS = {"x64": [], "arm64": ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"]}
@@ -94,7 +95,7 @@ class Machine(State):
         if it.type.kind == "ptr" and it.opcode in ("getelementptr", "select"):
             self.result = Value.of(self.result.term - self.object.anchor, self.result.poison)
 
-    masks_hide = False
+    masks_hide, compares_bits = False, True
     bits_of_float = staticmethod(z3.fpToIEEEBV)
 
     def violates(self, what, condition):
@@ -176,9 +177,11 @@ def leaks_poison(it):
         return Machine(it, {a: Value.join(byte(f"{a}.{at}") for at in range(b.size)) for a, b in inputs_of(it).items()})
 
     first, second = machine("first."), machine("second.")
-    if all(isinstance(byte, bool) or z3.is_or(byte) and it.type.kind in ("int", "float") for byte in first.result.poisons):
-        needed = {f"{name.removeprefix('first.')}.poison" for name in variables(first.result.term) if "first." in name}
-        if all(needed <= {str(a) for a in formula(byte).children()} for byte in first.result.poisons):
+    is_float = it.type.lane.kind == "float"
+    if all(isinstance(byte, bool) or z3.is_or(byte) and (is_float or it.type.kind == "int") for byte in first.result.poisons):
+        needed = lambda lane: {f"{a.removeprefix('first.')}.poison" for a in variables(lane.term) if "first." in a}
+        lanes = first.result.split(it.type.lane.size) if is_float else [first.result]
+        if all(needed(a) <= set(map(str, formula(byte).children())) for a in lanes for byte in a.poisons):
             return False
     pairs = zip(first.result.split(1), second.result.split(1))
     return any(check([*first.required, z3.Not(formula(a.poison)), a.term != b.term])[0] != "unsat" for a, b in pairs)
@@ -191,11 +194,18 @@ def differences(module, code, parallel):
         Parser(module, text).statement() for text in sorted({shape(it) for it in code if is_pure(it) and fits(it)})
     ]
     shapes = [it for it in shapes if not (it.opcode == "insertvalue" and it.operands[1].type.kind == "ptr")]
-    expected = dict(parallel(cases, shapes))
-    yield from (f"{it.text}: poison leaks" for it in shapes if expected[it][1])
-    yield from (f"{it.text}: too few cases" for it in shapes if sum(not all(a[2]) for a in expected[it][0]) < 10)
-
     lines = [it for it in module.lines if it.startswith(("target ", "%"))]
+    types, tools = proved.hashed(*lines), compilers()
+    has_types = lambda it: bool(re.search(r"%(?!r\b|in\d)", it.text))
+    key = lambda it: proved.hashed(proved.PROVER, tools, module.target, it.text, types * has_types(it))
+    shapes = [it for it in shapes if not proved.has(key(it))]
+    expected = dict(parallel(cases, shapes, True))
+    wrong = {it: "poison leaks" for it in shapes if expected[it][1]}
+    wrong |= {it: "too few cases" for it in shapes if sum(not all(a[2]) for a in expected[it][0]) < 10}
+    if "avx512_vbmi2" not in Path("/proc/cpuinfo").read_text() and any("avx512" in it.text for it in shapes):
+        print("::warning::this processor has no AVX-512 to compare with")
+        shapes, proved.is_complete = [it for it in shapes if "avx512" not in it.text], False
+
     lines += [f"@object = global [{OBJECT} x i8] zeroinitializer"]
     lines += [
         f'attributes #0 = {{ "target-features"="{FEATURES[module.target]}{AVX512 * any("avx512" in it.text for it in shapes)}" }}'
@@ -209,7 +219,6 @@ def differences(module, code, parallel):
     all_ = [(index, it, case) for index, it in enumerate(shapes) for case in expected[it][0]]
     records = b"".join(case[0] + index.to_bytes(4, "little") for index, _, case in all_)
     out = subprocess.run([*EMULATORS[module.target], program], input=records, capture_output=True, check=True).stdout
-    wrong = {}
     for at, (_, it, (record, result, poisons)) in enumerate(all_):
         mask = 1 if it.type.text == "i1" else 255
         if any((a ^ b) & mask and not poison for a, b, poison in zip(result, out[SLOT * at :], poisons)):
@@ -231,4 +240,6 @@ def differences(module, code, parallel):
         lanes = zip(found.strip("{ }").split(", "), poisons[:: it.type.lane.size if it.type.lane.bits else 8])
         if any(lane == "poison" and not poison for lane, poison in lanes):
             wrong[it] = f"poison from {record.hex()}"
+    for it in set(shapes) - wrong.keys():
+        proved.add(key(it))
     yield from (f"{it.text}: {what}" for it, what in wrong.items())

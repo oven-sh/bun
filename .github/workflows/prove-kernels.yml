@@ -1,0 +1,105 @@
+name: Prove kernels
+
+# See scripts/prove-kernels/README.md.
+permissions:
+  contents: read
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      from-scratch:
+        description: Prove everything again
+        type: boolean
+        default: true
+  schedule:
+    - cron: "17 7 * * 0"
+  # `ci.py plan` fails if a file with code that is proved is missing here.
+  pull_request:
+    paths: &paths
+      - "src/highway/**"
+      - "src/pod/**"
+      - "src/brotli/**"
+      - "src/zstd/decoder/format.rs"
+      - "src/jsc/bindings/highway_brotli*"
+      - "src/jsc/bindings/highway_checksums*"
+      - "src/jsc/bindings/highway_deflate*"
+      - "src/jsc/bindings/highway_dispatch.h"
+      - "src/jsc/bindings/highway_inflate*"
+      - "src/jsc/bindings/highway_zlib*"
+      - "src/jsc/bindings/highway_zstd*"
+      - "scripts/prove-kernels/**"
+      - "scripts/build/deps/highway.ts"
+      - "scripts/build/ci-images/spec.ts"
+      - "patches/highway/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/prove-kernels.yml"
+      - ".github/actions/prove-kernels-setup/**"
+  push:
+    branches: [main]
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUN_VERSION: "1.4.4"
+  LLVM_VERSION_MAJOR: "23"
+  BUN_CODEGEN_DIR: ${{ github.workspace }}/build/debug/codegen
+
+jobs:
+  plan:
+    if: github.repository == 'oven-sh/bun'
+    # Not `latest`: the headers of libstdc++ get into what is proved.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prove-kernels-setup
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          FROM_SCRATCH: ${{ inputs.from-scratch }}
+        run: scripts/prove-kernels/ci.py plan
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: plan
+          path: build/prove-kernels/proved
+          overwrite: true
+          retention-days: 30
+
+  prove:
+    name: ${{ matrix.shard }}
+    needs: plan
+    if: needs.plan.outputs.shards != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+      ARTIFACT: ${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prove-kernels-setup
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: exec scripts/prove-kernels/ci.py prove "$SHARD"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        # The next run goes on from where this one failed or was cancelled.
+        if: always()
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: build/prove-kernels/proved/*.${{ env.ARTIFACT }}
+          retention-days: 30

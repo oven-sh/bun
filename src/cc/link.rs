@@ -435,16 +435,6 @@ impl Link {
             self.fail(NO_MEMORY.into());
         }
     }
-    /// For code that the caller writes to memory.
-    pub fn room_for_code(&mut self, size: u32) -> Option<u64> {
-        self.finish();
-        let at = self.bump(CODE, size as u64, 32);
-        self.pieces[CODE].at = self.top[CODE];
-        if !self.memory.as_mut()?.provide(at..self.top[CODE]) {
-            self.fail(NO_MEMORY.into());
-        }
-        self.error.is_none().then_some(self.base + at as u64)
-    }
     #[inline(always)]
     fn end_of(&self, area: usize) -> u64 {
         let end_of_code = match self.target.arch {
@@ -506,7 +496,7 @@ impl Link {
             hash: 0,
         })
     }
-    pub fn global(&mut self, name: &[u8], is_fn: bool) -> u32 {
+    pub(crate) fn global(&mut self, name: &[u8], is_fn: bool) -> u32 {
         let h = hash(name);
         let mut mask = self.table.n() - 1;
         let mut i = h & mask;
@@ -842,7 +832,7 @@ impl Link {
         !self.sealed || (!self.defines(g) && self.syms[self.aliased(g)].fl & G_IMPORT == 0)
     }
     /// The address that a program sees.
-    pub fn final_address(&mut self, g: u32) -> u64 {
+    pub(crate) fn final_address(&mut self, g: u32) -> u64 {
         let g = self.aliased(g);
         let s = self.syms[g];
         if self.indirect
@@ -853,6 +843,9 @@ impl Link {
         }
         if s.addr != 0 || s.fl & G_IMPORT != 0 {
             s.addr
+        } else if self.defines(g) {
+            self.fail(format!("undefined symbol \"{}\"", lossy(self.name(g))));
+            0
         } else {
             self.import(g)
         }
@@ -961,7 +954,9 @@ impl Tu {
     }
     pub(crate) fn compile_what_is_used(&mut self) -> Res {
         let mut i = 0;
-        if !self.g.link.indirect {
+        if self.g.optimizes_ahead() {
+            return self.optimize_what_is_used();
+        } else if !self.g.link.indirect {
             while i < self.g.link.wanted.n() {
                 let g = self.g.link.wanted[i];
                 self.compile_if_skipped(g)?;

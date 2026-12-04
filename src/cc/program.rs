@@ -78,7 +78,6 @@ pub trait Memory: Send {
 /// What a program needs that runs where it is compiled.
 pub struct Machine {
     pub memory: Box<dyn Memory>,
-    pub backend: Option<Box<dyn Backend>>,
     /// The address of code that calls `Compiler::first_call`.
     pub first_call: u64,
     /// The address of code that calls `Compiler::counter_ran_out`.
@@ -95,6 +94,12 @@ pub struct Diagnostic {
     pub line: u32,
     pub column: u32,
     pub line_text: Vec<u8>,
+}
+
+impl Diagnostic {
+    pub fn is_about_undefined_symbol(&self) -> bool {
+        self.message.starts_with("undefined ")
+    }
 }
 
 #[derive(Copy, Clone, Default)]
@@ -131,7 +136,7 @@ impl Tuning {
 /// A larger program is compiled function by function, each at its first call.
 const MOST_BYTES_COMPILED_AT_ONCE: u64 = 1 << 20;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub target: Target,
     pub include_dirs: Vec<Vec<u8>>,
@@ -167,8 +172,11 @@ pub struct Options {
     pub asked_for: Vec<Vec<u8>>,
     /// Where the counter of every function starts, whatever its size.
     pub optimizes_after: Option<u32>,
+    /// Among the `static` functions. That takes longer.
+    pub leaves_out_what_is_unused: bool,
 }
 
+#[derive(Clone)]
 pub struct Library {
     pub name: Vec<u8>,
     pub is_required: bool,
@@ -235,6 +243,8 @@ pub(crate) struct Global {
     pub(crate) lazy: bool,
     /// Keeps the tokens of a skipped body instead of pairing up braces in the text.
     pub(crate) captures_bodies: bool,
+    /// Bodies that have been skipped.
+    pub(crate) to_check: Vec<u32>,
     pub(crate) stack_limit: usize,
     pub(crate) text: Text,
     pub(crate) known_names: u32,
@@ -293,6 +303,9 @@ pub(crate) struct Generators {
 }
 
 impl Global {
+    pub(crate) fn optimizes_ahead(&self) -> bool {
+        self.backend.is_some() && !self.link.runs_here()
+    }
     pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr) {
         let (link, tuning) = (&mut self.link, &self.tuning);
         match self.options.target.arch {
@@ -396,19 +409,20 @@ impl Compiler {
         host: Box<dyn Host>,
         options: Options,
         machine: Option<Machine>,
+        backend: Option<Box<dyn Backend>>,
         sources: &[Source<'_>],
         stack_limit: usize,
     ) -> Result<Compiler, Diagnostic> {
-        let (mut memory, mut backend, mut ways) = (None, None, None);
+        let (mut memory, mut ways) = (None, None);
         if let Some(it) = machine {
-            (memory, backend) = (Some(it.memory), it.backend);
+            memory = Some(it.memory);
             ways = Some((it.context, it.first_call, it.counter_ran_out));
         }
         let mut g = Global {
             features_of_machine: ways.map_or(0, |_| features::of_this_machine()),
             link: Link::new(host, options.target, memory),
+            backend: backend.filter(|_| options.target.suits_backend()),
             options,
-            backend,
             stack_limit,
             text: Text::new(),
             bodies: UVec::with_first(1, stmt::Body::NONE),
@@ -487,6 +501,8 @@ impl Compiler {
             }
         } else {
             g.tuning = Tuning::FOR_IMAGE;
+            g.lazy = g.optimizes_ahead();
+            g.options.leaves_out_what_is_unused = true;
         }
 
         let bytes = files.first().map_or(0, |it| it.1);
@@ -628,7 +644,10 @@ impl Tu {
         self.choose_among_weak_definitions();
         self.export_main_of_object();
         for f in core::mem::take(&mut self.g.may_define_labels) {
-            self.compile_if_skipped(f)?;
+            match self.g.optimizes_ahead() {
+                true => self.g.link.want(f),
+                false => self.compile_if_skipped(f)?,
+            }
         }
         let asked_for: Vec<u32> = (self.g.options.asked_for.iter())
             .map(|name| self.g.link.global(name, false))
@@ -636,7 +655,8 @@ impl Tu {
         for &g in &asked_for {
             self.g.link.define_ahead_of_host(g);
         }
-        let is_complete = !self.g.lazy || self.g.link.objects.may_add_constructors();
+        let is_complete =
+            !self.g.lazy || !self.g.link.runs_here() || self.g.link.objects.may_add_constructors();
         if is_complete {
             let l = &mut self.g.link;
             let listed = [&l.ctors, &l.dtors].into_iter().flatten().map(|it| it.1);
@@ -649,6 +669,8 @@ impl Tu {
                     l.final_address(f);
                 }
             }
+            self.compile_what_is_used()?;
+            self.check_what_is_unused()?;
             self.compile_what_is_used()?;
             self.finish_linking()?;
         }

@@ -81,8 +81,13 @@ impl Registers {
     }
 
     pub(super) fn for_generator(&self, set: Set) -> u64 {
-        let set = set & self.of_variables;
-        set as u32 as u64 | ((set >> VECTOR0) as u64) << self.first_vector
+        self.for_optimizer(set & self.of_variables)
+    }
+
+    /// It has as many of the one kind as of the other.
+    pub(super) fn for_optimizer(&self, set: Set) -> u64 {
+        let of_a_kind = one(self.first_vector) - 1;
+        (set & of_a_kind | (set >> VECTOR0 & of_a_kind) << self.first_vector) as u64
     }
 }
 

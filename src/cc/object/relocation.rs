@@ -61,7 +61,16 @@ pub(super) fn shift_of_offset(instruction: u32) -> u32 {
 }
 
 impl Link {
-    pub(super) fn word_with_address(&mut self, g: u32, addend: i64) -> u32 {
+    pub(crate) fn relocate_later(&mut self, at: u32, kind: Kind, symbol: u32, addend: i64) {
+        self.objects.relocations.push(Relocation {
+            at,
+            kind,
+            symbol,
+            addend,
+        });
+    }
+
+    pub(crate) fn word_with_address(&mut self, g: u32, addend: i64) -> u32 {
         let word = self.bump(SLOTS, 8, 8);
         self.write(word, &addend.to_le_bytes());
         self.pending.push([word, g]);

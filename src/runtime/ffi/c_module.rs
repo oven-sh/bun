@@ -237,9 +237,9 @@ mod platform {
             let image = Image::load(&Process::new(symbol), bytes, directory);
             image.map(|image| Code::Image(image, bytes.into()))
         } else {
-            let purpose = Purpose::Run(c_process::backend(engine));
-            let options = Options::new(Target::HOST);
-            compile(Arc::new(Process::new(symbol)), options, purpose, &[source]).map(Code::Program)
+            let (process, options) = (Arc::new(Process::new(symbol)), Options::new(Target::HOST));
+            let backend = c_process::backend(engine);
+            compile(process, options, Purpose::Run, backend, &[source]).map(Code::Program)
         };
         let code = code.map_err(|error| {
             watch(&error.path);

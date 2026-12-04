@@ -178,6 +178,8 @@ pub(crate) const CALL_TWICE: u8 = 2;
 pub(crate) const CALL_NORETURN: u8 = 4;
 pub(crate) const CALL_MULTI: u8 = 8;
 pub(crate) const CALL_DIRECT: u8 = 16;
+/// Also of `GADDR`, for the optimizing code generator: the symbol is out of reach, or its code may change.
+pub(crate) const THROUGH_WORD: u8 = 64;
 pub(crate) const CALL_PAIR: u8 = 32; // the halves of the result go to variables of their own
 // Of a function.
 pub(crate) const FN_VARARG: u32 = 1;
@@ -218,20 +220,31 @@ pub struct FnIr {
     pub(crate) func: u32,
 }
 
+consts! { Rk: R_NEAR32, R_BRANCH26, R_PAGE21, R_OFFSET_IN_PAGE }
+consts! { Rt: T_SYMBOL, T_WORD_WITH_ADDRESS, T_WORD_WITH_CODE }
+/// What the optimizing code generator makes use of, by our names.
+pub(crate) const FEATURES_OF_BACKEND: [&[u8]; 10] = [
+    b"avx", b"avx2", b"lzcnt", b"bmi", b"f16c", b"lse", b"fp16", b"frintts", b"sha3", b"dotprod",
+];
+
 /// As `JSC::AOT::C::hashOfDeclarations()` computes it.
-pub fn hash_of_declarations(size_of_input: usize) -> u32 {
+pub fn hash_of_declarations(sizes_of_output_and_input: [usize; 2]) -> u32 {
     let lists = [
         (Mt::NAMES, 0),
         (Op::NAMES, 0),
         (Cc::NAMES, "C_".len()),
         (St::NAMES, "S_".len()),
         (Bk::NAMES, "B_".len()),
+        (Rk::NAMES, "R_".len()),
+        (Rt::NAMES, "T_".len()),
     ];
     let names = lists.into_iter().flat_map(|(list, prefix)| {
         list.as_bytes()
             .split_inclusive(|c| !c.is_ascii_alphanumeric() && *c != b'_')
             .flat_map(move |name| &name[prefix..])
+            .filter(|c| c.is_ascii_alphanumeric() || **c == b',')
     });
+    let features = FEATURES_OF_BACKEND.map(|it| [it, b","].concat()).concat();
     let sizes = [
         size_of::<Node>(),
         size_of::<Stmt>(),
@@ -240,7 +253,8 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
         size_of::<FnIr>(),
         size_of::<Bound>(),
         size_of::<Manner>(),
-        size_of_input,
+        size_of::<crate::tier::Reference>(),
+        size_of::<crate::tier::Save>(),
     ];
     let bits = [
         F_VOL,
@@ -252,6 +266,7 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
         CALL_MULTI,
         CALL_DIRECT,
         CALL_PAIR,
+        THROUGH_WORD,
         V_ADDR,
         V_VOLATILE,
         V_SAME,
@@ -283,13 +298,15 @@ pub fn hash_of_declarations(size_of_input: usize) -> u32 {
         FN_VARARG,
         FN_ALLOCA,
         FN_FRAME,
+        FN_ENTRY_POINT,
         FN_VEX,
         FN_256,
         FN_512,
     ];
-    names
+    (names.chain(&features))
         .map(|&c| (c | 0x20) as u32)
         .chain(sizes.map(|size| size as u32))
+        .chain(sizes_of_output_and_input.map(|size| size as u32))
         .chain(bits.map(u32::from))
         .chain(words)
         .fold(2166136261, |hash, value| {

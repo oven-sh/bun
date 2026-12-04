@@ -48,11 +48,11 @@ thread_local! {
 
 unsafe extern "C" {
     safe fn Bun__onExit();
-    fn Bun__C__optimize(input: *const c_void) -> *mut c_void;
+    fn Bun__C__optimize(input: *const c_void);
     safe fn Bun__C__hashOfDeclarations() -> u32;
 }
 
-unsafe extern "C" fn initialize_and_optimize(input: *const c_void) -> *mut c_void {
+unsafe extern "C" fn initialize_and_optimize(input: *const c_void) {
     static INITIALIZED: Once = Once::new();
     INITIALIZED.call_once(|| bun_jsc::initialize(Default::default()));
     // SAFETY: passed on from the compiler.
@@ -77,6 +77,11 @@ fn backend_of(engine: Engine) -> Option<Backend> {
 
 pub(super) fn backend(engine: Engine) -> Option<Backend> {
     bun_removable_features::call_removable!(Jit, ReturnDefault, backend_of, engine)
+}
+
+#[unsafe(no_mangle)]
+fn __bun_runtime_backend_for_c() -> Option<Backend> {
+    backend(Engine::StartsWhenNeeded)
 }
 
 fn call_last_first(handlers: &Mutex<Vec<Handler>>, is_due: &dyn Fn(usize) -> bool) {

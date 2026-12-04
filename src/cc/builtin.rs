@@ -64,15 +64,17 @@ const L_COPYSIGN: u8 = 119;
 const L_CREAL: u8 = 120;
 const L_CIMAG: u8 = 121;
 const L_CONJ: u8 = 122;
+const L_MEMPCPY: u8 = 123;
 // Microsoft's, which no library has.
-const L_RETURN_ADDRESS: u8 = 123;
-const L_PLACE_OF_RETURN_ADDRESS: u8 = 124;
-const L_ALLOCA_OF_MICROSOFT: u8 = 125;
-const L_EXCEPTION_INFO: u8 = 126;
-const L_EXCEPTION_CODE: u8 = 127;
-const L_ABNORMAL_TERMINATION: u8 = 128;
+const L_RETURN_ADDRESS: u8 = 124;
+const L_PLACE_OF_RETURN_ADDRESS: u8 = 125;
+const L_ALLOCA_OF_MICROSOFT: u8 = 126;
+const L_EXCEPTION_INFO: u8 = 127;
+const L_EXCEPTION_CODE: u8 = 128;
+const L_ABNORMAL_TERMINATION: u8 = 129;
 pub(crate) static LIBC: &[(&str, u8)] = &[
     ("memcpy", L_MEMCPY),
+    ("mempcpy", L_MEMPCPY),
     ("memmove", L_MEMMOVE),
     ("memset", L_MEMSET),
     ("strlen", L_STRLEN),
@@ -382,6 +384,14 @@ impl Tu {
                     self.copy(first, s, size)
                 };
                 Some(rvx(self.comma(c, again), self.t_voidp))
+            }
+            // Not every system has it.
+            (L_MEMPCPY, 3) if (0..3).all(|i| self.nd(arg(self, i)).ty == I64) => {
+                let (size, size_again) = self.twice(arg(self, 2));
+                let call = self.call_runtime("memcpy", I64, &[arg(self, 0), arg(self, 1), size]);
+                let (first, again) = self.twice(call);
+                let end = self.bin(ADD, I64, again, size_again);
+                Some(rvx(self.comma(first, end), self.t_voidp))
             }
             (L_STRLEN, 1) => {
                 let d = *self.nd(arg(self, 0));

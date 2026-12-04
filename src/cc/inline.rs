@@ -219,6 +219,7 @@ impl Tu {
         }
         // What has never run may have errors, which are not to end the program.
         if self.g.tier.is_optimizing
+            && self.g.link.indirect
             && s.fl & G_DEFINED == 0
             && self.g.bodies[s.body].templates == [0; 2]
         {

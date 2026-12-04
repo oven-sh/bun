@@ -5,8 +5,10 @@ use crate::ir::*;
 use crate::link::*;
 use crate::program::Tuning;
 use crate::target::{Arch, Convention};
+use crate::tier::{Frame, Save};
 use crate::util::*;
 use core::mem::take;
+use core::ops::Range;
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
@@ -75,6 +77,39 @@ impl Rules {
             XMM0 + place as u8
         }
     }
+}
+/// Writes an `UNWIND_INFO`. The prologue begins with `push rbp; mov rbp, rsp`.
+pub(crate) fn describe_frame(link: &mut Link, frame: &Frame<'_>) {
+    const PUSH_NONVOL: u8 = 0;
+    const ALLOC_LARGE: u8 = 1;
+    const SET_FPREG: u8 = 3;
+    const SAVE_NONVOL: u8 = 4;
+    const SAVE_XMM128: u8 = 8;
+    const HAS_HANDLER: u8 = 3 << 3;
+    let Range { start, end } = frame.prologue;
+    let [first, end] = [start, end].map(|at| (at - frame.code.start) as u8);
+    let (saved, has_handler) = (frame.bytes_saved(), !frame.handler.is_empty());
+    let flags = if has_handler { HAS_HANDLER } else { 0 };
+    let mut info = vec![1 | flags, end, 0, RBP | saved as u8];
+    for it in frame.saves {
+        let (r, at) = (it.register as u8, saved + it.offset_from_frame_pointer);
+        let (step, unit) = match r {
+            XMM0.. => (SAVE_XMM128, 16),
+            _ => (SAVE_NONVOL, 8),
+        };
+        info.extend([end, step | r << 4, (at / unit) as u8, 0]);
+    }
+    info.extend([first + 4, SET_FPREG]);
+    if saved != 0 {
+        info.extend([first + 4, ALLOC_LARGE, saved as u8 / 8, 0]);
+    }
+    info.extend([first + 1, PUSH_NONVOL | RBP << 4]);
+    info[2] = (info.len() / 2 - 2) as u8;
+    info.resize(info.len().next_multiple_of(4), 0);
+    info.extend(&frame.handler);
+    let info = link.string(&info, 4);
+    link.functions
+        .extend([frame.code.start, frame.code.end, info]);
 }
 const PAGE: i32 = 4096;
 const PLACED: u32 = 1 << 31;
@@ -280,6 +315,7 @@ struct Gen<'a> {
     saved: u32,
     pushed: [u8; 7],
     saved_fprs: u64,
+    has_handler: bool,
     exit: u32,
     counter: u32,
     func: u32,
@@ -300,7 +336,7 @@ pub(crate) const OFFSET_OF_WIDE_VECTORS: i64 = 19 * 8;
 
 /// `jmp [slot]`, and what the slot leads to at first: `push g; jmp first_call`.
 pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
-    let at = l.bump(STUBS, 16, 16);
+    let at = l.bump(STUBS, 16, l.syms[g].align.max(16) as u64);
     let mut code = [0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0];
     code[2..6].copy_from_slice(&slot.wrapping_sub(at + 6).to_le_bytes());
     code[7..11].copy_from_slice(&g.to_le_bytes());
@@ -394,6 +430,7 @@ impl Generator {
             saved: 0,
             pushed: [0; 7],
             saved_fprs: 0,
+            has_handler: false,
             exit: self.exit,
             counter: 0,
             func: f.func,
@@ -2895,44 +2932,33 @@ impl<'a> Gen<'a> {
             at += 16;
         }
     }
-    /// Writes an `UNWIND_INFO`. The frame is made between these two places.
-    fn describe_frame(&mut self, f: &FnIr, start: u32, [first, end]: [u32; 2]) {
-        const PUSH_NONVOL: u8 = 0;
-        const ALLOC_LARGE: u8 = 1;
-        const SET_FPREG: u8 = 3;
-        const SAVE_NONVOL: u8 = 4;
-        const SAVE_XMM128: u8 = 8;
-        const HAS_HANDLER: u8 = 3 << 3;
-        let ([first, end], saved) = (
-            [first, end].map(|at| (at - start) as u8),
-            self.bytes_saved() as u8,
-        );
+    fn describe_frame(&mut self, f: &FnIr, start: u32, prologue: Range<u32>) {
         let (labels, alias) = (&self.labels, self.alias);
         let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, &|l| {
             labels[resolve(alias, l)] & !PLACED
         });
-        let flags = if handler.is_empty() { 0 } else { HAS_HANDLER };
-        let mut info = vec![1 | flags, end, 0, RBP | saved];
+        let gprs = self.pushed[..self.saved as usize].iter().copied();
         let fprs = (XMM0..XMM0 + 16).filter(|&r| self.saved_fprs >> r & 1 != 0);
-        for (r, place) in fprs.zip(0..) {
-            info.extend([end, SAVE_XMM128 | (r - XMM0) << 4, place, 0]);
-        }
-        for (&r, i) in self.pushed[..self.saved as usize].iter().zip(1..) {
-            info.extend([end, SAVE_NONVOL | r << 4, saved / 8 - i, 0]);
-        }
-        info.extend([first + 4, SET_FPREG]);
-        if saved != 0 {
-            info.extend([first + 4, ALLOC_LARGE, saved / 8, 0]);
-        }
-        info.extend([first + 1, PUSH_NONVOL | RBP << 4]);
-        info[2] = (info.len() / 2 - 2) as u8;
-        info.resize(info.len().next_multiple_of(4), 0);
-        info.extend(handler);
-        let info = self.link.string(&info, 4);
-        let end = self.here();
-        self.link.functions.extend([start, end, info]);
+        let saves: Vec<Save> = (gprs.zip((1..).map(|i| -8 * i)))
+            .chain(fprs.zip((-self.bytes_saved()..).step_by(16)))
+            .map(|(r, offset_from_frame_pointer)| Save {
+                register: r as u32,
+                offset_from_frame_pointer,
+            })
+            .collect();
+        let frame = Frame {
+            code: start..self.here(),
+            prologue,
+            saves: &saves,
+            handler,
+        };
+        describe_frame(self.link, &frame);
     }
     fn epilogue(&mut self) {
+        if self.has_handler {
+            // Handlers do not count once the epilogue has begun.
+            self.b(0x90);
+        }
         if self.fp == RBP {
             self.move_saved_fprs(0x10);
             if self.saved == 0 {
@@ -3156,6 +3182,7 @@ impl<'a> Gen<'a> {
         if self.counter != 0 {
             self.count(Tuning::COST_OF_CALL, 0);
         }
+        self.has_handler = self.rules.is_windows && f.flags & (FN_ENTRY_POINT | FN_TRY) != 0;
         let begin_of_prologue = self.here();
         if self.fp == RBP {
             self.bytes(0xe589_4855, 4);
@@ -3174,7 +3201,7 @@ impl<'a> Gen<'a> {
             self.lea(W, RSP, mem(RBP, -taken));
             self.move_saved_fprs(0x11);
         }
-        let prologue = [begin_of_prologue, self.here()];
+        let prologue = begin_of_prologue..self.here();
         let mut frame = 0;
         if self.fp == RBP {
             self.bytes(0xec8148, 7);

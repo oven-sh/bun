@@ -4,13 +4,12 @@
 #include <JavaScriptCore/AOTCFunction.h>
 #endif
 
-extern "C" void* Bun__C__optimize(const void* input)
+extern "C" void Bun__C__optimize(const void* input)
 {
 #if ENABLE(AOT)
-    return JSC::AOT::C::compile(*static_cast<const JSC::AOT::C::Input*>(input));
+    JSC::AOT::C::compile(*static_cast<const JSC::AOT::C::Input*>(input));
 #else
     UNUSED_PARAM(input);
-    return nullptr;
 #endif
 }
 

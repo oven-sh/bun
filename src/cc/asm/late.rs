@@ -224,7 +224,7 @@ impl Tu {
             };
             self.args.push(n);
         }
-        let clobbered = registers.for_generator(it.clobbered);
+        let clobbered = registers.for_optimizer(it.clobbered);
         let hows = [&how_of_results[..], &how_of_operands];
         let pattern = (self.g.link.patterns).add(&text, effects, clobbered, hows);
         let variables: Vec<u32> = results.iter().map(|&i| self.temp(types[i])).collect();

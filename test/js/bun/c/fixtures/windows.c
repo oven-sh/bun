@@ -41,10 +41,14 @@ NOINLINE static double __cdecl listed(int n, ...) {
   va_end(list);
   return sum;
 }
+NOINLINE static int after_three(int a, int b, int c, ...) { va_list own; va_start(own, c); va_list list = va_arg(own, va_list); return a + b + c + va_arg(list, int); }
+NOINLINE static int passes_list(int n, ...) { va_list list; va_start(list, n); return after_three(n, n, n, list); }
+NOINLINE static int spoils_home(va_list list, ...) { va_list own; va_start(own, list); return va_arg(own, int) + va_arg(list, int); }
+NOINLINE static int passes_list_first(int n, ...) { va_list list; va_start(list, n); return spoils_home(list, n); }
 static u64 calls(void) {
   struct three b = { 1, 2, 3 }; struct sixteen e = { 4, 5 };
   struct three r = by_size((struct one){ 1 }, b, (struct four){ 2 }, (struct eight){ 3 }, e, 6);
-  return mix(mix(r.a[0] + r.a[1] * 100 + r.a[2] * 10000, b.a[0] + e.a), listed(2, 1.5, e, (struct four){ 2.5 }, b, 3.5, 4.5) * 2);
+  return mix(mix(r.a[0] + r.a[1] * 100 + r.a[2] * 10000, b.a[0] + e.a), listed(2, 1.5, e, (struct four){ 2.5 }, b, 3.5, 4.5) * 2) + passes_list(1, 20) + passes_list_first(300, 4000) - 4323;
 }
 
 static u64 intrinsics(void) {
@@ -107,6 +111,38 @@ static DWORD result_of(LPTHREAD_START_ROUTINE start) {
   WaitForSingleObject(thread, INFINITE); GetExitCodeThread(thread, &code); CloseHandle(thread);
   return code;
 }
+static CONTEXT at_call; static void *returns_to; static int are_restored; static volatile double sink;
+NOINLINE static int unwinds(int is_last) {
+  if (!is_last) return 1;
+  CONTEXT context; DWORD64 base, frame; void *data; int count = 0;
+  for (RtlCaptureContext(&context); context.Pc != (DWORD64)returns_to && count < 9; count++)
+    { PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(context.Pc, &base, NULL); RtlVirtualUnwind(0, base, context.Pc, entry, &context, &data, &frame, NULL); }
+#ifdef _M_X64
+  are_restored += context.Rbx == at_call.Rbx && !memcmp(&context.Rbp, &at_call.Rbp, 3 * 8) && !memcmp(&context.R12, &at_call.R12, 4 * 8) && !memcmp(&context.Xmm6, &at_call.Xmm6, 10 * 16);
+#else
+  int same = !memcmp(&context.X19, &at_call.X19, 11 * 8);
+  for (int i = 8; i < 16; i++) same &= context.V[i].Low == at_call.V[i].Low;
+  are_restored += same;
+#endif
+  return 1;
+}
+#define PRESSES(name, T, room)                                                                                                              \
+  NOINLINE static double name(int n, T a) {                                                                                                 \
+    room; p[0] = n; returns_to = _ReturnAddress();                                                                                          \
+    T b = a + 1, c = a + 2, d = a + 3, e = a + 4, f = a + 5, g = a + 6, h = a + 7, j = a + 8, k = a + 9, l = a + 10, m = a + 11;           \
+    for (int i = 1; i <= n; i++) a += unwinds(i == n), b -= a, c += b, d -= c, e += d, f -= e, g += f, h -= g, j += h, k -= j, l += k, m -= l; \
+    return a + b + c + d + e + f + g + h + j + k + l + m + p[0];                                                                            \
+  }
+PRESSES(presses_integers, u64, volatile char p[1])
+PRESSES(presses_doubles, double, volatile char p[1])
+PRESSES(presses_with_large_frame, double, volatile char p[9000])
+PRESSES(presses_with_allocation, u64, volatile char *p = _alloca(n & 255))
+#define CHECKS(name) NOINLINE static void checks_##name(void) { RtlCaptureContext(&at_call); sink = name(100001, 1); }
+CHECKS(presses_integers) CHECKS(presses_doubles) CHECKS(presses_with_large_frame) CHECKS(presses_with_allocation)
+static int restores(void) {
+  for (int i = 0; i < 2; i++) checks_presses_integers(), checks_presses_doubles(), checks_presses_with_large_frame(), checks_presses_with_allocation();
+  return are_restored;
+}
 static jmp_buf target;
 static void on_signal(int number) { longjmp(target, number); }
 static LONG WINAPI skips(EXCEPTION_POINTERS *info) { return info->ExceptionRecord->ExceptionCode == 0xe0000001 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; }
@@ -122,7 +158,7 @@ static void stack(void) {
   void *handler = AddVectoredExceptionHandler(1, skips);
   RaiseException(0xe0000001, 0, 0, NULL);
   RemoveVectoredExceptionHandler(handler);
-  printf("%lu %lu %d\n", result_of(grows_stack), result_of(walks), caught);
+  printf("%lu %lu %d %d\n", result_of(grows_stack), result_of(walks), caught, restores());
 }
 
 static char order[64]; static int noted;
@@ -215,9 +251,14 @@ static void library(void) {
   VARIANT variant; VariantInit(&variant); variant.vt = VT_I4; variant.lVal = 5; VariantClear(&variant);
 }
 
+NOINLINE static int faults(void) { return *(volatile int *)8; }
+static void ends_well(int number) { exit(0); }
 static void last(void) { puts("atexit"); }
 static int before_last(void) { return puts("_onexit"); }
 int main(void) {
   atexit(last); _onexit(before_last);
   layout(); REPEAT(calls); REPEAT(intrinsics); threads(); stack(); REPEAT(exceptions); overflow(); tells(); library();
+  signal(SIGSEGV, ends_well);
+  for (int i = 0; i < 100000; i++) started += first_called_on_fiber(i);
+  return faults();
 }

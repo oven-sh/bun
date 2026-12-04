@@ -49,7 +49,7 @@ pub use program::{
     Sink, Source, ValueType,
 };
 pub use target::{Arch, Installed, System, Target};
-pub use tier::{Backend, Function, Interrupted};
+pub use tier::{Backend, Code, Function, Interrupted, Reference, Save};
 
 use program::Res;
 use unit::*;

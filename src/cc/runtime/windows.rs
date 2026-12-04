@@ -278,8 +278,6 @@ impl Stack {
 
 pub(crate) fn at_fork(_: extern "C" fn(), _: extern "C" fn(), _: extern "C" fn()) {}
 
-pub(crate) fn let_this_thread_write_code(_: bool) {}
-
 pub fn append_with_huge_pages<R>(
     vector: &mut Vec<u8>,
     _: usize,

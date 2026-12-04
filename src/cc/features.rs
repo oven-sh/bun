@@ -227,6 +227,15 @@ fn macros_for(features: Features, arch: Arch) -> impl Iterator<Item = Vec<u8>> {
     })
 }
 
+/// A bit for each of `FEATURES_OF_BACKEND`.
+pub(crate) fn for_backend(features: Features, arch: Arch) -> u32 {
+    static ALL: OnceLock<[[Features; 10]; 2]> = OnceLock::new();
+    let of = |arch| crate::ir::FEATURES_OF_BACKEND.map(|it| named(it, arch));
+    let all = ALL.get_or_init(|| [of(Arch::X64), of(Arch::Arm64)])[(arch == Arch::Arm64) as usize];
+    let has = all.map(|it| it != 0 && it & !features == 0);
+    has.iter().rev().fold(0, |bits, &it| bits << 1 | it as u32)
+}
+
 /// What Bun itself cannot do without.
 pub(crate) fn of_target(target: Target) -> Features {
     let name: &[u8] = match (target.arch, target.system) {

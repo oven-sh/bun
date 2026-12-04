@@ -1423,7 +1423,7 @@ impl Tu {
         if is_second {
             return self.err("redefinition");
         }
-        let on_demand = (inline
+        let on_demand = ((inline || self.g.options.leaves_out_what_is_unused)
             && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
             && at.fl & A_USED == 0)
             || self.g.lazy;
@@ -1437,6 +1437,12 @@ impl Tu {
                     .set_body(g, b, self.syms[sym].fl & SF_INLINE_ONLY != 0);
             }
             self.look_for_asm(b, inline);
+            if at.fl & A_USED != 0 {
+                let g = self.gsym_of(sym);
+                self.g.link.want(g);
+            } else if !inline {
+                self.g.to_check.push(b);
+            }
         } else if (o.inline_always != 0 || o.counts)
             && self.ir.vars.n() == 1
             && self.ctxs.is_empty()
@@ -1655,12 +1661,28 @@ impl Tu {
         self.end_late(outer);
         Ok(())
     }
+    /// Errors count even where nothing calls the function.
+    pub(crate) fn check_what_is_unused(&mut self) -> Res {
+        for body in core::mem::take(&mut self.g.to_check) {
+            let b = self.g.bodies[body];
+            if b.state & crate::inline::B_READ == 0 {
+                self.turn_into(b.tu);
+                let outer = self.begin_late(&b)?;
+                self.begin_toplevel();
+                self.function_body(b.sym, b.ty, body)?;
+                self.g.link.labels.clear();
+                self.end_late(outer);
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn translation_unit(&mut self) -> Res {
         self.next()?;
         while self.tok.k() != EOF {
             self.external_declaration()?;
         }
         self.finish_tentative()?;
+        self.define_weak_aliases();
         self.finish_asm_at_file_scope()
     }
 }

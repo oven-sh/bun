@@ -1,9 +1,26 @@
 //! The optimizing code generator, which is a part of JavaScriptCore.
-use crate::os::let_this_thread_write_code;
-use bun_cc::{Bound, FnIr, Function, Link, Manner, Node, Scope, Stmt, Var, hash_of_declarations};
+use bun_cc::{
+    Bound, Code, FnIr, Function, Link, Manner, Node, Reference, Save, Scope, Stmt, Var,
+    hash_of_declarations,
+};
 use bun_threading::{Condvar, Guarded};
-use core::ffi::{CStr, c_char, c_void};
-use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering::Relaxed};
+use core::ffi::c_void;
+use core::slice::from_raw_parts;
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering::Relaxed};
+
+/// `JSC::AOT::C::Output`
+#[repr(C)]
+struct Output {
+    code: *const u8,
+    references: *const Reference,
+    offsets_of_labels: *const u32,
+    saves: *const Save,
+    size: u32,
+    alignment: u32,
+    nreferences: u32,
+    nsaves: u32,
+    end_of_frame_setup: u32,
+}
 
 /// `JSC::AOT::C::Input`
 #[repr(C)]
@@ -17,14 +34,16 @@ struct Input {
     patterns: *const u32,
     f: FnIr,
     labels: *const u32,
-    addresses_of_labels: *mut u64,
     nlabels: u32,
     frame_that_is_left: u32,
-    address_of: unsafe extern "C" fn(u32) -> u64,
-    callee_of: unsafe extern "C" fn(u32, *mut bool) -> u64,
-    symbol_named: unsafe extern "C" fn(*const c_char) -> u32,
-    allocate_code: unsafe extern "C" fn(u32) -> *mut u8,
+    symbol_of_memcpy: u32,
+    symbol_of_memset: u32,
+    features: u32,
+    follows_windows: bool,
+    validates: bool,
+    context: *mut c_void,
     encode: unsafe extern "C" fn(
+        *mut c_void,
         u32,
         *const Bound,
         u32,
@@ -32,25 +51,26 @@ struct Input {
         *mut u32,
         *mut u32,
     ) -> *const u8,
-    validates: bool,
+    take: unsafe extern "C" fn(*mut c_void, *const Output),
 }
 
-type Compile = unsafe extern "C" fn(*const c_void) -> *mut c_void;
+type Compile = unsafe extern "C" fn(*const c_void);
 
 #[derive(Copy, Clone)]
 pub struct Backend(Compile);
 
 enum Mail {
     Empty,
-    Input(Compile, usize),
-    Code(u64),
+    /// The address of a `Work`.
+    Work(usize),
+    Done,
 }
 
 /// WTF wants to find a thread on the stack that the system has given it, which C code does not promise.
 struct Thread {
     mail: Guarded<Mail>,
-    has_input: Condvar,
-    has_code: Condvar,
+    has_work: Condvar,
+    is_done: Condvar,
 }
 
 /// A child of `vfork`, `_Fork` or `clone`, of which `pthread_atfork` does not tell, neither has the thread nor can start it.
@@ -59,44 +79,32 @@ static PROCESS: AtomicI32 = AtomicI32::new(0);
 const BYTES_OF_STACK: usize = 64 << 20;
 
 static THREAD: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
-static LINK: AtomicPtr<Link> = AtomicPtr::new(core::ptr::null_mut());
 
 pub(crate) fn start_in_this_process() {
     THREAD.store(core::ptr::null_mut(), Relaxed);
     PROCESS.store(std::process::id() as i32, Relaxed);
 }
 
-/// # Safety
-/// `compile` waits for the caller, which has no other reference.
-unsafe fn link<'a>() -> &'a mut Link {
-    // SAFETY: `compile` has stored the reference that it does not use meanwhile.
-    unsafe { &mut *LINK.load(Relaxed) }
+/// What the threads share.
+struct Work<'a> {
+    compile: Compile,
+    /// The largest come first.
+    order: Vec<usize>,
+    next: AtomicUsize,
+    functions: &'a [Function<'a>],
+    patterns: usize,
+    link: Guarded<&'a mut Link>,
+    results: Guarded<Vec<Option<Code>>>,
 }
 
-unsafe extern "C" fn address_of(symbol: u32) -> u64 {
-    // SAFETY: only the back end calls this.
-    unsafe { link() }.final_address(symbol)
-}
-
-unsafe extern "C" fn callee_of(symbol: u32, is_final: *mut bool) -> u64 {
-    let address;
-    // SAFETY: as above, and it passes the address of a local variable.
-    unsafe { (address, *is_final) = link().callee_of(symbol) };
-    address
-}
-
-unsafe extern "C" fn symbol_named(name: *const c_char) -> u32 {
-    // SAFETY: as above, and it passes a string literal.
-    unsafe { link().global(CStr::from_ptr(name).to_bytes(), true) }
-}
-
-unsafe extern "C" fn allocate_code(size: u32) -> *mut u8 {
-    let_this_thread_write_code(true);
-    // SAFETY: as above.
-    unsafe { link() }.room_for_code(size).unwrap_or(0) as *mut u8
+struct Context<'a, 'b> {
+    work: &'a Work<'b>,
+    index: usize,
+    instructions: Vec<u8>,
 }
 
 unsafe extern "C" fn encode(
+    context: *mut c_void,
     pattern: u32,
     bound: *const Bound,
     count: u32,
@@ -104,15 +112,102 @@ unsafe extern "C" fn encode(
     size: *mut u32,
     distance_at: *mut u32,
 ) -> *const u8 {
-    // SAFETY: as above, and it passes the addresses of local variables, of which `bound` has `count` elements.
+    // SAFETY: the back end passes on `Input::context`, and the addresses of local variables, of which `bound` has `count` elements.
     unsafe {
-        let bound = core::slice::from_raw_parts(bound, count as usize);
-        let Ok((bytes, at)) = link().encode(pattern, bound, *manner) else {
+        let context = &mut *context.cast::<Context<'_, '_>>();
+        let mut link = context.work.link.lock();
+        let Ok((bytes, at)) = link.encode(pattern, from_raw_parts(bound, count as usize), *manner)
+        else {
             return core::ptr::null();
         };
         (*size, *distance_at) = (bytes.len() as u32, at);
-        bytes.as_ptr()
+        context.instructions.clear();
+        context.instructions.extend_from_slice(bytes);
+        context.instructions.as_ptr()
     }
+}
+
+/// # Safety
+/// `first` is null, or there are `count` elements.
+unsafe fn copy_of<T: Copy>(first: *const T, count: usize) -> Vec<T> {
+    if first.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: as the caller promises.
+    unsafe { from_raw_parts(first, count) }.to_vec()
+}
+
+unsafe extern "C" fn take(context: *mut c_void, output: *const Output) {
+    // SAFETY: the back end passes on `Input::context`, and tells how much there is of each.
+    unsafe {
+        let (&mut Context { work, index, .. }, output) = (&mut *context.cast(), &*output);
+        let code = Code {
+            bytes: copy_of(output.code, output.size as usize),
+            alignment: output.alignment,
+            references: copy_of(output.references, output.nreferences as usize),
+            offsets_of_labels: copy_of(
+                output.offsets_of_labels,
+                work.functions[index].labels.len(),
+            ),
+            saves: copy_of(output.saves, output.nsaves as usize),
+            end_of_frame_setup: output.end_of_frame_setup,
+        };
+        work.results.lock()[index] = Some(code);
+    }
+}
+
+impl Work<'_> {
+    fn take_part(&self) {
+        while let Some(&index) = self.order.get(self.next.fetch_add(1, Relaxed)) {
+            let function = &self.functions[index];
+            let mut context = Context {
+                work: self,
+                index,
+                instructions: Vec::new(),
+            };
+            let input = Input {
+                nodes: function.nodes.as_ptr(),
+                stmts: function.stmts.as_ptr(),
+                vars: function.vars.as_ptr(),
+                scopes: function.scopes.as_ptr(),
+                extra: function.extra.as_ptr(),
+                alias: function.alias.as_ptr(),
+                patterns: self.patterns as *const u32,
+                f: function.header,
+                labels: function.labels.as_ptr(),
+                nlabels: function.labels.len() as u32,
+                frame_that_is_left: function.frame_that_is_left,
+                symbol_of_memcpy: function.symbol_of_memcpy,
+                symbol_of_memset: function.symbol_of_memset,
+                features: function.features,
+                follows_windows: function.follows_windows,
+                validates: cfg!(debug_assertions),
+                context: (&raw mut context).cast(),
+                encode,
+                take,
+            };
+            // SAFETY: all that it points to outlives the call, and `encode` leaves the patterns as they are.
+            unsafe { (self.compile)((&raw const input).cast()) };
+        }
+    }
+
+    fn get_done(&self) {
+        if self.order.len() == 1 {
+            return self.take_part();
+        }
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        std::thread::scope(|scope| {
+            for _ in 1..cores.min(self.order.len()) {
+                // Those that do start do it all.
+                let _ = new_thread().spawn_scoped(scope, || self.take_part());
+            }
+            self.take_part();
+        });
+    }
+}
+
+fn new_thread() -> std::thread::Builder {
+    (std::thread::Builder::new().name("C compiler".into())).stack_size(BYTES_OF_STACK)
 }
 
 impl Thread {
@@ -134,16 +229,13 @@ impl Thread {
 
     fn run(&self) {
         loop {
-            let (compile, input) = self.receive(&self.has_input, |mail| {
-                if let Mail::Input(compile, input) = *mail {
-                    Some((compile, input))
-                } else {
-                    None
-                }
+            let work = self.receive(&self.has_work, |mail| match *mail {
+                Mail::Work(work) => Some(work),
+                _ => None,
             });
-            // SAFETY: the sender waits, holds the compiler's lock for this thread and keeps `input` alive.
-            let code = unsafe { compile(input as *const c_void) };
-            self.send(Mail::Code(code as u64), &self.has_code);
+            // SAFETY: the sender waits, and keeps it alive.
+            unsafe { &*(work as *const Work<'_>) }.get_done();
+            self.send(Mail::Done, &self.is_done);
         }
     }
 
@@ -151,14 +243,10 @@ impl Thread {
     fn start() -> Option<&'static Thread> {
         let thread: &'static Thread = Box::leak(Box::new(Thread {
             mail: Guarded::init(Mail::Empty),
-            has_input: Condvar::new(),
-            has_code: Condvar::new(),
+            has_work: Condvar::new(),
+            is_done: Condvar::new(),
         }));
-        std::thread::Builder::new()
-            .name("C compiler".into())
-            .stack_size(BYTES_OF_STACK)
-            .spawn(|| thread.run())
-            .ok()?;
+        new_thread().spawn(|| thread.run()).ok()?;
         THREAD.store(core::ptr::from_ref(thread).cast_mut(), Relaxed);
         Some(thread)
     }
@@ -170,49 +258,38 @@ impl Backend {
     /// # Safety
     /// These are `compile` and the result of `hashOfDeclarations` of `JSC::AOT::C`.
     pub unsafe fn new(compile: Compile, hash: u32) -> Option<Backend> {
-        (hash == hash_of_declarations(size_of::<Input>())).then_some(Backend(compile))
+        let sizes = [size_of::<Output>(), size_of::<Input>()];
+        (hash == hash_of_declarations(sizes)).then_some(Backend(compile))
     }
 }
 
 impl bun_cc::Backend for Backend {
-    fn compile(&mut self, function: Function<'_>, link: &mut Link) -> u64 {
+    fn compile(&mut self, functions: &[Function<'_>], link: &mut Link) -> Vec<Option<Code>> {
+        let refused = functions.iter().map(|_| None).collect();
         if PROCESS.load(Relaxed) != std::process::id() as i32 {
-            return 0;
+            return refused;
         }
         // SAFETY: null, or leaked by `start`.
         let running = unsafe { THREAD.load(Relaxed).as_ref() };
         let Some(thread) = running.or_else(Thread::start) else {
-            return 0;
+            return refused;
         };
-        let input = Input {
-            nodes: function.nodes.as_ptr(),
-            stmts: function.stmts.as_ptr(),
-            vars: function.vars.as_ptr(),
-            scopes: function.scopes.as_ptr(),
-            extra: function.extra.as_ptr(),
-            alias: function.alias.as_ptr(),
-            patterns: link.patterns().as_ptr(),
-            f: function.header,
-            labels: function.labels.as_ptr(),
-            nlabels: function.labels.len() as u32,
-            addresses_of_labels: function.addresses_of_labels.as_mut_ptr(),
-            frame_that_is_left: function.frame_that_is_left,
-            address_of,
-            callee_of,
-            symbol_named,
-            allocate_code,
-            encode,
-            validates: cfg!(debug_assertions),
+        let mut order: Vec<usize> = (0..functions.len()).collect();
+        order.sort_unstable_by_key(|&i| core::cmp::Reverse(functions[i].nodes.len()));
+        let work = Work {
+            compile: self.0,
+            order,
+            next: AtomicUsize::new(0),
+            functions,
+            patterns: link.patterns().as_ptr().expose_provenance(),
+            link: Guarded::init(link),
+            results: Guarded::init(refused),
         };
-        LINK.store(link, Relaxed);
-        let mail = Mail::Input(self.0, (&raw const input).expose_provenance());
-        thread.send(mail, &thread.has_input);
-        thread.receive(&thread.has_code, |mail| {
-            if let Mail::Code(code) = *mail {
-                Some(code)
-            } else {
-                None
-            }
-        })
+        let mail = Mail::Work((&raw const work).expose_provenance());
+        thread.send(mail, &thread.has_work);
+        thread.receive(&thread.is_done, |mail| {
+            matches!(mail, Mail::Done).then_some(())
+        });
+        core::mem::take(&mut *work.results.lock())
     }
 }

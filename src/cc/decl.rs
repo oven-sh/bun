@@ -885,6 +885,7 @@ impl Tu {
                 _ => 1,
             };
             let a = natural.max(asked);
+            self.g.misplaces_vectors |= t.align >= 16 && a < t.align as u64;
             let next = if is_union { 0 } else { align_up(size, a) };
             let mut bit = next * 8;
             if !m.is_bf {
@@ -1424,8 +1425,12 @@ impl Tu {
             return d.v;
         }
         let is_fn = self.kind(d.ty) == KFUNC;
-        let name =
-            self.idents[if d.val != 0 { d.val as u32 } else { d.ident }].name(&self.long_names);
+        let mut name = if d.val != 0 { d.val as u32 } else { d.ident };
+        if d.val == 0 && d.fl & SF_STATIC == 0 {
+            let other = self.external_names.iter().find(|it| it[0] == name);
+            name = other.map_or(name, |it| it[1]);
+        }
+        let name = self.idents[name].name(&self.long_names);
         let l = &mut self.g.link;
         let g = if d.fl & SF_STATIC != 0 {
             l.local(name, is_fn)
@@ -1453,6 +1458,9 @@ impl Tu {
         }
         if self.idents[id].special == crate::builtin::L_SETJMP {
             fl |= SF_TWICE;
+        }
+        if self.weak_names.contains(&id) {
+            fl |= SF_WEAK;
         }
         if at.fl & A_INLINE == 0 || storage == K_EXTERN {
             fl |= SF_SAW_EXTERN;
@@ -1589,6 +1597,34 @@ impl Tu {
         let s = &mut self.g.link.syms[g];
         s.align = s.align.max(at.align);
         Ok(())
+    }
+    pub(crate) fn weaken(&mut self, name: u32) {
+        self.weak_names.push(name);
+        let s = self.idents[name].sym;
+        if self.syms[s].kind == SY_GLOBAL {
+            self.syms[s].fl |= SF_WEAK;
+            let (g, l) = (self.syms[s].v, &mut self.g.link);
+            if g != 0 && !l.defines(g) {
+                l.syms[g].fl |= G_WEAK;
+            }
+        }
+    }
+    pub(crate) fn define_weak_aliases(&mut self) {
+        for [name, other] in core::mem::take(&mut self.weak_aliases) {
+            let sym = self.idents[other].sym;
+            if self.syms[sym].kind == SY_GLOBAL {
+                let (stand_in, tu) = (self.gsym_of(sym), self.index);
+                let is_fn = self.kind(self.syms[sym].ty) == KFUNC;
+                let name = self.idents[name].name(&self.long_names);
+                let of = self.g.link.global(name, is_fn);
+                self.g.link.provisional.push(Provisional {
+                    of,
+                    stand_in,
+                    tu,
+                    sym,
+                });
+            }
+        }
     }
     /// What is defined in place of a weak symbol.
     fn stand_in_if_weak(&mut self, s: u32) -> u32 {

@@ -49,12 +49,21 @@ __LINE__);
 static const int fifteen = 0xf, ten = 0xa;
 static u64 numbers(void) { return mix(mix(fifteen + ten, 0xf.fp4L), 0xa.p1); }
 
+#pragma weak named_first
+#pragma weak other_name = own_name
+#pragma redefine_extname renamed atoi
+int own_name(void) { return 5; }
+int named_first(void), named_later(void), other_name(void), renamed(const char *);
+#pragma weak named_later
+__attribute__((aligned(256))) static int aligned(void) { return 1; }
+static u64 names(void) { return !named_first + !named_later * 2 + other_name() * 4 + renamed("7") * 256 + (u64)aligned % 256; }
+
 #line 0100 "parser.y"
 static u64 lines(void) { return __LINE__ + strlen(__FILE__) * 1000; }
 #define AGAIN
 #include "line.h"
 
 int main(void) {
-  REPEAT(pops); REPEAT(packs); REPEAT(splices); REPEAT(numbers); REPEAT(lines);
+  REPEAT(pops); REPEAT(packs); REPEAT(splices); REPEAT(numbers); REPEAT(names); REPEAT(lines);
   printf("%d %d %d %d %s %s %d %s\n", popped, AFTER(), BEFORE(), line, strrchr(file, 'l'), strrchr(base, 'd'), __LINE__, __FILE__);
 }

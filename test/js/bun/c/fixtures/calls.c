@@ -92,6 +92,7 @@ int main(int argc, char **argv) {
   __builtin___strcpy_chk(text + 3, "yz", __builtin_object_size(text, 1));
   __builtin___snprintf_chk(text + 5, 9, 0, __builtin_object_size(text, 1), "%d", 42);
   __builtin___memcpy_chk(text + 1, (char[]){ 'a', 'b' }, 2, __builtin_object_size(text, 0));
+  *(char *)__builtin_mempcpy(text, text + 8, argc > 9) = 'x';
   __builtin___printf_chk(1, "%s ", text);
   printf("%u\n", enumerators(7, argc > 9));
   if (argc > 9) return ((__int128)1 << 127) / -1 + (__int128)5 % 0;

@@ -1,8 +1,11 @@
 use crate::inline::each_child;
 use crate::ir::*;
 use crate::link::*;
+use crate::object::Kind;
 use crate::program::Tuning;
+use crate::util::UVec;
 use crate::*;
+use core::ops::Range;
 
 /// The IR of a function.
 pub struct Function<'a> {
@@ -14,14 +17,97 @@ pub struct Function<'a> {
     pub alias: &'a [u32],
     pub header: FnIr,
     pub labels: &'a [u32],
-    pub addresses_of_labels: &'a mut [u64],
     pub frame_that_is_left: u32,
+    pub symbol_of_memcpy: u32,
+    pub symbol_of_memset: u32,
+    pub features: u32,
+    pub follows_windows: bool,
+}
+
+/// `JSC::AOT::C::Reference`
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct Reference {
+    offset: u32,
+    kind: u8,
+    target: u8,
+    symbol: u32,
+    addend: i32,
+}
+
+/// `JSC::AOT::C::Save`
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct Save {
+    pub(crate) register: u32,
+    pub(crate) offset_from_frame_pointer: i32,
+}
+
+/// What Windows is to be told of a function.
+pub(crate) struct Frame<'a> {
+    pub(crate) code: Range<u32>,
+    pub(crate) prologue: Range<u32>,
+    /// By ascending register.
+    pub(crate) saves: &'a [Save],
+    pub(crate) handler: Vec<u8>,
+}
+
+impl Frame<'_> {
+    pub(crate) fn bytes_saved(&self) -> i32 {
+        let offsets = self.saves.iter().map(|it| it.offset_from_frame_pointer);
+        (15 - offsets.min().unwrap_or(0)) & !15
+    }
+}
+
+/// What has become of a `Function`.
+pub struct Code {
+    pub bytes: Vec<u8>,
+    pub alignment: u32,
+    pub references: Vec<Reference>,
+    pub offsets_of_labels: Vec<u32>,
+    pub saves: Vec<Save>,
+    pub end_of_frame_setup: u32,
 }
 
 /// An optimizing code generator.
 pub trait Backend: Send {
-    /// The address of the code, or zero if it refuses.
-    fn compile(&mut self, function: Function<'_>, link: &mut Link) -> u64;
+    /// None for those that it refuses.
+    fn compile(&mut self, functions: &[Function<'_>], link: &mut Link) -> Vec<Option<Code>>;
+}
+
+/// A function that has been read for the back end.
+struct Job {
+    g: u32,
+    ir: Ir,
+    header: FnIr,
+    labels: Vec<u32>,
+    /// What `Link::labels` has noted.
+    tables: UVec<[u32; 3]>,
+    frame_that_is_left: u32,
+    memcpy_and_memset: [u32; 2],
+    features: u32,
+    follows_windows: bool,
+}
+
+impl Job {
+    fn function(&self) -> Function<'_> {
+        let [symbol_of_memcpy, symbol_of_memset] = self.memcpy_and_memset;
+        Function {
+            nodes: self.ir.nodes.all(),
+            stmts: self.ir.stmts.all(),
+            vars: self.ir.vars.all(),
+            scopes: self.ir.scopes.all(),
+            extra: self.ir.extra.all(),
+            alias: self.ir.alias.all(),
+            header: self.header,
+            labels: &self.labels,
+            frame_that_is_left: self.frame_that_is_left,
+            symbol_of_memcpy,
+            symbol_of_memset,
+            features: self.features,
+            follows_windows: self.follows_windows,
+        }
+    }
 }
 
 /// What the code at `Machine::counter_ran_out` has found.
@@ -34,6 +120,7 @@ pub struct Interrupted<'a> {
 
 /// Some passes of the back end take more than linear time.
 const MOST_NODES_OPTIMIZED: u32 = 300_000;
+const MOST_NODES_THAT_WAIT: u32 = 4_000_000;
 
 /// Places in a function, beside its entry (0) and the numbers of its loops.
 pub(crate) const NOWHERE: u32 = 0x7f_ffff;
@@ -67,14 +154,87 @@ pub(crate) struct State {
 }
 
 impl Link {
-    /// The address of the code if it is final, or else of the word that holds it.
-    pub fn callee_of(&mut self, g: u32) -> (u64, bool) {
-        let g = self.aliased(g);
-        if self.syms[g].fl & G_OPTIMIZED != 0 {
-            (self.syms[g].addr, true)
-        } else {
-            (self.base + self.call_slot(g) as u64, false)
+    fn aim_call(&mut self, d: &mut Node, caller: u32) {
+        d.a = self.aliased(d.a);
+        if !self.indirect && self.defines(d.a) {
+            self.want(d.a);
+        } else if d.a != caller && self.syms[d.a].fl & G_OPTIMIZED == 0 {
+            d.x |= THROUGH_WORD;
         }
+    }
+    fn aim_address(&mut self, d: &mut Node) {
+        d.a = self.aliased(d.a);
+        let s = self.syms[d.a];
+        if !self.defines(d.a) && !(self.runs_here() && s.fl & G_IMPORT != 0) {
+            d.x = THROUGH_WORD;
+        } else if !self.indirect && s.addr == 0 {
+            self.want(d.a);
+        } else {
+            let mut address = self.final_address(d.a);
+            if address.wrapping_sub(self.base) < BYTES_OF_PROGRAM as u64 {
+                address -= self.base;
+            } else {
+                d.op = CONST;
+            }
+            address = address.wrapping_add_signed(d.imm());
+            (d.a, d.b, d.c) = (0, address as u32, (address >> 32) as u32);
+        }
+    }
+    /// The symbol and the addend for a relocation. `last` has the latest word with an address.
+    fn target_of(&mut self, it: &Reference, last: &mut [u32; 2]) -> (u32, i64) {
+        let g = it.symbol;
+        let place = match (it.target, self.indirect) {
+            (T_SYMBOL, false) => return (g, it.addend as i64),
+            // Calls go straight to what is optimized.
+            (T_SYMBOL, true) => (self.syms[g].addr - self.base) as u32,
+            (T_WORD_WITH_CODE, true) => self.call_slot(g),
+            (T_WORD_WITH_ADDRESS, true) => {
+                if last[0] != g {
+                    *last = [g, self.word_with_address(g, 0)];
+                }
+                last[1]
+            }
+            _ => self.slot(g),
+        };
+        (0, place as i64 + it.addend as i64)
+    }
+    fn place_code(&mut self, job: Job, code: &Code) -> u32 {
+        let alignment = code.alignment.max(self.syms[job.g].align);
+        let start = self.bump(CODE, code.bytes.len() as u64, alignment as u64);
+        if self.error.is_some() {
+            return start;
+        }
+        self.write(start, &code.bytes);
+        let mut last = [0; 2];
+        for it in &code.references {
+            let kind = match it.kind {
+                R_NEAR32 => Kind::Near32,
+                R_BRANCH26 => Kind::Branch26,
+                R_PAGE21 => Kind::Page21,
+                R_OFFSET_IN_PAGE => Kind::OffsetInPage,
+                _ => unreachable!(),
+            };
+            let (symbol, addend) = self.target_of(it, &mut last);
+            self.relocate_later(start + it.offset, kind, symbol, addend);
+        }
+        if code.end_of_frame_setup != 0 {
+            let frame = Frame {
+                code: start..start + code.bytes.len() as u32,
+                prologue: start..start + code.end_of_frame_setup,
+                saves: &code.saves,
+                handler: self.handler_for(&[], job.header.flags & FN_ENTRY_POINT != 0, &|_| 0),
+            };
+            match self.target.arch {
+                Arch::X64 => x64::describe_frame(self, &frame),
+                Arch::Arm64 => arm64::describe_frame(self, &frame, 0),
+            }
+        }
+        self.labels = job.tables;
+        self.write_addresses_of_labels(|label| {
+            let at = job.labels.iter().position(|&x| x == label);
+            start + at.map_or(0, |i| code.offsets_of_labels[i])
+        });
+        start
     }
 }
 
@@ -240,23 +400,36 @@ impl Tu {
         let n = self.ir.stmts.n();
         self.ir.stmts.slice_mut(0, n).rotate_left(old as usize);
         (f.stmt1, f.var1) = (n, self.ir.vars.n());
-        f.flags &= !FN_VARARG;
+        f.flags &= !(FN_VARARG | FN_ENTRY_POINT);
         Some((vars[2], shared))
     }
-    fn read_and_optimize(&mut self, g: u32, body: u32, place: u32) -> Res<(u64, u32)> {
+    /// Settles how the code gets at what has a name.
+    fn aim_references(&mut self, n: u32, caller: u32) {
+        let (d, l) = (&mut self.ir.nodes[n], &mut self.g.link);
+        match d.op {
+            GADDR if d.a != 0 && d.x != THROUGH_WORD => l.aim_address(d),
+            CALL if d.x & (CALL_DIRECT | THROUGH_WORD) == CALL_DIRECT => l.aim_call(d, caller),
+            _ => {}
+        }
+        let d = *d;
+        each_child!(d, self.ir.extra, |c| self.aim_references(c, caller));
+    }
+    fn read_body_for_backend(&mut self, g: u32, body: u32, place: u32) -> Res<Option<Job>> {
         let b = self.g.bodies[body];
         self.begin_toplevel();
         let mut f = self.function_body(b.sym, b.ty, body)?;
-        if f.flags & (FN_TOO_DEEP | FN_NO_TIER) != 0 || f.node1 + f.stmt1 > MOST_NODES_OPTIMIZED {
-            return Ok((0, 0));
+        if f.flags & (FN_TOO_DEEP | FN_NO_TIER | FN_TWICE) != 0
+            || f.node1 + f.stmt1 > MOST_NODES_OPTIMIZED
+        {
+            return Ok(None);
         }
         f.func = g;
         let (mut frame, mut shared) = (0, Vec::new());
         if place != 0 {
             let Some(e) = self.enter_at(&mut f, body, place) else {
-                return Ok((0, 0));
+                return Ok(None);
             };
-            (frame, shared) = e;
+            (frame, shared, f.func) = (e.0, e.1, u32::MAX);
         }
         self.split(&mut f, true);
         // What may be pointed to stays where it is.
@@ -269,54 +442,111 @@ impl Tu {
         }
         self.realign(&mut f);
         (f.var1, f.label1) = (self.ir.vars.n(), self.ir.alias.n());
-        self.finish_linking()?;
-        let (l, labels) = (&mut self.g.link, &mut self.g.tier.labels);
-        let first = labels.len();
-        labels.resize(first + self.user_labels.len(), 0);
-        let function = Function {
-            nodes: self.ir.nodes.all(),
-            stmts: self.ir.stmts.all(),
-            vars: self.ir.vars.all(),
-            scopes: self.ir.scopes.all(),
-            extra: self.ir.extra.all(),
-            alias: self.ir.alias.all(),
-            header: f,
-            labels: self.user_labels.all(),
-            addresses_of_labels: &mut labels[first..],
-            frame_that_is_left: frame,
-        };
-        let backend = self.g.backend.as_mut();
-        let code = backend.map_or(0, |it| it.compile(function, l));
-        let of = |label: u32| {
-            let at = self.user_labels.all().iter().position(|&x| x == label);
-            at.map_or(0, |i| labels[first + i])
-        };
-        for i in 0..l.labels.n() {
-            let [at, label, other] = l.labels[i];
-            if other == 0 {
-                l.write(at, &of(label).to_le_bytes());
-            } else {
-                let distance = of(label).wrapping_sub(of(other & 0xff_ffff));
-                l.write(at, &distance.to_le_bytes()[..(other >> 24) as usize]);
+        for i in 0..self.ir.stmts.n() {
+            let s = self.ir.stmts[i];
+            if !matches!(s.op, S_NOP | S_LABEL | S_JMP | S_SCOPE) {
+                self.aim_references(s.a, f.func);
+            }
+            if s.op == S_RET2 {
+                self.aim_references(s.b, f.func);
             }
         }
-        Ok((code, first as u32))
+        let features = self.f.features | self.g.features_of_machine;
+        Ok(Some(Job {
+            g,
+            ir: self.ir.clone(),
+            header: f,
+            labels: self.user_labels.all().to_vec(),
+            tables: core::mem::take(&mut self.g.link.labels),
+            frame_that_is_left: frame,
+            memcpy_and_memset: [b"memcpy", b"memset"].map(|name| {
+                let g = self.g.link.global(name, true);
+                self.g.link.aliased(g)
+            }),
+            features: features::for_backend(features, self.g.options.target.arch),
+            follows_windows: self.g.options.target.follows_microsoft(),
+        }))
     }
-    /// Returns the code and the first of its labels.
-    fn optimize(&mut self, g: u32, place: u32) -> Res<(u64, u32)> {
+    fn read_for_backend(&mut self, g: u32, place: u32) -> Res<Option<Job>> {
         let body = self.g.link.syms[g].body;
         let b = self.g.bodies[body];
         self.turn_into(b.tu);
         let kept = core::mem::replace(&mut self.g.tuning, Tuning::WHEN_OPTIMIZING);
         self.g.tier.is_optimizing = true;
         let outer = self.begin_late(&b)?;
-        let r = self.read_and_optimize(g, body, place)?;
+        let job = self.read_body_for_backend(g, body, place)?;
         self.g.link.labels.clear();
         self.end_late(outer);
         self.g.tier.is_optimizing = false;
         self.g.tuning = kept;
+        self.check_linking()?;
+        Ok(job)
+    }
+    fn hand_to_backend(&mut self, jobs: &[Job]) -> Vec<Option<Code>> {
+        let functions: Vec<Function<'_>> = jobs.iter().map(Job::function).collect();
+        let backend = self.g.backend.as_mut().expect("there is one");
+        backend.compile(&functions, &mut self.g.link)
+    }
+    /// For an image.
+    pub(crate) fn optimize_what_is_used(&mut self) -> Res {
+        let (mut next, mut jobs, mut nodes) = (0, Vec::new(), 0);
+        loop {
+            let l = &mut self.g.link;
+            if next < l.wanted.n() && nodes < MOST_NODES_THAT_WAIT {
+                let g = l.wanted[next];
+                next += 1;
+                // A member of an archive may want more.
+                if !l.defines(g) && l.objects.may_define_more() {
+                    l.final_address(g);
+                }
+                if l.syms[g].body == 0 || l.syms[g].fl & G_DEFINED != 0 {
+                    continue;
+                }
+                l.syms[g].fl |= G_DEFINED;
+                match self.read_for_backend(g, 0)? {
+                    Some(job) => {
+                        nodes += job.header.node1;
+                        jobs.push(job);
+                    }
+                    None => self.compile_late(g)?,
+                }
+            } else if !jobs.is_empty() {
+                let all = self.hand_to_backend(&jobs);
+                for (job, code) in jobs.drain(..).zip(all) {
+                    let (g, l) = (job.g, &mut self.g.link);
+                    let Some(code) = code else {
+                        self.turn_into(self.g.bodies[self.g.link.syms[g].body].tu);
+                        self.compile_late(g)?;
+                        continue;
+                    };
+                    l.syms[g].addr = l.base + l.place_code(job, &code) as u64;
+                    self.check_linking()?;
+                    self.g.link.note_code_of(g);
+                }
+                nodes = 0;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+    /// Returns the code and the first of its labels.
+    fn optimize(&mut self, g: u32, place: u32) -> Res<(u64, u32)> {
+        let Some(job) = self.read_for_backend(g, place)? else {
+            self.finish_linking()?;
+            return Ok((0, 0));
+        };
+        let code = self
+            .hand_to_backend(core::slice::from_ref(&job))
+            .pop()
+            .flatten();
+        let (l, labels) = (&mut self.g.link, &mut self.g.tier.labels);
+        let result = code.map_or((0, 0), |code| {
+            let (start, first) = (l.base + l.place_code(job, &code) as u64, labels.len());
+            labels.extend(code.offsets_of_labels.iter().map(|&it| start + it as u64));
+            (start, first as u32)
+        });
         self.finish_linking()?;
-        Ok(r)
+        Ok(result)
     }
     fn replace(&mut self, g: u32) -> Res<bool> {
         let code = self.optimize(g, 0)?.0;

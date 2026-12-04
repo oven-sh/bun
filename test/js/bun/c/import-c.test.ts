@@ -851,7 +851,7 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stdout: "abc-ba", stderr: "", exitCode: 0 });
   });
 
-  test.todoIf(isWindows)("what is hot is compiled again", async () => {
+  test("what is hot is compiled again", async () => {
     const source = `
       __attribute__((noinline)) static void *caller(void) { return __builtin_return_address(0); }
       static long long hot(void) { return (long long)caller() + 1; }
@@ -1024,6 +1024,12 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     "lacks.c": `#include <nothing.h>`,
     "broken.js": `import "./broken.c";`,
     "broken.c": `int f(void) {\n  return missing;\n}`,
+    "tail.c": `
+      __attribute__((noinline)) static void *deepest(void) { return __builtin_frame_address(0); }
+      __attribute__((noinline)) static void *down(int n) { return n ? down(n - 1) : deepest(); }
+      int main(void) { return down(0) == down(9) ? 5 : 6; }`,
+    "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
+    "unused-and-broken.c": `static int unused(void) { return missing; }\nint main(void) {}`,
   };
 
   async function build(run: string[], ...args: string[]) {
@@ -1086,6 +1092,24 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
   ])("%s", async (entry, stdout) => {
     const args = ["--target=bun", entry, "--outdir=out"];
     expect(await build([bunExe(), "out/" + entry], ...args)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("the code is optimized", async () => {
+    expect(await build([bunExe(), "out/tail.js"], "--target=bun", "tail.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 5,
+    });
+  });
+
+  test.each([
+    ["unused.c", 0, ""],
+    ["unused-and-broken.c", 1, "missing is not declared"],
+  ])("%s", async (entry, exitCode, message) => {
+    for (const args of [[entry], ["build", "--target=bun", entry, "--outdir=out"]]) {
+      const result = await run(files, ...args);
+      expect(result.stderr).toContain(message);
+      expect(result.exitCode).toBe(exitCode);
+    }
   });
 
   test("a plugin's C is compiled", async () => {

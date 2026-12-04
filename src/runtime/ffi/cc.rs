@@ -1,6 +1,26 @@
 //! What `cc()` compiles: the program, and the functions through which JavaScript calls it.
 
-pub(super) use platform::{Compiled, compile};
+use crate::ffi::ffi_body::Function;
+use crate::removed_feature::throw_for_removed_feature;
+use bun_jsc::{JSGlobalObject, JsResult};
+use bun_removable_features::Feature;
+pub(super) use platform::Compiled;
+
+pub(super) fn compile(
+    global: &JSGlobalObject,
+    request: Request,
+    functions: &mut [Function],
+) -> JsResult<Compiled> {
+    bun_removable_features::call_removable_or!(
+        CCompiler,
+        Throw,
+        { Err(throw_for_removed_feature(global, Feature::CCompiler)) },
+        platform::compile,
+        global,
+        request,
+        functions
+    )
+}
 
 #[derive(Default)]
 pub(super) struct Request {
@@ -26,7 +46,8 @@ mod platform {
         }
     }
 
-    pub(in super::super) fn compile(
+    #[inline(never)]
+    pub(super) fn compile(
         global: &JSGlobalObject,
         _: Request,
         _: &mut [Function],
@@ -194,13 +215,19 @@ mod platform {
         let symbols = Arc::new(Symbols(symbols));
         let (path, contents) = (&b"FFI.h"[..], Some(&text[..]));
         let sources = [Source { path, contents }];
-        let program =
-            Program::compile(Arc::clone(&symbols) as _, options, Purpose::Image, &sources)?;
+        let program = Program::compile(
+            Arc::clone(&symbols) as _,
+            options,
+            Purpose::Image,
+            None,
+            &sources,
+        )?;
         Image::load(&*symbols, &program.into_image(false), b"")
     }
 
     /// Notes the address of each function.
-    pub(in super::super) fn compile(
+    #[inline(never)]
+    pub(super) fn compile(
         global: &JSGlobalObject,
         mut request: Request,
         functions: &mut [Function],
@@ -232,9 +259,9 @@ mod platform {
                 contents: embedded(path),
             })
             .collect();
-        let purpose = Purpose::Run(c_process::backend(Engine::Runs));
+        let backend = c_process::backend(Engine::Runs);
         let process = Arc::new(Process::new(c_process::symbol));
-        let program = compiler::compile(process, options, purpose, &sources)
+        let program = compiler::compile(process, options, Purpose::Run, backend, &sources)
             .map_err(|error| throw(global, &error))?;
 
         for function in functions.iter_mut() {

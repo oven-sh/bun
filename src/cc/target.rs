@@ -224,6 +224,10 @@ impl Target {
         }
     }
 
+    /// The optimizing code generator knows this kind of processor only.
+    pub(crate) fn suits_backend(self) -> bool {
+        self.arch == Target::HOST.arch
+    }
     /// In the sizes and the layout of types, and in the extensions to the language.
     pub(crate) fn follows_microsoft(self) -> bool {
         self.system == System::Windows

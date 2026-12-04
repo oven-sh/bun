@@ -28,7 +28,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
   - _Compiling at the first call._ Above `MOST_BYTES_COMPILED_AT_ONCE`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
   - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with inlining, and handed to the back end of JavaScriptCore's ahead-of-time compiler (`aot/c` and `aot/machine` in oven-sh/WebKit). A running loop is taken over at its head, an interpreter at its computed `goto`.
-- **An image** (`image.rs`) is the baseline code of a whole program, with inlining, and the list of pointers to adjust. The bundler makes it, and loading it compiles nothing.
+- **An image** (`image.rs`) is the code of a whole program and the list of pointers to adjust. The bundler makes it, and loading it compiles nothing. All functions go to the back end, on as many threads as there are cores, unless the image is for another kind of processor.
 
 Everything is an index: a token holds a place in the one buffer that has the text of all files, a node the number of another. `Tu` is a translation unit, and `Tu::g` what they share, which the unit holds whose turn it is.
 
@@ -43,7 +43,7 @@ One thread at a time is in the compiler, on a stack that the runtime gives it. W
 
 ## What stays in the baseline
 
-Everything on Windows. Functions that have `asm goto` or assembly that counts on the frame, call `setjmp`, compute with a `long double` that is wider than `double`, are very large, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
+Functions that have `__try`, `asm goto` or assembly that counts on the frame, call `setjmp`, compute with a `long double` that is wider than `double`, are very large, take variable arguments on ARM64 Windows, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
 
 ## What is missing
 
@@ -53,7 +53,7 @@ Everything on Windows. Functions that have `asm goto` or assembly that counts on
 - More than one file and flags (`flags.rs`) but for `cc()`.
 - In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
-- Optimized code in images, optimizing in the background, debug information, and unwind information but on Windows.
+- Optimized code in images for another kind of processor, optimizing in the background, debug information, and unwind information but on Windows.
 
 ## Debt
 

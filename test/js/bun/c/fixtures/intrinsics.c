@@ -115,6 +115,17 @@ TARGET("pclmul,aes") static void cryptography(void) {
   CHECK(uint8_t, _mm_aesdeclast_si128(_mm_aesenclast_si128(x, _mm_setzero_si128()), _mm_setzero_si128()), a.u8[i]);
 }
 
+// Microsoft's compiler does not ask.
+#if __GNUC__ > 4
+TARGET("avx")
+#endif
+NOINLINE static void without_target(void) {
+  static volatile __m256 sum;
+  sum = _mm256_add_ps(_mm256_load_ps(fa), _mm256_set1_ps(1000));
+  sum = _mm256_setzero_ps();
+  CHECK(float, sum, 0);
+}
+
 TARGET("avx2,fma,bmi,bmi2,f16c,lzcnt") static void avx2(void) {
   __m256i x = _mm256_load_si256((__m256i *)&a), y = _mm256_loadu_si256((__m256i *)&b);
   __m256 f = _mm256_load_ps(fa), g = _mm256_loadu_ps(fb);
@@ -198,7 +209,7 @@ static void check(void) {
   _mm_free(block);
   sse();
   if (__builtin_cpu_supports("aes") && __builtin_cpu_supports("pclmul")) cryptography();
-  if (__builtin_cpu_supports("x86-64-v3")) avx2();
+  if (__builtin_cpu_supports("x86-64-v3")) without_target(), avx2();
   if (__builtin_cpu_supports("x86-64-v4")) avx512();
 }
 #else

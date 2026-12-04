@@ -78,7 +78,7 @@ extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> 
 
 #[derive(Copy, Clone)]
 pub enum Purpose {
-    Run(Option<Backend>),
+    Run,
     Image,
 }
 
@@ -92,8 +92,26 @@ pub struct Program {
 impl Program {
     pub fn compile(
         system: Arc<dyn System>,
+        mut options: Options,
+        purpose: Purpose,
+        backend: Option<Backend>,
+        sources: &[Source<'_>],
+    ) -> Result<Program, Diagnostic> {
+        let (same, former) = (Arc::clone(&system), options.clone());
+        match Program::compile_once(same, former, purpose, backend, sources) {
+            Err(error) if error.is_about_undefined_symbol() && matches!(purpose, Purpose::Run) => {
+                options.leaves_out_what_is_unused = true;
+                Program::compile_once(system, options, purpose, backend, sources)
+            }
+            result => result,
+        }
+    }
+
+    fn compile_once(
+        system: Arc<dyn System>,
         options: Options,
         purpose: Purpose,
+        backend: Option<Backend>,
         sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
         let host = Box::new(HostOf(Arc::clone(&system)));
@@ -104,12 +122,11 @@ impl Program {
             compiler: Guarded::init(None),
         });
         let (mut machine, mut base) = (None, 0);
-        if let Purpose::Run(backend) = purpose {
+        if let Purpose::Run = purpose {
             let memory = Region::for_program_that_grows().ok_or_else(no_address_space)?;
             base = memory.base() as usize;
             machine = Some(Machine {
                 memory: Box::new(memory),
-                backend: backend.map(|it| Box::new(it) as _),
                 first_call: cpu::address_for_first_calls(),
                 counter_ran_out: cpu::counter_ran_out as *const () as u64,
                 context: Arc::as_ptr(&context) as u64,
@@ -117,7 +134,9 @@ impl Program {
         }
         let runs = machine.is_some();
         let interface = enter(|stack_limit| {
-            let mut compiler = Compiler::compile(host, options, machine, sources, stack_limit)?;
+            let backend = backend.map(|it| Box::new(it) as _);
+            let mut compiler =
+                Compiler::compile(host, options, machine, backend, sources, stack_limit)?;
             let interface = if runs {
                 compiler.take_interface()
             } else {

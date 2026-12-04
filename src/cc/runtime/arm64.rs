@@ -99,7 +99,12 @@ pub(crate) unsafe extern "C" fn counter_ran_out() {
         "stp q24, q25, [sp, #656]", "stp q26, q27, [sp, #688]", "stp q28, q29, [sp, #720]",
         "ldr x0, [sp, #784]", "mov x1, sp", "ldr x16, [x0, #8]", "blr x16", "cbz x0, 2f",
         // Optimized code runs the rest of the call, and the epilogue of the baseline returns.
-        "mov x16, x0", "mov x0, sp", "add x1, sp, #272", "mov x2, x29", "blr x16", "b 3f",
+        "mov x16, x0", "mov x0, sp", "add x1, sp, #272", "mov x2, x29",
+        // It returns there at once, for this is no frame that can be unwound.
+        #[cfg(windows)]
+        "ldr x30, [sp, #248]\nbr x16",
+        #[cfg(not(windows))]
+        "blr x16\nb 3f",
         "2:",
         "ldp q0, q1, [sp, #272]", "ldp q2, q3, [sp, #304]", "ldp q4, q5, [sp, #336]", "ldp q6, q7, [sp, #368]",
         "ldp q8, q9, [sp, #400]", "ldp q10, q11, [sp, #432]", "ldp q12, q13, [sp, #464]", "ldp q14, q15, [sp, #496]",

@@ -159,7 +159,7 @@ pub(crate) fn at_fork(before: extern "C" fn(), parent: extern "C" fn(), child: e
 /// A thread can either write code or run it.
 const WRITES_BY_THREAD: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
-pub(crate) fn let_this_thread_write_code(_writes: bool) {
+fn let_this_thread_write_code(_writes: bool) {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     // SAFETY: takes no pointer, and the caller is not such code.
     unsafe {

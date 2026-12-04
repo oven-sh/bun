@@ -6,8 +6,10 @@ use crate::ir::*;
 use crate::link::*;
 use crate::program::Tuning;
 use crate::target::System;
+use crate::tier::{Frame, Save};
 use crate::util::*;
 use core::mem::take;
+use core::ops::Range;
 
 const X0: u8 = 0;
 /// For addresses, from one instruction to the next.
@@ -36,6 +38,54 @@ static REGISTERS: Registers = Registers {
 };
 pub(crate) const REGISTER_OF_TARGET: u8 = 9;
 pub(crate) const FIRST_FPR: u8 = V0;
+
+/// Writes `.xdata` records. They have a step for every instruction of the prologue, the last first.
+pub(crate) fn describe_frame(link: &mut Link, frame: &Frame<'_>, bytes_of_home: u8) {
+    const SAVE_FPLR_X: u8 = 0x80;
+    const ADD_FP: u8 = 0xe2;
+    const NOP: u8 = 0xe3;
+    const END: u8 = 0xe4;
+    const END_C: u8 = 0xe5;
+    const SAVE_ONE_OR_PAIR: [[u16; 2]; 2] = [[0xd000, 0xc800], [0xdc00, 0xd800]];
+    const FIRST_SAVED: [u32; 2] = [19, V0 as u32 + 8];
+    const MOST_BYTES: u32 = ((1 << 18) - 1) * 4;
+    let saved = frame.bytes_saved();
+    let (mut saves, mut left) = (Vec::new(), frame.saves);
+    while let [it, rest @ ..] = left {
+        let class = (it.register >= V0 as u32) as usize;
+        let is_pair = rest.first().map(|next| next.register) == Some(it.register + 1);
+        let number = (it.register - FIRST_SAVED[class]) as u16;
+        let place = (saved + it.offset_from_frame_pointer) as u16 / 8;
+        saves.push(SAVE_ONE_OR_PAIR[class][is_pair as usize] | number << 6 | place);
+        left = &rest[is_pair as usize..];
+    }
+    let mut steps = vec![END_C, ADD_FP, saved as u8 / 8];
+    steps.extend(saves.iter().rev().flat_map(|step| step.to_be_bytes()));
+    if saved != 0 {
+        steps.push(saved as u8 / 16);
+    }
+    steps.push(SAVE_FPLR_X | 1);
+    if bytes_of_home != 0 {
+        steps.extend([NOP, NOP, NOP, bytes_of_home / 16]);
+    }
+    let Range { start, end } = frame.code;
+    steps.extend((start..frame.prologue.start).step_by(4).map(|_| NOP));
+    steps.push(END);
+    for piece in (start..end).step_by(MOST_BYTES as usize) {
+        // Only the first has the prologue.
+        let steps = &steps[(piece == start) as usize..];
+        let words = steps.len().div_ceil(4);
+        let header = (words as u32) << 27
+            | (!frame.handler.is_empty() as u32) << 20
+            | (end - piece).min(MOST_BYTES).div_ceil(4);
+        let mut record = [&header.to_le_bytes(), steps].concat();
+        record.resize(4 + words * 4, END);
+        record.extend(&frame.handler);
+        let record = link.literal(&record, 4);
+        link.functions.extend([piece, record]);
+    }
+}
+
 pub(crate) const REACH_OF_CALL: u32 = 128 << 20;
 const PLACED: u32 = 1 << 31;
 
@@ -235,7 +285,7 @@ fn write_code(l: &mut Link, at: u32, code: &[u32]) {
 
 /// A jump through the slot, and what the slot leads to at first.
 pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
-    let at = l.bump(STUBS, 24, 8);
+    let at = l.bump(STUBS, 24, l.syms[g].align.max(8) as u64);
     let [page, load] = word_in(X16, at, slot);
     let code = [
         page,
@@ -2463,51 +2513,25 @@ impl<'a> Gen<'a> {
     fn bytes_saved_first(&self) -> i32 {
         self.describes_frames as i32 * self.bytes_saved()
     }
-    /// Writes `.xdata` records. They have a step for every instruction of the prologue, the last first.
     fn describe_frame(&mut self, f: &FnIr, start: u32) {
-        const SAVE_FPLR_X: u8 = 0x80;
-        const ADD_FP: u8 = 0xe2;
-        const NOP: u8 = 0xe3;
-        const END: u8 = 0xe4;
-        const END_C: u8 = 0xe5;
-        const SAVE_PAIR_OR_ONE: [[u16; 2]; 2] = [[0xc800, 0xd000], [0xd800, 0xdc00]];
-        const MOST_BYTES: u32 = ((1 << 18) - 1) * 4;
         let (labels, alias) = (&self.s.labels, self.alias);
         let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, &|l| {
             labels[resolve(alias, l)] & !PLACED
         });
-        let saved = self.bytes_saved() as u8;
-        let mut steps = vec![END_C, ADD_FP, saved / 8];
-        let [gprs, fprs] = [GPRS, !GPRS].map(|class| (self.saved & class).count_ones() as u16);
-        for (class, count, first) in [(1, fprs, gprs), (0, gprs, 0)] {
-            for r in (0..count).step_by(2).rev() {
-                let step = SAVE_PAIR_OR_ONE[class][(r + 1 == count) as usize];
-                steps.extend((step | r << 6 | (first + r)).to_be_bytes());
-            }
-        }
-        if saved != 0 {
-            steps.push(saved / 16);
-        }
-        steps.push(SAVE_FPLR_X | 1);
-        if self.bytes_of_home != 0 {
-            steps.extend([NOP, NOP, NOP, self.bytes_of_home as u8 / 16]);
-        }
-        steps.extend((start..self.begin_of_prologue).step_by(4).map(|_| NOP));
-        steps.push(END);
-        let end = self.here();
-        for piece in (start..end).step_by(MOST_BYTES as usize) {
-            // Only the first has the prologue.
-            let steps = &steps[(piece == start) as usize..];
-            let words = steps.len().div_ceil(4);
-            let header = (words as u32) << 27
-                | (!handler.is_empty() as u32) << 20
-                | (end - piece).min(MOST_BYTES) >> 2;
-            let mut record = [&header.to_le_bytes(), steps].concat();
-            record.resize(4 + words * 4, END);
-            record.extend(&handler);
-            let record = self.link.literal(&record, 4);
-            self.link.functions.extend([piece, record]);
-        }
+        let saves: Vec<Save> = ((0..64).filter(|r| self.saved >> r & 1 != 0))
+            .zip((-self.bytes_saved()..).step_by(8))
+            .map(|(register, offset_from_frame_pointer)| Save {
+                register,
+                offset_from_frame_pointer,
+            })
+            .collect();
+        let frame = Frame {
+            code: start..self.here(),
+            prologue: self.begin_of_prologue..self.here(),
+            saves: &saves,
+            handler,
+        };
+        describe_frame(self.link, &frame, self.bytes_of_home as u8);
     }
     fn bytes_of_frame(&self) -> i32 {
         let out = match self.side {
@@ -2661,7 +2685,10 @@ impl<'a> Gen<'a> {
             || f.flags & (FN_FRAME | FN_ASM) != 0
             || has_arguments_above
             || bytes != 16 * (side == Side::AboveFramePointer) as u32
-            || (self.describes_frames && f.flags & FN_ENTRY_POINT != 0);
+            || (self.describes_frames && f.flags & FN_ENTRY_POINT != 0)
+            || (self.describes_frames
+                && self.counter != 0
+                && f.flags & (FN_LOOPS | FN_LABELADDR) != 0);
         self.framed &= !is_naked;
         self.spill_max = bytes as i32 + BYTES_LIKELY_TO_BE_SPILLED;
         let l = &mut *self.link;

@@ -152,7 +152,8 @@ pub(crate) unsafe extern "C" fn counter_ran_out() {
         "movups [rsp+160], xmm8", "movups [rsp+176], xmm9", "movups [rsp+192], xmm10", "movups [rsp+208], xmm11",
         "movups [rsp+224], xmm12", "movups [rsp+240], xmm13", "movups [rsp+256], xmm14", "movups [rsp+272], xmm15",
         "mov rcx, r11", "mov rdx, rbx", "call [r11+8]", "test rax, rax", "jz 2f",
-        "mov rcx, rbx", "lea rdx, [rsp+32]", "mov r8, rbp", "call rax", "mov r11, [rbx+128]", "mov rbx, [rbx+24]", "jmp r11",
+        // It returns there at once, for this is no frame that can be unwound.
+        "mov rcx, rbx", "lea rdx, [rsp+32]", "mov r8, rbp", "push [rbx+128]", "mov rbx, [rbx+24]", "jmp rax",
         "2:",
         "movups xmm0, [rsp+32]", "movups xmm1, [rsp+48]", "movups xmm2, [rsp+64]", "movups xmm3, [rsp+80]", "movups xmm4, [rsp+96]",
         "mov rsp, rbx", "pop rax", "pop rcx", "pop rdx", "pop rbx", "add rsp, 8", "pop rbp", "pop rsi", "pop rdi",

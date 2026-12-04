@@ -160,6 +160,10 @@ pub(crate) struct Tu {
     pub(crate) asm: asm::State,
     pub(crate) vectors: vector::State,
     pub(crate) intrinsics: crate::intrinsic::State,
+    /// What `#pragma weak` and `#pragma redefine_extname` have said.
+    pub(crate) weak_names: Vec<u32>,
+    pub(crate) weak_aliases: Vec<[u32; 2]>,
+    pub(crate) external_names: Vec<[u32; 2]>,
     pub(crate) atomic_but_incomplete: Vec<Ty>,
     pub(crate) features: features::State,
     /// The variables that lie somewhat behind their place in the frame.
@@ -273,6 +277,9 @@ impl Tu {
             asm: asm::State::default(),
             vectors: vector::State::default(),
             intrinsics: crate::intrinsic::State::default(),
+            weak_names: Vec::new(),
+            weak_aliases: Vec::new(),
+            external_names: Vec::new(),
             atomic_but_incomplete: Vec::new(),
             realigned: Vec::new(),
         });

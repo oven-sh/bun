@@ -1748,6 +1748,20 @@ impl Tu {
                         }
                     }
                 }
+                _ if self.name(t.v()) == b"weak" => {
+                    let [name, equals, other] = [(); 3].map(|()| self.lex_d());
+                    match [name.k(), equals.k(), other.k()] {
+                        [IDENT, ASSIGN, IDENT] => self.weak_aliases.push([name.v(), other.v()]),
+                        [IDENT, ..] => self.weaken(name.v()),
+                        _ => {}
+                    }
+                }
+                _ if self.name(t.v()) == b"redefine_extname" => {
+                    let [old, new] = [(); 2].map(|()| self.lex_d());
+                    if [old.k(), new.k()] == [IDENT; 2] {
+                        self.external_names.push([old.v(), new.v()]);
+                    }
+                }
                 _ => {}
             }
         }

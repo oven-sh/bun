@@ -13,7 +13,7 @@ The traditional "hoisted" strategy of npm and Yarn flattens dependencies into on
 
 ### Key benefits
 
-- **No phantom dependencies**: your code can't import a package that only your dependencies depend on. Packages you install can still import what they don't declare, unless you set `install.hoist = false` (see below)
+- **No phantom dependencies in your code**: it can't import a package that only your dependencies depend on. For the packages you install, see `install.hoist = false` below
 - **The same tree everywhere**: a package's folder holds the same dependencies, whatever else is installed
 - **Better for monorepos**: one workspace's dependencies don't leak into another
 
@@ -126,14 +126,14 @@ In monorepos, Bun handles workspace dependencies specially:
 
 ## Comparison with hoisted installs
 
-| Aspect                    | Hoisted (npm/Yarn)                         | Isolated (pnpm-like)                    |
-| ------------------------- | ------------------------------------------ | --------------------------------------- |
-| **Dependency access**     | Packages can access any hoisted dependency | Packages only see declared dependencies |
-| **Phantom dependencies**  | ❌ Possible                                | ✅ Prevented                            |
-| **Disk usage**            | ✅ Lower (shared installs)                 | ✅ Similar (uses symlinks)              |
-| **Determinism**           | ❌ Less deterministic                      | ✅ More deterministic                   |
-| **Node.js compatibility** | ✅ Standard behavior                       | ✅ Compatible via symlinks              |
-| **Best for**              | Single projects, legacy code               | Monorepos, strict dependency management |
+| Aspect                    | Hoisted (npm/Yarn)                         | Isolated (pnpm-like)                      |
+| ------------------------- | ------------------------------------------ | ----------------------------------------- |
+| **Dependency access**     | Packages can access any hoisted dependency | Your code only sees declared dependencies |
+| **Phantom dependencies**  | ❌ Possible                                | ✅ Prevented in your code                 |
+| **Disk usage**            | ✅ Lower (shared installs)                 | ✅ Similar (uses symlinks)                |
+| **Determinism**           | ❌ Less deterministic                      | ✅ More deterministic                     |
+| **Node.js compatibility** | ✅ Standard behavior                       | ✅ Compatible via symlinks                |
+| **Best for**              | Single projects, legacy code               | Monorepos, strict dependency management   |
 
 ## Advanced features
 

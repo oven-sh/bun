@@ -31,13 +31,13 @@ Updated packages appear in the install summary as `↑ name old → new`, with `
 - `^1.1.0` → `^1.2.0`, `~1.1.0` → `~1.1.5`: Bun keeps the operator. With [`install.exact`](/runtime/bunfig#install-exact) or `--exact`, it writes an exact version instead.
 - Exact versions, tags such as `"latest"` and `"next"`, and other ranges (`*`, `1.x`, `>=1.0.0`) stay as written, and only `bun.lock` moves. `--latest` rewrites them.
 - For a `catalog:` dependency, Bun updates the catalog entry in the root `package.json`.
-- A `peerDependencies` range, and a catalog entry that a `catalog:` peer uses, never become an exact version. `bun update --latest` without names also leaves alone a peer range that already allows the latest version, such as `>=1.0.0`.
+- A `peerDependencies` range, and a catalog entry that a `catalog:` peer uses, never become an exact version. `bun update --latest` without names rewrites a peer range that already allows the latest version as a plain `bun update` would, so `>=1.0.0` stays as written.
 - `--no-save` updates `node_modules` only, and leaves `package.json` and `bun.lock` as they are.
 
 ### What is held back
 
 - Bun never widens a range: a package that depends on `foo@^1.0.0` never gets `foo@2.x`.
-- Bun doesn't add a version that another one covers. When two packages declare `foo@^1` and `foo@*`, both use one `1.x` copy.
+- Bun doesn't add a version that another one covers. When two of your dependencies declare `foo@^1` and `foo@*`, both use one `1.x` copy.
 - A package that an [`overrides`](/pm/overrides) rule sets keeps the version the rule picks, even with `--latest`.
 - A version in `patchedDependencies` stays while its range allows, reported as `kept name@version (patched, v1.2.3 available)`. `--latest` and [`bun audit fix`](/pm/cli/audit#bun-audit-fix) move it; re-create the patch with [`bun patch`](/pm/cli/patch) afterwards.
 - A transitive dependency that shares the copy of one of your own entries moves with that entry, unless its own range rejects the version the entry moves to. With `@types/node: ~20` in your `package.json`, the `@types/node: *` that `@types/ws` declares keeps using your `~20` copy.

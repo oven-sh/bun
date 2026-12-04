@@ -13,7 +13,7 @@ macro_rules! builtins { ($($($n:ident)? $s:literal),* $(,)?) => {
     pub(crate) const BUILTINS: &[&str] = &[$($s),*];
 } }
 builtins! {
-    EXPECT "__builtin_expect", EXPECT_WITH "__builtin_expect_with_probability", ADDRESS_OF "__builtin_addressof", BIT_CAST "__builtin_bit_cast", UNWIND_INIT "__builtin_unwind_init",
+    EXPECT "__builtin_expect", EXPECT_WITH "__builtin_expect_with_probability", ADDRESS_OF "__builtin_addressof", BIT_CAST "__builtin_bit_cast", COMPLEX "__builtin_complex", UNWIND_INIT "__builtin_unwind_init",
     CONSTANT_P "__builtin_constant_p", OFFSETOF "__builtin_offsetof", VA_START "__builtin_va_start", C23_VA_START "__builtin_c23_va_start", VA_ARG "__builtin_va_arg", VA_END "__builtin_va_end", VA_COPY "__builtin_va_copy",
     COMPATIBLE "__builtin_types_compatible_p", CHOOSE "__builtin_choose_expr", UNREACHABLE "__builtin_unreachable", TRAP_ "__builtin_trap", ALLOCA_ "__builtin_alloca", ALLOCA_UNINITIALIZED "__builtin_alloca_uninitialized",
     FRAME "__builtin_frame_address", RETURN "__builtin_return_address", PREFETCH_ "__builtin_prefetch", ASSUME_ALIGNED "__builtin_assume_aligned", OBJECT_SIZE "__builtin_object_size", DYNAMIC_OBJECT_SIZE "__builtin_dynamic_object_size",
@@ -61,13 +61,16 @@ const L_FMAX: u8 = 116;
 const L_FMIN: u8 = 117;
 const L_FMA: u8 = 118;
 const L_COPYSIGN: u8 = 119;
+const L_CREAL: u8 = 120;
+const L_CIMAG: u8 = 121;
+const L_CONJ: u8 = 122;
 // Microsoft's, which no library has.
-const L_RETURN_ADDRESS: u8 = 120;
-const L_PLACE_OF_RETURN_ADDRESS: u8 = 121;
-const L_ALLOCA_OF_MICROSOFT: u8 = 122;
-const L_EXCEPTION_INFO: u8 = 123;
-const L_EXCEPTION_CODE: u8 = 124;
-const L_ABNORMAL_TERMINATION: u8 = 125;
+const L_RETURN_ADDRESS: u8 = 123;
+const L_PLACE_OF_RETURN_ADDRESS: u8 = 124;
+const L_ALLOCA_OF_MICROSOFT: u8 = 125;
+const L_EXCEPTION_INFO: u8 = 126;
+const L_EXCEPTION_CODE: u8 = 127;
+const L_ABNORMAL_TERMINATION: u8 = 128;
 pub(crate) static LIBC: &[(&str, u8)] = &[
     ("memcpy", L_MEMCPY),
     ("memmove", L_MEMMOVE),
@@ -103,6 +106,15 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("fmaf", L_FMA),
     ("copysign", L_COPYSIGN),
     ("copysignf", L_COPYSIGN),
+    ("creal", L_CREAL),
+    ("crealf", L_CREAL),
+    ("creall", L_CREAL),
+    ("cimag", L_CIMAG),
+    ("cimagf", L_CIMAG),
+    ("cimagl", L_CIMAG),
+    ("conj", L_CONJ),
+    ("conjf", L_CONJ),
+    ("conjl", L_CONJ),
     ("alloca", L_ALLOCA),
     ("_alloca", L_ALLOCA_OF_MICROSOFT),
     ("_ReturnAddress", L_RETURN_ADDRESS),
@@ -126,11 +138,12 @@ static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:p
     aligned_alloc:pzz posix_memalign:ipzz wcslen:zp wcscmp:ipp wcsncmp:ippz wcschr:wpi wmemchr:wpiz wmemcmp:ippz wmemcpy:wppz wmemmove:wppz fork:i execv:icp execvp:icp execve:icpp execl:icc. execlp:icc. execle:icc. \
     abs:ii labs:ll llabs:LL imaxabs:LL ffs:ii isalnum:ii isalpha:ii isascii:ii isblank:ii iscntrl:ii isdigit:ii isgraph:ii islower:ii isprint:ii ispunct:ii isspace:ii isupper:ii isxdigit:ii \
     toascii:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi fegetround:i fesetround:ii feclearexcept:ii feraiseexcept:ii fetestexcept:ii __bun_cc_lock:vp __bun_cc_unlock:vp ";
-/// With `f` or `l` behind the name, `d` stands for `float` or `long double`.
+/// With `f` or `l` behind the name, `d` stands for `float` or `long double`. `x` has two of them.
 static FAMILIES: &str = " acos:dd acosh:dd asin:dd asinh:dd atan:dd atanh:dd cbrt:dd ceil:dd cos:dd cosh:dd erf:dd erfc:dd exp:dd exp10:dd exp2:dd expm1:dd fabs:dd floor:dd gamma:dd j0:dd j1:dd lgamma:dd \
     log:dd log10:dd log1p:dd log2:dd logb:dd nearbyint:dd pow10:dd rint:dd round:dd roundeven:dd significand:dd sin:dd sinh:dd sqrt:dd tan:dd tanh:dd tgamma:dd trunc:dd y0:dd y1:dd \
     atan2:ddd copysign:ddd drem:ddd fdim:ddd fmax:ddd fmaximum:ddd fmaximum_num:ddd fmin:ddd fminimum:ddd fminimum_num:ddd fmod:ddd hypot:ddd nextafter:ddd pow:ddd remainder:ddd scalb:ddd \
-    fma:dddd frexp:ddp modf:ddp remquo:dddp ldexp:ddi scalbn:ddi scalbln:ddl nexttoward:ddD jn:did yn:did sincos:vdpp ilogb:id finite:id isinf:id isnan:id lrint:ld lround:ld llrint:Ld llround:Ld ";
+    fma:dddd frexp:ddp modf:ddp remquo:dddp ldexp:ddi scalbn:ddi scalbln:ddl nexttoward:ddD jn:did yn:did sincos:vdpp ilogb:id finite:id isinf:id isnan:id lrint:ld lround:ld llrint:Ld llround:Ld \
+    cabs:dx carg:dx cimag:dx creal:dx cacos:xx cacosh:xx casin:xx casinh:xx catan:xx catanh:xx ccos:xx ccosh:xx cexp:xx clog:xx clog10:xx conj:xx cproj:xx csin:xx csinh:xx csqrt:xx ctan:xx ctanh:xx cpow:xxx ";
 
 impl Tu {
     pub(crate) fn is_builtin(&mut self, id: u32) -> bool {
@@ -259,7 +272,7 @@ impl Tu {
             self.intern_str(name)
         };
         let (charp, list) = (self.ptr_to(T_CHAR), self.adjust_parameter(self.t_valist));
-        let wide = self.ptr_to(self.t_wchar);
+        let (wide, complex) = (self.ptr_to(self.t_wchar), self.complex_of(real).ok()?);
         let of = |s: &Self, c: u8| match c {
             b'v' => T_VOID,
             b'i' => T_INT,
@@ -271,6 +284,7 @@ impl Tu {
             b'V' => list,
             b'w' => wide,
             b'd' => real,
+            b'x' => complex,
             _ => T_LDOUBLE,
         };
         let ty = self.new_type(KFUNC, AGG, 1, 1, of(self, sig[0]));
@@ -312,15 +326,28 @@ impl Tu {
         let args = [self.gaddr(g, 0), self.gaddr(0, description as i64)];
         memx(self.call_runtime("__bun_cc_thread_local", I64, &args), ty)
     }
-    /// A call that is better done in place.
-    #[inline(never)]
-    pub(crate) fn libc_call(&mut self, id: u32, base: u32, result: u8) -> Res<Option<Ex>> {
-        if self.syms[self.lookup(id)].fl & SF_STATIC != 0
+    fn is_like_any_function(&self, id: u32) -> bool {
+        self.syms[self.lookup(id)].fl & SF_STATIC != 0
             || match self.idents[id].special {
                 ..L_RETURN_ADDRESS => self.g.options.no_builtin,
                 _ => !self.g.options.target.follows_microsoft(),
             }
-        {
+    }
+    /// The same for a function whose only parameter is complex.
+    #[cold]
+    pub(crate) fn libc_call_with_complex(&mut self, id: u32, a: Ex, result: Ty) -> Res<Option<Ex>> {
+        let e = match self.idents[id].special {
+            _ if self.is_like_any_function(id) => return Ok(None),
+            k @ (L_CREAL | L_CIMAG) => self.part_of_number(a, k == L_CIMAG)?,
+            L_CONJ => self.unop_of_complex(TILDE, a)?,
+            _ => return Ok(None),
+        };
+        Ok(self.compatible(e.ty, result).then_some(e))
+    }
+    /// A call that is better done in place.
+    #[inline(never)]
+    pub(crate) fn libc_call(&mut self, id: u32, base: u32, result: u8) -> Res<Option<Ex>> {
+        if self.is_like_any_function(id) {
             return Ok(None);
         }
         let n = (self.args.n() - base) / 2;
@@ -388,6 +415,8 @@ impl Tu {
                 let vt = self.nd(a).ty;
                 let r = if k == L_FABS && self.nd(a).op == FCONST {
                     self.fconst(vt, self.fval(a).abs())
+                } else if let Some(known) = self.known_long_double(a) {
+                    self.long_double(known.abs())
                 } else {
                     self.un(if k == L_FABS { FABS } else { SQRT }, vt, 0, a)
                 };
@@ -734,9 +763,6 @@ impl Tu {
         };
         let payload = u128::from_str_radix(&lossy(digits), radix).unwrap_or(0);
         let mt = self.t(ty).mt;
-        if is_quiet && payload == 0 {
-            return Ok(rvx(self.fconst(mt, f64::from_bits(0x7ff8 << 48)), ty));
-        }
         let (quiet, infinity): (u128, u128) = match (mt, self.g.options.target.arch) {
             (F32, _) => (1 << 22, 0xff << 23),
             (F64, _) => (1 << 51, 0x7ff << 52),
@@ -744,6 +770,7 @@ impl Tu {
             (_, Arch::Arm64) => (1 << 111, 0x7fff << 112),
         };
         let bits = match payload & (quiet - 1) {
+            0 if is_quiet => return Ok(rvx(self.fconst(mt, f64::from_bits(0x7ff8 << 48)), ty)),
             payload if is_quiet => infinity | quiet | payload,
             0 => infinity | quiet >> 1,
             payload => infinity | payload,
@@ -810,6 +837,11 @@ impl Tu {
                 let e = self.arg()?;
                 self.bit_cast(e, ty & !3)
             }
+            COMPLEX => {
+                let (real, imaginary) = (self.kept_arg()?, self.arg()?);
+                let ty = self.complex_of(real.ty)?;
+                self.complex_from(real, imaginary, ty)
+            }
             UNWIND_INIT => {
                 self.f.flags |= FN_SAVE_ALL | FN_NO_TIER;
                 Ok(void(0))
@@ -819,10 +851,12 @@ impl Tu {
                 let e = self.arg()?;
                 let is_folded = folds != self.f.folds;
                 self.rewind(mark);
-                let d = self.nd(e.n);
-                let yes = e.k == E_RV
-                    && !is_folded
-                    && (d.op == CONST || d.op == FCONST || (d.op == GADDR && d.a == 0));
+                let d = *self.nd(e.n);
+                let yes = match e.k {
+                    _ if is_folded => false,
+                    E_PAIR => self.is_known(e.n) && self.is_known(e.aux),
+                    k => k == E_RV && (self.is_known(e.n) || (d.op == GADDR && d.a == 0)),
+                };
                 Ok(int(self, yes as i64))
             }
             CPU_INIT => Ok(int(self, 0)),
@@ -1076,7 +1110,7 @@ impl Tu {
                     ISNORMAL => {
                         let format = self.g.options.target.long_double();
                         let min = if let (F80, Some(format)) = (vt, format) {
-                            self.long_double(format, LongDouble::smallest_normal(format))
+                            self.long_double(LongDouble::smallest_normal(format))
                         } else {
                             self.fconst(
                                 vt,
@@ -1145,13 +1179,22 @@ impl Tu {
             }
             CLASSIFY => {
                 let mark = self.mark();
-                let ty = self.arg()?.ty;
+                let is_type = self.starts_type(self.tok);
+                let ty = match is_type {
+                    true => self.type_name()?,
+                    false => self.arg()?.ty,
+                };
                 self.rewind(mark);
                 let c = match self.kind(ty) {
+                    _ if is_type && self.t(ty).fl & TF_ENUM != 0 => 3,
+                    KBOOL if is_type => 4,
+                    KFUNC => 10,
+                    KARRAY | KVLA => 14,
                     KPTR => 5,
                     KFLOAT..=KLDOUBLE | KHALF => 8,
                     KSTRUCT => 12,
                     KUNION => 13,
+                    KCOMPLEX => 9,
                     KVECTOR => 19,
                     KVOID => 0,
                     _ => 1,

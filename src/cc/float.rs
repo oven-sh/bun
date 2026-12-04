@@ -1,4 +1,5 @@
 //! Floating constants, and the arithmetic of `long double`, which the host need not have.
+use core::cmp::Ordering;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct Format {
@@ -236,6 +237,35 @@ impl LongDouble {
             Format::HALF
         };
         self.narrow(format) as u16 | self.top & 0x8000
+    }
+    /// Towards zero, and no further from it than 64 bits go.
+    pub(crate) fn to_integer(self) -> i128 {
+        let Exact { mantissa, exponent } = self.exact();
+        let magnitude = match exponent {
+            ..0 => mantissa.unbounded_shr(exponent.unsigned_abs()),
+            _ => mantissa.saturating_mul(1 << exponent.min(64)),
+        };
+        let magnitude = magnitude.min(u64::MAX as u128) as i128;
+        if self.is_negative() {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+    pub(crate) fn compare(self, other: LongDouble) -> Option<Ordering> {
+        let ordered = |x: LongDouble| {
+            let magnitude =
+                ((x.top & 0x7fff) as i128) << 112 | (x.mantissa & ((1 << 112) - 1)) as i128;
+            if x.is_negative() {
+                -magnitude
+            } else {
+                magnitude
+            }
+        };
+        (!self.is_nan() && !other.is_nan()).then(|| ordered(self).cmp(&ordered(other)))
+    }
+    pub(crate) fn format(self) -> Format {
+        self.format
     }
     fn nan_of(self, other: LongDouble) -> Option<LongDouble> {
         match (self.is_nan(), other.is_nan()) {

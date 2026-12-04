@@ -131,7 +131,7 @@ impl Tu {
         };
         let ty = self.new_type(KVECTOR, mt, size as i64, size.min(most), base);
         self.tm(ty).len = len;
-        self.g.may_need_constants |= needs_avx;
+        self.g.may_need_constants = true;
         self.g.has_wide_vectors |= size > 16 && target.arch == Arch::X64;
         self.vectors.types.push(ty);
         Ok(ty)

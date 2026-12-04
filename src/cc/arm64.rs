@@ -1981,7 +1981,7 @@ impl<'a> Gen<'a> {
                 self.code[self.pc..end].copy_from_slice(bytes);
                 self.pc = end;
             }
-            Err(message) => self.link.fail(message),
+            Err(error) => self.link.fail(error.message),
         }
         r
     }

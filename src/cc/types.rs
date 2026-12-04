@@ -17,10 +17,12 @@ pub(crate) const KUNION: u8 = 22;
 pub(crate) const KFUNC: u8 = 23;
 pub(crate) const KVECTOR: u8 = 24;
 pub(crate) const KHALF: u8 = 25;
+pub(crate) const KCOMPLEX: u8 = 26;
 // Each of these two is followed by the type of what is yet to be rounded to it.
 pub(crate) const T_HALF: Ty = 18 << 2;
 pub(crate) const T_BRAIN: Ty = 20 << 2;
 pub(crate) const T_FP16: Ty = 22 << 2;
+pub(crate) const BASIC_TYPES: usize = 23;
 
 pub(crate) const TF_UNSIGNED: u8 = 1;
 pub(crate) const TF_VARIADIC: u8 = 2;
@@ -309,6 +311,11 @@ impl Tu {
     pub(crate) fn is_wide(&self, ty: Ty) -> bool {
         matches!(self.kind(ty), KI128 | KU128)
     }
+    /// A value takes two nodes.
+    #[inline(always)]
+    pub(crate) fn is_pair(&self, ty: Ty) -> bool {
+        matches!(self.kind(ty), KI128 | KU128 | KCOMPLEX)
+    }
     #[inline(always)]
     pub(crate) fn is_unsigned(&self, ty: Ty) -> bool {
         self.t(ty).fl & TF_UNSIGNED != 0
@@ -352,7 +359,7 @@ impl Tu {
                 (x.len < 0 || y.len < 0 || x.len == y.len) && self.alike(x.base, y.base, steps)
             }
             KVECTOR => x.len == y.len && self.alike(x.base, y.base, steps),
-            KHALF => x.base == y.base,
+            KHALF | KCOMPLEX => x.base == y.base,
             KSTRUCT | KUNION => x.origin == y.origin,
             KFUNC => {
                 self.alike(x.base & !3, y.base & !3, steps)

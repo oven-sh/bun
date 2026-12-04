@@ -118,7 +118,7 @@ impl Tu {
                     self.ir.extra[d.b + 3] as u8,
                 );
                 if c != 0 {
-                    self.cuts[c - 1].bad |= abi == ABI_X87 || parts(abi).count() > 2;
+                    self.cuts[c - 1].bad |= abi >= ABI_X87 || parts(abi).count() > 2;
                     parts(abi).for_each(|(off, mt)| self.touch_by_register(c - 1, off, mt));
                 }
             }

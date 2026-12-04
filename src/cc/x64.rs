@@ -1,4 +1,4 @@
-use crate::abi::{BYTES_OF_HOME_ON_WINDOWS, parts};
+use crate::abi::{ABI_X87, BYTES_OF_HOME_ON_WINDOWS, parts};
 use crate::asm::{Bound, HAS_TO_BE_CONSTANT, Manner};
 use crate::frame::{Registers, Side, Variables};
 use crate::ir::*;
@@ -2197,7 +2197,7 @@ impl<'a> Gen<'a> {
                     *place = (distance.wrapping_add(u32::from_le_bytes(*place))).to_le_bytes();
                 }
             }
-            Err(message) => self.link.fail(message),
+            Err(error) => self.link.fail(error.message),
         }
     }
     /// Where an instruction can read the value without a register.
@@ -2764,8 +2764,10 @@ impl<'a> Gen<'a> {
                 mem(self.fp, self.var(self.x(d.b + 2)).off),
                 self.x(d.b + 3) as u8,
             );
-            if abi == crate::abi::ABI_X87 {
-                self.rm(0xdb, 0, 7, m);
+            if abi >= ABI_X87 {
+                for i in 0..=abi - ABI_X87 {
+                    self.rm(0xdb, 0, 7, m.plus(i as i32 * 16));
+                }
                 return NONE;
             }
             let (mut gpr, mut fpr) = (RAX, XMM0);
@@ -3266,7 +3268,9 @@ impl<'a> Gen<'a> {
                     self.live = false;
                 }
                 S_RET | S_RET2 => {
-                    if s.op == S_RET2 {
+                    if s.op == S_RET2 && self.n(s.b).ty == F80 {
+                        self.val(s.b, NONE);
+                    } else if s.op == S_RET2 {
                         let (x, y) = (self.n(s.a).ty <= I64, self.n(s.b).ty <= I64);
                         self.into(
                             s.b,

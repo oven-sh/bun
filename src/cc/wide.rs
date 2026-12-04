@@ -4,13 +4,6 @@ use crate::lex::{self, *};
 use crate::types::*;
 use crate::*;
 
-fn pair(lo: u32, hi: u32, ty: Ty) -> Ex {
-    Ex {
-        k: E_PAIR,
-        aux: hi,
-        ..rvx(lo, ty & !3)
-    }
-}
 impl Tu {
     extern "C" fn stashed(&mut self, lo: u32, hi: u32, ty: Ty) -> Ex {
         let lo = self.stash(lo);
@@ -61,6 +54,7 @@ impl Tu {
     }
     pub(crate) extern "C" fn to_wide(&mut self, e: Ex, to: Ty) -> Res<Ex> {
         let e = self.rv(e)?;
+        let e = self.real_part(e);
         if e.k == E_PAIR {
             return Ok(pair(e.n, e.aux, to));
         }

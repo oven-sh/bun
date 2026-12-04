@@ -49,7 +49,7 @@ impl Tu {
     }
 
     fn half_from(&mut self, n: u32, is_brain: bool) -> Res<u32> {
-        let (d, format) = (*self.nd(n), self.g.options.target.long_double());
+        let d = *self.nd(n);
         if d.op == FCONST {
             let bits = half_from_double(self.fval(n), is_brain);
             return Ok(self.iconst(I32, bits as i64));
@@ -67,12 +67,12 @@ impl Tu {
             return Ok(self.lane(n, U16, 0));
         }
         let flag = self.iconst(I32, is_brain as i64);
-        let Some(format) = format.filter(|_| d.ty == F80) else {
+        if d.ty != F80 {
             let n = self.convert(F2F, F64, n);
             let n = if d.ty == F64 { self.nd(n).a } else { n };
             return Ok(self.call_runtime("__bun_cc_half_from_double", I32, &[n, flag]));
-        };
-        if let Some(known) = self.eval_long_double(format, n) {
+        }
+        if let Some(known) = self.known_long_double(n) {
             return Ok(self.iconst(I32, known.to_half(is_brain) as i64));
         }
         let room = self.address_of_temp(T_LDOUBLE);

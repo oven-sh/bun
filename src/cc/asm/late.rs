@@ -20,7 +20,7 @@ fn takes_liberties(text: &[u8], tells_of_registers: bool, arch: Arch) -> bool {
 }
 
 impl Tu {
-    fn may_bind_late(&self, text: &[u8], tells_of_registers: bool) -> bool {
+    fn suits_the_optimizer(&self, text: &[u8], tells_of_registers: bool) -> bool {
         self.f.flags & FN_NAKED == 0
             && self.asm.reads_as_it_is(text)
             && !takes_liberties(text, tells_of_registers, self.g.options.target.arch)
@@ -28,7 +28,7 @@ impl Tu {
 
     /// What has no operands.
     pub(super) fn plain_text_late(&mut self, text: &[u8]) -> u32 {
-        if !self.may_bind_late(text, false) {
+        if !self.suits_the_optimizer(text, false) {
             self.f.flags |= FN_NO_TIER;
             return 0;
         }
@@ -58,7 +58,7 @@ impl Tu {
         };
         if !it.labels.is_empty()
             || it.clobbered & (of_frame | of_system) != 0
-            || !self.may_bind_late(&it.text, true)
+            || !self.suits_the_optimizer(&it.text, true)
         {
             return Ok(false);
         }

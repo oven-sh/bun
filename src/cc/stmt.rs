@@ -234,6 +234,9 @@ impl Tu {
         self.named.push(v);
         v
     }
+    pub(crate) fn is_outside_of_code(&self) -> bool {
+        self.depth == 0 || self.in_static != 0
+    }
     pub(crate) fn open_scope(&mut self, calls: bool) -> u32 {
         self.f.scope = self.ir.scopes.add(Scope::new(self.f.scope, calls));
         self.stmt(S_SCOPE, 0, self.f.scope, 0)
@@ -483,14 +486,15 @@ impl Tu {
             v
         };
         if e.k == E_PAIR {
-            let (lo, hi) = (var(self, I64, 8, 8), var(self, I64, 8, 8));
-            let s = self.set_pair(lo, hi, e)?;
-            self.eval(s);
-            return Ok(Ex {
-                n: self.var_node(lo),
-                aux: self.var_node(hi),
-                ..e
+            let [n, aux] = [e.n, e.aux].map(|part| {
+                let vt = self.nd(part).ty;
+                let size = MT_SIZE[vt as usize] as u32;
+                let v = var(self, vt, size, size);
+                let s = self.set_var(v, part);
+                self.eval(s);
+                self.var_node(v)
             });
+            return Ok(Ex { n, aux, ..e });
         }
         if t.mt == AGG {
             let v = var(
@@ -759,11 +763,13 @@ impl Tu {
                     0
                 };
             } else {
-                let e = self.cast(e, ret)?;
+                let (mut e, abi) = (self.cast(e, ret)?, self.classify_result(ret));
+                if t.kind == KCOMPLEX && abi != ABI_X87_TWICE {
+                    e = self.complex_in_memory(e)?;
+                }
                 if e.k == E_PAIR {
                     (a, more[0]) = (e.n, e.aux);
                 } else {
-                    let abi = self.classify_result(ret);
                     if abi == ABI_X87 {
                         a = self.load(F80, e.n, false);
                     } else if parts(abi).next().is_none() {
@@ -1401,11 +1407,13 @@ impl Tu {
             let mut b = self.body_here(sym, ty);
             b.p = self.place_of(self.tok) + 1;
             let body = self.g.bodies.add(b);
-            self.compile(sym, ty, body)?;
+            let g = self.gsym_of(sym);
+            self.compile(g, sym, ty, body)?;
             self.g.bodies[body].bytes = self.place_of(self.tok).wrapping_sub(b.p) as u32;
             self.g.link.syms[self.syms[sym].v].body = body;
         } else {
-            self.compile(sym, ty, 0)?;
+            let g = self.gsym_of(sym);
+            self.compile(g, sym, ty, 0)?;
         }
         self.next()
     }
@@ -1426,12 +1434,12 @@ impl Tu {
             ..Body::NONE
         }
     }
-    fn compile(&mut self, sym: u32, ty: Ty, body: u32) -> Res {
+    fn compile(&mut self, g: u32, sym: u32, ty: Ty, body: u32) -> Res {
         let mut fir = self.function_body(sym, ty, body)?;
         if fir.flags & FN_TOO_DEEP != 0 {
             return self.err("an expression in this function is nested too deeply");
         }
-        fir.func = self.gsym_of(sym);
+        fir.func = g;
         self.g.link.syms[fir.func].fl |= G_DEFINED;
         self.g.bodies[body].size = self.ir.nodes.n() + self.ir.stmts.n();
         let all = fir.flags & FN_INLINED != 0;
@@ -1599,11 +1607,12 @@ impl Tu {
         self.idents[self.id_brace].set_fl(outer.bytes.2);
         self.f = outer.f;
     }
-    pub(crate) fn compile_late(&mut self, body: u32) -> Res {
+    pub(crate) fn compile_late(&mut self, g: u32) -> Res {
+        let body = self.g.link.syms[g].body;
         let b = self.g.bodies[body];
         let outer = self.begin_late(&b)?;
         self.begin_toplevel();
-        self.compile(b.sym, b.ty, body)?;
+        self.compile(g, b.sym, b.ty, body)?;
         self.end_late(outer);
         Ok(())
     }

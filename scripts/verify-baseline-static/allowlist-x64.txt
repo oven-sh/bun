@@ -1466,3 +1466,11 @@ _ZN3JSC3AOTL39tryRemainderOfUsualFactorsInFrameByMULXElllPv  [BMI2, LZCNT]
 # (1 symbols)
 # ----------------------------------------------------------------------------
 _ZN3JSC3AOT17InstructionCounts15ofCurrentThreadEv  [RDPMC]
+
+
+# ----------------------------------------------------------------------------
+# The way into the C compiler at the first call of a function. Gate:
+# address_for_first_calls() asks is_x86_feature_detected!("avx"), which implies XSAVE.
+# (1 symbols)
+# ----------------------------------------------------------------------------
+_RNvNt<rust-hash>14bun_cc_runtime3cpu19first_call_with_avx  [AVX, XSAVE]

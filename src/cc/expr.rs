@@ -1,5 +1,5 @@
 use crate::abi::*;
-use crate::float::{Format, Literal, LongDouble};
+use crate::float::{Literal, LongDouble};
 use crate::ir::{self, *};
 use crate::lex::{self, *};
 use crate::link::G_CONSTANT;
@@ -8,6 +8,7 @@ use crate::target::{Arch, Convention};
 use crate::types::*;
 use crate::util::*;
 use crate::*;
+use core::cmp::Ordering;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
@@ -17,7 +18,7 @@ pub(crate) enum Kind {
     E_MEM,  // n: the address
     E_VAR,  // n: the variable
     E_COND, // n decides what the jumps to `aux` (true) and `ty` (false) have not
-    E_PAIR, // 128 bits: n and aux, both without effects
+    E_PAIR, // 128 bits, or a complex number: n and aux, both without effects
 }
 pub(crate) use Kind::*;
 pub(crate) const X_TEMP: u8 = 1;
@@ -62,6 +63,13 @@ pub(crate) fn memx(n: u32, ty: Ty) -> Ex {
         fl: 0,
         bfo: 0,
         bfw: 0,
+    }
+}
+pub(crate) fn pair(n: u32, aux: u32, ty: Ty) -> Ex {
+    Ex {
+        k: E_PAIR,
+        aux,
+        ..rvx(n, ty & !3)
     }
 }
 static PREC: [u8; 256] = {
@@ -396,6 +404,13 @@ impl Tu {
     }
     /// From or to a floating point number.
     pub(crate) fn convert(&mut self, op: u8, ty: u8, a: u32) -> u32 {
+        if let Some(known) = self.known_long_double(a) {
+            return match (op, ty) {
+                (F2F, F32) => self.fconst(ty, known.to_f32() as f64),
+                (F2F, _) => self.fconst(ty, known.to_f64()),
+                _ => self.iconst(ty, known.to_integer() as i64),
+            };
+        }
         let call = self.call_to_compute(ty.max(self.nd(a).ty));
         let n = self.un(op, ty, 0, a);
         self.ir.nodes[n].fl |= call;
@@ -480,6 +495,15 @@ impl Tu {
         }
         let trap = if (DIV..=UMOD).contains(&op) && ty <= I64 {
             F_TRAP
+        } else if ty == F80
+            && let (Some(x), Some(y)) = (self.known_long_double(a), self.known_long_double(b))
+        {
+            return self.long_double(match op {
+                ADD => x.add(y),
+                SUB => x.sub(y),
+                MUL => x.mul(y),
+                _ => x.div(y),
+            });
         } else {
             self.call_to_compute(ty)
         };
@@ -513,6 +537,14 @@ impl Tu {
         let has_to_go_right = self.g.options.target.arch == Arch::Arm64 && plain.op == ir::SHL;
         negates(negated, plain).then_some(if has_to_go_right { negated } else { plain })
     }
+    fn fold_order(&mut self, cc: u8, order: Option<Ordering>) -> u32 {
+        let holds = match order {
+            None => cc == C_NE || cc == C_UNORD,
+            Some(_) if cc >= C_UNORD => cc == C_ORD,
+            Some(order) => fold_cmp(cc, I64, order as i64, 0),
+        };
+        self.iconst(I32, holds as i64)
+    }
     pub(crate) fn cmp(&mut self, mut cc: u8, mut a: u32, mut b: u32) -> u32 {
         let (x, y) = (*self.nd(a), *self.nd(b));
         if x.op == CONST {
@@ -522,18 +554,11 @@ impl Tu {
             std::mem::swap(&mut a, &mut b);
             cc = SWAPPED[cc as usize];
         } else if x.op == FCONST && y.op == FCONST {
-            let (p, q) = (self.fval(a), self.fval(b));
-            let r = match cc {
-                C_EQ => p == q,
-                C_NE => p != q,
-                C_LT => p < q,
-                C_GE => p >= q,
-                C_LE => p <= q,
-                C_GT => p > q,
-                C_UNORD => p.is_nan() || q.is_nan(),
-                _ => !(p.is_nan() || q.is_nan()),
-            };
-            return self.iconst(I32, r as i64);
+            return self.fold_order(cc, self.fval(a).partial_cmp(&self.fval(b)));
+        } else if x.ty == F80 {
+            if let (Some(p), Some(q)) = (self.known_long_double(a), self.known_long_double(b)) {
+                return self.fold_order(cc, p.compare(q));
+            }
         } else if x.op == GADDR && y.op == GADDR && x.a == y.a {
             return self.iconst(I32, fold_cmp(cc, I64, x.imm(), y.imm()) as i64);
         } else if cc <= C_NE && y.op == CONST && y.imm() == 0 {
@@ -687,6 +712,7 @@ impl Tu {
                     ..rvx(e.n, self.ptr_to(e.ty))
                 },
                 KI128 | KU128 => self.load_wide(e),
+                KCOMPLEX => self.load_complex(e)?,
                 KVOID => {
                     let z = self.iconst(I32, 0);
                     rvx(self.comma(e.n, z), T_VOID)
@@ -864,7 +890,9 @@ impl Tu {
     /// An integer that is not zero where the value is true.
     pub(crate) extern "C" fn truth(&mut self, e: Ex) -> Res<u32> {
         let e = self.rv(e)?;
-        if e.k == E_PAIR {
+        if e.k == E_PAIR && self.is_complex(e.ty) {
+            return self.truth_of_complex(e);
+        } else if e.k == E_PAIR {
             return Ok(self.bin(OR, I64, e.n, e.aux));
         }
         let ty = self.nd(e.n).ty;
@@ -985,6 +1013,8 @@ impl Tu {
         if tk.max(f.kind) >= KVECTOR {
             if tk == KVECTOR || f.kind == KVECTOR {
                 return Ok(self.cast_vector(e, to)?.n);
+            } else if f.kind == KCOMPLEX {
+                return self.conv_from_complex(e, to);
             }
             return self.conv_with_half(e, to);
         }
@@ -1047,6 +1077,9 @@ impl Tu {
         if fm >= F32 {
             if self.nd(n).op == FCONST {
                 return Ok(self.fconst(tm, self.fval(n)));
+            } else if self.nd(n).op == BITCAST && fm == F32 && self.is_const(self.nd(n).a) {
+                let not_a_number = f32::from_bits(self.nd(self.nd(n).a).b);
+                return Ok(self.fconst(tm, not_a_number as f64));
             }
             return Ok(self.convert(F2F, tm, n));
         }
@@ -1059,6 +1092,11 @@ impl Tu {
             }
             if tm == F64 || (v as f64 as i128 == v as i128 && !huge) {
                 return Ok(self.fconst(tm, if huge { v as u64 as f64 } else { v as f64 }));
+            }
+            if let Some(format) = self.g.options.target.long_double() {
+                let magnitude = if huge { v as u64 } else { v.unsigned_abs() };
+                let exact = LongDouble::from_integer(format, v < 0 && !huge, magnitude);
+                return Ok(self.long_double(exact));
             }
         }
         if fu && fm == I64 {
@@ -1082,6 +1120,7 @@ impl Tu {
             }
             KVECTOR => self.cast_vector(e, to),
             KI128 | KU128 => self.to_wide(e, to),
+            KCOMPLEX => self.to_complex(e, to),
             KSTRUCT | KUNION => {
                 let e = self.rv(e)?;
                 if self.compatible(e.ty & !3, to & !3) {
@@ -1125,7 +1164,9 @@ impl Tu {
     pub(crate) fn common_type(&mut self, a: Ty, b: Ty) -> Res<Ty> {
         let (x, y) = (self.kind(a), self.kind(b));
         if x > KLDOUBLE || y > KLDOUBLE || x == KVOID || y == KVOID {
-            if x == KHALF || y == KHALF {
+            if x == KCOMPLEX || y == KCOMPLEX {
+                return self.common_complex_type(a, b);
+            } else if x == KHALF || y == KHALF {
                 return self.common_type_with_half(a, b);
             }
             return self.err("arithmetic type required");
@@ -1162,6 +1203,8 @@ impl Tu {
         if lk.max(rk) >= KPTR {
             if lk == KVECTOR || rk == KVECTOR {
                 return self.binop_of_vectors(k, l, r);
+            } else if lk == KCOMPLEX || rk == KCOMPLEX {
+                return self.binop_of_complex(k, l, r);
             } else if lk == KHALF || rk == KHALF {
                 return self.binop_with_half(k, l, r);
             } else if lk != KPTR && rk != KPTR {
@@ -1530,7 +1573,7 @@ impl Tu {
         let b = self.arm(Self::conditional)?;
         let ty = self.cond_type(a, b)?;
         let mt = self.t(ty).mt;
-        if mt == AGG && (a.k != E_MEM || b.k != E_MEM) && !self.is_wide(ty) {
+        if mt == AGG && (a.k != E_MEM || b.k != E_MEM) && !self.is_pair(ty) {
             return self.err("the operands do not go together");
         }
         let (first, result);
@@ -1543,11 +1586,14 @@ impl Tu {
             first = self.set_pair(lo, hi, a)?;
             let s = self.set_pair(lo, hi, b)?;
             self.eval(s);
-            result = Ex {
-                k: E_PAIR,
-                aux: self.var_node(hi),
-                ..rvx(self.var_node(lo), ty)
-            };
+            result = pair(self.var_node(lo), self.var_node(hi), ty);
+        } else if self.is_complex(ty) {
+            let vt = vt_of(self.t(self.t(ty).base).mt);
+            let parts = [self.temp(vt), self.temp(vt)];
+            first = self.set_parts(parts, a, ty)?;
+            let s = self.set_parts(parts, b, ty)?;
+            self.eval(s);
+            result = pair(self.var_node(parts[0]), self.var_node(parts[1]), ty);
         } else if mt == AGG && self.t(ty).size <= 32 {
             let (t, size) = (self.temp_agg(ty), self.t(ty).size);
             let to = self.laddr(t, 0);
@@ -1699,6 +1745,8 @@ impl Tu {
         }
         if self.is_wide(l.ty) {
             return self.store_wide(l, r);
+        } else if self.is_complex(l.ty) {
+            return self.store_complex(l, r);
         }
         if !(self.is_record(l.ty) || self.is_vector(l.ty)) || size < 0 {
             return self.err("not assignable");
@@ -1779,7 +1827,7 @@ impl Tu {
         if t.fl & TF_ATOMIC != 0 && l.fl & X_BITFIELD == 0 {
             return self.update_atomic(l, k, r, post);
         }
-        if self.is_wide(ty) || self.is_wide(r.ty) {
+        if self.is_pair(ty) || self.is_pair(r.ty) {
             let a = Ex {
                 n: self.stash(l.n),
                 ..l
@@ -1983,47 +2031,7 @@ impl Tu {
             MINUS | TILDE | PLUS => {
                 self.next()?;
                 let e = self.unary()?;
-                let mut e = self.promote(e)?;
-                if self.is_vector(e.ty) {
-                    return self.unop_of_vector(k, e);
-                } else if self.is_half(e.ty) && k != TILDE {
-                    if self.t(e.ty).base != T_FP16 {
-                        return Ok(if k == PLUS {
-                            e
-                        } else {
-                            self.negative_of_half(e)
-                        });
-                    }
-                    e = self.half_as_float(e);
-                }
-                if self.kind(e.ty) > if k == TILDE { KU128 } else { KLDOUBLE } {
-                    return self.err("invalid operand");
-                }
-                if k == PLUS {
-                    return Ok(e);
-                }
-                if e.k == E_PAIR {
-                    let c = rvx(self.iconst(I32, if k == MINUS { 0 } else { -1 }), T_INT);
-                    return self.wide_binop(if k == MINUS { MINUS } else { CARET }, c, e, e.ty);
-                }
-                let d = *self.nd(e.n);
-                let n = match d.op {
-                    CONST => self.iconst(
-                        d.ty,
-                        if k == MINUS {
-                            d.imm().wrapping_neg()
-                        } else {
-                            !d.imm()
-                        },
-                    ),
-                    FCONST => self.fconst(d.ty, -self.fval(e.n)),
-                    _ => self.un(if k == MINUS { NEG } else { ir::NOT }, d.ty, 0, e.n),
-                };
-                Ok(if e.fl & X_BITFIELD != 0 {
-                    self.wrap_bits(rvx(n, e.ty), e.bfw)
-                } else {
-                    rvx(n, e.ty)
-                })
+                self.unop(k, e)
             }
             INC | DEC => {
                 self.next()?;
@@ -2065,9 +2073,60 @@ impl Tu {
                 let e = self.generic()?;
                 self.postfix(e)
             }
-            K_COMPLEX | K_REAL | K_IMAG => self.err("unsupported: complex numbers"),
+            K_REAL | K_IMAG => {
+                self.next()?;
+                let e = self.unary()?;
+                self.part_of_number(e, k == K_IMAG)
+            }
             _ => self.err("expression expected"),
         }
+    }
+    /// `-`, `~` or `+`.
+    pub(crate) extern "C" fn unop(&mut self, k: u8, e: Ex) -> Res<Ex> {
+        let mut e = self.promote(e)?;
+        if self.is_vector(e.ty) {
+            return self.unop_of_vector(k, e);
+        } else if self.is_complex(e.ty) {
+            return self.unop_of_complex(k, e);
+        } else if self.is_half(e.ty) && k != TILDE {
+            if self.t(e.ty).base != T_FP16 {
+                return Ok(if k == PLUS {
+                    e
+                } else {
+                    self.negative_of_half(e)
+                });
+            }
+            e = self.half_as_float(e);
+        }
+        if self.kind(e.ty) > if k == TILDE { KU128 } else { KLDOUBLE } {
+            return self.err("invalid operand");
+        }
+        if k == PLUS {
+            return Ok(e);
+        }
+        if e.k == E_PAIR {
+            let c = rvx(self.iconst(I32, if k == MINUS { 0 } else { -1 }), T_INT);
+            return self.wide_binop(if k == MINUS { MINUS } else { CARET }, c, e, e.ty);
+        }
+        let d = *self.nd(e.n);
+        let n = match d.op {
+            CONST => self.iconst(
+                d.ty,
+                if k == MINUS {
+                    d.imm().wrapping_neg()
+                } else {
+                    !d.imm()
+                },
+            ),
+            FCONST => self.fconst(d.ty, -self.fval(e.n)),
+            LOAD if let Some(known) = self.known_long_double(e.n) => self.long_double(known.neg()),
+            _ => self.un(if k == MINUS { NEG } else { ir::NOT }, d.ty, 0, e.n),
+        };
+        Ok(if e.fl & X_BITFIELD != 0 {
+            self.wrap_bits(rvx(n, e.ty), e.bfw)
+        } else {
+            rvx(n, e.ty)
+        })
     }
     extern "C" fn generic(&mut self) -> Res<Ex> {
         self.next()?;
@@ -2102,8 +2161,12 @@ impl Tu {
     #[inline(always)]
     fn number(&mut self) -> Res<Ex> {
         let at = self.tok.v();
-        let (v, fl) = self.parse_int(at);
         self.next()?;
+        self.number_at(at)
+    }
+    #[inline(always)]
+    fn number_at(&mut self, at: u32) -> Res<Ex> {
+        let (v, fl) = self.parse_int(at);
         if fl & 11 == 0 && v <= i32::MAX as u64 {
             return Ok(rvx(self.iconst(I32, v as i64), T_INT));
         }
@@ -2122,8 +2185,8 @@ impl Tu {
             .unwrap_or_else(|| first.max(self.t_ptrdiff) + 4);
         Ok(rvx(self.iconst(self.t(ty).mt, v as i64), ty))
     }
-    pub(crate) fn long_double(&mut self, format: Format, v: LongDouble) -> u32 {
-        if LongDouble::from_f64(format, v.to_f64()) == v {
+    pub(crate) fn long_double(&mut self, v: LongDouble) -> u32 {
+        if LongDouble::from_f64(v.format(), v.to_f64()) == v {
             return self.fconst(F80, v.to_f64());
         }
         let g = self.literal(&v.to_bytes(), 16);
@@ -2136,10 +2199,18 @@ impl Tu {
             return rvx(self.fconst(F64, literal.to_f64()), T_LDOUBLE);
         };
         let v = literal.to_long_double(format);
-        rvx(self.long_double(format, v), T_LDOUBLE)
+        rvx(self.long_double(v), T_LDOUBLE)
     }
     #[inline(never)]
     extern "C" fn float_number(&mut self, at: u32) -> Res<Ex> {
+        let text = self.spell(Tok::new(NUM, 0, at));
+        if let Some(mark) = bun_highway::index_of_any_char(text, b"iIjJ") {
+            let without = [&text[..mark], &text[mark + 1..]].concat();
+            let at = self.g.text.add(&[&without]);
+            let (real, imaginary) = (rvx(self.iconst(I32, 0), T_INT), self.number_at(at)?);
+            let ty = self.complex_of(imaginary.ty)?;
+            return self.complex_from(real, imaginary, ty);
+        }
         let literal = Literal::at(&self.g.text[at as usize..]);
         let &[suffix, next, third, fourth, fifth] =
             chunk(&self.g.text, at as usize + literal.len());
@@ -2164,14 +2235,9 @@ impl Tu {
                 };
                 Ok(rvx(self.fconst(self.t(ty).mt, v), ty))
             }
-            b'f' | b'l' if is_id(next) => self.err(if matches!(next | 32, b'i' | b'j') {
-                "unsupported: complex numbers"
-            } else {
-                "bad number"
-            }),
+            b'f' | b'l' if is_id(next) => self.err("bad number"),
             b'f' => Ok(rvx(self.fconst(F32, literal.to_f32() as f64), T_FLOAT)),
             b'l' => Ok(self.long_double_number(at)),
-            b'i' | b'j' => self.err("unsupported: complex numbers"),
             _ if is_id(suffix) => self.err("bad number"),
             _ => Ok(rvx(self.fconst(F64, literal.to_f64()), T_DOUBLE)),
         }
@@ -2412,7 +2478,10 @@ impl Tu {
         a
     }
     #[inline(never)]
-    extern "C" fn pass_aggregate(&mut self, a: Ex, places: &mut Places) -> Res {
+    extern "C" fn pass_aggregate(&mut self, mut a: Ex, places: &mut Places) -> Res {
+        if self.is_complex(a.ty) {
+            a = self.complex_in_memory(a)?;
+        }
         let size = self.t(a.ty).size;
         match self.pass(places, a.ty) {
             Passed::NotAtAll => return self.discard(a),
@@ -2510,7 +2579,7 @@ impl Tu {
             }
             let a = self.assignment()?;
             let mut a = self.rv(a)?;
-            let pty = if i < ft.n {
+            let mut pty = if i < ft.n {
                 self.params[ft.first + i].ty
             } else {
                 if ft.fl & (TF_VARIADIC | TF_OLD) == 0 {
@@ -2526,11 +2595,24 @@ impl Tu {
                 }
             };
             let mut mt = self.t(pty).mt;
+            if mt == V128 && places.takes_vectors_for_integers() {
+                (a, pty, mt) = (self.cast(a, pty)?, T_U128, AGG);
+            }
             let mut n = 0;
             if mt < AGG {
                 n = self.conv(a, pty)?
             } else {
-                a = self.cast(a, pty)?
+                a = self.cast(a, pty)?;
+                if self.is_complex(pty)
+                    && ft.n == 1
+                    && self.nd(target).op == GADDR
+                    && callee.k == E_MEM
+                    && let Some(e) = self.libc_call_with_complex(callee.aux, a, ret)?
+                {
+                    self.args.truncate(base);
+                    self.expect(RP)?;
+                    return Ok(e);
+                }
             }
             if slot != u32::MAX {
                 if held == u32::MAX {

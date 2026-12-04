@@ -138,12 +138,24 @@ fn type_of_function(result: &str, parameters: impl Iterator<Item = String>) -> S
     format!("{result}({none}{})", named.join(","))
 }
 
-/// The letters for the result and the operands, the flags and the text.
-fn parts_of_description(all: &[u8]) -> (Vec<u8>, Vec<u8>, &[u8]) {
-    let (letters, text) = split_at_char(all, b' ');
-    let is_for_operand = |c: &u8| bun_highway::index_of_char(b"=&_rRo0tmMin", *c).is_some();
-    let (letters, flags) = letters.iter().copied().partition(is_for_operand);
-    (letters, flags, text.unwrap_or_default())
+struct Description {
+    /// For the result and the operands.
+    letters: Vec<u8>,
+    flags: Vec<u8>,
+    text: &'static [u8],
+}
+
+impl Description {
+    fn of(all: &'static [u8]) -> Description {
+        let (letters, text) = split_at_char(all, b' ');
+        let is_for_operand = |c: &u8| bun_highway::index_of_char(b"=&_rRo0tmMin", *c).is_some();
+        let (letters, flags) = letters.iter().copied().partition(is_for_operand);
+        Description {
+            letters,
+            flags,
+            text: text.unwrap_or_default(),
+        }
+    }
 }
 
 /// With other numbers for the operands.
@@ -253,6 +265,30 @@ impl Tu {
         Ok(ty)
     }
 
+    fn function_in_text(&mut self, ty: &str, body: &str) -> Res<u32> {
+        let ty = self.type_in_text(ty)?;
+        let body = Body {
+            ty,
+            ..self.body_with(&body.as_bytes()[1..])
+        };
+        Ok(self.g.bodies.add(body))
+    }
+
+    /// A function that is compiled if it is called. `text` gives the type and the body.
+    pub(crate) fn define_unless_defined(
+        &mut self,
+        name: &str,
+        text: &dyn Fn() -> [String; 2],
+    ) -> Res {
+        let g = self.g.link.global(name.as_bytes(), true);
+        if !self.g.link.defines(g) {
+            let [ty, body] = text();
+            let body = self.function_in_text(&ty, &body)?;
+            self.g.link.set_body(g, body, false);
+        }
+        Ok(())
+    }
+
     fn read_intrinsic(&mut self, made: Made) -> Res<(Ty, Kind)> {
         Ok(match made {
             Made::Instruction(ty, [mut letters, flags, text], moved) => {
@@ -275,12 +311,8 @@ impl Tu {
                 )
             }
             Made::Function(ty, body) => {
-                let ty = self.type_in_text(&ty)?;
-                let body = Body {
-                    ty,
-                    ..self.body_with(&body.as_bytes()[1..])
-                };
-                (ty, Kind::Function(self.g.bodies.add(body)))
+                let body = self.function_in_text(&ty, &body)?;
+                (self.g.bodies[body].ty, Kind::Function(body))
             }
             Made::List(ty, order) => (self.type_in_text(&ty)?, Kind::List(order)),
         })
@@ -308,7 +340,7 @@ impl Tu {
             }
             Kind::List(order) => self.call_with_elements(ty, order),
             Kind::Function(body) => {
-                let is_in_code = self.depth != 0 && self.in_static == 0;
+                let is_in_code = !self.is_outside_of_code();
                 match self.template_of(body)?.filter(|_| is_in_code) {
                     Some(template) => self.inline_call(&template, ty),
                     None => self.err(&format!("{} cannot be used here", lossy(self.name(id)))),

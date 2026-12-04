@@ -252,6 +252,11 @@ impl Tu {
                             at.mode |= MODE_OF_VECTOR;
                             n = &rest[digits..];
                         }
+                        let real;
+                        if let [b'C', size, b'I', ..] | [size, b'C', ..] = *n {
+                            real = [size, if n[0] == b'C' { b'I' } else { b'F' }];
+                            n = &real;
+                        }
                         at.mode |= match n {
                             [b'H', b'F', ..] => MODE_OF_FLOAT,
                             [b'B', b'F', ..] => MODE_OF_FLOAT | 1,
@@ -333,6 +338,10 @@ impl Tu {
             };
             return Ok(new | ty & 3);
         }
+        if t.kind == KCOMPLEX {
+            let real = self.apply_mode(t.base, at)?;
+            return Ok(self.complex_of(real)? | ty & 3);
+        }
         let (mode, u) = (
             core::mem::take(&mut at.mode),
             self.is_unsigned(ty) as u32 * 4,
@@ -382,7 +391,8 @@ impl Tu {
             storage: 0,
             at: Attr::default(),
         };
-        let (mut seen, mut longs, mut q, mut atomic) = (0u32, 0, 0, false);
+        let (mut seen, mut longs, mut q) = (0u32, 0, 0);
+        let (mut atomic, mut is_complex) = (false, false);
         loop {
             let k = self.tok.k();
             match k {
@@ -461,7 +471,7 @@ impl Tu {
                     self.expect(RP)?;
                     continue;
                 }
-                K_COMPLEX => return self.err("unsupported: complex numbers"),
+                K_COMPLEX => is_complex = true,
                 K_FLOAT128 => return self.err("unsupported: __float128"),
                 _ => break,
             }
@@ -480,7 +490,7 @@ impl Tu {
                 }
             } else if has(K_VOID) {
                 T_VOID
-            } else if has(K_DOUBLE) {
+            } else if has(K_DOUBLE) || (is_complex && seen == 0) {
                 if longs != 0 { T_LDOUBLE } else { T_DOUBLE }
             } else if longs != 0 {
                 (if longs == 2 { T_LLONG } else { T_LONG }) + u
@@ -495,6 +505,9 @@ impl Tu {
             } else {
                 T_INT + u
             };
+        }
+        if is_complex {
+            s.ty = self.complex_of(s.ty)?;
         }
         if atomic {
             s.ty = self.atomic_type(s.ty)?;
@@ -724,7 +737,7 @@ impl Tu {
         let t = self.t(ty);
         match t.kind {
             KSTRUCT | KUNION if t.fl & TF_ATOMIC != 0 => t.align as u64,
-            KSTRUCT | KUNION => self.types[t.origin].align as u64,
+            KSTRUCT | KUNION | KCOMPLEX => self.types[t.origin].align as u64,
             _ => t.size.max(1) as u64,
         }
     }

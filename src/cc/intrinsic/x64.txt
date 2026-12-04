@@ -318,6 +318,8 @@ vF
  setr_epi# setr_p*
 ve >($X)a
  set1_epi# set1_p* set_ps1 set_pd1
+vz >($T)$_set1_ps(__builtin_bit_cast(float,a))
+ -set1_pch
 veeee >$_broadcast_f32x4(_mm_set_$s(a,b,c,d))
  set4_epi32 set4_ps
 veeee >$_broadcast_f64x4(_mm256_@(a,b,c,d))

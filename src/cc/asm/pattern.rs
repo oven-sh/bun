@@ -3,6 +3,7 @@ use super::constraint::{VECTOR0, name_of_register};
 use super::{Assembler, HOLE, Shared, Within};
 use crate::ir::*;
 use crate::link::{Link, hash};
+use crate::program::Diagnostic;
 use crate::target::{Arch, Target};
 use crate::util::UVec;
 use core::ops::Range;
@@ -428,8 +429,8 @@ impl Link {
         pattern: u32,
         bound: &[Bound],
         manner: Manner,
-    ) -> Result<(&[u8], u32), String> {
-        (self.patterns).encode(pattern, bound, manner, self.target)
+    ) -> Result<(&[u8], u32), Diagnostic> {
+        Ok((self.patterns).encode(pattern, bound, manner, self.target)?)
     }
 
     pub fn patterns(&self) -> &[u32] {

@@ -127,6 +127,8 @@ pub(crate) struct Tu {
     pub(crate) t_wchar: Ty,
     pub(crate) t_size: Ty,
     pub(crate) t_ptrdiff: Ty,
+    /// By the type of the parts.
+    pub(crate) complex_types: [Ty; BASIC_TYPES],
     /// The unsigned kind with values that the signed one of the next rank does not have.
     pub(crate) as_large_as_next: u8,
     pub(crate) convention: Convention,
@@ -242,6 +244,7 @@ impl Tu {
             t_wchar: 0,
             t_size: 0,
             t_ptrdiff: 0,
+            complex_types: [0; BASIC_TYPES],
             as_large_as_next: 0,
             depth: 0,
             tentative: UVec::new(16),

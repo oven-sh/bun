@@ -357,7 +357,11 @@ pub(super) fn make(
         return Some(Made::Function(function(&types), body));
     }
 
-    let (mut letters, flags, text) = parts_of_description(row.body);
+    let Description {
+        mut letters,
+        flags,
+        text,
+    } = Description::of(row.body);
     let mut text = replaced(text, b';', b"\n");
     if is_high {
         word.push(b'2');

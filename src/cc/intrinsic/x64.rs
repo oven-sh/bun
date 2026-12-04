@@ -3,7 +3,7 @@
 //! Types: `i` a vector of integers, `s` of `float`, `d` of `double`, `h` of `_Float16`, `b` of `__bf16`, `v` what the name ends with.
 //! They are as wide as the name says, unless `x` or `y` follows. After `~` they have the same number of lanes instead, and `i` comes with their size.
 //! `m` is `__m64`, `k` a mask, `e` a lane, `u` the same without a sign, `E` all lanes from the highest on, `F` from the lowest on, `p` a pointer.
-//! `c`, `w`, `l` and `q` are integers, in capitals without a sign. `f` is `float`, `g` is `double`, `B` is `__bf16` and `_` is `void`.
+//! `c`, `w`, `l` and `q` are integers, in capitals without a sign. `f` is `float`, `g` is `double`, `B` is `__bf16`, `z` is `_Float16 _Complex` and `_` is `void`.
 //!
 //! In names, `#` stands for a number of bits, `*` for `ps` and the like, `+` for the width, and a dot for `__builtin_ia32_`.
 //! Marks ahead of them: `X`, `Y` and `Z` for one width only, `-` without mask and rounding, `!` without AVX, `^` without AVX-512, `W` on Windows.
@@ -13,6 +13,7 @@
 use super::*;
 use crate::features::{AVX, AVX512VL};
 use crate::target::Target;
+use core::ops::Range;
 
 static TABLE: &[u8] = include_bytes!("x64.txt");
 
@@ -39,14 +40,14 @@ struct Shape<'a> {
 }
 
 /// Where the part of the name lies that tells the type.
-fn place_of_token(name: &[u8]) -> (usize, usize) {
+fn place_of_token(name: &[u8]) -> Range<usize> {
     let end = match name {
         [ahead @ .., b'_', b'm', b'a', b's', b'k'] => ahead.len(),
         [b'_', b'k', ..] => name.strip_suffix(b"_u8").unwrap_or(name).len(),
         _ => name.len(),
     };
     let letters = name[..end].iter().rev().take_while(|&&c| c != b'_');
-    (end - letters.count(), end)
+    end - letters.count()..end
 }
 
 /// The kind of vector, the size of a lane, and how much of the token says so.
@@ -88,7 +89,7 @@ fn meaning_of_token(token: &[u8]) -> (u8, u32, usize) {
 }
 
 fn find(index: &Index, name: &[u8], holds: &dyn Fn(u8) -> bool) -> Option<Row> {
-    let (start, end) = place_of_token(name);
+    let Range { start, end } = place_of_token(name);
     let token = &name[start..end];
     let letters = token.iter().take_while(|c| c.is_ascii_lowercase()).count();
     let with = |kept: usize, wildcard: &[u8]| {
@@ -176,6 +177,7 @@ impl Shape<'_> {
             b'f' => "float".into(),
             b'g' => "double".into(),
             b'B' => "__bf16".into(),
+            b'z' => "_Float16 _Complex".into(),
             b'_' => "void".into(),
             letter => {
                 let size = bun_highway::index_of_char(b"cwlq", letter.to_ascii_lowercase());
@@ -302,7 +304,7 @@ pub(super) fn make(
                 Some((it, row, mask))
             })?;
     let (rounds, name) = (spelling != whole, &spelling[ahead..]);
-    let (start, end) = place_of_token(name);
+    let Range { start, end } = place_of_token(name);
     let (kind, size, used) = meaning_of_token(&name[start..end]);
     let token = &name[start..start + used];
     let mut shape = Shape {
@@ -414,7 +416,11 @@ pub(super) fn make(
         _ => {}
     }
 
-    let (mut letters, mut flags, text) = parts_of_description(row.body);
+    let Description {
+        mut letters,
+        mut flags,
+        text,
+    } = Description::of(row.body);
     let mut text = text.to_vec();
     if width > 16 || mask != Mask::None || rounds || word[0] == b'v' || matches!(kind, b'h' | b'b')
     {

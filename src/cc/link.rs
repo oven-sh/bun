@@ -939,7 +939,7 @@ impl Tu {
         let s = self.g.link.syms[g];
         if s.body != 0 && s.fl & G_DEFINED == 0 {
             self.turn_into(self.g.bodies[s.body].tu);
-            self.compile_late(s.body)?;
+            self.compile_late(g)?;
         }
         Ok(())
     }

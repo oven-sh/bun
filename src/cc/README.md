@@ -47,7 +47,7 @@ Everything on Windows. Functions that have `asm goto` or assembly that counts on
 
 ## What is missing
 
-- `_Complex`, `__float128`, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
+- `__float128`, nested functions, digraphs, most of C23, warnings, and many of the errors that a compiler owes for invalid programs.
 - Literals of blocks, and the intrinsics of AMX, SVE and SME.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.

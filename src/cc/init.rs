@@ -1,5 +1,5 @@
 use crate::expr::*;
-use crate::float::{Format, LongDouble};
+use crate::float::LongDouble;
 use crate::ir::*;
 use crate::lex::{self, *};
 use crate::link::*;
@@ -80,19 +80,11 @@ impl Tu {
             (self.g.link).write(p, &bytes[..MT_SIZE[mt as usize] as usize]);
             return Ok(());
         }
-        if mt == F80 || d.op == F2F {
-            let (format, n) = (
-                self.g.options.target.long_double(),
-                if d.op == F2F { d.a } else { n },
-            );
-            let Some(v) = format.and_then(|it| self.eval_long_double(it, n)) else {
+        if mt == F80 {
+            let Some(v) = self.known_long_double(n) else {
                 return self.err("initializer is not constant");
             };
-            match mt {
-                F80 => self.g.link.write(p, &v.to_bytes()),
-                F64 => self.g.link.write(p, &v.to_f64().to_le_bytes()),
-                _ => self.g.link.write(p, &v.to_f32().to_le_bytes()),
-            };
+            self.g.link.write(p, &v.to_bytes());
             return Ok(());
         }
         while matches!(d.op, TRUNC | EXT | SEXT) {
@@ -110,41 +102,22 @@ impl Tu {
         }
         Ok(())
     }
-    pub(crate) fn eval_long_double(&mut self, format: Format, n: u32) -> Option<LongDouble> {
-        if self.stack_is_exhausted() {
-            return None;
-        }
+    pub(crate) fn known_long_double(&mut self, n: u32) -> Option<LongDouble> {
         let d = *self.nd(n);
-        Some(match d.op {
-            FCONST => LongDouble::from_f64(format, self.fval(n)),
+        let format = self
+            .g
+            .options
+            .target
+            .long_double()
+            .filter(|_| d.ty == F80)?;
+        match d.op {
+            FCONST => Some(LongDouble::from_f64(format, self.fval(n))),
             LOAD if self.nd(d.a).op == GADDR && self.nd(d.a).a == 0 => {
                 let at = self.literal_at(d.a, 16)?;
-                LongDouble::from_bytes(format, self.g.link.read_array(at))
+                Some(LongDouble::from_bytes(format, self.g.link.read_array(at)))
             }
-            NEG => self.eval_long_double(format, d.a)?.neg(),
-            FABS => self.eval_long_double(format, d.a)?.abs(),
-            I2F | U2F if self.is_const(d.a) => {
-                let v = self.nd(d.a).imm();
-                if d.op == U2F {
-                    LongDouble::from_integer(format, false, v as u64)
-                } else {
-                    LongDouble::from_integer(format, v < 0, v.unsigned_abs())
-                }
-            }
-            ADD | SUB | MUL | DIV => {
-                let (a, b) = (
-                    self.eval_long_double(format, d.a)?,
-                    self.eval_long_double(format, d.b)?,
-                );
-                match d.op {
-                    ADD => a.add(b),
-                    SUB => a.sub(b),
-                    MUL => a.mul(b),
-                    _ => a.div(b),
-                }
-            }
-            _ => return None,
-        })
+            _ => None,
+        }
     }
     /// The place that an address of a literal stands for, unless arithmetic has led it astray.
     pub(crate) fn literal_at(&self, address: u32, size: u32) -> Option<u32> {
@@ -246,10 +219,15 @@ impl Tu {
             } else {
                 return self.err("initializer is not constant");
             }
-        } else if self.is_wide(ty) {
-            let w = self.to_wide(e, ty)?;
-            self.write_static(p, I64, w.n)?;
-            self.write_static(p + 8, I64, w.aux)?;
+        } else if self.is_pair(ty) {
+            let w = self.cast(e, ty)?;
+            let mt = if t.kind == KCOMPLEX {
+                self.t(t.base).mt
+            } else {
+                I64
+            };
+            self.write_static(p, mt, w.n)?;
+            self.write_static(p + t.size as u32 / 2, mt, w.aux)?;
         } else if self.nd(e.n).op == GADDR && self.g.link.address(self.nd(e.n).a) != 0 {
             let from = (self.g.link.address(self.nd(e.n).a))
                 .wrapping_add_signed(self.nd(e.n).imm())
@@ -397,6 +375,10 @@ impl Tu {
             let e = self.vector_in_braces(ty)?;
             return self.init_store(d, ty, off, m, e);
         }
+        if t.kind == KCOMPLEX {
+            let e = self.complex_in_braces(ty)?;
+            return self.init_store(d, ty, off, m, e);
+        }
         if (t.mt < AGG && t.kind != KVECTOR) || self.is_wide(ty) {
             if self.tok.k() == RC {
                 let z = rvx(self.iconst(I32, 0), T_INT);
@@ -462,7 +444,7 @@ impl Tu {
                 loop {
                     let k = self.kind(ety);
                     if k < KARRAY
-                        || k == KHALF
+                        || k >= KHALF
                         || self.is_char_array(ety, e)
                         || (k == KVECTOR && e.k != E_COND && self.is_vector(e.ty))
                         || (k != KARRAY && e.k == E_MEM && self.compatible(ety & !3, e.ty & !3))
@@ -667,7 +649,7 @@ impl Tu {
     }
     pub(crate) extern "C" fn compound_literal(&mut self, ty: Ty) -> Res<Ex> {
         let t = *self.t(ty);
-        if self.depth == 0 || self.in_static != 0 {
+        if self.is_outside_of_code() {
             let g = self.g.link.local(b"", false);
             let noted = self.g.link.noted();
             let ty = self.static_init(g, ty, t.align)?;

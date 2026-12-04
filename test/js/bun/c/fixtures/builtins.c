@@ -110,6 +110,7 @@ enum {
 static float nans[] = {__builtin_nanf(""), __builtin_nanf("0x123"), __builtin_nansf(""), __builtin_nansf("7")};
 static double more_nans[] = {__builtin_nan("0777"), __builtin_nans("")};
 static double folded = __builtin_sqrt(6.25) + __builtin_floor(-0.5) + __builtin_copysign(1, -2.0);
+static double with_payload[] = {__builtin_nanf("0x7fc00000"), __builtin_nanf("1")};
 static uint32_t one = __builtin_bit_cast(uint32_t, 1.0f);
 struct pair { short a, b; };
 
@@ -147,7 +148,7 @@ int main(void) {
   printf("\n%d %d %x\n", halves.a, halves.b, __builtin_bit_cast(unsigned, halves));
   volatile double x = 2.5;
   volatile int n = -3;
-  printf("%g %g %g %g %g\n", __builtin_powi(x, n), __builtin_powif(x, 0), (double)__builtin_powil(x, 5), __builtin_cbrt(x * x * x), __builtin_hypotf(3, 4));
+  printf("%g %g %g %g %g\n", __builtin_powi(x, n), __builtin_powif(x, 0), (double)__builtin_powil(x, 3), __builtin_cbrt(x * x * x), __builtin_hypotf(3, 4));
   printf("%g %g %g %lld %g\n", __builtin_exp2f(n), (double)__builtin_fmodl(x, 2), __builtin_remainder(x, 2), __builtin_llround(x), (double)__builtin_sqrtf16(6.25f16));
   int exponent;
   float fraction = __builtin_frexpf(x, &exponent);
@@ -158,5 +159,5 @@ int main(void) {
   __builtin_assume(n < 0);
   printf("%d %d %ld %s %d\n", __builtin_clzg((unsigned short)++calls), __builtin_addressof(calls) == &calls, __builtin_expect_with_probability(n, 1, 0.9), __builtin_FUNCTION(), __builtin_LINE());
   const char *volatile payload = "";
-  printf("%d %g %d\n", calls, folded, __builtin_isnan(__builtin_nanf(payload)));
+  printf("%d %g %d\n", calls, folded, __builtin_isnan(__builtin_nanf(payload) + with_payload[0] + with_payload[1]));
 }

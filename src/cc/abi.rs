@@ -22,6 +22,7 @@ pub(crate) const ABI_FLOATS: u8 = 0x20;
 pub(crate) const ABI_HALVES: u8 = ABI_FLOATS | 7 << 2;
 pub(crate) const ABI_MEM: u8 = 0x40;
 pub(crate) const ABI_X87: u8 = 0x41;
+pub(crate) const ABI_X87_TWICE: u8 = 0x42;
 const ABI_KNOWN: u8 = 0x80;
 const IS_VECTOR: u8 = 0x80;
 
@@ -133,6 +134,9 @@ impl Places {
             (self.gprs, self.fprs, self.floats) = (0, 0, Floats::LikeIntegers);
         }
     }
+    pub(crate) fn takes_vectors_for_integers(&self) -> bool {
+        self.convention == WindowsArm64 && self.floats == Floats::LikeIntegers
+    }
     /// The register for integers at the position that comes next.
     pub(crate) fn next_gpr(&self) -> Option<u32> {
         (self.gpr < self.gprs).then_some(A_GPR | self.gpr)
@@ -163,7 +167,12 @@ impl Places {
     }
     fn on_stack(&mut self, mt: u8) -> u32 {
         let size = MT_SIZE[mt as usize].max(if self.packs { 1 } else { 8 }) as u32;
-        A_STACK | self.room(size, size) | if size < 4 { size * A_BYTE } else { 0 }
+        let align = if self.takes_vectors_for_integers() {
+            8
+        } else {
+            size
+        };
+        A_STACK | self.room(size, align) | if size < 4 { size * A_BYTE } else { 0 }
     }
     fn room(&mut self, size: u32, align: u32) -> u32 {
         let at = align_up(self.stack as u64, align as u64) as u32;
@@ -204,7 +213,7 @@ impl Tu {
                     }
                 }
             }
-            KARRAY => {
+            KARRAY | KCOMPLEX => {
                 for at in (off..off + t.size as u32).step_by(self.t(t.base).size as usize) {
                     add(self.classes_of(t.base, at, steps));
                 }
@@ -253,6 +262,7 @@ impl Tu {
             _ if !steps.take() => return None,
             KFLOAT..=KLDOUBLE | KHALF => return Some((t.mt, 1)),
             KVECTOR if matches!(t.mt, F64 | V128) => return Some((t.mt | IS_VECTOR, 1)),
+            KCOMPLEX => (mt, count) = (self.floats_in(t.base, steps)?.0, 2),
             KARRAY if t.len > 0 => {
                 (mt, count) = self.floats_in(t.base, steps)?;
                 count = count.checked_mul(t.len)?;
@@ -337,6 +347,11 @@ impl Tu {
     pub(crate) fn classify_result(&mut self, ty: Ty) -> u8 {
         if self.convention == WindowsX64 && self.is_wide(ty) {
             return CL_INT | CL_INT << 2;
+        }
+        let t = self.t(ty);
+        if self.convention == SystemV && t.kind == KCOMPLEX && t.base == T_LDOUBLE {
+            self.f.flags |= FN_NO_TIER;
+            return ABI_X87_TWICE;
         }
         self.classify(ty)
     }
@@ -429,7 +444,7 @@ impl Tu {
         let (mut size, mut align) = (align_up(t.size as u64, 8), self.alignment_of_argument(ty));
         let gprs = parts(abi).filter(|part| part.1 == I64).count() as u32;
         let fprs = parts(abi).count() as u32 - gprs;
-        if p.convention == WindowsArm64 && p.floats == Floats::LikeIntegers {
+        if p.takes_vectors_for_integers() {
             // It may begin in the last register and end on the stack.
             if p.gpr < p.gprs {
                 return Passed::InRegisters(abi);

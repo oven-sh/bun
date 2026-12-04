@@ -52590,6 +52590,10 @@
     "windows": 500,
     "windows-aarch64": 510
   },
+  "cli/check/import-meta-in-declaration-files.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/imported-types-that-are-exported-again.test.ts": {
     "default": 410,
     "asan": 1200,

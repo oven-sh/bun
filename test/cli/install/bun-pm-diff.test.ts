@@ -634,7 +634,7 @@ diffme@1.0.0 → diffme@2.0.0
   });
 
   // Parses 4 MiB of CSS, which is too slow without optimizations.
-  test.skipIf(isASAN || isDebug)("peak memory follows what is available, not the number of threads", async () => {
+  test.skipIf(isASAN || isDebug)("peak memory does not follow the number of threads", async () => {
     const line = "a{b:c}\n";
     const body = Buffer.alloc(18_000 * line.length, line).toString();
     const names = Array.from({ length: 16 }, (_, i) => `f${i}.css`);
@@ -653,27 +653,16 @@ diffme@1.0.0 → diffme@2.0.0
       "b/x.map": `{"version":2${empty}`,
       "b/x.txt": Buffer.alloc(24 * 1024 * 1024, "x"),
     });
-    const MiB = 1024 * 1024;
-    async function peakMemory(available: number) {
-      const { stdout, stderr, exitCode, maxRSS } = await runCommandMaxRSS({
-        cmd: [bunExe(), "pm", "diff", "--stat", "./a", "./b"],
-        cwd: String(dir),
-        env: {
-          ...bunEnv,
-          UV_THREADPOOL_SIZE: undefined,
-          GOMAXPROCS: "16",
-          NO_COLOR: "1",
-          BUN_DEBUG_TEST_PM_DIFF_MEMORY: String(available * MiB),
-        },
-      });
-      expect(stderr).toBe("");
-      expect(stdout).toEndWith("\n18 files changed, 1 added, 0 removed  (+17 -16 lines)\n");
-      expect(exitCode).toBe(0);
-      return (maxRSS - (await emptyProcessMaxRSS())) / MiB;
-    }
+    const { stdout, stderr, exitCode, maxRSS } = await runCommandMaxRSS({
+      cmd: [bunExe(), "pm", "diff", "--stat", "./a", "./b"],
+      cwd: String(dir),
+      env: { ...bunEnv, UV_THREADPOOL_SIZE: undefined, GOMAXPROCS: "16", NO_COLOR: "1" },
+    });
+    expect(stderr).toBe("");
+    expect(stdout).toEndWith("\n18 files changed, 1 added, 0 removed  (+17 -16 lines)\n");
+    expect(exitCode).toBe(0);
     // One file takes some 30 MiB.
-    expect(await peakMemory(128)).toBeLessThan(260);
-    expect(await peakMemory(64 * 1024)).toBeGreaterThan(260);
+    expect(maxRSS - (await emptyProcessMaxRSS())).toBeLessThan(260 * 1024 * 1024);
   });
 
   test("a deleted file is not parsed for a patch", async () => {

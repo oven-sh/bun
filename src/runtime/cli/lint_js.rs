@@ -394,21 +394,16 @@ fn memory_for_engines() -> usize {
     if let Some(override_bytes) = memory_override_for_tests() {
         return override_bytes / 2;
     }
-    available_memory() / 2
-}
-
-/// What is free on the machine, but no more than the container may take.
-pub(super) fn available_memory() -> usize {
     // macOS always reports next to nothing as free.
     let free = match cfg!(any(target_os = "linux", windows)) {
         true => crate::node::os::freemem() as usize,
         false => 0,
     };
-    if free == 0 {
-        total_memory()
+    (if free == 0 {
+        memory()
     } else {
-        total_memory().min(free)
-    }
+        memory().min(free)
+    }) / 2
 }
 
 fn memory_override_for_tests() -> Option<usize> {
@@ -417,12 +412,10 @@ fn memory_override_for_tests() -> Option<usize> {
 
 /// Total memory of the machine or the container. Tests override it with `BUN_LINT_MEMORY`.
 pub(super) fn memory() -> usize {
-    memory_override_for_tests().unwrap_or_else(total_memory)
-}
-
-fn total_memory() -> usize {
-    let machine = bun_core::get_total_memory_size();
-    cgroup_memory_limit().map_or(machine, |it| it.min(machine))
+    memory_override_for_tests().unwrap_or_else(|| {
+        let machine = bun_core::get_total_memory_size();
+        cgroup_memory_limit().map_or(machine, |it| it.min(machine))
+    })
 }
 
 /// Runs the `exit` handlers of this thread's VM, if it has one. Also frees the VM if `frees` or

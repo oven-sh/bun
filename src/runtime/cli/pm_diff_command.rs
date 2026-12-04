@@ -364,7 +364,7 @@ fn package_name_in(tree: &Tree) -> Vec<u8> {
 fn package_json_name(bytes: &[u8]) -> Option<Vec<u8>> {
     let bump = Bump::new();
     let src: &[u8] = bump.alloc_slice_copy(bytes);
-    let json = bun_parsers::json::parse_utf8(
+    let json = bun_parsers::json::parse_package_json_utf8(
         &bun_ast::Source::init_path_string(b"package.json", src),
         &mut bun_ast::Log::init(),
         &bump,
@@ -2725,20 +2725,36 @@ fn install_view(json: &bun_ast::Expr, field: &[u8], bump: &Bump) -> Vec<(Vec<u8>
 }
 
 fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors: bool) {
+    const NAME: &[u8] = b"package.json";
+    if !left.files.contains_key(NAME) && !right.files.contains_key(NAME) {
+        return;
+    }
     bun_ast::initialize_store();
     let bump = Bump::new();
     let parse = |bytes: &[u8]| {
         let src: &[u8] = bump.alloc_slice_copy(bytes);
-        bun_parsers::json::parse_utf8(
+        bun_parsers::json::parse_package_json_utf8(
             &bun_ast::Source::init_path_string(b"package.json", src),
             &mut bun_ast::Log::init(),
             &bump,
         )
-        .ok()
     };
     let mut side = |tree: &Tree| -> Option<Manifest> {
-        let file = parse(tree.files.get(b"package.json".as_slice())?)?;
-        let entry = tree.registry_entry.as_deref().and_then(parse);
+        let file = tree.files.get(NAME).map(|file| parse(file));
+        let Some(Ok(file)) = file else {
+            let why = match file {
+                None => "is missing",
+                Some(Err(bun_parsers::Error::StackOverflow)) => "nests too deep to be read",
+                Some(_) => "could not be parsed",
+            };
+            notes.push(note!(
+                colors,
+                "<b>package.json<r> of {} {}, so scripts, dependencies and its other fields are not compared",
+                &[BStr::new(&tree.label).to_string(), why.to_string()],
+            ));
+            return None;
+        };
+        let entry = (tree.registry_entry.as_deref()).and_then(|entry| parse(entry).ok());
         let mut overridden = Vec::new();
         for field in INSTALL_FIELDS {
             let Some(entry) = &entry else { break };
@@ -2913,19 +2929,31 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"bundledDependencies",
     ] {
         // Compare the full values. Only the text shown in a note is truncated.
+        let mut is_complete = true;
+        let mut text = |e: bun_ast::Expr| {
+            let (text, printed_all) = print_json_text(&e, true);
+            is_complete &= printed_all;
+            text
+        };
         let differ = |(o, n): &(Option<bun_ast::Expr>, Option<bun_ast::Expr>)| {
-            o.map(|e| json_text(&e, true)) != n.map(|e| json_text(&e, true))
+            o.map(&mut text) != n.map(&mut text)
         };
         // Compare the values `bun install` uses first, then the package.json files, which other
         // tools read.
-        let Some((o, n)) = [
+        let change = [
             (old.get(field), new.get(field)),
             (old.file.get(field), new.file.get(field)),
         ]
         .into_iter()
-        .find(differ) else {
-            continue;
-        };
+        .find(differ);
+        if !is_complete {
+            notes.push(note!(
+                colors,
+                "<b>{}<r> nests too deep to be compared in full",
+                &[BStr::new(field).to_string()],
+            ));
+        }
+        let Some((o, n)) = change else { continue };
         match (o, n) {
             (Some(o), Some(n)) => {
                 let (o, n) = (expr_text(&o, &bump), expr_text(&n, &bump));
@@ -2961,9 +2989,14 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
 /// Prints `e` as JSON. With `minify_whitespace`, the text does not depend on how the file that `e`
 /// was read from is formatted.
 fn json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> Vec<u8> {
+    print_json_text(e, minify_whitespace).0
+}
+
+/// Also returns whether the text is complete. The printer leaves out what it has no stack for.
+fn print_json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> (Vec<u8>, bool) {
     let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
     let source = bun_ast::Source::init_path_string(b"package.json", b"".as_slice());
-    let _ = bun_js_printer::print_json(
+    let result = bun_js_printer::print_json(
         &mut printer,
         *e,
         &source,
@@ -2977,7 +3010,7 @@ fn json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> Vec<u8> {
             minify_whitespace,
         },
     );
-    printer.ctx.get_written().to_vec()
+    (printer.ctx.get_written().to_vec(), result.is_ok())
 }
 
 /// Prints `e` on a single line, for use in a note.

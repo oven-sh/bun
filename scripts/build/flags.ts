@@ -1158,7 +1158,7 @@ export const linkerFlags: Flag[] = [
       "/OPT:REF",
       // SAFEICF (lld-specific) only folds functions whose address is never
       // taken (it honours .llvm_addrsig; objects without one — MSVC CRT
-      // import libs, the prebuilt ICU data — are treated conservatively), so
+      // import libs, ICU's data — are treated conservatively), so
       // JSC ClassInfo native constructors — stored as pointers and compared
       // for identity — stay distinct. /OPT:ICF (aggressive) folded
       // callBigIntConstructor with constructBigInt → "not a constructor",

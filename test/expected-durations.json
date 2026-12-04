@@ -52515,6 +52515,10 @@
     "windows": 850,
     "windows-aarch64": 1000
   },
+  "cli/check/decorators-in-with-statements.test.ts": {
+    "default": 400,
+    "asan": 2500
+  },
   "cli/check/defaults-in-rings-of-aliases.test.ts": {
     "default": 610,
     "asan": 1100,

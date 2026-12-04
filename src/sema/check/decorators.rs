@@ -486,7 +486,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         for i in 0..hir.decorators.len() {
             let (owner, e) = hir.decorators[i];
-            if bound.is_unchecked(e.idx()) {
+            // `checkWithStatement` doesn't check the body.
+            if bound.is_unchecked(e.idx())
+                || hir.is_in_with(hir[e].pos) && self.is_never_checked(hir[e].pos)
+            {
                 continue;
             }
             let decorator_span = self.decorator_position(file, e);

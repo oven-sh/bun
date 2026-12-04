@@ -1675,6 +1675,15 @@ impl Checker<'_, '_> {
         }
     }
 
+    #[cold]
+    fn reports_identifier_of_later_file(&self, visited: FileId, file: FileId, e: ExprId) -> bool {
+        let hir = self.hir(file);
+        hir.is_js
+            && self.is_checked_no_later_than(visited, file)
+            && self.unchecked_jsdoc_types(file).contain(hir[e].pos)
+            && !self.was_discarded_by_earlier_file((file, hir[e].pos))
+    }
+
     /// True if the check of an earlier file got to an unresolved identifier first, and discarded the error.
     #[cold]
     fn was_discarded_by_earlier_file(&self, name: (FileId, u32)) -> bool {
@@ -1740,11 +1749,16 @@ impl Checker<'_, '_> {
     ///
     /// Only for the file being checked. No other task stores an unresolved identifier's entry
     /// (`has_side_effect_for_check_file`), so another file's `check_file` evaluates its own identifiers itself, before
-    /// its last call of this function.
+    /// its last call of this function. The exception is an operand of `typeof` in a JSDoc type that `checkSourceFile`
+    /// doesn't reach. The type has an entry.
     pub(super) fn report_unresolved_identifiers(&mut self) {
         while !self.unresolved_identifiers.is_empty() {
             let mut unresolved = std::mem::take(&mut self.unresolved_identifiers);
-            unresolved.retain(|u| Some(u.0) == self.task.file);
+            unresolved.retain(|&(file, e, _)| {
+                self.task.file.is_some_and(|visited| {
+                    visited == file || self.reports_identifier_of_later_file(visited, file, e)
+                })
+            });
             unresolved.shared_sort_unstable_by_key(|u| (u.0, u.1));
             unresolved.dedup_by_key(|u| (u.0, u.1));
             for (file, e, name) in unresolved {

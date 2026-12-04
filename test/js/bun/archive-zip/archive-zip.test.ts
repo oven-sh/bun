@@ -396,12 +396,12 @@ describe.concurrent("creating a zip archive", () => {
     const script = `
       const files = { slow: Bun.file("slow"), long: Bun.file("long"), again: Bun.file("long") };
       const quick = new Blob([Buffer.alloc(${MiB})]);
-      for (let i = 0; i < 66; i++) files[i + "."] = quick;
+      for (let i = 0; i < 66; i++) files[i + "="] = quick;
       // Without it, the archive is too small for what it has in it.
       files.noise = Bun.file("noise");
       await Bun.write("out", new Bun.Archive(files, { format: "zip", compress: "zstd", level: 19 }));
       console.log([...(await new Bun.Archive(Bun.file("out")).files())].map(([name, file]) => name + file.size).join());`;
-    const quick = Array.from({ length: 66 }, (_, i) => `${i}.${MiB}`);
+    const quick = Array.from({ length: 66 }, (_, i) => `${i}=${MiB}`);
     expect(await run([bunExe(), "-e", script], String(dir), { ...bunEnv, UV_THREADPOOL_SIZE: "16" })).toEqual({
       stdout: [`slow${MiB + 1}`, `long${16 * MiB}`, `again${16 * MiB}`, ...quick, "noise50000\n"].join(),
       stderr: "",
@@ -1253,26 +1253,43 @@ describe.each([
     expect(listing(String(dir))).toEqual(["in", "out"]);
   });
 
-  test.concurrent.skipIf(!canMount)("replaces a file where there is no room for a copy", async () => {
+  test.concurrent.skipIf(!canMount)("fails where there is no room for a copy", async () => {
     using dir = tempDir("archive-full", { in: noise(600_000), small: {} });
     const script = `
-      const fs = require("fs");
+      import fs from "node:fs";
       const archive = new Bun.Archive({ in: Bun.file("in") }, ${JSON.stringify(options)});
-      const isThere = async () => fs.readFileSync("small/out").equals(await archive.bytes());
+      fs.writeFileSync("small/out", "");
+      fs.linkSync("small/out", "small/hard");
       fs.symlinkSync("out", "small/link");
       for (const path of ["small/out", "small/link"]) {
-        fs.writeFileSync("small/out", Buffer.alloc(300_000), { mode: 0o640 });
-        await Bun.write(path, archive);
-        console.log(await isThere(), fs.statSync("small/out").mode.toString(8));
-        console.log(await Bun.write(path, archive).catch(error => error.code), await isThere());
+        fs.truncateSync(path);
+        const { code, path: named } = await Bun.write(path, archive).catch(error => error);
+        console.log(code, named, fs.statSync(path).nlink, fs.readdirSync("small").sort().join());
       }
-      console.log(fs.readdirSync("small").sort().join(), fs.readlinkSync("small/link"));`;
+      const old = Buffer.alloc(600_000, "old");
+      fs.writeFileSync("small/out", old);
+      console.log(await Bun.write("small/out", archive).catch(error => error.code), fs.readFileSync("small/out").equals(old));`;
     const mount = 'mount -t tmpfs -o size=1m tmpfs small && exec "$0" -e "$1"';
     expect(await run(["unshare", "-Urm", "/bin/sh", "-c", mount, bunExe(), script], String(dir))).toEqual({
-      stdout: "true 100640\nENOSPC true\ntrue 100640\nENOSPC true\nlink,out out\n",
+      stdout: "ENOSPC small/out 2 hard,link,out\nENOSPC small/link 2 hard,link,out\nENOSPC true\n",
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test.concurrent.skipIf(!canMount)("needs no room next to /dev/stdout", async () => {
+    using dir = tempDir("archive-dev", { in: noise(300_000) });
+    const script = `
+      const archive = new Bun.Archive({ in: Bun.file("in") }, ${JSON.stringify(options)});
+      for (const path of ["/dev/stdout", "//dev/../dev/./stdout"]) await Bun.write(path, archive);`;
+    const mount =
+      'mount -t tmpfs -o size=64k tmpfs /dev && ln -s /proc/self/fd/1 /dev/stdout && exec "$0" -e "$1" > out';
+    expect(await run(["unshare", "-Urm", "/bin/sh", "-c", mount, bunExe(), script], String(dir))).toEqual({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect((await new Bun.Archive(Bun.file(join(String(dir), "out"))).files()).get("in")?.size).toBe(300_000);
   });
 
   // It takes a file that belongs to another user.
@@ -3047,19 +3064,25 @@ describe.concurrent("a file system that cannot do everything", () => {
     expect(listing(String(dir))).toEqual([...new Set([name, "old"])]);
   });
 
-  it.each([
-    ["zip", { copy_file_range: 0 }, "number"],
-    ["tar", { copy_file_range: 0 }, "number"],
-    ["zip", { copy_file_range: EIO, sendfile: EIO, read: EIO }, "EIO"],
-  ])("replaces a file with a %s archive of it, with %j", async (format, failing, outcome) => {
+  it.each(["zip", "tar"])("replaces a file with a %s archive of it", async format => {
     using dir = tempDir("zip-limited", { old: "old" });
     const script = `
       restrict();
-      const archive = new Bun.Archive({ a: Bun.file("old") }, { format: "${format}" });
-      console.log(await Bun.write("old", archive).then(len => typeof len, error => error.code));`;
-    const result = await runWith({ ...failing, ioctl: ENOTSUP }, script, dir);
-    expect(result).toEqual({ stdout: `${outcome}\n`, stderr: "", exitCode: 0 });
+      console.log(typeof (await Bun.write("old", new Bun.Archive({ a: Bun.file("old") }, { format: "${format}" }))));`;
+    const result = await runWith({ copy_file_range: 0, ioctl: ENOTSUP }, script, dir);
+    expect(result).toEqual({ stdout: "number\n", stderr: "", exitCode: 0 });
     expect(await texts(new Bun.Archive(Bun.file(join(String(dir), "old"))))).toEqual({ a: "old" });
+    expect(listing(String(dir))).toEqual(["old"]);
+  });
+
+  it("removes the temporary file that it cannot copy", async () => {
+    using dir = tempDir("zip-limited", { old: "old" });
+    const script = `
+      restrict();
+      console.log(await Bun.write("old", new Bun.Archive({ a: "a" }, { format: "zip" })).catch(error => error.code));`;
+    const result = await runWith({ copy_file_range: EIO, sendfile: EIO, read: EIO, ioctl: ENOTSUP }, script, dir);
+    expect(result).toEqual({ stdout: "EIO\n", stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "old"), "utf8")).toBe("");
     expect(listing(String(dir))).toEqual(["old"]);
   });
 

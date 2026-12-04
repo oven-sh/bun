@@ -1297,8 +1297,6 @@ fn gzip(data: &[u8], level: Level) -> Fallible<Vec<u8>> {
     })
 }
 
-type Draft<'a> = Tmpfile<&'a ZStr, &'a Dir>;
-
 const DRAFT_FLAGS: i32 = O::CREAT | O::EXCL | O::RDWR | O::CLOEXEC;
 
 fn is_unsupported(err: &bun_sys::Error) -> bool {
@@ -1422,36 +1420,46 @@ impl NewArchiveFile<'_> {
             Err(err) if err.get_errno() == E::ENOENT => return Err(Failure::Write(err)),
             Err(_) => return Ok(None),
         };
-        let before = match bun_sys::lstatat(&dir, &name) {
-            Ok(stat) => Some(stat.st_mode as Mode),
-            Err(err) if err.get_errno() == E::ENOENT => None,
+        let is_taken = match bun_sys::lstatat(&dir, &name) {
+            // Root can create files next to /dev/stdout, where there is little room.
+            #[cfg(unix)]
+            Ok(stat)
+                if S::ISLNK(stat.st_mode as _)
+                    && let Ok(dev) = bun_sys::stat(bun_core::zstr!("/dev"))
+                    && bun_sys::fstat(dir.fd())
+                        .is_ok_and(|it| (it.st_dev, it.st_ino) == (dev.st_dev, dev.st_ino)) =>
+            {
+                return Ok(None);
+            }
+            Ok(_) => true,
+            Err(err) if err.get_errno() == E::ENOENT => false,
             Err(_) => return Ok(None),
         };
 
         let mut buffer = [0; 64];
         let draft_name = FileSystem::tmpname(b"tmp", &mut buffer, bun_core::fast_random());
         let draft_name = draft_name.expect("it is shorter");
-        let mode = before.map_or_else(|| self.mode(), |_| 0o600);
+        let mode = if is_taken { 0o600 } else { self.mode() };
         let draft = match Tmpfile::open(&dir, draft_name, DRAFT_FLAGS, mode) {
             Ok(draft) => draft,
-            Err(_) if before.is_some() => return Ok(None),
+            Err(_) if is_taken => return Ok(None),
             Err(err) if is_unsupported(&err) && err.get_errno() != E::EPERM => return Ok(None),
             Err(err) => return Err(Failure::Write(err)),
         };
         let failure = match write(&draft.file) {
             Ok(len) => {
-                let placed = match (before, self.exact_mode) {
+                let placed = match (is_taken, self.exact_mode) {
                     // There is no way back once it has been emptied, as it can be one of the sources.
-                    (Some(before), _) => match draft.file.pread_all(&mut [0], 0) {
+                    (true, _) => match draft.file.pread_all(&mut [0], 0) {
                         Ok(0) if len != 0 => {
                             Err(bun_sys::Error::from_code(E::ENOTSUP, bun_sys::Tag::read))
                         }
-                        Ok(_) => return self.copy(draft, len, &dir, &name, before).map(Some),
+                        Ok(_) => return self.copy(&draft.file, len, &dir, &name).map(Some),
                         Err(err) => Err(err),
                     },
-                    (None, Some(mode)) if cfg!(unix) => bun_sys::fchmod(draft.file.fd(), mode)
+                    (false, Some(mode)) if cfg!(unix) => bun_sys::fchmod(draft.file.fd(), mode)
                         .and_then(|()| draft.close().rename_to(&dir, &name)),
-                    (None, _) => draft.close().rename_to(&dir, &name),
+                    (false, _) => draft.close().rename_to(&dir, &name),
                 };
                 match placed {
                     Ok(()) => return Ok(Some(len)),
@@ -1473,64 +1481,30 @@ impl NewArchiveFile<'_> {
 
     /// To what is there, which keeps its owner, its permissions and its other names as with anything else that is written to it.
     #[optimize(size)]
-    fn copy(
-        &self,
-        draft: Draft<'_>,
-        len: u64,
-        dir: &Dir,
-        name: &ZStr,
-        mode: Mode,
-    ) -> Fallible<u64> {
-        draft.file.seek_to(0).map_err(Failure::Write)?;
+    fn copy(&self, draft: &File, len: u64, dir: &Dir, name: &ZStr) -> Fallible<u64> {
+        draft.seek_to(0).map_err(Failure::Write)?;
         // It can have become something else in the meantime.
         #[cfg(unix)]
         const FLAGS: i32 = O::NONBLOCK | O::NOCTTY;
         #[cfg(windows)]
         const FLAGS: i32 = 0;
         let file = (self.create_at(dir.fd(), name, FLAGS)).map_err(Failure::Write)?;
-        let stat = bun_sys::fstat(file.fd());
-        if cfg!(unix) && !stat.as_ref().is_ok_and(|it| S::ISREG(it.st_mode as _)) {
+        if cfg!(unix) && !file.stat().is_ok_and(|it| S::ISREG(it.st_mode as _)) {
             let err = bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::write);
             return Err(Failure::Write(err));
         }
         let is_short = || cfg!(unix) && file.stat().is_ok_and(|it| it.st_size as u64 != len);
-        let copied = match bun_sys::copy_file(draft.file.fd(), file.fd()) {
+        match bun_sys::copy_file(draft.fd(), file.fd()) {
             // `copy_file_range()` can take what it cannot do for the end of the file.
             Ok(()) if is_short() => {
                 let all = Input::File {
-                    file: MaybeOwnedFile::Borrowed(draft.file.fd()),
+                    file: MaybeOwnedFile::Borrowed(draft.fd()),
                     start: 0,
                     size: len,
                 };
                 (file.seek_to(0).map_err(Failure::Write)).and_then(|()| all.copy_to(&file))
             }
             copied => copied.map(|()| len).map_err(Failure::Write),
-        };
-        let Err(failure) = copied else {
-            return copied;
-        };
-        // What was there is gone.
-        let replace = || {
-            #[cfg(unix)]
-            stat.and_then(|stat| {
-                bun_sys::fchown(draft.file.fd(), stat.st_uid, stat.st_gid)?;
-                bun_sys::fchmod(draft.file.fd(), stat.st_mode as Mode & 0o777)
-            })?;
-            let target = S::ISLNK(mode as _).then(|| bun_sys::get_fd_path_owned(file.fd()));
-            // What a descriptor in /proc leads to may have been deleted.
-            if let Some(target) = &target.transpose()? {
-                bun_sys::lstat(target)?;
-                return draft.close().rename_to(Fd::cwd(), target);
-            }
-            drop(file);
-            draft.close().rename_to(dir, name)
-        };
-        match (replace(), failure) {
-            // There is room for only one of them.
-            (Ok(()), Failure::Write(err)) if matches!(err.get_errno(), E::ENOSPC | E::EDQUOT) => {
-                Ok(len)
-            }
-            (_, failure) => Err(failure),
         }
     }
 

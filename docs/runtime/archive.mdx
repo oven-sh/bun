@@ -120,7 +120,7 @@ const zip = new Bun.Archive({ "video.mp4": Bun.file("video.mp4") }, { format: "z
 await Bun.write("output.zip", zip);
 ```
 
-A new zip archive, or a new tarball with `Bun.file()` entries, streams to a temporary file in the same directory without being held in memory. Bun does not touch the destination until the archive is complete, so an existing file is still there when an entry cannot be read. For a destination that is not the path of a file, such as S3, a pipe or a symlink on Windows, Bun creates the archive in memory first. It does the same for `files()` and `extract()` of a new archive.
+A new zip archive, or a new tarball with `Bun.file()` entries, streams to a temporary file in the same directory without being held in memory. Bun does not touch the destination until the archive is complete, so an existing file is still there when an entry cannot be read. Once the archive is complete, Bun copies it into an existing file. The file keeps its owner and links, and its permissions unless you pass `mode`. The copy needs room for the archive twice, and leaves the file incomplete if it fails. For a destination that is not the path of a file, such as S3, a pipe, `/dev/stdout` or a symlink on Windows, Bun creates the archive in memory first. It does the same for `files()` and `extract()` of a new archive.
 
 ### Getting Archive Bytes
 

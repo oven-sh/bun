@@ -862,6 +862,16 @@ describe.concurrent("writing", () => {
     );
   });
 
+  test.each([
+    [0x000d, 6],
+    [0x756e, 0x3fff],
+  ])("a copy of entries with as many extra fields as fit: %p", (id, keptInFront) => {
+    const extra = Buffer.alloc(4 * 0x3fff, field(id));
+    const entries = Array.from({ length: isDebug || isASAN ? 1 : 100 }, (_, i) => ({ name: `${i}`, extra }));
+    const copies = entries.map(entry => ({ ...entry, local: { extra: extra.subarray(0, 4 * keptInFront) } }));
+    expect(new ZipBuffer(build(entries)).toBufferSync().equals(build(copies))).toBe(true);
+  });
+
   test("a lone surrogate in a name", () => {
     const entry = ZipEntry.createSync("a\ud800", text);
     expect([entry.name, ...new ZipBuffer(archiveOf(entry)).keys()]).toEqual(["a\ufffd", "a\ufffd"]);

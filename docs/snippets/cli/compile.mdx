@@ -4,7 +4,7 @@
 bun compile [flags] [entry point]
 ```
 
-`bun compile` takes every flag of [`bun build`](/bundler#cli-usage), and these. If `package.json` has a `"compile"` script, it runs that script instead.
+`bun compile` takes the flags of [`bun build --compile`](/bundler#cli-usage), and these. If `package.json` has a `"compile"` script, it runs that script instead.
 
 The entry point is a file, or the name of a command-line tool of an installed package, such as `rollup`.
 
@@ -97,28 +97,7 @@ The entry point is a file, or the name of a command-line tool of an installed pa
 
 ### Libraries
 
-```bash
-bun compile --library [flags] [entry points]
-```
-
-Builds [a package to publish](/compiler/libraries) instead of an executable. Without an entry point, it builds the TypeScript files that `"exports"` in `package.json` points to. `dependencies` stay imports, and `devDependencies` are bundled.
-
-<ParamField path="--library" type="boolean">
-  Build a package to publish instead of an executable
-</ParamField>
-
-<ParamField path="--outdir" type="string" default="dist">
-  The folder to write the package to. It cannot be the project's own folder
-</ParamField>
-
-<ParamField path="--target" type="string" default="node">
-  With <code>--library</code>: <code>node</code>, <code>browser</code> or <code>bun</code>
-</ParamField>
-
-<ParamField path="--format" type="string" default="esm">
-  With <code>--library</code>: <code>esm</code> or <code>cjs</code>. A <code>cjs</code> package has no{" "}
-  <code>.aot.ts</code> files
-</ParamField>
+To build [a package to publish](/compiler/libraries#publish-a-package-with-its-types), run [`bun build --library`](/bundler#cli-usage). `bun compile --library` is an error, also if `package.json` has a `"compile"` script. To pass the flag to that script, use `bun run compile --library`, or `bun --filter <pattern> compile --library` in a workspace.
 
 ### Scripts
 

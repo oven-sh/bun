@@ -401,6 +401,8 @@ fn inflate_all(
     mut dictionary: &[u8],
 ) -> Option<usize> {
     inflate::reserve_for(input, is_gzip, out, max).ok()?;
+    // Beyond it, the chunks may matter.
+    inflater.keep_to_window();
     loop {
         match inflater
             .inflate_to_vec(&mut input, out, max - out.len())
@@ -411,6 +413,7 @@ fn inflate_all(
             }
             inflate::Status::StreamEnd if is_gzip && input.first().is_some_and(|&it| it != 0) => {
                 inflater.reset();
+                inflater.keep_to_window();
                 dictionary = &[];
             }
             inflate::Status::StreamEnd => return Some(input.len()),

@@ -295,6 +295,92 @@ n() { export default () => await; }
 `,
     ["(2,5) TS1005"],
   ],
+  [
+    "in the name of a method of an exported class",
+    `declare const f: any;
+export class C {
+  [await (f)]() {}
+}
+export const n: string = 1;
+`,
+    ["(5,14) TS2322"],
+  ],
+  [
+    "in the name of a property of an exported class",
+    `declare const f: any;
+export class C {
+  [(await (typeof f))] = 1;
+}
+`,
+    ["(3,3) TS1166"],
+  ],
+  [
+    "in the name of a property of a default export",
+    `declare const f: any;
+export default class {
+  [(await (typeof f))] = 1;
+}
+`,
+    ["(3,3) TS1166"],
+  ],
+  [
+    "in the name of a property of a misplaced default export",
+    `declare const f: any;
+if (f) {
+  export default class { [(await (typeof f))] = 1; }
+}
+`,
+    ["(3,3) TS1184", "(3,26) TS1166"],
+  ],
+  [
+    "in the name of a property of a class that isn't exported",
+    `declare const f: any;
+class C {
+  [(await (typeof f))] = 1;
+}
+export {};
+`,
+    ["(3,3) TS1166", "(3,5) TS1262", "(3,5) TS2311"],
+  ],
+  [
+    "as a type in an exported ambient class, which isn't reparsed",
+    `declare const f: any;
+f() export declare class A { a: await; }
+f() await;
+`,
+    ["(2,5) TS1005", "(3,10) TS1109"],
+  ],
+  [
+    "as a type in a declared class, which isn't reparsed",
+    `export {};
+f() declare class A { a: await; }
+f() await;
+`,
+    ["(2,5) TS1005", "(3,10) TS1109"],
+  ],
+  [
+    "in the default of a parameter of an exported class, which is reparsed",
+    `export {};
+f() export class A { m(z = f(await)) {} }
+f() await;
+`,
+    ["(3,10) TS1109"],
+  ],
+  [
+    "behind a static block of an exported class, which is reparsed",
+    `export {};
+f() export class A { static { x; } static a = await; }
+f() await;
+`,
+    ["(3,10) TS1109"],
+  ],
+  [
+    "as a type in an exported ambient class behind a reparsed statement",
+    `declare const f: any;
+(await); export declare class A { a: await; } } } let z = 1;
+`,
+    ["(2,7) TS1109", "(2,47) TS1128", "(2,49) TS1128"],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {

@@ -22,6 +22,7 @@ mod encoder;
 mod error;
 mod header;
 mod huffman;
+mod icc;
 mod input;
 mod lossless;
 mod marker;

@@ -767,21 +767,38 @@ impl AllowedThreads {
         *allowed += threads.saturating_sub(before);
         pool.pool.allow_threads(*allowed);
     }
-}
 
-impl Drop for AllowedThreads {
-    fn drop(&mut self) {
+    fn release(&self) {
         let Some(pool) = self.pool else {
             return;
         };
         let mut allowed = pool.allowed.lock();
-        // `Relaxed`: nothing else refers to `self` any more.
-        *allowed -= self.threads.load(Ordering::Relaxed);
+        // `Relaxed`: it's written only under the lock of `pool.allowed`.
+        let released = self.threads.swap(0, Ordering::Relaxed);
+        if released == 0 {
+            return;
+        }
+        *allowed -= released;
         match *allowed == 0 {
             _ if !pool.may_limit() => {}
             true => pool.pool.allow_threads(usize::MAX),
             false => pool.pool.limit_threads(*allowed),
         }
+    }
+}
+
+impl Drop for AllowedThreads {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A queued helper keeps the `FittedThreads` of a region that has ended, and may wait for a busy pool.
+pub(crate) struct ReleaseThreads(pub(crate) Arc<FittedThreads>);
+
+impl Drop for ReleaseThreads {
+    fn drop(&mut self) {
+        self.0.allowed.release();
     }
 }
 
@@ -2241,10 +2258,13 @@ pub fn check_provided_then<R>(
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
+    let mut _fitted = None;
     let _allowed = match (provided.ends_the_process, request.threads) {
         (true, _) => None,
         (false, 0) => {
-            disk.fitted = Some(FittedThreads::new(pool));
+            let fitted = FittedThreads::new(pool);
+            _fitted = Some(ReleaseThreads(Arc::clone(&fitted)));
+            disk.fitted = Some(fitted);
             None
         }
         (false, _) => {

@@ -172,7 +172,7 @@ bun test --aot ./iterator.test.ts
 
 ```txt
 (fail) patched iterator
-1 write to read-only built-ins failed during this run, caught or not. Code that continued after one may have left its work half done:
+1 write to read-only built-ins failed during this run, even where the error was caught. Code that continued after one may have left its work half done:
   Cannot assign to Array.prototype[Symbol(Symbol.iterator)], at iterator.test.ts:4:9, while iterator.test.ts ran
 ```
 

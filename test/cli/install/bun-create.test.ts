@@ -720,7 +720,7 @@ describe.concurrent("local template into an existing directory", () => {
       });
       const { err, exitCode } = await createInProj(String(dir), flag);
 
-      expect(err).toContain(": renaming gitignore to .gitignore\n");
+      expect(err).toContain("error: could not rename gitignore to .gitignore: ");
       expect(await tree(join(String(dir), "proj"))).toEqual({
         ".gitignore/inner.txt": "mine",
         "gitignore": "template",

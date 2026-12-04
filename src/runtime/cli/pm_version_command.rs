@@ -284,7 +284,10 @@ impl PmVersionCommand {
 
         if let Some(version) = current_version {
             if !pm.options.allow_same_version && version == new_version_str.as_slice() {
-                Output::err_generic("Version not changed", ());
+                Output::err_generic(
+                    "version not changed: package.json is already at {}. Pass --allow-same-version to allow this",
+                    (bstr::BStr::new(version),),
+                );
                 Global::exit(1);
             }
         }

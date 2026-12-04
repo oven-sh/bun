@@ -214,7 +214,7 @@ impl InstallCompletionsCommand {
 
                             if !bun_paths::is_absolute(completions_dir) {
                                 pretty_errorln!(
-                                    "<r><red>error:<r> Please pass an absolute path. {} is invalid",
+                                    "<r><red>error:<r> Please pass an absolute path. {} is relative",
                                     bstr::BStr::new(completions_dir),
                                 );
                                 Global::exit(fail_exit_code);
@@ -224,7 +224,7 @@ impl InstallCompletionsCommand {
                                 Ok(d) => break 'found d,
                                 Err(err) => {
                                     pretty_errorln!(
-                                        "<r><red>error:<r> accessing {} errored {}",
+                                        "<r><red>error:<r> could not open {}: {}",
                                         bstr::BStr::new(completions_dir),
                                         bstr::BStr::new(err.name()),
                                     );
@@ -371,7 +371,7 @@ impl InstallCompletionsCommand {
 
                 if shell == Shell::Zsh {
                     pretty_errorln!(
-                        "\nzsh tip: One of the directories in $fpath might work. If you use oh-my-zsh, try mkdir $HOME/.oh-my-zsh/completions; and bun completions again\n.",
+                        "\nzsh tip: one of the directories in $fpath might work. If you use oh-my-zsh, run mkdir $HOME/.oh-my-zsh/completions and then bun completions again.\n",
                     );
                 }
 

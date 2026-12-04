@@ -350,6 +350,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
     };
 
+    if let Some(setup) = options.bundler_options.plugin_setup.get() {
+        let setup = setup.as_promise().unwrap();
+        setup.set_handled();
+        vm.wait_for_promise(AnyPromise(setup))
+            .map_err(|stopped| js_err(stopped.throw(vm.global())))?;
+        if let Unwrapped::Rejected(err) = setup.unwrap(jsc_vm, UnwrapMode::MarkHandled) {
+            return Err(js_err(global.throw_value(err)));
+        }
+    }
+
     let framework = &mut options.framework;
 
     let separate_ssr_graph = framework

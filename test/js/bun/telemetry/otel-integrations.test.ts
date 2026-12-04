@@ -512,22 +512,23 @@ describe("WebSocket", () => {
   });
 
   test("a message that arrives while a handler runs the event loop has a span of its own, and both end at the close", async () => {
-    const second = Promise.withResolvers<void>();
+    using dir = tempDir("otel-ws-nested", {
+      "macro.js": `export const second = Promise.withResolvers(); export const wait = () => second.promise;`,
+    });
+    const macro = path.join(String(dir), "macro.js");
+    const { second } = await import(macro);
+    const source = `import { wait } from ${JSON.stringify(macro)} with { type: "macro" }; wait();`;
     using server = Bun.serve({
       port: 0,
       fetch: (req, srv) => void srv.upgrade(req),
       websocket: {
         message(ws, m) {
           if (m === "second") {
-            second.resolve();
+            second.resolve(0);
           } else {
             client.send("second");
-            // It runs the event loop until an async setup() settles.
-            Bun.build({
-              entrypoints: ["/a.js"],
-              files: { "/a.js": "" },
-              plugins: [{ name: "wait", setup: () => second.promise }],
-            });
+            // It runs the event loop until the promise of the macro settles.
+            new Bun.Transpiler().transformSync(source);
             ws.terminate();
           }
           Bun.otel.span(`in ${m}`, () => {});

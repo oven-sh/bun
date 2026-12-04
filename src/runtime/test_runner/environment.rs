@@ -186,12 +186,13 @@ impl Environment {
             let _ = vm.ensure_debugger(true);
             let hooks = runtime_hooks().expect("RuntimeHooks not installed");
             (hooks.start_telemetry)();
-            let rejected_preload = (hooks.load_preloads)(vm)?;
+            let load = (hooks.load_preloads)(vm, bun_jsc::virtual_machine::AfterPreloads::Nothing)?;
+            let load = vm.wait_for_test_runner_load(path).unwrap_or(load);
             if let Some(project) = project {
                 teardown(vm, &project);
             }
-            if rejected_preload.is_some() {
-                return Ok(rejected_preload);
+            if load.status() == js_promise::Status::Rejected {
+                return Ok(Some(load));
             }
         }
 

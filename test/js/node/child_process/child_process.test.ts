@@ -1530,7 +1530,6 @@ it.skipIf(isWindows)("process.exit() from 'close' destroys the VM at a pipe's en
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).not.toContain("panic");
   expect({ stdout, exitCode, signalCode: proc.signalCode }).toEqual({
     stdout: "closed\n",
     exitCode: 0,

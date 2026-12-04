@@ -54,5 +54,4 @@ test.skipIf(!isLinux || isASAN || !!without("a C compiler"))(
     }
     expect(await Promise.all(starts)).toEqual(expected);
   },
-  120_000,
 );

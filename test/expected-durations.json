@@ -1109,8 +1109,8 @@
     "asan": 12400
   },
   "aot/a-question-for-a-member-of-bun-makes-what-the-member-reads.test.ts": {
-    "default": 60000,
-    "asan": 240000
+    "default": 10000,
+    "asan": 40000
   },
   "aot/a-question-to-require-cache-costs-the-same-in-a-larger-program.test.ts": {
     "default": 1200,

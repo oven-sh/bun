@@ -62,5 +62,4 @@ test.skipIf(!isLinux || isDebug || isASAN || !!without("a counter of instruction
     console.error(`SCALING: 300 files: ${few} M instructions | 600: ${many} M | ${(many / few).toFixed(2)} times`);
     expect(many / few).toBeLessThan(2.1);
   },
-  240_000,
 );

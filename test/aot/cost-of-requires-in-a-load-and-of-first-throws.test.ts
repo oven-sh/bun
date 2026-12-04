@@ -71,14 +71,10 @@ async function measured(files: Record<string, string>, size: number) {
   return least / size;
 }
 
-test.each(Object.keys(programs))(
-  "%s costs as much in a larger program",
-  async name => {
-    const { size, files } = programs[name];
-    const small = await measured(files(size), size);
-    const large = await measured(files(factor * size), factor * size);
-    expect(small).toBeGreaterThan(0);
-    expect(large).toBeLessThanOrEqual(2 * small);
-  },
-  180_000,
-);
+test.each(Object.keys(programs))("%s costs as much in a larger program", async name => {
+  const { size, files } = programs[name];
+  const small = await measured(files(size), size);
+  const large = await measured(files(factor * size), factor * size);
+  expect(small).toBeGreaterThan(0);
+  expect(large).toBeLessThanOrEqual(2 * small);
+});

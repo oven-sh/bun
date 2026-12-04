@@ -489,6 +489,7 @@ test("doesn't deadlock with more files in a bundle, or more concurrent builds, t
   ]);
 }, 60_000);
 
+// On a host with 8 or fewer processors a thread per processor is within the bound too.
 test.skipIf(process.platform !== "linux" || availableParallelism() <= 8)(
   "a check of a few small files doesn't start a thread per processor",
   async () => {

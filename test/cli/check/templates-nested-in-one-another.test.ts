@@ -15,7 +15,8 @@ const check = async (program: string, options: object = {}) => {
 };
 
 // The errors are those of TypeScript 7.0.2.
-const nested = (depth: number, inner: string) => "`${".repeat(depth) + inner + "}`".repeat(depth);
+const repeat = (text: string, count: number) => Buffer.alloc(count * text.length, text).toString();
+const nested = (depth: number, inner: string) => repeat("`${", depth) + inner + repeat("}`", depth);
 const unused = { noUnusedLocals: true };
 const depths = isDebug || isASAN ? [10] : [10, 3_000];
 

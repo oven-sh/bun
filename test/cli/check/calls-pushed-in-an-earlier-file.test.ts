@@ -84,9 +84,9 @@ async function check(cwd: string, threads: number) {
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const errors = stdout.match(/^[\w.]+\(\d+,\d+\): error TS\d+/gm) ?? [];
-  return { threads, errors: errors.sort(), exitCode };
+  return { threads, errors: errors.sort(), stderr, exitCode };
 }
 
 test.each(Object.keys(programs))("a call in an array mutation that an importer gets to first: %s", async name => {
@@ -97,10 +97,11 @@ test.each(Object.keys(programs))("a call in an array mutation that an importer g
     "list.ts": `import { find, flag } from "./declarations";\n${list}export { flag };\n`,
     "main.ts": `import { list } from "./list";\nexport const s: string = list()[0].names();\n${padding}`,
   });
+  const found = expect.stringContaining(`Found ${errors.length} error`);
   for (const threads of [1, 2, 8]) {
     for (let turn = 0; turn < 4; turn++) {
       for (const result of await Promise.all(Array.from({ length: 5 }, () => check(String(dir), threads)))) {
-        expect(result).toEqual({ threads, errors, exitCode: 1 });
+        expect(result).toEqual({ threads, errors, stderr: found, exitCode: 1 });
       }
     }
   }

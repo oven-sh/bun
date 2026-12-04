@@ -52676,6 +52676,10 @@
     "windows": 2700,
     "windows-aarch64": 2500
   },
+  "cli/check/names-assigned-in-printed-types.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/names-assigned-in-unchecked-code.test.ts": {
     "default": 500,
     "asan": 2000

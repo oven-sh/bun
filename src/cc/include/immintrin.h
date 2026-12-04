@@ -24,8 +24,7 @@
             __bun_cc_vector(signed char, __v##Q##qs, bits / 8, bits / 8) __bun_cc_vector(float, __v##S##sf, bits / 8, bits / 8)                                              \
                 __bun_cc_vector(double, __v##D##df, bits / 8, bits / 8) __bun_cc_vector(_Float16, __v##H##hf, bits / 8, bits / 8) __bun_cc_vector(__bf16, __v##H##bf, bits / 8, bits / 8)
 __bun_cc_vectors(128, 16, 8, 4, 2) __bun_cc_vectors(256, 32, 16, 8, 4) __bun_cc_vectors(512, 64, 32, 16, 8)
-__bun_cc_public(64, , long long) __bun_cc_integers(char, 8, q, 8) __bun_cc_integers(short, 4, h, 8) __bun_cc_integers(int, 2, s, 8) __bun_cc_integers(long long, 1, d, 8) __bun_cc_vector(float, __v2sf, 8, 8)
-typedef __bf16 __bfloat16;
+    __bun_cc_public(64, , long long) __bun_cc_integers(char, 8, q, 8) __bun_cc_integers(short, 4, h, 8) __bun_cc_integers(int, 2, s, 8) __bun_cc_integers(long long, 1, d, 8) __bun_cc_vector(float, __v2sf, 8, 8) typedef __bf16 __bfloat16;
 typedef unsigned char __mmask8;
 typedef unsigned short __mmask16;
 typedef unsigned __mmask32;
@@ -40,13 +39,13 @@ typedef unsigned long long __mmask64;
         (to) = ((__v4sf)(v))[n];    \
     } while (0)
 #define _MM_PICK_OUT_PS(v, n) _mm_insert_ps(_mm_setzero_ps(), v, _MM_MK_INSERTPS_NDX(n, 0, 14))
-#define _MM_TRANSPOSE4_PS(a, b, c, d)                                                                                                    \
-    do {                                                                                                                                 \
+#define _MM_TRANSPOSE4_PS(a, b, c, d)                                                                                                  \
+    do {                                                                                                                               \
         __m128 __ab = _mm_unpacklo_ps(a, b), __cd = _mm_unpacklo_ps(c, d), __AB = _mm_unpackhi_ps(a, b), __CD = _mm_unpackhi_ps(c, d); \
-        (a) = _mm_movelh_ps(__ab, __cd);                                                                                                 \
-        (b) = _mm_movehl_ps(__cd, __ab);                                                                                                 \
-        (c) = _mm_movelh_ps(__AB, __CD);                                                                                                 \
-        (d) = _mm_movehl_ps(__CD, __AB);                                                                                                 \
+        (a) = _mm_movelh_ps(__ab, __cd);                                                                                               \
+        (b) = _mm_movehl_ps(__cd, __ab);                                                                                               \
+        (c) = _mm_movelh_ps(__AB, __CD);                                                                                               \
+        (d) = _mm_movehl_ps(__CD, __AB);                                                                                               \
     } while (0)
 
 #ifdef _MSC_VER

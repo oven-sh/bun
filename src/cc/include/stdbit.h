@@ -10,10 +10,10 @@
     static inline R stdc_##name##_##suffix(T __v) { return __builtin_stdc_##name(__v); }
 #define __bun_cc_for_suffix(s, T)                                                                                                                                       \
     __bun_cc_for_type(unsigned, leading_zeros, s, T) __bun_cc_for_type(unsigned, leading_ones, s, T) __bun_cc_for_type(unsigned, trailing_zeros, s, T)                  \
-    __bun_cc_for_type(unsigned, trailing_ones, s, T) __bun_cc_for_type(unsigned, first_leading_zero, s, T) __bun_cc_for_type(unsigned, first_leading_one, s, T)         \
-    __bun_cc_for_type(unsigned, first_trailing_zero, s, T) __bun_cc_for_type(unsigned, first_trailing_one, s, T) __bun_cc_for_type(unsigned, count_zeros, s, T)         \
-    __bun_cc_for_type(unsigned, count_ones, s, T) __bun_cc_for_type(_Bool, has_single_bit, s, T) __bun_cc_for_type(unsigned, bit_width, s, T)                           \
-    __bun_cc_for_type(T, bit_floor, s, T) __bun_cc_for_type(T, bit_ceil, s, T)
+        __bun_cc_for_type(unsigned, trailing_ones, s, T) __bun_cc_for_type(unsigned, first_leading_zero, s, T) __bun_cc_for_type(unsigned, first_leading_one, s, T)     \
+            __bun_cc_for_type(unsigned, first_trailing_zero, s, T) __bun_cc_for_type(unsigned, first_trailing_one, s, T) __bun_cc_for_type(unsigned, count_zeros, s, T) \
+                __bun_cc_for_type(unsigned, count_ones, s, T) __bun_cc_for_type(_Bool, has_single_bit, s, T) __bun_cc_for_type(unsigned, bit_width, s, T)               \
+                    __bun_cc_for_type(T, bit_floor, s, T) __bun_cc_for_type(T, bit_ceil, s, T)
 __bun_cc_for_suffix(uc, unsigned char) __bun_cc_for_suffix(us, unsigned short) __bun_cc_for_suffix(ui, unsigned) __bun_cc_for_suffix(ul, unsigned long) __bun_cc_for_suffix(ull, unsigned long long)
 
 #define stdc_leading_zeros(v) __builtin_stdc_leading_zeros(v)

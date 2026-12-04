@@ -115,18 +115,11 @@ describe.skipIf(!canHideFdPaths()).concurrent("without paths of open files", () 
     });
 
     const peer = { peer: "file:./baz.tgz" };
-    test.each([
-      { declarer: "the project", root: peer, host: {}, found: "true" },
-      { declarer: "another dependency", root: {}, host: peer, found: "false" },
-    ])("the script of a dependency, with a name that $declarer has given", async ({ root, host, found }) => {
-      const { dir, bun, read } = project({
-        "package.json": JSON.stringify({
-          dependencies: { addon: "file:./addon.tgz", host: "file:./host.tgz", ...root },
-          trustedDependencies: ["addon"],
-        }),
-      });
+    /** `found()` is whether the script of `addon` has `peer` in a folder above it. */
+    async function withScript(root: object, host: object) {
+      const { dir, bun, read } = project({});
       for (const manifest of [
-        { name: "addon", scripts: { postinstall: `${bunExe().replaceAll("\\", "/")} -e "$LOOK"` } },
+        { name: "addon", scripts: { postinstall: `"${bunExe().replaceAll("\\", "/")}" -e "$LOOK"` } },
         { name: "host", dependencies: host },
       ]) {
         const files = { "package/package.json": JSON.stringify({ version: "1.0.0", ...manifest }) };
@@ -138,15 +131,40 @@ describe.skipIf(!canHideFdPaths()).concurrent("without paths of open files", () 
         for (let dir = process.cwd(); dir.includes("node_modules"); dir = path.dirname(dir))
           found ||= fs.existsSync(path.join(dir, "..", "node_modules", "peer", "index.js"));
         fs.writeFileSync(process.env.FOUND, String(found));`;
-      const env = { ...bunEnv, LOOK, FOUND: join(dir, "found.txt") };
-      expect(await bun(["install", "--linker", linker], env)).toEqual(installed(3));
+      return {
+        read,
+        install(dependencies: object = { addon: "file:./addon.tgz", host: "file:./host.tgz", ...root }) {
+          writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies, trustedDependencies: ["addon"] }));
+          return bun(["install", "--linker", linker], { ...bunEnv, LOOK, FOUND: join(dir, "found.txt") });
+        },
+        found: () => read("found.txt"),
+        left: () => readdirSync(join(dir, "node_modules")).filter(name => name.startsWith(".bun-")),
+      };
+    }
+
+    test.each([
+      { declarer: "the project", root: peer, host: {}, expected: "true" },
+      { declarer: "another dependency", root: {}, host: peer, expected: "false" },
+    ])("the script of a dependency, with a name that $declarer has given", async ({ root, host, expected }) => {
+      const { install, read, found, left } = await withScript(root, host);
+      expect(await install()).toEqual(installed(3));
       const place = linker === "isolated" && host === peer ? [".bun", "node_modules"] : [];
       expect({
-        found: read("found.txt"),
+        found: found(),
         afterwards: read("node_modules", ...place, "peer", "index.js"),
-        left: readdirSync(join(dir, "node_modules")).filter(name => name.startsWith(".bun-")),
-      }).toEqual({ found, afterwards: bazIndex, left: [] });
+        left: left(),
+      }).toEqual({ found: expected, afterwards: bazIndex, left: [] });
     });
+
+    test.skipIf(linker !== "isolated")(
+      "the script of a dependency, with a name that is not given any more",
+      async () => {
+        const { install, found, left } = await withScript({}, {});
+        expect(await install(peer)).toEqual(installed(1));
+        expect(await install()).toEqual(installed(2));
+        expect({ found: found(), left: left() }).toEqual({ found: "false", left: [] });
+      },
+    );
   });
 
   test("package-lock.json is migrated", async () => {

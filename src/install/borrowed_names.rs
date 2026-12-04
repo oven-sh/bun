@@ -27,7 +27,7 @@ use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, tree};
 use crate::package_installer::{abs_node_modules_path, alias_is_safe_install_target, shared_trees};
 use crate::package_manager_real::Options;
-use crate::prune::{bin_target, entry_kind, open_real_subdir, try_lstat_kind};
+use crate::prune::{bin_target, entry_kind, open_real_subdir, store_entry_in, try_lstat_kind};
 use crate::{DependencyID, PackageID, PackageManager, PackageNameHash, ResolutionTag};
 
 /// In the `node_modules` of the project or of a workspace, where no dependency can write. It has
@@ -1189,10 +1189,10 @@ pub fn is_behind_link_into_store(folder: &[u8]) -> bool {
 /// From `node_modules` or from `node_modules/.bun/node_modules`.
 fn leads_into_store(link: &Path) -> bool {
     let hoisted = bun_paths::path_literal!("/node_modules/.bun/node_modules/");
+    let mut target = bun_paths::path_buffer_pool::get();
     strings::contains(link, hoisted.as_bytes())
-        || (link.dirname().and_then(|it| Dir::open(it).ok())).is_some_and(|folder| {
-            crate::prune::store_link_target(&folder, bun_paths::basename(link)).is_some()
-        })
+        || sys::readlink(link, &mut target[..])
+            .is_ok_and(|len| store_entry_in(&target[..len]).is_some())
 }
 
 /// On Windows Bun writes two files. Other tools write other files.

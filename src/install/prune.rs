@@ -2210,10 +2210,16 @@ pub(crate) fn try_lstat_kind(dir: &Dir, name: &[u8]) -> sys::Maybe<EntryKind> {
 // `sys::lstatat` fstats the opened reparse point, which reports junctions as directories.
 #[cfg(windows)]
 pub(crate) fn try_lstat_kind(dir: &Dir, name: &[u8]) -> sys::Maybe<EntryKind> {
-    let mut dir_buf = bun_paths::path_buffer_pool::get();
-    let mut path = bun_paths::Path::join(&[&*dir.get_fd_path(&mut dir_buf)?, name]);
-    path.make_long_path();
-    Ok(sys::kind_from_mode(sys::lstat(&path)?.st_mode as sys::Mode))
+    // A bare name comes back as it is.
+    let path = sys::normalize_path_windows_opts(
+        dir.fd(),
+        &bun_paths::OSPath::from(&[b"./", name].concat()),
+        sys::NormalizePathWindowsOpts {
+            add_nt_prefix: false,
+        },
+    )?;
+    let st = sys::lstat(&bun_paths::Path::from(&path))?;
+    Ok(sys::kind_from_mode(st.st_mode as sys::Mode))
 }
 
 pub(crate) fn entry_kind(dir: &Dir, name: &[u8], kind: EntryKind) -> EntryKind {
@@ -2604,20 +2610,17 @@ fn plan_store_entry_leftovers(store: &Dir, entry: &[u8], plan: &mut Plan) {
     }
 }
 
-pub(crate) fn store_link_target(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
+fn store_link_target(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
     let z = ZBox::from_bytes(name);
     let mut buf = bun_paths::path_buffer_pool::get();
     let len = sys::readlinkat(dir.fd(), &z, buf.as_mut_slice()).ok()?;
-    let mut components = bun_paths::components(&buf.as_slice()[..len]);
-    while let Some(component) = components.next() {
-        if component == b".bun" {
-            return components
-                .next()
-                .filter(|entry| strings::contains_char(entry, b'@'))
-                .map(Into::into);
-        }
-    }
-    None
+    store_entry_in(&buf.as_slice()[..len]).map(Into::into)
+}
+
+pub(crate) fn store_entry_in(path: &[u8]) -> Option<&[u8]> {
+    let mut components = bun_paths::components(path);
+    components.find(|component| *component == b".bun")?;
+    (components.next()).filter(|entry| strings::contains_char(entry, b'@'))
 }
 
 fn remove_link(dir: &Dir, name: &[u8]) -> sys::Maybe<()> {

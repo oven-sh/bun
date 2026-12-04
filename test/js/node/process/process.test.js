@@ -1091,6 +1091,27 @@ describe("process exit code outside 0..255", () => {
     if (!isWindows) expect(exitCode).toBe(194);
   });
 
+  // node: process.reallyExit takes ToInt32 of its argument, and 0 when that throws.
+  it.concurrent.each([
+    ["'7'", 7],
+    ["3.7", 3],
+    ["true", 1],
+    ["{ valueOf: () => 9 }", 9],
+    ["'abc'", 0],
+    ["undefined", 0],
+    ["Symbol()", 0],
+    ["{ valueOf() { throw new Error('valueOf'); } }", 0],
+  ])("process.reallyExit(%s) ends the process with %d", async (argument, status) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `process.reallyExit(${argument}); console.log("returned");`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: status });
+  });
+
   it.concurrent("an uncaught exception still ends the process with 1", async () => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", `process.on("exit", code => console.log("exit", code)); process.exitCode = 257; throw 1;`],

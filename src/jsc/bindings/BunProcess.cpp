@@ -4839,11 +4839,12 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionReallyExit, (JSGlobalObject * globalObj
 {
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    int32_t exitCode = 0;
-    JSValue arg0 = callFrame->argument(0);
-    if (arg0.isAnyInt()) {
-        exitCode = arg0.toInt32(globalObject);
-        RETURN_IF_EXCEPTION(throwScope, {});
+    // node: args[0]->Int32Value(context).FromMaybe(0)
+    int32_t exitCode = callFrame->argument(0).toInt32(globalObject);
+    if (throwScope.exception()) [[unlikely]] {
+        if (!throwScope.tryClearException())
+            return {};
+        exitCode = 0;
     }
 
     auto* zigGlobal = defaultGlobalObject(globalObject);

@@ -10848,9 +10848,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.resolve_return_type_before_predicate(file, func);
         (self.flow_memo.type_predicates_in_progress).insert((file, func));
+        self.predicate_floors.push(self.stack.len());
         let (predicate, stored) = self.run_memoizable(|c| {
             c.check_if_expression_refines_any_parameter(file, func, body, before)
         });
+        self.predicate_floors.pop();
         (self.flow_memo.type_predicates_in_progress).remove(&(file, func));
         if let Some(stored) = stored {
             (self.p.type_predicates_from_body).insert(&self.task, (file, func), predicate, stored);

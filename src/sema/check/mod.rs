@@ -960,6 +960,7 @@ impl<'s> Program<'s> {
             printing_closes_cycles: false,
             reprinting: false,
             printing_floors: Vec::new(),
+            predicate_floors: Vec::new(),
             serialized_types: Default::default(),
             context_free_level: usize::MAX,
             type_arguments_from_any: 0,
@@ -2577,6 +2578,8 @@ pub struct Checker<'p, 's> {
     starts_of_discarded_errors: Vec<u32>,
     /// The height of `stack` when each `typeToStringEx` in progress began.
     printing_floors: Vec<usize>,
+    /// The height of `stack` when each `getTypePredicateFromBody` in progress began.
+    predicate_floors: Vec<usize>,
     /// The calls resolved that way, each with its result, or `None` while it's being resolved.
     calls_resolved_afresh: Vec<(ExprId, Option<ResolvedCall>)>,
     /// The stack depth at each point where a query was made that TypeScript wouldn't have made
@@ -4094,6 +4097,7 @@ impl<'p, 's> Checker<'p, 's> {
         // - It finds the members in place, the intersection as is, no equivalent base type, or a
         //   function that gets its type immediately.
         // - It gets the signature that a call has been assigned since, before the call's errors are reported.
+        // - It gets no predicate (`noTypePredicate`) from the function whose predicate is being inferred.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
         // - It looks for the name that isn't found again, without the aliases in progress.
         // - It reaches the `typeToStringEx` call that led here, with no type resolution on the way, and
@@ -4116,6 +4120,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_identical_base_type_in_progress(i)
                 || self.ends_at_function_in_context_check(i)
                 || self.ends_at_resolved_call(q, i)
+                || self.ends_at_predicate_in_progress(i)
                 || self.is_below_stale_resolution(i)
                 || self.ends_at_reported_name(i))
         {
@@ -4234,6 +4239,13 @@ impl<'p, 's> Checker<'p, 's> {
                 Some(Query::Return(..) | Query::ReturnOfSignature(_))
             ) && self.non_circular_returns.contains(&at)
         }
+    }
+
+    /// True if the path from `stack[i]` leads to the body of a function whose type predicate is being inferred, with no
+    /// type resolution on the way.
+    fn ends_at_predicate_in_progress(&self, i: usize) -> bool {
+        let first = self.predicate_floors.iter().find(|&&floor| floor > i);
+        first.is_some_and(|&floor| !self.stack[i..floor].iter().any(|&q| self.is_resolution(q)))
     }
 
     /// True if the first resolution on the path from `stack[i]` is a base constraint that `instantiateMappedType`

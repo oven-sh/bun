@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isGlibc, isLinux, isRoot, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isRoot, isWindows, tempDir } from "harness";
 import {
   chmodSync,
   existsSync,
@@ -81,18 +81,9 @@ const env = {
 };
 
 /** `timeout`: for commands that might hang. Keep it below the test's own timeout, which doesn't kill the process. */
-async function run(
-  cwd: string,
-  cmd: string[],
-  extra: Record<string, string | undefined> = {},
-  timeout?: number,
-  addressSpace?: number,
-) {
+async function run(cwd: string, cmd: string[], extra: Record<string, string | undefined> = {}, timeout?: number) {
   await using proc = spawn({
-    cmd:
-      addressSpace === undefined
-        ? [bunExe(), ...cmd]
-        : ["sh", "-c", `ulimit -v ${addressSpace}; exec "$0" "$@"`, bunExe(), ...cmd],
+    cmd: [bunExe(), ...cmd],
     cwd,
     env: { ...env, ...extra },
     timeout: timeout ?? longLimit,
@@ -115,13 +106,6 @@ async function run(
 
 const check = (dir: { toString(): string }, args: string[] = [], extra = {}, timeout?: number) =>
   run(String(dir), ["check", ...args], extra, timeout);
-
-/** Limits the address space to `kilobytes`, so no thread can have the stack of the last round. A sanitizer reserves terabytes. */
-const checkWithin = (kilobytes: number, dir: { toString(): string }, args: string[] = []) =>
-  run(String(dir), ["check", ...args], {}, undefined, kilobytes);
-const canLimitAddressSpace = isGlibc && process.arch === "x64" && !isDebug && !isASAN;
-/** TypeScript answers whole. Larger frames or a smaller address space elsewhere may only tell. */
-const hasStackOfLastRound = canLimitAddressSpace;
 
 // Some sandboxes have no pseudo-terminals.
 const hasTerminal = (() => {
@@ -3391,15 +3375,13 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
     });
 
     // One project checks the shared global file while the others wait for the result. There is no result to share here.
-    // The last round has the stack for the first two, in a release build without sanitizers. A thread of the pool doesn't.
-    for (const [depth, reports, isRun, addressSpace] of [
-      [100_000, [0], !isDebug && !isASAN],
-      [300_000, hasStackOfLastRound ? [0] : [0, 5], !isDebug && !isASAN],
-      [1_000_000, [0, 5], true],
-      [1_000_000, [5], canLimitAddressSpace, 2_000_000],
-    ] as [number, number[], boolean, number?][]) {
-      test.skipIf(!isRun)(
-        `an array type nested ${depth} deep in a global file: ${reports.join(" or ")} of five projects run out of stack`,
+    // The last round has the stack for the first, in a release build without sanitizers. Nothing has it for the second.
+    for (const [depth, reports] of [
+      [100_000, 0],
+      [1_000_000, 5],
+    ]) {
+      test.skipIf(reports === 0 && (isDebug || isASAN))(
+        `an array type nested ${depth} deep in a global file: ${reports} of five projects run out of stack`,
         async () => {
           const names = ["a", "b", "c", "d", "e"];
           const files: Record<string, string> = {
@@ -3415,10 +3397,7 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
           }
           using dir = project(files);
           for (const threads of ["1", "2", "8"]) {
-            const { stdout, stderr, exitCode } =
-              addressSpace === undefined
-                ? await check(dir, ["--threads", threads])
-                : await checkWithin(addressSpace, dir, ["--threads", threads]);
+            const { stdout, stderr, exitCode } = await check(dir, ["--threads", threads]);
             expect({ stdout, exitCode }).toEqual({
               stdout: names
                 .map(name => `${name}/index.ts(1,14): error TS2322: Type '1' is not assignable to type '2'.`)
@@ -3427,7 +3406,7 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
             });
             const lines = stderr.split("\n");
             const ranOutOfStack = lines.filter(line => line.includes("ran out of stack in shared/deep.d.ts"));
-            expect(ranOutOfStack.length).toBeOneOf(reports);
+            expect(ranOutOfStack).toHaveLength(reports);
           }
         },
       );
@@ -7055,32 +7034,17 @@ const wrong: number = "";
       expect(exitCode).toBe(1);
     });
 
-    test("has the stack for an array type nested 1,000,000 deep, or reports running out of it", async () => {
+    test("reports running out of stack, and the file's other error, for an array type nested 1,000,000 deep", async () => {
       using dir = project({
         "a.ts": `export type T = number${repeat("[]", 1_000_000)};\nexport const wrong: number = "";\n`,
       });
       const { stdout, stderr, exitCode } = await check(dir);
       expect(stdout).toBe(`a.ts(2,14): error TS2322: Type 'string' is not assignable to type 'number'.`);
-      const whole = "Found 1 error in 1 file, checked 1 file [time]";
-      const told = "error: ran out of stack in a.ts. This is a bug in Bun: errors in this file may be missing.";
-      expect(stderr.split("\n")[0]).toBeOneOf(hasStackOfLastRound ? [whole] : [whole, told]);
+      expect(stderr.split("\n")[0]).toBe(
+        "error: ran out of stack in a.ts. This is a bug in Bun: errors in this file may be missing.",
+      );
       expect(exitCode).toBe(1);
     });
-
-    test.skipIf(!canLimitAddressSpace)(
-      "reports running out of stack, and the file's other error, for an array type nested 1,000,000 deep",
-      async () => {
-        using dir = project({
-          "a.ts": `export type T = number${repeat("[]", 1_000_000)};\nexport const wrong: number = "";\n`,
-        });
-        const { stdout, stderr, exitCode } = await checkWithin(2_000_000, dir);
-        expect(stdout).toBe(`a.ts(2,14): error TS2322: Type 'string' is not assignable to type 'number'.`);
-        expect(stderr.split("\n")[0]).toBe(
-          "error: ran out of stack in a.ts. This is a bug in Bun: errors in this file may be missing.",
-        );
-        expect(exitCode).toBe(1);
-      },
-    );
 
     // Up to some depth the type is computed, and beyond a larger one the parser rejects the file. In between, the check
     // runs out of stack, and it used to take hours to report that. Where those depths are depends on the platform and

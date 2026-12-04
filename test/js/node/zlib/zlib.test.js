@@ -2281,3 +2281,107 @@ it.each([
   const input = goldenInput("noise", 100000).map(byte => byte % kinds);
   expect(zlib.deflateRawSync(input, { level: 1, ...options }).length).toBeLessThan(98500);
 });
+
+describe.concurrent("the callback of a convenience method", () => {
+  // Prints the calls after which `seen` got another context than the one that `run` made them in.
+  async function lost(setup) {
+    const script = `
+      const zlib = require("zlib");
+      let context, seen;
+      const within = (it, fn) => function () {
+        const before = context;
+        context = it;
+        try { return fn.apply(this, arguments); } finally { context = before; }
+      };
+      let run = (it, fn) => within(it, fn)(), callback = () => seen(context), limits = [undefined];
+      ${setup}
+      const pairs = ["gzip gunzip", "gzip unzip", "deflate inflate", "deflateRaw inflateRaw"];
+      pairs.push("brotliCompress brotliDecompress", "zstdCompress zstdDecompress");
+      let count = 0;
+      for (const [pack, unpack] of pairs.map(it => it.split(" ")))
+        for (const plain of [0, 10, 20000].map(size => Buffer.alloc(size, "abc")))
+          for (const [method, input] of [[pack, plain], [unpack, zlib[pack + "Sync"](plain)]])
+            for (const maxOutputLength of limits) {
+              const name = [method, plain.length, maxOutputLength].join();
+              const got = await new Promise(resolve => {
+                seen = resolve;
+                run(name, () => zlib[method](input, { params: {}, maxOutputLength }, callback));
+              });
+              if (got !== name) console.log(name);
+              count++;
+            }
+      console.log(count / limits.length);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    return await Promise.all([proc.stdout.text(), proc.exited]);
+  }
+
+  it("has the context of who wraps _transform(), like continuation-local-storage", async () => {
+    const setup = `
+      const nextTick = process.nextTick;
+      process.nextTick = (fn, ...args) => nextTick(within(context, fn), ...args);
+      for (const it of [zlib.Deflate, zlib.BrotliCompress, zlib.ZstdCompress]) {
+        const prototype = Object.getPrototypeOf(it.prototype), transform = prototype._transform;
+        prototype._transform = function (chunk, encoding, done) {
+          return transform.call(this, chunk, encoding, within(context, done));
+        };
+      }`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("has the context of who wraps on(), like zone.js", async () => {
+    const setup = `
+      const { prototype } = require("events"), on = prototype.on;
+      prototype.on = function (event, fn) {
+        return on.call(this, event, Object.assign(within(context, fn), { listener: fn.listener ?? fn }));
+      };
+      limits.push(5);`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("leaves its AsyncLocalStorage store to 'uncaughtException' listeners", async () => {
+    const setup = `
+      const storage = new (require("async_hooks").AsyncLocalStorage)();
+      run = (it, fn) => storage.run(it, fn);
+      callback = () => { throw new Error("thrown"); };
+      process.on("uncaughtException", () => seen(storage.getStore()));`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("gets what replacements of _transform() and push() make of the data", async () => {
+    const script = `
+      const zlib = require("zlib"), { _transform, push } = zlib.Inflate.prototype;
+      zlib.Deflate.prototype._transform = function (chunk, encoding, done) {
+        _transform.call(this, Buffer.from(String(chunk).toUpperCase()), encoding, done);
+      };
+      zlib.Inflate.prototype.push = function (chunk) {
+        return push.call(this, chunk && chunk.reverse());
+      };
+      zlib.deflate("abc", (_, packed) => zlib.inflate(packed, (_, plain) => console.log(String(plain))));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["CBA\n", 0]);
+  });
+
+  it.each([
+    ["_flush", `done => this._transform(more, "", () => original.call(this, done))`],
+    ["_final", `done => this._transform(more, "", () => original.call(this, done))`],
+    ["_transform", `(it, _, done) => original.call(this, it, _, () => original.call(this, it.subarray(2), _, done))`],
+    ["_write", `(it, _, done) => original.call(this, it, _, () => original.call(this, more, _, done))`],
+    ["end", `it => (this.write(it), original.call(this, more))`],
+  ])("gets the input that a replacement of %s() adds", async (method, replacement) => {
+    const script = `
+      const zlib = require("zlib"), original = zlib.Deflate.prototype.${method}, more = Buffer.from("c");
+      zlib.Deflate.prototype.${method} = function (...args) { return (${replacement})(...args); };
+      zlib.deflate("abc", (_, packed) => console.log(String(zlib.inflateSync(packed))));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["abcc\n", 0]);
+  });
+
+  it("comes after 'finish'", async () => {
+    const { promise, resolve } = Promise.withResolvers();
+    zlib.gzip("abc", function () {
+      resolve(this.writableFinished);
+    });
+    expect(await promise).toBe(true);
+  });
+});

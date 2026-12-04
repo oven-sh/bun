@@ -348,6 +348,25 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(1,1): error TS2322: Type 'number' is not assignable to type 'any[]'.",
     ],
   },
+  "a recursive comparison of types that an earlier comparison made": {
+    files: {
+      "a.ts": [
+        "export type A = B[] | { k: B };",
+        "export type B = C[] | { k: C };",
+        "export type C = D[] | { k: D };",
+        "export type D = number[] | number | { k: number };",
+        "export type T = A[] | string | { k: A };",
+        "export const x: T = [1, 'a'];",
+        "declare const a: A;",
+        "export const y: T = a;",
+      ].join("\n"),
+    },
+    errors: [
+      "a.ts(6,22): error TS2322: Type 'number' is not assignable to type 'A'.",
+      "a.ts(6,25): error TS2322: Type 'string' is not assignable to type 'A'.",
+      "a.ts(8,14): error TS2322: Type 'A' is not assignable to type 'T'.",
+    ],
+  },
   "a misplaced export that an earlier file reads through an import that adds no file": {
     files: {
       "a.tsx": "// @ts-ignore: no --jsx\nimport * as m from './b';\nm.default;\n",

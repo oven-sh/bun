@@ -120,6 +120,8 @@ pub(crate) struct StartedWorkers {
     pub root_folders_spelled: Vec<u8>,
     pub levels_above_root: usize,
     pub program_files: Vec<EntryPointPaths>,
+    /// What `encode_prefixed_form` makes of each.
+    pub prefixed_forms: Vec<u8>,
     pub code: CodeOfWorkers,
     pub names: Vec<EntryPointPaths>,
     pub followed_at: Vec<(Vec<u8>, u32)>,

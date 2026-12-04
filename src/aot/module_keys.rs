@@ -56,6 +56,30 @@ pub fn encode_loaders_given_to_build<E: AsRef<[u8]>>(table: &[(E, Loader)]) -> V
     encoded
 }
 
+/// For a form whose path has `TYPE_PREFIX` in it: the path it would have without, a zero byte, its path, a zero byte. Behind
+/// the loaders, whose endings have no slash. `query` is that of the module itself: what the path ends with if it's no form.
+pub fn encode_prefixed_form(public_path: &[u8], query: &[u8]) -> Option<Vec<u8>> {
+    let file = path_without_form(public_path)?;
+    let suffix = &public_path[file.len()..];
+    let mut word = suffix[1..].strip_prefix(TYPE_PREFIX)?;
+    while let Some(rest) = word.strip_prefix(TYPE_PREFIX) {
+        word = rest;
+    }
+    let is_form = file.ends_with(query);
+    is_form.then(|| [file, b"?", word, b"\0", public_path, b"\0"].concat())
+}
+
+fn path_of_form_in_build(loaders_given_to_build: &[u8], path: &[u8], loader: Loader) -> Vec<u8> {
+    let without_prefix = path_of_form(path, loader);
+    let mut fields = bun_core::strings::split(loaders_given_to_build, b"\0");
+    while let (Some(given), Some(public_path)) = (fields.next(), fields.next()) {
+        if given == without_prefix {
+            return public_path.to_vec();
+        }
+    }
+    without_prefix
+}
+
 fn loader_by_name_in_build(loaders_given_to_build: &[u8], path: &[u8]) -> Loader {
     let ending = extension_of(path);
     let mut fields = bun_core::strings::split(loaders_given_to_build, b"\0");
@@ -231,7 +255,7 @@ pub fn places_of_form(
     let has_query = bun_core::strings::contains_char(path, b'?');
     let read_by_build_with = loader_by_name_in_build(loaders_given_to_build, path);
     Some(PlacesOfForm {
-        path_of_form: path_of_form(path, loader),
+        path_of_form: path_of_form_in_build(loaders_given_to_build, path, loader),
         is_form_without_attributes: !is_url_with_text(path)
             && !has_query
             && loader == read_by_build_with,
@@ -362,6 +386,39 @@ mod tests {
         assert_eq!(places(text, b"file"), Some((as_file(text), false)));
         assert_eq!(places(picture, b"file"), Some((as_file(picture), true)));
         assert_eq!(places(b"./a.txt", b"file"), None);
+    }
+
+    #[test]
+    fn form_beside_a_query_of_the_same_word_is_found() {
+        let form = b"/$bunfs/root/a.mjs?type=type=json";
+        let given = [
+            &encode_loaders_given_to_build(&[(&b".x"[..], Loader::Text)])[..],
+            &encode_prefixed_form(form, b"").unwrap(),
+        ]
+        .concat();
+        let found = |path: &[u8], type_attribute: &[u8]| {
+            places_of_form(path, type_attribute, &given)
+                .unwrap()
+                .path_of_form
+        };
+        assert_eq!(found(b"/$bunfs/root/a.mjs", b"json"), form);
+        assert_eq!(
+            found(b"/$bunfs/root/a.mjs", b"text"),
+            b"/$bunfs/root/a.mjs?text"
+        );
+        assert_eq!(
+            found(b"/$bunfs/root/b.mjs", b"json"),
+            b"/$bunfs/root/b.mjs?json"
+        );
+        assert_eq!(encode_prefixed_form(b"/a.mjs?text", b""), None);
+        assert_eq!(
+            encode_prefixed_form(b"/a.mjs?type=text", b"?type=text"),
+            None
+        );
+        assert_eq!(
+            encode_prefixed_form(b"/a.mjs?q?type=text", b"?q").unwrap(),
+            b"/a.mjs?q?text\0/a.mjs?q?type=text\0"
+        );
     }
 
     #[test]

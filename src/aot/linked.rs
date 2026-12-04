@@ -38,6 +38,7 @@ fn wrap_compilation(compilation: Compilation) -> interface::Compilation {
         levels_above_root: compilation.started_workers.levels_above_root,
         holds_source_paths: compilation.holds_source_paths,
         program_files: compilation.started_workers.program_files,
+        prefixed_forms: compilation.started_workers.prefixed_forms,
         names_added_to_builtins: compilation.names_added_to_builtins,
         engine: interface::engine::EngineResult(Opaque::new(compilation.engine)),
         summary: interface::compile::ProgramSummary {

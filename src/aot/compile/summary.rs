@@ -5,12 +5,12 @@ use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
 use crate::load::contents::worker_entries::source_path_of;
 use crate::load::installed_packages::{InstalledPackages, is_loose_in_node_modules};
-use crate::load::sources::SourceKind;
+use crate::load::sources::{SourceKind, parsed_source};
 use crate::load::{
     EntryPointKind, PerProject, ProgramFile, ProjectId, Sources, file_size, is_host_path,
     read_file_bytes,
 };
-use crate::module_keys::path_without_form;
+use crate::module_keys::{encode_prefixed_form, path_without_form};
 use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer};
 use crate::report::{FunctionSources, ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
@@ -75,6 +75,15 @@ pub(super) fn collect_program_file_paths(
             (file, paths)
         })
         .collect()
+}
+
+pub(super) fn encode_prefixed_forms(files: &Files<'_>, sources: &Sources) -> Vec<u8> {
+    let forms = files.compiled_files().iter().filter_map(|&file| {
+        let with_query = parsed_source(files, file).and_then(|it| it.file_with_query.as_ref());
+        let query = with_query.map_or(&b""[..], |it| &*it.query);
+        encode_prefixed_form(sources.public_path(file), query)
+    });
+    forms.flatten().collect()
 }
 
 fn list_folders(path_of_file: &[u8]) -> Vec<&[u8]> {

@@ -286,7 +286,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
     bun_sema_driver::wake_idle_region_threads();
 
     match result {
-        Ok(compilation) => {
+        Ok(mut compilation) => {
             let names = output::EntryPointNames {
                 module_prefix,
                 levels_above_root,
@@ -298,6 +298,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
                 sources.any(|source| source.source_path == replaced)
                     || embedded.iter().any(|file| &*file.src_path == replaced)
             });
+            let prefixed_forms = core::mem::take(&mut compilation.prefixed_forms);
             let mut build = output::finish_build(compilation, &names, embedded);
             build.is_source_replaced = is_source_replaced;
             build.package_names = package_names;
@@ -306,6 +307,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             build.files_for_file_system = files_for_file_system;
             build.loaders_given_to_build =
                 bun_aot::module_keys::encode_loaders_given_to_build(&options.load.loaders);
+            build.loaders_given_to_build.extend(prefixed_forms);
             build.path_aliases = path_aliases;
             build.root_directory = options.paths.root_directory;
             Ok(build)

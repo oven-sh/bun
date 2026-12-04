@@ -1229,7 +1229,8 @@ impl<'s> Program<'s> {
             work_at_last_error: 0,
             alias_targets_reported: Default::default(),
             alias_targets_in_progress: Vec::new(),
-            aliases_of_properties: (FileId(u32::MAX), 0),
+            aliases_of_properties: (FileId(u32::MAX), 0, 0),
+            has_import_equals: (FileId(u32::MAX), false),
             is_deferred_node: Default::default(),
             deferred_diagnostics: Vec::new(),
             save_deferred_diagnostics: false,
@@ -2797,8 +2798,11 @@ pub struct Checker<'p, 's> {
     withheld_until_the_file_ends: Vec<[u32; 3]>,
     /// The ones for which `resolveAlias` is in progress.
     alias_targets_in_progress: Vec<Sym>,
-    /// The file `resolve_aliases_in_reach` was last called for, and its `unresolved_until`.
-    aliases_of_properties: (FileId, u32),
+    /// The file `resolve_aliases_in_reach` was last called for in this visit, its `unresolved_until` and its
+    /// `first_mark_of_missing`.
+    aliases_of_properties: (FileId, u32, u32),
+    /// The file being checked, and whether it has an `import a = b.c`.
+    has_import_equals: (FileId, bool),
     /// `deferredDiagnosticCallbacks`: the declarations for which `checkWeakMapSetCollision` or
     /// `checkReflectCollision` is deferred. The other callbacks are in `reported`
     /// (`Reported::deferred`).

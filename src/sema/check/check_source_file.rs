@@ -1632,15 +1632,28 @@ impl<'s> Checker<'_, 's> {
             // `checkGrammarTypeOnlyNamedImportsOrExports`: `type` on the statement and again on a
             // name in it. Reported on the first such name, after
             // `checkGrammarModuleElementContext`. For an import, see `check_grammar_import_clause`.
-            StmtKind::ExportNamed(x) if hir[x].type_only => {
-                if matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))
+            StmtKind::ExportNamed(x) => {
+                // `checkExportSpecifier`
+                if hir[x].has_module_specifier
+                    && !hir[x].items.is_empty()
+                    && matches!(bound.parent_of_stmt(s), Parent::File)
+                {
+                    self.note_look_at_export_equals_of_module(file, hir[x].spec);
+                }
+                if hir[x].type_only
+                    && matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))
                     && let Some(item) = hir[x].items.iter().find(|&item| hir[item].type_only)
                 {
                     self.grammar_error_at((file, hir[item].start, 0), 2207, &[]);
                 }
             }
             // `checkImportEqualsDeclaration`, past `checkGrammarModuleElementContext`
-            StmtKind::ImportEquals(_) => {
+            StmtKind::ImportEquals(i) => {
+                // `checkImportBinding`
+                let spec = hir[i].target.spec();
+                if spec.is_some() && matches!(bound.parent_of_stmt(s), Parent::File) {
+                    self.note_look_at_export_equals_of_module(file, spec);
+                }
                 if matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))
                     && self.should_check_erasable_syntax(file)
                     && !hir.is_ambient(hir.node(s))

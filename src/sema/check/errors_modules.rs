@@ -1750,34 +1750,68 @@ impl Checker<'_, '_> {
         {
             return;
         }
-        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
-        let Some(sym) = files.export(files.file_symbol(file), known::export_equals) else {
+        let Some((root, name)) = self.name_of_misplaced_export_equals(file) else {
             return;
         };
-        let Some((of, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(sym) else {
-            return;
-        };
-        if of != file
-            || matches!(bound.parent_of_stmt(s), Parent::File)
-            || files.resolve_alias(sym).is_some()
-        {
+        let at = (file, self.hir(file)[root].pos);
+        if self.was_discarded_by_earlier_file(at) {
             return;
         }
+        let is_checked = !self.bound(file).is_unchecked(root.idx());
+        let from = self.reported.len();
+        self.report_unresolved_identifier_if(file, root, name, is_checked);
+        for diagnostic in self.reported.iter_mut().skip(from) {
+            diagnostic.is_dropped_by_first = (diagnostic.file, diagnostic.start) == at;
+        }
+    }
+
+    /// The first identifier of the expression of the `export =` of `file` if it's misplaced and not resolved.
+    fn name_of_misplaced_export_equals(&self, file: FileId) -> Option<(ExprId, Atom)> {
+        let files = self.files();
+        let sym = files.export(files.file_symbol(file), known::export_equals)?;
+        let Some((of, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(sym) else {
+            return None;
+        };
+        if of != file || files.resolve_alias(sym).is_some() {
+            return None;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        if matches!(bound.parent_of_stmt(s), Parent::File) {
+            return None;
+        }
         let StmtKind::ExportAssign(e) = hir[s].kind else {
-            return;
+            return None;
         };
         let mut root = e;
         while let ExprKind::Dot { obj, .. } = hir[root].kind {
             root = obj;
         }
-        if let (ExprKind::Ident(name), Some(&scope)) = (hir[root].kind, bound.expr_scope.get(&e))
-            && name != known::globalThis
-            && !files
-                .resolve_name(file, scope, name, SymFlags::all())
-                .is_some_and(|found| files.flags(found).contains(SymFlags::ALIAS))
+        let ExprKind::Ident(name) = hir[root].kind else {
+            return None;
+        };
+        let &scope = bound.expr_scope.get(&e)?;
+        let found = files.resolve_name(file, scope, name, SymFlags::all());
+        let is_alias = found.is_some_and(|found| files.flags(found).contains(SymFlags::ALIAS));
+        (name != known::globalThis && !is_alias).then_some((root, name))
+    }
+
+    /// Call where the check of `file` resolves an alias of something in the module `spec`, which resolves the `export =` of
+    /// that module.
+    pub(super) fn note_look_at_export_equals_of_module(&mut self, file: FileId, spec: Atom) {
+        let files = self.files();
+        let Some(module) = files.module_of_specifier(file, spec) else {
+            return;
+        };
+        if module != files.file_symbol(module.file) {
+            return;
+        }
+        if module.file == file {
+            self.note_look_at_export_equals(file);
+        } else if self.is_checked_no_later_than(file, module.file)
+            && let Some((name, _)) = self.name_of_misplaced_export_equals(module.file)
         {
-            let is_checked = !bound.is_unchecked(root.idx());
-            self.report_unresolved_identifier_if(file, root, name, is_checked);
+            let pos = self.hir(module.file)[name].pos;
+            self.note_error_met_in_later_file(module.file, pos);
         }
     }
 

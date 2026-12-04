@@ -1972,7 +1972,7 @@ impl Checker<'_, '_> {
 
     /// True if the check of an earlier file got to an unresolved identifier first, and discarded the error.
     #[cold]
-    fn was_discarded_by_earlier_file(&self, name: (FileId, u32)) -> bool {
+    pub(super) fn was_discarded_by_earlier_file(&self, name: (FileId, u32)) -> bool {
         let met = self
             .p
             .errors_met_by_earlier_files

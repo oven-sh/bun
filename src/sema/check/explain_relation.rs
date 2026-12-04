@@ -372,7 +372,7 @@ impl<'p, 's> Checker<'p, 's> {
         error_node: FileSpan,
         head: Option<u32>,
     ) -> (bool, Option<RelationDiagnostic>) {
-        let mut r = Relater::new(relation, self.cycles);
+        let mut r = Relater::new(relation, self.cycles, self.scopes_begun);
         r.error_node = error_node;
         r.set_relation_count(self.initial_relation_count(relation));
         let is_outermost = self.begin_comparison(Some(error_node).filter(|at| at.2 != 0));
@@ -441,7 +441,7 @@ impl<'p, 's> Checker<'p, 's> {
         target: TypeId,
         error_node: FileSpan,
     ) -> RelationDiagnostic {
-        let mut r = Relater::new(Relation::Assignable, self.cycles);
+        let mut r = Relater::new(Relation::Assignable, self.cycles, self.scopes_begun);
         r.error_node = error_node;
         self.report_error_results_for_pair(&mut r, source, target, Some(2684));
         RelationDiagnostic {

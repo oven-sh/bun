@@ -13,7 +13,7 @@ use crate::{Options, Part, Rejection, Scratch};
 use bun_alloc::Arena;
 use bun_sema::atom::{Intern, Interner};
 use bun_sema::hir::{
-    Diagnostic, DiagnosticKind, ExprKind, File, FileBuilder, FileKind, Stmt, StmtKind, rare,
+    Diagnostic, DiagnosticKind, ExprKind, File, FileBuilder, FileKind, Stmt, StmtId, StmtKind, rare,
 };
 use bun_sema::resolve::{Dialect, ScriptKind};
 use bun_sema::session::Session;
@@ -305,13 +305,16 @@ fn parse_file_as(
     let may_name_await = how.compiles && is_js && path.ends_with(b".cjs");
     let attempt = |mut options: Options, scratch: &mut Scratch| {
         // `parseSourceFileWorker`
+        let may_follow_first_parse = |options: &Options| {
+            !rejects_top_level_await
+                && dialect == Dialect::default()
+                && !how.compiles
+                && !how.reads_as_bun_run
+                && !options.is_declaration_file
+                && !options.await_is_a_name
+        };
         if options.recovers
-            && !rejects_top_level_await
-            && dialect == Dialect::default()
-            && !how.compiles
-            && !how.reads_as_bun_run
-            && !options.is_declaration_file
-            && !options.await_is_a_name
+            && may_follow_first_parse(&options)
             && bun_core::strings::contains(text, b"await")
         {
             let outside_await_context = Options {
@@ -356,6 +359,25 @@ fn parse_file_as(
         if rejects_top_level_await && first.has_top_level_await {
             scratch.recycle(first.file);
             return Err((Rejection::Reported, 0, 0));
+        }
+        // `reparseTopLevelAwait` can reparse these statements together with another one that has an `await`.
+        if first.has_top_level_await && may_follow_first_parse(&options) {
+            let file = &first.file;
+            let names_await = |(start, end): (u32, u32)| {
+                let text = text.get(start as usize..end as usize);
+                bun_core::strings::contains(text.unwrap_or_default(), b"await")
+            };
+            let range = |it: StmtId| file.stmts.get(it.idx()).map(|it| (it.start, it.loc.end));
+            let modules = file.modules.iter().filter_map(|it| range(it.stmt));
+            let aliases = file.import_equals.iter().filter_map(|it| range(it.stmt));
+            let clauses = file
+                .imports
+                .iter()
+                .map(|it| (it.clause_start, it.clause_end));
+            if modules.chain(aliases).chain(clauses).any(names_await) {
+                scratch.recycle(first.file);
+                return Err((Rejection::Unsupported, 0, 0));
+            }
         }
         // `parseSourceFileWorker`: only a file with an `ExternalModuleIndicator` has an [Await]
         // context at its top level.

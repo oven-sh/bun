@@ -250,6 +250,22 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.recovers() && !self.options.dialect.oxc {
             self.has_await_identifier = true;
         }
+        // It's an operator in the computed names of an exported class.
+        if self.has_context(ctx::IN_NAMESPACE) {
+            self.leave_await_to_recovery();
+        }
+    }
+
+    /// Call for an `await` that the parse of a module's text in the await context can read in another way.
+    #[cold]
+    pub(crate) fn leave_await_to_recovery(&mut self) {
+        if !self.recovers()
+            && !self.names_are_in_context_of_module()
+            && !self.options.dialect.oxc
+            && !self.is_ecmascript
+        {
+            self.reject(Rejection::Unsupported);
+        }
     }
 
     /// `allowInAnd(parseExpression)`

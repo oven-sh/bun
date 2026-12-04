@@ -184,7 +184,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let top_level = ctx::TOP_LEVEL | ctx::AWAIT;
         let source_text = (from as usize)..(self.prev_end() as usize);
         let source_text = self.lx.src.get(source_text).unwrap_or_default();
-        let has_await = self.context & top_level == top_level
+        let has_await = self.first_parse_is_off()
+            && self.context & top_level == top_level
             && bun_core::strings::contains(source_text, b"await");
         if has_declarations || has_await {
             self.reject(Rejection::Unsupported);
@@ -263,6 +264,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 break;
             }
             let key = self.lx.atom;
+            if token == T::Await
+                && !self.is_ecmascript
+                && !self.options.dialect.oxc
+                && !self.options.compiles
+            {
+                self.note_identifier(key, pos);
+                self.note_await_as_a_name();
+            }
             self.next_after_name();
             self.expect(T::Colon);
             // The checker reports anything but a string.
@@ -337,11 +346,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     /// Clears the top level's await context and returns the context to restore. TypeScript restores
     /// `statementHasAwaitIdentifier` after the names an import declares, after `import a = b` and after `export as
-    /// namespace a`, so `reparseTopLevelAwait` never reparses a statement for an `await` in them.
+    /// namespace a`, so `reparseTopLevelAwait` never reparses a statement for an `await` in them, only together with
+    /// another statement.
     #[inline(always)]
     fn clear_top_level_await_context(&mut self) -> u32 {
         let saved = self.context;
-        if saved & ctx::TOP_LEVEL != 0 && !self.is_ecmascript {
+        if saved & ctx::TOP_LEVEL != 0 && !self.is_ecmascript && self.first_parse_is_off() {
             self.context = saved & !ctx::AWAIT;
         }
         saved
@@ -981,6 +991,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let modifiers = self.take_modifiers(base);
         self.next();
         self.expect(T::Namespace);
+        if self.token() == T::Await {
+            self.leave_await_to_recovery();
+        }
         let saved = self.clear_top_level_await_context();
         let (name, _) = self.outside_await_names(|p| p.identifier());
         self.context = saved;

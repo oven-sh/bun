@@ -1372,6 +1372,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         // namespace as a top-level `await`.
         let saved = match self.has_context(ctx::TOP_LEVEL) {
             true if self.options.dialect.oxc && self.has_context(ctx::AWAIT) => self.context,
+            // TypeScript reparses a namespace in the module's await context.
+            true if !self.first_parse_is_off() => {
+                self.enter_context(0, ctx::TOP_LEVEL | self.cleared_in_types & !ctx::AWAIT)
+            }
             true => self.enter_context(0, ctx::TOP_LEVEL | self.cleared_in_types),
             false => self.context,
         };

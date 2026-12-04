@@ -527,6 +527,7 @@ impl Tu {
                 K_TYPEOF | K_TYPEOF_UNQUAL => {
                     self.next()?;
                     self.expect(LP)?;
+                    self.declare_parameters();
                     s.ty = if self.starts_type(self.tok) {
                         self.type_name()?
                     } else {
@@ -1204,7 +1205,8 @@ impl Tu {
                     self.next()?;
                 }
                 open = false;
-                let f = self.parameters()?;
+                let may_be_defined = self.depth == 0 && *name != 0 && self.ops.is_empty();
+                let f = self.parameters(may_be_defined)?;
                 self.ops.push(DeclOp::Function(f));
             } else if self.tok.k() == LB {
                 self.next()?;
@@ -1271,16 +1273,17 @@ impl Tu {
         }
         Ok(n as u32)
     }
-    /// The length of an array may name the parameters ahead of it.
+    /// A type may name the parameters ahead of it.
     #[cold]
     fn declare_parameters(&mut self) {
         for i in self.f.param_base..self.param_stack.n() {
             let p = self.param_stack[i];
-            if p.var == 0 && p.name != 0 && self.t(p.ty).mt < AGG {
+            if p.var == 0 && p.name != 0 {
                 let t = *self.t(p.ty);
-                let v = self.new_var(t.mt, t.size as u32, t.align);
+                let size = if t.mt == AGG { 0 } else { t.size as u32 };
+                let v = self.block_var(t.mt, size, t.align);
                 self.param_stack[i].var = v;
-                self.declare(p.name, SY_VAR, p.ty, v);
+                self.declare_variable(p.name, p.ty, v);
             }
         }
     }
@@ -1295,10 +1298,9 @@ impl Tu {
             _ => ty,
         }
     }
-    fn parameters(&mut self) -> Res<Ty> {
+    fn parameters(&mut self, may_be_defined: bool) -> Res<Ty> {
         let base = self.param_stack.n();
-        let outer = std::mem::replace(&mut self.f.param_base, base);
-        let mark = self.syms.n();
+        let (mark, code, vars) = (self.syms.n(), self.mark(), self.ir.vars.n());
         self.depth += 1;
         let mut fl = 0;
         if self.tok.k() == RP {
@@ -1350,7 +1352,12 @@ impl Tu {
         self.expect(RP)?;
         self.depth -= 1;
         self.pop_syms(mark);
-        self.f.param_base = outer;
+        if !may_be_defined && self.ir.vars.n() != vars {
+            self.rewind(code);
+            for p in self.param_stack.slice_mut(self.f.param_base, base) {
+                p.var = if p.var >= vars { 0 } else { p.var };
+            }
+        }
         let f = self.new_type(KFUNC, AGG, 1, 1, 0);
         let first = self.params.n();
         self.params
@@ -1863,8 +1870,7 @@ impl Tu {
     #[cold]
     fn old_parameters(&mut self, f: Ty) -> Res {
         let (first, n) = (self.t(f).first, self.t(f).nall);
-        self.f.param_base = self.param_stack.n();
-        let mark = self.syms.n();
+        let (base, mark) = (self.param_stack.n(), self.syms.n());
         self.depth += 1;
         while self.tok.k() != LC && self.tok.k() != SEMI && self.tok.k() != lex::COMMA {
             let s = self.specifiers()?;
@@ -1877,6 +1883,7 @@ impl Tu {
                     return self.err("no such parameter");
                 };
                 self.params[i].ty = ty;
+                self.param_stack.push(self.params[i]);
                 if !self.eat(lex::COMMA)? {
                     break;
                 }
@@ -1885,6 +1892,12 @@ impl Tu {
         }
         self.depth -= 1;
         self.pop_syms(mark);
+        while self.param_stack.n() > base {
+            let p = self.param_stack.pop();
+            for it in self.params.slice_mut(first, first + n) {
+                it.var = if it.name == p.name { p.var } else { it.var };
+            }
+        }
         Ok(())
     }
     /// A variable in the frame, declared under its name.
@@ -1897,18 +1910,23 @@ impl Tu {
             self.take_from_frame(align as i64)?;
         }
         let v = self.named_var(t.mt, t.size.max(0) as u32, align);
+        Ok(self.declare_variable(name, ty, v))
+    }
+    #[inline(always)]
+    pub(crate) fn declare_variable(&mut self, name: u32, ty: Ty, v: u32) -> Ex {
+        let t = self.t(ty);
         if t.mt < AGG && t.fl & TF_ATOMIC == 0 {
             if ty & Q_VOL != 0 {
                 self.ir.vars[v].fl |= V_VOLATILE;
             }
             self.declare(name, SY_VAR, ty, v);
-            return Ok(Ex {
+            return Ex {
                 k: E_VAR,
                 ..rvx(v, ty)
-            });
+            };
         }
         self.declare(name, SY_AGG, ty, v);
-        Ok(memx(self.laddr(v, 0), ty))
+        memx(self.laddr(v, 0), ty)
     }
     pub(crate) fn local_declaration(&mut self, ahead: &Attr) -> Res {
         let s = self.specifiers_behind(ahead)?;

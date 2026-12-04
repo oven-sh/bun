@@ -177,7 +177,7 @@ impl Tu {
         );
         let labels = self.g.link.labels.n();
         let (features, state) = (self.f.features, self.begin_late(&b)?);
-        self.begin_toplevel();
+        self.begin_body(&b);
         (self.f.template, self.f.features) = (true, features);
         let f = self.function_body(b.sym, b.ty, body)?;
         self.end_late(state);

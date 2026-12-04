@@ -1,6 +1,6 @@
 many_operands 2e5ee7002765caea same
 later_function 1157a same
-line_behind_an_inlined_call 833 same
+line_behind_an_inlined_call 845 same
 loop_with_two_entries 60000000a32 same
 switches c2100aeb6594a62a same
 jumps f same
@@ -8,4 +8,5 @@ cleanups 2e7d87d40712b6c5 same
 variable_sizes 611bff3e612c01cb same
 many_addresses 41 same
 expressions 41404b3c2c4f1954 same
+parameters_in_types af3a166f3940e9ac same
 addresses_of_literals 6f same

@@ -84,6 +84,24 @@ static u64 expressions(void) {
     (&nowhere ? nowhere : 7) + element(!globals[0], -100000) + even(31) + order);
 }
 
+struct extent { int rows, columns; long long more[3]; };
+NOINLINE static int product(int n, int m, int a[n][m], int b[m][n]) { int s = 0; for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) for (int k = 0; k < m; k++) s += a[i][k] * b[k][j]; return s; }
+NOINLINE static int by_member(struct extent e, char a[e.rows][e.columns + e.more[2]]) { return sizeof a[0] + e.rows++; }
+NOINLINE static int in_old_style(x, a) float x; char a[1][(int)x]; { return sizeof a[0]; }
+NOINLINE static int like_another(long long order, __typeof__(order) b, int (*f)(int n, char c[n][order]), char d[order++]) { return sizeof b + order; }
+static int at(int width, int (*p)[width], int i) { return p[i][1]; }
+static int first(int n, int *a) { return n; }
+NOINLINE static int (*only_its_own(int a[next()]))(int n, int b[next()]) { return first; }
+static u64 parameters_in_types(void) {
+  int m[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };
+  order = 0;
+  void never_defined(struct extent e, int a[e.rows][next()]);
+  u64 h = mix(mix(product(2, 3, m, (void *)m), by_member((struct extent){ 2, 3, { [2] = 4 } }, 0)), mix(in_old_style(5.0, 0), like_another(6, 0, 0, 0)));
+  h = mix(h, at(3, m, 1) * 10 + at(2, (void *)m, 1));
+  h = mix(h, only_its_own(0)(7, 0));
+  return mix(h, order);
+}
+
 NOINLINE static const char *literal(void) { return "literal"; }
 static const char *name(void) { return __func__; }
 static u64 addresses_of_literals(void) {
@@ -120,4 +138,4 @@ static int long_arms(int which) { FORTY(LOCAL) return 1 + (same(which) ? FORTY(T
 NOINLINE static double late_registers(FORTY(PARAMETER) double d, double e) { double s = 0; for (int i = 0; i < v13; i++) s += d * e + d; return s + v49; }
 static u64 many_operands(void) { return mix(mix(long_arms(0), long_arms(1)), late_registers(FORTY(ARGUMENT) 1.5, 2.0) * 2); }
 
-int main(void) { REPEAT(many_operands); REPEAT(later_function); REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(addresses_of_literals); }
+int main(void) { REPEAT(many_operands); REPEAT(later_function); REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(parameters_in_types); REPEAT(addresses_of_literals); }

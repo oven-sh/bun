@@ -95,12 +95,20 @@ pub(crate) struct Body {
     /// For the baseline, and for the optimizing code generator.
     pub(crate) templates: [u32; 2],
     pub(crate) statics: u32,
+    /// Its number in `heads`, from 1 on.
+    pub(crate) head: u32,
     pub(crate) counter: u32,
     pub(crate) size: u32,
     pub(crate) homes: [u32; 2],
     pub(crate) labels: [u32; 2],
     pub(crate) exit: u32,
     pub(crate) flags: u32,
+}
+/// What the lengths of arrays among the parameters have left for the body.
+pub(crate) struct Head {
+    ir: Ir,
+    f: FnState,
+    named: Vec<u32>,
 }
 impl Body {
     pub(crate) const NONE: Body = Body {
@@ -124,6 +132,7 @@ impl Body {
         bytes: 0,
         templates: [0; 2],
         statics: 0,
+        head: 0,
         counter: 0,
         size: 0,
         homes: [0; 2],
@@ -273,6 +282,30 @@ impl Tu {
         self.ir.reset();
         self.named.truncate(self.named_base);
         self.begin_function();
+    }
+    pub(crate) fn begin_body(&mut self, b: &Body) {
+        self.begin_toplevel();
+        if let Some(head) = self.g.heads.get((b.head as usize).wrapping_sub(1)) {
+            self.ir.clone_from(&head.ir);
+            self.named.extend(&head.named);
+            self.f = FnState {
+                label_base: self.f.label_base,
+                unwind_base: self.f.unwind_base,
+                param_base: self.f.param_base,
+                ..head.f
+            };
+        }
+    }
+    fn keep_head(&mut self) -> u32 {
+        if self.ir.vars.n() == 1 {
+            return 0;
+        }
+        self.g.heads.push(Head {
+            ir: self.ir.clone(),
+            f: self.f,
+            named: self.named.slice(self.named_base, self.named.n()).to_vec(),
+        });
+        self.g.heads.len() as u32
     }
     fn begin_function(&mut self) {
         self.f = FnState::default();
@@ -1174,11 +1207,23 @@ impl Tu {
     }
 
     // ---- functions
+    fn room_for_parameter(&mut self, p: Param) -> u32 {
+        let t = *self.t(p.ty);
+        let v = match p.var {
+            0 => self.named_var(AGG, 0, 1),
+            v => v,
+        };
+        let d = &mut self.ir.vars[v];
+        (d.size, d.align) = (align_up(t.size as u64, 8) as u32, t.align.max(8));
+        d.fl |= V_ADDR;
+        v
+    }
     /// From the `{` of a body to its `}`.
     pub(crate) fn function_body(&mut self, sym: u32, ty: Ty, body: u32) -> Res<FnIr> {
         (self.f.body, self.f.next_static) = (body, self.g.bodies[body].statics);
         let ft = *self.t(ty);
         self.end_expr();
+        let head = self.ir.stmts.n();
         if self.asm.reserved != 0 {
             self.keep_global_registers();
         }
@@ -1210,11 +1255,7 @@ impl Tu {
             let t = *self.t(p.ty);
             if t.mt < AGG {
                 let l = if p.var != 0 {
-                    self.declare(p.name, SY_VAR, p.ty, p.var);
-                    Ex {
-                        k: E_VAR,
-                        ..rvx(p.var, p.ty)
-                    }
+                    self.declare_variable(p.name, p.ty, p.var)
                 } else {
                     self.declare_local(p.name, p.ty, 0)?
                 };
@@ -1265,11 +1306,16 @@ impl Tu {
                 let v = self.named_var(I64, 8, 8);
                 self.declare(p.name, SY_VLA, p.ty, v);
                 self.args.extend(&[v, places.scalar(I64), 0, I64 as u32]);
+                if p.var != 0 {
+                    self.room_for_parameter(p);
+                    let (to, from) = (self.laddr(p.var, 0), self.var_node(v));
+                    let n = self.copy(to, from, t.size);
+                    self.eval(n);
+                    self.declare(p.name, SY_AGG, p.ty, p.var);
+                }
                 continue;
             }
-            let size = align_up(t.size as u64, 8) as u32;
-            let v = self.named_var(AGG, size, t.align.max(8));
-            self.ir.vars[v].fl |= V_ADDR;
+            let v = self.room_for_parameter(p);
             self.declare(p.name, SY_AGG, p.ty, v);
             match passed {
                 None => self.args.extend(&[v, 0, 0, AGG as u32]),
@@ -1307,6 +1353,10 @@ impl Tu {
             }
         }
         self.end_expr();
+        if head != 0 {
+            self.ir.stmts.all_mut().rotate_left(head as usize);
+            self.f.choice = [0; 3];
+        }
         self.f.nlabels = 1 << 30;
         self.depth -= 1;
         self.body_block()?;
@@ -1427,8 +1477,11 @@ impl Tu {
             && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
             && at.fl & A_USED == 0)
             || self.g.lazy;
-        if on_demand && self.ir.vars.n() == 1 && at.fl & A_NAKED == 0 {
+        // Assembly among the parameters is there for one function, and for the baseline.
+        let is_repeatable = self.f.flags & FN_ASM == 0;
+        if on_demand && is_repeatable && at.fl & A_NAKED == 0 {
             let b = self.skip_body(sym, ty)?;
+            self.g.bodies[b].head = self.keep_head();
             self.syms[sym].body = b;
             if s.v != 0 || self.syms[sym].fl & SF_STATIC == 0 {
                 let g = self.gsym_of(sym);
@@ -1444,13 +1497,14 @@ impl Tu {
                 self.g.to_check.push(b);
             }
         } else if (o.inline_always != 0 || o.counts)
-            && self.ir.vars.n() == 1
+            && is_repeatable
             && self.ctxs.is_empty()
             && self.tok.v() == self.id_brace
         {
             // It is read again by those who inline it, and when it has become hot.
             let mut b = self.body_here(sym, ty);
             b.p = self.place_of(self.tok) + 1;
+            b.head = self.keep_head();
             let body = self.g.bodies.add(b);
             let g = self.gsym_of(sym);
             self.compile(g, sym, ty, body)?;
@@ -1656,7 +1710,7 @@ impl Tu {
         let body = self.g.link.syms[g].body;
         let b = self.g.bodies[body];
         let outer = self.begin_late(&b)?;
-        self.begin_toplevel();
+        self.begin_body(&b);
         self.compile(g, b.sym, b.ty, body)?;
         self.end_late(outer);
         Ok(())
@@ -1668,7 +1722,7 @@ impl Tu {
             if b.state & crate::inline::B_READ == 0 {
                 self.turn_into(b.tu);
                 let outer = self.begin_late(&b)?;
-                self.begin_toplevel();
+                self.begin_body(&b);
                 self.function_body(b.sym, b.ty, body)?;
                 self.g.link.labels.clear();
                 self.end_late(outer);

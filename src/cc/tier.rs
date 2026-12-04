@@ -416,7 +416,7 @@ impl Tu {
     }
     fn read_body_for_backend(&mut self, g: u32, body: u32, place: u32) -> Res<Option<Job>> {
         let b = self.g.bodies[body];
-        self.begin_toplevel();
+        self.begin_body(&b);
         let mut f = self.function_body(b.sym, b.ty, body)?;
         if f.flags & (FN_TOO_DEEP | FN_NO_TIER | FN_TWICE) != 0
             || f.node1 + f.stmt1 > MOST_NODES_OPTIMIZED

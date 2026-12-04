@@ -258,6 +258,7 @@ pub(crate) struct Global {
     pub(crate) tus: Vec<Option<Box<Tu>>>,
     pub(crate) link: Link,
     pub(crate) bodies: UVec<stmt::Body>,
+    pub(crate) heads: Vec<stmt::Head>,
     pub(crate) templates: Vec<Arc<inline::Template>>,
     pub(crate) templates_being_read: u32,
     pub(crate) has_wide_vectors: bool,

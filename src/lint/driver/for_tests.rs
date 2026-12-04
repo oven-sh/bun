@@ -310,6 +310,7 @@ pub fn print_markdown_trees(args: &[&[u8]]) -> Option<Vec<u8>> {
 /// totals. Returns whether the tests could be run.
 #[optimize(size)]
 pub fn run_eslint_tests(args: &[&[u8]], environment: &Environment) -> bool {
+    bun_sema_driver::use_dedicated_pool("Bun Lint");
     bun_lint_conformance::run_from_command_line(
         args,
         &Tester {

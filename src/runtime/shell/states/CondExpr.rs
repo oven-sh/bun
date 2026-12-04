@@ -313,7 +313,8 @@ impl ShellWork for ShellCondExprStatTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellCondExprStatTask;
 
     fn work(&self) -> Work<'_> {
-        Work::File(Target::PathAt(self.cwd_fd, &self.path))
+        let path = bun_core::ZStr::from_slice_with_nul(&self.path);
+        Work::File(Target::PathAt(self.cwd_fd, path.as_bytes()))
     }
 
     fn run_from_thread_pool(&mut self, _: &ShellTask) {

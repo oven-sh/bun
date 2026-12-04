@@ -292,6 +292,9 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:event_loop.bind.ts:getActiveTasks": [
     'import { getEventLoopStats } from "bun:internal-for-testing";\ngetEventLoopStats()',
   ],
+  "native:Bindgen:event_loop.bind.ts:slowPoolCounts": [
+    'import { slowPoolCounts } from "bun:internal-for-testing";\nslowPoolCounts()',
+  ],
   "native:Bindgen:headers_jsc.bind.ts:h2LiveCounts": [
     'import { fetchH2Internals } from "bun:internal-for-testing";\nfetchH2Internals.liveCounts()',
   ],

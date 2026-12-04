@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use bun_sys::thread_probe::{Activity, Progress};
 
-use super::{LONGEST_PAUSE, Monitor, SlowPool, Worker};
+use super::{LONGEST_PAUSE, Monitor, NextSurvey, SlowPool, Worker};
 use crate::Futex;
 
 /// The shortest time between two looks of Go's `sysmon`.
@@ -100,7 +100,10 @@ impl SlowPool {
                 continue;
             }
             state.monitor = Monitor::Awake;
-            if state.waits_for_room() && !state.survey.is_fresh() {
+            if state.waits_for_room()
+                && !state.survey.is_fresh()
+                && state.survey.next != NextSurvey::UnderWay
+            {
                 self.survey(state);
                 continue;
             }
@@ -149,7 +152,10 @@ impl SlowPool {
                 state.blocked += 1;
             }
         }
-        self.recruit(state);
+        match state.survey.mounts {
+            None if state.blocked > 0 => self.survey(state),
+            _ => self.recruit(state),
+        }
         true
     }
 }

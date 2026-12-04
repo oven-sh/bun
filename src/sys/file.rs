@@ -115,6 +115,11 @@ impl File {
     pub fn open(path: &ZStr, flags: i32, mode: Mode) -> Maybe<Self> {
         open(path, flags, mode).map(Self::from_fd)
     }
+    /// For reading what the program did not ask for, and must not find at a standard descriptor that it has closed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn open_above_stdio(path: &ZStr, flags: i32) -> Maybe<Self> {
+        open(path, flags, 0).map(|fd| Self::from_fd(move_above_stdio(fd)))
+    }
     /// `openat` accepting a non-sentinel `&[u8]`; `&ZStr` callers
     /// deref-coerce to `&[u8]`.
     pub fn openat(dir: impl AsFd, path: &[u8], flags: i32, mode: Mode) -> Maybe<Self> {

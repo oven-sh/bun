@@ -33,7 +33,7 @@ mod imp {
 
     fn read(path: &ZStr) -> crate::Maybe<Vec<u8>> {
         let mut text = Vec::new();
-        File::open(path, O::RDONLY, 0)?.read_to_end_into(&mut text)?;
+        File::open_above_stdio(path, O::RDONLY)?.read_to_end_into(&mut text)?;
         Ok(text)
     }
 
@@ -79,7 +79,7 @@ mod imp {
     }
 
     fn for_each_entry(path: &ZStr, mut visit: impl FnMut(crate::Fd, &ZStr)) -> Option<()> {
-        let dir = File::open(path, O::RDONLY | O::DIRECTORY, 0).ok()?;
+        let dir = File::open_above_stdio(path, O::RDONLY | O::DIRECTORY).ok()?;
         let mut entries = dir_iterator::iterate(dir.fd());
         while let Some(entry) = entries.next().ok()? {
             visit(dir.fd(), entry.name.as_zstr());

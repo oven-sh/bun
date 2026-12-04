@@ -64,7 +64,7 @@ mod imp {
 
     pub(super) fn read() -> MountTable {
         let mut text = Vec::new();
-        let _ = File::open(zstr!("/proc/self/mountinfo"), O::RDONLY, 0)
+        let _ = File::open_above_stdio(zstr!("/proc/self/mountinfo"), O::RDONLY)
             .and_then(|file| file.read_to_end_into(&mut text));
         parse(&text)
     }

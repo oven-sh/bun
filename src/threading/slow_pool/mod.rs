@@ -59,6 +59,11 @@ impl LaneId {
     const FILES: LaneId = LaneId(Kind::ALL.len());
     const SOURCES: LaneId = LaneId(Kind::ALL.len() + 1);
     const COUNT: usize = Kind::ALL.len() + 2;
+    const THAT_ONLY_WAIT: [LaneId; 3] = [
+        LaneId(Kind::Pipe as usize),
+        LaneId(Kind::AddressLookup as usize),
+        LaneId(Kind::NameLookup as usize),
+    ];
 
     pub(crate) fn of(work: &Work<'_>) -> Option<LaneId> {
         match work {
@@ -70,10 +75,7 @@ impl LaneId {
     }
 
     fn only_waits(self) -> bool {
-        matches!(
-            Kind::ALL.get(self.0),
-            Some(Kind::Pipe | Kind::AddressLookup | Kind::NameLookup)
-        )
+        LaneId::THAT_ONLY_WAIT.contains(&self)
     }
 
     /// Whether only the jobs that aren't blocked count towards the limit.
@@ -129,6 +131,7 @@ struct Survey {
     max_threads: usize,
     /// The same, when the fast pool has all of its threads.
     max_threads_for_speed: usize,
+    /// Read once threads block.
     mounts: Option<Arc<MountTable>>,
 }
 
@@ -151,6 +154,8 @@ struct State {
     /// Jobs are parked because the OS had no thread to spare.
     has_short_line: bool,
     threads: usize,
+    /// The threads that have a job, blocked or not.
+    busy: usize,
     /// In the order in which they went idle.
     idle: VecDeque<Arc<Worker>>,
     idle_threads_kept: usize,
@@ -182,19 +187,30 @@ impl State {
         }
     }
 
-    fn may_start_thread(&self, lane: LaneId) -> bool {
+    fn may_start_thread(&self, lane: LaneId, cores: usize) -> bool {
         let max_threads = match self.need_of(lane) {
             Need::OnlyThread => return true,
             Need::Progress => self.survey.max_threads,
             Need::Speed => self.survey.max_threads_for_speed,
         };
-        self.threads == 0 || self.survey.is_fresh() && self.threads < max_threads
+        let can_be_old = self.threads < cores && !self.survey.was_thread_refused;
+        self.threads == 0 || self.threads < max_threads && (can_be_old || self.survey.is_fresh())
+    }
+
+    /// Jobs that wait for the same thing leave as many threads as they take.
+    fn room_for_waiters(&self) -> usize {
+        (self.survey.max_threads.saturating_sub(self.busy)).max(1)
+    }
+
+    fn lacks_room(&self, lane: LaneId) -> bool {
+        lane.only_waits() && self.lanes[lane.0].running >= self.room_for_waiters()
     }
 
     fn next_lane(&self) -> Option<LaneId> {
-        let can_run = |&lane: &LaneId| self.has_jobs(lane) && !self.is_full(lane);
+        let can_run =
+            |&lane: &LaneId| self.has_jobs(lane) && !self.is_full(lane) && !self.lacks_room(lane);
         let lanes = (0..LaneId::COUNT).map(LaneId).filter(can_run);
-        lanes.min_by_key(|&lane| self.need_of(lane))
+        lanes.min_by_key(|&lane| (self.need_of(lane), self.lanes[lane.0].running))
     }
 
     /// The lane of a job that may run, and has no thread.
@@ -211,16 +227,14 @@ impl State {
     }
 
     fn waits_for_room(&self) -> bool {
-        self.has_short_line || self.lane_without_thread().is_some()
-    }
-
-    fn max_running_in_line(&self, waiters: usize) -> usize {
-        let busy = self.threads - self.idle.len();
-        (self.survey.max_threads.saturating_sub(busy)).clamp(1, waiters)
+        let is_short = |lane| self.has_jobs(lane) && !self.is_full(lane) && self.lacks_room(lane);
+        self.has_short_line
+            || LaneId::THAT_ONLY_WAIT.into_iter().any(is_short)
+            || self.lane_without_thread().is_some()
     }
 
     fn lengthen_short_lines(&mut self, waiters: usize) {
-        let max_running = self.max_running_in_line(waiters);
+        let max_running = self.room_for_waiters().min(waiters);
         self.has_short_line = false;
         for line in self.lines.values_mut() {
             let room = max_running.saturating_sub(line.running);
@@ -242,6 +256,7 @@ impl State {
             self.watched.push((Arc::clone(worker), lane));
         }
         self.lanes[lane.0].running += 1;
+        self.busy += 1;
         (self.lanes[lane.0].queue.pop_front()).expect("`next_lane` checks")
     }
 
@@ -255,6 +270,7 @@ impl State {
     }
 
     fn finish(&mut self, lane: LaneId, worker: &Arc<Worker>) {
+        self.busy -= 1;
         if !lane.is_watched() {
             self.lanes[lane.0].running -= 1;
         } else if !self.unwatch(worker) {
@@ -317,6 +333,7 @@ impl SlowPool {
                 lines: BTreeMap::new(),
                 has_short_line: false,
                 threads: 0,
+                busy: 0,
                 idle: VecDeque::new(),
                 idle_threads_kept: limits.cores,
                 is_calling: false,
@@ -339,6 +356,14 @@ impl SlowPool {
         work_of: WorkOf,
     ) {
         let mut state = self.state.lock();
+        // On Linux a survey opens files, and the caller could see their descriptors come and go on another thread.
+        if state.survey.at.is_none()
+            && state.survey.next == NextSurvey::NotNeeded
+            && (state.busy > 0 || state.next_lane().is_some())
+        {
+            self.survey(state);
+            state = self.state.lock();
+        }
         state.lanes[lane.0].queue.push_back(Job { task, work_of });
         self.recruit(state);
     }
@@ -379,8 +404,8 @@ impl SlowPool {
             called = state.take_idle_thread();
             if called.is_none() {
                 let is_fresh = state.survey.is_fresh();
-                starts_thread =
-                    !(is_fresh && state.survey.was_thread_refused) && state.may_start_thread(lane);
+                starts_thread = !(is_fresh && state.survey.was_thread_refused)
+                    && state.may_start_thread(lane, self.limits.cores);
                 asks_for_survey =
                     !starts_thread && !is_fresh && state.survey.next == NextSurvey::NotNeeded;
             }
@@ -412,7 +437,7 @@ impl SlowPool {
     #[cold]
     fn survey(self: &Arc<Self>, mut state: Locked<'_>) {
         state.survey.next = NextSurvey::UnderWay;
-        let threads = state.threads;
+        let (threads, needs_mounts) = (state.threads, state.blocked > 0);
         drop(state);
 
         let spoken_for = self.os.threads_spoken_for();
@@ -422,7 +447,7 @@ impl SlowPool {
             let left = (left.threads as usize).saturating_sub(reserved);
             (left.midpoint(threads)).min(max_with_descriptors.max(self.limits.cores))
         };
-        let mounts = Some(Arc::new(self.os.mounts()));
+        let mounts = needs_mounts.then(|| Arc::new(self.os.mounts()));
         let mut state = self.state.lock();
         state.survey = Survey {
             at: Some(Instant::now()),
@@ -447,6 +472,9 @@ impl SlowPool {
         let mut state = self.state.lock();
         state.threads -= 1;
         state.is_calling = false;
+        if state.next_lane().is_none() {
+            return;
+        }
         state.survey.at = Some(Instant::now());
         state.survey.was_thread_refused = true;
         if state.threads == 0 {
@@ -505,7 +533,7 @@ impl SlowPool {
         // SAFETY: the contract of `SlowPool::schedule`. The job has not run.
         let place = Place::of(&unsafe { (job.work_of)(job.task) }, mounts);
         let mut state = self.state.lock();
-        let max_running = state.max_running_in_line(self.limits.waiters);
+        let max_running = state.room_for_waiters().min(self.limits.waiters);
         let line = state.lines.entry(place).or_default();
         if line.running >= max_running {
             line.parked.push_back((job, lane));

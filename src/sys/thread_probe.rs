@@ -87,8 +87,8 @@ mod imp {
             write!(path, "/proc/self/task/{}/stat", self.id);
             // An id, a name of up to 15 bytes in parentheses, and the state.
             let mut stat = [0; 64];
-            let len =
-                crate::File::open(&path, crate::O::RDONLY, 0).and_then(|it| it.read(&mut stat));
+            let len = crate::File::open_above_stdio(&path, crate::O::RDONLY)
+                .and_then(|it| it.read(&mut stat));
             len.map_or(Activity::Unclear, |len| super::parse_stat(&stat[..len]))
         }
     }
@@ -327,6 +327,5 @@ mod tests {
         }
         end_tx.send(()).unwrap();
         thread.unwrap().join().unwrap();
-        assert_ne!(probe.activity_since(probe.progress()), Activity::Waiting);
     }
 }

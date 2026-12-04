@@ -574,19 +574,17 @@ impl TranspilerJob {
         };
         // Transpile only while the VM still runs script; either way hand the job back to the JS thread.
         let ticket = (this.ticket.take()).expect("scheduled transpile job holds a ticket");
-        if !ticket.script_allowed() {
-            return this.dispatch_to_main_thread(&ticket);
-        }
         match core::mem::replace(&mut this.step, Step::Read) {
+            Step::UpdateCache(update) => {
+                update.apply();
+                this.dispatch_to_main_thread(&ticket);
+            }
+            _ if !ticket.script_allowed() => this.dispatch_to_main_thread(&ticket),
             Step::Read => {
                 this.step = Step::Transpile(Box::new(this.read()));
                 this.schedule(ticket);
             }
             Step::Transpile(input) => this.run(ticket, *input),
-            Step::UpdateCache(update) => {
-                update.apply();
-                this.dispatch_to_main_thread(&ticket);
-            }
         }
     }
 

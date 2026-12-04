@@ -69,6 +69,7 @@ impl Os for System {
     }
 
     fn headroom(&self, enough: usize) -> Headroom {
+        let _answers_at_once = bun_core::blocking::allow();
         Headroom::read(enough as u64)
     }
 

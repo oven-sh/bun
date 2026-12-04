@@ -1,5 +1,5 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 
 use bun_core::ZStr;
 use bun_sys::Fd;
@@ -91,6 +91,7 @@ struct World {
     threads_spoken_for: AtomicUsize,
     refusals: AtomicUsize,
     surveys: AtomicUsize,
+    surveyors: Guarded<Vec<ThreadId>>,
 }
 
 impl Os for Arc<World> {
@@ -121,6 +122,7 @@ impl Os for Arc<World> {
 
     fn headroom(&self, _: usize) -> Headroom {
         self.surveys.fetch_add(1, SeqCst);
+        self.surveyors.lock().push(std::thread::current().id());
         let left = (self.max_threads.load(SeqCst)).saturating_sub(self.threads.load(SeqCst));
         Headroom {
             threads: match self.shows_max_threads.load(SeqCst) {
@@ -199,6 +201,7 @@ impl Fixture {
             threads_spoken_for: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
             surveys: AtomicUsize::new(0),
+            surveyors: Guarded::new(Vec::new()),
         });
         let limits = Limits {
             cores: CORES,
@@ -281,7 +284,7 @@ impl Drop for Fixture {
         let mut state = self.pool.state.lock();
         assert!(state.lines.is_empty() && state.watched.is_empty());
         assert!(state.lanes.iter().all(|lane| lane.running == 0));
-        assert_eq!(state.blocked, 0);
+        assert_eq!((state.busy, state.blocked), (0, 0));
         state.idle_threads_kept = 0;
         state.idle.drain(..).for_each(|worker| worker.call());
         drop(state);
@@ -472,11 +475,39 @@ fn a_pool_with_a_thread_to_spare_asks_the_os_nothing() {
 }
 
 #[test]
+fn up_to_a_thread_per_core_only_the_caller_asks_the_os() {
+    let fixture = Fixture::new();
+    fixture.world.threads_spoken_for.store(1, SeqCst);
+    fixture.schedule_at_gate(MANY, HEALTHY, Activity::Running);
+    fixture.wait_for_waiting(CORES);
+    fixture.finish();
+    assert_eq!(
+        *fixture.world.surveyors.lock(),
+        [std::thread::current().id()]
+    );
+}
+
+#[test]
+fn an_old_survey_will_do_for_a_thread_per_core() {
+    let fixture = Fixture::new();
+    fixture.pool.survey(fixture.pool.state.lock());
+    wait_until("it gets old", || {
+        !fixture.pool.state.lock().survey.is_fresh()
+    });
+    fixture.schedule_at_gate(CORES, HEALTHY, Activity::Running);
+    fixture.wait_for_waiting(CORES);
+    assert_eq!(fixture.world.surveys.load(SeqCst), 1);
+}
+
+#[test]
 fn the_pool_leaves_as_many_threads_as_it_takes() {
     const MAX_THREADS: usize = 21;
     let fixture = Fixture::new();
     fixture.world.max_threads.store(MAX_THREADS, SeqCst);
-    fixture.schedule_at_gate(MANY, Work::Slow(Kind::Pipe), Activity::Waiting);
+    for fd in 0..MANY {
+        let work = Work::File(Target::Fd(Fd::from_native((10 + fd) as _)));
+        fixture.schedule_at_gate(1, work, Activity::Waiting);
+    }
     fixture.wait_for_waiting(MAX_THREADS / 2);
     fixture.wait_for_surveys(2);
     assert_eq!(fixture.gate.waiting(), MAX_THREADS / 2);
@@ -484,6 +515,47 @@ fn the_pool_leaves_as_many_threads_as_it_takes() {
     fixture.world.max_threads.store(usize::MAX, SeqCst);
     fixture.wait_for_waiting(MANY);
     assert_eq!(fixture.world.refusals.load(SeqCst), 0);
+}
+
+#[test]
+fn jobs_that_only_wait_leave_room_for_files() {
+    const MAX_THREADS: usize = 21;
+    for (kind, limit) in [
+        (Kind::Pipe, MANY),
+        (Kind::AddressLookup, WAITERS),
+        (Kind::NameLookup, WAITERS),
+    ] {
+        let fixture = Fixture::new();
+        fixture.world.max_threads.store(MAX_THREADS, SeqCst);
+        fixture.schedule_at_gate(MANY, Work::Slow(kind), Activity::Waiting);
+        fixture.wait_for_waiting(MAX_THREADS / 4);
+        for _ in 0..MANY {
+            fixture.run_now(HEALTHY);
+            fixture.run_now(Work::Source(b"/source"));
+            fixture.run_now(Work::Slow(Kind::Addon));
+        }
+        assert_eq!(fixture.gate.waiting(), MAX_THREADS / 4);
+        fixture.world.max_threads.store(usize::MAX, SeqCst);
+        fixture.wait_for_waiting(limit);
+    }
+}
+
+#[test]
+fn a_free_thread_goes_to_the_lane_that_has_the_fewest() {
+    let fixture = Fixture::new();
+    let mut state = fixture.pool.state.lock();
+    state.survey.max_threads = MANY;
+    let lookups = LaneId(Kind::AddressLookup as usize);
+    for lane in [lookups, LaneId::FILES] {
+        state.lanes[lane.0].queue.push_back(Job {
+            task: core::ptr::null_mut(),
+            work_of: |_| HEALTHY,
+        });
+    }
+    state.lanes[lookups.0].running = 1;
+    assert!(state.next_lane() == Some(LaneId::FILES));
+    state.lanes[lookups.0].running = 0;
+    state.lanes.iter_mut().for_each(|lane| lane.queue.clear());
 }
 
 #[test]
@@ -531,10 +603,14 @@ fn the_pool_grows_while_the_monitor_does_not_get_to_run() {
     let first = Arc::new(Gate::default());
     let gate = Arc::clone(&first);
     fixture.schedule(HEALTHY, move || gate.pass_as(Activity::Running));
-    wait_until("it gets to the gate", || first.waiting() == 1);
+    fixture.schedule_at_gate(CORES - 1, Work::Slow(Kind::Image), Activity::Running);
+    fixture.wait_for_waiting(CORES - 1);
+    wait_until("the survey gets old", || {
+        first.waiting() == 1 && !fixture.pool.state.lock().survey.is_fresh()
+    });
     fixture.schedule_at_gate(CORES, HEALTHY, Activity::Running);
     first.open();
-    fixture.wait_for_waiting(CORES);
+    fixture.wait_for_waiting(2 * CORES - 1);
 }
 
 #[test]
@@ -543,6 +619,7 @@ fn warm_threads_need_no_job() {
     fixture.world.max_threads.store(0, SeqCst);
     fixture.pool.warm(CORES);
     assert_eq!(fixture.pool.counts().threads, 0);
+    assert!(!fixture.pool.state.lock().survey.was_thread_refused);
     fixture.world.max_threads.store(usize::MAX, SeqCst);
     fixture.pool.warm(CORES);
     fixture.pool.warm(1);

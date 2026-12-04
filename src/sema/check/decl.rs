@@ -1113,24 +1113,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// `@type` tags for which TypeScript has no annotation (`jsdoc_types`), and the `T` of `T=` and
     /// `...T`. `getTypeFromTypeNode` only resolves them as far as something requests, so a pass
     /// over all of a file's nodes skips what they contain.
-    pub(super) fn unchecked_jsdoc_types(&self, file: FileId) -> RangeSet {
-        let hir = self.hir(file);
-        if !hir.is_js {
-            return RangeSet::new(std::iter::empty());
-        }
-        let assigned = hir.jsdoc_types.iter().map(|assigned| assigned.1);
-        let operands = hir.types.iter().filter_map(|node| match node.kind {
-            TypeNodeKind::JSDoc {
-                ty,
-                kind: JSDocTypeKind::Optional | JSDocTypeKind::Variadic,
-                ..
-            } => Some(ty),
-            _ => None,
-        });
-        RangeSet::new(assigned.chain(operands).map(|ty| TextRange {
-            pos: hir[ty].pos,
-            end: hir[ty].end,
-        }))
+    pub(super) fn unchecked_jsdoc_types(&self, file: FileId) -> &'p RangeSet<Box<[TextRange]>> {
+        self.hir(file).unchecked_jsdoc_types()
     }
 
     /// `getAliasSymbolForTypeNode`: the type alias declaration whose body is `node`, which is in

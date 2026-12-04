@@ -3888,6 +3888,29 @@ impl File<'_> {
         found.is_some()
     }
 
+    /// See `Checker::unchecked_jsdoc_types`.
+    pub(crate) fn unchecked_jsdoc_types(&self) -> &RangeSet<Box<[TextRange]>> {
+        self.lazy.cells.unchecked_jsdoc_ranges.get_or_init(|| {
+            if !self.is_js {
+                return RangeSet::new(std::iter::empty()).into_boxed();
+            }
+            let assigned = self.jsdoc_types.iter().map(|assigned| assigned.1);
+            let operands = self.types.iter().filter_map(|node| match node.kind {
+                TypeNodeKind::JSDoc {
+                    ty,
+                    kind: JSDocTypeKind::Optional | JSDocTypeKind::Variadic,
+                    ..
+                } => Some(ty),
+                _ => None,
+            });
+            RangeSet::new(assigned.chain(operands).map(|ty| TextRange {
+                pos: self[ty].pos,
+                end: self[ty].end,
+            }))
+            .into_boxed()
+        })
+    }
+
     fn type_query_ranges(&self) -> &RangeSet<Box<[TextRange]>> {
         self.lazy.cells.type_query_ranges.get_or_init(|| {
             let queries = self.types.iter();

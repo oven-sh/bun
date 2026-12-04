@@ -1,6 +1,6 @@
 import { file, gc, Serve, serve, Server } from "bun";
 import { afterAll, afterEach, describe, expect, it, mock } from "bun:test";
-import { readFileSync, writeFileSync } from "fs";
+import { readFileSync, readSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
@@ -4200,6 +4200,24 @@ describe("idle timeout with a forced sweep", () => {
     return client;
   }
 
+  /** Resolves with `data` in the peer's kernel buffer and no turn of the event loop since. XNU delivers loopback packets from one queue on a thread of its own. */
+  async function writeBehindTheLoopsBack(client: net.Socket, data: string) {
+    if (isWindows) return void client.write(data);
+    const { promise, resolve: open } = Promise.withResolvers<Bun.Socket>();
+    using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open, data() {} } });
+    using sender = await Bun.connect({ hostname: "127.0.0.1", port: listener.port, socket: { data() {} } });
+    using receiver = await promise;
+    client.write(data);
+    sender.write("x");
+    for (;;) {
+      try {
+        return void readSync((receiver as any).fd, Buffer.alloc(1));
+      } catch (error: any) {
+        if (error.code !== "EAGAIN") throw error;
+      }
+    }
+  }
+
   /** Returns true if the server stopped reading before it had `limit` bytes. */
   async function writeUntilBlocked(client: net.Socket, limit: number) {
     const chunk = Buffer.alloc(256 * 1024, "u");
@@ -4392,7 +4410,7 @@ describe("idle timeout with a forced sweep", () => {
           client.write(first);
           await arrived.promise;
           // The first fence can be accepted in the same batch as the client, ahead of the next read.
-          if (name.endsWith("not read yet")) await fence().then(() => client.write(second));
+          if (name.endsWith("not read yet")) await fence().then(() => writeBehindTheLoopsBack(client, second));
           else if (second) await new Promise(resolve => client.write(second, resolve)).then(fence).then(fence);
           respond.resolve();
           await ended;

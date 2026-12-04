@@ -324,9 +324,15 @@ fn parse_file_as(
             scratch.recycle(first.file);
             return Err((Rejection::Reported, 0, 0));
         }
+        // With errors, the parser can meet an `await` in an attempt that it drops: `async<T, await>`.
+        let is_parse_error = |it: &Diagnostic| it.kind == DiagnosticKind::Parse;
+        let may_have_dropped_await = options.recovers
+            && dialect == Dialect::default()
+            && first.file.diagnostics.iter().any(is_parse_error)
+            && bun_core::strings::contains(text, b"await");
         // `parseSourceFileWorker`: only a file with an `ExternalModuleIndicator` has an [Await]
         // context at its top level.
-        let parse_again = first.has_top_level_await
+        let parse_again = (first.has_top_level_await || may_have_dropped_await)
             && !every_file_is_a_module
             && !first.file.has_module_syntax
             && (dialect.script

@@ -20,7 +20,7 @@ use bun_sys::Fd;
 
 use crate::cache_publish::UnfinishedEntry;
 use crate::install::{ExtractData, ExtractDataJson};
-use crate::package_manager::directories::CacheDirectory;
+use crate::package_manager::directories::{CacheDirectory, cache_directory_if_open};
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::package_manager_task::{self as Task, Job};
 use crate::repository::{GitEnv, Repository, RepositoryExt as _, is_safe_resolved_tag};
@@ -87,11 +87,11 @@ enum Step {
 /// The filesystem tail of a clone or checkout task; `Task::callback` runs it on a pool worker.
 pub(crate) enum Finalize {
     /// The bare repository exists (a cache hit, or `git fetch` refreshed it).
-    Repo(Fd),
+    Repo,
     /// A fresh bare clone to move into the cache, its URL, and the `replaces` of `Step::Clone`.
     PublishRepo(CacheStaging, Vec<u8>, bool),
-    /// A checkout that is already in the cache, and the result of `read_package_json_in` for it.
-    CachedCheckout(bun_sys::Dir, bun_sys::Maybe<Vec<u8>>),
+    /// The result of `read_package_json_in` for a checkout that is already in the cache.
+    CachedCheckout(bun_sys::Maybe<Vec<u8>>),
     /// A fresh checkout, to strip and move into the cache.
     PublishCheckout(
         CacheStaging,
@@ -112,16 +112,12 @@ impl Finalize {
             .expect("a clone or checkout task carries its finalize step");
         let log = &mut task.log;
         let result = match (finalize, &mut task.job) {
-            (Finalize::Repo(fd), Job::GitClone { repo, .. }) => {
-                *repo = fd;
-                Ok(())
-            }
-            (Finalize::PublishRepo(staging, url, replaces), Job::GitClone { request, repo }) => {
+            (Finalize::Repo, Job::GitClone { .. }) => Ok(()),
+            (Finalize::PublishRepo(staging, url, replaces), Job::GitClone { request }) => {
                 finish_clone(task.id, request, log, staging, &url, replaces)
-                    .map(|dir| *repo = dir.into_raw())
             }
-            (Finalize::CachedCheckout(dir, json), Job::GitCheckout { request, data }) => {
-                read_package_json(request, log, &dir, json).map(|read| *data = Some(read))
+            (Finalize::CachedCheckout(json), Job::GitCheckout { request, data }) => {
+                read_package_json(request, log, json).map(|read| *data = Some(read))
             }
             (Finalize::PublishCheckout(staging, tree), Job::GitCheckout { request, data }) => {
                 finish_checkout(request, log, staging, &tree).map(|read| *data = Some(read))
@@ -191,8 +187,7 @@ fn finish_checkout(
 
     let folder_name = checkout_folder_name(resolved);
     let package_dir = staging.publish(log, name, &folder_name, &is_usable_checkout)?;
-    let json = read_package_json_in(&package_dir);
-    read_package_json(req, log, &package_dir, json)
+    read_package_json(req, log, read_package_json_in(&package_dir))
 }
 
 /// git was told to check out each symlink as a plain file. This replaces it with a copy of its
@@ -412,11 +407,10 @@ pub(crate) fn read_package_json_in(package_dir: &bun_sys::Dir) -> bun_sys::Maybe
         .read_to_end()
 }
 
-/// `json` is the result of `read_package_json_in(package_dir)`.
+/// `json` is the result of `read_package_json_in` for the checkout in the cache.
 fn read_package_json(
     req: &Task::GitCheckoutRequest,
     log: &mut bun_ast::Log,
-    package_dir: &bun_sys::Dir,
     json: bun_sys::Maybe<Vec<u8>>,
 ) -> Result<ExtractData, Error> {
     let name = req.name.slice();
@@ -438,7 +432,7 @@ fn read_package_json(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "\"package.json\" for \"{}\" failed to open: {}",
+                    "could not open the package.json of \"{}\": {}",
                     for_terminal(BStr::new(name)),
                     BStr::new(err.name())
                 ),
@@ -447,22 +441,12 @@ fn read_package_json(
         }
     };
 
-    let mut json_path = match bun_sys::get_fd_path_owned(package_dir.fd()) {
-        Ok(dir_path) => dir_path,
-        Err(err) => {
-            log.add_error_fmt(
-                None,
-                bun_ast::Loc::EMPTY,
-                format_args!(
-                    "\"package.json\" for \"{}\" failed to resolve: {}",
-                    for_terminal(BStr::new(name)),
-                    BStr::new(err.name())
-                ),
-            );
-            return Err(Error::InstallFailed);
-        }
-    };
-    json_path.push(b"package.json");
+    let cache = cache_directory_if_open().expect("`GitSubprocess::start` opened it");
+    let json_path = bun_paths::Path::from_parts(&[
+        &cache.path,
+        &checkout_folder_name(&resolved),
+        b"package.json",
+    ]);
     let path = bun_resolver::fs::FileSystem::get()
         .dirname_store()
         .append(&json_path)?;
@@ -527,7 +511,7 @@ impl CacheStaging {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "moving \"{}\" to cache dir failed: {}",
+                        "could not move \"{}\" to the cache directory: {}",
                         for_terminal(BStr::new(name)),
                         err
                     ),
@@ -714,7 +698,7 @@ fn finish_clone(
     staging: CacheStaging,
     url: &[u8],
     replaces: bool,
-) -> Result<bun_sys::Dir, Error> {
+) -> Result<(), Error> {
     let name = req.name.slice();
     let repo = staging.publish(log, name, &bare_repo_folder_name(id), &|repo| {
         !replaces && is_own_clone(repo)
@@ -731,7 +715,7 @@ fn finish_clone(
         );
         return Err(Error::InstallFailed);
     }
-    Ok(repo)
+    Ok(())
 }
 
 /// `<hex(clone task id)>.git`: the cache folder of a bare clone.
@@ -892,7 +876,7 @@ impl GitSubprocess {
                         return self.fetch_next(repo);
                     }
                     write_clone_config(&repo, self.urls.get().last().expect("is not empty"))?;
-                    self.finish_on_pool(Finalize::Repo(repo.into_raw()));
+                    self.finish_on_pool(Finalize::Repo);
                     return Ok(());
                 }
             }
@@ -1040,7 +1024,7 @@ impl GitSubprocess {
     fn begin_checkout(self: &RefPtr<Self>) -> Result<(), Error> {
         bun_analytics::features::git_dependencies.fetch_add(1, Ordering::Relaxed);
         let req = self.task().request_git_checkout();
-        let repo_dir = req.repo_dir;
+        let clone_id = Task::Id::for_git_clone(req.url.slice());
         let resolved = req.resolved.slice().to_vec();
         if !is_safe_resolved_tag(&resolved) {
             self.log_failure(format_args!(
@@ -1056,7 +1040,7 @@ impl GitSubprocess {
                 if is_tagged_checkout(&dir) {
                     let json = read_package_json_in(&dir);
                     if !is_link(&json) {
-                        self.finish_on_pool(Finalize::CachedCheckout(dir, json));
+                        self.finish_on_pool(Finalize::CachedCheckout(json));
                         return Ok(());
                     }
                 }
@@ -1065,9 +1049,7 @@ impl GitSubprocess {
             Err(err) => return Err(err.into()),
         }
 
-        let mut repo_path_buf = Path::path_buffer_pool::get();
-        let repo_path = bun_sys::get_fd_path(repo_dir, &mut repo_path_buf)?;
-        let git_dir = [b"--git-dir=".as_slice(), repo_path].concat();
+        let git_dir = self.git_dir_arg(clone_id);
         self.step.set(Step::ListTree(git_dir.clone()));
         // `is_safe_resolved_tag` rejects a leading `-`, so git cannot read `resolved` as an option.
         self.spawn(&[&git_dir, b"ls-tree", b"-r", b"-z", &resolved])
@@ -1299,7 +1281,7 @@ impl GitSubprocess {
             }
             Step::Fetch { repo, url, .. } => {
                 if ok {
-                    self.finish_on_pool(Finalize::Repo(repo.into_raw()));
+                    self.finish_on_pool(Finalize::Repo);
                     return;
                 }
                 self.reset_polls();

@@ -1,5 +1,6 @@
 use core::ffi::c_void;
 
+use crate::webcore_types::BodyFacts;
 use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard, host_fn};
 use bun_core::ffi::FfiSlice;
 use bun_core::{EncodedSlice, String as BunString, StringPointer};
@@ -22,6 +23,7 @@ bun_opaque::opaque_handle! {
 // (which may free) keep their `unsafe fn` body.
 unsafe extern "C" {
     safe fn WebCore__FetchHeaders__cast_(value0: JSValue) -> *mut FetchHeaders;
+    safe fn WebCore__FetchHeaders__castAsInit(value0: JSValue) -> *mut FetchHeaders;
     safe fn WebCore__FetchHeaders__cloneThis(
         arg0: &FetchHeaders,
         arg1: &JSGlobalObject,
@@ -52,6 +54,8 @@ unsafe extern "C" {
     safe fn WebCore__FetchHeaders__fastGet_(arg0: &FetchHeaders, arg1: u8, arg2: &mut EncodedSlice);
     safe fn WebCore__FetchHeaders__fastHas_(arg0: &FetchHeaders, arg1: u8) -> bool;
     safe fn WebCore__FetchHeaders__fastRemove_(arg0: &mut FetchHeaders, arg1: u8);
+    safe fn WebCore__FetchHeaders__bodyFacts(arg0: &FetchHeaders) -> u8;
+    safe fn WebCore__FetchHeaders__setBodyFacts(arg0: &mut FetchHeaders, arg1: u8);
     safe fn WebCore__FetchHeaders__get_(
         arg0: &FetchHeaders,
         arg1: &EncodedSlice,
@@ -230,9 +234,24 @@ impl FetchHeaders {
         WebCore__FetchHeaders__fastRemove_(self, header)
     }
 
+    /// The facts of the body of the `fetch()` response that this list is from.
+    pub fn body_facts(&self) -> BodyFacts {
+        BodyFacts::from_bits_truncate(WebCore__FetchHeaders__bodyFacts(self))
+    }
+
+    pub fn set_body_facts(&mut self, facts: BodyFacts) {
+        WebCore__FetchHeaders__setBodyFacts(self, facts.bits())
+    }
+
     pub fn cast(value: &JSValue) -> Option<WrapperGuard<'_, FetchHeaders>> {
         // SAFETY: a `JSFetchHeaders` owns a ref on its `FetchHeaders`, which is zero-sized in Rust.
         unsafe { WrapperGuard::new(value, WebCore__FetchHeaders__cast_(*value)) }
+    }
+
+    /// [`Self::cast`] for a HeadersInit. Returns `None` if `Symbol.iterator` isn't `Headers.prototype.entries`.
+    pub fn cast_as_init(value: &JSValue) -> Option<WrapperGuard<'_, FetchHeaders>> {
+        // SAFETY: as in `cast`.
+        unsafe { WrapperGuard::new(value, WebCore__FetchHeaders__castAsInit(*value)) }
     }
 
     pub fn to_js(&self, global_this: &JSGlobalObject) -> JSValue {

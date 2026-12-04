@@ -10,7 +10,7 @@
 use bun_jsc::{JSGlobalObject, JSValue, Strong};
 
 unsafe extern "C" {
-    /// Allocates the cell with the 13 callback fields populated barrier-free
+    /// Allocates the cell with the 14 callback fields populated barrier-free
     /// (the cell is not yet GC-visible); the promise field starts `undefined`.
     safe fn Bun__SocketHandlers__create(
         global: &JSGlobalObject,
@@ -23,7 +23,7 @@ unsafe extern "C" {
         field: Field,
         value: JSValue,
     );
-    /// Overwrites all 13 callback fields on a live cell with one trailing
+    /// Overwrites all 14 callback fields on a live cell with one trailing
     /// write barrier.
     safe fn Bun__SocketHandlers__setCallbacks(
         global: &JSGlobalObject,
@@ -52,6 +52,7 @@ enum Field {
     Keylog,
     ServerName,
     AlpnCallback,
+    WriteComplete,
     /// Not a callback: the pending `Bun.connect` promise, cleared once settled.
     Promise,
 }
@@ -69,7 +70,7 @@ pub(crate) const CALLBACK_COUNT: usize = Field::Promise as usize;
 #[derive(Clone, Copy)]
 pub(crate) struct JSSocketHandlers(JSValue);
 
-/// Defines a getter per callback field.
+/// Defines a getter per callback field. The list is in field order.
 macro_rules! callback_getters {
     ($($name:ident => $field:ident),* $(,)?) => {
         $(
@@ -79,6 +80,11 @@ macro_rules! callback_getters {
                 self.get(Field::$field)
             }
         )*
+
+        /// The inverse of [`set_callbacks`](Self::set_callbacks): unset fields read as `JSValue::ZERO`.
+        pub(crate) fn callbacks(self) -> [JSValue; CALLBACK_COUNT] {
+            [$(self.$name()),*]
+        }
     };
 }
 
@@ -122,6 +128,7 @@ impl JSSocketHandlers {
         on_keylog => Keylog,
         on_server_name => ServerName,
         on_alpn_callback => AlpnCallback,
+        on_write_complete => WriteComplete,
     }
 
     /// Replaces every callback on a live cell. `JSValue::ZERO` entries clear

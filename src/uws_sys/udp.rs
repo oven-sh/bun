@@ -9,9 +9,9 @@ use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop, thunk};
 // `sockaddr_storage` is not in `libc` on Windows; route through the leaf
 // ws2_32 shim there. Both definitions are 128-byte 8-aligned POD.
 #[cfg(windows)]
-use bun_windows_sys::ws2_32::sockaddr_storage;
+pub use bun_windows_sys::ws2_32::sockaddr_storage;
 #[cfg(not(windows))]
-use libc::sockaddr_storage;
+pub use libc::sockaddr_storage;
 
 bun_opaque::opaque_handle! {
     /// An open `us_udp_socket_t`. uSockets frees a closed one at the end of the tick.
@@ -29,14 +29,14 @@ pub struct WithUser<U>(Socket, PhantomData<U>);
 
 impl<U> WithUser<U> {
     pub fn user(&self) -> &U {
-        // SAFETY: a `&WithUser<U>` only comes from C, in the callbacks that `create` registered with this `*const U`.
+        // SAFETY: a `&WithUser<U>` only comes from C, in the callbacks of a socket whose user data is a `*const U`.
         unsafe { &*us_udp_socket_user(&self.0).cast() }
     }
 }
 
-type DataCb<U> = extern "C" fn(&WithUser<U>, &PacketBuffer, c_int);
+pub(crate) type DataCb<U> = extern "C" fn(&WithUser<U>, &PacketBuffer, c_int);
 type EventCb<U> = extern "C" fn(&WithUser<U>);
-type RecvErrorCb<U> = extern "C" fn(&WithUser<U>, c_int, c_int);
+pub(crate) type RecvErrorCb<U> = extern "C" fn(&WithUser<U>, c_int, c_int);
 
 #[derive(Clone, Copy)]
 pub enum HostOrFd<'a> {
@@ -316,10 +316,10 @@ pub mod raw {
 
 bun_opaque::opaque_handle! {
     /// Opaque uSockets UDP packet buffer (`us_udp_packet_buffer_t`).
-    struct PacketBuffer;
+    pub(crate) struct PacketBuffer;
 }
 
-extern "C" fn on_data<U, H: Fn(&WithUser<U>, Packets<'_>) + Copy + 'static>(
+pub(crate) extern "C" fn on_data<U, H: Fn(&WithUser<U>, Packets<'_>) + Copy + 'static>(
     socket: &WithUser<U>,
     buf: &PacketBuffer,
     count: c_int,
@@ -357,10 +357,9 @@ impl<'a> Packet<'a> {
         unsafe { &*us_udp_packet_buffer_peer(self.buf, self.index) }
     }
 
-    /// In the loop's receive buffer, which the next read on the loop refills.
     pub fn payload(self) -> &'a [u8] {
         // SAFETY: `index` is below the count that came with `buf`, so the read wrote `len` bytes there.
-        // Only convention keeps a nested tick or `read_now` from writing under the borrow.
+        // The dispatch has taken the buffer from the loop: reads under the callback get another one.
         unsafe {
             let payload = us_udp_packet_buffer_payload(self.buf, self.index);
             let len = us_udp_packet_buffer_payload_length(self.buf, self.index);

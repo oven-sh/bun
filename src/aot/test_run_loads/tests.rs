@@ -324,31 +324,31 @@ fn place_that_lets_every_file_load_again_is_named() {
             "\nBun.plugin({ name: \"p\", setup() {} });",
             WhyEveryFile::NamesPlugin,
             2,
-            "This names Bun.plugin.",
+            "This uses Bun.plugin.",
         ),
         (
             "\n\nimport(\"./\" + process.argv[2] + \".cjs?again\");",
             WhyEveryFile::LoadsFileUnderQuery,
             3,
-            "This loads a file under a query.",
+            "This loads a file with a query string.",
         ),
         (
             "delete require.cache[process.argv[2]];",
             WhyEveryFile::TakesOutUnderUnknownKey,
             1,
-            "This takes a module out of the table of loaded modules under a key that the build can't tell.",
+            "This deletes a module from require.cache under a key that the build can't work out.",
         ),
         (
             "\n\n\nglobalThis.keep(require.cache);",
             WhyEveryFile::HandsTableOn,
             4,
-            "This file hands the table of loaded modules on to code that may take anything out of it.",
+            "This file passes require.cache to code that may delete anything from it.",
         ),
         (
             "\nrequire.extensions[\".mine\"] = () => {};",
             WhyEveryFile::StoresLoader,
             2,
-            "This file may store a loader for a kind of file.",
+            "This file may register a loader for a file extension.",
         ),
     ];
     for (statement, why, line, sentence) in doors {
@@ -361,7 +361,7 @@ fn place_that_lets_every_file_load_again_is_named() {
             assert!(loads.is_every_file, "{statement}");
             let said = describe_notices(loaded, loads, &[]);
             assert!(said.contains(&format!("uses.cjs:{line}:")), "{said}");
-            let whole = format!("{sentence} After that any file of this test run may load again");
+            let whole = format!("{sentence} After that, any file in this test run may load again");
             assert!(said.contains(&whole), "{said}");
             let left_out = [file_named(files, "uses.cjs")];
             assert_eq!(

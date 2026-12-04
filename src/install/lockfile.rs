@@ -585,16 +585,19 @@ impl Lockfile {
         manager: Option<&mut PackageManager>,
         log: &mut bun_ast::Log,
     ) -> LoadResult {
-        self.load_from_dir::<ATTEMPT_LOADING_FROM_OTHER_LOCKFILE>(Fd::cwd(), manager, log)
+        let cwd = FileSystem::get().top_level_dir();
+        self.load_from_dir::<ATTEMPT_LOADING_FROM_OTHER_LOCKFILE>(Fd::cwd(), cwd, manager, log)
     }
 
     pub fn load_from_dir<const ATTEMPT_LOADING_FROM_OTHER_LOCKFILE: bool>(
         &mut self,
         dir: Fd,
+        dir_path: &[u8],
         manager: Option<&mut PackageManager>,
         log: &mut bun_ast::Log,
     ) -> LoadResult {
-        let result = self.read_from_dir(ATTEMPT_LOADING_FROM_OTHER_LOCKFILE, dir, manager, log);
+        let attempt_other = ATTEMPT_LOADING_FROM_OTHER_LOCKFILE;
+        let result = self.read_from_dir(attempt_other, dir, dir_path, manager, log);
         if matches!(result, LoadResult::Ok(_)) {
             self.convert_windows_paths(dir).unwrap_or_oom();
             self.rebase_folder_dependencies().unwrap_or_oom();
@@ -608,6 +611,7 @@ impl Lockfile {
         &mut self,
         attempt_loading_from_other_lockfile: bool,
         dir: Fd,
+        dir_path: &[u8],
         manager: Option<&mut PackageManager>,
         log: &mut bun_ast::Log,
     ) -> LoadResult {
@@ -628,7 +632,7 @@ impl Lockfile {
         }
         let Some((file, lockfile_format)) = opened else {
             if attempt_loading_from_other_lockfile && let Some(pm) = manager {
-                return migration::detect_and_load_other_lockfile(self, dir, pm, log);
+                return migration::detect_and_load_other_lockfile(self, dir, dir_path, pm, log);
             }
             return LoadResult::NotFound;
         };
@@ -2002,7 +2006,7 @@ impl<'a> Printer<'a> {
             }
             crate::lockfile::LoadResult::NotFound => {
                 bun_core::pretty_errorln!(
-                    "<r><red>lockfile not found:<r> {}",
+                    "<r><red>error<r>: lockfile not found: {}",
                     bun_core::fmt::QuotedFormatter {
                         text: &lockfile_path
                     },

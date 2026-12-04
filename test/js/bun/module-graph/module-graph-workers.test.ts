@@ -326,8 +326,8 @@ const dir = String(
             if (load(0, slot) === before) return true;
           }
         };
-        // (Never signal pid 0: that is the whole process group.)
-        const killChild = base => { const pid = load(base, S.PID); if (pid > 0) try { process.kill(pid, "SIGKILL"); } catch {} };
+        // (Never signal pid 0: that is the whole process group. On Windows a child ends with this process, and the pid of one that is gone is soon somebody else's.)
+        const killChild = base => { const pid = load(base, S.PID); if (pid > 0 && process.platform !== "win32") try { process.kill(pid, "SIGKILL"); } catch {} };
         // The other end of the subject's socket or request saw it close. What a disposed graph's code
         // connects is never dialed; "either": the cell does not say whether it got that far.
         const peerClosed = async either => {

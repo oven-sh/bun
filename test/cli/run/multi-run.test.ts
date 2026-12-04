@@ -992,10 +992,11 @@ describe.concurrent("timing edge cases", () => {
       BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
     });
     // Reap the pipe-holding child so nothing outlives the test. Guard the pid:
-    // kill(0) would signal this whole process group.
+    // kill(0) would signal this whole process group. On Windows it has ended with
+    // `bun run`, and its pid may already be reused.
     try {
       const pid = Number(await Bun.file(path.join(String(dir), "pid.txt")).text());
-      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+      if (!isWindows && Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
     } catch {}
     expectPrefixed(r.stdout, "late", "early-line");
     expectPrefixed(r.stdout, "other", "other-ran");
@@ -1061,10 +1062,11 @@ describe.concurrent("timing edge cases", () => {
       BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
     });
     // Reap the pipe-holding child so nothing outlives the test. Guard the pid:
-    // kill(0) would signal this whole process group.
+    // kill(0) would signal this whole process group. On Windows it has ended with
+    // `bun run`, and its pid may already be reused.
     try {
       const pid = Number(await Bun.file(path.join(String(dir), "ready.txt")).text());
-      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+      if (!isWindows && Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
     } catch {}
     expectExited(r.stderr, "fail", 1);
     expect(r.exitCode).toBe(1);

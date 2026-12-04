@@ -140,6 +140,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     const { parentPort, workerData } = require("worker_threads");
     const pipeName = suffix => "\\\\\\\\.\\\\pipe\\\\" + workerData + suffix;
     const idleCmd = [process.execPath, "-e", "setTimeout(() => {}, 30_000)"];
+    // Those that outlive the worker. The pid of one that is gone is soon somebody else's.
     const childPids = [];
     // Workers ignore trackUnmanagedFds, so what fs.open() returned is closed by main.js.
     const unmanagedFds = [];
@@ -207,8 +208,8 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
       "subprocess with an extra stdio pipe",
       `const child = require("child_process").spawn(idleCmd[0], idleCmd.slice(1), { stdio: ["ignore", "ignore", "ignore", "pipe"] }); childPids.push(child.pid); child.stdio[3].resume().write(payload)`,
     ],
-    ["subprocess in a terminal", `spawn(idleCmd, { terminal: { data() {} } })`],
-    ["killed subprocess", `spawn(idleCmd, { stdio: ["pipe", "pipe", "pipe"] }).kill()`],
+    ["subprocess in a terminal", `spawn(idleCmd, { terminal: { data() {} } }); childPids.pop()`],
+    ["killed subprocess", `spawn(idleCmd, { stdio: ["pipe", "pipe", "pipe"] }).kill(); childPids.pop()`],
     ["spawnSync event loop", `Bun.spawnSync([process.execPath, "-e", "0"], { timeout: 30_000 })`],
     [
       "fs.watch watchers",

@@ -105,7 +105,8 @@ async function spawned(cmd: string[], cwd: string, env: Record<string, string | 
   running.add(child.pid);
   const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
   running.delete(child.pid);
-  endGroup(child.pid);
+  // Windows has no group, and the pid may already be reused.
+  if (!isWindows) endGroup(child.pid);
   return { stdout, stderr, exitCode: child.signalCode ? null : exitCode, signal: child.signalCode };
 }
 

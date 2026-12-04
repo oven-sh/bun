@@ -37,7 +37,8 @@ child.stdout.on('data', function(data) {
 process.on('exit', function() {
   assert.notStrictEqual(persistentPid, -1);
   assert.throws(function() {
-    process.kill(child.pid);
+    // Bun: no signal, the pid may already be reused.
+    process.kill(child.pid, 0);
   }, /^Error: kill ESRCH$|^SystemError: kill\(\) failed: ESRCH: [Nn]o such process$/);
   process.kill(persistentPid);
 });

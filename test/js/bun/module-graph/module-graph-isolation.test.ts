@@ -1405,10 +1405,10 @@ const dir = String(
         },
         shell(state, bun) {
           // The child says who it is in the state's file.
-          const script = "require('fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)";
+          const script = "fs.writeFileSync(process.argv[1], String(process.pid)); setInterval(() => fs.existsSync(process.argv[1] + '.stop') && process.exit(), 10)";
           Bun.$\`\${bun} -e \${script} \${state.file}\`.nothrow().quiet().then(() => {}, () => {});
-          // (Never process.kill(0): that is this whole process group.)
-          state.close = () => { const pid = Number(fs.readFileSync(state.file, "utf8")); if (pid > 0) try { process.kill(pid); } catch {} };
+          // (Not by pid: on Windows the pid of a child that is gone is soon somebody else's.)
+          state.close = () => fs.writeFileSync(state.file + ".stop", "");
         },
         // Several commands and a builtin with a side effect after the long-running one; the promise's
         // reaction says whether it ever settled.
@@ -4272,7 +4272,7 @@ test("ModuleGraph isolation: a Bun.$ script of a disposed graph stops: the runni
     b.graph.dispose();
     await until(() => !running(ofB.file + ".second"));
     expect(ofB.settled).toBeUndefined();
-  } finally {
+  } catch (error) {
     for (const file of [ofA.file, ofA.file + ".second", ofB.file, ofB.file + ".second"]) {
       // (Never process.kill(0): that is this whole process group.)
       if (pidOf(file) > 0) {
@@ -4281,6 +4281,7 @@ test("ModuleGraph isolation: a Bun.$ script of a disposed graph stops: the runni
         } catch {}
       }
     }
+    throw error;
   }
 });
 

@@ -1433,10 +1433,11 @@ describe("output timing", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     // Reap the pipe-holding child so nothing outlives the test. Guard the pid:
-    // kill(0) would signal this whole process group.
+    // kill(0) would signal this whole process group. On Windows it has ended with
+    // `bun run`, and its pid may already be reused.
     try {
       const pid = Number(await Bun.file(join(String(dir), "packages", "late", "pid.txt")).text());
-      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+      if (!isWindows && Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
     } catch {}
     expect(stdout).toContain("early-line");
     expect(stdout).toContain("Exited with code 0");

@@ -13065,11 +13065,12 @@ foo(b)
             }
           };
           expect(await until(isRemoved)).toBe(true);
-        } finally {
+        } catch (error) {
           // It may exit at any moment, so don't check first. ESRCH means it's already gone.
           try {
             process.kill(pid, "SIGKILL");
           } catch {}
+          throw error;
         }
       },
       timeout,

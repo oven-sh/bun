@@ -368,6 +368,7 @@ impl Request {
         js_wrapper.set_js_ref_weak();
         cloned.check_body_stream_ref(global_this);
         self.sync_cloned_body_stream_caches(this_value, js_wrapper.to_js(), global_this);
+        self.hold_signal_wrapper(js_wrapper.to_js(), global_this);
     }
 }
 
@@ -642,6 +643,13 @@ impl Request {
     /// for its `signal` getter, if any.
     pub(crate) fn abort_signal(&self) -> Option<&AbortSignalRef> {
         self.signal.get().as_ref()
+    }
+
+    /// The reason of a signal lives as long as the signal's wrapper.
+    fn hold_signal_wrapper(&self, request: JSValue, global: &JSGlobalObject) {
+        if let Some(signal) = self.signal.get() {
+            js::signal_set_cached(request, global, signal.to_js(global));
+        }
     }
 
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -1250,7 +1258,9 @@ impl Request {
         let request = RefPtr::new(request);
         let this_value = structure.create(&cx.heap, request);
         this_value.set_js_ref_weak();
-        Self::wrapped_by(this_value).check_body_stream_ref(cx.global());
+        let request = Self::wrapped_by(this_value);
+        request.check_body_stream_ref(cx.global());
+        request.hold_signal_wrapper(this_value.to_js(), cx.global());
         Ok(this_value)
     }
 
@@ -1264,6 +1274,7 @@ impl Request {
         self.throw_if_body_unusable(global_this)?;
         let js_wrapper = RefPtr::new(self.clone(&cx)?).to_js(global_this);
         self.sync_cloned_body_stream_caches(this_value.to_js(), js_wrapper, global_this);
+        self.hold_signal_wrapper(js_wrapper, global_this);
         Ok(js_wrapper)
     }
 

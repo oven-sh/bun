@@ -14,7 +14,7 @@ use bun_event_loop::EventLoopTimer::{Clock, EventLoopTimer, OwnedTimer, Tag};
 
 use crate::abort_signal::WebCore__AbortSignal__addListener;
 use crate::virtual_machine::SweepResult;
-use crate::{AbortSignal, AbortSignalRef, JSValue, JsCell, VirtualMachineRef};
+use crate::{AbortSignal, AbortSignalRef, JSValue, JsCell, PendingAbortSignal, VirtualMachineRef};
 
 pub use bun_event_loop::ContextId;
 
@@ -342,6 +342,8 @@ pub struct AbortHandle {
     context: JsCell<*const ScriptExecutionContext>,
     on_abort: AbortFn,
     signal: JsCell<Option<AbortSignalRef>>,
+    /// Beside `signal` where the owner lets go of it when its work ends.
+    pending_signal: JsCell<Option<PendingAbortSignal>>,
     /// Its context stopped it, or had already stopped when it was armed.
     context_stopped: core::cell::Cell<bool>,
     /// The owner never runs script by itself, like the sink of an idle `process.stdout`.
@@ -357,6 +359,7 @@ impl AbortHandle {
             context: JsCell::new(ptr::null()),
             on_abort: Self::owner_aborted::<O>,
             signal: JsCell::new(None),
+            pending_signal: JsCell::new(None),
             context_stopped: core::cell::Cell::new(false),
             only_waits_to_be_closed: core::cell::Cell::new(false),
         }
@@ -419,10 +422,15 @@ impl AbortHandle {
 
     /// # Safety
     /// As [`arm`](Self::arm).
-    unsafe fn follow(this: *mut Self, signal: AbortSignalRef) {
+    unsafe fn follow(this: *mut Self, signal: AbortSignalRef, keeps_wrapper: bool) {
         // SAFETY: fn contract.
         let handle = unsafe { &*this };
         handle.unfollow();
+        if keeps_wrapper {
+            handle
+                .pending_signal
+                .set(Some(PendingAbortSignal::new(signal.clone())));
+        }
         let raw = signal.get();
         handle.signal.set(Some(signal));
         // SAFETY: the ref just stored keeps `raw` live, and C++ does not touch it after a callback that dropped the ref.
@@ -443,6 +451,7 @@ impl AbortHandle {
             return;
         };
         signal.clean_native_bindings(ptr::from_ref(self).cast_mut().cast());
+        self.pending_signal.set(None);
     }
 
     /// Leave the context without being told to stop (the owner finished or
@@ -513,13 +522,25 @@ impl AbortHandle {
     }
 
     /// `O::on_abort(owner, ..)` also runs when `signal` fires; before this
-    /// returns if it already has.
+    /// returns if it already has. The signal's wrapper is not collected until `owner` unfollows.
     ///
     /// # Safety
     /// As [`arm_owner`](Self::arm_owner).
     pub unsafe fn follow_owner<O: AbortHandleOwner>(owner: *mut O, signal: AbortSignalRef) {
         // SAFETY: fn contract.
-        unsafe { Self::follow(O::abort_handle(owner), signal) }
+        unsafe { Self::follow(O::abort_handle(owner), signal, true) }
+    }
+
+    /// For an owner that unfollows only when it is collected, which a listener of the signal may hold.
+    ///
+    /// # Safety
+    /// As [`arm_owner`](Self::arm_owner).
+    pub unsafe fn follow_owner_until_collected<O: AbortHandleOwner>(
+        owner: *mut O,
+        signal: AbortSignalRef,
+    ) {
+        // SAFETY: fn contract.
+        unsafe { Self::follow(O::abort_handle(owner), signal, false) }
     }
 }
 

@@ -45,17 +45,16 @@ bool JSAbortSignal::isReachableFromOpaqueRoots(JSC::AbstractSlotVisitor& visitor
             return true;
         }
 
-        if (abortSignal.hasAbortEventListener()) {
-            if (abortSignal.isDependent()) {
-                // This runs on GC marker threads, so it must not mutate the signal:
-                // sourceSignals().computeIsEmpty() clears a set of dead entries.
-                if (abortSignal.hasAliveSourceSignals()) {
-                    if (reason) [[unlikely]]
-                        *reason = "Has Source Signals And Abort Event Listener"_s;
-                    return true;
-                }
-            }
+        // https://dom.spec.whatwg.org/#abort-signal-garbage-collection
+        // This runs on GC marker threads, so it must not mutate the signal:
+        // sourceSignals().computeIsEmpty() clears a set of dead entries.
+        if (abortSignal.isDependent() && abortSignal.hasTimeoutObserver() && abortSignal.hasAliveSourceSignals()) {
+            if (reason) [[unlikely]]
+                *reason = "Has Source Signals And Abort Event Listener Or Algorithm"_s;
+            return true;
+        }
 
+        if (abortSignal.hasAbortEventListener()) {
             // https://github.com/oven-sh/bun/issues/4517
             if (abortSignal.hasPendingActivity()) {
                 if (reason) [[unlikely]]

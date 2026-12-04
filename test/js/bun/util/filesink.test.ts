@@ -1944,3 +1944,15 @@ it.skipIf(!isWindows)("start() works on a writer that was closed with queued dat
   expect(await proc.stdout.text()).toBe("true\n");
   expect(await proc.exited).toBe(0);
 });
+
+it("a buffered write is flushed when the writer is collected in the same tick", async () => {
+  using dir = tempDir("filesink-collected", {});
+  const paths = Array.from({ length: 20 }, (_, i) => join(String(dir), "file" + i));
+  (() => {
+    for (const path of paths) Bun.file(path).writer().write("hello");
+  })();
+  Bun.gc(true);
+  Bun.gc(true);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(paths.map(path => fs.readFileSync(path, "utf8"))).toEqual(paths.map(() => "hello"));
+});

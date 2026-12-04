@@ -299,12 +299,9 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
     expect(summarize(signal)).toEqual({ aborted: true, reason: "TimeoutError" });
   });
 
-  // A Request keeps its signal as a native ref and wraps it again on demand, so
-  // the signal's JS wrapper can be collected while the timeout is still
-  // observable through request.signal. The timer has to survive the wrapper as
-  // well; only the signal itself going away (or aborting) may stop it.
+  // The timeout is still observable through request.signal.
   // Subprocess so heapStats() only sees this scenario's signals.
-  test("after its wrapper was collected while a Request still held the signal", async () => {
+  test("while a Request alone holds the signal", async () => {
     const src = `
       const { heapStats } = require("bun:jsc");
       const wrappers = () => heapStats().objectTypeCounts.AbortSignal ?? 0;
@@ -329,18 +326,132 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
       const collected = withWrappers - wrappers();
       const collectedBeforeDeadline = performance.now() - started < deadline;
       await new Promise(resolve => fence.addEventListener("abort", resolve, { once: true }));
-      // request.signal wraps the native signal again.
       const timedOut = requests.filter(r => r.signal.aborted && r.signal.reason.name === "TimeoutError").length;
       console.log(JSON.stringify({ N, collected, collectedBeforeDeadline, timedOut }));
     `;
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
-    const { N, collected, collectedBeforeDeadline, timedOut } = JSON.parse(stdout);
-    // The wrappers have to be gone before the timers fire for the run to mean
-    // anything; allow a straggler or two in case something still pins one.
-    expect(collected).toBeGreaterThanOrEqual(N - 4);
-    expect({ collectedBeforeDeadline, timedOut }).toEqual({ collectedBeforeDeadline: true, timedOut: N });
+    expect(JSON.parse(stdout)).toEqual({ N: 32, collected: 0, collectedBeforeDeadline: true, timedOut: 32 });
     expect(exitCode).toBe(0);
+  });
+});
+
+describe("a signal is not collected while something follows it", () => {
+  async function collect() {
+    for (let turn = 0; turn < 3; turn++) {
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+    }
+  }
+  const times = <T>(make: () => T) => Array.from({ length: 20 }, make);
+  const alive = (refs: WeakRef<object>[]) => refs.filter(ref => ref.deref()).length;
+
+  test("AbortSignal.any() given to addEventListener()", async () => {
+    const controller = new AbortController();
+    const target = new EventTarget();
+    let calls = 0;
+    times(() => target.addEventListener("event", () => calls++, { signal: AbortSignal.any([controller.signal]) }));
+    await collect();
+    controller.abort();
+    target.dispatchEvent(new Event("event"));
+    expect(calls).toBe(0);
+  });
+
+  test("AbortSignal.any() given to pipeTo()", async () => {
+    const controller = new AbortController();
+    let rejected = 0;
+    times(() => {
+      new ReadableStream({ pull: () => new Promise(() => {}) })
+        .pipeTo(new WritableStream(), { signal: AbortSignal.any([controller.signal]) })
+        .catch(() => rejected++);
+    });
+    await collect();
+    controller.abort();
+    await collect();
+    expect(rejected).toBe(20);
+  });
+
+  test("AbortSignal.any() is collected once nothing follows it", async () => {
+    const controller = new AbortController();
+    const target = new EventTarget();
+    const refs = times(() => {
+      const signal = AbortSignal.any([controller.signal]);
+      const listener = () => {};
+      target.addEventListener("event", listener, { signal });
+      target.removeEventListener("event", listener);
+      new EventTarget().addEventListener("event", listener, { signal });
+      return new WeakRef(signal);
+    });
+    await collect();
+    expect(alive(refs)).toBeLessThanOrEqual(4);
+    controller.abort();
+  });
+
+  const controllers = new WeakMap<AbortSignal, AbortController>();
+  function follow<T>(use: (signal: AbortSignal) => T) {
+    const controller = new AbortController();
+    controllers.set(controller.signal, controller);
+    return { weak: new WeakRef(controller), used: use(controller.signal) };
+  }
+
+  test("by a pending fetch()", async () => {
+    using server = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
+    const started = times(() => follow(signal => fetch(server.url, { signal }).catch(error => error)));
+    await collect();
+    expect(alive(started.map(({ weak }) => weak))).toBe(20);
+    for (const { weak } of started) weak.deref()!.abort("reason");
+    expect(await Promise.all(started.map(({ used }) => used))).toEqual(times(() => "reason"));
+  });
+
+  test("by a fetch() that has ended, no more, though a listener holds the response", async () => {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("body") });
+    const refs = await Promise.all(
+      times(async () => {
+        const { signal } = new AbortController();
+        const response = await fetch(server.url, { signal });
+        signal.addEventListener("abort", () => response);
+        await response.text();
+        return new WeakRef(signal);
+      }),
+    );
+    await collect();
+    expect(alive(refs)).toBeLessThanOrEqual(4);
+  });
+
+  test("by fs.watch()", async () => {
+    using dir = tempDir("abort-signal-watch", {});
+    const started = times(() => follow(signal => watch(String(dir), { signal }).on("error", () => {})));
+    await collect();
+    const kept = alive(started.map(({ weak }) => weak));
+    for (const { used } of started) used.close();
+    expect(kept).toBe(20);
+  });
+
+  test("by Bun.spawn()", async () => {
+    const { weak, used } = follow(signal =>
+      Bun.spawn({ cmd: [bunExe(), "-e", "process.stdin.resume()"], env: bunEnv, stdin: "pipe", signal }),
+    );
+    await using child = used;
+    await collect();
+    expect(alive([weak])).toBe(1);
+    weak.deref()!.abort();
+    await child.exited;
+  });
+
+  test.each([
+    ["a Request", (request: Request) => request],
+    ["the clone of a Request", (request: Request) => request.clone()],
+    ["a Request made of another", (request: Request) => new Request(request)],
+  ])("%s keeps the reason", async (_, derive) => {
+    const requests = times(() => {
+      const controller = new AbortController();
+      const request = derive(new Request("http://127.0.0.1/", { signal: controller.signal }));
+      controller.abort(new Error("reason"));
+      return request;
+    });
+    await collect();
+    const reasons = await Promise.all(requests.map(request => fetch(request).catch(error => error?.message)));
+    expect(reasons).toEqual(times(() => "reason"));
   });
 });

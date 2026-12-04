@@ -377,7 +377,9 @@ impl Response {
             context,
         });
         // SAFETY: on the heap until it drops.
-        unsafe { bun_jsc::AbortHandle::follow_owner(listener.as_ptr(), signal.ref_()) };
+        unsafe {
+            bun_jsc::AbortHandle::follow_owner_until_collected(listener.as_ptr(), signal.ref_())
+        };
         let _ = this.abort_listener.set(listener);
     }
 

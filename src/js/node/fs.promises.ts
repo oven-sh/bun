@@ -303,6 +303,32 @@ const _appendFile = fs.appendFile.bind(fs);
 
 type TailParameters<F> = F extends (first: any, ...rest: infer Rest) => any ? Rest : never;
 
+// The native call takes the number alone, so the handle is held until the call settles.
+async function withHandle(fn, handle, args) {
+  const fd = handle[kFd];
+  if (fd === -1) return fn(fd, ...args);
+  handle[kRef]();
+  try {
+    return await fn(fd, ...args);
+  } finally {
+    handle[kUnref]();
+  }
+}
+
+function writeFileTo(fdOrPath, ...args: TailParameters<typeof _writeFile>) {
+  if (
+    !$isTypedArrayView(args[0]) &&
+    typeof args[0] !== "string" &&
+    ($isCallable(args[0]?.[Symbol.iterator]) || $isCallable(args[0]?.[Symbol.asyncIterator]))
+  ) {
+    $debug("fs.promises.writeFile async iterator slow path!");
+    // Node accepts an arbitrary async iterator here
+    // @ts-expect-error
+    return writeFileAsyncIterator(fdOrPath, ...args);
+  }
+  return _writeFile(fdOrPath, ...args);
+}
+
 // Argument validation must run at the first .next(), not at call time: Node's
 // fs/promises glob is an async generator whose body constructs Glob lazily.
 async function* glob(pattern, options) {
@@ -312,7 +338,7 @@ async function* glob(pattern, options) {
 const exports = {
   access: asyncWrap(fs.access, "access"),
   appendFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _appendFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(_appendFile, fileHandleOrFdOrPath, args);
     return _appendFile(fileHandleOrFdOrPath, ...args);
   },
   close: asyncWrap(fs.close, "close"),
@@ -368,22 +394,12 @@ const exports = {
   write: asyncWrap(fs.write, "write"),
   readdir: asyncWrap(fs.readdir, "readdir"),
   readFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _readFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(_readFile, fileHandleOrFdOrPath, args);
     return _readFile(fileHandleOrFdOrPath, ...args);
   },
   writeFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _writeFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    if (
-      !$isTypedArrayView(args[0]) &&
-      typeof args[0] !== "string" &&
-      ($isCallable(args[0]?.[Symbol.iterator]) || $isCallable(args[0]?.[Symbol.asyncIterator]))
-    ) {
-      $debug("fs.promises.writeFile async iterator slow path!");
-      // Node accepts an arbitrary async iterator here
-      // @ts-expect-error
-      return writeFileAsyncIterator(fileHandleOrFdOrPath, ...args);
-    }
-    return _writeFile(fileHandleOrFdOrPath, ...args);
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(writeFileTo, fileHandleOrFdOrPath, args);
+    return writeFileTo(fileHandleOrFdOrPath, ...args);
   },
   readlink: asyncWrap(fs.readlink, "readlink"),
   realpath: asyncWrap(fs.realpathNative, "realpath"),

@@ -435,6 +435,19 @@ fn regex() {
 }
 
 #[test]
+fn deepest_nesting_counts_wrapped_expressions() {
+    for (path, text) in [
+        ("a.ts", "const f = (x: string) => `a${x}b${`${x}`}`;"),
+        ("a.ts", "class A<T> extends b.c<T> {}"),
+        ("a.tsx", "const e = <a b={x}>{x}</a>;"),
+    ] {
+        parsed(path, text, |_, hir| {
+            assert!((1..20).contains(&hir.deepest_nesting()), "{text}");
+        });
+    }
+}
+
+#[test]
 fn jsx_text() {
     for &(text, jsx_texts, strings) in JSX_CHILDREN {
         parsed("a.tsx", text, |w, hir| {

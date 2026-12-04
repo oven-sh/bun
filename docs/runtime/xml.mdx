@@ -46,13 +46,13 @@ console.log(data);
 // }
 ```
 
-By default the result is a compact object keyed by element name — the `@attr` / `#text` convention most XML-to-object libraries use. It works like this:
+By default the result is a compact object keyed by element name, with the `@attr` and `#text` keys most XML-to-object libraries use:
 
 - The result has one key, the root element's name.
 - An element with no attributes and no child elements becomes its character data: a string, `""` when empty. `<paid/>` and `<paid></paid>` are the same thing in XML.
 - Any other element becomes an object. It has a `"@name"` key per attribute, then one key per distinct child element name and a `"#text"` key for the element's own text, in the order each first appears.
 - When a child element name occurs more than once in the element, its key holds an array in document order. Otherwise it holds the single value. See [One or many](#one-or-many).
-- `compact` chooses a structure; it does not change values. Bun returns text as written: leading, trailing and internal whitespace included, CDATA sections and entity references expanded, line ends normalized to `\n` — the same text the tree shape gives for that element. Because an element has one `"#text"`, Bun concatenates its text runs and leaves out whitespace-only runs that sit between child elements (the document's layout). If your documents are hand-formatted (`<name>\n  value\n</name>`), trim where you read.
+- Text is kept as written, whitespace included, with CDATA sections and entities expanded and line ends as `\n`. An element's text runs are joined into one `"#text"`, leaving out the runs that are only whitespace, such as the line breaks between child elements. If a document is hand-formatted (`<name>\n  value\n</name>`), trim the values you read.
 - All values are strings. Nothing is coerced to numbers, booleans, or `null`.
 - Names are kept as written, namespace prefix included (`"soap:Body"`); `xmlns` declarations are ordinary attributes.
 - Comments, processing instructions, the `<?xml …?>` declaration and the `<!DOCTYPE …>` are not represented.
@@ -144,9 +144,24 @@ XML.stringify({
 // '<p class="lead">Hello <b>world</b>!<!-- draft --></p>'
 ```
 
-Bun writes a value as a tree node when it has a string `name` and a `children` or `attributes` property. Inside `children`, an object with `name` is an element, one with `comment` is a comment, and one with `target` is a processing instruction. Anything else is a compact object with one key naming the root element. Bun writes keys in order, `@`-keys as attributes. Strings, numbers, booleans and bigints become text via `String()`, and a `Date` becomes its ISO string. `null` becomes an empty element. Bun skips `undefined`, functions and symbols, as `JSON.stringify` does. An array is one element per item.
+A value with a string `name` and a `children` or `attributes` property is a tree node. Anything else is a compact object with one key, the root element's name. Keys are written in order.
 
-The output is well-formed XML, or `stringify` throws. Bun escapes `&`, `<` and `>`. It writes `"`, tabs and newlines in attribute values, and carriage returns anywhere, as character references so they parse back unchanged. Values XML cannot hold produce an error rather than a broken document: element and attribute names that are not XML names (`"first name"`, `"0"`), characters outside XML's repertoire (U+0000 and other control characters, unpaired surrogates — XML 1.0 has no escape for these), `--` inside a comment, `?>` inside a processing instruction, an array at the root or inside another array, and circular structures.
+| Value                                                       | Written as                                        |
+| ----------------------------------------------------------- | ------------------------------------------------- |
+| A `"@name"` key                                             | An attribute                                      |
+| A string, number, boolean or bigint                         | Text, through `String()`                          |
+| A `Date`                                                    | Its ISO string                                    |
+| `null`                                                      | An empty element                                  |
+| An array                                                    | One element per item                              |
+| `undefined`, a function or a symbol                         | Nothing, as in `JSON.stringify`                   |
+| In `children`: an object with `name`, `comment` or `target` | An element, a comment or a processing instruction |
+
+The output is always well-formed XML. Bun escapes `&`, `<` and `>`. It writes `"`, tabs and newlines in attribute values, and carriage returns anywhere, as character references, so they parse back unchanged. `stringify` throws for what XML can't hold:
+
+- a name that isn't an XML name, such as `"first name"` or `"0"`
+- control characters such as U+0000, and unpaired surrogates
+- `--` in a comment, or `?>` in a processing instruction
+- an array at the root or inside another array, and circular structures
 
 The result is the element only, with no `<?xml …?>` declaration and no DOCTYPE, so you can concatenate results inside an enclosing element. To write a file, prepend the prolog yourself:
 
@@ -254,17 +269,11 @@ bun --hot server.ts
 
 ## Bundler Integration
 
-When you bundle with Bun, the bundler parses imported XML files at build time and inlines them as JavaScript objects:
+When you bundle with Bun, the bundler parses imported XML files at build time and inlines them as JavaScript objects, so no XML is parsed when the bundle runs:
 
 ```bash terminal icon="terminal"
 bun build app.ts --outdir=dist
 ```
-
-Parsing at build time means:
-
-- Zero runtime XML parsing overhead in production
-- Smaller bundle sizes
-- Tree shaking of unused properties
 
 ### Dynamic Imports
 
@@ -290,8 +299,6 @@ The parser is run against the [W3C XML Conformance Test Suite](https://www.w3.or
 ---
 
 ## Performance
-
-The parser works in two stages, like Bun's JSON parser. A SIMD pass (runtime-dispatched AVX2/AVX-512/NEON/SVE kernels) finds the bytes that can change the parse, so the parser never scans character data, attribute values, comments and CDATA sections a byte at a time. Element and attribute names reuse JavaScriptCore's atom-string cache the same way `JSON.parse` does.
 
 [`bench/xml/xml.mjs`](https://github.com/oven-sh/bun/blob/main/bench/xml/xml.mjs) compares `Bun.XML.parse` with popular npm parsers on the same documents (lower is better; Linux x64, one core):
 

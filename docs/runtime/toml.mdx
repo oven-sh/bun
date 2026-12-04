@@ -137,20 +137,16 @@ Bun.TOML.stringify({
 // x = 2
 ```
 
-The top-level value must be an object — a TOML document is a table.
-`Temporal.Instant`, `Temporal.PlainDateTime`, `Temporal.PlainDate`, and
-`Temporal.PlainTime` values become the corresponding TOML date/time
-literals, so `stringify(parse(doc))` round-trips date/time types.
-`Temporal.ZonedDateTime` becomes an offset date-time and `Date` becomes
-an offset date-time in UTC. TOML has no syntax for time-zone or calendar
-annotations, so those are dropped (the ISO fields are written), and its
-years are four digits, so date values outside 0000–9999 and invalid
-`Date`s throw. Because TOML cannot represent them, `null` values,
-`BigInt`, circular structures, `Temporal.PlainYearMonth`,
-`Temporal.PlainMonthDay`, and `Temporal.Duration` also throw; `undefined`,
-function, and symbol properties are skipped (inside arrays they throw,
-since TOML arrays cannot have holes), and passing one of those as the
-top-level value returns `undefined`, as `JSON.stringify` does.
+The top-level value must be an object, because a TOML document is a table. Values that TOML can't hold throw, and the error names them.
+
+| Value                                                                                 | Written as                                                                   |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `Temporal.Instant`, `PlainDateTime`, `PlainDate`, `PlainTime`                         | The matching TOML date or time, so `stringify(parse(doc))` keeps their types |
+| `Temporal.ZonedDateTime`                                                              | An offset date-time. The time zone and calendar are dropped                  |
+| `Date`                                                                                | An offset date-time in UTC                                                   |
+| A date outside the years 0000 to 9999, or an invalid `Date`                           | Throws                                                                       |
+| `null`, `BigInt`, a circular structure, `PlainYearMonth`, `PlainMonthDay`, `Duration` | Throws                                                                       |
+| An `undefined`, function or symbol property                                           | Skipped, as in `JSON.stringify`. In an array, it throws                      |
 
 ---
 

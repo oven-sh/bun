@@ -174,7 +174,8 @@ Differences:
 - `words` keeps words whole in all scripts that have spaces between words. `diffWordsWithSpace` only does so for Latin letters.
 - The default `context` is 3, not 4, and a range of one line is `@@ -1 +1 @@`, as in `git diff`.
 - `createPatch` does not write the `Index:` and `===` lines, and returns `""` for equal texts. It writes a tab after a file name with a space, as Git does.
-- `applyPatch` throws instead of returning `false`. It also throws for text that is not a patch, a binary patch, a hunk that adds lines and whose result is already at `oldStart`, and a hunk that only fits before the previous hunk or puts a line without a newline before the end. As `git apply` does, it tries the end of the source first for a hunk that was made there, and appends an insertion that is past the end.
+- `applyPatch` throws instead of returning `false`. It also throws for text that isn't a patch, a binary patch, a hunk that adds lines whose result is already at `oldStart`, a hunk that only fits before the previous one, and one that puts a line without a newline before the end.
+- Like `git apply`, `applyPatch` tries the end of the source first for a hunk that was made there, and appends an insertion past the end.
 - `parsePatch` returns `[]` for text without a patch. It throws for a malformed or missing `@@` line and for a patch that ends before its last hunk does (unless it was trimmed), accepts the `-- ` signature of `git format-patch`, sets `isBinary` for `GIT binary patch`, and returns one entry for each file of `svn diff --git`.
 - `parsePatch` skips `--- text` and `+++ text` lines in the text before the header of a file, unless they form a pair or follow an `Index:` line. It returns no entry for a line of `=` that no header or hunk follows.
 - `parsePatch` and `applyPatch` accept a patch whose line endings were converted to `\r\n`. The lines of a hunk keep the `\r`. If the patch was trimmed, its last line gets it back. File names do not.

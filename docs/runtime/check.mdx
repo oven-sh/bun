@@ -244,14 +244,14 @@ Bun checks each file with the same `tsconfig.json` your editor uses for it:
 - If that `tsconfig.json` does not include the file but has `references`, Bun uses the referenced project that includes the file. The `tsconfig.json` from `create vite` works this way.
 - If no project includes the file, Bun still checks it, with the options of the nearest `tsconfig.json`.
 
-To report only the errors of the files you name, and not those of the files they import, add `--no-follow-imports`. Bun loads the whole project, so each file gets the errors that a check of the project reports in it. It computes the types of the project's other files only where a named file needs them. Projects in `references` are still checked in full, because the named files read their declarations.
+To report only the errors of the files you name, and not those of the files they import, add `--no-follow-imports`. Bun still loads the whole project, so each file gets the same errors as in a check of the whole project.
 
 ```bash terminal icon="terminal"
 bun check --no-follow-imports src/index.ts src/server.ts
 bun check -p tsconfig.json --no-follow-imports @changed-files.txt
 ```
 
-With `--no-follow-imports`, each path must be a file, and the project must include it or import it. If the nearest `tsconfig.json` has only `references`, a referenced project must include it. Anything else is an error, and so is an empty list of files. Errors in `tsconfig.json` and errors about the program, such as a missing global type or a `/// <reference>` to a file that doesn't exist, are always reported.
+Each path must be a file that the project includes or imports. Errors in `tsconfig.json`, and errors about the whole program, such as a missing global type, are always reported.
 
 A directory means the files of the project inside that directory. If the project has no files there, Bun checks every file in the directory that `exclude` does not rule out. An example is `bun check scripts` when `include` is `["src"]`.
 
@@ -449,7 +449,11 @@ for (const log of result.logs) {
 
 [`bun compile`](/compiler/aot) always type checks, because it uses your types to generate machine code. `bun check --aot ./server.ts` reports every error that the build would report, and builds nothing. Like the build, it takes entry points. It also reports the type errors in code that the executable leaves out, such as a function that nothing calls. `bun compile --check` stops at those too.
 
-The build doesn't stop for a type error in a package. If the TypeScript of a package that gets compiled has type errors, `bun check --aot` prints one warning that names the package, and still exits with 0. `bun check --aot --all` lists each of them as an error. Both can only check a package whose `strict` options and `lib` fit your own `tsconfig.json`. A package's options are the `compilerOptions` in its `package.json`, strict unless they say otherwise. Its `tsconfig.json` isn't read. The last line doesn't count a file that has such errors or that couldn't be checked. Errors in a package's `.d.ts` files aren't listed here. Plain `bun check` lists them.
+Type errors in the TypeScript of a package don't stop the build:
+
+- `bun check --aot` prints one warning for each package that has them, and exits with 0. `bun check --aot --all` lists each error.
+- Bun can only check a package whose `strict` options and `lib` fit your own `tsconfig.json`. It reads the package's options from `compilerOptions` in its `package.json`, strict unless they say otherwise, and not from its `tsconfig.json`.
+- Plain `bun check` lists errors in a package's `.d.ts` files. `--aot` doesn't.
 
 Pass both commands the same `--define` flags. The build reports no errors in code that a define removes.
 
@@ -683,8 +687,8 @@ These differences are intentional:
 - **Paths work next to a `tsconfig.json`.** `tsc src/index.ts` reports TS5112 if there is a `tsconfig.json`. `bun check src/index.ts` [checks the file with it](#some-files-or-directories).
 - **There is no `bun check --watch`.** To check again on every change, use [`bun --watch --check`](#watch-mode).
 - **An error that one file raises in another file is reported.** `tsc` collects the errors of a file right after it checks that file, so it drops an error that a later file raises in an earlier one. `bun check` reports it.
-- **A file that is too long affects no other file.** After TS2563 for the top-level code of one file, `tsc` stops following the types of variables and parameters in the files it checks next, so it drops errors there and reports false ones. `bun check` starts every file afresh.
-- **The order of projects does not change their options.** If configuration files extend each other in a circle, both tools report TS18000. `tsc` prints `{0}` where the files belong, and `bun check` lists them. What `tsc -b` then makes of those files for one project depends on which project it loaded first, and it can hang. `bun check -b` gives each project the options it has when you check it alone.
+- **A file that is too long affects no other file.** After TS2563 in one file, `tsc` can drop errors and report false ones in the files it checks next. `bun check` starts each file afresh.
+- **Configuration files that extend each other in a circle** get TS18000 from both tools. `bun check` names the files, and gives each project the options it has when you check it alone. `tsc -b` can hang there.
 - **The `lib.*.d.ts` files are built in.** An error or a declaration in one of them has a path such as `bundled:///libs/lib.dom.d.ts`, which is not a file on your disk.
 - **A note tells you when dependencies are missing.** If an import fails because a package in `package.json` is not installed, `bun check` adds a line that names the `package.json` and says how to run `bun install` for it.
 - **A note tells you when type checking did not run.** If a syntax error or an invalid option stops the check, `bun check` adds a line that says [how many files it did not check](#stopped-before-type-checking).

@@ -986,8 +986,8 @@ impl FetchTasklet {
             // buffered bytes to the new ByteStream synchronously.
             //
             // That creates a stale-task race:
-            //   1. HTTP thread `callback()` writes N bytes to the buffer and enqueues
-            //      this onProgressUpdate task (under mutex).
+            //   1. HTTP thread `callback()` writes N bytes to the buffer (under mutex)
+            //      and enqueues this onProgressUpdate task.
             //   2. Main thread: JS touches `res.body` -> `onStartStreaming` drains those
             //      N bytes and resets the buffer (under mutex).
             //   3. This task runs and finds the buffer empty.
@@ -2584,7 +2584,7 @@ impl FetchTasklet {
         let task_ref = Self::from_raw_mut(task);
         // Before the lock, so that it is freed after the unlock.
         let body_owned = core::mem::take(&mut result.body_owned);
-        let _lock = task_ref.mutex.lock_guard();
+        let lock = task_ref.mutex.lock_guard();
 
         bun_output::scoped_log!(
             FetchTasklet,
@@ -2688,8 +2688,10 @@ impl FetchTasklet {
         let update = Task::new::<Self>(js_ref);
         // SAFETY: `js_ref` was there, so the node is in no queue, and `update` keeps it alive.
         let update = unsafe { ConcurrentTask::in_place(&raw mut task_ref.concurrent_task, update) };
+        // After the unlock: the post wakes the JS thread, whose first step is to take this lock.
+        drop(lock);
         // This thread's ref keeps the ticket alive across the post.
-        task_ref.ticket().post(update);
+        Self::from_raw_ref(task).ticket().post(update);
     }
 }
 

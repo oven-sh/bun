@@ -19,19 +19,19 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
 
+use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags, TranspileArgs, TranspileExtra};
 use bun_jsc::resolved_source::Bytecode;
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::{
-    CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
+    AfterPreloads, CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
     RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine,
     WorkerExecArgvFlags,
 };
 use bun_jsc::{
-    AnyPromise, ErrorableResolvedSource, JSGlobalObject, JSInternalPromise, JSModuleLoader,
-    JSValue, JsCell, JsResult, ResolvedSource, StringJsc as _,
+    ErrorableResolvedSource, JSGlobalObject, JSInternalPromise, JSModuleLoader, JSValue, JsCell,
+    JsResult, ResolvedSource, StringJsc as _,
 };
 
 use bun_ast::ImportKind;
@@ -42,7 +42,9 @@ use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
 use bun_resolver::{GlobalCache, ResultUnion as ResolveResultUnion};
 
+use crate::api::SSLContextCache::SSLContextCache;
 use crate::cli::upgrade_command::FileSystemTmpdirExt as _;
+use crate::generated_bindgen::jsc_hooks::{Bun__onRejectPreload, Bun__onResolvePreload};
 use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
 use crate::timer;
 use crate::webcore::blob::BlobExt as _;
@@ -70,7 +72,7 @@ pub(crate) struct RuntimeState {
     pub(crate) sql_rare: bun_sql_jsc::jsc::RareData,
     /// `RareData.ssl_ctx_cache` — concrete digest-keyed weak `SSL_CTX*` cache.
     /// Same cycle-break story as `sql_rare`.
-    pub(crate) ssl_ctx_cache: crate::api::SSLContextCache::SSLContextCache,
+    pub(crate) ssl_ctx_cache: SSLContextCache,
     /// Per-VM resolver.
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
     /// drops in [`deinit_runtime_state`].
@@ -85,9 +87,10 @@ pub(crate) struct RuntimeState {
     /// has not been proven safe; keep the prior behavior of leaking any
     /// still-occupied slot while still freeing the pool allocation itself.
     pub(crate) body_value_pool: Box<core::mem::ManuallyDrop<crate::webcore::body::HiveAllocator>>,
+    /// `Bun.serve`'s `RequestContext` pools.
+    pub(crate) request_pools: crate::server::RequestPools,
     #[cfg(windows)]
     pub(crate) pipe_connect_queues: bun_io::ConnectQueues,
-    pub(crate) request_pools: crate::server::RequestPools,
     /// The wrappers of the running `Bun.cron()` jobs of the main thread under `--hot`, which a reload stops.
     pub(crate) cron_jobs: JsCell<Vec<bun_jsc::Strong>>,
     pub(crate) cron_os_jobs: crate::api::cron_os::OsJobs,
@@ -101,8 +104,7 @@ pub(crate) struct RuntimeState {
     /// Installed while `process.on("memoryPressure", ...)` has a listener.
     pub(crate) memory_pressure_watcher: crate::node::memory_pressure::WatcherSlot,
     pub(crate) browsers: crate::webview::Browsers,
-    /// For `Bun.zstdDecompressSync()`.
-    pub(crate) zstd_tables: JsCell<bun_zstd::SpareTables>,
+    pub(crate) spare_codec_memory: JsCell<crate::node::node_zlib_binding::SpareCodecMemory>,
     /// `bun lint`: what runs the rules of JavaScript plugins in this VM.
     pub(crate) lint: core::cell::OnceCell<Box<crate::cli::lint_js::LintVm>>,
     /// The `uv_loop_t` that addons get for this VM. Stored inline because addons
@@ -232,7 +234,6 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
     let slot = &vm.rare_data().default_client_ssl_ctx;
     if slot.get().is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
-        let cache = ssl_ctx_cache();
         // Mode-neutral CTX (VERIFY_NONE). `us_internal_ssl_attach` overrides
         // each client SSL to VERIFY_PEER + the shared bundled-root store, so
         // `new WebSocket("wss://…")` (which shares this CTX and defaults to
@@ -240,12 +241,9 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
         // weak cache so a `tls.connect()` with default options later resolves
         // to the same CTX rather than building a second one with the same
         // digest. The +1 ref returned here is held, so the entry never tombstones.
-        let ctx = if vm.tls_default_ciphers().is_some() {
-            cache.get_or_create(&crate::socket::tls_true_defaults(vm, false), &mut err)
-        } else {
-            cache.get_or_create_opts(&Default::default(), &mut err)
-        };
-        match ctx {
+        let config = vm.tls_config(Default::default(), false);
+        let opts = config.as_usockets();
+        match SSLContextCache::get_or_create_digest(&opts, opts.digest(), &mut err) {
             Some(ctx) => slot.set(Some(ctx)),
             None => bun_core::Output::panic(format_args!(
                 "default client SSL_CTX init failed: {}",
@@ -273,9 +271,9 @@ fn ssl_ctx_cache_get_or_create(
     opts: &bun_uws::SocketContext::BunSocketContextOptions,
     err: &mut bun_uws::create_bun_socket_error_t,
 ) -> Option<bun_boringssl::c::OwnedSslCtx> {
-    // The WebSocket client alone calls it.
-    bun_removable_features::removable_definition!(WebSocket, ssl_ctx_cache_get_or_create);
-    ssl_ctx_cache().get_or_create_opts(opts, err)
+    bun_removable_features::removable_definition!(Tls, ssl_ctx_cache_get_or_create);
+    bun_removable_features::removable_definition!(HttpClient, ssl_ctx_cache_get_or_create);
+    SSLContextCache::get_or_create_for_client(opts, err)
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -319,7 +317,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         node_fs: JsCell::new(None),
         memory_pressure_watcher: Default::default(),
         browsers: Default::default(),
-        zstd_tables: JsCell::default(),
+        spare_codec_memory: JsCell::default(),
         lint: core::cell::OnceCell::new(),
         uv_loop: crate::napi::uv::UvLoop::new(vm.handle()),
     }));
@@ -529,22 +527,15 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     bun_ast::stmt::data::Store::deinit();
 }
 
-/// `loadPreloads()` — runs `--preload` scripts. Returns the first rejected
-/// preload promise if any.
-///
-/// Error mapping: resolver `Failure` returns the resolver error,
-/// `NotFound` returns `error.ModuleNotFound`,
-/// `JSModuleLoader.import` throwing returns a rejected promise.
-fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<Option<&JSInternalPromise>> {
-    // ── is_in_preload guard ─────────────────────────────────────────────
+/// Imports each `--preload` script once the one before has loaded, and loads `then` after the last. The promise
+/// rejects like the first script that fails, or else settles like the load of `then`.
+fn load_preloads(
+    vm: &VirtualMachine,
+    then: AfterPreloads,
+) -> bun_jsc::CrateResult<&JSInternalPromise> {
     let global = vm.global();
     vm.is_in_preload.set(true);
     bun_jsc::compiled_program::will_run_preloads(global);
-    scopeguard::defer! {
-        vm.is_in_preload.set(false);
-        bun_jsc::compiled_program::did_run_preloads(global);
-    }
-    let kept_for_this_run = vm.preloads_kept_for_reload.take();
 
     let options = &vm.transpiler.get().options;
     if options.rewrite_jest_for_tests && options.vitest_globals {
@@ -554,121 +545,48 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<Option<&JSInternal
             crate::test_runner::jest::Jest::define_vitest_globals,
             global
         )
+        .inspect_err(|_| _ = vm.end_preloads())
         .map_err(|_| bun_jsc::CrateError::JSError)?;
     }
-    let transpiler = vm.transpiler.as_ptr();
-    let top_level_dir = Fs::FileSystem::get().top_level_dir();
-    let global_cache = if vm.standalone_module_graph.is_none() {
-        GlobalCache::read_only
-    } else {
-        GlobalCache::disable
-    };
 
-    // Nothing writes `vm.preload` meanwhile: `reload()` defers while `is_in_preload`.
-    for preload_slice in vm.preload.get() {
-        // Strip "file://".
-        let normalized: &[u8] = preload_slice
-            .strip_prefix(b"file://".as_slice())
-            .unwrap_or(preload_slice);
+    let load = JSInternalPromise::create(global);
+    // The caller reports the error, so don't also report it as an unhandled rejection.
+    load.set_handled();
+    continue_load(vm, load, 0, Fs::FileSystem::get().top_level_dir(), then)
+}
 
-        // node: builtin specifiers bypass the file resolver — JSModuleLoader
-        // resolves them internally, so `bun --import node:*` works like Node's.
-        let module_name = if normalized.starts_with(b"node:") {
-            bun_core::StringView::from_bytes(normalized)
-        } else {
-            // ── resolve ─────────────────────────────────────────────────────
-            // SAFETY: nothing up the stack borrows the resolver.
-            let mut result = match unsafe {
-                (*transpiler).resolver.resolve_and_auto_install(
-                    top_level_dir,
-                    normalized,
-                    ImportKind::Stmt,
-                    global_cache,
-                )
-            } {
-                ResolveResultUnion::Success(r) => r,
-                ResolveResultUnion::Failure(e) => {
-                    if let Some(log) = vm.log.get() {
-                        // SAFETY: `log` outlives what the VM runs.
-                        let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "{} resolving preload {}",
-                                e.name(),
-                                bun_core::fmt::format_json_string_latin1(preload_slice),
-                            ),
-                        );
-                    }
-                    return Err(e.into());
-                }
-                ResolveResultUnion::NotFound => {
-                    if let Some(log) = vm.log.get() {
-                        // SAFETY: `log` outlives what the VM runs.
-                        let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "preload not found {}",
-                                bun_core::fmt::format_json_string_latin1(preload_slice),
-                            ),
-                        );
-                    }
-                    return Err(bun_jsc::CrateError::ModuleNotFound);
-                }
-            };
-
-            // ── import ──────────────────────────────────────────────────────
-            let path_text = result
-                .path()
-                .expect("resolver Success result has a primary path")
-                .text;
-            vm.preload_hash
-                .set(bun_watcher::Watcher::get_hash(path_text));
-            let imports_vitest =
-                crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
-            // SAFETY: nothing up the stack borrows the options.
-            unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
-            bun_core::StringView::from_bytes(path_text)
+/// Returns `load` if there is a preload left, or else the promise of what comes after them.
+fn continue_load<'a>(
+    vm: &'a VirtualMachine,
+    load: &'a JSInternalPromise,
+    index: usize,
+    top_level_dir: &[u8],
+    then: AfterPreloads,
+) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
+    let global = vm.global();
+    if let Some(preload) = vm.preload.get().get(index) {
+        let start = || -> bun_jsc::CrateResult<()> {
+            let pending = [
+                load.to_js(),
+                JSValue::js_number((index + 1) as f64),
+                bun_jsc::ArrayBuffer::create_uint8_array(global, top_level_dir)?,
+                JSValue::js_number(f64::from(then as u8)),
+            ];
+            let pending = JSValue::create_array_from_slice(global, &pending)?;
+            (import_preload(vm, preload, top_level_dir)?.to_js()).then_with_value(
+                global,
+                pending,
+                Bun__onResolvePreload,
+                Bun__onRejectPreload,
+            );
+            Ok(())
         };
-        let promise = match JSModuleLoader::import(global, &module_name) {
-            Ok(p) => p,
-            // Report a preload that fails to resolve the same way as one that fails to load.
-            Err(err) => {
-                let rejected =
-                    JSInternalPromise::rejected_promise_with_caught_exception(global, err)?;
-                // The caller reports the error, so don't also report it as an unhandled rejection.
-                rejected.set_handled();
-                return Ok(Some(rejected));
-            }
-        };
-
-        vm.set_pending_internal_promise(Some(promise));
-        let _protected = promise.to_js().protected();
-
-        // ── wait ────────────────────────────────────────────────────────
-        if crate::test_runner::jest::Jest::runner().is_some() {
-            let never_loads = vm.wait_for_test_runner_load(format_args!(
-                "preload {}",
-                bun_core::fmt::format_json_string_latin1(preload_slice),
-            ));
-            if let Some(rejected) = never_loads {
-                return Ok(Some(rejected));
-            }
-        } else {
-            let _ = vm.wait_for_promise(AnyPromise(promise));
-        }
-
-        if promise.status() == PromiseStatus::Rejected {
-            return Ok(Some(promise));
-        }
-        // A stop was requested (worker terminate()/exit) while it loaded: the
-        // caller checks the same and shuts down; load nothing more.
-        if !vm.script_allowed() {
-            return Ok(None);
-        }
-        // `_protected` drops here → unprotect.
+        start().inspect_err(|_| _ = vm.end_preloads())?;
+        vm.set_pending_internal_promise(Some(load));
+        return Ok(load);
     }
+    let kept_for_this_run = vm.end_preloads();
+    let transpiler = vm.transpiler.as_ptr();
 
     // Under --isolate each test file gets
     // a fresh global, so preloads must re-execute for every file. Otherwise,
@@ -693,7 +611,132 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<Option<&JSInternal
         }
     }
 
-    Ok(None)
+    vm.load_after_preloads(then)
+}
+
+/// `None` if `bun test` gave up on it.
+fn current_load(vm: &VirtualMachine, load: JSValue) -> Option<&JSInternalPromise> {
+    (vm.pending_internal_promise()).filter(|current| current.to_js() == load)
+}
+
+pub(crate) fn on_resolve_preload(
+    cx: &mut JsScope<'_>,
+    _: JsLocal<'_>,
+    pending: JsLocal<'_>,
+) -> JsResult<()> {
+    let vm = cx.global().bun_vm();
+    let get = |i| pending.to_js().get_direct_index(vm.global(), i);
+    let Some(load) = current_load(vm, get(0)?) else {
+        return Ok(());
+    };
+    let index = get(1)?.as_number() as usize;
+    let top_level_dir = get(2)?.as_array_buffer(vm.global()).unwrap();
+    let then = AfterPreloads::ALL[get(3)?.as_number() as usize];
+    let next = continue_load(vm, load, index, top_level_dir.byte_slice(), then)
+        .or_else(|err| vm.reject_failed_load(err))?;
+    if !ptr::eq(next, load) {
+        load.pipe_from(vm.global(), next);
+    }
+    Ok(())
+}
+
+pub(crate) fn on_reject_preload(
+    cx: &mut JsScope<'_>,
+    error: JsLocal<'_>,
+    pending: JsLocal<'_>,
+) -> JsResult<()> {
+    let vm = cx.global().bun_vm();
+    let Some(load) = current_load(vm, pending.to_js().get_direct_index(vm.global(), 0)?) else {
+        return Ok(());
+    };
+    vm.end_preloads();
+    load.reject(vm.global(), Ok(error.to_js()))
+}
+
+/// Error mapping: resolver `Failure` returns the resolver error,
+/// `NotFound` returns `error.ModuleNotFound`,
+/// `JSModuleLoader.import` throwing returns a rejected promise.
+fn import_preload<'a>(
+    vm: &'a VirtualMachine,
+    preload_slice: &[u8],
+    top_level_dir: &[u8],
+) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
+    let global = vm.global();
+    let transpiler = vm.transpiler.as_ptr();
+    let global_cache = if vm.standalone_module_graph.is_none() {
+        GlobalCache::read_only
+    } else {
+        GlobalCache::disable
+    };
+
+    // Strip "file://".
+    let normalized: &[u8] = preload_slice
+        .strip_prefix(b"file://".as_slice())
+        .unwrap_or(preload_slice);
+
+    // node: builtin specifiers bypass the file resolver — JSModuleLoader
+    // resolves them internally, so `bun --import node:*` works like Node's.
+    let module_name = if normalized.starts_with(b"node:") {
+        bun_core::StringView::from_bytes(normalized)
+    } else {
+        // ── resolve ─────────────────────────────────────────────────────
+        // SAFETY: nothing up the stack borrows the resolver.
+        let mut result = match unsafe {
+            (*transpiler).resolver.resolve_and_auto_install(
+                top_level_dir,
+                normalized,
+                ImportKind::Stmt,
+                global_cache,
+            )
+        } {
+            ResolveResultUnion::Success(r) => r,
+            ResolveResultUnion::Failure(e) => {
+                if let Some(log) = vm.log.get() {
+                    // SAFETY: `log` outlives what the VM runs.
+                    let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "could not resolve the preload {1}: {0}",
+                            e.name(),
+                            bun_core::fmt::format_json_string_latin1(preload_slice),
+                        ),
+                    );
+                }
+                return Err(e.into());
+            }
+            ResolveResultUnion::NotFound => {
+                if let Some(log) = vm.log.get() {
+                    // SAFETY: `log` outlives what the VM runs.
+                    let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "preload not found: {}",
+                            bun_core::fmt::format_json_string_latin1(preload_slice),
+                        ),
+                    );
+                }
+                return Err(bun_jsc::CrateError::ModuleNotFound);
+            }
+        };
+
+        // ── import ──────────────────────────────────────────────────────
+        let path_text = result
+            .path()
+            .expect("resolver Success result has a primary path")
+            .text;
+        vm.preload_hash
+            .set(bun_watcher::Watcher::get_hash(path_text));
+        let imports_vitest =
+            crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
+        // SAFETY: nothing up the stack borrows the options.
+        unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+        bun_core::StringView::from_bytes(path_text)
+    };
+    // Report a preload that fails to resolve the same way as one that fails to load.
+    Ok(JSModuleLoader::import(global, &module_name)
+        .or_else(|err| JSInternalPromise::rejected_promise_with_caught_exception(global, err))?)
 }
 
 /// `ensureDebugger(block_until_connected)` — no-op when no debugger.
@@ -734,7 +777,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // the `has_pending_immediate` read below is correct.
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
-    let has_yielded_tasks = el.promote_yield_tasks();
+    let has_yielded_tasks = el.promote_yield_tasks(loop_.internal_loop_data.is_ticking());
 
     // ── pending unref ───────────────────────────────────────────────────
     let pending_unref = vm.take_pending_unref();
@@ -782,8 +825,6 @@ fn auto_tick(vm: &VirtualMachine) {
             || uv_idle_started
             || el.immediate_task_count() > 0
             || el.has_pending_tasks();
-        // Fold the QUIC deadline into the poll timeout.
-        let quic_next_tick_us = loop_.internal_loop_data.quic_next_tick_us();
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
         if loop_.is_active() {
             // Before `get_timeout`: the first call arms the idle GC timer, and a
@@ -793,13 +834,8 @@ fn auto_tick(vm: &VirtualMachine) {
             // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
             // and so is the hook: NOW_NS_UNKNOWN means it took none.
             let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout = state.timer.get_timeout(
-                &mut timespec,
-                has_pending_immediate,
-                quic_next_tick_us,
-                vm,
-                &mut now,
-            );
+            let have_timeout =
+                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
             loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
         } else {
@@ -835,7 +871,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     let loop_ = el.usockets_loop();
 
     el.tick_immediate_tasks();
-    let has_yielded_tasks = el.promote_yield_tasks();
+    let has_yielded_tasks = el.promote_yield_tasks(loop_.internal_loop_data.is_ticking());
 
     let pending_unref = vm.take_pending_unref();
     if pending_unref > 0 {
@@ -856,7 +892,6 @@ fn auto_tick_active(vm: &VirtualMachine) {
             || uv_idle_started
             || el.immediate_task_count() > 0
             || el.has_pending_tasks();
-        let quic_next_tick_us = loop_.internal_loop_data.quic_next_tick_us();
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
         if loop_.is_active() {
             // Before `get_timeout` — see the matching call in `auto_tick`.
@@ -865,13 +900,8 @@ fn auto_tick_active(vm: &VirtualMachine) {
             // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
             // and so is the hook: NOW_NS_UNKNOWN means it took none.
             let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout = state.timer.get_timeout(
-                &mut timespec,
-                has_pending_immediate,
-                quic_next_tick_us,
-                vm,
-                &mut now,
-            );
+            let have_timeout =
+                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
             loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
         } else {
@@ -992,8 +1022,7 @@ fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>>
     loader.map(|it| bun_aot::module_keys::name_of_text(it, blob.shared_view()))
 }
 
-/// `Response::get_blob_without_call_frame` /
-/// `Request::get_blob_without_call_frame`. Downcasts
+/// `blob()` of a `Response` or `Request`. Downcasts
 /// `value` to a `Response`/`Request` (whose data shapes + `BodyMixin` impl live
 /// in this crate, above `bun_jsc` / `bun_js_parser_jsc`) and returns its body
 /// Blob wrapped in a resolved Promise; `Ok(None)` to fall through to the
@@ -1002,12 +1031,18 @@ fn body_mixin_get_blob(
     value: JSValue,
     global: &JSGlobalObject,
 ) -> bun_jsc::JsResult<Option<JSValue>> {
-    use crate::webcore::body::BodyMixin as _;
+    use crate::webcore::body::{Action, BodyMixin as _};
+    use bun_removable_features::removable_body_behind_value;
+    let cx = global.js_thread_of_caller();
     if let Some(resp) = value.as_class_ref::<crate::webcore::Response>() {
-        return Ok(Some(resp.get_blob_without_call_frame(global)?));
+        return removable_body_behind_value!(Bodies, {
+            resp.read_body(&cx, Action::GetBlob).map(Some)
+        });
     }
     if let Some(req) = value.as_class_ref::<crate::webcore::Request>() {
-        return Ok(Some(req.get_blob_without_call_frame(global)?));
+        return removable_body_behind_value!(Bodies, {
+            req.read_body(&cx, Action::GetBlob).map(Some)
+        });
     }
     Ok(None)
 }
@@ -1032,10 +1067,11 @@ fn load_standalone_sourcemap(
 /// Called on the JS thread (the `CHILD_SINGLETON` static is JS-thread-only).
 pub(crate) fn ipc_child_singleton_deinit() {
     // `InternalMsgHolder`'s owned fields (`Strong`s, map, `Vec`) all impl
-    // `Drop`; taking the `Option` runs them.
+    // `Drop`; taking the `Option` runs them. What node:cluster hasn't read yet stays for it.
     // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
     unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get()).take();
+        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get())
+            .take_if(|holder| holder.is_ready());
     }
 }
 
@@ -2161,7 +2197,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                                     }
                                     e => global_object.throw_error(
                                         bun_jsc::CrateError::from(e),
-                                        "converting module to JavaScript",
+                                        "Failed to convert the module to JavaScript",
                                     ),
                                 }
                                 .into());
@@ -3428,9 +3464,9 @@ fn unreadable_file_error(
         None,
         bun_ast::Loc::EMPTY,
         format_args!(
-            "{} reading \"{}\"",
-            bstr::BStr::new(error.name()),
+            "Could not read \"{}\": {}",
             bstr::BStr::new(path),
+            bun_core::coreutils_error_map::Described(error.name()),
         ),
     );
     Some(bun_jsc::virtual_machine::process_fetch_log(

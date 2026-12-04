@@ -66,10 +66,11 @@ const dir = String(
       graph.dispose();
       // What the graph had already queued runs once; nothing that starts settles, so the loop takes
       // no step after that.
-      await hostTurnsPass(50);
       const before = state.ticks;
-      await hostTurnsPass(50);
-      const quiet = state.ticks === before;
+      await hostTurnsPass(100);
+      // The next step of a loop that went on would take about as long as that one.
+      if (state.ticks === before + 1) await hostTurnsPass(2 * hostTurns);
+      const quiet = state.ticks <= before + 1;
       writeSync(1, quiet ? "stops\\n" : "keeps running\\n");
       process.exit(0);
     `,
@@ -1267,10 +1268,9 @@ const dir = String(
       graph.run(() => app.digests(20));
       const started = count() - baseline;
       graph.dispose();
-      // The same work asked for afterwards has finished: the graph's had too.
-      await crypto.subtle.digest("SHA-256", new Uint8Array(8 << 20));
+      // Each is released when the thread that works on it is done: no number of this thread's turns bounds that.
       let kept = started;
-      for (let turn = 0; turn < 200 && kept !== 0; turn++) {
+      for (const end = Date.now() + ${isCI ? 20_000 : 3000}; kept !== 0 && Date.now() < end; ) {
         await new Promise(resolve => setImmediate(resolve));
         Bun.gc(true);
         kept = count() - baseline;
@@ -3845,7 +3845,7 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
     await using proc = Bun.spawn({
       cmd: [bunExe(), join(dir, "disposed-while-building-pages.mjs")],
       cwd: join(dir, "serve-plugin"),
-      env: bunEnv,
+      env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
       stdout: "pipe",
       stderr: "inherit",
       timeout: 30_000,

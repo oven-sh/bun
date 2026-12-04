@@ -10,8 +10,8 @@ use crate::ir::{
 };
 use crate::load::ProgramFile;
 use crate::lower::{
-    CheckerTypeId, FamilyFacts, Fragment, ModuleFragment, NameOfHeir, ObjectTypeKey, SaidTypes,
-    SharedTables, TableLengths,
+    AppendedText, CheckerTypeId, FamilyFacts, Fragment, ModuleFragment, NameOfHeir, ObjectTypeKey,
+    SaidTypes, SharedTables, TableLengths,
 };
 use bun_sema::check::aot::TypeIdentity;
 use bun_sema::erasure::PackedTypeRanges;
@@ -106,6 +106,11 @@ impl LinkUnit {
     pub fn take_erased_type_ranges(&mut self) -> Option<(ProgramFile, PackedTypeRanges)> {
         let types = self.module.erased_type_ranges.take()?;
         Some((self.file, types))
+    }
+
+    pub fn take_appended_texts(&mut self) -> Option<(ProgramFile, Vec<AppendedText>)> {
+        let texts = core::mem::take(&mut self.module.appended_texts);
+        (!texts.is_empty()).then_some((self.file, texts))
     }
 
     pub fn note_commit(&self, said_types: &SaidTypes) {

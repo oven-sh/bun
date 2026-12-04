@@ -3393,13 +3393,13 @@ describe("flags", () => {
 
     expect(await box.run(["--cafile", "absent.pem", "tool"])).toEqual({
       stdout: "",
-      stderr: expect.stringContaining(`could not find CA file: '${join(realpathSync(box.cwd), "absent.pem")}'`),
+      stderr: expect.stringContaining(`could not find the CA file '${join(realpathSync(box.cwd), "absent.pem")}'`),
       exitCode: 1,
       requests: [],
     });
     expect(await box.run(["--ca=invalid", "tool"])).toEqual({
       stdout: "",
-      stderr: expect.stringContaining("the CA is invalid"),
+      stderr: expect.stringContaining('the "ca" setting holds no valid certificate'),
       exitCode: 1,
       requests: [],
     });

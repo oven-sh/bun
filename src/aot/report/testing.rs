@@ -174,7 +174,11 @@ impl<'a> ReportFixture<'a> {
         ReportFixture {
             records,
             statistics: Statistics::default(),
-            options: AotOptions::default(),
+            // The thread pool has no threads in a unit test.
+            options: AotOptions {
+                thread_count: std::num::NonZero::new(1),
+                ..AotOptions::default()
+            },
             used_features: UsedFeatures {
                 features: Vec::new(),
                 causes: Vec::new(),

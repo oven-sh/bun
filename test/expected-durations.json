@@ -14512,6 +14512,13 @@
     "windows": 600,
     "windows-aarch64": 900
   },
+  "js/node/child_process/child-process-exit-in-close.test.ts": {
+    "default": 1000,
+    "asan": 3000,
+    "musl": 1000,
+    "windows": 100,
+    "windows-aarch64": 100
+  },
   "js/node/child_process/child-process-rlimit-nofile.test.ts": {
     "default": 100,
     "asan": 240,

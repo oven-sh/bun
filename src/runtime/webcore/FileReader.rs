@@ -498,7 +498,9 @@ impl FileReader {
         self.pending_value
             .with_mut(|p| p.clear_without_deallocation());
         self.reader.update_ref(false);
-        if !self.reader.is_done() {
+        if self.reader.is_done() {
+            self.io_ref.set(None);
+        } else {
             self.on_read_result(self.reader.close());
         }
     }

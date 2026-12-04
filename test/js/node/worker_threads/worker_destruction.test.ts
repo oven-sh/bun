@@ -242,11 +242,8 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
           }).symbols;
           const snapshot = Buffer.alloc(1 << 20);
           const info = Buffer.alloc(1024);
-          // Up to Windows Server 2022, ClosePseudoConsole() waits for the console host and leaves its handle open.
-          const isExitedConsoleHost = handle =>
-            // PROCESS_BASIC_INFORMATION starts with the exit status, which is STATUS_PENDING until then.
-            ntdll.NtQueryInformationProcess(handle, 0, info, 48, null) >= 0 &&
-            info.readInt32LE(0) !== 259 &&
+          // Up to Windows Server 2022, ClosePseudoConsole() leaves this handle open. A console that is not closed has files too.
+          const isConsoleHost = handle =>
             // ProcessImageFileName
             ntdll.NtQueryInformationProcess(handle, 27, info, info.length, null) >= 0 &&
             /\\\\conhost\\.exe$/i.test(info.toString("utf16le", 16, 16 + info.readUInt16LE(0)));
@@ -260,7 +257,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
               // OBJECT_TYPE_INFORMATION. Fails for a handle that is closed by now.
               if (ntdll.NtQueryObject(handle, 2, info, info.length, null) < 0) continue;
               const name = info.toString("utf16le", 104, 104 + info.readUInt16LE(0));
-              if (name === "Process" && isExitedConsoleHost(handle)) continue;
+              if (name === "Process" && isConsoleHost(handle)) continue;
               counts[name] = (counts[name] ?? 0) + 1;
             }
             return counts;

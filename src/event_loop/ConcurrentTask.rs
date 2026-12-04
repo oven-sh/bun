@@ -77,6 +77,7 @@ pub mod task_tag {
         HTMLRewriterBackgroundPull,
         JSBundleCompletionTask,
         JSCDeferredWorkTask,
+        MacroInvocation,
         NapiAsyncWork,            // FinishedAsyncWork
         NapiFinalizerTask,
         NativePromiseContextDeferredDerefTask,

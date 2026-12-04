@@ -611,6 +611,63 @@ describe.concurrent("the thread that runs macros", () => {
     });
   });
 
+  test.each(["function", "async function"])("runs what a %s has queued before the caller goes on", async kind => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `
+        process.nextTick(() => {});
+        export ${kind} m() {
+          queueMicrotask(() => (Bun.sleepSync(100), console.log("microtask")));
+          process.nextTick(() => console.log("tick"));
+          return typeof globalThis.fromProgram;
+        }`,
+      "a.ts": page,
+      "b.ts": page,
+      "index.ts": `globalThis.fromProgram = 1;\nconsole.log(require("./a.ts").result);\nconsole.log(require("./b.ts").result);`,
+    });
+    const call = ["tick", "microtask", "undefined"];
+    expect({ lines, stderr, exitCode }).toEqual({ lines: [...call, ...call], stderr: "", exitCode: 0 });
+  });
+
+  test("answers a call before it runs the next one", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `
+        import { existsSync } from "node:fs";
+        let calls = 0;
+        export function m() {
+          if (++calls === 2) Bun.sleepSync(200);
+          if (calls === 4) for (let i = 0; i < 300 && !existsSync("answered-3"); i++) Bun.sleepSync(10);
+          return calls + (existsSync("answered-3") ? " after 3" : "");
+        }`,
+      "index.ts": `
+        const call = async () => {
+          const result = (await new Bun.Transpiler().transform(${JSON.stringify(page)})).split('"')[1];
+          require("node:fs").writeFileSync("answered-" + result, "");
+          return result;
+        };
+        await call();
+        console.log((await Promise.all([call(), call(), call()])).sort().join());`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["2,3,4 after 3"], stderr: "", exitCode: 0 });
+  });
+
+  test("exits while other calls are queued", async () => {
+    const names = Array.from({ length: 8 }, (_, i) => `page${i}.ts`);
+    const { lines, stderr, exitCode } = await run(
+      {
+        "m.ts": `
+          let calls = 0;
+          export function m() {
+            console.log(++calls);
+            if (calls === 2) Bun.sleepSync(100), process.exit(3);
+          }`,
+        ...Object.fromEntries(names.map(name => [name, page])),
+        "index.ts": `require("./page0.ts");\nawait Bun.build({ entrypoints: ${JSON.stringify(names)} });`,
+      },
+      { BUN_DESTRUCT_VM_ON_EXIT: "1" },
+    );
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["1", "2"], stderr: "", exitCode: 3 });
+  });
+
   test("has its own plugins", async () => {
     const plugin = (text: string) =>
       `Bun.plugin({ name: "foo", setup(build) { build.onLoad({ filter: /\\.foo$/ }, () => ({ exports: { default: "${text}" }, loader: "object" })); } });`;
@@ -718,9 +775,12 @@ describe.concurrent("the thread that runs macros", () => {
     expect({ stdout: lines.join(""), exitCode }).toEqual({ stdout: "", exitCode: 1 });
   });
 
-  test("prints what a macro throws", async () => {
+  test.each([
+    `throw new Error("thrown");`,
+    `return Bun.sleep(1).then(() => ({ get a() { throw new Error("thrown"); } }));`,
+  ])("prints what a macro throws: %s", async body => {
     const { lines, stderr, exitCode } = await run({
-      "m.ts": `export function m() {\n  throw new Error("thrown");\n}\n`,
+      "m.ts": `export function m() {\n  ${body}\n}\n`,
       "index.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log(m());`,
     });
     expect(stderr.match(/^error: .*/gm)).toEqual(["error: thrown", "error: This macro threw an exception"]);

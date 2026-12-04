@@ -2,7 +2,7 @@
 
 use core::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
@@ -11,12 +11,15 @@ use bun_collections::{HashMap, VecExt};
 use bun_core::Output;
 use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
+use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 
 use crate::Error;
 use bun_js_parser::Macro::MacroContext;
 
 use crate::expr_jsc::ExprJsc;
+use crate::generated_bindgen::macros::Bun__Macro__onSettled;
 use bun_jsc::ConsoleObject::formatter::Tag;
+use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_promise::Status;
 use bun_jsc::js_property_iterator::JSPropertyIteratorOptions;
 use bun_jsc::virtual_machine::{
@@ -147,14 +150,20 @@ fn call_macro(
 
     Output::flush();
 
-    static THREAD: OnceLock<crate::Result<MacroThread>> = OnceLock::new();
+    static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         // SAFETY: the contract of `MacroContext::new`.
-        MacroThread::start(unsafe { &*transpiler }.env().clone_loaded()?)
+        start_thread(unsafe { &*transpiler }.env().clone_loaded()?)
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
-    match thread.call(input_specifier, function_name, args, ctx.last_argument) {
+    match Invocation::post_and_wait(
+        thread,
+        input_specifier,
+        function_name,
+        args,
+        ctx.last_argument,
+    ) {
         Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
         Err(Failure::Error(err)) => Err(err),
         Err(Failure::Message(text)) => {
@@ -229,76 +238,38 @@ enum Failure {
     Message(String),
 }
 
-struct Call {
-    path: &'static [u8],
-    function_name: &'static [u8],
-    args: &'static [Expr],
-    last_argument: Option<&'static [u8]>,
-    answer: SyncSender<Result<Vec<Node>, Failure>>,
-}
-
-// SAFETY: the thread that owns what `args` points to sleeps until the answer.
-unsafe impl Send for Call {}
-
-struct MacroThread {
-    vm: VmHandle,
-    calls: Sender<Call>,
-}
-
-impl MacroThread {
-    fn start(mut env: DotEnvLoader) -> crate::Result<MacroThread> {
-        let (calls, inbox) = channel();
-        let (started, has_started) = sync_channel(1);
-        let thread = std::thread::Builder::new()
-            .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
-            .spawn(move || {
-                // LSan does not scan the JS heap, and this VM is never torn down.
-                bun_core::asan::disable_leak_checks_on_current_thread();
-                Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
-                let mut log = Log::init();
-                match init_vm(&mut log, &mut env) {
-                    Ok(vm) => {
-                        let _ = started.send(Ok(vm.handle()));
-                        vm.run_with_api_lock(|| run_event_loop(vm, &inbox))
-                    }
-                    Err(err) => {
-                        let _ = log.print(Output::error_writer());
-                        Output::flush();
-                        let _ = started.send(Err(err));
-                        // A VM that failed to configure still points to `log` and `env`.
+fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
+    let (started, has_started) = sync_channel(1);
+    let thread = std::thread::Builder::new()
+        .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
+        .spawn(move || {
+            // LSan does not scan the JS heap, and this VM is alive when the program exits.
+            bun_core::asan::disable_leak_checks_on_current_thread();
+            Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
+            let mut log = Log::init();
+            match init_vm(&mut log, &mut env) {
+                Ok(vm) => {
+                    let _ = started.send(Ok(vm.handle()));
+                    vm.run_with_api_lock(|| {
                         loop {
-                            std::thread::park();
+                            vm.tick();
+                            vm.event_loop().auto_tick_asleep();
                         }
+                    })
+                }
+                Err(err) => {
+                    let _ = log.print(Output::error_writer());
+                    Output::flush();
+                    let _ = started.send(Err(err));
+                    // A VM that failed to configure still points to `log` and `env`.
+                    loop {
+                        std::thread::park();
                     }
                 }
-            });
-        drop(thread.map_err(|_| Error::MacroLoadError)?);
-        let vm = has_started.recv().expect("sent above")?;
-        Ok(MacroThread { vm, calls })
-    }
-
-    fn call(
-        &self,
-        path: &[u8],
-        function_name: &[u8],
-        args: &[Expr],
-        last_argument: Option<&[u8]>,
-    ) -> Result<Vec<Node>, Failure> {
-        let (answer, answered) = sync_channel(1);
-        // SAFETY: the macro thread reads them only before it answers.
-        let call = unsafe {
-            Call {
-                path: bun_ptr::detach_lifetime(path),
-                function_name: bun_ptr::detach_lifetime(function_name),
-                args: bun_ptr::detach_lifetime(args),
-                last_argument: last_argument.map(|bytes| bun_ptr::detach_lifetime(bytes)),
-                answer,
             }
-        };
-        self.calls.send(call).expect("the thread does not end");
-        self.vm.wake();
-        answered.recv().expect("every call is answered")
-    }
+        });
+    drop(thread.map_err(|_| Error::MacroLoadError)?);
+    has_started.recv().expect("sent above")
 }
 
 fn init_vm(log: &mut Log, env: &mut DotEnvLoader) -> crate::Result<&'static VirtualMachine> {
@@ -327,54 +298,11 @@ fn init_vm(log: &mut Log, env: &mut DotEnvLoader) -> crate::Result<&'static Virt
     Ok(vm)
 }
 
-fn run_event_loop(vm: &'static VirtualMachine, inbox: &Receiver<Call>) -> ! {
-    let mut waiting: Vec<(Invocation, Strong)> = Vec::new();
-    loop {
-        vm.tick();
-        let has_settled = |(_, promise): &mut (Invocation, Strong)| {
-            promise.get().as_any_promise().expect("a promise").status() != Status::Pending
-        };
-        let ready: Vec<_> = (waiting.extract_if(.., has_settled))
-            .map(|(invocation, promise)| (invocation, Some(promise)))
-            .chain(inbox.try_iter().map(|call| (Invocation::new(call), None)))
-            .collect();
-        for (mut invocation, promise) in ready {
-            let scope = vm.enter_event_loop_scope();
-            let answer = match invocation.advance(vm, promise.as_ref().map(Strong::get)) {
-                Ok(nodes) => Ok(nodes),
-                Err(Interruption::Failed(failure)) => Err(failure),
-                Err(Interruption::Threw(err)) => {
-                    let _ = jsc::task::report_error_or_terminate(vm.global(), err);
-                    Err(Failure::Error(Error::MacroFailed))
-                }
-                Err(Interruption::Pending(promise)) => {
-                    waiting.push((invocation, promise));
-                    // The end of `scope` runs microtasks, which can settle it.
-                    vm.event_loop().wakeup();
-                    continue;
-                }
-            };
-            drop(scope);
-            Output::flush();
-            let _ = invocation.call.answer.send(answer);
-            vm.event_loop().wakeup();
-        }
-        vm.event_loop().auto_tick_asleep();
-    }
-}
-
 /// Why [`Invocation::advance`] has no value.
 enum Interruption {
-    Pending(Strong),
+    Pending(JSValue),
     Threw(JsError),
     Failed(Failure),
-}
-
-impl Interruption {
-    fn pending(vm: &VirtualMachine, promise: jsc::AnyPromise<'_>) -> Self {
-        promise.set_handled(vm.jsc_vm());
-        Interruption::Pending(Strong::create(promise.as_value(), vm.global()))
-    }
 }
 
 impl From<JsError> for Interruption {
@@ -395,26 +323,90 @@ impl From<String> for Interruption {
     }
 }
 
-struct Invocation {
-    call: Call,
+pub struct Invocation {
+    path: &'static [u8],
+    function_name: &'static [u8],
+    args: &'static [Expr],
+    last_argument: Option<&'static [u8]>,
+    answer: SyncSender<Result<Vec<Node>, Failure>>,
     /// `None` until the macro has been called.
     conversion: Option<Conversion>,
+    /// The promise of the last [`Interruption::Pending`].
+    awaited: Option<Strong>,
+}
+
+impl BoxedTask for Invocation {
+    const TAG: TaskTag = task_tag::MacroInvocation;
+    fn release_unrun(self: Box<Self>) {}
+    fn context(&self) -> ContextId {
+        ContextId::NONE
+    }
+}
+
+pub(crate) fn on_settled(js: &mut JsScope<'_>, _: JsLocal<'_>, invocation: *mut Invocation) {
+    // SAFETY: from `Invocation::run`, and a promise settles once.
+    let invocation = unsafe { bun_core::heap::take(invocation) };
+    js.global()
+        .bun_vm()
+        .enqueue_task(Task::from_boxed(invocation));
 }
 
 impl Invocation {
-    fn new(call: Call) -> Self {
-        Invocation {
-            call,
-            conversion: None,
-        }
+    fn post_and_wait(
+        vm: &VmHandle,
+        path: &[u8],
+        function_name: &[u8],
+        args: &[Expr],
+        last_argument: Option<&[u8]>,
+    ) -> Result<Vec<Node>, Failure> {
+        let (answer, answered) = sync_channel(1);
+        // SAFETY: the macro thread reads them only before it answers, and this thread sleeps until then.
+        let invocation = unsafe {
+            Invocation {
+                path: bun_ptr::detach_lifetime(path),
+                function_name: bun_ptr::detach_lifetime(function_name),
+                args: bun_ptr::detach_lifetime(args),
+                last_argument: last_argument.map(|bytes| bun_ptr::detach_lifetime(bytes)),
+                answer,
+                conversion: None,
+                awaited: None,
+            }
+        };
+        drop(vm.post::<Invocation>(Box::new(invocation)));
+        answered.recv().unwrap_or_else(|_| {
+            // A macro has called `process.exit()`.
+            loop {
+                std::thread::park();
+            }
+        })
     }
 
-    /// `settled` is the promise of the last [`Interruption::Pending`].
-    fn advance(
-        &mut self,
-        vm: &'static VirtualMachine,
-        settled: Option<JSValue>,
-    ) -> Result<Vec<Node>, Interruption> {
+    pub fn run(mut self: Box<Self>, vm: &'static VirtualMachine) {
+        let answer = match self.advance(vm) {
+            Ok(nodes) => Ok(nodes),
+            Err(Interruption::Failed(failure)) => Err(failure),
+            Err(Interruption::Threw(err)) => {
+                let _ = jsc::task::report_error_or_terminate(vm.global(), err);
+                Err(Failure::Error(Error::MacroFailed))
+            }
+            Err(Interruption::Pending(promise)) => {
+                self.awaited = Some(Strong::create(promise, vm.global()));
+                return promise.then(
+                    vm.global(),
+                    bun_core::heap::into_raw(self),
+                    Bun__Macro__onSettled,
+                    Bun__Macro__onSettled,
+                );
+            }
+        };
+        // The caller may exit as soon as it has the answer.
+        vm.drain_microtasks();
+        Output::flush();
+        let _ = self.answer.send(answer);
+    }
+
+    fn advance(&mut self, vm: &'static VirtualMachine) -> Result<Vec<Node>, Interruption> {
+        let settled = self.awaited.as_ref().map(Strong::get);
         if let Some(conversion) = &mut self.conversion {
             return conversion.run(vm, settled.expect("it waited"));
         }
@@ -424,20 +416,20 @@ impl Invocation {
         if bun_core::env::IS_DEBUG {
             bun_core::prettyln!(
                 "<r><d>[macro]<r> call <d><b>{}<r>",
-                bstr::BStr::new(self.call.function_name)
+                bstr::BStr::new(self.function_name)
             );
         }
 
         let global = vm.global();
-        let mut args = Vec::with_capacity(self.call.args.len() + 1);
-        for arg in self.call.args {
+        let mut args = Vec::with_capacity(self.args.len() + 1);
+        for arg in self.args {
             let value = arg.to_js(global).map_err(|err| match err {
                 ToJSError::JSError => Interruption::Threw(JsError::Thrown),
                 err => Error::from(err).into(),
             })?;
             args.push(Strong::create(value, global));
         }
-        if let Some(bytes) = self.call.last_argument {
+        if let Some(bytes) = self.last_argument {
             let value = bun_removable_features::removable_body_behind_value!(StructuredClone, {
                 JSValue::deserialize(bytes, global)
             })?;
@@ -455,7 +447,7 @@ impl Invocation {
     ) -> Result<Option<JSValue>, Interruption> {
         let mut specifier = [0u8; 64];
         let mut specifier_len: u32 = 0;
-        let (path, name) = (self.call.path, self.call.function_name);
+        let (path, name) = (self.path, self.function_name);
         let id = MacroEntryPoint::generate_id(path, name, &mut specifier, &mut specifier_len);
         let registered = || vm.macros.get().get(&id).map(Strong::get);
 
@@ -465,7 +457,7 @@ impl Invocation {
             }
             let specifier = &specifier[..specifier_len as usize];
             return Err(match vm.load_macro_entry_point(path, name, specifier, id) {
-                Ok(promise) => Interruption::pending(vm, jsc::AnyPromise(promise)),
+                Ok(promise) => Interruption::Pending(promise.to_js()),
                 Err(jsc::CrateError::JSError) => Interruption::Threw(JsError::Thrown),
                 Err(err) => Error::from(err).into(),
             });
@@ -612,7 +604,7 @@ impl Conversion {
             Tag::Promise => {
                 let promise = value.as_any_promise().expect("Unexpected promise type");
                 if promise.status() == Status::Pending {
-                    return Err(Interruption::pending(vm, promise));
+                    return Err(Interruption::Pending(value));
                 }
                 let result = promise.result(vm.jsc_vm());
                 if promise.status() == Status::Rejected

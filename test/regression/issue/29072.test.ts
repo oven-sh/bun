@@ -56,6 +56,7 @@ test.skipIf(!isLinux)("os.freemem() uses MemAvailable, not MemFree (#29072)", ()
   expect(info.MemFree).toBeGreaterThan(0);
 
   const free = freemem();
+  const after = parseMeminfo();
   const total = totalmem();
 
   // Sanity: free is positive and bounded by total.
@@ -71,7 +72,8 @@ test.skipIf(!isLinux)("os.freemem() uses MemAvailable, not MemFree (#29072)", ()
   // than the MemAvailable–MemFree gap on any host with a populated
   // page cache (which every CI runner has by the time a test runs).
   const tolerance = 64 * 1024 * 1024;
-  expect(Math.abs(free - info.MemAvailable)).toBeLessThanOrEqual(tolerance);
+  expect(free).toBeGreaterThanOrEqual(Math.min(info.MemAvailable, after.MemAvailable) - tolerance);
+  expect(free).toBeLessThanOrEqual(Math.max(info.MemAvailable, after.MemAvailable) + tolerance);
 
   // Additionally, when the gap between MemAvailable and MemFree is
   // clearly larger than the fluctuation tolerance (the overwhelming

@@ -1581,14 +1581,12 @@ impl Checker<'_, '_> {
         }
         if self.aliases_of_properties.0 != file {
             let until = self.unresolved_until(file);
-            let first_mark = if until == 0 {
-                0
-            } else {
-                self.first_mark_of_missing(file)
+            let first_marks = match until {
+                0 => Vec::new(),
+                _ => self.first_marks_of_missing(file),
             };
-            self.aliases_of_properties = (file, until, first_mark);
+            self.aliases_of_properties = (file, until, first_marks);
         }
-        let (_, unresolved_until, first_mark) = self.aliases_of_properties;
         let Ok(i) = bound.free_idents.binary_search_by_key(&e, |ident| ident.0) else {
             return;
         };
@@ -1596,7 +1594,7 @@ impl Checker<'_, '_> {
         // `checkAndReportErrorForUsingNamespaceAsTypeOrValue`, `checkAndReportErrorForUsingTypeAsValue`: there's no
         // suggestion for a name that has another meaning.
         let pos = self.hir(file)[e].pos;
-        if pos >= unresolved_until
+        if pos >= self.aliases_of_properties.1
             || super::errors_enums_names::is_primitive_type_name(self.atoms().bytes(name))
             || files
                 .resolve_name(file, scope, name, SymFlags::all())
@@ -1604,12 +1602,20 @@ impl Checker<'_, '_> {
         {
             return;
         }
-        // The check of an earlier file resolves the aliases. The file's own check doesn't, after it has marked a name.
+        // The check of an earlier file resolves the aliases. The file's own check doesn't resolve the ones in reach of a
+        // name that it has marked.
+        let mut marked = Vec::new();
         match self.task.file {
             Some(visited) if visited == file => {
-                if pos >= first_mark {
+                let first_marks = self.aliases_of_properties.2.iter();
+                marked =
+                    (first_marks.filter(|it| pos >= it.1).map(|it| it.0)).collect::<Vec<Sym>>();
+                if !marked.is_empty() {
                     self.keep_until_checked();
-                    return;
+                    let mut in_reach = self.aliases_of_properties_in_reach(file, scope);
+                    if in_reach.all(|(alias, _)| marked.contains(&alias)) {
+                        return;
+                    }
                 }
             }
             Some(visited)
@@ -1654,15 +1660,16 @@ impl Checker<'_, '_> {
         }
         // The target of a global alias is a module. `try_resolve_alias` returns `None` for an alias in progress.
         let before = (self.cycles, self.taints);
-        let is_cacheable =
-            self.alias_targets_in_progress.is_empty() && !self.is_any_alias_target_in_progress();
+        let is_cacheable = marked.is_empty()
+            && self.alias_targets_in_progress.is_empty()
+            && !self.is_any_alias_target_in_progress();
         let known = std::mem::take(&mut self.suggestions_among_globals);
         let found = SuggestionsAmongGlobals::default();
         let _ = files.suggested_symbol_for_nonexistent_symbol(
             Some((file, scope)),
             (name, self.atoms().bytes(name)),
             SymFlags::VALUE | SymFlags::EXPORT_VALUE,
-            &mut AliasesInReach(self),
+            &mut AliasesInReach(self, marked),
             SuggestionGlobals::Skipped(is_cacheable.then_some((&known, &found))),
         );
         // `report_unresolved_identifiers` finds the same, unless something in progress was asked for.
@@ -1800,69 +1807,127 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The first identifier of `file` whose check calls `markNodeAssignments` where that looks up an assigned name that
-    /// isn't found, with an `import a = b.c` in reach.
-    fn first_mark_of_missing(&self, file: FileId) -> u32 {
+    /// Each `import a = b.c` in reach of an assigned name that isn't found, and the first identifier of `file` whose check
+    /// calls `markNodeAssignments` where that looks up the name.
+    fn first_marks_of_missing(&self, file: FileId) -> Vec<(Sym, u32)> {
+        let mut first_marks: Vec<(Sym, u32)> = Vec::new();
         // The check of an earlier file gets to the names of `file` before that file's check marks anything.
         if self.task.file != Some(file) {
-            return u32::MAX;
+            return first_marks;
         }
         let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
         if bound.import_equals_scope.is_empty() {
-            return u32::MAX;
+            return first_marks;
         }
-        let declares_alias = |scope: ScopeId| {
-            bound
-                .table(bound.scopes[scope.idx()].locals)
-                .iter()
-                .any(|&(_, id)| {
-                    matches!(bound.symbol(id).decls.first(), Some(&Decl::ImportEquals(i))
-                        if matches!(hir[i].target, ImportEqualsTarget::Entity(_)))
-                        && files.resolve_alias(files.sym(file, id)).is_none()
-                })
-        };
-        let is_alias_in_reach = |scope: ScopeId| {
-            std::iter::successors(scope.some(), |at| bound.scopes[at.idx()].parent.some())
-                .any(declares_alias)
-        };
         let value = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
-        let missing: Vec<Node> = (bound.free_idents.iter())
+        // `true`: the name's lookup asks for the type of a class that the alias depends on, before it resolves the alias.
+        let mut missing: Vec<(ExprId, Vec<(Sym, bool)>)> = (bound.free_idents.iter())
             .filter(|&&(e, scope)| {
                 let target = || bound.get_assignment_target_kind(hir, e);
                 matches!(hir[e].kind, ExprKind::Ident(name)
                     if target() != AssignmentKind::None
-                        && files.resolve_name(file, scope, name, value).is_none()
-                        && is_alias_in_reach(scope))
+                        && files.resolve_name(file, scope, name, value).is_none())
             })
-            .map(|it| hir.node(it.0))
+            .map(|&(e, scope)| {
+                // `checkAndReportErrorForMissingPrefix` gets the types of the classes around the name first.
+                let classes = self.classes_around_this(file, e);
+                let depends_on_class = |i: ImportEqualsId| {
+                    let ImportEqualsTarget::Entity(names) = hir[i].target else {
+                        return false;
+                    };
+                    let scope = bound.import_equals_scope[i.idx()];
+                    !names.is_empty()
+                        && scope.is_some()
+                        && files
+                            .resolve_name(file, scope, hir[names.at(0)].text, SymFlags::all())
+                            .is_some_and(|class| classes.contains(&class))
+                };
+                let aliases = self.aliases_of_properties_in_reach(file, scope);
+                let aliases = aliases.map(|(alias, i)| (alias, depends_on_class(i)));
+                (e, aliases.collect())
+            })
+            .filter(|it: &(ExprId, Vec<_>)| !it.1.is_empty())
             .collect();
         if missing.is_empty() {
-            return u32::MAX;
+            return first_marks;
         }
-        let marks = |e: ExprId, symbol: crate::bind::SymbolId| {
+        missing.sort_by_key(|it| hir[it.0].pos);
+        for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
+            let symbol = bound.symbol_of_expr(e);
+            if !matches!(hir[e].kind, ExprKind::Ident(_))
+                || symbol.is_none()
+                || bound.get_assignment_target_kind(hir, e) == AssignmentKind::Definite
+                || !(self.is_declared_without_initializer(file, e)
+                    || self.is_captured_with_outer_flow(file, symbol, e))
+            {
+                continue;
+            }
             let Some(function) = self.function_that_declares(file, symbol) else {
-                return false;
+                continue;
             };
-            let marked = std::iter::once(function).collect();
-            (missing.iter()).any(|&name| super::flow::is_marked(hir, &marked, name))
-                && !bound.is_unchecked(e.idx())
-                && !self.is_left_out_of_walk(file, e)
-                && self.deferral_depth(file, e) == 0
-        };
-        (0..hir.exprs.len())
-            .map(|i| ExprId(i as u32))
-            .filter(|&e| {
-                let symbol = bound.symbol_of_expr(e);
-                matches!(hir[e].kind, ExprKind::Ident(_))
-                    && symbol.is_some()
-                    && bound.get_assignment_target_kind(hir, e) != AssignmentKind::Definite
-                    && (self.is_declared_without_initializer(file, e)
-                        || self.is_captured_with_outer_flow(file, symbol, e))
-                    && marks(e, symbol)
+            let (marked, pos) = (std::iter::once(function).collect(), hir[e].pos);
+            let mut aliases: Vec<(Sym, bool)> = Vec::new();
+            for (_, reached) in missing
+                .iter()
+                .filter(|it| super::flow::is_marked(hir, &marked, hir.node(it.0)))
+            {
+                for &alias in reached {
+                    if !aliases.iter().any(|it| it.0 == alias.0) {
+                        aliases.push(alias);
+                    }
+                }
+            }
+            aliases.retain(|&(alias, depends_on_class)| {
+                !depends_on_class && !first_marks.iter().any(|it| it.0 == alias && it.1 <= pos)
+            });
+            if aliases.is_empty()
+                || bound.is_unchecked(e.idx())
+                || self.is_left_out_of_walk(file, e)
+                || self.deferral_depth(file, e) != 0
+            {
+                continue;
+            }
+            for (alias, _) in aliases {
+                match first_marks.iter_mut().find(|it| it.0 == alias) {
+                    Some((_, first)) => *first = pos.min(*first),
+                    None => first_marks.push((alias, pos)),
+                }
+            }
+        }
+        first_marks
+    }
+
+    /// The classes whose types `checkAndReportErrorForMissingPrefix` gets for the identifier `e`.
+    fn classes_around_this(&self, file: FileId, e: ExprId) -> Vec<Sym> {
+        let hir = self.hir(file);
+        let mut at = hir.get_this_container(hir.node(e), false, false);
+        let mut classes = Vec::new();
+        while hir.parent(at).is_some() {
+            at = hir.parent(at);
+            if let Some(class) = hir.class_of(at).some() {
+                classes.push(self.class_sym(file, class));
+            }
+        }
+        classes
+    }
+
+    /// Each `import a = b.c` among the locals of `scope` and the ones around it whose target isn't in the symbol tables.
+    fn aliases_of_properties_in_reach(
+        &self,
+        file: FileId,
+        scope: ScopeId,
+    ) -> impl Iterator<Item = (Sym, ImportEqualsId)> {
+        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
+        std::iter::successors(scope.some(), |at| bound.scopes[at.idx()].parent.some())
+            .flat_map(|at| bound.table(bound.scopes[at.idx()].locals).iter())
+            .filter_map(move |&(_, id)| match bound.symbol(id).decls.first() {
+                Some(&Decl::ImportEquals(i)) => Some((files.sym(file, id), i)),
+                _ => None,
             })
-            .map(|e| hir[e].pos)
-            .min()
-            .unwrap_or(u32::MAX)
+            .filter(move |&(alias, i)| {
+                matches!(hir[i].target, ImportEqualsTarget::Entity(_))
+                    && files.resolve_alias(alias).is_none()
+            })
     }
 
     /// True if `checkSourceFile` doesn't get to the identifier `e`, whatever has been checked so far: it's in the body of
@@ -3317,7 +3382,8 @@ impl SuggestionLookup for AliasInReach<'_, '_, '_> {
 }
 
 /// The lookup of `resolve_aliases_in_reach`.
-struct AliasesInReach<'a, 'p, 's>(&'a mut Checker<'p, 's>);
+/// - `.1`: the aliases that have been resolved.
+struct AliasesInReach<'a, 'p, 's>(&'a mut Checker<'p, 's>, Vec<Sym>);
 
 impl crate::program::EntityNameLookup for AliasesInReach<'_, '_, '_> {
     fn get_symbol(&mut self, table_symbol: Option<Sym>, meaning: SymFlags) -> Option<Sym> {
@@ -3331,6 +3397,9 @@ impl crate::program::EntityNameLookup for AliasesInReach<'_, '_, '_> {
 
 impl SuggestionLookup for AliasesInReach<'_, '_, '_> {
     fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
+        if self.1.contains(&candidate) {
+            return None;
+        }
         self.0.try_resolve_alias_ex(candidate, true)
     }
 }

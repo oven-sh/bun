@@ -579,8 +579,9 @@ describe.concurrent("bundler", () => {
     },
     format: "iife",
     onAfterBundle(api) {
-      // the self re-export resolves statically: no runtime re-export helper
-      api.expectFile("/out.js").not.toContain("__reExport");
+      // Nothing outside an iife can read the exports of its entry point, so
+      // the output has no exports object and no runtime helper.
+      api.expectFile("/out.js").toBe("(() => {\n  // entry.js\n  var foo = 123;\n})();\n");
     },
     run: {
       stdout: "",

@@ -375,10 +375,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
 
                 // Entry points with ES6 exports must generate an exports object when
-                // targeting non-ES6 formats. Note that the IIFE format only needs this
-                // when the global name is present, since that's the only way the exports
-                // can actually be observed externally.
-                if ast_flags.contains(AstFlags::USES_EXPORT_KEYWORD) {
+                // targeting CommonJS. The IIFE format would only need this with a global
+                // name, since that's the only way the exports can be observed externally,
+                // and there is no global name option.
+                if this.options.output_format == Format::Cjs
+                    && ast_flags.contains(AstFlags::USES_EXPORT_KEYWORD)
+                {
                     ast_flags_list[entry_point.get() as usize].insert(AstFlags::USES_EXPORTS_REF);
                     meta_flags_list[entry_point.get() as usize]
                         .force_include_exports_for_entry_point = true;

@@ -4226,6 +4226,188 @@ describe("bundler", () => {
     },
   });
 
+  // Nothing outside an iife can read the exports of its entry point, so the
+  // entry point gets no exports object. Its exported declarations stay.
+  for (const minify of [false, true]) {
+    itBundled(`edgecase/IIFEEntryPointExportsNeedNoExportsObject${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { greet } from "./helper";
+          export default function main() { console.log(greet("world")); }
+          export const named = 1;
+          main();
+        `,
+        "/helper.ts": /* ts */ `
+          export function greet(name: string) { return "hello " + name; }
+        `,
+      },
+      format: "iife",
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      minifySyntax: minify,
+      onAfterBundle(api) {
+        const code = api.readFile("/out.js");
+        // `__export` calls defineProperty, `__toCommonJS` keeps a WeakMap.
+        expect(code).not.toContain("defineProperty");
+        expect(code).not.toContain("WeakMap");
+        if (!minify) {
+          expect(code).not.toContain("exports_entry");
+          expect(code).toContain("var named = 1;");
+        }
+      },
+      run: { stdout: "hello world" },
+    });
+  }
+  itBundled("edgecase/IIFEEntryPointExportsWithModuleExportsCheck", {
+    files: {
+      "/entry.js": /* js */ `
+        export const foo = 123;
+        if (typeof module !== "undefined" && module.exports) console.log("CommonJS");
+        console.log(foo);
+      `,
+    },
+    format: "iife",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("defineProperty");
+    },
+    run: { stdout: "123" },
+  });
+  // A use of the exports object in the entry point keeps it: the namespace of
+  // the entry point, `exports`, or a re-export that happens at run time.
+  itBundled("edgecase/IIFEEntryPointImportsItsOwnNamespace", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as self from "./entry.js";
+        export const foo = 123;
+        export default function main() {}
+        globalThis.lib = self;
+      `,
+    },
+    format: "iife",
+    onAfterBundle(api) {
+      const code = api.readFile("/out.js");
+      expect(code).toContain("__export(exports_entry, {");
+      expect(code).not.toContain("__toCommonJS");
+    },
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        await import("./out.js");
+        console.log(JSON.stringify(Object.keys(globalThis.lib).sort()));
+      `,
+    },
+    run: { file: "/test.js", stdout: '["default","foo"]' },
+  });
+  itBundled("edgecase/IIFEEntryPointUsesExports", {
+    files: {
+      "/entry.js": /* js */ `
+        export const foo = 1;
+        exports.bar = 2;
+        console.log(Object.keys(exports).sort().join());
+      `,
+    },
+    format: "iife",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("__toCommonJS");
+    },
+    run: { stdout: "bar,foo" },
+  });
+  const commonJSFile = { "/cjs.cjs": `exports.fromCjs = 1;` };
+  itBundled("edgecase/IIFEEntryPointReExportsCommonJS", {
+    files: {
+      "/entry.js": /* js */ `
+        export * from "./cjs.cjs";
+        export const own = 3;
+        console.log("ran");
+      `,
+      ...commonJSFile,
+    },
+    format: "iife",
+    onAfterBundle(api) {
+      const code = api.readFile("/out.js");
+      expect(code).toContain("__reExport(exports_entry, ");
+      expect(code).not.toContain("__toCommonJS");
+    },
+    run: { stdout: "ran" },
+  });
+  itBundled("edgecase/IIFEEntryPointReExportsExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        export * from "ext";
+        export const own = 3;
+        console.log("ran");
+      `,
+    },
+    runtimeFiles: {
+      "/node_modules/ext/index.js": `module.exports = { fromExt: 1 };`,
+    },
+    external: ["ext"],
+    format: "iife",
+    onAfterBundle(api) {
+      const code = api.readFile("/out.js");
+      expect(code).toContain("__reExport(exports_entry, ");
+      expect(code).not.toContain("__toCommonJS");
+    },
+    run: { stdout: "ran" },
+  });
+  itBundled("edgecase/IIFEEntryPointReExportsNamespaces", {
+    files: {
+      "/entry.js": /* js */ `
+        export * as cjs from "./cjs.cjs";
+        export * as esm from "./esm.js";
+        console.log("ran");
+      `,
+      "/esm.js": `export const fromEsm = 1;`,
+      ...commonJSFile,
+    },
+    format: "iife",
+    onAfterBundle(api) {
+      const code = api.readFile("/out.js");
+      expect(code).not.toContain("exports_entry");
+      expect(code).not.toContain("__toCommonJS");
+    },
+    run: { stdout: "ran" },
+  });
+  // Each output file has a copy of b.ts. Neither copy has an exports object.
+  itBundled("edgecase/IIFEEntryPointImportsEntryPointWithExports", {
+    files: {
+      "/a.ts": `import { b } from "./b.ts"; console.log("a", b);`,
+      "/b.ts": `export const b = 1; console.log("b");`,
+    },
+    entryPoints: ["/a.ts", "/b.ts"],
+    outdir: "/out",
+    format: "iife",
+    onAfterBundle(api) {
+      for (const file of ["/out/a.js", "/out/b.js"]) {
+        const code = api.readFile(file);
+        expect(code).not.toContain("defineProperty");
+        expect(code).not.toContain("WeakMap");
+      }
+    },
+    run: [
+      { file: "/out/a.js", stdout: "b\na 1" },
+      { file: "/out/b.js", stdout: "b" },
+    ],
+  });
+
+  // A cjs entry point still gives its exports object to `module.exports`.
+  itBundled("edgecase/CJSEntryPointExportsAreModuleExports", {
+    files: {
+      "/entry.js": /* js */ `
+        export default function main() {}
+        export const named = 1;
+      `,
+    },
+    format: "cjs",
+    outfile: "/out.cjs",
+    onAfterBundle(api) {
+      api.expectFile("/out.cjs").toContain("module.exports = __toCommonJS(exports_entry);");
+    },
+    runtimeFiles: {
+      "/test.cjs": /* js */ `console.log(JSON.stringify(Object.keys(require("./out.cjs")).sort()));`,
+    },
+    run: { file: "/test.cjs", stdout: '["default","named"]' },
+  });
+
   // Without code splitting, each entry point gets its own output file, even when
   // entry points import each other. Each file runs its modules in the order that
   // its own entry point imports them, so it prints what the unbundled entry prints.

@@ -54,9 +54,13 @@ pub fn add<'a>(heap: &JsHeap<'a>, a: i32, b: i32) -> bindgen::Result<'a, i32> {
 `b.module` says where the file's functions are: an export named `requiredAndOptionalArg` is
 `required_and_optional_arg` there. A `rustPath` key on a function gives its full path instead.
 
-The trailing arguments written `.optional`, `.nullable`, `.falsyAsNull`, `.emptyStringAsNull`, `.otherAsNull`, `.ifPassed`
-or `.default()` are the ones TypeScript lets a caller leave out. The function's `.length` counts the others, unless
-`length` sets it.
+TypeScript lets a caller leave out the trailing arguments that take `undefined`: one written `.optional`, `.nullable`,
+`.falsyAsNull`, `.emptyStringAsNull`, `.otherAsNull`, `.ifPassed` or `.default()`, a `b.any`, or a union with
+`b.undefined`, `b.null` or `b.any` among its alternatives.
+
+The function's `.length` counts the arguments before the trailing ones written with those modifiers, `.orAbsent` or
+`.variadic`, and before a `b.rest`, unless `length` sets it. So a trailing `b.any` is optional in TypeScript but counts
+in `.length`.
 
 A function of a `node:*` module names what Node's own source expects of an argument, so that its errors are Node's:
 `expected: { data: ["Buffer", "TypedArray", "DataView", "string"] }`.
@@ -259,8 +263,9 @@ nothing else.
   `ERR_INVALID_ARG_TYPE` or `ERR_OUT_OF_RANGE`, naming the argument or the dictionary member.
 - `.wrap`, `.enforceRange` and the other `.loose` conversions throw what WebIDL does.
 
-An argument that wasn't passed is `undefined`, and is converted like any other. Only `.ifPassed`, `requiredArguments` and
-a body that takes `b.any.variadic` look at how many arguments there are.
+An argument that wasn't passed is `undefined`, and is converted like any other. Only `.ifPassed`, `requiredArguments`,
+`b.rest`, a body that takes `b.any.variadic` and the constructors of a [`webIDL`](#webidl) class look at how many
+arguments there are.
 
 | Schema                                           | Rust, as an argument             | Takes                                                         |
 | ------------------------------------------------ | -------------------------------- | ------------------------------------------------------------- |
@@ -384,9 +389,11 @@ array, and as the value of a setter, it is held by value. A body that keeps it t
 `.loose`, and each unpaired surrogate becomes U+FFFD.
 
 `b.string.view`, which comes after `.allowStringObject`, is for a body that only reads the characters, in Latin-1 or
-UTF-16. It is a `bun_core::StringView<'a>`, or a `&bun_core::StringView<'_>` as an argument of this type alone. It takes
-no reference to the storage, and `text.slice(..)` reads in place, where `b.string` would copy into a new string. The frame
-holds the JS string, so it is only for an argument: alone, in a union or with a modifier, and not in an array.
+UTF-16. It is a `bun_core::StringView<'a>`, or a `&bun_core::StringView<'_>` as an argument of this type alone.
+
+It takes no reference to the storage, and a string made by `text.slice(..)` is read in place, where `b.string` would make
+a new string of it. The frame holds the JS string, so it is only for an argument: alone, in a union or with a modifier,
+and not in an array.
 
 `b.string.local` is the JS string itself. Passing it resolves, counts and copies nothing, so it costs least, and compiled
 code passes the string it holds as it is. To read the characters:
@@ -403,9 +410,10 @@ To return a string:
 - `latin1.substring(heap, start, end)` is part of an argument and shares its characters. If it takes all of them, it is
   the argument itself. `latin1.substrings_unchecked(heap, ranges)` makes several with one call.
 - `heap.create_latin1_string(characters)` makes a new string, and `heap.create_latin1_string_with(length, fill)` one
-  that `fill` writes in place. Both end the process when the characters can't be allocated.
-- `heap.try_create_latin1_string(characters)` returns an error instead, for as many characters as JavaScript cares to
-  pass.
+  that `fill` writes in place. Both end the process when the characters can't be allocated, and `create_latin1_string`
+  returns the empty string for more characters than a string can hold.
+- `heap.try_create_latin1_string(characters)` returns an error in both cases, for as many characters as JavaScript cares
+  to pass. Its error isn't thrown, so a `mutates: true` method can call it.
 
 `b.string.local` is also a result. `b.string.allowStringObject.local` takes a `String` object too: the `String` objects
 among the arguments are converted first, in the order of the arguments, and the types are checked after that.

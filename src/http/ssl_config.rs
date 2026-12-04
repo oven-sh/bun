@@ -121,7 +121,7 @@ impl Builder {
         self,
         reject_unauthorized: bool,
         default_ciphers: Option<&[u8]>,
-        default_ca: Option<&[Box<[u8]>]>,
+        default_ca: Option<&[bun_core::String]>,
     ) -> SSLConfig {
         let mut config = self.config;
         config.reject_unauthorized = i32::from(reject_unauthorized);
@@ -146,7 +146,7 @@ impl Builder {
             config.ca = Some(
                 certs
                     .iter()
-                    .map(|cert| SensitiveCString::new(cert))
+                    .map(|cert| SensitiveCString::new(&cert.to_utf8()))
                     .collect(),
             );
             config.ca_is_default = true;

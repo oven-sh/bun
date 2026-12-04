@@ -244,8 +244,8 @@ pub struct RareData {
     /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
     pub(crate) tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
 
-    /// PEM blocks given to `tls.setDefaultCACertificates`, for clients built natively.
-    pub(crate) tls_default_ca: JsCell<Option<Box<[Box<[u8]>]>>>,
+    /// PEM blocks given to `tls.setDefaultCACertificates`, for clients built natively. Each shares its JS string's text.
+    pub(crate) tls_default_ca: JsCell<Option<Box<[bun_core::String]>>>,
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
@@ -772,12 +772,12 @@ impl RareData {
         self.drop_client_tls_defaults();
     }
 
-    pub(crate) fn tls_default_ca(&self) -> Option<&[Box<[u8]>]> {
+    pub(crate) fn tls_default_ca(&self) -> Option<&[bun_core::String]> {
         self.tls_default_ca.get().as_deref()
     }
 
     /// An empty list trusts nothing, as in Node.
-    pub(crate) fn set_tls_default_ca(&self, certs: Box<[Box<[u8]>]>) {
+    pub(crate) fn set_tls_default_ca(&self, certs: Box<[bun_core::String]>) {
         self.tls_default_ca.set(Some(certs));
         self.drop_client_tls_defaults();
     }
@@ -987,17 +987,14 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
     }
 }
 
-pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {
+pub fn get_default_ca() -> Option<&'static [bun_core::String]> {
     VirtualMachine::get().tls_default_ca()
 }
 
-pub fn set_default_ca(certs: Vec<bun_core::Utf8Bytes<'static>>) {
-    VirtualMachine::get().rare_data().set_tls_default_ca(
-        certs
-            .into_iter()
-            .map(|cert| cert.into_vec().into())
-            .collect(),
-    );
+pub fn set_default_ca(certs: Vec<bun_core::String>) {
+    VirtualMachine::get()
+        .rare_data()
+        .set_tls_default_ca(certs.into());
 }
 
 // ──────────────────────────────────────────────────────────────────────────

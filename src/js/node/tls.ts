@@ -1455,10 +1455,10 @@ function setDefaultCACertificates(certs: ReadonlyArray<CACertInput>): void {
   setTLSDefaultCA(normalized);
 }
 
-// parseCACertificates() writes PEM the way the "system" and "extra" lists do, so equal text there is a second copy.
+// parseCACertificates() writes PEM the way these lists do, but for the bundled roots, so equal text there is a second copy.
 function reuseCachedCertificateStrings(certs: string[]): void {
   const cached = new $Map<string, string>();
-  const lists = [systemCACertificates, extraCACertificates];
+  const lists = [systemCACertificates, extraCACertificates, defaultCACertificates];
   for (let i = 0; i < lists.length; i++) {
     const list = lists[i];
     if (list === undefined) continue;

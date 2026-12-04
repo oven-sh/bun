@@ -11,7 +11,7 @@ import tls from "node:tls";
 // debug-only export
 import { sslCtxLiveCount } from "bun:internal-for-testing";
 import { bunEnv, bunExe, expiredTls, isLinux, tempDir, tls as tlsCerts } from "harness";
-import { readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 async function withServer(fn: (port: number) => Promise<void>) {
@@ -370,11 +370,20 @@ test("setDefaultCACertificates() override applies to plain tls.connect (no expli
 });
 
 // Only Linux reads the "system" list from files a test can choose.
-test.concurrent.each(isLinux ? ["extra", "system"] : ["extra"])(
+test.concurrent.each(isLinux ? ["extra", "system", "default"] : ["extra", "default"])(
   "setDefaultCACertificates() keeps no second copy of what getCACertificates(%j) holds",
   async type => {
-    using dir = tempDir("tls-default-ca-strings", { "roots.pem": tls.rootCertificates.join("\n") + "\n" });
-    const roots = join(String(dir), "roots.pem");
+    // "default" takes from SSL_CERT_FILE only what is no bundled root.
+    const keys = join(import.meta.dir, "../test/fixtures/keys");
+    const notBundled = () =>
+      readdirSync(keys)
+        .filter(name => name.endsWith("-cert.pem"))
+        .flatMap(name =>
+          readFileSync(join(keys, name), "utf8").match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g)!,
+        );
+    const given = type === "default" ? [...new Set(notBundled())] : tls.rootCertificates;
+    using dir = tempDir("tls-default-ca-strings", { "given.pem": given.join("\n") + "\n" });
+    const file = join(String(dir), "given.pem");
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
@@ -383,26 +392,33 @@ test.concurrent.each(isLinux ? ["extra", "system"] : ["extra"])(
         const tls = require("node:tls");
         const { heapStats } = require("bun:jsc");
         const stringBytes = () => (Bun.gc(true), heapStats().extraMemorySize);
-        const list = tls.getCACertificates(process.argv[1]);
+        const list = tls.getCACertificates(process.argv[1]).filter(pem => !tls.rootCertificates.includes(pem));
         tls.setDefaultCACertificates([list[0]]);
         const before = stringBytes();
         tls.setDefaultCACertificates(list);
+        const now = tls.getCACertificates("default");
         const grown = stringBytes() - before;
         console.log(JSON.stringify({
-          count: list.length,
-          sameText: tls.getCACertificates("default").join("") === list.join(""),
+          count: now.length,
+          sameText: now.join("") === list.join(""),
           grown,
           bytes: list.join("").length,
         }));
         `,
         type,
       ],
-      env: { ...bunEnv, NODE_EXTRA_CA_CERTS: roots, SSL_CERT_FILE: roots, SSL_CERT_DIR: String(dir) },
+      env: {
+        ...bunEnv,
+        NODE_EXTRA_CA_CERTS: type === "extra" ? file : undefined,
+        NODE_USE_SYSTEM_CA: undefined,
+        SSL_CERT_FILE: file,
+        SSL_CERT_DIR: String(dir),
+      },
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     const { grown, bytes, ...rest } = stdout ? JSON.parse(stdout) : { stderr };
-    expect(rest).toEqual({ count: tls.rootCertificates.length, sameText: true });
+    expect(rest).toEqual({ count: given.length, sameText: true });
     expect(grown).toBeLessThan(bytes / 10);
     expect(exitCode).toBe(0);
   },

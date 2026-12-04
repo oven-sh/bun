@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 cda06f2dc9a894529df31145d43e28b4631fb79d91972b84c71c9b91b07acc21.
+// Written against that file with the SHA-256 e82594ea8348e076872bed5d187960ad4998fa2a1fef1b2e76fe9a99340b7a5e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1609,7 +1609,24 @@ function setDefaultCACertificates(certs: ReadonlyArray<CACertInput>): void {
   if (normalized.length === 0 && snapshot.length > 0) {
     throw $ERR_CRYPTO_OPERATION_FAILED("No valid certificates found in the provided array");
   }
+  reuseCachedCertificateStrings(normalized);
   setTLSDefaultCA(normalized);
+}
+
+// parseCACertificates() writes PEM the way these lists do, but for the bundled roots, so equal text there is a second copy.
+function reuseCachedCertificateStrings(certs: string[]): void {
+  const cached = new $Map<string, string>();
+  const lists = [systemCACertificates, extraCACertificates, defaultCACertificates];
+  for (let i = 0; i < lists.length; i++) {
+    const list = lists[i];
+    if (list === undefined) continue;
+    for (let j = 0; j < list.length; j++) {
+      cached.$set(list[j], list[j]);
+    }
+  }
+  for (let i = 0; i < certs.length; i++) {
+    certs[i] = cached.$get(certs[i]) ?? certs[i];
+  }
 }
 
 function getCACertificates(type = "default") {

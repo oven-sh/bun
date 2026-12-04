@@ -3887,7 +3887,7 @@ impl VirtualMachine {
     }
 
     /// Returns the `tls.setDefaultCACertificates()` list, or `None` if it was never called.
-    pub(crate) fn tls_default_ca(&self) -> Option<&[Box<[u8]>]> {
+    pub(crate) fn tls_default_ca(&self) -> Option<&[bun_core::String]> {
         self.rare_data.get()?.tls_default_ca()
     }
 

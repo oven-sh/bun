@@ -2,7 +2,7 @@ use bstr::BStr;
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_jsc::ThreadIsolated;
 use bun_paths::Path;
-use bun_threading::work_pool::{OwnedTask, WorkPool};
+use bun_threading::work_pool::{OwnedTask, PoolTask, Target, Work, WorkPool};
 
 use crate::node::PathLike;
 use crate::node::fs::{ShellAsyncCpTask, args};
@@ -393,6 +393,15 @@ impl ShellCpTask {
                 error_on_exist: false,
             },
         ))
+    }
+}
+
+impl PoolTask for ShellCpTask {
+    fn work(&self) -> Work<'_> {
+        Work::Files(
+            Target::PathIn(&self.cwd_path, &self.src),
+            Target::PathIn(&self.cwd_path, &self.tgt),
+        )
     }
 }
 

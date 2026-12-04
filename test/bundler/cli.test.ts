@@ -539,8 +539,7 @@ test("multi-entry build writes each entry point into the output directory", asyn
   expect(b).toContain('"B"');
 });
 
-// macOS and Windows read files on the IO pool by default.
-test("exits with the build error when a build fails while the IO pool is still reading entry points", async () => {
+test("exits with the build error when a build fails while other threads are still reading entry points", async () => {
   const files: Record<string, string> = {};
   for (let i = 0; i < 50; i++) {
     files[`f${i}.ts`] = `export const v${i} = ${i};\n`;
@@ -548,7 +547,7 @@ test("exits with the build error when a build fails while the IO pool is still r
   using dir = tempDir("build-missing-entry-io-pool", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), "build", "./missing.ts", ...Object.keys(files).map(name => `./${name}`), "--outdir", "out"],
-    env: { ...bunEnv, BUN_FEATURE_FLAG_FORCE_IO_POOL: "1" },
+    env: bunEnv,
     cwd: String(dir),
     stdout: "ignore",
     stderr: "pipe",

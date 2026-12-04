@@ -131,6 +131,7 @@ impl<'a> HTMLScanner<'a> {
                 }
                 resolved = Path::resolve(&[dirname, input_path]);
                 resolved.copy_trailing_sep_from(input_path);
+                let _blocking = bun_core::blocking::allow();
                 if sys::exists_z(&resolved) {
                     resolved.as_bytes()
                 } else {

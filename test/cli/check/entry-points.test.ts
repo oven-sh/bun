@@ -440,7 +440,7 @@ test("Bun.build checks with the build's conditions and loaders, not the process'
   }
 });
 
-// The check runs on the thread pool the bundler parses on, and reads files on the pool the bundler reads on. With one
+// The check runs on the thread pool the bundler parses on, and reads files on a pool of its own. With one
 // more file or build than there are threads, a task that blocked a thread while waiting for work only that pool can do
 // would deadlock.
 test("doesn't deadlock with more files in a bundle, or more concurrent builds, than there are threads", async () => {

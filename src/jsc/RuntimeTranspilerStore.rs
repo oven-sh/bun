@@ -11,7 +11,9 @@ use bun_ast::Loader;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 use bun_bundler::analyze_transpiled_module;
 use bun_bundler::options::ModuleType;
-use bun_bundler::transpiler::{self as transpiler, AlreadyBundled, ParseOptions, Transpiler};
+use bun_bundler::transpiler::{
+    self as transpiler, AlreadyBundled, ParseOptions, SourceFile, Transpiler,
+};
 use bun_collections::HiveArrayFallback;
 use bun_core::{MutableString, String, strings};
 use bun_event_loop::{TaskTag, Taskable, task_tag};
@@ -20,18 +22,21 @@ use bun_js_printer::{self as js_printer, BufferPrinter, BufferWriter};
 use bun_paths;
 use bun_ptr::{BackRef, Unique};
 use bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
+use bun_resolver::cache::Fs as Cache;
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
 use bun_resolver::package_json::PackageJSON;
-use bun_sys::{self, Dir, Fd, File, OpenDirOptions};
-use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
+use bun_sys::{self, Dir, Fd, File, MaybeOwnedFile, OpenDirOptions};
+use bun_threading::work_pool::{Task as WorkPoolTask, Work, WorkPool};
 use bun_threading::{Guarded, Link, UnboundedQueue};
 use bun_watcher::Watcher;
 
 use crate::event_loop::{ConcurrentTaskItem as ConcurrentTask, EventLoop};
 use crate::resolved_source::PrintedAst;
 use crate::resolved_source_tag::ResolvedSourceTag;
-use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
+use crate::runtime_transpiler_cache::{
+    ModuleType as CacheModuleType, RuntimeTranspilerCache, Update as CacheUpdate,
+};
 use crate::saved_source_map::SavedSourceMap;
 use crate::strong::Optional as StrongOptional;
 use crate::task::report_error_or_terminate;
@@ -77,6 +82,7 @@ fn dump_source_string_failiable(
         return Ok(());
     }
 
+    let _blocking = bun_core::blocking::allow();
     let mut holder = BUN_DEBUG_HOLDER.lock();
 
     if holder.is_none() {
@@ -292,6 +298,7 @@ impl RuntimeTranspilerStore {
             .store
             .get_init(TranspilerJob {
                 non_threadsafe_input_specifier: input_specifier,
+                step: Step::first(&path_text),
                 path_text,
                 global_this: BackRef::new(global_object),
                 non_threadsafe_referrer: referrer,
@@ -328,7 +335,7 @@ impl RuntimeTranspilerStore {
         }
         self.jobs_scheduled.update(|n| n + 1);
         // SAFETY: a new slot, which stays until `put`. The VM waits for the ticket before it frees the store.
-        unsafe { Unique::from_raw(job) }.schedule(vm);
+        unsafe { Unique::from_raw(job) }.schedule(vm.ticket());
         promise.as_mut_ptr().cast::<c_void>()
     }
 }
@@ -373,8 +380,39 @@ pub struct TranspilerJob {
     pub(crate) parse_error: Option<crate::CrateError>,
     /// Moved out by `run_from_js_thread`; dropped with the slot otherwise.
     pub(crate) resolved_source: ResolvedSource,
+    step: Step,
     work_task: WorkPoolTask,
     pub(crate) next: Link<TranspilerJob>,
+}
+
+/// What the pool does next.
+enum Step {
+    Read,
+    Transpile(Box<Input>),
+    UpdateCache(Box<CacheUpdate>),
+}
+
+struct Input {
+    /// `None` if the source is in memory.
+    file: Option<bun_resolver::CrateResult<SourceFile>>,
+    cache: RuntimeTranspilerCache,
+}
+
+impl Step {
+    fn first(path: &[u8]) -> Step {
+        if strings::has_prefix_comptime(path, b"data:") || node_override(path).is_some() {
+            return Step::Transpile(Box::new(Input {
+                file: None,
+                cache: RuntimeTranspilerCache::detached(),
+            }));
+        }
+        Step::Read
+    }
+}
+
+fn node_override(path: &[u8]) -> Option<&'static [u8]> {
+    strings::has_prefix_comptime(path, node_fallbacks::IMPORT_PATH)
+        .then(|| node_fallbacks::contents_from_path(path))?
 }
 
 bun_core::intrusive_field!(TranspilerJob, next: Link<Self>);
@@ -510,10 +548,19 @@ impl TranspilerJob {
         )
     }
 
-    fn schedule(mut self: Unique<Self>, vm: &VirtualMachine) {
-        self.ticket = Some(vm.ticket());
+    fn schedule(mut self: Unique<Self>, ticket: crate::Ticket) {
+        self.ticket = Some(ticket);
         // SAFETY: a field of the job that `run_from_worker_thread` takes back.
-        unsafe { WorkPool::schedule(&raw mut (*self.into_raw()).work_task) };
+        unsafe {
+            WorkPool::schedule(&raw mut (*self.into_raw()).work_task, |task| {
+                let this = bun_core::from_field_ptr!(TranspilerJob, work_task, task);
+                match &(*this).step {
+                    Step::Read => Work::Source(&(*this).path_text),
+                    Step::Transpile(_) => Work::Fast,
+                    Step::UpdateCache(update) => Work::Source(&update.path),
+                }
+            });
+        }
     }
 
     unsafe fn run_from_worker_thread(work_task: *mut WorkPoolTask) {
@@ -527,14 +574,23 @@ impl TranspilerJob {
         };
         // Transpile only while the VM still runs script; either way hand the job back to the JS thread.
         let ticket = (this.ticket.take()).expect("scheduled transpile job holds a ticket");
-        if ticket.script_allowed() {
-            this.run(&ticket);
-        } else {
-            this.dispatch_to_main_thread(&ticket);
+        if !ticket.script_allowed() {
+            return this.dispatch_to_main_thread(&ticket);
+        }
+        match core::mem::replace(&mut this.step, Step::Read) {
+            Step::Read => {
+                this.step = Step::Transpile(Box::new(this.read()));
+                this.schedule(ticket);
+            }
+            Step::Transpile(input) => this.run(ticket, *input),
+            Step::UpdateCache(update) => {
+                update.apply();
+                this.dispatch_to_main_thread(&ticket);
+            }
         }
     }
 
-    fn run(self: Unique<Self>, ticket: &crate::Ticket) {
+    fn run(mut self: Unique<Self>, ticket: crate::Ticket, Input { file, mut cache }: Input) {
         // Stack-local per call, bulk-freed on return. An earlier version hoisted
         // this to a per-worker-thread leaked `Box<MimallocArena>` (and a second
         // one inside a leaked `ASTMemoryAllocator`) and only `reset()` it at
@@ -550,9 +606,64 @@ impl TranspilerJob {
         // between calls.
         let arena = Arena::new();
 
-        // `defer this.dispatchToMainThread()` — fires on every return path.
-        let mut job = scopeguard::guard(self, |this| this.dispatch_to_main_thread(ticket));
-        let this: &mut TranspilerJob = &mut job;
+        self.transpile(&arena, file, &mut cache);
+        match cache.take_update() {
+            Some(update) => {
+                self.step = Step::UpdateCache(Box::new(update));
+                self.schedule(ticket);
+            }
+            None => self.dispatch_to_main_thread(&ticket),
+        }
+    }
+
+    fn read(&self) -> Input {
+        let path = &*self.path_text;
+        let mut cache = RuntimeTranspilerCache::detached();
+        let byte_order_mark = Fs::ByteOrderMark::Converted;
+        let entry = match Cache::read_file_to_vec(path, Fd::INVALID, None, byte_order_mark) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Input {
+                    file: Some(Err(err)),
+                    cache,
+                };
+            }
+        };
+
+        // SAFETY: leaf fields of the transpiler that `transpile` copies.
+        let (watcher, react_compiler) = unsafe {
+            let transpiler = (*self.vm).transpiler.as_ptr();
+            (
+                &(*transpiler).resolver.watcher,
+                (*transpiler).options.react_compiler,
+            )
+        };
+        if let Some(watcher) = watcher
+            && let Some(MaybeOwnedFile::Owned(file)) = entry.file
+            && !strings::has_prefix_comptime(path, node_fallbacks::IMPORT_PATH)
+            && bun_paths::is_absolute(path)
+            && !strings::contains(path, b"node_modules")
+        {
+            let _ = watcher.add_file(Some(file), path, Watcher::get_hash(path));
+        }
+
+        let file = SourceFile::new(path, entry.contents);
+        if self.loader.is_java_script_like() && !file.is_already_bundled() {
+            cache.read_ahead(&file.contents, react_compiler.is_enabled());
+        }
+        Input {
+            file: Some(Ok(file)),
+            cache,
+        }
+    }
+
+    fn transpile(
+        &mut self,
+        arena: &Arena,
+        source_file: Option<bun_resolver::CrateResult<SourceFile>>,
+        cache: &mut RuntimeTranspilerCache,
+    ) {
+        let this = self;
 
         // SAFETY contract: `vm` outlives the job (BACKREF — VM owns the store).
         // A raw pointer, because the JS thread is live on the same VM.
@@ -578,15 +689,13 @@ impl TranspilerJob {
         // `borrowing()`: the AST node store and the
         // `AstVec` spill share `arena`'s heap and are bulk-freed when `arena`
         // drops at the end of `run()`.
-        let mut ast_memory_store = ASTMemoryAllocator::borrowing(&arena);
+        let mut ast_memory_store = ASTMemoryAllocator::borrowing(arena);
         let _ast_scope = ast_memory_store.enter();
 
         let path = bun_paths::fs::Path::init(&this.path_text);
         let specifier = path.text;
         let loader = this.loader;
         let this_tag = this.resolved_source.tag;
-
-        let mut cache = RuntimeTranspilerCache::default();
 
         let mut log = bun_ast::Log::init();
         let mut log_clone_guard = scopeguard::guard((&mut this.log, &mut log), |(dst, src)| {
@@ -605,7 +714,7 @@ impl TranspilerJob {
         let mut transpiler_storage =
             core::mem::ManuallyDrop::new(unsafe { ptr::read((*vm).transpiler.as_ptr()) });
         let transpiler: &mut Transpiler<'_> = &mut transpiler_storage;
-        transpiler.set_arena(&arena);
+        transpiler.set_arena(arena);
         transpiler.set_log(&raw mut *log_clone_guard.1);
         // Note: the resolver already shares opts with the parent
         // Transpiler via raw pointer; set_arena/set_log keep them in sync.
@@ -618,17 +727,12 @@ impl TranspilerJob {
 
         let hash = Watcher::get_hash(path.text);
 
-        // this should be a cheap lookup because 24 bytes == 8 * 3 so it's read 3 machine words
-        let is_node_override = strings::has_prefix_comptime(specifier, node_fallbacks::IMPORT_PATH);
-
         // Only
-        // initialised on the `is_node_override` branch and only read through
+        // initialised on the `node_override` branch and only read through
         // `parse_options.virtual_source`.
         // The write is `Cow::Borrowed`/borrowed-path
         // only, so skipping `Drop` is sound.
         let mut fallback_source = core::mem::MaybeUninit::<bun_ast::Source>::uninit();
-
-        let mut input_file = None;
 
         // SAFETY: leaf scalar field reads on `*vm`; see `vm` note above.
         let (vm_main, vm_main_hash) = unsafe { ((*vm).main(), (*vm).main_hash.get()) };
@@ -642,12 +746,12 @@ impl TranspilerJob {
         };
 
         let mut parse_options = ParseOptions {
-            arena: &arena,
+            arena,
             path,
             loader,
             dirname_fd: Fd::INVALID,
             file_descriptor: None,
-            opened_file: Some(&mut input_file),
+            opened_file: None,
             macro_remappings: Default::default(),
             macro_js_ctx: transpiler::default_macro_js_value(),
             macro_load_states: &macro_load_states,
@@ -666,7 +770,7 @@ impl TranspilerJob {
                 && is_main
                 && set_break_point_on_first_line(),
             runtime_transpiler_cache: if !RuntimeTranspilerCache::is_disabled() {
-                Some(&mut cache)
+                Some(&mut *cache)
             } else {
                 None
             },
@@ -676,18 +780,17 @@ impl TranspilerJob {
             module_type,
             keep_json_and_toml_as_one_statement: false,
             allow_bytecode_cache: true,
+            source_file,
         };
 
-        if is_node_override {
-            if let Some(code) = node_fallbacks::contents_from_path(specifier) {
-                let fallback_path = bun_paths::fs::Path::init_with_namespace(specifier, b"node");
-                let src = fallback_source.write(bun_ast::Source {
-                    path: fallback_path,
-                    contents: std::borrow::Cow::Borrowed(code),
-                    ..Default::default()
-                });
-                parse_options.virtual_source = Some(src);
-            }
+        if let Some(code) = node_override(specifier) {
+            let fallback_path = bun_paths::fs::Path::init_with_namespace(specifier, b"node");
+            let src = fallback_source.write(bun_ast::Source {
+                path: fallback_path,
+                contents: std::borrow::Cow::Borrowed(code),
+                ..Default::default()
+            });
+            parse_options.virtual_source = Some(src);
         }
 
         if let Some(own) = &this.aot_package_config {
@@ -695,15 +798,6 @@ impl TranspilerJob {
         }
         let parse_result = transpiler
             .parse_maybe_return_file_only_allow_shared_buffer::<false, false>(parse_options, None);
-
-        if let Some(watcher) = &transpiler.resolver.watcher
-            && input_file.is_some()
-            && !is_node_override
-            && bun_paths::is_absolute(path.text)
-            && !strings::contains(path.text, b"node_modules")
-        {
-            let _ = watcher.add_file(input_file, path.text, hash);
-        }
 
         let Some(mut parse_result) = parse_result else {
             this.parse_error = Some(crate::CrateError::ParseError);
@@ -840,12 +934,12 @@ impl TranspilerJob {
             let mapper = RuntimeSourceMapHandler {
                 source_mappings,
                 debugger: debugger(),
-                cache: &cache,
+                cache,
             };
             transpiler.print_with_source_map(
                 // Same per-call `arena` that `transpiler.set_arena(&arena)`
                 // and `parse_options.arena` used to build `parse_result.ast`.
-                &arena,
+                arena,
                 parse_result,
                 &mut source_code_printer,
                 js_printer::Format::EsmAscii,

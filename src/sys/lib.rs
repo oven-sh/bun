@@ -704,6 +704,7 @@ pub fn open_dir_for_iteration_os_path(dir: Fd, path: &bun_paths::OSPathSlice) ->
 }
 
 pub fn lstatat(fd: impl AsFd, path: &ZStr) -> Result<Stat> {
+    bun_core::blocking::debug_assert_allowed();
     let fd = fd.as_fd();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -1043,13 +1044,16 @@ pub mod O {
 #[cfg(unix)]
 pub mod close_on_fork;
 pub mod file;
+pub mod headroom;
 mod iovec;
 pub use iovec::{IoVec, IoVecMut};
 mod mmap;
 pub use mmap::Mmap;
+pub mod mounts;
 #[cfg(test)]
 mod native_test_shims;
 pub mod private_copy;
+pub mod thread_probe;
 pub use file::{File, MaybeOwnedFile, ReadToEndResult};
 pub mod dir;
 pub use dir::*;
@@ -1654,6 +1658,7 @@ mod posix_impl {
     }
     macro_rules! check_p {
         ($rc:expr, $tag:expr, $path:expr) => {{
+            bun_core::blocking::debug_assert_allowed();
             loop {
                 let rc = $rc;
                 if rc < 0 {
@@ -1695,6 +1700,7 @@ mod posix_impl {
     }
     /// Always `O_CLOEXEC`. A child gets a descriptor only through the spawn path.
     pub fn openat(dir: impl AsFd, path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
+        bun_core::blocking::debug_assert_allowed();
         let dir = dir.as_fd();
         let flags = flags | O::CLOEXEC;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1797,6 +1803,7 @@ mod posix_impl {
         }
     }
     pub(crate) fn read_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {
+        bun_core::blocking::debug_assert_allowed();
         let len = buf.len().min(MAX_COUNT);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -1825,6 +1832,7 @@ mod posix_impl {
         }
     }
     pub(crate) fn pread_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>], off: i64) -> Maybe<usize> {
+        bun_core::blocking::debug_assert_allowed();
         let len = buf.len().min(MAX_COUNT);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -1851,6 +1859,7 @@ mod posix_impl {
         }
     }
     pub fn stat(path: &ZStr) -> Maybe<Stat> {
+        bun_core::blocking::debug_assert_allowed();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             return super::linux_syscall::stat(path)
@@ -1888,6 +1897,7 @@ mod posix_impl {
         }
     }
     pub fn lstat(path: &ZStr) -> Maybe<Stat> {
+        bun_core::blocking::debug_assert_allowed();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             return super::linux_syscall::lstat(path)
@@ -2079,6 +2089,7 @@ mod posix_impl {
         mask: u32,
         syscall: Tag,
     ) -> Maybe<PosixStat> {
+        bun_core::blocking::debug_assert_allowed();
         let mut buf = core::mem::MaybeUninit::<lx::statx>::uninit();
         let pathname: *const c_char = match path {
             Some(p) => p.as_ptr(),
@@ -2777,6 +2788,7 @@ mod posix_impl {
         Ok(())
     }
     pub fn fstatat(fd: impl AsFd, path: &ZStr) -> Maybe<Stat> {
+        bun_core::blocking::debug_assert_allowed();
         let fd = fd.as_fd();
         let dir = if fd.is_valid() { fd } else { Fd::cwd() };
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2851,10 +2863,12 @@ mod posix_impl {
     }
     /// Windows uses `GetFileAttributesW`; posix is plain `access`.
     pub fn exists_z(path: &ZStr) -> bool {
+        bun_core::blocking::debug_assert_allowed();
         // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
         unsafe { libc::access(path.as_ptr(), libc::F_OK) == 0 }
     }
     pub fn exists_at(dir: impl AsFd, sub: &ZStr) -> bool {
+        bun_core::blocking::debug_assert_allowed();
         let dir = dir.as_fd();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -5495,6 +5509,7 @@ pub(crate) fn open_dir_at_windows_nt_path(
     options: WindowsOpenDirOptions,
 ) -> Maybe<Fd> {
     use bun_windows_sys::externs as w;
+    bun_core::blocking::debug_assert_allowed();
     // No FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY: child creates via RootDirectory
     // check the directory's ACL, not this handle's access mask, so requesting
     // them only narrows where this open is admitted.
@@ -5575,6 +5590,7 @@ pub(crate) fn open_file_at_windows_nt_path(
     mut options: NtCreateFileOptions,
 ) -> Maybe<Fd> {
     use bun_windows_sys::externs as w;
+    bun_core::blocking::debug_assert_allowed();
     let p = path.as_slice();
     let root_directory = nt_root_directory(dir, p);
 
@@ -6778,6 +6794,8 @@ pub mod posix {
     #[repr(i32)]
     pub enum RlimitResource {
         NOFILE = libc::RLIMIT_NOFILE as _,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        NPROC = libc::RLIMIT_NPROC as _,
     }
     #[cfg(unix)]
     pub fn getrlimit(res: RlimitResource) -> core::result::Result<Rlimit, super::Error> {

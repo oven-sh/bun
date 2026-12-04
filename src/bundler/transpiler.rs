@@ -750,6 +750,43 @@ pub struct ParseOptions<'a, 'b> {
 
     pub keep_json_and_toml_as_one_statement: bool,
     pub allow_bytecode_cache: bool,
+    /// In place of reading `path`.
+    pub source_file: Option<resolver::CrateResult<SourceFile>>,
+}
+
+/// What the parse of a file needs from the disk.
+pub struct SourceFile {
+    pub contents: Vec<u8>,
+    bytecode: Option<Vec<u8>>,
+}
+
+impl SourceFile {
+    pub fn new(path: &[u8], contents: Vec<u8>) -> SourceFile {
+        let bytecode = match pragma_of(&contents) {
+            Some(js_ast::AlreadyBundled::Bytecode | js_ast::AlreadyBundled::BytecodeCjs) => {
+                read_bytecode_sidecar(FD::cwd(), path)
+            }
+            _ => None,
+        };
+        SourceFile { contents, bytecode }
+    }
+
+    pub fn is_already_bundled(&self) -> bool {
+        pragma_of(&self.contents).is_some()
+    }
+}
+
+fn pragma_of(contents: &[u8]) -> Option<js_ast::AlreadyBundled> {
+    js_ast::Parser::has_bun_pragma(contents, contents.starts_with(b"#!"))
+}
+
+/// `None` if `<path>.jsc` can't be read or fails verification.
+fn read_bytecode_sidecar(dir: FD, path: &[u8]) -> Option<Vec<u8>> {
+    let mut bytecode_path = bun_paths::Path::from(path);
+    bytecode_path.extend_from_slice(crate::bytecode_sidecar::EXTENSION.as_bytes());
+    let mut contents = bun_sys::File::read_from(dir, &bytecode_path).ok()?;
+    contents.truncate(crate::bytecode_sidecar::payload_len(&contents)?);
+    Some(contents)
 }
 
 use bun_options_types::schema::api;
@@ -1113,6 +1150,7 @@ impl<'a> Transpiler<'a> {
         // client-entry / `node:` / shared-buffer paths it stays `Empty`
         // (`Drop` is a no-op).
         let mut source_backing: resolver::cache::Contents = resolver::cache::Contents::Empty;
+        let mut bytecode_of_source_file = None;
 
         let source: &'p bun_ast::Source<'p> = arena.alloc('brk: {
             if let Some(virtual_source) = this_parse.virtual_source {
@@ -1183,13 +1221,23 @@ impl<'a> Transpiler<'a> {
             // `RuntimeTranspilerStore`) so the source bytes land in the
             // job-scoped heap that `TranspilerJob::run` `mi_heap_destroy`s on
             // return — not the worker thread's default mimalloc heap.
-            let entry = match self.resolver.caches.fs.read_file_with_allocator(
-                path.text,
-                dirname_fd,
-                USE_SHARED_BUFFER,
-                file_descriptor,
-                if USE_SHARED_BUFFER { None } else { Some(arena) },
-            ) {
+            let entry = match this_parse.source_file {
+                Some(file) => file.map(|file| {
+                    bytecode_of_source_file = Some(file.bytecode);
+                    resolver::cache::Entry {
+                        contents: file.contents.into(),
+                        file: None,
+                    }
+                }),
+                None => self.resolver.caches.fs.read_file_with_allocator(
+                    path.text,
+                    dirname_fd,
+                    USE_SHARED_BUFFER,
+                    file_descriptor,
+                    if USE_SHARED_BUFFER { None } else { Some(arena) },
+                ),
+            };
+            let entry = match entry {
                 Ok(e) => e,
                 Err(err) => {
                     let _ = log.add_error_fmt(
@@ -1451,53 +1499,24 @@ impl<'a> Transpiler<'a> {
                             js_ast::AlreadyBundled::Bun => AlreadyBundled::SourceCode,
                             js_ast::AlreadyBundled::BunCjs => AlreadyBundled::SourceCodeCjs,
                             js_ast::AlreadyBundled::BytecodeCjs
-                            | js_ast::AlreadyBundled::Bytecode => 'brk: {
-                                // When the parser
-                                // saw `// @bun @bytecode`, attempt to load the
-                                // sidecar `<path>.jsc` cached bytecode. Fall
-                                // back to re-parsing source on read failure or
-                                // when the sidecar fails verification.
+                            | js_ast::AlreadyBundled::Bytecode => {
+                                let bytecode = (this_parse.virtual_source.is_none()
+                                    && this_parse.allow_bytecode_cache)
+                                    .then(|| {
+                                        bytecode_of_source_file.unwrap_or_else(|| {
+                                            let dir = dirname_fd.unwrap_valid();
+                                            let dir = dir.unwrap_or_else(FD::cwd);
+                                            read_bytecode_sidecar(dir, path.text)
+                                        })
+                                    });
                                 let is_cjs =
                                     matches!(already_bundled, js_ast::AlreadyBundled::BytecodeCjs);
-                                let default_value = if is_cjs {
-                                    AlreadyBundled::SourceCodeCjs
-                                } else {
-                                    AlreadyBundled::SourceCode
-                                };
-                                if this_parse.virtual_source.is_none()
-                                    && this_parse.allow_bytecode_cache
-                                {
-                                    const BYTECODE_EXT: &[u8] =
-                                        crate::bytecode_sidecar::EXTENSION.as_bytes();
-                                    let mut bytecode_path = bun_paths::Path::from(path.text);
-                                    bytecode_path.extend_from_slice(BYTECODE_EXT);
-                                    // `bun.sys.File.toSourceAt(...)` is
-                                    // `read_from` + wrap-in-`bun_ast::Source`.
-                                    // We only need `.contents`, so call
-                                    // `read_from` directly.
-                                    let dir = dirname_fd.unwrap_valid().unwrap_or_else(FD::cwd);
-                                    match bun_sys::File::read_from(dir, &bytecode_path) {
-                                        Ok(mut contents) => {
-                                            let Some(payload_len) =
-                                                crate::bytecode_sidecar::payload_len(&contents)
-                                            else {
-                                                break 'brk default_value;
-                                            };
-                                            contents.truncate(payload_len);
-                                            break 'brk if is_cjs {
-                                                AlreadyBundled::BytecodeCjs(
-                                                    contents.into_boxed_slice(),
-                                                )
-                                            } else {
-                                                AlreadyBundled::Bytecode(
-                                                    contents.into_boxed_slice(),
-                                                )
-                                            };
-                                        }
-                                        Err(_) => {}
-                                    }
+                                match (bytecode.flatten(), is_cjs) {
+                                    (Some(it), true) => AlreadyBundled::BytecodeCjs(it.into()),
+                                    (Some(it), false) => AlreadyBundled::Bytecode(it.into()),
+                                    (None, true) => AlreadyBundled::SourceCodeCjs,
+                                    (None, false) => AlreadyBundled::SourceCode,
                                 }
-                                default_value
                             }
                         },
                         source: source.clone(),
@@ -2628,6 +2647,7 @@ impl<'a> Transpiler<'a> {
                     runtime_transpiler_cache: None,
                     keep_json_and_toml_as_one_statement: false,
                     allow_bytecode_cache: false,
+                    source_file: None,
                 };
 
                 let Some(mut result) = self.parse(parse_opts, None) else {

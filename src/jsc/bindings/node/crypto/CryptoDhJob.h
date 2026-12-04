@@ -10,6 +10,8 @@ namespace Bun {
 JSC_DECLARE_HOST_FUNCTION(jsDiffieHellman);
 
 struct DhJobCtx {
+    static constexpr bool testsPrimes = false;
+
     DhJobCtx(RefPtr<KeyObjectData>&& privateKey, RefPtr<KeyObjectData>&& publicKey)
         : m_privateKey(WTF::move(privateKey))
         , m_publicKey(WTF::move(publicKey))

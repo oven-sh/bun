@@ -1,3 +1,5 @@
+use bun_threading::work_pool::{Target, Work};
+
 use crate::shell::builtin::{BadFlag, Builtin, Kind};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{Interpreter, NodeId, PoolTask, ShellTask, ShellWork};
@@ -46,6 +48,10 @@ pub(crate) struct ShellTouchTask {
 
 impl ShellWork for ShellTouchTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellTouchTask;
+
+    fn work(&self) -> Work<'_> {
+        Work::File(Target::PathIn(&self.cwd_path, &self.filepath))
+    }
 
     /// utimes() the path; on ENOENT
     /// fall back to `open(O_CREAT|O_WRONLY, 0o664)`.

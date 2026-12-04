@@ -7,6 +7,8 @@
 namespace Bun {
 
 struct EcKeyPairJobCtx : KeyPairJobCtx {
+    static constexpr bool testsPrimes = false;
+
     EcKeyPairJobCtx(int curveNid, int paramEncoding, const KeyEncodingConfig& config)
         : KeyPairJobCtx(config.publicKeyEncoding, config.privateKeyEncoding)
         , m_curveNid(curveNid)

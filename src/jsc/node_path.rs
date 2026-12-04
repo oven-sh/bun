@@ -179,6 +179,13 @@ impl PathOrFileDescriptor<'static> {
 }
 
 impl PathOrFileDescriptor<'_> {
+    pub fn target(&self) -> bun_threading::work_pool::Target<'_> {
+        match self {
+            Self::Fd(fd) => bun_threading::work_pool::Target::Fd(*fd),
+            Self::Path(path) => bun_threading::work_pool::Target::Path(path.slice()),
+        }
+    }
+
     #[inline]
     pub fn estimated_size(&self) -> usize {
         match self {

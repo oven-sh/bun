@@ -28,7 +28,7 @@ public:
 
             Ctx m_ctx;
         };
-        schedule(globalObject, callback, makeUnique<Job>(std::forward<Args>(args)...));
+        schedule(globalObject, callback, makeUnique<Job>(std::forward<Args>(args)...), Ctx::testsPrimes);
     }
 
     virtual ~NodeCryptoJob() = default;
@@ -37,7 +37,7 @@ public:
 
 private:
     NodeCryptoJob() = default;
-    static void schedule(JSC::JSGlobalObject*, JSC::JSValue callback, std::unique_ptr<NodeCryptoJob>&&);
+    static void schedule(JSC::JSGlobalObject*, JSC::JSValue callback, std::unique_ptr<NodeCryptoJob>&&, bool testsPrimes);
 };
 
 } // namespace Bun

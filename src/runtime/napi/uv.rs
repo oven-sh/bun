@@ -38,7 +38,7 @@ use bun_jsc::{JSGlobalObject, Job, JsError, JsResult, JsThread, LoopKind, Posted
 use bun_ptr::{AliasableBox, CellExt};
 use bun_sys::UV_E;
 use bun_threading::Guarded;
-use bun_threading::work_pool::WorkPool;
+use bun_threading::work_pool::{Kind, Work, WorkPool};
 
 use crate::jsc_hooks::{RuntimeState, runtime_state, try_runtime_state};
 use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
@@ -1446,10 +1446,14 @@ impl WorkRef {
             return UV_ECANCELED;
         };
         vm.add_keep_alive(LoopKind::Regular, 1);
-        let _ = WorkPool::go((self, ticket), |(req, ticket)| {
-            req.run();
-            ticket.post(ConcurrentTask::create::<WorkRef>(req));
-        });
+        WorkPool::go(
+            (self, ticket),
+            |_| Work::Slow(Kind::Addon),
+            |(req, ticket)| {
+                req.run();
+                ticket.post(ConcurrentTask::create::<WorkRef>(req));
+            },
+        );
         0
     }
 }
@@ -1490,6 +1494,10 @@ impl OwnedJob for UvWorkJob {
     const OUTLIVES_SCRIPT: bool = cfg!(windows);
     /// Addons that never call `uv_cancel` ignore the status that `after_work_cb` gets.
     const SHOULD_RUN_DURING_TEARDOWN: bool = cfg!(windows);
+
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Slow(Kind::Addon)
+    }
 
     fn run(mut job: Running<Self>) {
         job.off().run();

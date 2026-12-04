@@ -2150,9 +2150,11 @@ version = "0.0.0"
 dependencies = [
  "bun_alloc",
  "bun_core",
+ "bun_paths",
  "bun_ptr",
  "bun_safety",
  "bun_sys",
+ "bun_wyhash",
  "libc",
  "scopeguard",
  "strum",

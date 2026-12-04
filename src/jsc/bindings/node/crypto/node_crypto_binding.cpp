@@ -40,10 +40,10 @@ using namespace JSC;
 
 namespace Bun {
 
-extern "C" void Bun__NodeCryptoJob__schedule(JSGlobalObject*, NodeCryptoJob*, EncodedJSValue callback);
-void NodeCryptoJob::schedule(JSGlobalObject* globalObject, JSValue callback, std::unique_ptr<NodeCryptoJob>&& job)
+extern "C" void Bun__NodeCryptoJob__schedule(JSGlobalObject*, NodeCryptoJob*, EncodedJSValue callback, bool testsPrimes);
+void NodeCryptoJob::schedule(JSGlobalObject* globalObject, JSValue callback, std::unique_ptr<NodeCryptoJob>&& job, bool testsPrimes)
 {
-    Bun__NodeCryptoJob__schedule(globalObject, job.release(), JSValue::encode(callback));
+    Bun__NodeCryptoJob__schedule(globalObject, job.release(), JSValue::encode(callback), testsPrimes);
 }
 
 extern "C" void Bun__NodeCryptoJob__runTask(NodeCryptoJob* job, JSGlobalObject* globalObject)

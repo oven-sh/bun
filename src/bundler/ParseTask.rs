@@ -107,6 +107,14 @@ pub struct ParseTask<'a> {
 
 pub enum ParseTaskStage<'a> {
     NeedsSourceCode,
+    /// For `io_task`.
+    NeedsRead {
+        path: &'a [u8],
+        dir: Fd,
+        file: Fd,
+    },
+    /// A native plugin can still replace it. The error has the path.
+    HasSourceCode(core::result::Result<CacheEntry<'a>, (bun_resolver::Error, &'a [u8])>),
     NeedsParse(CacheEntry<'a>),
 }
 
@@ -218,9 +226,7 @@ impl<'a> ParseTask<'a> {
     /// # Safety
     ///
     /// The returned lifetime `'r` is **decoupled** from `&self`:
-    /// `get_code_for_parse_task_without_plugins` stores a path borrowed from `ctx`
-    /// in an out-param whose lifetime is independent of `task`, so we cannot tie
-    /// `'r` to the `ParseTask` borrow. The caller must ensure the bundle
+    /// `find_source_code` returns what it borrows from `ctx`. The caller must ensure the bundle
     /// outlives `'r`. It does, since the bundle drives the parse tasks and
     /// outlives all of them.
     ///
@@ -341,13 +347,14 @@ impl Default for ParseTask<'_> {
 /// `task` is the `io_task` field of the box that `ThreadPool::schedule` gave to the pool.
 unsafe fn io_task_callback(task: *mut ThreadPoolLib::Task) {
     // SAFETY: fn contract. `'static`: see `task_callback`.
-    let parse_task = unsafe {
+    let mut parse_task = unsafe {
         bun_core::heap::take(bun_core::from_field_ptr!(ParseTask<'static>, io_task, task))
     };
     // Teardown waits for this callback (`wait_for_io_tasks`), so the bundle is live.
     let ctx = parse_task.ctx.expect("ParseTask.ctx unset");
     let pool: *const crate::ThreadPool = ctx.graph.pool();
-    parse_worker::run_from_thread_pool(parse_task);
+    parse_worker::read_file(&mut parse_task);
+    ctx.graph.pool().schedule(parse_task);
     // SAFETY: `pool` scheduled this task, and this is the last access to the bundle.
     unsafe { crate::ThreadPool::finish_io_task(pool) };
 }
@@ -1407,137 +1414,117 @@ pub mod parse_worker {
     // getCodeForParseTaskWithoutPlugins
     // ───────────────────────────────────────────────────────────────────────────
 
-    fn get_code_for_parse_task_without_plugins<'bump>(
-        task: &mut ParseTask<'static>,
-        log: &mut Log,
-        bump: &'bump Bump,
-        file_path: &mut Fs::Path,
-        loader: Loader,
-    ) -> core::result::Result<CacheEntry<'bump>, AnyError> {
-        match &task.contents_or_fd {
-            ContentsOrFd::Fd { dir, file } => 'brk: {
-                let contents_dir = *dir;
-                let contents_file = *file;
-                let _trace = perf::trace("Bundler.readFile");
-
-                // SAFETY: ctx backref is valid for the bundle pass (outlives `'r`).
-                let ctx = unsafe { task.ctx() };
-
-                // Check FileMap for in-memory files first
-                if let Some(file_map) = ctx.file_map {
-                    if let Some(contents) = file_map.get(file_path.text) {
-                        break 'brk Ok(CacheEntry {
-                            contents,
-                            file: None,
-                        });
-                    }
-                }
-
-                if file_path.namespace == b"node" {
-                    'lookup_builtin: {
-                        if let Some(f) = &ctx.framework {
-                            if let Some(file) = f.built_in_modules.get(file_path.text) {
-                                match file {
-                                    crate::bake_types::BuiltInModule::Code(code) => {
-                                        break 'brk Ok(CacheEntry {
-                                            contents: code,
-                                            file: None,
-                                        });
-                                    }
-                                    crate::bake_types::BuiltInModule::Import(path) => {
-                                        *file_path = Fs::Path::init(path);
-                                        break 'lookup_builtin;
-                                    }
-                                }
-                            }
-                        }
-
-                        break 'brk Ok(CacheEntry {
-                            contents: NodeFallbackModules::contents_from_path(file_path.text)
-                                .unwrap_or(b""),
-                            file: None,
-                        });
-                    }
-                }
-
-                // Always read into the worker arena: it is pinned for the
-                // entire bundle pass (freed only with the pool, which follows
-                // `BundleV2::drop`, after `process_files_to_copy`
-                // has already deep-copied every additional-file body into its
-                // `OutputFile`). This avoids churning the global allocator with
-                // one `Vec<u8>` per file.
-                let byte_order_mark = match loader {
-                    Loader::File
-                    | Loader::Wasm
-                    | Loader::Napi
-                    | Loader::Base64
-                    | Loader::Dataurl
-                    | Loader::Sqlite
-                    | Loader::SqliteEmbedded => ByteOrderMark::Kept,
-                    _ => ByteOrderMark::Converted,
-                };
-                break 'brk match bun_resolver::cache::Fs::read_file_into_arena(
-                    file_path.text,
-                    contents_dir,
-                    contents_file.unwrap_valid(),
-                    bump,
-                    byte_order_mark,
-                ) {
-                    Ok(entry) => Ok(entry),
-                    Err(e) => {
-                        let source = Source::init_empty_file(
-                            // `file_path.text`
-                            // borrows either the process-lifetime DirnameStore
-                            // pool (resolver paths) or, after the
-                            // `BuiltInModule::Import` reassignment above, the
-                            // framework-owned `built_in_modules` storage held by
-                            // the BundleV2 — both outlive the log's consumption.
-                            file_path.text,
-                        );
-                        if e == bun_resolver::Error::Sys(bun_errno::SystemErrno::ENOENT) {
-                            let _ = log.add_error_fmt(
-                                Some(&source),
-                                Loc::EMPTY,
-                                format_args!(
-                                    "File not found: {}",
-                                    bun_core::fmt::quote(file_path.text)
-                                ),
-                            );
-                            return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT));
-                        } else {
-                            let _ = log.add_error_fmt(
-                                Some(&source),
-                                Loc::EMPTY,
-                                format_args!(
-                                    "Could not read {}: {}",
-                                    bun_core::fmt::quote(file_path.text),
-                                    bun_core::coreutils_error_map::Described(e.name()),
-                                ),
-                            );
-                        }
-                        return Err(e.into());
-                    }
-                };
-            }
-            ContentsOrFd::Contents(contents) => Ok(CacheEntry {
+    /// The stage after `NeedsSourceCode`.
+    pub(crate) fn find_source_code(task: &ParseTask<'static>) -> ParseTaskStage<'static> {
+        let in_memory = |contents| {
+            ParseTaskStage::HasSourceCode(Ok(CacheEntry {
                 contents,
                 file: None,
-            }),
+            }))
+        };
+        let (dir, file) = match task.contents_or_fd {
+            ContentsOrFd::Fd { dir, file } => (dir, file),
+            ContentsOrFd::Contents(contents) => return in_memory(contents),
+        };
+        // SAFETY: ctx backref is valid for the bundle pass.
+        let ctx = unsafe { task.ctx() };
+        let mut path = task.path.text;
+
+        if let Some(contents) = ctx.file_map.and_then(|file_map| file_map.get(path)) {
+            return in_memory(contents);
         }
+
+        if task.path.namespace == b"node" {
+            let framework = ctx.framework.as_ref();
+            match framework.and_then(|it| it.built_in_modules.get(path)) {
+                Some(crate::bake_types::BuiltInModule::Code(code)) => return in_memory(code),
+                Some(crate::bake_types::BuiltInModule::Import(import)) => path = import,
+                None => {
+                    let contents = NodeFallbackModules::contents_from_path(path);
+                    return in_memory(contents.unwrap_or(b""));
+                }
+            }
+        }
+
+        ParseTaskStage::NeedsRead { path, dir, file }
+    }
+
+    /// The thread has no `Worker`.
+    pub(crate) fn read_file(task: &mut ParseTask<'static>) {
+        let ParseTaskStage::NeedsRead { path, dir, file } = task.stage else {
+            unreachable!("`ThreadPool::schedule` checks");
+        };
+        let _trace = perf::trace("Bundler.readFile");
+        let ctx = task.ctx.expect("ParseTask.ctx unset");
+        let loader = (task.loader)
+            .or_else(|| task.path.loader(&ctx.transpiler().options.loaders))
+            .unwrap_or(Loader::File);
+        let byte_order_mark = match loader {
+            Loader::File
+            | Loader::Wasm
+            | Loader::Napi
+            | Loader::Base64
+            | Loader::Dataurl
+            | Loader::Sqlite
+            | Loader::SqliteEmbedded => ByteOrderMark::Kept,
+            _ => ByteOrderMark::Converted,
+        };
+        let file = file.unwrap_valid();
+        let entry = bun_resolver::cache::Fs::read_file_to_vec(path, dir, file, byte_order_mark);
+        let entry = entry.map_err(|err| (err, path));
+        task.stage = ParseTaskStage::HasSourceCode(entry.map(|entry| CacheEntry {
+            contents: ctx.graph.pool().keep_source(entry.contents),
+            // Without a watcher, a file that the task opened closes here.
+            file: entry.file.filter(|_| ctx.bun_watcher.is_some()),
+        }));
+    }
+
+    fn get_code_for_parse_task_without_plugins(
+        task: &mut ParseTask<'static>,
+        log: &mut Log,
+    ) -> core::result::Result<CacheEntry<'static>, AnyError> {
+        let (e, path) = match &mut task.stage {
+            ParseTaskStage::HasSourceCode(Ok(entry)) => {
+                return Ok(CacheEntry {
+                    contents: entry.contents,
+                    file: entry.file.take(),
+                });
+            }
+            ParseTaskStage::HasSourceCode(Err(err)) => *err,
+            _ => unreachable!("`find_source_code` and `read_file` come first"),
+        };
+        let source = Source::init_empty_file(path);
+        if e == bun_resolver::Error::Sys(bun_errno::SystemErrno::ENOENT) {
+            let _ = log.add_error_fmt(
+                Some(&source),
+                Loc::EMPTY,
+                format_args!("File not found: {}", bun_core::fmt::quote(path)),
+            );
+            return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT));
+        }
+        let _ = log.add_error_fmt(
+            Some(&source),
+            Loc::EMPTY,
+            format_args!(
+                "Could not read {}: {}",
+                bun_core::fmt::quote(path),
+                bun_core::coreutils_error_map::Described(e.name()),
+            ),
+        );
+        Err(e.into())
     }
 
     // ───────────────────────────────────────────────────────────────────────────
     // getCodeForParseTask
     // ───────────────────────────────────────────────────────────────────────────
 
-    pub(crate) fn get_code_for_parse_task<'bump>(
+    pub(crate) fn get_code_for_parse_task(
         task: &mut ParseTask<'static>,
         log: &mut Log,
-        bump: &'bump Bump,
         file_path: &mut Fs::Path,
         loader: &mut Loader,
         from_plugin: &mut bool,
-    ) -> core::result::Result<CacheEntry<'bump>, AnyError> {
+    ) -> core::result::Result<CacheEntry<'static>, AnyError> {
         let might_have_on_parse_plugins = 'brk: {
             if task.source_index.is_runtime() {
                 break 'brk false;
@@ -1557,7 +1544,7 @@ pub mod parse_worker {
         };
 
         if !might_have_on_parse_plugins {
-            return get_code_for_parse_task_without_plugins(task, log, bump, file_path, *loader);
+            return get_code_for_parse_task_without_plugins(task, log);
         }
 
         let should_continue_running = core::cell::Cell::new(1i32);
@@ -1565,7 +1552,6 @@ pub mod parse_worker {
         let mut ctx = OnBeforeParsePlugin {
             task,
             log,
-            bump,
             file_path,
             loader,
             deferred_error: None,
@@ -1583,10 +1569,9 @@ pub mod parse_worker {
     // OnBeforeParsePlugin
     // ───────────────────────────────────────────────────────────────────────────
 
-    pub struct OnBeforeParsePlugin<'a, 'b: 'a, 'bump> {
+    pub struct OnBeforeParsePlugin<'a, 'b: 'a> {
         task: &'a mut ParseTask<'static>,
         log: &'a mut Log,
-        bump: &'bump Bump,
         file_path: &'a mut Fs::Path<'b>,
         loader: &'a mut Loader,
         deferred_error: Option<AnyError>,
@@ -1608,7 +1593,7 @@ pub mod parse_worker {
     #[repr(C)]
     pub struct OnBeforeParseArguments {
         pub(crate) struct_size: usize,
-        pub(crate) context: *mut OnBeforeParsePlugin<'static, 'static, 'static>, // FFI (LIFETIMES.tsv)
+        pub(crate) context: *mut OnBeforeParsePlugin<'static, 'static>, // FFI (LIFETIMES.tsv)
         pub(crate) path_ptr: *const u8,
         pub(crate) path_len: usize,
         pub(crate) namespace_ptr: *const u8,
@@ -1820,13 +1805,7 @@ pub mod parse_worker {
                 return 0;
             }
 
-            let entry = match get_code_for_parse_task_without_plugins(
-                this.task,
-                this.log,
-                this.bump,
-                this.file_path,
-                *this.loader,
-            ) {
+            let entry = match get_code_for_parse_task_without_plugins(this.task, this.log) {
                 Ok(e) => e,
                 Err(e) => {
                     this.deferred_error = Some(e);
@@ -1885,7 +1864,7 @@ pub mod parse_worker {
     /// `OnBeforeParsePlugin::run` (called from C++ with that pointer).
     #[unsafe(no_mangle)]
     unsafe extern "C" fn OnBeforeParsePlugin__isDone(
-        this: *mut OnBeforeParsePlugin<'_, '_, '_>,
+        this: *mut OnBeforeParsePlugin<'_, '_>,
     ) -> i32 {
         // SAFETY: called from C++ with valid ptr. Read via raw pointers
         // — `wrapper.result` aliases `*result`, so forming
@@ -1913,12 +1892,12 @@ pub mod parse_worker {
         0
     }
 
-    impl<'bump> OnBeforeParsePlugin<'_, '_, 'bump> {
+    impl OnBeforeParsePlugin<'_, '_> {
         pub(crate) fn run(
             &mut self,
             plugin: &bundler::JSBundlerPlugin,
             from_plugin: &mut bool,
-        ) -> core::result::Result<CacheEntry<'bump>, AnyError> {
+        ) -> core::result::Result<CacheEntry<'static>, AnyError> {
             let mut args = OnBeforeParseArguments {
                 // `context` is filled in immediately before the FFI call below —
                 // deriving it here would create a raw from `&mut self` that gets
@@ -1974,8 +1953,7 @@ pub mod parse_worker {
             // no parent-`&mut` use pops its SharedRW tag before the FFI callbacks
             // (`fetch_source_code` / `log_fn`) dereference it. Reuse the same raw
             // for the `ctx` argument instead of re-deriving from `&mut self`.
-            let self_ptr =
-                std::ptr::from_mut(self).cast::<OnBeforeParsePlugin<'static, 'static, 'static>>();
+            let self_ptr = std::ptr::from_mut(self).cast::<OnBeforeParsePlugin<'static, 'static>>();
             args.context = self_ptr;
             let count = plugin.call_on_before_parse_plugins(
                 self_ptr.cast(),
@@ -2042,13 +2020,9 @@ pub mod parse_worker {
                 }
             }
 
-            get_code_for_parse_task_without_plugins(
-                self.task,
-                self.log,
-                self.bump,
-                self.file_path,
-                *self.loader,
-            )
+            let mut entry = get_code_for_parse_task_without_plugins(self.task, self.log)?;
+            entry.file = entry.file.or_else(|| self.original_file.take());
+            Ok(entry)
         }
     }
 
@@ -2061,8 +2035,6 @@ pub mod parse_worker {
         this: &crate::Worker,
         log: &mut Log,
     ) -> core::result::Result<CacheEntry<'static>, AnyError> {
-        let bump = this.arena();
-
         let transpiler = &this.transpiler;
         let mut file_path = task.path;
         let mut loader = task
@@ -2074,7 +2046,6 @@ pub mod parse_worker {
         let result = get_code_for_parse_task(
             task,
             log,
-            bump,
             &mut file_path,
             &mut loader,
             &mut contents_came_from_plugin,
@@ -2537,12 +2508,13 @@ pub mod parse_worker {
             let stage = core::mem::replace(&mut this.stage, ParseTaskStage::NeedsSourceCode);
             let entry = match stage {
                 ParseTaskStage::NeedsParse(entry) => entry,
-                ParseTaskStage::NeedsSourceCode => {
+                stage => {
+                    this.stage = stage;
                     let read = match get_source_code(&mut this, &worker, &mut log) {
                         Ok(_) if log.has_errors() => Err(crate::Error::SyntaxError),
                         read => read,
                     };
-                    let entry = match read {
+                    match read {
                         Ok(entry) => entry,
                         Err(e) => {
                             break 'value ResultValue::Err(ResultError {
@@ -2553,19 +2525,11 @@ pub mod parse_worker {
                                 target: this.known_target,
                             });
                         }
-                    };
-
-                    if crate::ThreadPool::uses_io_pool() {
-                        this.stage = ParseTaskStage::NeedsParse(entry);
-                        ctx.graph.pool().schedule_inside_thread_pool(this);
-                        return;
                     }
-                    entry
                 }
             };
 
-            // Without a watcher, a file that the task opened closes here.
-            file_to_watch = entry.file.filter(|_| ctx.bun_watcher.is_some());
+            file_to_watch = entry.file;
 
             let (bump, contents) = (worker.arena(), entry.contents);
             match run_with_source_code(&mut this, &mut worker, &mut step, &mut log, bump, contents)

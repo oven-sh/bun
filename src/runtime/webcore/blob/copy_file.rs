@@ -14,6 +14,7 @@ use bun_paths::Path;
 use bun_ptr::RefPtr;
 use bun_sys::{self, Fd, Mode};
 use bun_sys::{File, MaybeOwnedFile, Stat};
+use bun_threading::Work;
 
 // ───────────────────────────────────────────────────────────────────────────
 // CopyFile (POSIX, blocking off-thread)
@@ -39,6 +40,13 @@ pub(crate) struct CopyFile {
 impl jsc::JobContext for CopyFile {
     type OffThread = Self;
     type Js = jsc::JSPromiseStrong;
+
+    fn work(this: &Self) -> Work<'_> {
+        Work::Files(
+            this.source_file.for_pool(),
+            this.destination_file.for_pool(),
+        )
+    }
 
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         this.copied = this.copy();

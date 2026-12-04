@@ -1412,7 +1412,7 @@ pub mod fs {
     /// subset of `readFileWithHandleAndAllocator`.
     pub use super::fs_full::{
         BOM, ByteOrderMark, PathContentsPair, read_file_contents, read_file_contents_in_arena,
-        read_file_with_handle_impl,
+        read_file_contents_to_vec, read_file_with_handle_impl,
     };
 
     /// Re-export `StatHash` from the full `fs.rs` port so `bun_runtime::server::FileRoute`
@@ -1609,6 +1609,7 @@ pub mod cache {
 
     use crate::fs::{
         self as fs_mod, ByteOrderMark, read_file_contents, read_file_contents_in_arena,
+        read_file_contents_to_vec,
     };
     pub use crate::tsconfig_json::JsonCache as Json;
 
@@ -1779,9 +1780,9 @@ pub mod cache {
         ) -> crate::CrateResult<Entry> {
             Self::read_file(path, dirname_fd, file_handle, |file| {
                 let contents = match (use_shared_buffer, arena) {
-                    (false, Some(arena)) => std::borrow::Cow::Borrowed(
-                        read_file_contents_in_arena(file, arena, ByteOrderMark::Converted)?,
-                    ),
+                    (false, Some(arena)) => {
+                        std::borrow::Cow::Borrowed(read_file_contents_in_arena(file, arena)?)
+                    }
                     _ => {
                         let stream = self.stream;
                         read_file_contents(file, use_shared_buffer, self.shared_buffer(), stream)?
@@ -1804,15 +1805,14 @@ pub mod cache {
             })
         }
 
-        pub fn read_file_into_arena<'a>(
+        pub fn read_file_to_vec(
             path: &[u8],
             dirname_fd: Fd,
             file_handle: Option<Fd>,
-            arena: &'a bun_alloc::Arena,
             byte_order_mark: ByteOrderMark,
-        ) -> crate::CrateResult<Entry<&'a [u8]>> {
+        ) -> crate::CrateResult<Entry<Vec<u8>>> {
             Self::read_file(path, dirname_fd, file_handle, |file| {
-                read_file_contents_in_arena(file, arena, byte_order_mark)
+                read_file_contents_to_vec(file, byte_order_mark)
             })
         }
 

@@ -1,5 +1,7 @@
 //! https://www.gnu.org/software/bash/manual/bash.html#Bash-Conditional-Expressions
 
+use bun_threading::work_pool::{Target, Work};
+
 use crate::node::fs::stat_embedded_shell_operand;
 use crate::shell::ExitCode;
 use crate::shell::ast;
@@ -309,6 +311,10 @@ impl CondExpr {
 
 impl ShellWork for ShellCondExprStatTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellCondExprStatTask;
+
+    fn work(&self) -> Work<'_> {
+        Work::File(Target::PathAt(self.cwd_fd, &self.path))
+    }
 
     fn run_from_thread_pool(&mut self, _: &ShellTask) {
         let z = bun_core::ZStr::from_slice_with_nul(&self.path);

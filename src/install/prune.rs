@@ -12,7 +12,8 @@ use bun_install_types::NodeLinker::NodeLinker;
 use bun_paths::Path;
 use bun_sys::{self as sys, Dir, E, EntryKind, O};
 use bun_threading::wait_group::Pending;
-use bun_threading::{WaitGroup, WorkPool};
+use bun_threading::work_pool::Target;
+use bun_threading::{WaitGroup, Work, WorkPool};
 
 use crate::isolated_install::installer::Installer;
 use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _, entry as store_entry};
@@ -3117,14 +3118,15 @@ impl OldModules {
     /// prune`.
     pub(crate) fn remove(&self) -> OldModulesRemoval {
         let done = Arc::new(WaitGroup::init());
-        handle_oom(WorkPool::go(
+        WorkPool::go(
             (self.0.clone(), Pending::new(Arc::clone(&done))),
+            |_| Work::File(Target::Path(ROOT_DIR)),
             |(name, _pending): (Box<[u8]>, Pending<Arc<WaitGroup>>)| {
                 if let Ok(node_modules) = Dir::open(ROOT_DIR) {
                     let _ = node_modules.delete_tree(&name);
                 }
             },
-        ));
+        );
         OldModulesRemoval(done)
     }
 }

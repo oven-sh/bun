@@ -27,6 +27,7 @@ use bun_jsc::{
     JsClass as _, JsRef, JsResult, StringJsc as _, Strong, SysErrorJsc as _,
 };
 use bun_sys as sys;
+use bun_threading::{Work, work_pool};
 
 use super::codecs;
 use super::exif;
@@ -1395,6 +1396,10 @@ impl Drop for PendingTask {
 impl jsc::JobContext for PipelineTask {
     type OffThread = Self;
     type Js = PipelineJs;
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Slow(work_pool::Kind::Image)
+    }
+
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         this.run();
         Some(done)

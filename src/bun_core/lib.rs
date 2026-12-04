@@ -16,6 +16,7 @@
 
 pub mod Global;
 pub mod atomic_cell;
+pub mod blocking;
 pub mod c_str_list;
 pub mod ci_info;
 pub mod comptime_string_map;

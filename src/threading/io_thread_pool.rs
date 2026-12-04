@@ -1,5 +1,4 @@
-//! The threads that only read files: one pool for the process, shared by the bundler and the type
-//! checker. The field `io_pool` of the bundler's `ThreadPool` says why they exist.
+//! The threads that read files for the type checker, each until a program is loaded.
 
 use std::sync::OnceLock;
 
@@ -9,10 +8,15 @@ use crate::ThreadPool;
 
 static POOL: OnceLock<ThreadPool> = OnceLock::new();
 
+/// macOS holds an IORWLock on every file open, which is heavily contended after about 4 threads as of macOS 15.2.
+pub(crate) fn thread_count() -> u16 {
+    bun_core::get_thread_count().clamp(2, 4)
+}
+
 pub fn get() -> &'static ThreadPool {
     POOL.get_or_init(|| {
         ThreadPool::init(crate::thread_pool::Config {
-            max_threads: u32::from(bun_core::get_thread_count().clamp(2, 4)),
+            max_threads: u32::from(thread_count()),
             // Use a much smaller stack size for the IO thread pool
             stack_size: 512 * 1024,
         })

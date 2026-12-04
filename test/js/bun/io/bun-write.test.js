@@ -14,7 +14,6 @@ import {
   tempDir,
   withoutAggressiveGC,
 } from "harness";
-import { mkfifo } from "mkfifo";
 import { once } from "node:events";
 import http from "node:http";
 import { finished } from "node:stream/promises";
@@ -2019,37 +2018,22 @@ describe.skipIf(!isLinux).concurrent("Bun.write() to a pipe that is full", () =>
 
   it("waits when the file finds out after the call that it is a pipe", async () => {
     using dir = tempDir("bun-write-pipe", {});
-    mkfifo(join(String(dir), "hold-1"));
-    mkfifo(join(String(dir), "hold-2"));
     const script = `
-      import fs from "node:fs";
+      import { holdWorkPool } from "bun:internal-for-testing";
       import { drain, fill, openFifo, untilWatched } from ${JSON.stringify(join(import.meta.dir, "fifo-helpers.ts"))};
-
-      // readFile() has a thread of the pool from its open(), which ends the ENXIO, until the writer is closed.
-      async function holdThread(path) {
-        fs.promises.readFile(path);
-        for (;;) {
-          try {
-            return fs.openSync(path, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
-          } catch (error) {
-            if (error.code !== "ENXIO") throw error;
-            await Bun.sleep(1);
-          }
-        }
-      }
 
       using fifo = openFifo(".");
       fill(fifo.writer);
-      const held = [await holdThread("hold-1"), await holdThread("hold-2")];
+      holdWorkPool(true);
       const file = Bun.file(fifo.writer);
       const write = Bun.write(file, new Blob(["a"]));
       file.size;
-      held.forEach(fd => fs.closeSync(fd));
+      holdWorkPool(false);
       await untilWatched(fifo.writer);
       drain(fifo.reader);
       console.log(await write);
     `;
-    expect(await bunRun(["--cwd", String(dir), "-e", script], { UV_THREADPOOL_SIZE: "2" })).toSpawn("1");
+    expect(await bunRun(["--cwd", String(dir), "-e", script])).toSpawn("1");
   });
 });
 

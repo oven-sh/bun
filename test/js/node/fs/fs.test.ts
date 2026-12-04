@@ -9765,3 +9765,107 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
     );
   });
 });
+
+describe.concurrent("the work pool goes on", () => {
+  const helpers = JSON.stringify(join(import.meta.dir, "..", "..", "bun", "io", "fifo-helpers.ts"));
+  const useEverything = `
+    const uses = {
+      readFile: fs.promises.readFile("module.ts", "utf8"),
+      stat: fs.promises.stat("module.ts"),
+      readdir: fs.promises.readdir(".", { recursive: true }),
+      copyFile: fs.promises.copyFile("module.ts", "copy"),
+      text: Bun.file("module.ts").text(),
+      write: Bun.write("written", Bun.file("module.ts")),
+      glob: Array.fromAsync(new Bun.Glob("*.ts").scan()),
+      shell: Bun.$\`mkdir made && ls made && rm -r made\`.quiet(),
+      import: import("./module.ts"),
+      build: Bun.build({ entrypoints: ["module.ts"] }),
+      transform: new Bun.Transpiler().transform("1"),
+      gzip: util.promisify(zlib.gzip)(Buffer.alloc(1 << 20)),
+      randomBytes: util.promisify(crypto.randomBytes)(8),
+      digest: crypto.subtle.digest("SHA-256", Buffer.alloc(1 << 20)),
+      lookup: dns.promises.lookup("localhost"),
+      archive: new Bun.Archive({ file: "x" }).bytes(),
+    };
+    await Promise.all(Object.values(uses));
+  `;
+
+  async function run(script: string) {
+    using dir = tempDir("fs-work-pool", { "module.ts": "export default 1;" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `import crypto from "node:crypto"; ${script}`],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: "1", UV_THREADPOOL_SIZE: "2" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it.each([
+    ["readFile", `fs.promises.readFile(path, "utf8")`],
+    ["createReadStream", `Array.fromAsync(fs.createReadStream(path, "utf8")).then(chunks => chunks.join(""))`],
+    ["FileHandle", `fs.promises.open(path).then(file => file.readFile("utf8").finally(() => file.close()))`],
+    ["Bun.file", `Bun.file(path).text()`],
+  ])("while %s waits for more pipes than there are cores", async (_, read) => {
+    const result = await run(`
+      import { silentPipes } from ${helpers};
+      const { paths, untilOpened } = await silentPipes(".", Array.from({ length: 12 }, (_, i) => "pipe" + i));
+      let finished = 0;
+      const reads = paths.map(path => ${read}.finally(() => finished++));
+      const answer = await untilOpened();
+      ${useEverything}
+      await util.promisify(crypto.pbkdf2)("a", "b", 1, 32, "sha256");
+      console.log(finished);
+      answer("text");
+      console.log(...new Set(await Promise.all(reads)));
+    `);
+    expect(result).toEqual({ stdout: "0\ntext\n", stderr: "", exitCode: 0 });
+  });
+
+  it.each([
+    ["pbkdf2", `crypto.pbkdf2("a", "b", 2 ** 31 - 1, 64, "sha512", done)`],
+    ["scrypt", `crypto.scrypt("a", "b", 64, { N: 1 << 14, p: 1 << 12 }, done)`],
+    [
+      "argon2",
+      `crypto.argon2("argon2id", { message: "a", nonce: "12345678", parallelism: 1, tagLength: 32, memory: 8, passes: 2 ** 31 }, done)`,
+    ],
+    ["Bun.password", `Bun.password.hash("a", { algorithm: "bcrypt", cost: 31 }).finally(done)`],
+    [
+      "deriveBits",
+      `crypto.subtle
+        .importKey("raw", Buffer.from("a"), "PBKDF2", false, ["deriveBits"])
+        .then(key => crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-512", salt: Buffer.from("b"), iterations: 2 ** 31 - 1 }, key, 512))
+        .finally(done)`,
+    ],
+    ["generatePrime", `crypto.generatePrime(16384, { safe: true }, done)`],
+    ["generateKeyPair", `crypto.generateKeyPair("rsa", { modulusLength: 16384 }, done)`],
+  ])("while %s computes on every core", async (_, compute) => {
+    const result = await run(`
+      let finished = 0;
+      const done = () => finished++;
+      for (let i = 0; i < 4; i++) ${compute};
+      await new Promise(setImmediate);
+      ${useEverything}
+      fs.writeSync(1, finished + "\\n");
+      process.kill(process.pid, "SIGKILL");
+    `);
+    expect(result).toMatchObject({ stdout: "0\n", stderr: "" });
+  });
+
+  it("and ends the threads that it needs no more", async () => {
+    const result = await run(`
+      import { slowPoolCounts } from "bun:internal-for-testing";
+      import { silentPipes } from ${helpers};
+      const { paths, untilOpened } = await silentPipes(".", Array.from({ length: 12 }, (_, i) => "pipe" + i));
+      const reads = paths.map(path => fs.promises.readFile(path));
+      const answer = await untilOpened();
+      console.log(slowPoolCounts().threads >= paths.length);
+      answer("");
+      await Promise.all(reads);
+      while (slowPoolCounts().threads > 2) await Bun.sleep(1);
+      console.log(slowPoolCounts().blocked, (await fs.promises.readFile("module.ts")).length);
+    `);
+    expect(result).toEqual({ stdout: "true\n0 17\n", stderr: "", exitCode: 0 });
+  });
+});

@@ -200,6 +200,10 @@ impl FdOp for ReadFile {
     const INTEREST: Interest = Interest::Readable;
     type Js = PendingReadFileCompletion;
 
+    fn target(&self) -> bun_threading::work_pool::Target<'_> {
+        self.file.for_pool()
+    }
+
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
         let fd = fd_job::open(&self.file.get(), bun_sys::O::RDONLY, false)?;
         let stat = bun_sys::fstat(fd.get())?;

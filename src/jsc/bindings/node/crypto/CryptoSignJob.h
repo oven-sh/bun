@@ -12,6 +12,8 @@ JSC_DECLARE_HOST_FUNCTION(jsVerifyOneShot);
 inline constexpr unsigned int NoDsaSignature = static_cast<unsigned int>(-1);
 
 struct SignJobCtx {
+    static constexpr bool testsPrimes = false;
+
     enum class Mode {
         Sign,
         Verify

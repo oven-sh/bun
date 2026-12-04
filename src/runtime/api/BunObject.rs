@@ -1884,6 +1884,10 @@ pub(crate) mod JSZstd {
         type OffThread = Self;
         type Js = jsc::JSPromiseStrong;
 
+        fn work(_: &Self::OffThread) -> bun_threading::Work<'_> {
+            bun_threading::Work::Fast
+        }
+
         fn run(
             this: &mut Self,
             done: bun_jsc::Completion<Self>,

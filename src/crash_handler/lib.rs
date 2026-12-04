@@ -792,6 +792,7 @@ mod draft {
     /// This function is invoked when a crash happens. A crash is classified in `CrashReason`.
     #[cold]
     pub fn crash_handler(reason: CrashReason<'_>, seed: TraceSeed<'_>) -> ! {
+        let _blocking = bun_core::blocking::allow();
         if cfg!(debug_assertions) {
             Output::disable_scoped_debug_writer();
         }

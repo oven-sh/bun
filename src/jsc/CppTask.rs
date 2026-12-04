@@ -4,7 +4,7 @@ use core::ptr::NonNull;
 use crate::vm_handle::KeepAliveTicket;
 use crate::{JSGlobalObject, JsResult};
 use bun_event_loop::{TaskTag, Taskable, task_tag};
-use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
+use bun_threading::work_pool::{Kind, PoolTask, Task as WorkPoolTask, Work, WorkPool};
 
 unsafe extern "C" {
     safe fn Bun__performTask(global: &JSGlobalObject, task: CppTask);
@@ -58,11 +58,21 @@ impl EventLoopTaskNoContext {
 #[repr(C)]
 pub struct ConcurrentCppTask {
     pub(crate) cpp_task: *mut EventLoopTaskNoContext,
+    derives_key: bool,
     _ticket: KeepAliveTicket,
     pub(crate) workpool_task: WorkPoolTask,
 }
 
 bun_threading::owned_task!(ConcurrentCppTask, workpool_task);
+
+impl PoolTask for ConcurrentCppTask {
+    fn work(&self) -> Work<'_> {
+        match self.derives_key {
+            true => Work::Slow(Kind::KeyDerivation),
+            false => Work::Fast,
+        }
+    }
+}
 
 impl ConcurrentCppTask {
     #[allow(clippy::boxed_local)] // `owned_task!`'s required signature
@@ -78,10 +88,12 @@ impl ConcurrentCppTask {
 extern "C" fn ConcurrentCppTask__createAndRun(
     global: &JSGlobalObject,
     cpp_task: *mut EventLoopTaskNoContext,
+    derives_key: bool,
 ) {
     crate::mark_binding!();
     WorkPool::schedule_new(ConcurrentCppTask {
         cpp_task,
+        derives_key,
         _ticket: global.bun_vm().keep_alive_ticket(),
         workpool_task: WorkPoolTask::default(),
     });

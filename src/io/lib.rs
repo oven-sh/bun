@@ -512,7 +512,7 @@ pub mod waker {
 
 pub mod closer {
     use bun_sys::File;
-    use bun_threading::work_pool::WorkPool;
+    use bun_threading::work_pool::{Target, Work, WorkPool};
 
     pub struct Closer;
 
@@ -523,7 +523,7 @@ pub mod closer {
             if bun_sys::windows::is_disk_file(file.fd()) {
                 return drop(file);
             }
-            let _ = WorkPool::go(file, drop);
+            WorkPool::go(file, |file| Work::File(Target::Fd(file.fd())), drop);
         }
     }
 }

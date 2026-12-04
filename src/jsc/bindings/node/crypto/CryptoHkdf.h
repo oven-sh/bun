@@ -13,6 +13,7 @@ JSC_DECLARE_HOST_FUNCTION(jsHkdf);
 JSC_DECLARE_HOST_FUNCTION(jsHkdfSync);
 
 struct HkdfJobCtx {
+    static constexpr bool testsPrimes = false;
 
     enum class Mode {
         Sync,

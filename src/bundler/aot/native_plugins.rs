@@ -1,5 +1,4 @@
 use bstr::BStr;
-use bun_alloc::Arena;
 use bun_aot::load::source_provider::{Failed, Loaded, ModuleName};
 use bun_ast::{Loader, Loc, Log};
 use bun_ptr::{ParentRef, detach_lifetime};
@@ -10,7 +9,7 @@ use crate::ParseTask;
 use crate::bun_fs as Fs;
 use crate::options::Target;
 use crate::parse_task::ContentsOrFd;
-use crate::parse_task::parse_worker::get_code_for_parse_task;
+use crate::parse_task::parse_worker::{find_source_code, get_code_for_parse_task};
 
 pub(crate) fn has_before_parse_plugins(context: &BuildContext) -> bool {
     context
@@ -45,9 +44,9 @@ pub(crate) fn run_before_parse(
 
     // `get_code_for_parse_task` blames the plugin for every error that is already in its log.
     let mut plugin_log = Log::init();
-    let changed = with_ast_scope(|arena| {
+    let changed = with_ast_scope(|_| {
         let mut task = create_task(context, module, contents, loader);
-        run_plugins(&mut task, loader, arena, &mut plugin_log)
+        run_plugins(&mut task, loader, &mut plugin_log)
     });
     plugin_log.append_to(log);
     Ok(changed?.unwrap_or(loaded))
@@ -82,19 +81,12 @@ fn create_task(
 fn run_plugins(
     task: &mut ParseTask<'static>,
     mut loader: Loader,
-    arena: &Arena,
     log: &mut Log,
 ) -> Result<Option<Loaded>, Failed> {
+    task.stage = find_source_code(task);
     let mut file_path = task.path;
     let mut from_plugin = false;
-    let entry = get_code_for_parse_task(
-        task,
-        log,
-        arena,
-        &mut file_path,
-        &mut loader,
-        &mut from_plugin,
-    );
+    let entry = get_code_for_parse_task(task, log, &mut file_path, &mut loader, &mut from_plugin);
 
     match entry {
         Ok(entry) if from_plugin => Ok(Some(Loaded::Source {

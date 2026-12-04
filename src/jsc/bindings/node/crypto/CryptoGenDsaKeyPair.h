@@ -7,6 +7,8 @@
 namespace Bun {
 
 struct DsaKeyPairJobCtx : KeyPairJobCtx {
+    static constexpr bool testsPrimes = true;
+
     DsaKeyPairJobCtx(uint32_t modulusLength, std::optional<int32_t> divisorLength, const KeyEncodingConfig& config)
         : KeyPairJobCtx(config.publicKeyEncoding, config.privateKeyEncoding)
         , m_modulusLength(modulusLength)

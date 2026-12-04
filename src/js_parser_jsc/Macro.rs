@@ -191,6 +191,7 @@ fn call_macro(
 /// [`collect_macro_vm_garbage`]: bun_jsc::virtual_machine::collect_macro_vm_garbage
 #[unsafe(no_mangle)]
 fn __bun_macro_collect_vm_garbage() {
+    let _blocking = bun_core::blocking::allow();
     bun_jsc::virtual_machine::collect_macro_vm_garbage();
 }
 
@@ -209,6 +210,7 @@ fn __bun_macro_context_call(
     // ABI: the `extern "Rust"` declaration in bun_js_parser names
     // `bun_js_parser::Error`; keep both sides byte-identical.
     let caller_loc = caller.loc;
+    let _blocking = bun_core::blocking::allow();
     call_macro(
         ctx,
         bump,

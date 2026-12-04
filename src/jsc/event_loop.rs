@@ -1322,6 +1322,20 @@ pub(crate) fn get_active_tasks(
     }
 }
 
+pub(crate) fn slow_pool_counts() -> crate::generated_bindgen::event_loop::SlowPoolCounts {
+    let counts = WorkPool::slow_pool_counts();
+    crate::generated_bindgen::event_loop::SlowPoolCounts {
+        threads: counts.threads,
+        idle: counts.idle,
+        blocked: counts.blocked,
+        parked: counts.parked,
+    }
+}
+
+pub(crate) fn hold_work_pool(is_held: bool) {
+    WorkPool::hold(is_held);
+}
+
 // HOST_EXPORT(Bun__EventLoop__runCallback2, c)
 pub fn event_loop_run_callback2(
     global: &JSGlobalObject,

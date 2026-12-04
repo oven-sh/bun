@@ -15,3 +15,8 @@ export const ActiveTasks = b.dictionary({
 });
 
 export const getActiveTasks = b.fn({ returns: ActiveTasks, capability: "heap" });
+
+export const SlowPoolCounts = b.dictionary({ threads: b.usize, idle: b.usize, blocked: b.usize, parked: b.usize });
+
+export const slowPoolCounts = b.fn({ returns: SlowPoolCounts });
+export const holdWorkPool = b.fn({ args: { isHeld: b.bool } });

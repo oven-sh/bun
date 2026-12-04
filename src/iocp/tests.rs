@@ -8,7 +8,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, AsRawSocket, OwnedHandle};
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, Barrier, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Instant;
 
 use bun_sys::windows::{self as w, InterruptibleIo, NTSTATUS, PipeDirection, PipeMode};
@@ -1285,18 +1285,6 @@ fn cancel_is_retried_until_call_returns() {
     token.cancel();
     proceed_tx.send(()).unwrap();
     assert_eq!(reader.join().unwrap(), Some(Err(E::ECANCELED)));
-}
-
-#[test]
-fn blocked_jobs_do_not_hold_up_later_jobs() {
-    const JOB_COUNT: usize = 200;
-    static BARRIER: Barrier = Barrier::new(JOB_COUNT + 1);
-    let start = Instant::now();
-    for _ in 0..JOB_COUNT {
-        blocking::spawn(|| _ = BARRIER.wait());
-    }
-    BARRIER.wait();
-    assert!(start.elapsed() < Duration::from_secs(5));
 }
 
 #[test]

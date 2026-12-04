@@ -13,6 +13,7 @@ use bun_paths::{OSPathChar, Path, from_portable, portable};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{self, Fd, FdDirExt as _, Mode};
+use bun_threading::work_pool::{Kind, Work};
 
 /// Compression options for the archive
 #[derive(Clone, Copy, Default)]
@@ -544,6 +545,10 @@ pub(crate) struct AsyncTask<C: TaskContext>(core::marker::PhantomData<C>);
 impl<C: TaskContext> bun_jsc::JobContext for AsyncTask<C> {
     type OffThread = C;
     type Js = JSPromiseStrong;
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Slow(Kind::Archive)
+    }
+
     fn run(ctx: &mut C, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         ctx.run();
         Some(done)

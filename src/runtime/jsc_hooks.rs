@@ -2006,6 +2006,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     is_test_entry_point: (is_main || is_preload) && options.rewrite_jest_for_tests,
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
+                    source_file: None,
                     set_breakpoint_on_first_line,
                     runtime_transpiler_cache: if !DATA_ONLY
                         && !disable_transpilying

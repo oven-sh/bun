@@ -14,7 +14,7 @@ use bun_alloc::Arena as ThreadLocalArena;
 use bun_collections::ArrayHashMap;
 use bun_core::{self, output as Output};
 use bun_ptr::{AliasableBox, BackRef};
-use bun_threading::{WaitGroup, io_thread_pool, thread_pool as ThreadPoolLib};
+use bun_threading::{WaitGroup, Work, WorkPool, thread_pool as ThreadPoolLib};
 
 use crate::cache::Entry as CacheEntry;
 use crate::linker_context_mod::StmtList;
@@ -25,6 +25,7 @@ use crate::linker_context_mod::StmtList;
 // collapsed into one; see lib.rs `pub mod options` shadow note.)
 use crate::BundleV2;
 use crate::options_impl::Target;
+use crate::parse_task::parse_worker::find_source_code;
 use crate::parse_task::{ContentsOrFd, ParseTask, ParseTaskStage};
 use crate::transpiler::Transpiler;
 use bun_js_parser as js_ast;
@@ -36,17 +37,11 @@ bun_core::declare_scope!(ThreadPool, visible);
 type ThreadId = u64;
 
 pub struct ThreadPool {
-    /// macOS holds an IORWLock on every file open.
-    /// This causes massive contention after about 4 threads as of macOS 15.2
-    /// On Windows, this seemed to be a small performance improvement.
-    /// On Linux, this was a performance regression.
-    /// In some benchmarks on macOS, this yielded up to a 60% performance improvement in microbenchmarks that load ~10,000 files.
-    // `None` when `!uses_io_pool()`.
-    pub(crate) io_pool: Option<&'static ThreadPoolLib::ThreadPool>,
-    /// Tracks the `io_pool` tasks whose callbacks haven't returned. A callback's
+    /// Tracks the `io_task`s whose callbacks haven't returned. A callback's
     /// last step schedules a parse on `worker_pool`, and that parse can finish
     /// before the callback returns.
     io_tasks_in_flight: WaitGroup,
+    sources: bun_threading::Guarded<Vec<Vec<u8>>>,
     worker_pool: WorkerPool,
     // Per PORTING.md §Concurrency ("Mutex<T> owns T"), the lock is folded into
     // the field so `get_worker` can take `&self` — `Worker::get` is entered
@@ -66,13 +61,12 @@ enum WorkerPool {
 }
 
 // SAFETY: `ThreadPool` is shared across worker threads; the only mutated
-// field (`workers_assignments`) is guarded by its `bun_threading::Guarded`, and
+// fields are guarded by their `bun_threading::Guarded`, and
 // the pointer fields are set during init, before the pool is shared with
 // worker threads, and only read thereafter.
 unsafe impl Send for ThreadPool {}
 // SAFETY: `&ThreadPool` is read concurrently from worker-pool threads via
-// `get_worker(&self)`; the only field mutated under `&self` is
-// `workers_assignments` (through its `bun_threading::Guarded` lock), and the
+// `get_worker(&self)`; what is mutated under `&self` is `Guarded`, and the
 // pointers' target (`ThreadPoolLib::ThreadPool`) is `Sync`.
 unsafe impl Sync for ThreadPool {}
 
@@ -98,8 +92,8 @@ impl ThreadPool {
         };
         ThreadPool {
             worker_pool,
-            io_pool: Self::uses_io_pool().then(io_thread_pool::get),
             io_tasks_in_flight: WaitGroup::init(),
+            sources: Default::default(),
             workers_assignments: bun_threading::Guarded::new(ArrayHashMap::default()),
             generation: POOL_GENERATION.fetch_add(1, Ordering::Relaxed),
         }
@@ -128,63 +122,42 @@ impl ThreadPool {
         }
     }
 
-    /// Sends every thread that may hold a [`Worker`] through its idle queue.
-    pub(crate) fn wake_for_idle_events(&self) {
-        self.worker_pool().wake_for_idle_events();
-        if let Some(io) = self.io_pool {
-            io.wake_for_idle_events();
-        }
-    }
-
     pub(crate) fn start(&self) {
+        WorkPool::warm_source_readers();
         self.worker_pool().warm(8);
-        if let Some(io) = self.io_pool {
-            io.warm(1);
-        }
     }
 
-    pub(crate) fn uses_io_pool() -> bool {
-        io_thread_pool::uses_io_pool()
-    }
-
-    fn schedule_with(
-        &self,
-        mut parse_task: Box<ParseTask<'_>>,
-        schedule_fn: fn(&ThreadPoolLib::ThreadPool, ThreadPoolLib::Batch),
-    ) {
+    pub(crate) fn schedule(&self, mut parse_task: Box<ParseTask<'_>>) {
         if let ContentsOrFd::Contents(contents) = parse_task.contents_or_fd {
             parse_task.stage = ParseTaskStage::NeedsParse(CacheEntry {
                 contents,
                 file: None,
             });
         }
-        let io_pool = self
-            .io_pool
-            .filter(|_| matches!(parse_task.stage, ParseTaskStage::NeedsSourceCode));
-
-        let parse_task = bun_core::heap::into_raw(parse_task);
-        // SAFETY: a field of the box above, which the task's callback takes back.
+        let parse_task = bun_core::heap::into_raw(parse_task).cast::<ParseTask<'static>>();
+        // SAFETY: fields of the box above, which the task's callback takes back. `'static`: see `ParseTask`.
         unsafe {
-            let (pool, task) = match io_pool {
-                Some(io) => {
-                    self.io_tasks_in_flight.add_one();
-                    (io, &raw mut (*parse_task).io_task)
-                }
-                None => (self.worker_pool(), &raw mut (*parse_task).task),
-            };
-            schedule_fn(pool, ThreadPoolLib::Batch::from(task));
+            if let ParseTaskStage::NeedsSourceCode = (*parse_task).stage {
+                (*parse_task).stage = find_source_code(&*parse_task);
+            }
+            if let ParseTaskStage::NeedsRead { .. } = (*parse_task).stage {
+                self.io_tasks_in_flight.add_one();
+                return WorkPool::schedule(&raw mut (*parse_task).io_task, |task| {
+                    let this = bun_core::from_field_ptr!(ParseTask<'static>, io_task, task);
+                    Work::Source((*this).path.text)
+                });
+            }
+            let batch = ThreadPoolLib::Batch::from(&raw mut (*parse_task).task);
+            self.worker_pool().schedule(batch);
         }
     }
 
-    pub(crate) fn schedule(&self, parse_task: Box<ParseTask<'_>>) {
-        self.schedule_with(parse_task, ThreadPoolLib::ThreadPool::schedule);
-    }
-
-    pub(crate) fn schedule_inside_thread_pool(&self, parse_task: Box<ParseTask<'_>>) {
-        self.schedule_with(
-            parse_task,
-            ThreadPoolLib::ThreadPool::schedule_inside_thread_pool,
-        );
+    /// As [`Worker::arena`], for a thread that has no `Worker`.
+    pub(crate) fn keep_source(&self, contents: Vec<u8>) -> &'static [u8] {
+        // SAFETY: the buffer does not move, and what borrows it goes to the bundle, which owns this pool.
+        let kept = unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(&contents) };
+        self.sources.lock().push(contents);
+        kept
     }
 
     // returns `&'static mut` — the `Worker` lives until `ThreadPool::drop`; detaching from `&self` lets
@@ -248,7 +221,7 @@ impl Drop for ThreadPool {
                 thread.push_idle_task(task);
             }
         }
-        self.wake_for_idle_events();
+        self.worker_pool().wake_for_idle_events();
     }
 }
 

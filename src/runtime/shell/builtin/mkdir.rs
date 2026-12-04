@@ -5,6 +5,7 @@ use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{Interpreter, NodeId, PoolTask, ShellTask, ShellWork};
 use crate::shell::yield_::Yield;
 use bun_paths::Path;
+use bun_threading::work_pool::{Target, Work};
 
 const USAGE: &[u8] = b"usage: mkdir [-pv] [-m mode] directory_name ...\n";
 
@@ -48,6 +49,10 @@ pub(crate) struct ShellMkdirTask {
 
 impl ShellWork for ShellMkdirTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellMkdirTask;
+
+    fn work(&self) -> Work<'_> {
+        Work::File(Target::PathIn(&self.cwd_path, &self.filepath))
+    }
 
     fn run_from_thread_pool(&mut self, _: &ShellTask) {
         // We have to give an absolute path to our mkdir implementation for it

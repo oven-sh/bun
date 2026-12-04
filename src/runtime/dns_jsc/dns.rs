@@ -10,7 +10,6 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 use bun_collections::{BoundedArray, IntegerBitSet};
 use bun_core::Output;
@@ -36,7 +35,8 @@ use bun_jsc::{
 };
 use bun_ptr::RefPtr;
 use bun_sys::{self as sys};
-use bun_threading::{Guarded, ThreadPool, WorkPool};
+use bun_threading::work_pool::Kind;
+use bun_threading::{Guarded, Work, WorkPool};
 use bun_uws::{ConnectingSocket, Loop};
 use bun_wyhash::hash as wyhash;
 
@@ -141,52 +141,6 @@ fn has_hostname_bytes(name: &[u8]) -> bool {
     !matches!(name, [] | [b'-' | b'.', ..]) && name.iter().all(is_allowed)
 }
 
-fn getaddrinfo_pool() -> &'static ThreadPool {
-    static POOL: ResolverPool = ResolverPool::new();
-    POOL.get()
-}
-
-fn getnameinfo_pool() -> &'static ThreadPool {
-    static POOL: ResolverPool = ResolverPool::new();
-    POOL.get()
-}
-
-/// For a call that can wait for the network for seconds while other work goes on.
-struct ResolverPool {
-    pool: OnceLock<ThreadPool>,
-    /// `has_workers()` also counts a thread that is being started, which the OS may refuse.
-    starting: Guarded<()>,
-}
-
-impl ResolverPool {
-    const fn new() -> Self {
-        Self {
-            pool: OnceLock::new(),
-            starting: Guarded::new(()),
-        }
-    }
-
-    fn get(&'static self) -> &'static ThreadPool {
-        /// libuv's default number of threads.
-        const MIN_THREADS: u16 = 4;
-
-        let pool = self.pool.get_or_init(|| {
-            let config = bun_threading::thread_pool::Config {
-                max_threads: bun_core::get_thread_count().max(MIN_THREADS).into(),
-                ..Default::default()
-            };
-            (ThreadPool::init(config).named("Bun DNS")).without_spare_threads()
-        });
-        let _starting = self.starting.lock();
-        pool.warm(1);
-        if pool.has_workers() {
-            pool
-        } else {
-            WorkPool::get()
-        }
-    }
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // LibC (blocking getaddrinfo on a worker thread)
 // ──────────────────────────────────────────────────────────────────────────
@@ -228,8 +182,8 @@ mod lib_c {
         type Js = LibcRequest;
         /// Lookups of the same name from any context wait on the one in flight.
         const OUTLIVES_SCRIPT: bool = true;
-        fn pool() -> &'static ThreadPool {
-            getaddrinfo_pool()
+        fn work(_: &Self) -> Work<'_> {
+            Work::Slow(Kind::AddressLookup)
         }
         fn run(
             this: &mut Self,
@@ -306,8 +260,8 @@ struct ServiceLookup {
 impl bun_jsc::JobContext for ServiceLookup {
     type OffThread = Self;
     type Js = (NodeRequest, bun_ptr::BackRef<JSGlobalObject>);
-    fn pool() -> &'static ThreadPool {
-        getnameinfo_pool()
+    fn work(_: &Self) -> Work<'_> {
+        Work::Slow(Kind::NameLookup)
     }
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         this.result = NameInfo::lookup(&this.address).and_then(|NameInfo { host, service }| {
@@ -1656,12 +1610,12 @@ pub(crate) mod internal {
         caller_ref
     }
 
-    /// getaddrinfo() on `getaddrinfo_pool()`; the result reaches every waiter through
+    /// getaddrinfo() on the work pool; the result reaches every waiter through
     /// the global cache, whichever thread asked. Also how a lookup whose
     /// per-thread mDNSResponder connection went away with its thread is
     /// finished (see `SharedConnection::close_for_terminate`).
     pub(super) fn run_on_work_pool(req: Arc<Request>) {
-        WorkPool::go_in(getaddrinfo_pool(), req, work_pool_callback);
+        WorkPool::go(req, |_| Work::Slow(Kind::AddressLookup), work_pool_callback);
     }
 
     pub(crate) fn prefetch_from_js(hostname: &[u8], port: u16) {

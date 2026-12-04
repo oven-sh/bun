@@ -16,6 +16,7 @@ use bun_jsc::{
     ArrayBuffer, Completion, ErrorCode, JSGlobalObject, JSValue, Job, JobContext, JsError,
     JsResult, JsThread, PinnedArrayBuffer, Strong, ThreadIsolated, ThreadIsolatedArg,
 };
+use bun_threading::Work;
 
 use crate::node::util::validators;
 
@@ -589,6 +590,10 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
     /// The handle needs its stream back, and the callbacks carry their own context.
     const OUTLIVES_SCRIPT: bool = true;
 
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Fast
+    }
+
     fn run(write: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
         if done.ticket().script_allowed() {
             let stream = &mut *write.stream;
@@ -702,6 +707,10 @@ impl<T: CompressionStreamImpl> JobContext for PendingWriteAll<T> {
 
     /// As for [`PendingWrite`].
     const OUTLIVES_SCRIPT: bool = true;
+
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Fast
+    }
 
     fn run(write: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
         if done.ticket().script_allowed() && write.result.is_none() {

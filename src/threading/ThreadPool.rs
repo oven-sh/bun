@@ -212,6 +212,7 @@ pub struct ThreadPool {
     pub(crate) needs_stack_bounds: bool,
     /// What its threads are called, before their number.
     name: &'static str,
+    forbids_blocking: bool,
     /// See `without_spare_threads`.
     keeps_spare_thread_awake: bool,
     /// See `limit_threads`. At most `max_threads`.
@@ -248,6 +249,7 @@ impl ThreadPool {
     pub fn init(config: Config) -> ThreadPool {
         ThreadPool {
             needs_stack_bounds: true,
+            forbids_blocking: false,
             name: "Bun Pool",
             keeps_spare_thread_awake: true,
             allowed_threads: AtomicU32::new(1.max(config.max_threads)),
@@ -271,6 +273,16 @@ impl ThreadPool {
     /// The same pool, whose threads are called `name` and a number. Before any is started.
     pub fn named(mut self, name: &'static str) -> ThreadPool {
         self.name = name;
+        self
+    }
+
+    pub(crate) fn threads_not_started(&self) -> usize {
+        let spawned = self.sync.load(Ordering::Relaxed).spawned();
+        self.max_threads.saturating_sub(spawned.into()) as usize
+    }
+
+    pub(crate) fn without_blocking(mut self) -> ThreadPool {
+        self.forbids_blocking = true;
         self
     }
 
@@ -309,7 +321,7 @@ impl ThreadPool {
         while !thread.is_null() {
             // SAFETY: a registered `Thread` in the lock-free stack, alive until `join()`.
             let other = unsafe { &*thread };
-            if !other.run_queue.is_empty() || !other.run_buffer.is_empty() {
+            if !other.run_buffer.is_empty() {
                 return true;
             }
             thread = other.next.get();
@@ -705,7 +717,8 @@ impl ThreadPool {
         // `tasks` drops here after all worker threads have finished touching it.
     }
 
-    fn schedule_impl(&self, Batch { len, head, tail }: Batch, try_current: bool) {
+    /// Schedule a batch of tasks to be executed by some thread on the thread pool.
+    pub fn schedule(&self, Batch { len, head, tail }: Batch) {
         // Sanity check
         if len == 0 {
             return;
@@ -713,46 +726,13 @@ impl ThreadPool {
 
         // Extract out the `Node`s from the `Task`s
         // batch.len != 0 implies head/tail are Some.
-        let mut list = node::List {
+        let list = node::List {
             head: Task::node_of(head.unwrap()),
             tail: Task::node_of(tail.unwrap()),
         };
 
-        let current: *mut Thread = 'blk: {
-            if !try_current {
-                break 'blk ptr::null_mut();
-            }
-            let Some(current) = NonNull::new(Thread::current()) else {
-                break 'blk ptr::null_mut();
-            };
-            // Make sure thread is part of this thread pool, not a different one.
-            // `current` is the calling worker's own stack-local `Thread` (set in
-            // `ThreadRegistration::new`); BackRef invariant — pointee outlives
-            // this read — holds for the `thread_pool` field load.
-            if bun_ptr::BackRef::from(current).thread_pool.as_const_ptr()
-                == std::ptr::from_ref::<ThreadPool>(self)
-            {
-                current.as_ptr()
-            } else {
-                ptr::null_mut()
-            }
-        };
-        if !current.is_null() {
-            // SAFETY: current is the calling thread's own Thread; exclusive access.
-            unsafe {
-                if (*current).run_buffer.push(&mut list).is_err() {
-                    (*current).run_queue.push(&list);
-                }
-            }
-        } else {
-            self.run_queue.push(&list);
-        }
+        self.run_queue.push(&list);
         self.force_spawn();
-    }
-
-    /// Schedule a batch of tasks to be executed by some thread on the thread pool.
-    pub fn schedule(&self, batch: Batch) {
-        self.schedule_impl(batch, false);
     }
 
     /// Like `schedule`, but the calling thread wakes or starts a thread for each task, as far as there are threads.
@@ -862,14 +842,9 @@ impl ThreadPool {
             unsafe { Self::unregister(self, None) };
         }
         // The threads there are take the tasks. With none they would wait forever.
-        if !self.has_workers() && EXITS_WITHOUT_ANY_THREAD.load(Ordering::Relaxed) {
-            exit_spawn_failed(err);
+        if !self.has_workers() {
+            note_no_thread(err);
         }
-    }
-
-    /// This function should only be called from threads that are part of the thread pool.
-    pub fn schedule_inside_thread_pool(&self, batch: Batch) {
-        self.schedule_impl(batch, true);
     }
 
     /// False: the OS refused the first worker (or nothing was scheduled), and what is queued never runs.
@@ -902,6 +877,9 @@ impl ThreadPool {
         self.notify_slow(is_waking);
     }
 }
+
+/// After which a thread without a task gives back what it holds.
+pub(crate) const IDLE_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(100);
 
 pub const POOL_THREAD_STACK_SIZE: u32 =
     if cfg!(bun_asan) { 8 } else { 1 } * DEFAULT_THREAD_STACK_SIZE;
@@ -958,6 +936,18 @@ pub fn exit_without_any_thread() {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__ThreadPool__exitWithoutAnyThread() {
     exit_without_any_thread();
+}
+
+/// The OS refused the first thread of a pool.
+pub(crate) fn note_no_thread(err: &std::io::Error) {
+    if EXITS_WITHOUT_ANY_THREAD.load(Ordering::Relaxed) {
+        exit_spawn_failed(err);
+    }
+}
+
+unsafe extern "C" {
+    /// Marks this OS thread as a mimalloc threadpool worker so deferred frees are processed eagerly.
+    pub(crate) safe fn mi_thread_set_in_threadpool();
 }
 
 /// A refused thread is the environment's limit, not a bug: no crash reporter.
@@ -1299,7 +1289,7 @@ enum WaitError {
 // `repr(C)` pins field order: the work-steal loop in
 // `Thread::pop` chases `(*target).next`, and keeping `next`/`target` at offsets
 // 0/8 means that load hits the same cache line that already holds the
-// `run_queue` header it reads immediately after. With the default `repr(Rust)`
+// `run_buffer` header it reads immediately after. With the default `repr(Rust)`
 // the compiler is free to reorder fields (the 4-byte `Event` invites it),
 // which profiled ~43% hotter on the steal traversal.
 #[repr(C)]
@@ -1309,10 +1299,8 @@ pub struct Thread {
     /// Only its own worker reads or writes it, in `pop`.
     target: Cell<*mut Thread>,
     join_event: Event,
-    run_queue: node::Queue,
     idle_queue: node::Queue,
     run_buffer: node::Buffer,
-    thread_pool: bun_ptr::BackRef<ThreadPool>,
 }
 
 thread_local! {
@@ -1417,13 +1405,10 @@ impl Thread {
 
     /// Thread entry point which runs a worker for the ThreadPool
     fn run(thread_pool: bun_ptr::BackRef<ThreadPool>, mut first_task: Option<NonNull<Task>>) {
-        // No args, no preconditions; marks this OS thread as a mimalloc
-        // threadpool worker so deferred frees are processed eagerly. `safe fn`
-        // (Rust 2024) discharges the link-time proof so no `unsafe` block.
-        unsafe extern "C" {
-            safe fn mi_thread_set_in_threadpool();
-        }
         mi_thread_set_in_threadpool();
+        if thread_pool.get().forbids_blocking {
+            bun_core::blocking::forbid_on_this_thread();
+        }
 
         {
             let mut counter_buf = [0u8; 100];
@@ -1461,10 +1446,8 @@ impl Thread {
             next: Cell::new(ptr::null_mut()),
             target: Cell::new(ptr::null_mut()),
             join_event: Event::default(),
-            run_queue: node::Queue::default(),
             idle_queue: node::Queue::default(),
             run_buffer: node::Buffer::default(),
-            thread_pool,
         };
         // `BackRef` invariant: pool's `join()` waits for every worker, so the
         // pointee outlives this fn. Hoist a single shared ref for the hot loop.
@@ -1566,11 +1549,6 @@ impl Thread {
             });
         }
 
-        // Then check our local queue
-        if let Some(stole) = self.run_buffer.consume(&self.run_queue) {
-            return Some(stole);
-        }
-
         // Then the global queue
         if let Some(stole) = self.run_buffer.consume(&thread_pool.run_queue) {
             return Some(stole);
@@ -1592,14 +1570,7 @@ impl Thread {
             // SAFETY: target is a registered Thread in the lock-free stack.
             self.target.set(unsafe { (*target).next.get() });
 
-            // Try to steal from their queue first to avoid contention (the target steal's from queue last).
-            // SAFETY: target is a registered Thread in the lock-free stack, alive until join().
-            if let Some(stole) = self.run_buffer.consume(unsafe { &(*target).run_queue }) {
-                return Some(stole);
-            }
-
             // Skip stealing from the buffer if we're the target.
-            // We still steal from our own queue above given it may have just been locked the first time we tried.
             if ptr::eq(target, self) {
                 num_threads -= 1;
                 continue;
@@ -1739,7 +1710,7 @@ impl Event {
                 bun_alloc::mimalloc::mi_on_thread_idle();
             }
             let timeout_ns: Option<u64> = if !is_idle {
-                Some(100_000_000) // 100ms
+                Some(IDLE_TIMEOUT.as_nanos() as u64)
             } else {
                 None
             };
@@ -2021,12 +1992,6 @@ pub mod node {
         }
     }
 
-    #[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
-    pub(crate) enum BufferPushError {
-        #[error("Overflow")]
-        Overflow,
-    }
-
     type Index = u32;
     const CAPACITY: usize = 256; // Appears to be a pretty good trade-off in space vs contended throughput
 
@@ -2081,85 +2046,6 @@ pub mod node {
         #[inline]
         fn array_raw(&self, idx: usize) -> *mut Node {
             self.array[idx].load(Ordering::Relaxed)
-        }
-
-        pub(super) fn push(&self, list: &mut List) -> Result<(), BufferPushError> {
-            let mut head = self.head.load(Ordering::Relaxed);
-            let mut tail = self.tail_raw(); // we're the only thread that can change this
-
-            loop {
-                let mut size = tail.wrapping_sub(head);
-                debug_assert!(size as usize <= CAPACITY);
-
-                // Push nodes from the list to the buffer if it's not empty.
-                if (size as usize) < CAPACITY {
-                    let mut nodes: *mut Node = list.head.as_ptr();
-                    while (size as usize) < CAPACITY {
-                        if nodes.is_null() {
-                            break;
-                        }
-                        let node = nodes;
-                        // SAFETY: node is part of the caller-provided list.
-                        nodes = unsafe { (*node).next };
-
-                        // Array written atomically with weakest ordering since it could be getting atomically read by steal().
-                        self.array[(tail as usize) % CAPACITY].store(node, Ordering::Relaxed);
-                        tail = tail.wrapping_add(1);
-                        size += 1;
-                    }
-
-                    // Release barrier synchronizes with Acquire loads for steal()ers to see the array writes.
-                    self.tail.store(tail, Ordering::Release);
-
-                    // Update the list with the nodes we pushed to the buffer and try again if there's more.
-                    match NonNull::new(nodes) {
-                        None => return Ok(()),
-                        Some(h) => list.head = h,
-                    }
-                    core::hint::spin_loop();
-                    head = self.head.load(Ordering::Relaxed);
-                    continue;
-                }
-
-                // Try to steal/overflow half of the tasks in the buffer to make room for future push()es.
-                // Migrating half amortizes the cost of stealing while requiring future pops to still use the buffer.
-                // Acquire barrier to ensure the linked list creation after the steal only happens after we successfully steal.
-                let mut migrate = size / 2;
-                match self.head.compare_exchange_weak(
-                    head,
-                    head.wrapping_add(migrate),
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
-                    Err(cur) => head = cur,
-                    Ok(_) => {
-                        // Link the migrated Nodes together
-                        let first = self.array_raw((head as usize) % CAPACITY);
-                        while migrate > 0 {
-                            let prev = self.array_raw((head as usize) % CAPACITY);
-                            head = head.wrapping_add(1);
-                            // SAFETY: prev/next are nodes we just claimed from our own buffer.
-                            unsafe {
-                                (*prev).next = self.array_raw((head as usize) % CAPACITY);
-                            }
-                            migrate -= 1;
-                        }
-
-                        // Append the list that was supposed to be pushed to the end of the migrated Nodes
-                        let last = self.array_raw((head.wrapping_sub(1) as usize) % CAPACITY);
-                        // SAFETY: last is the last migrated node; list.head/tail are caller-owned.
-                        unsafe {
-                            (*last).next = list.head.as_ptr();
-                            (*list.tail.as_ptr()).next = ptr::null_mut();
-                        }
-
-                        // Return the migrated nodes + the original list as overflowed
-                        // SAFETY: first is non-null (migrate >= 1 originally).
-                        list.head = unsafe { NonNull::new_unchecked(first) };
-                        return Err(BufferPushError::Overflow);
-                    }
-                }
-            }
         }
 
         pub(super) fn pop(&self) -> Option<NonNull<Node>> {

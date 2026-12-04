@@ -21,7 +21,9 @@ use bun_paths::{self as paths, OSPath, OSPathChar, OSPathSliceZ, Path};
 use bun_sys::FdExt as _;
 use bun_sys::{self as sys, E, Fd as FD, Maybe, Mode, SystemErrno};
 use bun_threading::UnboundedQueue;
-use bun_threading::work_pool::{IntrusiveWorkTask as _, Task as WorkPoolTask, WorkPool};
+use bun_threading::work_pool::{
+    IntrusiveWorkTask as _, PoolTask, Target, Task as WorkPoolTask, Work, WorkPool,
+};
 
 // ──────────────────────────────────────────────────────────────────────────
 // `Maybe(T)` shim — `crate::node::Maybe` is the same `Result<T, Error>` alias
@@ -1119,6 +1121,16 @@ mod _async_tasks {
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [None, None]
         }
+        fn fd(&self) -> Option<FD> {
+            None
+        }
+        fn work(&self) -> Work<'_> {
+            match self.paths().map(|it| Some(Target::Path(it?.slice()))) {
+                [Some(first), Some(second)] => Work::Files(first, second),
+                [Some(only), None] | [None, Some(only)] => Work::File(only),
+                [None, None] => Work::File(self.fd().map_or(Target::Many, Target::Fd)),
+            }
+        }
         /// The descriptor that the call can keep busy indefinitely.
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
@@ -1133,7 +1145,6 @@ mod _async_tasks {
         }
     }
 
-    #[cfg(windows)]
     fn fd_of(file: &PathOrFileDescriptor<'static>) -> Option<FD> {
         match file {
             PathOrFileDescriptor::Path(_) => None,
@@ -1144,7 +1155,7 @@ mod _async_tasks {
     /// Forward [`FsArgument`] to the inherent `from_js` each `args::*` struct
     /// already defines.
     macro_rules! impl_fs_argument {
-    ( $( $ty:ty $( => |$args:ident| [$first:expr, $second:expr] )? $( = $fd:ident )? ),+ $(,)? ) => {
+    ( $( $ty:ty $( => |$args:ident| [$first:expr, $second:expr] )? $( , fd: |$fd_args:ident| $fd:expr )? $( , blocking_fd: $blocking_fd:ident )? );+ $(;)? ) => {
         $(
         // SAFETY: `from_js_async` parses paths and data thread-isolated / pinned
         // and rooted; the remaining fields are plain data.
@@ -1152,45 +1163,46 @@ mod _async_tasks {
         impl FsArgument for $ty {
             #[inline] fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> { <$ty>::from_js(ctx, arguments) }
             $( fn paths(&self) -> [Option<&PathLike<'static>>; 2] { let $args = self; [$first, $second] } )?
-            $( #[cfg(windows)] fn blocking_fd(&self) -> Option<FD> { Some(self.$fd) } )?
+            $( fn fd(&self) -> Option<FD> { let $fd_args = self; $fd } )?
+            $( #[cfg(windows)] fn blocking_fd(&self) -> Option<FD> { Some(self.$blocking_fd) } )?
         } )+
     };
 }
     impl_fs_argument!(
-        args::Rename<'static> => |args| [Some(&args.old_path), Some(&args.new_path)],
-        args::Truncate<'static> => |args| [path_of(&args.path), None],
-        args::Chown<'static> => |args| [Some(&args.path), None],
-        args::Lutimes<'static> => |args| [Some(&args.path), None],
-        args::Chmod<'static> => |args| [Some(&args.path), None],
-        args::StatFS<'static> => |args| [Some(&args.path), None],
-        args::Stat<'static> => |args| [Some(&args.path), None],
-        args::Link<'static> => |args| [Some(&args.old_path), Some(&args.new_path)],
-        args::Symlink<'static> => |args| [Some(&args.new_path), None],
-        args::Readlink<'static> => |args| [Some(&args.path), None],
-        args::Realpath<'static> => |args| [Some(&args.path), None],
-        args::Unlink<'static> => |args| [Some(&args.path), None],
-        args::Rm<'static> => |args| [Some(&args.0.path), None],
-        args::RmDir<'static> => |args| [Some(&args.path), None],
-        args::Mkdir<'static> => |args| [Some(&args.path), None],
-        args::MkdirTemp<'static> => |args| [Some(&args.prefix), None],
-        args::Readdir<'static> => |args| [Some(&args.path), None],
-        args::Open<'static> => |args| [Some(&args.path), None],
-        args::Exists<'static> => |args| [args.path.as_ref(), None],
-        args::Access<'static> => |args| [Some(&args.path), None],
-        args::CopyFile<'static> => |args| [Some(&args.src), Some(&args.dest)],
-        args::Cp<'static> => |args| [Some(&args.src), Some(&args.dest)],
+        args::Rename<'static> => |args| [Some(&args.old_path), Some(&args.new_path)];
+        args::Truncate<'static> => |args| [path_of(&args.path), None], fd: |args| fd_of(&args.path);
+        args::Chown<'static> => |args| [Some(&args.path), None];
+        args::Lutimes<'static> => |args| [Some(&args.path), None];
+        args::Chmod<'static> => |args| [Some(&args.path), None];
+        args::StatFS<'static> => |args| [Some(&args.path), None];
+        args::Stat<'static> => |args| [Some(&args.path), None];
+        args::Link<'static> => |args| [Some(&args.old_path), Some(&args.new_path)];
+        args::Symlink<'static> => |args| [Some(&args.new_path), None];
+        args::Readlink<'static> => |args| [Some(&args.path), None];
+        args::Realpath<'static> => |args| [Some(&args.path), None];
+        args::Unlink<'static> => |args| [Some(&args.path), None];
+        args::Rm<'static> => |args| [Some(&args.0.path), None];
+        args::RmDir<'static> => |args| [Some(&args.path), None];
+        args::Mkdir<'static> => |args| [Some(&args.path), None];
+        args::MkdirTemp<'static> => |args| [Some(&args.prefix), None];
+        args::Readdir<'static> => |args| [Some(&args.path), None];
+        args::Open<'static> => |args| [Some(&args.path), None];
+        args::Exists<'static> => |args| [args.path.as_ref(), None];
+        args::Access<'static> => |args| [Some(&args.path), None];
+        args::CopyFile<'static> => |args| [Some(&args.src), Some(&args.dest)];
+        args::Cp<'static> => |args| [Some(&args.src), Some(&args.dest)];
     );
     impl_fs_argument!(
-        args::Writev = fd,
-        args::Write<'static> = fd,
-        args::FTruncate,
-        args::Fchown,
-        args::FChmod,
-        args::Fstat,
-        args::Futimes,
-        args::FdataSync = fd,
-        args::Fsync = fd,
-        args::Close,
+        args::Writev, fd: |args| Some(args.fd), blocking_fd: fd;
+        args::Write<'static>, fd: |args| Some(args.fd), blocking_fd: fd;
+        args::FTruncate, fd: |args| Some(args.fd);
+        args::Fchown, fd: |args| Some(args.fd);
+        args::FChmod, fd: |args| Some(args.fd);
+        args::Fstat, fd: |args| Some(args.fd);
+        args::Futimes, fd: |args| Some(args.fd);
+        args::FdataSync, fd: |args| Some(args.fd), blocking_fd: fd;
+        args::Fsync, fd: |args| Some(args.fd), blocking_fd: fd;
+        args::Close, fd: |args| Some(args.fd);
     );
     // SAFETY: same as `impl_fs_argument!`.
     unsafe impl ThreadIsolatedArg for args::Read {}
@@ -1205,9 +1217,12 @@ mod _async_tasks {
                 buffer.write_back(bytes_read as usize);
             }
         }
+        fn fd(&self) -> Option<FD> {
+            Some(self.fd)
+        }
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
-            Some(self.fd)
+            self.fd()
         }
     }
     // SAFETY: same as `impl_fs_argument!`.
@@ -1221,9 +1236,12 @@ mod _async_tasks {
         fn write_back(&mut self, bytes_read: u64) {
             self.buffers.write_back(bytes_read as usize);
         }
+        fn fd(&self) -> Option<FD> {
+            Some(self.fd)
+        }
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
-            Some(self.fd)
+            self.fd()
         }
     }
     // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
@@ -1248,9 +1266,12 @@ mod _async_tasks {
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [path_of(&self.path), None]
         }
+        fn fd(&self) -> Option<FD> {
+            fd_of(&self.path)
+        }
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
-            fd_of(&self.path)
+            self.fd()
         }
     }
     impl FsArgument for args::WriteFile<'static> {
@@ -1266,9 +1287,12 @@ mod _async_tasks {
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [path_of(&self.file), None]
         }
+        fn fd(&self) -> Option<FD> {
+            fd_of(&self.file)
+        }
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
-            fd_of(&self.file)
+            self.fd()
         }
     }
     impl FsArgument for args::AppendFile<'static> {
@@ -1285,9 +1309,12 @@ mod _async_tasks {
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [path_of(&self.0.file), None]
         }
+        fn fd(&self) -> Option<FD> {
+            fd_of(&self.0.file)
+        }
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
-            fd_of(&self.0.file)
+            self.fd()
         }
     }
 
@@ -1525,6 +1552,10 @@ mod _async_tasks {
         const SHOULD_RUN_DURING_TEARDOWN: bool =
             cfg!(windows) && (Self::IS_WRITE || matches!(F, NodeFSFunctionEnum::Close));
 
+        fn work(this: &Self) -> Work<'_> {
+            this.args.work()
+        }
+
         fn run(mut job: Running<Self>) {
             let this = job.off();
             let mut node_fs = NodeFS::default();
@@ -1691,6 +1722,12 @@ mod _async_tasks {
     }
 
     bun_threading::owned_task!([const IS_SHELL: bool] CpSingleTask<IS_SHELL>, task);
+
+    impl<const IS_SHELL: bool> PoolTask for CpSingleTask<IS_SHELL> {
+        fn work(&self) -> Work<'_> {
+            Work::Files(Target::OsPath(self.src()), Target::OsPath(self.dest()))
+        }
+    }
 
     fn are_paths_of_copy(path_buf: &[OSPathChar], src_len: usize, dest_len: usize) -> bool {
         path_buf.len() == src_len + 1 + dest_len + 1
@@ -1906,7 +1943,11 @@ mod _async_tasks {
             });
 
             // SAFETY: a field of the box, which `on_subtask_done` takes back.
-            unsafe { WorkPool::schedule(&raw mut (*bun_core::heap::into_raw(task)).task) };
+            unsafe {
+                WorkPool::schedule(&raw mut (*bun_core::heap::into_raw(task)).task, |task| {
+                    (*Self::from_task_ptr(task)).args.work()
+                });
+            }
         }
 
         fn work_pool_callback(task: *mut WorkPoolTask) {
@@ -2326,6 +2367,10 @@ mod _async_tasks {
         type OffThread = Self;
         type Js = AsyncFSJs;
 
+        fn work(this: &Self) -> Work<'_> {
+            Work::File(Target::Path(this.root_path.as_bytes()))
+        }
+
         fn run(
             this: &mut Self,
             done: bun_jsc::Completion<Self>,
@@ -2396,6 +2441,13 @@ mod _async_tasks {
     }
 
     bun_threading::owned_task!(ReaddirSubtask, task);
+
+    impl PoolTask for ReaddirSubtask {
+        fn work(&self) -> Work<'_> {
+            let root = self.readdir_task.root_path.as_bytes();
+            Work::File(Target::PathIn(root, self.basename.as_bytes()))
+        }
+    }
 
     impl ReaddirSubtask {
         // `owned_task!` requires `fn run_owned(self: Box<Self>)`; clippy::boxed_local

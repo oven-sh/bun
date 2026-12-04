@@ -7,6 +7,8 @@
 namespace Bun {
 
 struct DhKeyPairJobCtx : KeyPairJobCtx {
+    static constexpr bool testsPrimes = true;
+
     DhKeyPairJobCtx(WTF::Variant<ncrypto::BignumPointer, int>&& prime, uint32_t generator, const KeyEncodingConfig& config)
         : KeyPairJobCtx(config.publicKeyEncoding, config.privateKeyEncoding)
         , m_prime(WTF::move(prime))

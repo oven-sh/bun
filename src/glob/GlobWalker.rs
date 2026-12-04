@@ -205,7 +205,7 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     // PERF: per-walk allocations (paths, workbuf, matchedPaths) use the
     // global allocator; an arena could bulk-free them — profile if hot.
     /// not owned by this struct
-    pub(crate) pattern: Box<[u8]>,
+    pub pattern: Box<[u8]>,
 
     pub(crate) end_byte_of_basename_excluding_special_syntax: u32,
     pub(crate) basename_excluding_special_syntax_component_idx: u32,
@@ -218,7 +218,7 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     pub(crate) dot: bool,
     pub(crate) absolute: bool,
 
-    pub(crate) cwd: Box<[u8]>,
+    pub cwd: Box<[u8]>,
     pub(crate) follow_symlinks: bool,
     /// Without `follow_symlinks`: a link that a component other than `**` matches is followed, not only one that is named.
     follow_matched_symlinks: bool,

@@ -108,6 +108,7 @@ impl Default for Config {
 
 use bun_bundler_jsc::options_jsc::loader_from_js;
 use bun_collections::index_sort;
+use bun_threading::Work;
 
 /// Reads the `code` argument. Copies a buffer because the loader's `toString()` and macros run JS that can
 /// write to, shrink or detach it. Skips the copy when the parser will reject the buffer for its length anyway.
@@ -609,6 +610,10 @@ pub(crate) struct TransformJs {
 impl jsc::JobContext for TransformTask {
     type OffThread = Self;
     type Js = TransformJs;
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Fast
+    }
+
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         TransformTask::run(this, done.ticket());
         Some(done)
@@ -723,6 +728,7 @@ impl TransformTask {
             runtime_transpiler_cache: None,
             keep_json_and_toml_as_one_statement: false,
             allow_bytecode_cache: false,
+            source_file: None,
         };
 
         let Some(parse_result) = transpiler.parse(parse_options, None) else {
@@ -1059,6 +1065,7 @@ impl JSTranspiler {
             runtime_transpiler_cache: None,
             keep_json_and_toml_as_one_statement: false,
             allow_bytecode_cache: false,
+            source_file: None,
         };
 
         // SAFETY: JS thread. Does not hold for a macro that calls this object while this parse

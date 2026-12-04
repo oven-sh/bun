@@ -99,11 +99,6 @@ unsafe extern "system" {
         CompletionKey: usize,
         NumberOfConcurrentThreads: DWORD,
     ) -> HANDLE;
-    fn QueueUserWorkItem(
-        Function: unsafe extern "system" fn(*mut c_void) -> DWORD,
-        Context: *mut c_void,
-        Flags: ULONG,
-    ) -> BOOL;
     safe fn SetFileCompletionNotificationModes(FileHandle: HANDLE, Flags: u8) -> BOOL;
     safe fn CreateWaitableTimerExW(
         lpTimerAttributes: Option<&Infallible>,
@@ -135,22 +130,6 @@ unsafe extern "system" {
         lpOverlapped: *mut c_void,
         lpCompletionRoutine: *const c_void,
     ) -> c_int;
-}
-
-/// Runs `job` on the process's default thread pool, which adds a thread if all are busy.
-pub(crate) fn queue_long_function<F: FnOnce() + Send + 'static>(job: F) {
-    const WT_EXECUTELONGFUNCTION: ULONG = 0x10;
-    unsafe extern "system" fn run<F: FnOnce()>(job: *mut c_void) -> DWORD {
-        // SAFETY: the box that `queue_long_function` gave up, and a work item runs once.
-        let job = unsafe { bun_core::heap::take(job.cast::<F>()) };
-        job();
-        0
-    }
-    let job = bun_core::heap::into_raw(Box::new(job));
-    // SAFETY: `run` takes `job`, which is `Send`.
-    if unsafe { QueueUserWorkItem(run::<F>, job.cast(), WT_EXECUTELONGFUNCTION) } == 0 {
-        bun_core::out_of_memory();
-    }
 }
 
 fn query_bsp_socket(socket: usize, control_code: DWORD) -> Result<usize, Win32Error> {

@@ -1011,6 +1011,14 @@ export const getEventLoopStats: () => {
   iteration: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 
+export const slowPoolCounts: () => { threads: number; idle: number; blocked: number; parked: number } = $bindgen(
+  "event_loop.bind.ts",
+  "slowPoolCounts",
+);
+
+/** While held, the work pool starts no fast job, and no call to the file system that a script asked for. */
+export const holdWorkPool: (isHeld: boolean) => void = $bindgen("event_loop.bind.ts", "holdWorkPool");
+
 export const hostedGitInfo = {
   parseUrl: $bindgen("hosted_git_info_jsc.bind.ts", "parseUrl"),
   fromUrl: $bindgen("hosted_git_info_jsc.bind.ts", "fromUrl"),

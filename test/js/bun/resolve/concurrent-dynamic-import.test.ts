@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows, tempDir } from "harness";
+import { join } from "node:path";
 
 // Two dynamic imports of the same specifier issued before the first async
 // transpile/fetch settles must both resolve. Under the new C++ module loader
@@ -29,4 +30,25 @@ test("concurrent dynamic imports of the same module both resolve", async () => {
   expect(stderr).toBe("");
   expect(stdout.trim()).toBe("ok");
   expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)("a module is imported while more sources than there are cores are slow to read", async () => {
+  const names = Array.from({ length: 8 }, (_, i) => `slow${i}.mjs`);
+  using dir = tempDir("concurrent-dyn-import-slow", {
+    ...Object.fromEntries(names.map(name => [name, ""])),
+    "other.mjs": `export default "other";`,
+    "entry.mjs": `
+      import { silentPipes } from ${JSON.stringify(join(import.meta.dir, "..", "io", "fifo-helpers.ts"))};
+      const names = ${JSON.stringify(names)};
+      // The resolver remembers them as files.
+      for (const name of names) Bun.resolveSync("./" + name, import.meta.dir);
+      const { paths, untilOpened } = await silentPipes(import.meta.dir, names);
+      const slow = paths.map(path => import(path));
+      const answer = await untilOpened();
+      console.log((await import("./other.mjs")).default);
+      answer("export default 'slow';");
+      console.log(...new Set((await Promise.all(slow)).map(module => module.default)));
+    `,
+  });
+  expect(await bunRun(join(String(dir), "entry.mjs"), { UV_THREADPOOL_SIZE: "2" })).toSpawn("other\nslow");
 });

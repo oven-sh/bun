@@ -1,6 +1,8 @@
 import { dlopen } from "bun:ffi";
 import { mkfifo } from "mkfifo";
+import { once } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import { join } from "node:path";
 
 const { O_NONBLOCK, O_RDONLY, O_WRONLY } = fs.constants;
@@ -14,6 +16,41 @@ export function openFifo(dir: string) {
   const open = new Set([reader, writer]);
   const close = (fd: number) => void (open.delete(fd) && fs.closeSync(fd));
   return { path, reader, writer, close, [Symbol.dispose]: () => [...open].forEach(close) };
+}
+
+/** Resolves to the writing end once somebody opens the FIFO to read it, who then gets nothing until it is written or closed. */
+export async function untilOpenedForReading(path: string) {
+  const end = Date.now() + 30_000;
+  for (;;) {
+    try {
+      return fs.openSync(path, O_WRONLY | O_NONBLOCK);
+    } catch (e: any) {
+      if (e.code !== "ENXIO" || Date.now() > end) throw e;
+      await Bun.sleep(1);
+    }
+  }
+}
+
+/** FIFOs in `dir`, or named pipes on Windows. `untilOpened()` resolves to a function that lets all readers finish. */
+export async function silentPipes(dir: string, names: string[]) {
+  if (process.platform !== "win32") {
+    const paths = names.map(name => join(dir, name));
+    for (const path of paths) (fs.rmSync(path, { force: true }), mkfifo(path));
+    const untilOpened = async () => {
+      const writers = await Promise.all(paths.map(untilOpenedForReading));
+      return (text: string) => writers.forEach(fd => (fs.writeSync(fd, text), fs.closeSync(fd)));
+    };
+    return { paths, untilOpened };
+  }
+  const paths = names.map(name => `\\\\.\\pipe\\bun-test-${process.pid}-${name}`);
+  const servers = paths.map(path => net.createServer().listen(path));
+  const connections = Promise.all(servers.map(server => once(server, "connection")));
+  await Promise.all(servers.map(server => once(server, "listening")));
+  const untilOpened = async () => {
+    const writers = await connections;
+    return (text: string) => writers.forEach(([socket], i) => (socket.end(text), servers[i].close()));
+  };
+  return { paths, untilOpened };
 }
 
 function untilEAGAIN(step: () => number) {

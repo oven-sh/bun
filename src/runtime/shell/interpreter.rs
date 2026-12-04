@@ -2153,6 +2153,7 @@ impl ShellTask {
 /// What a [`PoolTask`] takes to the pool and back.
 pub(crate) trait ShellWork: Send + 'static {
     const TAG: bun_event_loop::TaskTag;
+    fn work(&self) -> bun_threading::Work<'_>;
     fn run_from_thread_pool(&mut self, task: &ShellTask);
     fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield;
 }
@@ -2196,6 +2197,12 @@ impl<W: ShellWork> bun_threading::work_pool::OwnedTask for PoolTask<W> {
         log!("ShellTask onFinish");
         let poster = self.task.take_poster();
         poster.post_intrusive(self, |this| &mut this.task.concurrent_task);
+    }
+}
+
+impl<W: ShellWork> bun_threading::work_pool::PoolTask for PoolTask<W> {
+    fn work(&self) -> bun_threading::Work<'_> {
+        self.work.work()
     }
 }
 

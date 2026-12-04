@@ -1179,7 +1179,7 @@ impl JSBundleCompletionTask {
         let any_loop = bun_event_loop::AnyEventLoop::default();
         let event_loop: bun_bundler::linker_context_mod::EventLoop = Some(NonNull::from(&any_loop));
 
-        let worker_pool = Some(NonNull::from(WorkPool::get()));
+        let worker_pool = Some(NonNull::from(WorkPool::fast()));
         let plugins = self.plugins.map(JsPtr::as_non_null);
         let completion = dispatch::CompletionHandle {
             cancelled: &bundle_thread::CANCELLED,

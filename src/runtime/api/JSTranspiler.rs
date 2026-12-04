@@ -1243,9 +1243,10 @@ fn clone_for_macros(
     global: &JSGlobalObject,
     value: JSValue,
 ) -> JsResult<jsc::SerializedScriptValue> {
+    // All of the value is in the bytes, Blobs included.
     let flags = jsc::SerializedFlags {
-        for_cross_process_transfer: true,
-        for_storage: false,
+        for_cross_process_transfer: false,
+        for_storage: true,
     };
     value.serialize(global, flags)
 }

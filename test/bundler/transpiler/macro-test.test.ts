@@ -698,6 +698,26 @@ describe.concurrent("the thread that runs macros", () => {
     });
   });
 
+  test("gets the Blobs in the context of transformSync()", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "file.txt": "file",
+      "m.ts": `export const m = async context => (await context.blob.text()) + " " + (await context.file.text());`,
+      "index.ts": `
+        const code = 'import { m } from "./m.ts" with { type: "macro" }; f(m());';
+        console.log(new Bun.Transpiler().transformSync(code, { blob: new Blob(["blob"]), file: Bun.file("file.txt") }).trim());`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: [`f("blob file");`], stderr: "", exitCode: 0 });
+  });
+
+  test.each([`new Error("returned")`, `[new Error("returned")]`])("fails a macro that returns %s", async value => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export const m = () => ${value};`,
+      "index.ts": `import { m } from "./m.ts" with { type: "macro" };\nexport const unused = () => m();\nconsole.log("ran");`,
+    });
+    expect(stderr.match(/error: returned/g)).toEqual(["error: returned"]);
+    expect({ stdout: lines.join(""), exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  });
+
   test("runs the macros of code that a macro passes to transform(), but not to transformSync()", async () => {
     const { lines, stderr, exitCode } = await run({
       "inner.ts": `export const inner = () => "inner";`,

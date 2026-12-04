@@ -252,6 +252,7 @@ impl MacroThread {
         let thread = std::thread::Builder::new()
             .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
             .spawn(move || {
+                // LSan does not scan the JS heap, and this VM is never torn down.
                 bun_core::asan::disable_leak_checks_on_current_thread();
                 Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
                 let mut log = Log::init();
@@ -556,7 +557,7 @@ impl Conversion {
         let node = match Tag::get(value, global)?.tag.tag() {
             Tag::Error => {
                 let _ = vm.uncaught_exception(global, value, false);
-                Node::Caller
+                return Err(Error::MacroFailed.into());
             }
             Tag::Undefined => Node::Undefined,
             Tag::Null => Node::Null,

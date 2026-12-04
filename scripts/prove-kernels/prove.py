@@ -17,7 +17,7 @@ from itertools import combinations
 from z3 import And, Or, ULE, Z3Exception, is_false
 
 import kernels
-from prover import build, difftest, monitor, proved
+from prover import difftest, monitor, proved
 from prover.build import TARGETS, rust_object
 from prover.engine import NoProof, Run, Stuck
 from prover.solve import check, check_each, efforts, prove
@@ -172,13 +172,10 @@ def specifications(only=None):
 
 def explored(name, proof, kernel):
     """`None` if the specification does not fit."""
-    compiled = len(build.fingerprints)
     try:
         return proof(kernel)
     except (NoProof, NotImplementedError) as error:
         print(f"{name}: FAILED\n    no proof: {error!r}", flush=True)
-    finally:
-        assert len(build.fingerprints) == compiled, "ci.py only sees what is compiled to make the kernel"
 
 
 def missing_from(kernel, files):

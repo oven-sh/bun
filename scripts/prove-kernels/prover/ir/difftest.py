@@ -203,7 +203,7 @@ def differences(module, code, parallel):
     wrong = {it: "poison leaks" for it in shapes if expected[it][1]}
     wrong |= {it: "too few cases" for it in shapes if sum(not all(a[2]) for a in expected[it][0]) < 10}
     if "avx512_vbmi2" not in Path("/proc/cpuinfo").read_text() and any("avx512" in it.text for it in shapes):
-        print("::warning::this processor has no AVX-512 to compare with")
+        print("  this processor has no AVX-512 to compare with")
         shapes, proved.is_complete = [it for it in shapes if "avx512" not in it.text], False
 
     lines += [f"@object = global [{OBJECT} x i8] zeroinitializer"]

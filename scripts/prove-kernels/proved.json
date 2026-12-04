@@ -1,0 +1,72 @@
+{
+  "brotli_encoder": {
+    "src/highway/brotli.rs": null,
+    "src/jsc/bindings/highway_brotli.cpp": null
+  },
+  "brotli_quick": {
+    "src/highway/brotli_quick.rs": null,
+    "src/jsc/bindings/highway_brotli_quick.cpp": null
+  },
+  "brotli_(commands|enter|lengths|lists|machine|panics|rfc|trees|window|wrappers)": {
+    "src/highway/brotli_decoder.rs": null,
+    "src/highway/brotli_decoder_arm64.s": null,
+    "src/highway/brotli_decoder_x64.s": null,
+    "src/highway/brotli_lengths_x64.s": null
+  },
+  "brotli_(panics|trees|window)": {
+    "src/brotli/context.rs": null,
+    "src/brotli/decoder/bit_reader.rs": null,
+    "src/brotli/decoder/commands.rs": null,
+    "src/brotli/decoder/commands/lanes.rs": null,
+    "src/brotli/decoder/commands/portable.rs": null,
+    "src/brotli/decoder/context_map.rs": null,
+    "src/brotli/decoder/huffman.rs": null,
+    "src/brotli/decoder/mod.rs": null,
+    "src/brotli/decoder/prefix_code.rs": null,
+    "src/brotli/decoder/ring_buffer.rs": null,
+    "src/brotli/dictionary.rs": null,
+    "src/brotli/error.rs": null,
+    "src/brotli/format.rs": null,
+    "src/brotli/memory.rs": null,
+    "src/brotli/streaming.rs": null,
+    "src/brotli/transform.rs": null
+  },
+  "checksums": {
+    "src/highway/checksums.rs": null,
+    "src/jsc/bindings/highway_checksums.cpp": null
+  },
+  "deflate\\w*": {
+    "src/highway/deflate.rs": null,
+    "src/jsc/bindings/highway_deflate.cpp": null
+  },
+  "inflate\\w*": {
+    "src/highway/inflate.rs": null,
+    "src/jsc/bindings/highway_inflate.cpp": null
+  },
+  "inflate|zlib": {
+    "src/highway/zlib.rs": null,
+    "src/jsc/bindings/highway_zlib.cpp": null
+  },
+  "zstd_encoder": {
+    "src/highway/zstd.rs": null,
+    "src/jsc/bindings/highway_zstd.cpp": null
+  },
+  "zstd_(encoder|search)": {
+    "src/highway/zstd_stages.rs": null,
+    "src/jsc/bindings/highway_zstd_stages.cpp": null
+  },
+  "zstd_ladder": {
+    "src/highway/zstd_ladder.rs": null,
+    "src/jsc/bindings/highway_zstd_ladder.cpp": null
+  },
+  "zstd_(checksum|literals|rfc|rust|sequences)\\w*": {
+    "src/highway/unzstd/checksum.rs": null,
+    "src/highway/unzstd/literals.rs": null,
+    "src/highway/unzstd/mod.rs": null,
+    "src/highway/unzstd/sequences/aarch64.rs": null,
+    "src/highway/unzstd/sequences/mod.rs": null,
+    "src/highway/unzstd/sequences/tables.rs": null,
+    "src/highway/unzstd/sequences/x86_64.rs": null,
+    "src/zstd/decoder/format.rs": null
+  }
+}

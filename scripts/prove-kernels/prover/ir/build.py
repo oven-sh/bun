@@ -4,7 +4,7 @@ import os
 import re
 import zlib
 
-from ..build import BUILD, FLAGS, ROOT, TARGETS, Probe, export_only, fingerprint, patched_copy, run
+from ..build import BUILD, FLAGS, ROOT, TARGETS, Probe, export_only, patched_copy, run
 from .parse import Module
 
 CPUS = FLAGS["clang"]
@@ -28,7 +28,6 @@ def clang_module(arch, source, is_optimized=False):
         "-o",
         out,
     )
-    fingerprint(out)
     return Module(out, arch, is_optimized)
 
 
@@ -45,5 +44,4 @@ def rust_module(arch, items, *flags, crate="bun_highway", source="src/highway", 
     cargo = ["cargo", "rustc", "-p", crate, "--lib", "--release", "--target", TARGETS[arch], "--"]
     flags += ("-Cno-prepopulate-passes", "-Cdebuginfo=2", "-Zfewer-names=no", *FLAGS["rustc"]["all"], FLAGS["rustc"][arch])
     run(*cargo, *flags, f"--emit=llvm-ir={out}/crate.ll", cwd=ROOT, env=env)
-    fingerprint(out / "crate.ll")
     return Module(out / "crate.ll", arch)

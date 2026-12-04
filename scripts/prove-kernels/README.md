@@ -2,7 +2,7 @@
 
 The hot loops of Bun's zlib, Brotli and zstd codecs are SIMD C++, assembly and `unsafe` Rust, without bounds checks. This tool proves that they do not need any.
 
-A test tries some inputs, and a fuzzer tries many. This covers **all** inputs, sizes and numbers of iterations, including those that take a hash collision or a race with another thread. Nothing here ships. [CI](#in-ci) runs it for the kernels that a pull request changes.
+A test tries some inputs, and a fuzzer tries many. This covers **all** inputs, sizes and numbers of iterations, including those that take a hash collision or a race with another thread. Nothing here ships. It is too slow for CI, which [only notices](#after-a-change) if it has not been run.
 
 ## How it works
 
@@ -66,7 +66,7 @@ What `'^zlib:copy'` makes of some bugs:
 
 **Exact**: it computes what a transcription of the RFC (`kernels/*_rfc.py`) computes.
 
-After a change to a file, run its row. Each covers x64 and arm64, and all SIMD targets that have code. Times are for two cores.
+Each row covers x64 and arm64, and all SIMD targets that have code. Times are for two cores.
 
 | Code                                                                      | Property                                                              | Command                                                                | Hours      |
 | ------------------------------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------- |
@@ -112,22 +112,15 @@ pip install -r requirements.txt
 
 The argument is a regular expression for the names of kernels. `--module` saves compiling what other files in `kernels/` are about. The exit code is 0 if all is proved. With `PROVE_CACHE=<directory>/<file>`, what has been proved once is not proved again. `PROVE_TIMEOUT` (seconds for a query), `PROVE_RETRIES`, `PROVE_BUILD_DIR` (one for each run at a time), `PROVE_SOLVER=z3` and `BUN_CODEGEN_DIR` change the defaults.
 
-## In CI
+## After a change
 
-`.github/workflows/prove-kernels.yml` runs `./ci.py plan`, then `./ci.py prove <shard>` on up to six machines. Both also work locally, and `PROVE_MODULES=<pattern>` narrows the plan.
+`proved.json` has a hash of each file with code that is proved, without comment lines and indentation. A source lint compares them with the files. `./update.py` proves what depends on the files that have changed, on all cores, and writes the new hashes.
 
-| Left out      | If it has been proved with the same                                                                         |
-| ------------- | ----------------------------------------------------------------------------------------------------------- |
-| A kernel      | LLVM IR, text of the lines that have code, specification, prover, compilers, solvers and version of Highway |
-| An obligation | formula, solvers and code that asks them (`DECIDERS` in `prover/proved.py`)                                 |
-
-So a comment costs only the plan, and a change to `prover/` or a compiler runs all kernels, but only asks the solvers what is new.
-
-- Runs hand the hashes on as artifacts, whose origin is known, unlike that of an entry in the cache of GitHub Actions. `main` and forks only take them from `main`. A branch in this repository also takes its own, so who can push can fake a green check, until `main` proves it again.
-- What is `unknown` is tried with four times the time, and then with z3. If it stays unknown the job fails. Running it again goes on from there.
-- `minutes.txt` has the time for a kernel, from the first pattern that matches. It only serves to balance the shards.
-- A weekly run covers what `paths` leaves out: `bun_core`, which the Brotli decoder uses, `Cargo.toml` and the headers of Ubuntu. "Run workflow" proves everything from scratch.
-- Most runners have no AVX-512. After adding such an instruction to the prover, run its row on a processor that has.
+- It needs Linux on x64, and AVX-512 for `checksums` and `zstd_encoder`. If you cannot run it, set the hash to `null`. The lint passes then, the reviewer sees it, and the next run catches up.
+- It remembers what is proved in `build/prove-kernels/proved`, by the formula, the solvers and the code that asks them (`DECIDERS` in `prover/proved.py`), and only asks the solvers what is new.
+- What is `unknown` is tried with four times the time, and then with z3. Running it again goes on from there.
+- Run `./update.py --all` after an upgrade of LLVM, Rust or Highway, or a change to the prover, its `flags.json`, a specification, `highway_dispatch.h` or what the kernels use of `src/highway/lib.rs`, `bun_pod` and `bun_core`. The lint does not look at these.
+- `minutes.txt` has the time for a kernel, from the first pattern that matches. It only serves to balance the jobs.
 
 ## When it fails
 

@@ -143,7 +143,3 @@ Four independent jobs over the Rust workspace. They share `.github/actions/rust-
 - Locally, `bun run rust:mordant` is the same invocation and `bun run rust:mordant:baseline` regenerates the baseline. Both need mordant installed once, with the two values from the job's `env:`: `rustup toolchain install <MORDANT_TOOLCHAIN> --profile minimal --component rustc-dev --component llvm-tools-preview`, then `cargo +<MORDANT_TOOLCHAIN> install --locked --git https://github.com/scarletindustries/mordant --rev <MORDANT_REV>`. `cargo mordant --version` prints the commit of the installed build. The script adds the three targets' std to that toolchain itself (`rustup target add`). Both also expect `build/debug/codegen`, `vendor/lolhtml` and `vendor/rust-argon2` to exist, which any normal `bun bd` leaves behind.
 
 To bump mordant: change `MORDANT_REV` (and `MORDANT_TOOLCHAIN`, when mordant's `rust-toolchain` file changed) in `rust-lints.yml`, install that build locally, run `bun run rust:mordant`, fix what the new revision reports or regenerate `mordant-baseline.toml` with `bun run rust:mordant:baseline`, and put the triage in the PR description.
-
-## prove-kernels.yml Workflow
-
-See "In CI" in `scripts/prove-kernels/README.md`. The logic is in `ci.py` and `ci-setup.sh` next to it. `LLVM_VERSION_MAJOR` only picks the linker: clang is the release that `scripts/build/ci-images/spec.ts` pins, and Rust is that of `rust-toolchain.toml`.

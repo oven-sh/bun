@@ -14,8 +14,6 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
-from .proved import hashed
-
 ROOT = Path(__file__).resolve().parents[3]
 BUILD = Path(os.environ.get("PROVE_BUILD_DIR", ROOT / "build" / "prove-kernels"))
 # test/internal/source-lints/prove-kernels-flags.test.ts compares them with those of the build.
@@ -110,31 +108,6 @@ def compilers():
 def head(lines, start):
     """Of a function."""
     return list(islice((it for it in islice(lines, start - 1, None) if not it.lstrip().startswith("//")), 3))
-
-
-# With the files that the code is from.
-fingerprints = {}
-
-
-def fingerprint(ir):
-    """Notes a hash of what proofs get to see of a file. Lines of the sources count by their text and order."""
-    text = Path(ir).read_text()
-    nodes, places = dict(re.findall(r"^(!\d+) = (.*)", text, re.M)), {}
-    field = lambda node, name: (re.search(rf'\b{name}: "?([^",)]*)', nodes[node]) or [0, 0])[1]
-    file_of = cache(lambda node: field(node, "file") or file_of(field(node, "scope")))
-    path = cache(lambda file: Path(field(file, "directory"), field(file, "filename")))
-    lines = cache(lambda file: file.read_text().split("\n") if file.exists() else [])
-    for node, it in nodes.items():
-        if re.match(r"(distinct )?!DI(Location|Subprogram)\(", it) and (line := int(field(node, "line"))):
-            places.setdefault((path(file_of(node)), line), []).append(node)
-    parts = [re.sub(r"^!\d+ = .*\n", "", text, flags=re.M)]
-    for (file, line), found in sorted(places.items()):
-        parts += [found, *(it.strip() for it in lines(file)[line - 1 : line])]
-        parts += head(lines(file), line) if any("Subprogram" in nodes[it] for it in found) else []
-    nodes |= dict.fromkeys(re.findall(r"(?:!srcloc |!llvm.ident = !\{)(!\d+)", text), "")
-    incidental = r'\b(line|column|scopeLine): [1-9]\d*|\b(checksum|producer): "[^"]*"|(?<=\w):\d+:\d+\)'
-    parts.append(re.sub(incidental, "", "\n".join(nodes.values())))
-    fingerprints[hashed(*parts).hex()] = {str(it[0]) for it in places}
 
 
 def patched_copy(out, probes, sites, source="src/highway", traps=None):
@@ -246,7 +219,6 @@ class Image:
     def __init__(self, arch, ir, reference):
         """`reference` is the object that the compiler made of it."""
         self.values, self.reference = {}, reference
-        fingerprint(ir)
         lines = ir.read_text().split("\n")
         metadata = dict(it.split(" = ", 1) for it in lines if re.match(r"!\d+ = ", it))
         attributes = dict(it.split(" = ", 1) for it in lines if it.startswith("attributes #"))

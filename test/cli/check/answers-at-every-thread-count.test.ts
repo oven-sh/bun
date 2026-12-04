@@ -424,6 +424,35 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(1,1): error TS2322: Type 'number' is not assignable to type 'any[]'.",
     ],
   },
+  "an error in a conditional type in a `@type` tag that two earlier files read, the first inside two messages": {
+    files: {
+      "b.js": [
+        "import('./a1');",
+        "import('./a2');",
+        "/** @type {(X) extends infer U ? U : any} */",
+        "exports.x = 1;",
+        "/** @type {(typeof y) extends infer U ? U : any} */",
+        "exports.y = 1;",
+        "/** @type {(Z) extends infer U ? U : any} */",
+        "exports.z = 1;",
+      ].join("\n"),
+      "a1.js": [
+        "const b = require('./b');",
+        ...Array.from(
+          { length: 100 },
+          (_, i) => `[${i}].map(x => ({ x, y: [x].filter(y => y > ${i}) })).map(x => x.y.length);`,
+        ),
+        "const { v } = () => class extends (function* () { yield [b.x, b.y]; }) {};",
+      ].join("\n"),
+      "a2.js": "const b = require('./b');\nb.x;\nb.y;\nb.z;\n",
+    },
+    options: { allowJs: true, checkJs: true },
+    errors: [
+      "a1.js(102,35): error TS2507: Type '() => Generator<any[], void, unknown>' is not a constructor function type.",
+      "a1.js(102,9): error TS2339: Property 'v' does not exist on type '() => typeof (Anonymous class)'.",
+      "b.js(7,13): error TS2304: Cannot find name 'Z'.",
+    ],
+  },
   "defaults of type parameters that lead back to their own types": {
     files: {
       // A file comes after the ones that it imports, so `I` comes before `M` here,

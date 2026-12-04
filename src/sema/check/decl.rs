@@ -2201,14 +2201,20 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(resolving) = in_progress.find(|resolving| resolving.0 == param) {
             resolving.2 = true;
             let height = resolving.1;
-            // The default that's requested twice is the circular one. With another default in between, which one that
-            // is depends on where the cycle was entered.
-            match self.defaults_in_progress.last() {
-                Some(innermost) if innermost.0 != param => {
-                    self.task.hold_back();
-                    self.close_cycle(height);
-                }
-                _ => self.close_cycle_above(height),
+            // The default that's requested twice is the circular one. With another default, a guarded query or a
+            // measurement of variances in between, whether it's this one depends on where the cycle was entered.
+            let innermost = self.defaults_in_progress.last();
+            let has_other_default = innermost.is_some_and(|innermost| innermost.0 != param);
+            let mut measurements = self.unfinished_measurements.iter();
+            let is_measuring = measurements.any(|it| it.stack_height >= height);
+            self.task.hold_back();
+            // The measurement gets its result all the same, and it's one that no other task may take before the commit.
+            self.has_uncommitted_measurement_cycle |= is_measuring;
+            if has_other_default
+                || is_measuring
+                || self.stack[height..].iter().any(|&q| is_guarded(q))
+            {
+                self.close_cycle(height);
             }
             return None;
         }

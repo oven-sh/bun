@@ -5670,11 +5670,11 @@ describe("db.function()", () => {
     [["f", { safeIntegers: 0 }, () => {}], 'Expected the "safeIntegers" option to be a boolean'],
     [
       ["f", Object.defineProperty(() => {}, "length", { value: 1.5 })],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
     [
       ["f", Object.defineProperty(() => {}, "length", { value: -1 })],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
   ])("function(...%j) is a TypeError", (args, message) => {
     using db = new Database(":memory:");
@@ -5951,7 +5951,7 @@ describe("db.aggregate()", () => {
     [["g", { step: () => {}, safeIntegers: 1 }], 'Expected the "safeIntegers" option to be a boolean'],
     [
       ["g", { step: Object.defineProperty(() => {}, "length", { value: "1" }) }],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
   ])("aggregate(...%j) is a TypeError", (args, message) => {
     using db = new Database(":memory:");

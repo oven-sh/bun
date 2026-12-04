@@ -11,6 +11,7 @@ use crate::ir::StringTable;
 use crate::ir::ids::{FunctionId, Id, LayoutId, ModuleId};
 use crate::ir::parallel::InParallel;
 use crate::load::read_file_bytes;
+use crate::lower::AppendedText;
 use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -67,6 +68,7 @@ pub struct ModuleSource {
     function_source: Option<(Arc<FunctionSources>, Range<usize>)>,
     origin: ModuleOrigin,
     package_name: Option<Box<[u8]>>,
+    appended_texts: Vec<AppendedText>,
 }
 
 impl ModuleSource {
@@ -78,6 +80,7 @@ impl ModuleSource {
             function_source: None,
             origin: ModuleOrigin::Program,
             package_name: None,
+            appended_texts: Vec::new(),
         }
     }
 
@@ -258,6 +261,25 @@ impl SourceTexts {
         self.module_bodies.binary_search(&function).is_ok()
     }
 
+    pub fn set_appended_texts(&mut self, module: ModuleId, texts: Vec<AppendedText>) {
+        if let Some(Some(source)) = self.modules.get_mut(module.index()) {
+            source.appended_texts = texts;
+        }
+    }
+
+    /// Where the file has what the compiler has read at `position`.
+    fn written_position(&self, position: Position) -> Position {
+        let source = self.get(position.module);
+        let (mut texts, mut offset) = (
+            source.map_or(&[][..], |it| &it.appended_texts),
+            position.offset,
+        );
+        while let [before @ .., text] = &texts[..texts.partition_point(|it| it.start <= offset)] {
+            (texts, offset) = (before, text.call_at);
+        }
+        Position { offset, ..position }
+    }
+
     /// One for each module.
     pub fn set_outlines(
         &mut self,
@@ -340,6 +362,7 @@ impl SourceTexts {
 pub struct ModuleLocator<'t> {
     texts: &'t SourceTexts,
     locators: Vec<Option<TextLocator<'t>>>,
+    keeps_to_written_text: bool,
 }
 
 impl<'t> ModuleLocator<'t> {
@@ -347,6 +370,22 @@ impl<'t> ModuleLocator<'t> {
         ModuleLocator {
             texts,
             locators: Vec::new(),
+            keeps_to_written_text: true,
+        }
+    }
+
+    /// It also finds the lines of evaluated strings, which come after those of the file.
+    pub(super) fn of_compiled_text(texts: &'t SourceTexts) -> ModuleLocator<'t> {
+        ModuleLocator {
+            keeps_to_written_text: false,
+            ..ModuleLocator::new(texts)
+        }
+    }
+
+    pub(super) fn shown(&self, position: Position) -> Position {
+        match self.keeps_to_written_text {
+            true => self.texts.written_position(position),
+            false => position,
         }
     }
 
@@ -355,8 +394,9 @@ impl<'t> ModuleLocator<'t> {
         position: Position,
         reported: driver::Diagnostic,
     ) -> driver::Diagnostic {
-        match self.locator_of(position.module) {
-            Some(locator) => locator.locate(position.offset, position.offset, reported),
+        let Position { module, offset } = self.shown(position);
+        match self.locator_of(module) {
+            Some(locator) => locator.locate(offset, offset, reported),
             None => reported,
         }
     }
@@ -377,12 +417,13 @@ impl<'t> ModuleLocator<'t> {
     }
 
     pub fn line(&mut self, position: Position) -> Option<u32> {
-        Some(self.locator_of(position.module)?.line(position.offset))
+        let Position { module, offset } = self.shown(position);
+        Some(self.locator_of(module)?.line(offset))
     }
 
     pub fn line_and_column(&mut self, position: Position) -> Option<(u32, u32)> {
-        let locator = self.locator_of(position.module)?;
-        Some(locator.line_and_column(position.offset))
+        let Position { module, offset } = self.shown(position);
+        Some(self.locator_of(module)?.line_and_column(offset))
     }
 
     fn locator_of(&mut self, module: ModuleId) -> Option<&TextLocator<'t>> {
@@ -436,6 +477,22 @@ mod tests {
     fn line_and_column(locator: &mut ModuleLocator<'_>, position: Position) -> Option<(u32, u32)> {
         let found = locator.position_of(position)?;
         Some((found.line, found.column))
+    }
+
+    #[test]
+    fn appended_text_is_shown_where_the_file_has_it() {
+        let text = b"a;\nb;\n\nevaluated\nnested";
+        let mut texts = SourceTexts::new(vec![Some(ModuleSource::new(b"/p/a.ts", text))]);
+        let appended = [(7, 3), (17, 9)].map(|(start, call_at)| AppendedText { start, call_at });
+        texts.set_appended_texts(ModuleId::new(0), appended.to_vec());
+        let mut written = ModuleLocator::new(&texts);
+        let found = [1, 7, 12, 20].map(|it| line_and_column(&mut written, at(0, it)));
+        let expected = [(1, 2), (2, 1), (2, 1), (2, 1)];
+        assert_eq!(found, expected.map(Some));
+        assert_eq!(written.line(at(0, 12)), Some(2));
+        assert_eq!(BString::from(written.source_line(at(0, 12))), "b;");
+        let mut compiled = ModuleLocator::of_compiled_text(&texts);
+        assert_eq!(line_and_column(&mut compiled, at(0, 12)), Some((4, 6)));
     }
 
     #[test]

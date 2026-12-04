@@ -2700,22 +2700,36 @@ describe("GC lifetime", () => {
   // The write commits when the statement finishes. An FTS5 index writes to its shadow tables at commit, which
   // calls the authorizer.
   describe("a write statement that iterate() stopped after its first row", () => {
+    const statements = new WeakMap<DatabaseSync, WeakRef<StatementSync>>();
     const open = (file: string, options = {}) => {
       const db = new DatabaseSync(file, options);
       db.exec("CREATE VIRTUAL TABLE ft USING fts5(x)");
-      db.prepare("INSERT INTO ft VALUES ('a') RETURNING 1").iterate().next();
+      const statement = db.prepare("INSERT INTO ft VALUES ('a') RETURNING 1");
+      statements.set(db, new WeakRef(statement));
+      statement.iterate().next();
       return db;
     };
+    const several = <T>(make: (i: number) => T) => Array.from({ length: 8 }, (_, i) => make(i));
+    /** No collection is sure to free one object. Returns those of `all` whose object it has freed. */
+    function collect<T>(all: T[], refOf: (it: T) => WeakRef<object>) {
+      Bun.gc(true);
+      const collected = all.filter(it => !refOf(it).deref());
+      expect(collected.length).toBeGreaterThan(all.length / 2);
+      return collected;
+    }
 
     test("is finished by the next call on the connection after it's collected", () => {
-      const db = open(":memory:");
-      const asked: unknown[] = [];
-      db.setAuthorizer((_action, table) => (asked.push(table), constants.SQLITE_OK));
-      Bun.gc(true);
+      const all = several(() => open(":memory:"));
+      let asked: unknown[] = [];
+      for (const db of all) db.setAuthorizer((_action, table) => (asked.push(table), constants.SQLITE_OK));
+      const collected = collect(all, db => statements.get(db)!);
       expect(asked).toEqual([]);
-      db.exec("SELECT 1");
-      expect(asked).toContain("ft_data");
-      db.close();
+      for (const db of collected) {
+        asked = [];
+        db.exec("SELECT 1");
+        expect(asked).toContain("ft_data");
+      }
+      for (const db of all) db.close();
     });
 
     test.each([
@@ -2725,24 +2739,38 @@ describe("GC lifetime", () => {
       ["prepare", "database is not open"],
       ["all", "statement has been finalized"],
     ])("%s() throws if the authorizer closes the database", (method, message) => {
-      const db = open(":memory:", { allowExtension: sqliteHasLoadExtension });
-      const target = method === "all" ? db.prepare("SELECT 1") : db;
-      db.setAuthorizer(() => (db[Symbol.dispose](), constants.SQLITE_OK));
-      Bun.gc(true);
-      expect(() => target[method]("SELECT 1")).toThrow(message);
-      expect(db.isOpen).toBe(false);
+      const all = several(() => {
+        const db = open(":memory:", { allowExtension: sqliteHasLoadExtension });
+        const target = method === "all" ? db.prepare("SELECT 1") : db;
+        db.setAuthorizer(() => (db[Symbol.dispose](), constants.SQLITE_OK));
+        return { db, target };
+      });
+      for (const { db, target } of collect(all, ({ db }) => statements.get(db)!)) {
+        expect(() => target[method]("SELECT 1")).toThrow(message);
+        expect(db.isOpen).toBe(false);
+      }
+      for (const { db } of all) db[Symbol.dispose]();
     });
 
     test("is rolled back when it's collected along with a database that has an authorizer", () => {
       using dir = tempDir("node-sqlite-collected-write", {});
-      const file = path.join(String(dir), "db.sqlite");
       let asked = 0;
-      (() => open(file).setAuthorizer(() => (asked++, constants.SQLITE_OK)))();
-      Bun.gc(true);
-      expect(asked).toBe(0);
-      const db = new DatabaseSync(file);
-      expect(db.prepare("SELECT count(*) AS n FROM ft").get()!.n).toBe(0);
-      db.close();
+      const all = several(i => {
+        const file = path.join(String(dir), `${i}.sqlite`);
+        const db = open(file);
+        db.setAuthorizer(() => (asked++, constants.SQLITE_OK));
+        return { file, ref: new WeakRef(db) };
+      });
+      try {
+        const collected = collect(all, ({ ref }) => ref);
+        expect(asked).toBe(0);
+        for (const { file } of collected) {
+          using db = new DatabaseSync(file);
+          expect(db.prepare("SELECT count(*) AS n FROM ft").get()!.n).toBe(0);
+        }
+      } finally {
+        for (const { ref } of all) ref.deref()?.close();
+      }
     });
 
     test("doesn't call the authorizer when the graph that opened its database is disposed", () => {

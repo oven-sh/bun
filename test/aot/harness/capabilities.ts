@@ -12,22 +12,22 @@ import { findBuiltinTable } from "./builtin-table";
 const bunExe = () => process.execPath;
 
 export const capabilities = [
-  "the table of built-ins",
+  "AOT builtin table",
   "jsc",
   "testaot",
-  "the tests of the engine",
-  "the scripts of the shell",
-  "a Bun that trims",
-  "a counter of instructions",
-  "one process watches another",
-  "a hardened build",
-  "a locked environment",
-  "guarded pages",
-  "a C compiler",
+  "AOT engine tests",
+  "AOT shell scripts",
+  "--trim support",
+  "instruction counter",
+  "ptrace single-stepping",
+  "hardened build",
+  "locked environment",
+  "guard pages",
+  "C compiler",
   "python3",
-  "a canary",
-  "test files of a folder below run by name",
-  "an unprivileged user",
+  "canary build",
+  "bun test runs files in name order",
+  "non-root user",
 ] as const;
 export type Capability = (typeof capabilities)[number];
 
@@ -61,28 +61,34 @@ export function declare(capability: Capability, whyNot: Probe): void {
 export function without(capability: Capability): string | undefined {
   if (answers.has(capability)) return answers.get(capability);
   const probe = probes.get(capability);
-  if (!probe) throw new Error(`nothing that is loaded here finds ${capability}: import the file that declares it`);
+  if (!probe) throw new Error(`no probe for "${capability}" is loaded: import the file that calls declare("${capability}", ...)`);
   const reason = probe();
   answers.set(capability, reason);
   if (isTestFile)
-    console.error(`lane ${lane}: ${capability}: ${reason === undefined ? "it is to be had" : `SKIPPED: ${reason}`}`);
+    console.error(
+      `lane ${lane}: ${capability}: ${reason === undefined ? "available" : `unavailable, skipping the tests that need it: ${reason}`}`,
+    );
   return reason;
 }
 
-declare("the table of built-ins", () =>
+declare("AOT builtin table", () =>
   findBuiltinTable(bunExe())
     ? undefined
-    : `AOT_BUILTIN_TABLE names none, and no aot_builtin_table.json lies beside ${bunExe()}`,
+    : `AOT_BUILTIN_TABLE is not set and there is no aot_builtin_table.json next to ${bunExe()}`,
 );
 export const cCompiler = process.env.CC || Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-declare("a C compiler", () => (cCompiler ? undefined : "no cc, gcc or clang is on the path, and $CC names none"));
-declare("python3", () => (Bun.which("python3") ? undefined : "no python3 is on the path"));
-declare("an unprivileged user", () => (process.getuid?.() === 0 ? "root may open every file" : undefined));
-declare("a canary", () =>
-  Bun.spawnSync([bunExe(), "--revision"]).stdout.toString().includes("-canary") ? undefined : "this Bun is a release",
+declare("C compiler", () => (cCompiler ? undefined : "$CC is not set and none of cc, gcc or clang is in PATH"));
+declare("python3", () => (Bun.which("python3") ? undefined : "python3 is not in PATH"));
+declare("non-root user", () =>
+  process.getuid?.() === 0 ? "the tests run as root, which can open any file, so permission errors can't be tested" : undefined,
+);
+declare("canary build", () =>
+  Bun.spawnSync([bunExe(), "--revision"]).stdout.toString().includes("-canary")
+    ? undefined
+    : "this Bun is a release build, not a canary",
 );
 // No test may lean on it: a test names its test files behind `bun test`. The table says which file systems the lanes have.
-declare("test files of a folder below run by name", () => {
+declare("bun test runs files in name order", () => {
   const project = mkdtempSync(join(tmpdir(), "aot-order-of-test-files-"));
   mkdirSync(join(project, "tests"));
   for (const name of ["a", "m", "z"])
@@ -90,5 +96,7 @@ declare("test files of a folder below run by name", () => {
   const { stderr } = Bun.spawnSync([bunExe(), "test"], { cwd: project, stderr: "pipe", stdout: "ignore" });
   rmSync(project, { recursive: true, force: true });
   const ran = [...stderr.toString().matchAll(/^RAN (.)$/gm)].map(match => match[1]).join(" ");
-  return ran === "a m z" ? undefined : `written a m z below ${tmpdir()}, they run ${ran}`;
+  return ran === "a m z"
+    ? undefined
+    : `in a project under ${tmpdir()} with tests/a.test.js, tests/m.test.js and tests/z.test.js, bun test ran ${ran ? `them in the order "${ran}"` : "none of them"}, expected "a m z"`;
 });

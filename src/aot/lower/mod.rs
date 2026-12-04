@@ -60,7 +60,7 @@ use crate::ir::generated::MethodKind;
 use crate::ir::{FunctionId, FunctionKey};
 
 pub use self::context::{FileInputs, LoweringInputs, LoweringOptions, SourceKind};
-pub use self::fragment::{Fragment, ModuleFragment, NameOfHeir};
+pub use self::fragment::{AppendedText, Fragment, ModuleFragment, NameOfHeir};
 pub use self::layouts::{NamesCreatedOnExports, ObjectTypeKey};
 pub use self::module::{
     LeftOutDeclarations, LibraryFunctions, collect_library_functions, lower_file_that_throws,

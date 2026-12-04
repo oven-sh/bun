@@ -45,7 +45,7 @@ const pairs: [baseline: string, other: string, allowance: number, today?: string
 // A debug or ASAN build counts other instructions.
 const isSlowBuild = isDebug || isASAN;
 
-describe.skipIf(isSlowBuild || !!without("a counter of instructions"))("compile/aot/perf/members-under-keys", () => {
+describe.skipIf(isSlowBuild || !!without("instruction counter"))("compile/aot/perf/members-under-keys", () => {
   const executable = join(String(tempDir("aot-members-under-keys", {})), "main");
   const env = { ...bunEnv, ...withSteadyCollections };
   const costs = new Map<string, Promise<number | undefined>>();

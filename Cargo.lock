@@ -236,11 +236,15 @@ dependencies = [
  "bun_alloc",
  "bun_collections",
  "bun_core",
+ "bun_deflate",
  "bun_errno",
  "bun_paths",
  "bun_sys",
  "bun_tar",
+ "bun_threading",
  "bun_wyhash",
+ "bun_zip",
+ "bun_zlib",
  "thiserror",
 ]
 
@@ -593,6 +597,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_dns_client",
+ "bun_errno",
  "bun_paths",
  "bun_sys",
  "bun_windows_sys",
@@ -1741,6 +1746,7 @@ dependencies = [
  "bun_websocket",
  "bun_which",
  "bun_wyhash",
+ "bun_zip",
  "bun_zlib",
  "bun_zstd",
  "const_format",
@@ -2294,6 +2300,20 @@ dependencies = [
 [[package]]
 name = "bun_yarr"
 version = "0.0.0"
+
+[[package]]
+name = "bun_zip"
+version = "0.0.0"
+dependencies = [
+ "bun_alloc",
+ "bun_collections",
+ "bun_core",
+ "bun_deflate",
+ "bun_highway",
+ "bun_zlib",
+ "bun_zstd",
+ "thiserror",
+]
 
 [[package]]
 name = "bun_zlib"

@@ -172,6 +172,7 @@ inline constexpr auto kSetBits = Tabulate<256>([](size_t bits) {
         all = bits >> bit & 1 ? all << 8 | bit : all;
     return all;
 });
+inline constexpr auto kBitCounts = Tabulate<256>([](size_t bits) { return static_cast<uint8_t>(std::popcount(bits)); });
 
 } // namespace bun::zstd
 #endif
@@ -195,21 +196,60 @@ template<class T> static HWY_INLINE T Max(T a, T b) { return __builtin_elementwi
 static HWY_INLINE uint32_t Log2(uint32_t value) { return 31 ^ __builtin_clz(value); }
 template<class T> static HWY_INLINE T Either(bool is, T a, T b) { return __builtin_unpredictable(is) ? a : b; }
 
+// Or else the compiler counts for each of the lists that a loop goes through, which are too far apart for the addresses of arm64.
+template<class T> static HWY_INLINE T Opaque(T value)
+{
+#if HWY_ARCH_ARM_A64
+    asm("" : "+r"(value));
+#endif
+    return value;
+}
+
+// Or else the compiler narrows the results of comparisons to combine them, and widens them again.
+template<class T> static HWY_INLINE T Mask(T holds)
+{
+#if HWY_ARCH_ARM_A64
+    auto [low, high] = As<std::array<uint8x16_t, 2>>(holds);
+    asm("" : "+w"(low));
+    asm("" : "+w"(high));
+    holds = As<T>(std::array { low, high });
+#endif
+    return holds;
+}
+
+// Of lanes that are 0 or -1.
 template<class T, size_t N> static HWY_INLINE uint32_t BitsOf(Lanes<T, N> mask)
 {
-    using Bits = std::conditional_t<N == 32, uint32_t, std::conditional_t<N == 16, uint16_t, uint8_t>>;
-    return As<Bits>(__builtin_convertvector(mask, Lanes<bool, N>));
+#if HWY_ARCH_ARM_A64
+    if (N == 8)
+        return vaddvq_u16(As<U16x16>(Mask(mask)).odd & U16x8 { 1, 2, 4, 8, 16, 32, 64, 128 });
+    const auto [low, high] = As<std::array<uint8x16_t, 2>>(As<Lanes<uint64_t, 4>>(Mask(mask)) & 0x8040201008040201);
+    const uint8x16_t twos = vpaddq_u8(low, high), fours = vpaddq_u8(twos, twos);
+    return As<U32x4>(vpaddq_u8(fours, fours))[0];
+#else
+    return As<std::conditional_t<N == 32, uint32_t, uint8_t>>(__builtin_convertvector(mask, Lanes<bool, N>));
+#endif
 }
+
+static HWY_INLINE size_t CountBits(uint8_t bits) { return HWY_ARCH_ARM_A64 ? kBitCounts[bits] : __builtin_popcount(bits); }
 
 static HWY_INLINE I32x8 Wide(const int16_t* from) { return __builtin_convertvector(Load<Lanes<int16_t, 8>>(from), I32x8); }
 static HWY_INLINE void StoreNarrow(int16_t* to, I32x8 values) { Store(to, __builtin_convertvector(values, Lanes<int16_t, 8>)); }
-static HWY_INLINE U32x8 Log2(I32x8 values) { return (As<U32x8>(__builtin_convertvector(values, F32x8)) >> 23) - static_cast<uint32_t>(kBias); }
+// Of numbers with no more than 24 significant bits. Negative for 0.
+static HWY_INLINE U32x8 Log2(I32x8 values)
+{
+#if HWY_ARCH_ARM_A64
+    return 31 - As<U32x8>(std::array { vclzq_s32(values.lo), vclzq_s32(values.hi) });
+#else
+    return (As<U32x8>(__builtin_convertvector(values, F32x8)) >> 23) - static_cast<uint32_t>(kBias);
+#endif
+}
 
 // Adds the numbers of the bits that are set to `first`.
 static HWY_INLINE void AppendSetBits(uint16_t*& to, uint8_t bits, U16x8 first)
 {
     Store(to, __builtin_convertvector(As<U8x8>(kSetBits[bits]), U16x8) + first);
-    to += __builtin_popcount(bits);
+    to += CountBits(bits);
 }
 
 static HWY_INLINE uint32_t SignsOf(I32x4 values)
@@ -380,7 +420,7 @@ static HWY_NOINLINE void Derive(const Request& r, Prices& prices, size_t at)
 }
 
 // Of two vectors, stores the lanes for which a bit is set. Returns how many.
-static HWY_INLINE size_t Append(uint32_t bits, uint32_t* to_a, U32x8 a, uint32_t* to_b, U32x8 b)
+static HWY_INLINE size_t Append(uint8_t bits, uint32_t* to_a, U32x8 a, uint32_t* to_b, U32x8 b)
 {
 #if HWY_MAX_BYTES >= 32
     const hn::Full256<uint32_t> d;
@@ -388,6 +428,11 @@ static HWY_INLINE size_t Append(uint32_t bits, uint32_t* to_a, U32x8 a, uint32_t
     const auto lanes = hn::IndicesFromVec(d, As<V>(__builtin_convertvector(As<U8x8>(kSetBits[bits]), U32x8)));
     hn::StoreU(hn::TableLookupLanes(As<V>(a), lanes), d, to_a);
     hn::StoreU(hn::TableLookupLanes(As<V>(b), lanes), d, to_b);
+#elif HWY_ARCH_ARM_A64
+    alignas(32) static constexpr auto kBytes = Tabulate<32 * 256>([](size_t i) { return static_cast<uint8_t>((kSetBits[i / 32] >> i / 4 % 8 * 8) * 4 + i % 4); });
+    const auto [low, high] = Load<std::array<uint8x16_t, 2>>(&kBytes[32 * bits]);
+    Store(to_a, std::array { vqtbl2q_u8(As<uint8x16x2_t>(a), low), vqtbl2q_u8(As<uint8x16x2_t>(a), high) });
+    Store(to_b, std::array { vqtbl2q_u8(As<uint8x16x2_t>(b), low), vqtbl2q_u8(As<uint8x16x2_t>(b), high) });
 #else
     alignas(16) static constexpr auto kBytes = Tabulate<256>([](size_t i) { return static_cast<uint8_t>((kSetBits[i / 16] >> i / 4 % 4 * 8 & 3) * 4 + i % 4); });
     const hn::Full128<uint8_t> d;
@@ -397,7 +442,7 @@ static HWY_INLINE size_t Append(uint32_t bits, uint32_t* to_a, U32x8 a, uint32_t
     Store(to_a, hn::TableLookupBytes(As<V>(a.lo), low)), Store(to_a + half, hn::TableLookupBytes(As<V>(a.hi), high));
     Store(to_b, hn::TableLookupBytes(As<V>(b.lo), low)), Store(to_b + half, hn::TableLookupBytes(As<V>(b.hi), high));
 #endif
-    return __builtin_popcount(bits);
+    return CountBits(bits);
 }
 
 static HWY_INLINE U32x8 WordsAt(const uint8_t* at)
@@ -646,17 +691,17 @@ static HWY_NOINLINE size_t Pick(const Chunk& c, uint32_t reach, uint32_t spacing
         const U32x8 distance = Load<U32x8>(found + i);
         const U32x8 at = Max(kIsFirst ? place : mark & kPlace, U32x8(start)), room = at + (origin + older_len);
         place += 8;
-        const I32x8 is_valid = distance <= Min(room, U32x8(reach));
-        hits += __builtin_popcount(BitsOf<int, 8>(is_valid) & exist);
-        I32x8 is_old = (distance == Load<U32x8>(found + i - 1)) | (distance == 0);
+        const I32x8 is_valid = Mask(distance <= Min(room, U32x8(reach)));
+        hits += CountBits(BitsOf<int, 8>(is_valid) & exist);
+        I32x8 is_old = Mask(distance == Load<U32x8>(found + i - 1)) | Mask(distance == 0);
         if (!kIsFirst)
-            is_old |= distance == Load<U32x8>(w.graph.below + i);
-        I32x8 is_special = (distance > Min(Max(room, U32x8(kBack)) - kBack, U32x8(kFar - 1))) | (As<I32x8>(at) > last);
+            is_old |= Mask(distance == Load<U32x8>(w.graph.below + i));
+        I32x8 is_special = Mask(distance > Min(Max(room, U32x8(kBack)) - kBack, U32x8(kFar - 1))) | Mask(As<I32x8>(at) > last);
         if (kHasOlder)
-            is_special |= (at + origin < kBack) | (at + origin - distance + (kForth - 1) < kForth + kBack - 1);
+            is_special |= Mask(at + origin < kBack) | Mask(at + origin - distance + (kForth - 1) < kForth + kBack - 1);
         const I32x8 lane = As<I32x8>(at | at << 16) + ((As<I32x8>(distance) > second) & kSpan) + ((As<I32x8>(distance) > third) & kSpan);
         seeds += Append(BitsOf<int, 8>(is_valid & ~is_old) & exist, w.graph.seeds + seeds, As<U32x8>(lane ^ is_special), w.graph.distances + seeds, distance);
-        climbers += Append(BitsOf<int, 8>((is_valid | all) & (As<I32x8>(mark) > least)) & exist, w.graph.climbers + climbers, mark, w.graph.below + climbers, distance);
+        climbers += Append(BitsOf<int, 8>((is_valid | all) & Mask(As<I32x8>(mark) > least)) & exist, w.graph.climbers + climbers, mark, w.graph.below + climbers, distance);
     };
     if (kIsFirst)
         Store(w.levels + count, uint64_t { 0 });
@@ -713,7 +758,7 @@ static HWY_NOINLINE size_t Measure(Chunk& c, size_t count, bool stops)
         Store(w.graph.seeds + i, seed ^ is_special);
         Store(lanes + i, (As<U32x8>(seed ^ is_special) & 0xFFFF) + start - static_cast<uint32_t>(kBack));
         Store(keys + i, (((len - start + static_cast<uint32_t>(kBack + 1)) << 24) - Load<U32x8>(w.graph.distances + i)) & ~As<U32x8>(is_special));
-        AppendSetBits(unfinished, BitsOf<int, 8>((start == 0) | (len == kForth)), number);
+        AppendSetBits(unfinished, BitsOf<int, 8>(Mask(start == 0) | Mask(len == kForth)), number);
     }
     size_t stop = ~size_t { 0 }, long_distance = 0, long_end = 0;
     for (const uint16_t* it = w.tags; it != unfinished; it++) {
@@ -952,11 +997,18 @@ static HWY_NOINLINE Match Parse(const Chunk& c, size_t from, size_t& to, I32x4 s
     const uint8_t* rows = reinterpret_cast<const uint8_t*>(w.graph.prices.near[1]);
     const size_t last = std::min(to, c.r.end - 3 - c.origin);
     while (walk.at < last) {
+        walk.at = Opaque(walk.at);
         U32x8 low = ~0u, high = ~0u;
         for (size_t kind = 0; kind < kClasses; kind++) {
+#if HWY_ARCH_ARM_A64
+            const ptrdiff_t offer = Opaque<ptrdiff_t>(w.graph.offers[kind][walk.at]);
+            const U32x8 base = w.graph.prices.offset[kind][(offer & 0xFF) - kBias];
+            const uint8_t* row = rows + (offer >> 16);
+#else
             const uint8_t* offer = reinterpret_cast<const uint8_t*>(w.graph.offers[kind] + walk.at);
             const U32x8 base = w.graph.prices.offset[kind][*offer - kBias];
             const uint8_t* row = rows + Load<int16_t>(offer + 2);
+#endif
             const U32x8 a = Load<U32x8>(row) + base, b = Load<U32x8>(row + 32) + base;
             low = Min(low, a), high = Min(high, b);
         }
@@ -973,13 +1025,20 @@ static HWY_NOINLINE Match Parse(const Chunk& c, size_t from, size_t& to, I32x4 s
             const ptrdiff_t position = before - c.r.prefix + offset;
             return Load<int32_t>(Either(position <= -4, c.r.older + c.r.older_len + position, c.r.prefix + std::max<ptrdiff_t>(position, 0)));
         };
+#if HWY_ARCH_ARM_A64
+        const auto differs = [&](size_t number) HWY_ATTR { return static_cast<uint32_t>(word(repeats[number]) ^ Load<int32_t>(before)) - (repeats[0] > 1) > 255; };
+        if (HWY_LIKELY(differs(1) & differs(2) & differs(3) & (w.graph.alarms[walk.at] <= repeats[0]))) {
+            walk.Step(w, before[1]);
+            continue;
+        }
+#endif
         I32x4 words = word(repeats[1]);
         for (size_t number = 2; number <= 3; number++)
             words[number] = word(repeats[number]);
         // Further into a run of literals, what could have been repeated a byte earlier was.
         const U32x4 differences = As<U32x4>((words ^ Load<int32_t>(before)) + (walk.repeats.xxxx > 1)) >> 8;
         const I32x4 hits = I32x4 { w.graph.alarms[walk.at], 1, 1, 1 } > __builtin_shufflevector(walk.repeats, As<I32x4>(differences), 0, 5, 6, 7);
-        if (HWY_UNLIKELY(SignsOf(hits))) {
+        if (HWY_ARCH_ARM_A64 || HWY_UNLIKELY(SignsOf(hits))) {
             Walk saved = walk;
             const Match match = Linger<kClasses>(c, saved, SignsOf(hits), from, to);
             if (match.len) {
@@ -1472,7 +1531,12 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
 
 static HWY_INLINE U32x8 LookUp(const uint8_t (&table)[32], U32x8 index)
 {
+#if HWY_ARCH_ARM_A64
+    const auto [low, high] = As<std::array<uint8x16_t, 2>>(index | 0xFFFFFF00);
+    return As<U32x8>(std::array { vqtbl2q_u8(Load<uint8x16x2_t>(table), low), vqtbl2q_u8(Load<uint8x16x2_t>(table), high) });
+#else
     return LookUpOr0(table, (index + 0x80808070) & 0x8080808F) | LookUpOr0(table + 16, (index - 16) | 0x80808000);
+#endif
 }
 
 // For each match, finds the last one that starts until its end.
@@ -1534,7 +1598,7 @@ static HWY_NOINLINE int32_t Choose(const Chunk& c, size_t count, size_t floor, s
 
     constexpr int32_t kNone = kRepeated - 1;
     int32_t cheapest = before[0] = kNone;
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < count; i = Opaque(i + 1)) {
         const size_t last = l.last[i], end = l.ends[i];
         int32_t best = std::min(before[last] + l.rest[end], std::min(inside[last], inside[last + 1]));
         if (kRepeats) {

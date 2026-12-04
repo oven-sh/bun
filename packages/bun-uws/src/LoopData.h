@@ -23,6 +23,7 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <utility>
 
 #include <wtf/Assertions.h>
 
@@ -32,6 +33,8 @@
 struct SharedDeflate;
 extern "C" SharedDeflate *Bun__SharedDeflate__create();
 extern "C" void Bun__SharedDeflate__destroy(SharedDeflate *);
+
+struct us_socket_t;
 
 namespace uWS {
 
@@ -61,6 +64,15 @@ private:
     unsigned int lastTouchedSlot1 : 1 = 0;
 
 public:
+    /* A read whose handlers are on the stack. If one of them ticks the loop, `hold` keeps the socket's next read from overtaking the rest of this one. */
+    struct Read {
+        us_socket_t *socket;
+        void (*hold)(us_socket_t *);
+        Read *outer;
+        bool isHeld = false;
+    };
+    Read *reading = nullptr;
+
     /* INVALID_CORK_SLOT means "not corked with us". */
     static constexpr int INVALID_CORK_SLOT = -1;
 
@@ -146,6 +158,10 @@ public:
 
     void updateDate() {
         time_t now = time(0);
+        /* Every connection that finds the server idle gets here. */
+        if (std::exchange(dateSecond, now) == now) {
+            return;
+        }
         struct tm tstruct = {};
 #ifdef _WIN32
         gmtime_s(&tstruct, &now);
@@ -170,6 +186,7 @@ public:
     }
 
     char date[32];
+    time_t dateSecond = -1;
 
     /* Good 16k for SSL perf. */
     static constexpr unsigned int CORK_BUFFER_SIZE = 128 * 1024;

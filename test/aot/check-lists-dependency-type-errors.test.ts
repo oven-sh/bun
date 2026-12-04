@@ -62,8 +62,8 @@ test.concurrent(
     };
     expect(await check(files)).toEqual({
       found: [
-        `warning TS100308: The package "@scope/other" has 2 type errors in the TypeScript that is compiled. Your build doesn't stop for them. To list them, run bun check --aot --all`,
-        `warning TS100308: The package "greeter" has 1 type error in the TypeScript that is compiled. Your build doesn't stop for them. To list them, run bun check --aot --all`,
+        `warning TS100308: The package "@scope/other" has 2 type errors in its compiled TypeScript. They don't stop your build. To list them, run bun check --aot --all`,
+        `warning TS100308: The package "greeter" has 1 type error in its compiled TypeScript. They don't stop your build. To list them, run bun check --aot --all`,
       ],
       closing: "✓ No type errors in 2 files",
       exitCode: 0,
@@ -86,7 +86,7 @@ test.concurrent("a package that is linked from the cache of bun install is calle
   for (const [name, folder] of Object.entries(folders))
     symlinkSync(join(String(dir), "node_modules/.cache", folder), join(String(dir), "node_modules", name), "junction");
   const { found } = await checkIn(String(dir));
-  expect(found.map(line => line.split(" in the ")[0])).toEqual([
+  expect(found.map(line => line.split(" in its ")[0])).toEqual([
     `warning TS100308: The package "greeter" has 1 type error`,
     `warning TS100308: The package "other" has 1 type error`,
   ]);
@@ -107,7 +107,7 @@ test.concurrent("so is a package of the workspace", async () => {
   });
   symlinkSync(join(String(dir), "packages/greeter"), join(String(dir), "node_modules/greeter"), "junction");
   const { found } = await checkIn(String(dir));
-  expect(found.map(line => line.split(" in the ")[0])).toEqual([
+  expect(found.map(line => line.split(" in its ")[0])).toEqual([
     `warning TS100308: The package "greeter" has 2 type errors`,
   ]);
 });

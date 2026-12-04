@@ -137,7 +137,7 @@ pub(crate) fn view(
     let res = match manager.send_with_retries(req, &mut response_buf) {
         Ok(r) => r,
         Err(err) => {
-            Output::err(err, "view request failed to send", ());
+            Output::err(err, "could not send the request to the registry", ());
             Global::crash();
         }
     };

@@ -23,13 +23,13 @@ pub(crate) fn compile_to_image(
     if !options.target.is_bun() {
         return Err(message("To import a C file, set target to \"bun\""));
     }
-    compiler::compile_to_image(options.target_of_c, path, contents, is_entry_point, headers)
+    compiler::compile_to_image(options, path, contents, is_entry_point, headers)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub mod compiler {
+    use crate::options::BundleOptions;
     use bun_ast::Msg;
-    use bun_options_types::compile_target::CompileTarget;
 
     pub fn unsupported_platform() -> Box<Msg> {
         super::message(
@@ -38,7 +38,7 @@ pub mod compiler {
     }
 
     pub(super) fn compile_to_image(
-        _: CompileTarget,
+        _: &BundleOptions,
         _: &[u8],
         _: &[u8],
         _: bool,
@@ -50,8 +50,10 @@ pub mod compiler {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod compiler {
+    use crate::options::BundleOptions;
     use bun_ast::{Location, Msg};
-    use bun_cc::{Arch, Diagnostic, Installed, Options, Sink, Source, Target, image::is_image};
+    use bun_cc::image::{Role, is_image};
+    use bun_cc::{Arch, Diagnostic, Installed, Options, Sink, Source, Target};
     use bun_cc_runtime::{Backend, Program, Purpose, System, append_with_huge_pages};
     use bun_core::env::{Architecture, OperatingSystem};
     use bun_core::{Mutex, ZStr, env_var, strings};
@@ -420,7 +422,7 @@ pub mod compiler {
     }
 
     pub(super) fn compile_to_image(
-        target: CompileTarget,
+        options: &BundleOptions,
         path: &[u8],
         contents: &[u8],
         is_entry_point: bool,
@@ -429,8 +431,14 @@ pub mod compiler {
         if is_image(contents) {
             return Ok(contents.to_vec());
         }
-        let Some(target) = target_for(target) else {
+        let Some(target) = target_for(options.target_of_c) else {
             return Err(super::message("C cannot be compiled for this target yet"));
+        };
+        let has_script = !options.banner.is_empty() || !options.footer.is_empty();
+        let role = match options.entry_points.len() {
+            _ if !is_entry_point => Role::Library,
+            1 if !has_script => Role::WholeBundle,
+            _ => Role::EntryPoint,
         };
         let contents = Some(contents);
         match compile(
@@ -442,7 +450,7 @@ pub mod compiler {
         ) {
             Ok(program) => {
                 headers.extend(program.files().into_iter().skip(1));
-                Ok(program.into_image(is_entry_point))
+                Ok(program.into_image(role))
             }
             Err(error) => {
                 headers.extend((error.path != path).then(|| error.path.clone()));

@@ -4,7 +4,16 @@ use crate::program::{Diagnostic, Export, Host, Interface, Memory, Signature, Val
 use crate::target::Target;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
+
+/// In a bundle.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Role {
+    Library,
+    EntryPoint,
+    /// There is nothing else to run.
+    WholeBundle,
+}
 
 struct Writer(Vec<u8>);
 
@@ -22,7 +31,7 @@ impl Writer {
     }
 }
 
-pub(crate) fn write(mut link: Link, is_entry_point: bool, interface: &Interface) -> Vec<u8> {
+pub(crate) fn write(mut link: Link, role: Role, interface: &Interface) -> Vec<u8> {
     let base = link.base;
     for i in 0..link.absolute.n() {
         link.add_to_word(link.absolute[i], base.wrapping_neg());
@@ -44,7 +53,7 @@ pub(crate) fn write(mut link: Link, is_entry_point: bool, interface: &Interface)
     let mut out = Writer(MAGIC.to_vec());
     out.word(VERSION);
     out.bytes(link.target.name().as_bytes());
-    out.word(is_entry_point as u32);
+    out.word(role as u32);
     for (piece, top) in link.pieces.iter().zip(link.top) {
         let size = top - piece.at;
         let mut used = &piece.bytes[..piece.bytes.len().min(size as usize)];
@@ -127,18 +136,13 @@ pub fn is_image(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
-pub struct Loaded {
-    pub is_entry_point: bool,
-    pub interface: Interface,
-}
-
 /// Libraries are looked for in `directory` first.
 pub fn load(
     host: &dyn Host,
     memory: &mut impl Memory,
     bytes: &[u8],
     directory: &[u8],
-) -> Result<Loaded, Diagnostic> {
+) -> Result<Interface, Diagnostic> {
     let mut undefined = None;
     fill(host, memory, bytes, directory, &mut undefined).ok_or_else(|| {
         Diagnostic::from(undefined.unwrap_or_else(|| {
@@ -147,18 +151,27 @@ pub fn load(
     })
 }
 
+fn header(bytes: &[u8]) -> Option<(Role, Reader<'_>)> {
+    let mut from = Reader(bytes.strip_prefix(MAGIC)?);
+    if from.word()? != VERSION || from.bytes()? != Target::HOST.name().as_bytes() {
+        return None;
+    }
+    let roles = [Role::Library, Role::EntryPoint, Role::WholeBundle];
+    Some((*roles.get(from.word()? as usize)?, from))
+}
+
+pub fn role_of(bytes: &[u8]) -> Option<Role> {
+    Some(header(bytes)?.0)
+}
+
 fn fill(
     host: &dyn Host,
     memory: &mut impl Memory,
     bytes: &[u8],
     directory: &[u8],
     undefined: &mut Option<String>,
-) -> Option<Loaded> {
-    let mut from = Reader(bytes.strip_prefix(MAGIC)?);
-    if from.word()? != VERSION || from.bytes()? != Target::HOST.name().as_bytes() {
-        return None;
-    }
-    let is_entry_point = from.word()? != 0;
+) -> Option<Interface> {
+    let (_, mut from) = header(bytes)?;
     let base = memory.base();
     for (area, &start) in AREAS.iter().enumerate() {
         let (size, used) = (from.word()? as usize, from.bytes()?);
@@ -226,8 +239,5 @@ fn fill(
             signature,
         });
     }
-    Some(Loaded {
-        is_entry_point,
-        interface,
-    })
+    Some(interface)
 }

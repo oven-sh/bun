@@ -859,11 +859,11 @@ impl Tu {
             CONSTANT_P => {
                 let (mark, folds) = (self.mark(), self.f.folds);
                 let e = self.arg()?;
-                let is_folded = folds != self.f.folds;
+                let has_to_run = folds != self.f.folds || self.has_effects_since(mark);
                 self.rewind(mark);
                 let d = *self.nd(e.n);
                 let yes = match e.k {
-                    _ if is_folded => false,
+                    _ if has_to_run => false,
                     E_PAIR => self.is_known(e.n) && self.is_known(e.aux),
                     k => k == E_RV && (self.is_known(e.n) || (d.op == GADDR && d.a == 0)),
                 };

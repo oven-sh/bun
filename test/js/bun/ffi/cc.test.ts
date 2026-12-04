@@ -1161,6 +1161,17 @@ describe("several files", () => {
     expect(call({ "a.c": a, "b.c": b }, () => ({}))).toBe(1);
   });
 
+  // For Microsoft an inline function is the same everywhere.
+  it.skipIf(isWindows).each([
+    ["calls", "return g();", 1],
+    ["but not the address", "int (*volatile p)(void) = g; return p();", 2],
+  ])("an inline definition is for %s", (_, body, expected) => {
+    const own = `__attribute__((noinline)) inline int g(void) { return 1; } int f(void) { ${body} }`;
+    const external = "inline int g(void) { return 2; } extern int g(void);";
+    expect(call({ "a.c": own, "b.c": external }, () => ({}))).toBe(expected);
+    expect(call({ "a.c": external, "b.c": own }, () => ({}))).toBe(expected);
+  });
+
   it("agree on the size of an object, or take -fcommon", () => {
     const files = {
       "a.c": "int g[1], behind; void fill(void); int f(void) { fill(); return g[0] + behind; }",

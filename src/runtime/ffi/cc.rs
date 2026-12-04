@@ -45,6 +45,7 @@ mod platform {
     use crate::removed_feature::throw_for_removed_feature;
     use bstr::BStr;
     use bun_bundler::c::compiler::{self, Process};
+    use bun_cc::image::Role;
     use bun_cc::{Diagnostic, Library, Options, Sink, Source, Target};
     use bun_cc_runtime::{Image, Program, Purpose, System};
     use bun_jsc::{JSGlobalObject, JSType, JsError, JsResult};
@@ -203,7 +204,7 @@ mod platform {
             None,
             &sources,
         )?;
-        Image::load(&*symbols, &program.into_image(false), b"")
+        Image::load(&*symbols, &program.into_image(Role::Library), b"")
     }
 
     /// Notes the address of each function.
@@ -273,7 +274,7 @@ mod platform {
             function.symbol_from_dynamic_library = Some(address as *mut c_void);
         }
         let wrappers = compile_wrappers(global, functions).map_err(|it| throw(global, &it))?;
-        c_process::start(program.interface());
+        c_process::start(program.interface(), None);
         let stays = !program.interface().callbacks_for_threads.is_empty()
             || functions.iter().any(Function::needs_napi_env);
         let code = Box::new(Code { program, wrappers });

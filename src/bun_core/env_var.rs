@@ -163,6 +163,7 @@ new!(pub BUN_TCC_OPTIONS: string, "BUN_TCC_OPTIONS", {});
 // Standard C compiler environment variable for include paths (colon-separated).
 // Where the C compiler looks for headers first, e.g. on NixOS.
 new!(pub C_INCLUDE_PATH: string, "C_INCLUDE_PATH", {});
+new!(pub _STDBUF_O: string, "_STDBUF_O", {});
 // Standard C compiler environment variable for library paths (colon-separated).
 // Where the C compiler looks for libraries first, e.g. on NixOS.
 platform_specific_new!(pub LIBRARY_PATH: string, posix = "LIBRARY_PATH", windows = None, {});

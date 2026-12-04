@@ -96,6 +96,8 @@
 #define __ORDER_BIG_ENDIAN__ 4321
 #define __ORDER_LITTLE_ENDIAN__ 1234
 #define __ORDER_PDP_ENDIAN__ 3412
+#define __PIC__ 2
+#define __pic__ 2
 #define __POINTER_WIDTH__ 64
 #define __PTRDIFF_WIDTH__ 64
 #define __SCHAR_MAX__ 127
@@ -337,8 +339,10 @@
 #define __WINT_MIN__ 0U
 #define __WINT_TYPE__ unsigned int
 #define __WINT_UNSIGNED__ 1
+#define __PIE__ 2
 #define __gnu_linux__ 1
 #define __linux 1
+#define __pie__ 2
 #define __unix 1
 #define __unix__ 1
 #define linux 1

@@ -54,6 +54,8 @@ pub(crate) struct FnState {
     /// How often what is no constant expression may have come to a constant, as by inlining.
     pub(crate) folds: u32,
 }
+/// Of an `S_NOP`, which is one again if the jump behind it is taken back.
+const WAS_LABEL: u8 = u8::MAX;
 #[derive(Copy, Clone)]
 pub(crate) struct Mark {
     stmts: u32,
@@ -97,6 +99,8 @@ pub(crate) struct Body {
     pub(crate) statics: u32,
     /// Its number in `heads`, from 1 on.
     pub(crate) head: u32,
+    /// Of an inline definition: the copy that its unit calls, for another may define the name differently.
+    pub(crate) for_calls: u32,
     pub(crate) counter: u32,
     pub(crate) size: u32,
     pub(crate) homes: [u32; 2],
@@ -133,6 +137,7 @@ impl Body {
         templates: [0; 2],
         statics: 0,
         head: 0,
+        for_calls: 0,
         counter: 0,
         size: 0,
         homes: [0; 2],
@@ -174,10 +179,24 @@ impl Tu {
     }
     #[inline(always)]
     pub(crate) fn rewind(&mut self, m: Mark) {
-        self.ir.stmts.truncate(m.stmts);
+        self.truncate_statements(m.stmts);
         (self.f.scope, self.f.expr_scope, self.f.expr_marker) =
             (m.scope, m.expr_scope, m.expr_marker);
         self.f.folds = m.folds;
+    }
+    pub(crate) fn has_effects_since(&self, m: Mark) -> bool {
+        let mut since = self.ir.stmts.slice(m.stmts, self.ir.stmts.n()).iter();
+        since.any(|it| !matches!(it.op, S_NOP | S_SCOPE | S_LABEL))
+    }
+    fn truncate_statements(&mut self, n: u32) {
+        self.ir.stmts.truncate(n);
+        if let Some(last) = self.ir.last_but_for_scopes()
+            && (last.op, last.x) == (S_NOP, WAS_LABEL)
+        {
+            (last.op, last.x) = (S_LABEL, 0);
+            let label = last.a;
+            self.ir.alias[label] = 0;
+        }
     }
     #[inline(always)]
     pub(crate) fn stmt(&mut self, op: u8, x: u8, a: u32, b: u32) -> u32 {
@@ -210,13 +229,12 @@ impl Tu {
     #[inline(always)]
     pub(crate) fn jmp(&mut self, l: u32) {
         // A label ahead of a jump stands for the target of the jump.
-        let mut i = self.ir.stmts.n();
-        while i != 0 && self.ir.stmts[i - 1].op == S_SCOPE {
-            i -= 1;
-        }
-        if i != 0 && self.ir.stmts[i - 1].op == S_LABEL && self.ir.stmts[i - 1].x == 0 {
-            self.ir.alias[self.ir.stmts[i - 1].a] = l;
-            self.ir.stmts[i - 1].op = S_NOP;
+        if let Some(last) = self.ir.last_but_for_scopes()
+            && (last.op, last.x) == (S_LABEL, 0)
+        {
+            (last.op, last.x) = (S_NOP, WAS_LABEL);
+            let label = last.a;
+            self.ir.alias[label] = l;
         }
         self.stmt(S_JMP, 0, 0, l);
     }
@@ -610,7 +628,7 @@ impl Tu {
     fn hold_from(&mut self, at: u32) -> u32 {
         let base = self.held.n();
         self.held.extend(self.ir.stmts.slice(at, self.ir.stmts.n()));
-        self.ir.stmts.truncate(at);
+        self.truncate_statements(at);
         base
     }
     fn release_from(&mut self, base: u32) {
@@ -1490,6 +1508,15 @@ impl Tu {
                     .set_body(g, b, self.syms[sym].fl & SF_INLINE_ONLY != 0);
             }
             self.look_for_asm(b, inline);
+            if self.syms[sym].fl & SF_INLINE_ONLY != 0
+                && !gnu
+                && !self.g.options.target.follows_microsoft()
+            {
+                let copy = self.g.bodies.add(self.g.bodies[b]);
+                let g = (self.g.link).local(self.idents[s.ident].name(&self.long_names), true);
+                self.g.link.set_body(g, copy, false);
+                self.g.bodies[b].for_calls = g;
+            }
             if at.fl & A_USED != 0 {
                 let g = self.gsym_of(sym);
                 self.g.link.want(g);
@@ -1515,6 +1542,16 @@ impl Tu {
             self.compile(g, sym, ty, 0)?;
         }
         self.next()
+    }
+    /// By a declaration behind it.
+    pub(crate) fn make_inline_definition_external(&mut self, sym: u32) {
+        let Sym { v, body, ty, .. } = self.syms[sym];
+        if self.g.bodies[body].for_calls != 0 {
+            self.syms[sym].fl &= !SF_INLINE_ONLY;
+            self.g.link.set_body(v, body, false);
+            self.g.link.syms[v].fl |= G_INIT;
+            self.g.exported.push([v, self.index, ty]);
+        }
     }
     fn body_here(&self, sym: u32, ty: Ty) -> Body {
         Body {

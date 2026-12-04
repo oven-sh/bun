@@ -15,7 +15,7 @@ macro_rules! attrs { ($($($n:ident)? $s:literal),* $(,)?) => {
     pub(crate) const ATTRIBUTES: &[&str] = &[$($s, concat!("__", $s, "__")),*];
 } }
 attrs! {
-    AT_ALIGNED "aligned", AT_PACKED "packed", AT_NORETURN "noreturn", AT_ALWAYS_INLINE "always_inline", AT_NOINLINE "noinline", AT_NOIPA "noipa", AT_WEAK "weak", AT_ALIAS "alias",
+    AT_ALIGNED "aligned", AT_PACKED "packed", AT_NORETURN "noreturn", AT_ALWAYS_INLINE "always_inline", AT_NOINLINE "noinline", AT_NOIPA "noipa", AT_WEAK "weak", AT_ALIAS "alias", AT_WEAKREF "weakref",
     AT_CONSTRUCTOR "constructor", AT_DESTRUCTOR "destructor", AT_CLEANUP "cleanup", AT_MODE "mode", AT_VECTOR_SIZE "vector_size", AT_EXT_VECTOR "ext_vector_type",
     AT_NEON_VECTOR "neon_vector_type", AT_NEON_POLYVECTOR "neon_polyvector_type", AT_TARGET "target", AT_TRANSPARENT "transparent_union",
     AT_TWICE "returns_twice", AT_GNU_INLINE "gnu_inline", "unused", AT_USED "used", "fallthrough", "format", "cold", "hot",
@@ -51,6 +51,7 @@ const A_COUNTS_ELEMENTS: u32 = 1 << 20;
 const A_NEEDS_AVX: u32 = 1 << 21;
 const A_SPREADS: u32 = 1 << 22;
 pub(crate) const A_CONSTEXPR: u32 = 1 << 23;
+const A_WEAKREF: u32 = 1 << 24;
 /// In `mode`, beside the number of bytes.
 const MODE_OF_FLOAT: u8 = 32;
 const MODE_OF_VECTOR: u8 = 64;
@@ -294,6 +295,13 @@ impl Tu {
                 self.expect(LP)?;
                 at.alias = self.string_ident()?;
                 self.expect(RP)?;
+            }
+            AT_WEAKREF => {
+                at.fl |= A_WEAKREF;
+                if self.eat(LP)? {
+                    at.alias = self.string_ident()?;
+                    self.expect(RP)?;
+                }
             }
             AT_SECTION | AT_ALLOCATE => {
                 self.expect(LP)?;
@@ -1399,6 +1407,9 @@ impl Tu {
                 new.size < 0
             };
             self.syms[s].fl |= fl;
+            if fl & SF_WEAK != 0 {
+                self.weaken_symbol(s);
+            }
             if self.depth == 0 {
                 if keep {
                     return s;
@@ -1448,7 +1459,7 @@ impl Tu {
             l.syms[g].fl |= G_WEAK;
         }
         if d.body != 0 {
-            l.set_body(g, d.body, false);
+            l.set_body(g, d.body, d.fl & SF_INLINE_ONLY != 0);
         }
         self.syms[s].v = g;
         g
@@ -1609,11 +1620,14 @@ impl Tu {
         self.weak_names.push(name);
         let s = self.idents[name].sym;
         if self.syms[s].kind == SY_GLOBAL {
-            self.syms[s].fl |= SF_WEAK;
-            let (g, l) = (self.syms[s].v, &mut self.g.link);
-            if g != 0 && !l.defines(g) {
-                l.syms[g].fl |= G_WEAK;
-            }
+            self.weaken_symbol(s);
+        }
+    }
+    fn weaken_symbol(&mut self, s: u32) {
+        self.syms[s].fl |= SF_WEAK;
+        let (g, l) = (self.syms[s].v, &mut self.g.link);
+        if g != 0 && !l.defines(g) {
+            l.syms[g].fl |= G_WEAK;
         }
     }
     pub(crate) fn define_weak_aliases(&mut self) {
@@ -1785,6 +1799,9 @@ impl Tu {
                 self.typedef(name, ty, &at);
             } else if s.storage == K_REGISTER {
                 self.declare_global_register(name, ty, at.asm_name)?;
+            } else if at.fl & A_WEAKREF != 0 && at.alias != 0 {
+                let sym = self.declare_global(name, ty, K_EXTERN, SF_WEAK);
+                self.syms[sym].val = at.alias as i64;
             } else if !self.only_announces_intrinsic(name) {
                 let fl = self.sym_flags(name, &at, s.storage);
                 let is_fn = self.kind(ty) == KFUNC;
@@ -1849,6 +1866,8 @@ impl Tu {
                     if self.tok.k() == LC {
                         let sym = self.stand_in_if_weak(sym);
                         return self.function_definition(sym, ty, s.storage, &at);
+                    } else if self.syms[sym].fl & SF_INLINE_ONLY != 0 && fl & SF_SAW_EXTERN != 0 {
+                        self.make_inline_definition_external(sym);
                     }
                 } else {
                     if at.fl & A_THREAD != 0 {

@@ -936,24 +936,15 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Global::exit(exit_code as u32);
         }
 
-        // Nor does C, unless there is a watcher to start, a script to run first or an error to throw.
+        // Nor does C.
         if let BootMain::File {
             path: entry_path,
             loader,
         } = &main
             && loader.or_else(|| Self::default_loader_for(entry_path)) == Some(Loader::C)
-            && ctx.debug.hot_reload == cli::command::HotReload::None
-            && ctx.preloads.is_empty()
             && !crate::cli::run_compiled::is_requested(ctx)
-            && ctx.args.allow_ffi_cc != Some(false)
-            && ctx.args.allow_addons != Some(false)
-            && !crate::ffi::c_module::Bun__FFI__isDisabled()
         {
-            let mut log = bun_ast::Log::init();
-            if crate::ffi::c_module::run(entry_path, &ctx.passthrough, &mut log).is_err() {
-                let _ = log.print(Output::error_writer());
-                Global::exit(1);
-            }
+            Self::run_c(ctx, entry_path, None);
         }
 
         // The code of the REPL is not the user's.
@@ -1145,6 +1136,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         .start()
     }
 
+    /// Returns if there is a watcher to start, a script to run first or an error to throw.
+    fn run_c(ctx: &ContextData, path: &[u8], embedded: Option<&[u8]>) {
+        use crate::ffi::c_module;
+        if ctx.debug.hot_reload == cli::command::HotReload::None
+            && ctx.preloads.is_empty()
+            && ctx.args.allow_ffi_cc != Some(false)
+            && ctx.args.allow_addons != Some(false)
+            && !c_module::Bun__FFI__isDisabled()
+        {
+            let mut log = bun_ast::Log::init();
+            if c_module::run(path, embedded, &ctx.passthrough, &mut log).is_err() {
+                let _ = log.print(Output::error_writer());
+                Global::exit(1);
+            }
+        }
+    }
+
     /// Allow setting a custom timezone. Without `$TZ`, JSC/ICU lazily
     /// auto-detects the host zone the first time a `Date` is constructed —
     /// matching upstream Bun. `.env` files are loaded by
@@ -1173,6 +1181,11 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         crate::cli::startup_options::refuse_code_the_compiler_did_not_see();
         let program = bun_resolver::StandaloneModuleGraph::compiled_program(graph);
         let runs_compiled_code = program.is_some();
+        if let [a, b] = graph.files.values()
+            && let Some(image) = [a, b].into_iter().find(|it| it.loader == Loader::C)
+        {
+            Self::run_c(ctx, image.name, Some(image.contents.as_bytes()));
+        }
         // argv belongs to the compiled program, so a `-e` or `-p` in it is not ours.
         bun_jsc::initialize(bun_jsc::InitializeOptions {
             runs_compiled_code,

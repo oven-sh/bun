@@ -8,7 +8,9 @@ use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_void};
 use std::sync::Once;
 
-pub(super) use os::{Alone, ENTRY_POINTS, arguments_for, exit};
+pub(super) use os::{
+    Alone, ENTRY_POINTS, arguments_for, exit, give_back_descriptors, remember_descriptors,
+};
 
 /// For the parameters of an entry point, each of which is an integer or a pointer.
 pub(super) type Arguments = [usize; 4];
@@ -110,16 +112,23 @@ fn prepare() {
     });
 }
 
-/// Returns what the constructors have registered.
-pub(super) fn start(code: &Interface) -> Vec<NapiModule> {
+pub(super) fn call_entry_point(function: usize, [a, b, c, d]: Arguments) -> c_int {
+    type EntryPoint = extern "C" fn(usize, usize, usize, usize) -> c_int;
+    // SAFETY: the address of a C function with at most these parameters.
+    unsafe { core::mem::transmute::<usize, EntryPoint>(function)(a, b, c, d) }
+}
+
+/// The constructors get the arguments of `main`, if it is to run. Returns what they have registered.
+pub(super) fn start(code: &Interface, arguments: Option<Arguments>) -> Vec<NapiModule> {
     prepare();
     let destructors = code.destructors.iter().copied();
     (AT_EXIT.lock()).extend(destructors.map(Handler::without_argument));
     #[cfg(windows)]
     os::add_callbacks_for_threads(&code.callbacks_for_threads);
     let outer = REGISTERED.take();
+    let arguments = arguments.unwrap_or_else(os::no_arguments);
     for &constructor in &code.constructors {
-        Handler::without_argument(constructor).call();
+        call_entry_point(constructor, arguments);
     }
     REGISTERED.replace(outer)
 }
@@ -182,6 +191,9 @@ mod os {
         #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
         static stdout: *mut libc::FILE;
         static environ: *mut *mut c_char;
+        #[cfg(target_os = "linux")]
+        safe fn bun_remember_inherited_file_descriptors();
+        safe fn bun_give_back_file_descriptors();
     }
 
     pub(in super::super) const ENTRY_POINTS: [&[u8]; 1] = [b"main"];
@@ -207,7 +219,42 @@ mod os {
     }
 
     pub(super) fn symbol(name: &CStr, find: Find<'_>) -> *const c_void {
+        #[cfg(target_env = "gnu")]
+        if let Some(function) = of_debugging_allocator(name) {
+            return function;
+        }
         Bun__FFI__replaceSignalFunction(find(name).cast_mut())
+    }
+
+    /// `dlsym` does not see what a preloaded `libc_malloc_debug.so` defines, with which the C library itself allocates.
+    #[cfg(target_env = "gnu")]
+    fn of_debugging_allocator(name: &CStr) -> Option<*const c_void> {
+        use bun_bundler::c::compiler::symbol_of_process;
+        static LIBRARY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let library_of = |address: *const c_void| {
+            let mut info = MaybeUninit::uninit();
+            // SAFETY: it fills `info` unless it returns zero.
+            (unsafe { libc::dladdr(address, info.as_mut_ptr()) } != 0)
+                // SAFETY: as above.
+                .then(|| unsafe { info.assume_init() }.dli_fbase.addr())
+        };
+        let in_versions = |name: &CStr| {
+            let versions = [c"2.2.5", c"2.10", c"2.16", c"2.17", c"2.33"];
+            versions.map(|it| {
+                let version = [b"GLIBC_", it.to_bytes_with_nul()].concat();
+                // SAFETY: terminated strings.
+                unsafe { libc::dlvsym(libc::RTLD_DEFAULT, name.as_ptr(), version.as_ptr().cast()) }
+                    .cast_const()
+            })
+        };
+        let library = (*LIBRARY.get_or_init(|| {
+            let ordinary = symbol_of_process(c"__libc_malloc");
+            let mut others = in_versions(c"malloc").into_iter();
+            let other = others.find(|&it| !it.is_null() && it != ordinary)?;
+            library_of(other).filter(|_| symbol_of_process(c"malloc") == ordinary)
+        }))?;
+        let mut all = in_versions(name).into_iter();
+        all.find(|&it| library_of(it) == Some(library))
     }
 
     /// By which the C library begins its messages.
@@ -236,20 +283,49 @@ mod os {
         }
     }
 
+    /// What is written there is what `ps` shows.
+    fn as_the_system_has_them<'a>(
+        count: usize,
+        arguments: impl Iterator<Item = &'a [u8]>,
+    ) -> Option<*mut *mut c_char> {
+        let all = bun_core::util::raw_os_argv()?;
+        let last = &all[all.len().checked_sub(count)?..];
+        // SAFETY: terminated strings.
+        let given = last.iter().map(|&it| unsafe { CStr::from_ptr(it) });
+        (given.map(CStr::to_bytes).eq(arguments)).then(|| last.as_ptr().cast_mut().cast())
+    }
+
+    pub(in super::super) fn remember_descriptors() {
+        #[cfg(target_os = "linux")]
+        bun_remember_inherited_file_descriptors();
+    }
+
+    pub(in super::super) fn give_back_descriptors() {
+        bun_give_back_file_descriptors();
+    }
+
     pub(in super::super) fn arguments_for(
         _: &Export,
         name: &[u8],
         arguments: &[Box<[u8]>],
     ) -> Arguments {
-        let mut argv: Vec<*mut c_char> = core::iter::once(name)
-            .chain(arguments.iter().map(|argument| &**argument))
-            .map(|argument| [argument, b"\0"].concat().leak().as_mut_ptr().cast())
-            .collect();
-        set_name_of_program(argv[0]);
-        let argc = argv.len();
-        argv.push(core::ptr::null_mut());
-        let argv = argv.leak().as_mut_ptr();
-        bun_core::asan::ignore_object(argv.cast());
+        let all = || core::iter::once(name).chain(arguments.iter().map(|it| &**it));
+        let argc = arguments.len() + 1;
+        let argv = as_the_system_has_them(argc, all()).unwrap_or_else(|| {
+            // Some take it that one follows the other.
+            let terminated = all().flat_map(|it| [it, b"\0"]);
+            let mut next = terminated.collect::<Vec<_>>().concat().leak().as_mut_ptr();
+            let pointers = all().map(|it| {
+                let behind = next.wrapping_add(it.len() + 1);
+                core::mem::replace(&mut next, behind).cast::<c_char>()
+            });
+            let argv: Vec<_> = pointers.chain([core::ptr::null_mut()]).collect();
+            let argv = argv.leak().as_mut_ptr();
+            bun_core::asan::ignore_object(argv.cast());
+            argv
+        });
+        // SAFETY: there is at least the name.
+        set_name_of_program(unsafe { *argv });
         // SAFETY: the C library keeps it up to date.
         let environment = unsafe { environ };
         let no_strings = argv.wrapping_add(argc);
@@ -261,16 +337,26 @@ mod os {
         ]
     }
 
+    pub(super) fn no_arguments() -> Arguments {
+        static NO_STRINGS: usize = 0;
+        let no_strings = (&raw const NO_STRINGS).expose_provenance();
+        // SAFETY: as above.
+        let environment = unsafe { environ };
+        [0, no_strings, environment.expose_provenance(), no_strings]
+    }
+
     /// The state in which a C program expects to find its process.
     pub(in super::super) struct Alone(Vec<(c_int, MaybeUninit<libc::sigaction>)>);
 
     impl Alone {
         pub(in super::super) fn begin() -> Alone {
             let buffer = vec![0u8; libc::BUFSIZ as usize].leak();
-            let mode = if bun_sys::isatty(bun_sys::Fd::stdout()) {
-                libc::_IOLBF
-            } else {
-                libc::_IOFBF
+            // The variable is from `stdbuf`.
+            let mode = match bun_core::env_var::_STDBUF_O::get() {
+                Some(b"0") => libc::_IONBF,
+                Some(b"L") => libc::_IOLBF,
+                None if bun_sys::isatty(bun_sys::Fd::stdout()) => libc::_IOLBF,
+                _ => libc::_IOFBF,
             };
             // SAFETY: the buffer is never freed.
             unsafe { libc::setvbuf(stdout, buffer.as_mut_ptr().cast(), mode, buffer.len()) };
@@ -318,6 +404,14 @@ mod os {
         bun_core::output::source::stdio::restore();
         c_library::exit_at_once(status)
     }
+
+    pub(super) fn no_arguments() -> Arguments {
+        [0; 4]
+    }
+
+    pub(in super::super) fn remember_descriptors() {}
+
+    pub(in super::super) fn give_back_descriptors() {}
 
     pub(super) fn add_callbacks_for_threads(callbacks: &[usize]) {
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());

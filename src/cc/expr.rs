@@ -2391,7 +2391,13 @@ impl Tu {
             }),
             SY_AGG => Ok(memx(self.mk(LADDR, I64, 0, 0, s.v, 0, 0), s.ty)),
             SY_GLOBAL => {
-                let g = if s.v != 0 { s.v } else { self.gsym_of(si) };
+                let mut g = if s.v != 0 { s.v } else { self.gsym_of(si) };
+                if s.fl & SF_INLINE_ONLY != 0
+                    && self.tok.k() == LP
+                    && self.g.bodies[s.body].for_calls != 0
+                {
+                    g = self.g.bodies[s.body].for_calls;
+                }
                 let mut e = memx(self.mk(GADDR, I64, 0, 0, g, 0, 0), s.ty);
                 e.fl = (s.fl & (SF_NORETURN | SF_TWICE)) << 2;
                 e.aux = id;

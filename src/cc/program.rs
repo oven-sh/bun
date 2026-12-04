@@ -606,8 +606,8 @@ impl Compiler {
     }
 
     /// Of a program that has been compiled without a machine.
-    pub fn into_image(self, is_entry_point: bool) -> Vec<u8> {
-        crate::image::write(self.tu.g.link, is_entry_point, &self.interface)
+    pub fn into_image(self, role: crate::image::Role) -> Vec<u8> {
+        crate::image::write(self.tu.g.link, role, &self.interface)
     }
 }
 

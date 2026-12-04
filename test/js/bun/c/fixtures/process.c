@@ -1,6 +1,7 @@
 #include "repeat.h"
 #include <errno.h>
 #include <fenv.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -53,10 +54,14 @@ __attribute__((constructor(200))) static void second(void) { order = order * 10 
 __attribute__((constructor(101))) static void first(void) { order = order * 10 + 1; }
 __attribute__((constructor)) void sync(void);
 
+static void *nothing(void *it) { return it; }
+
 int main(void) {
   printf("%d %ld\n", order, (long)&aligned & 255);
-  pthread_attr_t small; pthread_attr_init(&small); pthread_attr_setstacksize(&small, 1 << 17);
+  pthread_attr_t small; pthread_attr_init(&small); pthread_attr_setstacksize(&small, PTHREAD_STACK_MIN);
   pthread_t threads[4];
+  printf("%d\n", pthread_create(threads, &small, nothing, 0) || pthread_join(*threads, 0));
+  pthread_attr_setstacksize(&small, 1 << 17);
   for (long i = 0; i < 4; i++) pthread_create(&threads[i], &small, work, (void *)i);
   for (int i = 0; i < 4; i++) { void *result; pthread_join(threads[i], &result); printf("%ld ", (long)result); }
   printf("%ld %ld %ld\n", (long)total, guarded, own);

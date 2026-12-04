@@ -2,6 +2,7 @@ use crate::backend::Backend;
 use crate::os::{Region, Undisturbed};
 use crate::stack::{enter, enter_unless_occupied, no_address_space};
 use crate::{cpu, support};
+use bun_cc::image::Role;
 use bun_cc::{
     BYTES_OF_PROGRAM, Compiler, Diagnostic, Host, Interface, Machine, Memory, Options, Sink, Source,
 };
@@ -178,38 +179,34 @@ impl Program {
     }
 
     /// Of a program that has been compiled for `Purpose::Image`.
-    pub fn into_image(self, is_entry_point: bool) -> Vec<u8> {
+    pub fn into_image(self, role: Role) -> Vec<u8> {
         let compiler = self.context.compiler.lock().take();
         let compiler = compiler.expect("the program has been compiled");
-        compiler.into_image(is_entry_point)
+        compiler.into_image(role)
     }
 }
 
 /// Its code may run for as long as it lives.
 pub struct Image {
     _memory: Region,
-    loaded: bun_cc::image::Loaded,
+    interface: Interface,
 }
 
 impl Image {
     pub fn load(system: &dyn System, bytes: &[u8], directory: &[u8]) -> Result<Image, Diagnostic> {
         let _undisturbed = Undisturbed::begin();
         let mut memory = Region::for_image().ok_or_else(no_address_space)?;
-        let loaded = bun_cc::image::load(&HostOf(system), &mut memory, bytes, directory)?;
+        let interface = bun_cc::image::load(&HostOf(system), &mut memory, bytes, directory)?;
         if !memory.seal_code() {
             return Err(no_address_space());
         }
         Ok(Image {
             _memory: memory,
-            loaded,
+            interface,
         })
     }
 
-    pub fn is_entry_point(&self) -> bool {
-        self.loaded.is_entry_point
-    }
-
     pub fn interface(&self) -> &Interface {
-        &self.loaded.interface
+        &self.interface
     }
 }

@@ -865,6 +865,21 @@ static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 }
 #endif
 
+#if !OS(WINDOWS)
+// Undoes what bun_initialize_process has done to them, for a program in C that has the process to itself.
+extern "C" void bun_give_back_file_descriptors()
+{
+    for (int fd = 0; fd < 3; fd++) {
+        if (bun_is_stdio_null[fd])
+            close(fd);
+    }
+#if OS(LINUX)
+    for (int fd : inheritedFileDescriptors())
+        unset_cloexec(fd);
+#endif
+}
+#endif
+
 extern "C" void bun_initialize_process()
 {
 #if OS(DARWIN)

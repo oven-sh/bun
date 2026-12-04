@@ -39,6 +39,15 @@ async function run(files: Record<string, string>, ...args: string[]) {
 
 const add = "int add(int a, int b) { return a + b; }";
 
+const asLeftByParent = `
+  #include <fcntl.h>
+  #include <stdio.h>
+  #include <string.h>
+  __attribute__((constructor)) static void start(int argc, char **argv) { printf("%d %s ", argc, argv[argc - 1]); }
+  int main(int argc, char **argv) {
+    printf("%d %d %d", argv[1] == argv[0] + strlen(argv[0]) + 1, fcntl(0, F_GETFD), fcntl(7, F_GETFD));
+  }`;
+
 test.concurrent('with { type: "file" } imports the path', async () => {
   const { stdout, exitCode } = await run(
     { "add.c": add, "index.js": `import path from "./add.c" with { type: "file" }; console.log(path);` },
@@ -754,6 +763,37 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "main.c: message", exitCode: 3 });
   });
 
+  test.skipIf(isWindows)("the process is as the parent has left it", async () => {
+    using dir = tempDir("c-process", { "main.c": asLeftByParent });
+    expect(await spawn(["sh", "-c", `"$0" main.c a b <&- 7>&1`, bunExe()], String(dir))).toMatchObject({
+      stdout: "3 b 1 -1 0",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows).each([
+    ["0", "a\nbcd"],
+    ["L", "a\nbdc"],
+    ["4096", "bda\nc"],
+  ])("stdbuf -o%s", async (_STDBUF_O, stdout) => {
+    using dir = tempDir("c-stdbuf", {
+      "main.c": `#include <stdio.h>\n#include <unistd.h>\nint main(void) { puts("a"); write(1, "b", 1); putchar('c'); write(1, "d", 1); }`,
+    });
+    expect(await spawn([bunExe(), "main.c"], String(dir), { _STDBUF_O })).toMatchObject({ stdout, exitCode: 0 });
+  });
+
+  const debuggingAllocator = ["/lib/x86_64-linux-gnu", "/lib/aarch64-linux-gnu", "/lib64", "/usr/lib"]
+    .map(directory => join(directory, "libc_malloc_debug.so.0"))
+    .find(existsSync);
+  test.skipIf(!debuggingAllocator || isASAN)("a preloaded libc_malloc_debug.so is the allocator", async () => {
+    using dir = tempDir("c-malloc-debug", {
+      "main.c": `#include <malloc.h>\nint main(void) { return malloc_usable_size(malloc(5)); }`,
+    });
+    const env = { LD_PRELOAD: debuggingAllocator, MALLOC_CHECK_: "3" };
+    expect(await spawn([bunExe(), "main.c"], String(dir), env)).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
   test.skipIf(!isWindows).each([
     ["int wmain(int argc, wchar_t **argv, wchar_t **envp)", `argc == 3 && !wcscmp(argv[2], L"\\u4e2d b") && *envp`],
     [
@@ -1028,6 +1068,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       __attribute__((noinline)) static void *deepest(void) { return __builtin_frame_address(0); }
       __attribute__((noinline)) static void *down(int n) { return n ? down(n - 1) : deepest(); }
       int main(void) { return down(0) == down(9) ? 5 : 6; }`,
+    "as-left.c": asLeftByParent,
     "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
     "unused-and-broken.c": `static int unused(void) { return missing; }\nint main(void) {}`,
   };
@@ -1054,6 +1095,28 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       stdout: "2 arg",
       stderr: "",
       exitCode: 5,
+    });
+  });
+
+  test("--compile of a C program starts no script but that of the build", async () => {
+    using dir = tempDir("c-alone", {
+      "main.c": files["main.c"],
+      "bunfig.toml": `preload = ["./preload.js"]`,
+      "preload.js": `console.log("preload")`,
+    });
+    const stdoutOf = async (...flags: string[]) => {
+      await spawn([bunExe(), "build", "--compile", ...flags, "main.c", "--outfile=out"], String(dir));
+      return (await spawn([executable, "arg"], String(dir))).stdout;
+    };
+    expect(await stdoutOf()).toBe("2 arg");
+    expect(await stdoutOf(`--banner=console.log("banner")`)).toBe("preload\nbanner\n2 arg");
+  });
+
+  test.skipIf(isWindows)("--compile of a C program leaves the process as it is", async () => {
+    expect(await build(["sh", "-c", "./out a b <&- 7>&1"], "--compile", "as-left.c", "--outfile=out")).toMatchObject({
+      stdout: "3 b 1 -1 0",
+      stderr: "",
+      exitCode: 0,
     });
   });
 

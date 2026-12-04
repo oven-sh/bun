@@ -41,6 +41,7 @@ pub(crate) fn load(
 /// Ends the process, unless the module loader has to take over.
 pub(crate) fn run(
     path: &[u8],
+    embedded: Option<&[u8]>,
     arguments: &[Box<[u8]>],
     log: &mut bun_ast::Log,
 ) -> crate::Result<()> {
@@ -50,6 +51,7 @@ pub(crate) fn run(
         { Ok(()) },
         platform::run,
         path,
+        embedded,
         arguments,
         log
     )
@@ -83,7 +85,12 @@ mod platform {
     }
 
     #[inline(never)]
-    pub(super) fn run(_: &[u8], _: &[Box<[u8]>], log: &mut bun_ast::Log) -> crate::Result<()> {
+    pub(super) fn run(
+        _: &[u8],
+        _: Option<&[u8]>,
+        _: &[Box<[u8]>],
+        log: &mut bun_ast::Log,
+    ) -> crate::Result<()> {
         Err(report(log, *unsupported_platform()))
     }
 }
@@ -101,7 +108,7 @@ mod platform {
     };
     use bun_bundler::c::compiler::{Process, compile, message_of};
     use bun_bundler::c::message;
-    use bun_cc::image::is_image;
+    use bun_cc::image::{Role, is_image, role_of};
     use bun_cc::{Export, Interface, Options, Signature, Source, Target, ValueType};
     use bun_cc_runtime::{Image, Program, Purpose};
     use bun_core::{EncodedSlice, Mutex};
@@ -174,9 +181,9 @@ mod platform {
     }
 
     impl Loaded {
-        fn start(&self) -> &[NapiModule] {
+        fn start(&self, arguments: Option<Arguments>) -> &[NapiModule] {
             self.registered
-                .get_or_init(|| c_process::start(self.code.interface()))
+                .get_or_init(|| c_process::start(self.code.interface(), arguments))
         }
     }
 
@@ -427,10 +434,8 @@ mod platform {
         })
     }
 
-    fn call_main_alone(main: &Export, [a, b, c, d]: Arguments, _alone: Alone) -> c_int {
-        type Main = extern "C" fn(usize, usize, usize, usize) -> c_int;
-        // SAFETY: it takes at most these parameters.
-        let status = unsafe { core::mem::transmute::<usize, Main>(main.address) }(a, b, c, d);
+    fn call_main_alone(main: &Export, arguments: Arguments, _alone: Alone) -> c_int {
+        let status = c_process::call_entry_point(main.address, arguments);
         before_exit();
         if main.signature.result == ValueType::Void {
             0
@@ -453,6 +458,13 @@ mod platform {
         })
     }
 
+    fn name_of_program(path: &[u8], is_main: bool) -> &[u8] {
+        match bun_core::util::argv().get(0) {
+            Some(executable) if !is_main => executable.as_bytes(),
+            _ => path,
+        }
+    }
+
     #[inline(never)]
     pub(super) fn load(
         global: &JSGlobalObject,
@@ -468,7 +480,8 @@ mod platform {
         let loaded = find_or_compile(path, contents, Engine::Runs, watch)
             .map_err(|error| report(log, *error))?;
         let code = &loaded.code;
-        let is_program = is_main || matches!(code, Code::Image(image, _) if image.is_entry_point());
+        let is_program = is_main
+            || matches!(code, Code::Image(_, bytes) if role_of(bytes) != Some(Role::Library));
         let vm = global.bun_vm();
         let reloads = vm.hot_reload_counter.get();
         let main = code.entry_point().filter(|_| {
@@ -477,15 +490,12 @@ mod platform {
                 && loaded.main_ran_after.swap(reloads, Relaxed) != reloads
         });
         let main = main.map(|main| {
-            let program = match bun_core::util::argv().get(0) {
-                Some(executable) if !is_main => executable.as_bytes(),
-                _ => path,
-            };
+            let program = name_of_program(path, is_main);
             let alone = (!uses_napi(&main.signature)).then(Alone::begin);
             (main, arguments_for(main, program, vm.argv), alone)
         });
 
-        let registered = loaded.start();
+        let registered = loaded.start(main.as_ref().map(|it| it.1));
         let made = OnceCell::new();
         let env = NapiEnv { code, path, made };
         if let Some((main, arguments, alone)) = main {
@@ -524,21 +534,30 @@ mod platform {
     #[inline(never)]
     pub(super) fn run(
         path: &[u8],
+        embedded: Option<&[u8]>,
         arguments: &[Box<[u8]>],
         log: &mut bun_ast::Log,
     ) -> crate::Result<()> {
-        let loaded = find_or_compile(path, None, Engine::StartsWhenNeeded, &mut |_| {})
+        if embedded.is_some_and(|it| role_of(it) != Some(Role::WholeBundle)) {
+            return Ok(());
+        }
+        c_process::remember_descriptors();
+        let loaded = find_or_compile(path, embedded, Engine::StartsWhenNeeded, &mut |_| {})
             .map_err(|error| report(log, *error))?;
         let Some(main) = loaded.code.entry_point() else {
+            if embedded.is_some() {
+                return Ok(());
+            }
             let error = message([b"\"", path, b"\" has no main()"].concat());
             return Err(report(log, *error));
         };
         if uses_napi(&main.signature) {
             return Ok(());
         }
-        let arguments = arguments_for(main, path, arguments);
+        let arguments = arguments_for(main, name_of_program(path, embedded.is_none()), arguments);
         let alone = Alone::begin();
-        loaded.start();
+        c_process::give_back_descriptors();
+        loaded.start(Some(arguments));
         c_process::exit(call_main_alone(main, arguments, alone))
     }
 }

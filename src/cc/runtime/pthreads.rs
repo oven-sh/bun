@@ -96,13 +96,44 @@ static PTHREAD_CREATE: AtomicUsize = AtomicUsize::new(0);
 static THRD_CREATE: AtomicUsize = AtomicUsize::new(0);
 static PTHREAD_EXIT: AtomicUsize = AtomicUsize::new(0);
 
+type Attributes = libc::pthread_attr_t;
+
+/// The thread-local variables of the executable are taken from the stack. The copy is not to be destroyed.
+///
+/// # Safety
+/// `attributes` is null or initialized.
+#[cfg(target_env = "gnu")]
+unsafe fn with_room_for_bun(attributes: *const Attributes) -> Option<Attributes> {
+    const ROOM: usize = 64 << 10;
+    let (mut lowest, mut size) = (core::ptr::null_mut(), 0);
+    // SAFETY: as the caller promises.
+    unsafe {
+        let mut copy = *attributes.as_ref()?;
+        libc::pthread_attr_getstack(attributes, &raw mut lowest, &raw mut size);
+        let is_allocated = lowest.addr().wrapping_add(size) != 0;
+        if is_allocated || size == 0 {
+            return None;
+        }
+        libc::pthread_attr_setstacksize(&raw mut copy, size.checked_add(ROOM)?);
+        Some(copy)
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+unsafe fn with_room_for_bun(_: *const Attributes) -> Option<Attributes> {
+    None
+}
+
 unsafe extern "C" fn pthread_create(
     thread: usize,
-    attributes: usize,
+    attributes: *const Attributes,
     start: Start,
     argument: *mut c_void,
 ) -> c_int {
-    type Create = unsafe extern "C" fn(usize, usize, Start, *mut c_void) -> c_int;
+    type Create = unsafe extern "C" fn(usize, *const Attributes, Start, *mut c_void) -> c_int;
+    // SAFETY: as the caller promises.
+    let larger = unsafe { with_room_for_bun(attributes) };
+    let attributes = larger.as_ref().map_or(attributes, core::ptr::from_ref);
     // SAFETY: `replacement_of` has stored the function of this name.
     count(start, argument, |start| unsafe {
         core::mem::transmute::<usize, Create>(PTHREAD_CREATE.load(SeqCst))(

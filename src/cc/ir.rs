@@ -402,6 +402,11 @@ impl Ir {
             }
         }
     }
+    #[inline(always)]
+    pub(crate) fn last_but_for_scopes(&mut self) -> Option<&mut Stmt> {
+        let mut stmts = self.stmts.all_mut().iter_mut();
+        stmts.rfind(|it| it.op != S_SCOPE)
+    }
     pub(crate) fn reset(&mut self) {
         self.nodes.clear();
         self.nodes.push(Node {

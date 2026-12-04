@@ -102,6 +102,19 @@ static u64 parameters_in_types(void) {
   return mix(h, order);
 }
 
+static int *volatile somewhere = globals;
+static int first_global(void) { return globals[0]; }
+static int by_reference(void) __attribute__((weakref("first_of_all")));
+static void to_nothing(void) __attribute__((weakref, alias("is_nowhere")));
+void weak_at_last(void); extern __typeof__(weak_at_last) weak_at_last __attribute__((weak));
+int first_of_all(void) { return first_global() + 1; }
+static u64 code_that_is_taken_back(void) {
+  int r = 0, effects = 0;
+  if (somewhere) r = sizeof r ? somewhere[1] > 5 || somewhere[2] : ({ if (0) r++; 5; });
+  for (int i = 0; i < 3 && (!somewhere || *somewhere); ({ if (0) r--; i++; })) r += 2;
+  return mix(mix(r, __builtin_constant_p((effects++, 17)) + effects), by_reference() + (!to_nothing + !weak_at_last) * 10 + __PIC__ * 100);
+}
+
 NOINLINE static const char *literal(void) { return "literal"; }
 static const char *name(void) { return __func__; }
 static u64 addresses_of_literals(void) {
@@ -138,4 +151,4 @@ static int long_arms(int which) { FORTY(LOCAL) return 1 + (same(which) ? FORTY(T
 NOINLINE static double late_registers(FORTY(PARAMETER) double d, double e) { double s = 0; for (int i = 0; i < v13; i++) s += d * e + d; return s + v49; }
 static u64 many_operands(void) { return mix(mix(long_arms(0), long_arms(1)), late_registers(FORTY(ARGUMENT) 1.5, 2.0) * 2); }
 
-int main(void) { REPEAT(many_operands); REPEAT(later_function); REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(parameters_in_types); REPEAT(addresses_of_literals); }
+int main(void) { REPEAT(many_operands); REPEAT(later_function); REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(parameters_in_types); REPEAT(code_that_is_taken_back); REPEAT(addresses_of_literals); }

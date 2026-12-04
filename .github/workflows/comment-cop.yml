@@ -4,8 +4,9 @@ name: Comment Cop
 # asks for them to be deleted. Groups containing a SAFETY: marker are
 # skipped. Runs entirely against the GitHub API (no checkout of PR code).
 
+# pull_request, not pull_request_target: GitHub refuses that event on public repositories by default.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, labeled]
 
 permissions:
@@ -34,6 +35,11 @@ jobs:
             const repo = context.repo.repo;
             const pull_number = context.payload.pull_request.number;
             const headSha = context.payload.pull_request.head.sha;
+
+            if (context.payload.pull_request.head.repo?.full_name !== `${owner}/${repo}`) {
+              core.setFailed('Not scanned: the token of a pull_request run on a fork PR cannot post review comments.');
+              return;
+            }
 
             const SRC_EXT = /\.(rs|c|cc|cpp|h|hpp|m|mm|ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
             const MIN_LINES = 2;

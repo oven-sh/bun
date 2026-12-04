@@ -17,6 +17,7 @@ import { join } from "node:path";
 const repoRoot = join(import.meta.dir, "..", "..", "..");
 
 const workflow = Bun.YAML.parse(readFileSync(join(repoRoot, ".github", "workflows", "comment-cop.yml"), "utf8")) as {
+  on: unknown;
   jobs: { "comment-cop": { steps: { with?: { script?: string } }[] } };
 };
 const scanScript = workflow.jobs["comment-cop"].steps.find(step => step.with?.script)!.with!.script!;
@@ -66,10 +67,11 @@ const expectedPost = (key: string, start: number, end: number) => ({
 });
 
 /** Bodies of the review comments already on the PR, as `pulls.listReviewComments` returns them. */
-async function scan(reviewComments: string[]) {
+async function scan(reviewComments: string[], headRepo: { full_name: string } | null = { full_name: "oven-sh/bun" }) {
   const posted: { body: string }[] = [];
   const graphqlRequests: string[] = [];
   const warnings: string[] = [];
+  const failures: string[] = [];
 
   const github = {
     rest: {
@@ -97,15 +99,16 @@ async function scan(reviewComments: string[]) {
   };
   const context = {
     repo: { owner: "oven-sh", repo: "bun" },
-    payload: { pull_request: { number: 4242, head: { sha: HEAD_SHA }, base: { ref: "main" } } },
+    payload: { pull_request: { number: 4242, head: { sha: HEAD_SHA, repo: headRepo }, base: { ref: "main" } } },
   };
   const core = {
     info: () => {},
     warning: (message: string) => warnings.push(message),
+    setFailed: (message: string) => failures.push(message),
   };
 
   await runScan(require, github, context, core);
-  return { posted, graphqlRequests, warnings };
+  return { posted, graphqlRequests, warnings, failures };
 }
 
 describe("comment-cop with the GraphQL quota exhausted", () => {
@@ -114,6 +117,7 @@ describe("comment-cop with the GraphQL quota exhausted", () => {
       posted: [expectedPost(SECOND, 6, 8)],
       graphqlRequests: [],
       warnings: [],
+      failures: [],
     });
   });
 
@@ -123,12 +127,32 @@ describe("comment-cop with the GraphQL quota exhausted", () => {
       posted: [expectedPost(FIRST, 2, 4), expectedPost(SECOND, 6, 8)],
       graphqlRequests: [],
       warnings: [],
+      failures: [],
     });
 
     expect(await scan(firstRun.posted.map(comment => comment.body))).toEqual({
       posted: [],
       graphqlRequests: [],
       warnings: [],
+      failures: [],
     });
+  });
+});
+
+// GitHub refuses pull_request_target on a public repository by default: the run ends as startup_failure with no job.
+test("comment-cop starts on pull_request and on no other event", () => {
+  expect(workflow.on).toEqual({ pull_request: { types: ["opened", "synchronize", "reopened", "labeled"] } });
+});
+
+// A pull_request run on a fork PR gets a read-only token: it fails, where a green run would have posted nothing.
+test.each([
+  ["a fork", { full_name: "someone/bun" }],
+  ["a deleted fork", null],
+])("comment-cop fails and posts nothing on a pull request from %s", async (_, headRepo) => {
+  expect(await scan([], headRepo)).toEqual({
+    posted: [],
+    graphqlRequests: [],
+    warnings: [],
+    failures: ["Not scanned: the token of a pull_request run on a fork PR cannot post review comments."],
   });
 });

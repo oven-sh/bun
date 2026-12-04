@@ -10302,6 +10302,10 @@ declare module "bun" {
      * After a try at `quality`, the qualities below it are bisected in at most
      * five encodes, which need not reach either end. The result is the last
      * encode that fits `maxBytes`, or else the smallest, **which is over it**.
+     *
+     * As the body of a `Response` or `Request`, the image is encoded on the
+     * calling thread, and so is every encode of this search. Await `bytes()` or
+     * `blob()` first to keep it off that thread.
      */
     jpegWithin(options: {
       /** The limit on the encoded bytes, before any base64. */

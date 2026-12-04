@@ -792,10 +792,7 @@ impl ReadyLookups {
 
     /// The loop checks for exceptions before it runs what was posted.
     fn post(self: &Rc<Self>, vm: &VirtualMachine) {
-        drop(
-            (vm.handle())
-                .post_without_waking::<DeferredAnswers>(vm.current_loop_kind(), self.task()),
-        );
+        drop((vm.handle()).post_without_waking::<DeferredAnswers>(self.task()));
     }
 }
 
@@ -2018,17 +2015,8 @@ impl Resolver {
         if matches!(&answers[..], [(query, Ok(_))] if query.settles_only_a_promise()) {
             return PendingQuery::complete_all(PendingQuery::of_client(answers));
         }
-        let vm = self.vm();
-        let task = if vm.current_loop_kind() == jsc::LoopKind::Macro {
-            let answers = PendingQuery::of_client(answers).filter_map(|it| it.0.answer(it.1));
-            let ready = ReadyLookups::new(answers);
-            // All that the regular loop takes from a macro's once the macro has returned.
-            ready.post(vm);
-            ready.task()
-        } else {
-            Box::new(DeferredAnswers::Early(answers))
-        };
-        vm.enqueue_task(jsc::Task::from_boxed(task));
+        let task = Box::new(DeferredAnswers::Early(answers));
+        self.vm().enqueue_task(jsc::Task::from_boxed(task));
     }
 
     fn complete_now(self: &RefPtr<Self>, answers: Answers<PendingQuery>) {
@@ -2393,9 +2381,7 @@ impl Resolver {
         }
 
         let global_this = lookup.global_this;
-        // The result is posted to the loop of the first lookup, and only the macro loop ticks while a macro runs.
-        let hash = query.hash() ^ self.vm().current_loop_kind() as u64;
-        let kind = QueryKind::HostNative;
+        let (kind, hash) = (QueryKind::HostNative, query.hash());
         let Some(pending) = PendingQuery::join_or_create(self, kind, hash, &query.name, lookup)
         else {
             return;

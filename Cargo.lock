@@ -1062,10 +1062,12 @@ dependencies = [
  "bun_dotenv",
  "bun_js_parser",
  "bun_jsc",
+ "bun_options_types",
  "bun_parsers",
  "bun_ptr",
+ "bun_removable_features",
  "bun_resolver",
- "strum",
+ "bun_threading",
  "thiserror",
 ]
 

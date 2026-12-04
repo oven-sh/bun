@@ -86,7 +86,7 @@ pub struct EventLoop {
     /// How many more times this `tick()` takes what other threads posted to `concurrent_plugin_requests`.
     plugin_request_refills_left: Cell<u32>,
     /// Set only on Bun.spawnSync's isolated loop: how other threads reach *this*
-    /// loop's queue (the VM's handle names only the VM's own two loops).
+    /// loop's queue (the VM's handle names only the VM's own loop).
     pub(crate) isolated_poster: OnceCell<std::sync::Arc<crate::vm_handle::IsolatedPoster>>,
     // BACKREF — see `global_ref`.
     global: Cell<Option<NonNull<JSGlobalObject>>>,
@@ -96,7 +96,7 @@ pub struct EventLoop {
     holds_forever_poll: Cell<bool>,
     pub deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
     /// The uws loop this `EventLoop` runs on: the process loop for the VM's
-    /// embedded loops, a private one for a spawnSync loop. Set by
+    /// embedded loop, a private one for a spawnSync loop. Set by
     /// `ensure_waker` / `with_uws_loop`.
     uws_loop: Cell<Option<&'static uws::Loop>>,
 
@@ -606,18 +606,11 @@ impl EventLoop {
     /// `VmHandle`) has been queued but not yet applied to the loop's `active` count.
     pub fn has_pending_refs(&self) -> bool {
         self.concurrent_ref.load(Ordering::SeqCst) > 0
-            || self
-                .macro_loop_if_not_running()
-                .is_some_and(|m| m.concurrent_ref.load(Ordering::SeqCst) > 0)
     }
 
     /// Other threads have posted work that this loop's next drain will pick up.
     pub(crate) fn has_concurrent_tasks(&self) -> bool {
-        !self.concurrent_tasks.is_empty()
-            || !self.concurrent_plugin_requests.is_empty()
-            || self
-                .macro_loop_if_not_running()
-                .is_some_and(|m| !m.concurrent_tasks.is_empty())
+        !self.concurrent_tasks.is_empty() || !self.concurrent_plugin_requests.is_empty()
     }
 
     pub fn run_imminent_gc_timer(&self) {
@@ -642,38 +635,18 @@ impl EventLoop {
 
         self.run_imminent_gc_timer();
 
-        // SAFETY: from here on tasks are only moved between queues.
-        let tasks = unsafe { &mut *self.tasks.get() };
-        let start_count = tasks.readable_length();
-        if let Some(macro_loop) = self.macro_loop_if_not_running() {
-            macro_loop.apply_concurrent_ref_delta();
-            let batch = macro_loop.concurrent_tasks.pop_batch();
-            Self::take_concurrent_tasks(tasks, batch);
-        }
-
         let concurrent = self.concurrent_tasks.pop_batch();
         let count = concurrent.len();
         if count == 0 {
-            return tasks.readable_length() - start_count;
+            return 0;
         }
 
+        // SAFETY: from here on tasks are only moved between queues.
+        let tasks = unsafe { &mut *self.tasks.get() };
+        let start_count = tasks.readable_length();
         let _ = tasks.ensure_unused_capacity(count);
         Self::take_concurrent_tasks(tasks, concurrent);
         tasks.readable_length() - start_count
-    }
-
-    /// The macro loop, when this is the regular loop and no macro is running.
-    /// Work a macro started (a ticket or weak post of `LoopKind::Macro`) posts
-    /// its completion and keep-alive release there, but that loop only ticks
-    /// while a macro is being waited on; whatever finishes after the macro
-    /// returned is this loop's to run, and the platform loop both share stays
-    /// alive for it until then.
-    fn macro_loop_if_not_running(&self) -> Option<&EventLoop> {
-        let vm = self.vm_ref();
-        (vm.has_enabled_macro_mode.get()
-            && !vm.macro_mode.get()
-            && core::ptr::eq(self, &raw const vm.regular_event_loop))
-        .then_some(&vm.macro_event_loop)
     }
 
     /// Fold refs/unrefs queued through `ref_keep_alive`/`unref_keep_alive`
@@ -1027,7 +1000,7 @@ impl EventLoop {
     pub fn ensure_waker(&self) {
         jsc::mark_binding();
         if self.uws_loop.get().is_none() {
-            // The VM's embedded loops run on the thread's loop, the one
+            // The VM's embedded loop runs on the thread's loop, the one
             // `vm.event_loop_handle` names below.
             self.uws_loop.set(Some(uws::Loop::get()));
         }
@@ -1065,13 +1038,10 @@ impl EventLoop {
     /// Ticks until `promise` settles. `Err` when it returns with the promise
     /// still pending because the VM can no longer run the script that would
     /// settle it (execution forbidden, or a stop was requested: a worker being
-    /// terminated mid-wait), or because a termination is pending beneath this wait
-    /// (a nested wait under a `node:vm` run whose deadline fired: it must unwind to
-    /// that run, not tick on over it). Nothing is thrown for it; a caller inside a
-    /// `JsResult` function crosses explicitly with [`jsc::Stopped::throw`] (which, with
-    /// the termination already pending, is just `Thrown`).
+    /// terminated mid-wait). Nothing is thrown for it. Only valid with no JS on the stack.
     pub fn wait_for_promise(&self, promise: jsc::AnyPromise) -> Result<(), jsc::Stopped> {
         let jsc_vm = self.vm_ref().jsc_vm();
+        debug_assert!(!jsc_vm.is_entered());
         if promise.status() != PromiseStatus::Pending {
             return Ok(());
         }
@@ -1147,7 +1117,7 @@ impl EventLoop {
     }
 
     /// JS thread: the weak poster other threads use to reach the loop this
-    /// `EventLoop` is — the VM's handle for its embedded loops, or the isolated
+    /// `EventLoop` is — the VM's handle for its embedded loop, or the isolated
     /// loop's own poster for a spawnSync loop.
     pub fn js_poster(&self) -> bun_event_loop::JsPoster {
         match self.isolated_poster.get() {
@@ -1182,7 +1152,7 @@ impl EventLoop {
     pub fn global_ref(&self) -> &'static JSGlobalObject {
         // A copy of `vm.global`, which saves the vm→global dependent-load chain.
         // SAFETY: set before the loop is handed out or given a task (`VirtualMachine::init`,
-        // `enable_macro_mode`, `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
+        // `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
         unsafe { self.global.get().unwrap_unchecked().as_ref() }
     }
 }

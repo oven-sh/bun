@@ -5,7 +5,7 @@ use bun_zlib::deflate::{self, Flush};
 use bun_zlib::{Deflater, GZIP_ID, Inflater, inflate};
 
 use crate::node::node_zlib_binding::{
-    CompressionContext, Error, NodeMode, SpareCodecMemory, Unseen, Z_BUF_ERROR,
+    CompressionContext, Error, NodeMode, SpareCodecMemory, Unseen, Z_BUF_ERROR, Z_STREAM_ERROR,
 };
 
 mod _impl {
@@ -179,6 +179,8 @@ pub(crate) struct Context {
     has_largest_window: bool,
     dictionary: Vec<u8>,
     gzip_id_bytes_read: u8,
+    /// GZIP only: Node's `output_emitted_ && !stream_complete_` (https://github.com/nodejs/node/blob/v26.12.1/src/node_zlib.cc#L1127-L1137).
+    has_emitted_part_of_member: bool,
     write_result: Result<[usize; 2], Error>,
 }
 
@@ -216,6 +218,7 @@ impl Context {
             has_largest_window: false,
             dictionary: Vec::new(),
             gzip_id_bytes_read: 0,
+            has_emitted_part_of_member: false,
             write_result: Ok([0, 0]),
         }
     }
@@ -230,6 +233,7 @@ impl Context {
     ) -> bun_zlib::Result<()> {
         use NodeMode::*;
         self.flush = Flush::None;
+        self.has_emitted_part_of_member = false;
         self.level = level;
         self.has_largest_window = matches!(window_bits, 0 | 15);
         self.dictionary = dictionary.to_vec();
@@ -335,7 +339,15 @@ impl Context {
         let inflater = match &mut self.state {
             None => return Err(failed(bun_zlib::Error::Internal)),
             Some(State::Deflate(deflater)) => {
-                let status = deflater.deflate(input, out, self.flush);
+                let written = out.written();
+                let status = deflater.deflate(input, out.reborrow(), self.flush);
+                if self.mode == NodeMode::GZIP {
+                    if status == Ok(deflate::Status::StreamEnd) {
+                        self.has_emitted_part_of_member = false;
+                    } else {
+                        self.has_emitted_part_of_member |= out.written() != written;
+                    }
+                }
                 return status.map(drop).map_err(failed);
             }
             Some(State::Inflate(inflater)) => inflater,
@@ -470,7 +482,16 @@ impl CompressionContext for Context {
         (self.state, self.dictionary) = (None, Vec::new());
     }
 
-    fn reset(&mut self, _: Unseen) -> Result<(), Error> {
+    fn reset(&mut self, dropped: Unseen) -> Result<(), Error> {
+        // https://github.com/nodejs/node/blob/v26.12.1/src/node_zlib.cc#L1282-L1294
+        // Output that was made ahead is the rest of a member that the stream has a part of.
+        if self.has_emitted_part_of_member || (dropped.output && self.mode == NodeMode::GZIP) {
+            return Err(Error::init(
+                c"Cannot reset a gzip stream with an incomplete member; end the stream or start a new gzip compressor",
+                Z_STREAM_ERROR,
+                c"ERR_ZLIB_INCOMPLETE_FRAME",
+            ));
+        }
         match (self.mode, &mut self.state) {
             (NodeMode::UNZIP, _) => {}
             (_, Some(State::Deflate(deflater))) => deflater.reset(),

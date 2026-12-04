@@ -1755,6 +1755,10 @@ impl StackIndex {
         is_resolution: impl Fn(usize) -> bool,
         has_members_in_place: impl Fn(usize) -> bool,
     ) {
+        let innermost = frames.last().map_or(0, |frame| frame.serial);
+        if innermost == self.innermost && frames.len() == self.len {
+            return;
+        }
         let bottom = &frames[..self.len.min(frames.len())];
         let kept = bottom.partition_point(|frame| frame.serial <= self.innermost);
         for positions in [&mut self.resolutions, &mut self.with_members_in_place] {
@@ -1765,7 +1769,7 @@ impl StackIndex {
         (self.with_members_in_place)
             .extend((kept..frames.len()).filter(|&at| has_members_in_place(at)));
         self.len = frames.len();
-        self.innermost = frames.last().map_or(0, |frame| frame.serial);
+        self.innermost = innermost;
     }
 
     fn first_resolution_from(&self, from: usize, height: usize) -> usize {
@@ -3915,7 +3919,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Calls `Task::close_cycle` for a cycle whose queries are all in `stack[from..]`.
     pub(super) fn close_cycle(&self, from: usize) {
         self.task.close_cycle_in_progress(
-            || self.is_reachable_only_by_importers(from),
+            |positions| self.is_reachable_only_by_importers(positions),
             &self.stack,
             &self.frames,
             from,
@@ -3949,7 +3953,7 @@ impl<'p, 's> Checker<'p, 's> {
             .min()
             .map_or(stack_height, |at| at.min(stack_height));
         self.task.close_cycle_in_progress(
-            || self.is_reachable_only_by_importers(from),
+            |positions| self.is_reachable_only_by_importers(positions),
             &self.stack,
             &self.frames,
             from,
@@ -3983,7 +3987,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// True if only files that import the current file can run any query in `stack[from..]`.
+    /// True if only files that import the current file can run any query in `stack[positions]`.
     ///
     /// That's the case when every query is about, or mentions, a declaration in the current file's import cycle
     /// (`Components`), and those files declare nothing global. An importer comes after the files it imports in program
@@ -3991,7 +3995,7 @@ impl<'p, 's> Checker<'p, 's> {
     ///
     /// The target of an alias is an exception. A file that prints the name of a type it doesn't import resolves the
     /// exports of every module in the program (`exporting_modules`), whether it imports them or not.
-    pub(super) fn is_reachable_only_by_importers(&self, from: usize) -> bool {
+    pub(super) fn is_reachable_only_by_importers(&self, positions: std::ops::Range<usize>) -> bool {
         let (files, Some(visited)) = (self.files(), self.task.file) else {
             return false;
         };
@@ -4005,7 +4009,7 @@ impl<'p, 's> Checker<'p, 's> {
             seen: Default::default(),
             to_visit: Vec::new(),
         };
-        self.stack[from..].iter().all(|&q| {
+        self.stack[positions].iter().all(|&q| {
             mentioned.is_found = q.syntax().is_some_and(is_near);
             match q {
                 Query::Shape(ty)
@@ -4051,7 +4055,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// one of the resolutions in between, it would have reported a circular reference there instead.
     pub(super) fn close_cycle_above(&self, height: usize) {
         self.task.hold_back();
-        if self.first_resolution_from(height) < self.stack.len() {
+        if self.has_resolution_from(height) {
             self.close_cycle(height);
         }
     }
@@ -4313,6 +4317,14 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution = self.first_resolution_from(i);
         let mut began = self.reverse_mapped_inferences_from.iter();
         began.any(|&height| height > i && height <= resolution)
+    }
+
+    /// True if there's a resolution in `stack[i..]`.
+    fn has_resolution_from(&self, i: usize) -> bool {
+        match self.stack.len() - i > FRAMES_BEFORE_INDEX {
+            true => (self.indexed_stack().resolutions.last()).is_some_and(|&at| at >= i),
+            false => self.stack[i..].iter().any(|&q| self.is_resolution(q)),
+        }
     }
 
     /// Returns the index in `stack` of the first resolution from `stack[i]` up, or `stack.len()` if there is none.

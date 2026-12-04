@@ -74,8 +74,14 @@ impl RangesInProgress {
         from: usize,
         add: impl FnMut(Range<usize>),
     ) {
-        let kept = frames.partition_point(|frame| frame.serial <= self.innermost);
         let innermost = frames.last().map_or(0, |frame| frame.serial);
+        let last = self.ranges.last();
+        if innermost == self.innermost
+            && last.is_some_and(|last| last.contains(&from) && last.end == frames.len())
+        {
+            return;
+        }
+        let kept = frames.partition_point(|frame| frame.serial <= self.innermost);
         self.add(from..frames.len(), kept, innermost, add);
     }
 
@@ -442,19 +448,28 @@ impl<'s> Task<'s> {
     }
 
     /// `close_cycle` for a cycle whose members are `stack[from..]`. `stack` and `frames` are the checker's.
+    ///
+    /// `is_reachable_only_by_importers`: for the members at these positions. It isn't called again for those of an earlier
+    /// cycle that are still in progress: a task that isn't first after one is discarded.
     pub(super) fn close_cycle_in_progress(
         &self,
-        is_reachable_only_by_importers: impl FnOnce() -> bool,
+        is_reachable_only_by_importers: impl Fn(Range<usize>) -> bool,
         stack: &[Query],
         frames: &[QueryFrame],
         from: usize,
     ) {
-        self.close_cycle_of(is_reachable_only_by_importers, from, |all| {
+        let is_reachable_by_others = Cell::new(false);
+        let is_in_doubt = !self.is_trusted_about_every_cycle() && self.is_first_in_component.get();
+        let add_members = |all: &mut Vec<u64>| {
             let mut in_progress = self.members_in_progress.borrow_mut();
             in_progress.add_from(frames, from, |new| {
-                all.extend(stack[new].iter().map(crate::util::fx_hash));
+                all.extend(stack[new.clone()].iter().map(crate::util::fx_hash));
+                if is_in_doubt && !is_reachable_only_by_importers(new) {
+                    is_reachable_by_others.set(true);
+                }
             });
-        });
+        };
+        self.close_cycle_of(|| !is_reachable_by_others.get(), from, add_members);
     }
 
     /// `add_members` adds the hashes of the queries in the cycle that `cycle_members` may lack.

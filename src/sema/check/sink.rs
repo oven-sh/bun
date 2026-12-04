@@ -662,7 +662,7 @@ impl Checker<'_, '_> {
     /// another number of messages, but not if it finds what this task has stored.
     #[cold]
     pub(super) fn discard_task_unless_first(&self) {
-        let innermost = self.stack.len().saturating_sub(1);
+        let innermost = self.stack.len().saturating_sub(1)..self.stack.len();
         self.task.discard_unless_first(|| {
             (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
                 && self.is_reachable_only_by_importers(innermost)

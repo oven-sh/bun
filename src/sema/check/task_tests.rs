@@ -1431,7 +1431,7 @@ fn log_range_of_a_cycle_ends_when_the_query_below_its_lowest_member_has_left() {
     let stack: Vec<Query> = (0..5).map(|_| Query::Shape(NUMBER)).collect();
     let frames: Vec<QueryFrame> = (1..=5).map(QueryFrame::for_test).collect();
     let close_cycle =
-        |task: &Task, from| task.close_cycle_in_progress(|| false, &stack, &frames, from);
+        |task: &Task, from| task.close_cycle_in_progress(|_| false, &stack, &frames, from);
     // A cycle of the queries at 3 and 4. The one at 3 stores its result while the one at 2 is in progress.
     close_cycle(&task, 3);
     tables.by_id.insert(&task, NUMBER, NUMBER, stored());
@@ -1615,7 +1615,7 @@ fn cycle_members_taken_are_added_again_by_the_next_cycle() {
     let frames = [1, 2, 3].map(QueryFrame::for_test);
     let mut hashes = stack.map(|q| crate::util::fx_hash(&q));
     hashes.sort_unstable();
-    let close_cycle = |from| task.close_cycle_in_progress(|| false, &stack, &frames, from);
+    let close_cycle = |from| task.close_cycle_in_progress(|_| false, &stack, &frames, from);
     close_cycle(1);
     close_cycle(0);
     close_cycle(2);
@@ -1624,6 +1624,34 @@ fn cycle_members_taken_are_added_again_by_the_next_cycle() {
     close_cycle(0);
     assert_eq!(task.cycle_members_added(), 6);
     assert_eq!(task.take_cycle_members(), hashes);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn each_member_of_the_cycles_in_progress_is_looked_at_once() {
+    let session = Session::new();
+    let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
+    let task = begin_committing(&session, &tables, &commits, 0);
+    task.set_first_in_order(false, true);
+    let stack = [Query::Shape(NUMBER); 5];
+    let looked_at = std::cell::RefCell::new(Vec::new());
+    let close_cycle = |serials: [u64; 5], from, is_reachable_only_by_importers| {
+        let look_at = |positions: std::ops::Range<usize>| {
+            looked_at.borrow_mut().push(positions);
+            is_reachable_only_by_importers
+        };
+        task.close_cycle_in_progress(look_at, &stack, &serials.map(QueryFrame::for_test), from);
+    };
+    close_cycle([1, 2, 3, 4, 5], 3, true);
+    close_cycle([1, 2, 3, 4, 5], 1, true);
+    close_cycle([1, 2, 3, 4, 5], 2, true);
+    // The two innermost queries have left, and two others were entered.
+    close_cycle([1, 2, 3, 6, 7], 1, true);
+    assert_eq!(*looked_at.borrow(), [3..5, 1..3, 3..5]);
+    assert!(!task.was_discarded());
+    close_cycle([1, 2, 3, 6, 8], 1, false);
+    assert_eq!(looked_at.borrow().last(), Some(&(4..5)));
+    assert!(task.was_discarded());
 }
 
 #[test]

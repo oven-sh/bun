@@ -656,21 +656,6 @@ impl Subprocess<'_> {
             }
         }
 
-        #[cfg(unix)]
-        if !this_jsvalue.is_empty() {
-            for get_cached in [js::stdout_get_cached, js::stderr_get_cached] {
-                if let Some(reader) = get_cached(this_jsvalue)
-                    .and_then(crate::webcore::ReadableStream::from_js_direct)
-                    .and_then(|stream| stream.ptr.file())
-                    && reader.read_before_exit()
-                    && !jsc_vm.jsc_vm().is_entered()
-                {
-                    // In a task (the waiter thread's) the read is no checkpoint, so the stream has not pulled again.
-                    let _ = jsc_vm.event_loop().drain_microtasks();
-                }
-            }
-        }
-
         let mut stdin: Option<NonNull<FileSink>> = if matches!(self.stdin.get(), Writable::Pipe(_))
             && self.flags.get().contains(Flags::IS_STDIN_A_READABLE_STREAM)
         {
@@ -748,6 +733,22 @@ impl Subprocess<'_> {
         let mut did_update_has_pending_activity = false;
 
         let event_loop = jsc_vm.event_loop();
+
+        // What the child wrote comes before its exit. Its stdin is closed by now, so a listener that answers cannot fail.
+        #[cfg(unix)]
+        if !this_jsvalue.is_empty() && !jsc_vm.jsc_vm().is_entered() {
+            for get_cached in [js::stdout_get_cached, js::stderr_get_cached] {
+                let _entered = event_loop.enter_scope_without_checkpoint();
+                if let Some(reader) = get_cached(this_jsvalue)
+                    .and_then(crate::webcore::ReadableStream::from_js_direct)
+                    .and_then(|stream| stream.ptr.file())
+                    && reader.read_before_exit()
+                {
+                    // The stream pulls again from a microtask. No test step may run before the exit is reported.
+                    let _ = jsc_vm.global().drain_microtasks_and_next_ticks();
+                }
+            }
+        }
 
         // The exit is reported to the script that spawned the child.
         let _context = jsc_vm.enter_context(self.context);

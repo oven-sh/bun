@@ -41,7 +41,7 @@ const {
 import type { Socket, SocketHandler, SocketListener } from "bun";
 import type { Server as NetServer, Socket as NetSocket, ServerOpts } from "node:net";
 const { kTimeout, getTimerDuration } = require("internal/timers");
-const { validateFunction, validateNumber, validatePort, validateBoolean, validateInt32, validateString } = require("internal/validators"); // prettier-ignore
+const { validateFunction, validateNumber, validatePort, validateBoolean, validateInt32, validateString, validateStringWithoutNullBytes } = require("internal/validators"); // prettier-ignore
 const { isIPv4, isIPv6, isIP } = require("internal/net/isIP");
 const {
   kArmHandshakeTimeout,
@@ -620,6 +620,8 @@ function destroyWhenAborted(err) {
   if (!this.destroyed) {
     // node's stream layer (addAbortSignal) destroys the socket with an AbortError (code
     // ABORT_ERR) carrying the signal's reason as `cause`, not with the raw reason itself.
+    // It also calls eos(stream), which listens to 'error'.
+    this.once("error", noop);
     this.destroy($makeAbortError(undefined, { cause: err?.target?.reason }));
   }
 }
@@ -711,11 +713,13 @@ function onClientHandshake(self, socket, success, verifyError) {
     // Unlike Node, don't gate on !isSessionReused(): BoringSSL keeps the peer
     // chain on a resumed SSL_SESSION, so re-check it against this servername.
     // The gate alone is the cross-servername resume of CVE-2026-48934.
-    const { checkServerIdentity } = self[bunTLSConnectOptions];
+    const { checkServerIdentity, builtinCheckServerIdentity } = self[bunTLSConnectOptions];
     if (!verifyError && typeof checkServerIdentity === "function") {
       const options = self[kConnectOptions];
       const hostname = self.servername || options?.host || options?.socket?._host || self._host || "localhost";
-      const cert = self.getPeerCertificate(true);
+      // The builtin check reads the leaf alone. Only its error carries the chain.
+      const leaf = checkServerIdentity === builtinCheckServerIdentity && self.getPeerCertificate(false);
+      const cert = (!leaf || checkServerIdentity(hostname, leaf)) && self.getPeerCertificate(true);
       if (cert) {
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1671. After TLSSocket#connect() the callback can be the constructor's, and then `options` is not its owner.
         const receiver =
@@ -3147,7 +3151,13 @@ function createConnection(...args) {
     socket.setTimeout(optionsTimeout);
   }
 
-  return socket.connect(normalized);
+  try {
+    return socket.connect(normalized);
+  } catch (error) {
+    // The caller gets no socket to destroy. A handle that it passed is still its own.
+    if (!options.handle) socket.destroy();
+    throw error;
+  }
 }
 
 function lookupAndConnect(self, options) {
@@ -3155,7 +3165,7 @@ function lookupAndConnect(self, options) {
   const host = options.host || "localhost";
   let { port, autoSelectFamilyAttemptTimeout, autoSelectFamily } = options;
 
-  validateString(host, "options.host");
+  validateStringWithoutNullBytes(host, "options.host");
 
   if (localAddress && !isIP(localAddress)) {
     throw $ERR_INVALID_IP_ADDRESS(localAddress);

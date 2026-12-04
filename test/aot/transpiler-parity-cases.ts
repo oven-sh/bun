@@ -1,10 +1,11 @@
 // Bun's own tests of its transpiler, run as compiled code. transpiler-parity-<n>.test.ts each ask a few of the files listed here.
-import { afterAll, expect } from "bun:test";
+import { expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { basename, join } from "path";
 import { slot } from "./harness/commands";
 import { run as runCommand } from "./harness/run";
+import { afterAll } from "./harness/default-timeout";
 import { beforeAll, describe, test } from "./supported";
 
 type CompileMode = "test file" | "child processes" | "bundles";

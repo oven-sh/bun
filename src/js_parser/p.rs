@@ -4571,10 +4571,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 for item in stmt.items.iter() {
                     // `ClauseItem.alias` is an arena-owned `StoreStr` valid for 'a.
                     if item.alias.slice() != b"default" {
-                        self.log().add_error(
+                        self.log().add_error_fmt(
                             Some(self.source),
                             item.name.loc,
-                            b"This loader type only supports the \"default\" import",
+                            format_args!(
+                                "The \"{}\" loader only supports the \"default\" import",
+                                <&'static str>::from(loader)
+                            ),
                         );
                         break;
                     }
@@ -5187,7 +5190,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 self.log().add_range_error(
                     Some(self.source),
                     js_lexer::range_of_identifier(self.source, name.loc),
-                    b"An generator function expression cannot be named \"yield\"",
+                    b"A generator function expression cannot be named \"yield\"",
                 );
             }
         }

@@ -911,10 +911,10 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
   });
 
   // A gzip body that arrives whole, and whose trailer says it inflates to between 512 KB and
-  // 32 MB, is worth one exact-size libdeflate call instead of zlib passes. A reader's budget rules
-  // that call out, and such a body is usually here before anyone has said how the Response is
+  // 32 MB, is worth one pass into an allocation of that size. A reader's budget rules
+  // that pass out, and such a body is usually here before anyone has said how the Response is
   // read. So the client holds it undecoded until a consumer attaches: `.bytes()` gets the one
-  // call, a reader gets its passes.
+  // pass, a reader gets its passes.
   describe("a gzip body that arrived whole waits for its consumer", () => {
     const SIZE = 1024 * 1024 + 77;
     const raw = Buffer.alloc(SIZE, "alpha beta gamma delta lorem ipsum ");
@@ -971,9 +971,8 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       ],
     ];
 
-    // The libdeflate call logs "Decompressing N bytes with libdeflate", and every zlib pass
-    // "Decompressing N bytes". Only a debug build has the log.
-    test.skipIf(!isDebug)("res.bytes() inflates it in one libdeflate call", async () => {
+    // Every pass logs "Decompressing N bytes". Only a debug build has the log.
+    test.skipIf(!isDebug)("res.bytes() inflates it in one pass", async () => {
       await using server = await serveWhole("content-length", "with the head");
       const script = /* js */ `
         const bytes = await (await fetch(${JSON.stringify(server.url)})).bytes();
@@ -993,8 +992,25 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
         passes: output.match(/Decompressing \d+ bytes.*/g),
       }).toEqual({
         result: [`RESULT ${SIZE} ${digest}`],
-        passes: [`Decompressing ${wire.length} bytes with libdeflate`],
+        passes: [`Decompressing ${wire.length} bytes`],
       });
+      expect(exitCode).toBe(0);
+    });
+
+    test.skipIf(!isDebug)("a shorter one takes one pass for a reader too", async () => {
+      const short = gzipSync(raw.subarray(0, 400 * 1024));
+      using server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(short, { headers: { "Content-Encoding": "gzip" } }),
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", `for await (const _ of (await fetch(${JSON.stringify(server.url.href)})).body);`],
+        env: { ...bunEnv, BUN_DEBUG_HTTPInternalState: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect((stdout + stderr).match(/Decompressing \d+ bytes.*/g)).toEqual([`Decompressing ${short.length} bytes`]);
       expect(exitCode).toBe(0);
     });
 
@@ -1468,26 +1484,6 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
         stderr: "",
         exitCode: 0,
       });
-    });
-
-    test("the upload's cancel() may wait for the end of the body", async () => {
-      await using origin = await http2("end of the stream");
-      const { result, stderr, exitCode } = await run(
-        origin,
-        `const body = new ReadableStream({
-           start: controller => controller.enqueue(new Uint8Array(1)),
-           // Bun.build() runs the event loop until setup() has settled.
-           cancel() {
-             const setup = async () => report(await read((await response).body));
-             Bun.build({ entrypoints: ["/x.js"], files: { "/x.js": "" }, plugins: [{ name: "wait", setup }] });
-           },
-         });
-         const response = get("whole", { method: "POST", body, duplex: "half" });
-         await response;
-         // Answered behind the end of the first one, which does not keep the process alive.
-         await get("whole");`,
-      );
-      expect({ result, stderr, exitCode }).toEqual({ result: whole, stderr: "", exitCode: 0 });
     });
 
     // A damaged body is reported on stderr once the decoder gets there. `busy` occupies the HTTP

@@ -1,6 +1,6 @@
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isMusl, isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import http2 from "node:http2";
 import net from "node:net";
@@ -163,16 +163,12 @@ test.concurrent(
   60_000,
 );
 
-// us_poll_start_rc wraps uv_poll_init_socket on Windows and EPOLL_CTL_ADD /
-// kevent on posix. On Windows the return value was ignored, so an ioctlsocket
-// FIONBIO failure left a never-initialized uv_poll_t that uv_unref/uv_poll_start
-// then operated on (assertion failure at libuv win/poll.c:508 in debug,
-// undefined behaviour in release). The fd is always fresh from the kernel at
-// that point, so the failure path is unreachable without injection; each case
-// runs in a subprocess so a crash surfaces as a non-zero exit rather than
-// taking the test runner down.
+// us_poll_start_rc registers the socket with the event loop. The fd is always
+// fresh from the kernel at that point, so the failure path is unreachable
+// without injection; each case runs in a subprocess so a crash surfaces as a
+// non-zero exit rather than taking the test runner down.
 describe.skipIf(!fault.available())("poll_start failure is reported, not a crash", () => {
-  // WSAENOTSOCK is what ioctlsocket(FIONBIO) on a bad handle yields. ENOMEM is
+  // WSAENOTSOCK is what Winsock yields for a bad handle. ENOMEM is
   // one of the documented EPOLL_CTL_ADD failure modes.
   const errno = isWindows ? 10038 : "ENOMEM";
   const arm = `fault.set({ syscall: "poll_start", action: "errno", errno: ${JSON.stringify(errno)}, repeat: 1 })`;
@@ -254,7 +250,7 @@ describe.skipIf(!fault.available())("poll_start failure is reported, not a crash
 // A paused socket whose peer hung up is taken out of epoll by the dispatcher
 // (EPOLLHUP is level-triggered and cannot be masked) and registered again by
 // resume(), which is a fresh EPOLL_CTL_ADD and can fail the way the first one
-// can. epoll only: kqueue and libuv never park the fd, so their resume is a
+// can. epoll only: other backends never park the fd, so their resume is a
 // plain filter/poll change with nothing for the hook to fail. onread mode, because
 // like in node only that mode's pause() stops the handle (a plain pause() keeps
 // reading into the stream's buffer, which would deliver the reply as data here).
@@ -594,4 +590,97 @@ describe.skipIf(skip)("h2 client under injected unclassified send errno (EPROTOT
       }),
     H2_TIMEOUT_MS,
   );
+});
+
+// No injector: the process really runs out of descriptors. macOS drops the
+// queued connection when accept() finds none, so nothing stays ready there.
+// On musl Bun raises its own hard limit when it may.
+describe.skipIf(!isLinux || isMusl).each(["tcp", "unix"])("a %s listener that cannot accept", kind => {
+  async function run(body: string) {
+    using dir = tempDir("accept-back-off", {});
+    const script = /* js */ `
+      import { getEventLoopStats } from "bun:internal-for-testing";
+      import { closeSync, openSync } from "node:fs";
+      let opened = Promise.withResolvers();
+      const listener = Bun.listen({
+        ...${kind === "unix" ? `{ unix: "s.sock" }` : `{ hostname: "127.0.0.1", port: 0 }`},
+        socket: { open: socket => opened.resolve(socket), data() {} },
+      });
+      const connect = () =>
+        Bun.connect({
+          ...${kind === "unix" ? `{ unix: "s.sock" }` : `{ hostname: "127.0.0.1", port: listener.port }`},
+          socket: { data() {}, end() {} },
+          allowHalfOpen: true,
+        });
+      const turns = () => getEventLoopStats().iteration;
+      // A loop that waits shows only in how seldom it turns over some time.
+      async function isBusy() {
+        const before = turns();
+        await Bun.sleep(200);
+        return turns() - before > 200;
+      }
+      const held = [];
+      /** Leaves one accepted socket, one queued client and no free descriptor. */
+      async function queueAtTheLimit() {
+        await connect();
+        const first = await opened.promise;
+        opened = Promise.withResolvers();
+        try {
+          for (;;) held.push(openSync("/dev/null", "r"));
+        } catch (e) {
+          if (e.code !== "EMFILE") throw e;
+        }
+        closeSync(held.pop());
+        await connect();
+        return first;
+      }
+      ${body}
+      held.forEach(fd => closeSync(fd));
+      process.exit(0);
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["/bin/sh", "-c", `ulimit -n 256 && exec "$@"`, "sh", bunExe(), "--no-install", "-e", script],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim(), stderr, exitCode };
+  }
+
+  test.concurrent("waits, then accepts once a file is closed", async () => {
+    expect(
+      await run(`
+        await queueAtTheLimit();
+        console.log(await isBusy());
+        closeSync(held.pop());
+        await opened.promise;
+      `),
+    ).toEqual({ stdout: "false", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("accepts at once when the loop closes a socket", async () => {
+    expect(
+      await run(`
+        const first = await queueAtTheLimit();
+        // With the loop kept turning, the deadline is many turns away.
+        (function spin() { setImmediate(spin); })();
+        for (let i = 0; i < 4; i++) await new Promise(setImmediate);
+        const before = turns();
+        first.terminate();
+        await opened.promise;
+        console.log(turns() - before <= 8);
+      `),
+    ).toEqual({ stdout: "true", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("waits after it was shut down", async () => {
+    expect(
+      await run(`
+        const { dlopen } = await import("bun:ffi");
+        const { shutdown } = dlopen("libc.so.6", { shutdown: { args: ["int", "int"], returns: "int" } }).symbols;
+        console.log(shutdown(listener.fd, 2), await isBusy());
+      `),
+    ).toEqual({ stdout: "0 false", stderr: "", exitCode: 0 });
+  });
 });

@@ -403,7 +403,7 @@ impl Write for StderrWriter {
             // Not the C runtime, whose lock of the descriptor this thread may hold.
             let handle = kernel32::GetStdHandle(STD_ERROR_HANDLE);
             if handle != INVALID_HANDLE_VALUE && !bytes.is_empty() {
-                let _ = bun_sys::write(bun_sys::Fd::from_system(handle), bytes);
+                bun_sys::windows::write_after_crash(bun_sys::Fd::from_system(handle), bytes);
             }
         }
         #[cfg(not(windows))]
@@ -893,7 +893,7 @@ mod draft {
                                 .unwrap_or(b"<unknown>");
                             if write!(
                                 writer,
-                                bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions for POSIX\nsystems, please see this issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
+                                bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions, please see\nthis issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
                                 bstr::BStr::new(name)
                             )
                             .is_err()
@@ -1107,7 +1107,7 @@ mod draft {
                                     .unwrap_or(b"<unknown>");
                                 if write!(
                                     writer,
-                                    bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions for POSIX\nsystems, please see this issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
+                                    bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions, please see\nthis issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
                                     bstr::BStr::new(name)
                                 )
                                 .is_err()
@@ -1296,9 +1296,8 @@ mod draft {
         } else if name == b"SyntaxError" {
             Output::err("SyntaxError", "An error occurred while parsing code", ());
         } else if name == b"CurrentWorkingDirectoryUnlinked" {
-            err_generic!(
-                "The current working directory was deleted, so that command didn't work. Please cd into a different directory and try again.",
-            );
+            err_generic!("The current working directory was deleted, so that command didn't work");
+            bun_core::note!("cd into another directory and try again");
         } else if name == b"SystemFdQuotaExceeded" {
             #[cfg(unix)]
             {
@@ -1434,9 +1433,10 @@ mod draft {
         } else if matches!(name, b"ENOENT" | b"FileNotFound") {
             Output::err(
                 "ENOENT",
-                "Bun could not find a file, and the code that produces this error is missing a better error.",
+                "a file or folder that Bun needed does not exist, and this part of Bun does not say which one",
                 (),
             );
+            bun_core::note!("Report this at https://github.com/oven-sh/bun/issues");
         } else if name == b"MissingPackageJSON" {
             err_generic!("Bun could not find a package.json file to install from");
             bun_core::note!("Run \"bun init\" to initialize a project");
@@ -1836,17 +1836,11 @@ mod draft {
             WINDOWS_EXE_IMAGE_BASE.store(range.start, Ordering::Relaxed);
             WINDOWS_EXE_IMAGE_END.store(range.end, Ordering::Relaxed);
 
-            // SAFETY: AddVectoredExceptionHandler is a valid Win32 call
+            // SAFETY: the handlers resume only the exception that names a thread.
             unsafe {
-                // SAFETY: ABI-identical `extern "system" fn(*mut _) -> i32` —
-                // `&EXCEPTION_POINTERS` vs the type-erased `*mut c_void` in
-                // the kernel32 binding, `c_long` == `i32` on Win64.
                 let handle = bun_sys::windows::kernel32::AddVectoredExceptionHandler(
                     0,
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_segfault_windows),
+                    handle_segfault_windows,
                 );
                 // Publish to T0 storage (single source of truth — see note above
                 // `reset_on_posix`). `HANDLE` is `*mut c_void`; cast is identity.
@@ -1860,10 +1854,7 @@ mod draft {
                 // (ZigGlobalObject.cpp -> setJITExceptionHandlerWin) catches
                 // the under-JIT case before this.
                 bun_sys::windows::kernel32::SetUnhandledExceptionFilter(Some(
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_unhandled_exception_windows),
+                    handle_unhandled_exception_windows,
                 ));
             }
         }
@@ -2543,9 +2534,7 @@ mod draft {
         #[cfg(target_arch = "x86_64")]
         {
             if is_ancient_cpu {
-                writer.write_all(
-                    b"CPU lacks AVX support. Please consider upgrading to a newer CPU.\n",
-                )?;
+                writer.write_all(b"CPU lacks AVX support. Consider upgrading to a newer CPU.\n")?;
             }
         }
         Ok(())
@@ -3728,15 +3717,6 @@ mod draft {
         INSIDE_NATIVE_PLUGIN.with(|c| c.set(if name.is_null() { None } else { Some(name) }));
     }
 
-    /// # Safety
-    /// `name` must be a valid NUL-terminated C string.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn CrashHandler__unsupportedUVFunction(name: *const c_char) -> ! {
-        // SAFETY: per the caller contract above, `name` is a valid NUL-terminated C string (non-null).
-        // This function never returns, so the string outlives every read on this thread.
-        unsupported_uv_function(unsafe { bun_core::ffi::cstr(name) }.to_bytes())
-    }
-
     pub fn unsupported_uv_function(name_bytes: &'static [u8]) -> ! {
         bun_analytics::features::unsupported_uv_function.fetch_add(1, Ordering::Relaxed);
         UNSUPPORTED_UV_FUNCTION.with(|c| c.set(Some(name_bytes)));
@@ -3780,9 +3760,4 @@ mod draft {
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
     extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
-
-    pub fn fix_dead_code_elimination() {
-        bun_core::keep_symbols!(CrashHandler__unsupportedUVFunction);
-    }
-    // Rust links #[no_mangle] symbols unconditionally.
 } // end mod draft

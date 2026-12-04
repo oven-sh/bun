@@ -2403,6 +2403,13 @@ export default class {
       }
     });
 
+    it("eliminates an export whose name is not ASCII", () => {
+      const elim = new Bun.Transpiler({ loader: "js", exports: { eliminate: ["café", "naïve"] } });
+      expect(elim.transformSync("export const café = 1;\nexport const naïve = 2;\nexport const kept = 3;\n")).toBe(
+        "export const kept = 3;\n",
+      );
+    });
+
     it("with trimming off, an eliminated export takes only the imports it used", () => {
       const code = `
         import { db } from "./db";

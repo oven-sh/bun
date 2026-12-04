@@ -1965,13 +1965,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // `createTypeReference(t.Target(), getTypeArguments(t))`, of a deferred type reference.
                 TypeData::Tuple { .. } => return self.without_alias_of_reference(t),
                 TypeData::Ref { .. } => match self.without_alias_of_reference(t) {
-                    n if n != t && self.answers_lowering => n,
-                    n if n != t => {
-                        let made = &mut self.references_made_by_comparisons;
-                        let number = made.len() as u32;
-                        made.entry(n).or_insert(number);
-                        n
-                    }
+                    n if n != t => n,
                     _ => self.single_base_for_non_augmenting_subtype(t).unwrap_or(t),
                 },
                 data if is_fresh_literal_kind(data) => self.with_freshness(t, false),
@@ -5249,9 +5243,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// types between the source stack and the target stack. tsgo creates an instantiation when a comparison first
     /// reaches it, and the target's before the source's, so the type that was pushed first is the older one. Push
     /// numbers grow with every level, and a level's target has a lower one than its source. No two entries share one,
-    /// so of two different types with the same height, exactly one is newer. References that `normalized` made from
-    /// deferred ones are ordered by when it did, which may have been in an earlier comparison. What lowering asks for
-    /// doesn't depend on what it asked for before. A lower type is older: a walk into a finite
+    /// so of two different types with the same height, exactly one is newer. A lower type is older: a walk into a finite
     /// type meets its parts, and a declaration's own instantiations exist before the one that is compared. The exception
     /// is a conditional type that was pushed later and that `last`, a conditional type too, isn't built from. No
     /// declaration names it. The comparison made it after `last`, as `Exclude<A, 3>` for the constraint of
@@ -5264,13 +5256,7 @@ impl<'p, 's> Checker<'p, 's> {
         t == last
             || match self.types().nesting_order(t, last) {
                 std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => {
-                    let made = &self.references_made_by_comparisons;
-                    match (made.get(&t), made.get(&last)) {
-                        (Some(t), Some(last)) if !self.answers_lowering => t >= last,
-                        _ => pushed(t) >= pushed(last),
-                    }
-                }
+                std::cmp::Ordering::Equal => pushed(t) >= pushed(last),
                 std::cmp::Ordering::Less => {
                     matches!(self.data(t), TypeData::Cond { .. })
                         && matches!(self.data(last), TypeData::Cond { .. })

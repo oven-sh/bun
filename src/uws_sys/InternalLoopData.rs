@@ -66,6 +66,7 @@ pub struct InternalLoopData {
     num_unresumable_sockets: Cell<c_int>,
     /// `us_internal_unresumable_socket_t *`. Only `loop.c` reads or frees this list.
     unresumable_sockets: Cell<*mut c_void>,
+    accept_retry_ns: Cell<i64>,
     connect_next_tick_ns: Cell<i64>,
 }
 

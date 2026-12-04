@@ -262,6 +262,11 @@ void us_internal_async_wakeup(struct us_internal_async *a);
 /* Eventing related */
 int us_internal_poll_type(struct us_poll_t *p);
 void us_internal_poll_set_type(struct us_poll_t *p, int poll_type);
+#ifdef LIBUS_USE_EPOLL
+/* No events until us_poll_change, but for one report of EPOLLHUP/EPOLLERR. Keeps the
+ * registration, so that coming back needs nothing the kernel can be out of. */
+void us_internal_poll_mute(struct us_poll_t *p, struct us_loop_t *loop);
+#endif
 #ifdef _WIN32
 void us_internal_poll_set_shared(struct us_poll_t *p);
 #endif

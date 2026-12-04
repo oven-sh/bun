@@ -82,11 +82,55 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     }
 }
 
-/* The sooner of the sweep and the staggered-connect deadlines, or -1. */
+#ifdef LIBUS_USE_EPOLL
+#define LIBUS_ACCEPT_RETRY_NS (10LL * 1000000LL)
+
+/* accept() failed on a listener reported ready. If the connection is still
+ * queued (EMFILE, ENFILE, ENOMEM, ...) or the listener was shut down, the
+ * level-triggered poll would report it again at once, for as long as that lasts. */
+static void us_internal_accept_failed(struct us_listen_socket_t *ls, struct us_loop_t *loop, int hung_up) {
+    if (!hung_up) {
+        /* Nothing was queued, or (accept(2)) the failure took it off the queue. */
+        switch (errno) {
+        case EWOULDBLOCK:
+        case ECONNABORTED:
+        case EPROTO:
+        case ENETDOWN:
+        case ENOPROTOOPT:
+        case EHOSTDOWN:
+        case ENONET:
+        case EHOSTUNREACH:
+        case EOPNOTSUPP:
+        case ENETUNREACH:
+            return;
+        }
+    }
+    us_internal_poll_mute(&ls->s.p, loop);
+    if (!loop->data.accept_retry_ns) {
+        loop->data.accept_retry_ns = (long long) us_internal_monotonic_ns() + LIBUS_ACCEPT_RETRY_NS;
+    }
+}
+
+static void us_internal_accept_retry_if_due(struct us_loop_t *loop) {
+    if ((long long) us_internal_monotonic_ns() < loop->data.accept_retry_ns) {
+        return;
+    }
+    loop->data.accept_retry_ns = 0;
+    for (struct us_socket_group_t *group = loop->data.head; group; group = group->next) {
+        for (struct us_listen_socket_t *ls = group->head_listen_sockets; ls; ls = ls->next) {
+            us_poll_change(&ls->s.p, loop, LIBUS_SOCKET_READABLE);
+        }
+    }
+}
+#endif
+
+/* The soonest of the sweep, staggered-connect and accept-retry deadlines, or -1. */
 static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
     long long next = loop->data.sweep_next_tick_ns;
     long long connect = loop->data.connect_next_tick_ns;
     if (connect >= 0 && (next < 0 || connect < next)) next = connect;
+    long long retry = loop->data.accept_retry_ns;
+    if (UNLIKELY(retry) && (next < 0 || retry < next)) next = retry;
     return next;
 }
 
@@ -95,13 +139,18 @@ long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
     if (next < 0) {
         return -1;
     }
-    /* Its own reading, deliberately: this bounds the poll so neither deadline is
+    /* Its own reading, deliberately: this bounds the poll so no deadline is
      * starved, and a caller's older reading would round the deadline up. */
     long long diff = next - (long long) us_internal_monotonic_ns();
     return diff > 0 ? diff : 0;
 }
 
 void us_internal_sweep_if_due(struct us_loop_t *loop) {
+#ifdef LIBUS_USE_EPOLL
+    if (UNLIKELY(loop->data.accept_retry_ns)) {
+        us_internal_accept_retry_if_due(loop);
+    }
+#endif
     if (us_internal_next_tick_ns(loop) < 0) {
         return;
     }
@@ -660,14 +709,21 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 struct us_loop_t *loop = accept_group->loop;
                 struct bsd_addr_t addr;
 
+#ifdef LIBUS_USE_EPOLL
+                /* The one hangup a muted listener reports: muting it again would ask for another. */
+                if (UNLIKELY(!us_poll_events(p))) {
+                    break;
+                }
+#endif
+
                 LIBUS_SOCKET_DESCRIPTOR client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared);
                 if (client_fd == LIBUS_SOCKET_ERROR) {
-                    /* Todo: start timer here */
-
+#ifdef LIBUS_USE_EPOLL
+                    us_internal_accept_failed(listen_socket, loop, error || eof);
+#else
+                    /* Todo: back off here too. XNU drops the connection it has no descriptor for, FreeBSD does not. */
+#endif
                 } else {
-
-                    /* Todo: stop timer if any */
-
                     int accepted = 0, lingering = 0, last = INT_MAX;
                     const uint64_t start = us_internal_monotonic_ns();
                     const uint64_t budget = start - loop->data.accept_batches_ns - listen_socket->last_batch_ns;

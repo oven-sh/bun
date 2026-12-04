@@ -261,6 +261,9 @@ pub struct Module<'s> {
     /// Only in a build. No file refers to it either, but lowering any file can read its declarations
     /// (`BuiltinTypeSymbols`). So it's no leaf, and its HIR is freed once every file is lowered.
     pub is_read_by_every_task: bool,
+    /// It imports from an ambient module that re-exports by a relative name (2439). Which names it imports is asked when that module
+    /// is checked: see `Checker::modules_is_imported_by_name`.
+    pub imports_from_relative_reexports: bool,
     /// It adds no globally visible declarations, so it `is_leaf` if no file refers to it.
     adds_no_globals: bool,
     /// True if only files that import this module can refer to its declarations. Neither the module nor any file whose
@@ -6999,7 +7002,24 @@ impl<'s> Files<'s> {
         }
         let ambient_with_relative_reexports =
             std::mem::take(&mut *ambient_with_relative_reexports.lock());
-        let reexports_relatively = |spec: Atom| ambient_with_relative_reexports.contains(&spec);
+        let has_star = |name: &Atom| atoms.bytes(*name).contains(&b'*');
+        let reexporting = || ambient_with_relative_reexports.iter().copied();
+        let patterns: Vec<Atom> = reexporting().filter(has_star).collect();
+        let names: FxHashSet<Atom> = reexporting().filter(|name| !has_star(name)).collect();
+        let matches_pattern = |spec: Atom, name: Atom| {
+            let (name, text) = (atoms.bytes(name), atoms.bytes(spec));
+            let star = name
+                .iter()
+                .position(|&byte| byte == b'*')
+                .unwrap_or(name.len());
+            let (prefix, suffix) = (&name[..star], name.get(star + 1..).unwrap_or_default());
+            text.len() >= prefix.len() + suffix.len()
+                && text.starts_with(prefix)
+                && text.ends_with(suffix)
+        };
+        let reexports_relatively = |spec: Atom| {
+            names.contains(&spec) || patterns.iter().any(|&name| matches_pattern(spec, name))
+        };
         let imports_from_one = |hir: &hir::File<'s>, bound: &Bound<'s>| match bound.is_unbound {
             _ if ambient_with_relative_reexports.is_empty() => false,
             // The tree of a module that waits may be gone. These are the names in its import and export statements.
@@ -7009,6 +7029,12 @@ impl<'s> Files<'s> {
                     || hir.exports.iter().any(|it| reexports_relatively(it.spec))
             }
         };
+        if !ambient_with_relative_reexports.is_empty() {
+            for module in &mut modules {
+                let trees = module.trees();
+                module.imports_from_relative_reexports = imports_from_one(&trees.hir, &trees.bound);
+            }
+        }
         // `Files::new_symbol` adds symbols that no file declares to the first file's symbols, so
         // the first file is never a leaf.
         for (i, summary) in summaries.iter().enumerate().skip(1) {
@@ -8353,6 +8379,7 @@ impl<'s> Files<'s> {
             redirect_for_resolution,
             is_from_external_library: false,
             is_leaf: false,
+            imports_from_relative_reexports: false,
             is_read_by_every_task: false,
             adds_no_globals,
             is_closed,

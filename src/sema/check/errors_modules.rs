@@ -929,11 +929,17 @@ impl Checker<'_, '_> {
             .iter()
             .take(until.saturating_add(1))
             .any(|&other| {
-                // A leaf's HIR is freed after its task. A file that imports from such an ambient module isn't a leaf,
-                // nor is one that comes before a file it imports from.
-                let is_freed = other != cx.file && files.module(other).is_leaf;
-                if is_freed || !self.is_checked_no_later_than(other, cx.file) {
+                let importer = files.module(other);
+                if importer.is_leaf && other != cx.file
+                    || !self.is_checked_no_later_than(other, cx.file)
+                {
                     return false;
+                }
+                if other != cx.file && !importer.imports_from_relative_reexports {
+                    // It imports nothing from an ambient module that gets here. Which names it imports from this file isn't
+                    // known.
+                    return container.module.is_none()
+                        && importer.imports.values().any(|&it| it == cx.file);
                 }
                 let hir = self.hir(other);
                 let is_from_module = |spec: Atom| files.module_of_specifier(other, spec) == module;

@@ -1827,7 +1827,21 @@ impl<'p, 's> Checker<'p, 's> {
         for prop in props {
             declared += self.iso_declaration_count(prop);
         }
-        if elements.len() != declared {
+        // A name that the literal assigns more than once is one property. Methods and accessors conflict instead.
+        let is_type_of_literal = || {
+            let is_assignment = |it: &PseudoElement| hir[it.prop].kind == PropKind::Init;
+            let owners = &self.bound(file).prop_owner;
+            let literal = elements.first().map(|it| owners[it.prop.idx()]);
+            literal.is_some_and(|literal| {
+                matches!(hir[literal].kind, ExprKind::Object(written) if written.len() == elements.len())
+                    && elements.iter().all(is_assignment)
+                    && props.iter().all(|prop| {
+                        matches!(prop.source, PropSource::Literal(f, p)
+                            if f == file && owners[p.idx()] == literal)
+                    })
+            })
+        };
+        if elements.len() != declared && (props.is_empty() || !is_type_of_literal()) {
             return false;
         }
         let silent = EquivalenceOptions {

@@ -52705,6 +52705,10 @@
     "windows": 250,
     "windows-aarch64": 300
   },
+  "cli/check/names-that-a-literal-assigns-twice.test.ts": {
+    "default": 700,
+    "asan": 4000
+  },
   "cli/check/names-without-a-type-in-loops.test.ts": {
     "default": 50,
     "asan": 410,

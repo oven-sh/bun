@@ -70,6 +70,16 @@ pub(crate) fn directory_of(path: &[u8]) -> &[u8] {
     let other = if cfg!(windows) { b'\\' } else { b'/' };
     &path[..behind(b'/').max(behind(other))]
 }
+fn is_absolute(path: &[u8]) -> bool {
+    path.starts_with(b"/") || (cfg!(windows) && matches!(path, [b'\\', ..] | [_, b':', ..]))
+}
+#[derive(Default)]
+struct Resource {
+    bytes: Vec<u8>,
+    prefix: Vec<u8>,
+    suffix: Vec<u8>,
+    if_empty: Vec<u8>,
+}
 impl File {
     pub(crate) fn text<'a>(&self, all: &'a [u8]) -> &'a [u8] {
         &all[self.start as usize..][..self.len as usize]
@@ -90,12 +100,12 @@ macro_rules! specials { ($($n:ident $s:literal),* $(,)?) => {
     pub(crate) const SPECIALS: &[(&str, u8)] = &[$(($s, $n)),*];
 } }
 specials! {
-    D_DEFINE "define", D_UNDEF "undef", D_INCLUDE "include", D_INCLUDE_NEXT "include_next", D_IF "if", D_IFDEF "ifdef", D_IFNDEF "ifndef", D_ELIF "elif", D_ELSE "else", D_ENDIF "endif",
+    D_DEFINE "define", D_UNDEF "undef", D_INCLUDE "include", D_INCLUDE_NEXT "include_next", D_EMBED "embed", D_IF "if", D_IFDEF "ifdef", D_IFNDEF "ifndef", D_ELIF "elif", D_ELSE "else", D_ENDIF "endif",
     D_ELIFDEF "elifdef", D_ELIFNDEF "elifndef", D_LINE "line", D_ERROR "error", D_WARNING "warning", D_PRAGMA "pragma", D_IDENT "ident", S_DEFINED "defined", S_VA_ARGS "__VA_ARGS__", S_VA_OPT "__VA_OPT__",
     S_ONCE "once", S_PACK "pack", S_PUSH "push", S_POP "pop", S_PUSH_MACRO "push_macro", S_POP_MACRO "pop_macro", S_COMMENT "comment", S_DATA_SEG "data_seg", S_CONST_SEG "const_seg", S_GCC "GCC", S_CLANG "clang",
     S_TRY "__try", S_EXCEPT "__except", S_FINALLY "__finally", S_LEAVE "__leave",
-    B_FILE "__FILE__", B_LINE "__LINE__", B_COUNTER "__COUNTER__", B_PRAGMA "_Pragma", B_HAS_INCLUDE "__has_include", B_HAS_INCLUDE_NEXT "__has_include_next", B_HAS_BUILTIN "__has_builtin",
-    B_HAS_ATTRIBUTE "__has_attribute", B_HAS_FEATURE "__has_feature", B_HAS_EXTENSION "__has_extension", B_HAS_C_ATTRIBUTE "__has_c_attribute", B_BASE_FILE "__BASE_FILE__", B_INCLUDE_LEVEL "__INCLUDE_LEVEL__",
+    B_FILE "__FILE__", B_LINE "__LINE__", B_COUNTER "__COUNTER__", B_PRAGMA "_Pragma", B_HAS_INCLUDE "__has_include", B_HAS_INCLUDE_NEXT "__has_include_next", B_HAS_EMBED "__has_embed", B_HAS_BUILTIN "__has_builtin",
+    B_HAS_ATTRIBUTE "__has_attribute", B_HAS_FEATURE "__has_feature", B_HAS_EXTENSION "__has_extension", B_HAS_C_ATTRIBUTE "__has_c_attribute", B_BASE_FILE "__BASE_FILE__", B_FILE_NAME "__FILE_NAME__", B_INCLUDE_LEVEL "__INCLUDE_LEVEL__",
 }
 
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
@@ -297,6 +307,12 @@ impl Tu {
             _ if !self.ctxs.is_empty() => self.macro_at,
             At::Token | At::Previous(_) if !self.in_directive => self.place_of(self.tok),
             _ => self.p,
+        };
+        let f = &self.g.files[self.file as usize];
+        let at = match self.frames.all().last() {
+            // In what stands for an `#embed`.
+            Some(it) if it.file == self.file && at > (f.start + f.len) as usize => it.p,
+            _ => at,
         };
         let line = self.line_at(self.file, at);
         let f = &self.g.files[self.file as usize];
@@ -563,8 +579,12 @@ impl Tu {
                         }
                     }
                 } else if variadic && self.idents[t.v()].special == S_VA_OPT {
-                    t = t.with_k(VAOPT);
+                    t = t.with_k(VAOPT).with_aux(0);
                     uses = true;
+                    if let Some(last) = last.filter(|it| it.k() == HASH) {
+                        *last = last.with_k(VAOPT).with_aux(STRINGIZE as u16);
+                        continue;
+                    }
                 }
             }
             if is_first {
@@ -810,7 +830,7 @@ impl Tu {
     fn substitute(&mut self, mut p: u32, end: u32, args: &mut [Arg], variadic: bool) -> Res {
         let start = self.toks.n();
         let mut paste = false;
-        let mut opt_end = u32::MAX;
+        let (mut opt_end, mut to_stringize) = (u32::MAX, None);
         while p != end {
             let b = self.macro_toks[p];
             p += 1;
@@ -883,7 +903,12 @@ impl Tu {
                         q += 1;
                     }
                     let a = args[args.len() - 1];
-                    if (a.state == 2 && a.xstart == a.xend) || a.start == a.end {
+                    let is_empty =
+                        (a.state == 2 && a.xstart == a.xend) || a.start == a.end || q == p + 1;
+                    if b.aux() == STRINGIZE as u16 {
+                        to_stringize = Some((at, b.fl() & SPACE));
+                        (p, opt_end) = (if is_empty { q } else { p + 1 }, q);
+                    } else if is_empty {
                         p = q + 1;
                         let pastes = p != end && self.macro_toks[p].k() == PASTE;
                         if pastes && !paste {
@@ -898,7 +923,14 @@ impl Tu {
                     }
                     continue;
                 }
-                RP if p - 1 == opt_end => continue,
+                RP if p - 1 == opt_end => {
+                    if let Some((from, fl)) = to_stringize.take() {
+                        let t = self.stringize(from, at, fl)?;
+                        self.toks.truncate(from);
+                        self.toks.push(t);
+                    }
+                    continue;
+                }
                 _ => self.toks.push(b),
             }
             if paste {
@@ -1004,10 +1036,19 @@ impl Tu {
                 *t = t.with_k(STR).with_v(self.presumed.name);
                 false
             }
-            B_FILE | B_BASE_FILE => {
-                let file = if sp == B_FILE { self.file } else { self.main };
-                let mut literal = vec![b'"'];
-                for &c in &self.g.files[file as usize].path {
+            B_FILE | B_BASE_FILE | B_FILE_NAME => {
+                let file = if sp == B_BASE_FILE {
+                    self.main
+                } else {
+                    self.file
+                };
+                let (file, mut literal) = (&self.g.files[file as usize], vec![b'"']);
+                let ahead = if sp == B_FILE_NAME {
+                    file.dir().len()
+                } else {
+                    0
+                };
+                for &c in &file.path[ahead..] {
                     match c {
                         b'"' | b'\\' => literal.extend([b'\\', c]),
                         b'\n' => literal.extend(b"\\n"),
@@ -1033,6 +1074,34 @@ impl Tu {
                     .is_some();
                 self.raw_x()?;
                 self.num_tok(found as u32, t)
+            }
+            B_HAS_EMBED => {
+                if !self.eat_lparen() {
+                    return Ok(false);
+                }
+                let state = self
+                    .resource()?
+                    .map_or(0, |it| 1 + it.bytes.is_empty() as u32);
+                self.num_tok(state, t)
+            }
+            B_HAS_C_ATTRIBUTE => {
+                if !self.eat_lparen() {
+                    return Ok(false);
+                }
+                let mut names = Vec::new();
+                loop {
+                    match self.next_x()? {
+                        it if it.k() == IDENT || it.k() >= KW0 => names.push(it.v()),
+                        it if it.k() == COLON => {}
+                        _ => break,
+                    }
+                }
+                let version = match names[..] {
+                    [name] => self.version_of_attribute(None, name),
+                    [vendor, name] => self.version_of_attribute(Some(vendor), name),
+                    _ => 0,
+                };
+                self.num_tok(version, t)
             }
             _ => {
                 if !self.eat_lparen() {
@@ -1101,8 +1170,7 @@ impl Tu {
     // ---- files
     fn find_include(&mut self, name: &[u8], quoted: bool, next: bool) -> Option<(u32, i32)> {
         let g = &mut self.g;
-        if name.starts_with(b"/") || (cfg!(windows) && matches!(name, [b'\\', ..] | [_, b':', ..]))
-        {
+        if is_absolute(name) {
             return g.open_file(name).map(|f| (f, -1));
         }
         let mut path = Vec::with_capacity(128);
@@ -1175,7 +1243,7 @@ impl Tu {
             name.extend_from_slice(self.spell(t));
         }
     }
-    pub(crate) fn enter_file(&mut self, f: u32, dir: i32) -> Res {
+    fn push_frame(&mut self) {
         self.frames.push(Frame {
             p: self.p,
             file: self.file,
@@ -1185,6 +1253,9 @@ impl Tu {
             conds: self.conds.n(),
             presumed: std::mem::take(&mut self.presumed),
         });
+    }
+    pub(crate) fn enter_file(&mut self, f: u32, dir: i32) -> Res {
+        self.push_frame();
         self.file = f;
         self.dir = dir;
         self.guard = 0;
@@ -1282,6 +1353,114 @@ impl Tu {
         self.enter_file(f, dir)
     }
 
+    /// Up to the parenthesis that closes, which has been opened.
+    fn spelling_of_clause(&mut self) -> Res<Vec<u8>> {
+        let (mut text, mut depth) = (Vec::new(), 1);
+        loop {
+            let t = self.raw_x()?;
+            depth += (t.k() == LP) as i32 - (t.k() == RP) as i32;
+            if depth == 0 {
+                return Ok(text);
+            } else if t.k() == EOL || t.k() == EOF {
+                return self.err_at(At::Text, "')' expected");
+            }
+            text.extend(self.spell(t));
+            text.push(b' ');
+        }
+    }
+    /// What `#embed` and `__has_embed` name. None if there is no such file, or no such parameter.
+    #[cold]
+    fn resource(&mut self) -> Res<Option<Resource>> {
+        let (name, quoted) = self.header_name()?;
+        let (mut it, mut range, mut is_known) = (Resource::default(), [0, usize::MAX], true);
+        loop {
+            let mut t = self.raw_x()?;
+            if t.k() != IDENT {
+                break;
+            }
+            let mut parameter = Vec::new();
+            while t.k() == IDENT || t.k() == COLON {
+                let word = self.spell(t);
+                let bare = (word.strip_prefix(b"__")).and_then(|it| it.strip_suffix(b"__"));
+                parameter.extend(bare.unwrap_or(word));
+                t = self.raw_x()?;
+            }
+            if t.k() != LP {
+                is_known = false;
+                break;
+            }
+            match &parameter[..] {
+                b"limit" | b"gnu::offset" | b"clang::offset" => {
+                    let outer = self.ptok;
+                    self.ptok = self.next_x()?;
+                    let number = self.pp_cond()?.v.try_into();
+                    let closing = core::mem::replace(&mut self.ptok, outer);
+                    let (Ok(number), RP) = (number, closing.k()) else {
+                        return self.err_at(At::Text, "bad parameter of #embed");
+                    };
+                    range[(parameter == b"limit") as usize] = number;
+                }
+                b"prefix" => it.prefix = self.spelling_of_clause()?,
+                b"suffix" => it.suffix = self.spelling_of_clause()?,
+                b"if_empty" => it.if_empty = self.spelling_of_clause()?,
+                _ => {
+                    self.spelling_of_clause()?;
+                    is_known = false;
+                }
+            }
+        }
+        let g = &mut self.g;
+        let here = quoted.then(|| g.files[self.file as usize].dir());
+        let installed = (g.include_dirs.iter()).filter(|it| !it.starts_with(OWN_HEADERS));
+        let directories: Vec<&[u8]> = match is_absolute(&name) {
+            true => vec![b""],
+            false => here
+                .into_iter()
+                .chain(installed.map(|it| &it[..]))
+                .collect(),
+        };
+        let found = directories.into_iter().find_map(|directory| {
+            let path = [directory, &name].concat();
+            Some((g.link.read_file(&path)?, path))
+        });
+        let Some((bytes, path)) = found.filter(|_| is_known) else {
+            return Ok(None);
+        };
+        if !g.link.objects.files.iter().any(|it| it.0 == path) {
+            g.link.objects.files.push((path, crate::link::hash(&bytes)));
+        }
+        it.bytes = bytes.into_iter().skip(range[0]).take(range[1]).collect();
+        Ok(Some(it))
+    }
+    #[cold]
+    fn embed(&mut self) -> Res {
+        let resource = self.resource()?;
+        self.drop_ctxs();
+        self.end_line();
+        self.in_directive = false;
+        let Some(it) = resource else {
+            return self.err_at(At::Text, "could not embed this");
+        };
+        if it.bytes.len() > MOST_BYTES_OF_TEXT / 4 {
+            return self.err_at(At::Text, "the file is too large");
+        }
+        let mut text = it.if_empty;
+        if !it.bytes.is_empty() {
+            text = it.prefix;
+            text.reserve(it.bytes.len() * 4);
+            for c in it.bytes {
+                let digits = [c / 100 + b'0', c / 10 % 10 + b'0', c % 10 + b'0', b','];
+                text.extend(&digits[(c < 100) as usize + (c < 10) as usize..]);
+            }
+            text.pop();
+            text.push(b' ');
+            text.extend(it.suffix);
+        }
+        self.push_frame();
+        (self.p, self.block) = (self.g.text.add(&[b"\n", &text]) as usize, 0);
+        Ok(())
+    }
+
     // ---- directives
     /// `p` is behind the `#`. Leaves it at the end of a line.
     #[inline(never)]
@@ -1356,6 +1535,10 @@ impl Tu {
             D_INCLUDE_NEXT => {
                 self.in_directive = true;
                 self.include(true)?
+            }
+            D_EMBED => {
+                self.in_directive = true;
+                self.embed()?
             }
             D_ERROR => {
                 let text = &self.g.text[self.p..skip_directive(&self.g.text, self.p, &mut false)];
@@ -1695,17 +1878,25 @@ impl Tu {
         self.ptok = self.next_x()?;
         match t.k() {
             NUM => {
-                let (v, fl) = self.parse_int(t.v());
+                let (mut v, mut fl) = self.parse_int(t.v());
+                if fl & 8 != 0 {
+                    let at = self.without_separators(t.v());
+                    (v, fl) = self.parse_int(at);
+                }
                 Ok(PpVal {
                     v: v as i64,
                     u: fl & 1 != 0 || (v as i64) < 0,
                 })
             }
-            CHR => Ok(PpVal {
-                v: self.parse_char(t.v())?.0,
+            CHR => {
+                let (v, prefix) = self.parse_char(t.v())?;
+                let u = matches!(prefix, b'8' | b'u' | b'U');
+                Ok(PpVal { v, u })
+            }
+            IDENT => Ok(PpVal {
+                v: (self.name(t.v()) == b"true") as i64,
                 u: false,
             }),
-            IDENT => Ok(PpVal { v: 0, u: false }),
             LP => {
                 let mut v = self.pp_cond()?;
                 while self.ptok.k() == COMMA {
@@ -1738,6 +1929,13 @@ impl Tu {
         }
     }
 
+    /// The place of the same number.
+    #[cold]
+    pub(crate) fn without_separators(&mut self, at: u32) -> u32 {
+        let mut text = self.spell(Tok::new(NUM, 0, at)).to_vec();
+        text.retain(|&c| c != b'\'');
+        self.g.text.add(&[&text])
+    }
     /// Value and flags: 1 unsigned, 2 long, 4 decimal, 8 not an integer.
     #[inline]
     pub(crate) fn parse_int(&self, at: u32) -> (u64, u32) {
@@ -1780,7 +1978,7 @@ impl Tu {
                     };
                 }
                 b'.' | b'e' | b'E' | b'p' | b'P' => return (0, 8),
-                c if is_id(c) => return (0, 8),
+                c if is_id(c) || (c == b'\'' && is_id(s[p + 1])) => return (0, 8),
                 _ => return (v, fl),
             }
             p += 1;
@@ -1828,6 +2026,18 @@ impl Tu {
                 }
                 v
             }
+            b'o' | b'u' | b'x' if s[*p] == b'{' => {
+                let digits = &s[*p + 1..];
+                let digits = &digits[..digits
+                    .iter()
+                    .take_while(|it| it.is_ascii_hexdigit())
+                    .count()];
+                *p += digits.len() + 1;
+                *p += (s[*p] == b'}') as usize;
+                *is_ucn = c == b'u';
+                let shift = if c == b'o' { 3 } else { 4 };
+                (digits.iter()).fold(0, |v, &d| v << shift | ((d & 15) + 9 * (d >> 6)) as u32)
+            }
             b'x' | b'u' | b'U' => {
                 let (mut v, mut left) = (
                     0u32,
@@ -1853,7 +2063,11 @@ impl Tu {
     /// Value and prefix.
     pub(crate) fn parse_char(&mut self, at: u32) -> Res<(i64, u8)> {
         let (s, mut p) = (&*self.g.text, at as usize);
-        let pfx = if s[p] == b'\'' { 0 } else { s[p] };
+        let pfx = match *chunk(s, p) {
+            [b'\'', _] => 0,
+            [b'u', b'8'] => b'8',
+            [c, _] => c,
+        };
         while s[p] != b'\'' {
             p += 1;
         }

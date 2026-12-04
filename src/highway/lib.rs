@@ -669,7 +669,7 @@ pub fn scalar_classify_c(text: &[u8; 65]) -> (u64, u64) {
         let is_operator = may_be_doubled(ahead) || b"!%*^".contains(&ahead);
         let is_second = (byte == b'=' && (is_operator || i == 0))
             || (byte == ahead && may_be_doubled(byte))
-            || matches!([ahead, byte], [b'-', b'>'] | [b'/', b'*']);
+            || matches!(&[ahead, byte], b"->" | b"/*" | b":>" | b"<:");
         solid |= u64::from(!matches!(byte, 1..=32)) << i;
         goes_on |= u64::from(is_second || (is_word(byte) && (is_word(ahead) || i == 0))) << i;
     }

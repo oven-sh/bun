@@ -459,7 +459,7 @@ impl Tu {
                     ),
                     T_LLONG,
                 )?;
-                Some(rvx(self.alloca(size), self.t_voidp))
+                Some(rvx(self.alloca_until_return(size), self.t_voidp))
             }
             _ => None,
         })
@@ -959,7 +959,7 @@ impl Tu {
             ALLOCA_ | ALLOCA_UNINITIALIZED => {
                 let e = self.arg()?;
                 let n = self.conv(e, T_ULLONG)?;
-                Ok(rvx(self.alloca(n), self.t_voidp))
+                Ok(rvx(self.alloca_until_return(n), self.t_voidp))
             }
             FRAME | RETURN => {
                 let level = self.const_int()?;

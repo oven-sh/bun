@@ -18,3 +18,8 @@ typedef __WINT_TYPE__ wint_t;
 #define NULL ((void*)0)
 #define offsetof(type, field) __builtin_offsetof(type, field)
 #endif
+#if __STDC_VERSION__ > 201710L && !defined __STDC_VERSION_STDDEF_H__
+#define __STDC_VERSION_STDDEF_H__ 202311L
+typedef __typeof__(nullptr) nullptr_t;
+#define unreachable() __builtin_unreachable()
+#endif

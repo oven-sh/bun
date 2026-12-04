@@ -30,6 +30,8 @@ pub(crate) const TF_OLD: u8 = 4;
 pub(crate) const TF_ATOMIC: u8 = 8;
 pub(crate) const TF_ENUM: u8 = 16;
 /// Of a pointer.
+pub(crate) const TF_NULLPTR: u8 = 2;
+/// Of a pointer.
 pub(crate) const TF_BLOCK: u8 = 32;
 pub(crate) const TF_TRANSPARENT: u8 = 64;
 /// Of a vector: a scalar that is converted to it goes to every element.
@@ -52,7 +54,7 @@ pub(crate) struct Type {
     pub(crate) align_of_members: u8,
     /// The logarithm of the alignment that an attribute asks for, which Microsoft's packing does not take away.
     pub(crate) insists_on: u8,
-    pub(crate) len: i64, // of an array; the tag of a structure; the arguments that a call drops
+    pub(crate) len: i64, // of an array; the tag of a structure or an enumeration; the arguments that a call drops
     pub(crate) ptr: [u32; 4],
 }
 #[derive(Copy, Clone)]
@@ -67,15 +69,20 @@ pub(crate) struct Member {
 }
 
 /// A few lines of `typedef` make a type of any depth, or one with more parts than can be visited.
-pub(crate) struct Steps(u32);
+/// Also has the structures that are being compared.
+pub(crate) struct Steps(u32, Vec<[u32; 2]>);
 impl Steps {
     pub(crate) fn new() -> Steps {
-        Steps(20_000)
+        Steps(20_000, Vec::new())
     }
     pub(crate) fn take(&mut self) -> bool {
         self.0 = self.0.saturating_sub(1);
         self.0 != 0
     }
+}
+
+fn has_same_tag(x: &Type, y: &Type) -> bool {
+    x.len != 0 && x.len == y.len
 }
 
 impl Tu {
@@ -158,6 +165,8 @@ impl Tu {
             self.new_type(KHALF, mt, 2, 2, base);
         }
         self.t_voidp = self.ptr_to(T_VOID);
+        self.t_nullptr = self.new_type(KPTR, I64, 8, 8, T_VOID);
+        self.tm(self.t_nullptr).fl = TF_UNSIGNED | TF_NULLPTR;
         self.t_valist = self.type_of_unnamed_arguments();
         self.t_wchar = match target.characters_are_unsigned() {
             true => T_UINT,
@@ -250,9 +259,9 @@ impl Tu {
     }
     pub(crate) fn atomic_type(&mut self, ty: Ty) -> Res<Ty> {
         let t = *self.t(ty);
-        if matches!(t.kind, KVOID | KARRAY | KVLA | KFUNC) {
+        if matches!(t.kind, KARRAY | KVLA | KFUNC) {
             return self.err("this type cannot be atomic");
-        } else if t.fl & TF_ATOMIC != 0 {
+        } else if t.fl & TF_ATOMIC != 0 || t.kind == KVOID {
             return Ok(ty);
         }
         let atomic = self.types.add(Type { ptr: [0; 4], ..t }) << 2 | ty & 3;
@@ -354,13 +363,15 @@ impl Tu {
             return false;
         }
         match x.kind {
-            KPTR | KVLA => (x.fl ^ y.fl) & TF_BLOCK == 0 && self.alike(x.base, y.base, steps),
+            KPTR | KVLA => {
+                (x.fl ^ y.fl) & (TF_BLOCK | TF_NULLPTR) == 0 && self.alike(x.base, y.base, steps)
+            }
             KARRAY => {
                 (x.len < 0 || y.len < 0 || x.len == y.len) && self.alike(x.base, y.base, steps)
             }
             KVECTOR => x.len == y.len && self.alike(x.base, y.base, steps),
             KHALF | KCOMPLEX => x.base == y.base,
-            KSTRUCT | KUNION => x.origin == y.origin,
+            KSTRUCT | KUNION => x.origin == y.origin || self.are_defined_alike(x, y, steps),
             KFUNC => {
                 self.alike(x.base & !3, y.base & !3, steps)
                     && ((x.fl | y.fl) & TF_OLD != 0
@@ -371,7 +382,29 @@ impl Tu {
                                 self.alike(p.ty & !3, q.ty & !3, steps)
                             })))
             }
-            _ => x.fl & y.fl & TF_ENUM == 0 || x.origin == y.origin,
+            _ => x.fl & y.fl & TF_ENUM == 0 || x.origin == y.origin || has_same_tag(x, y),
         }
+    }
+    #[cold]
+    fn are_defined_alike(&self, x: &Type, y: &Type, steps: &mut Steps) -> bool {
+        if !has_same_tag(x, y) || x.size < 0 || (x.size, x.align, x.n) != (y.size, y.align, y.n) {
+            return false;
+        } else if steps.1.contains(&[x.origin, y.origin]) {
+            return true;
+        }
+        steps.1.push([x.origin, y.origin]);
+        let [ours, theirs] = [x, y].map(|it| self.members.slice(it.first, it.first + it.n));
+        ours.iter().all(|p| {
+            let place = |m: &Member| (m.name, m.off, m.bfo, m.bfw, m.is_bf);
+            let mut same_place = theirs.iter().filter(|q| place(p) == place(q));
+            same_place.any(|q| self.alike(p.ty, q.ty, steps))
+        })
+    }
+    /// The length of an array that is computed goes into it.
+    pub(crate) fn is_variably_modified(&self, mut ty: Ty) -> bool {
+        while matches!(self.kind(ty), KPTR | KARRAY | KFUNC) {
+            ty = self.t(ty).base;
+        }
+        self.kind(ty) == KVLA
     }
 }

@@ -231,17 +231,22 @@ impl Options {
     }
 
     fn take_standard(&mut self, name: &[u8]) {
-        let year = (name.strip_prefix(b"gnu")).or_else(|| name.strip_prefix(b"c"));
+        let prefixes: [&[u8]; 3] = [b"gnu", b"c", b"iso9899:"];
+        let year = prefixes.iter().find_map(|it| name.strip_prefix(*it));
         let version: &[u8] = match year.unwrap_or_default() {
-            b"89" | b"90" => {
-                self.gnu89_inline = true;
-                return self.directive(&[b"undef __STDC_VERSION__"]);
-            }
-            b"99" | b"9x" => b"199901L",
-            b"11" | b"1x" => b"201112L",
-            b"17" | b"18" => b"201710L",
+            b"89" | b"90" | b"1990" => b"",
+            b"199409" => b"199409L",
+            b"99" | b"9x" | b"1999" | b"199x" => b"199901L",
+            b"11" | b"1x" | b"2011" => b"201112L",
+            b"17" | b"18" | b"2017" | b"2018" => b"201710L",
+            b"23" | b"2x" | b"2024" => b"202311L",
             _ => return,
         };
+        self.is_c23 = version == b"202311L";
+        self.gnu89_inline |= matches!(version, b"" | b"199409L");
+        if version.is_empty() {
+            return self.directive(&[b"undef __STDC_VERSION__"]);
+        }
         self.define(b"__STDC_VERSION__", version);
     }
 }

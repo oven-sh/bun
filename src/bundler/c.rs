@@ -358,6 +358,28 @@ pub mod compiler {
 
     pub fn compile(
         system: Arc<dyn System>,
+        options: Options,
+        purpose: Purpose,
+        sources: &[Source<'_>],
+    ) -> Result<Program, Diagnostic> {
+        bun_removable_features::call_removable_or!(
+            CCompiler,
+            Throw,
+            {
+                let message = "The C compiler was trimmed from this executable. It is part of the feature \"ffi\"";
+                Err(String::from(message).into())
+            },
+            compile_with_what_is_installed,
+            system,
+            options,
+            purpose,
+            sources
+        )
+    }
+
+    #[inline(never)]
+    fn compile_with_what_is_installed(
+        system: Arc<dyn System>,
         mut options: Options,
         purpose: Purpose,
         sources: &[Source<'_>],
@@ -400,47 +422,22 @@ pub mod compiler {
         if is_image(contents) {
             return Ok(contents.to_vec());
         }
-        bun_removable_features::call_removable_or!(
-            Ffi,
-            Throw,
-            {
-                Err(super::message(
-                    "The C compiler was trimmed from this executable. It is part of the feature \"ffi\"",
-                ))
-            },
-            make_image,
-            target,
-            Source {
-                path,
-                contents: Some(contents)
-            },
-            is_entry_point,
-            headers
-        )
-    }
-
-    #[inline(never)]
-    fn make_image(
-        target: CompileTarget,
-        source: Source<'_>,
-        is_entry_point: bool,
-        headers: &mut Vec<Vec<u8>>,
-    ) -> Result<Vec<u8>, Box<Msg>> {
         let Some(target) = target_for(target) else {
             return Err(super::message("C cannot be compiled for this target yet"));
         };
+        let contents = Some(contents);
         match compile(
             Arc::new(Build),
             Options::new(target),
             Purpose::Image,
-            &[source],
+            &[Source { path, contents }],
         ) {
             Ok(program) => {
                 headers.extend(program.files().into_iter().skip(1));
                 Ok(program.into_image(is_entry_point))
             }
             Err(error) => {
-                headers.extend((error.path != source.path).then(|| error.path.clone()));
+                headers.extend((error.path != path).then(|| error.path.clone()));
                 Err(message_of(&error))
             }
         }

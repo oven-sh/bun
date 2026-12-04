@@ -34,7 +34,7 @@ static HWY_INLINE void ClassifyCImpl(const uint8_t* text, uint64_t* solid, uint6
         const auto assigns = hn::AndNot(hn::MaskFromVec(hn::CombineShiftRightBytes<15>(d, noOperator, before)), is(bytes, '='));
         before = noOperator;
         const auto doubles = hn::AndNot(lacks(classes, 8 + 32 + 128), hn::Eq(bytes, ahead));
-        const auto pairs = hn::Or(hn::And(is(bytes, '>'), is(ahead, '-')), hn::And(is(bytes, '*'), is(ahead, '/')));
+        const auto pairs = hn::Or(hn::And(is(bytes, '>'), hn::Or(is(ahead, '-'), is(ahead, ':'))), hn::Or(hn::And(is(bytes, '*'), is(ahead, '/')), hn::And(is(bytes, ':'), is(ahead, '<'))));
         second |= hn::BitsFromMask(d, hn::Or(hn::Or(assigns, doubles), pairs)) << at;
     }
     *solid = ~space;

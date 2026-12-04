@@ -123,6 +123,7 @@ pub(crate) struct Tu {
     pub(crate) ops: UVec<decl::DeclOp>,
     pub(crate) syms: UVec<Sym>,
     pub(crate) t_voidp: Ty,
+    pub(crate) t_nullptr: Ty,
     pub(crate) t_valist: Ty,
     pub(crate) t_wchar: Ty,
     pub(crate) t_size: Ty,
@@ -240,6 +241,7 @@ impl Tu {
             ops: UVec::new(16),
             syms: UVec::new(one_in(1000)),
             t_voidp: 0,
+            t_nullptr: 0,
             t_valist: 0,
             t_wchar: 0,
             t_size: 0,
@@ -318,6 +320,7 @@ impl Tu {
                 .chain(builtin::BUILTINS.iter().copied())
                 .chain(decl::ATTRIBUTES.iter().copied())
                 .chain(builtin::LIBC.iter().map(|a| a.0))
+                .chain(SOFT_KEYWORDS.iter().map(|a| a.0))
             {
                 s.push_str(n);
                 s.push(' ');
@@ -369,6 +372,11 @@ impl Tu {
         for a in builtin::LIBC {
             let id = next(&mut tu);
             tu.idents[id].special = a.1;
+        }
+        for a in SOFT_KEYWORDS {
+            let id = next(&mut tu);
+            tu.idents[id].special = SOFT;
+            tu.declare(id, SY_TYPEDEF, T_VOID, a.1 as u32);
         }
         tu.init_types();
         tu

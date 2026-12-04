@@ -349,6 +349,19 @@ impl Tu {
         let what = self.variable_with_stack_pointer();
         self.unwind.push(Unwind { func: 0, what });
     }
+    /// What outlives the arrays of variable length that lie above it.
+    pub(crate) fn alloca_until_return(&mut self, size: u32) -> u32 {
+        let mut address = self.alloca(size);
+        for i in self.f.unwind_base..self.unwind.n() {
+            if self.unwind[i].func == 0 {
+                address = self.stash(address);
+                let n = self.mk(SPSAVE, I64, F_SIDE | 0x10, 0, 0, 0, 0);
+                let n = self.set_var(self.unwind[i].what, n);
+                self.eval(n);
+            }
+        }
+        address
+    }
     pub(crate) extern "C" fn add_cleanup(&mut self, name: u32, l: Ex) -> Res {
         let s = self.lookup(name);
         if self.syms[s].kind != SY_GLOBAL || self.kind(self.syms[s].ty) != KFUNC {
@@ -411,12 +424,18 @@ impl Tu {
                 self.expect(RC)?;
             } else if k == K_EXTENSION {
                 self.next()?;
-            } else if self.starts_type(self.tok) && !(k == IDENT && self.peek()?.k() == COLON) {
+            } else if k == LB
+                || (self.starts_type(self.tok) && !(k == IDENT && self.peek()?.k() == COLON))
+            {
                 if !scoped && nlabels == self.f.nlabels {
                     self.open_scope(false);
                     scoped = true;
                 }
-                self.local_declaration()?;
+                if k == LB || k == K_ATTRIBUTE {
+                    self.labelled()?;
+                } else {
+                    self.local_declaration(&Attr::default())?;
+                }
             } else if k == K_LABEL {
                 local_labels = local_labels.min(self.labels.n());
                 while self.tok.k() != SEMI {
@@ -439,12 +458,13 @@ impl Tu {
                 self.next()?;
             } else if k == K_ASM {
                 self.asm_statements(usize::MAX)?;
+            } else if value && k == IDENT && self.peek()?.k() == COLON {
+                self.define_label()?;
             } else if value
                 && (k < K_IF || k > K_RETURN)
                 && k != LC
                 && k != SEMI
                 && k != K_STATIC_ASSERT
-                && !(k == IDENT && self.peek()?.k() == COLON)
             {
                 let e = self.expr()?;
                 self.expect(SEMI)?;
@@ -564,11 +584,20 @@ impl Tu {
         self.ir.stmts.extend(self.held.slice(base, self.held.n()));
         self.held.truncate(base);
     }
+    #[inline(always)]
+    fn in_scope(&mut self, read: fn(&mut Self) -> Res) -> Res {
+        let syms = self.syms.n();
+        self.depth += 1;
+        read(self)?;
+        self.depth -= 1;
+        self.pop_syms(syms);
+        Ok(())
+    }
     fn loop_body(&mut self, brk: u32, cont: u32) -> Res {
         let f = self.f;
         (self.f.brk, self.f.cont, self.f.brk_depth, self.f.cont_depth) =
             (brk, cont, self.unwind.n(), self.unwind.n());
-        self.statement()?;
+        self.in_scope(Self::statement)?;
         (self.f.brk, self.f.cont, self.f.brk_depth, self.f.cont_depth) =
             (f.brk, f.cont, f.brk_depth, f.cont_depth);
         Ok(())
@@ -659,7 +688,7 @@ impl Tu {
             self.f.switch_ty,
         ) = (end, self.unwind.n(), 0, e.ty);
         self.f.weight = (f.weight / 2).max(1);
-        self.statement()?;
+        self.in_scope(Self::statement)?;
         let default = if self.f.default != 0 {
             self.f.default
         } else {
@@ -918,24 +947,30 @@ impl Tu {
         }
         Ok(())
     }
+    fn define_label(&mut self) -> Res {
+        let e = self.label_entry(self.tok.v())?;
+        if self.labels[e].depth != u32::MAX {
+            return self.err("duplicate label");
+        }
+        self.labels[e].depth = self.unwind.n();
+        self.stmt(S_LABEL, 2, self.labels[e].label, 0);
+        self.f.nlabels += 1;
+        self.next()?;
+        self.next()
+    }
     fn labelled(&mut self) -> Res {
-        self.attributes(&mut Attr::default())?;
+        let mut at = Attr::default();
+        self.attributes(&mut at)?;
         if self.tok.k() == RC {
             return Ok(());
         }
         if self.starts_type(self.tok) && !(self.tok.k() == IDENT && self.peek()?.k() == COLON) {
-            return self.local_declaration();
+            return self.local_declaration(&at);
         }
         self.statement()
     }
-    pub(crate) fn statement(&mut self) -> Res {
-        self.check_depth()?;
-        let k = self.tok.k();
-        match k {
-            LC => {
-                self.block(false)?;
-                self.next()?;
-            }
+    fn choice_or_loop(&mut self) -> Res {
+        match self.tok.k() {
             K_IF => {
                 self.next()?;
                 self.expect(LP)?;
@@ -945,7 +980,7 @@ impl Tu {
                 self.expect(RP)?;
                 let nlabels = self.f.nlabels;
                 self.f.weight = (weight * 3 / 4).max(1);
-                self.statement()?;
+                self.in_scope(Self::statement)?;
                 let dropped = known == Some(false) && nlabels == self.f.nlabels;
                 if dropped {
                     self.rewind(mark);
@@ -958,7 +993,7 @@ impl Tu {
                         self.jmp(end);
                         self.place(other);
                     }
-                    self.statement()?;
+                    self.in_scope(Self::statement)?;
                     if known == Some(true) && nlabels == self.f.nlabels {
                         self.rewind(mark);
                     }
@@ -968,7 +1003,6 @@ impl Tu {
                 }
                 self.f.weight = weight;
             }
-            K_RETURN => self.return_statement()?,
             K_WHILE => {
                 self.next()?;
                 self.expect(LP)?;
@@ -978,18 +1012,15 @@ impl Tu {
                 self.next()?;
                 self.expect(LP)?;
                 while self.eat(K_EXTENSION)? {}
-                if self.starts_type(self.tok) {
-                    let (syms, unwind) = (self.syms.n(), self.unwind.n());
-                    self.depth += 1;
+                if self.starts_type(self.tok) || matches!(self.tok.k(), LB | K_STATIC_ASSERT) {
+                    let unwind = self.unwind.n();
                     self.open_scope(false);
-                    self.local_declaration()?;
+                    self.local_declaration(&Attr::default())?;
                     self.tested_loop(true)?;
                     if self.unwind.n() != unwind {
                         self.leave_block(unwind);
                     }
                     self.close_scope();
-                    self.depth -= 1;
-                    self.pop_syms(syms);
                     return Ok(());
                 }
                 if self.tok.k() != SEMI {
@@ -1000,7 +1031,7 @@ impl Tu {
                 self.expect(SEMI)?;
                 self.tested_loop(true)?;
             }
-            K_DO => {
+            _ => {
                 self.next()?;
                 let (top, cont, end) = (self.label(), self.label(), self.label());
                 let weight = self.f.weight;
@@ -1027,7 +1058,20 @@ impl Tu {
                 self.expect(SEMI)?;
                 self.place(end);
             }
-            K_SWITCH => self.switch()?,
+        }
+        Ok(())
+    }
+    pub(crate) fn statement(&mut self) -> Res {
+        self.check_depth()?;
+        let k = self.tok.k();
+        match k {
+            LC => {
+                self.block(false)?;
+                self.next()?;
+            }
+            K_IF | K_WHILE | K_FOR | K_DO => self.in_scope(Self::choice_or_loop)?,
+            K_RETURN => self.return_statement()?,
+            K_SWITCH => self.in_scope(Self::switch)?,
             K_CASE => {
                 // A run of cases shares a label.
                 let l = self.label();
@@ -1093,20 +1137,15 @@ impl Tu {
             SEMI => self.next()?,
             K_ASM => self.asm_statements(1)?,
             K_STATIC_ASSERT => self.static_assert()?,
-            K_ATTRIBUTE => {
+            K_ATTRIBUTE | LB => {
                 self.attributes(&mut Attr::default())?;
+                if self.tok.k() == LB {
+                    return self.err("expression expected");
+                }
                 self.statement()?;
             }
             IDENT if self.peek()?.k() == COLON => {
-                let e = self.label_entry(self.tok.v())?;
-                if self.labels[e].depth != u32::MAX {
-                    return self.err("duplicate label");
-                }
-                self.labels[e].depth = self.unwind.n();
-                self.stmt(S_LABEL, 2, self.labels[e].label, 0);
-                self.f.nlabels += 1;
-                self.next()?;
-                self.next()?;
+                self.define_label()?;
                 self.labelled()?;
             }
             IDENT if self.is_keyword_of_microsoft(S_TRY) => self.try_statement()?,

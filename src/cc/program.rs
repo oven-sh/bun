@@ -151,6 +151,7 @@ pub struct Options {
     pub(crate) features: Features,
     pub(crate) common: bool,
     pub(crate) gnu89_inline: bool,
+    pub(crate) is_c23: bool,
     pub(crate) ms_bitfields: bool,
     pub(crate) ms_extensions: bool,
     pub(crate) no_builtin: bool,

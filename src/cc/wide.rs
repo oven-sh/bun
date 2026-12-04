@@ -18,6 +18,11 @@ impl Tu {
         };
         let b = self.add_off(a, 8);
         let vol = e.ty & Q_VOL != 0;
+        if e.ty & 3 == Q_CONST
+            && let (Some(lo), Some(hi)) = (self.constant_at(I64, a), self.constant_at(I64, b))
+        {
+            return pair(lo, hi, e.ty);
+        }
         let (lo, hi) = (self.load(I64, a, vol), self.load(I64, b, vol));
         self.stashed(lo, hi, e.ty)
     }

@@ -72,6 +72,18 @@ pub(crate) fn pair(n: u32, aux: u32, ty: Ty) -> Ex {
         ..rvx(n, ty & !3)
     }
 }
+#[inline(always)]
+pub(crate) fn member_at(n: u32, ty: Ty, m: Member) -> Ex {
+    Ex {
+        n,
+        ty,
+        aux: m.unit as u32,
+        k: E_MEM,
+        fl: if m.is_bf { X_BITFIELD } else { 0 },
+        bfo: m.bfo,
+        bfw: m.bfw,
+    }
+}
 static PREC: [u8; 256] = {
     let mut t = [0u8; 256];
     t[STAR as usize] = 10;
@@ -685,10 +697,14 @@ impl Tu {
             if mt < AGG {
                 let vol = e.ty & Q_VOL != 0;
                 if e.fl & X_BITFIELD != 0 {
-                    let n = self.load_unit(e.aux as u8, e.n, vol);
+                    let known = match e.ty & 3 {
+                        Q_CONST => self.constant_at(e.aux as u8, e.n),
+                        _ => None,
+                    };
+                    let n = known.unwrap_or_else(|| self.load_unit(e.aux as u8, e.n, vol));
                     return Ok(self.extract_bits(n, e, e.bfo));
                 }
-                if e.ty & 3 == Q_CONST
+                if (e.ty & 3 == Q_CONST || self.in_static != 0)
                     && let Some(n) = self.constant_at(mt, e.n)
                 {
                     return Ok(rvx(n, e.ty & !3));
@@ -743,18 +759,24 @@ impl Tu {
     }
     pub(crate) fn constant_at(&mut self, mt: u8, address: u32) -> Option<u32> {
         let (d, l) = (*self.nd(address), &mut self.g.link);
-        if d.op != GADDR || l.syms[d.a].fl & G_CONSTANT == 0 || mt > F64 {
+        if d.op != GADDR || (l.syms[d.a].fl & G_CONSTANT == 0 && d.a != 0) || mt > F80 {
             return None;
         }
         let (object, size) = (l.syms[d.a], MT_SIZE[mt as usize] as usize);
-        let offset = u32::try_from(d.imm()).ok()?;
-        if offset as usize + size > object.size as usize {
+        let mut at = u32::try_from(d.imm()).ok()?;
+        if d.a != 0 && at as usize + size <= object.size as usize {
+            at += (object.addr - l.base) as u32;
+        } else if d.a != 0 || self.in_static == 0 || !l.holds_literals(at, size as u32) {
             return None;
         }
-        let mut bytes = [0; 8];
-        l.read((object.addr - l.base) as u32 + offset, &mut bytes[..size]);
-        let bits = i64::from_le_bytes(bytes);
+        let mut bytes = [0; 16];
+        l.read(at, &mut bytes[..size]);
+        let bits = i128::from_le_bytes(bytes) as i64;
         let number = match mt {
+            F80 => {
+                let format = self.g.options.target.long_double()?;
+                return Some(self.long_double(LongDouble::from_bytes(format, bytes)));
+            }
             F32 => f32::from_bits(bits as u32) as f64,
             F64 => f64::from_bits(bits as u64),
             I8 => return Some(self.iconst(I32, bits as i8 as i64)),
@@ -1474,11 +1496,12 @@ impl Tu {
         })
     }
     extern "C" fn is_null(&self, e: Ex) -> bool {
-        e.k == E_RV
+        (e.k == E_RV
             && e.fl & X_FOLDED == 0
             && self.is_const(e.n)
             && self.nd(e.n).imm() == 0
-            && (self.kind(e.ty) != KPTR || self.t(e.ty).base == T_VOID)
+            && (self.kind(e.ty) != KPTR || self.t(e.ty).base == T_VOID))
+            || self.t(e.ty).fl & TF_NULLPTR != 0
     }
     extern "C" fn cond_type(&mut self, a: Ex, b: Ex) -> Res<Ty> {
         let (x, y) = (self.kind(a.ty), self.kind(b.ty));
@@ -1889,37 +1912,49 @@ impl Tu {
             _ => e.ty,
         }
     }
-    /// The type of an operand that is not evaluated.
-    pub(crate) extern "C" fn unevaluated(&mut self, unary: bool) -> Res<Ex> {
+    /// The operand of this keyword, which is not evaluated unless its type is yet to be computed.
+    pub(crate) extern "C" fn unevaluated(&mut self, keyword: u8) -> Res<Ex> {
         let mark = self.mark();
-        let e = if unary { self.unary()? } else { self.expr()? };
+        let e = match keyword {
+            K_TYPEOF => self.expr()?,
+            _ => self.unary()?,
+        };
         let ty = self.type_of(e);
-        if self.kind(ty) != KVLA {
+        if match keyword {
+            K_TYPEOF => self.is_variably_modified(ty),
+            _ => keyword == K_SIZEOF && self.kind(ty) == KVLA,
+        } {
+            self.discard(e)?;
+        } else {
             self.rewind(mark);
         }
         Ok(Ex { ty, ..e })
     }
-    extern "C" fn size_or_align(&mut self, is_size: bool) -> Res<Ex> {
-        self.next()?;
+    /// The keyword has been read.
+    extern "C" fn size_or_align(&mut self, keyword: u8) -> Res<Ex> {
+        let is_size = keyword == K_SIZEOF;
         let ty;
         if self.tok.k() == LP && {
             let t = self.peek()?;
             self.starts_type(t)
         } {
             self.next()?;
-            let t = self.type_name()?;
+            let mark = self.mark();
+            let s = self.type_name_with_storage()?;
             self.expect(RP)?;
             ty = if self.tok.k() == LC {
-                let mark = self.mark();
-                let e = self.compound_literal(t)?;
+                let e = self.compound_literal(&s)?;
                 let e = self.postfix(e)?;
-                self.rewind(mark);
+                self.discard(e)?;
                 e.ty
             } else {
-                t
+                s.ty
             };
+            if !is_size || self.kind(ty) != KVLA {
+                self.rewind(mark);
+            }
         } else {
-            let e = self.unevaluated(true)?;
+            let e = self.unevaluated(keyword)?;
             ty = e.ty;
             if !is_size && e.k == E_VAR {
                 return Ok(rvx(
@@ -1953,13 +1988,13 @@ impl Tu {
             LP => {
                 self.next()?;
                 if self.starts_type(self.tok) {
-                    let ty = self.type_name()?;
+                    let s = self.type_name_with_storage()?;
                     self.expect(RP)?;
                     if self.tok.k() != LC {
                         let e = self.unary()?;
-                        return self.cast(e, ty);
+                        return self.cast(e, s.ty);
                     }
-                    self.compound_literal(ty)?
+                    self.compound_literal(&s)?
                 } else if self.tok.k() == LC {
                     self.stmt_expr()?
                 } else {
@@ -2009,6 +2044,7 @@ impl Tu {
                 rvx(
                     self.iconst(I32, v),
                     match pfx {
+                        b'8' => T_UCHAR,
                         b'u' => T_USHORT,
                         b'U' => T_UINT,
                         b'L' => self.t_wchar,
@@ -2039,8 +2075,10 @@ impl Tu {
                 let one = rvx(self.iconst(I32, 1), T_INT);
                 self.assign_op(e, if k == INC { PLUS } else { MINUS }, one, false)
             }
-            K_SIZEOF => self.size_or_align(true),
-            K_ALIGNOF => self.size_or_align(false),
+            K_SIZEOF | K_ALIGNOF => {
+                self.next()?;
+                self.size_or_align(k)
+            }
             K_EXTENSION => {
                 self.next()?;
                 self.unary()
@@ -2132,8 +2170,12 @@ impl Tu {
         self.next()?;
         self.expect(LP)?;
         let mark = self.mark();
-        let c = self.assignment()?;
-        let ty = self.rv(c)?.ty & !3;
+        let ty = if self.starts_type(self.tok) {
+            self.type_name()?
+        } else {
+            let c = self.assignment()?;
+            self.rv(c)?.ty & !3
+        };
         self.rewind(mark);
         let (mut found, mut exact) = (None, false);
         while self.eat(lex::COMMA)? {
@@ -2204,7 +2246,10 @@ impl Tu {
     #[inline(never)]
     extern "C" fn float_number(&mut self, at: u32) -> Res<Ex> {
         let text = self.spell(Tok::new(NUM, 0, at));
-        if let Some(mark) = bun_highway::index_of_any_char(text, b"iIjJ") {
+        if bun_highway::index_of_char(text, b'\'').is_some() {
+            let at = self.without_separators(at);
+            return self.number_at(at);
+        } else if let Some(mark) = bun_highway::index_of_any_char(text, b"iIjJ") {
             let without = [&text[..mark], &text[mark + 1..]].concat();
             let at = self.g.text.add(&[&without]);
             let (real, imaginary) = (rvx(self.iconst(I32, 0), T_INT), self.number_at(at)?);
@@ -2254,7 +2299,7 @@ impl Tu {
     pub(crate) fn string_bytes(&mut self, out: &mut Vec<u8>) -> Res<Ty> {
         let mut parts = [0u32; 8];
         let mut more = Vec::new();
-        let (mut n, mut ty) = (0, T_CHAR);
+        let (mut n, mut ty, mut narrow) = (0, T_CHAR, T_CHAR);
         while self.tok.k() == STR || self.takes_name_of_function_for_string() {
             if n < 8 {
                 parts[n] = self.tok.v()
@@ -2266,6 +2311,7 @@ impl Tu {
                 [b'L', _] => ty = self.t_wchar,
                 [b'U', _] => ty = T_UINT,
                 [b'u', b'"'] => ty = T_USHORT,
+                [b'u', b'8'] if self.g.options.is_c23 => narrow = T_UCHAR,
                 _ => {}
             }
             self.next()?;
@@ -2316,7 +2362,7 @@ impl Tu {
             }
         }
         out.extend_from_slice(&[0; 4][..self.t(ty).size as usize]);
-        Ok(ty)
+        Ok(if ty == T_CHAR { narrow } else { ty })
     }
     extern "C" fn string(&mut self) -> Res<Ex> {
         let mut buf = std::mem::take(&mut self.g.link.strbuf);
@@ -2369,6 +2415,13 @@ impl Tu {
         {
             return Ok(e);
         }
+        match self.name(id) {
+            b"false" => return Ok(rvx(self.iconst(I32, 0), T_BOOL)),
+            b"true" => return Ok(rvx(self.iconst(I32, 1), T_BOOL)),
+            b"nullptr" => return Ok(rvx(self.iconst(I64, 0), self.t_nullptr)),
+            b"alignof" => return self.size_or_align(K_ALIGNOF),
+            _ => {}
+        }
         if !is_called {
             let message = format!("{} is not declared", lossy(self.name(id)));
             return self.err_at(At::Previous(name), &message);
@@ -2405,15 +2458,7 @@ impl Tu {
                     let m = self.identifier()?;
                     let m = self.find_member(e.ty, m)?;
                     self.next()?;
-                    e = Ex {
-                        n: self.add_off(e.n, m.off as i64),
-                        ty: m.ty | e.ty & 3,
-                        aux: m.unit as u32,
-                        k: E_MEM,
-                        fl: if m.is_bf { X_BITFIELD } else { 0 },
-                        bfo: m.bfo,
-                        bfw: m.bfw,
-                    };
+                    e = member_at(self.add_off(e.n, m.off as i64), m.ty | e.ty & 3, m);
                 }
                 LP => e = self.call(e)?,
                 LB if e.k != E_COND && self.is_vector(e.ty) => e = self.subscript_of_vector(e)?,

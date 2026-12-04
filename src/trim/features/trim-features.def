@@ -59,7 +59,7 @@ trim-feature ipc : Ipc ProcessIpc
   about "IPC with the parent process that started the executable with `ipc` or `fork()`: `process.send()`, `process.disconnect()`, `process.channel`, `process.connected`, and the `\"message\"` and `\"disconnect\"` events. Without it, the executable runs as if it was started without an IPC channel."
   saves 0.0 0.0
 
-trim-feature native-code : Ffi NativeAddons SqliteExtensions
+trim-feature native-code : Ffi CCompiler NativeAddons SqliteExtensions
   about "Everything that loads native code: `bun:ffi`, `process.dlopen()`, `.node` addons, and `Database.loadExtension()` in `bun:sqlite`. Includes `\"ffi\"` and `\"native-addons\"`. Without it, `loadExtension()` throws an `SQLiteError`. On macOS, `\"sqlite\"` loads native code too: the system's SQLite library."
   saves 0.7 0.5
 
@@ -125,7 +125,7 @@ trim-feature html-rewriter : HtmlRewriter
   about "`HTMLRewriter`."
   saves 0.0 0.0
 
-trim-feature ffi : Ffi
+trim-feature ffi : Ffi CCompiler
   about "`bun:ffi` and its C compiler. Included in `\"native-code\"`."
   saves 0.7 0.5
 

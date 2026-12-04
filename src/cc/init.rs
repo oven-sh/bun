@@ -1,3 +1,4 @@
+use crate::decl::{A_THREAD, Spec};
 use crate::expr::*;
 use crate::float::LongDouble;
 use crate::ir::*;
@@ -12,6 +13,14 @@ pub(crate) struct Level {
     off: i64,
     i: i64,
 }
+#[derive(Copy, Clone)]
+pub(crate) enum Initializer {
+    Absent,
+    InText,
+    Read(Ex),
+}
+/// Of a designator: the distance between the elements, and how many lie ahead of the last one.
+type Range = [i64; 2];
 struct Dest {
     at: u32,   // of an object that lives as long as the program
     base: u32, // or the node with the address
@@ -131,6 +140,25 @@ impl Tu {
             && self.is_int(self.t(ty).base)
             && self.t(self.t(ty).base).size == self.t(self.t(e.ty).base).size
     }
+    fn is_array_like(&self, ty: Ty, e: Ex) -> bool {
+        let (from, to) = (self.t(e.ty), self.t(ty));
+        e.k == E_MEM
+            && from.kind == KARRAY
+            && from.size >= 0
+            && self.compatible(from.base & !3, to.base & !3)
+    }
+    fn copy_static(&mut self, to: u32, e: Ex, size: i64) -> Res {
+        let (d, l) = (*self.nd(e.n), &mut self.g.link);
+        if d.op != GADDR || l.address(d.a) == 0 {
+            return self.err("initializer is not constant");
+        }
+        let from = (l.address(d.a).wrapping_add_signed(d.imm())).wrapping_sub(l.base);
+        if from >= (BYTES_OF_PROGRAM as i64 - size) as u64 {
+            return self.err("bad initializer");
+        }
+        l.replicate(from as u32, to, size as usize, Noted::default());
+        Ok(())
+    }
     #[inline(always)]
     fn check_room(&mut self, d: &Dest, off: i64, size: i64) -> Res {
         if off + size > d.room {
@@ -163,12 +191,15 @@ impl Tu {
                 self.clear(d, off, t.size);
             }
         }
-        if self.is_char_array(ty, e) {
+        let is_string = self.is_char_array(ty, e);
+        if is_string || (t.kind == KARRAY && self.is_array_like(ty, e)) {
             let have = self.t(e.ty).size;
             let n = if t.size < 0 { have } else { have.min(t.size) };
             d.end = d.end.max(off + n);
             d.high = d.high.max(off + n);
-            if d.at != 0 {
+            if d.at != 0 && !is_string {
+                self.copy_static(d.at + off as u32, e, n)?;
+            } else if d.at != 0 {
                 let from = self.nd(e.n).imm() as u32;
                 self.g.link.copy(from, d.at + off as u32, n as usize);
                 self.g.link.drop_string(from, have as u32);
@@ -181,16 +212,9 @@ impl Tu {
             return Ok(self.t(e.ty).len);
         }
         d.high = d.high.max(off + if m.is_bf { 0 } else { t.size });
+        d.end = d.end.max(d.high);
         if d.at == 0 {
-            let l = Ex {
-                n: self.add_off(d.base, off),
-                ty: ty & !Q_CONST,
-                aux: m.unit as u32,
-                k: E_MEM,
-                fl: if m.is_bf { X_BITFIELD } else { 0 },
-                bfo: m.bfo,
-                bfw: m.bfw,
-            };
+            let l = member_at(self.add_off(d.base, off), ty & !Q_CONST, m);
             let e = self.rv(e)?;
             if !m.is_bf {
                 d.covered += t.size;
@@ -206,16 +230,7 @@ impl Tu {
             if !m.is_bf {
                 self.write_static(p, t.mt, n)?;
             } else if self.is_const(n) {
-                let mask = (u64::MAX >> (64 - m.bfw)) << m.bfo;
-                let (v, mut old) = ((self.nd(n).imm() as u64) << m.bfo, [0u8; 8]);
-                let size = if m.unit >= 16 {
-                    m.unit - 16
-                } else {
-                    MT_SIZE[m.unit as usize]
-                } as usize;
-                self.g.link.read(p, &mut old[..size]);
-                let new = u64::from_le_bytes(old) & !mask | v & mask;
-                self.g.link.write(p, &new.to_le_bytes()[..size]);
+                self.write_bits(p, m, self.nd(n).imm() as u64);
             } else {
                 return self.err("initializer is not constant");
             }
@@ -228,21 +243,13 @@ impl Tu {
             };
             self.write_static(p, mt, w.n)?;
             self.write_static(p + t.size as u32 / 2, mt, w.aux)?;
-        } else if self.nd(e.n).op == GADDR && self.g.link.address(self.nd(e.n).a) != 0 {
-            let from = (self.g.link.address(self.nd(e.n).a))
-                .wrapping_add_signed(self.nd(e.n).imm())
-                .wrapping_sub(self.g.link.base);
-            if e.k != E_MEM
-                || t.size < 0
-                || !(self.compatible(e.ty & !3, ty & !3) || t.kind == KVECTOR)
-                || from >= (BYTES_OF_PROGRAM as i64 - t.size) as u64
-            {
-                return self.err("bad initializer");
-            }
-            let l = &mut self.g.link;
-            l.replicate(from as u32, p, t.size as usize, Noted::default());
+        } else if e.k == E_MEM
+            && t.size >= 0
+            && (self.compatible(e.ty & !3, ty & !3) || t.kind == KVECTOR)
+        {
+            self.copy_static(p, e, t.size)?;
         } else {
-            return self.err("initializer is not constant");
+            return self.err("bad initializer");
         }
         Ok(0)
     }
@@ -304,14 +311,13 @@ impl Tu {
         }
         false
     }
-    /// Returns how many more elements the last designator names.
+    /// A range stands for its last element.
     #[inline(never)]
-    fn designation(&mut self) -> Res<i64> {
-        let mut more = 0;
+    fn designation(&mut self, ranges: &mut Vec<Range>) -> Res {
         loop {
             if self.eat(LB)? {
                 let i = self.const_int()?;
-                more = if self.eat(ELLIPSIS)? {
+                let more = if self.eat(ELLIPSIS)? {
                     self.const_int()?.saturating_sub(i)
                 } else {
                     0
@@ -325,7 +331,10 @@ impl Tu {
                 {
                     return self.err("bad array designator");
                 }
-                self.levels.last().i = i;
+                if more != 0 {
+                    ranges.push([self.t(t.base).size, more]);
+                }
+                self.levels.last().i = i + more;
             } else {
                 let old = !self.eat(DOT)?;
                 if !self.is_record(self.levels[self.levels.n() - 1].ty)
@@ -336,16 +345,12 @@ impl Tu {
                 }
                 self.next()?;
                 if old {
-                    self.expect(COLON)?;
-                    return Ok(0);
+                    return self.expect(COLON);
                 }
             }
             if self.tok.k() != LB && self.tok.k() != DOT {
                 self.eat(ASSIGN)?;
-                return Ok(more);
-            }
-            if more != 0 {
-                return self.err("unsupported: range ahead of a designator");
+                return Ok(());
             }
             let (ty, off, _) = self.element(self.levels[self.levels.n() - 1]);
             self.levels.push(Level { ty, off, i: 0 });
@@ -399,14 +404,14 @@ impl Tu {
         let base = self.levels.add(Level { ty, off, i: 0 });
         let mut len = 0;
         while self.tok.k() != RC {
-            let mut more = 0;
+            let mut ranges = Vec::new();
             let nodes = self.ir.nodes.n();
             if self.tok.k() == DOT
                 || self.tok.k() == LB
                 || (self.tok.k() == IDENT && t.kind != KARRAY && self.peek()?.k() == COLON)
             {
                 self.levels.truncate(base + 1);
-                more = self.designation()?;
+                self.designation(&mut ranges)?;
             } else {
                 let mut room = self.has_element();
                 while !room && self.levels.n() > base + 1 {
@@ -431,7 +436,6 @@ impl Tu {
             }
             let level = self.levels.n() - 1;
             let (mut ety, mut eoff, mut em) = self.element(self.levels[level]);
-            let (first_ty, first_off) = (ety, eoff);
             if self.tok.k() == LC {
                 self.initializer(d, ety, eoff, em)?;
             } else {
@@ -463,27 +467,8 @@ impl Tu {
                 }
                 self.init_store(d, ety, eoff, em, e)?;
             }
-            if more != 0 {
-                let size = self.t(first_ty).size;
-                self.check_room(d, first_off, size.saturating_mul(more + 1).min(1 << 40))?;
-                for i in 1..=more {
-                    if d.at == 0 {
-                        let (to, from) = (
-                            self.add_off(d.base, first_off + i * size),
-                            self.add_off(d.base, first_off),
-                        );
-                        let c = self.copy(to, from, size);
-                        self.eval(c);
-                    } else {
-                        self.clear(d, first_off + i * size, size);
-                        let from = d.at + first_off as u32;
-                        let to = from + (i * size) as u32;
-                        self.g.link.replicate(from, to, size as usize, d.noted);
-                    }
-                }
-                d.revisits = true;
-                d.high = d.high.max(first_off + (more + 1) * size);
-                self.levels[level].i += more;
+            if !ranges.is_empty() {
+                self.repeat(d, &ranges, ety, eoff, em)?;
             }
             len = len.max(self.levels[base].i + 1);
             self.advance();
@@ -504,7 +489,52 @@ impl Tu {
         }
         Ok(len)
     }
-    fn skip_braces(&mut self) -> Res {
+    /// What the last elements of the ranges have been given goes to the others.
+    #[cold]
+    fn repeat(&mut self, d: &mut Dest, ranges: &[Range], ty: Ty, off: i64, m: Member) -> Res {
+        let size = self.t(ty).size.max(0);
+        self.check_room(d, off, size)?;
+        let count = ranges
+            .iter()
+            .map(|it| it[1] + 1)
+            .fold(1, i64::saturating_mul);
+        (d.revisits, d.high) = (true, d.high.max(off + size));
+        d.end = d.end.max(d.high);
+        for mut i in 1..count.min(d.room) {
+            let mut to = off;
+            for [distance, more] in ranges {
+                to -= i % (more + 1) * distance;
+                i /= more + 1;
+            }
+            if d.at == 0 {
+                let (to, from) = (self.add_off(d.base, to), self.add_off(d.base, off));
+                if m.is_bf {
+                    let s = self.assign(member_at(to, ty & !3, m), member_at(from, ty & !3, m))?;
+                    self.discard(s)?;
+                } else {
+                    let c = self.copy(to, from, size);
+                    self.eval(c);
+                }
+            } else if m.is_bf {
+                let (mut bytes, size) = ([0; 8], bytes_of_unit(m.unit));
+                self.g.link.read(d.at + off as u32, &mut bytes[..size]);
+                self.write_bits(d.at + to as u32, m, u64::from_le_bytes(bytes) >> m.bfo);
+            } else {
+                self.clear(d, to, size);
+                let (from, to) = (d.at + off as u32, d.at + to as u32);
+                self.g.link.replicate(from, to, size as usize, d.noted);
+            }
+        }
+        Ok(())
+    }
+    fn write_bits(&mut self, p: u32, m: Member, v: u64) {
+        let (mask, size) = ((u64::MAX >> (64 - m.bfw)) << m.bfo, bytes_of_unit(m.unit));
+        let mut old = [0; 8];
+        self.g.link.read(p, &mut old[..size]);
+        let new = u64::from_le_bytes(old) & !mask | v << m.bfo & mask;
+        self.g.link.write(p, &new.to_le_bytes()[..size]);
+    }
+    pub(crate) fn skip_braces(&mut self) -> Res {
         let mut depth = 0;
         loop {
             depth += (self.tok.k() == LC) as i32 - (self.tok.k() == RC) as i32;
@@ -519,7 +549,7 @@ impl Tu {
         t.kind == KSTRUCT && t.n != 0 && self.t(self.members[t.first + t.n - 1].ty).size < 0
     }
     /// Returns the type, which is complete by now.
-    pub(crate) fn static_init(&mut self, g: u32, ty: Ty, align: u32) -> Res<Ty> {
+    pub(crate) fn static_init(&mut self, g: u32, ty: Ty, align: u32, read: Option<Ex>) -> Res<Ty> {
         self.require_initializable_type(ty)?;
         let t = *self.t(ty);
         let open = t.size < 0 || self.has_flexible_member(ty);
@@ -545,7 +575,10 @@ impl Tu {
         let mark = self.mark();
         self.init_depth += open as u32;
         self.in_static += 1;
-        let len = self.initializer(&mut d, ty, 0, NO_MEMBER)?;
+        let len = match read {
+            Some(e) => self.init_store(&mut d, ty, 0, NO_MEMBER, e)?,
+            None => self.initializer(&mut d, ty, 0, NO_MEMBER)?,
+        };
         self.in_static -= 1;
         self.init_depth -= open as u32;
         self.rewind(mark);
@@ -605,6 +638,8 @@ impl Tu {
         if t.size < 0 {
             ty = self.array_of(t.base, len)? | l.ty & 3;
             self.ir.vars[base.a].size = d.end as u32;
+        } else if d.end > t.size {
+            return self.err("only a static object has room for its flexible array member");
         }
         let size = d.end;
         if size == 0 || (d.covered == size && d.constants <= 12 && !d.revisits) {
@@ -647,13 +682,17 @@ impl Tu {
         };
         Ok(ty)
     }
-    pub(crate) extern "C" fn compound_literal(&mut self, ty: Ty) -> Res<Ex> {
-        let t = *self.t(ty);
+    pub(crate) fn compound_literal(&mut self, s: &Spec) -> Res<Ex> {
+        let (ty, t) = (s.ty, *self.t(s.ty));
+        if s.at.fl & A_THREAD != 0 || (s.storage == K_STATIC && !self.is_outside_of_code()) {
+            return self.static_literal(s);
+        }
         if self.is_outside_of_code() {
             let g = self.g.link.local(b"", false);
             let noted = self.g.link.noted();
-            let ty = self.static_init(g, ty, t.align)?;
-            if t.kind == KVECTOR && noted == self.g.link.noted() {
+            let ty = self.static_init(g, ty, t.align.max(s.at.align), None)?;
+            let is_constant = t.mt != AGG || t.kind == KVECTOR || ty & Q_CONST != 0;
+            if is_constant && noted == self.g.link.noted() {
                 self.g.link.syms[g].fl |= G_CONSTANT;
             }
             return Ok(memx(self.gaddr(g, 0), ty));
@@ -668,7 +707,7 @@ impl Tu {
         }
         self.require_initializable_type(ty)?;
         self.take_from_frame(t.size)?;
-        let v = self.block_var(AGG, t.size.max(0) as u32, t.align);
+        let v = self.block_var(AGG, t.size.max(0) as u32, t.align.max(s.at.align));
         let l = memx(self.laddr(v, 0), ty);
         let ty = self.local_init(l)?;
         Ok(Ex { ty, ..l })
@@ -680,6 +719,12 @@ impl Tu {
             self.ir.vars[v].scope = self.ir.scopes[self.f.expr_scope].parent;
         }
         v
+    }
+}
+fn bytes_of_unit(unit: u8) -> usize {
+    match unit {
+        ..16 => MT_SIZE[unit as usize] as usize,
+        _ => unit as usize - 16,
     }
 }
 const NO_MEMBER: Member = Member {

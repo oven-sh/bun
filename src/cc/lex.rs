@@ -149,7 +149,7 @@ keywords! { KW0;
     K_BOOL "_Bool", K_INT128 "__int128", K_COMPLEX "_Complex", K_STRUCT "struct", K_UNION "union", K_ENUM "enum", K_TYPEOF "typeof", K_TYPEOF_UNQUAL "typeof_unqual", K_AUTOTYPE "__auto_type",
     K_VALIST "__builtin_va_list", K_FLOAT128 "__float128",
     K_CONST "const", K_VOLATILE "volatile", K_RESTRICT "restrict", K_ATOMIC "_Atomic", K_ATTRIBUTE "__attribute__", K_ALIGNAS "_Alignas",
-    K_TYPEDEF "typedef", K_EXTERN "extern", K_STATIC "static", "auto", K_REGISTER "register", K_THREAD "_Thread_local", K_INLINE "inline", K_NORETURN "_Noreturn",
+    K_TYPEDEF "typedef", K_EXTERN "extern", K_STATIC "static", K_REGISTER "register", K_AUTO "auto", K_CONSTEXPR "_Constexpr", K_THREAD "_Thread_local", K_INLINE "inline", K_NORETURN "_Noreturn",
     K_EXTENSION "__extension__",
     K_IF "if", K_ELSE "else", K_WHILE "while", K_DO "do", K_FOR "for", K_SWITCH "switch", K_CASE "case", K_DEFAULT "default", K_BREAK "break", K_CONTINUE "continue",
     K_GOTO "goto", K_RETURN "return", K_SIZEOF "sizeof", K_ALIGNOF "_Alignof", K_GENERIC "_Generic", K_STATIC_ASSERT "_Static_assert", K_ASM "__asm__", K_LABEL "__label__",
@@ -169,6 +169,8 @@ pub(crate) static ALIASES: &[(&str, u8)] = &[
     ("__inline__", K_INLINE),
     ("__typeof__", K_TYPEOF),
     ("__typeof", K_TYPEOF),
+    ("__typeof_unqual__", K_TYPEOF_UNQUAL),
+    ("__typeof_unqual", K_TYPEOF_UNQUAL),
     ("__attribute", K_ATTRIBUTE),
     ("__declspec", K_ATTRIBUTE),
     ("asm", K_ASM),
@@ -183,6 +185,17 @@ pub(crate) static ALIASES: &[(&str, u8)] = &[
     ("__real", K_REAL),
     ("__imag", K_IMAG),
 ];
+
+/// Those of C23, which count for as long as the program does not declare them. They are declared like the names of types.
+pub(crate) static SOFT_KEYWORDS: &[(&str, u8)] = &[
+    ("alignas", K_ALIGNAS),
+    ("bool", K_BOOL),
+    ("constexpr", K_CONSTEXPR),
+    ("static_assert", K_STATIC_ASSERT),
+    ("thread_local", K_THREAD),
+];
+/// What is special about them.
+pub(crate) const SOFT: u8 = 255;
 
 /// An entry of the hash table. Its index is the number of the identifier.
 #[derive(Copy, Clone)]
@@ -247,6 +260,7 @@ impl Ident {
     }
 }
 
+const IS_DIGRAPH: u32 = 1 << 31;
 /// Zeros around the text, so that a look ahead or back finds something.
 const MARGIN: usize = 160;
 
@@ -376,7 +390,7 @@ const fn classes() -> ([u8; 256], [u8; 256]) {
             b'0'..=b'9' => C_DIGIT,
             b' ' | b'\t' | b'\r' | 11 | 12 => C_SPACE,
             b'\n' => C_NL,
-            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b';' | b',' | b'~' | b'?' | b':' => C_SINGLE,
+            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b';' | b',' | b'~' | b'?' => C_SINGLE,
             0 => C_NUL,
             _ => C_OP,
         };
@@ -391,7 +405,6 @@ const fn classes() -> ([u8; 256], [u8; 256]) {
             b',' => COMMA,
             b'~' => TILDE,
             b'?' => QUEST,
-            b':' => COLON,
             _ => 0,
         };
         i += 1;
@@ -471,10 +484,11 @@ static UP_TO_SLASH: ByteSet = all_but(*b"\0/");
 static UP_TO_NEWLINE: ByteSet = all_but(*b"\0\n");
 static IN_STRING: ByteSet = all_but(*b"\0\n\"\\");
 static IN_CHARACTER: ByteSet = all_but(*b"\0\n'\\");
-static IN_DIRECTIVE: ByteSet = all_but(*b"\0\n\"'/{}");
-static SWITCHED_OFF: ByteSet = all_but(*b"\0\"#'/");
-static IN_BRACES: ByteSet = all_but(*b"\0\"#'/{}");
-static IN_PARENTHESES: ByteSet = all_but(*b"\0\"#'()/");
+static IN_DIRECTIVE: ByteSet = all_but(*b"\0\n\"%'/{}");
+static SWITCHED_OFF: ByteSet = all_but(*b"\0\"#%'/");
+static IN_BRACES: ByteSet = all_but(*b"\0\"#%'/{}");
+static IN_EITHER: ByteSet = all_but(*b"\0\"#%'()/{}");
+static IN_PARENTHESES: ByteSet = all_but(*b"\0\"#%'()/");
 
 #[inline(always)]
 fn behind(set: &ByteSet, s: &[u8], p: usize) -> usize {
@@ -511,9 +525,37 @@ fn skip_line_comment(s: &[u8], mut p: usize) -> usize {
         p += 1;
     }
 }
+#[cold]
+fn word_ahead_of(s: &[u8], p: usize) -> &[u8] {
+    let is_part = |c: &&u8| is_id(**c) || matches!(c, b'.' | b'\'');
+    let word = &s[p - s[..p].iter().rev().take_while(is_part).count()..p];
+    &word[word.iter().take_while(|&&c| !is_id(c)).count()..]
+}
+fn is_prefix_of_raw_string(word: &[u8]) -> bool {
+    matches!(word, b"R" | b"LR" | b"uR" | b"UR" | b"u8R")
+}
+/// `p` is behind the opening quote. Returns the characters, and where the literal ends.
+#[cold]
+fn parts_of_raw_string(s: &[u8], p: usize) -> Option<(&[u8], usize)> {
+    let open = p + bun_highway::index_of_any_char(&s[p..p + 17], b"( )\\\n")?;
+    if s[open] != b'(' {
+        return None;
+    }
+    let close = [b")", &s[p..open], b"\""].concat();
+    let file = &s[open + 1..][..bun_highway::index_of_char(&s[open + 1..], 0)?];
+    let len = bun_highway::memmem(file, &close)?;
+    Some((&file[..len], open + 1 + len + close.len()))
+}
 /// `p` is behind the opening quote. Stops behind the closing one, or at the end of the line.
 #[inline(always)]
 fn skip_quoted(s: &[u8], mut p: usize, q: u8) -> usize {
+    if is_id(s[p - 2]) {
+        if q == b'\'' && is_id(s[p]) && word_ahead_of(s, p - 1)[0].is_ascii_digit() {
+            return p;
+        } else if q == b'"' && is_prefix_of_raw_string(word_ahead_of(s, p - 1)) {
+            return parts_of_raw_string(s, p).map_or(p, |it| it.1);
+        }
+    }
     let inside = if q == b'"' { &IN_STRING } else { &IN_CHARACTER };
     loop {
         p = behind(inside, s, p);
@@ -527,12 +569,22 @@ fn skip_quoted(s: &[u8], mut p: usize, q: u8) -> usize {
         p += if d == 0 { 1 } else { 2 };
     }
 }
+/// The byte at `p`, or what the digraph stands for that has its `%` there.
+#[inline(always)]
+fn without_digraph(s: &[u8], p: usize) -> u8 {
+    match s[p] {
+        b'%' if s[p - 1] == b'<' => b'{',
+        b'%' if s[p + 1] == b'>' => b'}',
+        b'%' if s[p + 1] == b':' => b'#',
+        c => c,
+    }
+}
 /// To the newline that ends a directive. Also reports whether its braces fail to pair up.
 pub(crate) fn skip_directive(s: &[u8], mut p: usize, unbalanced: &mut bool) -> usize {
     let mut depth = 0;
     loop {
         p = behind(&IN_DIRECTIVE, s, p);
-        match s[p] {
+        match without_digraph(s, p) {
             b'\n' => {
                 if !is_spliced(s, p) {
                     break;
@@ -556,6 +608,7 @@ pub(crate) fn skip_directive(s: &[u8], mut p: usize, unbalanced: &mut bool) -> u
                 *unbalanced |= depth < 0;
                 p += 1;
             }
+            b'#' | b'%' => p += 1,
             q => p = skip_quoted(s, p + 1, q),
         }
     }
@@ -584,9 +637,9 @@ pub(crate) fn skip_to_directive(s: &[u8], mut p: usize) -> usize {
         p = behind(&SWITCHED_OFF, s, p);
         match s[p] {
             0 => return p,
-            b'#' => {
-                if starts_line(s, p, after_comment) {
-                    return p + 1;
+            c @ (b'#' | b'%') => {
+                if without_digraph(s, p) == b'#' && starts_line(s, p, after_comment) {
+                    return p + 1 + (c == b'%') as usize;
                 }
                 p += 1;
             }
@@ -611,21 +664,32 @@ pub(crate) fn skip_to_directive(s: &[u8], mut p: usize) -> usize {
 /// Pairs up brackets without making tokens. Stops behind the closing one (depth 0), behind the `#` of a directive, or at the end.
 #[inline(always)]
 pub(crate) fn skip_nested(s: &[u8], mut p: usize, open: u8, close: u8, depth: &mut i32) -> usize {
-    let inside = if open == b'{' {
+    let mut inside = if open == b'{' {
         &IN_BRACES
     } else {
         &IN_PARENTHESES
     };
-    let mut after_comment = 0;
+    let (start, mut after_comment, mut parentheses) = ((p, *depth), 0, None);
     loop {
         p = behind(inside, s, p);
-        let c = s[p];
+        let mut c = without_digraph(s, p);
+        if c != s[p] && c != b'#' {
+            // Among the arguments of a macro it may be part of a text such as `100%>`.
+            match parentheses {
+                None if open == b'{' => {
+                    ((p, *depth), inside, parentheses) = (start, &IN_EITHER, Some(0));
+                    continue;
+                }
+                Some(0) => {}
+                _ => c = b'%',
+            }
+        }
         if c == open {
             *depth += 1;
             p += 1;
         } else if c == close {
             *depth -= 1;
-            p += 1;
+            p += 1 + (s[p] == b'%') as usize;
             if *depth == 0 {
                 return p;
             }
@@ -644,10 +708,13 @@ pub(crate) fn skip_nested(s: &[u8], mut p: usize, open: u8, close: u8, depth: &m
         } else if c == b'#' {
             p += 1;
             if starts_line(s, p - 1, after_comment) {
-                return p;
+                return p + (s[p - 1] == b'%') as usize;
             }
         } else if c == 0 {
             return p;
+        } else if matches!(c, b'%' | b'(' | b')') {
+            parentheses = parentheses.map(|n| n + (c == b'(') as i32 - (c == b')') as i32);
+            p += 1;
         } else {
             p = skip_quoted(s, p + 1, c);
         }
@@ -658,7 +725,10 @@ pub(crate) fn num_end(s: &[u8], mut p: usize) -> usize {
         let c = s[p];
         if !is_id(c)
             && c != b'.'
-            && !((c == b'+' || c == b'-') && matches!(s[p - 1] | 32, b'e' | b'p'))
+            && !((c == b'+' || c == b'-')
+                && matches!(s[p - 1] | 32, b'e' | b'p')
+                && s[p - 2] != b'\'')
+            && !(c == b'\'' && is_id(s[p + 1]))
         {
             return p;
         }
@@ -809,7 +879,7 @@ impl Tu {
         for k in LP..=OREQ {
             let mut text = [0u8; 16];
             let s = SPELL[k as usize].as_bytes();
-            if !s.is_empty() && !matches!(k, HASH | HASHHASH | DOT | ELLIPSIS) {
+            if !s.is_empty() && !matches!(k, HASH | HASHHASH | DOT | ELLIPSIS | PERCENT) {
                 text[..s.len()].copy_from_slice(s);
                 let id = self.intern_short(u128::from_le_bytes(text));
                 self.idents[id].set_kind(k);
@@ -819,11 +889,64 @@ impl Tu {
             }
         }
     }
+    /// The token keeps its spelling.
+    #[cold]
+    fn digraph_at(&mut self, p: usize, fl: u8) -> Tok {
+        let (k, spelling): (u8, &[u8]) = match chunk(&self.g.text, p) {
+            b"%:%:" => (HASHHASH, b"%:%:"),
+            [b'%', b':', _, _] => (HASH, b"%:"),
+            [b'%', ..] => (RC, b"%>"),
+            [b':', ..] => (RB, b":>"),
+            [_, b':', _, _] => (LB, b"<:"),
+            _ => (LC, b"<%"),
+        };
+        self.p = p + spelling.len();
+        Tok::new(k, fl, self.g.text.add(&[spelling]) | IS_DIGRAPH)
+    }
     #[inline(always)]
     fn identifier_at(&mut self, p: usize, fl: u8) -> Tok {
         let v;
         (v, self.p) = self.lex_ident(p);
-        Tok::new(IDENT, fl, v)
+        match self.g.text[self.p] {
+            b'"' | b'\\' => self.more_than_identifier(p, Tok::new(IDENT, fl, v)),
+            _ => Tok::new(IDENT, fl, v),
+        }
+    }
+    /// A raw string, or a name with characters that are given by their numbers. `t` is what lies between `start` and `p`.
+    #[cold]
+    fn more_than_identifier(&mut self, start: usize, t: Tok) -> Tok {
+        let (s, mut p) = (&*self.g.text, self.p);
+        if s[p] == b'"' {
+            let prefix = &s[start..p];
+            let raw = is_prefix_of_raw_string(prefix).then(|| parts_of_raw_string(s, p + 1));
+            let Some((characters, end)) = raw.flatten() else {
+                return t;
+            };
+            let mut cooked = [&prefix[..prefix.len() - 1], b"\""].concat();
+            for &c in characters {
+                match c {
+                    b'"' | b'\\' => cooked.extend([b'\\', c]),
+                    b'\n' => cooked.extend(b"\\n"),
+                    _ => cooked.push(c),
+                }
+            }
+            self.p = end;
+            return t.with_k(STR).with_v(self.g.text.add(&[&cooked, b"\""]));
+        }
+        let mut name = s[start..p].to_vec();
+        loop {
+            if is_id(s[p]) {
+                name.push(s[p]);
+                p += 1;
+            } else if matches!(chunk(s, p), b"\\u" | b"\\U") {
+                let c = Self::unescape(s, &mut p, true, &mut false).and_then(char::from_u32);
+                name.extend(c.unwrap_or('_').encode_utf8(&mut [0; 4]).bytes());
+            } else {
+                break;
+            }
+        }
+        self.p = p;
+        t.with_v(self.intern_str(&name))
     }
 
     /// The next token of the text. In a directive the end of the line is a token.
@@ -930,7 +1053,10 @@ impl Tu {
                                 (NOT, 1)
                             }
                         }
+                        b':' if d == b'>' => break self.digraph_at(p, fl),
+                        b':' => (COLON, 1),
                         b'<' => match d {
+                            b':' | b'%' => break self.digraph_at(p, fl),
                             b'=' => (LE, 2),
                             b'<' => {
                                 if e == b'=' {
@@ -967,13 +1093,11 @@ impl Tu {
                             self.p = skip_quoted(s, p + 1, c);
                             break Tok::new(if c == b'"' { STR } else { CHR }, fl, p as u32);
                         }
-                        b'%' => {
-                            if d == b'=' {
-                                (MODEQ, 2)
-                            } else {
-                                (PERCENT, 1)
-                            }
-                        }
+                        b'%' => match d {
+                            b'=' => (MODEQ, 2),
+                            b':' | b'>' => break self.digraph_at(p, fl),
+                            _ => (PERCENT, 1),
+                        },
                         b'^' => {
                             if d == b'=' {
                                 (XOREQ, 2)
@@ -987,6 +1111,10 @@ impl Tu {
                             } else {
                                 (HASH, 1)
                             }
+                        }
+                        b'\\' if d | 32 == b'u' && e.is_ascii_hexdigit() => {
+                            self.p = p;
+                            break self.more_than_identifier(p, Tok::new(IDENT, fl, 0));
                         }
                         b'\\' if d == b'\n' => {
                             p += 2;
@@ -1156,7 +1284,11 @@ impl Tu {
         }
         let s = &*self.g.text;
         // What is glued to the last token is read together with it.
-        if matches!(s[end], b'"' | b'\'' | b'.') && out != 0 && glued == end && is_id(s[end - 1]) {
+        if matches!(s[end], b'"' | b'\'' | b'.' | b'\\' | b'%')
+            && out != 0
+            && glued == end
+            && (is_id(s[end - 1]) || s[end - 1] == b'<')
+        {
             out -= 1;
             end -= end.wrapping_sub(self.toks[self.batch + out as u32].aux() as usize) & 0xffff;
             // The space ahead of the token is for `lex` to see.
@@ -1192,6 +1324,9 @@ impl Tu {
             }
             OTHER => &s[p..p + 1],
             k if k == IDENT || k >= KW0 || k == SMALL => self.name(t.v()),
+            k @ (LB..=RC | HASH | HASHHASH) if t.v() & IS_DIGRAPH != 0 => {
+                &s[p - IS_DIGRAPH as usize..][..2 * SPELL[k as usize].len()]
+            }
             k => SPELL[k as usize].as_bytes(),
         }
     }

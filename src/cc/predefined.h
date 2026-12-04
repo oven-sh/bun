@@ -92,12 +92,14 @@
 #define __LITTLE_ENDIAN__ 1
 #define __LLONG_WIDTH__ 64
 #define __LONG_LONG_MAX__ 9223372036854775807LL
+#define __LONG_LONG_WIDTH__ 64
 #define __ORDER_BIG_ENDIAN__ 4321
 #define __ORDER_LITTLE_ENDIAN__ 1234
 #define __ORDER_PDP_ENDIAN__ 3412
 #define __POINTER_WIDTH__ 64
 #define __PTRDIFF_WIDTH__ 64
 #define __SCHAR_MAX__ 127
+#define __SCHAR_WIDTH__ 8
 #define __SHRT_MAX__ 32767
 #define __SHRT_WIDTH__ 16
 #define __SIG_ATOMIC_MAX__ 2147483647
@@ -114,10 +116,13 @@
 #define __SIZEOF_SHORT__ 2
 #define __SIZEOF_SIZE_T__ 8
 #define __SIZE_WIDTH__ 64
+#define __STDC_EMBED_EMPTY__ 2
+#define __STDC_EMBED_FOUND__ 1
+#define __STDC_EMBED_NOT_FOUND__ 0
 #define __STDC_HOSTED__ 1
 #define __STDC_UTF_16__ 1
 #define __STDC_UTF_32__ 1
-#define __STDC_VERSION__ 201112L
+#define __STDC_VERSION__ 201710L
 #define __STDC__ 1
 #define __UINT16_MAX__ 65535
 #define __UINT16_TYPE__ unsigned short
@@ -132,12 +137,47 @@
 #define __FLT_EVAL_METHOD__ 0
 #define __DATE__ "Jan  1 2000"
 #define __TIME__ "00:00:00"
-#define __INT_LEAST8_TYPE__ signed char
-#define __INT_LEAST16_TYPE__ short
-#define __INT_LEAST32_TYPE__ int
-#define __UINT_LEAST8_TYPE__ unsigned char
-#define __UINT_LEAST16_TYPE__ unsigned short
-#define __UINT_LEAST32_TYPE__ unsigned int
+#define __TIMESTAMP__ "Sat Jan  1 00:00:00 2000"
+#define __INT_FAST8_MAX__ __INT8_MAX__
+#define __INT_FAST8_TYPE__ __INT8_TYPE__
+#define __INT_FAST8_WIDTH__ 8
+#define __UINT_FAST8_MAX__ __UINT8_MAX__
+#define __UINT_FAST8_TYPE__ __UINT8_TYPE__
+#define __INT_LEAST8_MAX__ __INT8_MAX__
+#define __INT_LEAST8_TYPE__ __INT8_TYPE__
+#define __INT_LEAST8_WIDTH__ 8
+#define __UINT_LEAST8_MAX__ __UINT8_MAX__
+#define __UINT_LEAST8_TYPE__ __UINT8_TYPE__
+#define __INT_FAST16_MAX__ __INT16_MAX__
+#define __INT_FAST16_TYPE__ __INT16_TYPE__
+#define __INT_FAST16_WIDTH__ 16
+#define __UINT_FAST16_MAX__ __UINT16_MAX__
+#define __UINT_FAST16_TYPE__ __UINT16_TYPE__
+#define __INT_LEAST16_MAX__ __INT16_MAX__
+#define __INT_LEAST16_TYPE__ __INT16_TYPE__
+#define __INT_LEAST16_WIDTH__ 16
+#define __UINT_LEAST16_MAX__ __UINT16_MAX__
+#define __UINT_LEAST16_TYPE__ __UINT16_TYPE__
+#define __INT_FAST32_MAX__ __INT32_MAX__
+#define __INT_FAST32_TYPE__ __INT32_TYPE__
+#define __INT_FAST32_WIDTH__ 32
+#define __UINT_FAST32_MAX__ __UINT32_MAX__
+#define __UINT_FAST32_TYPE__ __UINT32_TYPE__
+#define __INT_LEAST32_MAX__ __INT32_MAX__
+#define __INT_LEAST32_TYPE__ __INT32_TYPE__
+#define __INT_LEAST32_WIDTH__ 32
+#define __UINT_LEAST32_MAX__ __UINT32_MAX__
+#define __UINT_LEAST32_TYPE__ __UINT32_TYPE__
+#define __INT_FAST64_MAX__ __INT64_MAX__
+#define __INT_FAST64_TYPE__ __INT64_TYPE__
+#define __INT_FAST64_WIDTH__ 64
+#define __UINT_FAST64_MAX__ __UINT64_MAX__
+#define __UINT_FAST64_TYPE__ __UINT64_TYPE__
+#define __INT_LEAST64_MAX__ __INT64_MAX__
+#define __INT_LEAST64_TYPE__ __INT64_TYPE__
+#define __INT_LEAST64_WIDTH__ 64
+#define __UINT_LEAST64_MAX__ __UINT64_MAX__
+#define __UINT_LEAST64_TYPE__ __UINT64_TYPE__
 #ifndef _WIN32
 #define _LP64 1
 #define __INTMAX_C_SUFFIX__ L
@@ -303,8 +343,6 @@
 #define __unix__ 1
 #define linux 1
 #define unix 1
-#define __INT_LEAST64_TYPE__ long int
-#define __UINT_LEAST64_TYPE__ long unsigned int
 #else
 #define __STDC_NO_THREADS__ 1
 #define __INT64_C_SUFFIX__ LL
@@ -313,8 +351,6 @@
 #define __UINT64_C_SUFFIX__ ULL
 #define __UINT64_MAX__ 18446744073709551615ULL
 #define __UINT64_TYPE__ long long unsigned int
-#define __INT_LEAST64_TYPE__ long long int
-#define __UINT_LEAST64_TYPE__ long long unsigned int
 #endif
 #ifdef __APPLE__
 #define __APPLE_CC__ 6000

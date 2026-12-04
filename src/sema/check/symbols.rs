@@ -339,7 +339,13 @@ impl<'p, 's> Checker<'p, 's> {
                 if self.files().flags(sym).contains(SymFlags::CLASS)
                     && self.stack[from..].contains(&Query::Symbol(sym))
                 {
-                    return self.type_of_class_value(sym);
+                    let ty = self.type_of_class_value(sym);
+                    if !self.found_cycle {
+                        return ty;
+                    }
+                    // `links.resolvedType`
+                    let stored = self.cycle_result();
+                    return self.p.symbol_types.insert(&self.task, sym, ty, stored);
                 }
                 return TypeId::UNRESOLVED;
             }

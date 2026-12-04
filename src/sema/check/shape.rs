@@ -3841,6 +3841,12 @@ impl<'p, 's> Checker<'p, 's> {
             // See `base_types_in_progress`.
             Err(_) => match self.p.base_types.get_ref(&self.task, &sym) {
                 Some(known) => List::Permanent(known),
+                // `data.baseTypesResolved = true`, where `getBaseConstructorTypeOfClass` finds the cycle.
+                None if in_cycle && bases.is_empty() => {
+                    let stored = self.cycle_result();
+                    let bases = self.list(&bases);
+                    List::Permanent(self.p.base_types.insert_ref(&self.task, sym, bases, stored))
+                }
                 None => List::Own(bases),
             },
         };

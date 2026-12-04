@@ -52483,6 +52483,10 @@
     "windows": 170,
     "windows-aarch64": 190
   },
+  "cli/check/class-in-its-own-base-expression.test.ts": {
+    "default": 1000,
+    "asan": 5000
+  },
   "cli/check/comparisons-while-a-loop-is-analyzed.test.ts": {
     "default": 50,
     "asan": 410,

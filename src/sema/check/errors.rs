@@ -1494,6 +1494,7 @@ impl Checker<'_, '_> {
         {
             self.keep_until_checked();
         }
+        self.keep_unreached_jsdoc_until_checked(file, hir[e].pos);
         if self.task.file == Some(file) {
             let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
             let key = (file, hir[e].pos);

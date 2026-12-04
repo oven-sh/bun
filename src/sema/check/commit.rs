@@ -76,6 +76,9 @@
 //!   that does is only trusted if it's first, and publishes nothing until the end of the file. Whether the errors of such
 //!   a node are kept depends on what earlier files' checks have evaluated, so a file that has any is checked without what
 //!   later files' checks have stored under it (`Checker::discard_task_unless_it_sees_earlier_visits`).
+//!   - An error in a JSDoc type that `checkSourceFile` doesn't reach is only reported by the check of the type's file or
+//!     of an earlier one. So a task of a later file that finds one is only trusted if it's first, and the others publish
+//!     nothing until the end of the file (`Checker::keep_unreached_jsdoc_until_checked`).
 //! - **What a task stores about an expression of the file it visits never leaves the task**
 //!   (`crate::table::Location::KEEPS_VISITED_FILE_LOCAL`). That's most of what a check stores, and other tasks rarely
 //!   look it up. It's neither logged nor counted as a `Task::hold_back`.

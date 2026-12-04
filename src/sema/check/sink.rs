@@ -582,6 +582,23 @@ impl Checker<'_, '_> {
         self.work_at_last_error = self.work;
     }
 
+    /// Call for an error at `pos` in `file`. `checkSourceFile` doesn't reach `unchecked_jsdoc_types`, so a task that finds a
+    /// result that follows from such a type doesn't report its errors.
+    pub(super) fn keep_unreached_jsdoc_until_checked(&mut self, file: FileId, pos: u32) {
+        if file == NOWHERE.0 || !self.hir(file).is_js {
+            return;
+        }
+        let is_in_file = |q: &Query| matches!(q, Query::TypeNode(of, _) if *of == file);
+        if !self.stack.iter().any(is_in_file) || !self.unchecked_jsdoc_types(file).contain(pos) {
+            return;
+        }
+        self.task.commit_only_between_files();
+        let is_late = |visited: FileId| !self.is_checked_no_later_than(visited, file);
+        if self.task.file.is_some_and(is_late) {
+            self.discard_task_unless_first();
+        }
+    }
+
     /// True if this task doesn't report an error in `file` because it checks a later file. tsc never collects such an
     /// error, since it's reported after `file` was checked. If the check of `file` or of an earlier file also reaches
     /// the error, that file's own task reports it.
@@ -601,6 +618,7 @@ impl Checker<'_, '_> {
     /// `c.addDiagnostic`
     pub(super) fn add_diagnostic(&mut self, diagnostic: Reported) -> &mut Reported {
         self.note_error_in(diagnostic.file);
+        self.keep_unreached_jsdoc_until_checked(diagnostic.file, diagnostic.start);
         // "Discard diagnostics created while at the maximum number of recursive TypeToString invocations."
         if self.serialization_level >= MAX_SERIALIZATION_LEVEL {
             // For a diagnostic in another file, tsgo's result depends on file order. Mark the innermost query non-cacheable so that

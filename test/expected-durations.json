@@ -52441,6 +52441,10 @@
     "windows": 170,
     "windows-aarch64": 180
   },
+  "cli/check/awaits-in-unfinished-lists.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/builds-of-long-chains-of-functions.test.ts": {
     "default": 2500,
     "asan": 1800,

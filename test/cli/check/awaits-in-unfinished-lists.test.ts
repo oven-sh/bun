@@ -148,6 +148,153 @@ export default <T, await>(x: T) => x;
 `,
     ["(2,18) TS1005", "(2,25) TS1109", "(2,28) TS1005", "(2,30) TS1434", "(2,31) TS1128", "(2,33) TS1128"],
   ],
+  [
+    "in the type parameters of an async arrow function",
+    `export {};
+const q = { m: async <await, await>(x) => 1, [await]: 1 };
+`,
+    ["(2,28) TS1109", "(2,35) TS1005", "(2,40) TS1005", "(2,52) TS1109", "(2,53) TS1005", "(2,57) TS1109"],
+  ],
+  [
+    "in front of an unfinished type assertion",
+    `export {};
+a ? { m: await } : <T[ =>
+`,
+    ["(2,16) TS1109", "(2,24) TS1005", "(2,26) TS1109"],
+  ],
+  [
+    "in an unfinished comparison",
+    `export {};
+T = { m: await] < await,
+`,
+    ["(2,15) TS1109", "(2,17) TS1136", "(2,24) TS1005", "(3,1) TS1005"],
+  ],
+  [
+    "in an unfinished list of variables",
+    `const b = await] {+[await; export {
+`,
+    ["(1,16) TS1109", "(1,19) TS1180", "(1,26) TS1109", "(1,28) TS1137", "(2,1) TS1005"],
+  ],
+  [
+    "behind an unfinished property",
+    `export {};
+return { a = await: <await,
+`,
+    ["(2,19) TS1109", "(2,21) TS1136", "(2,27) TS1005", "(3,1) TS1005"],
+  ],
+  [
+    "in type parameters behind a default",
+    `export {};
+a ? <T = T, await>(x): T[] => [f(await)] : 1;
+`,
+    ["(2,13) TS1139"],
+  ],
+  [
+    "in front of statements that the reparse leaves alone",
+    `export {};
+const q = (await), w = [<T><b>() => { return <T>1; }];
+`,
+    ["(2,17) TS1109", "(2,32) TS1109", "(2,34) TS1005", "(2,53) TS1128"],
+  ],
+  [
+    "in an export assignment",
+    `export {};
+export default <await>() => await;
+let a = 1;
+`,
+    ["(2,24) TS1109", "(2,26) TS1005", "(2,34) TS1109"],
+  ],
+  [
+    "in front of tokens that no statement starts with",
+    `export {};
+a;){await{}}
+case 2;
+`,
+    ["(2,3) TS1128"],
+  ],
+  [
+    "in front of closing braces",
+    `export {};
+(await); } } a;
+b +;
+`,
+    ["(2,7) TS1109", "(3,4) TS1109"],
+  ],
+  [
+    "in a block in front of a closing brace",
+    `export {};
+if (a) { (await) } }
+case 2;
+b;
+`,
+    ["(2,16) TS1109"],
+  ],
+  [
+    "as an operator in front of a closing brace",
+    `export {};
+f(await 1); } a;
+`,
+    ["(2,13) TS1128"],
+  ],
+  [
+    "in an arrow function without an arrow",
+    `export {};
+n() { (...await, b) await }
+`,
+    ["(2,21) TS1005", "(2,27) TS1109"],
+  ],
+  [
+    "behind a conditional arrow function without an arrow",
+    `export {};
+throw a ? (): number await () : 1;
+`,
+    ["(2,22) TS1005", "(2,29) TS1109", "(2,31) TS1005"],
+  ],
+  [
+    "as a label",
+    `export {};
+n() { break await; }
+`,
+    ["(2,13) TS1003", "(2,18) TS1109"],
+  ],
+  [
+    "in a qualified name",
+    `export {};
+f(await) n() { f<x.await>(1); }
+;(await)
+`,
+    ["(2,8) TS1109", "(2,10) TS1005", "(3,8) TS1109"],
+  ],
+  [
+    "as the name of a class, which isn't reparsed",
+    `export {};
+f(await) n() { class await {} }
+;(await)
+`,
+    ["(2,8) TS1109", "(2,10) TS1005", "(2,14) TS1005", "(3,8) TS1109"],
+  ],
+  [
+    "as the name of an enum, which isn't reparsed",
+    `export {};
+f(await) n() { enum await {} }
+;(await)
+`,
+    ["(2,8) TS1109", "(2,10) TS1005", "(2,14) TS1005", "(3,8) TS1109"],
+  ],
+  [
+    "in a namespace, which isn't reparsed",
+    `export {};
+n() { namespace A { await } }
+`,
+    ["(2,5) TS1005"],
+  ],
+  [
+    "in a nested export assignment, which isn't reparsed",
+    `export {};
+n() { export default () => await; }
+`,
+    ["(2,5) TS1005"],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {

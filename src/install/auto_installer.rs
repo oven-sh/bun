@@ -262,8 +262,8 @@ impl hooks::AutoInstaller for PackageManager {
                     if dependency::is_link_path(target) {
                         (package_json_dir, from_portable(target))
                     } else {
-                        directories::try_global_link_dir(self).ok()?;
-                        (directories::global_link_dir_path(self), target.into())
+                        let dir = directories::try_global_link_dir_path(self).ok()?;
+                        (dir, target.into())
                     }
                 }
                 _ => return None,

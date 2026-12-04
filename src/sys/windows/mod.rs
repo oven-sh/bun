@@ -1191,7 +1191,7 @@ fn lowbox_dos_name_fallback(
 /// AppContainer, the same lowbox fallback as [`GetFinalPathNameByHandle`]. The
 /// fallback output keeps the `\\?\` prefix the raw API produces for
 /// `VOLUME_NAME_DOS`, and any failure of it is `ACCESS_DENIED`.
-pub fn GetFinalPathNameByHandleW(
+pub(crate) fn GetFinalPathNameByHandleW(
     hFile: HANDLE,
     out: &mut [u16],
     flags: DWORD,

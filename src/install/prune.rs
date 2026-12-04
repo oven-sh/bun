@@ -1918,7 +1918,7 @@ pub(crate) fn unlink_dropped_dependencies(manager: &mut PackageManager, before: 
         (old_resolutions.get(row.package as usize))
             .is_some_and(|res| res.tag == ResolutionTag::Symlink)
     }) {
-        let _ = crate::package_manager_real::directories::try_global_link_dir(manager);
+        let _ = crate::package_manager_real::directories::try_global_link_dir_path(manager);
     }
     let manager: &PackageManager = manager;
     let dropped = &manager.summary.dropped_rows;
@@ -2199,11 +2199,7 @@ fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
 // `sys::lstatat` fstats the opened reparse point, which reports junctions as directories.
 #[cfg(windows)]
 fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
-    let mut dir_buf = bun_paths::path_buffer_pool::get();
-    let Ok(dir_path) = dir.get_fd_path(&mut dir_buf) else {
-        return EntryKind::Unknown;
-    };
-    match sys::lstat(&bun_paths::Path::join(&[&*dir_path, name])) {
+    match sys::path_at(dir.fd(), name).and_then(|path| sys::lstat(&path)) {
         Ok(st) => sys::kind_from_mode(st.st_mode as sys::Mode),
         Err(_) => EntryKind::Unknown,
     }

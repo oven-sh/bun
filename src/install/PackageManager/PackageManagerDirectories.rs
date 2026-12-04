@@ -100,10 +100,14 @@ pub enum DirectoryError {
     #[error("{}: failed to open global directory", .0.name())]
     OpenGlobal(crate::Error),
     #[error(
-        "{}: failed to open global link dir node_modules at '{global_dir}'",
-        bun_fmt::s(.err.name())
+        "{}: failed to open global link dir node_modules at '{}'",
+        bun_fmt::s(.err.name()),
+        bun_fmt::s(.global_dir)
     )]
-    OpenGlobalLink { global_dir: Fd, err: sys::Error },
+    OpenGlobalLink {
+        global_dir: Box<[u8]>,
+        err: sys::Error,
+    },
     #[error("{}: failed to get full path of global directory", bun_fmt::s(.0.name()))]
     GlobalLinkPath(sys::Error),
 }
@@ -861,14 +865,29 @@ pub fn is_package_in_cache(
 
 // ─────────────────────────── global directories ───────────────────────────────
 
+/// The real path of the directory `path`, which is created if it is missing.
+pub(crate) fn make_real_path<'a>(path: &ZStr, buf: &'a mut PathBuffer) -> sys::Maybe<&'a ZStr> {
+    let flags = Some(sys::O::DIRECTORY);
+    match sys::get_full_path(path, flags, buf).map(|real| real.len()) {
+        Ok(len) => Ok(ZStr::from_buf(&buf[..], len)),
+        Err(err) if err.syscall == sys::Tag::open && err.get_errno() == sys::E::ENOENT => {
+            Dir::cwd().make_path(path)?;
+            sys::get_full_path(path, flags, buf)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn setup_global_dir(manager: &mut PackageManager, ctx: &Command::Context) -> Result<(), Error> {
     // `bun pm -g fetch` gets here from both the `bun pm` dispatcher and `install_with_manager`.
-    if manager.options.global_bin_dir.is_valid() {
+    if path::is_absolute(manager.options.bin_path) {
         return Ok(());
     }
-    manager.options.global_bin_dir = options::open_global_bin_dir(ctx.install.as_deref())?;
     let mut out_buffer = bun_paths::path_buffer_pool::get();
-    let result = sys::get_fd_path_z(manager.options.global_bin_dir, &mut out_buffer)?;
+    let result = make_real_path(
+        &*options::global_bin_dir_path(ctx.install.as_deref())?,
+        &mut out_buffer,
+    )?;
     let path = FileSystem::get()
         .dirname_store()
         .append(result.as_bytes_with_nul())?;
@@ -876,53 +895,49 @@ pub fn setup_global_dir(manager: &mut PackageManager, ctx: &Command::Context) ->
     Ok(())
 }
 
-/// Returns a borrowed view (`Fd`) of the lazily-opened global link directory.
-/// The descriptor is owned by `PackageManager::global_link_dir` (closed only if
-/// the singleton is ever dropped). Callers must not close the returned `Fd`;
-/// use `Dir::borrow(&fd)` to call `&self` `Dir` methods on it.
-pub fn global_link_dir(this: &mut PackageManager) -> Fd {
-    try_global_link_dir(this).unwrap_or_else(|why| {
+/// The real path of the global link directory, which is created on first use.
+pub fn global_link_dir_path(this: &mut PackageManager) -> &'static [u8] {
+    try_global_link_dir_path(this).unwrap_or_else(|why| {
         Output::err_generic("{}", (why,));
         Global::exit(1);
     })
 }
 
-/// Like `global_link_dir`, but returns the error instead of exiting.
-pub fn try_global_link_dir(this: &mut PackageManager) -> Result<Fd, DirectoryError> {
-    if let Some(d) = this.global_link_dir.as_ref() {
-        return Ok(d.fd());
+/// Like `global_link_dir_path`, but returns the error instead of exiting.
+pub fn try_global_link_dir_path(
+    this: &mut PackageManager,
+) -> Result<&'static [u8], DirectoryError> {
+    if !this.global_link_dir_path.is_empty() {
+        return Ok(this.global_link_dir_path);
     }
 
-    let global_dir = match options::open_global_dir(this.options.explicit_global_directory) {
-        Ok(d) => Dir::from_fd(d),
+    let global_dir = match options::global_dir_path(this.options.explicit_global_directory) {
+        Ok(path) => path,
         Err(crate::Error::NoGlobalDirectoryFound) => return Err(DirectoryError::NoGlobal),
         Err(err) => return Err(DirectoryError::OpenGlobal(err)),
     };
-    let link_dir = match global_dir.make_open_path(b"node_modules", Default::default()) {
-        Ok(d) => d,
-        Err(err) => {
-            // The error message prints this descriptor, and a debug build looks up its path, so
-            // the directory has to stay open.
-            let global_dir = this.global_dir.insert(global_dir).fd();
-            return Err(DirectoryError::OpenGlobalLink { global_dir, err });
-        }
-    };
-    let link_fd = link_dir.fd();
+    let link_dir = Path::from_parts(&[&global_dir, b"node_modules"]);
     let mut buf = bun_paths::path_buffer_pool::get();
-    let path_ = match sys::get_fd_path(link_fd, &mut buf) {
-        Ok(p) => p,
-        Err(err) => return Err(DirectoryError::GlobalLinkPath(err)),
-    };
+    let mut real_len =
+        || sys::get_full_path(&link_dir, Some(sys::O::DIRECTORY), &mut buf).map(|it| it.len());
+    let mut result = real_len();
+    if matches!(&result, Err(err) if err.syscall == sys::Tag::open) {
+        let opened = (Dir::cwd().make_open_path(&global_dir, Default::default()))
+            .map_err(|err| DirectoryError::OpenGlobal(err.into()))?;
+        if matches!(&result, Err(err) if err.get_errno() == sys::E::ENOENT) {
+            result = opened.make_path(b"node_modules").and_then(|()| real_len());
+        }
+    }
+    let len = result.map_err(|err| match err.syscall {
+        sys::Tag::open | sys::Tag::mkdir => {
+            let global_dir = global_dir.as_bytes().into();
+            DirectoryError::OpenGlobalLink { global_dir, err }
+        }
+        _ => DirectoryError::GlobalLinkPath(err),
+    })?;
     this.global_link_dir_path =
-        bun_core::handle_oom(FileSystem::get().dirname_store().append(path_));
-    this.global_dir = Some(global_dir);
-    this.global_link_dir = Some(link_dir);
-    Ok(link_fd)
-}
-
-pub fn global_link_dir_path(this: &mut PackageManager) -> &'static [u8] {
-    let _ = global_link_dir(this);
-    this.global_link_dir_path
+        bun_core::handle_oom(FileSystem::get().dirname_store().append(&buf[..len]));
+    Ok(this.global_link_dir_path)
 }
 
 // ────────────────────────── cached path resolution ────────────────────────────
@@ -990,7 +1005,7 @@ pub(crate) fn path_for_resolution(
 }
 
 pub struct CacheDirAndSubpath<'a> {
-    /// The cache directory, the global link directory or `Fd::cwd()`. Callers must not close it.
+    /// The cache directory or `Fd::cwd()`. Callers must not close it.
     pub(crate) cache_dir: Fd,
     pub(crate) cache_dir_subpath: &'a ZStr,
 }
@@ -1108,23 +1123,15 @@ pub fn compute_cache_dir_and_subpath<'a>(
 
             if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
                 cache_dir_subpath = bun_core::zstr!(".");
-                cache_dir = Fd::cwd();
             } else {
                 // A path is relative to the project, a name to the global link dir.
-                let is_path = crate::dependency::is_link_path(&folder);
-                let directory = if is_path {
-                    Fd::cwd()
-                } else {
-                    global_link_dir(manager)
-                };
-                let global_link_dir: &[u8] = if is_path {
+                let global_link_dir: &[u8] = if crate::dependency::is_link_path(&folder) {
                     b""
                 } else {
                     global_link_dir_path(manager)
                 };
                 cache_dir_subpath =
                     folder_in(folder_path_buf, global_link_dir, &folder).unwrap_or_else(too_long);
-                cache_dir = directory;
             }
         }
         _ => {}

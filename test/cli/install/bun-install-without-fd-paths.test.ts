@@ -11,7 +11,7 @@ import {
   isWindows,
   makeTreeSync,
 } from "harness";
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 describe.skipIf(!canHideFdPaths()).concurrent("without paths of open files", () => {
@@ -69,6 +69,18 @@ describe.skipIf(!canHideFdPaths()).concurrent("without paths of open files", () 
         folder: "// folder",
         isLink: !isWindows && linker === "hoisted" && backend === "symlink",
       });
+    });
+
+    // On Windows `realpath` fails here.
+    test.skipIf(isWindows)("a folder with a link in it", async () => {
+      const { dir, bun, read } = project({
+        "package.json": JSON.stringify({ dependencies: { folder: "file:./folder" } }),
+        "folder/package.json": JSON.stringify({ name: "folder", version: "1.0.0" }),
+        "folder/index.js": "// folder",
+      });
+      symlinkSync("index.js", join(dir, "folder", "alias.js"));
+      expect(await bun(["install", "--linker", linker])).toEqual(installed(1));
+      expect(read("node_modules", "folder", "alias.js")).toBe("// folder");
     });
 
     test("a git repository", async () => {
@@ -152,6 +164,22 @@ describe.skipIf(!canHideFdPaths()).concurrent("without paths of open files", () 
       stdout: "",
       stderr: `EISDIR: failed to read .npmignore at: "${join(dir, "lib", "nested", ".npmignore")}"`,
       exitCode: 1,
+    });
+  });
+
+  // Elsewhere these take the folder as a descriptor.
+  test.skipIf(!isWindows)("the shell and Bun.Glob find names in the working directory", async () => {
+    const { bun, read } = project({ "a.txt": "a", "sub/b.txt": "b" });
+    expect(await bun(["exec", "cat a.txt sub/b.txt > out.txt && [[ -f out.txt ]] && cat < out.txt"])).toEqual({
+      stdout: "ab",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(read("out.txt")).toBe("ab");
+    expect(await bun(["-p", `[...new Bun.Glob("*/b.txt").scanSync()].join()`])).toEqual({
+      stdout: join("sub", "b.txt"),
+      stderr: "",
+      exitCode: 0,
     });
   });
 

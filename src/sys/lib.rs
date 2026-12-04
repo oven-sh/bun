@@ -2904,35 +2904,12 @@ mod posix_impl {
         let len = unsafe { libc::strlen(p) };
         Ok(&buf.0[..len])
     }
-    /// The canonical path of `path`, as `open` followed by `get_fd_path` reports it, but normally in one system call that opens nothing.
-    #[cfg(target_os = "macos")]
-    pub fn get_full_path<'a>(
-        path: &ZStr,
-        out: &'a mut bun_core::PathBuffer,
-    ) -> Maybe<&'a mut [u8]> {
-        // The kernel repeats the first two, which only tell it how to resolve the rest. `/dev/fd/3` stands for an open file.
-        const PREFIXES_THAT_NEED_OPEN: [&[u8]; 3] = [b"/.nofollow/", b"/.resolve/", b"/dev/fd/"];
-        match get_full_path_attribute(path, out) {
-            Ok(len)
-                if !PREFIXES_THAT_NEED_OPEN
-                    .iter()
-                    .any(|prefix| out.0[..len].starts_with(prefix)) =>
-            {
-                return Ok(&mut out.0[..len]);
-            }
-            // `open` does not find these either, and it needs a free descriptor to say so.
-            Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::ELOOP) => {
-                return Err(err);
-            }
-            // `getattrlist` can fail where `open` succeeds: `EPERM` on a resource fork, `EACCES` under an ACL that denies only `readattr`, `ENOSPC` after a prefix, `ENOTSUP` on a volume without it.
-            _ => {}
-        }
-        let file = CloseOnDrop::new(open(path, O::RDONLY | O::NONBLOCK | O::NOCTTY, 0)?);
-        get_fd_path(file.fd(), out).map_err(|err| err.with_path(path.as_bytes()))
-    }
     /// Copies `ATTR_CMN_FULLPATH` and its NUL into `out`, and returns the length without the NUL.
     #[cfg(target_os = "macos")]
-    fn get_full_path_attribute(path: &ZStr, out: &mut bun_core::PathBuffer) -> Maybe<usize> {
+    pub(crate) fn get_full_path_attribute(
+        path: &ZStr,
+        out: &mut bun_core::PathBuffer,
+    ) -> Maybe<usize> {
         #[repr(C)]
         struct Reply {
             length: u32,
@@ -3618,16 +3595,8 @@ mod windows_impl {
             mkdirat(dir, &bun_paths::Path::from(p), mode)
         })
     }
-    pub fn symlinkat(target: &ZStr, dirfd: impl AsFd, dest: &ZStr) -> Maybe<()> {
-        let dirfd = dirfd.as_fd();
-        let dir = super::get_fd_path_owned(dirfd)?;
-        symlink(target, &bun_paths::Path::join(&[&dir, dest]))
-    }
     pub fn readlinkat(fd: impl AsFd, path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
-        let fd = fd.as_fd();
-        // No `readlinkat` on Windows — resolve and call `readlink`.
-        let dir = super::get_fd_path_owned(fd)?;
-        readlink(&bun_paths::Path::join(&[&dir, path]), buf)
+        readlink(&*super::path_at(fd.as_fd(), path)?, buf)
     }
     pub fn fstatat(fd: impl AsFd, path: &ZStr) -> Maybe<Stat> {
         let fd = fd.as_fd();
@@ -3732,10 +3701,6 @@ mod windows_impl {
             );
         }
         Ok(())
-    }
-    pub fn fchdir(fd: Fd) -> Maybe<()> {
-        let mut buf = bun_paths::path_buffer_pool::get();
-        chdir(super::get_fd_path_z(fd, &mut buf)?)
     }
     pub type FcntlInt = isize;
     /// `fd` is a socket in non-blocking mode.
@@ -5448,6 +5413,30 @@ pub fn normalize_path_windows_opts(
     Ok(out)
 }
 
+/// `name` joined to where `dir` is, for the calls that take no directory handle.
+/// Starts with `\\?\GLOBALROOT` unless `name` needs a drive or has a leading separator.
+#[cfg(windows)]
+pub fn path_at(dir: Fd, name: &[u8]) -> Maybe<bun_paths::Path> {
+    use bun_paths::Path;
+    let is_trimmed =
+        |name: &[u8]| matches!(name, [.., b'.' | b' ']) && !matches!(name, b"." | b"..");
+    // Only below a drive does a name leave its volume, lose a trailing dot or space, or stand for a device.
+    if bun_paths::climbs_out(name)
+        || bun_paths::components(name).any(is_trimmed)
+        || windows::is_device_path(&Path::from(bun_paths::basename(name)))
+    {
+        let mut buf = bun_paths::path_buffer_pool::get();
+        let len = write_full_path(dir, &mut buf)?;
+        return Ok(Path::join(&[&buf[..len], name]));
+    }
+    let add_nt_prefix = false;
+    let opts = NormalizePathWindowsOpts { add_nt_prefix };
+    let mut path = Path::from(&normalize_path_windows_opts(dir, bun_core::w!("."), opts)?[..]);
+    path.push_inside(name);
+    path.copy_trailing_sep_from(name);
+    Ok(path)
+}
+
 /// Open a `\\.\…` device path via kernel32 `CreateFileW`
 /// (NtCreateFile cannot open device paths).
 #[cfg(windows)]
@@ -6163,7 +6152,7 @@ pub fn kevent_wait(
     unsafe { kevent(fd, &[], eventlist, timeout) }
 }
 
-// ── getFdPath ──
+// ── get_full_path ──
 
 /// Cached probe of `/proc/version` for "freebsd"
 /// (linprocfs hardcodes "des@freebsd.org"). Under FreeBSD's Linuxulator
@@ -6215,16 +6204,6 @@ fn fd_path_z<'a>(prefix: &[u8], fd: Fd, buf: &'a mut [u8; 32]) -> &'a ZStr {
     ZStr::nul_terminate(buf, end)
 }
 
-/// readlink `/dev/fd/N` (fdescfs).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn get_fd_path_freebsd_linuxulator<'a>(
-    fd: Fd,
-    out: &'a mut bun_paths::PathBuffer,
-) -> Maybe<&'a mut [u8]> {
-    let len = readlink(fd_path_z(b"/dev/fd/", fd, &mut [0u8; 32]), &mut out.0)?;
-    Ok(&mut out.0[..len])
-}
-
 /// The temporary directory of this user, whatever `$TMPDIR` says. `None` unless only the user can open it.
 #[cfg(target_os = "macos")]
 pub fn darwin_user_temp_dir(out: &mut bun_paths::PathBuffer) -> Option<&[u8]> {
@@ -6243,26 +6222,69 @@ pub fn darwin_user_temp_dir(out: &mut bun_paths::PathBuffer) -> Option<&[u8]> {
     is_private.then(|| bun_paths::without_trailing_sep(dir))
 }
 
-/// fd → absolute path. Linux: readlink `/proc/self/fd/N`;
-/// macOS: `fcntl(F_GETPATH)`; Windows: `GetFinalPathNameByHandle`.
-pub fn get_fd_path<'a>(fd: Fd, out: &'a mut bun_paths::PathBuffer) -> Maybe<&'a mut [u8]> {
+/// The canonical path of `path`, as the kernel spells it.
+///
+/// With `open_flags`, fails where opening `path` with them fails. Without, `path` only has to exist.
+/// On Windows flags without `O::DIRECTORY` refuse a directory.
+/// An error is tagged [`Tag::open`] unless `path` was found and has no name.
+pub fn get_full_path<'a>(
+    path: &ZStr,
+    open_flags: Option<i32>,
+    out: &'a mut bun_paths::PathBuffer,
+) -> Maybe<&'a ZStr> {
+    #[cfg(target_os = "macos")]
+    if open_flags.is_none() {
+        // The kernel repeats the first two, which only tell it how to resolve the rest. `/dev/fd/3` stands for an open file.
+        const PREFIXES_THAT_NEED_OPEN: [&[u8]; 3] = [b"/.nofollow/", b"/.resolve/", b"/dev/fd/"];
+        match get_full_path_attribute(path, out) {
+            Ok(len)
+                if !PREFIXES_THAT_NEED_OPEN
+                    .iter()
+                    .any(|prefix| out.0[..len].starts_with(prefix)) =>
+            {
+                return Ok(ZStr::from_buf(&out.0, len));
+            }
+            // `open` does not find these either, and it needs a free descriptor to say so.
+            Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::ELOOP) => {
+                let syscall = Tag::open;
+                return Err(Error { syscall, ..err });
+            }
+            // `getattrlist` can fail where `open` succeeds: `EPERM` on a resource fork, `EACCES` under an ACL that denies only `readattr`, `ENOSPC` after a prefix, `ENOTSUP` on a volume without it.
+            _ => {}
+        }
+    }
+    open_with_full_path(path, open_flags, out)?.1
+}
+
+/// [`get_full_path`] for a caller that goes on to use the file that the path was found for.
+pub fn open_with_full_path<'a>(
+    path: &ZStr,
+    open_flags: Option<i32>,
+    out: &'a mut bun_paths::PathBuffer,
+) -> Maybe<(CloseOnDrop, Maybe<&'a ZStr>)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let opened = open(path, open_flags.unwrap_or(O::PATH), 0);
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let opened = open(path, open_flags.unwrap_or(O::NONBLOCK | O::NOCTTY), 0);
+    #[cfg(windows)]
+    let opened = windows::fs::open_to_get_path(path, open_flags);
+    let file = CloseOnDrop::new(opened?);
+    let full_path = write_full_path(file.fd(), out)
+        .map(|len| ZStr::nul_terminate(&mut out.0, len))
+        .map_err(|err| err.with_path(path.as_bytes()));
+    Ok((file, full_path))
+}
+
+fn write_full_path(fd: Fd, out: &mut bun_paths::PathBuffer) -> Maybe<usize> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        // Fast path: a previous call already proved this is
-        // FreeBSD's Linuxulator. Skip the doomed `/proc/self/fd/N` readlink.
+        let mut read = |prefix: &[u8]| readlink(fd_path_z(prefix, fd, &mut [0u8; 32]), &mut out.0);
         if linux_kernel_cached_is_freebsd() {
-            return get_fd_path_freebsd_linuxulator(fd, out);
-        }
-        match readlink(fd_path_z(b"/proc/self/fd/", fd, &mut [0u8; 32]), &mut out.0) {
-            Ok(len) => return Ok(&mut out.0[..len]),
-            Err(e) => {
-                // Under FreeBSD Linuxulator, fall back to
-                // `getFdPathFreeBSDLinuxulator` (`/dev/fd/N`). Probing variant
-                // (memoized read of `/proc/version`); only taken once.
-                if linux_kernel_is_freebsd() {
-                    return get_fd_path_freebsd_linuxulator(fd, out);
-                }
-                return Err(e);
+            read(b"/dev/fd/")
+        } else {
+            match read(b"/proc/self/fd/") {
+                Err(_) if linux_kernel_is_freebsd() => read(b"/dev/fd/"),
+                result => result,
             }
         }
     }
@@ -6279,79 +6301,32 @@ pub fn get_fd_path<'a>(fd: Fd, out: &'a mut bun_paths::PathBuffer) -> Maybe<&'a 
             }
             return Err(err);
         }
-        let len = bun_core::slice_to_nul(&out.0).len();
-        return Ok(&mut out.0[..len]);
-    }
-    #[cfg(windows)]
-    {
-        // `GetFinalPathNameByHandle` into a wide buffer,
-        // then transcode WTF-16 → UTF-8 into `out`.
-        let mut wide_buf = bun_paths::w_path_buffer_pool::get();
-        let wide_slice = match crate::windows::GetFinalPathNameByHandle(
-            fd.native(),
-            Default::default(),
-            &mut wide_buf.0[..],
-        ) {
-            Ok(p) => p,
-            Err(_) => return Err(Error::from_code(E::EBADF, Tag::GetFinalPathNameByHandle)),
-        };
-        let len = write_path_from_windows(&mut out.0, wide_slice, Tag::GetFinalPathNameByHandle)?;
-        return Ok(&mut out.0[..len]);
+        Ok(bun_core::slice_to_nul(&out.0).len())
     }
     #[cfg(target_os = "freebsd")]
     {
-        // FreeBSD: F_KINFO returns a `struct kinfo_file`
-        // with `kf_path`. The /dev/fd readlink trick used for the Linuxulator
-        // path doesn't resolve to an absolute path on native FreeBSD, so go
-        // via fcntl. Mirrors `bun_core::util::fd_path_raw` (T0 sibling).
         let mut kif: libc::kinfo_file = bun_core::ffi::zeroed();
         kif.kf_structsize = core::mem::size_of::<libc::kinfo_file>() as c_int;
         let address = (&raw mut kif).expose_provenance() as isize;
         // SAFETY: F_KINFO writes one `kinfo_file`.
         unsafe { fcntl_unchecked(fd, libc::F_KINFO, address) }?;
-        let path = bun_core::ffi::c_field_bytes(&kif.kf_path);
+        let found = bun_core::ffi::c_field_bytes(&kif.kf_path);
         // The kernel fills kf_path from the namecache and leaves it empty when it
         // has no name for the vnode (seen for a just-created file on UFS).
-        if path.is_empty() {
-            return Err(Error::from_code_int(libc::ENOENT, Tag::fcntl).with_fd(fd));
+        if found.is_empty() {
+            return Err(Error::from_code(E::ENOENT, Tag::fcntl));
         }
-        out.0[..path.len()].copy_from_slice(path);
-        return Ok(&mut out.0[..path.len()]);
+        out.0[..found.len()].copy_from_slice(found);
+        Ok(found.len())
     }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "freebsd",
-        windows
-    )))]
+    #[cfg(windows)]
     {
-        let _ = (fd, out);
-        Err(Error::from_code_int(libc::ENOSYS, Tag::readlink))
+        let tag = Tag::GetFinalPathNameByHandle;
+        let mut wide = bun_paths::w_path_buffer_pool::get();
+        windows::GetFinalPathNameByHandle(fd.native(), Default::default(), &mut wide.0[..])
+            .map_err(|_| Error::from_code(E::EBADF, tag))
+            .and_then(|wide| write_path_from_windows(&mut out.0, wide, tag))
     }
-}
-
-/// [`get_fd_path`], returning an owned path.
-pub fn get_fd_path_owned(fd: Fd) -> Maybe<bun_paths::Path> {
-    let mut buf = bun_paths::path_buffer_pool::get();
-    Ok(bun_paths::Path::from(get_fd_path(fd, &mut buf)?))
-}
-
-/// fd → absolute wide path (Windows `GetFinalPathNameByHandleW`).
-/// `\\?\` prefix and `\\?\UNC\` are stripped. Higher-tier callers
-/// (`bun.getFdPathW`) re-export this.
-#[cfg(windows)]
-pub fn get_fd_path_w(fd: Fd, out: &mut [u16]) -> Maybe<&mut [u16]> {
-    crate::windows::GetFinalPathNameByHandle(fd.native(), Default::default(), out).map_err(|e| {
-        use crate::windows::GetFinalPathNameByHandleError as GE;
-        Error::from_code(
-            match e {
-                GE::FileNotFound => E::ENOENT,
-                GE::NameTooLong => E::ENAMETOOLONG,
-            },
-            Tag::GetFinalPathNameByHandle,
-        )
-    })
 }
 
 // ── environ ──
@@ -7742,12 +7717,6 @@ pub fn open_file(path: &[u8], flags: OpenFlags) -> Maybe<File> {
 #[inline]
 pub fn open_dir_for_iteration(dir: Fd, path: &[u8]) -> Maybe<Fd> {
     open_dir_at(dir, path)
-}
-/// `bun.getFdPathZ(fd, buf)`. Wraps [`get_fd_path`] then
-/// NUL-terminates in-place so callers receive a `&ZStr`.
-pub fn get_fd_path_z<'a>(fd: Fd, out: &'a mut bun_paths::PathBuffer) -> Maybe<&'a ZStr> {
-    let len = get_fd_path(fd, out)?.len();
-    Ok(ZStr::nul_terminate(out, len))
 }
 
 /// `bun.iterateDir(dir)` — convenience wrapper around `dir_iterator::iterate`.

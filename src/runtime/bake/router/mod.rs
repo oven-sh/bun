@@ -596,7 +596,7 @@ impl FrameworkRouter {
             'outer: for &file in zig_order.values() {
                 let base = file.base();
                 // Note: reshaped for borrowck — fetch type fields fresh each iteration.
-                match file.kind(&fs_ref.fs, false) {
+                match file.kind(&fs_ref.fs) {
                     bun_resolver::fs::EntryKind::Dir => {
                         let t = &self.types[t_index.get() as usize];
                         if t.ignore_underscores && base.starts_with(b"_") {

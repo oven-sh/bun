@@ -640,13 +640,13 @@ pub(crate) fn compute_chunks<'a>(
             let mut real_path_buf = bun_paths::path_buffer_pool::get();
             let in_memory;
             let mut is_real = true;
-            let dir: &[u8] = 'dir: {
-                let Ok(dir_file) = bun_sys::File::openat(
-                    bun_sys::Fd::cwd(),
-                    dir_path,
-                    bun_sys::O::PATH | bun_sys::O::DIRECTORY,
-                    0,
-                ) else {
+            let dir: &[u8] = match bun_sys::get_full_path(
+                &Path::from(dir_path),
+                Some(bun_sys::O::PATH | bun_sys::O::DIRECTORY),
+                &mut real_path_buf,
+            ) {
+                Ok(p) => p,
+                Err(err) if err.syscall == bun_sys::Tag::open => {
                     // An entry point that is only in memory. `/a/b.js` is written to `a/b.js`.
                     let Ok(normalized) = Path::resolve(&[b"/", dir_path]).check_len() else {
                         log.add_error_fmt(
@@ -662,23 +662,19 @@ pub(crate) fn compute_chunks<'a>(
                     in_memory = normalized;
                     is_real = false;
                     let has_volume = !bun_paths::volume(&in_memory).is_empty();
-                    break 'dir &in_memory[usize::from(!has_volume)..];
-                };
-
-                match dir_file.get_path(&mut real_path_buf) {
-                    Ok(p) => break 'dir p,
-                    Err(err) => {
-                        log.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "{}: Failed to get full path for directory '{}'",
-                                bstr::BStr::new(err.name()),
-                                bstr::BStr::new(dir_path)
-                            ),
-                        );
-                        return Err(crate::Error::BuildFailed);
-                    }
+                    &in_memory[usize::from(!has_volume)..]
+                }
+                Err(err) => {
+                    log.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "{}: Failed to get full path for directory '{}'",
+                            bstr::BStr::new(err.name()),
+                            bstr::BStr::new(dir_path)
+                        ),
+                    );
+                    return Err(crate::Error::BuildFailed);
                 }
             };
 

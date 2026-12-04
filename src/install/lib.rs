@@ -175,14 +175,10 @@ pub mod package_manager {
     pub use crate::package_manager_real::*;
     pub use crate::update_request;
 
-    /// `PackageManager.Options` namespace alias — `LogLevel` plus the
-    /// free-function helpers callers spell as `Options::open_global_dir`.
+    /// `PackageManager.Options` namespace alias.
     #[allow(non_snake_case)]
     pub mod Options {
         pub use crate::package_manager_real::package_manager_options::*;
-        // `open_global_dir` lives in PackageManagerOptions.rs; re-export so
-        // `Options::open_global_dir` resolves.
-        pub use crate::package_manager_real::package_manager_options::open_global_dir;
     }
 
     /// Re-export the file-backed workspace package.json cache.

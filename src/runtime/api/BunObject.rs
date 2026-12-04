@@ -69,7 +69,7 @@ use bun_core::{EncodedSlice, String as BunString, StringView, strings};
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
 use bun_paths::MAX_PATH_BYTES;
 use bun_shell_parser::braces as Braces;
-use bun_sys::{self as sys, Fd};
+use bun_sys as sys;
 use bun_zlib::{Inflater, deflate, inflate};
 
 use crate::node;
@@ -565,47 +565,19 @@ pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
                 break 'use_resolved_path;
             }
 
-            let Ok(file) = sys::File::openat(
-                if cfg!(windows) {
-                    Fd::INVALID
-                } else {
-                    Fd::cwd()
-                },
-                main,
-                // Open with the minimum permissions necessary for resolving the file path.
-                if cfg!(any(target_os = "linux", target_os = "android")) {
-                    sys::O::PATH
-                } else {
-                    sys::O::RDONLY
-                },
-                0,
-            ) else {
+            let mut buf = bun_paths::path_buffer_pool::get();
+            let Ok(path) = sys::get_full_path(&bun_paths::Path::from(main), None, &mut buf) else {
                 break 'use_resolved_path;
             };
 
-            let fd = file.fd();
+            // Keeps a lone surrogate.
             #[cfg(windows)]
-            {
-                let mut wpath = bun_paths::w_path_buffer_pool::get();
-                let Ok(fdpath) = bun_sys::get_fd_path_w(fd, &mut wpath) else {
-                    break 'use_resolved_path;
-                };
-                vm.main_resolved_path.set(BunString::clone_utf16(fdpath));
-            }
+            (vm.main_resolved_path).set(BunString::clone_utf16(&bun_paths::OSPath::from(path)));
+            // Bun.main === otherId will be compared many times, so let's try to create an atom string if we can.
             #[cfg(not(windows))]
-            {
-                let mut path = bun_paths::path_buffer_pool::get();
-                let Ok(fdpath) = bun_sys::get_fd_path(fd, &mut path) else {
-                    break 'use_resolved_path;
-                };
-
-                // Bun.main === otherId will be compared many times, so let's try to create an atom string if we can.
-                if let Some(atom) = BunString::try_create_atom(fdpath) {
-                    vm.main_resolved_path.set(atom);
-                } else {
-                    vm.main_resolved_path.set(BunString::clone_utf8(fdpath));
-                }
-            }
+            (vm.main_resolved_path).set(
+                BunString::try_create_atom(path).unwrap_or_else(|| BunString::clone_utf8(path)),
+            );
         }
 
         return vm

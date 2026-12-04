@@ -324,22 +324,44 @@ fn is_embedded_folder(path: &[u8]) -> bool {
 }
 
 /// The same refusal as `rename()`'s for `mv` in the shell, whose operands are relative to its working directory.
-pub(crate) fn refuse_move(from: (FD, &[u8]), to: (FD, &[u8])) -> Option<sys::Error> {
+/// `to` is in the folder `target` if there is one. `known` keeps the real paths of both folders for the next operand.
+pub(crate) fn refuse_move(
+    cwd: &[u8],
+    from: &[u8],
+    target: Option<&[u8]>,
+    to: &[u8],
+    known: &[core::cell::OnceCell<Option<Vec<u8>>>; 2],
+) -> Option<sys::Error> {
     compiled_program_graph()?;
-    let resolve = |(folder, name): (FD, &[u8])| {
-        if bun_paths::is_absolute(name) {
-            return Some(name.to_vec());
-        }
+    let real = |folder: &[u8]| {
         let mut buffer = bun_paths::path_buffer_pool::get();
-        let folder = sys::get_fd_path(folder, &mut buffer).ok()?;
-        Some([&*folder, b"/", name].concat())
+        let real = sys::get_full_path(&Path::from(folder), None, &mut buffer);
+        real.ok().map(|real| real.to_vec())
     };
-    let (old, new) = (resolve(from)?, resolve(to)?);
-    let error = |errno: E| sys::Error::from_code(errno, sys::Tag::rename).with_path(from.1);
+    let is_unused = bun_paths::is_absolute(from) && bun_paths::is_absolute(target.unwrap_or(to));
+    let real_cwd = match is_unused || (cfg!(unix) && cwd == bun_core::top_level_dir()) {
+        true => Some(cwd),
+        false => known[0].get_or_init(|| real(cwd)).as_deref(),
+    };
+    let resolve = |operand: &[u8]| match real_cwd {
+        Some(cwd) => resolve_shell_operand(cwd, operand),
+        // It has been renamed, and `..` may still lead where it did.
+        None => Path::resolve(&[cwd, operand]).to_vec(),
+    };
+    let old = resolve(from);
+    let new = match target.map(resolve) {
+        Some(target) => {
+            let real_target = known[1].get_or_init(|| real(&target));
+            resolve_shell_operand(real_target.as_ref().unwrap_or(&target), to)
+        }
+        None => resolve(to),
+    };
+    let error = |errno: E| sys::Error::from_code(errno, sys::Tag::rename).with_path(from);
     if holds_more_than_disk(&old) {
         return Some(error(E::EROFS));
     }
-    (sys::exists(&old) && refuses_rename_over(&new)).then(|| error(E::ENOTEMPTY))
+    ((real_cwd.is_none() || sys::exists(&old)) && refuses_rename_over(&new))
+        .then(|| error(E::ENOTEMPTY))
 }
 
 /// Whether the disk has `name`, for a program that may find in the executable what it does not have.
@@ -6916,41 +6938,25 @@ impl NodeFS {
             };
 
             #[cfg(target_os = "macos")]
-            let buf = match sys::get_full_path(path, &mut outbuf) {
+            let found = sys::get_full_path(path, None, &mut outbuf);
+            #[cfg(not(target_os = "macos"))]
+            let found = sys::open_with_full_path(path, None, &mut outbuf);
+            let found = match found {
                 Err(err) if is_only_in_the_executable(&err) => {
                     return Ok(encode_path_result(path.as_bytes(), args.encoding));
                 }
-                Err(err) => return Err(err),
-                Ok(buf_) => buf_,
+                found => found?,
             };
+            #[cfg(target_os = "macos")]
+            let buf = found.as_bytes();
             #[cfg(not(target_os = "macos"))]
-            let buf = {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                let flags = sys::O::PATH; // O_PATH is faster
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                let flags = sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY;
+            let buf = found.1?.as_bytes();
 
-                let file = match sys::open(path, flags, 0) {
-                    Err(err) if is_only_in_the_executable(&err) => {
-                        return Ok(encode_path_result(path.as_bytes(), args.encoding));
-                    }
-                    Err(err) => return Err(err.with_path(path)),
-                    Ok(fd) => sys::File::from_fd(fd),
-                };
-                let fd = file.fd();
-
-                let buf = match sys::get_fd_path(fd, &mut outbuf) {
-                    Err(err) => return Err(err.with_path(path)),
-                    Ok(buf_) => buf_,
-                };
-
-                // Linux appends " (deleted)" to the path of a file that has been unlinked. A name can end like that too.
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                if buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0 {
-                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::realpath));
-                }
-                buf
-            };
+            // Linux appends " (deleted)" to the path of a file that has been unlinked. A name can end like that too.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if buf.ends_with(b" (deleted)") && found.0.stat()?.st_nlink == 0 {
+                return Err(sys::Error::from_code(E::ENOENT, sys::Tag::realpath));
+            }
 
             if args.encoding == Encoding::Utf8 {
                 if let PathLike::String(s) = &args.path {
@@ -8034,20 +8040,16 @@ impl NodeFS {
                 }
                 return Ok(());
             } else {
-                let file =
-                    sys::File::from_fd(sys::openat_windows(FD::INVALID, src, sys::O::RDONLY, 0)?);
-                let mut wbuf = paths::w_path_buffer_pool::get();
-                let len = windows::GetFinalPathNameByHandleW(file.fd().native(), &mut wbuf[..], 0)
-                    .map_err(|err| {
-                        sys::Error::from_win32(err, sys::Tag::copyfile)
-                            .with_path(&path_to_show(src))
-                    })?;
-                let mut target = sys::win32_path(&wbuf[..len], sys::Tag::copyfile)?;
-                // `\\server\share\a`, as in libuv's `fs__realpath_handle`.
-                let is_unc = strings::has_prefix_comptime_utf16(&target, b"\\\\?\\UNC\\");
-                if is_unc {
-                    target.strip_nt_prefix();
-                }
+                let mut real_buf = paths::path_buffer_pool::get();
+                let (_file, real) =
+                    sys::open_with_full_path(&Path::from(src.as_slice()), None, &mut real_buf)
+                        .map_err(|err| err.without_path())?;
+                let real = real.map_err(|_| {
+                    sys::Error::from_code(E::ENOENT, sys::Tag::copyfile)
+                        .with_path(&path_to_show(src))
+                })?;
+                let is_unc = paths::has_leading_sep(real);
+                let target = sys::long_path(real, sys::Tag::copyfile)?;
                 let target: &OSPathSliceZ = &target;
                 let is_dir = stat_ & windows::FILE_ATTRIBUTE_DIRECTORY != 0;
                 // `symlink_w`/`symlink_or_junction` (not raw `CreateSymbolicLinkW`)

@@ -493,7 +493,7 @@ impl<'a> RouteLoader<'a> {
                 continue 'outer;
             }
 
-            match entry.kind(&fs.fs, false) {
+            match entry.kind(&fs.fs) {
                 Fs::EntryKind::Dir => {
                     for banned_dir in BANNED_DIRS.iter() {
                         if entry.base() == *banned_dir {
@@ -711,47 +711,25 @@ impl Route {
         // The closure runs under the per-entry mutex, like every other write to a cached `Entry`.
         let Ok(entry_abs_path) = entry.abs_path_or_try_fill(|| {
             let abs_path = entry.build_abs_path().ok_or(())?;
-            let opened;
-            let fd = if let Some(cached) = entry.cache().fd.unwrap_valid() {
-                cached
-            } else {
-                match bun_sys::open_file_absolute_z(&abs_path, bun_sys::OpenFlags::READ_ONLY) {
-                    Ok(file) => opened = file,
-                    Err(err) => {
-                        log.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "{} opening route: {}",
-                                bstr::BStr::new(err.name()),
-                                bstr::BStr::new(abs_path.as_bytes())
-                            ),
-                        );
-                        return Err(());
-                    }
-                }
-                FileSystem::set_max_fd(opened.handle().native());
-                opened.handle()
-            };
+            let mut buf = bun_paths::path_buffer_pool::get();
+            let flags = Some(bun_sys::O::RDONLY);
+            let _abs = bun_sys::get_full_path(&abs_path, flags, &mut buf).map_err(|err| {
+                log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "{} {} route: {}",
+                        bstr::BStr::new(err.name()),
+                        match err.syscall {
+                            bun_sys::Tag::open => "opening",
+                            _ => "resolving",
+                        },
+                        bstr::BStr::new(abs_path.as_bytes())
+                    ),
+                );
+            })?;
 
-            let mut fd_path_buf = bun_paths::path_buffer_pool::get();
-            let _abs = match bun_sys::get_fd_path(fd, &mut fd_path_buf) {
-                Ok(p) => &p[..],
-                Err(err) => {
-                    log.add_error_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
-                        format_args!(
-                            "{} resolving route: {}",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(abs_path.as_bytes())
-                        ),
-                    );
-                    return Err(());
-                }
-            };
-
-            Ok(Interned::from_static(
+            Ok::<_, ()>(Interned::from_static(
                 FileSystem::get()
                     .dirname_store()
                     .append(_abs)

@@ -1952,7 +1952,7 @@ pub(crate) fn shell_resolve_operand(
 
 /// Windows-only: rewrite shell paths so POSIX-absolute `/foo` resolves onto
 /// `dirfd`'s drive root, `/dev/null` maps to `NUL`, and relative paths are
-/// joined against `dirfd`'s real path. Returns a NUL-terminated slice that
+/// joined against where `dirfd` really is. Returns a NUL-terminated slice that
 /// either borrows `buf` or is `to` itself. Fails with `ENAMETOOLONG` (tagged
 /// with `syscall` and `to`) if the rewritten path is too long.
 #[cfg(windows)]
@@ -1968,19 +1968,22 @@ fn shell_get_path<'a>(
     if bun_paths::is_fully_qualified(to) && !to.starts_with(b"/") {
         return Ok(to);
     }
-    let mut dir_buf = bun_paths::path_buffer_pool::get();
-    let dirpath = |buf| bun_sys::get_fd_path(dirfd, buf).map_err(|e| e.with_fd(dirfd));
-    let base: &[u8] = match to.first() {
-        // On the current drive, as for `cp`, `mkdir` and `touch`.
-        Some(b'\\') => b"",
-        Some(b'/') => bun_paths::volume(dirpath(&mut dir_buf)?),
-        _ => dirpath(&mut dir_buf)?,
+    let too_long =
+        || bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, syscall).with_path(to.as_bytes());
+    let path_at = |name| {
+        bun_sys::path_at(dirfd, name).map_err(|e| match e.get_errno() {
+            bun_sys::E::ENAMETOOLONG => too_long(),
+            _ => e.with_fd(dirfd),
+        })
     };
-    let mut path = bun_paths::Path::join(&[base, to.as_bytes()]);
+    let mut path = match to.first() {
+        // On the current drive, as for `cp`, `mkdir` and `touch`.
+        Some(b'\\') => bun_paths::Path::join(&[to]),
+        Some(b'/') => bun_paths::Path::join(&[bun_paths::volume(&path_at(b"..")?), to]),
+        _ => path_at(to)?,
+    };
     path.add_current_drive();
-    *buf = path.check_len().map_err(|_| {
-        bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, syscall).with_path(to.as_bytes())
-    })?;
+    *buf = path.check_len().map_err(|_| too_long())?;
     Ok(buf)
 }
 

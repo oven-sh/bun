@@ -44,9 +44,8 @@ use crate::generated_bindgen::s3_upload_stream::{
 };
 use crate::webcore::ByteStream;
 use crate::webcore::ReadableStream;
-use crate::webcore::readable_stream::Source as ReadableStreamPtr;
 use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
-use crate::webcore::s3::multipart::{NetworkSink, NetworkSinkWrapperRef, Owed, Target};
+use crate::webcore::s3::multipart::{Completion, NetworkSink, NetworkSinkWrapperRef, Owed, Target};
 use crate::webcore::sink::{JSSink, ReadableSinkController};
 use crate::webcore::streams::{SourceHandle, StreamResult, Writable};
 use bun_io::JsKeepAlive;
@@ -436,6 +435,9 @@ pub(crate) fn on_reject_upload_stream(
 }
 
 /// consumes the readable stream and upload to s3
+///
+/// The result goes to `callback`, and then the value returned is `undefined`. Without a
+/// `callback` it goes to the promise returned.
 #[inline(never)]
 pub(crate) fn upload_stream(
     credentials: bun_ptr::RefPtr<S3Credentials>,
@@ -450,32 +452,9 @@ pub(crate) fn upload_stream(
     content_encoding: Option<&[u8]>,
     proxy: Option<&[u8]>,
     request_payer: bool,
-    callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
+    callback: Option<s3_simple_request::OnUpload>,
 ) -> JsResult<JSValue> {
     bun_removable_features::removable_definition!(S3Client, upload_stream);
-    if readable_stream.is_disturbed(cx.global()) {
-        return Ok(bun_jsc::JSPromise::rejected_promise(
-            cx.global(),
-            cx.global()
-                .create_error_instance(format_args!("ReadableStream is already disturbed")),
-        )
-        .to_js());
-    }
-    if let ReadableStreamPtr::Invalid = readable_stream.ptr {
-        return Ok(bun_jsc::JSPromise::rejected_promise(
-            cx.global(),
-            cx.global()
-                .create_error_instance(format_args!("ReadableStream is invalid")),
-        )
-        .to_js());
-    }
-    if let Some(stream) = readable_stream.ptr.bytes()
-        && let Some(err) = stream.take_pending_error()
-    {
-        let js_err = err.to_js(cx.global());
-        return Ok(bun_jsc::JSPromise::rejected_promise(cx.global(), js_err).to_js());
-    }
-
     let target = Target {
         credentials,
         path: path.into(),
@@ -487,15 +466,29 @@ pub(crate) fn upload_stream(
         storage_class,
         request_payer,
     };
-    let promise = bun_jsc::JSPromiseStrong::init(cx.global());
-    let end_promise_value = promise.value();
+    let (completion, end_promise_value) = match callback {
+        Some(callback) => (Completion::Callback(callback), JSValue::UNDEFINED),
+        None => {
+            let promise = bun_jsc::JSPromiseStrong::init(cx.global());
+            let value = promise.value();
+            (Completion::Promise(promise), value)
+        }
+    };
     let owed = Owed::Result {
-        promise,
-        callback,
+        completion,
         stream: ReadableStreamStrong::init(readable_stream, cx.global()),
         stream_error: Default::default(),
     };
+    // Every failure from here is reported by the sink: nothing returns before it exists.
     let sink = NetworkSink::new(cx, target, options, owed);
+    // A caller checks the stream before it reads its options, and a getter there can use it.
+    if readable_stream.is_disturbed(cx.global()) {
+        let reason = cx
+            .global()
+            .create_error_instance(format_args!("ReadableStream is already disturbed"));
+        sink.on_pump_rejected(reason);
+        return Ok(end_promise_value);
+    }
 
     // Native ByteStream fast-path: wire the source/sink handles directly so
     // bytes flow via `ByteStream::on_data` → `SinkHandle::write` without the JS

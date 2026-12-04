@@ -63,13 +63,14 @@ function fixture(opts: {
     });
     // Only the abandoned upload may keep the process alive.
     server.unref();
-    const client = new Bun.S3Client({
+    const credentials = {
       endpoint: "http://127.0.0.1:" + server.port,
       bucket: "bucket",
       accessKeyId: "key",
       secretAccessKey: "secret",
       region: "us-east-1",
-    });
+    };
+    const client = new Bun.S3Client(credentials);
     const partSize = 5 * 1024 * 1024;
     const opts = { partSize, queueSize: 2, retry: ${opts.retry ?? 0} };
     const deadline = Date.now() + 4_000;
@@ -110,7 +111,7 @@ async function run(opts: Parameters<typeof fixture>[0], extraEnv: Record<string,
 }
 
 // Uploads a stream that yields one full part, waits for `before`, then errors.
-const failingStream = (before: string) => `
+const failingStream = (before: string, upload = `client.write("key", new Response(stream), opts)`) => `
   let pulls = 0;
   const stream = new ReadableStream({
     async pull(controller) {
@@ -122,12 +123,16 @@ const failingStream = (before: string) => `
       controller.error(new Error("source failed"));
     },
   });
-  const result = await client.write("key", new Response(stream), opts).then(
-    () => "resolved",
+  const result = await ${upload}.then(
+    value => (value instanceof Response ? value.status + " " + value.statusText : "resolved"),
     e => "rejected: " + e.message,
   );
   console.log(result);
 `;
+
+// The same upload through fetch(). Only the promise that fetch() returned reports it: the child has no
+// unhandledRejection listener, so a rejection of any other promise is in stderr and in the exit code.
+const fetchUpload = `fetch("s3://key", { method: "PUT", body: stream, s3: { ...credentials, ...opts } })`;
 
 // The source stream errors after one full part, while the
 // CreateMultipartUpload request is still in flight. The write rejects at
@@ -154,6 +159,30 @@ test.concurrent.each([204, 404])("AbortMultipartUpload answered with %d is not r
     await run({ body: failingStream(`reqs.part === 1`), waitFor: `reqs.abort > 0`, retry: 3, abortStatus }),
   ).toEqual({
     stdout: `rejected: source failed\n{"create":1,"part":1,"complete":0,"abort":1,"put":0}\n`,
+    stderr: "",
+    exited: 0,
+  });
+});
+
+// fetch() resolves a 500 response for an upload that failed. The stream's error used to reject a second
+// promise as well, which no script could reach.
+test.concurrent("fetch() reports a stream that fails after a part once, and aborts the upload", async () => {
+  expect(await run({ body: failingStream(`reqs.part === 1`, fetchUpload), waitFor: `reqs.abort > 0` })).toEqual({
+    stdout: `500 UnknownError\n{"create":1,"part":1,"complete":0,"abort":1,"put":0}\n`,
+    stderr: "",
+    exited: 0,
+  });
+});
+
+// The stream is still open when S3 refuses the upload.
+test.concurrent("fetch() reports a refused CreateMultipartUpload once", async () => {
+  const body = `
+    const stream = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(partSize)); } });
+    const response = await ${fetchUpload};
+    console.log(response.status, response.statusText, await response.text());
+  `;
+  expect(await run({ body, waitFor: `true`, answer: { create: `error(403, "AccessDenied")` } })).toEqual({
+    stdout: `500 AccessDenied message\n{"create":1,"part":0,"complete":0,"abort":0,"put":0}\n`,
     stderr: "",
     exited: 0,
   });
@@ -252,6 +281,25 @@ test.concurrent("an upload that rejects because the stream is locked doesn't rea
   });
 });
 
+// An option getter cancels the stream instead. A cancelled stream reads as empty: an upload that did not refuse
+// it would store an empty object.
+test.concurrent.each([
+  ["s3file.write()", `client.file("key").write(stream, options)`],
+  ["Bun.write()", `Bun.write(client.file("key"), stream, options)`],
+])("%s of a stream that an option getter cancelled is rejected on return and sends nothing", async (_, write) => {
+  const body = `
+    const stream = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(5)); c.close(); } });
+    const options = { get accessKeyId() { stream.cancel(); return "key"; } };
+    const upload = ${write};
+    console.log(Bun.peek.status(upload), await upload.then(() => "resolved", e => e.message));
+  `;
+  expect(await run({ body, waitFor: `true` })).toEqual({
+    stdout: `rejected ReadableStream is already disturbed\n{"create":0,"part":0,"complete":0,"abort":0,"put":0}\n`,
+    stderr: "",
+    exited: 0,
+  });
+});
+
 // A native stream that holds a whole part before anything reads it.
 const rewritten = (then: string) => `
   let input;
@@ -308,11 +356,12 @@ test.concurrent.each([
   });
 });
 
+// The upload refuses a stream that was used, and sends nothing. That is a failed upload: fetch() resolves
+// its 500 response inside the call. A fetch that is pending after one turn of the event loop never settles.
 test.concurrent("fetch() releases its promise when the body is cancelled before the upload starts", async () => {
   const body = `
     const held = () => require("bun:jsc").heapStats().protectedObjectTypeCounts.Promise ?? 0;
-    let rejections = 0;
-    process.on("unhandledRejection", () => rejections++);
+    const settled = [];
     const before = held();
     for (let i = 0; i < 20; i++) {
       const stream = new ReadableStream();
@@ -323,11 +372,16 @@ test.concurrent("fetch() releases its promise when the body is cancelled before 
           stream.cancel();
           return { endpoint: server.url.origin, accessKeyId: "key", secretAccessKey: "secret" };
         },
-      });
+      }).then(
+        response => settled.push(response.status + " " + response.statusText),
+        error => settled.push("rejected: " + error.message),
+      );
     }
+    await new Promise(resolve => setImmediate(resolve));
   `;
-  expect(await run({ body, waitFor: `rejections === 20`, then: `console.log(held() - before < 5);` })).toEqual({
-    stdout: `true\n{"create":0,"part":0,"complete":0,"abort":0,"put":0}\n`,
+  const then = `console.log(settled.length, [...new Set(settled)].join(), held() - before < 5);`;
+  expect(await run({ body, waitFor: `true`, then })).toEqual({
+    stdout: `20 500 UnknownError true\n{"create":0,"part":0,"complete":0,"abort":0,"put":0}\n`,
     stderr: "",
     exited: 0,
   });
@@ -420,6 +474,42 @@ test.concurrent("a pump that rejects while the commit is out rejects the upload 
     }),
   ).toEqual({
     stdout: `fulfilled thrown\n{"create":1,"part":1,"complete":1,"abort":0,"put":0}\n`,
+    stderr: "",
+    exited: 0,
+  });
+});
+
+// fetch() has one promise, and the reply to the commit decides it. The pump's error used to reject a
+// second promise, which no script could reach, beside an upload that succeeded.
+test.concurrent("fetch(): a pump that rejects while the commit is out leaves the result to the commit", async () => {
+  const body = `
+    let controller;
+    const stream = new ReadableStream({ start(c) { (controller = c).enqueue(new Uint8Array(partSize)); } });
+    const upload = ${fetchUpload}.then(response => response.status, e => "rejected: " + e.message);
+  `;
+  const then = `
+    // The HEAD request starts after the part was answered, so the upload is idle when HEAD is answered.
+    await client.exists("key");
+    const { then } = Promise.prototype;
+    Promise.prototype.then = () => {
+      Promise.prototype.then = then;
+      throw new Error("thrown");
+    };
+    controller.close();
+    await new Promise(resolve => setImmediate(resolve));
+    console.log(Bun.peek.status(upload));
+    createGate.resolve();
+    console.log(await upload);
+  `;
+  expect(
+    await run({
+      body,
+      waitFor: `reqs.part === 1`,
+      then,
+      answer: { complete: `createGate.promise.then(() => new Response(""))` },
+    }),
+  ).toEqual({
+    stdout: `pending\n200\n{"create":1,"part":1,"complete":1,"abort":0,"put":0}\n`,
     stderr: "",
     exited: 0,
   });

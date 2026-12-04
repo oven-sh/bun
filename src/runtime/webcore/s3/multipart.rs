@@ -17,7 +17,7 @@ use crate::webcore::BlobSizeType;
 use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
 use crate::webcore::s3::client::s3_error_to_js;
 use crate::webcore::s3::simple_request::{
-    Callback, Options, S3UploadResult, execute_simple_s3_request,
+    Callback, OnUpload, Options, S3UploadResult, execute_simple_s3_request,
 };
 use crate::webcore::sink::{AnyControlledSink, ControlledSink, JsSinkType, WrappedSink};
 use crate::webcore::streams::{
@@ -62,6 +62,15 @@ pub(crate) struct Target {
     pub(crate) request_payer: bool,
 }
 
+/// Who gets the result of `upload_stream`.
+pub(crate) enum Completion {
+    /// Rejected as soon as the stream fails, with the stream's own error.
+    Promise(JSPromiseStrong),
+    /// Called once, when the upload has finished. The stream's own error does not reach it:
+    /// `fetch()` resolves a 500 response for a stream that failed, where an `http:` URL rejects.
+    Callback(OnUpload),
+}
+
 /// What is left to report besides the pending `flush()` and `end()`.
 #[derive(Default)]
 pub(crate) enum Owed {
@@ -69,8 +78,7 @@ pub(crate) enum Owed {
     Nothing,
     /// The result of `upload_stream`.
     Result {
-        promise: JSPromiseStrong,
-        callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
+        completion: Completion,
         /// Roots the pump, which only the stream reaches.
         stream: ReadableStreamStrong,
         /// Why the stream failed. It wins over the upload's own error.
@@ -291,22 +299,23 @@ impl NetworkSink {
         self.source.get().close(None);
         self.source.take().detach(global);
         if let Owed::Result {
-            promise,
-            callback,
-            stream,
-            ..
+            completion, stream, ..
         } = owed
         {
             drop(stream);
-            settled = settled.and_then(|()| settle(promise, accepted));
-            if let Some(callback) = callback {
-                callback(result);
-            }
+            settled = match completion {
+                Completion::Promise(promise) => settled.and_then(|()| settle(promise, accepted)),
+                // Also after an `Err`: its caller has nothing else to wait for.
+                Completion::Callback(callback) => {
+                    let reported = callback(result);
+                    settled.and(reported)
+                }
+            };
         }
         settled
     }
 
-    /// From here only the promise of `upload_stream` settles.
+    /// From here only the result of `upload_stream` is reported.
     pub(crate) fn on_pump_done(&self) {
         drop((self.flush_promise.take(), self.end_promise.take()));
         drop(self.pending.take());
@@ -318,7 +327,10 @@ impl NetworkSink {
             self.on_pump_done();
             // Also when the commit is out and goes on.
             self.owed.with_mut(|owed| {
-                if let Owed::Result { promise, .. } = owed
+                if let Owed::Result {
+                    completion: Completion::Promise(promise),
+                    ..
+                } = owed
                     && promise.has_value()
                     && !reason.is_empty_or_undefined_or_null()
                 {
@@ -329,7 +341,7 @@ impl NetworkSink {
         })
     }
 
-    /// Script was terminated inside `upload_stream`: nobody gets its promise, and no error can be made.
+    /// Script was terminated inside `upload_stream`: nobody gets its result, and no error can be made.
     pub(crate) fn on_pump_terminated(self: &RefPtr<Self>) {
         self.end_pending_write();
         self.on_pump_done();

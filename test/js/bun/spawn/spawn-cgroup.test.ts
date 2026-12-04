@@ -195,12 +195,18 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
     expect(exitCode).toBe(0);
   });
 
-  test("child joins through the cgroup v1 tasks file when there is one", () => {
+  test("child joins through the cgroup v1 tasks file when there is one", async () => {
     using dir = tempDir("spawn-cgroup", { "tasks": "", "cgroup.procs": "" });
-    const result = Bun.spawnSync({ cmd: ["true"], cgroup: String(dir), env: bunEnv });
-    expect(readFileSync(join(String(dir), "tasks"), "utf8")).toBe("0");
+    await using proc = Bun.spawn({
+      cmd: ["cat", join(String(dir), "tasks")],
+      cgroup: String(dir),
+      stdout: "pipe",
+      env: bunEnv,
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("0");
     expect(readFileSync(join(String(dir), "cgroup.procs"), "utf8")).toBe("");
-    expect(result.exitCode).toBe(0);
+    expect(exitCode).toBe(0);
   });
 
   test("directory fd form, spawnSync", () => {
@@ -227,7 +233,7 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
   });
 
   test("a directory without cgroup.procs fails the spawn and names the cgroup, not argv[0]", () => {
-    using dir = tempDir("spawn-cgroup", {});
+    using dir = tempDir("spawn-cgroup", { "tasks": "not a cgroup" });
     let error: any;
     try {
       Bun.spawnSync({ cmd: ["true"], cgroup: String(dir) });
@@ -237,6 +243,7 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
     expect(error?.code).toBe("ENOENT");
     expect(error?.path).toBe(String(dir));
     expect(error?.syscall).not.toBe("posix_spawn");
+    expect(readFileSync(join(String(dir), "tasks"), "utf8")).toBe("not a cgroup");
   });
 
   test("a frozen cgroup is refused up front instead of hanging the parent", () => {

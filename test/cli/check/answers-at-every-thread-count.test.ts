@@ -26,6 +26,23 @@ const callers = Array.from({ length: 40 }, (_, i) => {
   return { file: `m${i + 10}.js`, line: before.length + 1, text: lines.join("\n") };
 });
 
+// The default of `I`'s type parameter leads back to `I` without type arguments. That's an error if the file with `M` is checked
+// first, and not if the one with `I` is. The files are named in alphabetical order.
+const defaultsThatLeadBack = (names: string[], [m, g]: [string, string]) =>
+  Array.from({ length: 8 }, (_, i) => {
+    const file = { I: `${names[0]}${i}`, G: `${names[1]}${i}`, M: `${names[2]}${i}` };
+    const texts = {
+      [file.I]: `import type { G } from "./${file.G}";\nexport interface I<T = G<'a'>> { t: T }\n`,
+      [file.G]: `import type { M } from "./${file.M}";\n${g}\n`,
+      [file.M]: `import type { I } from "./${file.I}";\nexport function f(x: I) {}\n${m}\n`,
+    };
+    return Object.fromEntries(
+      Object.keys(texts)
+        .sort()
+        .map(name => [`${name}.ts`, texts[name]]),
+    );
+  }).reduce((all, files) => ({ ...all, ...files }));
+
 // Of every three tags, two contain a missing name.
 const tags = Array.from({ length: 1500 }, (_, i) => {
   const type = ["{missing#}", "{typeof missing#}", "{number=}"][i % 3].replace("#", String(i));
@@ -406,6 +423,24 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.ts(2,7): error TS7034: Variable 'v' implicitly has type 'any[]' in some locations where its type cannot be determined.",
       "c.ts(1,1): error TS2322: Type 'number' is not assignable to type 'any[]'.",
     ],
+  },
+  "defaults of type parameters that lead back to their own types": {
+    files: {
+      // A file comes after the ones that it imports, so `I` comes before `M` here,
+      ...defaultsThatLeadBack(
+        ["b", "c", "a"],
+        ["export type M<T> = { [K in keyof T]: I } & { o: I };", "export type G<T> = T extends M<unknown> ? T : [T];"],
+      ),
+      // and after it here.
+      ...defaultsThatLeadBack(
+        ["x", "y", "z"],
+        ["export type M<T> = (x: I) => T;", "export type G<T> = M<string> extends M<T> ? 1 : T;"],
+      ),
+    },
+    errors: Array.from(
+      { length: 8 },
+      (_, i) => `x${i}.ts(2,24): error TS2716: Type parameter 'T' has a circular default.`,
+    ),
   },
   "a misplaced export that an earlier file reads through an import that adds no file": {
     files: {

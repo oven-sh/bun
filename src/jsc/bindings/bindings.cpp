@@ -4723,6 +4723,11 @@ JSC::JSPromise* JSC__JSPromise__resolvedPromise(JSC::JSGlobalObject* globalObjec
     promise->markAsHandled();
 }
 
+[[ZIG_EXPORT(nothrow)]] void JSC__JSPromise__pipeFrom(JSC::JSPromise* promise, JSC::JSGlobalObject* globalObject, JSC::JSPromise* from)
+{
+    promise->pipeFrom(JSC::getVM(globalObject), from);
+}
+
 #pragma mark - JSC::JSInternalPromise (now aliased to JSPromise)
 
 JSC::JSPromise* JSC__JSInternalPromise__create(JSC::JSGlobalObject* globalObject)

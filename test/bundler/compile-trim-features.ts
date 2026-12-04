@@ -270,4 +270,4 @@ export function removedOnlyWith(name: string): string[] {
   return chosen.slice(1).map(each => each.name);
 }
 
-declare("a Bun that trims", () => (canTrim ? undefined : "this build of Bun doesn't support --trim"));
+declare("--trim support", () => (canTrim ? undefined : "this build of Bun doesn't support --trim"));

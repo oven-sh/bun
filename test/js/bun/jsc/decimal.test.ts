@@ -424,7 +424,7 @@ describe("Decimal", () => {
     });
     await using proc = Bun.spawn({ cmd: [bunExe(), "main.ts"], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain("cannot coerce Decimal to Bun's AST");
+    expect(stderr).toContain("A macro cannot return a Decimal");
     expect(stdout).not.toContain("{");
     expect(exitCode).not.toBe(0);
   });

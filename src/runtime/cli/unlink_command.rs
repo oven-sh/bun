@@ -16,7 +16,9 @@ impl UnlinkCommand {
         let (manager, _) = link_command::init_for_link(&mut *ctx, Subcommand::Unlink)?;
 
         if manager.options.positionals.len() != 1 {
-            bun_core::prettyln!("<r><red>error:<r> bun unlink {{packageName}} not implemented yet");
+            bun_core::prettyln!(
+                "<r><red>error:<r> bun unlink doesn't take a package name yet. Run bun unlink in the linked package's own folder"
+            );
             Global::crash();
         }
 
@@ -41,7 +43,7 @@ impl UnlinkCommand {
         if let Err(e) = node_modules.delete_tree(name) {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to unlink package in global dir due to error {}",
+                    "<r><red>error:<r> failed to remove the package from the global directory: {}",
                     BStr::new(e.name()),
                 );
             }

@@ -1034,7 +1034,7 @@ describe("global bin dir", () => {
     );
 
     const { err, exitCode } = await run("link", String(pkg), String(bunInstall));
-    expect(err).toContain("failed to link bin due to error EEXIST");
+    expect(err).toContain("failed to link the package's bin: EEXIST");
 
     expect(join(binDir, "taken-names")).toBeValidBin(linkTarget("taken-names", "cli.js"));
     expect(await readFile(join(binDir, binEntry("bun")), "utf8")).toBe("the bun binary");
@@ -1194,7 +1194,7 @@ describe("global bin dir", () => {
       await symlink(foreignText, join(binDir, "foreign"));
 
       const result = await run("link", String(pkg), String(bunInstall), binDir);
-      expect(result.err).toContain("failed to link bin due to error EEXIST");
+      expect(result.err).toContain("failed to link the package's bin: EEXIST");
       expect(await readlink(join(binDir, "foreign"))).toBe(foreignText);
       expect(join(binDir, "taken-name")).toBeValidBin(linkTargetFrom("taken-name", "cli.js"));
       expect(result.exitCode).toBe(1);

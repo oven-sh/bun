@@ -128,7 +128,7 @@ pub(crate) fn parse_patch_source<'a>(
             log.add_range_error_fmt(
                 Some(source),
                 at(e.offset),
-                format_args!("failed to parse patchfile: {}", <&'static str>::from(e.err)),
+                format_args!("failed to parse patchfile: {}", e.err),
             );
             return None;
         }
@@ -465,7 +465,7 @@ impl PatchTask {
                     log.add_sys_error(
                         &e,
                         format_args!(
-                            "failed trying to open temporary dir to apply patch to package: {}",
+                            "failed to open the temporary folder to apply the patch to {}",
                             bun_core::fmt::for_terminal(BStr::new(unpatched.as_bytes()))
                         ),
                     );
@@ -476,7 +476,7 @@ impl PatchTask {
             // 4. apply patch
             if let Err(e) = patchfile.apply(patch_pkg_dir.fd()) {
                 log.add_error_fmt_opts(
-                    format_args!("failed applying patch file: {}", e),
+                    format_args!("failed to apply the patch file: {}", e),
                     Default::default(),
                 );
                 return Ok(());
@@ -489,7 +489,7 @@ impl PatchTask {
             if let Err(e) = sys::File::write_file(&patch_pkg_dir, buntag_zstr, b"") {
                 log.add_error_fmt_opts(
                     format_args!(
-                        "failed adding bun tag: {}",
+                        "failed to write the patch marker file: {}",
                         e.with_path(buntag_zstr.as_bytes())
                     ),
                     Default::default(),
@@ -504,7 +504,10 @@ impl PatchTask {
         if let Err(mut e) = staging.publish(patch.cache_dir, cache_dir_subpath_z, &|_| true) {
             e.err = e.err.with_path(cache_dir_subpath_z.as_bytes());
             log.add_error_fmt_opts(
-                format_args!("renaming changes to cache dir: {}", e),
+                format_args!(
+                    "failed to move the patched package into the cache directory: {}",
+                    e
+                ),
                 Default::default(),
             );
         }

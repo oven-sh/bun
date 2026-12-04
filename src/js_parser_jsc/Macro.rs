@@ -110,9 +110,9 @@ fn call_macro(
                     Some(source),
                     import_range,
                     format_args!(
-                        "{} resolving macro \"{}\"",
+                        "Could not resolve the macro \"{}\": {}",
+                        bstr::BStr::new(import_record_path),
                         e.name(),
-                        bstr::BStr::new(import_record_path)
                     ),
                 );
                 return Err(e.into());
@@ -221,7 +221,7 @@ fn __bun_macro_context_call(
         function_name,
     )
     .map_err(|e| {
-        // visit_expr only prints a fallback "macro threw exception" when
+        // visit_expr only prints a fallback "This macro threw an exception" when
         // nothing was added to the log; record the specific cause here so
         // errors like ToJSError's "Cannot convert argument type to JS"
         // reach the user (03830.test.ts snapshot asserts on this).
@@ -229,7 +229,7 @@ fn __bun_macro_context_call(
             log.add_error_fmt(
                 Some(source),
                 caller_loc,
-                format_args!("\"{}\" error in macro", e.name()),
+                format_args!("The macro failed: {}", e.name()),
             );
         }
         bun_js_parser::Error::MacroFailed
@@ -471,7 +471,7 @@ impl<'a> Run<'a> {
                     self.caller.loc,
                     // `JSType` derives `Debug` (not `IntoStaticStr`).
                     format_args!(
-                        "cannot coerce {} ({:?}) to Bun's AST. Please return a simpler type",
+                        "A macro cannot return a {} ({:?}): return a simpler value, such as a string, number, array or plain object",
                         bstr::BStr::new(name),
                         value.js_type(),
                     ),
@@ -586,9 +586,7 @@ impl<'a> Run<'a> {
                 self.log.add_error_fmt(
                     Some(self.source),
                     self.caller.loc,
-                    format_args!(
-                        "cannot coerce Decimal to Bun's AST. Return its toString() instead"
-                    ),
+                    format_args!("A macro cannot return a Decimal: return its toString() instead"),
                 );
                 return Err(MacroError::MacroFailed);
             }
@@ -726,7 +724,7 @@ impl<'a> Run<'a> {
             self.caller.loc,
             // `JSType` derives `Debug` (not `IntoStaticStr`).
             format_args!(
-                "cannot coerce {:?} to Bun's AST. Please return a simpler type",
+                "A macro cannot return a {:?}: return a simpler value, such as a string, number, array or plain object",
                 value.js_type(),
             ),
         );

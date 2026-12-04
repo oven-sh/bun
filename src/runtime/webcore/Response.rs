@@ -869,7 +869,7 @@ impl Response {
                 if blob.is_s3() {
                     if !init.is_undefined_or_null() {
                         return Err(global_this.throw_invalid_arguments(format_args!(
-                            "new Response(s3File) do not support ResponseInit options",
+                            "new Response(s3File) does not support ResponseInit options",
                         )));
                     }
                     let response = RefPtr::new(Response {
@@ -987,7 +987,7 @@ impl Response {
     ) -> JsResult<JSValue> {
         if body.is_object() && body.as_class_ref::<Blob>().is_some_and(|blob| blob.is_s3()) {
             return Err(global_this.throw_invalid_arguments(format_args!(
-                "new Response(s3File) do not support ResponseInit options",
+                "new Response(s3File) does not support ResponseInit options",
             )));
         }
         let init = Init::from_parts(global_this, parts)?;

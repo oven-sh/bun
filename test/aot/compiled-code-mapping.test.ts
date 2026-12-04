@@ -530,6 +530,28 @@ test.skipIf(!canMoveFileMappings || !isGlibc)(
   },
 );
 
+test.skipIf(!canMoveFileMappings || !isGlibc)(
+  "finds the shape sets among its constants on a kernel without MREMAP_DONTUNMAP",
+  async () => {
+    const source = join(import.meta.dir, "parallel", "untyped-loops", "lists-that-other-methods-store.cjs");
+    using dir = tempDir("aot-constants-moved", { "lists.cjs": readFileSync(source), "launcher.ts": seccompLauncher });
+    const executable = join(String(dir), "lists");
+    const built = await run([
+      bunExe(),
+      "build",
+      "--compile",
+      "--aot",
+      join(String(dir), "lists.cjs"),
+      "--outfile",
+      executable,
+    ]);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: expect.any(String), exitCode: 0 });
+    const expected = await run([executable]);
+    expect(expected.exitCode).toBe(0);
+    expect(await run([bunExe(), join(String(dir), "launcher.ts"), executable, "refuse-dontunmap"])).toEqual(expected);
+  },
+);
+
 test.skipIf(!isLinux || !isGlibc)(
   "refuses to start where its compiled code could only run at a fixed address",
   async () => {

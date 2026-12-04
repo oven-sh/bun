@@ -1911,7 +1911,7 @@ describe("the trusted set", () => {
       expect((await bun(ctx, ["install"])).exitCode).toBe(0);
 
       const trust = await bun(ctx, ["pm", "trust", "lifecycle-postinstall", "--frozen-lockfile"]);
-      expect(trust.err).toContain("error: lockfile is frozen");
+      expect(trust.err).toContain("error: the lockfile is frozen");
       expect(await textOf(packageDirOf(ctx, linker, "lifecycle-postinstall"), "postinstall.txt")).toBeNull();
       expect(await recorded(ctx)).toEqual({ "package.json": null, "bun.lock": null });
       expect(trust.exitCode).toBe(1);
@@ -3443,7 +3443,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the install after a 
 
     const first = await ctx.bun("install", "--concurrent-scripts=1");
     expect(splitErrLines(first.err).filter(line => line.startsWith("error:"))).toEqual([
-      "error: Failed to run script postinstall due to error ENOENT",
+      "error: Failed to run script postinstall: ENOENT",
     ]);
     expect(ran("first.txt")).toHaveLength(1);
     expect(first.exitCode).toBe(1);

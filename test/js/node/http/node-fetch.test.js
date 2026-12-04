@@ -326,7 +326,6 @@ test("node-fetch Response accepts an old-style Stream body", async () => {
   expect(await text).toBe("hello world");
 });
 
-// Not expect(promise).rejects: it blocks on a promise that stays pending, so the test cannot time out (#14950).
 test.each([true, false])(
   "node-fetch Response rejects the body read when an old-style Stream body fails (own error listener: %p)",
   async ownListener => {

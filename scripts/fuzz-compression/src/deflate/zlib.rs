@@ -1,4 +1,4 @@
-//! The reference, which has to be built with `-DINFLATE_STRICT`.
+//! The reference.
 
 use std::ffi::{CStr, c_char, c_int, c_ulong};
 
@@ -33,6 +33,8 @@ unsafe extern "C" {
     fn inflateValidate(it: &mut Stream, check: c_int) -> c_int;
     fn inflateSyncPoint(it: &Stream) -> c_int;
     fn inflate(it: &mut Stream, flush: c_int) -> c_int;
+    /// Built with `-DINFLATE_STRICT`, from the same sources.
+    fn z_inflate(it: &mut Stream, flush: c_int) -> c_int;
     fn inflateEnd(it: &mut Stream) -> c_int;
     fn deflateInit2_(
         it: &mut Stream,
@@ -109,6 +111,16 @@ impl Inflater {
 
     pub fn inflate(&mut self, input: &mut &[u8], out: &mut [u8], flush: c_int) -> (c_int, usize) {
         self.0.step(inflate, input, out, flush)
+    }
+
+    /// Refuses distances beyond the window in the header.
+    pub fn inflate_strictly(
+        &mut self,
+        input: &mut &[u8],
+        out: &mut [u8],
+        flush: c_int,
+    ) -> (c_int, usize) {
+        self.0.step(z_inflate, input, out, flush)
     }
 
     pub fn is_at_block_end(&self) -> bool {

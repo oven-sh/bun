@@ -44,7 +44,7 @@ warn: The compiler can't tell what JSON.parse() returns
 slow: This read needs an extra check on every iteration of a loop
    at main.ts:11:36
 
- fix: Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()
+ fix: Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, push a copy of each item into a new array
 docs: https://bun.com/docs/compiler/explain#builtin-result
 
 
@@ -84,7 +84,7 @@ The report shows up to 20 entries, and up to 5 that only the author of a package
 - Calls into Bun or Node.js, like `request.json()`, and objects of Bun's own classes.
 - Checks that cost little where they are.
 
-A line of your code gets one entry, because one change tends to fix all of it. Only a warning about something else, or a bug in Bun, gets an entry of its own.
+A line of your code gets one entry, because one change tends to fix all of it. Only a warning about something else, or a bug in Bun, gets an entry of its own. Code in a string that `eval()` or `new Function()` runs is shown at that call.
 
 A `Not shown:` line counts every entry that the report leaves out.
 
@@ -163,21 +163,25 @@ items.push(saved); // [!code --]
 items.push(readItem(saved)); // [!code ++]
 ```
 
-For a list, spread it first. The compiler doesn't know that a parsed value is an array, so it doesn't know what its `map` returns either.
+For a list, push a copy of each item into a new array. The compiler doesn't know that a parsed value is an array, so it doesn't know what its `map` returns either.
 
 ```ts
 const parsed: any[] = JSON.parse(text);
 const rows = parsed.map(row => ({ size: Number(row.size) })); // [!code --]
-const rows = [...parsed].map(row => ({ size: Number(row.size) })); // [!code ++]
+const rows: { size: number }[] = []; // [!code ++]
+for (const row of parsed) rows.push({ size: Number(row.size) }); // [!code ++]
 ```
 
 The copy has to read each value once. If your code reads each value only once anyway, a copy gains nothing, and the report leaves the entry out. A copy also gets out of date, so don't copy an object whose fields change while your loop runs, like a child process.
 
-If the slow line is an operator such as `+` or `<`, convert the value instead.
+It's a warning if the value ends up among your own objects, or if a loop goes through the same list many times and reads fields like `row.size`. A loop that reads the same object on each iteration, or goes through numbers or text, may be fast already. Where the compiler can't tell, it's a note.
+
+If the slow line is an operator such as `+` or `<`, convert the value instead, once, where you get it.
 
 ```ts
-total += stats.size; // [!code --]
-total += Number(stats.size); // [!code ++]
+const prefix = JSON.parse(text); // [!code --]
+const prefix = String(JSON.parse(text)); // [!code ++]
+for (const name of names) labels.push(prefix + name);
 ```
 
 ### call-result
@@ -191,12 +195,13 @@ The value comes from a JSON, TOML or YAML file that you import. The compiler doe
 ```ts
 import config from "./config.json";
 const rows = config.rows; // [!code --]
-const rows = [...config.rows].map(row => ({ price: Number(row.price) })); // [!code ++]
+const rows: { price: number }[] = []; // [!code ++]
+for (const row of config.rows) rows.push({ price: Number(row.price) }); // [!code ++]
 ```
 
 ### property-read
 
-The value comes from a property of an object that isn't yours, like `process.env` or `process.argv`. If it doesn't change, read it once and convert it there. For a list, convert each item: `[...process.argv].map(String)`.
+The value comes from a property of an object that isn't yours, like `process.env` or `process.argv`. If it doesn't change, read it once and convert it there. For a list, push each converted item into a new array.
 
 ```ts
 for (let i = 0; i < 10; i++) total += Number(process.env.STEP); // [!code --]
@@ -204,7 +209,7 @@ const step = Number(process.env.STEP); // [!code ++]
 for (let i = 0; i < 10; i++) total += step; // [!code ++]
 ```
 
-A read like `object[name]` can return any property. Use a `Map`, as for [`computed-name`](#computed-name).
+A read like `object[name]` can return any property. A `Map` can be faster, as for [`computed-name`](#computed-name).
 
 ### builtin-property
 
@@ -217,7 +222,7 @@ The compiler doesn't know the shape of the object, and can't point to the line w
 | The object                                                                                   | What to do                                                 |
 | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | Comes from `JSON.parse`, `response.json()`, `eval` or a module loaded at run time            | [Copy what you need](#builtin-result) into your own object |
-| Comes from `Array.from(list, convert)`                                                       | Use `[...list].map(convert)`                               |
+| Comes from `Array.from(list, convert)`                                                       | Fill a new array with `push()`                             |
 | Comes from an array that's filled by index, like `list[i] = value`                           | Fill the array with `push()`                               |
 | Is an instance of a class in some places and an object literal in others                     | Create all of them with the class                          |
 | Comes from Bun or Node.js, like `process.env` or `fs.statSync()`                             | Read what you need outside your loops                      |
@@ -233,7 +238,7 @@ The module comes from `import()`, or from a `require()` that the compiler can't 
 
 ### lost-track
 
-An operator such as `+`, `<` or `===` runs on a value whose type the compiler doesn't know. Convert the value first, like `Number(value)`, or check it with `typeof`.
+An operator such as `+`, `<` or `===` runs on a value whose type the compiler doesn't know. Check it with `typeof`, or convert it once, where you get it. For a `Date`, use `getTime()`. This is always a note: 32-bit integers are fast already, and a conversion takes time too.
 
 ### outside-caller
 
@@ -246,6 +251,17 @@ function keep(key: string, held: any) {
   return held;
 }
 JSON.stringify(data, keep);
+```
+
+If `bind()` gets the function, see [`bound-function`](#bound-function).
+
+### bound-function
+
+The compiler can't follow a function or an object through `bind()`. Write an arrow function.
+
+```ts
+const api = { add: counter.add.bind(counter) }; // [!code --]
+const api = { add: (value: number) => counter.add(value) }; // [!code ++]
 ```
 
 ### exposed-object
@@ -265,7 +281,8 @@ A cast of parsed data to one of your types has the same effect. Take the data as
 ```ts
 const parsed = (await response.json()) as User[]; // [!code --]
 const parsed = (await response.json()) as any[]; // [!code ++]
-const users: User[] = [...parsed].map(user => ({ id: Number(user.id), name: String(user.name) }));
+const users: User[] = [];
+for (const user of parsed) users.push({ id: Number(user.id), name: String(user.name) });
 ```
 
 A direct `eval` sees every object in its scope. Read the fields that you need before the loop.
@@ -355,7 +372,7 @@ class Job {
 
 ### computed-name
 
-The name of the property is only known at run time, so the access is a lookup. Use a `Map`.
+The name of the property is only known at run time, so the access is a lookup. A `Map` has to look up the key too, but it can be faster, above all with many keys.
 
 ```ts
 counts[word] = (counts[word] ?? 0) + 1; // [!code --]

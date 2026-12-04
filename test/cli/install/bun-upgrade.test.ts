@@ -30,7 +30,9 @@ const releaseAsset = `${releaseFolder}.zip`;
 // Last line `bun upgrade` prints when the downloaded archive is not a zip. On
 // POSIX `unzip` rejects it; on Windows Expand-Archive's failure is only noticed
 // when the executable it should have produced is missing.
-const unpackFailure = isWindows ? "error: Failed to verify Bun (code: ENOENT)\n" : "Unzip failed (exit code: 9)\n";
+const unpackFailure = isWindows
+  ? "error: Failed to verify Bun (code: ENOENT)\n"
+  : "error: unzip failed with exit code 9\n";
 
 // `bun upgrade` swaps out the executable it runs as, so the release flows run a
 // stand-in in a temp dir instead of bunExe() itself. A hard link is enough: the

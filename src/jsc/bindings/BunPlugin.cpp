@@ -8926,7 +8926,7 @@ JSValue BunPlugin::OnLoad::ask(JSC::JSGlobalObject* globalObject, Matches& match
     }
 
     if (!answer.isObject()) {
-        JSC::throwTypeError(globalObject, scope, "onLoad() expects an object returned"_s);
+        JSC::throwTypeError(globalObject, scope, "An onLoad() callback must return an object, or undefined to pass the file on"_s);
         return {};
     }
 
@@ -9045,7 +9045,7 @@ EncodedJSValue BunPlugin::OnResolve::run(JSC::JSGlobalObject* globalObject, cons
         if (auto* promise = dynamicDowncast<JSPromise>(result)) {
             switch (promise->status()) {
             case JSPromise::Status::Pending: {
-                JSC::throwTypeError(globalObject, scope, "onResolve() doesn't support pending promises yet"_s);
+                JSC::throwTypeError(globalObject, scope, "An onResolve() callback of a runtime plugin must answer synchronously: its promise was still pending"_s);
                 return {};
             }
             case JSPromise::Status::Rejected: {
@@ -9066,7 +9066,7 @@ EncodedJSValue BunPlugin::OnResolve::run(JSC::JSGlobalObject* globalObject, cons
         }
 
         if (!result.isObject()) {
-            JSC::throwTypeError(globalObject, scope, "onResolve() expects an object returned"_s);
+            JSC::throwTypeError(globalObject, scope, "An onResolve() callback must return an object, or undefined to pass the import on"_s);
             return {};
         }
 
@@ -9509,7 +9509,7 @@ JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specif
         }
 
         if (!result.isObject()) {
-            JSC::throwTypeError(globalObject, throwScope, "virtual module expects an object returned"_s);
+            JSC::throwTypeError(globalObject, throwScope, "The function of a virtual module must return an object"_s);
             return {};
         }
 

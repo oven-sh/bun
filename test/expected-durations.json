@@ -52457,6 +52457,10 @@
     "windows": 170,
     "windows-aarch64": 180
   },
+  "cli/check/ambient-modules-in-later-entry-points.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/awaits-in-unfinished-lists.test.ts": {
     "default": 500,
     "asan": 2000

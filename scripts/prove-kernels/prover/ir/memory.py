@@ -8,6 +8,7 @@ import z3
 from z3 import And, BitVec, BitVecNumRef, BitVecVal, Bool, Extract, If, Implies, Not, Or, UGE, ULE, ULT
 
 from ..memory import TOP_GAP
+from ..proved import serial
 from ..values import Value, formula, known, select
 from .semantics import chosen, is_choice, picked, undefined
 
@@ -282,7 +283,7 @@ class Cells(Part):
         def in_unknown(node, index):
             if node.has_poison:
                 return undefined(self.cell_size)
-            name = f"{node.name}[{index if isinstance(index, BitVecNumRef) else f'#{index.get_id()}'}]"
+            name = f"{node.name}[{index if isinstance(index, BitVecNumRef) else serial(index)}]"
             cell, poison = BitVec(name, 8 * self.cell_size), node.has_poison is None and Bool(f"{name}.poison")
             state.run.reads[name] = node.name, index, cell
             state.run.reads[f"{name}.poison"] = f"{node.name}.poison", index, poison

@@ -6,11 +6,14 @@ use std::array::from_fn;
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::io::BorrowedBuf;
+use std::iter::repeat_n;
 use std::mem::replace;
 
+use bun_deflate::format::{PRECODE_ORDER, Slot, repeat_slot};
 use bun_highway::checksums::{adler32, copy_and_adler32, copy_and_crc32, crc32};
 use bun_highway::inflate::{
     Cursor, Distances, LANES, Lists, Litlens, ROWS, Scratch, Segment, Sheet, Tables, Usual,
+    build_precode,
 };
 use bun_highway::zlib::{Appender, MATCH_SPAN, copy_match};
 use fuzz_compression::allocator::{fill_new_memory, place_new_memory};
@@ -294,6 +297,28 @@ fn lanes(mut choices: Choices<'_>, trace: &mut Trace) {
     out.hash(trace);
 }
 
+fn precode(mut choices: Choices<'_>) {
+    let (mut symbols, mut lens) = (Vec::from_iter(0..19), [0; 19]);
+    (0..19).for_each(|it| symbols.swap(it, choices.below(19)));
+    grow_tree(&symbols[choices.below(19)..], &mut lens, 7, &mut choices);
+    lens[choices.below(19)] ^= choices.pick(&[0, 0, 0, 1, 2, 7]);
+    let packed = (PRECODE_ORDER.iter().rev()).fold(choices.byte().into(), |all: u64, &it| {
+        all << 3 | u64::from(lens[usize::from(it)])
+    });
+    let by_len = (1..8).flat_map(|len| (0..19).filter(move |&it| lens[it] == len));
+    let found = Vec::from_iter(by_len.flat_map(|it| repeat_n(it, 128 >> lens[it])));
+    let Some(columns) = build_precode(packed, &mut Box::new_uninit()).copied() else {
+        return assert!(found.len() != 128 || Scratch::<()>::new().is_none());
+    };
+    assert_eq!(found.len(), 128);
+    for (index, symbol) in (0u8..).zip(found) {
+        let (Slot { base, extra_bits }, len) = (repeat_slot(symbol), lens[symbol]);
+        let repeated = if symbol > 16 { 0 } else { symbol as u8 };
+        let row = from_fn(|it| columns[128 * it + usize::from(index.reverse_bits() / 2)]);
+        assert_eq!(row, [len + extra_bits as u8, len, base as u8, repeated]);
+    }
+}
+
 fn appender(mut choices: Choices<'_>) {
     let mut expected = data::expand(Choices::new(choices.split_off(12)), 999);
     let mut vec = Vec::with_capacity(expected.len() + near(&mut choices, BORDERS, 12));
@@ -372,6 +397,7 @@ fn run(mut choices: Choices<'_>) {
         0 => appender(choices),
         1 => spans(choices),
         2 | 3 => checksums(choices),
+        15 => precode(choices),
         kind => {
             let bytes = choices.rest();
             let play = |garbage| {

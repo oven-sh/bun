@@ -52862,6 +52862,10 @@
     "windows": 130,
     "windows-aarch64": 160
   },
+  "cli/check/unfinished-type-arguments.test.ts": {
+    "default": 800,
+    "asan": 3500
+  },
   "cli/check/unions-that-grow.test.ts": {
     "default": 11900,
     "asan": 250,

@@ -333,6 +333,7 @@ export default b.declarations(
   extendAll(["Bundler"], "%HTMLBundle%", "%FrameworkFileSystemRouter%", "%BuildArtifact%"),
 
   extendAll(nativeAddonFeatures, "process.dlopen"),
+  extendAll([...interpreterFeatures, ...arrayBufferViewFeatures], "Bun.python"),
   extendAll(["Terminal", "Buffer"], "Bun.Terminal"),
   extendAll(["CryptoHasher", "Buffer"], "Bun.CryptoHasher"),
 

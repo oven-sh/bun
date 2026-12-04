@@ -1,5 +1,6 @@
 #include "root.h"
 #include "BunCPUProfiler.h"
+#include "VMLocal.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include "BunString.h"
@@ -31,37 +32,40 @@ void Bun__setSamplingInterval(int intervalMicroseconds)
 
 namespace Bun {
 
-// Store the profiling start time in microseconds since Unix epoch
-static thread_local double s_profilingStartTime = 0.0;
-// Set sampling interval to 1ms (1000 microseconds) to match Node.js
-static thread_local int s_samplingInterval = 1000;
-static thread_local bool s_isProfilerRunning = false;
+struct ProfilerState {
+    // Store the profiling start time in microseconds since Unix epoch
+    double startTime = 0.0;
+    // Set sampling interval to 1ms (1000 microseconds) to match Node.js
+    int samplingInterval = 1000;
+    bool isRunning = false;
+};
+static constinit VMLocal<ProfilerState> s_profiler;
 
 void setSamplingInterval(int intervalMicroseconds)
 {
-    s_samplingInterval = intervalMicroseconds;
+    s_profiler->samplingInterval = intervalMicroseconds;
 }
 
 bool isCPUProfilerRunning()
 {
-    return s_isProfilerRunning;
+    return s_profiler->isRunning;
 }
 
 void startCPUProfiler(JSC::VM& vm)
 {
     // Capture the wall clock time when profiling starts (before creating stopwatch)
     // This will be used as the profile's startTime
-    s_profilingStartTime = MonotonicTime::now().approximate<WTF::WallTime>().secondsSinceEpoch().value() * 1000000.0;
+    s_profiler->startTime = MonotonicTime::now().approximate<WTF::WallTime>().secondsSinceEpoch().value() * 1000000.0;
 
     // Create a stopwatch and start it
     auto stopwatch = WTF::Stopwatch::create();
     stopwatch->start();
 
     JSC::SamplingProfiler& samplingProfiler = vm.ensureSamplingProfiler(WTF::move(stopwatch));
-    samplingProfiler.setTimingInterval(WTF::Seconds::fromMicroseconds(s_samplingInterval));
+    samplingProfiler.setTimingInterval(WTF::Seconds::fromMicroseconds(s_profiler->samplingInterval));
     samplingProfiler.noticeCurrentThreadAsJSCExecutionThread();
     samplingProfiler.start();
-    s_isProfilerRunning = true;
+    s_profiler->isRunning = true;
 }
 
 struct ProfileNode {
@@ -297,10 +301,10 @@ static WTF::String formatCodeSpan(const WTF::String& str)
 static WTF::String generateEmptyProfileJSON()
 {
     // Return a minimal valid Chrome DevTools CPU profile format
-    // Use s_profilingStartTime if available, otherwise fall back to current time
+    // Use s_profiler->startTime if available, otherwise fall back to current time
     long long timestamp;
-    if (s_profilingStartTime > 0)
-        timestamp = static_cast<long long>(s_profilingStartTime);
+    if (s_profiler->startTime > 0)
+        timestamp = static_cast<long long>(s_profiler->startTime);
     else
         timestamp = static_cast<long long>(WTF::WallTime::now().secondsSinceEpoch().value() * 1000000.0);
 
@@ -316,7 +320,7 @@ static WTF::String generateEmptyProfileJSON()
 // Unified function that stops the profiler and generates requested output formats
 void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
 {
-    s_isProfilerRunning = false;
+    s_profiler->isRunning = false;
 
     JSC::SamplingProfiler* profiler = vm.samplingProfiler();
     if (!profiler) {
@@ -381,8 +385,8 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
         WTF::Vector<int> samples;
         WTF::Vector<long long> timeDeltas;
 
-        double startTime = s_profilingStartTime;
-        double lastTime = s_profilingStartTime;
+        double startTime = s_profiler->startTime;
+        double lastTime = s_profiler->startTime;
 
         for (size_t idx : sortedIndices) {
             auto& stackTrace = stackTraces[idx];
@@ -628,8 +632,8 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
 
     // Generate text format if requested
     if (outText) {
-        double startTime = s_profilingStartTime;
-        double lastTime = s_profilingStartTime;
+        double startTime = s_profiler->startTime;
+        double lastTime = s_profiler->startTime;
         double endTime = startTime;
 
         WTF::HashMap<WTF::String, FunctionStats> functionStatsMap;
@@ -761,7 +765,7 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
         output.append(" | "_s);
         output.append(totalSamples);
         output.append(" | "_s);
-        output.append(formatTime(s_samplingInterval));
+        output.append(formatTime(s_profiler->samplingInterval));
         output.append(" | "_s);
         output.append(numFunctions);
         output.append(" |\n\n"_s);

@@ -837,7 +837,7 @@ impl Drop for ParserPool {
 // a tiny flush of their own.
 const H2_CORK_BUFFER_SIZE: usize = 16384;
 
-thread_local! {
+bun_core::vm_local! {
     // Boxed so only a pointer lives in static TLS — a 16 KB buffer would otherwise
     // dominate PT_TLS MemSiz on every thread (see test/js/bun/binary/tls-segment-size).
     // Lazily allocated on first HTTP/2 access; threads that never touch h2 pay nothing.

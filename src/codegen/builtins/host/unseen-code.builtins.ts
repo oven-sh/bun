@@ -23,6 +23,7 @@ const moduleLoaders = [
   "%PrivateGlobals%.createInternalModuleById",
   "Bun.ModuleGraph",
   "Bun.plugin",
+  "Bun.python",
   "node:module._extensions",
   "node:module._load",
   "node:module.runMain",

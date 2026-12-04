@@ -1025,7 +1025,7 @@ impl JSGlobalObject {
         })
     }
 
-    fn bun_vm_unsafe(&self) -> *mut c_void {
+    pub(crate) fn bun_vm_unsafe(&self) -> *mut c_void {
         JSC__JSGlobalObject__bunVM(self)
     }
 

@@ -218,7 +218,7 @@ function cc(options) {
   if (!path) {
     throw new Error("Expected source to be a string to a file path");
   }
-  if ($isJSArray(path)) {
+  if ($isArray(path)) {
     for (let i = 0; i < path.length; i++) {
       path[i] = normalizePath(path[i]);
     }

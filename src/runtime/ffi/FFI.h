@@ -217,6 +217,20 @@ static uint64_t JSVALUE_TO_TYPED_ARRAY_LENGTH(EncodedJSValue val) {
   return *(uint64_t*)((char*)val.asPtr + JSArrayBufferView__offsetOfLength);
 }
 
+// A Python float with an integral value is boxed as a NaN. See JSValue::decodeBoxedNaN.
+static EncodedJSValue UNBOX_DOUBLE(EncodedJSValue val) {
+  val.asInt64 -= DoubleEncodeOffset;
+  if (val.asDouble != val.asDouble) {
+    int64_t bits = val.asInt64;
+    int64_t payload = bits & ((1ll << 52) - 1);
+    if (payload != (1ll << 51) && payload < (1ll << 51) + 3) {
+      val.asDouble = (double)(payload - 1 - (payload >> 51));
+      val.asInt64 |= bits & (1ull << 63);
+    }
+  }
+  return val;
+}
+
 // JSValue numbers-as-pointers are represented as a 52-bit integer
 // Previously, the pointer was stored at the end of the 64-bit value
 // Now, they're stored at the beginning of the 64-bit value
@@ -236,7 +250,7 @@ static void* JSVALUE_TO_PTR(void* jsGlobalObject, int32_t abiType, bool* threw, 
   }
 
   if (JSVALUE_IS_NUMBER(val)) {
-    val.asInt64 -= DoubleEncodeOffset;
+    val = UNBOX_DOUBLE(val);
     return (void*)(uintptr_t)val.asDouble;
   }
 
@@ -283,7 +297,7 @@ static int32_t JSVALUE_TO_INT32(EncodedJSValue val) {
   }
   // Decode a double-encoded integer (JIT tier-up, Math.* provenance, etc.);
   // int64_t intermediate keeps u32 callers (uint32_t)JSVALUE_TO_INT32(...) defined.
-  val.asInt64 -= DoubleEncodeOffset;
+  val = UNBOX_DOUBLE(val);
   // NaN check also catches undefined/null/bool, whose decoded bits are all NaNs.
   if (val.asDouble != val.asDouble) return 0;
   return (int32_t)(int64_t)val.asDouble;
@@ -327,7 +341,7 @@ static double JSVALUE_TO_DOUBLE(EncodedJSValue val) {
     return (double)JSVALUE_TO_INT32(val);
   }
 
-  val.asInt64 -= DoubleEncodeOffset;
+  val = UNBOX_DOUBLE(val);
   return val.asDouble;
 }
 

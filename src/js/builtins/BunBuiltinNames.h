@@ -140,6 +140,7 @@ using namespace JSC;
     macro(mode) \
     macro(moduleGraph) \
     macro(mtimeMs) \
+    macro(modulesForPython) \
     macro(napiDlopenHandle) \
     macro(napiWrappedContents) \
     macro(natives) \

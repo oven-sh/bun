@@ -268,6 +268,7 @@ pub(crate) fn fill_buffer<'a>(
             bytes.len()
         })
     }
+    .unwrap_or(0)
 }
 
 pub(crate) fn sum_bytes_if_any(bytes: Option<&[u8]>, _: &[u8]) -> i32 {

@@ -919,6 +919,16 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         )
     }
 
+    #[cold]
+    pub(crate) fn exec_as_if_python(ctx: &mut ContextData) -> crate::Result<()> {
+        crate::python::pretend_to_be_python();
+        ctx.args.disable_default_env_files = true;
+        ctx.debug.loaded_bunfig = true;
+        let entry_point = synthetic_entry_point(b"[python]");
+        ctx.args.absolute_working_dir = Some(paths::dirname_or_root(&entry_point).into());
+        Self::boot(ctx, entry_point, None)
+    }
+
     fn boot_main(ctx: &mut ContextData, main: BootMain) -> crate::Result<()> {
         if !ctx.debug.loaded_bunfig {
             arguments::load_config_path(
@@ -1501,7 +1511,11 @@ impl Run<'_> {
                 !crate::cli::check_command::check_project_before(watching)
             }
         };
-        let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
+        let loaded = match has_type_errors {
+            true => None,
+            false if crate::python::is_main(entry) => crate::python::run_main(vm, entry),
+            false => Some(vm.load_entry_point(entry)),
+        };
         match loaded {
             None => {}
             Some(Ok(promise)) => {

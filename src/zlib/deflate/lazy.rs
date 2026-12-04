@@ -8,6 +8,7 @@ use super::{Deflater, Flush, Io, Progress, Strategy, Tuning};
 
 const MAX_FILTERED_LEN: u32 = 5;
 
+#[derive(Clone, Copy)]
 pub(super) struct Lazy {
     /// For the byte in front of the position.
     previous: Match,

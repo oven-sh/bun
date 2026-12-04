@@ -12,6 +12,7 @@
 
 import type { Dependency } from "../source.ts";
 import { boringssl } from "./boringssl.ts";
+import { cpython } from "./cpython.ts";
 import { highway } from "./highway.ts";
 import { libuv } from "./libuv.ts";
 import { lolhtml } from "./lolhtml.ts";
@@ -33,6 +34,7 @@ export const allDeps: readonly Dependency[] = [
   // Header-only first — no link order concerns.
   nodejsHeaders,
 
+  cpython,
   highway,
   libuv,
   lolhtml,
@@ -54,6 +56,7 @@ export const allDeps: readonly Dependency[] = [
 // Re-export individuals for direct import when needed.
 export {
   boringssl,
+  cpython,
   highway,
   libuv,
   lolhtml,

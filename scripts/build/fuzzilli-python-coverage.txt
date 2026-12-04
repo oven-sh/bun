@@ -1,0 +1,24 @@
+# --fuzzilli-python-only=on: the C++ functions that report coverage: Python, the compilers above B3, and the objects that Python shares with JavaScript.
+src:*
+fun:*3JSC2Py*
+fun:*3JSC3DFG*
+fun:*3JSC3FTL*
+fun:*3JSC3AOT*
+fun:*3JSC3JIT*
+fun:*3JSC5LLInt*
+fun:*3JSC11Interpreter*
+fun:*3JSC13UnwindFunctor*
+fun:*3JSC12StackVisitor*
+fun:_ZN3JSC9CodeBlock*
+fun:_ZN3JSC*CallLinkInfo*
+fun:_ZN3JSC8JSBigInt*
+fun:_ZN3JSC8JSString*
+fun:_ZN3JSC12JSRopeString*
+fun:_ZNK3JSC12JSRopeString*
+fun:_ZN3JSC8JSObject*
+fun:_ZN3JSC7JSArray*
+fun:_ZN3JSC9Structure*
+fun:_ZN3JSC9Butterfly*
+fun:operation*
+fun:slow_path_*
+fun:llint_*

@@ -2,7 +2,7 @@ use super::assets::EmbeddedFiles;
 use super::plugins::PluginRequests;
 use super::{assets, components, data_loaders, defines, native_plugins, page_bundles};
 use crate::options_impl::BundleOptions;
-use crate::{BundleV2, OutputFile, Transpiler, Worker};
+use crate::{BundleV2, OutputFile, Transpiler, Worker, python};
 use bun_alloc::Arena;
 use bun_aot::load::source_provider::{
     ComponentFile, DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName,
@@ -222,6 +222,7 @@ pub(crate) struct BundlerServices {
     refused_names: Guarded<Vec<RefusedName>>,
     /// `CompiledProgram::refused_data`
     refused_data: Guarded<Vec<u8>>,
+    python_modules: Guarded<Vec<Vec<u8>>>,
     files_for_file_system: Guarded<FilesForFileSystem>,
     /// What `--asset` names, by absolute paths.
     assets: Box<[Vec<u8>]>,
@@ -234,6 +235,10 @@ pub(crate) struct BundlerServices {
 pub(super) fn is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
     let rest = path.strip_prefix(ancestor);
     rest.is_some_and(|rest| rest.first().is_none_or(|&byte| bun_paths::is_sep(byte)))
+}
+
+fn is_python(module: ModuleName<'_>) -> bool {
+    module.namespace == b"python" || module.path.ends_with(b".py")
 }
 
 fn is_package_json(path: &[u8]) -> bool {
@@ -460,6 +465,7 @@ impl BundlerServices {
             embedded: EmbeddedFiles::default(),
             file_finders: Guarded::new(Vec::new()),
             refused_names: Guarded::new(Vec::new()),
+            python_modules: Guarded::new(Vec::new()),
             refused_data: Guarded::new(Vec::new()),
             files_for_file_system: Guarded::new(FilesForFileSystem::default()),
             assets: Box::default(),
@@ -777,6 +783,12 @@ impl SourceProvider for BundlerServices {
     }
 
     fn resolve(&self, request: &ResolveRequest<'_>, log: &mut Log) -> Result<Resolution, Failed> {
+        if request.specifier.starts_with(b"python:") {
+            return Ok(Resolution::Module {
+                namespace: b"python".to_vec(),
+                path: request.specifier.to_vec(),
+            });
+        }
         match &self.plugins {
             Some(plugins) => plugins.resolve(request, log),
             None => Ok(Resolution::NotHandled),
@@ -813,6 +825,19 @@ impl SourceProvider for BundlerServices {
     }
 
     fn load(&self, request: &LoadRequest<'_>, log: &mut Log) -> Result<Loaded, Failed> {
+        let is_for_plugin = |plugins| PluginRequests::has_load_plugin(plugins, request.module);
+        if request.module.namespace == b"python"
+            || (request.default_loader == Loader::Python
+                && !self.plugins.as_ref().is_some_and(is_for_plugin))
+        {
+            let (root, path) = (&self.names_wanted.root_directory, request.module.path);
+            self.python_modules.lock().push(path.to_vec());
+            return Ok(Loaded::Source {
+                contents: python::stub(root, path, true, log).ok_or(Failed)?.into(),
+                loader: Loader::Js,
+                is_from_plugin: true,
+            });
+        }
         let loaded = match &self.plugins {
             Some(plugins) => plugins.load(request, log)?,
             None => WithoutServices.load(request, log)?,
@@ -825,6 +850,16 @@ impl SourceProvider for BundlerServices {
             .as_ref()
             .is_some_and(|plugins| plugins.has_load_plugin(module))
             || native_plugins::has_before_parse_plugins(&self.context)
+            || is_python(module)
+    }
+
+    fn compile_python(&self, log: &mut Log) -> Result<Vec<u8>, Failed> {
+        let mut modules = self.python_modules.lock();
+        if modules.is_empty() {
+            return Ok(Vec::new());
+        }
+        modules.sort_unstable();
+        python::machine_code(&self.names_wanted.root_directory, &modules, log).ok_or(Failed)
     }
 
     fn finish_deferred_loads(&self, log: &mut Log) -> Vec<DeferredLoad> {

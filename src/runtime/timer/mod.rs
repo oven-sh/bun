@@ -282,7 +282,7 @@ pub(crate) struct All {
     pub(crate) last_id: Cell<u64>,
     /// `last_id` at the latest `--hot` reload.
     first_id_of_hot_run: Cell<u64>,
-    pub(crate) thread_id: std::thread::ThreadId,
+    pub(crate) thread_id: bun_core::thread_id::ThreadId,
     pub(crate) timers: TimerHeap,
     pub(crate) active_timer_count: Cell<i32>,
     #[cfg(windows)]
@@ -312,7 +312,7 @@ impl All {
         Self {
             last_id: Cell::new(1),
             first_id_of_hot_run: Cell::new(0),
-            thread_id: std::thread::current().id(),
+            thread_id: bun_core::thread_id::current(),
             timers: TimerHeap::default(),
             active_timer_count: Cell::new(0),
             #[cfg(windows)]
@@ -343,7 +343,7 @@ impl All {
     #[inline]
     fn assert_js_thread(&self) {
         debug_assert!(
-            self.thread_id == std::thread::current().id(),
+            self.thread_id == bun_core::thread_id::current(),
             "timer::All: non-WTF timers may only be touched on the owning JS thread",
         );
     }
@@ -407,7 +407,7 @@ impl All {
         // caller fails loudly instead of silently arming a fresh `uv_loop_t`
         // on the wrong thread.
         debug_assert!(
-            self.thread_id == std::thread::current().id(),
+            self.thread_id == bun_core::thread_id::current(),
             "ensure_uv_timer: called off the owning JS thread; TLS loop/VM would diverge from vm.event_loop_handle",
         );
         // SAFETY: JS thread only, and nothing below runs a callback.
@@ -521,7 +521,7 @@ impl All {
             node.state.set(EventLoopTimerState::ACTIVE);
         }
         #[cfg(windows)]
-        if self.thread_id == std::thread::current().id() {
+        if self.thread_id == bun_core::thread_id::current() {
             self.ensure_uv_timer();
         }
     }

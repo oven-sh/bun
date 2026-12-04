@@ -482,6 +482,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                 )
                 .throw());
         };
+        out_buf.throw_if_immutable(global_this)?;
         let out_off = usize_from_js(out_off);
         let out_len = out_len_from_js(global_this, out_len)?;
         if out_buf.byte_len < out_off + out_len {
@@ -609,6 +610,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                 )
                 .throw());
         };
+        out_buf.throw_if_immutable(global_this)?;
         let out_off = usize_from_js(out_off);
         let out_len = out_len_from_js(global_this, out_len)?;
         if out_buf.byte_len < out_off + out_len {

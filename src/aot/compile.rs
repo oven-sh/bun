@@ -426,7 +426,12 @@ pub fn compile(
     if let Err(stage) = build.write_program_file(&bytes, &engine_options) {
         return Err(build.finish::<()>(Err(stage), log).unwrap_err());
     }
-    let engine = build.run_engine(bytes, &engine_options, &output);
+    let Ok(python_code) = build.provider.compile_python(log) else {
+        return Err(build
+            .finish::<()>(Err(Stage::LinkAndEmit), log)
+            .unwrap_err());
+    };
+    let engine = build.run_engine(bytes, &engine_options, &output, &python_code);
     build.finish_started_workers(&engine, &output);
     let has_errors = build.diagnostics.has_errors();
     let is_internal_error = build.diagnostics.has_internal_errors();
@@ -643,6 +648,7 @@ impl<'a> Build<'a> {
         bytes: ProgramBytes,
         engine_options: &EngineOptions,
         output: &FrontEndOutput,
+        python_code: &[u8],
     ) -> EngineResult {
         if self.options.aot.thread_count.is_none() {
             bun_sema_driver::allow_threads(self.threads_of_engine(&bytes));
@@ -666,7 +672,9 @@ impl<'a> Build<'a> {
             || {
                 clock.stop();
                 let entered = Instant::now();
-                let engine = engine::compile(bytes, engine_options, &output.texts, order_files);
+                let texts = &output.texts;
+                let engine =
+                    engine::compile(bytes, engine_options, texts, order_files, python_code);
                 (engine, entered.elapsed())
             },
         );

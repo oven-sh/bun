@@ -95,6 +95,8 @@ members = [
   "src/s3_signing",
   "src/sql_jsc",
   "src/zlib",
+  "src/bzip2",
+  "src/lzma",
   "src/patch",
   "src/platform",
   "src/sha_hmac",
@@ -474,6 +476,8 @@ bun_jpeg = { path = "src/jpeg" }
 bun_s3_signing = { path = "src/s3_signing" }
 bun_sql_jsc = { path = "src/sql_jsc" }
 bun_zlib = { path = "src/zlib" }
+bun_bzip2 = { path = "src/bzip2" }
+bun_lzma = { path = "src/lzma" }
 bun_patch = { path = "src/patch" }
 bun_platform = { path = "src/platform" }
 bun_sha_hmac = { path = "src/sha_hmac" }
@@ -564,6 +568,10 @@ opt-level = 3
 
 # Runs for every byte that is compressed or decompressed.
 [profile.dev.package.bun_zlib]
+opt-level = 3
+[profile.dev.package.bun_bzip2]
+opt-level = 3
+[profile.dev.package.bun_lzma]
 opt-level = 3
 
 # Runs under all of `Intl`, `Date` and `Temporal`, and for every character that is normalized, compared or changes case.

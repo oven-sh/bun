@@ -4309,6 +4309,7 @@ pub(crate) mod args {
                 });
             }
 
+            buffer.throw_if_immutable(ctx)?;
             let buf_len = buffer.slice().len();
             if buf_len == 0 {
                 return Err(validators::throw_err_invalid_arg_value(

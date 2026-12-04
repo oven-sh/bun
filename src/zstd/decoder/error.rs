@@ -38,6 +38,7 @@ errors! {
     LiteralsHeaderWrong = 24, c"ZSTD_error_literals_headerWrong", c"Header of Literals' block doesn't respect format specification";
     DictionaryCorrupted = 30, c"ZSTD_error_dictionary_corrupted", c"Dictionary is corrupted";
     DictionaryWrong = 32, c"ZSTD_error_dictionary_wrong", c"Dictionary mismatch";
+    DictionaryCreationFailed = 34, c"ZSTD_error_dictionaryCreation_failed", c"Cannot create Dictionary from provided samples";
     ParameterUnsupported = 40, c"ZSTD_error_parameter_unsupported", c"Unsupported parameter";
     ParameterOutOfBound = 42, c"ZSTD_error_parameter_outOfBound", c"Parameter is out of bound";
     StageWrong = 60, c"ZSTD_error_stage_wrong", c"Operation not authorized at current processing stage";

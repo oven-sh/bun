@@ -7,7 +7,10 @@ pub(crate) mod histogram;
 mod huffman;
 mod literals;
 
-use bun_zstd_decoder::format::Encoding;
+use bun_zstd_decoder::format::{
+    BLOCK_LEN_MAX, CodeKind, Encoding, LITERAL_LENGTH_TABLE_LOG_MAX, MATCH_LENGTH_TABLE_LOG_MAX,
+    MAX_LITERAL_LENGTH_CODE, MAX_MATCH_LENGTH_CODE, OFFSET_TABLE_LOG_MAX,
+};
 use bun_zstd_decoder::{Error, Result};
 
 pub(crate) use codes::{CodeTables, CodesChoice, CodesPlan, count_len, first_symbol};
@@ -15,6 +18,45 @@ pub(crate) use literals::{LiteralTables, LiteralsPlan, looks_random};
 
 use crate::block::Content;
 use crate::parameters::Tuning;
+use crate::sequences::CodeCounts;
+
+/// For a dictionary. All symbols occur. Returns the length.
+pub(crate) fn describe_tables(
+    literals: &[u32; 256],
+    codes: &CodeCounts,
+    max_offset_code: usize,
+    out: &mut [u8],
+) -> Result<usize> {
+    let mut table = huffman::Table::EMPTY;
+    table.build(literals, BLOCK_LEN_MAX, false);
+    // There is no description for that.
+    if (0..256).all(|symbol| table.code_len(symbol) == 8) {
+        let mut almost_flat = [2; 256];
+        (almost_flat[0], almost_flat[253], almost_flat[254]) = (4, 1, 1);
+        table.build(&almost_flat, BLOCK_LEN_MAX, false);
+    }
+    let mut len = table.describe(out)?;
+    for (kind, max_code, log) in [
+        (CodeKind::Offset, max_offset_code, OFFSET_TABLE_LOG_MAX),
+        (
+            CodeKind::MatchLength,
+            MAX_MATCH_LENGTH_CODE,
+            MATCH_LENGTH_TABLE_LOG_MAX,
+        ),
+        (
+            CodeKind::LiteralLength,
+            MAX_LITERAL_LENGTH_CODE,
+            LITERAL_LENGTH_TABLE_LOG_MAX,
+        ),
+    ] {
+        let counts = codes.get(first_symbol(kind)..=first_symbol(kind) + max_code);
+        let counts = counts.ok_or(Error::Internal)?;
+        let normalized =
+            fse::Normalized::new(counts, counts.iter().sum::<u32>() as usize, log, true)?;
+        len += normalized.write(out.get_mut(len..).ok_or(Error::Internal)?)?;
+    }
+    Ok(len)
+}
 
 /// Whether a block can use the table of an earlier one.
 #[derive(Clone, Copy, PartialEq, Eq)]

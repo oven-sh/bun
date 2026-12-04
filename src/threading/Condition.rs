@@ -286,7 +286,7 @@ mod windows_impl {
                 mutex
                     .impl_
                     .locking_thread
-                    .store(crate::current_thread_id(), Ordering::Relaxed);
+                    .store(bun_core::thread_id::unshared(), Ordering::Relaxed);
             }
 
             // Return TimeoutError::Timeout if we know the timeout elapsed correctly.

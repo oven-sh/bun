@@ -17,6 +17,12 @@ pub(super) struct SpareSteps {
 }
 
 impl SpareSteps {
+    pub(super) fn duplicate(&self) -> Self {
+        Self {
+            spent_until: Cell::new(self.spent_until.get()),
+        }
+    }
+
     #[inline(always)]
     pub(super) fn has_some(&self, position: u32) -> bool {
         self.spent_until.get() <= position + MAX_SPENT_AHEAD

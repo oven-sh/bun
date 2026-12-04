@@ -172,6 +172,7 @@ export const enums = {
     "json5",
     "md",
     "xml",
+    "python",
   ],
   ImportKind: [
     "entry-point-run",

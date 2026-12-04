@@ -31,6 +31,13 @@ pub(super) struct Window {
 }
 
 impl Window {
+    pub(super) fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            bytes: vec::duplicate(&self.bytes)?,
+            ..*self
+        })
+    }
+
     pub(super) fn new(bits: u8) -> Result<Self> {
         let size = 1 << bits;
         Ok(Self {

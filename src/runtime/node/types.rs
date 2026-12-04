@@ -1281,6 +1281,12 @@ impl VectorArrayBuffer {
         }
         match status {
             0 => {
+                if read {
+                    for view in &out.views {
+                        jsc::ArrayBuffer::from_typed_array(global_object, *view)
+                            .throw_if_immutable(global_object)?;
+                    }
+                }
                 for element in &mut out.wasm {
                     let pinned = if read {
                         PinnedArrayBuffer::root(global_object, element.view).map(|mut pinned| {

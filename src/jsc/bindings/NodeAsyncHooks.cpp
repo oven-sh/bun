@@ -6,6 +6,7 @@
 #include "JavaScriptCore/EntryFrame.h"
 #include "JavaScriptCore/VMEntryRecord.h"
 
+#include "VMLocal.h"
 #include "ZigGlobalObject.h"
 
 namespace Bun {
@@ -35,8 +36,11 @@ struct EntriesWithoutTracking {
     EntriesIntoScript sinceFirstFrame;
 };
 
-static thread_local std::unique_ptr<EntriesWithoutTracking> entriesWithoutTracking;
-static thread_local bool trackingWaitsForFirstFrame;
+struct Tracking {
+    std::unique_ptr<EntriesWithoutTracking> entriesWithout;
+    bool waitsForFirstFrame;
+};
+static constinit VMLocal<Tracking> tracking;
 
 static void* calleeOf(CallFrame* callFrame)
 {
@@ -70,19 +74,19 @@ static bool takeEntriesThatReturned(VM& vm, EntriesIntoScript& entries)
 
 bool waitsForMicrotasksThatBeganWithoutAsyncContextTracking()
 {
-    return !!entriesWithoutTracking;
+    return !!tracking->entriesWithout;
 }
 
 void didFinishMicrotaskThatMayHaveBegunWithoutAsyncContextTracking(VM& vm, Zig::GlobalObject* globalObject)
 {
-    auto* entries = entriesWithoutTracking.get();
+    auto* entries = tracking->entriesWithout.get();
     if (!entries)
         return;
     takeEntriesThatReturned(vm, entries->sinceFirstConstructor);
     if (takeEntriesThatReturned(vm, entries->sinceFirstFrame))
         globalObject->m_asyncContextData->putInternalField(vm, 0, jsUndefined());
     if (entries->sinceFirstConstructor.isEmpty() && entries->sinceFirstFrame.isEmpty())
-        entriesWithoutTracking = nullptr;
+        tracking->entriesWithout = nullptr;
 }
 
 void updateOnEachMicrotaskTick(VM&);
@@ -91,16 +95,16 @@ static void waitForMicrotasksInProgress(VM& vm)
 {
     updateOnEachMicrotaskTick(vm);
     vm.whenIdle([&vm] {
-        entriesWithoutTracking = nullptr;
+        tracking->entriesWithout = nullptr;
         updateOnEachMicrotaskTick(vm);
     });
 }
 
 static void waitForEntriesFromBeforeFirstConstructor(VM& vm)
 {
-    ASSERT(!entriesWithoutTracking);
-    entriesWithoutTracking = std::make_unique_for_overwrite<EntriesWithoutTracking>();
-    entriesWithoutTracking->sinceFirstConstructor = entriesInProgress(vm);
+    ASSERT(!tracking->entriesWithout);
+    tracking->entriesWithout = std::make_unique_for_overwrite<EntriesWithoutTracking>();
+    tracking->entriesWithout->sinceFirstConstructor = entriesInProgress(vm);
     waitForMicrotasksInProgress(vm);
 }
 
@@ -110,22 +114,22 @@ void beginTrackingAsyncContexts(JSC::JSGlobalObject* globalObject)
     if (vm.isAsyncContextTrackingEnabled())
         return;
     globalObject->setAsyncContextTrackingEnabled(true);
-    if (!trackingWaitsForFirstFrame) {
+    if (!tracking->waitsForFirstFrame) {
         if (vm.hasCompiledCode())
             waitForEntriesFromBeforeFirstConstructor(vm);
         return;
     }
 
-    if (!entriesWithoutTracking)
-        entriesWithoutTracking = std::make_unique_for_overwrite<EntriesWithoutTracking>();
-    auto& sinceFirstConstructor = entriesWithoutTracking->sinceFirstConstructor;
+    if (!tracking->entriesWithout)
+        tracking->entriesWithout = std::make_unique_for_overwrite<EntriesWithoutTracking>();
+    auto& sinceFirstConstructor = tracking->entriesWithout->sinceFirstConstructor;
     EntriesIntoScript entries = entriesInProgress(vm);
     // Those that have returned without a job ending since.
     while (!sinceFirstConstructor.isEmpty() && !entries.containsIf([&](auto& entry) { return entry.frame == sinceFirstConstructor.first().frame; }))
         sinceFirstConstructor.removeAt(0);
     if (!sinceFirstConstructor.isEmpty())
         entries.shrink(entries.findIf([&](auto& entry) { return entry.frame == sinceFirstConstructor.first().frame; }));
-    entriesWithoutTracking->sinceFirstFrame = WTF::move(entries);
+    tracking->entriesWithout->sinceFirstFrame = WTF::move(entries);
     waitForMicrotasksInProgress(vm);
 }
 
@@ -140,9 +144,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSetAsyncHooksEnabled, (JSC::JSGlobalObject * globalOb
         return JSC::JSValue::encode(JSC::jsUndefined());
 
     if (!isEnabled) {
-        if (trackingWaitsForFirstFrame)
+        if (tracking->waitsForFirstFrame)
             return JSC::JSValue::encode(JSC::jsUndefined());
-        trackingWaitsForFirstFrame = true;
+        tracking->waitsForFirstFrame = true;
         waitForEntriesFromBeforeFirstConstructor(vm);
         return JSC::JSValue::encode(JSC::jsUndefined());
     }

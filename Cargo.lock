@@ -365,6 +365,7 @@ dependencies = [
  "bun_sema_driver",
  "bun_sema_standalone",
  "bun_sourcemap",
+ "bun_spawn",
  "bun_sys",
  "bun_threading",
  "bun_url",
@@ -413,6 +414,10 @@ dependencies = [
  "enum-map",
  "thiserror",
 ]
+
+[[package]]
+name = "bun_bzip2"
+version = "0.0.0"
 
 [[package]]
 name = "bun_clap"
@@ -1368,6 +1373,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bun_lzma"
+version = "0.0.0"
+dependencies = [
+ "bun_core",
+ "bun_highway",
+ "bun_sha_hmac",
+]
+
+[[package]]
 name = "bun_md"
 version = "0.0.0"
 dependencies = [
@@ -1655,6 +1669,7 @@ dependencies = [
  "bun_bundler",
  "bun_bundler_jsc",
  "bun_bunfig",
+ "bun_bzip2",
  "bun_clap",
  "bun_collections",
  "bun_core",
@@ -1696,6 +1711,7 @@ dependencies = [
  "bun_lint",
  "bun_lint_driver",
  "bun_lsquic_sys",
+ "bun_lzma",
  "bun_md",
  "bun_node_path",
  "bun_opaque",

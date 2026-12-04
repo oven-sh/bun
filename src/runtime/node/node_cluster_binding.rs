@@ -24,9 +24,10 @@ bun_output::declare_scope!(IPC, visible);
 // ArrayHashMap::new() is not const, so the global is lazily seeded on first
 // access via `child_singleton()`.
 // One for each JS thread: a `Strong` belongs to the VM that made it.
-#[thread_local]
-pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>> =
-    bun_core::RacyCell::new(None);
+bun_core::vm_local! {
+    pub(crate) static CHILD_SINGLETON: core::mem::ManuallyDrop<bun_core::RacyCell<Option<InternalMsgHolder>>> =
+        core::mem::ManuallyDrop::new(bun_core::RacyCell::new(None));
+}
 
 /// `&mut` to the (lazily-initialized) JS-thread singleton.
 ///
@@ -39,7 +40,7 @@ fn child_singleton<'a>() -> &'a mut InternalMsgHolder {
     // SAFETY: `RacyCell::get` returns `*mut Option<_>` into this thread's
     // storage, which outlives every caller on this thread. Aliasing: each of the three callers borrows for a single
     // statement/block with no nested call to this fn.
-    unsafe { (*CHILD_SINGLETON.get()).get_or_insert_with(Default::default) }
+    unsafe { (*CHILD_SINGLETON.with(|cell| cell.get())).get_or_insert_with(Default::default) }
 }
 
 pub(crate) fn on_internal_message_child<'a>(

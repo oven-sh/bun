@@ -45,7 +45,7 @@
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Ref.h>
-#include <wtf/SetForScope.h>
+#include <wtf/Scope.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/Vector.h>
 #include "ErrorCode.h"
@@ -242,7 +242,8 @@ void EventTarget::fireEventListeners(Event& event, EventInvokePhase phase)
     if (!scriptExecutionContext())
         return;
 
-    SetForScope firingEventListenersScope(data->isFiringEventListeners, true);
+    ++data->isFiringEventListeners;
+    auto firingEventListenersScope = makeScopeExit([&] { data->isFiringEventListeners -= !!data->isFiringEventListeners; });
 
     if (auto* listenersVector = data->eventListenerMap.find(event.type()))
         innerInvokeEventListeners(event, *listenersVector, phase);

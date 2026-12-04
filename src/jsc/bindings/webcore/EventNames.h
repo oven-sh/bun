@@ -62,6 +62,7 @@ private:
 };
 
 const EventNames& eventNames();
+void swapEventNames(const EventNames*&);
 
 inline bool EventNames::isWheelEventType(const AtomString& eventType) const
 {

@@ -77,6 +77,7 @@
 #include "JavaScriptCore/MarkedSpaceInlines.h"
 #include "JavaScriptCore/SubspaceInlines.h"
 #include "JavaScriptCore/ProxyObject.h"
+#include "JavaScriptCore/PyHooks.h"
 #include "JavaScriptCore/Microtask.h"
 #include "JavaScriptCore/MicrotaskQueue.h"
 #include "JavaScriptCore/ArrayConstructor.h"
@@ -1295,6 +1296,13 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                 gcBuffer.removeLast();
         }
     });
+
+    if (vm.pythonRuntime) [[unlikely]] {
+        TriState areEqual = Py::areEqual(v1, v2);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (areEqual != TriState::Indeterminate)
+            return areEqual == TriState::True;
+    }
 
     JSCell* c1 = v1.asCell();
     JSCell* c2 = v2.asCell();
@@ -3390,6 +3398,8 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
     switch (static_cast<uint8_t>(type)) {
     case JSC::JSType::StringType:
         return static_cast<double>(jsValue.toString(globalObject)->length());
+    case JSC::JSType::PyTupleType:
+    case JSC::JSType::PyDerivedTupleType:
     case JSC::JSType::ArrayType:
         return static_cast<double>(uncheckedDowncast<JSC::JSArray>(cell)->length());
 
@@ -4068,7 +4078,8 @@ bool JSC__JSValue__asArrayBuffer(
         out->byte_len = view->byteLength();
         out->cell_type = type;
         out->shared = view->isShared();
-        out->resizable = view->isResizableOrGrowableShared();
+        out->resizable = view->mayBeResizedWhilePinned();
+        out->immutable = view->isImmutable();
         break;
     }
     case JSC::JSType::ArrayBufferType: {
@@ -4078,7 +4089,8 @@ bool JSC__JSValue__asArrayBuffer(
         out->byte_len = buffer->byteLength();
         out->cell_type = JSC::JSType::ArrayBufferType;
         out->shared = buffer->isShared();
-        out->resizable = buffer->isResizableOrGrowableShared();
+        out->resizable = buffer->mayBeResizedWhilePinned();
+        out->immutable = buffer->isImmutable();
         break;
     }
     case JSC::JSType::ObjectType:
@@ -4089,7 +4101,8 @@ bool JSC__JSValue__asArrayBuffer(
             out->byte_len = view->byteLength();
             out->cell_type = view->type();
             out->shared = view->isShared();
-            out->resizable = view->isResizableOrGrowableShared();
+            out->resizable = view->mayBeResizedWhilePinned();
+            out->immutable = view->isImmutable();
         } else if (JSC::JSArrayBuffer* jsBuffer = dynamicDowncast<JSC::JSArrayBuffer>(value)) {
             JSC::ArrayBuffer* buffer = jsBuffer->impl();
             if (!buffer)
@@ -4099,7 +4112,8 @@ bool JSC__JSValue__asArrayBuffer(
             out->byte_len = buffer->byteLength();
             out->cell_type = JSC::JSType::ArrayBufferType;
             out->shared = buffer->isShared();
-            out->resizable = buffer->isResizableOrGrowableShared();
+            out->resizable = buffer->mayBeResizedWhilePinned();
+            out->immutable = buffer->isImmutable();
         } else {
             return false;
         }
@@ -4209,7 +4223,7 @@ CPP_DECL bool JSC__JSValue__isNonSharedWasmMemory(JSC::EncodedJSValue v)
 CPP_DECL bool JSC__JSValue__canBeFreedWhilePinned(JSC::EncodedJSValue v)
 {
     auto* buf = existingArrayBuffer(JSC::JSValue::decode(v));
-    return buf && !buf->isShared() && (buf->isResizableOrGrowableShared() || buf->isWasmMemory());
+    return buf && !buf->isShared() && (buf->mayBeResizedWhilePinned() || buf->isWasmMemory());
 }
 
 // Returns the WebAssembly.Memory that `v` is a view of and sets `out_offset` to where `v` starts in it.
@@ -4293,7 +4307,7 @@ CPP_DECL int32_t JSC__JSValue__borrowBytesForOffThread(JSC::EncodedJSValue v, co
     auto value = JSC::JSValue::decode(v);
     if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value)) {
         if (view->isDetached()) return 0;
-        if (view->mode() == JSC::FastTypedArray) {
+        if (view->mode() == JSC::FastTypedArray && !view->structure()->typeInfo().isPythonObject()) {
             *out_ptr = static_cast<const uint8_t*>(view->vector());
             *out_len = view->byteLength();
             return 1;
@@ -5764,6 +5778,9 @@ bool JSC__JSGlobalObject__hasPendingTerminationException(JSC::JSGlobalObject* gl
 {
     return JSC::getVM(globalObject).hasPendingTerminationException();
 }
+
+extern "C" unsigned JSC__VM__enterOrderedScope(JSC::VM* vm) { return vm->enterOrderedScope(); }
+extern "C" void JSC__VM__leaveOrderedScope(JSC::VM* vm, unsigned outer) { vm->leaveOrderedScope(outer); }
 
 // These may be called concurrently from another thread — or from the VM's own thread inside a host call,
 // API lock held: VMTraps::fireTrap is CONCURRENT_SAFE and needs no lock either way (releasing the API lock
@@ -7940,6 +7957,7 @@ extern "C" void JSC__ArrayBuffer__asBunArrayBuffer(JSC::ArrayBuffer* self, Bun__
     out->_value = 0;
     out->cell_type = JSC::JSType::ArrayBufferType;
     out->shared = self->isShared();
-    out->resizable = self->isResizableOrGrowableShared();
+    out->resizable = self->mayBeResizedWhilePinned();
+    out->immutable = self->isImmutable();
     out->pinned = false;
 }

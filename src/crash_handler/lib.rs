@@ -1618,6 +1618,9 @@ mod draft {
         const SI_KERNEL: c_int = 0x80;
         let pc = registers.map(|(pc, _, _)| pc);
         let code = info.si_code;
+        if cfg!(target_os = "linux") && code <= 0 && IGNORES_SENT_SIGNALS.load(Ordering::Relaxed) {
+            bun_core::Global::raise_ignoring_panic_handler_raw(sig);
+        }
         let is_page_fault = match sig {
             // macOS raises SIGSEGV only where nothing is mapped, on ARM64 with SEGV_ACCERR.
             libc::SIGSEGV => cfg!(target_os = "macos") || code == SEGV_MAPERR,
@@ -1689,6 +1692,16 @@ mod draft {
     #[unsafe(no_mangle)]
     extern "C" fn CrashHandler__isCrashSignal(signal: c_int) -> bool {
         bun_core::CRASH_HANDLER_SIGNALS.contains(&signal)
+    }
+
+    #[cfg(unix)]
+    static IGNORES_SENT_SIGNALS: AtomicBool = AtomicBool::new(false);
+
+    /// A signal from `kill` or `raise` ends a Python program without a report.
+    #[cfg(unix)]
+    #[unsafe(no_mangle)]
+    extern "C" fn CrashHandler__ignoreSentSignals(ignores: bool) {
+        IGNORES_SENT_SIGNALS.store(ignores, Ordering::Relaxed);
     }
 
     static IS_RELOADING_PROCESS: AtomicBool = AtomicBool::new(false);

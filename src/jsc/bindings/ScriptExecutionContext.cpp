@@ -52,7 +52,7 @@ ScriptExecutionContext::ScriptExecutionContext(JSC::VM* vm, Zig::GlobalObject* g
     , m_bunVM(WebCore::clientData(*vm)->bunVM)
     , m_vmHandle(WebCore::clientData(*vm)->vmHandle.get())
     , m_identifier(initialIdentifier())
-    , m_contextThreadUID(Thread::currentSingleton().uid())
+    , m_contextThreadUID(Thread::currentSingleton().sequence())
     , m_bunContext(Bun__VirtualMachine__rootContext(m_bunVM))
 {
     addToContextsMap();
@@ -64,7 +64,7 @@ ScriptExecutionContext::ScriptExecutionContext(JSC::VM* vm, Zig::GlobalObject* g
     , m_bunVM(WebCore::clientData(*vm)->bunVM)
     , m_vmHandle(WebCore::clientData(*vm)->vmHandle.get())
     , m_identifier(identifier == std::numeric_limits<int32_t>::max() ? ++lastUniqueIdentifier : identifier)
-    , m_contextThreadUID(Thread::currentSingleton().uid())
+    , m_contextThreadUID(Thread::currentSingleton().sequence())
     , m_bunContext(Bun__VirtualMachine__rootContext(m_bunVM))
 {
     addToContextsMap();
@@ -359,7 +359,7 @@ void ScriptExecutionContext::globalObjectDestroyed()
 
 bool ScriptExecutionContext::isContextThread()
 {
-    return m_contextThreadUID == Thread::currentSingleton().uid();
+    return m_contextThreadUID == Thread::currentSingleton().sequence();
 }
 
 bool ScriptExecutionContext::ensureOnContextThread(ScriptExecutionContextIdentifier identifier, Function<void(ScriptExecutionContext&)>&& task)

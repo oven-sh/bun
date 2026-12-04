@@ -669,6 +669,19 @@ impl UnhandledRejectionScope {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct SaveVariable(unsafe extern "C" fn(*mut c_void, usize, *const c_void));
+
+impl SaveVariable {
+    pub fn cell<T: Copy>(self, cell: &Cell<T>, value_outside_scopes: T) {
+        const { assert!(size_of::<T>() <= 16) };
+        let value = (&raw const value_outside_scopes).cast();
+        // SAFETY: both point to a `T`, and the cell outlives the threads of its VM.
+        unsafe { (self.0)(cell.as_ptr().cast(), size_of::<T>(), value) }
+    }
+}
+
 /// Thread-local VM holder. Wired to the
 /// crate-level `VirtualMachine::get()`/`set_current()` accessors.
 pub(crate) struct VMHolder;
@@ -1583,6 +1596,10 @@ impl VirtualMachine {
     }
 
     pub fn on_after_event_loop(&self) {
+        unsafe extern "C" {
+            safe fn Bun__Python__handleEvents(global: &JSGlobalObject);
+        }
+        Bun__Python__handleEvents(self.global());
         #[cfg(not(windows))]
         if let Some(cb) = self.after_event_loop_callback.take() {
             let ctx = self.after_event_loop_callback_ctx.take();
@@ -2041,6 +2058,14 @@ impl VirtualMachine {
                 }
             }
 
+            unsafe extern "C" {
+                safe fn Bun__Python__waitForThreads(global: &JSGlobalObject) -> bool;
+            }
+            if !self.is_watcher_enabled() && Bun__Python__waitForThreads(self.global()) {
+                self.tick();
+                continue;
+            }
+
             break;
         }
     }
@@ -2074,6 +2099,45 @@ impl VirtualMachine {
         }
     }
 
+    /// For a thread that takes turns with the thread that made the VM.
+    ///
+    /// # Safety
+    /// `vm` is null or alive.
+    pub unsafe fn swap_on_this_thread(vm: &mut *mut VirtualMachine) {
+        let new = (!vm.is_null()).then_some(*vm);
+        *vm = VM.replace(new).unwrap_or(core::ptr::null_mut());
+        CACHED_GLOBAL_OBJECT.set(Self::get_or_null().map(|vm| vm.global.get()));
+    }
+
+    pub fn did_switch_threads(&self) {
+        CACHED_GLOBAL_OBJECT.set(Some(self.global.get()));
+        if self.macro_guard_depth.get() > 0 {
+            self.enable_macro_mode();
+        }
+    }
+
+    /// What holds for a part of a thread's stack, each with its value in a thread that runs script without any such part.
+    pub fn save_variables_of_thread(&self, save: SaveVariable) {
+        if self.macro_guard_depth.get() > 0 {
+            self.disable_macro_mode();
+        }
+        save.cell(&self.macro_guard_depth, 0);
+        save.cell(&self.regular_event_loop.entered_event_loop_count, 1);
+        save.cell(&self.is_inside_deferred_task_queue, false);
+        save.cell(&self.suppress_microtask_drain, false);
+        save.cell(&self.is_handling_uncaught_exception, false);
+        save.cell(&self.is_in_on_resolve, false);
+        save.cell(&self.entered_context, None);
+        save.cell(&self.on_unhandled_rejection_exception_list, None);
+    }
+
+    /// Async-signal-safe.
+    pub fn wake_from_any_thread(global: &JSGlobalObject) {
+        // SAFETY: the VM outlives its global object, and `wakeup` only reads a pointer that is set once.
+        let vm = unsafe { &*global.bun_vm_unsafe().cast::<VirtualMachine>() };
+        vm.regular_event_loop.wakeup();
+    }
+
     pub fn on_exit(&self) {
         // Decide once whether the exit sequence may run script. It can be
         // entered with an exception pending: `process.exit()` from inside a
@@ -2100,6 +2164,15 @@ impl VirtualMachine {
         self.write_profiles();
 
         ExitHandler::dispatch_on_exit(self);
+
+        {
+            unsafe extern "C" {
+                safe fn Bun__Python__finalize(global: &JSGlobalObject, exit_code: i32) -> i32;
+            }
+            let global = self.global();
+            (self.exit_handler.exit_code)
+                .update(|code| Bun__Python__finalize(global, code.into()) as u8);
+        }
 
         // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
         if !self.is_inside_deferred_task_queue.get() {
@@ -4707,7 +4780,7 @@ impl VirtualMachine {
             ret.path = specifier;
             return Ok(());
         }
-        if specifier.starts_with(node_fallbacks::IMPORT_PATH) {
+        if specifier.starts_with(node_fallbacks::IMPORT_PATH) || specifier.starts_with(b"python:") {
             ret.path = specifier;
             return Ok(());
         }
@@ -5004,6 +5077,22 @@ impl VirtualMachine {
             }
         }
         Ok(Some(resolved))
+    }
+
+    pub fn resolve_without_installing(
+        global: &JSGlobalObject,
+        specifier: &bun_core::String,
+        source: &bun_core::String,
+    ) -> JsResult<Option<bun_core::String>> {
+        Ok(Self::resolve_without_on_resolve::<true>(
+            global,
+            specifier,
+            source,
+            None,
+            ResolveMode::from_ffi_bools(true, false),
+            bun_resolver::GlobalCache::disable,
+        )?
+        .ok())
     }
 
     fn resolve_without_on_resolve<const IS_A_FILE_PATH: bool>(
@@ -5717,6 +5806,17 @@ impl VirtualMachine {
         // tail instead of via a drop guard (the body has no early-`?` returns
         // once the AggregateError branch is taken).
         let global_ref = self.global();
+
+        unsafe extern "C" {
+            safe fn Bun__Python__formatException(value: JSValue) -> JSValue;
+        }
+        let traceback = Bun__Python__formatException(value);
+        if !traceback.is_empty()
+            && let Ok(traceback) = traceback.to_bun_string(global_ref)
+        {
+            let _ = writer.write_all(traceback.to_utf8().slice());
+            return;
+        }
 
         let errors = if value.is_aggregate_error(global_ref) {
             match value.fast_get(global_ref, jsc::BuiltinName::errors) {

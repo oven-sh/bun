@@ -161,6 +161,7 @@ export default b.declarations(
     "Bun.FFI.linkSymbols",
   ]),
   marked("MayTerminateProcess", [
+    "Bun.python",
     "process._kill",
     "process.abort",
     "process.execve",
@@ -179,6 +180,7 @@ export default b.declarations(
   marked("RunsWaitingJobs", [
     "%Expect%",
     "Bun.jest",
+    "Bun.python",
     "HTMLRewriter",
     "bun:jsc.drainMicrotasks",
     "bun:test",

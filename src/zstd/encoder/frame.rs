@@ -78,7 +78,8 @@ pub(crate) struct FrameWriter {
     produced: u64,
     hash: XxHash64,
     state: MatchState,
-    sequences: Sequences,
+    /// Of the last block.
+    pub(crate) sequences: Sequences,
     blocks: BlockWriter,
     long_finder: Option<long_distance::Finder>,
     /// Without a finder, they can come from elsewhere.
@@ -119,7 +120,8 @@ impl FrameWriter {
             Start::Part(_) => None,
         };
         let is_attached = dictionary.is_some_and(|it| it.is_attached_for(input_len));
-        if let Some(Dictionary { state, .. }) = dictionary {
+        let reloaded = dictionary.filter(|it| it.is_reloaded_for(input_len));
+        if let (Some(Dictionary { state, .. }), None) = (dictionary, reloaded) {
             let window_log = plan.tuning.window_log;
             plan.tuning = state.tuning;
             if is_attached {
@@ -139,7 +141,7 @@ impl FrameWriter {
         self.dictionary_id = dictionary.map_or(0, |it| it.id);
         self.is_dictionary_attached = false;
         let loaded_len = match start {
-            Start::Frame(_) => 0,
+            Start::Frame(_) => reloaded.map_or(0, |it| it.content().len()),
             Start::Part(earlier) => earlier.len(),
         };
         self.state
@@ -165,7 +167,13 @@ impl FrameWriter {
             Start::Frame(Some(dictionary)) => {
                 self.blocks.entropy.copy_from(&dictionary.entropy)?;
                 self.blocks.repeats = dictionary.repeats;
-                if !is_attached {
+                if reloaded.is_some() {
+                    (self.state).load::<{ Owner::Frame }>(dictionary.content(), || false);
+                    self.state.dictionary_end = self.state.window.next;
+                    if let Some(finder) = &mut self.long_finder {
+                        finder.load(dictionary.content());
+                    }
+                } else if !is_attached {
                     self.state.copy_from(&dictionary.state);
                 } else if !dictionary.content().is_empty() {
                     self.state.attach(&dictionary.state);

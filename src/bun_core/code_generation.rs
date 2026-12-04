@@ -47,7 +47,7 @@ mod level {
     static IS_DISALLOWED_BY_COMPILED_PROGRAM: AtomicBool = AtomicBool::new(false);
     static IS_INTERPRETER_REMOVED: AtomicBool = AtomicBool::new(false);
 
-    thread_local! {
+    crate::vm_local! {
         static RUNS_NO_COMPILED_PROGRAM: Cell<bool> = const { Cell::new(false) };
     }
 

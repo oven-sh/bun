@@ -685,7 +685,8 @@ void JSDatabaseSync::publishFinishedQueries(JSStatementSync* statement)
     if (!scope.tryClearException())
         return;
 
-    WTF::SetForScope publishing { m_isPublishing, true };
+    ++m_isPublishing;
+    auto publishing = makeScopeExit([&] { --m_isPublishing; });
     std::optional<JSStatementSync::SteppingScope> stepping;
     if (statement)
         stepping.emplace(statement);

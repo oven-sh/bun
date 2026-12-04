@@ -681,6 +681,14 @@ unsafe extern "C" {
     safe fn quick_exit(code: c_int) -> !;
 }
 
+/// Libraries that Python has loaded count on their `atexit` handlers and on their streams being flushed.
+static EXITS_LIKE_C: AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__exitLikeC() {
+    EXITS_LIKE_C.store(true, Ordering::Relaxed);
+}
+
 /// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code.
 pub fn exit(code: u32) -> ! {
     IS_EXITING.store(true, Ordering::Relaxed);
@@ -713,6 +721,10 @@ pub fn exit(code: u32) -> ! {
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         if env::ENABLE_ASAN {
+            libc_exit(code as i32);
+        }
+        if EXITS_LIKE_C.load(Ordering::Relaxed) {
+            Bun__onExit();
             libc_exit(code as i32);
         }
         quick_exit(code as c_int);
@@ -938,7 +950,7 @@ extern "C" fn Bun__onExit() {
     }
     run_exit_callbacks();
     Output::flush();
-    crate::keep_symbols!(Bun__atexit);
+    crate::keep_symbols!(Bun__atexit, Bun__exitLikeC, crate::vm_local::Bun__vmLocal);
     #[cfg(not(windows))]
     crate::keep_symbols!(Bun__raiseDefaultAction);
 

@@ -69,7 +69,7 @@ public:
     }
 
     EventListenerMap eventListenerMap;
-    bool isFiringEventListeners { false };
+    unsigned isFiringEventListeners { 0 };
 };
 
 // Do not make WeakPtrImplWithEventTargetData a derived class of DefaultWeakPtrImpl to catch the bug which uses incorrect impl class.

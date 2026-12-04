@@ -23,12 +23,14 @@ function usesSafeStack(c: Pick<Config, "hardened" | "x64" | "abi" | "asan">): bo
 }
 
 /** What makes a translation unit report coverage to Fuzzilli: for Bun's own sources and, in an engine built from source, JavaScriptCore's. */
-export function fuzzilliCoverageFlags(cfg: Pick<Config, "cwd" | "fuzzilli" | "fuzzilliCompilerOnly">): string[] {
+export function fuzzilliCoverageFlags(
+  cfg: Pick<Config, "cwd" | "fuzzilli" | "fuzzilliCompilerOnly" | "fuzzilliPythonOnly">,
+): string[] {
   if (!cfg.fuzzilli) return [];
-  const list = join(cfg.cwd, "scripts/build/fuzzilli-compiler-coverage.txt");
+  const only = cfg.fuzzilliCompilerOnly ? "compiler" : cfg.fuzzilliPythonOnly ? "python" : undefined;
   return [
     "-fsanitize-coverage=trace-pc-guard",
-    ...(cfg.fuzzilliCompilerOnly ? [`-fsanitize-coverage-allowlist=${list}`] : []),
+    ...(only ? [`-fsanitize-coverage-allowlist=${join(cfg.cwd, `scripts/build/fuzzilli-${only}-coverage.txt`)}`] : []),
   ];
 }
 
@@ -1428,7 +1430,7 @@ export const linkerFlags: Flag[] = [
     // BunSignalActions.cpp: __wrap_abort puts the crash handler back, so that a
     // failed assertion is reported under a listener for SIGABRT.
     flag: "-Wl,--wrap=abort",
-    when: c => c.aot && (c.linux || c.freebsd) && !c.asan,
+    when: c => (c.linux || (c.aot && c.freebsd)) && !c.asan,
     desc: "Report abort() in a compiled program whatever handles SIGABRT",
   },
   {

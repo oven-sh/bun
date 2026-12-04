@@ -93,7 +93,7 @@ function validateValue(key: string, value: unknown, refused: RegExp) {
 }
 
 function validateValues(key: string, value: unknown, refused: RegExp): string | string[] {
-  if (!$isJSArray(value)) return validateValue(key, value, refused);
+  if (!$isArray(value)) return validateValue(key, value, refused);
   const values: string[] = [];
   for (let i = 0; i < value.length; i++) $arrayPush(values, validateValue(key, value[i], refused));
   return values;
@@ -280,7 +280,7 @@ function writeFields(fixed: string[], host: unknown, closes: boolean, headers: u
     $arrayPush(fields, "Connection");
     $arrayPush(fields, "close");
   }
-  if ($isJSArray(headers)) {
+  if ($isArray(headers)) {
     for (let i = 0; i < headers.length; i += 2) {
       try {
         appendField(fields, headers[i], headers[i + 1]);
@@ -293,7 +293,7 @@ function writeFields(fixed: string[], host: unknown, closes: boolean, headers: u
 }
 
 function isSameList(value: unknown, list: unknown[]) {
-  if (!$isJSArray(value) || value.length !== list.length) return false;
+  if (!$isArray(value) || value.length !== list.length) return false;
   for (let i = 0; i < list.length; i++) {
     if (value[i] !== list[i]) return false;
   }

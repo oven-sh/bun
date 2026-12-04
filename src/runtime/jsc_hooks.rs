@@ -126,6 +126,10 @@ pub(crate) fn runtime_state() -> &'static RuntimeState {
     unsafe { &*state }
 }
 
+pub(crate) fn swap_runtime_state(state: &mut *mut RuntimeState) {
+    *state = RUNTIME_STATE.replace(*state);
+}
+
 /// [`runtime_state`] for hooks that also run without one.
 #[inline]
 pub(crate) fn try_runtime_state() -> Option<&'static RuntimeState> {
@@ -543,7 +547,7 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
 /// Error mapping: resolver `Failure` returns the resolver error,
 /// `NotFound` returns `error.ModuleNotFound`,
 /// `JSModuleLoader.import` throwing returns a rejected promise.
-fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPromise> {
+pub(crate) fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPromise> {
     // ── is_in_preload guard ─────────────────────────────────────────────
     let global = vm.global();
     vm.is_in_preload.set(true);
@@ -1084,7 +1088,7 @@ pub(crate) fn ipc_child_singleton_deinit() {
     // `Drop`; taking the `Option` runs them.
     // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
     unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get()).take();
+        (*crate::node::node_cluster_binding::CHILD_SINGLETON.with(|cell| cell.get())).take();
     }
 }
 
@@ -2522,6 +2526,16 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             ))
             .into()),
 
+        L::Python if args.virtual_source.is_some() => Err(global_object
+            .throw_type_error(format_args!("A Python module has to be a file."))
+            .into()),
+        L::Python => Ok(ResolvedSource {
+            source_code: bun_core::String::clone_utf8(path.text),
+            source_url: input_specifier.create_if_different(path.text),
+            tag: bun_jsc::resolved_source::Tag::PythonModule,
+            ..Default::default()
+        }),
+
         // ────────────────────────────────────────────────────────────────────
         // .wasm
         // ────────────────────────────────────────────────────────────────────
@@ -2726,7 +2740,7 @@ fn maybe_watch_file(
 }
 
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.
-fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
+pub(crate) fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
     let Some(watcher) = jsc_vm.bun_watcher.get() else {
         return;
     };
@@ -3126,6 +3140,7 @@ fn force_loader_from_api_u8(api_loader: u8) -> Option<Loader> {
         20 => Some(L::Json5),
         21 => Some(L::Md),
         22 => Some(L::Xml),
+        23 => Some(L::Python),
         // 254 = `_none`; everything else is open-tail.
         _ => None,
     }
@@ -3414,7 +3429,7 @@ pub(crate) extern "C" fn Bun__isESModuleByExtensionOrPackageType(
     module_type_of(&path, package_json) == ModuleType::Esm
 }
 
-thread_local! {
+bun_core::vm_local! {
     /// Dedup cache for [`intern_transpile_path`].
     /// `&'static [u8]` keys point into the `FilenameStore` BSS singleton, so
     /// the set itself owns nothing beyond its bucket array.
@@ -3462,6 +3477,7 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Tsx
         | Loader::Wasm
         | Loader::Napi
+        | Loader::Python
         | Loader::Bunsh
         | Loader::Md => Loaded::Code,
         Loader::Sqlite | Loader::SqliteEmbedded | Loader::Html => Loaded::HostObject,

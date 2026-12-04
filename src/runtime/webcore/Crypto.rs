@@ -53,6 +53,7 @@ impl Crypto {
                 .into());
         };
 
+        array_buffer.throw_if_immutable(global)?;
         bun_boringssl_sys::rand_bytes(array_buffer.byte_slice_mut());
 
         Ok(array)

@@ -483,6 +483,84 @@ impl RunCommand {
         .as_deref()
     }
 
+    #[cfg(not(windows))]
+    pub fn private_shim_dir() -> Option<&'static [u8]> {
+        let dir = Self::bun_node_dir();
+
+        // Don't trust attacker-created entries in a shared temp dir
+        // (`BUN_NODE_DIR` lives under e.g. `/tmp`). Create it `0700`; if it
+        // already exists, refuse to use it unless it's a directory we own
+        // with no group/other write bits.
+        match bun_sys::mkdir(dir, 0o700) {
+            Ok(()) => {}
+            Err(e) if e.get_errno() == bun_sys::E::EEXIST => match bun_sys::lstat(dir) {
+                Ok(st)
+                    if bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode)
+                        == bun_sys::FileKind::Directory
+                        && st.st_uid == bun_sys::c::getuid()
+                        && (st.st_mode as bun_sys::Mode) & 0o022 == 0 => {}
+                _ => return None,
+            },
+            Err(_) => return None,
+        }
+        Some(dir.as_bytes())
+    }
+
+    #[cfg(not(windows))]
+    fn link_into_shim_dir(argv0_z: &ZStr, names: &[&[u8]]) -> bool {
+        let Some(dir) = Self::private_shim_dir() else {
+            return false;
+        };
+
+        for name in names {
+            let dest = &bun_core::ZBox::from_vec([dir, name].concat());
+            let mut replaced = false;
+            loop {
+                match bun_sys::symlink(argv0_z, dest) {
+                    Ok(()) => break,
+                    Err(e) if e.get_errno() == bun_sys::E::EEXIST => {
+                        // The dir is keyed only on the uid and GIT_SHA_SHORT, so two
+                        // different binaries built at the same commit (e.g.
+                        // side-by-side local builds being benchmarked)
+                        // collide here. Blindly reusing the existing link
+                        // would make every `--bun` child of the SECOND
+                        // binary silently exec the FIRST. Verify the target
+                        // before reusing; replace it once if stale.
+                        // Never remove a matching link: concurrent runs' scripts exec it.
+                        let mut buf = bun_paths::path_buffer_pool::get();
+                        let matches = bun_sys::readlink(dest, &mut buf)
+                            .map(|n| &buf[..n] == argv0_z.as_bytes())
+                            .unwrap_or(false);
+                        if matches || replaced {
+                            break;
+                        }
+                        let _ = bun_sys::unlink(dest);
+                        replaced = true;
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+
+        true
+    }
+
+    /// The path of a link to this executable whose name makes it behave like `python`. The name is
+    /// not one that a script finds through `PATH`.
+    #[cold]
+    pub fn create_python_shim(suffix: &str) -> Option<Vec<u8>> {
+        #[cfg(not(windows))]
+        {
+            let executable = bun_core::self_exe_path().ok()?;
+            let hash = bun_wyhash::hash(executable.as_bytes());
+            let name = format!("/python-{hash:x}{suffix}");
+            Self::link_into_shim_dir(executable, &[name.as_bytes()])
+                .then(|| [Self::bun_node_dir().as_bytes(), name.as_bytes()].concat())
+        }
+        #[cfg(windows)]
+        None
+    }
+
     /// Symlinks/hardlinks the running bun binary as
     /// `node` + `bun` inside a temp dir and prepends that dir to `path`.
     ///
@@ -551,53 +629,8 @@ impl RunCommand {
                 }
             };
 
-            let links = [&b"/node"[..], b"/bun"]
-                .map(|name| bun_core::ZBox::from_vec([dir.as_bytes(), name].concat()));
-
-            // Don't trust attacker-created entries in a shared temp dir
-            // (`BUN_NODE_DIR` lives under e.g. `/tmp`). Create it `0700`; if it
-            // already exists, refuse to use it unless it's a directory we own
-            // with no group/other write bits.
-            match bun_sys::mkdir(dir, 0o700) {
-                Ok(()) => {}
-                Err(e) if e.get_errno() == bun_sys::E::EEXIST => match bun_sys::lstat(dir) {
-                    Ok(st)
-                        if bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode)
-                            == bun_sys::FileKind::Directory
-                            && st.st_uid == bun_sys::c::getuid()
-                            && (st.st_mode as bun_sys::Mode) & 0o022 == 0 => {}
-                    _ => return Ok(()),
-                },
-                Err(_) => return Ok(()),
-            }
-
-            for dest in &links {
-                let mut replaced = false;
-                loop {
-                    match bun_sys::symlink(argv0_z, dest) {
-                        Ok(()) => break,
-                        Err(e) if e.get_errno() == bun_sys::E::EEXIST => {
-                            // The dir is keyed only on the uid and GIT_SHA_SHORT, so two
-                            // different binaries built at the same commit (e.g.
-                            // side-by-side local builds being benchmarked)
-                            // collide here. Blindly reusing the existing link
-                            // would make every `--bun` child of the SECOND
-                            // binary silently exec the FIRST. Verify the target
-                            // before reusing; replace it once if stale.
-                            // Never remove a matching link: concurrent runs' scripts exec it.
-                            let mut buf = bun_paths::path_buffer_pool::get();
-                            let matches = bun_sys::readlink(dest, &mut buf)
-                                .map(|n| &buf[..n] == argv0_z.as_bytes())
-                                .unwrap_or(false);
-                            if matches || replaced {
-                                break;
-                            }
-                            let _ = bun_sys::unlink(dest);
-                            replaced = true;
-                        }
-                        Err(_) => return Ok(()),
-                    }
-                }
+            if !Self::link_into_shim_dir(argv0_z, &[b"/node", b"/bun"]) {
+                return Ok(());
             }
 
             if !path.is_empty() && *path.last().unwrap() != bun_paths::DELIMITER {

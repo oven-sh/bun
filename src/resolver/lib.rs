@@ -578,6 +578,9 @@ pub mod fs {
             if self.is_data_url() {
                 return Some(Loader::Dataurl);
             }
+            if self.namespace == b"python" {
+                return Some(Loader::Python);
+            }
 
             let name = self.name();
             let ext = name.ext;

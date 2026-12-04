@@ -57,7 +57,7 @@ public:
     ~JSCallbackData()
     {
 #if !PLATFORM(IOS_FAMILY)
-        ASSERT(m_thread.ptr() == &Thread::currentSingleton());
+        ASSERT(m_thread == Thread::currentSingleton().sequence());
 #endif
     }
 
@@ -80,7 +80,7 @@ private:
     JSC::Weak<JSC::JSObject> m_callback;
 
 #if ASSERT_ENABLED
-    Ref<Thread> m_thread { Thread::currentSingleton() };
+    uint32_t m_thread { Thread::currentSingleton().sequence() };
 #endif
 };
 

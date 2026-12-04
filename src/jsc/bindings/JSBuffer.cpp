@@ -374,6 +374,10 @@ size_t validateOffset(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject,
     return static_cast<size_t>(value_num);
 }
 
+#define THROW_IF_IMMUTABLE(scope, value) \
+    if (auto* written = dynamicDowncast<JSC::JSArrayBufferView>(value); written && written->isImmutable()) [[unlikely]] \
+        return throwVMTypeError(lexicalGlobalObject, scope, JSC::arrayBufferIsImmutableErrorMessage);
+
 namespace WebCore {
 using namespace JSC;
 
@@ -1259,6 +1263,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_copyBody(JSC::JSGlobalObjec
     auto sourceStartValue = callFrame->argument(2);
     auto sourceEndValue = callFrame->argument(3);
 
+    THROW_IF_IMMUTABLE(throwScope, targetValue);
     auto source = castedThis;
     auto target = dynamicDowncast<JSArrayBufferView>(targetValue);
     if (!target) {
@@ -1391,6 +1396,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_fillBody(JSC::JSGlobalObjec
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     // No early return for 0 arguments: Node's fill() forwards an undefined
     // value into the numeric path, which zero-fills the whole buffer.
@@ -1998,6 +2004,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_swap16Body(JSC::JSGlobalObj
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     // A detached buffer has byteLength() 0: nothing below touches its null vector
     // and it is returned unchanged, like in Node.
@@ -2016,6 +2023,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_swap32Body(JSC::JSGlobalObj
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     // A detached buffer has byteLength() 0: nothing below touches its null vector
     // and it is returned unchanged, like in Node.
@@ -2034,6 +2042,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_swap64Body(JSC::JSGlobalObj
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     // A detached buffer has byteLength() 0: nothing below touches its null vector
     // and it is returned unchanged, like in Node.
@@ -2496,6 +2505,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunctionWriteWithEncoding(JSC::JSGlo
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     auto* castedThis = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->thisValue());
 
@@ -2520,6 +2530,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_StringWriteWithEncoding(JSC
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     auto* castedThis = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->thisValue());
     if (!castedThis) [[unlikely]] {
@@ -2578,6 +2589,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_writeBody(JSC::JSGlobalObje
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     auto stringValue = callFrame->argument(0);
     auto offsetValue = callFrame->argument(1);
@@ -3115,6 +3127,7 @@ static JSC::EncodedJSValue bufferWrite(JSC::JSGlobalObject* lexicalGlobalObject,
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     using Storage = typename BufferAccessStorage<T>::Type;
     constexpr size_t byteSize = sizeof(T);
@@ -3328,6 +3341,7 @@ static JSC::EncodedJSValue bufferWriteVarWidth(JSC::JSGlobalObject* lexicalGloba
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
     JSValue valueValue = callFrame->argument(0);
     JSValue offsetValue = callFrame->argument(1);
     JSValue byteLengthValue = callFrame->argument(2);
@@ -3418,6 +3432,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_writeBigInt64LE, (JSGlobalObj
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     auto* castedThis = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->thisValue());
 
@@ -3454,6 +3469,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_writeBigInt64BE, (JSGlobalObj
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     auto* castedThis = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->thisValue());
 
@@ -3490,6 +3506,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_writeBigUInt64LE, (JSGlobalOb
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     auto* castedThis = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->thisValue());
 
@@ -3525,6 +3542,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_writeBigUInt64BE, (JSGlobalOb
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    THROW_IF_IMMUTABLE(scope, callFrame->thisValue());
 
     auto* castedThis = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->thisValue());
 

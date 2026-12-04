@@ -592,6 +592,7 @@ impl Expect {
         let question = Question { asked: Asked::Call, who: JSValue::UNDEFINED, what: value };
         let return_value_from_function = Pass::once(global_this, question, &mut || {
             let _earlier = EarlierRejections::hold(vm.global());
+            let _in_order = vm.jsc_vm().ordered_scope();
 
             reported.outer = vm.unhandled_rejection_scope();
             vm.on_unhandled_rejection_ctx.set(Some((&raw mut reported).cast()));

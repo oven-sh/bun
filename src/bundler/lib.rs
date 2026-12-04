@@ -151,6 +151,7 @@ pub mod css_module_graph;
 pub mod entry_points;
 #[path = "OutputFile.rs"]
 pub mod output_file;
+mod python;
 #[path = "ThreadPool.rs"]
 pub mod thread_pool;
 

@@ -146,6 +146,12 @@ pub(super) fn declare_constructor(
             let arguments = DeclaredType::from_compiler(TypeTable::ARRAY);
             header.parameters.push(arguments);
         }
+        if plan.this_binding_elements.is_empty()
+            && plan.instance_elements.is_empty()
+            && !has_injected_steps(plan)
+        {
+            header.flags |= FunctionFlags::INITIALIZES_NOTHING;
+        }
         file.finish_constructor_header(class, name, &mut header);
         header.flags |= name_flags;
         header

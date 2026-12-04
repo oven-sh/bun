@@ -19,6 +19,7 @@
 #include "internal/internal.h"
 #include "internal/fault_inject.h"
 #include <limits.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <time.h>
 #if defined(LIBUS_USE_EPOLL) || defined(LIBUS_USE_KQUEUE)
@@ -252,6 +253,41 @@ struct us_loop_t *us_create_loop(void *hint, void (*wakeup_cb)(struct us_loop_t 
     return loop;
 }
 
+/* For a program that owns all of its descriptors for as long as it does not use the loop. */
+void us_loop_close_descriptors(struct us_loop_t *loop) {
+    if (loop->num_polls) return;
+    close(loop->fd);
+    loop->fd = -1;
+#ifdef LIBUS_USE_EPOLL
+    struct us_poll_t *wakeup = (struct us_poll_t *) loop->data.wakeup_async;
+    int fd = wakeup->state.fd;
+    wakeup->state.fd = -1;
+    close(fd);
+#endif
+}
+
+static int above_standard_files(int fd) {
+    if (fd >= 0 && fd <= 2) {
+        int low = fd;
+        fd = fcntl(low, F_DUPFD_CLOEXEC, 3);
+        close(low);
+    }
+    return fd;
+}
+
+int us_loop_open_descriptors(struct us_loop_t *loop) {
+    if (loop->fd != -1) return 1;
+    struct us_internal_callback_t *wakeup = (struct us_internal_callback_t *) loop->data.wakeup_async;
+#ifdef LIBUS_USE_EPOLL
+    if (wakeup->p.state.fd == -1) wakeup->p.state.fd = above_standard_files(eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC));
+    if (wakeup->p.state.fd == -1 || (loop->fd = above_standard_files(epoll_create1(EPOLL_CLOEXEC))) == -1) return 0;
+#else
+    if ((loop->fd = above_standard_files(kqueue())) == -1) return 0;
+#endif
+    us_internal_async_set(loop->data.wakeup_async, (void (*)(struct us_internal_async *)) wakeup->cb);
+    return 1;
+}
+
 /* Shared dispatch loop for both us_loop_run and us_loop_run_bun_tick */
 static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
 #ifdef LIBUS_USE_EPOLL
@@ -474,6 +510,7 @@ void us_loop_run(struct us_loop_t *loop) {
 
 extern unsigned int Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, uint64_t now_ns, int * _Nullable released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
+extern int Bun__Python__waitForEvents(void * _Nonnull jsc_vm, int event_loop, const struct timespec * _Nullable timeout, uint64_t now_ns);
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (loop->num_polls == 0)
@@ -503,7 +540,13 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     timeout = us_internal_clamp_to_sweep(loop, timeout, &sweep_ts);
 
     const unsigned int had_wakeups = __atomic_exchange_n(&loop->pending_wakeups, 0, __ATOMIC_ACQUIRE);
-    const int will_idle_inside_event_loop = had_wakeups == 0 && (!timeout || (timeout->tv_nsec != 0 || timeout->tv_sec != 0));
+    int will_idle_inside_event_loop = had_wakeups == 0 && (!timeout || (timeout->tv_nsec != 0 || timeout->tv_sec != 0));
+    static const struct timespec zero = {0};
+    const int python_waited = (will_idle_inside_event_loop || had_wakeups) && loop->data.jsc_vm ? Bun__Python__waitForEvents(loop->data.jsc_vm, loop->fd, had_wakeups ? &zero : timeout, now_ns) : 0;
+    if (python_waited) {
+        timeout = &zero;
+        will_idle_inside_event_loop = 0;
+    }
     /* `now_ns` is the reading the JS side took to pick `timeout`
      * (timer::All::get_timeout), reused here to rate-limit the idle sweep; 0
      * if it had none to share. Nothing measures a deadline against it. */
@@ -533,9 +576,9 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     /* A zero timespec already has a fast path in ep_poll (fs/eventpoll.c):
      * it sets timed_out=1 (line 1952) and returns before any scheduler
      * interaction (line 1975). No equivalent of KEVENT_FLAG_IMMEDIATE needed. */
-    loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, timeout);
+    loop->num_ready_polls = python_waited < 0 ? 0 : bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, timeout);
 #else
-    loop->num_ready_polls = bun_kevent64_wait(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS,
+    loop->num_ready_polls = python_waited < 0 ? 0 : bun_kevent64_wait(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS,
         /* When we won't idle (pending wakeups or zero timeout), use KEVENT_FLAG_IMMEDIATE.
          * In XNU's kqueue_scan (bsd/kern/kern_event.c):
          *  - KEVENT_FLAG_IMMEDIATE: returns immediately after kqueue_process() (line 8031)
@@ -859,6 +902,7 @@ void us_internal_async_set(struct us_internal_async *a, void (*cb)(struct us_int
 
 void us_internal_async_wakeup(struct us_internal_async *a) {
     int fd = us_poll_fd((struct us_poll_t *) a);
+    if (fd == -1) return;
     uint64_t val;
     for (val = 1; ; val = 1) {
         if (write(fd, &val, 8) >= 0) return;

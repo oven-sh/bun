@@ -142,6 +142,11 @@ public:
         return getLazyLoop().loop;
     }
 
+    /* For threads that take turns with one loop. */
+    static void swapLoopOfThread(Loop *&loop) {
+        std::swap(getLazyLoop().loop, loop);
+    }
+
     /* A thread that ran a loop is exiting: free this thread's loop whether uSockets created the
      * native loop (cleanMe) or was handed one (Windows: the thread's libuv loop, which the caller
      * closes afterwards; us_loop_free leaves a borrowed native loop alone). */

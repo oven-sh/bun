@@ -524,6 +524,7 @@ pub(crate) fn random_fill_sync<'a>(
     // SAFETY: it only says where the bytes of `buf` are, and throws.
     let global = unsafe { heap.global() };
     let mut bytes = ArrayBuffer::from_typed_array(global, buf.to_js());
+    bytes.throw_if_immutable(global)?;
 
     let element_size = bytes.bytes_per_element().unwrap_or(1);
 
@@ -586,6 +587,7 @@ fn random_fill<'a>(
     let callback = callback.to_js();
 
     let buf = ArrayBuffer::from_typed_array(global, buf_value);
+    buf.throw_if_immutable(global)?;
 
     let element_size = buf.bytes_per_element().unwrap_or(1);
 

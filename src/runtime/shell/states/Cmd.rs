@@ -683,6 +683,7 @@ impl Cmd {
                             else {
                                 return Err(global.throw_out_of_memory());
                             };
+                            buf.throw_if_immutable(global)?;
                             stdio[fd] = Stdio::Pipe;
                             *slot = Some(buf);
                             Ok(())

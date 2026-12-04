@@ -279,6 +279,10 @@ impl JSType {
     pub(crate) const ScopedArguments: JSType = JSType(46);
     pub(crate) const ClonedArguments: JSType = JSType(47);
 
+    pub const PyCallable: JSType = JSType(48);
+    pub const PyTuple: JSType = JSType(59);
+    pub const PyDerivedTuple: JSType = JSType(60);
+
     /// JavaScript Array object.
     /// ```js
     /// []
@@ -286,94 +290,94 @@ impl JSType {
     /// new Array(10)
     /// Array.from(iterable)
     /// ```
-    pub const Array: JSType = JSType(48);
+    pub const Array: JSType = JSType(61);
 
     /// Array subclass created through class extension.
     /// ```js
     /// class MyArray extends Array {}
     /// const arr = new MyArray();
     /// ```
-    pub const DerivedArray: JSType = JSType(49);
+    pub const DerivedArray: JSType = JSType(62);
 
     /// ArrayBuffer for binary data storage.
     /// ```js
     /// new ArrayBuffer(1024)
     /// ```
-    pub const ArrayBuffer: JSType = JSType(50);
+    pub const ArrayBuffer: JSType = JSType(63);
 
     /// Typed array for 8-bit signed integers.
     /// ```js
     /// new Int8Array(buffer)
     /// new Int8Array([1, -1, 127])
     /// ```
-    pub const Int8Array: JSType = JSType(51);
+    pub const Int8Array: JSType = JSType(64);
 
     /// Typed array for 8-bit unsigned integers.
     /// ```js
     /// new Uint8Array(buffer)
     /// new Uint8Array([0, 255])
     /// ```
-    pub const Uint8Array: JSType = JSType(52);
+    pub const Uint8Array: JSType = JSType(65);
 
     /// Typed array for 8-bit unsigned integers with clamping.
     /// ```js
     /// new Uint8ClampedArray([0, 300]) // 300 becomes 255
     /// ```
-    pub const Uint8ClampedArray: JSType = JSType(53);
+    pub const Uint8ClampedArray: JSType = JSType(66);
 
     /// Typed array for 16-bit signed integers.
     /// ```js
     /// new Int16Array(buffer)
     /// ```
-    pub const Int16Array: JSType = JSType(54);
+    pub const Int16Array: JSType = JSType(67);
 
     /// Typed array for 16-bit unsigned integers.
     /// ```js
     /// new Uint16Array(buffer)
     /// ```
-    pub const Uint16Array: JSType = JSType(55);
+    pub const Uint16Array: JSType = JSType(68);
 
     /// Typed array for 32-bit signed integers.
     /// ```js
     /// new Int32Array(buffer)
     /// ```
-    pub const Int32Array: JSType = JSType(56);
+    pub const Int32Array: JSType = JSType(69);
 
     /// Typed array for 32-bit unsigned integers.
     /// ```js
     /// new Uint32Array(buffer)
     /// ```
-    pub const Uint32Array: JSType = JSType(57);
+    pub const Uint32Array: JSType = JSType(70);
 
     /// Typed array for 16-bit floating point numbers.
     /// ```js
     /// new Float16Array(buffer)
     /// ```
-    pub const Float16Array: JSType = JSType(58);
+    pub const Float16Array: JSType = JSType(71);
 
     /// Typed array for 32-bit floating point numbers.
     /// ```js
     /// new Float32Array(buffer)
     /// ```
-    pub const Float32Array: JSType = JSType(59);
+    pub const Float32Array: JSType = JSType(72);
 
     /// Typed array for 64-bit floating point numbers.
     /// ```js
     /// new Float64Array(buffer)
     /// ```
-    pub const Float64Array: JSType = JSType(60);
+    pub const Float64Array: JSType = JSType(73);
 
     /// Typed array for 64-bit signed BigInt values.
     /// ```js
     /// new BigInt64Array([123n, -456n])
     /// ```
-    pub const BigInt64Array: JSType = JSType(61);
+    pub const BigInt64Array: JSType = JSType(74);
 
     /// Typed array for 64-bit unsigned BigInt values.
     /// ```js
     /// new BigUint64Array([123n, 456n])
     /// ```
-    pub const BigUint64Array: JSType = JSType(62);
+    pub const BigUint64Array: JSType = JSType(75);
 
     /// DataView for flexible binary data access.
     /// ```js
@@ -381,7 +385,7 @@ impl JSType {
     /// view.getInt32(0)
     /// view.setFloat64(8, 3.14)
     /// ```
-    pub const DataView: JSType = JSType(63);
+    pub const DataView: JSType = JSType(76);
 
     /// Global object containing all global variables and functions.
     /// ```js
@@ -389,12 +393,12 @@ impl JSType {
     /// window // in browsers
     /// global // in Node.js
     /// ```
-    pub const GlobalObject: JSType = JSType(64);
+    pub const GlobalObject: JSType = JSType(77);
 
-    pub const GlobalLexicalEnvironment: JSType = JSType(65);
-    pub const LexicalEnvironment: JSType = JSType(66);
-    pub const ModuleEnvironment: JSType = JSType(67);
-    pub const StrictEvalActivation: JSType = JSType(68);
+    pub const GlobalLexicalEnvironment: JSType = JSType(78);
+    pub const LexicalEnvironment: JSType = JSType(79);
+    pub const ModuleEnvironment: JSType = JSType(80);
+    pub const StrictEvalActivation: JSType = JSType(81);
 
     /// Scope object for with statements.
     /// ```js
@@ -402,16 +406,16 @@ impl JSType {
     ///   prop; // looks up prop in obj first
     /// }
     /// ```
-    pub const WithScope: JSType = JSType(69);
+    pub const WithScope: JSType = JSType(82);
 
     /// Namespace object for ES6 modules.
     /// ```js
     /// import * as ns from 'module';
     /// ns.exportedFunction()
     /// ```
-    pub const ModuleNamespaceObject: JSType = JSType(72);
+    pub const ModuleNamespaceObject: JSType = JSType(85);
 
-    pub(crate) const ShadowRealm: JSType = JSType(73);
+    pub(crate) const ShadowRealm: JSType = JSType(86);
 
     /// Regular expression object.
     /// ```js
@@ -419,7 +423,7 @@ impl JSType {
     /// new RegExp('pattern', 'flags')
     /// /abc/gi
     /// ```
-    pub const RegExpObject: JSType = JSType(74);
+    pub const RegExpObject: JSType = JSType(87);
 
     /// JavaScript Date object for date/time operations.
     /// ```js
@@ -427,7 +431,7 @@ impl JSType {
     /// new Date('2023-01-01')
     /// Date.now()
     /// ```
-    pub const JSDate: JSType = JSType(75);
+    pub const JSDate: JSType = JSType(88);
 
     /// Proxy object that intercepts operations on another object.
     /// ```js
@@ -435,7 +439,7 @@ impl JSType {
     ///   get(obj, prop) { return obj[prop]; }
     /// })
     /// ```
-    pub const ProxyObject: JSType = JSType(76);
+    pub const ProxyObject: JSType = JSType(89);
 
     /// Generator object created by generator functions.
     /// ```js
@@ -443,7 +447,7 @@ impl JSType {
     /// const g = gen();
     /// g.next()
     /// ```
-    pub(crate) const Generator: JSType = JSType(77);
+    pub(crate) const Generator: JSType = JSType(90);
 
     /// Async generator object for asynchronous iteration.
     /// ```js
@@ -451,17 +455,17 @@ impl JSType {
     ///   yield await promise;
     /// }
     /// ```
-    pub(crate) const AsyncGenerator: JSType = JSType(79);
+    pub(crate) const AsyncGenerator: JSType = JSType(92);
 
     /// Iterator for Array objects.
     /// ```js
     /// [1,2,3][Symbol.iterator]()
     /// for (const x of array) {}
     /// ```
-    pub(crate) const JSArrayIterator: JSType = JSType(80);
+    pub(crate) const JSArrayIterator: JSType = JSType(93);
 
-    pub(crate) const Iterator: JSType = JSType(81);
-    pub(crate) const IteratorHelper: JSType = JSType(82);
+    pub(crate) const Iterator: JSType = JSType(94);
+    pub(crate) const IteratorHelper: JSType = JSType(95);
 
     /// Iterator for Map objects.
     /// ```js
@@ -470,30 +474,30 @@ impl JSType {
     /// map.entries()
     /// for (const [k,v] of map) {}
     /// ```
-    pub(crate) const MapIterator: JSType = JSType(83);
+    pub(crate) const MapIterator: JSType = JSType(96);
 
     /// Iterator for Set objects.
     /// ```js
     /// set.values()
     /// for (const value of set) {}
     /// ```
-    pub(crate) const SetIterator: JSType = JSType(84);
+    pub(crate) const SetIterator: JSType = JSType(97);
 
     /// Iterator for String objects.
     /// ```js
     /// 'hello'[Symbol.iterator]()
     /// for (const char of string) {}
     /// ```
-    pub(crate) const StringIterator: JSType = JSType(85);
+    pub(crate) const StringIterator: JSType = JSType(98);
 
-    pub(crate) const WrapForValidIterator: JSType = JSType(86);
+    pub(crate) const WrapForValidIterator: JSType = JSType(99);
 
     /// Iterator for RegExp string matching.
     /// ```js
     /// 'abc'.matchAll(/./g)
     /// for (const match of string.matchAll(regex)) {}
     /// ```
-    pub(crate) const RegExpStringIterator: JSType = JSType(87);
+    pub(crate) const RegExpStringIterator: JSType = JSType(100);
 
     /// JavaScript Promise object for asynchronous operations.
     /// ```js
@@ -501,7 +505,7 @@ impl JSType {
     /// Promise.resolve(42)
     /// async function foo() { await promise; }
     /// ```
-    pub const JSPromise: JSType = JSType(89);
+    pub const JSPromise: JSType = JSType(102);
 
     /// JavaScript Map object for key-value storage.
     /// ```js
@@ -509,7 +513,7 @@ impl JSType {
     /// map.set(key, value)
     /// map.get(key)
     /// ```
-    pub const Map: JSType = JSType(90);
+    pub const Map: JSType = JSType(103);
 
     /// JavaScript Set object for unique value storage.
     /// ```js
@@ -517,37 +521,37 @@ impl JSType {
     /// set.add(value)
     /// set.has(value)
     /// ```
-    pub const Set: JSType = JSType(91);
+    pub const Set: JSType = JSType(104);
 
     /// WeakMap for weak key-value references.
     /// ```js
     /// new WeakMap()
     /// weakMap.set(object, value)
     /// ```
-    pub const WeakMap: JSType = JSType(92);
+    pub const WeakMap: JSType = JSType(105);
 
     /// WeakSet for weak value references.
     /// ```js
     /// new WeakSet()
     /// weakSet.add(object)
     /// ```
-    pub const WeakSet: JSType = JSType(93);
+    pub const WeakSet: JSType = JSType(106);
 
-    pub(crate) const WebAssemblyModule: JSType = JSType(94);
-    pub(crate) const WebAssemblyInstance: JSType = JSType(95);
-    pub(crate) const WebAssemblyGCObject: JSType = JSType(96);
+    pub(crate) const WebAssemblyModule: JSType = JSType(107);
+    pub(crate) const WebAssemblyInstance: JSType = JSType(108);
+    pub(crate) const WebAssemblyGCObject: JSType = JSType(109);
 
-    pub const CompiledObject: JSType = JSType(97);
-    pub const SlimClosure: JSType = JSType(98);
-    pub const SlimClosureWithProperties: JSType = JSType(99);
+    pub const CompiledObject: JSType = JSType(110);
+    pub const SlimClosure: JSType = JSType(111);
+    pub const SlimClosureWithProperties: JSType = JSType(112);
 
     /// Boxed String object.
     /// ```js
     /// new String("hello")
     /// ```
-    pub const StringObject: JSType = JSType(100);
+    pub const StringObject: JSType = JSType(113);
 
-    pub const DerivedStringObject: JSType = JSType(101);
+    pub const DerivedStringObject: JSType = JSType(114);
 
     pub const Event: JSType = JSType(0b11101111);
     pub const DOMWrapper: JSType = JSType(0b11101110);
@@ -586,7 +590,14 @@ impl JSType {
         }
     }
 
+    pub(crate) fn is_python(self) -> bool {
+        (JSType::PyCallable.0..=JSType::PyDerivedTuple.0).contains(&self.0)
+    }
+
     pub(crate) fn can_get(self) -> bool {
+        if self.is_python() {
+            return true;
+        }
         matches!(
             self,
             JSType::Array
@@ -655,6 +666,7 @@ impl JSType {
         matches!(
             self,
             JSType::JSFunction
+                | JSType::PyCallable
                 | JSType::CompiledClosure
                 | JSType::SlimClosure
                 | JSType::SlimClosureWithProperties
@@ -766,7 +778,7 @@ impl JSType {
 
     #[inline]
     pub fn is_array(self) -> bool {
-        matches!(self, JSType::Array | JSType::DerivedArray)
+        (JSType::PyTuple.0..=JSType::DerivedArray.0).contains(&self.0)
     }
 
     #[inline]
@@ -775,6 +787,8 @@ impl JSType {
             self,
             JSType::Array
                 | JSType::DerivedArray
+                | JSType::PyTuple
+                | JSType::PyDerivedTuple
                 | JSType::ArrayBuffer
                 | JSType::BigInt64Array
                 | JSType::BigUint64Array
@@ -809,6 +823,8 @@ impl JSType {
                 | JSType::FinalObject
                 | JSType::Array
                 | JSType::DerivedArray
+                | JSType::PyTuple
+                | JSType::PyDerivedTuple
                 | JSType::ErrorInstance
                 | JSType::JSFunction
                 | JSType::CompiledClosure

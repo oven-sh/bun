@@ -1,0 +1,419 @@
+for x in a: r.append(x) (0,) [[1, 2, 3],…11734870104682676887
+for x in a: r.append(x) (1,) [[1, 2, 3],…1220808683667186518
+for x in a: r.append(x) (2,) [[1, 2, 3],…14200998815403137278
+for x in a: r.append(x) (3,) [[1, 2, 3],…14984195271317271296
+for x in a: r.append(x) (4,) [[1, 2, 3],…4443625532222908359
+for x in a: r.append(x) (5,) [[1, 2, 3],…7629585734280988755
+for x in a: r.append(x) (6,) [[1, 2, 3],…7238095237901826811
+for x in a: r.append(x) (7,) [[1, 2, 3],…13321349117878382547
+for x in a: r.append(x) (8,) [[1, 2, 3],…11345086623972358365
+for x in a: r.append(x) (9,) [[1, 2, 3],…12145669970640444152
+for x in a: r.append(x) (10,) [[1, 2, 3]…10168893727358164942
+for x in a: r.append(x) (11,) [[1, 2, 3]…5818947646329440819
+for x in a: r.append(x) (12,) [[1, 2, 3]…14460381922543532303
+for x in a: r.append(x) (13,) [[1, 2, 3]…4831950247328295577
+for x in a: r.append(x) (14,) [[1, 2, 3]…2591506765839364416
+for x in a: r.append(x) (15,) [[1, 2, 3]…12026423485429092766
+for i, x in enumerate(a): r.append((x, i…17358264850691675872
+for i, x in enumerate(a): r.append((x, i…1226306082773809459
+for i, x in enumerate(a): r.append((x, i…8013076154860597445
+for i, x in enumerate(a): r.append((x, i…3472469087590965237
+for i, x in enumerate(a): r.append((x, i…8674839227912851390
+for i, x in enumerate(a): r.append((x, i…9649177494837392917
+for i, x in enumerate(a): r.append((x, i…5741838470743011125
+for i, x in enumerate(a): r.append((x, i…6944336356323055196
+for i, x in enumerate(a): r.append((x, i…2619836472951902575
+for i, x in enumerate(a): r.append((x, i…18021391278922043979
+for i, x in enumerate(a): r.append((x, i…17087153563475043013
+for i, x in enumerate(a): r.append((x, i…2103739560660466582
+for i, x in enumerate(a): r.append((x, i…3037010662336934105
+for i, x in enumerate(a): r.append((x, i…10002415393856067710
+for i, x in enumerate(a): r.append((x, i…16880774065416947667
+for i, x in enumerate(a): r.append((x, i…5207266788992839009
+for p in enumerate(a, 2**31 - 2): r.appe…13702931237443961223
+for p in enumerate(a, 2**31 - 2): r.appe…6862576648814504605
+for p in enumerate(a, 2**31 - 2): r.appe…10360721976057671758
+for p in enumerate(a, 2**31 - 2): r.appe…12830456236706234211
+for p in enumerate(a, 2**31 - 2): r.appe…9592625118076380952
+for p in enumerate(a, 2**31 - 2): r.appe…12917245619986314174
+for p in enumerate(a, 2**31 - 2): r.appe…4087356362355255541
+for p in enumerate(a, 2**31 - 2): r.appe…5314099779339375093
+for p in enumerate(a, 2**31 - 2): r.appe…16034461946960999541
+for p in enumerate(a, 2**31 - 2): r.appe…8781584340237177744
+for p in enumerate(a, 2**31 - 2): r.appe…14789878100305325504
+for p in enumerate(a, 2**31 - 2): r.appe…13260746941959321079
+for p in enumerate(a, 2**31 - 2): r.appe…10953699189815676085
+for p in enumerate(a, 2**31 - 2): r.appe…17392013662616914199
+for p in enumerate(a, 2**31 - 2): r.appe…17440497894626691175
+for p in enumerate(a, 2**31 - 2): r.appe…5848390243199721624
+for x in reversed(a): r.append(x) (0,) […6432616669275011539
+for x in reversed(a): r.append(x) (1,) […1919546884017600655
+for x in reversed(a): r.append(x) (2,) […769453527299541690
+for x in reversed(a): r.append(x) (3,) […11219052671616157737
+for x in reversed(a): r.append(x) (4,) […15897067702564730280
+for x in reversed(a): r.append(x) (5,) […13757529283424025592
+for x in reversed(a): r.append(x) (6,) […7330264523080730345
+for x in reversed(a): r.append(x) (7,) […18170328130660252365
+for x in reversed(a): r.append(x) (9,) […6466847530822448904
+for x in reversed(a): r.append(x) (11,) …12929073552544091073
+for x in reversed(a): r.append(x) (12,) …16114396134737639418
+for x in reversed(a): r.append(x) (13,) …10047256261174336436
+for x in reversed(a): r.append(x) (15,) …8868645527870769861
+for x in iter(a): r.append(x) (0,) [[1, …15779496088675520619
+for x in iter(a): r.append(x) (1,) [[1, …8334703135646839070
+for x in iter(a): r.append(x) (2,) [[1, …18080849780709588976
+for x in iter(a): r.append(x) (3,) [[1, …288879025232289385
+for x in iter(a): r.append(x) (4,) [[1, …5874764975728145036
+for x in iter(a): r.append(x) (5,) [[1, …6724414502751244524
+for x in iter(a): r.append(x) (6,) [[1, …10174832808979160860
+for x in iter(a): r.append(x) (7,) [[1, …5928381261091206133
+for x in iter(a): r.append(x) (8,) [[1, …12883722429481967213
+for x in iter(a): r.append(x) (9,) [[1, …5104472269435196661
+for x in iter(a): r.append(x) (10,) [[1,…5262070319744420075
+for x in iter(a): r.append(x) (11,) [[1,…17546550312338978169
+for x in iter(a): r.append(x) (12,) [[1,…10329995520705060257
+for x in iter(a): r.append(x) (13,) [[1,…18198720706064853688
+for x in iter(a): r.append(x) (14,) [[1,…13142626644594067187
+for x in iter(a): r.append(x) (15,) [[1,…16909374696767725476
+for k, v in a.items(): r.append((v, k)) …15849101424754733395
+for v in a.values(): r.append(v) (9,) [(…1493072565994652879
+for k in a.keys(): r.append(k) (9,) [('A…17767600303806405224
+for p in zip(a, a): r.append(p) (0,) [[(…7061191063213046950
+for p in zip(a, a): r.append(p) (1,) [[(…4718660030471644495
+for p in zip(a, a): r.append(p) (2,) [[(…11707943914837220553
+for p in zip(a, a): r.append(p) (3,) [[(…4163116078156477744
+for p in zip(a, a): r.append(p) (4,) [[(…14577783537808551957
+for p in zip(a, a): r.append(p) (5,) [[(…15686660020235808781
+for p in zip(a, a): r.append(p) (6,) [[(…289602791842661709
+for p in zip(a, a): r.append(p) (7,) [[(…11438412157768742760
+for p in zip(a, a): r.append(p) (8,) [[(…9735442402302030111
+for p in zip(a, a): r.append(p) (9,) [[(…4263683667376238890
+for p in zip(a, a): r.append(p) (10,) [[…15986562067208922
+for p in zip(a, a): r.append(p) (11,) [[…10897913008692909579
+for p in zip(a, a): r.append(p) (12,) [[…12221448710351077074
+for p in zip(a, a): r.append(p) (13,) [[…9832069165576130501
+for p in zip(a, a): r.append(p) (14,) [[…10582810790536851971
+for p in zip(a, a): r.append(p) (15,) [[…6138119850609209410
+for x, y, z in zip(a, a, a): r.append(z)…8415752670584548387
+for x, y, z in zip(a, a, a): r.append(z)…12880444877523068298
+for x, y, z in zip(a, a, a): r.append(z)…11075320838509710758
+for x, y, z in zip(a, a, a): r.append(z)…2164815317566335830
+for x, y, z in zip(a, a, a): r.append(z)…12993407572726727909
+for x, y, z in zip(a, a, a): r.append(z)…15657208103408965617
+for x, y, z in zip(a, a, a): r.append(z)…11731296234763842695
+for x, y, z in zip(a, a, a): r.append(z)…16771580581887233978
+for x, y, z in zip(a, a, a): r.append(z)…14081333708245654154
+for x, y, z in zip(a, a, a): r.append(z)…9813734970671611657
+for x, y, z in zip(a, a, a): r.append(z)…6580224601917553162
+for x, y, z in zip(a, a, a): r.append(z)…8360729745015712851
+for x, y, z in zip(a, a, a): r.append(z)…14763616528141964227
+for x, y, z in zip(a, a, a): r.append(z)…4563632660447979257
+for x, y, z in zip(a, a, a): r.append(z)…15525537218375584131
+for x, y, z in zip(a, a, a): r.append(z)…225468861795231731
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (0,) [[(…1979096556887646712
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (1,) [[(…1935973366202017656
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (2,) [[(…7487778525494104551
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (3,) [[(…2599727572517083651
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (4,) [[(…2426418609486434542
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (5,) [[(…5677700476694013612
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (6,) [[(…11260713810335324234
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (7,) [[(…16293758236818775140
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (8,) [[(…17107034531733793427
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (9,) [[(…7093175418217621186
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (10,) [[…5552964788381432081
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (11,) [[…13303835390158668392
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (12,) [[…17023418112575293597
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (13,) [[…4537746632686259230
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (14,) [[…7634679068663681839
+it = iter(a)
+ for x in it:
+  for y in it: r.append((x, y)) (15,) [[…12958974453984852142
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (0,) [[(1, 2), (2, 3)], [(1…10731680200974409228
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (1,) [[(1, 2), (2, 3)], [(1…9752564769354072834
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (2,) [[(1, 2), (2, 3)], [(1…6693137168462040786
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (3,) [[(1, 2), (2, 3)], [(1…10495223437064071951
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (4,) [[(1, 2), (2, 3)], [(1…12845836388355715929
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (5,) [[(1, 2), (2, 3)], [(1…16928453352432299805
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (6,) [[(1, 2), (2, 3)], [(1…2753445242382974996
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (7,) [[(1, 2), (2, 3)], [(1…12747695053515319716
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (8,) [[(1, 2), (2, 3)], [(1…2511521407480605080
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (9,) [[(1, 2), (2, 3)], [(1…571231901887270559
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (10,) [[(1, 2), (2, 3)], [(…3625589123912485678
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (11,) [[(1, 2), (2, 3)], [(…10423682804323188339
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (12,) [[(1, 2), (2, 3)], [(…17062618953264362659
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (13,) [[(1, 2), (2, 3)], [(…605200042844512789
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (14,) [[(1, 2), (2, 3)], [(…14067951454485951494
+e = enumerate(a)
+ for p in e: break
+ r.extend(e) (15,) [[(1, 2), (2, 3)], [(…12985528822701571660
+e = enumerate(a)
+ for p in e: pass
+ a.append(1); r.extend(e) (0,) [[], ('At…18365498707469580387
+e = enumerate(a)
+ for p in e: pass
+ a.append(1); r.extend(e) (5,) [[], ('At…7151226304783657322
+e = enumerate(a)
+ for p in e: pass
+ a.append(1); r.extend(e) (7,) [[], ('At…17670267970691605822
+e = enumerate(a)
+ for p in e: pass
+ a.append(1); r.extend(e) (15,) [[], ('A…14135542576694024986
+e = iter(a)
+ for p in e: pass
+ a.append(1); r.extend(e) (0,) [[], ('At…18365498707469580387
+e = iter(a)
+ for p in e: pass
+ a.append(1); r.extend(e) (5,) [[], ('At…7151226304783657322
+e = iter(a)
+ for p in e: pass
+ a.append(1); r.extend(e) (7,) [[], ('At…17670267970691605822
+e = iter(a)
+ for p in e: pass
+ a.append(1); r.extend(e) (15,) [[], ('A…14135542576694024986
+for i, x in enumerate(a):
+  r.append(x)
+  if i == 0: a.pop() (0,) [[1, 2], ('Att…13392266669327745501
+for i, x in enumerate(a):
+  r.append(x)
+  if i == 0: a.pop() (5,) [[1, 2], ('Att…5654461598104543236
+for i, x in enumerate(a):
+  r.append(x)
+  if i == 0: a.pop() (7,) [[1, 2], ('Att…3708859658739439036
+for i, x in enumerate(a):
+  r.append(x)
+  if i == 0: a.pop() (15,) [[1, 2], ('At…12499727896518118538
+for x in reversed(a):
+  r.append(x); a.pop() (0,) [[3, 2, 1], …13467705263572867695
+for x in reversed(a):
+  r.append(x); a.pop() (5,) [[3, 2, 1], …14986791329290440120
+for x in reversed(a):
+  r.append(x); a.pop() (7,) [[3, 2, 1], …8227540159885966898
+for x in reversed(a):
+  r.append(x); a.pop() (15,) [[3, 2, 1],…10477011420239991974
+for i, (k, v) in enumerate(a.items()): r…6170742237813751793
+r = [x for x in map(str, a)] (0,) [['1',…17589131978502283101
+r = [x for x in map(str, a)] (1,) [['1',…720690852686056681
+r = [x for x in map(str, a)] (2,) [['1',…8246112652439288390
+r = [x for x in map(str, a)] (3,) [['1',…6502223910749750529
+r = [x for x in map(str, a)] (4,) [['1',…5151414347234341950
+r = [x for x in map(str, a)] (5,) [['1',…5960432096071767460
+r = [x for x in map(str, a)] (6,) [['1',…8247148502774461996
+r = [x for x in map(str, a)] (7,) [['1',…11580863120796696441
+r = [x for x in map(str, a)] (8,) [['1',…985780605280656265
+r = [x for x in map(str, a)] (9,) [['1',…6856930739194117127
+r = [x for x in map(str, a)] (10,) [['1'…8956226837767313816
+r = [x for x in map(str, a)] (11,) [['1'…15957462622114485410
+r = [x for x in map(str, a)] (12,) [['1'…13472963179962277991
+r = [x for x in map(str, a)] (13,) [['1'…8185437197106847809
+r = [x for x in map(str, a)] (14,) [['1'…7242972121145336045
+r = [x for x in map(str, a)] (15,) [['1'…7224236453807784555
+r = [*filter(None, a)] (0,) [[1, 2, 3], …5728727483771833401
+r = [*filter(None, a)] (1,) [[1, 2, 3], …10061576455615193342
+r = [*filter(None, a)] (2,) [[1, 2, 3], …4247908776780294259
+r = [*filter(None, a)] (3,) [[1, 2, 3], …16384981064675753386
+r = [*filter(None, a)] (4,) [[1, 2, 3], …13744717355403135780
+r = [*filter(None, a)] (5,) [[1, 2, 3], …5052615954027417916
+r = [*filter(None, a)] (6,) [[1, 2, 3], …3442615987360267605
+r = [*filter(None, a)] (7,) [[1, 2, 3], …8374016501748622340
+r = [*filter(None, a)] (8,) [[1, 2, 3], …10097722165137244030
+r = [*filter(None, a)] (9,) [[1, 2, 3], …1624140599556972649
+r = [*filter(None, a)] (10,) [[1, 2, 3],…14200991644150784662
+r = [*filter(None, a)] (11,) [[1, 2, 3],…13327868214575469951
+r = [*filter(None, a)] (12,) [[1, 2, 3],…12879054288190931757
+r = [*filter(None, a)] (13,) [[1, 2, 3],…14456783173560917706
+r = [*filter(None, a)] (14,) [[1, 2, 3],…12676252479900124535
+r = [*filter(None, a)] (15,) [[1, 2, 3],…7333211112105754716
+for x, y in zip(a, b): r.append((y, x)) …2805541288129810920
+for x, y in zip(a, b): r.append((y, x)) …10903045572765396076
+for x, y in zip(a, b): r.append((y, x)) …13432156632844657332
+for x, y in zip(a, b): r.append((y, x)) …1343368447257356097
+for x, y in zip(a, b): r.append((y, x)) …11745097650955059015
+for x, y in zip(a, b): r.append((y, x)) …15965553673964803981
+for x, y in zip(a, b): r.append((y, x)) …7392476722492503853
+for x, y in zip(a, b): r.append((y, x)) …2927585456242981610
+for x, y in zip(a, b): r.append((y, x)) …10998678025974409932
+for x, y in zip(a, b): r.append((y, x)) …17073500396681389246
+for x, y in zip(a, b): r.append((y, x)) …17786837499784801234
+for x, y in zip(a, b): r.append((y, x)) …16090575043476506901
+for x, y in zip(a, b): r.append((y, x)) …16791704831340402008
+for x, y in zip(a, b): r.append((y, x)) …4121101987325492074
+for x, y in zip(a, b): r.append((y, x)) …3567363886611302460
+for x, y in zip(a, b): r.append((y, x)) …7641086360244928979
+for x, y in zip(a, b): r.append((y, x)) …4390066414619705351
+for x, y in zip(a, b): r.append((y, x)) …9388926639826690850
+for x, y in zip(a, b): r.append((y, x)) …11164229308864789740
+for x, y in zip(a, b): r.append((y, x)) …11608092673329893573
+for x, y in zip(a, b): r.append((y, x)) …12349776741608634574
+for x, y in zip(a, b): r.append((y, x)) …493617613422372214
+for x, y in zip(a, b): r.append((y, x)) …15189822933860702428
+for x, y in zip(a, b): r.append((y, x)) …618272508117841574
+for x, y in zip(a, b): r.append((y, x)) …13126673428436982265
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (0, 0) [[(2, 2), (3, 3)], […3890013766525626036
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (0, 1) [[(2, 2), (3, 3)], […5057733827861594214
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (0, 2) [[(2, 2), (3, 3)], […2109799447239026553
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (0, 3) [[(2, 2), (3, 3)], […15150309857065168465
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (0, 8) [[(2, 2), (3, 3)], […6727945152875997239
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (1, 0) [[(2, 2), (3, 3)], […9650764465144839177
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (1, 1) [[(2, 2), (3, 3)], […18244339755645613495
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (1, 2) [[(2, 2), (3, 3)], […6784620204035096878
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (1, 3) [[(2, 2), (3, 3)], […16611296110187811932
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (1, 8) [[(2, 2), (3, 3)], […2191492230198191153
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (2, 0) [[(2, 2), (3, 3)], […6353573538022685383
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (2, 1) [[(2, 2), (3, 3)], […11560634559844333497
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (2, 2) [[(2, 2), (3, 3)], […7649672106528975519
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (2, 3) [[(2, 2), (3, 3)], […12986741122220135788
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (2, 8) [[(2, 2), (3, 3)], […7745755319552911910
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (3, 0) [[(2, 2), (3, 3)], […16180908582868743223
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (3, 1) [[(2, 2), (3, 3)], […14661480729557689382
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (3, 2) [[(2, 2), (3, 3)], […15399094312747124129
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (3, 3) [[(2, 2), (3, 3)], […15950624555659604223
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (3, 8) [[(2, 2), (3, 3)], […6060558800592312404
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (8, 0) [[(2, 2), (3, 3)], […12301538428552065263
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (8, 1) [[(2, 2), (3, 3)], […1232571822722720941
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (8, 2) [[(2, 2), (3, 3)], […12037205220544096819
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (8, 3) [[(2, 2), (3, 3)], […8198250496640101262
+z = zip(a, b)
+ for p in z: break
+ r.extend(z) (8, 8) [[(2, 2), (3, 3)], […2288767138995601368
+for i, (x, y) in enumerate(zip(a, b)): r…3292920359534647386
+for i, (x, y) in enumerate(zip(a, b)): r…11847192597270322017
+for i, (x, y) in enumerate(zip(a, b)): r…15031476128934176428
+for i, (x, y) in enumerate(zip(a, b)): r…2241234481608228474
+for i, (x, y) in enumerate(zip(a, b)): r…12756341783918164688
+for i, (x, y) in enumerate(zip(a, b)): r…12564319803787032185
+for i, (x, y) in enumerate(zip(a, b)): r…7691386748016188381
+for i, (x, y) in enumerate(zip(a, b)): r…7466114464074551244
+for i, (x, y) in enumerate(zip(a, b)): r…15544874084880096871
+for i, (x, y) in enumerate(zip(a, b)): r…12062293809813959727
+for i, (x, y) in enumerate(zip(a, b)): r…9077926276173471960
+for i, (x, y) in enumerate(zip(a, b)): r…12964611072589562218
+for i, (x, y) in enumerate(zip(a, b)): r…17923899671164106791
+for i, (x, y) in enumerate(zip(a, b)): r…10747087851756106338
+for i, (x, y) in enumerate(zip(a, b)): r…235249277097154802
+for i, (x, y) in enumerate(zip(a, b)): r…4810567349042231079
+for i, (x, y) in enumerate(zip(a, b)): r…14856636037065880538
+for i, (x, y) in enumerate(zip(a, b)): r…6865815720844677347
+for i, (x, y) in enumerate(zip(a, b)): r…2867748450989882505
+for i, (x, y) in enumerate(zip(a, b)): r…4720580469101283340
+for i, (x, y) in enumerate(zip(a, b)): r…12594564906334611869
+for i, (x, y) in enumerate(zip(a, b)): r…15155828480185335294
+for i, (x, y) in enumerate(zip(a, b)): r…9017488888177484641
+for i, (x, y) in enumerate(zip(a, b)): r…14654857507601363385
+for i, (x, y) in enumerate(zip(a, b)): r…7013551515991440378
+[(1, 2), (3, 4)]
+('RuntimeError', 'dictionary changed size during iteration')
+('RuntimeError', 'dictionary keys changed during iteration')
+[(1, 2), (3, 'n')]
+('RuntimeError', 'dictionary changed size during iteration')
+[(1, 1), (2, 2), (4, 4), (5, 5), (7, 7),…14374094603388360249
+[(1, 'a'), (3, 'c')] [(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')]
+[(0, 1), (1, 3)] [(0, 1), (1, 2), (2, 3), (3, 4)]
+('ValueError', 'zip() argument 2 is longer than argument 1')

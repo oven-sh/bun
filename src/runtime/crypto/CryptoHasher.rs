@@ -46,7 +46,7 @@ fn write_into<'a>(
             }
             write(bytes)
         })
-    }?;
+    }??;
     Ok(buffer.as_value())
 }
 

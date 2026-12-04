@@ -208,6 +208,9 @@ bool shouldDropCallbackOfStoppedModuleGraph(Zig::GlobalObject*, JSC::JSValue asy
 // AsyncLocalStorage stores. Use it for long-lived objects (e.g. an open WebSocket) that save an async context but
 // must not keep the graph alive. Their callbacks restore this context, then use a ModuleGraphContextScope.
 JSC::JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject*, JSC::JSValue asyncContext);
+// A contextvars.Context is the storage of a frame.
+JSC::JSObject* pythonContextIn(JSC::JSGlobalObject*, JSC::JSValue asyncContext);
+JSC::JSValue asyncContextWithPythonContext(JSC::JSGlobalObject*, JSC::JSValue asyncContext, JSC::JSObject* contextOrNull);
 
 // Call after native code sets or restores the current async context. With no script on the stack, `asyncContext`
 // becomes what moduleGraphAsyncContextAtEventLoop() returns. No-op while script is on the stack.

@@ -38,6 +38,13 @@ pub(super) struct Window {
 }
 
 impl Window {
+    pub(super) fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            bytes: vec::duplicate(&self.bytes)?,
+            ..*self
+        })
+    }
+
     pub(super) fn new(size: usize) -> Self {
         // Sizes that mimalloc has, but for the largest window.
         let for_short_messages = size + size.min(MAX_WASTED) + SHORT_MESSAGE_ROOM.max(size / 4);

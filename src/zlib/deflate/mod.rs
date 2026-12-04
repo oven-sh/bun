@@ -269,6 +269,17 @@ pub struct Deflater {
 }
 
 impl Deflater {
+    pub fn duplicate(&self) -> Result<Box<Self>> {
+        Box::try_new(Self {
+            window: self.window.duplicate()?,
+            chains: self.chains.duplicate()?,
+            block: self.block.duplicate()?,
+            pending: self.pending.duplicate()?,
+            ..*self
+        })
+        .map_err(|_| bun_alloc::AllocError.into())
+    }
+
     pub fn new(container: Container, options: Options) -> Result<Box<Self>> {
         let window_bits = match (options.window_bits, container) {
             (MIN_WINDOW_BITS, Container::Zlib) => MIN_WINDOW_BITS + 1,

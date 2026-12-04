@@ -809,13 +809,20 @@ impl<'a> JsLocal<'a, BufferSource> {
     /// # Safety
     /// Once `f` runs, no other borrow of these bytes is read. Those of another argument can be the same memory.
     #[inline]
-    pub unsafe fn with_bytes_mut<R>(self, heap: &JsHeap<'a>, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    pub unsafe fn with_bytes_mut<R>(
+        self,
+        heap: &JsHeap<'a>,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<'a, R> {
         let mut array_buffer = self.0.as_array_buffer(heap.global_object());
+        if array_buffer.as_ref().is_some_and(|buffer| buffer.immutable) {
+            return Err(heap.type_error(format_args!("Underlying ArrayBuffer is immutable")));
+        }
         let result = f(array_buffer
             .as_mut()
             .map_or(&mut [], ArrayBuffer::byte_slice_mut));
         self.0.ensure_still_alive();
-        result
+        Ok(result)
     }
 }
 

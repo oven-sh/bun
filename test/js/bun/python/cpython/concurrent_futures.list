@@ -1,0 +1,9 @@
+concurrent_futures.test_as_completed
+concurrent_futures.test_deadlock
+concurrent_futures.test_future
+concurrent_futures.test_init
+concurrent_futures.test_interpreter_pool
+concurrent_futures.test_process_pool
+concurrent_futures.test_shutdown
+concurrent_futures.test_thread_pool
+concurrent_futures.test_wait

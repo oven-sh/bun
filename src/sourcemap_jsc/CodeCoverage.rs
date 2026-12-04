@@ -841,7 +841,7 @@ impl<'a, T> PlacesOfMappings<'a, T> {
 pub type ByteRangeMappingHashMap =
     bun_collections::HashMap<u64, ByteRangeMapping, bun_collections::IdentityContext<u64>>;
 
-thread_local! {
+bun_core::vm_local! {
     // Lazily-initialized per-thread map. Stored behind `Box` so the address of the
     // `HashMap` is stable for the lifetime of the thread (extern "C" fns return
     // `*mut ByteRangeMapping` pointing into it). The Box is **owned** by the

@@ -388,24 +388,21 @@ static JSObject* createModuleGraphFrame(Zig::GlobalObject* globalObject, JSModul
     return createAsyncContextFrame(globalObject, graph ? static_cast<JSObject*>(graph) : static_cast<JSObject*>(globalObject), previous);
 }
 
-JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject* globalObject, JSValue asyncContext)
+static JSValue asyncContextWithout(Zig::GlobalObject* globalObject, JSValue asyncContext, const auto& isDroppedStorage)
 {
-    if (!globalObject->hasModuleGraphs())
-        return asyncContext;
-
     VM& vm = globalObject->vm();
     auto& names = WebCore::builtinNames(vm);
-    auto isModuleGraphFrame = [&](JSObject* frame) {
+    auto isDropped = [&](JSObject* frame) {
         JSValue storage = frame->getDirect(vm, names.storagePublicName());
-        return storage && (storage == globalObject || dynamicDowncast<JSModuleGraph>(storage));
+        return storage && isDroppedStorage(storage);
     };
 
-    // `asyncContext` keeps every frame alive. Frames older than the oldest graph frame are reused as-is. Newer ones are copied.
+    // `asyncContext` keeps every frame alive. Frames older than the oldest dropped frame are reused as-is. Newer ones are copied.
     Vector<JSObject*, 16> frames;
     size_t framesToRebuild = 0;
     for (JSObject* frame = asyncContext.getObject(); frame;) {
         frames.append(frame);
-        if (isModuleGraphFrame(frame))
+        if (isDropped(frame))
             framesToRebuild = frames.size();
         JSValue previous = frame->getDirect(vm, names.prevPublicName());
         frame = previous ? previous.getObject() : nullptr;
@@ -420,7 +417,7 @@ JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject* globalObject, JSValue
     JSValue result = getField(frames[framesToRebuild - 1], names.prevPublicName());
     for (size_t i = framesToRebuild - 1; i--;) {
         JSObject* frame = frames[i];
-        if (isModuleGraphFrame(frame))
+        if (isDropped(frame))
             continue;
         JSObject* copy = constructEmptyObject(vm, globalObject->moduleGraphFrameStructure());
         copy->putDirectOffset(vm, FrameStorage, getField(frame, names.storagePublicName()));
@@ -430,6 +427,36 @@ JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject* globalObject, JSValue
         result = copy;
     }
     return result;
+}
+
+JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject* globalObject, JSValue asyncContext)
+{
+    if (!globalObject->hasModuleGraphs())
+        return asyncContext;
+    return asyncContextWithout(globalObject, asyncContext, [&](JSValue storage) { return storage == globalObject || dynamicDowncast<JSModuleGraph>(storage); });
+}
+
+static bool isPythonContext(JSValue storage)
+{
+    return storage.isCell() && storage.asCell()->type() == PyObjectType;
+}
+
+JSObject* pythonContextIn(JSGlobalObject* globalObject, JSValue asyncContext)
+{
+    VM& vm = globalObject->vm();
+    auto& names = WebCore::builtinNames(vm);
+    for (JSObject* frame = asyncContext.getObject(); frame; frame = frame->getDirect(vm, names.prevPublicName()).getObject()) {
+        if (JSValue storage = frame->getDirect(vm, names.storagePublicName()); isPythonContext(storage))
+            return asObject(storage);
+    }
+    return nullptr;
+}
+
+JSValue asyncContextWithPythonContext(JSGlobalObject* globalObject, JSValue asyncContext, JSObject* context)
+{
+    beginTrackingAsyncContexts(globalObject);
+    JSValue others = asyncContextWithout(defaultGlobalObject(globalObject), asyncContext, isPythonContext);
+    return context ? createAsyncContextFrame(defaultGlobalObject(globalObject), context, others) : others;
 }
 
 // With no script on the stack, a microtask checkpoint resets the async context

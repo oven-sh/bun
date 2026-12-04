@@ -81,6 +81,7 @@ const DOM_CALL: DomCall = DomCall {
 };
 
 pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
+    crate::python::Bun__Python__willLoadLibrary();
     let fields: [(&str, jsc::JSHostFn); 8] = [
         ("viewSource", ffi::Bun__FFI__viewSource),
         ("dlopen", ffi::Bun__FFI__dlopen),

@@ -103,7 +103,7 @@ private:
     std::atomic<uint64_t> m_pendingActivityInstanceCount { 0 };
 #if ASSERT_ENABLED
     bool m_suspendIfNeededWasCalled { false };
-    const uint32_t m_creationThreadID { currentThreadID() };
+    const uint32_t m_creationThreadID { WTF::ThreadLike::currentSequence() };
 #endif
 };
 

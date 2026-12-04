@@ -1,0 +1,41 @@
+del 1
+a
+b
+del 2
+c
+del 3
+d
+del 4
+e
+del 5
+in f
+del 6
+f
+g
+del 7
+h
+del 8
+i
+del 9
+j
+del 10
+k
+cb
+None
+closed
+l
+del 20
+del 21
+m
+del 22
+n
+del 50
+p
+del 51
+q
+del 60
+r
+del 61
+s
+del 62
+t

@@ -33,6 +33,7 @@ mod pre_split;
 mod sequences;
 mod stream;
 mod sub_blocks;
+mod training;
 mod vec;
 mod window;
 mod workers;
@@ -41,7 +42,8 @@ use bun_zstd_decoder::format::BLOCK_LEN_MAX;
 use bun_zstd_decoder::{Output, Result};
 
 pub use parameters::DEFAULT_LEVEL;
-pub use stream::{Encoder, EndDirective};
+pub use stream::{DigestedDictionary, Encoder, EndDirective};
+pub use training::{finalize_dictionary, train_dictionary};
 
 use frame::{FrameWriter, Start};
 use parameters::{Purpose, Request};

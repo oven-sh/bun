@@ -29,6 +29,8 @@ pub struct ArrayBuffer {
     pub resizable: bool,
     /// Set by [`JSValue::as_pinned_arraybuffer`] when an ArrayBuffer was actually pinned (as opposed to a bufferless view merely held); [`ArrayBuffer::unpin`] is a no-op otherwise.
     pub pinned: bool,
+    /// Python's `bytes`, a read-only `memoryview`, or a view of one.
+    pub immutable: bool,
 }
 
 impl Default for ArrayBuffer {
@@ -42,6 +44,7 @@ impl Default for ArrayBuffer {
             shared: false,
             resizable: false,
             pinned: false,
+            immutable: false,
         }
     }
 }
@@ -263,6 +266,7 @@ impl ArrayBuffer {
         shared: false,
         resizable: false,
         pinned: false,
+        immutable: false,
     };
 
     // Via `#![feature(adt_const_params)]`: `JSType` derives `ConstParamTy`, so
@@ -434,9 +438,18 @@ impl ArrayBuffer {
         unsafe { core::slice::from_raw_parts(self.ptr, self.byte_len) }
     }
 
+    pub fn throw_if_immutable(&self, global: &JSGlobalObject) -> JsResult<()> {
+        if self.immutable {
+            return Err(
+                global.throw_type_error(format_args!("Underlying ArrayBuffer is immutable"))
+            );
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn byte_slice_mut(&mut self) -> &mut [u8] {
-        if self.is_detached() {
+        if self.is_detached() || self.immutable {
             return &mut [];
         }
         // SAFETY: ptr is non-null (checked above) and backed by JSC ArrayBuffer of byte_len bytes.

@@ -1,4 +1,5 @@
 #include "BunPlugin.h"
+#include <JavaScriptCore/SetForScopeOfThread.h>
 #include "BunCompiledModules.h"
 
 #include "JavaScriptCore/CallData.h"
@@ -6955,8 +6956,8 @@ bool reinstallBodyMocks(Zig::GlobalObject* globalObject, const WTF::ScopedLambda
         for (auto& argument : plugins.bodyMocks[index].arguments)
             arguments.append(argument.get());
         JSC::JSFunction* function = JSC::JSFunction::create(vm, globalObject, 2, String(), functions[plugins.bodyMocks[index].function], ImplementationVisibility::Private);
-        SetForScope caller(plugins.replayingFile, plugins.bodyMocks[index].file);
-        SetForScope<const void*> frame(plugins.replayFrame, nullptr);
+        JSC::SetForScopeOfThread caller(plugins.replayingFile, plugins.bodyMocks[index].file);
+        JSC::SetForScopeOfThread<const void*> frame(plugins.replayFrame, nullptr);
         JSC::Exception* thrown = nullptr;
         {
             auto catching = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -7148,7 +7149,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
     }
 #endif
 #if ENABLE(AOT)
-    std::optional<SetForScope<JSC::CallFrame*>> loaderImportScope;
+    std::optional<JSC::SetForScopeOfThread<JSC::CallFrame*>> loaderImportScope;
     if (vm.hasCompiledCode() && factoriesInAsyncContext(globalObject).isEmpty())
         loaderImportScope.emplace(vm.aotState().importFrameInLoader, vm.topCallFrame);
     if (loaded.compiledModule && !loaded.esmNamespace && !loaded.commonJSModule)
@@ -8484,7 +8485,7 @@ EncodedJSValue BunPlugin::OnResolve::run(JSC::JSGlobalObject* globalObject, cons
         paramsObject->putDirect(vm, Identifier::fromString(vm, "kind"_s), jsNontrivialString(vm, kind));
         arguments.append(paramsObject);
 
-        SetForScope ownRequests(isResolvingImportStatement, false);
+        JSC::SetForScopeOfThread ownRequests(isResolvingImportStatement, false);
         auto result = AsyncContextFrame::call(globalObject, function, JSC::jsUndefined(), arguments);
         RETURN_IF_EXCEPTION(scope, {});
 

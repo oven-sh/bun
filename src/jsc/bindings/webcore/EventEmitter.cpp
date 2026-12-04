@@ -10,7 +10,7 @@
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Ref.h>
-#include <wtf/SetForScope.h>
+#include <wtf/Scope.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/Vector.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -214,7 +214,8 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
         return false;
     }
 
-    SetForScope firingEventListenersScope(data->isFiringEventListeners, true);
+    ++data->isFiringEventListeners;
+    auto firingEventListenersScope = makeScopeExit([&] { data->isFiringEventListeners -= !!data->isFiringEventListeners; });
     return innerInvokeEventListeners(eventType, *listenersVector, arguments);
 }
 

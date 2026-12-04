@@ -11,7 +11,10 @@ use core::mem::MaybeUninit;
 use bun_zstd_decoder::{ContentSize, Dictionary, FrameLen};
 
 pub use bun_zstd_decoder::{Decoder, Error, Output, SpareTables, Status, may_start_frame};
-pub use bun_zstd_encoder::{DEFAULT_LEVEL, Encoder, EndDirective, compress, compress_bound};
+pub use bun_zstd_encoder::{
+    DEFAULT_LEVEL, DigestedDictionary, Encoder, EndDirective, compress, compress_bound,
+    finalize_dictionary, train_dictionary,
+};
 pub use embed::{inflate_embedded, inflate_embedded_nul};
 pub use streaming_decoder::StreamingDecoder;
 

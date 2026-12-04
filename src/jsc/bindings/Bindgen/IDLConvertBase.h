@@ -162,7 +162,7 @@ struct ValidatorArgumentContext : Detail::ContextBase<ValidatorArgumentContext> 
     NEVER_INLINE void throwGenericTypeError(JSC::JSGlobalObject& global, JSC::ThrowScope& scope, String&&) const
     {
         // `JSValue::type_name` in src/jsc/JSValue.rs.
-        bool isArray = m_actual.isCell() && (m_actual.asCell()->type() == JSC::ArrayType || m_actual.asCell()->type() == JSC::DerivedArrayType);
+        bool isArray = m_actual.inherits<JSC::JSArray>();
         WTF::String actual = isArray ? WTF::String("array"_s) : JSC::jsTypeStringForValue(&global, m_actual)->value(&global).data;
         WTF::String index = m_index ? WTF::makeString('[', *m_index, ']') : WTF::emptyString();
         Bun::throwError(&global, scope, ErrorCode::ERR_INVALID_ARG_TYPE,

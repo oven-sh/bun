@@ -48,10 +48,13 @@ fn debug_thread_stamp() -> u64 {
     // Portable thread-unique id without `ThreadId::as_u64` (unstable) or
     // platform syscalls: each thread takes a fresh nonzero counter value the
     // first time it asks.
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    std::thread_local!(static ID: u64 = NEXT.fetch_add(1, Ordering::Relaxed));
-    ID.with(|id| *id)
+    ID.get()
 }
+
+#[cfg(debug_assertions)]
+static NEXT: AtomicU64 = AtomicU64::new(1);
+#[cfg(debug_assertions)]
+std::thread_local!(static ID: Cell<u64> = Cell::new(NEXT.fetch_add(1, Ordering::Relaxed)));
 
 /// A mimalloc heap. Owns a `mi_heap_t`; all allocations are bulk-freed on
 /// `Drop` via `mi_heap_destroy`.
@@ -75,6 +78,16 @@ pub struct MimallocArena {
     owning_thread: AtomicU64,
     /// For `alloc_block`. A field, so it moves with the arena, `reset` forgets it, and no other arena can find it.
     filling: OwnerCell,
+}
+
+impl MimallocArena {
+    /// For threads that take turns in one VM.
+    pub fn swap_thread_stamp(_stamp: &mut u64) {
+        #[cfg(debug_assertions)]
+        {
+            *_stamp = ID.replace(*_stamp);
+        }
+    }
 }
 
 /// The head of a chunk that `MimallocArena::alloc_block` fills.

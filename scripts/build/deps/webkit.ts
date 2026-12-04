@@ -1357,6 +1357,29 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
     headers.push(out);
   }
   {
+    const generator = join(JSC, "python", "generator");
+    const step = (script: string, args: string[], inputs: string[], outputs: string[]): void => {
+      script = join(generator, script);
+      gen(wk, { outputs, cmd: [python, script, ...args], inputs: [script, ...inputs], desc: basename(script) });
+      headers.push(...outputs);
+    };
+    const asdl = join(generator, "Python.asdl");
+    const nodes = join(DS, "PyASTNodes.h");
+    step("generate_ast.py", [asdl, nodes], [asdl], [nodes]);
+    const grammar = [join(generator, "Python.gram"), join(generator, "Tokens")];
+    const rules = [join(DS, "PyTokens.h"), join(DS, "PyGrammarRules.h")];
+    step("generate_parser.py", [...grammar, ...rules], [...grammar, join(JSC, "python", "PyFastRules.h")], rules);
+    const docs = join(generator, "Docs.json");
+    const cpp = [...filesIn(wk, join(JSC, "python")).filter(file => file.endsWith(".cpp")), ...pythonModules(wk)];
+    const tables = [...cpp.map(file => `${basename(file, ".cpp")}.inc`), "PyBuiltinModules.inc"];
+    step(
+      "generate_defs.py",
+      [docs, DS, ...cpp],
+      [docs, ...cpp],
+      tables.map(file => join(DS, file)),
+    );
+  }
+  {
     const script = join(JSC, "yarr", "generateYarrCanonicalizeUnicode");
     const out = join(DS, "yarr", "YarrCanonicalizeUnicode.cpp");
     gen(wk, {
@@ -1931,6 +1954,13 @@ function jscGroup(
     cfg.windows && cfg.arm64 && ["MacroAssemblerARM64.cpp", "LowLevelInterpreter.cpp"].includes(basename(src))
       ? ["/clang:-fno-unwind-tables"]
       : [];
+  const pythonPrefix = join(JSC, "python", "PyPrefix.h");
+  const pythonModuleIncludes = [
+    join(depSourceDir(cfg, "boringssl"), "include"),
+    join(depSourceDir(cfg, "cpython"), "Modules"),
+    join(cfg.cwd, "src", "jsc", "bindings", "sqlite"),
+    join(cfg.cwd, "src", "runtime", "python", "modules", "include"),
+  ].map(directory => `-I${directory}`);
   return {
     name: "JavaScriptCore",
     sources: [
@@ -1959,8 +1989,10 @@ function jscGroup(
             ...(bundled !== undefined && { bundled }),
           };
         }
+        if (dirname(path) === join(JSC, "python")) return { path, pch: pythonPrefix };
         return extra.length > 0 ? { path, cflags: extra } : path;
       }),
+      ...pythonModules(wk).map(path => ({ path, pch: pythonPrefix, cflags: pythonModuleIncludes })),
       // LowLevelInterpreter.cpp: the inline-asm interpreter (includes
       // LLIntAssembly.h). Its own settings, like cmake's LowLevelInterpreterLib:
       // no PCH, and an implicit dep on the generated assembly. Debug: -O1
@@ -1979,9 +2011,14 @@ function jscGroup(
     cflags: [...jsc.targetFlags, "-DBUILDING_JavaScriptCore", ...fuzzilliCoverageFlags(cfg)],
     cxxflags: jsc.cxx,
     pch: join(JSC, "JavaScriptCorePrefix.h"),
-    chainedPch: aotPrefixes.map(({ header }) => ({ header: join(JSC, header) })),
+    chainedPch: [...aotPrefixes.map(({ header }) => ({ header: join(JSC, header) })), { header: pythonPrefix }],
     orderOnly: codegenReady,
   };
+}
+
+/** The built-in Python modules that wrap libraries of Bun. */
+function pythonModules(wk: WebKitBuild): string[] {
+  return filesIn(wk, join(wk.cfg.cwd, "src", "runtime", "python", "modules")).filter(file => file.endsWith(".cpp"));
 }
 
 // ─── Standalone programs ───
@@ -2167,7 +2204,7 @@ export const webkit: Dependency = {
   name: "WebKit",
   versionMacro: "WEBKIT",
   // Local mode compiles against the mimalloc bun links (USE_EXTERNAL_MIMALLOC).
-  fetchDeps: ["mimalloc"],
+  fetchDeps: ["mimalloc", "boringssl", "cpython"],
 
   source: cfg => {
     if (cfg.webkit === "prebuilt") {

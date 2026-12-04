@@ -44,7 +44,7 @@ ActiveDOMObject::ActiveDOMObject(ScriptExecutionContext* context)
 
 ActiveDOMObject::~ActiveDOMObject()
 {
-    ASSERT(canCurrentThreadIDAccessThreadLocalData(m_creationThreadID));
+    ASSERT(m_creationThreadID == WTF::ThreadLike::currentSequence());
 
     // ActiveDOMObject may be inherited by a sub-class whose life-cycle
     // exceeds that of the associated ScriptExecutionContext. In those cases,

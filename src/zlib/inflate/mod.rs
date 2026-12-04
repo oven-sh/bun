@@ -163,6 +163,14 @@ pub fn has_zlib_header(bytes: &[u8]) -> bool {
 }
 
 impl Inflater {
+    pub fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            window: self.window.duplicate()?,
+            dynamic: self.dynamic.duplicate()?,
+            ..*self
+        })
+    }
+
     pub fn new(container: Container) -> Self {
         Self {
             container,

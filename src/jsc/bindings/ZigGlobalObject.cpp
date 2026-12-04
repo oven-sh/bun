@@ -1,6 +1,9 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
+#include "VMLocal.h"
+#include <JavaScriptCore/PyHooks.h>
+#include <JavaScriptCore/SetForScopeOfThread.h>
 #include "CodeGenerationFromStrings.h"
 #include "BunModuleRegistry.h"
 #include "BuiltinModuleKeys.h"
@@ -83,6 +86,7 @@
 #include "GeneratedURLPattern.h"
 #include "BunPlugin.h"
 #include "BunProcess.h"
+#include "BunPython.h"
 #include "BunSecureContextCache.h"
 #include "NodeV8.h"
 #include "ProcessIdentifier.h"
@@ -462,6 +466,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
 
             // The front end and the engine are Bun's own, so a build does not verify the program between them. Bun's tests do.
             JSC::Options::verifyAOTProgram() = false;
+            Bun::setOptionsForPython();
             Bun::saveBackEndOptionDefaults();
             if (envc > 0) [[likely]] {
                 auto envc_copy = envc;
@@ -613,13 +618,13 @@ void didFinishMicrotaskThatMayHaveBegunWithoutAsyncContextTracking(JSC::VM&, Zig
 void updateOnEachMicrotaskTick(JSC::VM&);
 }
 
-static thread_local bool newNextTickQueueWaitsForMicrotaskToEnd;
+static constinit Bun::VMLocal<bool> newNextTickQueueWaitsForMicrotaskToEnd;
 
 static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)
 {
     auto* globalObject = defaultGlobalObject();
     Bun::didFinishMicrotaskThatMayHaveBegunWithoutAsyncContextTracking(vm, globalObject);
-    bool drainsNextTickQueue = std::exchange(newNextTickQueueWaitsForMicrotaskToEnd, false);
+    bool drainsNextTickQueue = std::exchange(*newNextTickQueueWaitsForMicrotaskToEnd, false);
     if (!Bun::waitsForMicrotasksThatBeganWithoutAsyncContextTracking())
         globalObject->resetOnEachMicrotaskTick();
     if (!drainsNextTickQueue)
@@ -630,7 +635,7 @@ static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)
 
 void Bun::updateOnEachMicrotaskTick(JSC::VM& vm)
 {
-    if (newNextTickQueueWaitsForMicrotaskToEnd || waitsForMicrotasksThatBeganWithoutAsyncContextTracking())
+    if (*newNextTickQueueWaitsForMicrotaskToEnd || waitsForMicrotasksThatBeganWithoutAsyncContextTracking())
         vm.setOnEachMicrotaskTick(&checkIfNextTickWasCalledDuringMicrotask);
     else
         vm.setOnEachMicrotaskTick(nullptr);
@@ -678,7 +683,7 @@ void Zig::GlobalObject::resetOnEachMicrotaskTick()
 
 extern "C" void Bun__didCreateNextTickQueue(JSC::VM* vm)
 {
-    newNextTickQueueWaitsForMicrotaskToEnd = true;
+    *newNextTickQueueWaitsForMicrotaskToEnd = true;
     vm->setOnEachMicrotaskTick(&checkIfNextTickWasCalledDuringMicrotask);
 }
 
@@ -4150,6 +4155,8 @@ void GlobalObject::reload()
     auto scope = DECLARE_THROW_SCOPE(vm);
     this->clearModuleRegistry();
     RETURN_IF_EXCEPTION(scope, );
+    JSC::Py::forgetProgram(vm);
+    RETURN_IF_EXCEPTION(scope, );
 
     // If we run the GC every time, we will never get the SourceProvider cache hit.
     // So we run the GC every other time.
@@ -4267,7 +4274,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         BunString keyZ = Bun::toString(keyString);
         BunString referrerZ = Bun::toString(referrerString);
         Bun::OwnedString queryZ;
-        SetForScope importStatement(globalObject->onResolvePlugins.isResolvingImportStatement, isImportStatement);
+        SetForScopeOfThread importStatement(globalObject->onResolvePlugins.isResolvingImportStatement, isImportStatement);
         Zig__GlobalObject__resolve(&res, globalObject, &keyZ, &referrerZ, &queryZ);
         RETURN_IF_EXCEPTION(scope, {});
         if (!res.success) {

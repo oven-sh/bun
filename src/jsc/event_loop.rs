@@ -105,7 +105,7 @@ pub struct EventLoop {
     /// `ensure_waker` / `with_uws_loop`.
     uws_loop: Cell<Option<&'static uws::Loop>>,
 
-    entered_event_loop_count: Cell<isize>,
+    pub(crate) entered_event_loop_count: Cell<isize>,
     /// How many times `tasks` was drained. One uws loop iteration drains it several times, so a
     /// `fetch` can start and finish within one iteration. Atomic because a Worker may read it.
     task_drains: AtomicU64,
@@ -1159,6 +1159,13 @@ impl EventLoop {
         self.auto_tick();
     }
 
+    /// One turn for script that waits.
+    pub fn tick_beneath_script(&self) {
+        let _entered = self.entered_event_loop_count.set_for_scope(0);
+        self.tick();
+        self.auto_tick_asleep();
+    }
+
     /// Ticks until `is_done`, and gives up once nothing is left that could run JS again.
     /// Only valid with no JS on the stack: a suspended caller could still make `is_done` true.
     pub fn wait_at_top_level(
@@ -1450,9 +1457,18 @@ bun_event_loop::link_impl_JsEventLoop! {
             + (*this).task_drains.load(Ordering::Relaxed),
         uws_loop() => (*this).usockets_loop(),
         event_loop_ctx() => (*this).event_loop_ctx(),
-        tick() => (*this).tick(),
-        auto_tick() => (*this).auto_tick(),
-        auto_tick_active() => (*this).auto_tick_active(),
+        tick() => {
+            let _in_order = (*this).vm_ref().jsc_vm().ordered_scope();
+            (*this).tick()
+        },
+        auto_tick() => {
+            let _in_order = (*this).vm_ref().jsc_vm().ordered_scope();
+            (*this).auto_tick()
+        },
+        auto_tick_active() => {
+            let _in_order = (*this).vm_ref().jsc_vm().ordered_scope();
+            (*this).auto_tick_active()
+        },
         global_object() => (*this).global.get().map_or(core::ptr::null_mut(), |p| p.as_ptr().cast()),
         bun_vm() => (*this).virtual_machine.as_ptr().cast(),
         enter() => (*this).enter(),

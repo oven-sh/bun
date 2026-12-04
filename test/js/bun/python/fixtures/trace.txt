@@ -1,0 +1,29 @@
+10000
+[('mid', 'line', 4), ('leaf', 'call', 0)…11951502944719823280
+10000
+[('<lambda>', 'return', 0), ('leaf', 'ca…2192882373375723498
+10000
+[('leaf', 1), ('leaf', 'ret', 4999), ('leaf', 1), ('leaf', 'ret', 5000)]
+10000
+[('mid', 4), ('mid', 2), ('mid', 3), ('m…9974904729409239336
+11
+[('__add__', 'return', 0), ('ops', 'line…10653988807816562127
+1
+[('thrower', 'line', 2), ('thrower', 'ex…17263239083354258176
+3
+[('gen', 'line', 3), ('gen', 'return', 3…753299754963845235
+1.5
+True [0.0]
+True [0.0]
+True [0.0]
+True [0.0]
+True [0.0]
+True [0.0]
+True [0.0]
+True [0.0]
+True
+True
+True
+True
+True
+done

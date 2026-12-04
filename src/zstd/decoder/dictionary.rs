@@ -40,19 +40,18 @@ impl<'a> Dictionary<'a> {
         }
     }
 
-    /// [`new`](Self::new) for a copy of `bytes`.
+    /// [`raw`](Self::raw) for a copy of `bytes`.
     pub(crate) fn copied(bytes: &[u8]) -> Result<Dictionary<'static>> {
         let mut copy = Vec::new();
         copy.try_reserve_exact(bytes.len())?;
         copy.extend_from_slice(bytes);
-        let dictionary = Dictionary {
+        Ok(Dictionary {
             bytes: Cow::Owned(copy),
             ..Dictionary::raw(&[])
-        };
-        dictionary.with_entropy()
+        })
     }
 
-    fn with_entropy(mut self) -> Result<Self> {
+    pub(crate) fn with_entropy(mut self) -> Result<Self> {
         let Some((&[m0, m1, m2, m3, i0, i1, i2, i3], rest)) = self.history().split_first_chunk()
         else {
             return Ok(self);

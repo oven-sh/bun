@@ -481,6 +481,7 @@ static std::unique_ptr<char[]> toFileURI(std::span<const char> span)
 }
 
 extern "C" size_t Bun__process_dlopen_count;
+extern "C" void Bun__Python__willLoadLibrary();
 
 extern "C" DlOpenAction* CrashHandler__beginDlOpenAction(const char* path);
 extern "C" bool Bun__VM__allowAddons(void* vm);
@@ -624,6 +625,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     });
 
     Bun__process_dlopen_count++;
+    Bun__Python__willLoadLibrary();
 
 #if OS(WINDOWS)
     BunString filename_str = Bun::toString(filename);

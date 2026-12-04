@@ -1,0 +1,7 @@
+forked 0
+temporaries do not start a collection
+collected
+'a\n'
+True
+41 1 a True
+1 1

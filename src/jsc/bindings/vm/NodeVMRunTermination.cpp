@@ -93,6 +93,12 @@ const NodeVMRunTermination* NodeVMRunTermination::enclosingRunCutShort() const
     return nullptr;
 }
 
+bool NodeVMRunTermination::isThisThreadCutShort()
+{
+    auto* run = s_innermostRunOnThisThread;
+    return run && (run->wasCutShort() || run->enclosingRunCutShort());
+}
+
 JSObject* NodeVMRunTermination::errorForEnclosingRunCutShort() const
 {
     ASSERT(m_finished);

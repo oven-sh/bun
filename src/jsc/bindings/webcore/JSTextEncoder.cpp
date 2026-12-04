@@ -187,6 +187,9 @@ static inline JSC::EncodedJSValue jsTextEncoderPrototypeFunction_encodeIntoBody(
         return {};
     }
 
+    if (destination->isImmutable()) [[unlikely]]
+        return throwVMTypeError(lexicalGlobalObject, throwScope, JSC::arrayBufferIsImmutableErrorMessage);
+
     TextEncoderEncodeIntoResult res = {};
     if (!source->is8Bit()) {
         const auto span = source->span16();

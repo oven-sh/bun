@@ -77,6 +77,7 @@
 #include <JavaScriptCore/ObjectPrototype.h>
 #include <JavaScriptCore/OwedOutOfMemoryError.h>
 #include <JavaScriptCore/PropertyNameArray.h>
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/RegExp.h>
 #include <JavaScriptCore/RegExpObject.h>
 #include <JavaScriptCore/TypedArrayInlines.h>
@@ -1064,7 +1065,7 @@ private:
         }
 
         RefPtr<ArrayBufferView> arrayBufferView = toPossiblySharedArrayBufferView(vm, obj);
-        if (arrayBufferView->isResizableOrGrowableShared()) {
+        if (arrayBufferView->mayBeResizedWhilePinned()) {
             uint64_t byteOffset = arrayBufferView->byteOffsetRaw();
             write(byteOffset);
             uint64_t byteLength = arrayBufferView->byteLengthRaw();
@@ -1312,7 +1313,7 @@ private:
                     }
                 }
 
-                if (arrayBuffer->isResizableOrGrowableShared()) {
+                if (arrayBuffer->mayBeResizedWhilePinned()) {
                     uint64_t byteLength = arrayBuffer->byteLength();
                     if (!m_buffer.tryReserveCapacity(static_cast<uint64_t>(m_buffer.size()) + sizeof(uint8_t) + sizeof(uint64_t) * 2 + byteLength)) [[unlikely]] {
                         code = SerializationReturnCode::DataCloneError;
@@ -2087,7 +2088,7 @@ SerializationReturnCode CloneSerializer::serialize(JSValue in)
             // All supported objects other than plain Object have been handled; throw
             // DataCloneError otherwise. NapiPrototype, ObjectPrototype, and process.env
             // are allowed (Node supports structuredClone(process.env) as a plain object).
-            if (inObject->classInfo() != JSFinalObject::info() && inObject->classInfo() != Zig::NapiPrototype::info() && inObject->classInfo() != JSC::ObjectPrototype::info() && !Bun::isProcessEnvClassInfo(inObject->classInfo()) && !isCompiledObject(inObject) && !tryMaterializeAsFinalObject(vm, inObject))
+            if (inObject->classInfo() != JSFinalObject::info() && inObject->classInfo() != Zig::NapiPrototype::info() && inObject->classInfo() != JSC::ObjectPrototype::info() && !Bun::isProcessEnvClassInfo(inObject->classInfo()) && !isCompiledObject(inObject) && !inObject->structure()->typeInfo().isPythonObject() && !tryMaterializeAsFinalObject(vm, inObject))
                 return SerializationReturnCode::DataCloneError;
             inputObjectStack.append(inObject);
             indexStack.append(0);
@@ -2262,6 +2263,12 @@ SerializationReturnCode CloneSerializer::serialize(JSValue in)
 
         stateUnknown:
         case StateUnknown: {
+            if (inValue.isCell() && JSTypeRange { PyCallableType, PyLazyImportType }.contains(inValue.asCell()->type())) [[unlikely]] {
+                inValue = Py::toCloneable(asObject(inValue));
+                RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
+                if (!inValue)
+                    return SerializationReturnCode::DataCloneError;
+            }
             auto terminalCode = SerializationReturnCode::SuccessfullyCompleted;
             auto dumped = dumpIfTerminal(inValue, terminalCode);
             RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);

@@ -44,7 +44,8 @@ extern "C" BunAOTResult* Bun__AOT__compile(
     void (*copyFunctionSource)(void* owner, uint32_t module, uint8_t* destination),
     const uint8_t* (*viewFunctionSource)(void* owner, uint32_t module),
     void (*releaseFunctionSources)(void* owner),
-    BunAOTBytes orderFile);
+    BunAOTBytes orderFile,
+    BunAOTBytes pythonCode);
 extern "C" BunAOTBytes Bun__AOT__resultSection(const BunAOTResult*, JSC::AOT::Wire::ResultSection);
 extern "C" void Bun__AOT__freeResult(BunAOTResult*);
 extern "C" size_t Bun__AOT__imageAlignment();

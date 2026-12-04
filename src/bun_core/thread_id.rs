@@ -87,6 +87,19 @@ pub fn current() -> ThreadId {
     id
 }
 
+/// Differs even between threads that [`swap`] has given one id.
+#[inline]
+pub fn unshared() -> u64 {
+    core::ptr::from_ref(&TLS_THREAD_ID).addr() as u64
+}
+
+/// For threads that take turns in one VM.
+pub fn swap(id: &mut usize) {
+    let own = current();
+    TLS_THREAD_ID.set(*id as ThreadId);
+    *id = own as usize;
+}
+
 #[cold]
 fn current_uncached() -> ThreadId {
     #[cfg(any(target_os = "linux", target_os = "android"))]

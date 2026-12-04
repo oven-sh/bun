@@ -1,6 +1,6 @@
+use bun_core::thread_id::{self, ThreadId};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use bun_core::strings;
@@ -136,7 +136,7 @@ impl StatWatcherScheduler {
                 node: Default::default(),
                 callback: Self::work_pool_callback,
             },
-            main_thread: thread::current().id(),
+            main_thread: thread_id::current(),
             vm: BackRef::new(vm),
             ticket: Cell::new(None),
             watchers: WatcherQueue::default(),
@@ -155,7 +155,7 @@ impl StatWatcherScheduler {
 
         let this = watcher.scheduler.clone();
         let interval = watcher.interval;
-        debug_assert_eq!(this.main_thread, thread::current().id());
+        debug_assert_eq!(this.main_thread, thread_id::current());
         this.watchers.push(watcher);
         let current = this.get_interval();
         if current == 0 || current > interval {
@@ -294,7 +294,7 @@ impl StatWatcherScheduler {
         let Some(this) = crate::jsc_hooks::stat_watcher_scheduler(vm).take() else {
             return;
         };
-        debug_assert_eq!(this.main_thread, thread::current().id());
+        debug_assert_eq!(this.main_thread, thread_id::current());
 
         this.is_shutdown.store(true, Ordering::Relaxed);
         // Disarm the event-loop timer so `timer_callback` cannot schedule a new

@@ -1,0 +1,17 @@
+_interpchannels
+_interpreters
+build_details
+crossinterp
+difflib_expect.html
+ensurepip
+external_inspection
+getpath
+interpreters
+multiprocessing_main_handling
+opcache
+profiling
+remote_pdb
+samply_profiler
+socketserver
+thread_local_bytecode
+venv

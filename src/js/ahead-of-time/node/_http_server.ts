@@ -4470,7 +4470,7 @@ function accountQueuedHeaderBytes(res: $Node.ServerResponse, queued: PipelinedQu
       const entry = outHeaders[key];
       if (!entry) continue;
       const value = entry[1];
-      if ($isJSArray(value)) {
+      if ($isArray(value)) {
         for (let i = 0; i < value.length; i++) {
           bytes += entry[0].length + 4 + String(value[i]).length;
         }

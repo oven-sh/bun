@@ -1,0 +1,74 @@
+return d[k] int [('KeyError', '1'), ('Ke…9737546801361689682
+return d[k] str [('KeyError', '1'), ('Ke…513674236882726508
+return d[k] tup [('KeyError', '1'), ('Ke…13225946783106728433
+return d[k] fn [('KeyError', '1'), ('Key…8029022214894578738
+return d.get(k) int [None, None, None, N…8953579741304590945
+return d.get(k) str [None, None, None, N…16766653987193099997
+return d.get(k) tup [None, None, None, N…10896130148947439168
+return d.get(k) fn [None, None, None, No…14158511762148454710
+return d.get(k, 7) int [7, 7, 7, 7, 7, 7…8014021194132484912
+return d.get(k, 7) str [7, 7, 7, 7, 7, 7…1541445657815460975
+return d.get(k, 7) tup [7, 7, 7, 7, 7, 7…4655448118776018877
+return d.get(k, 7) fn [7, 7, 7, 7, 7, 7,…108757864703002136
+return k in d int [False, False, False, …6446545275973448966
+return k in d str [False, False, False, …194253980505557166
+return k in d tup [False, False, False, …1980457406372193530
+return k in d fn [False, False, False, F…8850937436407118130
+return k not in s int [True, True, True,…1979276752266376969
+return k not in s str [True, True, True,…4036224700754798770
+return k not in s tup [True, True, True,…6839007819906474355
+return k not in s fn [True, True, True, …10856942095602830053
+d[k] = 5; return len(d), d[k] int [(1, 5…1492353338475055090
+d[k] = 5; return len(d), d[k] str [(1, 5…13575347645460830444
+d[k] = 5; return len(d), d[k] tup [(1, 5…16975232958606898284
+d[k] = 5; return len(d), d[k] fn [(1, 5)…5595185503434234782
+return d["abc"] int [('KeyError', "'abc'…4936201834286244138
+return d["abc"] str [('KeyError', "'abc'…9330012070115610300
+return d["abc"] tup [('KeyError', "'abc'…2464555836389017427
+return d["abc"] fn [('KeyError', "'abc'"…3492967663400936065
+return "" in d int [False, False, False,…15165106083578631218
+return "" in d str [False, False, False,…5293387767889080212
+return "" in d tup [False, False, False,…17573210502326807608
+return "" in d fn [False, False, False, …11525912072185078249
+return d.get(-1) int [None, None, None, …4499588096908279617
+return d.get(-1) str [None, None, None, …15936364615277108390
+return d.get(-1) tup [None, None, None, …17603047124767715991
+return d.get(-1) fn [None, None, None, N…5082841520285964860
+(1, 2, 5, 6)
+('AttributeError', "'A' object has no attribute 'x'")
+('AttributeError', "'A' object has no attribute 'x'")
+(4, 5, 'c', 'm') OrderedDict({'x': 4})
+(1, 2, 'd', 'm')
+(50, 51, 'd', 'm')
+(P(a=1, b=2), 9, True, {'v': 3}) (P(a=0.…15619304138546398062
+(P(a=7, b=2), 9, True, {'v': 2, 'i': ((7,), {'k': 2})})
+(P(a=2, b=2), 9, True, {'v': 4, 'z': 1})
+init (1,)
+(P(a=3, b=2), 9, True, {})
+5 1
+('zz', 'gn', [0, 1], None, True)
+[0, 1] {'n': 2, 'i': 1}
+0 0 []
+0 1 [('catcher', 1, '<module>')]
+0 2 [('catcher', 1, '<module>')]
+0 3 [('catcher', 1, '<module>')]
+0 4 [('catcher', 1, '<module>')]
+0 5 [('catcher', 1, '<module>')]
+1 0 [('catcher', 2, '<module>'), ('catch…11382940233684856888
+1 1 [('catcher', 2, '<module>'), ('catch…10775600995580621025
+1 2 [('catcher', 2, '<module>'), ('catch…8674632190881157169
+1 3 [('catcher', 2, '<module>'), ('catch…6427370441388489020
+1 4 [('catcher', 2, '<module>'), ('catch…16733345225415003034
+1 5 [('catcher', 2, '<module>'), ('catch…15512685120481183274
+2 0 [('catcher', 3, '<module>'), ('catch…18116195828936369805
+2 1 [('catcher', 3, '<module>'), ('catch…5562790789948502726
+2 2 [('catcher', 3, '<module>'), ('catch…5013410443259309852
+2 3 [('catcher', 3, '<module>'), ('catch…11128423658238931424
+2 4 [('catcher', 3, '<module>'), ('catch…12019280870319355976
+2 5 [('catcher', 3, '<module>'), ('catch…8321347375060074022
+3 0 []
+3 1 [('catcher', 4, '<module>')]
+3 2 [('catcher', 4, '<module>')]
+3 3 [('catcher', 4, '<module>')]
+3 4 [('catcher', 4, '<module>')]
+3 5 [('catcher', 4, '<module>')]

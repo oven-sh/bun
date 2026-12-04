@@ -167,6 +167,7 @@ fn call_macro(
 
     // Enables macro mode now; disables on scope exit.
     let _mode_guard = MacroModeGuard::new(vm);
+    let _in_order = vm.jsc_vm().ordered_scope();
     vm.event_loop().ensure_waker();
 
     let ret = vm.run_with_api_lock(|| {
@@ -280,6 +281,7 @@ fn load_macro(
 ) -> crate::Result<()> {
     // Covers `configure_defines` and the macro module's top-level code.
     let _mode_guard = MacroModeGuard::new(vm);
+    let _in_order = vm.jsc_vm().ordered_scope();
     vm.event_loop().ensure_waker();
     if is_new_vm {
         vm.transpiler.with_mut(|t| t.configure_defines())?;

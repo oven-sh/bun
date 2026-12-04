@@ -259,6 +259,12 @@ void Bun__REPRL__resetCoverage()
     __sanitizer_cov_reset_edgeguards();
 }
 
+// For test/js/bun/python/fuzz/serve.c.
+__attribute__((visibility("default"), used)) void _Py_ResetCoverage()
+{
+    __sanitizer_cov_reset_edgeguards();
+}
+
 // Register the fuzzilli() function on a Bun global object
 void Bun__REPRL__registerFuzzilliFunctions(Zig::GlobalObject* globalObject)
 {

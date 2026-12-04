@@ -51,7 +51,7 @@ pub fn load() {
 
 use boring::{CRYPTO_BUFFER_POOL, CRYPTO_BUFFER_POOL_new, SSL_CTX_set0_buffer_pool};
 
-std::thread_local! {
+bun_core::vm_local! {
     // One pool per thread, lazily allocated on the first `ssl_ctx_setup()`
     // call from that thread.
     static AUTO_CRYPTO_BUFFER_POOL: Cell<*mut CRYPTO_BUFFER_POOL> =

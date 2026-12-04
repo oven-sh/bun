@@ -88,6 +88,13 @@ pub(super) struct Block {
 }
 
 impl Block {
+    pub(super) fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            symbols: vec::duplicate(&self.symbols)?,
+            ..*self
+        })
+    }
+
     pub(super) fn new(max_symbols: usize) -> Result<Self> {
         Ok(Self {
             symbols: vec::with_room(max_symbols)?,

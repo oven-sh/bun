@@ -210,7 +210,7 @@ JSC_DEFINE_HOST_FUNCTION(jsTTYSetMode, (JSC::JSGlobalObject * globalObject, Call
     // in JS keeps its lifetime tied to the stream that owns the mode. Validated
     // after the coercions above so a detach triggered from inside them is caught.
     auto* state = dynamicDowncast<JSC::JSUint8Array>(callFrame->argument(2));
-    if (!state || state->isDetached() || state->length() < Bun__ttyStateSize()) {
+    if (!state || state->isDetached() || state->isImmutable() || state->length() < Bun__ttyStateSize()) {
         throwTypeError(globalObject, scope, "state must be a Uint8Array of rawModeStateSize bytes"_s);
         return {};
     }

@@ -4,6 +4,7 @@
 #include "CodeGenerationFromStrings.h"
 #include "JavaScriptCore/JSGlobalObject.h"
 #include "ModuleLoader.h"
+#include "BunPython.h"
 #include "JavaScriptCore/Identifier.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JSCInlines.h>
@@ -962,6 +963,9 @@ JSValue fetchCommonJSModule(
             return requireVirtualModule(globalObject, scope, loader, target, virtualModuleResult, res, &specifier, specifierWtfString, referrer, fetch, wasModuleMock);
     }
 
+    if (specifierWtfString.startsWith("python:"_s))
+        RELEASE_AND_RETURN(scope, requirePythonModule(globalObject, target, specifierWtfString));
+
     if (hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(vm, loader, specifierWtfString)) {
         RELEASE_AND_RETURN(scope, jsNumber(-1));
     }
@@ -1054,6 +1058,8 @@ JSValue fetchCommonJSModuleNonBuiltin(
         target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
         target->hasEvaluated = true;
         RELEASE_AND_RETURN(scope, target);
+    } else if (res->result.value.tag == SyntheticModuleType::PythonModule) {
+        RELEASE_AND_RETURN(scope, requirePythonModule(globalObject, target, res->result.value.source_code.toWTFString(BunString::NonNull)));
     } else if (res->result.value.tag == SyntheticModuleType::CommonJSCustomExtension) {
         if constexpr (isExtension) {
             ASSERT_NOT_REACHED();
@@ -1371,6 +1377,11 @@ static JSValue fetchESMSourceCode(
         }
     }
 
+    if (String key = specifier->toWTFString(BunString::ZeroCopy); !pluginContents && key.startsWith("python:"_s)) {
+        res->success = true;
+        RELEASE_AND_RETURN(scope, rejectOrResolve(createPythonModuleSourceCode(vm, key, key)));
+    }
+
     const bool useIsolationCache = Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute);
     // The VM only learns that the entry point has loaded from transpiling it.
     if (useIsolationCache && !Bun__VM__isMainModule(bunVM, specifier)) {
@@ -1464,6 +1475,9 @@ static JSValue fetchESMSourceCode(
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
         RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueModuleSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
+    }
+    if (res->result.value.tag == SyntheticModuleType::PythonModule) {
+        RELEASE_AND_RETURN(scope, rejectOrResolve(createPythonModuleSourceCode(vm, specifier->toWTFString(BunString::ZeroCopy), res->result.value.source_code.toWTFString(BunString::NonNull))));
     }
     // TOML and JSONC may go through here
     else if (res->result.value.tag == SyntheticModuleType::ExportsObject) {

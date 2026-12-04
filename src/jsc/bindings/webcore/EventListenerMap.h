@@ -69,10 +69,10 @@ private:
     {
         if (!m_threadUID) {
             ASSERT(!Thread::mayBeGCThread());
-            m_threadUID = Thread::currentSingleton().uid();
+            m_threadUID = Thread::currentSingleton().sequence();
             return;
         }
-        if (m_threadUID == Thread::currentSingleton().uid()) [[likely]]
+        if (m_threadUID == Thread::currentSingleton().sequence()) [[likely]]
             return;
         RELEASE_ASSERT(Thread::mayBeGCThread());
     }

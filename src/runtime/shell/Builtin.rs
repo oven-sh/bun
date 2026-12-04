@@ -496,6 +496,7 @@ impl Builtin {
                         }
                         buf
                     };
+                    let writable = || root().filter(|buf| buf.throw_if_immutable(global).is_ok());
                     let me = Self::of_mut(interp, cmd);
                     if redirect.stdin() {
                         let Some(buf) = root() else {
@@ -504,13 +505,13 @@ impl Builtin {
                         me.stdin = BuiltinInput::ArrayBuf { buf };
                     }
                     if redirect.stdout() {
-                        let Some(buf) = root() else {
+                        let Some(buf) = writable() else {
                             return Some(Yield::Failed(cmd));
                         };
                         me.stdout = BuiltinIO::ArrayBuf { buf, i: 0 };
                     }
                     if redirect.stderr() {
-                        let Some(buf) = root() else {
+                        let Some(buf) = writable() else {
                             return Some(Yield::Failed(cmd));
                         };
                         me.stderr = BuiltinIO::ArrayBuf { buf, i: 0 };

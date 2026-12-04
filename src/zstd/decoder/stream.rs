@@ -139,6 +139,13 @@ impl Decoder {
     pub fn load_dictionary(&mut self, bytes: &[u8]) -> Result<()> {
         self.check_idle()?;
         self.dictionary = None;
+        self.dictionary = Some(Dictionary::copied(bytes)?.with_entropy()?);
+        Ok(())
+    }
+
+    /// For all frames from the next on. See [`Dictionary::raw`].
+    pub fn load_raw_dictionary(&mut self, bytes: &[u8]) -> Result<()> {
+        self.check_idle()?;
         self.dictionary = Some(Dictionary::copied(bytes)?);
         Ok(())
     }

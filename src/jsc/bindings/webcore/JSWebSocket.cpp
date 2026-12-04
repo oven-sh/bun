@@ -644,7 +644,7 @@ static std::optional<WebSocket::Payload> convertPayload(JSGlobalObject& lexicalG
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     if (auto* view = dynamicDowncast<JSArrayBufferView>(value)) {
-        if (!allowSharedAndResizable && (view->isShared() || view->isResizableOrGrowableShared())) {
+        if (!allowSharedAndResizable && (view->isShared() || view->mayBeResizedWhilePinned())) {
             throwArgumentTypeError(lexicalGlobalObject, throwScope, 0, "data"_s, "WebSocket"_s, functionName, "ArrayBufferView"_s);
             return std::nullopt;
         }
@@ -653,7 +653,7 @@ static std::optional<WebSocket::Payload> convertPayload(JSGlobalObject& lexicalG
 
     if (auto* buffer = dynamicDowncast<JSArrayBuffer>(value)) {
         auto* impl = buffer->impl();
-        if (!allowSharedAndResizable && (impl->isShared() || impl->isResizableOrGrowableShared())) {
+        if (!allowSharedAndResizable && (impl->isShared() || impl->mayBeResizedWhilePinned())) {
             throwArgumentTypeError(lexicalGlobalObject, throwScope, 0, "data"_s, "WebSocket"_s, functionName, "ArrayBuffer"_s);
             return std::nullopt;
         }
@@ -970,7 +970,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebSocketFeedForWs, (JSGlobalObject * lexicalGlobalOb
         return throwVMTypeError(lexicalGlobalObject, throwScope, "Expected a WebSocket"_s);
     EnsureStillAliveScope argument1 = callFrame->argument(1);
     auto* view = dynamicDowncast<JSArrayBufferView>(argument1.value());
-    if (!view || view->isShared() || view->isResizableOrGrowableShared()) [[unlikely]]
+    if (!view || view->isShared() || view->mayBeResizedWhilePinned()) [[unlikely]]
         return throwVMTypeError(lexicalGlobalObject, throwScope, "Expected a Uint8Array"_s);
 
     // Pin the buffer. Handlers run while the parser is still reading the chunk, so they must not be able to detach it.

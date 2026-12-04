@@ -556,7 +556,7 @@ impl Tag {
         let tag = match js_type {
             JSType::ErrorInstance => Tag::Error,
             JSType::NumberObject => Tag::Double,
-            JSType::DerivedArray | JSType::Array => Tag::Array,
+            _ if js_type.is_array() => Tag::Array,
             JSType::DerivedStringObject | JSType::String | JSType::StringObject => Tag::String,
             JSType::RegExpObject => Tag::String,
             JSType::Symbol => Tag::Symbol,

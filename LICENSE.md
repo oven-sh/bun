@@ -35,6 +35,11 @@ Bun statically links these libraries:
 | [`tinycc`](https://github.com/tinycc/tinycc) | LGPL v2.1 |
 | [`uSockets`](https://github.com/uNetworking/uSockets) | Apache 2.0 |
 | [`zlib-ng`](https://github.com/zlib-ng/zlib-ng) (not linked: `src/zlib` is derived from parts of it) | zlib |
+| [`bzip2`](https://sourceware.org/bzip2/) (not linked: `src/bzip2` is derived from parts of it) | bzip2 (BSD-style) |
+| [`liblzma`](https://tukaani.org/xz/) (not linked: `src/lzma` is derived from parts of it) | public domain |
+| [`CPython`](https://github.com/python/cpython) (`Lib/`, the headers, the CJK codecs, the grammar, docstrings and Unicode tables) | PSF License 2.0 |
+| [`expat`](https://libexpat.github.io/) | MIT |
+| [`libmpdec`](https://www.bytereef.org/mpdecimal/) | BSD 2-Clause |
 | [`c-ares`](https://github.com/c-ares/c-ares) (not linked: `src/dns` is derived from parts of it) | MIT licensed |
 | [`libicu`](https://github.com/unicode-org/icu) 79 (its data are linked, and `src/icu` is derived from parts of its code) | [license here](https://github.com/unicode-org/icu/blob/main/icu4c/LICENSE) |
 | [`libbase64`](https://github.com/aklomp/base64/blob/master/LICENSE) | BSD 2-Clause |

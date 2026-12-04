@@ -149,7 +149,7 @@ impl<'a> PluginModules<'a> {
     }
 
     pub(crate) fn resolve(&self, request: &CodeRequest<'_>) -> PluginResolution {
-        if !self.provider.has_resolve_plugins() {
+        if !self.provider.has_resolve_plugins() && !request.specifier.starts_with(b"python:") {
             return PluginResolution::NotHandled;
         }
         let key = (

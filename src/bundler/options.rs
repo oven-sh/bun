@@ -704,6 +704,7 @@ const DEFAULT_LOADERS_POSIX: &[(&[u8], Loader)] = &[
     (b".jsonc", Loader::Jsonc),
     (b".json5", Loader::Json5),
     (b".xml", Loader::Xml),
+    (b".py", Loader::Python),
     (b".md", Loader::Md),
     (b".markdown", Loader::Md),
 ];
@@ -715,7 +716,7 @@ const DEFAULT_LOADERS_WIN32_EXTRA: &[(&[u8], Loader)] = &[(b".sh", Loader::Bunsh
 ///
 /// PERF: deliberately not a hashed map (the old `phf::Map` SipHash-ed the full
 /// key, probed a displacement table, and finished with a memcmp on every
-/// lookup). With only 23 keys bucketing into 5 distinct lengths
+/// lookup). With only 24 keys bucketing into 5 distinct lengths
 /// (3/4/5/6/9, all `.`-prefixed), a length-gated `match` is cheaper: one
 /// `usize` compare rejects every wrong-length probe, and within each bucket
 /// rustc lowers the fixed-width byte-slice arms to single u32/u64 compares (no
@@ -742,6 +743,7 @@ impl DefaultLoaders {
                 b".js" => Some(&Loader::Jsx),
                 b".ts" => Some(&Loader::Ts),
                 b".md" => Some(&Loader::Md),
+                b".py" => Some(&Loader::Python),
                 #[cfg(windows)]
                 b".sh" => Some(&Loader::Bunsh),
                 _ => None,
@@ -1059,7 +1061,7 @@ pub(crate) fn defines_from_transform_options(
     Ok(define)
 }
 
-const DEFAULT_LOADER_EXT_BUN: &[&[u8]] = &[b".node", b".html"];
+const DEFAULT_LOADER_EXT_BUN: &[&[u8]] = &[b".node", b".html", b".py"];
 const DEFAULT_LOADER_EXT: &[&[u8]] = &[
     b".jsx", b".json", b".js", b".mjs", b".cjs", b".css",
     // https://devblogs.microsoft.com/typescript/announcing-typescript-4-5-beta/#new-file-extensions

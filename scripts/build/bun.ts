@@ -15,7 +15,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "
 import { dirname, relative, resolve, sep } from "node:path";
 import type { Sources } from "../glob-sources.ts";
 import { binaryExpectations, exportList, shimExpectations, strippedExpectations } from "./binary-expectations.ts";
-import { emitCodegen, type CodegenOutputs } from "./codegen.ts";
+import { emitCodegen, emitPythonLibrary, type CodegenOutputs } from "./codegen.ts";
 import { cc, cxx, link, pch, type PrecompiledHeader } from "./compile.ts";
 import { bunExeName, shouldStrip, type Config } from "./config.ts";
 import { generateDepVersionsHeader } from "./depVersionsHeader.ts";
@@ -418,6 +418,12 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
       }),
     );
   }
+  cObjects.push(
+    cc(n, cfg, resolve(cfg.cwd, "src", "runtime", "python", "library.S"), {
+      flags: cfg.abi === "musl" ? [...cFlagsFull, "-DBUN_MUSL"] : cFlagsFull,
+      implicitInputs: [emitPythonLibrary(n, cfg, sources, depsByName.get("cpython")!.outputs)],
+    }),
+  );
 
   // Dep objects (when !cfg.archiveDeps) are linked alongside bun's own
   // objects, in the same response file. With cfg.archiveDeps they live in

@@ -2,6 +2,8 @@
 #include "JSNextTickQueue.h"
 
 #include "BunCompiledModules.h"
+#include "VMLocal.h"
+#include <JavaScriptCore/SetForScopeOfThread.h>
 
 #include "BunAOTCompile.h"
 #include "BunClientData.h"
@@ -342,8 +344,8 @@ struct AnswersOfPlugins {
 
 static AnswersOfPlugins& threadPluginResolutions()
 {
-    static thread_local NeverDestroyed<AnswersOfPlugins> answers;
-    return answers;
+    static constinit VMLocal<AnswersOfPlugins*> answers;
+    return *(*answers ?: (*answers = new AnswersOfPlugins));
 }
 
 static String questionOf(const BunString* space, const BunString* name, const BunString* importer)
@@ -444,8 +446,9 @@ static AOT::PluginResolveResult resolveWithPlugins(JSGlobalObject* globalObject,
         BunString importerArgument = Bun::toString(importer);
         OwnedString found;
         {
-            SetForScope engineAsks(threadPluginResolutions().engineAsks, true);
-            SetForScope importStatement(global->onResolvePlugins.isResolvingImportStatement, true);
+            OrderedScope orderedScope(getVM(globalObject));
+            SetForScopeOfThread engineAsks(threadPluginResolutions().engineAsks, true);
+            SetForScopeOfThread importStatement(global->onResolvePlugins.isResolvingImportStatement, true);
             answer = Bun__AOT__resolveWithPlugins(globalObject, &nameArgument, &importerArgument, &found);
         }
         (void)scope.tryClearException();

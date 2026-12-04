@@ -241,7 +241,7 @@ private:
     WTF::Vector<FinishedQuery> m_finishedQueries;
     bool m_isTraced = false;
     bool m_isFinalizingStatements = false;
-    bool m_isPublishing = false;
+    unsigned m_isPublishing = 0;
     bool m_enableLoadExtension = false;
 };
 

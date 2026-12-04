@@ -120,7 +120,7 @@ pub struct Shared {
 /// wait that does not end can say who it is waiting for), and the test gate.
 #[cfg(debug_assertions)]
 struct DebugState {
-    js_thread: std::thread::ThreadId,
+    js_thread: bun_core::thread_id::ThreadId,
     live: Guarded<LiveTickets>,
     /// Test suite only — see [`test_gate`].
     gate: core::sync::atomic::AtomicBool,
@@ -335,7 +335,7 @@ impl VmHandle {
             drained: (Guarded::new(()), Condvar::new()),
             #[cfg(debug_assertions)]
             debug: DebugState {
-                js_thread: std::thread::current().id(),
+                js_thread: bun_core::thread_id::current(),
                 live: Default::default(),
                 gate: core::sync::atomic::AtomicBool::new(false),
             },
@@ -469,7 +469,7 @@ impl VmHandle {
 
     #[cfg(debug_assertions)]
     pub(crate) fn assert_js_thread(&self) {
-        debug_assert_eq!(std::thread::current().id(), self.0.debug.js_thread);
+        debug_assert_eq!(bun_core::thread_id::current(), self.0.debug.js_thread);
     }
     #[cfg(not(debug_assertions))]
     #[inline(always)]
@@ -647,7 +647,7 @@ mod test_gate {
         s.debug.gate.load(Ordering::Relaxed)
     }
     fn armed(s: &Shared) -> bool {
-        on(s) && std::thread::current().id() != s.debug.js_thread
+        on(s) && bun_core::thread_id::current() != s.debug.js_thread
     }
     fn park_until_draining(s: &Shared) {
         let mut g = s.drained.0.lock();

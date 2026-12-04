@@ -284,11 +284,18 @@ impl Workers {
             LongMatches::Own(parameters) => {
                 plan.long_matches = LongMatches::Given;
                 let parameters = parameters.completed(&plan.tuning);
+                let prefix = dictionary.filter(|it| it.is_prefix);
+                let prefix = prefix.map(|it| it.content()).unwrap_or_default();
+                let mut finder = Finder::new(parameters, window_log)?;
+                finder.load(prefix);
+                let mut buffer =
+                    vec::with_room(prefix.len() + (1 << window_log) + 2 * section_len)?;
+                buffer.extend_from_slice(prefix);
                 Some(LongMatcher {
                     parameters,
-                    finder: Finder::new(parameters, window_log)?,
-                    buffer: vec::with_room((1 << window_log) + 2 * section_len)?,
-                    filled: 0,
+                    finder,
+                    buffer,
+                    filled: prefix.len(),
                     older_end: 0,
                     section_len,
                 })

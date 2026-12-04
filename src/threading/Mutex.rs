@@ -143,7 +143,7 @@ type ThreadId = u64;
 #[cfg(debug_assertions)]
 #[inline]
 fn current_thread_id() -> ThreadId {
-    crate::current_thread_id()
+    bun_core::thread_id::unshared()
 }
 
 #[cfg(debug_assertions)]

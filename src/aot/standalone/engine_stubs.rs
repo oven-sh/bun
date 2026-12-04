@@ -37,6 +37,7 @@ functions_of_no_engine! {
         unsafe extern "C" fn(*mut c_void, u32, *mut u8),
         unsafe extern "C" fn(*mut c_void, u32) -> *const u8,
         unsafe extern "C" fn(*mut c_void),
+        Bytes,
         Bytes
     ) -> *mut c_void;
     fn Bun__AOT__resultSection(*const c_void, u32) -> Bytes;

@@ -29,7 +29,7 @@ struct EventEmitterData {
 public:
     EventEmitterData() = default;
     IdentifierEventListenerMap eventListenerMap;
-    bool isFiringEventListeners { false };
+    unsigned isFiringEventListeners { 0 };
 };
 
 class EventEmitter final : public ScriptWrappable, public CanMakeWeakPtr<EventEmitter>, public RefCounted<EventEmitter>, public ContextDestructionObserver {

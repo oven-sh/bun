@@ -42,6 +42,8 @@ public:
     JSC::VM& vm() const { return m_vm; }
     void setSigintReceived() { m_sigintReceived = true; }
 
+    static bool isThisThreadCutShort();
+
 private:
     void disarm(); // stop listening: nothing of this run's can fire once it returns
     bool timedOut() const { return m_deadline && m_deadline->didFire(); }

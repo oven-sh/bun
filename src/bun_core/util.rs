@@ -4650,7 +4650,7 @@ pub mod timespec_mode {
 pub mod mock_time {
     use core::cell::Cell;
 
-    thread_local! {
+    crate::vm_local! {
         static MOCKED_TIME_NS: Cell<Option<i64>> = const { Cell::new(None) };
         /// Mocked wall-clock `Date.now()` in ms.
         static MOCKED_WALL_MS: Cell<Option<f64>> = const { Cell::new(None) };

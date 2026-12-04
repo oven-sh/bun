@@ -439,6 +439,7 @@ export interface Provides {
 export type DepName =
   | "WebKit"
   | "boringssl"
+  | "cpython"
   | "highway"
   | "libuv"
   | "lolhtml"

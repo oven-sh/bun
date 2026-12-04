@@ -14,10 +14,10 @@ use crate::bytes::{highest_bit, u32_at};
 use crate::entropy::fse::Normalized;
 use crate::entropy::{Entropy, Reuse};
 use crate::matches::{MatchState, Owner};
-use crate::parameters::{Purpose, Request};
+use crate::parameters::{Purpose, Request, Tuning};
 use crate::sequences::Repeats;
 use crate::vec::Shared;
-use crate::window::WORD_LEN;
+use crate::window::{FIRST_INDEX, INDEX_MAX, WORD_LEN};
 
 /// Ready for frames to start from.
 pub(crate) struct Dictionary {
@@ -27,6 +27,10 @@ pub(crate) struct Dictionary {
     pub(crate) state: MatchState,
     pub(crate) entropy: Entropy,
     pub(crate) repeats: Repeats,
+    /// It is for one frame.
+    pub(crate) is_prefix: bool,
+    /// Its tuning knows nothing of the frames.
+    pub(crate) is_shared: bool,
 }
 
 fn reuse(has_all_symbols: bool) -> Reuse {
@@ -85,11 +89,33 @@ impl Dictionary {
     /// Without the magic number, it is all content.
     pub(crate) fn new(bytes: &Shared<Vec<u8>>, request: &Request) -> Result<Self> {
         let tuning = request.tuning(None, Purpose::Dictionary { len: bytes.len() });
+        let has_tables = bytes.len() >= WORD_LEN && u32_at(bytes, 0) == Some(DICTIONARY_MAGIC);
+        Self::with_tuning(bytes, tuning, has_tables)
+    }
+
+    pub(crate) fn prefix(bytes: Shared<Vec<u8>>, request: &Request) -> Self {
+        let len = bytes.len();
+        Self {
+            content: len.saturating_sub((INDEX_MAX - FIRST_INDEX) as usize)..len,
+            bytes,
+            id: 0,
+            state: MatchState::new(request.tuning(None, Purpose::Dictionary { len })),
+            entropy: Entropy::EMPTY,
+            repeats: Repeats::INITIAL,
+            is_prefix: true,
+            is_shared: false,
+        }
+    }
+
+    pub(crate) fn with_tuning(
+        bytes: &Shared<Vec<u8>>,
+        tuning: Tuning,
+        has_tables: bool,
+    ) -> Result<Self> {
         let mut state = MatchState::new(tuning);
         state.reset(tuning, tuning.prefers_rows(), Owner::Dictionary, 0)?;
         let mut entropy = Entropy::EMPTY;
 
-        let has_tables = bytes.len() >= WORD_LEN && u32_at(bytes, 0) == Some(DICTIONARY_MAGIC);
         let (id, repeats, content) = match bytes.get(WORD_LEN..) {
             None => (0, Repeats::INITIAL, &[][..]),
             Some(rest) if has_tables => {
@@ -113,6 +139,8 @@ impl Dictionary {
             state,
             entropy,
             repeats,
+            is_prefix: false,
+            is_shared: false,
         })
     }
 
@@ -125,11 +153,17 @@ impl Dictionary {
         self.bytes.get(self.content.clone()).unwrap_or_default()
     }
 
+    /// Whether a frame indexes the content itself.
+    pub(crate) fn is_reloaded_for(&self, input_len: Option<u64>) -> bool {
+        let is_large = |len| len >= BLOCK_LEN_MAX.max(6 * self.len()) as u64;
+        self.is_prefix || (self.is_shared && input_len.is_some_and(is_large))
+    }
+
     /// Whether a frame searches these tables. Copying them only pays off for large inputs.
     pub(crate) fn is_attached_for(&self, input_len: Option<u64>) -> bool {
         const KB_BY_STRATEGY: [u64; 10] = [8, 8, 16, 32, 32, 32, 32, 32, 8, 8];
         let limit = KB_BY_STRATEGY.at(self.state.tuning.strategy as usize) << 10;
-        input_len.is_none_or(|len| len <= limit)
+        !self.is_prefix && input_len.is_none_or(|len| len <= limit)
     }
 }
 

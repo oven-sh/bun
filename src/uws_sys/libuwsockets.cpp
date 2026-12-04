@@ -1201,6 +1201,10 @@ extern "C"
   {
     return (struct us_loop_t *)uWS::Loop::get();
   }
+  void uws_swap_loop_of_thread(struct us_loop_t **loop)
+  {
+    uWS::Loop::swapLoopOfThread(*(uWS::Loop **)loop);
+  }
   struct us_loop_t *uws_get_loop_with_native(void *existing_native_loop)
   {
       return (struct us_loop_t *)uWS::Loop::get(existing_native_loop);

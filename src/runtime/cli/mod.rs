@@ -1058,6 +1058,9 @@ pub(crate) mod command {
         {
             let argv = bun::argv();
             let argv0 = argv.get(0).map(bun_core::ZStr::as_bytes).unwrap_or(b"");
+            if crate::python::is_python_command() {
+                return run_command::RunCommand::exec_as_if_python(write_context_no_parse(log));
+            }
             if !is_node(argv0) && !is_bun_x(argv0) {
                 if argv.len() == 2 {
                     match argv.get(1).map(bun_core::ZStr::as_bytes) {

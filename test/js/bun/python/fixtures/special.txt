@@ -1,0 +1,114 @@
+0 0 return a + b 0 [(True, ['add']), (2,…2382159741086924480
+0 0 return a + b 6 [(True, ['add']), (2,…7674447360842128469
+0 0 return a - b 0 [(True, ['sub']), (2,…4866070413219744081
+0 0 return a - b 6 [(True, ['sub']), (2,…13743328676568240510
+0 0 return a * b 0 [(True, ['mul']), (2,…13053709475374893237
+0 0 return a * b 6 [(True, ['mul']), (2,…720017063754074534
+0 0 return a / b 0 [(True, ['truediv']),…11598655595517144433
+0 0 return a / b 6 [(True, ['truediv']),…3093949187820890243
+0 0 return a ** b 0 [(True, ['pow']), (2…11072390184940162083
+0 0 return a ** b 6 [(True, ['pow']), (2…9902950904492153904
+0 0 return 1 + a 0 [(True, ['radd']), (2…8760631066862493841
+0 0 return 1 + a 6 [(True, ['radd']), (2…11067216684645023813
+0 0 return 2.5 * a 0 [(True, ['rmul']), …2301793421213157820
+0 0 return 2.5 * a 6 [(True, ['rmul']), …516525762357348478
+0 0 return 2 ** a 0 [(True, ['rpow']), (…16940823396947962171
+0 0 return 2 ** a 6 [(True, ['rpow']), (…12949247233583882328
+0 0 return b + a 0 [(True, ['radd']), (2…13651136707126304531
+0 0 return b + a 6 [(True, ['radd']), (2…17979097031753705459
+0 0 return a < b 0 [(True, ['lt']), (2, …1383707962971622015
+0 0 return a < b 6 [(True, ['lt']), (2, …790231589840741652
+0 0 return a == b 0 [(True, ['eq']), (2,…13636388962365603989
+0 0 return a == b 6 [(True, ['eq']), (2,…12691836048011351966
+0 0 return a != b 0 [(False, ['eq']), (F…12929170433965226692
+0 0 return a != b 6 [(False, ['eq']), (F…3522485168600034927
+0 0 return 1 < a 0 [(True, ['gt']), (2, …8133405649009956929
+0 0 return 1 < a 6 [(True, ['gt']), (2, …12965357660217041
+0 0 return 1 == a 0 [(True, ['eq']), (2,…8551084648560681954
+0 0 return 1 == a 6 [(True, ['eq']), (2,…1897508520096247562
+0 0 return 1 != a 0 [(False, ['eq']), (F…3206773002403591171
+0 0 return 1 != a 6 [(False, ['eq']), (F…5493221933517655419
+0 0 return 1 if a < b else 2 0 [(1, ['lt…8588996826500316045
+0 0 return 1 if a < b else 2 6 [(1, ['lt…2412114396378695004
+0 0 return 1 if a == b else 2 0 [(1, ['e…5140243393160693285
+0 0 return 1 if a == b else 2 6 [(1, ['e…8865658570696923070
+0 0 return 1 if a != b else 2 0 [(2, ['e…1050662468532974229
+0 0 return 1 if a != b else 2 6 [(2, ['e…1846709662127856390
+0 0 return not a == b 0 [(False, ['eq'])…4289295668225543923
+0 0 return not a == b 6 [(False, ['eq'])…7204913123709500322
+0 0 return b in a 0 [(True, ['contains']…3349909143305373585
+0 0 return b in a 6 [(True, ['contains']…3000213423450988991
+0 0 return b not in a 0 [(False, ['conta…5880583310604091398
+0 0 return b not in a 6 [(False, ['conta…1665282584397185546
+0 0 return 1 if b in a else 2 0 [(1, ['c…15491393337042359741
+0 0 return 1 if b in a else 2 6 [(1, ['c…7830868526650601375
+0 0 return len(a) 0 [(1, ['len']), (2, […18208297137242391034
+0 0 return 1 if a else 2 0 [(1, ['len'])…8869932983456909384
+0 0 return not a 0 [(False, ['len']), (F…16002463861394412626
+0 0 return a or 5 0 [('C', ['len']), ('C…5296833121915762931
+0 0 return a[b] 0 [(True, ['getitem']), …701140517426059040
+0 0 return a[b] 6 [(True, ['getitem']), …5365710551794526477
+0 0 return -a 0 [(True, ['neg']), (2, ['…111511423927803727
+0 0 return -a 6 [(True, ['neg']), (2, ['…13833617341500585969
+0 0 return ~a 0 [(True, ['invert']), (2,…16634314108050234613
+0 0 return ~a 6 [(True, ['invert']), (2,…15779505441719027217
+0 0 return a(b) 0 [(True, []), (2, []), …16870743227258147940
+0 0 return a(b) 6 [(True, []), (2, []), …2287915829141039772
+0 0 return a(b, 2) 0 [(True, []), (2, []…1847946890038042026
+0 0 return a(b, 2) 6 [(True, []), (2, []…7577324351683486598
+0 0 a += b; return a 0 [(True, ['iadd'])…1123645386157037953
+0 0 a += b; return a 6 [(True, ['iadd'])…7294935369591717624
+0 0 a -= b; return a 0 [(True, ['sub']),…8958588340094035993
+0 0 a -= b; return a 6 [(True, ['sub']),…10093447434723951941
+0 0 a[0] = b; return a.r 0 [([1], []), (…2645189474706106326
+0 0 a[0] = b; return a.r 6 [([1], []), (…3754323648072443544
+0 0 a.prop = b; return a.r 0 [([1], []),…5729398141003491708
+0 0 a.prop = b; return a.r 6 [([1], []),…16104880925532155464
+1 2 return a + b 12 [(True, ['add']), (2…18160808412301757976
+1 2 return a - b 12 [(True, ['sub']), (2…10294422681302659434
+1 2 return a * b 12 [(True, ['mul']), (2…18426108240291601409
+1 2 return a / b 12 [(True, ['truediv'])…934525586610237071
+1 2 return a ** b 12 [(True, ['pow']), (…15697113034244811461
+1 2 return 1 + a 12 [(True, ['radd']), (…9652568511969506029
+1 2 return 2.5 * a 12 [(True, ['rmul']),…1996597201718097360
+1 2 return 2 ** a 12 [(True, ['rpow']), …9674407088913862792
+1 2 return b + a 12 [(True, ['radd']), (…13968969389928266533
+1 2 return a < b 12 [(True, ['lt']), (2,…4685260445712197335
+1 2 return a == b 12 [(True, ['eq']), (2…18106287144015970272
+1 2 return 1 < a 12 [(True, ['gt']), (2,…17185042450883611032
+1 2 return 1 == a 12 [(True, ['eq']), (2…8625825254492936452
+1 2 return 1 if a < b else 2 12 [(1, ['l…251603107055843108
+1 2 return 1 if a == b else 2 12 [(1, ['…4343840962890188825
+1 2 return not a == b 12 [(False, ['eq']…16749903864066179802
+1 2 return b in a 12 [(True, ['contains'…17987970967872855479
+1 2 return b not in a 12 [(False, ['cont…4938058193748550602
+1 2 return 1 if b in a else 2 12 [(1, ['…10589399266328692267
+1 2 return a[b] 12 [(True, ['getitem']),…17788669554887369394
+1 2 return -a 12 [(True, ['neg']), (2, […9072292897014139059
+1 2 return ~a 12 [(True, ['invert']), (2…3345524276579885107
+1 2 return a(b) 12 [(True, []), (2, []),…13534912181561222978
+1 2 return a(b, 2) 12 [(True, []), (2, […1091071528393458430
+1 2 return a.prop 12 [(('AttributeError'…2484633916228683272
+1 2 a += b; return a 12 [(True, ['iadd']…8553605381168119674
+1 2 a -= b; return a 12 [(True, ['sub'])…16169024779384811291
+1 2 a[0] = b; return a.r 12 [([1], []), …17030387678566407667
+1 2 a.prop = b; return a.r 12 [([1], [])…13926928578029315798
+foo
+('AttributeError', 'no', 'foo', 'H')
+1
+('AttributeError', "'P' object has no attribute 'zip'", 'zip', 'P')
+1
+('AttributeError', '')
+(5, 1, 2) n 1 l ('TypeError', "M.m() mis…7229092627471530258
+None [1] 1 2 (1, 1, 2) 1 ('TypeError', "…9436226966710501581
+1
+1
+2
+('TypeError', "'W' object does not suppo…12445060036985610561
+or S({1})
+2 [('__eq__', 'return', 0), ('te', 'line…4240448010135836259
+1 [('__eq__', 'return', 0), ('te', 'line…16007297288130577194
+1 [('__eq__', 'return', 0), ('te', 'line…16007297288130577194
+1 [('__eq__', 'return', 0), ('te', 'line…16007297288130577194
+2 [('__len__', 'return', 0), ('tl', 'lin…1062794601471884994
+('ValueError', '__len__() should return …8801453167775523842

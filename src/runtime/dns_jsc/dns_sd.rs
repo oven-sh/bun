@@ -392,7 +392,7 @@ impl Drop for SharedConnection {
     }
 }
 
-thread_local! {
+bun_core::vm_local! {
     /// Not dropped when the thread exits: the event loop of `file_poll` can be gone by then.
     static SHARED: ManuallyDrop<Cell<Option<AliasableBox<SharedConnection>>>> =
         const { ManuallyDrop::new(Cell::new(None)) };

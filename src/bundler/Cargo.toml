@@ -52,6 +52,7 @@ bun_perf.workspace = true
 bun_sema.workspace = true
 bun_sema_driver.workspace = true
 bun_sourcemap.workspace = true
+bun_spawn.workspace = true
 bun_sys.workspace = true
 bun_threading.workspace = true
 bun_url.workspace = true

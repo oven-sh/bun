@@ -21,9 +21,13 @@ impl Default for Semaphore {
 impl Semaphore {
     /// Const-init with zero permits.
     pub(crate) const fn new() -> Self {
+        Self::with_permits(0)
+    }
+
+    pub const fn with_permits(permits: usize) -> Self {
         Self {
             cond: Condition::new(),
-            permits: Guarded::new(0),
+            permits: Guarded::new(permits),
         }
     }
 

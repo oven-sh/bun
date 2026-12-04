@@ -207,17 +207,18 @@ impl MessageType {
 // Bun__ConsoleObject__* shims.
 // ───────────────────────────────────────────────────────────────────────────
 
-use bun_threading::Mutex;
+use bun_threading::Semaphore;
 
 #[inline]
 fn vm_console(global: &JSGlobalObject) -> &ConsoleObject {
     &global.bun_vm().console
 }
 
-static STDERR_MUTEX: Mutex = Mutex::new();
-static STDOUT_MUTEX: Mutex = Mutex::new();
+// The thread of a VM that takes one need not be the one that gives it back.
+static STDERR_MUTEX: Semaphore = Semaphore::with_permits(1);
+static STDOUT_MUTEX: Semaphore = Semaphore::with_permits(1);
 
-thread_local! {
+bun_core::vm_local! {
     static STDERR_LOCK_COUNT: Cell<u16> = const { Cell::new(0) };
     static STDOUT_LOCK_COUNT: Cell<u16> = const { Cell::new(0) };
 }
@@ -235,14 +236,14 @@ impl ConsoleStreamLock {
         if use_stderr {
             STDERR_LOCK_COUNT.with(|c| {
                 if c.get() == 0 {
-                    STDERR_MUTEX.lock();
+                    STDERR_MUTEX.wait();
                 }
                 c.set(c.get() + 1);
             });
         } else {
             STDOUT_LOCK_COUNT.with(|c| {
                 if c.get() == 0 {
-                    STDOUT_MUTEX.lock();
+                    STDOUT_MUTEX.wait();
                 }
                 c.set(c.get() + 1);
             });
@@ -257,14 +258,14 @@ impl Drop for ConsoleStreamLock {
             STDERR_LOCK_COUNT.with(|c| {
                 c.set(c.get() - 1);
                 if c.get() == 0 {
-                    STDERR_MUTEX.unlock();
+                    STDERR_MUTEX.post();
                 }
             });
         } else {
             STDOUT_LOCK_COUNT.with(|c| {
                 c.set(c.get() - 1);
                 if c.get() == 0 {
-                    STDOUT_MUTEX.unlock();
+                    STDOUT_MUTEX.post();
                 }
             });
         }
@@ -2175,6 +2176,8 @@ pub mod formatter {
                 T::ErrorInstance => TagPayload::Error,
                 T::NumberObject => TagPayload::Double,
                 T::DerivedArray
+                | T::PyTuple
+                | T::PyDerivedTuple
                 | T::Array
                 | T::DirectArguments
                 | T::ScopedArguments
@@ -2272,6 +2275,8 @@ pub mod formatter {
                 T::CustomGetterSetter => TagPayload::CustomGetterSetter,
 
                 T::JSAsJSONType => TagPayload::ToJSON,
+
+                _ if js_type.is_python() => TagPayload::Object,
 
                 _ => TagPayload::JSON,
             };
@@ -5764,7 +5769,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__countReset(
 }
 
 type PendingTimers = bun_collections::HashMap<u64, Option<bun_core::time::Timer>>;
-thread_local! {
+bun_core::vm_local! {
     static PENDING_TIME_LOGS: RefCell<PendingTimers> = RefCell::new(PendingTimers::default());
     static PENDING_TIME_LOGS_LOADED: Cell<bool> = const { Cell::new(false) };
 }

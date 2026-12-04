@@ -34,6 +34,13 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    pub(super) fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            bytes: vec::duplicate(&self.bytes)?,
+            ..*self
+        })
+    }
+
     pub(super) fn new(size: usize) -> Result<Self> {
         let mut bytes = vec::with_room(START + size + 2 * WORD)?;
         bytes.resize(START, 0);

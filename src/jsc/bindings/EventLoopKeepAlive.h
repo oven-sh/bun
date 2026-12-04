@@ -21,7 +21,7 @@ public:
         if (m_isActive == isActive)
             return;
 #if ASSERT_ENABLED
-        uint32_t thread = Thread::currentSingleton().uid();
+        uint32_t thread = Thread::currentSingleton().sequence();
         ASSERT(isActive || m_thread == thread);
         m_thread = thread;
 #endif

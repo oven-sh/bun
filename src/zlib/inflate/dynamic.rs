@@ -60,6 +60,15 @@ pub(super) struct DynamicCodes {
 }
 
 impl DynamicCodes {
+    pub(super) fn duplicate(&self) -> Result<Self> {
+        let tables = self.tables.as_ref().map(|tables| Box::try_new(**tables));
+        Ok(Self {
+            tables: tables.transpose().map_err(|_| bun_alloc::AllocError)?,
+            coded: crate::vec::duplicate(&self.coded)?,
+            ..*self
+        })
+    }
+
     /// Outside of a dynamic block.
     #[inline]
     pub(super) fn free_memory(&mut self) {

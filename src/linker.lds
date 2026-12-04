@@ -3,6 +3,9 @@ BUN_1.2 {
 	napi*;
 	node_api_*;
 	node_module_register;
+	PY_*;
+	Py*;
+	_Py*;
 
 
   uv_accept;

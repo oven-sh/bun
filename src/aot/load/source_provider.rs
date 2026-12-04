@@ -158,6 +158,11 @@ pub trait SourceProvider: Sync {
         true
     }
 
+    /// The machine code of the Python modules that were loaded.
+    fn compile_python(&self, _log: &mut Log) -> Result<Vec<u8>, Failed> {
+        Ok(Vec::new())
+    }
+
     fn finish_deferred_loads(&self, log: &mut Log) -> Vec<DeferredLoad>;
 
     /// The loader of a `data:` URL that is written where it is loaded, or `None` if a bundle leaves it to the run time.

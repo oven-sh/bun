@@ -26,6 +26,17 @@ pub(super) struct Chains {
 }
 
 impl Chains {
+    pub(super) fn duplicate(&self) -> Result<Self> {
+        let mut heads: Box<Heads> = try_boxed_zeroed()?;
+        heads.copy_from_slice(&*self.heads);
+        Ok(Self {
+            heads,
+            links: vec::duplicate(&self.links)?,
+            spare_steps: self.spare_steps.duplicate(),
+            ..*self
+        })
+    }
+
     pub(super) fn new(window_size: u32) -> Result<Self> {
         let mut links = vec::with_room(window_size as usize)?;
         links.resize_with(MIN_LINKS, || 0);

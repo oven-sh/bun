@@ -237,6 +237,18 @@ enum Frame {
     Parallel(Box<Workers>),
 }
 
+/// For encoders to share.
+pub struct DigestedDictionary(Shared<Dictionary>);
+
+impl DigestedDictionary {
+    pub fn new(bytes: &[u8], level: i32) -> Result<Self> {
+        let bytes = vec::shared(vec::copied(bytes)?)?;
+        let mut dictionary = Dictionary::new(&bytes, &Request::new(level))?;
+        dictionary.is_shared = true;
+        vec::shared(dictionary).map(Self)
+    }
+}
+
 /// Writes one frame after the other.
 pub struct Encoder {
     request: Request,
@@ -282,6 +294,21 @@ impl Encoder {
         if !dictionary.is_empty() {
             self.dictionary_bytes = Some(vec::shared(vec::copied(dictionary)?)?);
         }
+        Ok(())
+    }
+
+    /// For all frames from the next one on.
+    pub fn use_dictionary(&mut self, dictionary: &DigestedDictionary) -> Result<()> {
+        self.load_dictionary(&[])?;
+        self.dictionary = Some(Shared::clone(&dictionary.0));
+        Ok(())
+    }
+
+    /// Content that the next frame can refer to.
+    pub fn load_prefix(&mut self, prefix: &[u8]) -> Result<()> {
+        self.load_dictionary(&[])?;
+        let prefix = Dictionary::prefix(vec::shared(vec::copied(prefix)?)?, &self.request);
+        self.dictionary = Some(vec::shared(prefix)?);
         Ok(())
     }
 
@@ -352,8 +379,9 @@ impl Encoder {
                 directive == EndDirective::End,
             ),
         };
+        let has_ended = has_ended && status == Status::Complete;
+        self.dictionary.take_if(|it| has_ended && it.is_prefix);
         if has_ended
-            && status == Status::Complete
             && let Some(Frame::Buffered(mut frame)) = self.frame.take()
             && frame.is_worth_keeping()
         {

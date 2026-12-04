@@ -1,0 +1,63 @@
+# Accepted differences: regular expressions for "KIND SIGNATURE\nPROGRAM".
+=> .*tests the data structures of CPython
+# Other libraries
+must be between -0 and 0, not
+digital envelope routines
+requires OpenSSL
+\bget_frame_(size|info)|get_param_bounds|get_ciphers|_ssl\.c:0|OP_ALL|HAS_PHA|HAS_PSK_TLS13|get_groups|get_sigalgs
+algorithms_available|malformed database schema|unable to serialize|unrecognized token
+Options0 => Options0
+# Names of the implementation
+0t\.so|'bun-0'|GetMagicTag
+# The number of suffixes of extension modules
+(settrace|setprofile|set_events|\(str\)).*\b(__(lazy_)?import__|import_module|open)\(
+# Misuse of the C API
+^both .*\b(import|from) _test
+in Py_TYPE_
+\bslice_(unpack|getindices)
+No dict watcher set
+^crash .*\b(get_tp_token|type_getflags|type_assign_version|get_type_\w*name|_test_thread_state|run_compilestringobject)\b
+PyDateTime_\w*GET
+# Defects of the reference
+returned NULL wi.* => 
+get_asyncgen_hooks
+watcher callback for function  at
+split must return exceptions
+object has no attributes \(|co_branches
+\(str\):.*__str__.*__slots__
+OrderedDict.*\bdict\.\w+\(v
+Exception ignored in __release_buffer__ .* => 
+# Events that depend on how the reference has specialized or instrumented the code so far
+set_(local_)?events\(.*, 1024\)
+\bfor x in .*next\(.*set(profile|trace)\(
+# The build with assertions writes to all the memory that it gets
+bytearray\(\d{9,}\)
+# How often the name of an argument is hashed
+\(str\):.*__hash__.*(\*\*|newobj_ex)
+# Events after DISABLE may be spurious
+DISABLE.*, 262144\)
+# The order in which garbage is finalized, for what got its finalizer late
+(^difference -| => -).*(\.__class__|\.__del__|\.__bases__) = 
+# The order of a set of names
+\] *\} => .*\nimport ast
+py_buildvalue|get_kwargs\(\*\*
+# Buffers in a cycle are flushed before their files are closed
+unclosed file <_io.FileIO| => unraisable .*(TextIOWrapper|BufferedWriter|open)\(|finalizing file <_io.FileIO
+# Large numbers are converted without _pylong
+set_int_max_str_digits\(0\)
+# Strings have no count
+is_uniquely_referenced\('
+# How many objects a class consists of
+int 0 => .*= gc\.collect\(
+# A copy of a string of one character is the same object
+= bytes .*(\.__getnewargs__\(|\(str\):.*pickle)
+# The order of the names in a native module
+\w\.__dict__\)?\s*$|vars\(sqlite
+# What errno and the standard files happen to hold
+epoll\.fromfd|\bpread\(|mmap\([012],|(read|open)\([012]\b
+# The address of what has none
+(int|NoneType) object at|_deepcopy_\w+\(-?\d|\.__(repr|str)__\(.|type_clearcache|\.__hash__\(\).*\bin \{|repr\(None\.
+# The line of what is not an instruction, in instrumented code
+frame \(NoneType , int
+# Time
+ => Executing <

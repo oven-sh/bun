@@ -76,6 +76,10 @@ const patterns = {
   jsCodegen: {
     paths: ["src/codegen/*.ts"],
   },
+  /** what goes into Python's library besides CPython's files */
+  python: {
+    paths: ["src/runtime/python/lib/**/*.py", "src/codegen/*.py", "src/codegen/python-*.ts"],
+  },
   /** server-rendering runtime bundled into binary */
   bakeRuntime: {
     // dev_server/protocol.rs is read by bake-codegen.ts to derive the

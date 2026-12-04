@@ -1912,7 +1912,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFcntlFunction, (JSC::JSGlobalObject * lex
         }
 
         resultPtr = view->vector();
-        if (resultPtr == nullptr) {
+        if (resultPtr == nullptr || view->isImmutable()) {
             throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Expected buffer"_s));
             return {};
         }

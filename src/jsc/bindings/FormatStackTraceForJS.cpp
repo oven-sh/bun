@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "FormatStackTraceForJS.h"
+#include <JavaScriptCore/SetForScopeOfThread.h>
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 
@@ -618,7 +619,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
             RETURN_IF_EXCEPTION(scope, {});
             if (prepareStackTrace) {
                 if (prepareStackTrace.isCell() && prepareStackTrace.isObject() && prepareStackTrace.isCallable()) {
-                    SetForScope insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
+                    JSC::SetForScopeOfThread insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
                     RELEASE_AND_RETURN(scope, computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace.getObject()));
                 }
             }
@@ -627,7 +628,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
         if (JSValue prepareStackTrace = globalObject->m_errorConstructorPrepareStackTraceValue.get()) {
             if (prepareStackTrace) {
                 if (prepareStackTrace.isCallable()) {
-                    SetForScope insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
+                    JSC::SetForScopeOfThread insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
                     RELEASE_AND_RETURN(scope, computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace.getObject()));
                 }
             }
@@ -907,7 +908,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
                 const auto& propertyName = vm.propertyNames->stack;
                 VM::DeletePropertyModeScope deleteScope(vm, VM::DeletePropertyMode::IgnoreConfigurable);
                 DeletePropertySlot slot;
-                JSObject::deleteProperty(instance, globalObject, propertyName, slot);
+                JSObject::deleteProperty(instance->holderOfPrivateNames(true), globalObject, propertyName, slot);
             }
             RETURN_IF_EXCEPTION(scope, {});
 

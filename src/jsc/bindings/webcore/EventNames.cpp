@@ -34,10 +34,16 @@ EventNames::EventNames()
 {
 }
 
+// Saves the call that finds the thread's value.
+static thread_local constinit const EventNames* names = nullptr;
+
+void swapEventNames(const EventNames*& other)
+{
+    std::swap(names, other);
+}
+
 const EventNames& eventNames()
 {
-    // Saves the call that finds the thread's value.
-    static thread_local constinit const EventNames* names = nullptr;
     if (!names) [[unlikely]] {
         static NeverDestroyed<ThreadSpecific<EventNames>> namesOfThread;
         names = namesOfThread.get();

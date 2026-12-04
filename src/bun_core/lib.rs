@@ -26,6 +26,7 @@ pub mod scoped;
 pub mod thread_id;
 pub mod tty;
 pub mod util;
+pub mod vm_local;
 pub use atomic_cell::{Atom, AtomicCell, ThreadCell};
 pub use c_str_list::{CStrList, CStrRef, CStringList};
 

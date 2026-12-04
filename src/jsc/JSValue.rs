@@ -19,6 +19,17 @@ use crate::{
 
 const DOUBLE_ENCODE_OFFSET: i64 = 1 << 49;
 
+/// `JSValue::decodeBoxedNaN`: a Python float with an integral value is boxed as a NaN.
+#[cold]
+fn decode_boxed_nan(bits: u64) -> f64 {
+    const QUIET: u64 = 1 << 51;
+    let payload = bits & (QUIET * 2 - 1);
+    if payload == QUIET || payload >= QUIET + 3 {
+        return f64::from_bits(bits & !(QUIET - 1));
+    }
+    f64::from_bits(((payload - 1 - payload / QUIET) as f64).to_bits() | (bits & (1 << 63)))
+}
+
 /// ABI-compatible with `EncodedJSValue` (`#[repr(transparent)]` over the
 /// encoded 64-bit word, `Copy`, `!Send`).
 ///
@@ -644,7 +655,12 @@ impl JSValue {
     pub fn as_double(self) -> f64 {
         debug_assert!(self.is_double());
         // Subtract DoubleEncodeOffset, bitcast to f64.
-        f64::from_bits((self.0 as i64).wrapping_sub(DOUBLE_ENCODE_OFFSET) as u64)
+        let bits = (self.0 as i64).wrapping_sub(DOUBLE_ENCODE_OFFSET) as u64;
+        let number = f64::from_bits(bits);
+        if number.is_nan() {
+            return decode_boxed_nan(bits);
+        }
+        number
     }
     /// Asserts this is a number, undefined, null, or a boolean.
     pub fn as_number(self) -> f64 {

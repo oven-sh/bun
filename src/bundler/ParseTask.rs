@@ -800,7 +800,7 @@ pub mod parse_worker {
         let topts = unsafe { &mut (*transpiler).options };
 
         match loader {
-            Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts => {
+            Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts | Loader::Python => {
                 let _trace = perf::trace("Bundler.ParseJS");
                 // The empty-AST fallback needs the same options; since `opts`
                 // moves into `.parse()`,
@@ -1538,6 +1538,21 @@ pub mod parse_worker {
         loader: &mut Loader,
         from_plugin: &mut bool,
     ) -> core::result::Result<CacheEntry<'bump>, AnyError> {
+        if *loader == Loader::Python {
+            if let ContentsOrFd::Contents(_) = task.contents_or_fd {
+                log.add_error(None, Loc::EMPTY, b"A Python module has to be a file.");
+                return Err(AnyError::ParserError);
+            }
+            let ctx = task.ctx.expect("ParseTask.ctx unset");
+            let root = &ctx.transpiler().options.root_dir;
+            let stub = crate::python::stub(root, file_path.text, task.is_entry_point, log);
+            *loader = Loader::Js;
+            return Ok(CacheEntry {
+                contents: bump.alloc_slice_copy(&stub.ok_or(AnyError::ParserError)?),
+                file: None,
+            });
+        }
+
         let might_have_on_parse_plugins = 'brk: {
             if task.source_index.is_runtime() {
                 break 'brk false;

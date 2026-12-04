@@ -2371,7 +2371,7 @@ impl BlobExt for Blob {
         let _keep = jsc::EnsureStillAlive(arg);
         let mut fail_if_top_value_is_not_typed_array_like = false;
         match current.js_type_loose() {
-            jsc::JSType::Array | jsc::JSType::DerivedArray => {
+            js_type if js_type.is_array() => {
                 let mut top_iter = jsc::JSArrayIterator::init(current, global)?;
                 might_only_be_one_thing = top_iter.len == 1;
                 if top_iter.len == 0 {
@@ -2499,7 +2499,7 @@ impl BlobExt for Blob {
                     joiner.push_cloned(utf8.slice());
                 }
 
-                jsc::JSType::Array | jsc::JSType::DerivedArray => {
+                js_type if js_type.is_array() => {
                     let mut iter = jsc::JSArrayIterator::init(current, global)?;
                     stack.reserve(iter.len as usize);
 
@@ -2565,7 +2565,7 @@ impl BlobExt for Blob {
                                     }
                                     continue;
                                 }
-                                jsc::JSType::Array | jsc::JSType::DerivedArray => {
+                                js_type if js_type.is_array() => {
                                     let utf8 = item.to_utf8(global)?;
                                     could_have_non_ascii = could_have_non_ascii || utf8.is_owned();
                                     joiner.push_cloned(utf8.slice());

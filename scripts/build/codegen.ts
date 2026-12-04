@@ -32,12 +32,13 @@ import { basename, dirname, relative, resolve } from "node:path";
 import type { Sources } from "../glob-sources.ts";
 import { builtinUsesArguments, emitAotCodegen, guardInputs, hashTableInputs, type EngineSources } from "./aot.ts";
 import { generateBuildOptionsRs } from "./buildOptionsRs.ts";
-import { webkitVersionName, type CodegenFields } from "./config.ts";
+import { FREEBSD_VERSION_DEFAULT, webkitVersionName, type CodegenFields, type Config } from "./config.ts";
 import { BuildError, assert } from "./error.ts";
 import { writeIfChanged } from "./fs.ts";
 import { generateJsonByteClass } from "./jsonByteClass.ts";
 import type { Ninja } from "./ninja.ts";
 import { quote, quoteArgs } from "./shell.ts";
+import { depSourceDir } from "./source.ts";
 import { generateXmlByteClass } from "./xmlByteClass.ts";
 
 // The individual emit functions take these four params. Bundled to keep
@@ -524,6 +525,23 @@ function emitCompressedEmbeds({ n, cfg, o, dirStamp }: Ctx): void {
     // Debug reads the originals at runtime; only release embeds these.
     o.rustInputs.push(out);
   }
+}
+
+/** What src/runtime/python/library.S `.incbin`s. */
+export function emitPythonLibrary(n: Ninja, cfg: Config, sources: Sources, fetched: string[]): string {
+  const script = resolve(cfg.cwd, "src", "codegen", "pack-python-library.ts");
+  const out = resolve(cfg.codegenDir, "python-library.bin");
+  const arch = cfg.arm64 ? "aarch64" : "x86_64";
+  const system = cfg.darwin ? "darwin" : cfg.freebsd ? `freebsd${FREEBSD_VERSION_DEFAULT}` : `linux-${cfg.abi}`;
+  const args = [script, out, depSourceDir(cfg, "cpython"), resolve(cfg.cwd, "src/runtime/python/lib"), arch, system];
+  n.build({
+    outputs: [out],
+    rule: "codegen",
+    inputs: [script, ...sources.python, ...fetched],
+    orderOnlyInputs: [codegenDirStamp(cfg)],
+    vars: { cwd: cfg.cwd, desc: "python-library.bin", args: shJoin(cfg, args) },
+  });
+  return out;
 }
 
 /** The text that `bun lint --rules` and `bun lint --explain` print. Written to `codegenDir`. */

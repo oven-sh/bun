@@ -22,6 +22,8 @@ unsafe extern "C" {
     safe fn JSC__VM__setStartupJITDeferralScale(vm: &VM, scale: f64);
     safe fn JSC__VM__executionForbidden(vm: &VM) -> bool;
     safe fn JSC__VM__notifyNeedTermination(vm: &VM);
+    safe fn JSC__VM__enterOrderedScope(vm: &VM) -> u32;
+    safe fn JSC__VM__leaveOrderedScope(vm: &VM, outer: u32);
     safe fn JSC__VM__isEntered(vm: &VM) -> bool;
     safe fn JSC__VM__terminationException(vm: &VM) -> JSValue;
     safe fn JSC__VM__throwError(vm: &VM, global_object: &JSGlobalObject, value: JSValue);
@@ -35,7 +37,20 @@ bun_opaque::opaque_ffi! {
     pub struct VM;
 }
 
+/// The Python threads of the VM leave these in the reverse order of entering them.
+pub struct OrderedScope<'a>(&'a VM, u32);
+
+impl Drop for OrderedScope<'_> {
+    fn drop(&mut self) {
+        JSC__VM__leaveOrderedScope(self.0, self.1);
+    }
+}
+
 impl VM {
+    pub fn ordered_scope(&self) -> OrderedScope<'_> {
+        OrderedScope(self, JSC__VM__enterOrderedScope(self))
+    }
+
     // Note: `JSC__VM__create` was removed from bindings.cpp (Bun creates
     // its VM via `Zig::GlobalObject::create` → `WebWorker__createVM` instead).
 

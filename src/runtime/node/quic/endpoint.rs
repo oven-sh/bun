@@ -398,7 +398,7 @@ extern "C" fn on_close(socket: *mut uws::udp::Socket) {
 }
 extern "C" fn on_recv_error(_socket: *mut uws::udp::Socket, _errno: c_int, _is_errqueue: c_int) {}
 
-thread_local! {
+bun_core::vm_local! {
     /// A server may advertise another local endpoint's address as its
     /// preferred_address (RFC 9000 sec 9.6).
     static ENDPOINT_REGISTRY: core::cell::RefCell<Vec<*mut QuicEndpoint>> =

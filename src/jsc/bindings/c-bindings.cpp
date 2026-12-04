@@ -687,13 +687,45 @@ extern "C" int __wrap_execve(const char* path, char* const argv[], char* const e
     return rc;
 }
 
+// One bit for each thread id.
+static std::atomic<uint64_t> own_threads[(1 << 22) / 64];
+static std::atomic<int> threads_in_create { 0 };
+
+static int createOwnThread(pthread_t* thread, const pthread_attr_t* attr, void* (*start_routine)(void*), void* arg)
+{
+    int state = PTHREAD_CREATE_JOINABLE;
+    if (attr)
+        pthread_attr_getdetachstate(attr, &state);
+    threads_in_create.fetch_add(1);
+    int rc = __real_pthread_create(thread, attr, start_routine, arg);
+    if (clockid_t clock; !rc && state == PTHREAD_CREATE_JOINABLE && !pthread_getcpuclockid(*thread, &clock)) {
+        unsigned id = ~(clock >> 3);
+        own_threads[id / 64].fetch_or(1ull << id % 64);
+    }
+    threads_in_create.fetch_sub(1);
+    return rc;
+}
+
+// Whether the thread was started by the executable rather than by a library that it loaded.
+extern "C" bool bun_is_own_thread(int id)
+{
+    while (threads_in_create.load())
+        sched_yield();
+    return own_threads[id / 64].load() >> id % 64 & 1;
+}
+
+extern "C" void bun_prepare_for_fork()
+{
+    pthread_atfork(nullptr, nullptr, [] { threads_in_create.store(0); });
+}
+
 // The attempt bound keeps a real limit, hit while an exec never completes, from looping forever.
 static int createThreadUnlessExecIsInFlight(pthread_t* thread, const pthread_attr_t* attr, void* (*start_routine)(void*), void* arg)
 {
     for (int attempt = 0;; attempt++) {
         unsigned generation = execve_generation.load(std::memory_order_seq_cst);
         bool execInFlight = threads_in_execve.load(std::memory_order_seq_cst) > 0;
-        int rc = __real_pthread_create(thread, attr, start_routine, arg);
+        int rc = createOwnThread(thread, attr, start_routine, arg);
         if (rc != EAGAIN || attempt >= 1000)
             return rc;
         if (!execInFlight && threads_in_execve.load(std::memory_order_seq_cst) == 0
@@ -785,6 +817,8 @@ static termios termios_to_restore_later[3];
 extern "C" volatile sig_atomic_t bun_stdio_modified[3] = { 0, 0, 0 };
 #endif
 
+[[maybe_unused]] static bool terminalBelongsToProgram;
+
 extern "C" void bun_restore_stdio()
 {
 
@@ -802,7 +836,7 @@ extern "C" void bun_restore_stdio()
     // run_command / bunx / lifecycle_script_runner — those are all cases
     // where Bun is the foreground session owner and the startup snapshot is
     // the state the user expects back.
-    const bool pipeline_producer = bun_stdio_tty[1] == 0;
+    const bool pipeline_producer = bun_stdio_tty[1] == 0 || terminalBelongsToProgram;
 
     // restore stdio
     for (int32_t fd = 0; fd < 3; fd++) {
@@ -891,6 +925,8 @@ extern "C" struct mach_header __dso_handle;
 #endif
 
 #if OS(LINUX) || OS(DARWIN) || OS(FREEBSD)
+static struct sigaction inheritedExitSignalActions[2];
+
 static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 {
     // Don't use isatty() here. It also fails with EBADF on an open O_PATH descriptor.
@@ -908,6 +944,31 @@ static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
         abort();
 }
 #endif
+
+// Undoes what bun_initialize_process() did to the descriptors and the terminal.
+extern "C" void CrashHandler__ignoreSentSignals(bool);
+extern "C" void bun_hand_over_process()
+{
+    terminalBelongsToProgram = true;
+#if !OS(WINDOWS)
+    static char buffer[4096];
+    setvbuf(stdout, buffer, bun_stdio_tty[1] ? _IOLBF : _IOFBF, sizeof(buffer));
+    CrashHandler__ignoreSentSignals(!ASAN_ENABLED);
+    for (int fd = 0; fd < 3; fd++) {
+        if (bun_is_stdio_null[fd])
+            close(fd);
+    }
+    for (int sig : { SIGTERM, SIGINT }) {
+        struct sigaction sa;
+        if (!sigaction(sig, nullptr, &sa) && sa.sa_handler == onExitSignal)
+            sigaction(sig, &inheritedExitSignalActions[sig == SIGINT], nullptr);
+    }
+#endif
+#if OS(LINUX)
+    for (int fd : inheritedFileDescriptors())
+        unset_cloexec(fd);
+#endif
+}
 
 extern "C" void bun_initialize_process()
 {
@@ -966,8 +1027,8 @@ extern "C" void bun_initialize_process()
         sa.sa_flags = SA_RESETHAND;
         sa.sa_handler = onExitSignal;
 
-        sigaction(SIGTERM, &sa, nullptr);
-        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, &inheritedExitSignalActions[0]);
+        sigaction(SIGINT, &sa, &inheritedExitSignalActions[1]);
     }
 #elif OS(WINDOWS)
     for (int fd = 0; fd <= 2; ++fd) {

@@ -1,0 +1,15 @@
+[package]
+name = "bun_lzma"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bun_core.workspace = true
+bun_highway.workspace = true
+bun_sha_hmac.workspace = true

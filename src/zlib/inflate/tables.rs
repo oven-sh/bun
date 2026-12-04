@@ -192,12 +192,14 @@ impl From<Entry> for DistanceEntry {
 }
 
 /// A code that has more bits than an index of `root` goes on in a subtable.
+#[derive(Clone, Copy)]
 pub(super) struct Table<T, const ROOT: usize, const SUBTABLES: usize> {
     root: [T; ROOT],
     subtables: [T; SUBTABLES],
 }
 
 /// zlib's examples/enough.c finds that 294 and 146 entries are enough for the subtables.
+#[derive(Clone, Copy)]
 pub(super) struct Tables {
     /// Or for the code lengths, until all have been read.
     pub(super) literal_length: Table<Entry, { 1 << LITERAL_LENGTH_BITS }, 512>,

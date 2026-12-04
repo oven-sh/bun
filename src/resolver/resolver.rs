@@ -1470,6 +1470,16 @@ impl<'a> Resolver<'a> {
             });
         }
 
+        if import_path.starts_with(b"python:") && this.opts.target.is_bun() {
+            return ResultUnion::Success(Result {
+                path_pair: PathPair {
+                    primary: Fs::Path::init_with_namespace(import_path, b"python"),
+                    secondary: None,
+                },
+                ..Default::default()
+            });
+        }
+
         match DataURL::parse(import_path) {
             Err(_) => {
                 // Malformed data URL (e.g. "data:" with no comma). For url()

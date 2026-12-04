@@ -254,6 +254,7 @@ pub fn compile(
     options: &EngineOptions,
     texts: &SourceTexts,
     order_file: &[u8],
+    python_code: &[u8],
 ) -> EngineResult {
     let record = options.record;
     let bytes = BunAOTBytes::from_slice(program.as_slice());
@@ -286,6 +287,7 @@ pub fn compile(
             view_function_source,
             release_function_sources,
             BunAOTBytes::from_slice(order_file),
+            BunAOTBytes::from_slice(python_code),
         );
         EngineResult::new(NonNull::new(result).expect("Bun__AOT__compile returned null"))
     }
@@ -495,6 +497,7 @@ unsafe extern "C" {
         view_function_source: unsafe extern "C" fn(*mut c_void, u32) -> *const u8,
         release_function_sources: unsafe extern "C" fn(*mut c_void),
         order_file: BunAOTBytes,
+        python_code: BunAOTBytes,
     ) -> *mut BunAOTResult;
     fn Bun__AOT__resultSection(result: *const BunAOTResult, section: u32) -> BunAOTBytes;
     fn Bun__AOT__freeResult(result: *mut BunAOTResult);

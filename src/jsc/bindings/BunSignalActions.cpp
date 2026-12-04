@@ -526,11 +526,15 @@ static void* const replacementsOfLibcFunctions[numberOfLibcFunctions] = {
 
 } // namespace Bun
 
-#if HANDLES_ACCESS_FAULTS_BY_SIGNAL && !ASAN_ENABLED
+#if (HANDLES_ACCESS_FAULTS_BY_SIGNAL || OS(LINUX)) && !ASAN_ENABLED
 extern "C" void __real_abort();
+extern "C" void CrashHandler__ignoreSentSignals(bool);
 extern "C" void __wrap_abort()
 {
+    CrashHandler__ignoreSentSignals(false);
+#if HANDLES_ACCESS_FAULTS_BY_SIGNAL
     Bun::reinstallCrashHandlerForAbort();
+#endif
     [[clang::musttail]] return __real_abort();
 }
 #endif

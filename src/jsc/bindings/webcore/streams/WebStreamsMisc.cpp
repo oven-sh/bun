@@ -197,11 +197,11 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(!buffer.isDetached());
-    if (!buffer.isDetachable()) [[unlikely]] {
+    if (!buffer.isDetachable() && !buffer.owner()) [[unlikely]] {
         throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that is not detachable"_s);
         return nullptr;
     }
-    if (buffer.isResizableNonShared()) [[unlikely]] {
+    if (buffer.isResizableNonShared() || buffer.owner()) [[unlikely]] {
         // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
         // fixed-length block, then detach the original.
         RefPtr<JSC::ArrayBuffer> copy = JSC::ArrayBuffer::tryCreate(buffer.span());
@@ -209,6 +209,8 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
             throwOutOfMemoryError(globalObject, scope);
             return nullptr;
         }
+        if (buffer.owner())
+            return copy;
         JSC::ArrayBufferContents droppedContents;
         bool detached = buffer.transferTo(vm, droppedContents);
         ASSERT_UNUSED(detached, detached);

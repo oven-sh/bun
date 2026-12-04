@@ -34,3 +34,10 @@ pub(crate) fn write_with(
         append_with(vec, len, write);
     }
 }
+
+/// With the same capacity.
+pub(crate) fn duplicate<T: Copy>(vec: &Vec<T>) -> Result<Vec<T>> {
+    let mut copy = with_room(vec.capacity())?;
+    copy.extend_from_slice(vec);
+    Ok(copy)
+}

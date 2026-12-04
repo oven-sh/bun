@@ -6,7 +6,7 @@ const diffNumbers: (actual: Uint32Array, expected: Uint32Array) => number[] = $b
 );
 
 function validateInput(value, name) {
-  if (!$isJSArray(value)) {
+  if (!$isArray(value)) {
     validateString(value, name);
     return;
   }

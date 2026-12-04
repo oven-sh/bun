@@ -280,6 +280,8 @@ pub(crate) struct Finder {
     entries: Vec<[u32; 2]>,
     /// For each bucket of entries, which one is replaced next.
     oldest: Vec<u8>,
+    /// While it is in the window, all that precedes it is within reach.
+    prefix_end: u32,
 }
 
 impl Finder {
@@ -290,7 +292,27 @@ impl Finder {
             window: Window::starting_at(FIRST_INDEX),
             entries: vec::zeroed(1 << parameters.hash_log)?,
             oldest: vec::zeroed(1 << (parameters.hash_log - parameters.bucket_log))?,
+            prefix_end: 0,
         })
+    }
+
+    /// Indexes what precedes the input.
+    pub(crate) fn load(&mut self, prefix: &[u8]) {
+        let (mut hash, mut ends) = (GearHash::new(&self.parameters), [0; BATCH_LEN]);
+        let mut at = 0;
+        while let Some(rest @ [_, ..]) = prefix.get(at as usize..) {
+            let (fed, count) = hash.feed(rest, &mut ends);
+            for end in ends.iter().take(count).map(|end| at + end) {
+                let start = end.wrapping_sub(self.parameters.min_match);
+                if let Some(hash) = prefix.get(start as usize..end as usize).map(XxHash64::hash) {
+                    let entry = [self.window.next + start, (hash >> 32) as u32];
+                    self.insert(hash as usize & (self.oldest.len() - 1), entry);
+                }
+            }
+            at += fed;
+        }
+        self.window.next += at;
+        self.prefix_end = self.window.next;
     }
 
     pub(crate) fn admit(&mut self, input: &Input<'_>) {
@@ -300,6 +322,7 @@ impl Finder {
     fn make_room_for(&mut self, len: usize) {
         if self.window.would_overflow(len) {
             let by = self.window.lower_indices(0, self.window_log);
+            self.prefix_end = 0;
             for [index, _] in &mut self.entries {
                 *index = index.saturating_sub(by);
             }
@@ -329,6 +352,7 @@ impl Finder {
             // An offset has to be valid up to the end of its match, which may be split.
             let chunk_end = self.window.next + chunk_len as u32;
             let lowest = chunk_end.saturating_sub(1 << self.window_log);
+            let lowest = if lowest > self.prefix_end { lowest } else { 0 };
             self.window.raise_start(lowest.min(self.window.next));
             let lowest = lowest.max(self.window.older_start);
 

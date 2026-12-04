@@ -4856,6 +4856,386 @@ node:zlib.Deflate.prototype, 2 above _processChunk("a", 1)
   throws TypeError: undefined is not an object, stores _events _eventsCount <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype compressed, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype rawContent, read
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype method, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype flags, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype crc32, read
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype name, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype nameBuffer, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype comment, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype size, read
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype compressedSize, read
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype modified, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype mode, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype isSymlink, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype isFile, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype isDirectory, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype content()
+  object Promise <- every receiver
+node:zlib.ZipEntry.prototype content("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipEntry.prototype contentSync()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype contentSync("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype contentIterator()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype contentIterator("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype [Symbol.iterator]()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype [Symbol.iterator]("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype [Symbol.asyncIterator]()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype [Symbol.asyncIterator]("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype [Symbol.dispose]()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype [Symbol.dispose]("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipEntry.prototype [Symbol.asyncDispose]()
+  object Promise <- every receiver
+node:zlib.ZipEntry.prototype [Symbol.asyncDispose]("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype writable, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype comment, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype has()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype has("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype get()
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype get("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype getSync()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype getSync("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype stream()
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype stream("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype addEntry()
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype addEntry("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype add()
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype add("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype addEntrySync()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype addEntrySync("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype addSync()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype addSync("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype delete()
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype delete("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype deleteSync()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype deleteSync("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype compact()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype compact("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype compactSync()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype compactSync("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype keys()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype keys("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype values()
+  object  <- every receiver
+node:zlib.ZipFile.prototype values("a", 1)
+  object  <- every receiver
+node:zlib.ZipFile.prototype valuesSync()
+  object  <- every receiver
+node:zlib.ZipFile.prototype valuesSync("a", 1)
+  object  <- every receiver
+node:zlib.ZipFile.prototype entries()
+  object  <- every receiver
+node:zlib.ZipFile.prototype entries("a", 1)
+  object  <- every receiver
+node:zlib.ZipFile.prototype entriesSync()
+  object  <- every receiver
+node:zlib.ZipFile.prototype entriesSync("a", 1)
+  object  <- every receiver
+node:zlib.ZipFile.prototype size, read
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype forEach()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received undefined <- every receiver
+node:zlib.ZipFile.prototype forEach("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received type string ('a') <- every receiver
+node:zlib.ZipFile.prototype forEachSync()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received undefined <- every receiver
+node:zlib.ZipFile.prototype forEachSync("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received type string ('a') <- every receiver
+node:zlib.ZipFile.prototype close()
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype close("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype closeSync()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype closeSync("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype [Symbol.asyncIterator]()
+  object  <- every receiver
+node:zlib.ZipFile.prototype [Symbol.asyncIterator]("a", 1)
+  object  <- every receiver
+node:zlib.ZipFile.prototype [Symbol.iterator]()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  object  <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype [Symbol.iterator]("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  object  <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype [Symbol.toStringTag], read
+  string <- every receiver
+node:zlib.ZipFile.prototype [Symbol.asyncDispose]()
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype [Symbol.asyncDispose]("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipFile.prototype [Symbol.dispose]()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipFile.prototype [Symbol.dispose]("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype writable, read
+  true <- every receiver
+node:zlib.ZipBuffer.prototype comment, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype has()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "name" argument must be of type string. Received undefined <- every receiver
+node:zlib.ZipBuffer.prototype has("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype get()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "name" argument must be of type string. Received undefined <- every receiver
+node:zlib.ZipBuffer.prototype get("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype addEntry()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "entry" argument must be an instance of ZipEntry. Received undefined <- every receiver
+node:zlib.ZipBuffer.prototype addEntry("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: The "entry" argument must be an instance of ZipEntry. Received type string ('a') <- every receiver
+node:zlib.ZipBuffer.prototype add()
+  object Promise <- every receiver
+node:zlib.ZipBuffer.prototype add("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipBuffer.prototype addSync()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "filename" argument must be of type string. Received undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype addSync("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received type number (1) <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype delete()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "name" argument must be of type string. Received undefined <- every receiver
+node:zlib.ZipBuffer.prototype delete("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype clear()
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype clear("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype keys()
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype keys("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype values()
+  object  <- every receiver
+node:zlib.ZipBuffer.prototype values("a", 1)
+  object  <- every receiver
+node:zlib.ZipBuffer.prototype entries()
+  object  <- every receiver
+node:zlib.ZipBuffer.prototype entries("a", 1)
+  object  <- every receiver
+node:zlib.ZipBuffer.prototype size, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype forEach()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received undefined <- every receiver
+node:zlib.ZipBuffer.prototype forEach("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received type string ('a') <- every receiver
+node:zlib.ZipBuffer.prototype toBuffer()
+  object Promise <- every receiver
+node:zlib.ZipBuffer.prototype toBuffer("a", 1)
+  object Promise <- every receiver
+node:zlib.ZipBuffer.prototype toBufferSync()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype toBufferSync("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype [Symbol.iterator]()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  object  <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype [Symbol.iterator]("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  object  <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype [Symbol.toStringTag], read
+  string <- every receiver
+node:zlib.ZipBuffer.prototype [Symbol.dispose]()
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:zlib.ZipBuffer.prototype [Symbol.dispose]("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 "
 `;
 

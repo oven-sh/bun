@@ -670,6 +670,12 @@ declare function $ERR_ASYNC_CALLBACK(name): TypeError;
 declare function $ERR_AMBIGUOUS_ARGUMENT(arg, message): TypeError;
 declare function $ERR_INVALID_FD_TYPE(type): TypeError;
 declare function $ERR_IP_BLOCKED(ip): Error;
+declare function $ERR_ZIP_ARCHIVE_TOO_LARGE(message: string): RangeError;
+declare function $ERR_ZIP_ENTRY_NOT_FOUND(quotedName: string): Error;
+declare function $ERR_ZIP_ENTRY_TOO_LARGE(message: string): RangeError;
+declare function $ERR_ZIP_INVALID_ARCHIVE(message: string): Error;
+declare function $ERR_ZIP_NOT_WRITABLE(): TypeError;
+declare function $ERR_ZIP_UNSUPPORTED_FEATURE(message: string): Error;
 
 declare function $ERR_IPC_CHANNEL_CLOSED(): Error;
 declare function $ERR_IPC_DISCONNECTED(): Error;

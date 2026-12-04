@@ -1722,16 +1722,6 @@ impl<'p, 's> Checker<'p, 's> {
         circular.get(&self.task, &alias).is_none() && self.enter(Query::AliasTarget(alias))
     }
 
-    /// `findResolutionCycleStartIndex(alias, TypeSystemPropertyNameAliasTarget) >= 0`
-    pub(super) fn is_alias_target_in_progress(&self, alias: Sym) -> bool {
-        let visible = &self.stack[self.resolution_start.min(self.stack.len())..];
-        visible.contains(&Query::AliasTarget(alias))
-    }
-
-    pub(super) fn is_any_alias_target_in_progress(&self) -> bool {
-        (self.stack.iter()).any(|q| matches!(q, Query::AliasTarget(_)))
-    }
-
     /// The end of `resolveAlias`, after `enter_alias_target(alias)`. Returns `false` if
     /// `popTypeResolution` found a cycle, which makes `aliasTarget` `unknownSymbol`.
     pub(super) fn leave_alias_target(&mut self, alias: Sym) -> bool {

@@ -2928,7 +2928,7 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             name,
             meaning,
             &mut InTables(self),
-            crate::check::errors::SuggestionGlobals::Searched,
+            None,
         );
     }
 

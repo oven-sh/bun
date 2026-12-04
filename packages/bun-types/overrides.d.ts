@@ -370,7 +370,7 @@ declare module "node:tls" {
     /**
      * Override the trusted CA certificates. The default is the list of
      * well-known CAs curated by Mozilla; setting this option replaces
-     * that list entirely.
+     * that list entirely. An empty array trusts no CA.
      */
     ca?: string | Buffer | NodeJS.TypedArray | Bun.BunFile | Array<string | Buffer | Bun.BunFile> | undefined;
     /**

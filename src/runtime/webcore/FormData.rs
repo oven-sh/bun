@@ -99,6 +99,19 @@ fn essence(mime_type: &[u8]) -> &[u8] {
     strings::trim(&mime_type[..end], b" \t")
 }
 
+/// Whether `declared` says what `text/javascript;charset=utf-8` says.
+fn is_utf8_javascript(declared: &[u8]) -> bool {
+    let essence = essence(declared);
+    let parameters = declared.strip_prefix(essence).unwrap_or(declared);
+    matches!(
+        (essence.strip_prefix(b"text/")).or_else(|| essence.strip_prefix(b"application/")),
+        Some(b"javascript" | b"x-javascript" | b"ecmascript" | b"x-ecmascript")
+    ) && matches!(
+        strings::trim(parameters, b"; \t"),
+        b"" | b"charset=utf-8" | b"charset=\"utf-8\""
+    )
+}
+
 /// The type of a name that a browser would run. `.html`, `a.html.`, `a.html::$DATA` and `a.html?` can all end up as one.
 fn executable_type(filename: &[u8]) -> Option<MimeType::MimeType> {
     let name = strings::trim_right(filename, b". /\\");
@@ -179,8 +192,10 @@ pub(crate) fn to_js_from_multipart_data(
                     declared.clear();
                 }
                 if let Some(mime) = type_over_declared(filename_str, &declared, value_str) {
+                    blob.content_type_was_set.set(
+                        essence(&mime.value) == b"text/javascript" && is_utf8_javascript(&declared),
+                    );
                     blob.content_type.set(BlobContentType::from(mime));
-                    blob.content_type_was_set.set(false);
                 } else if !declared.is_empty() {
                     blob.content_type
                         .set(BlobContentType::Owned(declared.into()));

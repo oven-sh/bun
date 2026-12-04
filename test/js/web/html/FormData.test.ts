@@ -984,6 +984,7 @@ describe.each(["after", "before"])("a multipart file part with Content-Type %s C
     ["a.png", "text/html", "content", "text/html"],
     ["a.webm", "audio/webm", "content", "audio/webm"],
     ["a.ts", "video/mp2t", "content", "video/mp2t"],
+    ["a.js", "text/javascript", "content", "text/javascript"],
     ["notes", "text/plain", "BM: milk", "text/plain"],
     ["a.html", "Text/HTML; Charset=X", "content", "text/html; charset=x"],
     ["a.xml", "text/xml", "content", "text/xml"],
@@ -1019,6 +1020,10 @@ describe.each(["after", "before"])("a multipart file part with Content-Type %s C
     ["a.html/x/..", "image/png", "content", "text/html;charset=utf-8"],
     ["a.html.", "application/octet-stream", "GIF89a", "text/html;charset=utf-8"],
     ["a.js", "image/png", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "image/javascript", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "application/javascript; charset=shift_jis", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "application/javascript; charset=shift_jis; charset=utf-8", "content", "text/javascript;charset=utf-8"],
+    ["a.html", "application/javascript", "content", "text/html;charset=utf-8"],
     ["a.xml", "video/x+xml", "content", "application/xml"],
     ["a.svg", "image/png", "content", "image/svg+xml"],
     ["a.xhtml", "image/png", "content", "application/xhtml+xml"],
@@ -1047,6 +1052,37 @@ describe.each(["after", "before"])("a multipart file part with Content-Type %s C
       forwarded: type && type === declared.toLowerCase() ? type : null,
       text,
     });
+  });
+
+  it.each([
+    ["a.js", "application/javascript"],
+    ["a.js", "Application/JavaScript; Charset=UTF-8"],
+    ["a.js", 'application/javascript;charset="utf-8"'],
+    ["a.mjs", "application/x-javascript"],
+    ["a.cjs", "application/ecmascript"],
+    ["a.js", "application/x-ecmascript"],
+    ["a.js", "text/x-javascript"],
+    ["a.js", "text/ecmascript"],
+    ["a.js", "text/x-ecmascript"],
+  ])("named %s and sent as %s is JavaScript, and that's no guess", async (filename, declared) => {
+    const lines = [`Content-Disposition: form-data; name="file"; filename="${filename}"`, `Content-Type: ${declared}`];
+    if (order === "before") lines.reverse();
+    const formData = await new Response(`--b\r\n${lines.join("\r\n")}\r\n\r\n1\r\n--b--\r\n`, {
+      headers: { "Content-Type": "multipart/form-data; boundary=b" },
+    }).formData();
+    const file = formData.get("file") as File;
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response(file, { headers: { forwarded: String(req.headers.get("content-type")) } }),
+    });
+    const { headers } = await fetch(server.url, { method: "PUT", body: file });
+    const type = "text/javascript;charset=utf-8";
+    expect({
+      type: file.type,
+      forwarded: headers.get("forwarded"),
+      served: headers.get("content-type"),
+      disposition: headers.get("content-disposition"),
+    }).toEqual({ type, forwarded: type, served: type, disposition: null });
   });
 });
 

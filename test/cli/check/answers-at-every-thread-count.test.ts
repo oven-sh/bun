@@ -280,6 +280,22 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "d.js(2,13): error TS2339: Property 'q' does not exist on type '{ a: any; }'.",
     ],
   },
+  "an import that only the message of an earlier file uses": {
+    files: {
+      "a.ts":
+        "import { f } from './b';\nimport type { S, T, U } from './d';\nimport { C } from './c';\nexport const v = { a: f };\nC;\n",
+      "b.ts": "export function f(y?: T) {}\n",
+      "c.ts": "import { v } from './a';\nexport const C: number = v;\n",
+      "d.ts": "export type S = 1;\nexport type T = 2;\nexport type U = 3;\n",
+    },
+    options: { noUnusedLocals: true },
+    errors: [
+      "a.ts(2,15): error TS6196: 'S' is declared but never used.",
+      "a.ts(2,21): error TS6196: 'U' is declared but never used.",
+      "b.ts(1,23): error TS2304: Cannot find name 'T'.",
+      "c.ts(2,14): error TS2322: Type '{ a: (y?: T) => void; }' is not assignable to type 'number'.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

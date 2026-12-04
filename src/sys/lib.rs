@@ -3097,6 +3097,21 @@ mod posix_impl {
     pub(crate) fn recv_non_block_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {
         recv_uninit(fd, buf, MSG_DONTWAIT)
     }
+    /// What a `recv` of one byte would return, with the byte left in the socket.
+    pub fn peek_non_block(fd: Fd) -> Maybe<usize> {
+        let mut byte = [MaybeUninit::uninit()];
+        recv_uninit(fd, &mut byte, MSG_DONTWAIT | libc::MSG_PEEK)
+    }
+    /// `FIONREAD`.
+    pub fn readable_bytes(fd: Fd) -> Maybe<usize> {
+        let mut count: libc::c_int = 0;
+        check!(
+            // SAFETY: FIONREAD writes one `int`.
+            unsafe { libc::ioctl(fd.native(), libc::FIONREAD, &raw mut count) },
+            Tag::ioctl
+        );
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
     /// `MSG_DONTWAIT | MSG_NOSIGNAL` so a broken-pipe write
     /// returns EPIPE instead of raising SIGPIPE.
     pub fn send_non_block(fd: Fd, buf: &[u8]) -> Maybe<usize> {
@@ -3779,9 +3794,21 @@ fn pread_no_restore_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>, off: i64) ->
 }
 
 #[cfg(unix)]
-pub fn recv_non_block_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
+pub fn recv_non_block_buf(fd: Fd, cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
+    recv_non_block_buf_max(fd, cursor, usize::MAX)
+}
+
+#[cfg(unix)]
+pub fn recv_non_block_buf_max(
+    fd: Fd,
+    mut cursor: BorrowedCursor<'_, u8>,
+    max: usize,
+) -> Maybe<usize> {
+    let len = cursor.capacity().min(max);
     // SAFETY: as in `read_buf`.
-    unsafe { recv_non_block_uninit(fd, cursor.as_mut()).inspect(|&n| _ = cursor.advance(n)) }
+    unsafe {
+        recv_non_block_uninit(fd, &mut cursor.as_mut()[..len]).inspect(|&n| _ = cursor.advance(n))
+    }
 }
 
 /// Shared inner loop for `read_to_end_into` / `read_to_end_with_array_list`:

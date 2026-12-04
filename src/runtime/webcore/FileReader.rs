@@ -244,6 +244,17 @@ impl FileReader {
         this.on_read_result(result);
     }
 
+    /// Does now what the armed poll would do later: the exit of the child can be ahead of it. Returns whether it read.
+    #[cfg(unix)]
+    pub(crate) fn read_before_exit(&self) -> bool {
+        if !self.started.get() || self.reader.is_done() || !self.reader.has_pending_read() {
+            return false;
+        }
+        self.reader.reset_turn_budget();
+        Self::read(&self.ref_guard(), None);
+        true
+    }
+
     fn on_read_result(&self, result: ReadResult) {
         match result {
             ReadResult::Pending => {}
@@ -361,6 +372,9 @@ impl FileReader {
         if file_type == FileType::Socket {
             self.reader.update_flags(|f| f.insert(ReaderFlags::SOCKET));
         }
+
+        #[cfg(unix)]
+        self.reader.update_flags(|f| f.insert(ReaderFlags::PULLED));
 
         self.started.set(true);
 

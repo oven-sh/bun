@@ -2,6 +2,8 @@ use core::cell::{Cell, OnceCell};
 use core::mem;
 #[cfg(unix)]
 use core::ops::ControlFlow;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use bun_core::vec::BorrowedBuf;
 #[cfg(unix)]
@@ -11,6 +13,8 @@ use bun_sys::Fd;
 use bun_sys::{self as sys, MaybeOwnedFile};
 
 use crate::max_buf::MaxBuf;
+#[cfg(unix)]
+use crate::pipe_read_scratch::PIPE_READ_BUFFER_SIZE;
 use crate::pipes::{Chunk, ReadState};
 #[cfg(unix)]
 use crate::pipes::{FileType, PipeHandle};
@@ -76,6 +80,8 @@ bitflags::bitflags! {
         const KEEP_ALIVE               = 1 << 10; // default true
         /// A read failed with a non-retry errno. Set before the bytes read ahead of the failure are delivered, so a pull from inside that delivery cannot read the fd past the error. `start()`, `unpause()` and `from()` keep it: only `reset()` clears it.
         const READ_FAILED              = 1 << 11;
+        /// POSIX: the owner asks for reads from inside the delivery of a chunk, so those that no poll event started share the `TurnBudget` of the turn. Without it each call has its own, and takes all that was queued when it began.
+        const PULLED                   = 1 << 12;
     }
 }
 
@@ -195,6 +201,87 @@ impl BufferedReader {
 // PosixBufferedReader
 // ──────────────────────────────────────────────────────────────────────────
 
+/// What one turn of the event loop gives the reads of a socket, so that a writer that never lets it run dry cannot hold the loop.
+#[cfg(unix)]
+#[derive(Default)]
+struct TurnBudget {
+    turn: Cell<u64>,
+    reads: Cell<u32>,
+    spent: Cell<Duration>,
+    /// What is left of the bytes that were queued when the budget ran out. They are read in this turn, so the reader stops where it would have if the writer had paused there.
+    owed: Cell<Option<usize>>,
+    /// One `recv` of a Unix socket goes on for as long as the writer adds to the queue and the buffer has room: 256 KiB of 1-byte writes take it over 300 ms. Set once one did: a turn then takes what is queued and no more.
+    chases_writer: Cell<bool>,
+}
+
+#[cfg(unix)]
+impl TurnBudget {
+    /// As libuv: https://github.com/libuv/libuv/blob/v1.51.0/src/unix/stream.c#L1036-L1039
+    const MAX_READS: u32 = 32;
+    const MAX_TIME: Duration = Duration::from_millis(2);
+    /// Linux charges each write its overhead against the socket buffer, so short writes cannot queue this much.
+    const QUEUED_BY_LONG_WRITES: usize = 64 * 1024;
+
+    fn renew(&self) {
+        self.reads.set(0);
+        self.spent.set(Duration::ZERO);
+        self.owed.set(None);
+    }
+
+    fn is_spent(&self) -> bool {
+        self.chases_writer.get()
+            || self.owed.get().is_some()
+            || self.reads.get() >= Self::MAX_READS
+            || self.spent.get() >= Self::MAX_TIME
+    }
+
+    /// The first read of a turn is always made, whatever `FIONREAD` says.
+    fn is_paid(&self) -> bool {
+        self.owed.get() == Some(0) && self.reads.get() > 0
+    }
+
+    fn queued(fd: Fd) -> usize {
+        sys::readable_bytes(fd).unwrap_or(0)
+    }
+
+    /// `EAGAIN` once the turn has had its share. The poll is level-triggered and brings the rest.
+    fn recv(&self, fd: Fd, buf: BorrowedCursor<'_, u8>) -> sys::Result<usize> {
+        let mut max = PIPE_READ_BUFFER_SIZE;
+        if self.is_spent() {
+            let mut queued = if self.is_paid() { 0 } else { Self::queued(fd) };
+            if self.owed.get().is_none() {
+                self.owed.set(Some(queued));
+            }
+            // The peek finds an EOF or an error, which no count shows.
+            if queued == 0 && sys::peek_non_block(fd)? > 0 {
+                if self.is_paid() {
+                    return Err(sys::Error::retry().with_fd(fd));
+                }
+                queued = Self::queued(fd);
+            }
+            if queued >= Self::QUEUED_BY_LONG_WRITES {
+                self.chases_writer.set(false);
+            }
+            if queued > 0 {
+                max = max.min(queued);
+            }
+        }
+
+        let start = Instant::now();
+        let result = sys::recv_non_block_buf_max(fd, buf, max);
+        let took = start.elapsed();
+        self.reads.update(|reads| reads.saturating_add(1));
+        self.spent.update(|spent| spent.saturating_add(took));
+        if took > Self::MAX_TIME {
+            self.chases_writer.set(true);
+        }
+        if let (Some(owed), Ok(n)) = (self.owed.get(), &result) {
+            self.owed.set(Some(owed.saturating_sub(*n)));
+        }
+        result
+    }
+}
+
 /// Shared borrows only: a consumer of a chunk can reach the reader again.
 #[cfg(unix)]
 pub struct PosixBufferedReader {
@@ -204,6 +291,7 @@ pub struct PosixBufferedReader {
     buffer: Cell<Vec<u8>>,
     offset: Cell<usize>,
     limit: ReadLimit,
+    budget: TurnBudget,
     flags: Cell<ReaderFlags>,
     maxbuf: OnceCell<RefPtr<MaxBuf>>,
 }
@@ -217,6 +305,7 @@ impl PosixBufferedReader {
             buffer: Cell::default(),
             offset: Cell::new(0),
             limit: ReadLimit::default(),
+            budget: TurnBudget::default(),
             flags: Cell::new(ReaderFlags::new()),
             maxbuf: OnceCell::new(),
         }
@@ -229,6 +318,8 @@ impl PosixBufferedReader {
         self.buffer.take();
         self.offset.set(0);
         self.set_limit(None);
+        self.budget.renew();
+        self.budget.chases_writer.set(false);
         self.flags.set(ReaderFlags::new());
     }
 
@@ -257,6 +348,9 @@ impl PosixBufferedReader {
     pub fn from(&self, other: &PosixBufferedReader) {
         self.handle.take_from(&other.handle);
         self.rwf_unsupported.set(other.rwf_unsupported.get());
+        self.budget
+            .chases_writer
+            .set(other.budget.chases_writer.get());
         self.take_state_from(other);
     }
 
@@ -495,6 +589,22 @@ impl PosixBufferedReader {
         Some((self.get_fd(), self.get_file_type()))
     }
 
+    /// The next read takes all that is queued now, whatever this turn has read.
+    pub fn reset_turn_budget(&self) {
+        self.budget.renew();
+    }
+
+    /// A poll event always renews it: a saturated loop polls more than once in a turn.
+    fn renew_budget(&self, ev: &EventLoopHandle, file_type: FileType, polled: bool) {
+        if file_type != FileType::Socket {
+            return;
+        }
+        let turn = ev.loop_().iteration_number();
+        if self.budget.turn.replace(turn) != turn || polled || !self.has_flag(ReaderFlags::PULLED) {
+            self.budget.renew();
+        }
+    }
+
     /// For a read that no poll event started. A used-up limit is reported without reading, so there is nothing to wait for.
     fn readiness(&self, file_type: FileType, fd: Fd) -> bun_core::Pollable {
         if file_type == FileType::Pipe && !self.limit.reached() {
@@ -517,7 +627,7 @@ impl PosixBufferedReader {
                 i64::try_from(self.offset.get()).expect("int cast"),
             ),
             FileType::File => sys::read_buf(fd, buf.reborrow()),
-            FileType::Socket => sys::recv_non_block_buf(fd, buf.reborrow()),
+            FileType::Socket => self.budget.recv(fd, buf.reborrow()),
             FileType::NonblockingPipe | FileType::Pipe => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
@@ -628,6 +738,7 @@ impl PosixBufferedReader {
         if let bun_core::Pollable::NotReady = self.readiness(file_type, fd) {
             return (0, ReadState::Progress, self.register_poll(ev));
         }
+        self.renew_budget(&ev, file_type, false);
         let (n, stop) = match self.read_once_into(file_type, fd, dst) {
             ReadOnce::Read(n, stop) => (n, stop),
             ReadOnce::Stop(stop) => (0, Some(stop)),
@@ -672,6 +783,7 @@ impl<'a> ReadLoop<'a> {
         streaming: bool,
     ) -> Result<Self, ReadResult> {
         let (fd, file_type) = reader.begin_read().ok_or(ReadResult::Pending)?;
+        reader.renew_budget(ev, file_type, event.is_some());
         let received_hup = match event {
             Some(event) => {
                 bun_sys::syslog!("onPoll({}) = {}", fd, event.size_or_offset);

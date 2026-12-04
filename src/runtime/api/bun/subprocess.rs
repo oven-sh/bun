@@ -656,6 +656,21 @@ impl Subprocess<'_> {
             }
         }
 
+        #[cfg(unix)]
+        if !this_jsvalue.is_empty() {
+            for get_cached in [js::stdout_get_cached, js::stderr_get_cached] {
+                if let Some(reader) = get_cached(this_jsvalue)
+                    .and_then(crate::webcore::ReadableStream::from_js_direct)
+                    .and_then(|stream| stream.ptr.file())
+                    && reader.read_before_exit()
+                    && !jsc_vm.jsc_vm().is_entered()
+                {
+                    // In a task (the waiter thread's) the read is no checkpoint, so the stream has not pulled again.
+                    let _ = jsc_vm.event_loop().drain_microtasks();
+                }
+            }
+        }
+
         let mut stdin: Option<NonNull<FileSink>> = if matches!(self.stdin.get(), Writable::Pipe(_))
             && self.flags.get().contains(Flags::IS_STDIN_A_READABLE_STREAM)
         {

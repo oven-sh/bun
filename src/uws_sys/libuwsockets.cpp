@@ -1187,6 +1187,12 @@ extern "C"
   {
     return (struct us_loop_t *)uWS::Loop::get();
   }
+#ifndef _WIN32
+  bool uws_try_create_thread_loop()
+  {
+    return uWS::Loop::tryGet() != nullptr;
+  }
+#endif
 
   void uws_res_uncork(int ssl, uws_res_r res)
   {

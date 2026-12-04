@@ -572,6 +572,26 @@ void WorkerMessagingProxy::postFailedToStartErrorToWorkerObject()
     });
 }
 
+void WorkerMessagingProxy::postInitFailedErrorToWorkerObject(String&& reason)
+{
+    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, m_loaderLoopKind, [protectedThis = Ref { *this }, reason = WTF::move(reason).isolatedCopy()](ScriptExecutionContext& context) {
+        RefPtr workerObject = protectedThis->m_workerObject;
+        if (!workerObject)
+            return;
+        String message = makeString("Worker initialization failure: "_s, reason);
+        ErrorEvent::Init init;
+        switch (protectedThis->m_options.kind) {
+        case WorkerOptions::Kind::Web:
+            init.message = makeString("Error: "_s, message);
+            break;
+        case WorkerOptions::Kind::Node:
+            init.error = Bun::createError(context.globalObject(), Bun::ErrorCode::ERR_WORKER_INIT_FAILED, message);
+            break;
+        }
+        workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
+    });
+}
+
 void WorkerMessagingProxy::workerGlobalScopeDestroyed(int32_t exitCode, bool stoppedByParent)
 {
     // Last thing the worker thread does with this object. If the parent context is gone the task is
@@ -625,6 +645,15 @@ void WorkerMessagingProxy::workerGlobalScopeDestroyedInternal(int32_t exitCode, 
     }
 
     releaseWorkerThread();
+
+    // The ports that the worker never received close now, or their peers keep this loop alive.
+    m_options.dataMessagePorts.clear();
+    Deque<MessageWithMessagePorts> undelivered;
+    {
+        Locker locker { m_toWorker.lock };
+        undelivered = std::exchange(m_toWorker.queue, {});
+    }
+
     m_scriptExecutionContext = nullptr;
 }
 

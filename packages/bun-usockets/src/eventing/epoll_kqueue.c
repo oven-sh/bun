@@ -792,6 +792,8 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
 
     us_free(a->machport_buf);
     us_free(a);
+    /* Mach sets no errno, and the caller of us_create_loop reads one. */
+    errno = ENOMEM;
     return NULL;
 }
 

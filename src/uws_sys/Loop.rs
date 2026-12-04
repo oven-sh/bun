@@ -393,6 +393,19 @@ pub use c::us_wakeup_loop;
 
 unsafe extern "C" {
     fn bun_free_loop_at_thread_exit();
+    #[cfg(not(windows))]
+    safe fn uws_try_create_thread_loop() -> bool;
+}
+
+/// Creates the loop that `Loop::get` returns on this thread. `Loop::get` ends the process
+/// where this returns the errno.
+#[cfg(not(windows))]
+pub fn try_create_thread_loop() -> Result<(), c_int> {
+    if uws_try_create_thread_loop() {
+        Ok(())
+    } else {
+        Err(bun_core::ffi::errno())
+    }
 }
 
 /// Frees this thread's uws loop. Call after everything registered on it is gone.

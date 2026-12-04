@@ -96,6 +96,8 @@ pub struct SocketAddress {
 }
 
 pub use bun_uws_sys::loop_::free_thread_loop;
+#[cfg(not(windows))]
+pub use bun_uws_sys::loop_::try_create_thread_loop;
 
 #[unsafe(no_mangle)]
 extern "C" fn BUN__warn__extra_ca_load_failed(filename: CStrRef<'_>, error_msg: CStrRef<'_>) {

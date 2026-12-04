@@ -452,10 +452,15 @@ test("--explain lists what a comment silenced", async () => {
   });
 });
 
+test("a build that computes no such warning calls no comment stale", async () => {
+  const text = `// bun-ignore TS100064\nrequire(${path});\n`;
+  expect(await build({ "main.cjs": text }, ["main.cjs"], ["--aot-allow-code-from-disk"])).toEqual(nothing);
+});
+
 // The second comment stands where no build warns. A plain build knows that, and the build with the flag can't.
 const withNeedlessComment = `// bun-ignore TS100064\nrequire(${path});\n// bun-ignore TS100064\nconsole.log(1);\n`;
 const inAPlainBuild = file(withNeedlessComment);
-test("a build that computes no such warning calls no comment stale", async () => {
+test("a build that computes no such warning keeps quiet of a comment that a plain build calls stale", async () => {
   expect(await saidOf(inAPlainBuild)).toEqual({
     said: [`line 3: ${stale("the build reports no TS100064 on the line it applies to")}`],
     exitCode: 0,

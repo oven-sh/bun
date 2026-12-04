@@ -132,8 +132,9 @@ def part(name, plan_, shard):
         tool = prove if hasattr(*prove.specifications(name), "kernels") else __import__("prove_ir")
         if not tool.main():
             sys.exit(1)
+    names = [it for it in names if proved.is_complete or not re.search("avx512|AVX3", it)]
     # Not if this machine has other headers or compilers than the one that made the plan.
-    for it in names * (proved.is_complete and build.fingerprints.keys() <= module["code"].keys()):
+    for it in names * (build.fingerprints.keys() <= module["code"].keys()):
         proved.add(bytes.fromhex(module["keys"][it]))
 
 

@@ -179,7 +179,7 @@ fn description_of(alphabet_size: usize, percent: u32) -> Description {
 
 #[inline(always)]
 fn costs_of(mut sums: Sums, description: &Description) -> Lanes<i32> {
-    let mut costs = [0; _];
+    let mut added = [0; _];
     reprice(
         &mut sums,
         0,
@@ -188,9 +188,9 @@ fn costs_of(mut sums: Sums, description: &Description) -> Lanes<i32> {
         &[0; _],
         u32::MAX,
         &mut [0; _],
-        &mut costs,
+        &mut added,
     );
-    costs
+    added
 }
 
 /// For a prefix code and its symbols. See [`Prices::description`].

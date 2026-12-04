@@ -14,7 +14,7 @@ The differences come from doing the work at build time. The executable only cont
 | [Reads files next to its source](#files-beside-your-code)         | Embed them with `--asset`                  |
 | [Starts a copy of itself](#start-a-copy-of-your-program)          | Leave the script path out of the arguments |
 | [Imports a path it builds at runtime](#dynamic-imports)           | Start the path with a folder               |
-| [Reads `process.env.NODE_ENV`](#build-time-constants)             | Set it when you build                      |
+| [Reads `process.env.NODE_ENV`](#build-time-constants)             | Set it when you build, too                 |
 | [Patches built-ins](#built-in-objects-are-read-only) like `Array` | Add methods instead of replacing them      |
 | [Uses `eval` or `new Function`](#code-from-strings)               | Keep that code out of hot paths            |
 | [Hooks `require()`](#loader-hooks-and-the-module-cache)           | Use `paths` in `tsconfig.json`             |
@@ -54,14 +54,16 @@ bun compile ./render.js
 warn: TS100098: This reads "template.html", but the executable has no file at that path. Embed it with --asset template.html
 ```
 
+The same goes for your source code. To read a compiled file as text, pass it to `--asset` or import it `with { type: "text" }`.
+
 <Note>
-  Try your executable on a machine that doesn't have your source code. `__dirname` is the folder you built in, so on
-  your own machine it still finds files that you forgot to embed.
+  Try your executable on a machine that doesn't have your source code. `__dirname` points to where the file was when you
+  built, so on your own machine it still finds files that you forgot to embed.
 </Note>
 
 ### Embedded files are read-only
 
-Writing to an embedded file or folder fails with `EROFS` or `ENOENT`. Keep caches, uploads and databases in a real folder, such as the working directory or `os.tmpdir()`.
+Writing to a path under `import.meta.dir` fails with `EROFS`. `__dirname` is a real path, so a write there goes to disk if the folder exists and fails with `ENOENT` if it doesn't. Keep caches, uploads and databases somewhere else, such as the working directory or `os.tmpdir()`.
 
 ### Files for other programs
 
@@ -74,7 +76,9 @@ spawn("python3", [path.join(root, "tool.py")]);
 
 ### Files that packages read
 
-When a package reads one of its own files, such as a font or its `package.json`, the build embeds the file for you. It does the same for your project's `package.json`. Dotfiles, lockfiles and symlinks always need `--asset`. `--explain` lists the files that the build embedded this way.
+When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
+
+To read your own `package.json`, `import` it or pass `--asset package.json`.
 
 A few packages build their paths at runtime, so they need your help:
 
@@ -90,7 +94,7 @@ bun compile ./app.ts ./node_modules/thread-stream/lib/worker.js ./node_modules/p
 
 ## Paths
 
-Compiled files live in a virtual folder, `/$bunfs/root` (`B:\~BUN\root` on Windows), with the same layout as your source. The root is the folder of your entry point. With several entry points or `--asset` paths, it's the folder they have in common. Use `--root` to choose it yourself.
+Compiled files live in a virtual folder, `/$bunfs/root` (`B:\~BUN\root` on Windows), with the same layout as your source. The root is the folder of your entry point, or the folder that `--root` names.
 
 | In `lib/inner.js`                          | In an executable                        |
 | ------------------------------------------ | --------------------------------------- |
@@ -102,7 +106,11 @@ Compiled files live in a virtual folder, `/$bunfs/root` (`B:\~BUN\root` on Windo
 | `__dirname`, `__filename`                  | Where the file was when you built       |
 | `process.execPath`                         | The executable                          |
 
-`import.meta.main`, `require.main === module` and `process.argv[1] === __filename` work as they do under `bun run`.
+To check whether a file is the entry point, use `import.meta.main` or `require.main === module`. Comparing `process.argv[1]` with `__filename` only works when you write the comparison out directly, not through a helper function.
+
+### Files above the root
+
+More entry points, and `--asset` paths inside the working directory, move the root up to the folder they all share. Anything still above the root, like a `node_modules` next to `src`, lives under `/$bunfs/_.._`.
 
 A path that starts from `import.meta.dir` can only go one folder above the root. To reach further up, pass a higher `--root` or start from `__dirname`.
 
@@ -111,11 +119,15 @@ A path that starts from `import.meta.dir` can only go one folder above the root.
 `process.execPath` is your executable, and it always runs your entry point. Leave the script path out when you spawn it, or the child gets that path as its first argument.
 
 ```ts
-const args = Bun.isStandaloneExecutable ? ["child"] : [Bun.main, "child"];
-spawn(process.execPath, args);
+if (process.argv[2] === "child") {
+  runChild();
+} else {
+  const args = Bun.isStandaloneExecutable ? ["child"] : [Bun.main, "child"];
+  spawn(process.execPath, args);
+}
 ```
 
-`fork()` runs your entry point too, whichever file you pass. To run another file, use a [`Worker`](/runtime/workers), or pick what to do from `process.argv`.
+`fork()` runs your entry point too, whichever file you pass. The child finds that path in `process.argv[2]`. Unless your program checks for it, each child forks another. To run a different file, use a [`Worker`](/runtime/workers).
 
 ## Dynamic imports
 
@@ -157,21 +169,22 @@ The build warns about paths like these (`TS100064`). Once you've checked that th
 
 Loading a module that the build didn't include throws `MODULE_NOT_FOUND`, or `ERR_MODULE_NOT_FOUND` from `import()`. Optional dependencies like `try { require(name) } catch {}` still work.
 
-| To load                                        | Do this                                     |
-| ---------------------------------------------- | ------------------------------------------- |
-| One of your files                              | Pass it as another entry point              |
-| A package with a dynamic name                  | Pass its main file as another entry point   |
-| A `node:` or `bun:` module with a dynamic name | Import it by name somewhere in your program |
-| A Worker with a dynamic path                   | Pass its file as another entry point        |
-| JSON, TOML, YAML or text from disk             | Use an absolute path                        |
-| Code from disk                                 | Build with `--aot-allow-code-from-disk`     |
-| One package from `./node_modules` on disk      | Build with `--external <package>`           |
+| To load                                        | Do this                                                      |
+| ---------------------------------------------- | ------------------------------------------------------------ |
+| One of your files                              | Pass it as another entry point                               |
+| One of your files, from `process.cwd()`        | Start the path from `import.meta.dir` or `__dirname` instead |
+| A package with a dynamic name                  | Pass its main file as another entry point                    |
+| A `node:` or `bun:` module with a dynamic name | Import it by name somewhere in your program                  |
+| A Worker with a dynamic path                   | Pass its file as another entry point                         |
+| JSON, TOML, YAML or text from disk             | Use an absolute path                                         |
+| Code from disk                                 | Build with `--aot-allow-code-from-disk`                      |
+| One package from disk                          | Build with `--external <package> --aot-allow-code-from-disk` |
 
 ```bash terminal icon="terminal"
 bun compile ./app.ts './extra/*.ts' ./node_modules/pg/lib/index.js
 ```
 
-Bun interprets the code that it loads from disk. That code can't import your compiled files, and it gets its own copy of every package it imports.
+Bun interprets the code that it loads from disk. That code can't import your compiled files, and it gets its own copy of every package it imports. Bun looks for external packages from the working directory.
 
 `require.resolve()` and `import.meta.resolve()` return a path, but they don't add the file to the executable.
 
@@ -179,7 +192,7 @@ Next.js and Angular load your pages by dynamic paths. [Libraries](/compiler/libr
 
 ## Build-time constants
 
-The build replaces `process.env.NODE_ENV`, `process.platform` and `process.arch` with their values, as `bun build --compile` does. Setting `NODE_ENV` when you run the executable is too late:
+The build replaces `process.env.NODE_ENV`, `process.platform` and `process.arch` with their values, as `bun build --compile` does. Setting `NODE_ENV` when you run the executable doesn't change `process.env.NODE_ENV`:
 
 ```ts env.ts icon="/icons/typescript.svg"
 console.log(process.env.NODE_ENV);
@@ -198,6 +211,8 @@ Set it when you build, or pass `--production`:
 ```bash terminal icon="terminal"
 NODE_ENV=production bun compile ./env.ts
 ```
+
+The build only replaces those exact expressions. `const { NODE_ENV } = process.env` and `Bun.env.NODE_ENV` still read the environment at runtime, so keep setting the variable there as well.
 
 ## Built-in objects are read-only
 
@@ -227,20 +242,21 @@ TypeError: Cannot assign to Array.prototype.push because built-in objects are re
 
 You can:
 
-- Add a method or property: `Array.prototype.last`, `Math.tau`, `BigInt.prototype.toJSON`
+- Add a method or property: `Array.prototype.last`, `Math.tau`, `BigInt.prototype.toJSON`, `Error.prototype.toJSON`
 - Polyfill what's missing: `Array.prototype.at ??= at`
 - Extend a built-in class: `class List extends Array {}`
 - Replace what tests usually mock: `Date.now`, `Math.random`, `JSON.parse`, `JSON.stringify`, `fetch`, timers, `console.*`, `process.exit`, `process.emit`
-- Patch `node:` modules: `fs.readFileSync`, `http.request`
+- Patch most exports of `node:` modules: `fs.readFileSync`, `http.request`
 - Replace other globals: `globalThis.Promise = Bluebird`
 - Freeze a prototype: `Object.freeze(Object.prototype)`
 
 You can't:
 
 - Replace or delete most existing members of JavaScript's built-ins: `Array.prototype.push`, `Promise.prototype.then`, `Object.keys`
-- Replace or delete members of `Buffer`, `Blob`, `Request`, `Response`, `Headers` and `URL`
+- Replace or delete most methods of `Buffer`, `Blob`, `Request`, `Response`, `Headers`, `URL` and `URLSearchParams`
+- Replace `createRequire` in `node:module`, or what `process` inherits: `Object.getPrototypeOf(process).on`
 - Add anything to `Object.prototype`
-- Add a member that the language looks up by itself: `Array.prototype.then`, `Array.prototype.toJSON`, `Array.prototype[Symbol.toPrimitive]`
+- Add some members that the language looks up by itself: `Array.prototype.then`, `Array.prototype.toJSON`, `Array.prototype[Symbol.toPrimitive]`
 - Change what a built-in inherits from: `Object.setPrototypeOf(Array.prototype, null)`
 - Replace these globals: `Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Symbol`, `RegExp`, `Map`, `Set`, `WeakSet`, `Math`, `JSON`, `Reflect`, `Proxy`, `Atomics`, `ArrayBuffer`, the typed arrays, `globalThis`, `process`
 - Change `process.versions`, `process.release` or `process.isBun`
@@ -294,18 +310,19 @@ void Bun.$;
 
 ## WebAssembly
 
-The build compiles `.wasm` files that you import or embed with `--asset`, and modules that are in your source as base64 strings. Bun interprets modules that your program downloads or generates at runtime, and they run much slower than under `bun run`.
+The build compiles `.wasm` files that you import or read by a constant path, and modules that are in your source as base64 strings. Bun interprets modules that your program downloads, generates or finds by a dynamic path, and they run much slower than under `bun run`.
 
 ## Loader hooks and the module cache
 
 The build resolves every `import`, and every `require()` of a constant path, ahead of time. Hooks into the module loader don't see those, and each module runs once.
 
-| In your program                                                 | In an executable              |
-| --------------------------------------------------------------- | ----------------------------- |
-| `Module._resolveFilename`, `Module._extensions`, `Bun.plugin()` | Only called for dynamic paths |
-| `delete require.cache[path]`, `require.cache[path] = entry`     | No effect                     |
-| `Object.keys(require.cache)`                                    | Doesn't list compiled modules |
-| Tracers that patch modules as they load, like OpenTelemetry's   | Instrument nothing            |
+| In your program                                                 | In an executable                                     |
+| --------------------------------------------------------------- | ---------------------------------------------------- |
+| `Module._resolveFilename`, `Module._extensions`, `Bun.plugin()` | Only called for dynamic paths                        |
+| `delete require.cache[path]`, `require.cache[path] = entry`     | No effect on your files and packages                 |
+| `require.cache["url"] = entry`, for a built-in module           | Works with a literal key, throws with a computed one |
+| `Object.keys(require.cache)`                                    | Doesn't list compiled modules                        |
+| Tracers that patch modules as they load, like OpenTelemetry's   | Instrument nothing                                   |
 
 For path aliases, use `paths` in `tsconfig.json` or `imports` in `package.json`. To transform files, pass [plugins](/bundler/plugins) to `Bun.build()`.
 
@@ -317,7 +334,9 @@ An executable is a bundle, so it reads two `package.json` fields the way `bun bu
 
 ### `"main"` and `"module"`
 
-If a package has both fields and no `"exports"`, `import` loads `"module"` in an executable and `"main"` under `bun run`. The two files usually export the same things. If they don't, put `"main"` first:
+If a package has both fields and no `"exports"`, `import` loads `"module"` in an executable and `"main"` under `bun run`. Once any file calls `require()` on the package, every import of it loads `"main"`.
+
+The two files usually export the same things. If they don't, put `"main"` first:
 
 ```bash terminal icon="terminal"
 bun compile ./app.ts --main-fields main --main-fields module
@@ -340,6 +359,7 @@ Some packages set the field even though they do work when they load. If a polyfi
 Errors nearly always have the same class and line numbers as under `bun run`. What differs:
 
 - Paths in stack traces are relative to the folder you built in, like `./src/server.ts:12:9`.
+- Stack frames show the name you gave a function in your source, even if code changes `fn.name` later.
 - Uncaught errors print without the source excerpt.
 - Messages that quote your code can be worded differently, so check `error.name` or use `instanceof` instead of matching `error.message`.
 - `fn.toString()` returns the function as you wrote it, without types. `bun run` returns the transpiled code.
@@ -351,51 +371,57 @@ TypeError: null is not an object (evaluating 'o.a.c')    default
 TypeError: null is not an object (evaluating 'null.c')   --no-compile-function-source
 ```
 
-## Language
+## Language and modules
 
-A few corners of the language behave differently.
+These differences are rare, and most of them come without a warning.
 
-| In your program                                   | `bun run`                               | An executable                        |
-| ------------------------------------------------- | --------------------------------------- | ------------------------------------ |
-| Reading a `const` before its declaration runs     | Can return the value                    | Throws a `ReferenceError`            |
-| `{ function inner() {} }` in sloppy-mode CommonJS | `inner` stays inside the block          | `inner` is visible after the block   |
-| `fn.caller` and `fn.arguments`                    | The caller and the arguments            | `null`                               |
-| `useDefineForClassFields`                         | From the working directory's `tsconfig` | From the `tsconfig` nearest the file |
+| In your program                                           | `bun run`                               | An executable                        |
+| --------------------------------------------------------- | --------------------------------------- | ------------------------------------ |
+| Reading a `const` before its declaration runs             | Can return the value                    | Throws a `ReferenceError`            |
+| `{ function inner() {} }` in sloppy-mode CommonJS         | `inner` stays inside the block          | `inner` is visible after the block   |
+| `fn.caller` and `fn.arguments`, outside strict mode       | The caller and the arguments            | `null`                               |
+| `useDefineForClassFields`                                 | From the working directory's `tsconfig` | From the `tsconfig` nearest the file |
+| `require("./notes.txt")`                                  | An object with the text as `default`    | The text                             |
+| `export { default } from "./a.txt" with { type: "json" }` | Ignores the `type`                      | Parses the file as JSON              |
+| `import()` in an ES module that `require()` loads         | Runs during the `require()`             | Runs after it returns, as in Node.js |
 
 ## Not supported
 
-| Feature                                                                | Instead                                                                  |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Cross-compiling with `--target`                                        | Build on the target platform, or pass `--no-aot`                         |
-| [Macros](/bundler/macros)                                              | Pass `--no-aot`                                                          |
-| Breakpoints and `debugger`                                             | Debug the source with `bun --inspect-brk ./app.ts`                       |
-| `--inspect` in `BUN_OPTIONS`, `BUN_INSPECT`                            | Build with `--compile-inspector`                                         |
-| `--preload` or `--import` in `BUN_OPTIONS`, `preload` in `bunfig.toml` | Import the file from your entry point                                    |
-| `--unhandled-rejections` or `--sql-preconnect` in `BUN_OPTIONS`        | Pass the flag at build time with `--compile-exec-argv`                   |
-| `ShadowRealm`                                                          | Use a `node:vm` context                                                  |
-| `cc()` from `bun:ffi`, on Linux 6.7 and later                          | Compile the C file first, then `dlopen()` it                             |
-| `?raw` and `?url` imports                                              | Use `with { type: "text" }` or `with { type: "file" }`                   |
-| `console.*` diagnostics channels for the global `console`              | Replace the methods of `console`, or log through `new console.Console()` |
-| More than 32 GB of objects in one thread                               | Build with `--aot-huge-heap`                                             |
+| Feature                                                         | Instead                                                                  |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Cross-compiling with `--target`                                 | Build on the target platform, or pass `--no-aot`                         |
+| [Macros](/bundler/macros)                                       | Pass `--no-aot`                                                          |
+| Breakpoints and `debugger`                                      | Debug the source with `bun --inspect-brk ./app.ts`                       |
+| `--inspect` in `BUN_OPTIONS`, `BUN_INSPECT`                     | Build with `--compile-inspector`                                         |
+| `--preload` or `--import` in `BUN_OPTIONS`                      | Import the file from your entry point                                    |
+| `preload` in `bunfig.toml`                                      | Bun ignores it. Import the file from your entry point                    |
+| The same, with `--no-compile-function-source` or `--obfuscate`  | The executable won't start. Build with `--no-compile-autoload-bunfig`    |
+| `--unhandled-rejections` or `--sql-preconnect` in `BUN_OPTIONS` | Pass the flag at build time with `--compile-exec-argv`                   |
+| `ShadowRealm`                                                   | Use a `node:vm` context                                                  |
+| `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                             |
+| `?raw` and `?url` imports                                       | Use `with { type: "text" }` or `with { type: "file" }`                   |
+| `console.*` diagnostics channels for the global `console`       | Replace the methods of `console`, or log through `new console.Console()` |
+| More than 32 GB of objects in one thread                        | Build with `--aot-huge-heap`                                             |
+| A program past a compiler limit (`TS100057`, `TS100202`)        | Pass `--no-aot`                                                          |
 
 ## Build warnings
 
 A warning doesn't stop the build, but the line it points at may fail at runtime.
 
-| Code                               | Cause                                                           | Fix                                                         |
-| ---------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------- |
-| `TS100014`                         | Code changes a built-in object                                  | [Add instead of replacing](#built-in-objects-are-read-only) |
-| `TS100064`                         | An import path isn't a constant                                 | [Check that the file is included](#dynamic-imports)         |
-| `TS100080`                         | Code hooks the module loader                                    | [Remove the hook](#loader-hooks-and-the-module-cache)       |
-| `TS100082`                         | The build can't tell which file a Worker starts from            | Pass the file as another entry point                        |
-| `TS100087`                         | A path from `import.meta` goes too far above the root           | Start the path from `__dirname`                             |
-| `TS100089`                         | A dynamic path may name data files that aren't included         | Add the folder or the extension to the path                 |
-| `TS100091`, `TS100092`, `TS100093` | Code changes `require.cache`, or passes it along                | [Remove the change](#loader-hooks-and-the-module-cache)     |
-| `TS100098`, `TS100172`             | Code reads a file that isn't embedded, or passes its path along | Embed it with `--asset`                                     |
-| `TS100099`                         | `Bun.resolveSync()` names a file that isn't included            | Pass the file as another entry point                        |
-| `TS100165`                         | Code reads a symlink inside an `--asset` folder                 | Pass the symlink to `--asset` as well                       |
-| `TS100173`                         | Code needs the file on disk                                     | [Ship it next to the executable](#files-for-other-programs) |
-| `TS100174`                         | A package searches for a `package.json` that isn't embedded     | Embed it with `--asset`                                     |
-| `TS100175`                         | A package lists a folder that is only partly embedded           | Embed the folder with `--asset`                             |
-| `TS100177`                         | The `type` option of a `require()` isn't a literal              | Write it out: `require("./a.json", { type: "file" })`       |
-| `TS100302`                         | Code reads `fn.caller` or `fn.arguments`                        | [Both are always `null`](#language)                         |
+| Code                               | Cause                                                           | Fix                                                                                                                                          |
+| ---------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TS100014`                         | Code changes a built-in object                                  | [Add instead of replacing](#built-in-objects-are-read-only)                                                                                  |
+| `TS100064`                         | An import path isn't a constant                                 | [Check that the file is included](#dynamic-imports)                                                                                          |
+| `TS100080`                         | Code hooks the module loader                                    | [Remove the hook](#loader-hooks-and-the-module-cache)                                                                                        |
+| `TS100082`                         | The build can't tell which file a Worker starts from            | Pass the file as another entry point                                                                                                         |
+| `TS100087`                         | A path from `import.meta` goes too far above the root           | Start the path from `__dirname`                                                                                                              |
+| `TS100089`                         | A dynamic path may name data files that aren't included         | Add the folder or the extension to the path                                                                                                  |
+| `TS100091`, `TS100092`, `TS100093` | Code changes `require.cache`, or passes it along                | [Remove the change](#loader-hooks-and-the-module-cache)                                                                                      |
+| `TS100098`, `TS100172`             | Code reads a file that isn't embedded, or passes its path along | Embed it with `--asset`                                                                                                                      |
+| `TS100099`                         | `Bun.resolveSync()` names a file that isn't included            | Pass the file as another entry point                                                                                                         |
+| `TS100165`                         | Code reads a symlink inside an `--asset` folder                 | Pass the symlink to `--asset` as well                                                                                                        |
+| `TS100173`                         | Code needs the file on disk                                     | [Ship it next to the executable](#files-for-other-programs). For `fork()`, see [Start a copy of your program](#start-a-copy-of-your-program) |
+| `TS100174`                         | A package searches for a `package.json` that isn't embedded     | Embed it with `--asset`                                                                                                                      |
+| `TS100175`                         | A package lists a folder that is only partly embedded           | Embed the folder with `--asset`                                                                                                              |
+| `TS100177`                         | The `type` option of a `require()` isn't a literal              | Write it out: `require("./a.json", { type: "file" })`                                                                                        |
+| `TS100302`                         | Code reads `fn.caller` or `fn.arguments`                        | [Pass the value as an argument](#language-and-modules)                                                                                       |

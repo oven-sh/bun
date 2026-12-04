@@ -52516,6 +52516,10 @@
     "windows": 360,
     "windows-aarch64": 470
   },
+  "cli/check/cycles-through-parameter-defaults.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/cycles-through-resolved-calls.test.ts": {
     "default": 640,
     "asan": 1500,

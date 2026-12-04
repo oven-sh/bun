@@ -1,0 +1,188 @@
+// What a misplaced `export =` exports is still resolved. For that, a path that fails past its first name is checked,
+// and so is a class expression, without its members unless an import of the file itself gets there first.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { run } from "../../aot/harness/run";
+
+const compilerOptions = {
+  strict: true,
+  noEmit: true,
+  target: "esnext",
+  module: "esnext",
+  moduleResolution: "bundler",
+  lib: ["esnext"],
+  types: [],
+};
+
+type Case = { name: string; files: Record<string, string>; errors: string[] };
+// The errors are those of TypeScript 7.0.2.
+const cases: Case[] = [
+  {
+    name: "a missing property of an object",
+    files: { "a.ts": "export {};\nconst c = { a: 1 };\n{ export = c.z; }\n" },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,14): error TS2339: Property 'z' does not exist on type '{ a: number; }'.",
+    ],
+  },
+  {
+    name: "a missing property of a property",
+    files: { "a.ts": "export {};\nconst c = { a: 1 };\n{ export = c.a.z; }\n" },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,16): error TS2339: Property 'z' does not exist on type 'number'.",
+    ],
+  },
+  {
+    name: "a missing member of a namespace",
+    files: { "a.ts": "export {};\nnamespace N { export const a = 1; }\nif (1) { export = N.z; }\n" },
+    errors: [
+      "a.ts(3,10): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,21): error TS2339: Property 'z' does not exist on type 'typeof N'.",
+    ],
+  },
+  {
+    name: "a missing member of an enum",
+    files: { "a.ts": "export {};\nenum E { A }\n{ export = E.q; }\n" },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,14): error TS2339: Property 'q' does not exist on type 'typeof E'.",
+    ],
+  },
+  {
+    name: "a private property",
+    files: { "a.ts": "export {};\nclass C { private static v = 1; }\n{ export = C.v; }\n" },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,14): error TS2341: Property 'v' is private and only accessible within class 'C'.",
+    ],
+  },
+  {
+    name: "a value of type unknown",
+    files: { "a.ts": "export {};\nlet u: unknown;\n{ export = u.z; }\n" },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,12): error TS18046: 'u' is of type 'unknown'.",
+    ],
+  },
+  {
+    name: "a property that exists",
+    files: { "a.ts": "export {};\nconst c = { a: 1 };\n{ export = c.a; }\n" },
+    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "in a function",
+    files: { "a.ts": "export {};\nconst c = { a: 1 };\nfunction f() { export = c.z; }\n" },
+    errors: [
+      "a.ts(3,16): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  },
+  {
+    name: "a class that extends a missing name",
+    files: { "a.ts": "export {};\n{ export = class extends Missing {}; }\n" },
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,26): error TS2304: Cannot find name 'Missing'.",
+    ],
+  },
+  {
+    name: "a class that extends a missing property",
+    files: { "a.ts": "export {};\nconst c = { a: 1 };\n{ export = class extends c.z {}; }\n" },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,28): error TS2339: Property 'z' does not exist on type '{ a: number; }'.",
+    ],
+  },
+  {
+    name: "a class that implements a missing name",
+    files: { "a.ts": "export {};\n{ export = class implements Missing {}; }\n" },
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,29): error TS2304: Cannot find name 'Missing'.",
+    ],
+  },
+  {
+    name: "the members of a class",
+    files: { "a.ts": 'export {};\n{ export = class { x: number = "a"; }; }\n' },
+    errors: ["a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "the members of a class in a file that imports itself",
+    files: { "a.ts": 'import * as self from "./a";\n{ export = class { x: number = "a"; }; }\n' },
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,20): error TS2322: Type 'string' is not assignable to type 'number'.",
+    ],
+  },
+  {
+    name: "the members of a class in a file that another one imports",
+    files: {
+      "a.ts": 'export {};\n{ export = class { x: number = "a"; }; }\n',
+      "0.ts": 'import * as a from "./a";\na;\n',
+    },
+    errors: ["a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "a missing property in a file that another one imports",
+    files: {
+      "a.ts": "export {};\nconst c = { a: 1 };\n{ export = c.z; }\n",
+      "0.ts": 'import * as a from "./a";\na;\n',
+    },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,14): error TS2339: Property 'z' does not exist on type '{ a: number; }'.",
+    ],
+  },
+  {
+    name: "a message that discards the errors of a class",
+    files: {
+      "a.ts":
+        'export {};\nfunction f(x: typeof f["a"]): x is Missing { return true; }\n{ export = class extends y {}; }\n',
+    },
+    errors: [
+      "a.ts(2,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
+      "a.ts(2,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  },
+  {
+    name: "a message behind the class that discards them",
+    files: {
+      "a.ts":
+        'export {};\n{ export = class extends y {}; }\nfunction f(x: typeof f["a"]): x is Missing { return true; }\n',
+    },
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
+      "a.ts(3,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
+    ],
+  },
+  {
+    name: "a missing name before that message",
+    files: {
+      "a.ts":
+        'export {};\nmissing;\nfunction f(x: typeof f["a"]): x is Missing { return true; }\n{ export = class extends y {}; }\n',
+    },
+    errors: [
+      "a.ts(2,1): error TS2304: Cannot find name 'missing'.",
+      "a.ts(3,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
+      "a.ts(3,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
+      "a.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(4,26): error TS2304: Cannot find name 'y'.",
+    ],
+  },
+];
+
+test.concurrent.each(cases)("$name", async ({ files, errors }) => {
+  using dir = tempDir("check-misplaced-export-equals-expressions", {
+    "tsconfig.json": JSON.stringify({ compilerOptions, files: Object.keys(files).sort() }),
+    ...files,
+  });
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  const told = (stdout + stderr).split("\n").filter(line => line.includes(": error TS"));
+  expect(told).toEqual(errors);
+  expect(exitCode).toBe(1);
+});

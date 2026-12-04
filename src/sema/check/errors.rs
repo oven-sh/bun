@@ -1740,17 +1740,19 @@ impl Checker<'_, '_> {
             },
             _ => false,
         };
-        let is_only_alias = aliases()
-            .filter(|&alias| files.decls_of(alias).iter().any(may_depend_on_alias))
-            .nth(1)
-            .is_none();
+        let is_only_alias = || {
+            aliases()
+                .filter(|&alias| files.decls_of(alias).iter().any(may_depend_on_alias))
+                .nth(1)
+                .is_none()
+        };
         let first = missing.iter().filter_map(|it| it.1).min();
         if first.is_some() {
             let until = files.rank_of_file(file) as usize;
             let is_imported = (files.order.iter().take(until.saturating_add(1))).any(|&other| {
                 let importer = files.module(other);
                 let may_resolve = match other == file {
-                    true => !is_only_alias,
+                    true => !is_only_alias(),
                     false => !importer.is_leaf,
                 };
                 may_resolve
@@ -1764,10 +1766,72 @@ impl Checker<'_, '_> {
             }
         }
         let first = first.unwrap_or(u32::MAX);
-        match is_only_alias && missing.iter().any(|it| it.0.is_some()) {
+        let first = first.min(self.first_mark_of_missing(file));
+        match missing.iter().any(|it| it.0.is_some()) && is_only_alias() {
             true => first.min(self.first_import_of_missing(file, module, &missing)),
             false => first,
         }
+    }
+
+    /// The first identifier of `file` whose check calls `markNodeAssignments` where that looks up an assigned name that
+    /// isn't found, with an `import a = b.c` in reach.
+    fn first_mark_of_missing(&self, file: FileId) -> u32 {
+        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
+        if bound.import_equals_scope.is_empty() {
+            return u32::MAX;
+        }
+        let declares_alias = |scope: ScopeId| {
+            bound
+                .table(bound.scopes[scope.idx()].locals)
+                .iter()
+                .any(|&(_, id)| {
+                    matches!(bound.symbol(id).decls.first(), Some(&Decl::ImportEquals(i))
+                        if matches!(hir[i].target, ImportEqualsTarget::Entity(_)))
+                        && files.resolve_alias(files.sym(file, id)).is_none()
+                })
+        };
+        let is_alias_in_reach = |scope: ScopeId| {
+            std::iter::successors(scope.some(), |at| bound.scopes[at.idx()].parent.some())
+                .any(declares_alias)
+        };
+        let value = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+        let missing: Vec<Node> = (bound.free_idents.iter())
+            .filter(|&&(e, scope)| {
+                let target = || bound.get_assignment_target_kind(hir, e);
+                matches!(hir[e].kind, ExprKind::Ident(name)
+                    if target() != AssignmentKind::None
+                        && files.resolve_name(file, scope, name, value).is_none()
+                        && is_alias_in_reach(scope))
+            })
+            .map(|it| hir.node(it.0))
+            .collect();
+        if missing.is_empty() {
+            return u32::MAX;
+        }
+        let marks = |e: ExprId, symbol: crate::bind::SymbolId| {
+            let Some(function) = self.function_that_declares(file, symbol) else {
+                return false;
+            };
+            let marked = std::iter::once(function).collect();
+            (missing.iter()).any(|&name| super::flow::is_marked(hir, &marked, name))
+                && !bound.is_unchecked(e.idx())
+                && !self.is_never_checked(hir[e].pos)
+                && self.deferral_depth(file, e) == 0
+        };
+        (0..hir.exprs.len())
+            .map(|i| ExprId(i as u32))
+            .filter(|&e| {
+                let symbol = bound.symbol_of_expr(e);
+                matches!(hir[e].kind, ExprKind::Ident(_))
+                    && symbol.is_some()
+                    && bound.get_assignment_target_kind(hir, e) != AssignmentKind::Definite
+                    && (self.is_declared_without_initializer(file, e)
+                        || self.is_captured_with_outer_flow(file, symbol, e))
+                    && marks(e, symbol)
+            })
+            .map(|e| hir[e].pos)
+            .min()
+            .unwrap_or(u32::MAX)
     }
 
     /// The first import of `file` from itself that resolves one of the exports `missing`.
@@ -2977,7 +3041,37 @@ impl Checker<'_, '_> {
                         Some((_, Decl::ImportEquals(_)))
                     ),
                 };
-                if asks_for_type && is_import_equals() {
+                // `tryGetQualifiedNameAsValue` evaluates the members of an enum that doesn't export the name.
+                let is_of_enum = || {
+                    // The tree of another file may have been freed.
+                    if self.task.file != Some(candidate.file) {
+                        return false;
+                    }
+                    let (file, bound) = (candidate.file, self.bound(candidate.file));
+                    match files.decls_of(candidate)[..] {
+                        [(of, Decl::ImportEquals(i))] if of == file => {
+                            match self.hir(file)[i].target {
+                                ImportEqualsTarget::Entity(names) if !names.is_empty() => {
+                                    let scope = bound.import_equals_scope[i.idx()];
+                                    let name = self.hir(file)[names.at(0)].text;
+                                    let found = (files.resolve_name(
+                                        file,
+                                        scope,
+                                        name,
+                                        SymFlags::NAMESPACE,
+                                    ))
+                                    .filter(|_| scope.is_some());
+                                    found.is_some_and(|it| {
+                                        files.flags(it).intersects(SymFlags::ENUM)
+                                    })
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                if asks_for_type && is_import_equals() || is_of_enum() {
                     let _ = self.type_of_symbol(candidate);
                 }
                 self.check_target_of_alias_symbol(candidate);

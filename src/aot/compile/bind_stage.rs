@@ -1836,9 +1836,9 @@ impl Build<'_> {
                 let held = program_files.into_iter();
                 let held = held.filter(|(file, _)| left_out.files.binary_search(file).is_err());
                 self.started_workers.program_files = held.map(|(_, paths)| paths).collect();
+                self.started_workers.prefixed_forms =
+                    encode_prefixed_forms(view.files(), view.sources);
                 if !self.options.aot.runs_in_place {
-                    self.started_workers.prefixed_forms =
-                        encode_prefixed_forms(view.files(), view.sources);
                     self.started_workers.names_followed = collect_names_followed(
                         view.files(),
                         view.sources,

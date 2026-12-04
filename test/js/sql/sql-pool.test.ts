@@ -30,6 +30,9 @@ const unlessPending = (promise: PromiseLike<string>, later: PromiseLike<unknown>
   Promise.race([promise, later.then(() => "pending")]);
 
 const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+// Says that a reservation is held up to this call. The pool releases a reservation whose handle was collected, and a
+// local that nothing reads again does not keep its value across an await.
+const stillHeld = (..._reservations: Bun.ReservedSQL[]) => {};
 
 class Calls {
   count = 0;
@@ -368,6 +371,7 @@ for (const server of servers) {
         );
         await close(reserved, id);
         expect(await Promise.all(waiting)).toEqual([true, true, true]);
+        stillHeld(reserved);
       });
 
       test("only the connection that closed is replaced", async () => {
@@ -379,6 +383,7 @@ for (const server of servers) {
         await endSession(lostId);
         expect([keptId, lostId]).not.toContain(await waiting);
         expect(await sessionId(kept)).toBe(keptId);
+        stillHeld(lost);
       });
 
       test("a statement on a closed reservation does not run on the connection that replaced it", async () => {

@@ -1,6 +1,6 @@
 import { Socket as _BunSocket, TCPSocketListener } from "bun";
 import { heapStats } from "bun:jsc";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, jest } from "bun:test";
 import {
   blackholePortSource,
   bunEnv,
@@ -18,7 +18,8 @@ import {
 } from "harness";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { getEventListeners, once } from "node:events";
 import fs from "node:fs";
 import {
   type AddressInfo,
@@ -685,7 +686,7 @@ it("should handle connection error", done => {
   let errored = false;
 
   // @ts-ignore
-  const socket = connect(55555, "127.0.0.1", () => {
+  const socket = connect(1, "127.0.0.1", () => {
     done(new Error("Should not have connected"));
   });
 
@@ -695,11 +696,11 @@ it("should handle connection error", done => {
     }
     errored = true;
     expect(error).toBeDefined();
-    expect(error.message).toBe("connect ECONNREFUSED 127.0.0.1:55555");
+    expect(error.message).toBe("connect ECONNREFUSED 127.0.0.1:1");
     expect((error as any).code).toBe("ECONNREFUSED");
     expect((error as any).syscall).toBe("connect");
     expect((error as any).address).toBe("127.0.0.1");
-    expect((error as any).port).toBe(55555);
+    expect((error as any).port).toBe(1);
   });
 
   socket.on("connect", () => {
@@ -1068,6 +1069,56 @@ describe.concurrent("'timeout' is emitted with a write that does not move", () =
       for (const socket of accepted) socket.destroy();
       server.close();
     }
+  });
+});
+
+describe.each([
+  ["net", connect],
+  ["tls", tlsConnect as typeof connect],
+])("%s.connect()", (_, dial) => {
+  it("validates options.host before it calls options.lookup", () => {
+    const lookup = jest.fn();
+    for (const [host, code] of [
+      [1, "ERR_INVALID_ARG_TYPE"],
+      ["\0", "ERR_INVALID_ARG_VALUE"],
+      ["a\0b", "ERR_INVALID_ARG_VALUE"],
+    ]) {
+      for (const options of [{}, { lookup }]) {
+        expect(() => dial({ host, port: 0, ...options } as any)).toThrow(
+          expect.objectContaining({ code, message: expect.stringContaining("options.host") }),
+        );
+      }
+    }
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("destroys the socket that it does not return", async () => {
+    const { signal } = new AbortController();
+    const sockets: Socket[] = [];
+    const onSocket = ({ socket }: any) => void sockets.push(socket);
+    subscribe("net.client.socket", onSocket);
+    try {
+      expect(() => dial({ port: -1, signal })).toThrow(expect.objectContaining({ code: "ERR_SOCKET_BAD_PORT" }));
+    } finally {
+      unsubscribe("net.client.socket", onSocket);
+    }
+    expect(sockets.map(socket => socket.destroyed)).toEqual([true]);
+    await once(sockets[0], "close");
+    expect(getEventListeners(signal, "abort")).toEqual([]);
+  });
+
+  it("leaves options.handle open when it throws", () => {
+    const handle = { close: jest.fn() };
+    expect(() => dial({ port: -1, handle } as any)).toThrow(expect.objectContaining({ code: "ERR_SOCKET_BAD_PORT" }));
+    expect(handle.close).not.toHaveBeenCalled();
+  });
+
+  it("closes the socket when options.signal aborts, also without an 'error' listener", async () => {
+    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    dial({ host: "localhost", port: 0, lookup() {}, signal: controller.signal }).on("close", resolve);
+    controller.abort();
+    expect(await promise).toBe(true);
   });
 });
 
@@ -3282,10 +3333,20 @@ it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TI
 // The writev fast path is `#[cfg(unix)]`, and on Windows the amount a send
 // accepts is machine dependent, so the buffered precondition cannot be built there.
 describe.skipIf(isWindows)("socket write while data is buffered natively", () => {
-  // Counts received bytes per fill value. STALL_ON_ACCEPT=1 blocks the loop on
-  // accept so the kernel buffers stay full while the client writes.
+  const blockUntil = /* js */ `
+    function blockUntil(file) {
+      for (const end = Date.now() + 60_000; !existsSync(file); Bun.sleepSync(1)) {
+        if (Date.now() > end) throw new Error("nobody wrote " + file);
+      }
+    }
+  `;
+
+  // Counts received bytes per fill value. It never reads while the client writes, or the kernel could take all of a
+  // write: it waits for the file "drain", reads as many bytes as that says, writes "drained", and waits for "rest".
   const serverFixture = /* js */ `
+    import { existsSync, readFileSync, writeFileSync } from "node:fs";
     import net from "node:net";
+    ${blockUntil}
     const KNOWN = [0x61, 0x69, 0x73]; // 'a', 'i', 's'
     const counts = { a: 0, i: 0, s: 0, other: 0 };
     const runs = [];
@@ -3325,9 +3386,14 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
       c.on("end", done);
       c.on("close", done);
       c.on("error", done);
-      if (process.env.STALL_ON_ACCEPT === "1") {
-        Bun.sleepSync(1500);
-      }
+      blockUntil("drain");
+      const toDrain = Number(readFileSync("drain", "utf8"));
+      c.on("data", function stall() {
+        if (total < toDrain) return;
+        c.off("data", stall);
+        writeFileSync("drained", "");
+        blockUntil("rest");
+      });
     });
     server.listen(0, "127.0.0.1", () => {
       console.log(JSON.stringify({ port: server.address().port }));
@@ -3338,7 +3404,13 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
   // layer while data is still buffered. A _write callback that does not fire
   // synchronously means the chunk is now buffered natively.
   const clientFixture = /* js */ `
+    import { existsSync, renameSync, writeFileSync } from "node:fs";
     import net from "node:net";
+    ${blockUntil}
+    const drain = bytes => {
+      writeFileSync("drain.tmp", String(bytes));
+      renameSync("drain.tmp", "drain");
+    };
     const phase = process.argv[2]; // "loss" | "dup"
     const port = Number(process.argv[3]);
     const sock = net.connect(port, "127.0.0.1", () => {
@@ -3364,15 +3436,16 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
         finalChunk = Buffer.alloc(64 * 1024, 0x73);
         sent.s = finalChunk.length;
       } else {
-        // Leave a small (< 1MB) native remainder...
-        for (let attempt = 0; attempt < 64 && !sawPartial; attempt++) {
-          const C = Buffer.alloc(1024 * 1024, 0x61);
+        // Leave a small native remainder...
+        const C = Buffer.alloc(32 * 1024, 0x61);
+        for (let attempt = 0; attempt < 2048 && !sawPartial; attempt++) {
           sawPartial = !writeDirect(C);
           sent.a += C.length;
         }
         // ...then block the loop while the peer drains, so the next writev takes
         // the whole remainder plus a prefix of the new chunk (written > buffered.len).
-        if (sawPartial) Bun.sleepSync(1500);
+        drain(sent.a - C.length);
+        blockUntil("drained");
         finalChunk = Buffer.alloc(32 * 1024 * 1024, 0x69);
         sent.i = finalChunk.length;
       }
@@ -3387,6 +3460,8 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
       sock._write(finalChunk, "buffer", () => resolve());
       // bytesWritten counts flushed plus still-buffered bytes.
       sent.bw = sock.bytesWritten;
+      writeFileSync("rest", "");
+      if (phase === "loss") drain(0);
       flushed.then(() => {
         console.log(JSON.stringify(sent));
         sock.end();
@@ -3424,7 +3499,7 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
 
       await using server = Bun.spawn({
         cmd: [bunExe(), "server-fixture.mjs"],
-        env: phase === "loss" ? { ...bunEnv, STALL_ON_ACCEPT: "1" } : bunEnv,
+        env: bunEnv,
         cwd: String(dir),
         stdout: "pipe",
         stderr: "pipe",
@@ -4184,6 +4259,20 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
         "true\nENOENT\n",
       ],
       [
+        "connect() takes a free instance while another client waits",
+        `createPipe(PIPE_ACCESS_DUPLEX);
+         require("fs").openSync(name, "r+");
+         const waiting = net.connect(name);
+         await new Promise(setImmediate);
+         createPipe(PIPE_ACCESS_DUPLEX);
+         const client = net.connect(name);
+         await Promise.race([once(waiting, "connect"), once(client, "connect")]);
+         console.log(waiting.connecting, client.connecting);
+         waiting.destroy();
+         client.destroy();`,
+        "true false\n",
+      ],
+      [
         "connect() on a busy pipe completes while a 'connect' listener runs the event loop",
         `const handle = createPipe(PIPE_ACCESS_DUPLEX);
          const firstClientFd = require("fs").openSync(name, "r+");
@@ -4255,6 +4344,52 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
         for (const client of clients) client.destroy();
       `;
       expect(await run(prelude + script, pipeName())).toEqual(successResult("true\n"));
+    });
+
+    // Sandboxes that rename pipes repeat the request of WaitNamedPipeW, which has no event, routine or context.
+    it("connect() on a busy pipe works if the wait loses its optional arguments", async () => {
+      using dir = tempDir("pipe-wait-hooked", {
+        "hook.c": `
+          static int (*original)(void *, void *, void *, void *, void *, unsigned, void *, unsigned, void *, unsigned);
+          static int waits;
+          static int hook(void *file, void *event, void *routine, void *context, void *status, unsigned code, void *a, unsigned b, void *c, unsigned d) {
+            if (code == 0x110018 /* FSCTL_PIPE_WAIT */) waits++, event = routine = context = 0;
+            return original(file, event, routine, context, status, code, a, b, c, d);
+          }
+          void install(void **slot) {
+            original = *slot;
+            *slot = hook;
+          }
+          int count(void) { return waits; }
+        `,
+      });
+      const script = `
+        const { cc, dlopen, read, CString } = require("bun:ffi");
+        const { GetModuleHandleW, VirtualProtect } = dlopen("kernel32.dll", {
+          GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+          VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+        }).symbols;
+        const symbols = { install: { args: ["ptr"] }, count: { returns: "i32" } };
+        const { install, count } = cc({ source: process.argv[2], symbols }).symbols;
+        const image = GetModuleHandleW(null);
+        for (let library = image + read.u32(image + read.u32(image, 0x3c) + 144); read.u32(library, 16); library += 20) {
+          for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+            if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "NtFsControlFile") continue;
+            const slot = image + read.u32(library, 16) + i;
+            VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+            install(slot);
+          }
+        }
+        createPipe(PIPE_ACCESS_DUPLEX);
+        require("fs").openSync(name, "r+");
+        const clients = [net.connect(name), net.connect(name)];
+        await new Promise(setImmediate);
+        createPipe(PIPE_ACCESS_DUPLEX);
+        await once(clients[0], "connect");
+        console.log(count(), clients[1].connecting);
+        for (const client of clients) client.destroy();
+      `;
+      expect(await run(prelude + script, pipeName(), join(String(dir), "hook.c"))).toEqual(successResult("2 true\n"));
     });
 
     it("client writes to a PIPE_ACCESS_INBOUND pipe", async () => {

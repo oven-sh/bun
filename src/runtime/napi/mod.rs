@@ -14,6 +14,7 @@ pub(crate) use napi_body::{
 
 pub(crate) mod libc_check;
 pub(crate) mod uv;
+mod uv_stubs;
 #[cfg(windows)]
 mod uv_windows;
 

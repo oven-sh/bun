@@ -1,12 +1,12 @@
 ---
-title: "Get more of your program typed"
-sidebarTitle: "Typed percentage"
-description: "How to read bun compile --explain, and what to change for each cause it reports"
+title: "Find the lines that slow your program down"
+sidebarTitle: "Slow lines"
+description: "How to read bun compile --explain, and what to change for each entry"
 ---
 
 <Warning>Ahead-of-time compilation is experimental.</Warning>
 
-`bun compile --explain` lists the lines that slow your compiled code down, with a fix for each. The line whose change alone speeds up the most operations in loops comes first. Fix the first entry and run it again. Stop when the entries that are left aren't in hot code.
+`bun compile --explain` lists the lines that slow down your compiled code, worst first, with a fix for each. Fix the first warning and run it again. Stop when no warning is left. Your program works the same either way.
 
 `bun check --aot --explain` prints the same report without building.
 
@@ -32,76 +32,101 @@ bun compile ./main.ts --explain
 ```
 
 ```txt
+These lines make your compiled program slower, worst first. It works the same either way.
+
 7 | const saved: any = JSON.parse('{ "sku": "B-2", "price": 10 }');
                             ^
-note: 1. unknown-object: The compiler doesn't know the shape of what JSON.parse() returns.
+warn: The compiler can't tell what JSON.parse() returns
    at main.ts:7:25
 
-note: 1 of 1 untyped access
-note: 1 of these runs in a loop
-note: used at main.ts:11:36
-note: fix: check its fields and build a new object from them.
-note: https://bun.com/docs/compiler/explain#unknown-object
+11 | for (const item of items) total += item.price;
+                                        ^
+slow: This read needs an extra check on every iteration of a loop
+   at main.ts:11:36
+
+ fix: Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()
+docs: https://bun.com/docs/compiler/explain#builtin-result
+
+
+50% of property accesses in your code run at full speed (1 of 2), not counting those that need no fix.
+1 warning: it slows down a loop. Fix it, then run this again.
 ```
 
-| Line                               | What it tells you                                             |
-| ---------------------------------- | ------------------------------------------------------------- |
-| `1. unknown-object`                | The rank, the [cause](#causes) and why                        |
-| `at`                               | The line to change, where the compiler lost track of the type |
-| `1 of 1 untyped access`            | How many of your untyped accesses this line causes            |
-| `1 untyped operator`               | Operators on a value of unknown type                          |
-| `1 indirect call`                  | Calls where the callee isn't known                            |
-| `1 of these runs in a loop`        | How many are in loops                                         |
-| `1 of these has another cause too` | These get faster when the other cause is fixed as well        |
-| `it comes in at`                   | Where the value gets between objects, if that's another line  |
-| `used at`                          | The lines that run slower                                     |
-| `fix:`                             | What to change                                                |
+| Line    | What it tells you                                                          |
+| ------- | -------------------------------------------------------------------------- |
+| `warn:` | This line slows down a loop, and the fix removes the slow code. Fix it     |
+| `note:` | It depends. The `fix:` line says when the change is worth it               |
+| `slow:` | The operation that suffers most, what it does extra and how often          |
+| `also:` | Other lines that get faster with the same fix                              |
+| `fix:`  | What to change                                                             |
+| `docs:` | The section of this page with [more about the entry](#what-each-one-means) |
 
-The compiler follows each value back to where its type was lost, through variables, fields, arrays, parameters and results. Here that's the result of `JSON.parse`, and the line that runs slower is the read of `item.price` four lines below it. Where there's no such line, the entry has the location of the operation itself.
+The first line of an entry is where the compiler loses track of a value. It follows each value back to that line, through variables, fields, arrays, parameters and results. Here that's the result of `JSON.parse`, and the code that runs slower is the read of `item.price` four lines below.
 
-The first entry is the line whose change alone speeds up the most operations in loops, then come the ones with the most operations elsewhere. Entries with nothing to change in your types come last. Nothing is measured.
+Apply the fix:
 
-The report shows the first 20 entries. `--explain=json` prints all of them.
+```ts
+items.push(saved); // [!code --]
+items.push({ sku: String(saved.sku), price: Number(saved.price) }); // [!code ++]
+```
 
-In `--explain=json`, `why` says what happened at the line, and `uses` lists the lines that run slower:
+The report now ends with `Nothing to fix`. The two reads of `saved` are still lookups, but they run once.
 
-| `why`                                            | At the line                                                                       |
-| ------------------------------------------------ | --------------------------------------------------------------------------------- |
-| `builtin-result`, `call-result`, `property-read` | A value of unknown shape comes from this call or read                             |
-| `outside-caller`                                 | Code that the compiler can't see gets a function that it can call with any values |
-| `exposed-object`, `exposed-variable`             | Code that the compiler can't see gets an object or a variable that it can change  |
-| `caught-exception`                               | A `catch` gets any value                                                          |
-| `other-value`, `other-builtin`, `other-function` | Something else gets to a place that holds objects                                 |
-| `array-argument`                                 | The argument of `new Array()` may not be a number, so it may become an element    |
-| `many-shapes`, `many-functions`                  | Too many shapes or functions come together                                        |
-| `changed-shape`                                  | A property is added, deleted or redefined                                         |
-| `missing-field`, `checked-element`               | The compiler can't prove that the field or the element exists                     |
-| `checked-result`, `checked-keys`                 | A result, or the properties of a copied object, are checked                       |
-| `builtin-property`, `computed-name`              | The property is looked up by name                                                 |
-| `static-field`                                   | A static field is added to its class, once                                        |
+## What comes first, and what's left out
+
+Warnings come first, starting with the one whose fix speeds up the most operations in loops. The compiler doesn't measure anything, so it can't tell which loop runs most, or how much of a loop's time the slow line takes. To find out, [take a profile](/compiler/debugging#profiles).
+
+The report shows up to 20 entries, and up to 5 that only the author of a package can change. It leaves out code that needs no fix:
+
+- Code that runs once: the top level of a file outside of loops, and functions that only such code calls, once.
+- Code that reads each value from outside once. A copy would have to read it too.
+- Code that only runs together with an `await`, `console.log()` or file access, which takes much longer.
+- Calls into Bun or Node.js, like `request.json()`, and objects of Bun's own classes.
+- Checks that cost little where they are.
+
+A line of your code gets one entry, because one change tends to fix all of it. Only a warning about something else, or a bug in Bun, gets an entry of its own.
+
+A `Not shown:` line counts every entry that the report leaves out.
+
+Several lines can have the same effect, such as two calls that get objects of the same class. The entry points at one of them and lists the others after `It may take the same fix at`.
+
+## JSON
+
+`--explain=json` prints every entry, one object per line. The first line has the totals.
+
+| Member                   | What it holds                                                       |
+| ------------------------ | ------------------------------------------------------------------- |
+| `level`                  | `"warn"` or `"note"`, as in the text                                |
+| `runs`                   | How often the slow code runs: `"in-loop"`, `"per-call"` or `"once"` |
+| `file`, `line`, `column` | The place to change                                                 |
+| `message`, `fix`, `url`  | The first line of the entry, and its `fix:` and `docs:` lines       |
+| `uses`                   | The places that run slower, if the entry is at another place        |
+| `similar`                | Other places that may need the same fix                             |
+| `reason`, `why`          | What the compiler doesn't know, and how that came about             |
+| `withOtherCauses`        | How many operations need another fix as well                        |
 
 ## What is counted
 
-The report ends with the share of your property accesses that are typed. Code in `node_modules` gets a line of its own.
+The report ends with the share of your property accesses that run at full speed. Slower accesses that [need no fix](#what-comes-first-and-whats-left-out) aren't part of it, so it's 100% when nothing is left to do. Code in `node_modules` gets a line of its own. The packages of your workspace count as your code.
 
 ```txt
-Dependencies: 3.1% of property accesses are one load: 210 free, 1,320 tested, 5,244 by name (6,774)
-92.4% of property accesses are one load: 1,204 free, 61 tested, 38 by name (1,303)
+3.1% of property accesses in packages run at full speed (210 of 6,774), not counting those that need no fix.
+92.4% of property accesses in your code run at full speed (1,204 of 1,303), not counting those that need no fix.
 ```
 
-| Word      | The compiled code                                               |
-| --------- | --------------------------------------------------------------- |
-| `free`    | One load or store at a fixed offset                             |
-| `tested`  | A check each time, such as of the shape, then the load or store |
-| `by name` | A lookup at run time                                            |
+| In the text            | In JSON  | The compiled code                                               |
+| ---------------------- | -------- | --------------------------------------------------------------- |
+| `full speed`           | `free`   | One load or store at a fixed offset                             |
+| `needs an extra check` | `tested` | A check each time, such as of the shape, then the load or store |
+| `does a slow lookup`   | `byName` | A lookup at run time                                            |
+
+An access runs at full speed when the compiler knows every shape the object can have at that point, from your types or by tracking the object from where it's created. An `any` or a `.js` file doesn't break that by itself.
 
 Only the code that usually runs counts. When the lookup is the failing side of a check, the access is `tested`. When the check runs once before a loop, the accesses in the loop are `free`.
 
-Only `free` counts as typed. An access is `free` when the compiler knows every shape the object can have at that point, from your types or by tracking the object from where it's created. An `any` or a `.js` file doesn't break that by itself.
+A property access is a read, a write, an `in` test or a `delete`. Reads and writes of array elements count too, `Map` operations don't. Bun counts after optimization, so the total moves when you change code nearby.
 
-A property access is a read, a write, an `in` test or a `delete`. Reads and writes of array elements count too, `Map` operations don't. Properties of objects that Bun gives you, such as `req.params.id` or `process.env.PORT`, are always lookups. So a small server has a low percentage, which doesn't matter outside of hot code.
-
-Bun counts after optimization, so the total moves when you change code nearby.
+Aim for no warnings, not for 100%. Each access counts once, however often it runs, and the accesses of notes count too. The first line of `--explain=json` has the totals with nothing left out, and `needNoFix` says how many the percentage leaves out.
 
 ## Other reports
 
@@ -113,25 +138,17 @@ Bun counts after optimization, so the total moves when you change code nearby.
 | `--explain=trim`        | [What `--trim` kept, and why](/compiler/size)                |
 | `--explain=allocations` | Where objects are allocated                                  |
 
-You can pass `--explain` more than once. In `Bun.build`, `compile: { aotExplain: ["guards"] }` adds the lines to `result.logs`.
+You can pass `--explain` more than once. In `Bun.build`, `compile: { aotExplain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
 
-## Causes
+## What each one means
 
-The first line of an entry has one of these codes.
+The `docs:` line of an entry links to one of these sections.
 
-### unknown-object
+### builtin-result
 
-The compiler doesn't know the shape of an object, so accesses to it are lookups or need a check. Without a reason of its own, the entry has the location of the access.
+A built-in function like `JSON.parse` returns an object that the compiler knows nothing about, whatever type you declare. Reads from it are lookups. If it ends up among your own objects, each read from those needs a check as well.
 
-| The object                                                                                                   | What to do                                                              |
-| ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
-| Comes from `JSON.parse`, `response.json()`, `eval` or a module loaded at run time                            | Check its fields and build a new object from them                       |
-| Comes from Bun or Node.js, like `process.env` or `fs.statSync()`                                             | Read what you need outside your loops                                   |
-| Is an instance of a class that extends `Array`, `Error` or another built-in                                  | Fine for errors. Otherwise hold the built-in object in a field          |
-| It or another instance of its class is passed to `Object.assign`, `Object.defineProperty` or `Object.create` | Assign the fields yourself, declare them in the class, or use `extends` |
-| Is an array, a string or a function that's used as an object type, like `{ length: number }`                 | Pass an object literal or a class instance                              |
-
-To build a new object, take the value as `unknown` and check each field.
+Copy what you need into an object of your own. If it goes among instances of a class, create an instance. To validate the data too, take it as `unknown` and check each field.
 
 ```ts
 function readItem(value: unknown): Item {
@@ -146,16 +163,245 @@ items.push(saved); // [!code --]
 items.push(readItem(saved)); // [!code ++]
 ```
 
-The reads inside `readItem` are still lookups, but they run once per item and not in your loops.
+For a list, spread it first. The compiler doesn't know that a parsed value is an array, so it doesn't know what its `map` returns either.
+
+```ts
+const parsed: any[] = JSON.parse(text);
+const rows = parsed.map(row => ({ size: Number(row.size) })); // [!code --]
+const rows = [...parsed].map(row => ({ size: Number(row.size) })); // [!code ++]
+```
+
+The copy has to read each value once. If your code reads each value only once anyway, a copy gains nothing, and the report leaves the entry out. A copy also gets out of date, so don't copy an object whose fields change while your loop runs, like a child process.
+
+If the slow line is an operator such as `+` or `<`, convert the value instead.
+
+```ts
+total += stats.size; // [!code --]
+total += Number(stats.size); // [!code ++]
+```
+
+### call-result
+
+The compiler doesn't know what comes back from the function. It can't see the code behind rows from a database, or code that loads at run time. A function of your own gets this entry if it passes on a value of unknown type. The fix is the same as for [`builtin-result`](#builtin-result).
+
+### data-file
+
+The value comes from a JSON, TOML or YAML file that you import. The compiler doesn't follow the lists in it. The fix is the same as for [`builtin-result`](#builtin-result).
+
+```ts
+import config from "./config.json";
+const rows = config.rows; // [!code --]
+const rows = [...config.rows].map(row => ({ price: Number(row.price) })); // [!code ++]
+```
+
+### property-read
+
+The value comes from a property of an object that isn't yours, like `process.env` or `process.argv`. If it doesn't change, read it once and convert it there. For a list, convert each item: `[...process.argv].map(String)`.
+
+```ts
+for (let i = 0; i < 10; i++) total += Number(process.env.STEP); // [!code --]
+const step = Number(process.env.STEP); // [!code ++]
+for (let i = 0; i < 10; i++) total += step; // [!code ++]
+```
+
+A read like `object[name]` can return any property. Use a `Map`, as for [`computed-name`](#computed-name).
+
+### builtin-property
+
+The object belongs to Bun, Node.js or JavaScript itself, like a `Request`. Reading one of its properties is always a lookup. If the value is the same on each iteration, read it before the loop. Otherwise leave it.
+
+### unknown-object
+
+The compiler doesn't know the shape of the object, and can't point to the line where it lost track. Follow the value back to where it comes into your code.
+
+| The object                                                                                   | What to do                                                 |
+| -------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Comes from `JSON.parse`, `response.json()`, `eval` or a module loaded at run time            | [Copy what you need](#builtin-result) into your own object |
+| Comes from `Array.from(list, convert)`                                                       | Use `[...list].map(convert)`                               |
+| Comes from an array that's filled by index, like `list[i] = value`                           | Fill the array with `push()`                               |
+| Is an instance of a class in some places and an object literal in others                     | Create all of them with the class                          |
+| Comes from Bun or Node.js, like `process.env` or `fs.statSync()`                             | Read what you need outside your loops                      |
+| Is an array, a string or a function that's used as an object type, like `{ length: number }` | Pass an object literal or a class instance                 |
 
 ### unknown-callee
 
-The compiler can't tell which function a call reaches, as in `handlers[name](request)` or a method of an [unknown object](#unknown-object). The call is indirect and its result has no type. Call the function directly. If you can't, narrow the result so that the code after it is typed.
+The compiler can't tell which function a call reaches, so the call is indirect. There's nothing to fix if the function belongs to Bun or Node.js, so only `--explain=json` lists those calls. A call in a loop that may reach one of your own functions gets a note. Call the function by its name, with a static `import` if it's in another file.
+
+### dynamic-import
+
+The module comes from `import()`, or from a `require()` that the compiler can't follow, so it can't tell what the module exports. If you know the path, use a static `import`.
+
+### lost-track
+
+An operator such as `+`, `<` or `===` runs on a value whose type the compiler doesn't know. Convert the value first, like `Number(value)`, or check it with `typeof`.
+
+### outside-caller
+
+You pass a function to code that the compiler can't see, and that code can call it with any values. Read what you need from the arguments once, at the start of the function, and convert it.
+
+```ts
+function keep(key: string, held: any) {
+  nodes.push(held); // [!code --]
+  nodes.push(new Leaf(Number(held.size))); // [!code ++]
+  return held;
+}
+JSON.stringify(data, keep);
+```
+
+### exposed-object
+
+You pass an object to code that the compiler can't see. That code can store anything in its fields, so each access to an object of that type needs a check. Pass on only the values that are needed. A spread doesn't help.
+
+```ts
+handler(account); // [!code --]
+handler({ ...account }); // [!code --]
+handler({ balance: account.balance }); // [!code ++]
+```
+
+`console.log()`, `structuredClone()`, `throw` and a store into an object from outside pass an object on too. If the report can't find the line that does it, the entry is a note. Look for the calls that get one of these objects.
+
+A cast of parsed data to one of your types has the same effect. Take the data as `unknown` or `any`, and copy it.
+
+```ts
+const parsed = (await response.json()) as User[]; // [!code --]
+const parsed = (await response.json()) as any[]; // [!code ++]
+const users: User[] = [...parsed].map(user => ({ id: Number(user.id), name: String(user.name) }));
+```
+
+A direct `eval` sees every object in its scope. Read the fields that you need before the loop.
+
+### exposed-variable
+
+Code that the compiler can't see, like a string passed to `eval`, can assign to the variable. Make it a `const`.
+
+### commonjs-exports
+
+Code that the compiler can't see has access to the `module` object of a CommonJS file, so `module.exports` can become anything. Make the file an ES module.
+
+```js
+module.exports = { step }; // [!code --]
+export { step }; // [!code ++]
+```
+
+### caught-exception
+
+Any value can be thrown, so a `catch` can get any value. A read from it costs little next to the `throw`. If it ends up among your own objects, each read from those needs a check, so keep it apart.
+
+```ts
+try {
+  items.push(load());
+} catch (error: any) {
+  items.push(error); // [!code --]
+  errors.push(error); // [!code ++]
+}
+```
+
+### other-value
+
+A place that holds objects also gets a number, a string or a boolean. Use `null` for an empty value.
+
+```ts
+class Item {
+  next: Item | number = 0; // [!code --]
+  next: Item | null = null; // [!code ++]
+}
+```
+
+### other-builtin
+
+A place that holds your own objects also gets a built-in value, like an array or a `Map`. Keep it in a variable or a field of its own, and don't add fields to it.
+
+### other-function
+
+A place that holds your own objects also gets a function. Keep it in a variable or a field of its own.
+
+### array-argument
+
+`new Array(3)` has three empty slots, but `new Array("3")` has one element. If the argument may not be a number, it may become an element. Convert it: `new Array(Number(length))`.
+
+### many-shapes
+
+Too many kinds of objects reach one place for the compiler to tell them apart. Give them one class, or keep them apart.
+
+### many-functions
+
+More than one function can be called here, as with a list of callbacks. The call is indirect, which costs little. In a hot loop with a fixed set of functions, call each by its name in a `switch`.
+
+### changed-shape
+
+`delete`, `Object.assign`, `Object.defineProperty` and stores with a computed key can change the shape of an object. Any object of that type could be the one that changed, so each access needs a check. Declare every property up front and assign them one by one.
+
+```ts
+delete session.token; // [!code --]
+session.token = undefined; // [!code ++]
+```
+
+A getter or a setter in an object literal has the same effect. Use a class, where they run at full speed, or a plain property.
+
+If a package changes your object, pass it only the values that it needs, as for [`exposed-object`](#exposed-object).
+
+### missing-field
+
+Only some objects of this type have the field. Set it on every path of the constructor, or in every object literal.
+
+```js
+class Job {
+  constructor(id) {
+    if (id % 2) this.result = id; // [!code --]
+    this.result = id % 2 ? id : 0; // [!code ++]
+  }
+}
+```
+
+### computed-name
+
+The name of the property is only known at run time, so the access is a lookup. Use a `Map`.
+
+```ts
+counts[word] = (counts[word] ?? 0) + 1; // [!code --]
+counts.set(word, (counts.get(word) ?? 0) + 1); // [!code ++]
+```
+
+The same goes for `handlers[name]()`, `cache[key] = object` and `delete cache[key]`.
+
+### inheritance
+
+The class extends a built-in class like `Array`, `Error` or `EventEmitter`, or a class that the compiler can't see, so its fields have no fixed place. Hold an object of that class in a field instead. For an error class, leave it.
+
+```ts
+class Stack extends Array<number> {} // [!code --]
+class Stack {
+  items: number[] = [];
+} // [!code ++]
+```
+
+### decorator
+
+A decorator gets the class or one of its members, and can replace it. The compiler can't rely on the fields and methods that you wrote. Move what your loops use to a class without decorators. Where you need a decorated object, copy the values into it.
+
+```ts
+@entity // [!code --]
+class Point {
+  x = 0;
+}
+```
+
+### checked-element
+
+The index may be past the end of the array, or the array may have holes. The check costs little. Fill the array with `push()`, and loop over it with `for...of` or from 0 to its length.
+
+### checked-result
+
+A built-in function like `pop()` or `find()` almost always returns what you expect, but the compiler can't prove it. The check costs little. A loop, an index or plain assignments don't need it.
+
+### checked-keys
+
+A spread copies every property, and the object may have more than its type says. The check costs little. To avoid it, name the properties: `{ x: point.x, y: point.y }`.
+
+### static-field
+
+A static field is added to its class when the class is created. That happens once for a class at the top level of a file. A class inside a loop is created again on each iteration, so move it out.
 
 ### unknown
 
 The compiler recorded no reason. That's a bug in Bun. [Report it](https://github.com/oven-sh/bun/issues) with the entry.
-
-### lost-track
-
-An operator such as `+`, `<` or `===` runs on a value whose type the compiler doesn't know. The entry goes away when the type of the value is known, for example with typeof.

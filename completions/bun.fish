@@ -206,6 +206,8 @@ complete -c bun \
 # Add built-in subcommands with descriptions.
 complete -c bun -n "__fish_use_subcommand" -a "create" -f -d "Create a new project from a template"
 complete -c bun -n "__fish_use_subcommand" -a "build bun" --require-parameter -F -d "Transpile and bundle one or more files"
+complete -c bun -n "__fish_seen_subcommand_from build" -l "library" -d "Build a package to publish: JavaScript, .d.ts files and a package.json"
+complete -c bun -n "__fish_seen_subcommand_from build" -l "outdir" -r -F -d "Write the output to this folder"
 complete -c bun -n "__fish_use_subcommand" -a "upgrade" -d "Upgrade Bun"
 complete -c bun -n "__fish_use_subcommand" -a "run" -d "Run a script or package binary"
 complete -c bun -n "__fish_use_subcommand" -a "install" -d "Install dependencies from package.json" -f
@@ -243,8 +245,7 @@ complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-compile-function
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-aot" -d "Bundle the JavaScript into the executable instead of compiling it to machine code"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "trim" -d "Remove the Bun and Node.js APIs your code never calls from the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "trim-locales" -r -d "Keep only these locales, such as en,de-AT. Implies --trim"
-complete -c bun -n "__fish_seen_subcommand_from compile" -l "library" -d "Build a package to publish instead of an executable"
-complete -c bun -n "__fish_seen_subcommand_from compile" -l "outdir" -r -F -d "With --library: the folder the package is written to"
+complete -c bun -n "__fish_seen_subcommand_from compile" -l "outdir" -r -F -d "With --target=browser: the folder the HTML files are written to"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-script" -d "Run this command even if the project has a compile script"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "cwd" -r -F -d "Set the working directory"
 complete -c bun -n "__fish_seen_subcommand_from compile" -s "h" -l "help" -d "Print this help menu"

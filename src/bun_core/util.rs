@@ -388,6 +388,29 @@ impl AsRef<[u16]> for WStr {
     }
 }
 
+/// A `&'a WStr` that is one pointer wide.
+#[cfg(windows)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct WStrRef<'a>(core::ptr::NonNull<u16>, core::marker::PhantomData<&'a WStr>);
+#[cfg(windows)]
+impl WStrRef<'_> {
+    #[inline]
+    pub fn as_ptr(self) -> *const u16 {
+        self.0.as_ptr()
+    }
+}
+#[cfg(windows)]
+impl<'a> From<&'a WStr> for WStrRef<'a> {
+    #[inline]
+    fn from(string: &'a WStr) -> Self {
+        Self(
+            core::ptr::NonNull::from(string).cast(),
+            core::marker::PhantomData,
+        )
+    }
+}
+
 /// `wstr!("lit")` → `&'static WStr`. Compile-time
 /// ASCII→UTF-16LE widening for Windows path / API literals.
 ///
@@ -830,13 +853,6 @@ impl Fd {
     #[inline]
     pub fn unwrap_valid(self) -> Option<Fd> {
         if self.is_valid() { Some(self) } else { None }
-    }
-
-    /// Deprecated: renamed to `native` because it is unclear what `cast` would cast to.
-    #[deprecated = "use native()"]
-    #[inline]
-    pub fn cast(self) -> FdNative {
-        self.native()
     }
 
     pub fn stdio_tag(self) -> Option<Stdio> {
@@ -3016,8 +3032,10 @@ pub fn fast_random() -> u64 {
             .take()
             .or_else(|| random_seed().map(rand::DefaultPrng::init));
         let Some(mut prng) = prng else {
-            let now = crate::time::nano_timestamp() as u64;
-            return rand::DefaultPrng::init(now ^ (u64::from(std::process::id()) << 32)).next_u64();
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            let now = crate::time::nano_timestamp() as u64 ^ (u64::from(std::process::id()) << 32);
+            let first = rand::DefaultPrng::init(now).next_u64();
+            return first.wrapping_add(CALLS.fetch_add(1, O::Relaxed));
         };
         let v = prng.next_u64();
         p.set(Some(prng));
@@ -3601,9 +3619,7 @@ pub fn getcwd(buf: &mut PathBuffer) -> crate::CrateResult<&ZStr> {
     {
         // Windows: wrap
         // `kernel32.GetCurrentDirectoryW` and transcode WTF-16 → WTF-8.
-        unsafe extern "system" {
-            fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
-        }
+        use bun_windows_sys::GetCurrentDirectoryW;
         let mut wbuf = WPathBuffer::ZEROED;
         // SAFETY: `wbuf` has `PATH_MAX_WIDE` writable u16 units.
         let n = unsafe { GetCurrentDirectoryW(wbuf.0.len() as u32, wbuf.0.as_mut_ptr()) } as usize;

@@ -55,12 +55,12 @@ use crate::load::contents::entry_points::{
 };
 use crate::load::contents::worker_entries::{find_file_named_as_in_executable, source_path_of};
 use crate::load::source_provider::{PathsOfProgram, SourceProvider};
-use crate::load::{PerProject, ProjectId, Sources, host_platform};
+use crate::load::{PerProject, ProgramFile, ProjectId, Sources, host_platform};
 use crate::module_keys::is_name_of_text;
 use crate::module_list::ModuleList;
 use crate::modules::ModuleGraph;
 use crate::options::{Options, PathOptions};
-use crate::report::{ModuleOrigin, SourceTexts};
+use crate::report::{ModuleOrigin, Outline, SourceTexts};
 use crate::statistics::{
     LimitValues, Stage, StageClock, Statistics, log_part_of_time_outside_stages,
     log_time_outside_stages,
@@ -79,6 +79,7 @@ use bun_sema_driver::{
 use bun_sys::{Fd, File};
 use core::fmt;
 use core::time::Duration;
+use rustc_hash::FxHashMap;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
@@ -165,6 +166,7 @@ pub(crate) struct Build<'a> {
     unreached_runtime_files: Vec<FileId>,
     circular_runtime_files: Vec<(FileId, u32)>,
     written_function_names: Vec<u8>,
+    outlines: FxHashMap<ProgramFile, Outline>,
     /// Found while the host of the load is there. Said once it is known which code is left out.
     resolves_that_miss: Vec<Diagnostic>,
     missing_node_workers: Vec<Diagnostic>,
@@ -506,6 +508,7 @@ impl<'a> Build<'a> {
             unreached_runtime_files: Vec::new(),
             circular_runtime_files: Vec::new(),
             written_function_names: Vec::new(),
+            outlines: FxHashMap::default(),
             resolves_that_miss: Vec::new(),
             missing_node_workers: Vec::new(),
             adjacent_web_assembly: Vec::new(),

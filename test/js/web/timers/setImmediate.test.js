@@ -56,28 +56,15 @@ it("clearImmediate", async () => {
 });
 
 it("setImmediate should not keep the process alive forever", async () => {
-  let process = null;
-  const success = async () => {
-    process = Bun.spawn({
-      cmd: [bunExe(), "run", path.join(import.meta.dir, "process-setImmediate-fixture.js")],
-      stdout: "ignore",
-      env: {
-        ...bunEnv,
-        NODE_ENV: undefined,
-      },
-    });
-    await process.exited;
-    process = null;
-    return true;
-  };
-
-  const fail = async () => {
-    await Bun.sleep(500);
-    process?.kill();
-    return false;
-  };
-
-  expect(await Promise.race([success(), fail()])).toBe(true);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run", path.join(import.meta.dir, "process-setImmediate-fixture.js")],
+    stdout: "ignore",
+    env: {
+      ...bunEnv,
+      NODE_ENV: undefined,
+    },
+  });
+  expect(await proc.exited).toBe(0);
 });
 
 it("setImmediate settles the top-level await of a preload while a socket is open", async () => {

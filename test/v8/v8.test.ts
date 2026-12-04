@@ -8,6 +8,7 @@ import {
   expectRssDeltaBelow,
   isASAN,
   isBroken,
+  isDebug,
   isMusl,
   isWindows,
   nodeExeMatchingAbi,
@@ -17,6 +18,8 @@ import {
 import assert from "node:assert";
 import fs from "node:fs/promises";
 import { basename, join } from "path";
+import { unsupported as cannotCompile } from "../aot/harness/compiler";
+import { atLeastWhatTheRunnerGave } from "../aot/harness/default-timeout";
 
 enum Runtime {
   node,
@@ -440,6 +443,11 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
       expect(output).toBe(["getter holder is the object: true", "setter holder is the object: true"].join("\n"));
     });
 
+    it("the instances of a template share a native accessor", async () => {
+      const output = await checkSameOutput("native_accessor_of_two_instances");
+      expect(output).toBe(["each is its own holder: true", "nothing was made twice: true"].join("\n"));
+    });
+
     // Only Bun exposes a native data property's getter and setter as callable functions, so this
     // cannot be compared against Node: the receiver has to be converted the way a sloppy-mode
     // function would, in particular a bare call through a closure must not hand the accessor the
@@ -569,6 +577,63 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
     it("does not bill native code between two calls to a function", async () => {
       await expectMostSamplesToBeProgram("test_v8_cpu_profiler_program_between_calls");
     });
+    it.each([
+      ["get slow", `"slow"`],
+      ["set slow", `"slow"`],
+      ["<symbol slow>", `Symbol("slow")`],
+      ["<symbol>", `Symbol()`],
+    ])("has a node for %s, and none for what finally() calls back with", async (name, key) => {
+      const output = await checkSameOutput("test_v8_cpu_profiler_callers", `["${name}", ${key}]`);
+      expect(output.match(/(?<=^node->GetFunctionNameStr\(\) = ).*?(?=\r?$)/gm)).toEqual([name, "cleanup", "(root)"]);
+    });
+
+    const program = `const addon = require("./build/Release/v8tests.node");
+      function work() {
+        let sum = 0;
+        for (const end = performance.now() + 50; performance.now() < end; ) {
+          // This takes about as long as the call, and compiled code has no position here.
+          for (let i = 0; i < 60; i++) sum += i % 7;
+        }
+        return sum;
+      }
+      for (let attempt = 0; attempt < 40; attempt++) {
+        addon.start_cpu_profile("profile");
+        work();
+        if (addon.stop_cpu_profile_and_log_callers("work")) break;
+      }
+      addon.dispose_cpu_profiler();`;
+    async function run(...cmd: string[]) {
+      await using proc = spawn({ cmd, cwd: directories.bunRelease, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { lines: stdout.trim().split(/\r?\n/), stderr, exitCode };
+    }
+    const nodesOfProgram = [
+      "ticks_missing = 0",
+      "node->GetLineNumber() = 2",
+      "node->GetColumnNumber() != 0 = 1",
+      "node->GetScriptId() != 0 = 1",
+      "node->GetScriptResourceName()->Length() != 0 = 1",
+      "node->GetFunctionNameStr() = work",
+      "node->GetFunctionNameStr() = (module)",
+      "node->GetFunctionNameStr() = (root)",
+    ];
+    it("has a node for the top level of a module", async () => {
+      await fs.writeFile(join(directories.bunRelease, "interpreted.mjs"), program);
+      expect(await run(bunExe(), "interpreted.mjs")).toEqual({ lines: nodesOfProgram, stderr: "", exitCode: 0 });
+    });
+    it.skipIf(!!cannotCompile)(
+      "knows where a compiled function is defined",
+      async () => {
+        await fs.writeFile(join(directories.bunRelease, "compiled.mjs"), program);
+        const executable = join(directories.bunRelease, isWindows ? "compiled.exe" : "compiled");
+        const build = await run(bunExe(), "build", "--compile", "--aot", "compiled.mjs", "--outfile", executable);
+        expect(build).toMatchObject({ exitCode: 0 });
+        const result = await run(executable);
+        await fs.rm(executable);
+        expect(result).toEqual({ lines: nodesOfProgram, stderr: "", exitCode: 0 });
+      },
+      atLeastWhatTheRunnerGave(120_000, isASAN || isDebug),
+    );
   });
 
   describe("uv_os_getpid", () => {

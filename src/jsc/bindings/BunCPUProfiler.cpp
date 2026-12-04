@@ -5,6 +5,8 @@
 #include "helpers.h"
 #include "BunString.h"
 #include <JavaScriptCore/FrameTracers.h>
+#include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSFunctionWithFields.h>
 #include <JavaScriptCore/SamplingProfiler.h>
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/JSGlobalObject.h>
@@ -57,6 +59,31 @@ SampleTimeline RunningCPUProfile::stop()
     return { m_sampler->releaseSamples(), end };
 }
 
+// V8 shows none of its built-in functions. One that was made with a name is worth a frame.
+static bool isBuiltInWithoutName(JSC::JSObject* callee)
+{
+    while (auto* bound = dynamicDowncast<JSC::JSBoundFunction>(callee))
+        callee = bound->targetFunction();
+    auto* function = dynamicDowncast<JSC::JSFunction>(callee);
+    if (!function || !function->isHostFunction() || function->isCompiledClosure())
+        return false;
+    auto* executable = uncheckedDowncast<JSC::NativeExecutable>(function->executable());
+    return executable->name().isEmpty() && (executable->implementationVisibility() != JSC::ImplementationVisibility::Public || function->inherits<JSC::JSFunctionWithFields>());
+}
+
+SampleTimeline::Frames SampleTimeline::framesToShow(const Run& run)
+{
+    Frames shown;
+    if (!run.stackTrace)
+        return shown;
+
+    for (auto& frame : run.stackTrace->frames) {
+        if (!isBuiltInWithoutName(frame.callee))
+            shown.append(&frame);
+    }
+    return shown;
+}
+
 // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/src/profiler/symbolizer.cc#L25-L45
 ASCIILiteral SampleTimeline::functionName(ThreadState state)
 {
@@ -77,6 +104,12 @@ WTF::String SampleTimeline::functionName(JSC::VM& vm, JSC::SamplingProfiler::Sta
     if (frame.frameType == JSC::SamplingProfiler::FrameType::Executable && frame.executable && (frame.executable->isProgramExecutable() || frame.executable->isEvalExecutable()))
         return emptyString();
     return frame.displayName(vm);
+}
+
+int SampleTimeline::scriptIdOfCompiledFrame(JSC::SamplingProfiler::StackFrame& frame)
+{
+    JSC::SourceID sourceID = std::get<1>(frame.sourceProviderAndID());
+    return sourceID == JSC::internalSourceID ? 0 : static_cast<int>(sourceID);
 }
 
 SampleTimeline::SampleTimeline(JSC::SamplingProfiler::Samples&& samples, MonotonicTime end)
@@ -104,7 +137,7 @@ SampleTimeline::SampleTimeline(JSC::SamplingProfiler::Samples&& samples, Monoton
     };
     for (StackTrace& stackTrace : m_stackTraces) {
         appendWithoutFramesUntil(stackTrace.timestamp);
-        append(stackTrace.frames.empty() ? nullptr : &stackTrace, ThreadState::Program, stackTrace.timestamp, stackTrace.timestamp, 1);
+        append(&stackTrace, stackTrace.state, stackTrace.timestamp, stackTrace.timestamp, 1);
     }
     appendWithoutFramesUntil(MonotonicTime::infinity());
 
@@ -142,8 +175,9 @@ struct FunctionStats {
     long long selfTimeUs = 0; // microseconds where this function was at top of stack
     long long totalTimeUs = 0; // microseconds including children
     size_t selfSamples = 0; // samples where this function was at top
-    size_t totalSamples = 0; // samples where this function appeared anywhere
+    size_t lastSample = 0; // a recursive function appears more than once in a sample
     WTF::HashMap<WTF::String, int> callers; // caller location -> count
+    WTF::HashMap<WTF::String, size_t> lastSampleByCaller;
     WTF::HashMap<WTF::String, int> callees; // callee location -> count
 };
 
@@ -419,12 +453,12 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
             int nodeId { 0 };
             int line { 0 };
         };
-        auto appendNodes = [&](SampleTimeline::StackTrace& stackTrace) {
+        auto appendNodes = [&](const SampleTimeline::Frames& frames) {
             Leaf leaf;
             int currentParentId = 1;
 
-            for (int i = stackTrace.frames.size() - 1; i >= 0; i--) {
-                auto& frame = stackTrace.frames[i];
+            for (int i = frames.size() - 1; i >= 0; i--) {
+                auto& frame = *frames[i];
 
                 WTF::String functionName = SampleTimeline::functionName(vm, frame);
                 WTF::String url;
@@ -513,7 +547,7 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
                 } else if (frame.isCompiledFrame()) {
                     url = frame.url();
                     normalizeURL(url);
-                    scriptId = static_cast<int>(std::get<1>(frame.sourceProviderAndID()));
+                    scriptId = SampleTimeline::scriptIdOfCompiledFrame(frame);
                     int definitionLine = frame.functionStartLine();
                     unsigned definitionColumn = frame.functionStartColumn();
                     if (definitionLine > 0 && definitionColumn != std::numeric_limits<unsigned>::max()) {
@@ -565,13 +599,15 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
                 }
 
                 currentParentId = nodeId;
-                leaf = { nodeId, sampleLine };
+                // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/src/profiler/symbolizer.cc#L179-L184
+                leaf = { nodeId, sampleLine > 0 ? sampleLine : functionDefLine + 1 };
             }
             return leaf;
         };
 
         for (auto& run : timeline.runs()) {
-            Leaf leaf = run.stackTrace ? appendNodes(*run.stackTrace) : Leaf { nodeIdWithoutFrames(run.state) };
+            auto frames = SampleTimeline::framesToShow(run);
+            Leaf leaf = frames.isEmpty() ? Leaf { nodeIdWithoutFrames(run.state) } : appendNodes(frames);
 
             nodes[leaf.nodeId - 1].hitCount += run.count;
             if (leaf.line > 0)
@@ -651,11 +687,13 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
     if (outText) {
         WTF::HashMap<WTF::String, FunctionStats> functionStatsMap;
 
-        auto appendStats = [&](SampleTimeline::StackTrace& stackTrace, long long deltaUs) {
+        size_t sample = 0;
+        auto appendStats = [&](const SampleTimeline::Frames& frames, long long deltaUs) {
             WTF::String previousKey;
+            sample++;
 
-            for (int i = stackTrace.frames.size() - 1; i >= 0; i--) {
-                auto& frame = stackTrace.frames[i];
+            for (int i = frames.size() - 1; i >= 0; i--) {
+                auto& frame = *frames[i];
 
                 WTF::String rawFunctionName = SampleTimeline::functionName(vm, frame);
                 WTF::String functionName = formatFunctionName(rawFunctionName, frame);
@@ -715,15 +753,15 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
                     stats.location = location;
                 }
 
-                stats.totalSamples++;
-                stats.totalTimeUs += deltaUs;
+                if (std::exchange(stats.lastSample, sample) != sample)
+                    stats.totalTimeUs += deltaUs;
 
                 if (i == 0) {
                     stats.selfSamples++;
                     stats.selfTimeUs += deltaUs;
                 }
 
-                if (!previousKey.isEmpty()) {
+                if (!previousKey.isEmpty() && std::exchange(stats.lastSampleByCaller.add(previousKey, 0).iterator->value, sample) != sample) {
                     stats.callers.add(previousKey, 0).iterator->value++;
 
                     auto prevIt = functionStatsMap.find(previousKey);
@@ -740,8 +778,8 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
         for (auto& run : timeline.runs()) {
             long long deltaUs = microsecondsSinceProfileStart(run.end) - microsecondsSinceProfileStart(run.first);
             totalSamples += run.count;
-            if (run.stackTrace) {
-                appendStats(*run.stackTrace, deltaUs);
+            if (auto frames = SampleTimeline::framesToShow(run); !frames.isEmpty()) {
+                appendStats(frames, deltaUs);
                 continue;
             }
             FunctionStats& stats = statsByState[std::to_underlying(run.state)];

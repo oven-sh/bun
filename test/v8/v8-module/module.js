@@ -83,6 +83,21 @@ module.exports = debugMode => {
       nativeModule.finish_cpu_profile_in_uv_after_work();
     },
 
+    test_v8_cpu_profiler_callers(name, key) {
+      class Subclass extends Promise {}
+      const object = nativeModule.create_object_with_slow_accessor(key);
+      (async () => {
+        for (let attempt = 0; attempt < 40; attempt++) {
+          nativeModule.start_cpu_profile("profile");
+          await Subclass.resolve().finally(function cleanup() {
+            object[key] = object[key];
+          });
+          if (nativeModule.stop_cpu_profile_and_log_callers(name)) break;
+        }
+        nativeModule.dispose_cpu_profiler();
+      })();
+    },
+
     test_v8_cpu_profiler_program_between_calls() {
       function busy() {
         const end = performance.now() + 50;
@@ -316,6 +331,14 @@ module.exports = debugMode => {
       console.log("getter holder is the object:", obj.holder === obj);
       obj.holder = 1;
       console.log("setter holder is the object:", nativeModule.global_get() === obj);
+    },
+
+    native_accessor_of_two_instances() {
+      const [first, second] = nativeModule.create_two_objects_with_holder_accessor();
+      console.log("each is its own holder:", first.holder === first && second.holder === second);
+      const { get, set } = Object.getOwnPropertyDescriptor(first, "holder");
+      const other = Object.getOwnPropertyDescriptor(second, "holder");
+      console.log("nothing was made twice:", get === other.get && set === other.set);
     },
 
     // Bun only: V8 itself installs a native data property as a data property, so Bun is the one

@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <iomanip>
 #include <iostream>
+#include <vector>
 
 using namespace v8;
 
@@ -513,6 +514,20 @@ void create_object_with_holder_accessor(
                                holder_getter, holder_setter);
 
   info.GetReturnValue().Set(obj_t->NewInstance(context).ToLocalChecked());
+}
+
+void create_two_objects_with_holder_accessor(
+    const FunctionCallbackInfo<Value> &info) {
+  Isolate *isolate = info.GetIsolate();
+  Local<Context> context = isolate->GetCurrentContext();
+
+  Local<ObjectTemplate> obj_t = ObjectTemplate::New(isolate);
+  obj_t->SetNativeDataProperty(String::NewFromUtf8Literal(isolate, "holder"),
+                               holder_getter, holder_setter);
+
+  Local<Value> objects[] = {obj_t->NewInstance(context).ToLocalChecked(),
+                            obj_t->NewInstance(context).ToLocalChecked()};
+  info.GetReturnValue().Set(Array::New(isolate, objects, 2));
 }
 
 void fill_templates_and_isolate(const FunctionCallbackInfo<Value> &info) {
@@ -2382,6 +2397,62 @@ void finish_cpu_profile(const FunctionCallbackInfo<Value> &) {
   stop_cpu_profile_and_log_program_node();
 }
 
+static bool log_node_and_callers(const CpuProfileNode *node,
+                                 const std::string &name) {
+  bool is_found = name == node->GetFunctionNameStr() && node->GetHitCount();
+  if (is_found && node->GetScriptId()) {
+    // @datadog/pprof can go by these instead of the hit count.
+    std::vector<CpuProfileNode::LineTick> ticks(node->GetHitLineCount());
+    node->GetLineTicks(ticks.data(), ticks.size());
+    unsigned ticks_missing = node->GetHitCount();
+    is_found = false;
+    for (auto &tick : ticks) {
+      ticks_missing -= tick.hit_count;
+      is_found |= tick.line > node->GetLineNumber();
+    }
+    if (is_found) {
+      LOG_EXPR(ticks_missing);
+    }
+  }
+  if (is_found) {
+    LOG_EXPR(node->GetLineNumber());
+    LOG_EXPR(node->GetColumnNumber() != 0);
+    LOG_EXPR(node->GetScriptId() != 0);
+    LOG_EXPR(node->GetScriptResourceName()->Length() != 0);
+  }
+  for (int i = 0; !is_found && i < node->GetChildrenCount(); i++) {
+    is_found = log_node_and_callers(node->GetChild(i), name);
+  }
+  if (is_found) {
+    LOG_EXPR(node->GetFunctionNameStr());
+  }
+  return is_found;
+}
+
+// Returns whether the body of the function with that name was sampled.
+void stop_cpu_profile_and_log_callers(const FunctionCallbackInfo<Value> &info) {
+  Isolate *isolate = info.GetIsolate();
+  CpuProfile *profile = idle_test_profiler->Stop(last_profile_id);
+  char name[64] = {0};
+  info[0].As<String>()->WriteUtf8V2(isolate, name, sizeof(name) - 1);
+  info.GetReturnValue().Set(Boolean::New(
+      isolate, log_node_and_callers(profile->GetTopDownRoot(), name)));
+  profile->Delete();
+}
+
+void create_object_with_slow_accessor(const FunctionCallbackInfo<Value> &info) {
+  Isolate *isolate = info.GetIsolate();
+  Local<ObjectTemplate> obj_t = ObjectTemplate::New(isolate);
+  obj_t->SetNativeDataProperty(
+      info[0].As<Name>(),
+      [](Local<Name>, const PropertyCallbackInfo<Value> &) { spin(50); },
+      [](Local<Name>, Local<Value>, const PropertyCallbackInfo<void> &) {
+        spin(50);
+      });
+  info.GetReturnValue().Set(
+      obj_t->NewInstance(isolate->GetCurrentContext()).ToLocalChecked());
+}
+
 void finish_cpu_profile_in_uv_after_work(
     const FunctionCallbackInfo<Value> &info) {
   static uv_work_t work;
@@ -2423,6 +2494,8 @@ void initialize(Local<Object> exports, Local<Value> module,
   NODE_SET_METHOD(exports, "return_this", return_this);
   NODE_SET_METHOD(exports, "create_object_with_holder_accessor",
                   create_object_with_holder_accessor);
+  NODE_SET_METHOD(exports, "create_two_objects_with_holder_accessor",
+                  create_two_objects_with_holder_accessor);
   NODE_SET_METHOD(exports, "create_objects_with_internal_fields",
                   create_objects_with_internal_fields);
   NODE_SET_METHOD(exports, "fill_templates_and_isolate",
@@ -2517,6 +2590,10 @@ void initialize(Local<Object> exports, Local<Value> module,
   NODE_SET_METHOD(exports, "has_spun_in_uv_after_work",
                   has_spun_in_uv_after_work);
   NODE_SET_METHOD(exports, "finish_cpu_profile", finish_cpu_profile);
+  NODE_SET_METHOD(exports, "stop_cpu_profile_and_log_callers",
+                  stop_cpu_profile_and_log_callers);
+  NODE_SET_METHOD(exports, "create_object_with_slow_accessor",
+                  create_object_with_slow_accessor);
   NODE_SET_METHOD(exports, "finish_cpu_profile_in_uv_after_work",
                   finish_cpu_profile_in_uv_after_work);
 

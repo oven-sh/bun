@@ -86,30 +86,12 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, Bun::RunningC
         CpuProfileNodeImpl* node { nullptr };
         int line { 0 };
     };
-    auto appendNodes = [&](Bun::SampleTimeline::StackTrace& trace) {
+    auto appendNodes = [&](const Bun::SampleTimeline::Frames& frames) {
         Leaf leaf;
         CpuProfileNodeImpl* current = root;
 
-        for (int i = static_cast<int>(trace.frames.size()) - 1; i >= 0; --i) {
-            auto& frame = trace.frames[i];
-
-            // JSC's SamplingProfiler names the top-level script frame
-            // "(program)"/"(module)" and reports it as the outermost ancestor
-            // of every call. V8's tree shape is different: those names are
-            // reserved for leaf nodes directly under (root), and real function
-            // calls are siblings of them — so consumers like @datadog/pprof
-            // drop any top-level "(program)" subtree wholesale. Collapse the
-            // script-level frame while it would sit at the root so function
-            // calls become direct children of (root); if it is the leaf frame
-            // (i == 0) it falls through and becomes the expected "(program)"
-            // leaf node with a hit.
-            if (current == root && i > 0
-                && frame.frameType == JSC::SamplingProfiler::FrameType::Executable
-                && frame.executable
-                && !frame.executable->isFunctionExecutable()
-                && !frame.executable->isHostFunction()) {
-                continue;
-            }
+        for (int i = static_cast<int>(frames.size()) - 1; i >= 0; --i) {
+            auto& frame = *frames[i];
 
             WTF::String functionName = Bun::SampleTimeline::functionName(vm, frame);
             WTF::String url;
@@ -166,6 +148,17 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, Bun::RunningC
                     sampleLine = static_cast<int>(sampleLc.line);
                 }
                 (void)definitionRemapped;
+            } else if (frame.isCompiledFrame()) {
+                url = frame.url();
+                scriptId = Bun::SampleTimeline::scriptIdOfCompiledFrame(frame);
+                int definitionLine = frame.functionStartLine();
+                unsigned definitionColumn = frame.functionStartColumn();
+                if (definitionLine > 0 && definitionColumn != std::numeric_limits<unsigned>::max()) {
+                    line = definitionLine;
+                    column = static_cast<int>(definitionColumn);
+                }
+                if (frame.hasExpressionInfo())
+                    sampleLine = static_cast<int>(frame.semanticLocation.lineColumn.line);
             }
 
             WTF::StringBuilder keyBuilder;
@@ -201,13 +194,14 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, Bun::RunningC
             }
 
             current = child;
-            leaf = { child, sampleLine };
+            leaf = { child, sampleLine > 0 ? sampleLine : line };
         }
         return leaf;
     };
 
     for (auto& run : timeline.runs()) {
-        Leaf leaf = run.stackTrace ? appendNodes(*run.stackTrace) : Leaf { nodeWithoutFrames(run.state) };
+        auto frames = Bun::SampleTimeline::framesToShow(run);
+        Leaf leaf = frames.isEmpty() ? Leaf { nodeWithoutFrames(run.state) } : appendNodes(frames);
 
         leaf.node->hitCount = clampTo<unsigned>(leaf.node->hitCount + run.count);
         if (leaf.line > 0) {

@@ -8,7 +8,7 @@
 #include "../V8Name.h"
 
 #include <JavaScriptCore/JSNativeStdFunction.h>
-#include <JavaScriptCore/GetterSetter.h>
+#include <JavaScriptCore/Symbol.h>
 
 namespace v8 {
 namespace shim {
@@ -118,6 +118,51 @@ static JSC::JSValue invokeAccessor(
     return localRet->localToJSValue();
 }
 
+// https://github.com/nodejs/node/blob/v26.12.1/deps/v8/src/profiler/strings-storage.cc#L80-L133
+static WTF::String nameInCPUProfile(JSC::JSGlobalObject* globalObject, ASCIILiteral prefix, JSC::JSValue name)
+{
+    if (name.isSymbol()) {
+        auto& symbol = JSC::asSymbol(name)->uid();
+        return symbol.isNullSymbol() ? "<symbol>"_s : makeString("<symbol "_s, StringView(symbol), '>');
+    }
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
+    WTF::String string = JSC::asString(name)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    return makeString(prefix, string);
+}
+
+JSC::GetterSetter* createTemplateGetterSetter(JSC::JSGlobalObject* globalObject, JSC::JSValue nameValue, AccessorNameGetterCallback getter, AccessorNameSetterCallback setter, JSC::JSValue dataValue)
+{
+    auto& vm = JSC::getVM(globalObject);
+    JSC::JSObject* getterFn = nullptr;
+    JSC::JSObject* setterFn = nullptr;
+
+    // Pass nameValue/dataValue as trailing captures so JSNativeStdFunction
+    // stores them in m_captures (WriteBarrier<Unknown>, visited by GC). The
+    // lambda also captures them by value; JSC's GC is non-moving so the
+    // closure copies remain valid as long as m_captures keeps the cells alive.
+    if (getter) {
+        getterFn = JSC::JSNativeStdFunction::create(
+            vm, globalObject, 0, nameInCPUProfile(globalObject, "get "_s, nameValue),
+            [nameValue, dataValue, getter](JSC::JSGlobalObject* global, JSC::CallFrame* callFrame) -> JSC::EncodedJSValue {
+                JSC::JSValue result = invokeAccessor(global, callFrame->thisValue(), nameValue, dataValue, getter, nullptr, JSC::JSValue());
+                return JSC::JSValue::encode(result);
+            },
+            nameValue, dataValue);
+    }
+    if (setter) {
+        setterFn = JSC::JSNativeStdFunction::create(
+            vm, globalObject, 1, nameInCPUProfile(globalObject, "set "_s, nameValue),
+            [nameValue, dataValue, setter](JSC::JSGlobalObject* global, JSC::CallFrame* callFrame) -> JSC::EncodedJSValue {
+                invokeAccessor(global, callFrame->thisValue(), nameValue, dataValue, nullptr, setter, callFrame->argument(0));
+                return JSC::JSValue::encode(JSC::jsUndefined());
+            },
+            nameValue, dataValue);
+    }
+
+    return JSC::GetterSetter::create(vm, globalObject, getterFn, setterFn);
+}
+
 void applyTemplateProperties(
     JSC::JSGlobalObject* globalObject,
     JSC::JSObject* target,
@@ -139,39 +184,7 @@ void applyTemplateProperties(
         JSC::Identifier identifier = acc.name.get().toPropertyKey(globalObject);
         RETURN_IF_EXCEPTION(scope, void());
 
-        JSC::JSValue nameValue = acc.name.get();
-        JSC::JSValue dataValue = acc.data.get();
-        AccessorNameGetterCallback getter = acc.getter;
-        AccessorNameSetterCallback setter = acc.setter;
-
-        JSC::JSObject* getterFn = nullptr;
-        JSC::JSObject* setterFn = nullptr;
-
-        // Pass nameValue/dataValue as trailing captures so JSNativeStdFunction
-        // stores them in m_captures (WriteBarrier<Unknown>, visited by GC). The
-        // lambda also captures them by value; JSC's GC is non-moving so the
-        // closure copies remain valid as long as m_captures keeps the cells alive.
-        if (getter) {
-            getterFn = JSC::JSNativeStdFunction::create(
-                vm, globalObject, 0, WTF::String(),
-                [nameValue, dataValue, getter](JSC::JSGlobalObject* global, JSC::CallFrame* callFrame) -> JSC::EncodedJSValue {
-                    JSC::JSValue result = invokeAccessor(global, callFrame->thisValue(), nameValue, dataValue, getter, nullptr, JSC::JSValue());
-                    return JSC::JSValue::encode(result);
-                },
-                nameValue, dataValue);
-        }
-        if (setter) {
-            setterFn = JSC::JSNativeStdFunction::create(
-                vm, globalObject, 1, WTF::String(),
-                [nameValue, dataValue, setter](JSC::JSGlobalObject* global, JSC::CallFrame* callFrame) -> JSC::EncodedJSValue {
-                    invokeAccessor(global, callFrame->thisValue(), nameValue, dataValue, nullptr, setter, callFrame->argument(0));
-                    return JSC::JSValue::encode(JSC::jsUndefined());
-                },
-                nameValue, dataValue);
-        }
-
-        auto* getterSetter = JSC::GetterSetter::create(vm, globalObject, getterFn, setterFn);
-        target->putDirectAccessor(globalObject, identifier, getterSetter,
+        target->putDirectAccessor(globalObject, identifier, acc.getterSetter.get(),
             toJSCAttributes(acc.attributes) | JSC::PropertyAttribute::Accessor);
         RETURN_IF_EXCEPTION(scope, void());
     }

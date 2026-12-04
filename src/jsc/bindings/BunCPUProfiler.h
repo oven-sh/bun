@@ -29,10 +29,11 @@ WTF::String stopCPUProfiler(JSC::VM&, uint32_t id);
 class SampleTimeline {
 public:
     using StackTrace = JSC::SamplingProfiler::StackTrace;
+    using Frames = Vector<JSC::SamplingProfiler::StackFrame*, 32>;
     using ThreadState = JSC::SamplingProfiler::ThreadState;
     static constexpr size_t stateCount = std::to_underlying(ThreadState::GarbageCollector) + 1;
 
-    // One sample with a `stackTrace`, or else any number of samples in `state`.
+    // One sample with frames to show, or else any number of samples in `state`.
     struct Run {
         StackTrace* stackTrace;
         ThreadState state;
@@ -42,8 +43,10 @@ public:
         MonotonicTime end; // A sample lasts until the next one.
     };
 
+    static Frames framesToShow(const Run&);
     static ASCIILiteral functionName(ThreadState);
     static WTF::String functionName(JSC::VM&, JSC::SamplingProfiler::StackFrame&);
+    static int scriptIdOfCompiledFrame(JSC::SamplingProfiler::StackFrame&);
 
     SampleTimeline(JSC::SamplingProfiler::Samples&&, MonotonicTime end);
 

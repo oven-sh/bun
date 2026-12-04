@@ -28,7 +28,7 @@ const lastLine = lines.indexOf("}", definitionLine);
 type ProfileNode = {
   id: number;
   children?: number[];
-  callFrame: { functionName: string; url: string; lineNumber: number };
+  callFrame: { functionName: string; scriptId: string; url: string; lineNumber: number };
   hitCount: number;
   positionTicks?: { line: number; ticks: number }[];
 };
@@ -134,7 +134,10 @@ test("a compiled function in a CPU profile", async () => {
   const sampledLines = hot.flatMap(node => node.positionTicks ?? []).map(tick => tick.line);
   expect(sampledLines.filter(line => line <= definitionLine || line > lastLine + 1)).toEqual([]);
   // Only a sample taken while hot() calls into the runtime has a position. Windows' timer resolution allows about 20 samples in 300 ms: too few to guarantee one.
-  if (!isWindows) expect(sampledLines).not.toBeEmpty();
+  if (!isWindows) expect(sampledLines.filter(line => line > definitionLine + 1)).not.toBeEmpty();
+  // The others count for the line of the definition.
+  const sumOfTicks = (node: ProfileNode) => (node.positionTicks ?? []).reduce((sum, { ticks }) => sum + ticks, 0);
+  expect(hot.map(sumOfTicks)).toEqual(hot.map(node => node.hitCount));
 
   expect(nodes.map(node => node.callFrame.url).filter(url => /^([A-Za-z]:|\/|\\\\)/.test(url))).toEqual([]);
 
@@ -303,26 +306,36 @@ test("a native function has a frame of its own", async () => {
       function stats(): number { return statSync(process.execPath).size; }
       function constructs(): number { return new URL("https://example.com/" + text).pathname.length; }
       function revives(): number { return JSON.parse(text, table[key("reviver")]).length; }
+      function maps(): number { return (list as any)[key("map")]((item: any) => item.id).length; }
       let total = 0;
-      for (const step of [clones, clonesByValue, stats, constructs, revives])
+      for (const step of [clones, clonesByValue, stats, constructs, revives, maps])
         for (const end = Date.now() + 200; Date.now() < end; ) total += step();
+      function reacts() { for (const end = Date.now() + 200; Date.now() < end; ); }
+      reacts.prototype.isMadeInFull = true;
+      Promise.resolve().then(reacts.bind(null));
       console.log(total > 0);`,
   });
   const cwd = String(dir);
   await buildProgramThatProfilesItself(cwd, "main.ts");
 
-  await checkSamples(cwd, bunEnv, hits =>
-    expect(Object.keys(hits)).toEqual(
-      expect.arrayContaining([
-        "clones > structuredClone",
-        "clonesByValue > structuredClone",
-        "stats > statSync",
-        "constructs > URL",
-        "revives > parse",
-        "parse > reviver",
-        "reviver > structuredClone",
-      ]),
-    ),
+  await checkSamples(
+    cwd,
+    bunEnv,
+    hits =>
+      expect(Object.keys(hits)).toEqual(
+        expect.arrayContaining([
+          "bound reacts > reacts",
+          "clones > structuredClone",
+          "clonesByValue > structuredClone",
+          "stats > statSync",
+          "constructs > URL",
+          "revives > parse",
+          "parse > reviver",
+          "reviver > structuredClone",
+          "maps > map",
+        ]),
+      ),
+    nodes => expect(nodes.filter(({ callFrame }) => !callFrame.url && callFrame.scriptId !== "0")).toEqual([]),
   );
 });
 

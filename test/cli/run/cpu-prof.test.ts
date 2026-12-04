@@ -736,6 +736,131 @@ describe.concurrent("--cpu-prof", () => {
     const hitCount = (nodes: any[], ...names: string[]) =>
       nodes.reduce((sum, node) => sum + (names.includes(node.callFrame.functionName) ? node.hitCount : 0), 0);
 
+    test("native code that goes on once a promise has settled is (program)", async () => {
+      const { program, timeIn } = await againIfNotSampled(
+        [500, 1500],
+        ms =>
+          runWithBothFormats(
+            [],
+            `const html = "<a></a>" + Buffer.alloc(128 << 10, "<p>x</p>");
+             for (const end = performance.now() + ${ms}; performance.now() < end; ) {
+               const rewriter = new HTMLRewriter().on("a", { element: () => new Promise(setImmediate) });
+               await rewriter.transform(new Response(html)).arrayBuffer();
+             }`,
+          ),
+        ({ program, timeIn }) => program > Math.max(250, 10 * timeIn("")),
+      );
+
+      expect(program).toBeGreaterThan(Math.max(250, 10 * timeIn("")));
+    });
+
+    test("a wait beneath that code is (idle)", async () => {
+      const { idle } = await againIfNotSampled(
+        [500, 1500],
+        ms =>
+          runWithBothFormats(
+            [],
+            `Bun.plugin({
+               name: "slow",
+               setup(build) {
+                 build.onResolve({ filter: /^/, namespace: "slow" }, ({ path }) => ({ path, namespace: "slow" }));
+                 build.onLoad({ filter: /^/, namespace: "slow" }, async () => {
+                   await new Promise(setImmediate);
+                   return { loader: "js", contents: 'import { sleep } from "bun" with { type: "macro" }; sleep(${ms});' };
+                 });
+               },
+             });
+             await import("slow:module");`,
+          ),
+        ({ idle }) => idle > 250,
+      );
+
+      expect(idle).toBeGreaterThan(250);
+    });
+
+    test.each([
+      [
+        "a reaction of Bun's own to a promise has no frame",
+        ["(root)", "processTicksAndRejections", "runMicrotasks", "element"],
+        `new HTMLRewriter()
+           .on("a", { element: () => new Promise(resolve => setImmediate(process.nextTick, resolve)) })
+           .on("b", { element() { work(); } })
+           .transform(new Response("<a></a><b></b>"))
+           .text();`,
+      ],
+      [
+        "a function that is hidden from stack traces and has no name has no frame",
+        ["(root)", "processTicksAndRejections", "onWarning"],
+        `process.on("warning", function onWarning() { work(); });
+         process.emitWarning("warning");`,
+      ],
+      [
+        "the function that resolves a promise has no frame, bound or not",
+        ["(root)", "get then"],
+        `const { resolve } = Promise.withResolvers();
+         setImmediate(resolve.bind().bind(null, { get then() { work(); } }));`,
+      ],
+      [
+        "another bound function has one",
+        ["(root)", "bound bound callback", "callback"],
+        `setImmediate(function callback() { work(); }.bind().bind().bind());`,
+      ],
+      [
+        "a function that is hidden from stack traces and has a name has one",
+        ["(root)", "onRSDefaultControllerStartFulfilled", "pull"],
+        `new ReadableStream({ pull() { work(); } });`,
+      ],
+      [
+        "a public function without a name has one",
+        ["(root)", "", "compile"],
+        `module._compile = function compile() { work(); };
+         setImmediate(require.extensions[".js"], module, __filename);`,
+      ],
+    ])("%s", async (_, callers, script) => {
+      const names = await againIfNotSampled(
+        [100, 1000],
+        async ms => {
+          const { json } = await run(["--cpu-prof"], `function work() { busy(${ms}); }\n${script}`);
+          const { nodes } = JSON.parse(json);
+          const names: string[] = [];
+          let node = nodes.find(node => node.callFrame.functionName === "work");
+          for (; node; node = nodes.find(caller => caller.children?.includes(node.id))) {
+            names.unshift(node.callFrame.functionName);
+          }
+          return names;
+        },
+        names => names.length > 0,
+      );
+
+      expect(names).toEqual([...callers, "work"]);
+    });
+
+    test("a recursive function counts each sample once", async () => {
+      const { total, calls, samples, duration } = await againIfNotSampled(
+        [500, 1500],
+        async ms => {
+          const profile = await runWithBothFormats(
+            ["--cpu-prof-interval=5000"],
+            `function recurse(depth) {
+               depth ? recurse(depth - 1) : busy(${ms});
+             }
+             recurse(3);`,
+          );
+          const callTree = profile.markdown.slice(profile.markdown.indexOf("## Call Tree"));
+          const [, total, unit] = callTree.match(/^\| \S+ \| ([\d.]+)(m?s) \| \S+ \| \S+ \| `recurse` \|/m) ?? [];
+          return {
+            ...profile,
+            total: Number(total) * (unit === "s" ? 1000 : 1),
+            calls: Math.max(...Array.from(callTree.matchAll(/^- `recurse` \((\d+)\)$/gm), match => Number(match[1]))),
+          };
+        },
+        ({ total, calls }) => total > 250 && calls > 1,
+      );
+
+      expect(total).toBeWithin(250, duration + 0.01);
+      expect(calls).toBeWithin(2, samples + 1);
+    });
+
     test("a C function that optimized code calls belongs to its caller", async () => {
       const { nodes } = await againIfNotSampled(
         [60, 300],

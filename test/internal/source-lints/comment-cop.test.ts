@@ -153,6 +153,9 @@ test.each([
     posted: [],
     graphqlRequests: [],
     warnings: [],
-    failures: ["Not scanned: the token of a pull_request run on a fork PR cannot post review comments."],
+    failures: [
+      "Not scanned: a pull_request run on a fork PR has a read-only token and cannot post review comments. " +
+        "A maintainer can remove the `claude` label to skip this check.",
+    ],
   });
 });

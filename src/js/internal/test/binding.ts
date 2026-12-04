@@ -68,6 +68,9 @@ function internalBinding(name: string) {
       return $processBindingConstants;
     case "quic":
       return require("internal/quic/binding");
+    // Bun's own binding: its functions take other arguments than node's, and native code does not call them.
+    case "fs":
+      return require("internal/fs/binding");
     case "uv": {
       // Add getErrorMessage (which node's uv binding exposes) derived from the same native uv_e
       // table so messages can never diverge. Cached: node returns a stable object.

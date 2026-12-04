@@ -1,6 +1,6 @@
 // The objects that the host answers for `$cpp(file, symbol)`, each from the code of the function of that name. operand-changes.builtins.ts says which binding answers which of the objects whose functions change an operand.
 import * as b from "bun-builtins-table";
-import { fsOperandUses, heapsOfViews } from "./fs-operands.ts";
+import { fsOperandUses, heapsOfViews, readFileSyncOperandUses } from "./fs-operands.ts";
 import { answering, constructing, retainedByNativeCode } from "./native-code.ts";
 
 const externalState = ["ExternalState"];
@@ -53,12 +53,16 @@ const configuresServer = (operands: Readonly<Record<string, readonly b.UseSpec[]
   }) satisfies b.FunctionField;
 
 // The options of a node:fs operation decide the type of its result (args::*::from_js in node_fs.rs).
-const parsesFsOptions = (args: Readonly<Record<string, b.TableType>>, returns: b.TableType) =>
+const parsesFsOptions = (
+  args: Readonly<Record<string, b.TableType>>,
+  returns: b.TableType,
+  uses: readonly b.UseSpec[] = fsOperandUses,
+) =>
   ({
     ...operandCodeOnly,
     args,
     returns,
-    uses: Object.fromEntries(Object.keys(args).map(name => [name, fsOperandUses])),
+    uses: Object.fromEntries(Object.keys(args).map(name => [name, uses])),
     reads: heapsOfViews,
     writes: heapsOfViews,
     implementation: b.hostCall,
@@ -108,10 +112,21 @@ export default b.declarations(
     b.instance("Array").holding({ element: b.union(b.string, b.instance("Buffer"), b.instance("Dirent")).fresh }).fresh,
     withoutFsOptions(b.instance("Array").holding({ element: b.string }).fresh),
   ),
-  fsSyncFunction("readFileSync", b.union(b.string, b.instance("Buffer")).fresh, {
-    ...parsesFsOptions({ path: b.any, encoding: stringEncodings, others: b.any.rest }, b.string),
-    isSpecialCase: true,
-  }),
+  // Only options that are an object can name a view under `buffer`: the Buffer then lies over its bytes, and a function there is called (fs-operands.ts).
+  b.static("native:Bindgen:node_fs_binding.bind.ts:readFileSync", [
+    {
+      ...parsesFsOptions({ path: b.any, encoding: stringEncodings, others: b.any.rest }, b.string),
+      isSpecialCase: true,
+    },
+    {
+      ...parsesFsOptions(
+        { path: b.any, options: b.primitiveValue.optional, others: b.any.rest },
+        b.union(b.string, b.instance("Buffer")).fresh,
+      ),
+      isSpecialCase: true,
+    },
+    parsesFsOptions({ operands: b.any.rest }, b.union(b.string, b.instance("Buffer")), readFileSyncOperandUses),
+  ]),
   fsSyncFunction("statSync", statsIfFound, withoutFsOptions(b.instance("Stats").fresh)),
 
   bagOfFunctions(ttyFunctions, {

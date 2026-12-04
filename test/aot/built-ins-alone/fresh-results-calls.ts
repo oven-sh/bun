@@ -79,7 +79,6 @@ const callsOfFileSystem: Record<string, string[]> = {
     'import { readdirSync } from "node:fs";\nreaddirSync("/")',
     'import { readdirSync } from "node:fs";\nreaddirSync("/", { withFileTypes: true })',
   ],
-  readFileSync: ['import { readFileSync } from "node:fs";\nreadFileSync("/etc/hostname")'],
   fstatSync: [
     'import { fstatSync } from "node:fs";\nfstatSync(0)',
     'import { fstatSync } from "node:fs";\nfstatSync(0, { bigint: true })',
@@ -105,6 +104,10 @@ export const calls: Record<string, string[]> = {
       [`native:Bindgen:node_fs_binding.bind.ts:${name}`, texts],
     ]),
   ),
+  // With an options object the Buffer may lie over the view under `buffer`. Only the function has a row for a call without one.
+  "native:Bindgen:node_fs_binding.bind.ts:readFileSync": [
+    'import { readFileSync } from "node:fs";\nreadFileSync("/etc/hostname")',
+  ],
   "%NodeJSFS%.prototype.realpathSync": ['import { realpathSync } from "node:fs";\nrealpathSync("/", "buffer")'],
   ...Object.fromEntries(
     ["atime", "birthtime", "ctime", "mtime"].flatMap(name => [

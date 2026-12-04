@@ -23,14 +23,20 @@ use crate::node::fs::{
 fn run_sync_with<R: FsReturn, A: FsArgument>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
-    dispatch: impl FnOnce(&A) -> Maybe<R>,
+    dispatch: impl Fn(&A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
     let global = cx.global();
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
-    let args = <A as FsArgument>::from_js(global, &mut slice)?;
+    let mut args = <A as FsArgument>::from_js(global, &mut slice)?;
     move_waiting_descriptors();
-    match dispatch(&args) {
+    let mut result = dispatch(&args);
+    // Between the two dispatches no `&mut NodeFS` is live, so the JS that runs here may call `node:fs`.
+    if matches!(&result, Ok(result) if result.continues_on_js_thread()) {
+        args.continue_on_js_thread(global, Flavor::Sync)?;
+        result = dispatch(&args);
+    }
+    match result {
         Err(err) => Err(global.throw_value(err.to_js(global))),
         Ok(res) => res.fs_to_js(global),
     }

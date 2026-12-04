@@ -2901,6 +2901,336 @@ describe("readFile", () => {
   });
 });
 
+// What Node also does is in fs-readfile-buffer-option.test.ts, which runs under Node too.
+describe("readFile `buffer` option", () => {
+  const content = "hello world";
+  type Read = (path: string | number, options?: object) => Promise<string | Buffer>;
+  const forms: Record<string, Read> = {
+    "readFileSync": async (path, options) => readFileSync(path, options as never),
+    "readFile": (path, options) =>
+      new Promise((resolve, reject) =>
+        readFile(path, options as never, (err, data) => (err ? reject(err) : resolve(data))),
+      ),
+    "promises.readFile": (path, options) => promises.readFile(path, options as never),
+  };
+  const asyncForms = Object.entries(forms).filter(([form]) => form !== "readFileSync");
+  const tooSmall = (reason: string, received: number) => ({
+    name: "TypeError",
+    code: "ERR_INVALID_ARG_VALUE",
+    message: `The property 'options.buffer.byteLength' ${reason}. Received ${received}`,
+  });
+
+  // Node's callback form fails here (nodejs/node#64368), and its promise form takes no descriptor.
+  describe.each(asyncForms)("%s of a file descriptor", (form, read) => {
+    it("reads from its position, and leaves it open", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const fd = openSync(join(String(dir), "f.txt"), "r");
+      try {
+        expect(readSync(fd, Buffer.alloc(6), 0, 6, null)).toBe(6);
+        await expect(read(fd, { buffer: Buffer.alloc(5) })).rejects.toMatchObject(
+          tooSmall("is smaller than the file size of 11 bytes", 5),
+        );
+        await expect(read(fd, { buffer: () => 42 })).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+        const data = (await read(fd, { buffer: Buffer.alloc(11) })) as Buffer;
+        expect(data.toString()).toBe("world");
+        expect(fstatSync(fd).size).toBe(content.length);
+      } finally {
+        closeSync(fd);
+      }
+    });
+  });
+
+  // fd 0 is a pipe here: a file without a size, on every platform.
+  it("reads a descriptor without a size until it ends", async () => {
+    const run = async (length: number) => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `try {
+             const data = require("node:fs").readFileSync(0, { buffer: Buffer.alloc(${length}) });
+             console.log(JSON.stringify([data.length, data.toString()]));
+           } catch (error) {
+             console.log(JSON.stringify([error.code, error.message]));
+           }`,
+        ],
+        env: bunEnv,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      proc.stdin.write(content);
+      await proc.stdin.end();
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: JSON.parse(stdout || "null"), stderr, exitCode };
+    };
+    expect(await run(64)).toEqual({ stdout: [content.length, content], stderr: "", exitCode: 0 });
+    expect(await run(content.length)).toEqual({ stdout: [content.length, content], stderr: "", exitCode: 0 });
+    expect(await run(4)).toEqual({
+      stdout: [
+        "ERR_INVALID_ARG_VALUE",
+        "The property 'options.buffer.byteLength' is too small to contain the entire file. Received 4",
+      ],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("closes the file when the function fails or the signal has aborted", async () => {
+    using dir = tempDir("readfile-buffer", {
+      "f.txt": content,
+      "leak.js": `
+        const fs = require("node:fs");
+        const file = require("node:path").join(__dirname, "f.txt");
+        // The lowest descriptor that is free: one more for each file that was left open.
+        const lowest = () => { const fd = fs.openSync(file, "r"); fs.closeSync(fd); return fd; };
+        const aborted = AbortSignal.abort();
+        const options = {
+          throws: () => ({ buffer() { throw new Error("thrown"); } }),
+          "no view": () => ({ buffer: () => 42 }),
+          "too small": () => ({ buffer: () => Buffer.alloc(1) }),
+          aborts: () => { const controller = new AbortController(); queueMicrotask(() => controller.abort()); return { signal: controller.signal, buffer: () => Buffer.alloc(64) }; },
+        };
+        const forms = {
+          readFileSync: async options => fs.readFileSync(file, options),
+          readFile: options => new Promise((resolve, reject) => fs.readFile(file, options, err => (err ? reject(err) : resolve()))),
+          "promises.readFile": options => fs.promises.readFile(file, options),
+        };
+        (async () => {
+          const before = lowest();
+          const results = {};
+          for (const [form, read] of Object.entries(forms)) {
+            for (const [name, option] of Object.entries(options)) {
+              if (form === "readFileSync" && name === "aborts") continue;
+              const failure = await read(option()).then(() => "read", err => err.code ?? err.message);
+              // The pool closes what an async form opened.
+              for (let turn = 0; turn < 10000 && lowest() !== before; turn++) await new Promise(resolve => setImmediate(resolve));
+              results[form + ", " + name] = [failure, lowest() - before];
+            }
+          }
+          console.log(JSON.stringify(results));
+        })();
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "leak.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const failures = { "throws": "thrown", "no view": "ERR_INVALID_ARG_TYPE", "too small": "ERR_INVALID_ARG_VALUE" };
+    const expected: Record<string, [string, number]> = {};
+    for (const form of Object.keys(forms)) {
+      for (const [name, failure] of Object.entries(failures)) expected[`${form}, ${name}`] = [failure, 0];
+      if (form !== "readFileSync") expected[`${form}, aborts`] = ["ABORT_ERR", 0];
+    }
+    expect({ stdout: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
+      stdout: expected,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("promises.readFile rejects with an error that has the frames of its caller", async () => {
+    using dir = tempDir("readfile-buffer", { "f.txt": content });
+    const file = join(String(dir), "f.txt");
+    async function callerOfReadFile(options: object) {
+      return await promises.readFile(file, options as never);
+    }
+    for (const options of [{ buffer: Buffer.alloc(3) }, { buffer: () => Buffer.alloc(3) }, { buffer: () => 42 }]) {
+      const error = await callerOfReadFile(options).catch(error => error);
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error.stack).toContain("callerOfReadFile");
+    }
+  });
+
+  it("keeps the options, the function and the view that it returns while the file is read", async () => {
+    using dir = tempDir("readfile-buffer", {
+      "f.txt": content,
+      "gc.js": `
+        const fs = require("node:fs");
+        const { heapStats } = require("bun:jsc");
+        const file = require("node:path").join(__dirname, "f.txt");
+        const forms = {
+          readFileSync: async options => fs.readFileSync(file, options),
+          readFile: options => new Promise((resolve, reject) => fs.readFile(file, options, (err, data) => (err ? reject(err) : resolve(data)))),
+          "promises.readFile": options => fs.promises.readFile(file, options),
+        };
+        (async () => {
+          // The promise of this function is protected from its first await on.
+          await forms.readFile();
+          Bun.gc(true);
+          const before = heapStats().protectedObjectCount;
+          const read = new Set();
+          for (const [form, readFile] of Object.entries(forms)) {
+            for (let i = 0; i < 20; i++) {
+              const pending = readFile({
+                buffer(size) {
+                  Bun.gc(true);
+                  return new Uint8Array(size + i);
+                },
+                encoding: i % 2 ? "utf8" : undefined,
+              });
+              Bun.gc(true);
+              read.add(String(await pending));
+            }
+          }
+          Bun.gc(true);
+          console.log(JSON.stringify({ read: [...read], protected: heapStats().protectedObjectCount - before }));
+        })();
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "gc.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
+      stdout: { read: [content], protected: 0 },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  describe.each(asyncForms)("%s while the file is read", (form, read) => {
+    // The string is made on the JS thread once the file is read, from the bytes that the view then has.
+    it("a write to the view does not tear the string", async () => {
+      const bytes = Buffer.alloc(4 << 20, "\u4f60");
+      using dir = tempDir("readfile-buffer", { "big.txt": bytes });
+      const view = new Uint8Array(bytes.length);
+      const pending = read(join(String(dir), "big.txt"), { buffer: view, encoding: "utf8" }) as Promise<string>;
+      for (let i = 0; i < 16; i++) view.fill(0x41 + i);
+      const text = await pending;
+      expect(text === Buffer.from(view.buffer).toString("utf8")).toBe(true);
+    });
+
+    // Node's callback form aborts the process here and its promise form rejects. The view has an ArrayBuffer
+    // of its own before the read starts, and the pin on it makes a transfer copy.
+    it("a transfer of the buffer leaves the view attached", async () => {
+      const bytes = Buffer.alloc(256 << 10, 0x41);
+      using dir = tempDir("readfile-buffer", { "big.bin": bytes });
+      const target = Buffer.allocUnsafeSlow(bytes.length).fill(0);
+      const pending = read(join(String(dir), "big.bin"), { buffer: target });
+      const moved = target.buffer.transfer(0);
+      const data = (await pending) as Buffer;
+      expect({ moved: moved.byteLength, detached: target.buffer.detached, length: data.length }).toEqual({
+        moved: 0,
+        detached: false,
+        length: bytes.length,
+      });
+      expect(data.buffer).toBe(target.buffer);
+      expect(target.equals(bytes)).toBe(true);
+    });
+
+    it("fills a view of a WebAssembly.Memory", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+      for (const shared of [false, true]) {
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 4, shared });
+        const data = (await read(file, { buffer: new Uint8Array(memory.buffer, 16, 32) })) as Buffer;
+        expect({ over: data.buffer === memory.buffer, byteOffset: data.byteOffset, text: data.toString() }).toEqual({
+          over: true,
+          byteOffset: 16,
+          text: content,
+        });
+        expect(await read(file, { buffer: new Uint8Array(memory.buffer, 64, 32), encoding: "latin1" })).toBe(content);
+      }
+    });
+
+    // Node looks at the view after `grow()` has detached it, and reads nothing.
+    it.each([undefined, "latin1"])(
+      "a WebAssembly.Memory that grows has the bytes, and no Buffer over them (encoding: %p)",
+      async encoding => {
+        using dir = tempDir("readfile-buffer", { "f.txt": content });
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+        const pending = read(join(String(dir), "f.txt"), { buffer: new Uint8Array(memory.buffer, 16, 32), encoding });
+        memory.grow(1);
+        await expect(pending).rejects.toThrow(TypeError);
+        expect(Buffer.from(memory.buffer, 16, content.length).toString()).toBe(content);
+      },
+    );
+
+    it("fills a view of a SharedArrayBuffer that grows", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const shared = new SharedArrayBuffer(64, { maxByteLength: 1 << 16 });
+      const pending = read(join(String(dir), "f.txt"), { buffer: new Uint8Array(shared, 8, 32) });
+      shared.grow(1 << 16);
+      const data = (await pending) as Buffer;
+      expect({ over: data.buffer === shared, byteOffset: data.byteOffset, text: data.toString() }).toEqual({
+        over: true,
+        byteOffset: 8,
+        text: content,
+      });
+    });
+
+    it("fills a view of a resizable ArrayBuffer", async () => {
+      const bytes = Buffer.alloc(300000, "a");
+      using dir = tempDir("readfile-buffer", { "f.txt": content, "big.txt": bytes });
+      const backing = new ArrayBuffer(64, { maxByteLength: 1 << 20 });
+      const data = (await read(join(String(dir), "f.txt"), { buffer: new Uint8Array(backing, 8) })) as Buffer;
+      expect({ over: data.buffer === backing, byteOffset: data.byteOffset, text: data.toString() }).toEqual({
+        over: true,
+        byteOffset: 8,
+        text: content,
+      });
+
+      // The buffer grows while the file is read: the bytes are where the view still is.
+      backing.resize(400000);
+      const pending = read(join(String(dir), "big.txt"), { buffer: new Uint8Array(backing, 8), encoding: "latin1" });
+      backing.resize(1 << 20);
+      expect((await pending) === bytes.toString()).toBe(true);
+    });
+
+    // The bytes of such a view are read aside, and as many as the file has: it has no size to say how many.
+    it.skipIf(!isPosix)("fills a view of a resizable ArrayBuffer from a file without a size", async () => {
+      using dir = tempDir("readfile-buffer", {});
+      const fifo = join(String(dir), "fifo");
+      mkfifo(fifo, 0o666);
+      const length = 200 << 10;
+      await using writer = Bun.spawn({
+        cmd: [bunExe(), "-e", `require("fs").writeFileSync(process.argv[1], Buffer.alloc(${length}, "x"))`, fifo],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const backing = new ArrayBuffer(1 << 20, { maxByteLength: 1 << 21 });
+      const data = (await read(fifo, { buffer: new Uint8Array(backing, 8) })) as Buffer;
+      expect({ over: data.buffer === backing, byteOffset: data.byteOffset, length: data.length }).toEqual({
+        over: true,
+        byteOffset: 8,
+        length,
+      });
+      expect(data.equals(Buffer.alloc(length, "x"))).toBe(true);
+      expect(await writer.exited).toBe(0);
+    });
+
+    // Node compares the sizes after `resize()`, with the same error, and reads nothing.
+    it.each([undefined, "latin1"])(
+      "a resizable ArrayBuffer that shrinks is too small (encoding: %p)",
+      async encoding => {
+        const bytes = Buffer.alloc(300000, "a");
+        using dir = tempDir("readfile-buffer", { "big.txt": bytes });
+        const file = join(String(dir), "big.txt");
+        for (const [view, received] of [
+          [(backing: ArrayBuffer) => new Uint8Array(backing, 8), 992],
+          [(backing: ArrayBuffer) => new Uint8Array(backing, 8, 300000), 0],
+        ] as const) {
+          const backing = new ArrayBuffer(400000, { maxByteLength: 800000 });
+          const pending = read(file, { buffer: view(backing), encoding });
+          backing.resize(1000);
+          await expect(pending).rejects.toMatchObject(
+            tooSmall("is smaller than the file size of 300000 bytes", received),
+          );
+        }
+      },
+    );
+  });
+});
+
 describe("open with a numeric flag boxed as a double", () => {
   // https://github.com/oven-sh/bun/issues/32505
   // Go's `syscall/js` (GOOS=js GOARCH=wasm) reads every argument out of wasm

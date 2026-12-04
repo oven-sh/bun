@@ -472,7 +472,9 @@ jest.mock("dep", () => fake); // the library gets the fake too
 
 If the package is already loaded, what imported it keeps the real one, and the next `import()` or `require()` from your own code calls the factory. Modules that an earlier test file loaded are loaded again and get the mock, because in Vitest each file starts with nothing loaded. The real package is never loaded a second time: `vi.importActual()` returns the loaded one, and `vi.doUnmock()` brings it back.
 
-The exception is a `vi.mock()` call in a module that is imported with a static import (see "Hoisting & Preloading" below). By the time that module runs, the other imports of its importer are already linked to the real package, so Bun updates the loaded package in place. The test file, the modules it imports and the modules inside `node_modules` that import the package all get the mock. The same happens when a `--preload` script mocks a package that an earlier preload loaded.
+The exception is a `vi.mock()` call in a module that is imported with a static import (see "Hoisting & Preloading" below). By the time that module runs, the other imports of its importer are already linked to the real package, so Bun updates the loaded package in place.
+
+The test file, the modules it imports and the modules inside `node_modules` that import the package all get the mock. The same happens when a `--preload` script mocks a package that an earlier preload loaded.
 
 A mocked builtin such as `node:fs` is mocked for every importer with all of them.
 

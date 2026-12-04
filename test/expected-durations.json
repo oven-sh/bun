@@ -52565,6 +52565,10 @@
     "windows": 160,
     "windows-aarch64": 190
   },
+  "cli/check/exports-of-missing-names.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/expressions-reached-by-messages.test.ts": {
     "default": 500,
     "asan": 2000

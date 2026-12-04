@@ -1,26 +1,6 @@
 //! What `cc()` compiles: the program, and the functions through which JavaScript calls it.
 
-use crate::ffi::ffi_body::Function;
-use crate::removed_feature::throw_for_removed_feature;
-use bun_jsc::{JSGlobalObject, JsResult};
-use bun_removable_features::Feature;
-pub(super) use platform::Compiled;
-
-pub(super) fn compile(
-    global: &JSGlobalObject,
-    request: Request,
-    functions: &mut [Function],
-) -> JsResult<Compiled> {
-    bun_removable_features::call_removable_or!(
-        CCompiler,
-        Throw,
-        { Err(throw_for_removed_feature(global, Feature::CCompiler)) },
-        platform::compile,
-        global,
-        request,
-        functions
-    )
-}
+pub(super) use platform::{Compiled, compile};
 
 #[derive(Default)]
 pub(super) struct Request {
@@ -46,8 +26,7 @@ mod platform {
         }
     }
 
-    #[inline(never)]
-    pub(super) fn compile(
+    pub(in super::super) fn compile(
         global: &JSGlobalObject,
         _: Request,
         _: &mut [Function],
@@ -63,11 +42,13 @@ mod platform {
     use super::Request;
     use crate::ffi::c_process::{self, Engine};
     use crate::ffi::ffi_body::{Function, throw_if_disabled};
+    use crate::removed_feature::throw_for_removed_feature;
     use bstr::BStr;
     use bun_bundler::c::compiler::{self, Process};
     use bun_cc::{Diagnostic, Library, Options, Sink, Source, Target};
     use bun_cc_runtime::{Image, Program, Purpose, System};
     use bun_jsc::{JSGlobalObject, JSType, JsError, JsResult};
+    use bun_removable_features::Feature;
     use core::ffi::{CStr, c_void};
     use core::mem::ManuallyDrop;
     use std::sync::Arc;
@@ -226,8 +207,24 @@ mod platform {
     }
 
     /// Notes the address of each function.
+    pub(in super::super) fn compile(
+        global: &JSGlobalObject,
+        request: Request,
+        functions: &mut [Function],
+    ) -> JsResult<Compiled> {
+        bun_removable_features::call_removable_or!(
+            CCompiler,
+            Throw,
+            { Err(throw_for_removed_feature(global, Feature::CCompiler)) },
+            compile_with_wrappers,
+            global,
+            request,
+            functions
+        )
+    }
+
     #[inline(never)]
-    pub(super) fn compile(
+    fn compile_with_wrappers(
         global: &JSGlobalObject,
         mut request: Request,
         functions: &mut [Function],

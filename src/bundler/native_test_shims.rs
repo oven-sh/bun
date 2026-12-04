@@ -20,6 +20,7 @@ macro_rules! not_called_by_tests {
 not_called_by_tests! {
     __bun_resolver_parse_dependency
     __bun_resolver_init_package_manager
+    __bun_runtime_backend_for_c
     __bun_macro_context_call
     __bun_macro_collect_vm_garbage
     __bun_jsc_wtf_string_hash

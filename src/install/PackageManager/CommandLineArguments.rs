@@ -364,7 +364,10 @@ const PM_SUBCOMMAND_FLAGS: &[(&[u8], &[&[u8]])] = &[
     ),
     (b"licenses", &[b"--json", b"--filter", b"--dev", b"--long"]),
     (b"ls", &[b"--all", b"--trusted", b"--depth"]),
-    (b"pack", &[b"--destination", b"--filename", b"--gzip-level"]),
+    (
+        b"pack",
+        &[b"--destination", b"--filename", b"--gzip-level", b"--json"],
+    ),
     (b"pkg", &[b"--json"]),
     (b"trust", &[b"--all"]),
     (
@@ -675,6 +678,7 @@ static PACK_PARAMS: ParamTable = &[
         clap::param!(
             "--gzip-level <STR>                     Specify a custom compression level for gzip. Default is 9."
         ),
+        clap::param!("--json                                 Output pack metadata in JSON format"),
         clap::param!("<POS> ...                              "),
     ],
 ];

@@ -26,6 +26,7 @@
 //! own data up via `interp.as_<state>(this)` / `interp.as_<state>_mut(this)`.
 
 use bun_collections::VecExt;
+use bun_core::output::{self, Destination};
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::{HasJsRef as _, JsCell, JsCellRefExt as _, JsRef};
@@ -562,7 +563,15 @@ impl Interpreter {
         path: &[u8],
         src: &[u8],
     ) -> crate::Result<ExitCode> {
-        Self::init_and_run_impl(ctx, mini, bun_paths::basename(path), src, None, false)
+        Self::init_and_run_impl(
+            ctx,
+            mini,
+            bun_paths::basename(path),
+            src,
+            None,
+            false,
+            Destination::Stdout,
+        )
     }
 
     /// Standalone-shell entrypoint for `bun run <script>` / `bun exec` when
@@ -579,8 +588,9 @@ impl Interpreter {
         path_for_errors: &[u8],
         src: &[u8],
         cwd: Option<&[u8]>,
+        script_stdout: Destination,
     ) -> crate::Result<ExitCode> {
-        Self::init_and_run_impl(ctx, mini, path_for_errors, src, cwd, true)
+        Self::init_and_run_impl(ctx, mini, path_for_errors, src, cwd, true, script_stdout)
     }
 
     /// Shared body for `init_and_run_from_file` / `init_and_run_from_source`.
@@ -594,6 +604,7 @@ impl Interpreter {
         src: &[u8],
         cwd: Option<&[u8]>,
         from_source: bool,
+        script_stdout: Destination,
     ) -> crate::Result<ExitCode> {
         if from_source {
             bun_analytics::features::standalone_shell.fetch_add(1, Ordering::Relaxed);
@@ -647,7 +658,7 @@ impl Interpreter {
 
         // ── run ────────────────────────────────────────────────────────────
         interp.exit_code.set(Some(1));
-        if let Err(e) = interp.run() {
+        if let Err(e) = interp.run(script_stdout) {
             let name = e.name();
             drop(interp);
             bun_core::output::err(
@@ -1066,7 +1077,7 @@ impl Interpreter {
     /// so command output reaches the terminal. On the JS event loop the
     /// `captured` slot is also wired to `_buffered_stdout/err` so
     /// `Bun.$` callers can read it back.
-    fn setup_io_before_run(&self) -> bun_sys::Result<()> {
+    fn setup_io_before_run(&self, script_stdout: Destination) -> bun_sys::Result<()> {
         // Root stdin's async poll callbacks drive `Yield::run` through it.
         if let crate::shell::io::InKind::Fd(ref r) = self.root_io.get().stdin {
             r.set_interp(self);
@@ -1078,10 +1089,14 @@ impl Interpreter {
 
         // ── dup stdout ─────────────────────────────────────────────────────
         log!("Duping stdout");
-        let stdout = if bun_core::output::stdio::is_stdout_null() {
+        let (fd, is_null) = match script_stdout {
+            Destination::Stdout => (Fd::stdout(), output::stdio::is_stdout_null()),
+            Destination::Stderr => (Fd::stderr(), output::stdio::is_stderr_null()),
+        };
+        let stdout = if is_null {
             open_null_device()?
         } else {
-            File::from_fd(bun_sys::dup(Fd::stdout())?)
+            File::from_fd(bun_sys::dup(fd)?)
         };
 
         // ── dup stderr ─────────────────────────────────────────────────────
@@ -1126,9 +1141,9 @@ impl Interpreter {
         Ok(())
     }
 
-    pub(crate) fn run(&self) -> bun_sys::Result<()> {
+    fn run(&self, script_stdout: Destination) -> bun_sys::Result<()> {
         log!("Interpreter(0x{:x}) run", std::ptr::from_ref(self) as usize);
-        self.setup_io_before_run()?;
+        self.setup_io_before_run(script_stdout)?;
 
         let shell = self.root_shell.as_ptr();
         let ast = &self.args.get().script_ast;
@@ -1304,7 +1319,7 @@ impl Interpreter {
             std::ptr::from_ref(self) as usize
         );
 
-        if let Err(e) = self.setup_io_before_run() {
+        if let Err(e) = self.setup_io_before_run(Destination::Stdout) {
             self.release_root();
             let shellerr = ShellErr::new_sys(&e);
             return Err(throw_shell_err(

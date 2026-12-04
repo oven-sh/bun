@@ -45,18 +45,24 @@ impl ExecCommand {
         let mini = bun_event_loop::MiniEventLoop::init_global(Some(env));
         let script_path: &[u8] = &bun_paths::Path::join(&[cwd, b"[eval]"]);
 
-        let code =
-            match Interpreter::init_and_run_from_source(ctx, mini, script_path, &script, None) {
-                Ok(c) => c,
-                Err(err) => {
-                    Output::err(
-                        err,
-                        "failed to run script <b>{}<r>",
-                        (BStr::new(script_path),),
-                    );
-                    Global::exit(1);
-                }
-            };
+        let code = match Interpreter::init_and_run_from_source(
+            ctx,
+            mini,
+            script_path,
+            &script,
+            None,
+            Output::Destination::Stdout,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                Output::err(
+                    err,
+                    "failed to run script <b>{}<r>",
+                    (BStr::new(script_path),),
+                );
+                Global::exit(1);
+            }
+        };
 
         Global::exit(u32::from(code));
     }

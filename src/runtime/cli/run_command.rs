@@ -225,6 +225,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             silent,
             use_system_shell,
             None,
+            Output::Destination::Stdout,
         )
     }
 
@@ -237,6 +238,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         cwd: &[u8],
         env: &mut DotEnv::Loader,
         silent: bool,
+        script_stdout: Output::Destination,
     ) -> crate::Result<()> {
         let mut original_path: Vec<u8> = Vec::new();
         let path = Self::path_for_run(
@@ -258,6 +260,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             silent,
             use_system_shell,
             Some(original_path.as_slice()),
+            script_stdout,
         );
         env.map.put(b"PATH", &original_path)?;
         result
@@ -275,6 +278,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         silent: bool,
         use_system_shell: bool,
         shell_path: Option<&[u8]>,
+        script_stdout: Output::Destination,
     ) -> crate::Result<()> {
         let shell_search_path = shell_path.unwrap_or_else(|| env.get(b"PATH").unwrap_or(b""));
         let shell_bin =
@@ -337,6 +341,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 name,
                 &copy_script,
                 Some(cwd),
+                script_stdout,
             ) {
                 Ok(c) => c,
                 Err(err) => {
@@ -402,6 +407,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         // TODO: remember to free this when we add --filter or --concurrent
         // in the meantime we don't need to free it.
         let envp = env.map.to_envp();
+        let redirect_stdout = script_stdout == Output::Destination::Stderr;
 
         #[cfg(windows)]
         bun_spawn::ctrl_c::install();
@@ -411,12 +417,21 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             envp: Some(envp.as_list()),
             cwd: cwd.to_vec().into_boxed_slice(),
             stderr: sync::SyncStdio::Inherit,
-            stdout: sync::SyncStdio::Inherit,
+            stdout: if !redirect_stdout {
+                sync::SyncStdio::Inherit
+            } else if Output::stdio::is_stderr_null() {
+                sync::SyncStdio::Ignore
+            } else {
+                sync::SyncStdio::Pipe(bun_sys::Fd::stderr())
+            },
             stdin: sync::SyncStdio::Inherit,
             ipc: ipc_fd,
             ..Default::default()
         }) {
             Err(err) => {
+                if redirect_stdout {
+                    return Err(err.into());
+                }
                 if !silent {
                     pretty_errorln!(
                         "<r><red>error<r>: Failed to run script <b>{}<r>: <b>{}<r>",
@@ -428,6 +443,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 return Ok(());
             }
             Ok(Err(err)) => {
+                if redirect_stdout {
+                    return Err(err.into());
+                }
                 if !silent {
                     pretty_errorln!(
                         "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
@@ -507,7 +525,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 Global::raise_ignoring_panic_handler_raw(::core::ffi::c_int::from(raw_signal));
             }
 
-            SpawnStatus::Err(ref err) => {
+            SpawnStatus::Err(err) => {
+                if redirect_stdout {
+                    return Err(err.into());
+                }
                 if !silent {
                     pretty_errorln!(
                         "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
@@ -2424,6 +2445,7 @@ impl RunCommand {
                                 silent,
                                 use_system_shell,
                                 Some(original_path.as_slice()),
+                                Output::Destination::Stdout,
                             )?;
                         }
 
@@ -2437,6 +2459,7 @@ impl RunCommand {
                             silent,
                             use_system_shell,
                             Some(original_path.as_slice()),
+                            Output::Destination::Stdout,
                         )?;
 
                         temp_script_buffer[..b"post".len()].copy_from_slice(b"post");
@@ -2452,6 +2475,7 @@ impl RunCommand {
                                 silent,
                                 use_system_shell,
                                 Some(original_path.as_slice()),
+                                Output::Destination::Stdout,
                             )?;
                         }
 

@@ -14,7 +14,7 @@ import {
   realpathSync,
   truncateSync,
 } from "fs";
-import { chmod, exists, lstat, readdir, rm, symlink, truncate, writeFile } from "fs/promises";
+import { chmod, exists, lstat, open, readdir, rm, symlink, truncate, writeFile } from "fs/promises";
 import {
   bunEnv,
   bunExe,
@@ -41,14 +41,14 @@ import { join } from "path";
 // Runs `bun pm pack` for the package in `dir`, from `cwd`.
 // `out` and `err` are normalized for inline snapshots. The shasum, the integrity
 // and the packed size depend on the compressor, so `out` masks them.
-async function runPack(dir: string, args: string[] = [], cwd: string = dir) {
+async function runPack(dir: string, args: string[] = [], cwd: string = dir, env = bunEnv) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "pm", "pack", ...args],
     cwd,
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
-    env: bunEnv,
+    env,
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return {
@@ -510,6 +510,189 @@ describe.concurrent("flags", () => {
 
     // --dry-run never writes the tarball.
     expect(await sortedNames(dir)).toEqual(["index.js", "package.json"]);
+  });
+
+  test("--help lists the pack JSON flag", async () => {
+    using dir = tempDir("pack-json-help", {});
+    const { stdout, stderr, exitCode } = await runPack(dir, ["--help"]);
+    expect(stdout).toMatch(/--json +output pack metadata in JSON format/);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+
+  test("--json describes the same archive with and without --dry-run", async () => {
+    const name = "@scope/pack-json";
+    using dir = tempDir("pack-json", {
+      "package.json": JSON.stringify({
+        name,
+        version: "1.0.0",
+        bin: "bin/cli.js",
+        dependencies: { "@scope/dep": "1.0.0" },
+        bundledDependencies: ["@scope/dep"],
+      }),
+      "bin/cli.js": indexJs,
+      "café.js": "export {};\n",
+      ".npmignore": "/ignored.js\n",
+      "ignored.js": "ignored",
+      "node_modules/@scope/dep/package.json": JSON.stringify({
+        name: "@scope/dep",
+        version: "1.0.0",
+        dependencies: { nested: "1.0.0" },
+      }),
+      "node_modules/@scope/dep/node_modules/nested/package.json": JSON.stringify({
+        name: "nested",
+        version: "1.0.0",
+      }),
+    });
+    if (!isWindows) await chmod(join(dir, "bin", "cli.js"), 0o640);
+
+    using output = tempDir("pack-json-output", {});
+    const destination = join(output, "dist");
+    const args = ["--json", "--ignore-scripts", "--gzip-level=1", "--destination", destination];
+    const dryRun = await runPack(dir, [...args, "--dry-run", "--verbose"]);
+    expect(dryRun.stderr).toBe("");
+    const preview = JSON.parse(dryRun.stdout);
+    expect(dryRun.exitCode).toBe(0);
+    expect(await exists(destination)).toBe(false);
+
+    const packed = await runPack(dir, [...args, "--quiet"]);
+    expect(packed.stderr).toBe("");
+    const result = JSON.parse(packed.stdout);
+    expect(result).toEqual(preview);
+    expect(packed.exitCode).toBe(0);
+
+    const filename = "scope-pack-json-1.0.0.tgz";
+    const tarball = readTarball(join(destination, filename));
+    const files = tarball.entries.map(entry => ({
+      path: entry.pathname.slice("package/".length),
+      size: Buffer.byteLength(entry.contents!),
+      mode: entry.perm,
+    }));
+    expect(files.map(entry => entry.path)).toEqual([
+      "package.json",
+      "bin/cli.js",
+      "café.js",
+      "node_modules/@scope/dep/node_modules/nested/package.json",
+      "node_modules/@scope/dep/package.json",
+    ]);
+    if (!isWindows) expect(files[1].mode).toBe(0o751);
+    expect(result).toEqual({
+      [name]: {
+        id: "@scope/pack-json@1.0.0",
+        name,
+        version: "1.0.0",
+        filename,
+        size: tarball.size,
+        unpackedSize: files.reduce((total, entry) => total + entry.size, 0),
+        shasum: tarball.shasum,
+        integrity: `sha512-${tarball.integrity}`,
+        entryCount: files.length,
+        files,
+        bundled: ["@scope/dep"],
+      },
+    });
+  });
+
+  test.each(["bun", "system"])("--json keeps %s shell lifecycle output on stderr", async shell => {
+    const name = "pack-json-script";
+    const pkg = {
+      name,
+      version: "1.0.0",
+      scripts: {
+        prepack: `bun -e "console.log('prepack-output')"`,
+        prepare: `bun -e "console.log('prepare-output')"`,
+        postpack: `bun -e "console.log('postpack-output')"`,
+      },
+    };
+    using dir = tempDir("pack-json-script", {
+      "bunfig.toml": `[run]\nshell = "${shell}"\n`,
+      "package.json": JSON.stringify(pkg),
+    });
+    const args = ["--json", "--silent", "--config=bunfig.toml", "--filename=custom.tgz"];
+    const preview = await runPack(dir, [...args, "--dry-run"]);
+    expect(preview.stderr.trim().split(/\r?\n/)).toEqual(["prepack-output", "prepare-output", "postpack-output"]);
+    expect(JSON.parse(preview.stdout)[name].filename).toBe("custom.tgz");
+    expect(preview.exitCode).toBe(0);
+    expect(await exists(join(dir, "custom.tgz"))).toBe(false);
+
+    pkg.scripts.postpack = `bun -e "console.log('failing-postpack');process.exit(7)"`;
+    await writeFile(join(dir, "package.json"), JSON.stringify(pkg));
+    const packed = await runPack(dir, args);
+    expect(packed.stderr.trim().split(/\r?\n/)).toEqual(["prepack-output", "prepare-output", "failing-postpack"]);
+    expect(JSON.parse(packed.stdout)).toEqual({ error: { summary: "Lifecycle script failed", detail: "postpack" } });
+    expect(packed.exitCode).toBe(7);
+    expect(await exists(join(dir, "custom.tgz"))).toBe(true);
+  });
+
+  test("--json returns a structured error for a missing package.json", async () => {
+    using dir = tempDir("pack-json-missing", {});
+    const { stdout, err, exitCode } = await runPack(dir, ["--json"]);
+    expect(err).toContain("No package.json was found");
+    expect(JSON.parse(stdout)).toEqual({ error: { summary: "No package.json was found", detail: "" } });
+    expect(exitCode).toBe(1);
+  });
+
+  test("--json returns a structured error when opening the destination fails", async () => {
+    using dir = tempDir("pack-json-destination-error", {
+      "package.json": JSON.stringify({ name: "foo", version: "1.0.0" }),
+    });
+    const filename = join(dir, "missing", "foo.tgz");
+    const { stdout, err, exitCode } = await runPack(dir, ["--json", "--filename", filename]);
+    expect(err).toContain("failed to open tarball file destination");
+    expect(JSON.parse(stdout)).toEqual({ error: { summary: "Failed to open tarball destination", detail: filename } });
+    expect(exitCode).toBe(1);
+    expect(await exists(filename)).toBe(false);
+  });
+
+  // Exercise the Linux /dev/stdout alias with stdout attached to a pipe.
+  test.skipIf(!isLinux)("--json rejects a tarball destination on stdout", async () => {
+    using dir = tempDir("pack-json-stdout", {
+      "package.json": JSON.stringify({ name: "foo", version: "1.0.0" }),
+    });
+    const { stdout, err, exitCode } = await runPack(dir, ["--json", "--filename=/dev/stdout"]);
+    expect(err).toContain("Cannot write the tarball to stdout with --json");
+    expect(JSON.parse(stdout)).toEqual({
+      error: { summary: "Cannot write the tarball to stdout with --json", detail: "/dev/stdout" },
+    });
+    expect(exitCode).toBe(1);
+  });
+
+  // A Linux /dev/full descriptor returns ENOSPC for every write.
+  test.skipIf(!isLinux)("--json fails if the report cannot be written to stdout", async () => {
+    using dir = tempDir("pack-json-output-error", {
+      "package.json": JSON.stringify({ name: "foo", version: "1.0.0" }),
+    });
+    await using output = await open("/dev/full", "w");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "pm", "pack", "--dry-run", "--json"],
+      cwd: dir,
+      stdin: "ignore",
+      stdout: output.fd,
+      stderr: "pipe",
+      env: bunEnv,
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("ENOSPC: No space left on device: failed to write pack JSON");
+    expect(exitCode).toBe(1);
+  });
+
+  // Swapping the shell on PATH for a script with a missing shebang interpreter exercises posix_spawn.
+  test.skipIf(!isLinux)("--json fails if the system shell cannot start a lifecycle script", async () => {
+    using dir = tempDir("pack-json-spawn", {
+      "package.json": JSON.stringify({ name: "foo", version: "1.0.0", scripts: { prepack: "echo should-not-run" } }),
+      "bin/bash": "",
+    });
+    const shell = join(dir, "bin", "bash");
+    await writeFile(shell, `#!${join(dir, "missing-interpreter")}\n`);
+    await chmod(shell, 0o755);
+    const { stdout, err, exitCode } = await runPack(dir, ["--json"], dir, {
+      ...bunEnv,
+      PATH: `${join(dir, "bin")}:${bunEnv.PATH}`,
+    });
+    expect(err).toContain("failed to run prepack script");
+    expect(JSON.parse(stdout)).toEqual({ error: { summary: "Failed to run lifecycle script", detail: "prepack" } });
+    expect(exitCode).toBe(1);
+    expect(await exists(join(dir, "foo-1.0.0.tgz"))).toBe(false);
   });
 
   const gzipPackageJson = JSON.stringify({ name: "pack-gzip-test", version: "111111.1.11111111111111" });

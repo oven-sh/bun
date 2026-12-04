@@ -913,12 +913,13 @@ fn add_target<'r>(
         loader,
     };
     let index = targets.len() as u32;
-    let is_code_export = is_export && host.loads_as_code(file.path, loader) && {
-        let untyped = resolver.loader_request(file.path, kind, None, None);
-        host.loads_as_code(file.path, host.loader_of(&untyped))
-    };
     let has_type_of_shared_kind =
         may_have_unread_type || type_attribute.is_some_and(|it| it != b"json");
+    let is_code_export =
+        is_export && has_type_of_shared_kind && host.loads_as_code(file.path, loader) && {
+            let untyped = resolver.loader_request(file.path, kind, None, None);
+            host.loads_as_code(file.path, host.loader_of(&untyped))
+        };
     targets.push(CodeTarget {
         key,
         host_module: file.host_module,

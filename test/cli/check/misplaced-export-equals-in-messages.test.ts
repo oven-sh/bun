@@ -186,3 +186,143 @@ test.concurrent.each(cases)("$name", async ({ text, errors }) => {
   expect(told).toEqual(errors);
   expect(exitCode).toBe(1);
 });
+
+type CaseOfTwoFiles = { name: string; a: string; b: string; errors: string[] };
+// The imports of a.ts are checked before it, so the messages of b.ts come first.
+const casesOfTwoFiles: CaseOfTwoFiles[] = [
+  {
+    name: "a message of a file that is checked first",
+    a: `import './b';
+{ export = y; }
+`,
+    b: `export {};
+function f<T extends (typeof f)[''] = import('./a')>() {}
+`,
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "b.ts(2,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(2,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
+    ],
+  },
+  {
+    name: "an `import type` of the file before the message",
+    a: `import './b';
+{ export = y; }
+`,
+    b: `import type x from './a';
+function f<T extends (typeof f)[''] = import('./a')>() {}
+`,
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
+      "b.ts(2,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(2,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
+    ],
+  },
+  {
+    name: "an import type before the message",
+    a: `import './b';
+{ export = y; }
+`,
+    b: `export let x: typeof import('./a');
+function f<T extends (typeof f)[''] = import('./a')>() {}
+`,
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
+      "b.ts(2,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(2,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
+    ],
+  },
+  {
+    name: "an `import a = require()` before the message",
+    a: `import './b';
+{ export = y; }
+`,
+    b: `import x = require('./a');
+function f<T extends (typeof f)[''] = import('./a')>() {}
+`,
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
+      `b.ts(1,1): error TS1202: Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from "mod"', 'import {a} from "mod"', 'import d from "mod"', or another module format instead.`,
+      "b.ts(2,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(2,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
+    ],
+  },
+  {
+    name: "an `export {} from` with a name before the message",
+    a: `import './b';
+{ export = y; }
+`,
+    b: `export { x } from './a';
+function f<T extends (typeof f)[''] = import('./a')>() {}
+`,
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
+      `b.ts(1,10): error TS2305: Module '"./a"' has no exported member 'x'.`,
+      "b.ts(2,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(2,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
+    ],
+  },
+  {
+    name: "an `export {} from` without names before the message",
+    a: `import './b';
+{ export = y; }
+`,
+    b: `export {} from './a';
+function f<T extends (typeof f)[''] = import('./a')>() {}
+`,
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "b.ts(2,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(2,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
+    ],
+  },
+  {
+    name: "an `export {} from` behind the message",
+    a: `import './b';
+{ export = y; }
+`,
+    b: `function f<T extends (typeof f)[''] = import('./a')>() {}
+export { x } from './a';
+`,
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "b.ts(1,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(1,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
+      `b.ts(2,10): error TS2305: Module '"./a"' has no exported member 'x'.`,
+    ],
+  },
+  {
+    name: "an `import a = require()` behind the message",
+    a: `import './b';
+{ export = y; }
+`,
+    b: `function f<T extends (typeof f)[''] = import('./a')>() {}
+import x = require('./a');
+`,
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "b.ts(1,22): error TS2313: Type parameter 'T' has a circular constraint.",
+      "b.ts(1,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
+      `b.ts(2,1): error TS1202: Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from "mod"', 'import {a} from "mod"', 'import d from "mod"', or another module format instead.`,
+    ],
+  },
+];
+
+test.concurrent.each(casesOfTwoFiles)("$name", async ({ a, b, errors }) => {
+  using dir = tempDir("check-misplaced-export-equals-in-messages", {
+    "tsconfig.json": JSON.stringify({ compilerOptions, files: ["a.ts"] }),
+    "a.ts": a,
+    "b.ts": b,
+  });
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  const told = (stdout + stderr).split("\n").filter(line => line.includes(": error TS"));
+  expect(told).toEqual(errors);
+  expect(exitCode).toBe(1);
+});

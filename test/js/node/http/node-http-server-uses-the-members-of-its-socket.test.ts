@@ -38,7 +38,8 @@ const script = /* js */ `
     const client = net.connect(server.address().port);
     const closed = once(client, "close").then(() => null);
     for (let i = 0; i < 3; i++) {
-      client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+      // The server has closed by then, and the reset that a write draws can overtake the FIN.
+      if (i < 2 || change !== "_readableState of the socket") client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
       const chunk = await Promise.race([once(client, "data").then(([chunk]) => String(chunk)), closed]);
       if (chunk === null) {
         console.log("answered by closing");

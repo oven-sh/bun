@@ -94,7 +94,6 @@
     "thread spawn": 1
   },
   "src/runtime/dns_jsc/dns.rs": {
-    "AddrInfoList::lookup_async": 2,
     "WorkPool::schedule*": 1,
     "unsafe impl Send": [
       "DNSRequestOwner",

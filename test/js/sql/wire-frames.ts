@@ -39,15 +39,6 @@ export async function loopbackFence(): Promise<void> {
   server.close();
 }
 
-/** Bun.build() runs the event loop until an async setup() settles. Without a timer, that loop sleeps up to 1 s per fence. */
-export function runEventLoopUntil(settled: () => Promise<void>) {
-  const setup = () => {
-    const wake = setInterval(() => {}, 1);
-    return settled().finally(() => clearInterval(wake));
-  };
-  return Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "" }, plugins: [{ name: "wait", setup }] });
-}
-
 const heldPorts: net.Socket[] = [];
 
 /**
@@ -509,14 +500,14 @@ export async function pgMockServer(
         }
       });
       if (out.length) socket.write(Buffer.concat(out));
-      if (held && out.length) loopbackFence().then(holding.resolve);
+      if (held && out.length) holding.resolve();
     });
     socket.on("error", () => {});
   });
   return {
     port,
     server,
-    held: () => holding.promise,
+    held: () => holding.promise.then(loopbackFence),
     release() {
       holding = Promise.withResolvers();
       releases.forEach(release => release());
@@ -713,7 +704,7 @@ export async function pgHoldingProxy(
       }
       buffered = buffered.subarray(end);
       if (out.length) client.write(Buffer.concat(out));
-      if (held && out.length) loopbackFence().then(holding.resolve);
+      if (held && out.length) holding.resolve();
     });
     client.on("close", () => {
       releases.delete(release);
@@ -730,7 +721,7 @@ export async function pgHoldingProxy(
       armed = true;
       holding = Promise.withResolvers();
     },
-    held: () => holding.promise,
+    held: () => holding.promise.then(loopbackFence),
     release: () => releases.forEach(release => release()),
   };
 }

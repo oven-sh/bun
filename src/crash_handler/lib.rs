@@ -1296,9 +1296,8 @@ mod draft {
         } else if name == b"SyntaxError" {
             Output::err("SyntaxError", "An error occurred while parsing code", ());
         } else if name == b"CurrentWorkingDirectoryUnlinked" {
-            err_generic!(
-                "The current working directory was deleted, so that command didn't work. Please cd into a different directory and try again.",
-            );
+            err_generic!("The current working directory was deleted, so that command didn't work");
+            bun_core::note!("cd into another directory and try again");
         } else if name == b"SystemFdQuotaExceeded" {
             #[cfg(unix)]
             {
@@ -1434,9 +1433,10 @@ mod draft {
         } else if matches!(name, b"ENOENT" | b"FileNotFound") {
             Output::err(
                 "ENOENT",
-                "Bun could not find a file, and the code that produces this error is missing a better error.",
+                "a file or folder that Bun needed does not exist, and this part of Bun does not say which one",
                 (),
             );
+            bun_core::note!("Report this at https://github.com/oven-sh/bun/issues");
         } else if name == b"MissingPackageJSON" {
             err_generic!("Bun could not find a package.json file to install from");
             bun_core::note!("Run \"bun init\" to initialize a project");
@@ -2534,9 +2534,7 @@ mod draft {
         #[cfg(target_arch = "x86_64")]
         {
             if is_ancient_cpu {
-                writer.write_all(
-                    b"CPU lacks AVX support. Please consider upgrading to a newer CPU.\n",
-                )?;
+                writer.write_all(b"CPU lacks AVX support. Consider upgrading to a newer CPU.\n")?;
             }
         }
         Ok(())
@@ -3719,15 +3717,6 @@ mod draft {
         INSIDE_NATIVE_PLUGIN.with(|c| c.set(if name.is_null() { None } else { Some(name) }));
     }
 
-    /// # Safety
-    /// `name` must be a valid NUL-terminated C string.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn CrashHandler__unsupportedUVFunction(name: *const c_char) -> ! {
-        // SAFETY: per the caller contract above, `name` is a valid NUL-terminated C string (non-null).
-        // This function never returns, so the string outlives every read on this thread.
-        unsupported_uv_function(unsafe { bun_core::ffi::cstr(name) }.to_bytes())
-    }
-
     pub fn unsupported_uv_function(name_bytes: &'static [u8]) -> ! {
         bun_analytics::features::unsupported_uv_function.fetch_add(1, Ordering::Relaxed);
         UNSUPPORTED_UV_FUNCTION.with(|c| c.set(Some(name_bytes)));
@@ -3771,9 +3760,4 @@ mod draft {
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
     extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
-
-    pub fn fix_dead_code_elimination() {
-        bun_core::keep_symbols!(CrashHandler__unsupportedUVFunction);
-    }
-    // Rust links #[no_mangle] symbols unconditionally.
 } // end mod draft

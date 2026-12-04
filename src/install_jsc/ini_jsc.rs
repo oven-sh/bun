@@ -199,8 +199,9 @@ pub(crate) fn parse(heap: &JsHeap<'_>, source: &[u8]) -> JsResult<JSValue> {
         Ok(v) => Ok(v),
         Err(ToJSError::OutOfMemory) => Err(JsError::OutOfMemory),
         Err(ToJSError::JSError) => Err(JsError::Thrown),
-        Err(e) => {
-            Err(global.throw_error(bun_jsc::CrateError::from(e), "failed to turn AST into JS"))
-        }
+        Err(e) => Err(global.throw_error(
+            bun_jsc::CrateError::from(e),
+            "Failed to convert the INI document to JavaScript",
+        )),
     }
 }

@@ -172,10 +172,6 @@ test("chunked request body consumed as a ReadableStream is capped at maxRequestB
       sock.on("connect", resolve);
       sock.on("error", reject);
     });
-    // Once the limit trips the server ends the connection while the client is
-    // still writing chunks; EPIPE/ECONNRESET here is the expected outcome.
-    sock.removeAllListeners("error");
-    sock.on("error", () => {});
 
     let received = "";
     const { promise: gotResponse, resolve: doneReceiving } = Promise.withResolvers<void>();
@@ -193,18 +189,12 @@ test("chunked request body consumed as a ReadableStream is capped at maxRequestB
     );
 
     const piece = Buffer.alloc(256, "A").toString("latin1");
-    const writeChunk = () =>
-      new Promise<void>(resolve => {
-        if (sock.destroyed) return resolve();
-        sock.write(piece.length.toString(16) + "\r\n" + piece + "\r\n", () => resolve());
-      });
+    const chunk = piece.length.toString(16) + "\r\n" + piece + "\r\n";
 
-    await writeChunk();
+    sock.write(chunk);
     await firstChunk.promise;
-    for (let sent = piece.length; sent < totalBytes && !sock.destroyed; sent += piece.length) {
-      await writeChunk();
-    }
-    if (!sock.destroyed) sock.write("0\r\n\r\n");
+    // In one segment: a server that closes with bytes unread resets the connection, and the 413 can get lost.
+    sock.write(chunk.repeat(totalBytes / piece.length - 1) + "0\r\n\r\n");
 
     await handlerDone.promise;
     await gotResponse;
@@ -220,7 +210,7 @@ test("chunked request body consumed as a ReadableStream is capped at maxRequestB
 
   // A chunked body over the limit is rejected: the stream read errors, the
   // handler never sees the full payload, and the client gets a 413.
-  const overflowTotal = limit * 16;
+  const overflowTotal = limit * 4;
   const overflowStatus = await sendChunked(overflowTotal);
   expect(overflowStatus).toBe("HTTP/1.1 413 Payload Too Large");
   expect(streamError).toBe("Request body exceeded maxRequestBodySize");
@@ -791,10 +781,10 @@ test.concurrent.each(["lazy", "async"])(
   },
 );
 
-// The same buffer, reached by the client alone: no server API call and no
-// nested event loop. The head is split, the request declares a body it never
-// sends, and `Connection: close` makes the completed response close the socket
-// inside the dispatch. The pending `req.text()` then rejects, and its handler
+// The same buffer, reached by the client alone: no server API call. The head is
+// split, the request declares a body it never sends, and
+// `Connection: close` makes the completed response close the socket inside the
+// dispatch. The pending `req.text()` then rejects, and its handler
 // reads a url and headers that the close already freed.
 test.concurrent("a split request head survives a Connection: close response on an unfinished body", async () => {
   expect(

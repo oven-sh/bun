@@ -51,7 +51,7 @@ out.push("console.log(told);");
 console.log(out.join("\\n"));
 `;
 // With the address sanitizer nothing is asked of how a program grows.
-const isJudged = !isASAN && isLinux && !without("a counter of instructions");
+const isJudged = !isASAN && isLinux && !without("instruction counter");
 const expected = {
   "linear.js": "pass",
   "a-square.js": isJudged ? "growth: what it takes grows faster than its data" : "pass",
@@ -170,7 +170,7 @@ test.skipIf(!counts || isASAN)(
 );
 
 // As CI runs the driver: no lane has `perf`. Where Linux lets a process open a counter, the driver opens its own.
-test.skipIf(isASAN || !isLinux || !!without("a counter of instructions"))(
+test.skipIf(isASAN || !isLinux || !!without("instruction counter"))(
   "a build is judged by the driver's own counter where nobody asks for perf",
   () => expectBuildsAreJudged(),
   240_000,

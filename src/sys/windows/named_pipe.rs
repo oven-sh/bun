@@ -5,11 +5,12 @@
     reason = "a `HANDLE` is an opaque value and is never dereferenced"
 )]
 
+use core::ffi::c_void;
 use core::ptr;
 use core::time::Duration;
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
-use bun_core::WStr;
+use bun_core::{WStr, strings};
 use bun_windows_sys::externs::{
     FILE_ACCESS_INFORMATION, FILE_FLAG_OVERLAPPED, FILE_FS_DEVICE_INFORMATION,
     FILE_PIPE_INFORMATION, FILE_PIPE_QUEUE_OPERATION, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
@@ -26,6 +27,14 @@ use super::{
 unsafe extern "system" {
     safe fn GetNamedPipeClientProcessId(Pipe: HANDLE, ClientProcessId: &mut ULONG) -> BOOL;
     safe fn GetNamedPipeServerProcessId(Pipe: HANDLE, ServerProcessId: &mut ULONG) -> BOOL;
+    fn GetAppContainerNamedObjectPath(
+        Token: HANDLE,
+        AppContainerSid: *mut c_void,
+        ObjectPathLength: ULONG,
+        ObjectPath: *mut u16,
+        ReturnLength: &mut ULONG,
+    ) -> BOOL;
+    safe fn ProcessIdToSessionId(dwProcessId: DWORD, pSessionId: &mut DWORD) -> BOOL;
 }
 
 /// Non-blocking snapshot of whether `handle` has no request in progress.
@@ -37,7 +46,7 @@ pub fn is_idle(handle: HANDLE) -> bool {
 pub enum Kind {
     Synchronous,
     Overlapped,
-    /// `GetFileType` also reports `FILE_TYPE_PIPE` for sockets.
+    /// A socket, for which `GetFileType` also reports `FILE_TYPE_PIPE`, or a client end that the server has disconnected.
     NotAPipe,
 }
 
@@ -196,8 +205,42 @@ pub fn connect(name: &WStr) -> Result<OwnedHandle, Win32Error> {
     Ok(handle)
 }
 
+/// The name that a `LOCAL\` pipe really has in an AppContainer. Only a wait for this name ends when an instance becomes free.
+fn qualify_local_name(name: &[u16]) -> Option<Vec<u16>> {
+    const LOCAL_PREFIX: &[u8] = b"LOCAL\\";
+    if !strings::has_prefix_case_insensitive_t(name, LOCAL_PREFIX) || !super::is_app_container() {
+        return None;
+    }
+    let mut session_id = 0;
+    if ProcessIdToSessionId(super::GetCurrentProcessId(), &mut session_id) == 0 {
+        return None;
+    }
+    let object_path = super::fill_utf16_buf(|buffer| {
+        let (capacity, buffer) = (buffer.len() as ULONG, buffer.as_mut_ptr());
+        let mut len_with_nul = 0;
+        // SAFETY: it writes at most `capacity` units.
+        unsafe {
+            GetAppContainerNamedObjectPath(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                capacity,
+                buffer,
+                &mut len_with_nul,
+            )
+        };
+        len_with_nul.saturating_sub(1) as usize
+    })
+    .ok()?;
+    let mut qualified: Vec<u16> = format!("Sessions\\{session_id}\\").encode_utf16().collect();
+    qualified.extend_from_slice(&object_path);
+    qualified.extend_from_slice(&name[LOCAL_PREFIX.len() - 1..]);
+    Some(qualified)
+}
+
 /// Serializes a `FILE_PIPE_WAIT_FOR_BUFFER`. `name` excludes the `\\.\pipe\` prefix.
 pub fn build_wait_request(name: &[u16], timeout: Duration) -> Vec<u8> {
+    let qualified = qualify_local_name(name);
+    let name = qualified.as_deref().unwrap_or(name);
     // Only a negative value is a relative time.
     let timeout_ticks = -1 - (timeout.as_nanos() / 100) as i64;
     let timeout_specified = [1, 0];

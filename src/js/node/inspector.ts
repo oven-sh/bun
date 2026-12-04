@@ -66,10 +66,10 @@ function open(port?: number, host?: string, wait?: boolean) {
   };
 
   // Created here, so that importing this module is not starting the debugger.
-  const openNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_openNodeInspector", 2);
+  const openNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_openNodeInspector", 1);
   let resolvedUrl: string | null | undefined | EvalError;
   try {
-    resolvedUrl = openNodeInspector(requestedUrl, !!wait);
+    resolvedUrl = openNodeInspector(requestedUrl);
   } catch (e) {
     // Node prints one diagnostic line and returns instead of throwing when the
     // socket cannot be bound, so a caller can retry with a different port.

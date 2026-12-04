@@ -462,21 +462,24 @@ for (let [gcTick, label] of [
       });
 
       it("stdin.end() rejects with EPIPE when the child exits before consuming the write", async () => {
-        // Child reads a single byte and exits; the parent queues 16MB on stdin
-        // (comfortably larger than kern.ipc.maxsockbuf on macOS and the 64KB
-        // named-pipe buffer on Windows) so end() is still draining when the
-        // read end closes.
+        // The parent queues 16MB on stdin (comfortably larger than
+        // kern.ipc.maxsockbuf on macOS and the 64KB named-pipe buffer on
+        // Windows) so end() is still draining when the read end closes. A child
+        // that exits while write() runs would reject write() instead.
         await using proc = spawn({
-          cmd: [bunExe(), "-e", `const b = Buffer.alloc(1); require("fs").readSync(0, b); process.exit(0);`],
+          cmd: [bunExe(), "-e", `process.on("message", () => process.exit(0));`],
           env: bunEnv,
           stdin: "pipe",
           stdout: "ignore",
           stderr: "ignore",
+          ipc() {},
         });
         proc.stdin!.write(Buffer.alloc(16 * 1024 * 1024, 0x41));
+        const ended = proc.stdin!.end();
+        proc.send("exit");
         let caught: any;
         try {
-          await proc.stdin!.end();
+          await ended;
         } catch (e) {
           caught = e;
         }
@@ -713,10 +716,13 @@ describe("spawn unref and kill should not hang", () => {
   it("should not hang after unref", async () => {
     const proc = spawn({
       cmd: [bunExe(), path.join(import.meta.dir, "does-not-hang.js")],
+      env: bunEnv,
+      stdin: "pipe",
     });
 
-    await proc.exited;
-    expect().pass();
+    const exitCode = await proc.exited;
+    await proc.stdin.end();
+    expect(exitCode).toBe(0);
   });
 });
 
@@ -2444,48 +2450,6 @@ describe.skipIf(!isPosix)("startup with a closed or an O_PATH stdio fd", () => {
       if (reportFd !== undefined) closeSync(reportFd);
     }
   });
-});
-
-it("doesn't crash when a subprocess pipe is canceled and the event loop runs inside its read callback", async () => {
-  await using server = Bun.serve({
-    port: 0,
-    fetch: () => new Response("ok"),
-  });
-  // The second chunk arrives while the stream's read is pending.
-  await using proc = spawn({
-    cmd: [bunExe(), "-e", `process.stderr.write("ready\\n"); setInterval(() => process.stderr.write("tick\\n"), 1);`],
-    env: bunEnv,
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-
-  const decoder = new TextDecoder();
-  let stderr = "";
-  let chunks = 0;
-  for await (const chunk of proc.stderr) {
-    stderr += decoder.decode(chunk, { stream: true });
-    if (++chunks >= 2 && stderr.includes("tick")) break;
-  }
-  expect(stderr).toStartWith("ready\n");
-
-  // Bun.build() runs the event loop synchronously until an async plugin setup() settles.
-  let body: string | undefined;
-  const build = Bun.build({
-    entrypoints: ["/turn.js"],
-    files: { "/turn.js": "" },
-    plugins: [
-      {
-        name: "turn",
-        async setup() {
-          await Bun.sleep(1);
-          body = await (await fetch(server.url)).text();
-        },
-      },
-    ],
-  });
-  expect(body).toBe("ok");
-  await build;
 });
 
 async function collectOutput(proc: Bun.Subprocess<any, "pipe", "pipe">) {

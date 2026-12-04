@@ -171,7 +171,7 @@ describe.concurrent("locales", () => {
   // The default locale of Intl takes the place of these: the display language of Windows, en-US elsewhere.
   const allFor = (service: string, tag: string) =>
     `all, because ${service} can use the system's locale in place of ${tag}`;
-  test.skipIf(!!without("a Bun that trims") || isMacOS).each([
+  test.skipIf(!!without("--trim support") || isMacOS).each([
     [
       "that Intl doesn't support",
       `console.log(process.pid.toLocaleString("tl"), process.pid.toLocaleString("de"));`,

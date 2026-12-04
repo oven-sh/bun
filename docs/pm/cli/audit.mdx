@@ -129,4 +129,4 @@ Same as `bun audit fix`, but ranges in your own `package.json` files, catalogs, 
 
 `0` if no vulnerabilities remain after Bun applies `--audit-level` and `--ignore`, `1` otherwise. For `bun audit fix`, this is based on the re-audit after installing (or the plan, with `--dry-run`).
 
-If the request to the default registry fails, or its answer isn't an advisory report (such as a proxy's HTML page or an empty body), both commands print an error and exit with `1`. An answer Bun can't read never counts as a clean audit.
+If the request to the default registry fails, or its answer isn't an advisory report (such as a proxy's HTML page or an empty body), both commands print an error and exit with `1`. So does a registry URL that isn't `http://` or `https://`, also for a scope. An answer Bun can't read never counts as a clean audit.

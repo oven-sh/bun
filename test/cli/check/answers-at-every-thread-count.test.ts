@@ -288,6 +288,31 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "d.js(2,13): error TS2339: Property 'q' does not exist on type '{ a: any; }'.",
     ],
   },
+  "a missing name in a `@type` tag that two earlier files read, the first inside two messages": {
+    files: {
+      "b.js": [
+        "import('./a1');",
+        "import('./a2');",
+        "/** @type {typeof x} */",
+        "exports.x = 1;",
+        "// @ts-expect-error",
+        "/** @type {typeof y} */",
+        "exports.y = 1;",
+        "/** @type {typeof z} */",
+        "exports.z = 1;",
+      ].join("\n"),
+      "a1.js":
+        "const b = require('./b');\nconst { v } = () => class extends (function* () { yield [b.x, b.y]; }) {};\n",
+      "a2.js": "const b = require('./b');\nb.x;\nb.y;\nb.z;\n",
+    },
+    options: { allowJs: true, checkJs: true },
+    errors: [
+      "a1.js(2,35): error TS2507: Type '() => Generator<any[], void, unknown>' is not a constructor function type.",
+      "a1.js(2,9): error TS2339: Property 'v' does not exist on type '() => typeof (Anonymous class)'.",
+      "b.js(5,1): error TS2578: Unused '@ts-expect-error' directive.",
+      "b.js(8,19): error TS2304: Cannot find name 'z'.",
+    ],
+  },
   "a thousand tags with a missing name in a file that a later file reads": {
     files: {
       "a.js": tags.map(({ text }) => text).join("\n"),

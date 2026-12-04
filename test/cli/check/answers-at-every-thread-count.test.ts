@@ -230,6 +230,20 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.ts(6,18): error TS2304: Cannot find name 'T'.",
     ],
   },
+  "a misplaced export in a class that is compared with itself": {
+    files: {
+      "a.ts": "export {};\n",
+      "b.ts": "class C<T = []> implements C {\n  m() {\n    export default new x<Y>();\n  }\n}\n",
+      "c.ts": "namespace N {\n  class C<T = []> implements C {\n    m() {\n      export = { a: x };\n    }\n  }\n}\n",
+    },
+    errors: [
+      "b.ts(3,24): error TS2304: Cannot find name 'x'.",
+      "b.ts(3,26): error TS2304: Cannot find name 'Y'.",
+      "b.ts(3,5): error TS1258: A default export must be at the top level of a file or module declaration.",
+      "c.ts(4,21): error TS2304: Cannot find name 'x'.",
+      "c.ts(4,7): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

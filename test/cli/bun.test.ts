@@ -630,6 +630,7 @@ describe("bun", () => {
       name,
       scripts: Object.fromEntries(["dev", "build", "test", "deploy", "run"].map(it => [it, `echo ${it} of ${name}`])),
     });
+    const withBun = (json: object) => JSON.stringify(json).replaceAll("BUN", `'${bunExe().replaceAll("\\", "/")}'`);
 
     async function run(
       args: readonly string[],
@@ -640,11 +641,11 @@ describe("bun", () => {
       const words = [...args, ...Object.values(scripts).flatMap(script => script.split(" "))];
       const named = packages.filter(name => words.includes(name));
       const tree = {
-        "package.json": JSON.stringify({
+        "package.json": withBun({
           name: "root",
           workspaces: named,
           scripts: { ...manifest("root").scripts, ...scripts },
-        }).replaceAll("BUN", `'${bunExe().replaceAll("\\", "/")}'`),
+        }),
         "file.ts": program("root"),
         "fork.ts": `require("child_process").fork("file.ts");`,
         // Folders that aren't packages.
@@ -787,6 +788,10 @@ describe("bun", () => {
       ["test", "--conditions bun", { test: once("--parallel test") }, " 1 pass"],
       ["test", "--title run", { test: once("test") }, " 1 pass"],
       ["unit", "", { unit: once("--conditions test unit") }, " 1 pass"],
+      ["unit", "", { preunit: once("--conditions test unit"), unit: "echo" }, " 1 pass"],
+      ["unit", "", { postunit: once("--conditions test unit"), unit: "echo" }, " 1 pass"],
+      ["unit", "", { unit: once("run unit:ci"), "unit:ci": "BUN --conditions test unit" }, " 1 pass"],
+      ["all", "", { all: "BUN --parallel unit", unit: once("--conditions test unit") }, " 1 pass"],
       ["dev", "", { dev: "cd app && BUN --shell bun dev" }, "dev of app"],
       ["dev", "", { dev: once("--shell bun run --filter app dev") }, "dev of app"],
       ["dev", "", { dev: once("--shell bun run --cwd app dev") }, "dev of app"],
@@ -801,6 +806,32 @@ describe("bun", () => {
     ])("bun run %s works (BUN_OPTIONS=%j, %j)", async (name, BUN_OPTIONS, scripts, printed) => {
       const { stdout, stderr, exitCode } = await run(["run", name], { BUN_OPTIONS }, scripts);
       expect(stdout + stderr).toContain(printed);
+      expect(exitCode).toBe(0);
+    });
+
+    test("--filter starts a script once", async () => {
+      const files = {
+        "test/package.json": withBun({ name: "test", scripts: { unit: once("--conditions test unit") } }),
+      };
+      const { stdout, stderr, exitCode } = await run(["--filter", "test", "unit"], {}, {}, files);
+      expect(stdout + stderr).toContain(" 1 pass");
+      expect(exitCode).toBe(0);
+    });
+
+    test("a script that another package manager has started is running", async () => {
+      using dir = tempDir("flag-value", {
+        "package.json": withBun({ scripts: { unit: "exit 1", ci: "BUN --conditions test unit" } }),
+        "a.test.ts": `import { test } from "bun:test"; test("passes", () => {});`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "run", "ci"],
+        cwd: String(dir),
+        env: { ...bunEnv, npm_lifecycle_event: "unit", npm_package_json: join(String(dir), "package.json") },
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 1 pass");
       expect(exitCode).toBe(0);
     });
 

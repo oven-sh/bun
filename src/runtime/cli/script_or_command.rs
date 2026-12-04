@@ -292,10 +292,23 @@ fn find_script(name: &[u8], before: &[&[u8]]) -> Option<bool> {
     let cwd = cwd_among(before);
     let there = directory_of_cwd(cwd.unwrap_or_default());
     let (dir, path, contents) = nearest_package_json(&there)?;
-    let is_running = env_var::npm_lifecycle_event::get() == Some(name)
-        && env_var::npm_package_json::get() == Some(&path);
     matches!(has_script(name, &path, &contents), Ok(true))
-        .then(|| !is_running && (cwd.is_none() || dir == &there[..]))
+        .then(|| (cwd.is_none() || dir == &there[..]) && !is_running(name, dir))
+}
+
+/// Whether this process is in the script `name` of the package in `dir`, or in one that runs with it.
+fn is_running(name: &[u8], dir: &[u8]) -> bool {
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    let real = bun_sys::realpath(&bun_paths::Path::from(dir), &mut buffer).unwrap_or(dir);
+    let running = env_var::BUN_INTERNAL_SCRIPTS_OF_COMMANDS::get().unwrap_or_default();
+    let inherited = inherited_script();
+    [&b""[..], b"pre", b"post"].iter().any(|prefix| {
+        [dir, real].iter().any(|dir| {
+            let script = script_in(dir, &[prefix, name].concat());
+            running_package_scripts(running).any(|it| it == (b"run", &script))
+                || inherited.as_ref() == Some(&script)
+        })
+    })
 }
 
 /// The value of the last `--cwd`.
@@ -777,8 +790,8 @@ pub(super) fn nearest_package_json(mut dir: &[u8]) -> Option<(&[u8], Vec<u8>, Ve
     }
 }
 
-/// The entries of `BUN_INTERNAL_SCRIPTS_OF_COMMANDS`: a command and the directory of a package. Each is
-/// the command, `:`, a length, `:` and as many bytes, since a path can have any byte in it.
+/// The entries of `BUN_INTERNAL_SCRIPTS_OF_COMMANDS`: a command and the directory of a package, or `run` and [`script_in`].
+/// Each is the command, `:`, a length, `:` and as many bytes, since a path can have any byte in it.
 fn running_package_scripts(mut running: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     core::iter::from_fn(move || {
         let colon = bun_core::strings::index_of_char_usize(running, b':')?;
@@ -789,6 +802,16 @@ fn running_package_scripts(mut running: &[u8]) -> impl Iterator<Item = (&[u8], &
         running = rest;
         Some((command, dir))
     })
+}
+
+fn script_in(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    [without_trailing_slash(dir), b"/", name].concat()
+}
+
+/// The script that a package manager says this process is in.
+fn inherited_script() -> Option<Vec<u8>> {
+    let dir = bun_paths::dirname_or_root(env_var::npm_package_json::get()?);
+    Some(script_in(dir, env_var::npm_lifecycle_event::get()?))
 }
 
 /// The entries of `BUN_INTERNAL_CHECK_SCRIPTS`: the directories of packages. Each is a length, `:` and as many bytes.
@@ -821,9 +844,10 @@ fn package_of_inherited_script(command: &[u8]) -> Option<Vec<u8>> {
     if env_var::npm_lifecycle_event::get().and_then(command_of_script) != Some(command) {
         return None;
     }
+    let running = env_var::BUN_INTERNAL_SCRIPTS_OF_COMMANDS::get().unwrap_or_default();
     match env_var::npm_package_json::get() {
         Some(of) => Some(without_trailing_slash(bun_paths::dirname_or_root(of)).to_vec()),
-        None if env_var::BUN_INTERNAL_SCRIPTS_OF_COMMANDS::get().is_some() => None,
+        None if running_package_scripts(running).any(|it| it.0 != b"run") => None,
         None if env_var::BUN_INTERNAL_CHECK_SCRIPTS::get().is_some() => None,
         None => {
             Some(without_trailing_slash(nearest_package_json(&working_directory())?.0).to_vec())
@@ -831,7 +855,7 @@ fn package_of_inherited_script(command: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Makes `env` that of the script `name` of the package that has `dir`. See `is_of_the_project`.
+/// Makes `env` that of the script `name` of the package that has `dir`. See `is_of_the_project` and `is_running`.
 pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir: &[u8]) {
     use std::io::Write;
     let key = b"BUN_INTERNAL_SCRIPTS_OF_COMMANDS";
@@ -854,9 +878,11 @@ pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir
     if let Some(command) = command_of_script(name) {
         note(command, dir);
     }
-    if !running.is_empty() {
-        env.map.put(key, &running).unwrap_or_oom();
+    if let Some(inherited) = inherited_script() {
+        note(b"run", &inherited);
     }
+    note(b"run", &script_in(dir, name));
+    env.map.put(key, &running).unwrap_or_oom();
 }
 
 /// `note_package_script` for the file or the executable `name` that `bun <name>` or `bun run <name>` starts in `cwd`.

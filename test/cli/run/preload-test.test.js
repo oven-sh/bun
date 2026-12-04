@@ -240,6 +240,69 @@ plugin({
     });
   });
 
+  describe.concurrent("one after the other", () => {
+    async function run(files, entry = ["--preload", "./first.js", "--preload", "./second.js", "main.js"]) {
+      using dir = tempDir("preload-order", { "main.js": `console.log("main");`, ...files });
+      await using proc = Bun.spawn({ cmd: [bunExe(), ...entry], cwd: String(dir), stderr: "pipe", env: bunEnv });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+
+    test("each starts once the top-level await of the one before has finished", async () => {
+      const files = {
+        "first.js": `await new Promise(setImmediate); console.log("first");`,
+        "second.js": `await new Promise(setImmediate); console.log("second");`,
+      };
+      expect(await run(files)).toEqual({ stdout: "first\nsecond\nmain\n", stderr: "", exitCode: 0 });
+    });
+
+    test("the entry point starts before promises that a preload did not await, like node --import", async () => {
+      const files = {
+        "first.js": "",
+        "second.js": `(async () => { for (let i = 0; i < 100; i++) await 0; console.log("not awaited"); })();`,
+      };
+      expect(await run(files)).toEqual({ stdout: "main\nnot awaited\n", stderr: "", exitCode: 0 });
+    });
+
+    test("resolves them from the same directory if one calls process.chdir()", async () => {
+      const files = {
+        "first.js": `process.chdir("other");`,
+        "second.js": `console.log("second");`,
+        "other/second.js": `console.log("other");`,
+      };
+      expect(await run(files)).toEqual({ stdout: "second\nmain\n", stderr: "", exitCode: 0 });
+    });
+
+    test("reports a later one that is missing", async () => {
+      expect(await run({ "first.js": `console.log("first");` })).toEqual({
+        stdout: "first\n",
+        stderr: expect.stringContaining('error: preload not found "./second.js"'),
+        exitCode: 1,
+      });
+    });
+
+    test("reports the error of the entry point without Promise.prototype.then", async () => {
+      const files = {
+        "first.js": "",
+        "second.js": `delete Promise.prototype.then;`,
+        "main.js": `await 0; throw new Error("from main");`,
+      };
+      expect(await run(files)).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("error: from main"),
+        exitCode: 1,
+      });
+    });
+
+    test("a Worker exits with code 13 if one never finishes", async () => {
+      const files = {
+        "first.js": `await new Promise(() => {});`,
+        "parent.js": `new Worker("./main.js", { preload: ["./first.js"] }).addEventListener("close", e => console.log(e.code));`,
+      };
+      expect(await run(files, ["parent.js"])).toEqual({ stdout: "13\n", stderr: "", exitCode: 0 });
+    });
+  });
+
   describe("with --hot", () => {
     function spawnHot(dir) {
       const proc = Bun.spawn({
@@ -301,6 +364,22 @@ plugin({
       renameSync(join(String(dir), "first.js.new"), join(String(dir), "first.js"));
       writeFileSync(join(String(dir), "main.js"), `console.log("main ran");`);
       expect(await stdout("main ran\n")).toContain("first ran\nsecond ran\nmain ran\n");
+    });
+
+    test("runs microtasks after each immediate while a reload loads the preloads again", async () => {
+      using dir = tempDir("preload-hot", {
+        "first.js": `throw new Error("from first.js");`,
+        "second.js": `
+          setImmediate(() => queueMicrotask(() => console.log("microtask")));
+          await new Promise(resolve => setImmediate(() => (console.log("immediate"), resolve())));
+        `,
+        "main.js": `console.log("main ran");`,
+      });
+      const { proc, stdout, stderr } = spawnHot(dir);
+      await using _ = proc;
+      expect(await stderr("error: from first.js")).toContain("error: from first.js");
+      writeFileSync(join(String(dir), "first.js"), "// fixed");
+      expect(await stdout("main ran\n")).toStartWith("microtask\nimmediate\nmain ran\n");
     });
   });
 });

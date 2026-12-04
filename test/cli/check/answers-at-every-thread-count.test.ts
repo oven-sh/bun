@@ -580,6 +580,37 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     },
     errors: ["a.ts(12,15): error TS2322: Type 'number' is not assignable to type 'L'."],
   },
+  "an array of a recursive alias that two files name": {
+    files: {
+      "m0.ts": [
+        "import type { A5 } from './m2';",
+        "export type A0 = A3[] | A5[];",
+        "export type A2 = null | A2[];",
+        "export type A3 = [A2, A0];",
+        "export type A4 = A0[];",
+      ].join("\n"),
+      "m1.ts": [
+        "import type { A2, A3, A4 } from './m0';",
+        "import type { A5 } from './m2';",
+        "export type A1 = A4[];",
+        "const a: A5 = { k: [null as any as A3] };",
+        "declare const b: A4[];",
+        "const c: A2[] = b;",
+      ].join("\n"),
+      "m2.ts": [
+        "import type { A0 } from './m0';",
+        "import type { A1 } from './m1';",
+        "export type A5 = { k: A5 } | number;",
+        "declare const d: A1;",
+        "const e: A0 = d;",
+      ].join("\n"),
+    },
+    errors: [
+      "m1.ts(4,17): error TS2322: Type 'A3[]' is not assignable to type 'A5'.",
+      "m1.ts(6,7): error TS2322: Type 'A4[]' is not assignable to type 'A2[]'.",
+      "m2.ts(5,7): error TS2322: Type 'A1' is not assignable to type 'A0'.",
+    ],
+  },
   "a misplaced export that an earlier file reads through an import that adds no file": {
     files: {
       "a.tsx": "// @ts-ignore: no --jsx\nimport * as m from './b';\nm.default;\n",

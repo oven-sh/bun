@@ -52577,6 +52577,10 @@
     "windows": 570,
     "windows-aarch64": 650
   },
+  "cli/check/imports-merged-with-globals.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/instanceof-of-never.test.ts": {
     "default": 440,
     "asan": 718,

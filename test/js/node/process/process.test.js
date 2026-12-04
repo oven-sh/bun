@@ -880,7 +880,7 @@ it("process.versions", async () => {
   expect(process.versions.sqlite).toMatch(/^3\.\d+\.\d+$/);
 
   // The version of TypeScript that `bun check` behaves like.
-  expect(process.versions.typescript).toMatch(/^\d+\.\d+\.\d+$/);
+  expect(process.versions.typescript).toMatch(/^\d+\.\d+\.\d+(-[a-z]+(\.\d+)?)?$/);
 
   expect(process.versions.uv).toBe(isWindows ? "1.51.0" : "1.48.0");
   expect(process.report.getReport().header.componentVersions.uv).toBe(process.versions.uv);

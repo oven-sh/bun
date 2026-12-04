@@ -120,11 +120,14 @@ mod imp {
         }
         // Since Linux 6.2 the size is the count.
         let fds = zstr!("/proc/self/fd");
-        let mut open = crate::stat(fds).map_or(0, |it| it.st_size as u64);
-        if open == 0 {
-            for_each_entry(fds, |_, _| open += 1);
-        }
-        limit.saturating_sub(open)
+        let open = match crate::stat(fds) {
+            Ok(it) if it.st_size > 0 => Some(it.st_size as u64),
+            _ => {
+                let mut count = 0;
+                for_each_entry(fds, |_, _| count += 1).map(|()| count)
+            }
+        };
+        limit.saturating_sub(open.or(table_size).unwrap_or(0))
     }
 
     pub(super) fn read_headroom(enough: u64) -> Headroom {

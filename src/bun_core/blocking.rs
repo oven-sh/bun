@@ -14,7 +14,7 @@ pub fn forbid_on_this_thread() {
 pub fn debug_assert_allowed() {
     debug_assert!(
         !IS_FORBIDDEN.get(),
-        "a task that is `Work::Fast` calls the file system"
+        "a task of the fast pool calls the file system"
     );
 }
 

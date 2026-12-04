@@ -64,6 +64,8 @@ pub struct InternalLoopData {
     num_unresumable_sockets: Cell<c_int>,
     /// `us_internal_unresumable_socket_t *`. Only `loop.c` reads or frees this list.
     unresumable_sockets: Cell<*mut c_void>,
+    scratch_trim_ns: Cell<i64>,
+    scratch_has_grown: Cell<c_int>,
     connect_next_tick_ns: Cell<i64>,
 }
 
@@ -72,6 +74,14 @@ impl InternalLoopData {
     #[inline]
     pub fn head(&self) -> *mut SocketGroup {
         self.head.get()
+    }
+
+    /// Ends the sleep of an outermost POSIX tick at `monotonic_ns`, unless the loop already wakes to trim its own buffers.
+    #[inline]
+    pub fn wake_to_trim_scratch(&self, monotonic_ns: u64) {
+        if self.scratch_trim_ns.get() == 0 {
+            self.scratch_trim_ns.set(monotonic_ns as i64);
+        }
     }
 
     /// When the QUIC engines next need a tick, if the loop has any.

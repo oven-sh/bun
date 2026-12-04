@@ -32,6 +32,7 @@
 #ifdef __linux__
 #include <netinet/in.h>
 #include <linux/errqueue.h>
+#include <sys/mman.h>
 #endif
 
 #if __has_include("wtf/Platform.h")
@@ -75,11 +76,51 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     }
 }
 
-/* The sooner of the sweep and the staggered-connect deadlines, or -1. */
+void us_internal_loop_scratch_did_grow(struct us_loop_t *loop) {
+#ifdef __linux__
+    loop->data.scratch_trim_ns = (long long) us_internal_monotonic_ns() + 1000000000LL;
+    loop->data.scratch_has_grown = 1;
+#else
+    (void) loop;
+#endif
+}
+
+void us_internal_discard_grown_scratch(char *buffer) {
+#ifdef __linux__
+    const uintptr_t page_mask = (uintptr_t) sysconf(_SC_PAGESIZE) - 1;
+    const uintptr_t data = (uintptr_t) buffer + LIBUS_RECV_BUFFER_PADDING;
+    const uintptr_t start = (data + LIBUS_SCRATCH_KEPT_LENGTH + page_mask) & ~page_mask;
+    const uintptr_t end = (data + LIBUS_RECV_BUFFER_LENGTH) & ~page_mask;
+    madvise((void *) start, end - start, MADV_DONTNEED);
+#else
+    (void) buffer;
+#endif
+}
+
+/* In a nested tick, a handler further up the stack may still be reading recv_buf. */
+static long long us_internal_scratch_trim_ns(struct us_loop_t *loop) {
+    return loop->data.scratch_trim_ns && loop->data.tick_depth <= 1 ? loop->data.scratch_trim_ns : -1;
+}
+
+static void us_internal_trim_scratch(struct us_loop_t *loop) {
+    loop->data.scratch_trim_ns = 0;
+    if (!loop->data.scratch_has_grown) {
+        return;
+    }
+    loop->data.scratch_has_grown = 0;
+    us_internal_discard_grown_scratch(loop->data.recv_buf);
+    if (loop->data.ssl_data && !us_internal_ssl_trim_scratch(loop)) {
+        us_internal_loop_scratch_did_grow(loop);
+    }
+}
+
+/* The soonest of the sweep, staggered-connect and scratch deadlines, or -1. */
 static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
     long long next = loop->data.sweep_next_tick_ns;
     long long connect = loop->data.connect_next_tick_ns;
     if (connect >= 0 && (next < 0 || connect < next)) next = connect;
+    long long trim = us_internal_scratch_trim_ns(loop);
+    if (trim >= 0 && (next < 0 || trim < next)) next = trim;
     return next;
 }
 
@@ -99,6 +140,10 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
         return;
     }
     long long now = (long long) us_internal_monotonic_ns();
+    long long trim = us_internal_scratch_trim_ns(loop);
+    if (trim >= 0 && now >= trim) {
+        us_internal_trim_scratch(loop);
+    }
     if (loop->data.connect_next_tick_ns >= 0 && now >= loop->data.connect_next_tick_ns) {
         us_internal_connect_sweep(loop);
     }
@@ -870,6 +915,9 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     #endif
 
                     if (length > 0) {
+                        if (length > LIBUS_SCRATCH_KEPT_LENGTH) {
+                            us_internal_loop_scratch_did_grow(loop);
+                        }
                         s = s->ssl ? us_internal_ssl_on_data(s, loop->data.recv_buf + LIBUS_RECV_BUFFER_PADDING, length)
                                    : us_dispatch_data(s, loop->data.recv_buf + LIBUS_RECV_BUFFER_PADDING, length);
                         /* After socket adoption, track the new socket; the old one becomes invalid */
@@ -1134,6 +1182,10 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     bsd_udp_setup_recvbuf(&recvbuf, u->loop->data.recv_buf, LIBUS_RECV_BUFFER_LENGTH);
                     int npackets = bsd_recvmmsg(us_poll_fd(p), &recvbuf, MSG_DONTWAIT, u->shared_fd ? 1 : LIBUS_UDP_RECV_COUNT);
                     if (npackets > 0) {
+                        /* Each packet has a slot of its own. */
+                        if (npackets > 1 || bsd_udp_packet_buffer_payload_length(&recvbuf, 0) > LIBUS_SCRATCH_KEPT_LENGTH) {
+                            us_internal_loop_scratch_did_grow(u->loop);
+                        }
                         u->on_data(u, &recvbuf, npackets);
                     } else {
                         if (npackets == LIBUS_SOCKET_ERROR) {

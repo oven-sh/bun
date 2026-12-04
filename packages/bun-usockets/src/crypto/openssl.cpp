@@ -69,6 +69,9 @@ struct loop_ssl_data : us_allocated_t {
   us_unique_ptr<char, us_free> ssl_read_output;
   unsigned int ssl_read_input_length;
   unsigned int ssl_read_input_offset;
+  /* The calls of us_internal_ssl_on_data on the stack. One can begin outside a tick. */
+  unsigned int ssl_read_depth;
+  struct us_loop_t *loop;
 
   struct us_socket_t *ssl_socket;
   us_unique_ptr<BIO_METHOD, BIO_meth_free> shared_biom;
@@ -641,6 +644,7 @@ static int ssl_flush_write_batch(struct loop_ssl_data *loop_ssl_data, struct us_
   }
   loop_ssl_data->ssl_write_batch_len = 0;
   loop_ssl_data->ssl_write_batch_owner = NULL;
+  if (len > LIBUS_SCRATCH_KEPT_LENGTH) us_internal_loop_scratch_did_grow(loop_ssl_data->loop);
   ssl_emit(loop_ssl_data, s, loop_ssl_data->ssl_write_batch.get(), len, 1);
   return !s->ssl_spilled && us_internal_socket_can_raw_write(s);
 }
@@ -751,8 +755,18 @@ void us_internal_init_loop_ssl_data(struct us_loop_t *loop) {
     BIO_set_data(loop_ssl_data->shared_rbio.get(), loop_ssl_data);
     BIO_set_data(loop_ssl_data->shared_wbio.get(), loop_ssl_data);
 
+    loop_ssl_data->loop = loop;
     loop->data.ssl_data = loop_ssl_data;
   }
+}
+
+int us_internal_ssl_trim_scratch(struct us_loop_t *loop) {
+  struct loop_ssl_data *loop_ssl_data = (struct loop_ssl_data *)loop->data.ssl_data;
+  if (loop_ssl_data->ssl_read_depth || loop_ssl_data->ssl_write_batch_len || loop_ssl_data->ssl_write_batching) return 0;
+  us_internal_discard_grown_scratch(loop_ssl_data->ssl_read_output.get());
+  loop_ssl_data->ssl_write_batch.reset();
+  loop_ssl_data->ssl_write_batch_cap = 0;
+  return 1;
 }
 
 void us_internal_free_loop_ssl_data(struct us_loop_t *loop) {
@@ -2524,6 +2538,10 @@ struct us_socket_t *us_internal_ssl_on_data(struct us_socket_t *socket, char *da
   }
 
   struct loop_ssl_data *loop_ssl_data = ssl_set_loop_data(s);
+  struct read_scope {
+    unsigned int &depth;
+    ~read_scope() { depth--; }
+  } scope{++loop_ssl_data->ssl_read_depth};
 
   loop_ssl_data->ssl_read_input = data;
   loop_ssl_data->ssl_read_input_length = length;
@@ -3052,6 +3070,7 @@ void us_socket_sni_resolve(struct us_socket_t *s, struct ssl_ctx_st *owned_ctx, 
  * same decrypt path as bytes arriving from the kernel. */
 struct us_socket_t *us_socket_tls_feed(struct us_socket_t *s, const char *data, int length) {
   if (us_socket_is_closed(s) || !s->ssl || length <= 0) return s;
+  if (length > LIBUS_SCRATCH_KEPT_LENGTH) us_internal_loop_scratch_did_grow(s->group->loop);
   return us_internal_ssl_on_data(s, (char *)data, length);
 }
 

@@ -94,6 +94,11 @@ struct us_internal_loop_data_t {
     /* Filled by us_socket_resume(), closed by us_internal_loop_post(). */
     int num_unresumable_sockets;
     struct us_internal_unresumable_socket_t *unresumable_sockets;
+    /* A second after the last large read or write, monotonic ns, or 0: when the pages that it left resident in
+     * the buffers of this loop are given back. Folded into the poll timeout. Linux only. */
+    long long scratch_trim_ns;
+    /* 0 when the deadline is only a wakeup, for a buffer that the embedder trims. */
+    int scratch_has_grown;
     /* No later than the earliest staggered connect attempt on this loop, monotonic ns, or -1.
      * Folded into the poll timeout with the sweep. */
     long long connect_next_tick_ns;

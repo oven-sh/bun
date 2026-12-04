@@ -2006,7 +2006,7 @@ impl<'a> Printer<'a> {
             }
             crate::lockfile::LoadResult::NotFound => {
                 bun_core::pretty_errorln!(
-                    "<r><red>lockfile not found:<r> {}",
+                    "<r><red>error<r>: lockfile not found: {}",
                     bun_core::fmt::QuotedFormatter {
                         text: &lockfile_path
                     },

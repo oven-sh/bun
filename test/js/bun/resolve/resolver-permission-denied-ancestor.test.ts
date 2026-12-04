@@ -42,7 +42,7 @@ describe.skipIf(isWindows || isRoot)("resolver with unreadable ancestor", () => 
     const project = join(dir, "project");
     // Execute-only: chdir succeeds, but `bun run` must read the requested
     // directory for script discovery, which is denied -- unlike ancestors,
-    // this stays fatal ("error loading current directory").
+    // this stays fatal ("error: could not read the current directory").
     chmodSync(project, 0o111);
     try {
       const proc = Bun.spawnSync({
@@ -51,7 +51,7 @@ describe.skipIf(isWindows || isRoot)("resolver with unreadable ancestor", () => 
         env: bunEnv,
       });
       expect(proc.exitCode).not.toBe(0);
-      expect(proc.stderr.toString()).toContain("error loading current directory");
+      expect(proc.stderr.toString()).toContain("error: could not read the current directory");
       expect(proc.stdout.toString()).not.toContain("should-not-run");
     } finally {
       chmodSync(project, 0o755);

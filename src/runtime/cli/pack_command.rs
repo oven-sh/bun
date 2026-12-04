@@ -1659,7 +1659,7 @@ pub(crate) fn pack(
             return Err(PackError::OutOfMemory);
         }
         Output::err_generic(
-            "failed to run pack scripts due to error: {}\n",
+            "failed to run pack scripts: {}\n",
             format_args!("{}", err.name()),
         );
         Global::crash();

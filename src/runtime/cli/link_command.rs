@@ -159,7 +159,7 @@ pub(crate) fn open_global_node_modules(
         Err(e) => {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create node_modules in global dir due to error {}",
+                    "<r><red>error:<r> failed to create node_modules in the global directory: {}",
                     BStr::new(e.name()),
                 );
             }
@@ -225,7 +225,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
         {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create scope in global dir due to error {}",
+                    "<r><red>error:<r> failed to create the scope folder in the global directory: {}",
                     e,
                 );
             }
@@ -239,7 +239,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
                 &bun_paths::Path::resolve(&[pm::global_link_dir_path(manager), name]),
             ) {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create junction to node_modules in global dir due to error {}",
+                    "<r><red>error:<r> failed to create a junction in the global node_modules: {}",
                     e,
                 );
                 Global::crash();
@@ -255,7 +255,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
             ) {
                 if manager.options.log_level != LogLevel::Silent {
                     bun_core::pretty_errorln!(
-                        "<r><red>error:<r> failed to create symlink to node_modules in global dir due to error {}",
+                        "<r><red>error:<r> failed to create a symlink in the global node_modules: {}",
                         BStr::new(e.name()),
                     );
                 }
@@ -266,7 +266,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
         if let Some(e) = link_global_bins(manager, &lockfile, &package, false) {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to link bin due to error {}",
+                    "<r><red>error:<r> failed to link the package's bin: {}",
                     e.name(),
                 );
             }

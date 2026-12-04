@@ -626,7 +626,7 @@ impl Interpreter {
                         return Err(err);
                     };
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r>: Failed to run {}<b>{}<r> due to error <b>{}<r>",
+                        "<r><red>error<r>: Failed to run {}<b>{}<r>: <b>{}<r>",
                         what,
                         bstr::BStr::new(label),
                         bstr::BStr::new(errstr),

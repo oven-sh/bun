@@ -319,7 +319,10 @@ fn for_each_package_json(
                         && negated.excludes(&Path::relative(root_dir, dirname_or_root(&path))) => {}
                 Ok(Some(path)) => found(path),
                 Ok(None) => break,
-                Err(err) => bun_core::pretty_errorln!("Error: {}", err),
+                Err(err) => bun_core::pretty_errorln!(
+                    "<r><red>error<r>: could not search for workspace packages: {}",
+                    err
+                ),
             }
         }
     }

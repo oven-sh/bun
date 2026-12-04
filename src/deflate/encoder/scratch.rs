@@ -5,7 +5,6 @@ use core::cell::Cell;
 use core::mem::swap;
 
 use super::codes::FIXED;
-use super::parser::SHORT_LEN;
 use super::{Block, Effort, Method, Parser, Window};
 use crate::Result;
 
@@ -45,6 +44,7 @@ impl Scratch {
         Ok(scratch)
     }
 
+    #[inline]
     pub fn lend<R>(borrow: impl FnOnce(&mut Self) -> R) -> Result<R> {
         let spare = SPARE.try_with(Cell::take).ok().flatten();
         let mut scratch = spare.map_or_else(Self::new, Ok)?;
@@ -60,7 +60,6 @@ impl Scratch {
     /// For a whole stream, which is parsed at once.
     pub fn has_memory_for(method: Method, len: usize) -> bool {
         len <= match method {
-            Method::Matches { effort, .. } if effort < Effort::Lower => SHORT_LEN as usize,
             Method::Matches { effort, .. } if effort > Effort::Highest => 0,
             _ => MAX_INPUT,
         }

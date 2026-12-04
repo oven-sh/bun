@@ -546,9 +546,9 @@ impl CreateCommand {
                         progress.refresh();
 
                         pretty_errorln!(
-                            "<r><red>{}<r>: opening dir {}",
-                            bstr::BStr::new(err.name()),
+                            "<r><red>error<r><d>:<r> could not open the template folder {}: {}",
                             bstr::BStr::new(template),
+                            bstr::BStr::new(err.name()),
                         );
                         Global::exit(1);
                     }
@@ -584,9 +584,9 @@ impl CreateCommand {
                         progress.refresh();
 
                         pretty_errorln!(
-                            "<r><red>{}<r>: creating dir {}",
-                            bstr::BStr::new(err.name()),
+                            "<r><red>error<r><d>:<r> could not create the folder {}: {}",
                             bstr::BStr::new(destination),
+                            bstr::BStr::new(err.name()),
                         );
                         Global::exit(1);
                     }
@@ -633,7 +633,7 @@ impl CreateCommand {
 
                                         package_json_file = None;
                                         pretty_errorln!(
-                                            "Error reading package.json: <r><red>{}",
+                                            "<r><red>error<r><d>:<r> could not read package.json: {}",
                                             bstr::BStr::new(err.name()),
                                         );
                                         break 'read_package_json;
@@ -671,7 +671,7 @@ impl CreateCommand {
                             progress.refresh();
 
                             pretty_errorln!(
-                                "Error reading package.json: <r><red>{}",
+                                "<r><red>error<r><d>:<r> could not read package.json: {}",
                                 bstr::BStr::new(err.name()),
                             );
                             break 'read_package_json;
@@ -718,7 +718,7 @@ impl CreateCommand {
                 ) && err.get_errno() != bun_sys::E::ENOENT
                 {
                     pretty_errorln!(
-                        "<r><red>{}<r>: renaming gitignore to .gitignore",
+                        "<r><red>error<r><d>:<r> could not rename gitignore to .gitignore: {}",
                         bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
@@ -929,7 +929,10 @@ impl CreateCommand {
                         ..Default::default()
                     },
                 ) {
-                    bun_core::pretty_errorln!("package.json failed to write due to error {}", err,);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not write package.json: {}",
+                        err,
+                    );
                     break 'process_package_json;
                 }
                 let written = package_json_writer.ctx.get_written();
@@ -937,7 +940,7 @@ impl CreateCommand {
                     bun_sys::ftruncate(package_json_file.handle, written.len() as i64)
                 }) {
                     bun_core::pretty_errorln!(
-                        "package.json failed to write due to error {}",
+                        "<r><red>error<r><d>:<r> could not write package.json: {}",
                         bstr::BStr::new(err.name()),
                     );
                 }
@@ -1682,7 +1685,10 @@ impl Example {
                 if log.errors > 0 {
                     let _ = log.print(Output::error_writer());
                 } else {
-                    bun_core::pretty_errorln!("Error parsing package: <r><red>{}<r>", err.name(),);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not parse the package manifest: {}",
+                        err.name(),
+                    );
                 }
                 Global::exit(1);
             }
@@ -1706,7 +1712,7 @@ impl Example {
             refresher.refresh();
 
             bun_core::pretty_errorln!(
-                "package.json is missing tarball url. This is an internal error!",
+                "<r><red>error<r><d>:<r> the package manifest has no tarball URL. This is a bug in Bun",
             );
             Global::exit(1);
         };
@@ -1746,7 +1752,7 @@ impl Example {
             refresher.end();
             refresher.refresh();
             bun_core::pretty_errorln!(
-                "Error fetching tarball: <r><red>{}<r>",
+                "<r><red>error<r><d>:<r> could not download the template: {}",
                 response.status_code(),
             );
             Global::exit(1);
@@ -1794,21 +1800,22 @@ impl Example {
             Err(err) => {
                 if err.name() == "EAGAIN" {
                     bun_core::pretty_errorln!(
-                        "Request timed out while trying to fetch examples list. Please try again",
+                        "<r><red>error<r><d>:<r> the request for the list of templates timed out",
                     );
                 } else {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> while trying to fetch examples list. Please try again",
+                        "<r><red>error<r><d>:<r> could not fetch the list of templates: {}",
                         err.name(),
                     );
                 }
+                bun_core::note!("Try again");
                 Global::exit(1);
             }
         };
 
         if response.status_code() != 200 {
             bun_core::pretty_errorln!(
-                "<r><red>{} {}<r> fetching examples :( ",
+                "<r><red>error<r><d>:<r> could not fetch the list of templates: the server answered with status {}: {}",
                 response.status_code(),
                 bun_core::fmt::escape_control_chars_multiline(mutable.list.as_slice()),
             );
@@ -1827,7 +1834,10 @@ impl Example {
                 if log.errors > 0 {
                     let _ = log.print(Output::error_writer());
                 } else {
-                    bun_core::pretty_errorln!("Error parsing examples: <r><red>{}<r>", err.name(),);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not parse the list of templates: {}",
+                        err.name(),
+                    );
                 }
                 Global::exit(1);
             }
@@ -1865,7 +1875,7 @@ impl Example {
         }
 
         bun_core::pretty_errorln!(
-            "Corrupt examples data: expected object but received {}",
+            "<r><red>error<r><d>:<r> the list of templates is malformed: expected an object but received {}",
             examples_object.data.tag_name(),
         );
         Global::exit(1);

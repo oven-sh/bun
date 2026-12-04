@@ -662,7 +662,7 @@ pub(crate) fn open_in_editor<'a>(
         }
 
         if let Err(err) = editor.open(&edit.path, path, options.line, options.column) {
-            return Err(heap.error(format_args!("Opening editor failed {}", err.name())));
+            return Err(heap.error(format_args!("Failed to open the editor: {}", err.name())));
         }
 
         Ok(())

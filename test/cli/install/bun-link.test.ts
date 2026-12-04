@@ -979,6 +979,36 @@ it("link and unlink ignore -g", async () => {
   expect(await readdirSorted(join(global, "node_modules"))).toEqual([]);
 });
 
+it("bun unlink prints errors on stderr and results on stdout", async () => {
+  using dir = tempDir("unlink-streams", {
+    "package.json": JSON.stringify({ name: "app", version: "1.0.0" }),
+  });
+  const run = async (...args: string[]) => {
+    await using proc = spawn({
+      cmd: [bunExe(), "unlink", ...args],
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...env, BUN_INSTALL: join(String(dir), "bun-install") },
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.replace(/^bun unlink v.*\n+/, ""), stderr, exitCode };
+  };
+
+  expect(await run("linkme")).toEqual({
+    stdout: "",
+    stderr:
+      "error: bun unlink doesn't take a package name yet\nnote: Run bun unlink in the linked package's own folder\n",
+    exitCode: 1,
+  });
+  expect(await run("linkme", "--silent")).toEqual({ stdout: "", stderr: "", exitCode: 1 });
+  expect(await run()).toEqual({
+    stdout: `success: package "app" is not globally linked, so there's nothing to do.\n`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 describe.each(["link", "unlink"])("bun %s", command => {
   it.each([
     [{ version: "0.0.1" }, 'error: package.json missing "name"'],
@@ -1053,7 +1083,7 @@ describe("global bin dir", () => {
     );
 
     const { err, exitCode } = await run("link", String(pkg), String(bunInstall));
-    expect(err).toContain("failed to link bin due to error EEXIST");
+    expect(err).toContain("failed to link the package's bin: EEXIST");
 
     expect(join(binDir, "taken-names")).toBeValidBin(linkTarget("taken-names", "cli.js"));
     expect(await readFile(join(binDir, binEntry("bun")), "utf8")).toBe("the bun binary");
@@ -1213,7 +1243,7 @@ describe("global bin dir", () => {
       await symlink(foreignText, join(binDir, "foreign"));
 
       const result = await run("link", String(pkg), String(bunInstall), binDir);
-      expect(result.err).toContain("failed to link bin due to error EEXIST");
+      expect(result.err).toContain("failed to link the package's bin: EEXIST");
       expect(await readlink(join(binDir, "foreign"))).toBe(foreignText);
       expect(join(binDir, "taken-name")).toBeValidBin(linkTargetFrom("taken-name", "cli.js"));
       expect(result.exitCode).toBe(1);

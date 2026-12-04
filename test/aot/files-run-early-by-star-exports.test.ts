@@ -46,7 +46,7 @@ for (const [first, firstCall] of Object.entries(firsts)) {
       expect(said.length).toBeGreaterThan(8);
       if (named.length) {
         expect(compiled.stderr).toContain(
-          "1 compiled file didn't run again during this run where `bun test` runs a file again",
+          "1 compiled file didn't run again during this run where `bun test` would run it again",
         );
         expect(named).toEqual(["dep.cjs, while b.test.js ran"]);
       }

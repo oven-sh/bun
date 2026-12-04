@@ -326,6 +326,11 @@ static struct us_socket_t *us_internal_socket_close_and_notify(struct us_socket_
 
         bsd_close_socket(us_poll_fd((struct us_poll_t *) s));
 
+        /* A descriptor is free: a listener that found none need not wait for its deadline. */
+        if (UNLIKELY(loop->data.accept_retry_ns)) {
+            loop->data.accept_retry_ns = 1;
+        }
+
         /* Mark the socket as closed */
         s->flags.is_closed = 1;
 

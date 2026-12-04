@@ -36,13 +36,13 @@ pub(crate) fn real_root_directory(path: &[u8]) -> Box<[u8]> {
         Ok(real) => real.as_bytes().into(),
         Err(err) => {
             bun_core::pretty_errorln!(
-                "<r><red>{}<r> {} root directory {}",
-                bstr::BStr::new(err.name()),
+                "<r><red>error<r><d>:<r> could not {} the root directory {}: {}",
                 match err.syscall {
-                    bun_sys::Tag::open => "opening",
-                    _ => "resolving",
+                    bun_sys::Tag::open => "open",
+                    _ => "resolve",
                 },
                 bun_fmt::quote(path),
+                bstr::BStr::new(err.name()),
             );
             Global::exit(1);
         }

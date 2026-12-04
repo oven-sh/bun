@@ -637,7 +637,7 @@ impl Route {
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "ENAMETOOLONG opening route: {}{}{}",
+                    "Could not open the route {}{}{}: the path is too long (ENAMETOOLONG)",
                     bstr::BStr::new(dir),
                     SEP_STR,
                     bstr::BStr::new(base_)
@@ -718,13 +718,13 @@ impl Route {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} {} route: {}",
-                        bstr::BStr::new(err.name()),
+                        "Could not {} the route {}: {}",
                         match err.syscall {
-                            bun_sys::Tag::open => "opening",
-                            _ => "resolving",
+                            bun_sys::Tag::open => "open",
+                            _ => "resolve",
                         },
-                        bstr::BStr::new(abs_path.as_bytes())
+                        bstr::BStr::new(abs_path.as_bytes()),
+                        bun_core::coreutils_error_map::Described(err.name()),
                     ),
                 );
             })?;
@@ -1057,7 +1057,7 @@ pub mod pattern {
                                 log.add_error_fmt(
                                     Some(&source),
                                     bun_ast::Loc::EMPTY,
-                                    format_args!("Route is missing a closing bracket]"),
+                                    format_args!("Route is missing a closing bracket \"]\""),
                                 );
                             }
                         }

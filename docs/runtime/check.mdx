@@ -688,7 +688,7 @@ These differences are intentional:
 - **There is no `bun check --watch`.** To check again on every change, use [`bun --watch --check`](#watch-mode).
 - **An error that one file raises in another file is reported.** `tsc` collects the errors of a file right after it checks that file, so it drops an error that a later file raises in an earlier one. `bun check` reports it.
 - **A file that is too long affects no other file.** After TS2563 in one file, `tsc` can drop errors and report false ones in the files it checks next. `bun check` starts each file afresh.
-- **Configuration files that extend each other in a circle** get TS18000 from both tools. `bun check` names the files, and gives each project the options it has when you check it alone. `tsc -b` can hang there.
+- **Configuration files that extend each other in a circle** get TS18000 from both tools. `bun check` names the files, and `bun check -b` gives each project the options it has when you check it alone. `tsc -b` can hang there.
 - **The `lib.*.d.ts` files are built in.** An error or a declaration in one of them has a path such as `bundled:///libs/lib.dom.d.ts`, which is not a file on your disk.
 - **A note tells you when dependencies are missing.** If an import fails because a package in `package.json` is not installed, `bun check` adds a line that names the `package.json` and says how to run `bun install` for it.
 - **A note tells you when type checking did not run.** If a syntax error or an invalid option stops the check, `bun check` adds a line that says [how many files it did not check](#stopped-before-type-checking).

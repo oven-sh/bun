@@ -229,7 +229,7 @@ When used in `returns`, `FFIType.cstring` coerces the pointer to a JavaScript `s
 symbols.puts("Hello, world!"); // args: ["cstring"] — pass the string directly
 ```
 
-**Lifetime of a `cstring` return.** Bun copies the C string into a new JavaScript string when the function returns, so the memory stays the native side's to manage. A function that returns a pointer into a `cstring` argument you passed as a JavaScript string points into Bun's temporary copy of that argument, which the next FFI call can reuse. Keep the returned string, or copy it with `new CString`, not the raw address.
+**Lifetime of a `cstring` return.** Bun copies the C string into a new JavaScript string when the function returns, so the memory stays the native side's to manage. A function that returns a pointer into a `cstring` argument you passed as a JavaScript string points into Bun's temporary copy of that argument, which Bun frees or reuses after the call. Keep the returned string, or copy it with `new CString`, not the raw address.
 
 ---
 
@@ -328,7 +328,9 @@ When you're done with a `JSCallback`, call `close()` to free the memory.
 
 `JSCallback` has experimental support for thread-safe callbacks. You need this if you pass a callback function into a different thread from the one that created it. Enable it with the optional `threadsafe` parameter.
 
-A thread-safe callback can be called from any thread, including threads that your native library starts. Bun copies the C arguments on the calling thread, then runs your function on the JavaScript thread with the arguments converted as for an ordinary callback (`i64`, `u64` and `usize` arrive as BigInts, pointers as numbers). The call is asynchronous for the C side, so the value it gets back is unspecified. Even if you declare `returns` (the example below uses `"bool"`), the C side must treat the callback as returning `void`.
+A thread-safe callback can be called from any thread, including threads that your native library starts. Bun copies the C arguments on the calling thread, then runs your function on the JavaScript thread with the arguments converted as for an ordinary callback (`i64`, `u64` and `usize` arrive as BigInts, pointers as numbers).
+
+The call is asynchronous for the C side, so the value it gets back is unspecified. Even if you declare `returns` (the example below uses `"bool"`), the C side must treat the callback as returning `void`.
 
 ```ts
 const searchIterator = new JSCallback((ptr, length) => /hello/.test(new CString(ptr, 0, Number(length))), {

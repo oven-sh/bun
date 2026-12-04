@@ -448,7 +448,7 @@ When passing an existing `Terminal` object:
 - **Input `\r` is not translated to `\n` on Windows.** POSIX `ICRNL` maps carriage return to newline on input; ConPTY passes `\r` through unchanged.
 - **`process.on('SIGWINCH')` in the child is reliable under ConPTY only while the child reads stdin in raw mode.** ConPTY reports a resize only through console input, so Node.js has the same limitation.
 - On Windows before 11 24H2 (build 26100), `terminal.close()` may not terminate a still-running child promptly. The delay comes from [`ClosePseudoConsole`](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole), which blocks on those versions until conhost has flushed its output through the pipe. Kill the attached process first if you need to tear down with a running child.
-- **Mouse tracking doesn't work on Windows 10 or Windows Server 2019.** Their built-in ConPTY drops the escape sequences that turn mouse tracking on ([microsoft/terminal#4856](https://github.com/microsoft/terminal/pull/4856)), so the child never gets mouse events. Windows 11 and Server 2022 pass them on, but only if the child turns on VT input mode before it writes them, for example with `process.stdin.setRawMode(true)`.
+- **Mouse tracking doesn't work on Windows 10 or Windows Server 2019.** Their built-in ConPTY predates [microsoft/terminal#4856](https://github.com/microsoft/terminal/pull/4856) and drops the escape sequences that turn mouse tracking on, so the child never gets mouse events. Windows 11 and Server 2022 pass them on, but only if the child turns on VT input mode before it writes them, for example with `process.stdin.setRawMode(true)`.
 
 ---
 

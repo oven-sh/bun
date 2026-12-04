@@ -53,28 +53,29 @@ The context follows the code through `await`, timers, socket handlers and event 
 
 Errors in what still runs, such as those ticks, still go to the graph's `onError`. After `dispose()`:
 
+- Functions of the graph that the host still holds keep working.
 - `graph.import()`, `graph.run()` and the graph's `require()` fail with `ERR_INVALID_STATE`. So does `import()` from a function of the graph that the host calls.
 - An `import()` by the graph's own leftover code stays pending, and modules that hadn't run yet never will.
 - An `import()` that hadn't finished may reject or never settle, because what its modules waited for went with the graph. If you might dispose a graph while importing into it, race the import [like a call](#calling-into-a-graph).
-- Don't use the graph's sockets, workers, child processes, streams or `Response` objects from the host. An operation on one may fail or never complete: `await worker.terminate()`, `server.close(callback)` and waiting for a child's `'exit'` can wait for ever. A database the graph had open reports "Database has closed", and data that wasn't written yet is dropped.
+- Don't use the graph's sockets, workers, child processes, streams or `Response` objects from the host. An operation on one may fail or never complete: `await worker.terminate()`, `server.close(callback)` and waiting for a child's `'exit'` can wait for ever. A database the graph had open reports "Database has closed". Data that was buffered and not yet written is dropped.
 
 ### What `dispose()` doesn't stop
 
 `dispose()` releases what a graph holds. It isn't a sandbox:
 
-| Work the graph's code started                                                | After `dispose()`                                                                                                                  |
-| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| A process from `Bun.spawn` or `child_process.spawn()`                        | Started, then killed, so a very short command can finish                                                                           |
-| Synchronous calls such as `Bun.spawnSync` and `fs.writeFileSync`             | Run to completion                                                                                                                  |
-| A `node:http` or `node:https` request without an `agent` of the graph's own  | Goes on: it belongs to the shared `http.globalAgent`, and its callbacks still run. Give the graph's code an `Agent` it made itself |
-| A `node:quic` endpoint                                                       | Stays open, and its handlers keep running. Close it before you dispose the graph                                                   |
-| A file descriptor from `fs.openSync()`, a `FileHandle` or a `node:fs` stream | Stays open, as when a worker terminates. Close it before you dispose the graph                                                     |
+| Work the graph's code started                                                | After `dispose()`                                                                                                                                                              |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A process from `Bun.spawn` or `child_process.spawn()`                        | Started, then killed, so a very short command can finish                                                                                                                       |
+| Synchronous calls such as `Bun.spawnSync` and `fs.writeFileSync`             | Run to completion                                                                                                                                                              |
+| A `node:http` or `node:https` request without an `agent` of the graph's own  | Goes on, and its callbacks still run: a request belongs to whoever made its `Agent`, by default the shared `http.globalAgent`. Give the graph's code an `Agent` it made itself |
+| A `node:quic` endpoint                                                       | Stays open, and its handlers keep running. Close it before you dispose the graph                                                                                               |
+| A file descriptor from `fs.openSync()`, a `FileHandle` or a `node:fs` stream | Stays open, as when a worker terminates. Close it before you dispose the graph                                                                                                 |
 
 ### Native addons
 
-Native addons are shared, but a Node-API async work item or thread-safe function belongs to the graph whose code created it, and its calls run in that graph's context. After `dispose()`, the addon's completion callback still runs, so it can free what it allocated, but it can't call into JavaScript: `napi_call_function` and the like return `napi_cannot_run_js`. A promise it settles for the disposed graph stays pending.
+Native addons are shared, but a Node-API async work item or thread-safe function belongs to the graph whose code created it, and its calls run in that graph's context. After `dispose()`, the addon's completion callback still runs, so it can free what it allocated, but it can't call into JavaScript: `napi_call_function` and the like return `napi_cannot_run_js`. A promise it settles for the disposed graph stays pending, and one for the host or another graph settles.
 
-A thread-safe function keeps the process running only while the graph that created it lives. If an addon keeps one thread-safe function for everybody and calls your callbacks from it, load the addon in the host first, so that the function is the host's.
+A thread-safe function keeps the process running only while the graph that created it lives, whoever refs it with `napi_ref_threadsafe_function`. A ref taken after the graph was disposed holds until it's released. If an addon keeps one thread-safe function for everybody and calls your callbacks from it, load the addon in the host first, so that the function is the host's.
 
 ## Calling into a graph
 

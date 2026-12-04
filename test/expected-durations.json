@@ -3239,6 +3239,10 @@
     "default": 3500,
     "asan": 14000
   },
+  "aot/query-beside-data-in-test-run.test.ts": {
+    "default": 17000,
+    "asan": 68000
+  },
   "aot/place-code.test.ts": {
     "default": 2100,
     "asan": 8400

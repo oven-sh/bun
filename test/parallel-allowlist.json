@@ -1970,6 +1970,7 @@
     "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts",
     "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts",
     "aot/long-rings-and-deep-chains-of-functions-build-in-seconds.test.ts",
-    "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts"
+    "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts",
+    "aot/query-beside-data-in-test-run.test.ts"
   ]
 }

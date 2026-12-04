@@ -2657,6 +2657,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.report_circularity_error_of_pat(query, file, pat);
             return ty;
         }
+        // `checkWithStatement` doesn't check the body.
+        let hir = self.hir(file);
+        if !hir.with_bodies.is_empty() && hir.is_in_with(hir[pat].pos) {
+            cold_path();
+            self.keep_until_checked();
+        }
         let is_unassigned = self.is_unassigned_parameter_request(file, pat);
         let ty = self.type_of_pat_uncached(file, pat);
         let left = self.leave(query);

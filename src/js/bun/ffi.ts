@@ -211,12 +211,12 @@ function dlopen(path: string | URL | Bun.BunFile | undefined, options: object) {
 
 function cc(options) {
   if (!$isObject(options)) {
-    throw new Error("Expected options to be an object");
+    throw new Error("cc() expects an options object");
   }
 
   let path = options?.source;
   if (!path) {
-    throw new Error("Expected source to be a string to a file path");
+    throw new Error("cc() expects options.source to be the path of a C file, or an array of paths");
   }
   if ($isJSArray(path)) {
     for (let i = 0; i < path.length; i++) {

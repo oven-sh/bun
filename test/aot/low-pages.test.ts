@@ -57,7 +57,7 @@ const refuse = [
   "eopnotsupp,nomincore,taken,free",
 ];
 
-test.skipIf(!isLinux || isASAN || !!without("a C compiler"))(
+test.skipIf(!isLinux || isASAN || !!without("C compiler"))(
   "a compiled program starts on a kernel without MAP_FIXED_NOREPLACE, and never where the lowest pages are mapped",
   async () => {
     using dir = tempDir("aot-low-pages", { "main.ts": program });

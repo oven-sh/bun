@@ -282,7 +282,7 @@ impl ExtractTarball {
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} when create temporary directory named \"{}\" (while extracting \"{}\")",
+                            "{} while creating the temporary directory \"{}\" to extract \"{}\"",
                             bun_fmt::s(err.name()),
                             bun_fmt::s(tmpname.as_bytes()),
                             bun_fmt::for_terminal(bstr::BStr::new(name)),
@@ -559,7 +559,7 @@ impl ExtractTarball {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "\"package.json\" for \"{}\" failed to open: {}",
+                                "could not open the package.json of \"{}\": {}",
                                 bun_fmt::for_terminal(bstr::BStr::new(name)),
                                 bun_fmt::s(err.name()),
                             ),
@@ -607,7 +607,7 @@ impl ExtractTarball {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "moving \"{}\" to cache dir failed: {}\n  From: {}\n    To: {}",
+                        "could not move \"{}\" to the cache directory: {}\n  From: {}\n    To: {}",
                         bun_fmt::for_terminal(bstr::BStr::new(name)),
                         err,
                         bun_fmt::s(tmpname.as_bytes()),

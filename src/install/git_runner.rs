@@ -432,7 +432,7 @@ fn read_package_json(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "\"package.json\" for \"{}\" failed to open: {}",
+                    "could not open the package.json of \"{}\": {}",
                     for_terminal(BStr::new(name)),
                     BStr::new(err.name())
                 ),
@@ -511,7 +511,7 @@ impl CacheStaging {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "moving \"{}\" to cache dir failed: {}",
+                        "could not move \"{}\" to the cache directory: {}",
                         for_terminal(BStr::new(name)),
                         err
                     ),

@@ -22,7 +22,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
     let root = paths::without_trailing_sep(options.root.as_bytes());
     let global = options.vm.global();
 
-    let generic_action = "while initializing development server";
+    let generic_action = "Failed to start the development server";
     // FileSystem is a process-lifetime singleton; `init` interns the path into
     // the `DirnameStore` (process-lifetime arena) so no caller-side leak is
     // needed for the `'static` it stores.
@@ -66,7 +66,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         Err(err) => {
             return Err(global.throw_error(
                 err,
-                "while initializing file watcher for development server",
+                "Failed to start the file watcher of the development server",
             ));
         }
     };
@@ -149,7 +149,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
     if let Err(err) = dev.bun_watcher.start() {
         return Err(global.throw_error(
             err,
-            "while initializing file watcher thread for development server",
+            "Failed to start the file watcher thread of the development server",
         ));
     }
 

@@ -1572,27 +1572,16 @@ impl<'s> Checker<'_, 's> {
                     let is_discarded = self.discards_errors_of_export_equals;
                     self.check_expression(file, e);
                     self.discards_errors_of_export_equals = is_discarded;
-                    // `checkDeferredNodes` has been called by then, unless an import of the file itself resolves it earlier.
+                    // `checkDeferredNodes` has been called by then, unless an import resolves it earlier.
                     if let ExprKind::Class(class) = hir[e].kind
-                        && !self
-                            .files()
-                            .module(file)
-                            .imports
-                            .values()
-                            .any(|&it| it == file)
+                        && let resolved = self.is_export_equals_resolved_by_import(file)
+                        && resolved != Some(true)
                     {
-                        // In an import cycle, another file may resolve it earlier, and then the decorators are checked.
-                        let components = &self.files().components;
-                        let is_in_cycle = components
-                            .of_file
-                            .get(file.idx())
-                            .and_then(|&at| components.all.get(at as usize))
-                            .is_some_and(|it| it.files.len() > 1);
                         for member in hir[class].members.iter() {
                             let end = self.end_of_node(file, hir.node(member));
-                            let mut start = match is_in_cycle {
-                                true => hir[member].name_pos,
-                                false => hir[member].start,
+                            let mut start = match resolved {
+                                Some(_) => hir[member].start,
+                                None => hir[member].name_pos,
                             };
                             // The type of the class needs the name.
                             if let PropKey::Computed(name) = hir[member].key {

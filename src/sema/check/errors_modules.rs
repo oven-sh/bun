@@ -1542,6 +1542,186 @@ impl Checker<'_, '_> {
             && (is_class || is_entity_name_expression(hir, e) && files.resolve_alias(sym).is_none())
     }
 
+    /// True if an import resolves the `export =` of `file` before `checkDeferredNodes` of `file`: the file itself has that
+    /// import, or a file that's checked earlier, which is in an import cycle with it then. `None` if the type of something
+    /// that they import may do it.
+    pub(super) fn is_export_equals_resolved_by_import(&self, file: FileId) -> Option<bool> {
+        let (files, alone) = (self.files(), [file]);
+        let components = &files.components;
+        let component = (components.of_file.get(file.idx()))
+            .and_then(|&at| components.all.get(at as usize))
+            .map_or(&alone[..], |it| it.files);
+        let this = files.file_symbol(file);
+        let leads = |of: FileId| {
+            let mut seen = Vec::new();
+            (self.hir(of).specifier_uses.iter()).any(|it| {
+                !matches!(it.kind, SpecifierKind::Import | SpecifierKind::SideEffect)
+                    && files
+                        .module_of_specifier(of, it.spec)
+                        .is_some_and(|module| {
+                            module == this
+                                || it.kind == SpecifierKind::ImportCall
+                                    && self.exports_lead_to_file(module, file, &mut seen)
+                        })
+            }) || (self.symbols_of_alias_declarations(of).iter()).any(|(&decl, &sym)| {
+                self.is_alias_checked(of, decl)
+                    && self.alias_leads_to_file(of, decl, sym, file, (&mut seen, 0))
+            })
+        };
+        let mut checked = component
+            .iter()
+            .copied()
+            .filter(|&it| self.is_checked_no_later_than(it, file));
+        if checked.clone().any(leads) {
+            return Some(true);
+        }
+        // The files whose declarations may have a type that resolves it.
+        let mut of_types: Vec<FileId> = component.iter().copied().filter(|&it| leads(it)).collect();
+        if of_types.is_empty() {
+            return Some(false);
+        }
+        let imports_from_one = |of: FileId, of_types: &[FileId]| {
+            let is_among = |it: Sym| it.file != of && of_types.contains(&it.file);
+            (self.hir(of).specifier_uses.iter()).any(|it| {
+                !matches!(it.kind, SpecifierKind::Import | SpecifierKind::SideEffect)
+                    && files.module_of_specifier(of, it.spec).is_some_and(is_among)
+            }) || (self.symbols_of_alias_declarations(of).iter())
+                .any(|(_, &sym)| files.alias_links(sym).alias_target.is_some_and(is_among))
+        };
+        loop {
+            let count = of_types.len();
+            for &of in component {
+                if !of_types.contains(&of) && imports_from_one(of, &of_types) {
+                    of_types.push(of);
+                }
+            }
+            if of_types.len() == count {
+                break;
+            }
+        }
+        match checked.any(|of| imports_from_one(of, &of_types)) {
+            true => None,
+            false => Some(false),
+        }
+    }
+
+    /// True if the check of `of` gets to `decl`, which declares an alias, and resolves it.
+    fn is_alias_checked(&self, of: FileId, decl: Decl) -> bool {
+        // `checkExportDeclaration` reports `export * as a` of a module with an `export =`, and doesn't resolve it.
+        !matches!(decl, Decl::ExportStarAs(_))
+            && statement_of_alias_declaration(self.hir(of), decl)
+                .is_none_or(|s| is_in_appropriate_context(self.bound(of), s))
+    }
+
+    /// True if `resolveAlias` of the alias `sym`, which `decl` declares in `of`, resolves the `export =` of `file`. Both
+    /// are in the same import cycle.
+    fn alias_leads_to_file(
+        &self,
+        of: FileId,
+        decl: Decl,
+        sym: Sym,
+        file: FileId,
+        (seen, depth): (&mut Vec<FileId>, u32),
+    ) -> bool {
+        let (hir, files) = (self.hir(of), self.files());
+        // An alias of itself.
+        if depth > 32 {
+            return false;
+        }
+        let (spec, is_namespace) = match decl {
+            Decl::ImportDefault(i) => (hir[i].spec, false),
+            Decl::ImportNamespace(i) => (hir[i].spec, true),
+            Decl::ImportSpec(i) => (hir[hir[i].import].spec, false),
+            Decl::ExportSpec(i) if hir[hir[i].export].has_module_specifier => {
+                (hir[hir[i].export].spec, false)
+            }
+            Decl::ExportStarAs(s) => match hir[s].kind {
+                StmtKind::ExportStar { spec, .. } => (spec, true),
+                _ => return false,
+            },
+            _ => (Atom::NONE, false),
+        };
+        if spec.is_some()
+            && let Some(module) = files.module_of_specifier(of, spec)
+        {
+            if module == files.file_symbol(file) {
+                return true;
+            }
+            if is_namespace {
+                return self.exports_lead_to_file(module, file, seen);
+            }
+        }
+        // `reportNonExportedMember` compares the local of that name with what the module exports.
+        let links = files.alias_links(sym);
+        if links.alias_target.is_none()
+            && let Decl::ImportSpec(i) = decl
+            && let Some(module) = files.module_of_specifier(of, spec)
+            && module == files.file_symbol(module.file)
+            && self.is_in_import_cycle_with(module.file, file)
+        {
+            let exports = files.each_export(module).next().is_some()
+                || (self.hir(module.file).stmts.iter())
+                    .any(|it| matches!(it.kind, StmtKind::ExportStar { .. }));
+            let name = hir[i].imported;
+            return exports
+                && (self.symbols_of_alias_declarations(module.file).iter()).any(
+                    |(&decl, &local)| {
+                        files.symbol(local).name == name
+                            && !matches!(decl, Decl::ExportSpec(_) | Decl::ExportStarAs(_))
+                            && self.alias_leads_to_file(
+                                module.file,
+                                decl,
+                                local,
+                                file,
+                                (seen, depth + 1),
+                            )
+                    },
+                );
+        }
+        let target = links.immediate_target;
+        target.is_some_and(|target| {
+            target != sym
+                && files.flags(target).contains(SymFlags::ALIAS)
+                && files
+                    .declaration_of_alias_symbol(target)
+                    .is_some_and(|(of, decl)| {
+                        self.is_in_import_cycle_with(of, file)
+                            && self.alias_leads_to_file(of, decl, target, file, (seen, depth + 1))
+                    })
+        })
+    }
+
+    /// `getNamedMembers` of the type of `module` resolves what it exports, with the `export =` of what it exports with `*`.
+    fn exports_lead_to_file(&self, module: Sym, file: FileId, seen: &mut Vec<FileId>) -> bool {
+        let (of, files) = (module.file, self.files());
+        if module != files.file_symbol(of)
+            || !self.is_in_import_cycle_with(of, file)
+            || seen.contains(&of)
+        {
+            return false;
+        }
+        seen.push(of);
+        let hir = self.hir(of);
+        hir.stmts.iter().any(|it| {
+            matches!(it.kind, StmtKind::ExportStar { spec, .. }
+            if files.module_of_specifier(of, spec).is_some_and(|module| {
+                module == files.file_symbol(file)
+                    || self.exports_lead_to_file(module, file, seen)
+            }))
+        }) || (self.symbols_of_alias_declarations(of).iter()).any(|(&decl, &sym)| {
+            matches!(
+                decl,
+                Decl::ExportSpec(_) | Decl::ExportStarAs(_) | Decl::ExportExpr(_)
+            ) && self.alias_leads_to_file(of, decl, sym, file, (seen, 0))
+        })
+    }
+
+    /// True if each of the files imports the other, directly or through other files.
+    fn is_in_import_cycle_with(&self, of: FileId, file: FileId) -> bool {
+        let component = &self.files().components.of_file;
+        component.get(of.idx()) == component.get(file.idx())
+    }
+
     /// Removes what `is_checked_to_resolve_export_equals` reported, if the first call that resolves the `export =` discards it.
     pub(super) fn discard_errors_of_export_equals(&mut self, file: FileId) {
         if self.discards_errors_of_export_equals != Some(true) {

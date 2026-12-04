@@ -1,7 +1,7 @@
 import assert from "assert";
 import type { PluginBuilder } from "bun";
 import { describe, expect } from "bun:test";
-import { itBundled } from "./expectBundled";
+import { itBundled, type BundlerTestBundleAPI, type BundlerTestInput } from "./expectBundled";
 
 describe("bundler", () => {
   const nodePolyfillList = {
@@ -270,6 +270,32 @@ describe("bundler", () => {
       validate(ctx) {},
     },
   });
+  // The linker drops a polyfill that nothing uses. That is safe only while no
+  // polyfill adds, replaces or removes a global when it loads.
+  const polyfillNames = Object.entries(nodePolyfillList)
+    .filter(([, kind]) => kind === "polyfill")
+    .map(([name]) => name);
+  itBundled("browser/NodePolyfillsDoNotChangeGlobals", {
+    files: {
+      "/entry.js": /* js */ `
+        import { globalsBefore } from "./globals-before.js";
+        ${polyfillNames.map(name => `import * as ${name}_ from "node:${name}";`).join("\n")}
+        const loaded = [${polyfillNames.map(name => name + "_").join(", ")}];
+        const globalsAfter = Object.getOwnPropertyDescriptors(globalThis);
+        const sameGlobal = key => {
+          const before = globalsBefore[key], after = globalsAfter[key];
+          return before && after && Object.is(before.value, after.value) && before.get === after.get && before.set === after.set;
+        };
+        const keys = new Set([...Reflect.ownKeys(globalsBefore), ...Reflect.ownKeys(globalsAfter)]);
+        console.log(loaded.length, "polyfills, changed globals:", JSON.stringify([...keys].filter(key => !sameGlobal(key)).map(String)));
+      `,
+      "/globals-before.js": /* js */ `
+        export const globalsBefore = Object.getOwnPropertyDescriptors(globalThis);
+      `,
+    },
+    target: "browser",
+    run: { stdout: `${polyfillNames.length} polyfills, changed globals: []` },
+  });
   itBundled("browser/NodePolyfillExternal", {
     todo: true,
     skipOnEsbuild: true,
@@ -290,6 +316,313 @@ describe("bundler", () => {
     },
   });
 
+  // A polyfill has no side effects, so an import statement that nothing uses
+  // must not put it in the bundle. These are all the forms of that statement.
+  // The named export must exist: a name the polyfill lacks is a build error.
+  const unusedImportsOf = (name: string, namedExport: string) => /* js */ `
+    import { ${namedExport} as ${name}Named } from "node:${name}";
+    import { ${namedExport} as ${name}WithoutPrefix } from "${name}";
+    import ${name}Default from "node:${name}";
+    import * as ${name}Namespace from "node:${name}";
+    import "node:${name}";
+    import { ${namedExport} as ${name}ReExported } from "./re-export.js";
+  `;
+  const unusedPolyfillImportBuilds = {
+    cli: { backend: "cli" },
+    api: { backend: "api" },
+  } satisfies Record<string, Partial<BundlerTestInput>>;
+  // The comment that starts each module of the bundle. A test checks this list
+  // before the whole text, so a failure names the polyfills and does not print them.
+  const bundledModules = (api: BundlerTestBundleAPI) => api.readFile("/out.js").match(/^\/\/ .+$/gm);
+  for (const [build, options] of Object.entries(unusedPolyfillImportBuilds)) {
+    itBundled(`browser/UnusedNodePolyfillImport-${build}`, {
+      ...options,
+      files: {
+        // stream is the one polyfill that is CommonJS. crypto requires four other polyfills.
+        "/entry.js":
+          unusedImportsOf("events", "EventEmitter") +
+          unusedImportsOf("stream", "Readable") +
+          unusedImportsOf("crypto", "createHash") +
+          unusedImportsOf("sys", "inspect") +
+          /* js */ `console.log("no polyfill");`,
+        "/re-export.js": /* js */ `
+          export { EventEmitter } from "node:events";
+          export { Readable } from "node:stream";
+          export { createHash } from "node:crypto";
+          export { inspect } from "node:sys";
+        `,
+      },
+      target: "browser",
+      run: { stdout: "no polyfill" },
+      onAfterBundle(api) {
+        expect(bundledModules(api)).toEqual(["// entry.js"]);
+        api.expectFile("out.js").toBe('// entry.js\nconsole.log("no polyfill");\n');
+      },
+    });
+    // #49982: a module for both sides of an app. Only an export that the
+    // browser entry point does not import uses the builtin.
+    itBundled(`browser/NodePolyfillForUnusedExport#49982-${build}`, {
+      ...options,
+      files: {
+        "/entry.ts": /* ts */ `
+          import { defineScript } from "./runtime.ts";
+          import { forBrowser } from "both-sides";
+          export default defineScript({ matches: [forBrowser()] });
+        `,
+        "/runtime.ts": /* ts */ `
+          import { join } from "node:path";
+          export function defineScript(def: any) { return def; }
+          export function serverHelper(p: string) { return join(p, "out"); }
+        `,
+        "/node_modules/both-sides/package.json": /* json */ `
+          { "name": "both-sides", "type": "module", "main": "./index.js" }
+        `,
+        "/node_modules/both-sides/index.js": /* js */ `
+          import * as events from "node:events";
+          import { Readable } from "stream";
+          export function forBrowser() {
+            return "https://example.com/*";
+          }
+          export function forServer() {
+            return [new events.EventEmitter(), new Readable()];
+          }
+        `,
+      },
+      target: "browser",
+      onAfterBundle(api) {
+        expect(bundledModules(api)).toEqual(["// runtime.ts", "// node_modules/both-sides/index.js", "// entry.ts"]);
+      },
+    });
+  }
+  // Bun defines process.browser for this target. The branch for the server
+  // goes, and the polyfill that only that branch uses goes with it.
+  itBundled("browser/NodePolyfillForBranchThatProcessBrowserRemoves", {
+    files: {
+      "/entry.js": /* js */ `
+        import { StringDecoder } from "node:string_decoder";
+        const decode = process.browser
+          ? bytes => new TextDecoder().decode(bytes)
+          : bytes => new StringDecoder("utf8").write(bytes);
+        console.log(decode(new Uint8Array([104, 105])));
+      `,
+    },
+    target: "browser",
+    run: { stdout: "hi" },
+    onAfterBundle(api) {
+      expect(bundledModules(api)).toEqual(["// entry.js"]);
+    },
+  });
+  itBundled("browser/UnusedNodePolyfillImportNextToUsedOne", {
+    files: {
+      "/entry.js": /* js */ `
+        import { Buffer } from "node:buffer";
+        import { EventEmitter } from "node:events";
+        const emitter = new EventEmitter();
+        emitter.on("hello", value => console.log(value));
+        emitter.emit("hello", "used events");
+      `,
+    },
+    target: "browser",
+    run: { stdout: "used events" },
+    onAfterBundle(api) {
+      expect(bundledModules(api)).toEqual(["// node:events", "// entry.js"]);
+    },
+  });
+  itBundled("browser/UnusedNodePolyfillImportWithSplitting", {
+    files: {
+      "/uses.js": /* js */ `
+        import { EventEmitter } from "node:events";
+        const emitter = new EventEmitter();
+        emitter.on("hello", value => console.log("uses", value));
+        emitter.emit("hello", 1);
+      `,
+      "/also-uses.js": /* js */ `
+        import { EventEmitter } from "node:events";
+        const emitter = new EventEmitter();
+        emitter.on("hello", value => console.log("also uses", value));
+        emitter.emit("hello", 2);
+      `,
+      "/unused.js": /* js */ `
+        import { EventEmitter } from "node:events";
+        console.log("unused");
+      `,
+    },
+    entryPoints: ["/uses.js", "/also-uses.js", "/unused.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    run: [
+      { file: "/out/uses.js", stdout: "uses 1" },
+      { file: "/out/also-uses.js", stdout: "also uses 2" },
+      { file: "/out/unused.js", stdout: "unused" },
+    ],
+    onAfterBundle(api) {
+      // The polyfill is in a chunk of its own. Only its users import that chunk.
+      api.expectFile("/out/unused.js").toBe('// unused.js\nconsole.log("unused");\n');
+    },
+  });
+  // A used polyfill loads where a used file of a "sideEffects": false package
+  // loads. The url polyfill reads globalThis.URL when it loads. Here it has a
+  // chunk of its own, and a chunk with no side effects loads after the chunks
+  // that have some. So the polyfill sees the class that replace-url.js sets,
+  // also when the entry point imports the polyfill first.
+  itBundled("browser/UsedNodePolyfillLoadsLikeSideEffectsFalsePackageWithSplitting", {
+    files: {
+      "/side-effect-first.js": /* js */ `
+        import "./replace-url.js";
+        import { URL } from "node:url";
+        console.log(URL.name);
+      `,
+      "/polyfill-first.js": /* js */ `
+        import { URL } from "node:url";
+        import "./replace-url.js";
+        console.log(URL.name);
+      `,
+      "/only-polyfill.js": /* js */ `
+        import { URL } from "node:url";
+        console.log(URL.name);
+      `,
+      "/only-side-effect.js": /* js */ `
+        import "./replace-url.js";
+        console.log(globalThis.URL.name);
+      `,
+      "/replace-url.js": /* js */ `
+        globalThis.URL = class ReplacedURL {};
+      `,
+    },
+    entryPoints: ["/side-effect-first.js", "/polyfill-first.js", "/only-polyfill.js", "/only-side-effect.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    run: [
+      { file: "/out/side-effect-first.js", stdout: "ReplacedURL" },
+      { file: "/out/polyfill-first.js", stdout: "ReplacedURL" },
+      { file: "/out/only-polyfill.js", stdout: "URL" },
+    ],
+  });
+  // The string_decoder polyfill loads the buffer polyfill with require().
+  // Nothing uses string_decoder, so its import statement loads nothing. The
+  // buffer polyfill loads at its own import statement, after replace-blob.js.
+  itBundled("browser/UnusedNodePolyfillImportDoesNotLoadPolyfillThatItRequires", {
+    files: {
+      "/entry.js": /* js */ `
+        import "node:string_decoder";
+        import "./replace-blob.js";
+        import { Blob } from "node:buffer";
+        console.log(Blob.name);
+      `,
+      "/replace-blob.js": /* js */ `
+        globalThis.Blob = class ReplacedBlob {};
+      `,
+    },
+    target: "browser",
+    run: { stdout: "ReplacedBlob" },
+    onAfterBundle(api) {
+      expect(bundledModules(api)).not.toContain("// node:string_decoder");
+    },
+  });
+  // --ignore-dce-annotations turns the side-effect data off, for a polyfill too.
+  itBundled("browser/UnusedNodePolyfillImportIgnoreDCEAnnotations", {
+    files: {
+      "/entry.js": /* js */ `
+        import { EventEmitter } from "node:events";
+        console.log("polyfill kept");
+      `,
+    },
+    target: "browser",
+    ignoreDCEAnnotations: true,
+    run: { stdout: "polyfill kept" },
+    onAfterBundle(api) {
+      expect(bundledModules(api)).toEqual(["// node:events", "// entry.js"]);
+    },
+  });
+  // require() and import() are expressions. They load the polyfill when they
+  // run, so the polyfill stays in the bundle.
+  itBundled("browser/UnusedRequireAndDynamicImportKeepNodePolyfill", {
+    files: {
+      "/entry.js": /* js */ `
+        require("node:events");
+        await import("node:buffer");
+        console.log("loaded");
+      `,
+    },
+    target: "browser",
+    run: { stdout: "loaded" },
+    onAfterBundle(api) {
+      expect(bundledModules(api)).toEqual(["// node:events", "// node:buffer", "// entry.js"]);
+    },
+  });
+  // A polyfill that loads another polyfill with require() makes that one a
+  // lazily loaded module, also when the polyfill itself is dropped as unused.
+  // A name that is read through `export *` must still initialize it.
+  // sys is `export * from "util"`, and the assert polyfill requires util.
+  itBundled("browser/NodeSysNextToPolyfillThatRequiresUtil", {
+    files: {
+      "/entry.js": /* js */ `
+        import "./uses-sys.js";
+        import assert from "node:assert";
+        assert.ok(true);
+      `,
+      "/uses-sys.js": /* js */ `
+        import { inspect } from "node:sys";
+        import * as sys from "node:sys";
+        console.log(inspect({ a: 1 }), sys.format("%s:%d", "b", 2));
+      `,
+    },
+    target: "browser",
+    run: { stdout: "{ a: 1 } b:2" },
+  });
+  itBundled("browser/NodeSysNextToUnusedPolyfillThatRequiresUtil", {
+    files: {
+      "/entry.js": /* js */ `
+        import assert from "node:assert";
+        import { inspect } from "node:sys";
+        console.log(inspect({ a: 1 }));
+      `,
+    },
+    target: "browser",
+    run: { stdout: "{ a: 1 }" },
+    onAfterBundle(api) {
+      expect(bundledModules(api)).not.toContain("// node:assert");
+    },
+  });
+  // stream is CommonJS. `export *` of it from a file without side effects
+  // fails without a polyfill too (#18008), so it has no `false` row.
+  for (const [builtin, unused, read, stdout, sideEffectsValues] of [
+    ["buffer", "string_decoder", `Buffer.from("hi").toString("hex")`, "6869", [false, true]],
+    ["events", "stream", `new EventEmitter().listenerCount("x")`, "0", [false, true]],
+    ["util", "assert", `inspect({ a: 1 })`, "{ a: 1 }", [false, true]],
+    ["stream", "crypto", `typeof Readable`, "function", [true]],
+  ] as const) {
+    for (const sideEffects of sideEffectsValues) {
+      itBundled(
+        `browser/ExportStarOfNodePolyfillNextToUnusedPolyfillThatRequiresIt-${builtin}-sideEffects-${sideEffects}`,
+        {
+          files: {
+            "/entry.js": /* js */ `
+            import "node:${unused}";
+            import { Buffer, EventEmitter, inspect, Readable } from "barrel";
+            console.log(${read});
+          `,
+            "/node_modules/barrel/package.json": /* json */ `
+            { "name": "barrel", "type": "module", "main": "./index.js", "sideEffects": ${sideEffects} }
+          `,
+            "/node_modules/barrel/index.js": /* js */ `
+            export * from "node:buffer";
+            export * from "node:events";
+            export * from "node:util";
+            ${builtin === "stream" ? 'export * from "node:stream";' : "export const Readable = undefined;"}
+          `,
+          },
+          target: "browser",
+          run: { stdout },
+          onAfterBundle(api) {
+            expect(bundledModules(api)).not.toContain("// node:" + unused);
+          },
+        },
+      );
+    }
+  }
   // #4928: a package.json "browser": {"<builtin>": false} must win over the
   // builtin polyfill for --target browser. Packages set this to keep their
   // node-only code paths from dragging crypto/stream/buffer into browser bundles.

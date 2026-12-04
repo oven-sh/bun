@@ -453,6 +453,54 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.js(7,13): error TS2304: Cannot find name 'Z'.",
     ],
   },
+  "a recursive comparison of types that an earlier comparison made": {
+    files: {
+      "a.ts": [
+        "export type A = B[] | { k: B };",
+        "export type B = C[] | { k: C };",
+        "export type C = D[] | { k: D };",
+        "export type D = number[] | number | { k: number };",
+        "export type T = A[] | string | { k: A };",
+        "export const x: T = [1, 'a'];",
+        "declare const a: A;",
+        "export const y: T = a;",
+      ].join("\n"),
+    },
+    errors: [
+      "a.ts(6,22): error TS2322: Type 'number' is not assignable to type 'A'.",
+      "a.ts(6,25): error TS2322: Type 'string' is not assignable to type 'A'.",
+      "a.ts(8,14): error TS2322: Type 'A' is not assignable to type 'T'.",
+    ],
+  },
+  "an array that aliases nest in each other more deeply than a comparison goes": {
+    files: {
+      "m0.ts": [
+        "import type { A5, A9 } from './m1';",
+        "export type A0 = readonly A7[] | (() => A0) | [A5, A1?];",
+        "export type A2 = A5[] | { k: A7; l?: A0 };",
+        "export type A3 = Array<A2> | (() => A9) | readonly A8[];",
+        "export type A6 = A3[] | null;",
+        "export type A7 = [A8] | number | [A2, A4?];",
+        "export type A8 = readonly A0[] | { x: number };",
+        "declare const c11: A9; const d11: A3 = c11;",
+      ].join("\n"),
+      "m1.ts": [
+        "import type { A0, A2, A3, A6, A7, A8 } from './m0';",
+        "export type A5 = A0[] | [A8, A8?] | [A5, A5?];",
+        "export type A9 = A9[];",
+        "declare let j102: A0; declare let l102: A6; j102 = l102; l102 = j102;",
+        "declare const o107: A5[]; const p107: A7[] = o107;",
+      ].join("\n"),
+    },
+    errors: [
+      "m0.ts(2,52): error TS2304: Cannot find name 'A1'.",
+      "m0.ts(6,39): error TS2304: Cannot find name 'A4'.",
+      "m0.ts(8,30): error TS2322: Type 'A9' is not assignable to type 'A3'.",
+      "m1.ts(4,45): error TS2322: Type 'A6' is not assignable to type 'A0'.",
+      "m1.ts(4,58): error TS2322: Type 'A0' is not assignable to type 'A6'.",
+      "m1.ts(5,33): error TS2322: Type 'A5[]' is not assignable to type 'A7[]'.",
+    ],
+  },
   "defaults of type parameters that lead back to their own types": {
     files: {
       // A file comes after the ones that it imports, so `I` comes before `M` here,

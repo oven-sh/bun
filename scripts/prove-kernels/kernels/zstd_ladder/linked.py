@@ -609,7 +609,7 @@ class Choose(Link, DeriveRoughly):
             Loop("at < to + 128;", falling, up("at"), forget={"rest": 4}, defined=["rest", "literal", "first_literal"]),
             Loop("at-- > floor;", adding, down("at"), defined=["sum"]),
             Loop("i < count + 2;", preparing, up("i"), forget={"number": 4}, defined=["repeat"]),
-            Loop("i < count; i++)", choosing, up("i"), defined=["cheapest"]),
+            Loop("i < count; i = Opaque(i + 1))", choosing, up("i"), defined=["cheapest"]),
         ]
 
 

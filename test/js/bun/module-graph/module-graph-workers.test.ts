@@ -497,6 +497,7 @@ const dir = String(
       await terminated;
       result.planned = true;
 
+      const kinds = JSON.stringify(cell.work);
       if (cell.worker === "alive") {
         result.worker = await subject.answers();
         result.sibling = await main.siblingTicks();
@@ -507,6 +508,7 @@ const dir = String(
         // (Named, when there is something to name.)
         if (late.length) result.heardAfterDispose = late;
         Object.assign(result, { heard: main.disposed() ? null : main.names(heard), onError, leafTerminateResolved: cell.terminate === "either" ? "either" : terminateResolved });
+        if (kinds.includes('"child"') && main.disposeReturned()) await main.pidGone(true);
         await subject.worker.terminate();
       } else {
         await until(() => subject.seen.exit !== undefined);
@@ -517,11 +519,10 @@ const dir = String(
       // (A web Worker's 'error' event carries the formatted error, source lines and all.)
       result.error = subject.seen.error?.includes("thrown by the graph's code") ? "thrown by the graph's code" : subject.seen.error;
       if (!cell.racy) result.disposed = main.disposed();
-      const kinds = JSON.stringify(cell.work);
       result.leafStopped = await main.stopped(S.LEAF_TICKS);
       result.graphStopped = await main.stopped(S.TICKS);
       result.peerStopped = await main.stopped(S.RECV);
-      if (kinds.includes('"child"')) { result.childGone = !main.disposeReturned() || (await main.pidGone(cell.worker === "alive")); main.killChild(0); }
+      if (kinds.includes('"child"')) { result.childGone = !main.disposeReturned() || (await main.pidGone(false)); main.killChild(0); }
       if (/"(fetch|socket|connecting)"/.test(kinds)) result.peerClosed = await main.peerClosed(cell.racy);
       await main.quiet();
       result.afterDispose = main.afterDispose();

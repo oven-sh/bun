@@ -24,6 +24,7 @@ macro_rules! not_called_by_tests {
 }
 
 not_called_by_tests! {
+    highway_index_of_char
     highway_index_of_untidy_slash
     highway_last_index_of_slash
     simdutf__convert_utf16le_to_utf8_with_errors

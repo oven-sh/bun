@@ -13,13 +13,21 @@
 import { dns } from "bun";
 import { dnsIsAllLoopbackOfOneFamily, dnsIsLocalhostName } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMusl } from "harness";
+import { bunEnv, bunExe, isIPv6, isLinux, isMusl } from "harness";
 
 // The DNS cache is process-global and a failed connect evicts its entry, so
 // each scenario runs in its own process. Every test also does a real fetch()
 // through the seeded entry, which is consumed by usockets via
 // Bun__addrinfo_getRequestResult.
-async function run(body: string, { timeoutMs = 10_000, delayMs }: { timeoutMs?: number; delayMs?: number } = {}) {
+async function run(
+  body: string,
+  {
+    timeoutMs = 10_000,
+    delayMs,
+    execArgs = [],
+    env,
+  }: { timeoutMs?: number; delayMs?: number; execArgs?: string[]; env?: Record<string, string> } = {},
+) {
   const fixture = /* js */ `
     const { dnsCacheSeed } = require("bun:internal-for-testing");
     if (typeof dnsCacheSeed !== "function") {
@@ -30,7 +38,7 @@ async function run(body: string, { timeoutMs = 10_000, delayMs }: { timeoutMs?: 
     ${body}
   `;
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", fixture],
+    cmd: [bunExe(), ...execArgs, "-e", fixture],
     env: {
       ...bunEnv,
       BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS: delayMs?.toString(),
@@ -38,6 +46,7 @@ async function run(body: string, { timeoutMs = 10_000, delayMs }: { timeoutMs?: 
       HTTPS_PROXY: undefined,
       http_proxy: undefined,
       https_proxy: undefined,
+      ...env,
     },
     stderr: "pipe",
     stdout: "pipe",
@@ -66,6 +75,8 @@ const blackholeHelper = /* js */ `
     close:    { args: ["int"],                       returns: "int" },
     setsockopt:{args: ["int","int","int","ptr","int"],returns:"int" },
   });
+  // Left open, LeakSanitizer takes seconds at exit to find it suppressed.
+  process.on("exit", () => libc.close());
   const AF_INET=2, SOCK_STREAM=1, SOCK_NONBLOCK=0o4000, SOL_SOCKET=1, SO_REUSEADDR=2;
   function sockaddr_in(ip, port) {
     const b = new Uint8Array(16);
@@ -209,6 +220,111 @@ describe.concurrent.each([
         signal: null,
       });
       expect(out.ms).toBeLessThan(4000);
+    },
+    20_000,
+  );
+
+  test.skipIf(!isLinux || isMusl)(
+    "fetch() reaches the fifth address when two of the first four hang and two are refused",
+    async () => {
+      const { out, stderr, exitCode, signal } = await run(
+        /* js */ `
+        ${blackholeHelper}
+
+        using server = Bun.serve({ port: 0, hostname: "127.0.0.6", fetch: () => new Response("ok via 127.0.0.6") });
+        const port = server.port;
+        blackhole("127.0.0.2", port);
+        blackhole("127.0.0.3", port);
+        // Nothing listens on 127.0.0.4 or 127.0.0.5, so those connects are refused at once.
+        const host = "he-refill-" + port + ".test";
+        const order = dnsCacheSeed(host, ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.0.6"]);
+
+        let result;
+        try {
+          const res = await fetch("http://" + host + ":" + port + "/", { signal: AbortSignal.timeout(4000) });
+          result = { ok: true, order, body: await res.text() };
+        } catch (e) {
+          result = { ok: false, order, err: e?.name ?? String(e) };
+        }
+        console.log(JSON.stringify(result));
+        for (const fd of fds) libc.symbols.close(fd);
+        process.exit(0);
+      `,
+        { timeoutMs: 20_000, delayMs },
+      );
+      expect({ out, stderr, exitCode, signal }).toEqual({
+        out: { ok: true, order: [4, 4, 4, 4, 4], body: "ok via 127.0.0.6" },
+        stderr: expect.any(String),
+        exitCode: 0,
+        signal: null,
+      });
+    },
+    20_000,
+  );
+
+  // Linux refuses a TCP connect() to a multicast address at once, with ENETUNREACH.
+  test.skipIf(!isLinux).each([
+    [["127.0.0.1", "224.0.0.1"], "ECONNREFUSED"],
+    [["224.0.0.1", "127.0.0.1"], "ECONNREFUSED"],
+    [["224.0.0.1", "224.0.0.2"], "ENETUNREACH"],
+  ])("a closed port of %j is %s", async (addresses, code) => {
+    const { out, stderr, exitCode } = await run(
+      /* js */ `
+      const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      const port = free.port;
+      free.stop(true);
+      dnsCacheSeed("closed.test", ${JSON.stringify(addresses)});
+      const codeOf = promise => promise.then(() => "connected", error => error.code);
+      console.log(JSON.stringify([
+        await codeOf(Bun.connect({ hostname: "closed.test", port, socket: { data() {} } })),
+      ]));
+    `,
+      { delayMs },
+    );
+    expect({ out, stderr, exitCode }).toEqual({ out: [code], stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(!isLinux || isMusl)(
+    "a timeout set while every address still hangs fires when it's due",
+    async () => {
+      const { out, stderr, exitCode, signal } = await run(
+        /* js */ `
+        ${blackholeHelper}
+        const { sweepSocketTimers } = require("bun:internal-for-testing");
+
+        const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        const port = free.port;
+        free.stop(true);
+        blackhole("127.0.0.2", port);
+        blackhole("127.0.0.3", port);
+        const host = "he-timeout-" + port + ".test";
+        dnsCacheSeed(host, ["127.0.0.2", "127.0.0.3"]);
+
+        const failed = Promise.withResolvers();
+        let early = true;
+        // Keeps the sweeps going, so that the timeout is set a moment after one.
+        using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        sweepSocketTimers(1);
+        const ws = new WebSocket("ws://" + host + ":" + port);
+        ws.onerror = event => failed.resolve({ early, message: event.message.split(" failed: ")[1] });
+        // The next loop iteration starts to dial.
+        await new Promise(resolve => setImmediate(resolve));
+        // A sweep runs every 4 seconds, and the 250th comes a moment too early.
+        sweepSocketTimers(1000 / 4);
+        early = false;
+        sweepSocketTimers(1);
+        console.log(JSON.stringify(await failed.promise));
+        for (const fd of fds) libc.symbols.close(fd);
+        process.exit(0);
+      `,
+        { timeoutMs: 20_000, delayMs, env: { BUN_CONFIG_WS_HANDSHAKE_TIMEOUT: "1000" } },
+      );
+      expect({ out, stderr, exitCode, signal }).toEqual({
+        out: { early: false, message: "Timeout" },
+        stderr: expect.any(String),
+        exitCode: 0,
+        signal: null,
+      });
     },
     20_000,
   );
@@ -734,3 +850,98 @@ describe.concurrent(
     }
   },
 );
+
+// https://github.com/oven-sh/bun/issues/40178
+describe.concurrent("dns result order applies to fetch() and Bun.connect()", () => {
+  const seed = (addresses: string[]) => /* js */ `
+    console.log(JSON.stringify({ order: dnsCacheSeed("order.test", ${JSON.stringify(addresses)}) }));
+  `;
+
+  test.each([
+    ["ipv4first", ["::1", "::1", "127.0.0.1", "127.0.0.1"], [4, 6, 4, 6]],
+    ["ipv6first", ["127.0.0.1", "127.0.0.1", "::1", "::1"], [6, 4, 6, 4]],
+    ["verbatim", ["::1", "127.0.0.1"], [6, 4]],
+    ["ipv4first", ["::1", "::1", "::1"], [6, 6, 6]],
+  ])("--dns-result-order=%s packs %j as %j", async (flag, addresses, order) => {
+    const { out, stderr, exitCode } = await run(seed(addresses), { execArgs: [`--dns-result-order=${flag}`] });
+    expect({ out, stderr, exitCode }).toEqual({ out: { order }, stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(!isIPv6()).each([
+    ["ipv4first", "::1", "127.0.0.1"],
+    ["ipv6first", "127.0.0.1", "::1"],
+    ["verbatim", "::1", "::1"],
+  ])("--dns-result-order=%s, once %s has connected, dials %s first", async (flag, other, first) => {
+    const { out, stderr, exitCode } = await run(
+      /* js */ `
+      const listen = (hostname, port) => Bun.listen({ hostname, port, socket: { data() {} } });
+      async function dial(port) {
+        const socket = await Bun.connect({ hostname: "lead.test", port, socket: { data() {} } });
+        const address = socket.remoteAddress;
+        socket.terminate();
+        return address;
+      }
+      function listenOnBoth() {
+        for (;;) {
+          const v4 = listen("127.0.0.1", 0);
+          try {
+            return { port: v4.port, "127.0.0.1": v4, "::1": listen("::1", v4.port) };
+          } catch {
+            v4.stop(true);
+          }
+        }
+      }
+      const [one, both] = [listenOnBoth(), listenOnBoth()];
+      one[${JSON.stringify(other === "::1" ? "127.0.0.1" : "::1")}].stop(true);
+      dnsCacheSeed("lead.test", ["127.0.0.1", "::1"]);
+      console.log(JSON.stringify([await dial(one.port), await dial(both.port)]));
+      process.exit(0);
+    `,
+      { execArgs: [`--dns-result-order=${flag}`] },
+    );
+    expect({ out, stderr, exitCode }).toEqual({ out: [other, first], stderr: "", exitCode: 0 });
+  });
+
+  test("dns.setDefaultResultOrder() applies to later lookups and drops cached ones", async () => {
+    const { out, stderr, exitCode } = await run(/* js */ `
+      dnsCacheSeed("stale.test", ["::1", "127.0.0.1"]);
+      const before = Bun.dns.getCacheStats().size;
+      require("node:dns").setDefaultResultOrder("ipv4first");
+      const after = Bun.dns.getCacheStats().size;
+      const order = dnsCacheSeed("order.test", ["::1", "::1", "127.0.0.1", "127.0.0.1"]);
+      console.log(JSON.stringify({ before, after, order }));
+    `);
+    expect({ out, stderr, exitCode }).toEqual({
+      out: { before: 1, after: 0, order: [4, 6, 4, 6] },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("dns.setDefaultResultOrder() in a Worker only changes that Worker's dns.lookup() default", async () => {
+    const { out, stderr, exitCode } = await run(/* js */ `
+      const { once } = require("node:events");
+      const { Worker } = require("node:worker_threads");
+      dnsCacheSeed("cached.test", ["::1", "127.0.0.1"]);
+      const before = Bun.dns.getCacheStats().size;
+      const worker = new Worker(
+        \`
+        const dns = require("node:dns");
+        dns.setDefaultResultOrder("ipv4first");
+        require("node:worker_threads").parentPort.postMessage(dns.getDefaultResultOrder());
+        \`,
+        { eval: true },
+      );
+      const [inWorker] = await once(worker, "message");
+      await worker.terminate();
+      const after = Bun.dns.getCacheStats().size;
+      const order = dnsCacheSeed("order.test", ["::1", "::1", "127.0.0.1", "127.0.0.1"]);
+      console.log(JSON.stringify({ inWorker, onMain: require("node:dns").getDefaultResultOrder(), before, after, order }));
+    `);
+    expect({ out, stderr, exitCode }).toEqual({
+      out: { inWorker: "ipv4first", onMain: "verbatim", before: 1, after: 1, order: [6, 4, 6, 4] },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});

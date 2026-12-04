@@ -2953,6 +2953,34 @@ struct FailedRestartSearch {
     serial: u64,
     /// True if nothing above `height` starts over either.
     is_final: bool,
+    contexts: RestartContexts,
+}
+
+/// What `starts_over_from_lower` reads besides `stack`: the number of entries, and the last one. More entries than these
+/// let nothing else start over.
+#[derive(Clone, Copy, Default)]
+struct RestartContexts {
+    floor: usize,
+    unwound: usize,
+    has_flow_loops: bool,
+    inference_context: Option<(usize, (FileId, ExprId))>,
+    context_check: Option<(usize, (FileId, FnId))>,
+    context_checked_under: Option<(usize, (u64, (FileId, FnId)))>,
+    quick_initializer: Option<(usize, (usize, usize))>,
+    barrier: Option<usize>,
+}
+
+fn last_entry<E, T>(entries: &[E], name: impl Fn(&E) -> T) -> Option<(usize, T)> {
+    let last = entries.len().checked_sub(1)?;
+    Some((last, name(&entries[last])))
+}
+
+fn still_has<E, T: PartialEq>(
+    entries: &[E],
+    last: Option<(usize, T)>,
+    name: impl Fn(&E) -> T,
+) -> bool {
+    last.is_none_or(|(at, entry)| entries.get(at).is_some_and(|it| name(it) == entry))
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -3589,15 +3617,20 @@ impl<'p, 's> Checker<'p, 's> {
                 && (self.flow_loops.is_empty() || self.is_resolution(*q))
         };
         let floor = self.lowest_to_start_over.min(self.stack.len());
-        let known = self.failed_restart_search;
+        let known = &self.failed_restart_search;
         let frame = known
             .height
             .checked_sub(1)
             .and_then(|at| self.frames.get(at));
-        let looked_at = match frame {
-            Some(frame) if frame.serial == known.serial && known.is_final => return false,
-            Some(frame) if frame.serial == known.serial => known.height.max(floor),
-            _ => floor,
+        let is_known = frame.is_some_and(|frame| frame.serial == known.serial)
+            && self.are_restart_contexts_open(&known.contexts, floor)
+            && (!known.is_final || known.contexts.floor == floor);
+        if is_known && known.is_final {
+            return false;
+        }
+        let looked_at = match is_known {
+            true => known.height.max(floor),
+            false => floor,
         };
         let starts_over_at = |at: &usize| {
             let sees_loops =
@@ -3617,9 +3650,10 @@ impl<'p, 's> Checker<'p, 's> {
         });
         let is_deeper =
             |q: &Query| self.unwound_set.contains(q) || self.deeper_than_stack.contains(q);
-        let has_come_around = innermost.is_some_and(|innermost| {
-            is_deeper(&innermost) || self.stack[floor..].iter().any(is_deeper)
+        let is_final = innermost.is_some_and(|innermost| {
+            innermost != q && is_deeper(&innermost) || self.stack[floor..].iter().any(is_deeper)
         });
+        let has_come_around = is_final || innermost.as_ref().is_some_and(is_deeper);
         let (outermost, innermost, between) = match (outermost, innermost) {
             (Some(at), Some(innermost)) if self.stack[at] != innermost && !has_come_around => {
                 let between = self.stack[at + 1..].iter().copied();
@@ -3627,11 +3661,14 @@ impl<'p, 's> Checker<'p, 's> {
                 (at, innermost, between.collect::<Vec<_>>())
             }
             _ => {
-                self.failed_restart_search = FailedRestartSearch {
-                    height: self.stack.len(),
-                    serial: self.frames.last().map_or(0, |frame| frame.serial),
-                    is_final: has_come_around,
-                };
+                if is_final || outermost.is_none() || innermost != Some(q) {
+                    self.failed_restart_search = FailedRestartSearch {
+                        height: self.stack.len(),
+                        serial: self.frames.last().map_or(0, |frame| frame.serial),
+                        is_final,
+                        contexts: self.restart_contexts(floor),
+                    };
+                }
                 return false;
             }
         };
@@ -3661,6 +3698,43 @@ impl<'p, 's> Checker<'p, 's> {
         self.restart_with = Some((innermost, unwound));
         self.bailed_out_from(outermost);
         true
+    }
+
+    fn restart_contexts(&self, floor: usize) -> RestartContexts {
+        RestartContexts {
+            floor,
+            unwound: self.unwound_set.len(),
+            has_flow_loops: !self.flow_loops.is_empty(),
+            inference_context: last_entry(&self.inference_contexts, |it| (it.file, it.node)),
+            context_check: last_entry(&self.context_checking.checks, |it| it.function),
+            context_checked_under: last_entry(&self.context_checked_under, |it| (it.1, it.2)),
+            quick_initializer: last_entry(&self.quick_initializers, |it| *it),
+            barrier: self.innermost_barrier(),
+        }
+    }
+
+    /// False if one of `contexts` has ended.
+    fn are_restart_contexts_open(&self, contexts: &RestartContexts, floor: usize) -> bool {
+        contexts.floor <= floor
+            && contexts.unwound <= self.unwound_set.len()
+            && (!contexts.has_flow_loops || !self.flow_loops.is_empty())
+            && still_has(&self.inference_contexts, contexts.inference_context, |it| {
+                (it.file, it.node)
+            })
+            && still_has(
+                &self.context_checking.checks,
+                contexts.context_check,
+                |it| it.function,
+            )
+            && still_has(
+                &self.context_checked_under,
+                contexts.context_checked_under,
+                |it| (it.1, it.2),
+            )
+            && still_has(&self.quick_initializers, contexts.quick_initializer, |it| {
+                *it
+            })
+            && contexts.barrier <= self.innermost_barrier()
     }
 
     /// Returns the innermost entry of `eager` that isn't one of `loop_values`. A query from below it isn't asked for what is

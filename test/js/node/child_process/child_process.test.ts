@@ -1508,6 +1508,36 @@ it.skipIf(!isPosix)("emits 'close' when an unread stdio pipe closed without any 
   expect(exitCode).toBe(0);
 });
 
+// The pipes outlive the child, so the end of the last one is what emits 'close'.
+it.skipIf(isWindows)("process.exit() from 'close' destroys the VM at a pipe's end of file", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { spawn } = require("node:child_process");
+        const child = spawn("sh", ["-c", "sleep 0.2 & exit 0"]);
+        child.stdout.on("data", () => {});
+        child.stderr.on("data", () => {});
+        child.on("close", () => {
+          console.log("closed");
+          process.exit(0);
+        });
+      `,
+    ],
+    env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).not.toContain("panic");
+  expect({ stdout, exitCode, signalCode: proc.signalCode }).toEqual({
+    stdout: "closed\n",
+    exitCode: 0,
+    signalCode: null,
+  });
+});
+
 // child.stdout.pause() must stop the native reader so the kernel pipe fills
 // and the child blocks on write. Previously, once the stream had flowed even
 // once the native FileReader kept the poll armed (or a read pending on

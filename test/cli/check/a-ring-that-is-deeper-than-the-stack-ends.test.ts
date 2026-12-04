@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isGlibc, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
 
 const tsconfig = JSON.stringify({
@@ -22,4 +22,9 @@ test.skipIf(isDebug || isASAN)("a ring of 20,000 generic functions", async () =>
     isToldOrWhole: stderr.includes("ran out of stack in main.ts") || circular === size,
     exitCode,
   }).toEqual({ others: ["TS2322"], isToldOrWhole: true, exitCode: 1 });
+  // TypeScript answers it whole. Larger frames or a smaller address space elsewhere may only tell.
+  if (isGlibc && process.arch === "x64") {
+    const isTold = stderr.includes("ran out of stack in main.ts");
+    expect({ circular, isTold }).toEqual({ circular: size, isTold: false });
+  }
 });

@@ -1724,6 +1724,99 @@ test.concurrent("Archive.write() overrides the compression of an Archive", async
   expect(gunzipSync(readFileSync(out)).equals(await tar.bytes())).toBe(true);
 });
 
+describe.concurrent("Archive.write() to a path that ends with .zip", () => {
+  type Options = Parameters<typeof Bun.Archive.write>[2];
+  async function written(name: string, data: Bun.ArchiveInput | Bun.Archive, options?: Options) {
+    using dir = tempDir("archive-extension", { "in.zip": {} });
+    await Bun.Archive.write(join(String(dir), name), data, options);
+    return readFileSync(join(String(dir), name));
+  }
+  const formatOf = (bytes: Buffer) =>
+    bytes[0] === 0x50 ? `zip ${parse(bytes).map(it => it.method)}` : bytes[0] === 0x1f ? "tar.gz" : "tar";
+
+  test.each([
+    ["a.zip", undefined, "zip 8"],
+    ["a.ZIP", undefined, "zip 8"],
+    ["a.tar.Zip", undefined, "zip 8"],
+    [".zip", undefined, "zip 8"],
+    ["a.zip", { format: undefined }, "zip 8"],
+    ["a.zip", { compress: "deflate" }, "zip 8"],
+    ["a.zip", { compress: "store" }, "zip 0"],
+    ["a.zip", { compress: "zstd", level: 22 }, "zip 93"],
+    ["a.zip", { format: "tar" }, "tar"],
+    ["a.zip", { compress: "gzip" }, "tar.gz"],
+    ["a.zip", { format: "tar", compress: "gzip" }, "tar.gz"],
+    ["a.tar", zip, "zip 8"],
+    ["zip", undefined, "tar"],
+    ["azip", undefined, "tar"],
+    ["a.zipx", undefined, "tar"],
+    ["a.zip.tmp", undefined, "tar"],
+    ["in.zip/a", undefined, "tar"],
+    ["a.jar", undefined, "tar"],
+    ["a.tar.gz", undefined, "tar"],
+  ] as const)("%s with %j is %s", async (name, options, format) => {
+    for (const files of [{ text }, { text: Bun.file(import.meta.path).slice(0, 2000) }]) {
+      const bytes = await written(name, files, options);
+      expect(formatOf(bytes)).toBe(format);
+      expect(await texts(new Bun.Archive(bytes))).toEqual(await texts(new Bun.Archive(files)));
+    }
+  });
+
+  test("an object without entries makes an empty zip archive", async () => {
+    expect(await written("a.zip", {})).toEqual(build([]));
+  });
+
+  test("level is that of Deflate", async () => {
+    const files = { data: counting(200_000) };
+    const [fast, small] = [await written("a.zip", files, { level: 1 }), await written("a.zip", files, { level: 12 })];
+    expect(small.length).toBeLessThan(fast.length);
+  });
+
+  test("throws for what format would throw for", () => {
+    using dir = tempDir("archive-extension", {});
+    const write = (data: any, options?: any) => () => Bun.Archive.write(join(String(dir), "a.zip"), data, options);
+    expect(write({ a: "", "./a": "" })).toThrow('Failed to create zip archive: more than one key stands for "a"');
+    expect(write(new Map([["a", "a"]]))).toThrow("Expected an object, Blob, TypedArray, ArrayBuffer, or Archive");
+    expect(write({ a: "" }, { level: 13 })).toThrow("Archive: level must be between 1 and 12");
+    expect(write({ a: "" }, { compress: "lzma" })).toThrow('compress option must be "deflate", "store" or "zstd"');
+    expect(write({ a: "" }, { ...zip, compress: "gzip" })).toThrow('compress option must be "deflate", "store"');
+    expect(write({ a: "" }, { format: "tar", compress: "store" })).toThrow('compress option must be "gzip"');
+    expect(readdirSync(String(dir))).toEqual([]);
+  });
+
+  test("existing data stays as it is", async () => {
+    const tar = Buffer.from(await new Bun.Archive({ text }).bytes());
+    for (const bytes of [tar, Buffer.from("neither")]) {
+      using dir = tempDir("archive-extension", { in: bytes });
+      const { buffer } = new Uint8Array(bytes);
+      for (const data of [
+        bytes,
+        buffer,
+        new DataView(buffer),
+        new Blob([bytes]),
+        new File([bytes], "a.zip"),
+        Bun.file(join(String(dir), "in")),
+        new Bun.Archive(bytes),
+      ]) {
+        expect((await written("a.zip", data)).equals(bytes)).toBe(true);
+      }
+    }
+    expect(await written("a.zip", new Uint8Array())).toHaveLength(0);
+    expect(await written("a.zip", new Blob([]))).toEqual(await written("a.tar", new Blob([])));
+  });
+
+  test("an Archive keeps its format", async () => {
+    using dir = tempDir("archive-extension", { in: text });
+    const out = join(String(dir), "a.zip");
+    for (const files of [{ text }, { text: Bun.file(join(String(dir), "in")) }]) {
+      for (const write of [Bun.write, Bun.Archive.write]) {
+        await write(out, new Bun.Archive(files));
+        expect(formatOf(readFileSync(out))).toBe("tar");
+      }
+    }
+  });
+});
+
 test.concurrent.each([
   ["Asia/Kolkata", "2024-01-01T05:30:00.000Z", "2024-07-01T05:30:00.000Z", Date.UTC(1979, 11, 31, 18, 30)],
   ["America/New_York", "2023-12-31T19:00:00.000Z", "2024-06-30T20:00:00.000Z", Date.UTC(1980, 0, 1, 5)],

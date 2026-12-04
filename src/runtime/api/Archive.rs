@@ -929,10 +929,17 @@ impl Archive {
         }
         let path = path_from_js(global, path_arg)?;
 
-        let options = Options::from_js(global, options.to_js())?;
+        let mut options = Options::from_js(global, options.to_js())?;
         let contents = match data_arg.as_class_ref::<Archive>() {
             Some(archive) => archive.contents.with_options(global, &options)?,
             None => {
+                if (path.last_chunk::<4>()).is_some_and(|end| end.eq_ignore_ascii_case(b".zip"))
+                    && options.compress != Some(Method::Gzip)
+                    && !data_arg.is::<Blob>()
+                    && data_arg.as_array_buffer(global).is_none()
+                {
+                    options.format.get_or_insert(Format::Zip);
+                }
                 let expected = "an object, Blob, TypedArray, ArrayBuffer, or Archive";
                 Contents::from_js(global, data_arg, &options, expected)?
             }

@@ -10965,7 +10965,8 @@ declare module "bun" {
    */
   interface ArchiveOptions {
     /**
-     * The format of the archive to create from an object. Defaults to `"tar"`.
+     * The format of the archive to create from an object. Defaults to `"tar"`,
+     * unless the path of {@link Archive.write} ends with `.zip`.
      *
      * Bun detects the format of existing archive data. If you set this option anyway, every method
      * rejects when the data is not in that format. Bun does not convert between formats.
@@ -10977,7 +10978,7 @@ declare module "bun" {
      */
     compress?: ArchiveCompression;
     /**
-     * Compression level (1-12). Only applies when `compress` is set.
+     * Compression level (1-12). For a tarball, it only applies when `compress` is set.
      * - 1: Fastest compression, lowest ratio
      * - 6: Default balance of speed and ratio
      * - 12: Best compression ratio, slowest
@@ -11181,6 +11182,9 @@ declare module "bun" {
     /**
      * Create an archive and write it to disk in one operation.
      *
+     * If `data` is an object of files and `path` ends with `.zip`, in upper or lower case, `format` defaults to `"zip"`,
+     * unless `compress` is `"gzip"`. An `Archive` and existing archive data keep their format.
+     *
      * A new zip archive, or a new tarball with {@link Bun.file} entries, streams to a temporary file next to `path`
      * without being held in memory. Bun does not touch `path` until the archive is complete.
      *
@@ -11208,13 +11212,14 @@ declare module "bun" {
      * @example
      * **Write zip archive:**
      * ```ts
-     * await Bun.Archive.write("output.zip", files, { format: "zip" });
+     * await Bun.Archive.write("output.zip", files);
+     * await Bun.Archive.write("output.jar", files, { format: "zip" });
      * ```
      */
     static write(
       path: string,
       data: ArchiveInput | Archive,
-      options?: ArchiveOptions | ZipArchiveOptions,
+      options?: ArchiveOptions | Partial<ZipArchiveOptions>,
     ): Promise<void>;
 
     /**

@@ -39,4 +39,12 @@ interface NamedOptions extends Bun.ArchiveOptions {
 new Bun.Archive(files, { name: "a", compress: "gzip" } as NamedOptions);
 
 expectType(Bun.Archive.write("out.zip", files, { format: "zip" })).is<Promise<void>>();
+Bun.Archive.write("out.zip", files, { compress: "zstd", level: 19 });
+Bun.Archive.write("out.zip", files, { compress: "gzip" });
+// @ts-expect-error
+Bun.Archive.write("out.zip", files, { format: "zip", compress: "gzip" });
+// @ts-expect-error
+Bun.Archive.write("out.zip", files, { format: "tar", compress: "store" });
+// @ts-expect-error
+Bun.Archive.write("out.zip", files, { compress: "lzma" });
 expectType(Bun.write("out.zip", new Bun.Archive(files, { format: "zip" }))).is<Promise<number>>();

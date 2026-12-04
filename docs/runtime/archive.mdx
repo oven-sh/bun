@@ -120,6 +120,18 @@ const zip = new Bun.Archive({ "video.mp4": Bun.file("video.mp4") }, { format: "z
 await Bun.write("output.zip", zip);
 ```
 
+`Bun.Archive.write()` creates the archive and writes it in one call. For an object of files, `format` defaults to `"zip"` if the path ends with `.zip`, in upper or lower case, unless `compress` is `"gzip"`:
+
+```ts
+const files = { "hello.txt": "Hello, World!" };
+
+await Bun.Archive.write("output.tar", files); // tar
+await Bun.Archive.write("output.zip", files); // zip
+await Bun.Archive.write("output.jar", files, { format: "zip" }); // zip
+```
+
+Bun looks at no other extension. A `Bun.Archive` and existing archive data keep their format, so `Bun.write("output.zip", new Bun.Archive(files))` writes a tarball.
+
 A new zip archive, or a new tarball with `Bun.file()` entries, streams to a temporary file in the same directory without being held in memory. Bun does not touch the destination until the archive is complete, so an existing file is still there when an entry cannot be read. Once the archive is complete, Bun copies it into an existing file. The file keeps its owner and links, and its permissions unless you pass `mode`. The copy needs room for the archive twice, and leaves the file incomplete if it fails. For a destination that is not the path of a file, such as S3, a pipe, `/dev/stdout` or a symlink on Windows, Bun creates the archive in memory first. It does the same for `files()` and `extract()` of a new archive.
 
 ### Getting Archive Bytes
@@ -410,7 +422,7 @@ To put the files of a tarball into a zip archive, pass them as an object:
 
 ```ts
 const tarball = new Bun.Archive(Bun.file("package.tar.gz"));
-await Bun.Archive.write("package.zip", Object.fromEntries(await tarball.files()), { format: "zip" });
+await Bun.Archive.write("package.zip", Object.fromEntries(await tarball.files()));
 ```
 
 When Bun writes a zip archive:
@@ -588,7 +600,11 @@ class Archive {
   /**
    * Create an archive and write it to a file
    */
-  static write(path: string, data: ArchiveInput | Archive, options?: ArchiveOptions | ZipArchiveOptions): Promise<void>;
+  static write(
+    path: string,
+    data: ArchiveInput | Archive,
+    options?: ArchiveOptions | Partial<ZipArchiveOptions>,
+  ): Promise<void>;
 
   /**
    * Extract archive to a directory

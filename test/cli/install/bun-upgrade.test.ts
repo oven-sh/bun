@@ -3,8 +3,11 @@ import { upgrade_test_helpers } from "bun:internal-for-testing";
 import { beforeAll, describe, expect, it } from "bun:test";
 import {
   bunExe,
+  canHideFdPaths,
+  dirWithoutFdPaths,
   bunEnv as env,
   isDebug,
+  isLinux,
   isMusl,
   isWindows,
   normalizeBunSnapshot,
@@ -13,7 +16,7 @@ import {
   tmpdirSync,
 } from "harness";
 import { readdirSync, statSync } from "node:fs";
-import { copyFile, link, realpath, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, realpath, writeFile } from "node:fs/promises";
 import { crc32, deflateRawSync } from "node:zlib";
 import { basename, join } from "path";
 import { build, field, u16, u32 } from "../../js/bun/archive-zip/zip";
@@ -340,6 +343,31 @@ describe.concurrent(() => {
     expect(err).toEndWith(unpackFailure);
     expect(exitCode).toBe(1);
   });
+});
+
+it.concurrent.skipIf(!isLinux || !canHideFdPaths())("completes without paths of open files", async () => {
+  using place = dirWithoutFdPaths();
+  const zipPath = join(place.dir, "release.zip");
+  const [execPath] = await Promise.all([
+    installStandIn(place.dir),
+    writeFakeReleaseZip(zipPath, "9.9.9"),
+    mkdir(join(place.dir, "tmp")),
+  ]);
+  using server = startReleaseServer({ tagName: "bun-v9.9.9", zipPath });
+
+  await using proc = spawn({
+    cmd: [...place.cmd, execPath, "upgrade", "--stable"],
+    cwd: place.dir,
+    stdout: null,
+    stdin: "pipe",
+    stderr: "pipe",
+    env: { ...server.env, BUN_TMPDIR: "tmp" },
+  });
+
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain("Welcome to Bun v9.9.9!");
+  expect(await Bun.file(execPath).text()).toBe(fakeReleaseScript("9.9.9"));
+  expect(exitCode).toBe(0);
 });
 
 it.concurrent(

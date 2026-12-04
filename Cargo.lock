@@ -597,6 +597,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_dns_client",
+ "bun_errno",
  "bun_paths",
  "bun_sys",
  "bun_windows_sys",

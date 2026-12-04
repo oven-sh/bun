@@ -826,7 +826,8 @@ fn create_index_link(cache_dir: Fd, cache_dir_path: &[u8], entry: &ZStr) {
 /// Restore the entries of the pack at `pack_path` that the cache does not have.
 pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary, Error> {
     let mut r = Reader::open(pack_path)?;
-    let cache_dir = pm.get_cache_directory().handle.fd();
+    let cache = pm.get_cache_directory();
+    let cache_dir = cache.handle.fd();
     let tmpdir = &pm.get_temporary_directory().handle;
     let staging_name = tmpname(b"unpack");
     sys::mkdirat(tmpdir, &staging_name, 0o700)?;
@@ -881,9 +882,6 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
         return Ok(summary);
     }
 
-    let mut cache_dir_path_buf = bun_paths::path_buffer_pool::get();
-    let cache_dir_path: &[u8] = sys::get_fd_path(cache_dir, &mut cache_dir_path_buf)?;
-
     for (n, (name, tag)) in staged.iter().enumerate() {
         let from = staged_name(&mut staged_buf, n);
         let created = match rename_no_replace(staging.fd(), from, cache_dir, name) {
@@ -906,7 +904,7 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
         }
         summary.created += 1;
         if *tag == ResolutionTag::Npm {
-            create_index_link(cache_dir, cache_dir_path, name);
+            create_index_link(cache_dir, &cache.path, name);
         }
     }
     Ok(summary)

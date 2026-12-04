@@ -49152,9 +49152,9 @@
     "windows-aarch64": 45000
   },
   "cli/check/entry-points.test.ts": {
-    "default": 4000,
-    "asan": 9500,
-    "musl": 3700,
+    "default": 4500,
+    "asan": 10700,
+    "musl": 4200,
     "windows": 6700,
     "windows-aarch64": 7400
   },

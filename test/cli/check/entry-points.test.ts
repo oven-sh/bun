@@ -516,6 +516,50 @@ test.skipIf(process.platform !== "linux" || availableParallelism() <= 8)(
   },
 );
 
+// A build with AOT compilation makes a pool with bigger stacks, which checks then run on too. Such a build of a small program
+// lets it have 4 threads.
+test.skipIf(process.platform !== "linux" || availableParallelism() <= 8)(
+  "a check gets its threads when the process has compiled before",
+  async () => {
+    const names = Array.from({ length: 8 }, (_, i) => `f${i}`);
+    using dir = tempDir("bun-check", {
+      "tsconfig.json": config({ noEmit: true, skipLibCheck: true }),
+      "program.ts": `export const numbers: number[] = [1, 2, 3].map(it => it * 2);\n`,
+      ...Object.fromEntries(
+        names.map((name, i) => [
+          `${name}.ts`,
+          `type Letters = "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j";\ntype Words = \`\${Letters}\${Letters}\${Letters}\${Letters}\`;\n` +
+            `type Lengths = { [Word in Words]: Word extends \`\${infer First}a\${infer Rest}\` ? [First, Rest, ${i}] : Word };\n` +
+            `declare const lengths: Lengths;\nexport const ${name}: "bbbb" = lengths.bbbb;\n`,
+        ]),
+      ),
+      "index.ts": names.map(name => `import { ${name} } from "./${name}";\n`).join("") + `export default [${names}];\n`,
+      "build.mjs": `
+      import { readdirSync, readFileSync } from "node:fs";
+      const nameOf = id => { try { return readFileSync("/proc/self/task/" + id + "/comm", "utf8"); } catch { return "ended"; } };
+      const compile = () => Bun.build({ entrypoints: ["program.ts"], compile: { outfile: "./program", aot: true } });
+      const check = () => Bun.build({ entrypoints: ["index.ts"], check: true });
+      const steps = process.argv[2] === "check first" ? [check, compile, check] : [compile, check];
+      for (const step of steps) if (!(await step()).success) throw new Error("not built");
+      console.log(readdirSync("/proc/self/task").map(nameOf).filter(name => name.startsWith("Bun Compile")).length);
+    `,
+    });
+    for (const order of ["compile first", "check first"]) {
+      await using proc = spawn({
+        timeout: longLimit,
+        cmd: [bunExe(), "build.mjs", order],
+        cwd: String(dir),
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect([order, stderr, exitCode]).toEqual([order, "", 0]);
+      expect(Number(stdout)).toBeGreaterThan(4);
+    }
+  },
+);
+
 test("builds that check the same projects at the same time report the same errors as alone", async () => {
   const projects = Array.from({ length: 4 }, (_, i) => `p${i}`);
   const names = Array.from({ length: 12 }, (_, i) => `f${i}`);

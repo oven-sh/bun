@@ -692,7 +692,8 @@ describe("node:inspector", () => {
       ["profile() of a function that rejects", `await profile(async () => { during(); throw 0; }).catch(() => {});`],
       [
         "a promise that profile() waits for in vain",
-        `(() => void profile(() => (during(), new Promise(() => {}))))();`,
+        // The second call overwrites what the first one left on the stack, which a collection takes for references.
+        `for (const settles of [false, true]) profile(() => (during(), new Promise(resolve => settles && resolve())));`,
       ],
     ])("the sampler's thread ends with %s", async (_, statements) => {
       const samplers = await run(`

@@ -1094,11 +1094,11 @@ test.if(isLinux)("the thread that samples a worker ends with the worker and give
              return readFileSync("/proc/self/task/" + thread + "/comm", "utf8").trim() === "thread";
            } catch {}
          }).length;
-       // The stack of a thread that was detached or joined is used again.
-       const stacks = () =>
+       // The stack of a thread that was detached or joined is used again. Helper threads start when there is work.
+       const stacksWithoutThread = () =>
          [...readFileSync("/proc/self/maps", "utf8").matchAll(/^(\\w+)-(\\w+) ---p .*\\n\\2-\\w+ rw-p /gm)].filter(
            ([, guardStart, guardEnd]) => parseInt(guardEnd, 16) - parseInt(guardStart, 16) <= 65536,
-         ).length;
+         ).length - readdirSync("/proc/self/task").length;
        async function profileWorkers(count) {
          for (let i = 0; i < count; i++) {
            const worker = new Worker(
@@ -1113,9 +1113,9 @@ test.if(isLinux)("the thread that samples a worker ends with the worker and give
          }
        }
        await profileWorkers(2);
-       const before = stacks();
+       const before = stacksWithoutThread();
        await profileWorkers(8);
-       console.log(stacks() - before);`,
+       console.log(stacksWithoutThread() - before);`,
     ],
     env: bunEnv,
     stdout: "pipe",

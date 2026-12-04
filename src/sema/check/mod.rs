@@ -285,9 +285,9 @@ pub struct Program<'s> {
     /// file doesn't see what other tasks have marked, so `finish_file` retracts what that task reported.
     /// Being a union, it doesn't depend on task order. Tasks write to this set directly.
     properties_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
-    /// The unresolved identifiers that the check of an earlier file than theirs got to first, by file and position: that
-    /// file's rank, and true if the error was discarded.
-    names_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
+    /// The unresolved identifiers, and the errors in JSDoc types that `checkSourceFile` doesn't reach, that the check of an
+    /// earlier file than theirs got to first, by file and position: that file's rank, and true if the error was discarded.
+    errors_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
     /// The imports that the check of an earlier file than theirs marked as referenced when it printed a type
     /// (`Checker::imports_referenced_in_later_files`). `finish_file` retracts what the check of their file reported.
     imports_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
@@ -705,7 +705,7 @@ impl<'s> Program<'s> {
                 .for_files(files.ranks(), session.arena()),
             properties_referenced_before: Default::default(),
             imports_referenced_before: Default::default(),
-            names_met_by_earlier_files: Default::default(),
+            errors_met_by_earlier_files: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
             exporting_modules: Default::default(),
@@ -817,7 +817,7 @@ impl<'s> Program<'s> {
         *self.variances_of_discarded_visits.get_mut() = FxHashMap::default();
         *self.properties_referenced_before.get_mut() = Default::default();
         *self.imports_referenced_before.get_mut() = Default::default();
-        *self.names_met_by_earlier_files.get_mut() = FxHashMap::default();
+        *self.errors_met_by_earlier_files.get_mut() = FxHashMap::default();
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();
         self.call_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);
@@ -1222,7 +1222,7 @@ impl<'s> Program<'s> {
             unknown_symbols: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
-            names_met_in_later_files: Default::default(),
+            errors_met_in_later_files: Default::default(),
             work_at_last_error: 0,
             alias_targets_reported: Default::default(),
             alias_targets_in_progress: Vec::new(),
@@ -2224,8 +2224,8 @@ pub struct Checker<'p, 's> {
     unknown_symbols: FxHashMap<ExprId, bool>,
     /// The files in which this task has found an error since its last commit. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
-    /// What the task adds to `Program::names_met_by_earlier_files` when it commits.
-    names_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
+    /// What the task adds to `Program::errors_met_by_earlier_files` when it commits.
+    errors_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
     /// `work` at the last error since the last commit. `files_with_errors` has the files of the frames in progress then.
     work_at_last_error: u64,
     /// The aliases that `check_target_of_alias_symbol` has reported on since `check_file` began:

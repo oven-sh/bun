@@ -1347,8 +1347,8 @@ impl<'s> Checker<'_, 's> {
                 word.fetch_or(1 << (file.0 % 32), Ordering::Relaxed);
             }
         }
-        if !self.names_met_in_later_files.is_empty() {
-            p.note_names_met_in_later_files(&mut self.names_met_in_later_files);
+        if !self.errors_met_in_later_files.is_empty() {
+            p.note_errors_met_in_later_files(&mut self.errors_met_in_later_files);
         }
         if !self.imports_referenced_in_later_files.is_empty() {
             let mut referenced = p.imports_referenced_before.lock();

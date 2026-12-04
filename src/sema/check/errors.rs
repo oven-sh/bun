@@ -1649,8 +1649,9 @@ impl Checker<'_, '_> {
     }
 
     /// The end of the part of `file` where a name that isn't found can be the first to resolve an alias whose target
-    /// isn't in the symbol tables: the first import or export at the top of the file of a name that isn't found. Its check,
-    /// and whatever asks for the type of the module, resolves the aliases in reach before anything depends on them.
+    /// isn't in the symbol tables: the first import or export at the top of the file of a name that isn't found, or the
+    /// first import from the file itself that resolves such an export. Its check, and whatever asks for the type of the
+    /// module, resolves the aliases in reach before anything depends on them.
     fn unresolved_until(&self, file: FileId) -> u32 {
         let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
         let aliases = || {
@@ -1665,10 +1666,20 @@ impl Checker<'_, '_> {
         if !has_alias_of_property {
             return 0;
         }
-        let names = aliases()
-            .flat_map(|alias| files.decls_of(alias).to_vec())
-            .filter_map(|(of, decl)| {
-                let (s, scope, name) = match decl {
+        let module = files.sym(file, bound.file_symbol);
+        let all = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
+        // Each one's name as an export of the file, and its start if it's an identifier at the top of the file.
+        let missing: Vec<(Option<Atom>, Option<u32>)> = aliases()
+            .flat_map(|alias| {
+                files
+                    .decls_of(alias)
+                    .to_vec()
+                    .into_iter()
+                    .map(move |it| (alias, it))
+            })
+            .filter_map(|(alias, (of, decl))| {
+                let mut is_access = false;
+                let (s, scope, name, exported) = match decl {
                     _ if of != file => return None,
                     Decl::ExportSpec(x) if !hir[hir[x].export].has_module_specifier => {
                         let export = hir[x].export;
@@ -1676,49 +1687,163 @@ impl Checker<'_, '_> {
                             hir[export].stmt,
                             bound.export_scope[export.idx()],
                             hir[x].local,
+                            hir[x].exported,
                         )
                     }
                     Decl::ExportExpr(s) => {
-                        let (StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e)) = hir[s].kind
-                        else {
-                            return None;
+                        let (mut e, exported) = match hir[s].kind {
+                            StmtKind::ExportDefault(e) => (e, known::default),
+                            StmtKind::ExportAssign(e) => (e, known::export_equals),
+                            _ => return None,
                         };
+                        while let ExprKind::Dot { obj, .. } = hir[e].kind {
+                            (e, is_access) = (obj, true);
+                        }
                         let ExprKind::Ident(name) = hir[e].kind else {
                             return None;
                         };
-                        (s, *bound.expr_scope.get(&e)?, name)
+                        let i = bound.free_idents.binary_search_by_key(&e, |it| it.0);
+                        (s, bound.free_idents[i.ok()?].1, name, exported)
                     }
                     Decl::ImportEquals(x) => {
                         let ImportEqualsTarget::Entity(names) = hir[x].target else {
                             return None;
                         };
                         let name = (!names.is_empty()).then(|| hir[names.at(0)].text)?;
-                        (hir[x].stmt, bound.import_equals_scope[x.idx()], name)
+                        let scope = bound.import_equals_scope[x.idx()];
+                        (hir[x].stmt, scope, name, hir[x].name)
                     }
                     _ => return None,
                 };
-                let all = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
-                let is_missing = matches!(bound.parent_of_stmt(s), Parent::File)
-                    && scope.is_some()
-                    && files.resolve_name(file, scope, name, all).is_none();
-                is_missing.then(|| hir[s].start)
-            });
-        let Some(first) = names.min() else {
-            return u32::MAX;
+                if scope.is_none() || files.resolve_name(file, scope, name, all).is_some() {
+                    return None;
+                }
+                let is_export = files.export(module, exported) == Some(alias);
+                let is_at_top = !is_access && matches!(bound.parent_of_stmt(s), Parent::File);
+                Some((
+                    is_export.then_some(exported),
+                    is_at_top.then(|| hir[s].start),
+                ))
+            })
+            .collect();
+        // The target of each of two aliases can depend on the other one.
+        let may_depend_on_alias = |&(of, decl): &(FileId, Decl)| match decl {
+            Decl::ImportEquals(x) if of == file => match hir[x].target {
+                ImportEqualsTarget::Entity(names) if !names.is_empty() => {
+                    let (scope, name) = (bound.import_equals_scope[x.idx()], names.at(0));
+                    scope.is_none()
+                        || files
+                            .resolve_name(file, scope, hir[name].text, all)
+                            .is_some()
+                }
+                _ => false,
+            },
+            _ => false,
         };
-        let module = Some(files.sym(file, bound.file_symbol));
-        let until = files.rank_of_file(file) as usize;
-        let is_imported = (files.order.iter().take(until.saturating_add(1))).any(|&other| {
-            let importer = files.module(other);
-            (other == file || !importer.is_leaf)
-                && (importer.imports.iter()).any(|(&(spec, mode), &target)| {
-                    target == file && files.module_of_specifier_as(other, spec, mode) == module
-                })
-        });
-        match is_imported {
-            true => 0,
+        let is_only_alias = aliases()
+            .filter(|&alias| files.decls_of(alias).iter().any(may_depend_on_alias))
+            .nth(1)
+            .is_none();
+        let first = missing.iter().filter_map(|it| it.1).min();
+        if first.is_some() {
+            let until = files.rank_of_file(file) as usize;
+            let is_imported = (files.order.iter().take(until.saturating_add(1))).any(|&other| {
+                let importer = files.module(other);
+                let may_resolve = match other == file {
+                    true => !is_only_alias,
+                    false => !importer.is_leaf,
+                };
+                may_resolve
+                    && (importer.imports.iter()).any(|(&(spec, mode), &target)| {
+                        target == file
+                            && files.module_of_specifier_as(other, spec, mode) == Some(module)
+                    })
+            });
+            if is_imported {
+                return 0;
+            }
+        }
+        let first = first.unwrap_or(u32::MAX);
+        match is_only_alias && missing.iter().any(|it| it.0.is_some()) {
+            true => first.min(self.first_import_of_missing(file, module, &missing)),
             false => first,
         }
+    }
+
+    /// The first import of `file` from itself that resolves one of the exports `missing`.
+    fn first_import_of_missing(
+        &self,
+        file: FileId,
+        module: Sym,
+        missing: &[(Option<Atom>, Option<u32>)],
+    ) -> u32 {
+        let (files, hir) = (self.files(), self.hir(file));
+        let is_own = |spec: Atom, mode: ResolutionMode| {
+            spec.is_some() && files.module_of_specifier_as(file, spec, mode) == Some(module)
+        };
+        let resolves = |name: Atom| missing.iter().any(|it| it.0 == Some(name));
+        let is_name = |name: Atom| name != known::default && name != known::export_equals;
+        let resolves_names = || (missing.iter()).any(|it| it.0.is_some_and(is_name));
+        let mut first = u32::MAX;
+        for import in &hir.imports {
+            if !is_own(import.spec, files.mode_of_import(file, import.mode)) {
+                continue;
+            }
+            let is_missing = match (import.default.is_some(), import.namespace.is_some()) {
+                (false, true) => true,
+                (true, true) => resolves_names() || resolves(known::default),
+                (has_default, false) => {
+                    let has_names = !import.named.is_empty();
+                    (has_default || has_names) && resolves(known::export_equals)
+                        || has_default && resolves(known::default)
+                        || import.named.iter().any(|it| {
+                            let name = hir[it].imported;
+                            match files.export(module, name) {
+                                Some(_) => resolves(name),
+                                // `reportNonExportedMember`
+                                None => {
+                                    name != known::default
+                                        && resolves_names()
+                                        && files.export(module, known::default).is_none()
+                                }
+                            }
+                        })
+                }
+            };
+            if is_missing {
+                first = first.min(hir[import.stmt].start);
+            }
+        }
+        for export in &hir.exports {
+            if is_own(export.spec, files.mode_of_import(file, export.mode))
+                && (export.items.iter())
+                    .any(|it| resolves(hir[it].local) || resolves(known::export_equals))
+            {
+                first = first.min(hir[export.stmt].start);
+            }
+        }
+        for import in &hir.import_equals {
+            if resolves(known::export_equals)
+                && is_own(import.target.spec(), files.mode_of_require(file))
+            {
+                first = first.min(hir[import.stmt].start);
+            }
+        }
+        for it in &hir.specifier_uses {
+            let mode = match it.kind {
+                SpecifierKind::ImportType | SpecifierKind::ImportCall => {
+                    files.mode_of_import(file, it.mode)
+                }
+                SpecifierKind::RequireCall => files.mode_of_require(file),
+                _ => continue,
+            };
+            let is_resolved =
+                it.kind != SpecifierKind::ImportType || resolves(known::export_equals);
+            if is_resolved && is_own(it.spec, mode) {
+                first = first.min(it.pos);
+            }
+        }
+        first
     }
 
     #[cold]

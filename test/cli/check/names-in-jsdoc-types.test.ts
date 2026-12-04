@@ -130,6 +130,63 @@ exports.C = 1;
 `,
     errors: ["a.js(1,24): error TS2304: Cannot find name 'Nope'."],
   },
+  {
+    name: "a typeof of something outside the function type",
+    text: `const x = { y: 1 };
+/** @type {<T>(a: any) => any extends infer U ? [typeof x, Nope] : Nope2} */
+exports.C = 1;
+`,
+    errors: [
+      "a.js(2,60): error TS2304: Cannot find name 'Nope'.",
+      "a.js(2,68): error TS2304: Cannot find name 'Nope2'.",
+      "a.js(3,1): error TS2322: Type 'number' is not assignable to type '<T>(a: any) => [{ y: number; }, Nope]'.",
+    ],
+  },
+  {
+    name: "a typeof of a parameter of the function type",
+    text: `const x = { y: 1 };
+/** @type {<T>(a: any) => any extends infer U ? [typeof a, Nope] : Nope2} */
+exports.C = 1;
+`,
+    errors: [
+      "a.js(2,60): error TS2304: Cannot find name 'Nope'.",
+      "a.js(3,1): error TS2322: Type 'number' is not assignable to type '<T>(a: any) => [any, Nope]'.",
+    ],
+  },
+  {
+    name: "a typeof of a parameter around the mapped type",
+    text: `/** @type {<T>(a: any) => { [K in string]: any extends infer U ? [typeof a, Nope] : Nope2 }} */
+exports.C = 1;
+`,
+    errors: [
+      "a.js(1,77): error TS2304: Cannot find name 'Nope'.",
+      "a.js(1,85): error TS2304: Cannot find name 'Nope2'.",
+      "a.js(2,1): error TS2322: Type 'number' is not assignable to type '<T>(a: any) => { [x: string]: [any, Nope]; }'.",
+    ],
+  },
+  {
+    name: "a typeof of something outside two type parameters",
+    text: `const x = { y: 1 };
+/** @type {{ m<T, V>(a: any): any extends infer U ? [Nope, typeof x.y, Nope2] : Nope3 }} */
+exports.C = 1;
+`,
+    errors: [
+      "a.js(2,54): error TS2304: Cannot find name 'Nope'.",
+      "a.js(2,72): error TS2304: Cannot find name 'Nope2'.",
+      "a.js(2,81): error TS2304: Cannot find name 'Nope3'.",
+      "a.js(3,1): error TS2322: Type 'number' is not assignable to type '{ m<T, V>(a: any): [Nope, number, Nope2]; }'.",
+    ],
+  },
+  {
+    name: "a typeof of this",
+    text: `/** @type {{ [K in string]: any extends infer U ? [typeof this, Nope] : Nope2 }} */
+exports.C = 1;
+`,
+    errors: [
+      "a.js(1,65): error TS2304: Cannot find name 'Nope'.",
+      "a.js(2,1): error TS2322: Type 'number' is not assignable to type '{ [x: string]: [typeof globalThis, Nope]; }'.",
+    ],
+  },
 ];
 
 test.concurrent.each(cases)("$name", async ({ text, errors }) => {

@@ -718,6 +718,28 @@ describe.concurrent("the thread that runs macros", () => {
     expect({ stdout: lines.join(""), exitCode }).toEqual({ stdout: "", exitCode: 1 });
   });
 
+  test("prints what a macro throws", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export function m() {\n  throw new Error("thrown");\n}\n`,
+      "index.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log(m());`,
+    });
+    expect(stderr.match(/^error: .*/gm)).toEqual(["error: thrown", "error: This macro threw an exception"]);
+    expect({ stdout: lines.join(""), exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  });
+
+  test("leaves the IPC channel to the program", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export function m() {\n  process.disconnect?.();\n  return process.connected;\n}\n`,
+      "child.ts": `
+        import { m } from "./m.ts" with { type: "macro" };
+        process.send([m(), process.connected]);`,
+      "index.ts": `
+        const child = Bun.spawn({ cmd: [process.execPath, "child.ts"], stdout: "ignore", ipc: message => console.log(JSON.stringify(message)) });
+        process.exitCode = await child.exited;`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["[false,true]"], stderr: "", exitCode: 0 });
+  });
+
   test("runs the macros of code that a macro passes to transform(), but not to transformSync()", async () => {
     const { lines, stderr, exitCode } = await run({
       "inner.ts": `export const inner = () => "inner";`,
@@ -845,6 +867,23 @@ describe("--no-macros", () => {
       },
       exitCode: 0,
     });
+    expect(existsSync(path.join(String(dir), "MACRO_RAN"))).toBe(false);
+  });
+
+  test.concurrent("bun --no-macros rejects the import() of a file that calls a macro", async () => {
+    using dir = tempDir("runtime-no-macros", {
+      ...files,
+      "index.ts": `await import("./entry.ts").catch(error => console.log(error.message));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-macros", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "Macros are disabled\n", stderr: "", exitCode: 0 });
     expect(existsSync(path.join(String(dir), "MACRO_RAN"))).toBe(false);
   });
 

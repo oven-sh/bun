@@ -345,7 +345,7 @@ fn run_event_loop(vm: &'static VirtualMachine, inbox: &Receiver<Call>) -> ! {
                 Err(Interruption::Failed(failure)) => Err(failure),
                 Err(Interruption::Threw(err)) => {
                     let _ = jsc::task::report_error_or_terminate(vm.global(), err);
-                    Err(Failure::Error(Error::JSError))
+                    Err(Failure::Error(Error::MacroFailed))
                 }
                 Err(Interruption::Pending(promise)) => {
                     waiting.push((invocation, promise));
@@ -444,9 +444,7 @@ impl Invocation {
             args.push(Strong::create(value, global));
         }
         let args_values: Vec<JSValue> = args.iter().map(Strong::get).collect();
-        let result = function
-            .call(global, JSValue::ZERO, &args_values)
-            .unwrap_or_else(|err| global.take_exception(err));
+        let result = function.call(global, JSValue::ZERO, &args_values)?;
         self.conversion.get_or_insert_default().run(vm, result)
     }
 

@@ -8181,6 +8181,10 @@
     "windows": 55700,
     "windows-aarch64": 51600
   },
+  "cli/check/members-that-a-later-one-replaces.test.ts": {
+    "default": 500,
+    "asan": 2500
+  },
   "cli/check/misplaced-export-equals.test.ts": {
     "default": 400,
     "asan": 2000

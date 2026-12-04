@@ -27,8 +27,10 @@ const TASK_STACK: usize = 3 << 20;
 /// looks at the stack has the rest.
 const TASK_STACK_OF_WORKER: usize = 24 << 20;
 
-/// The same on a thread with `bun_sema_driver::LAST_ROUND_STACK_SIZE`, for the files that need more.
+/// The same on a thread with one of `bun_sema_driver::LAST_ROUND_STACK_SIZES`, for the files that need more.
 const TASK_STACK_OF_LAST_ROUND: usize = 252 << 20;
+/// `stack_limit_of_rings` there. In a ring of calls with functions as arguments, TypeScript goes around many times.
+const RING_STACK_OF_LAST_ROUND: usize = 1020 << 20;
 const WORKER_STACK_LEFT_OVER: usize = 4 << 20;
 
 impl<'s> Checker<'_, 's> {
@@ -43,8 +45,14 @@ impl<'s> Checker<'_, 's> {
         let has = |limit: &usize| left >= limit + WORKER_STACK_LEFT_OVER;
         let mut limits = [TASK_STACK_OF_LAST_ROUND, TASK_STACK_OF_WORKER].into_iter();
         self.stack_limit = limits.find(has).unwrap_or(TASK_STACK);
+        let has_stack_of_rings = self.has_stack_of_last_round() && has(&RING_STACK_OF_LAST_ROUND);
+        self.stack_limit_of_rings = match has_stack_of_rings {
+            true => RING_STACK_OF_LAST_ROUND,
+            false => self.stack_limit,
+        };
+        self.is_stack_of_rings_known = false;
         self.has_stack_for_questions =
-            self.stack_limit != TASK_STACK && has(&(2 * self.stack_limit));
+            self.stack_limit != TASK_STACK && has(&(2 * self.stack_limit_of_rings));
     }
 
     pub(super) fn has_stack_of_last_round(&self) -> bool {

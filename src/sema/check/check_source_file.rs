@@ -1581,9 +1581,25 @@ impl<'s> Checker<'_, 's> {
                             .values()
                             .any(|&it| it == file)
                     {
+                        // In an import cycle, another file may resolve it earlier, and then the decorators are checked.
+                        let components = &self.files().components;
+                        let is_in_cycle = components
+                            .of_file
+                            .get(file.idx())
+                            .and_then(|&at| components.all.get(at as usize))
+                            .is_some_and(|it| it.files.len() > 1);
                         for member in hir[class].members.iter() {
                             let end = self.end_of_node(file, hir.node(member));
-                            self.never_check(hir[member].name_pos, end);
+                            let mut start = match is_in_cycle {
+                                true => hir[member].name_pos,
+                                false => hir[member].start,
+                            };
+                            // The type of the class needs the name.
+                            if let PropKey::Computed(name) = hir[member].key {
+                                self.never_check(start, hir[member].name_pos);
+                                start = self.end_of_expr(file, name);
+                            }
+                            self.never_check(start, end);
                         }
                     }
                 } else if is_visited {

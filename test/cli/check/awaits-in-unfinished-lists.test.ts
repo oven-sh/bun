@@ -157,3 +157,29 @@ export default <T, await>(x: T) => x;
   const told = (stdout + stderr).matchAll(/^main\.ts(\(\d+,\d+\)): error (TS\d+)/gm);
   expect({ told: [...told].map(([, at, code]) => `${at} ${code}`), exitCode }).toEqual({ told: errors, exitCode: 1 });
 });
+
+const globals = `declare function async<A, B>(x?: unknown): (y?: unknown) => void;
+interface T {}
+interface await {}
+`;
+
+test.concurrent.each([
+  "const e = async<T, await>;",
+  "const e = async<T, await>()();",
+  "const e = async<T, await> || 1;",
+  "const e = { m: async<T, await> };",
+  "let await = 1;\nconst e = async<T, await>;",
+  "const e = async<T[], await>;",
+  "async<T, await>(1);",
+])("a script names a type await: %j", async program => {
+  using dir = tempDir("check-await-in-type-arguments", {
+    "tsconfig.json": tsconfig,
+    "globals.d.ts": globals,
+    "main.ts": program + "\n",
+  });
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  expect({ told: (stdout + stderr).match(/error TS\d+/g), exitCode }).toEqual({ told: null, exitCode: 0 });
+});

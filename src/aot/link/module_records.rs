@@ -21,6 +21,8 @@ use crate::ir::{
     DataId, FunctionId, Id, IdMap, InParallel, LayoutId, LayoutKey, ModuleId, StringId,
     StringTable, VariableId, VariableKey, for_each_mut,
 };
+use crate::load::loaders::BY_NAME;
+use crate::load::module_paths::requested_loader;
 use crate::load::sources::parsed_source;
 use crate::load::{PerProject, ProgramFile, ProjectId, SourceKind};
 use crate::lower::{KeptBetweenWays, find_file_that_asks_mock};
@@ -1239,11 +1241,13 @@ impl RecordBuilder<'_, '_, '_> {
                 let own = ModuleRef::File(file.file);
                 record.flags |= self.planned_flags(file.project, own);
                 record.exposes_global_object = graph.exposes_global_object(own);
-                let loader = sources.loader(file.file);
                 let file_name = files.module(file.file).file_name();
-                let query = parsed_source(files, file.file)
-                    .and_then(|it| it.file_with_query.as_ref())
-                    .map_or(&b""[..], |it| &*it.query);
+                let with_query =
+                    parsed_source(files, file.file).and_then(|it| it.file_with_query.as_ref());
+                let query = with_query.map_or(&b""[..], |it| &*it.query);
+                let asked_for = files.compiled(file.file).map_or(BY_NAME, |it| it.loader);
+                let loader =
+                    requested_loader(asked_for, with_query.map_or(file_name, |it| &*it.file));
                 if sources.is_second_form(file.file)
                     && has_form_suffix(sources.public_path(file.file), file_name, query, loader)
                 {

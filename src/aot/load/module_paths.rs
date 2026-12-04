@@ -221,7 +221,7 @@ fn compute_path_of_runtime_module(manifest: &Manifest, id: u32) -> Option<Box<[u
     })
 }
 
-fn requested_loader(host_loader: HostLoader, file_name: &[u8]) -> Loader {
+pub(crate) fn requested_loader(host_loader: HostLoader, file_name: &[u8]) -> Loader {
     match host_loader_kind(host_loader) {
         Some(HostLoaderKind::Loader(loader)) => loader,
         Some(HostLoaderKind::ByName) | None => loader_by_name(file_name),

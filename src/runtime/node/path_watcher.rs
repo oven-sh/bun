@@ -374,9 +374,10 @@ pub(crate) fn watch(
         .mark(resolved, is_file)
         .map_err(|err| err.without_path())?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let existing = manager
-        .platform
-        .root_owner(root_wd, &manager.watchers, resolved, recursive);
+    let existing =
+        manager
+            .platform
+            .root_owner(root_wd, &manager.watchers, resolved, recursive, is_file);
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let existing = manager.by_path.get(key).copied();
 
@@ -605,7 +606,7 @@ struct WdOwner {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod inotify_masks {
     use bun_sys::linux::IN;
-    /// `MASK_ADD`: the path may name a watched directory by now, whose mask must not shrink.
+    /// `MASK_ADD`: without it the kernel clears the mask of a watched inode before it sets the new one, and its watchers miss the events in between.
     pub(super) const WATCH_FILE_MASK: u32 =
         IN::MODIFY | IN::ATTRIB | IN::MOVE_SELF | IN::DELETE_SELF | IN::MASK_ADD;
     pub(super) const WATCH_DIR_MASK: u32 = IN::MODIFY
@@ -616,7 +617,8 @@ mod inotify_masks {
         | IN::MOVED_FROM
         | IN::MOVED_TO
         | IN::MOVE_SELF
-        | IN::ONLYDIR;
+        | IN::ONLYDIR
+        | IN::MASK_ADD;
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -649,11 +651,13 @@ impl Linux {
         watchers: &Watchers,
         realpath: &ZStr,
         recursive: bool,
+        is_file: bool,
     ) -> Option<WatcherId> {
         let owner = self.wd_map.get(&wd)?.iter().find(|o| {
             let watcher = &watchers[o.watcher];
             o.subpath.as_bytes().is_empty()
                 && watcher.recursive == recursive
+                && watcher.is_file == is_file
                 && strings::eql(watcher.path.as_bytes(), realpath.as_bytes())
         })?;
         Some(owner.watcher)
@@ -719,7 +723,9 @@ impl Linux {
         //     not `.sym_link`), so this can't pick a longer alias via a cycle.
         for o in owners.iter_mut() {
             if o.watcher == id {
-                if !strings::eql(o.subpath.as_bytes(), subpath) {
+                // The root stays the root: a bind mount below it can lead back to it.
+                if !o.subpath.as_bytes().is_empty() && !strings::eql(o.subpath.as_bytes(), subpath)
+                {
                     o.subpath = ZBox::from_bytes(subpath);
                 }
                 return;

@@ -947,6 +947,49 @@ describe("fs.watch", () => {
     });
   });
 
+  // Each call reaches the kernel watch that the first watcher shares.
+  test.skipIf(!isLinux)("a watcher misses nothing while others join it", async () => {
+    using dir = tempDir("fs-watch-join", {});
+    const count = 10_000;
+    const missing = new Set(Array.from({ length: count }, (_, i) => "f" + i));
+    const all = Promise.withResolvers<void>();
+    const watcher = fs.watch(String(dir), (_, filename) => {
+      missing.delete(filename!);
+      if (missing.size === 0 || filename === "last") all.resolve();
+    });
+    watcher.once("error", all.reject);
+    try {
+      // In small steps, so that the kernel's queue does not overflow.
+      await using writer = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const { closeSync, openSync } = require("fs");
+           for (let i = 0; i < ${count}; i++) {
+             closeSync(openSync("f" + i, "w")); // One event each.
+             if (i % 50 === 0) Bun.sleepSync(1);
+           }`,
+        ],
+        cwd: String(dir),
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      let exited = false;
+      const exit = writer.exited.finally(() => (exited = true));
+      while (!exited) {
+        for (let i = 0; i < 100; i++) fs.watch(String(dir), () => {}).close();
+        await new Promise(setImmediate);
+      }
+      expect(await exit).toBe(0);
+      // Its event comes after those of the files before it.
+      fs.writeFileSync(path.join(String(dir), "last"), "");
+      await all.promise;
+      expect([...missing]).toEqual([]);
+    } finally {
+      watcher.close();
+    }
+  });
+
   // Past fs.inotify.max_queued_events the kernel drops events and queues one
   // IN_Q_OVERFLOW; Bun reports it as ('change', null) on every watcher sharing
   // the inotify fd, the same shape node uses for overflow on Windows.

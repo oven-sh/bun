@@ -4500,7 +4500,11 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(contextual) = contextual_signature {
             let level = self.get_inference_context(file, e);
             if is_context_sensitive {
-                let read = self.types_assigned_from_contextual_signature(file, func, contextual);
+                // A type in JavaScript that nothing requests isn't checked either.
+                let read = match hir.is_js && level.is_none() {
+                    true => SmallVec::new(),
+                    false => self.types_assigned_from_contextual_signature(file, func, contextual),
+                };
                 let instantiated = level.and_then(|level| {
                     if is_inferential && self.inference_contexts[level].context.is_some() {
                         self.infer_from_annotated_parameters_and_return(

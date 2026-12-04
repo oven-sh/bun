@@ -1373,6 +1373,78 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `getTypeFromConditionalTypeNode` calls `isTypeParameterPossiblyReferenced` for each outer type parameter. That
+    /// resolves the names in the conditional type until one refers to the parameter, and reports the others. A type
+    /// node of TypeScript is checked anyway.
+    #[cold]
+    fn resolve_names_in_conditional_type(
+        &mut self,
+        file: FileId,
+        scope: ScopeId,
+        node: TypeNodeId,
+    ) {
+        let params = self.type_params_in_scope(file, scope);
+        if params.is_empty()
+            || self.bound(file).is_unchecked_type(node.idx())
+            || self.is_inferred_file(file)
+            || self.is_body_of_generic_alias(file, scope, node)
+        {
+            return;
+        }
+        let hir = self.hir(file);
+        let mut resolved = SmallVec::<[TypeNodeId; 8]>::new();
+        for &param in params {
+            let TypeData::TypeParam(declared_in, tp, _) = *self.data(param) else {
+                continue;
+            };
+            if declared_in != file || !self.type_param_has_one_declaration(file, tp) {
+                continue;
+            }
+            let id = self.bound(file).type_param_symbol[tp.idx()];
+            let container = hir.parent(hir.node(tp));
+            let mut names = Vec::new();
+            let mut around = hir.node(node);
+            while around.is_some() && around != container && hir.kind(around) != Kind::Block {
+                if let NodeData::Type(t) = hir.data(around)
+                    && let TypeNodeKind::Cond { extends, .. } = hir[t].kind
+                {
+                    collect_names_of_types(hir, hir.node(extends), &mut names);
+                }
+                around = hir.parent(around);
+            }
+            if around == container {
+                collect_names_of_types(hir, hir.node(node), &mut names);
+            }
+            for name in names {
+                let is_found = match hir[name].kind {
+                    TypeNodeKind::Ref { name: text, .. } => {
+                        if self.bound(file).is_unchecked_type(name.idx()) {
+                            continue;
+                        }
+                        let scope = self.bound(file).type_scope[name.idx()];
+                        let is_resolved = resolved.contains(&name);
+                        resolved.push(name);
+                        self.resolve_type_reference_name(file, scope, text, is_resolved)
+                            == Some(Sym { file, id })
+                    }
+                    TypeNodeKind::Typeof { expr, .. } if expr.is_some() => {
+                        let first = first_identifier(hir, expr);
+                        let is_missing = self.bound(file).symbol_of_expr(first).is_none();
+                        if is_missing {
+                            self.type_from_node(file, name);
+                        }
+                        !is_missing && hir.kind(container) != Kind::MappedType
+                    }
+                    TypeNodeKind::Typeof { .. } => true,
+                    _ => false,
+                };
+                if is_found {
+                    break;
+                }
+            }
+        }
+    }
+
     /// True if a conditional type around `node` has an `infer` type.
     fn is_in_conditional_type_with_infer(&self, file: FileId, mut node: TypeNodeId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -3388,6 +3460,9 @@ impl<'p, 's> Checker<'p, 's> {
                 self.instantiate_mapped(file, node, mapper)
             }
             TypeNodeKind::Cond { .. } => {
+                if hir.is_js {
+                    self.resolve_names_in_conditional_type(file, scope, node);
+                }
                 let mapper = self.identity_mapper_for_node(file, scope, node);
                 self.conditional_type(file, node, mapper)
             }
@@ -4714,7 +4789,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getTypeOfSymbol(sig.parameters[index])`
-    fn type_of_parameter_asked_for(&mut self, sig: SigId, index: usize) -> TypeId {
+    pub(super) fn type_of_parameter_asked_for(&mut self, sig: SigId, index: usize) -> TypeId {
         if let Some(declared) = self.default_construct_base_sig(sig)
             && let SigData::Decl { file, func, mapper }
             | SigData::Construct {
@@ -5724,4 +5799,22 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
     }
+}
+
+/// The type references without type arguments and the type queries in `node`, in source order.
+fn collect_names_of_types(hir: &hir::File, node: Node, out: &mut Vec<TypeNodeId>) {
+    if let NodeData::Type(t) = hir.data(node) {
+        match hir[t].kind {
+            TypeNodeKind::Ref { args, .. } if args.is_empty() => {
+                out.push(t);
+                return;
+            }
+            TypeNodeKind::Typeof { .. } => out.push(t),
+            _ => {}
+        }
+    }
+    hir.for_each_child(node, &mut |child| {
+        collect_names_of_types(hir, child, out);
+        false
+    });
 }

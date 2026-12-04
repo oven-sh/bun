@@ -12,9 +12,12 @@ export const ActiveTasks = b.dictionary({
   concurrentRef: b.i32,
   numPolls: b.i32,
   iteration: b.u64,
+  sweepTimerCount: b.i32,
+  sweepDeadline: b.f64,
 });
 
 export const getActiveTasks = b.fn({ returns: ActiveTasks, capability: "heap" });
+export const runUntilSettled = b.fn({ args: { promise: b.any }, capability: "js", throws: true });
 
 export const SlowPoolCounts = b.dictionary({ threads: b.usize, idle: b.usize, blocked: b.usize, parked: b.usize });
 

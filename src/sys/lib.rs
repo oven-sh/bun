@@ -1006,7 +1006,7 @@ pub mod O {
     pub const PATH: i32 = libc::O_PATH;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const TMPFILE: i32 = libc::O_TMPFILE;
-    // Non-zero on Windows so the bit-test in `openat_windows_impl` is meaningful.
+    // Non-zero on Windows so the `O::PATH` bit-test in `openat_windows_impl` is meaningful.
     #[cfg(windows)]
     pub const PATH: i32 = 0o10000000;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
@@ -4128,30 +4128,10 @@ pub mod c {
     // single `bun_sys::c::*` import path matching the `bun.c` namespacing.
     #[cfg(target_os = "macos")]
     pub use libc::{
-        _NSGetEnviron,
         COPYFILE_ACL,
-        COPYFILE_CHECK,
-        COPYFILE_CLONE,
-        COPYFILE_CLONE_FORCE,
         COPYFILE_DATA,
         COPYFILE_EXCL,
-        COPYFILE_METADATA,
-        COPYFILE_MOVE,
-        COPYFILE_NOFOLLOW,
-        COPYFILE_NOFOLLOW_DST,
         COPYFILE_NOFOLLOW_SRC,
-        COPYFILE_RECURSIVE,
-        COPYFILE_SECURITY,
-        COPYFILE_STAT,
-        COPYFILE_UNLINK,
-        COPYFILE_XATTR,
-        CPU_STATE_IDLE,
-        CPU_STATE_MAX,
-        CPU_STATE_NICE,
-        CPU_STATE_SYSTEM,
-        CPU_STATE_USER,
-        HOST_VM_INFO64,
-        HOST_VM_INFO64_COUNT,
         PROCESSOR_CPU_LOAD_INFO,
         // <copyfile.h> / <sys/clonefile.h>
         clonefile,
@@ -4162,7 +4142,6 @@ pub mod c {
         fclonefileat,
         fcopyfile,
         host_processor_info,
-        host_statistics64,
         integer_t,
         mach_msg_type_number_t,
         mach_port_t,
@@ -4173,17 +4152,12 @@ pub mod c {
         // <mach/*.h> — host/processor/vm primitives for `os.cpus()` & memory stats
         natural_t,
         processor_cpu_load_info,
-        processor_cpu_load_info_data_t,
-        processor_flavor_t,
         processor_info_array_t,
         // <sys/sysctl.h> — `sysctlbyname` already re-exported above for all BSDs.
         sysctl,
-        sysctlnametomib,
         // misc libc
         vm_deallocate,
         vm_size_t,
-        vm_statistics64,
-        vm_statistics64_data_t,
     };
 
     /// Safe rc-returning `clonefile(2)` — callers that want their own
@@ -4262,16 +4236,6 @@ pub mod c {
         dyld_get_image_header_raw(image_index).cast()
     }
 
-    /// Darwin `sendfile(fd, s, off, *len, *hdtr, flags)`, without headers or trailers.
-    /// NOTE: on `EINTR`/`EAGAIN` the kernel still writes the
-    /// bytes-sent count back through `*len` before returning -1 — callers MUST
-    /// advance their offset by `*len` even on error. This wrapper is raw (no
-    /// EINTR retry); the caller owns the offset bookkeeping.
-    #[cfg(target_os = "macos")]
-    pub fn sendfile(fd: c_int, s: c_int, off: i64, len: &mut i64, flags: c_int) -> c_int {
-        // SAFETY: `len` is live, and a null `hdtr` is allowed.
-        unsafe { libc::sendfile(fd, s, off, len, core::ptr::null_mut(), flags) }
-    }
     /// FreeBSD `sendfile(fd, s, off, nbytes, *hdtr, *sbytes, flags)`, without headers or trailers.
     #[cfg(target_os = "freebsd")]
     pub fn sendfile(

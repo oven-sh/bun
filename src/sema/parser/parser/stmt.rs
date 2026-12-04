@@ -204,11 +204,6 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.statement_jsdoc(statement);
         }
         match self.f.stmts.get(statement.idx()).map(|it| it.kind) {
-            // These make the file a module even as the body of an `if`, a loop, a `with` or a label. An
-            // enclosing block undoes that: see `statements_until_close_brace`.
-            Some(StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. }) => {
-                self.f.has_module_syntax = true;
-            }
             Some(StmtKind::Var(_) | StmtKind::Fn(_) | StmtKind::Class(_)) => {
                 self.f.rare_syntax |= rare::DECLARATION_AS_BODY;
                 if self.reports_like_oxc() {

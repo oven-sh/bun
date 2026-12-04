@@ -165,12 +165,16 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
     if word.is_some_and(|it| can_be_script(it) || (it == b"build" && has_library(&args))) {
         return word;
     }
-    let chooses_packages = chooses_packages(before);
-    if let Some(name) = find_name_of(first, &args[1..], chooses_packages) {
+    let names_packages = names_packages(before);
+    if let Some(name) = find_name_of(first, &args[1..], names_packages) {
         return Some(name);
     }
     if without_values(before).any(asks_version) {
         return None;
+    }
+    // `bun --cwd test --timeout 100` can only be about tests.
+    if without_values(before).any(|flag| is_only_of(first, flag)) {
+        return Some(first);
     }
     let Some(name) = word else {
         // `bun --cwd test` runs the tests. The help in their place would exit with code 0.
@@ -185,11 +189,11 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
         Tag::ReservedCommand if is_typed => None,
         Tag::RunCommand if reads_like_command => word,
         // `bun --filter app run dev` passes `dev` to the script `run`.
-        Tag::RunCommand if chooses_packages => None,
+        Tag::RunCommand if names_packages => None,
         // `"test": "bun test"` would inherit a value in `BUN_OPTIONS`, and start itself.
         Tag::RunCommand if is_typed => word,
         // `bun --cwd <dir> build` runs a script.
-        _ if !reads_like_command || chooses_packages || chooses_directory() => None,
+        _ if !reads_like_command || names_packages || chooses_directory() => None,
         // It would take `-u <origin>` for `--update-snapshots`.
         Tag::TestCommand if without_values(before).any(|it| short_with_value(it) == Some(b'u')) => {
             Some(first)
@@ -206,7 +210,7 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
 fn find_name_of(
     first: &[u8],
     args: &[&'static [u8]],
-    chooses_packages: bool,
+    names_packages: bool,
 ) -> Option<&'static [u8]> {
     let tag_of = |name: &[u8]| match command_named(name) {
         // `bun install <package>` is `bun add <package>`.
@@ -216,20 +220,14 @@ fn find_name_of(
     let command = tag_of(first);
     let manages_packages =
         command.is_npm_related() || matches!(command, Tag::InfoCommand | Tag::WhyCommand);
-    let letters_without_value: &[u8] = match command {
-        Tag::TestCommand => b"u",
-        Tag::BunxCommand => b"dl",
-        _ if manages_packages => b"dpr",
-        _ => b"",
-    };
-    let has_no_value = |flag: &[u8]| {
-        short_with_value(flag)
-            .is_some_and(|it| bun_core::strings::contains_char(letters_without_value, it))
+    let means_something_else = |flag: &[u8]| match short_with_value(flag) {
+        None | Some(b'F') => false,
+        Some(letter) => manages_packages || (command == Tag::TestCommand && letter == b'u'),
     };
     // `bun --cwd test test` runs the tests, and `bun --filter test test` a script.
     let counts_again = match command {
         Tag::AutoCommand | Tag::ReservedCommand | Tag::CreateCommand => false,
-        _ => !chooses_packages || manages_packages,
+        _ => !names_packages || manages_packages,
     };
     let mut args = args.iter().copied();
     let mut can_be_value = false;
@@ -241,12 +239,29 @@ fn find_name_of(
             if !can_be_value {
                 return None;
             }
-        } else if has_value_in_next_argument(arg) && !has_no_value(arg) {
+        } else if has_value_in_next_argument(arg) && !means_something_else(arg) {
             args.next();
         }
-        can_be_value = is_foreign_flag(arg);
+        can_be_value = is_foreign_flag(arg) || means_something_else(arg);
     }
     None
+}
+
+/// Whether `bun <command>` has `flag` and `bun` doesn't.
+fn is_only_of(command: &[u8], flag: &[u8]) -> bool {
+    let flags = match command_named(command) {
+        Tag::TestCommand => super::arguments::TEST_ONLY_PARAMS,
+        Tag::BuildCommand => super::arguments::BUILD_ONLY_PARAMS,
+        _ => return false,
+    };
+    let is_it = |names: &bun_clap::Names| match name_of(flag) {
+        [b'-', b'-', long @ ..] => names.matches_long(long),
+        [b'-', shorts @ ..] => {
+            (names.short).is_some_and(|it| bun_core::strings::contains_char(shorts, it))
+        }
+        _ => false,
+    };
+    is_foreign_flag(name_of(flag)) && flags.iter().any(|it| is_it(&it.names))
 }
 
 /// Whether `arg` is a flag that `bun` doesn't have, so that the argument after it can be its value.
@@ -326,16 +341,19 @@ pub(crate) fn command_that_reads_like_build() -> Tag {
     }
 }
 
-/// Whether the flags `before` a name choose the packages whose script it is, which gets what follows the name.
-fn chooses_packages(before: &[&[u8]]) -> bool {
-    let typed = || without_values(typed(before));
-    let chooses = |flag: &[u8]| {
+/// Whether the flags `before` a name choose the packages whose script it is.
+fn names_packages(before: &[&[u8]]) -> bool {
+    without_values(typed(before)).any(|flag| {
         matches!(name_of(flag), b"--filter" | b"--workspaces")
             || short_with_value(flag) == Some(b'F')
-    };
+    })
+}
+
+/// [`names_packages`], and the script gets what follows the name.
+fn chooses_packages(before: &[&[u8]]) -> bool {
     // These take what follows for more scripts.
     let runs_several = |flag: &[u8]| matches!(flag, b"--parallel" | b"--sequential");
-    typed().any(chooses) && !typed().any(runs_several)
+    names_packages(before) && !without_values(typed(before)).any(runs_several)
 }
 
 /// Scripts of several packages, whatever this one has, or none.

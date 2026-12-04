@@ -1331,9 +1331,12 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.args.absolute_working_dir = Some(cwd);
     ctx.positionals = slice_to_owned(args.positionals());
     if cmd == CommandTag::TestCommand {
-        // `bun --shell bun test`: this table doesn't know that `bun` is the value of a flag.
-        let before = ctx.positionals.iter().position(|it| &**it == b"test");
-        ctx.positionals.drain(..before.unwrap_or(0));
+        match ctx.positionals.iter().position(|it| &**it == b"test") {
+            // `bun --shell bun test`: this table doesn't know that `bun` is the value of a flag.
+            Some(before) => drop(ctx.positionals.drain(..before)),
+            // `bun --coverage-dir test a.test.ts`
+            None => ctx.positionals.insert(0, Box::from(&b"test"[..])),
+        }
         let typed = ctx.positionals.len();
         for list in args.options(b"--files-from") {
             append_test_files_from(list, &mut ctx.positionals);

@@ -685,8 +685,13 @@ pub fn install_with_manager(
         }
 
         if manager.options.do_.run_scripts() && !manager.options.lockfile_only {
-            let from_args = manager.find_trusted_dependencies_from_update_requests();
-            (manager.lockfile).verify_peers_of_trusted(&manager.options, from_args.keys());
+            let to_run = manager.find_trusted_dependencies_from_update_requests();
+            // A package without scripts is not added to `trustedDependencies`.
+            let metas = manager.lockfile.packages.items_meta();
+            let named: Vec<_> = (manager.update_requests.iter().map(|it| it.package_id))
+                .filter(|id| to_run.contains(id) && metas[*id as usize].has_install_script())
+                .collect();
+            (manager.lockfile).verify_peers_of_trusted(&manager.options, &named, to_run.keys());
         }
 
         if manager.options.security_scanner.is_some() {

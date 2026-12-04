@@ -2838,6 +2838,8 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
       strict: { peerDependencies: { "no-deps": "*" }, scripts },
       host,
       other: { dependencies: { host: "1.0.0" } },
+      helper: { dependencies: alias },
+      parent: { dependencies: { addon: "1.0.0" } },
       "no-deps": {},
       fork: {},
       peer: {},
@@ -2903,6 +2905,10 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
     ["overrides the name with a version", { overrides: { peer: "1.0.0" } }],
     ["overrides the name with a folder", { overrides: { peer: "file:./peer" } }],
     ["overrides another name with the same package", { overrides: { mine: alias.peer } }],
+    ["has another alias in a catalog", { workspaces: { packages: [], catalog: { peer: "npm:fork@1.0.0" } } }],
+    ["extends the dependency with the name", { packageExtensions: { host: { dependencies: { peer: "1.0.0" } } } }],
+    ["extends the dependency with another name", { packageExtensions: { host: { dependencies: { fork: "1.0.0" } } } }],
+    ["extends another package with the name", { packageExtensions: { other: { dependencies: { peer: "1.0.0" } } } }],
   ])("is not for an alias of another dependency if the project %s", async (_, project, trusted = "addon") => {
     using ctx = await setup({ dependencies: alias }, project);
     await ctx.expectResult(["install"], { trusted });
@@ -2926,10 +2932,54 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
     await ctx.expectResult(["install"], {});
   });
 
-  test.each(["dependencies", "overrides"])("can lead to a tarball that the project has in %s too", async field => {
-    const project = { dependencies: both, overrides: {} };
-    using ctx = await setup({ dependencies: { peer: url() } }, { [field]: { ...project[field], peer: url() } });
+  test("is not for an alias in peerDependencies that the project makes optional", async () => {
+    const packageExtensions = { host: { peerDependenciesMeta: { peer: { optional: true } } } };
+    using ctx = await setup({ peerDependencies: alias, dependencies: { helper: "1.0.0" } }, { packageExtensions });
+    await ctx.expectResult(["install"], {});
+  });
+
+  test("is not for a folder of another dependency at the path of a folder of the project", async () => {
+    const host = { dependencies: { peer: "file:peer" }, files: { "peer/package.json": `{ "name": "peer" }` } };
+    using ctx = await setup(host, { dependencies: { ...both, ...host.dependencies } });
+    expect(await ctx.bun("install", "--lockfile-only")).toMatchObject({ exitCode: 0 });
+    await ctx.expectResult(["install"], {});
+  });
+
+  test("can lead to a link of another dependency that overrides replaces", async () => {
+    using ctx = await setup({ dependencies: { peer: "link:../peer" } }, { overrides: { peer: "file:./peer" } });
     await ctx.expectResult(["install"]);
+  });
+
+  test("can lead to a tarball of the project that serves a peer of another dependency", async () => {
+    using ctx = await setup(optionalPeer(url()), { dependencies: { ...both, peer: url("2.0.0") } });
+    await ctx.expectResult(["install"]);
+  });
+
+  test.each([
+    ["overrides the name", { overrides: { peer: "file:./peer" } }, undefined],
+    ["overrides the name for it", { overrides: { host: { peer: "file:./peer" } } }, undefined],
+    ["overrides the name for another package", { overrides: { fork: { peer: "file:./peer" } } }, {}],
+    ["overrides another name", { overrides: { mine: "file:./peer" } }, {}],
+    ["has the path in a rule for another package", { overrides: { fork: folder.dependencies } }, {}],
+    ["has the path in a catalog", { workspaces: { packages: [], catalog: folder.dependencies } }, {}],
+  ])("for a folder of another dependency if the project %s", async (_, project, refused) => {
+    using ctx = await setup(folder, project);
+    await ctx.expectResult(["install"], refused);
+  });
+
+  const fields = ["dependencies", "peerDependencies", "overrides", "catalog"];
+  test.each(fields)("can lead to a tarball that the project has in %s too", async field => {
+    const project = { dependencies: both };
+    const entries = { ...project[field], peer: url() };
+    using ctx = await setup({ dependencies: { peer: url() } }, { workspaces: [], [field]: entries });
+    await ctx.expectResult(["install"]);
+  });
+
+  test("is not for an alias of a tarball of the project", async () => {
+    using ctx = await setup({ dependencies: alias });
+    const dependencies = { ...both, host: `${ctx.registry}host-1.0.0.tgz` };
+    await writeFile(ctx.packageJson, JSON.stringify({ dependencies, trustedDependencies: ["addon"] }));
+    await ctx.expectResult(["install"], {});
   });
 
   test("in upper case", async () => {
@@ -2959,6 +3009,18 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
     await ctx.expectResult(["install"], refused);
   });
 
+  test.each([
+    ["unrelated", "dependencies", undefined],
+    ["unrelated", "overrides", undefined],
+    ["peer", "dependencies", {}],
+    ["peer", "overrides", {}],
+  ])("with a tarball as %j that the project has under its own name in %s", async (name, field, refused) => {
+    const project = { dependencies: { ...both, strict: "1.0.0" }, trustedDependencies: ["strict", "addon"] };
+    const entries = { ...project[field], "no-deps": url() };
+    using ctx = await setup({ dependencies: { [name]: url() } }, { ...project, [field]: entries });
+    await ctx.expectResult(["install"], refused);
+  });
+
   test("can lead to an override that has replaced a workspace", async () => {
     using ctx = await setup({ dependencies: { peer: "1.0.0" } }, { workspaces: ["peer"], trustedDependencies: [] });
     expect(await ctx.bun("install")).toMatchObject({ exitCode: 0 });
@@ -2979,6 +3041,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
     [["install", "--lockfile-only"], ["install", "--frozen-lockfile"], ["addon"]],
     [["install", "--ignore-scripts"], ["install", "--force"], ["addon"]],
     [["install"], ["add", "--trust", "addon@1.0.0"], []],
+    [["install"], ["add", "--trust", "parent@1.0.0"], []],
     [["install"], ["pm", "trust", "addon"], []],
   ])("%j, then %j", async (passes, fails, trustedDependencies) => {
     using ctx = await setup({ dependencies: alias }, { trustedDependencies });
@@ -2988,6 +3051,23 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
     expect(readFileSync(ctx.packageJson, "utf8")).toBe(manifest);
   });
 
+  test.each([
+    [["pm", "trust", "addon", "host"], true, undefined],
+    [["pm", "trust", "--all"], true, undefined],
+    [["pm", "trust", "--all"], false, {}],
+    [["add", "--trust", "addon@1.0.0", "host@1.0.0"], true, undefined],
+    [["add", "--trust", "addon@1.0.0", "host@1.0.0"], false, {}],
+    [["add", "--trust", "addon@1.0.0"], true, {}],
+    [["add", "host@1.0.0"], true, {}, ["addon"]],
+  ])("%j, the dependency has scripts: %j", async (args, hasScripts, refused, trustedDependencies = []) => {
+    const host = { dependencies: alias, ...(hasScripts && { scripts: { postinstall: "echo host" } }) };
+    using ctx = await setup(host, { trustedDependencies });
+    expect(await ctx.bun("install", "--ignore-scripts")).toMatchObject({ exitCode: 0 });
+    await ctx.expectResult(args, refused);
+    if (!refused) await ctx.expectResult(["install", "--frozen-lockfile"]);
+  });
+
+  const catalog = { workspaces: { packages: [], catalog: { peer: "npm:other@^1.0.0" } } };
   test.each([
     ["the registry's package", { peer: "1.0.0" }, {}],
     ["an alias of the registry's package", { peer: "npm:peer@1.0.0" }, {}],
@@ -3003,6 +3083,10 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the name of a peer o
     ["an alias that overrides has too", alias, { overrides: alias }],
     ["an alias that overrides has with another range", alias, { overrides: { peer: "npm:other@^1.0.0" } }],
     ["a folder in overrides", { peer: "1.0.0" }, { overrides: { peer: "file:./peer" } }],
+    ["an alias that a peer has from a catalog", alias, { ...catalog, peerDependencies: { peer: "catalog:" } }],
+    ["an alias that overrides has from a catalog", alias, { ...catalog, overrides: { peer: "catalog:" } }],
+    ["an alias in packageExtensions", {}, { packageExtensions: { host: { dependencies: alias } } }],
+    ["a peer in packageExtensions", {}, { packageExtensions: { host: { peerDependencies: alias } } }],
     ["an alias of a trusted package", alias, { trustedDependencies: ["addon", "host"] }],
     ["an alias for a trusted package", alias, { trustedDependencies: ["addon", "other"] }],
   ])("can lead to %s", async (_, dependencies, project) => {

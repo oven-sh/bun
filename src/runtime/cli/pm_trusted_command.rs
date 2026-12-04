@@ -485,7 +485,7 @@ impl TrustCommand {
         let to_run: Vec<_> = (blocked.iter().filter(|info| info.action != Action::Skip))
             .map(|info| info.package_id)
             .collect();
-        lockfile.verify_peers_of_trusted(&pm.options, &to_run);
+        lockfile.verify_peers_of_trusted(&pm.options, &to_run, &to_run);
 
         if dry_run {
             Self::print_dry_run(lockfile, &blocked, &package_names_to_add);

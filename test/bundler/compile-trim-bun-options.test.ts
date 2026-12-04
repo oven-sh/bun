@@ -202,12 +202,14 @@ test("every option that a compiled executable reads is in one of the lists: it w
       },
     );
 
-    test.each(formsByUse)("%s works where the program uses that client: %s, %s", async (name, form, program) => {
+    test.each(formsByUse)("%s works where the program uses that client: %s, %s", async (_, form, program) => {
       const pair = thatUse.get(program)!;
       expect(await pair.builds).toEqual([wrote("whole"), wrote("trimmed")]);
       // No executable waits for a preconnect or says that it failed: each ends as the program does, whether or not a server answers.
+      // So each has to end by itself, and `started` is not told the name of the option: by that name it ends a start with
+      // --redis-preconnect two seconds after its first words, and on a slow machine that limit would decide this test.
       const ran = { stdout: "hello world function\n", stderr: "", exitCode: 0 };
-      expect(await startedIn([pair.trimmed, pair.whole], name, form)).toEqual([ran, ran]);
+      expect(await startedIn([pair.trimmed, pair.whole], "", form)).toEqual([ran, ran]);
     });
 
     test.each(formsByAllowing)(

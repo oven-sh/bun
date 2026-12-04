@@ -157,8 +157,8 @@ pub enum Option {
     page_commit_on_demand = 40,
     page_max_reclaim = 41,
     page_cross_thread_max_reclaim = 42,
-    /// In KiB. No discard is smaller, and each starts at a multiple of it. `mi_option_arena_purge_min_size` in the header.
-    minimal_purge_size = 44,
+    /// In KiB. No discard is smaller, and each starts at a multiple of it.
+    arena_purge_min_size = 44,
     purge_holes = 56,
 }
 

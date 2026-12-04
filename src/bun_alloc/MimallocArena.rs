@@ -132,7 +132,7 @@ fn discard_pages(start: usize, size: usize) {
 /// The system pages in the shortest discard: one, unless mimalloc is told to discard nothing below a size (2 MiB under
 /// gVisor). Then a discard here is of whole groups of that many pages, each at a multiple of the size, as it is there.
 fn pages_in_shortest_discard(page_size: usize) -> usize {
-    mimalloc::mi_option_get_size(mimalloc::Option::minimal_purge_size)
+    mimalloc::mi_option_get_size(mimalloc::Option::arena_purge_min_size)
         .div_ceil(page_size)
         .max(1)
 }

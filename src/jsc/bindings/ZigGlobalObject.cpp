@@ -398,11 +398,15 @@ void followMemoryWithDiscardSize(JSC::VM& vm)
 // reads the size from mimalloc: JSCInitialize for the pages of a MarkedBlock, bun_alloc::MimallocArena. Not held to it:
 // JIT code and WebAssembly memory, which JSC frees by the page.
 //
-// The cost is memory: what is free inside such a unit stays resident. So the size is in place only while memory is not
-// short, which is where JSC's collector calls it critical (80% of the limit), looked at when a collection ends
+// The cost is memory: what is free inside such a unit stays resident. So the size is taken away while memory is short,
+// which is where JSC's collector calls it critical (80% of the limit), looked at when a collection ends
 // (HeapSizeAfterLastCollection). While it is short mimalloc gives memory back by the page, as on Linux, and each such
-// discard is one more mapping of the host, of which it allows 65530. The pages of a MarkedBlock stay either way: JSC's
-// options cannot change once a VM exists.
+// discard is one more mapping of the host, of which it allows 65530.
+//
+// That is not all of what stays. A process without a VM (bun install, the bundler) has no collection, and keeps the
+// size whatever memory does. A thread other than the one whose collection saw memory get short hands back the free
+// blocks of its pages when it is next idle, and a thread that sleeps from before that point does not. The pages of a
+// MarkedBlock stay either way: JSC's options cannot change once a VM exists.
 //
 // MIMALLOC_ARENA_PURGE_MIN_SIZE in the environment sets another size, which stays whatever memory does ("4KiB": the
 // system page; "2MiB": this one).

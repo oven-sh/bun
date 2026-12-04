@@ -1,5 +1,5 @@
 use crate::fs;
-use crate::package_json::{PackageJSON, SideEffects};
+use crate::package_json::PackageJSON;
 use bun_collections::StringHashMap;
 use bun_options_types::bundle_enums::ModuleType;
 use bun_zstd as _;
@@ -151,7 +151,6 @@ fn init_map() -> StringHashMap<FallbackModule> {
                     // main_fields/browser_map are never read on this code path;
                     // Default::default() fills them safely.
                     source: bun_ast::Source::init_path_string(spec.pkgjson_path, b""),
-                    side_effects: SideEffects::False,
                     ..Default::default()
                 },
                 fs::Path::init_with_namespace_virtual(spec.index_path, b"node", spec.pretty),

@@ -2198,6 +2198,7 @@ impl<'a> Resolver<'a> {
                         result.module_type = options::ModuleType::Cjs;
                         result.package_json = Some(fallback_module.package_json);
                         result.flags.set_is_from_node_modules(true);
+                        result.primary_side_effects_data = SideEffects::NoSideEffectsPureData;
                         return ResultUnion::Success(result);
                     }
 

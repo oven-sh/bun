@@ -75,7 +75,7 @@ export const Response = b.class({
   types: [table.viewType("Response"), table.exactType("$Bindgen.Response")],
   lockedMembers: ["prototype"],
   construct: { args: { body: b.any, init: b.any }, ...js, passStructure: true, length: 0 },
-  internalFields: ["stream", "transform"],
+  internalFields: ["stream", "transform", "signal"],
   proto: {
     arrayBuffer: body.arrayBuffer,
     blob: body.blob,

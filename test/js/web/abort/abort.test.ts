@@ -419,6 +419,59 @@ describe("a signal is not collected while something follows it", () => {
     expect(alive(refs)).toBeLessThanOrEqual(4);
   });
 
+  const endless = () =>
+    Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      fetch: () => new Response(new ReadableStream({ start: controller => controller.enqueue(new Uint8Array(1)) })),
+    });
+
+  test.each([
+    ["an unread response", (response: Response) => () => response.text()],
+    [
+      "text()",
+      (response: Response) =>
+        (
+          text => () =>
+            text
+        )(response.text()),
+    ],
+    [
+      "a stream",
+      (response: Response) =>
+        (
+          body => () =>
+            Array.fromAsync(body)
+        )(response.body!),
+    ],
+  ])("by %s of a fetch()", async (_, consume) => {
+    using server = endless();
+    const started = times(() => follow(signal => fetch(server.url, { signal }).then(consume)));
+    const reads = await Promise.all(started.map(({ used }) => used));
+    await collect();
+    expect(alive(started.map(({ weak }) => weak))).toBe(20);
+    const results = reads.map(read => read().catch(error => error));
+    for (const { weak } of started) weak.deref()!.abort("reason");
+    expect(await Promise.all(results)).toEqual(times(() => "reason"));
+  });
+
+  test.each([
+    ["response", (response: Response) => response],
+    ["stream", (response: Response) => response.body],
+  ])("by a fetch() no more once only a listener holds the unread %s", async (_, derive) => {
+    using server = endless();
+    const refs = await Promise.all(
+      times(async () => {
+        const { signal } = new AbortController();
+        const held = derive(await fetch(server.url, { signal }));
+        signal.addEventListener("abort", () => held);
+        return new WeakRef(signal);
+      }),
+    );
+    await collect();
+    expect(alive(refs)).toBeLessThanOrEqual(4);
+  });
+
   test("by fs.watch()", async () => {
     using dir = tempDir("abort-signal-watch", {});
     const started = times(() => follow(signal => watch(String(dir), { signal }).on("error", () => {})));

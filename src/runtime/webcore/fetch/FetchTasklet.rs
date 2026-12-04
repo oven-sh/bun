@@ -1625,6 +1625,11 @@ impl FetchTasklet {
         if let crate::webcore::readable_stream::Source::Bytes(bytes) = readable.ptr {
             // SAFETY: the caller holds the stream, which owns the live ByteStream. JS thread.
             unsafe { this.response_stream.hold(bytes) };
+            if let Some(signal) = this.abort_signal()
+                && let Some(bytes) = this.response_stream.bytes()
+            {
+                bytes.parent_const().set_owner(signal.to_js(global_this));
+            }
             if let Some(trace) = &this.trace
                 && let Some(bytes) = this.response_stream.bytes()
                 && let Some(source) = bytes.parent_const().this_jsvalue.get().try_get()
@@ -1747,6 +1752,7 @@ impl FetchTasklet {
     fn on_start_buffering_callback(ctx: NonNull<c_void>) {
         let this = Self::from_ctx(ctx);
         this.stay_alive_until_done();
+        this.abort_handle.set_keeps_signal_wrapper(true);
         if this.signal_store.receive_all() {
             this.schedule_receive_resume();
         }
@@ -1901,6 +1907,10 @@ impl FetchTasklet {
         // Response-owned listener so abort still errors the body after this tasklet detaches its own.
         if let Some(signal) = self.abort_signal() {
             Response::attach_abort_signal(&wrapper, &global_this, signal, self.context);
+        }
+        // An unread body ends with the collection of the response or of its stream, which hold the signal.
+        if self.is_waiting_body {
+            self.abort_handle.set_keeps_signal_wrapper(false);
         }
         response_js
     }

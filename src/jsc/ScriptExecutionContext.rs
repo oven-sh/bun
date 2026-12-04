@@ -426,13 +426,9 @@ impl AbortHandle {
         // SAFETY: fn contract.
         let handle = unsafe { &*this };
         handle.unfollow();
-        if keeps_wrapper {
-            handle
-                .pending_signal
-                .set(Some(PendingAbortSignal::new(signal.clone())));
-        }
         let raw = signal.get();
         handle.signal.set(Some(signal));
+        handle.set_keeps_signal_wrapper(keeps_wrapper);
         // SAFETY: the ref just stored keeps `raw` live, and C++ does not touch it after a callback that dropped the ref.
         // The listener is removed (`unfollow`) before the handle moves or drops.
         unsafe { WebCore__AbortSignal__addListener(raw, this.cast(), Self::signal_fired) };
@@ -443,6 +439,12 @@ impl AbortHandle {
         let this = this.cast::<AbortHandle>();
         // SAFETY: fn contract.
         unsafe { ((*this).on_abort)(this, AbortCause::Signal(reason)) }
+    }
+
+    /// Off while the owner's work ends only when something that a listener may hold is collected.
+    pub fn set_keeps_signal_wrapper(&self, keeps: bool) {
+        let signal = self.signal.get().clone().filter(|_| keeps);
+        self.pending_signal.set(signal.map(PendingAbortSignal::new));
     }
 
     /// Stop following the signal and release it.

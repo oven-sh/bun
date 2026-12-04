@@ -15,7 +15,7 @@ crate::declare_scope!(strings, hidden);
 /// the `reserve + set_len + copy_u8_into_u16` triple repeated across the
 /// UTF-8→UTF-16 paths into one audited block.
 #[inline]
-fn append_u8_as_u16(dst: &mut Vec<u16>, src: &[u8]) {
+pub(super) fn append_u8_as_u16(dst: &mut Vec<u16>, src: &[u8]) {
     if src.is_empty() {
         return;
     }
@@ -742,20 +742,133 @@ fn non_ascii_utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<
     .then_some(out)
 }
 
+/// For text that has an ill-formed sequence somewhere: hands the well-formed runs to simdutf, so that
+/// only what is around the errors is decoded one code point at a time. `out` has room for one unit
+/// for each byte of `remaining`.
+pub(super) struct ValidRuns {
+    /// No run is looked for until this few bytes remain.
+    retry_at: usize,
+    /// Bytes to wait after the next search that does not pay.
+    pause: usize,
+}
+
+impl ValidRuns {
+    /// A shorter run is not worth the calls.
+    const SHORTEST: usize = 32;
+    /// A search pays by the bytes that a run has beyond its units: the caller copies ASCII as fast.
+    const LEAST_GAIN: usize = 32;
+    const SHORTEST_PAUSE: usize = 256;
+    const LONGEST_PAUSE: usize = 4096;
+
+    /// `valid` is where simdutf found the first error of `remaining`, and `gain` is the bytes that
+    /// `remaining` has beyond its units.
+    pub(super) fn first(
+        out: &mut Vec<u16>,
+        remaining: &mut &[u8],
+        valid: usize,
+        gain: usize,
+    ) -> Self {
+        let retry_at = remaining.len().saturating_sub(valid.saturating_add(1));
+        if gain >= remaining.len() / 16 {
+            Self::append(out, remaining, valid);
+        }
+        Self {
+            retry_at,
+            pause: Self::SHORTEST_PAUSE,
+        }
+    }
+
+    /// To be called after a well-formed non-ASCII sequence.
+    #[inline]
+    pub(super) fn next(&mut self, out: &mut Vec<u16>, remaining: &mut &[u8]) {
+        if crate::FeatureFlags::USE_SIMDUTF
+            && remaining.len() <= self.retry_at
+            && remaining.len() >= Self::SHORTEST
+            && non_ascii_sequence_length(remaining[0]) != 0
+        {
+            self.search(out, remaining);
+        }
+    }
+
+    fn search(&mut self, out: &mut Vec<u16>, remaining: &mut &[u8]) {
+        let res = simdutf::validate::with_errors::utf8(remaining);
+        let valid = if res.is_successful() {
+            remaining.len()
+        } else {
+            res.count
+        };
+        let units_before = out.len();
+        if Self::append(out, remaining, valid)
+            && valid.saturating_sub(out.len() - units_before) >= Self::LEAST_GAIN + valid / 16
+        {
+            self.pause = Self::SHORTEST_PAUSE;
+        } else {
+            self.retry_at = remaining.len().saturating_sub(self.pause);
+            self.pause = (self.pause * 2).min(Self::LONGEST_PAUSE);
+        }
+    }
+
+    /// Moves past the first `valid` bytes only if it appended them. Another thread may be writing to
+    /// the bytes: the output bound does not depend on them, and `valid` can be past their end.
+    fn append(out: &mut Vec<u16>, remaining: &mut &[u8], valid: usize) -> bool {
+        if valid < Self::SHORTEST {
+            return false;
+        }
+        let Some((run, rest)) = remaining.split_at_checked(valid) else {
+            return false;
+        };
+        let appended = crate::vec::append_with(out, usize::MAX, |out| {
+            WithUtf16Len::utf8_worst_case(run, out.capacity()).is_some_and(|input| {
+                simdutf::convert::utf8::to::utf16::with_errors::le(input, out).is_successful()
+            })
+        });
+        if appended {
+            *remaining = rest;
+        }
+        appended
+    }
+}
+
+/// How many bytes at the end of `bytes` more input could make a well-formed sequence.
+fn incomplete_utf8_tail_len(bytes: &[u8]) -> usize {
+    let last = &bytes[bytes.len().saturating_sub(3)..];
+    // No sequence continues with such a byte, so one starts there whatever comes before it.
+    let Some(lead) = last.iter().rposition(|&byte| byte >= 0xC0) else {
+        return 0;
+    };
+    let tail = &last[lead..];
+    if non_ascii_sequence_length(tail[0]) as usize > tail.len()
+        && convert_utf8_bytes_into_utf16(tail).can_buffer
+    {
+        tail.len()
+    } else {
+        0
+    }
+}
+
 pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: bool>(
     bytes: &[u8],
 ) -> Result<(DecodedUtf8, [u8; 3], u8), ToUTF16Error> {
     let Some(first_non_ascii_idx) = super::first_non_ascii_usize(bytes) else {
         return Ok((DecodedUtf8::Ascii, [0; 3], 0));
     };
-    let (whole, buffered, buffered_len) = match bytes {
-        [whole @ .., lead @ (0xC2 | 0xC3)] if !FLUSH => (whole, [*lead, 0, 0], 1),
-        _ => (bytes, [0; 3], 0),
+    let buffered_len = if FLUSH {
+        0
+    } else {
+        incomplete_utf8_tail_len(bytes)
     };
-    if let Some(latin1) = utf8_to_latin1(whole, first_non_ascii_idx) {
+    let (bytes, tail) = bytes.split_at(bytes.len() - buffered_len);
+    let mut buffered = [0; 3];
+    buffered[..buffered_len].copy_from_slice(tail);
+    let buffered_len = u8::try_from(buffered_len).expect("int cast");
+    // Another thread may have written a lead byte in front of it since.
+    let first_non_ascii_idx = first_non_ascii_idx.min(bytes.len());
+    if let Some(latin1) = utf8_to_latin1(bytes, first_non_ascii_idx) {
         return Ok((DecodedUtf8::Latin1(latin1), buffered, buffered_len));
     }
 
+    let mut first_error_idx = 0;
+    let mut gain = 0;
     let mut output: Vec<u16> = if crate::FeatureFlags::USE_SIMDUTF {
         'output: {
             let input = WithUtf16Len::utf8(bytes);
@@ -778,7 +891,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
                     bytes.len(),
                     out_length
                 );
-                return Ok((DecodedUtf8::Utf16(out), [0; 3], 0));
+                return Ok((DecodedUtf8::Utf16(out), buffered, buffered_len));
             }
 
             // SAFETY: simdutf converts sequentially and the first error is at or
@@ -786,6 +899,8 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
             // code units (one per ASCII prefix byte, `<= out_length`) are
             // initialised; keep exactly those.
             unsafe { out.set_len(first_non_ascii_idx) };
+            first_error_idx = res.count;
+            gain = bytes.len().saturating_sub(out_length);
             break 'output out;
         }
     } else {
@@ -806,7 +921,13 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
         .try_reserve(remaining.len())
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
 
-    let mut non_ascii: Option<u32> = Some(0);
+    let mut valid_runs = ValidRuns::first(
+        &mut output,
+        &mut remaining,
+        first_error_idx.saturating_sub(start),
+        gain,
+    );
+    let mut non_ascii = first_non_ascii(remaining);
     while let Some(i) = non_ascii {
         let i = i as usize;
         {
@@ -814,37 +935,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
             remaining = &remaining[i..];
         }
 
-        let sequence: [u8; 4] = match remaining.len() {
-            0 => unreachable!(),
-            1 => [remaining[0], 0, 0, 0],
-            2 => [remaining[0], remaining[1], 0, 0],
-            3 => [remaining[0], remaining[1], remaining[2], 0],
-            _ => remaining[..4].try_into().expect("infallible: size matches"),
-        };
-
-        let converted_length = non_ascii_sequence_length(sequence[0]);
-
-        let converted =
-            convert_utf8_bytes_into_utf16_with_length(sequence, converted_length, remaining.len());
-
-        if !FLUSH {
-            if converted.fail
-                && converted.can_buffer
-                && (converted_length as usize) > remaining.len()
-            {
-                let buffered: [u8; 3] = match remaining.len() {
-                    1 => [remaining[0], 0, 0],
-                    2 => [remaining[0], remaining[1], 0],
-                    3 => [remaining[0], remaining[1], remaining[2]],
-                    _ => unreachable!(),
-                };
-                return Ok((
-                    DecodedUtf8::Utf16(output),
-                    buffered,
-                    u8::try_from(remaining.len()).expect("int cast"),
-                ));
-            }
-        }
+        let converted = convert_utf8_bytes_into_utf16(remaining);
 
         if FAIL_IF_INVALID {
             if converted.fail {
@@ -857,6 +948,10 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
 
         // #define U16_LENGTH(c) ((uint32_t)(c)<=0xffff ? 1 : 2)
         push_codepoint_utf16(&mut output, converted.code_point);
+
+        if !converted.fail {
+            valid_runs.next(&mut output, &mut remaining);
+        }
 
         non_ascii = first_non_ascii(remaining);
     }
@@ -871,7 +966,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
         bytes.len(),
         output.len()
     );
-    Ok((DecodedUtf8::Utf16(output), [0; 3], 0))
+    Ok((DecodedUtf8::Utf16(output), buffered, buffered_len))
 }
 
 #[inline]

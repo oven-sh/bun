@@ -249,15 +249,7 @@ function checkEngineFeatures(engine: EngineDeclarations, features: FeatureModel)
   problems.throwIfAny();
 }
 
-interface BuiltTable {
-  engine: EngineDeclarations;
-  schema: Schema;
-  features: FeatureModel;
-  model: TableModel;
-}
-
-/** What generate() writes its code from. It writes nothing: a caller that wants the model alone runs no emitter. */
-export async function buildTable(options: GenerateOptions): Promise<BuiltTable> {
+export async function generate(options: GenerateOptions): Promise<GeneratedFiles> {
   registerLibraryModule();
   const problems = new Problems();
   const engine = await loadEngine(options, problems);
@@ -274,11 +266,6 @@ export async function buildTable(options: GenerateOptions): Promise<BuiltTable> 
     engineFiles: engine.engineFiles,
     syntaxUses: collectSyntaxUses(options.bunRoot, engine.engineFiles),
   });
-  return { engine, schema, features, model };
-}
-
-export async function generate(options: GenerateOptions): Promise<GeneratedFiles> {
-  const { engine, schema, features, model } = await buildTable(options);
 
   const {
     engine: engineCode,

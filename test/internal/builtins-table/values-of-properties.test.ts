@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunExe, isASAN } from "harness";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { Schema } from "../../../src/codegen/aot-schema/load.ts";
 import { buildEntries, ModelBuilder } from "../../../src/codegen/builtins/build-entries.ts";
 import { undescribedProperties } from "../../../src/codegen/builtins/check-dependencies.ts";
@@ -13,7 +12,6 @@ import {
 } from "../../../src/codegen/builtins/declarations.ts";
 import * as b from "../../../src/codegen/builtins/lib.ts";
 import type { ModelBuiltin, ModelModule } from "../../../src/codegen/builtins/model.ts";
-import { engineDirectory, engineFiles as generated, generatorEnv } from "./engine-files.ts";
 
 const bunRoot = resolve(import.meta.dir, "..", "..", "..");
 const path = "process.member";
@@ -124,36 +122,4 @@ test("the count takes the properties of native code of which nothing is written,
   expect(undescribedProperties({ builtins, modules })).toEqual([counted]);
 });
 
-// It goes down with each property that somebody describes, and then so does this number. One that goes up is a property that a program reads as a value nobody knows.
-const mostUndescribedProperties = 140;
-
-test.skipIf(generated === undefined)(
-  "no property that native code fills has been added without its value",
-  async () => {
-    // The fixture builds the model that the generator writes its tables from, and writes none: every-build-configuration.test.ts runs the whole generator.
-    await using counter = Bun.spawn({
-      cmd: [
-        bunExe(),
-        join(import.meta.dir, "values-of-properties-fixture.ts"),
-        `--prebuilt-generated=${generated}`,
-        `--engine-directory=${engineDirectory}`,
-      ],
-      cwd: bunRoot,
-      env: generatorEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      counter.stdout.text(),
-      counter.stderr.text(),
-      counter.exited,
-    ]);
-    const errors = stderr.split("\n").filter(line => line !== "" && !line.startsWith("builtins table:"));
-    expect({ errors, exitCode }).toEqual({ errors: [], exitCode: 0 });
-    const undescribed: string[] = JSON.parse(stdout);
-    expect(undescribed.length, `nothing describes the value of:\n${undescribed.join("\n")}`).toBeLessThanOrEqual(
-      mostUndescribedProperties,
-    );
-  },
-  isASAN ? 300_000 : 120_000,
-);
+// The count of the real table has its limit in every-build-configuration.test.ts, which runs the generator.

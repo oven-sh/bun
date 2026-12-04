@@ -7600,20 +7600,19 @@ impl<'s> Files<'s> {
         if !is_lib || options.keeps_library_text {
             hir.text = text;
         }
+        // `isFileProbablyExternalModule`
+        if !hir.has_module_syntax && hir.rare_syntax & hir::rare::IMPORT_META != 0 {
+            let is_import_meta = |e: &hir::Expr| matches!(e.kind, hir::ExprKind::ImportMeta);
+            hir.has_module_syntax = hir.exprs.iter().any(is_import_meta);
+        }
         // `getExternalModuleIndicator`: the other conditions that make a file without imports or
         // exports a module.
         if !hir.has_module_syntax && hir.kind != FileKind::Declaration {
-            let (mut has_import_meta, mut has_jsx) = (false, false);
-            for e in &hir.exprs {
-                has_import_meta |= matches!(e.kind, hir::ExprKind::ImportMeta);
-                has_jsx |= matches!(e.kind, hir::ExprKind::Jsx(_));
-            }
-            // Syntax in the file indicates it: `import.meta`, or a JSX tag that imports its
-            // factory.
-            let is_indicated_by_syntax = has_import_meta
-                || options.module_detection == ModuleDetection::Auto
-                    && has_jsx
-                    && options.jsx_imports_its_factory;
+            let has_jsx = (hir.exprs.iter()).any(|e| matches!(e.kind, hir::ExprKind::Jsx(_)));
+            // Syntax in the file indicates it: a JSX tag that imports its factory.
+            let is_indicated_by_syntax = options.module_detection == ModuleDetection::Auto
+                && has_jsx
+                && options.jsx_imports_its_factory;
             // `moduleDetection: force`, `isFileForcedToBeModuleByFormat`: the file itself is the
             // external module indicator.
             let detection = match hir.only_declares() {

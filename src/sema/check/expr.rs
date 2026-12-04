@@ -4574,6 +4574,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
+        let unmarked_rejections = self.unmarked_rejections;
         self.context_checking.checks[checking].assigned_parameter_count = f.params.len();
         let lacks_first_look = self.expected == Requested::Types
             && self.task.file == Some(file)
@@ -4627,7 +4628,16 @@ impl<'p, 's> Checker<'p, 's> {
         self.end_recheck(outer);
         let assigned_this = self.context_checking.checks[checking].assigned_this;
         self.context_checking.pop();
-        if is_check_final {
+        // Behind a barrier (`eager`), a cycle isn't marked, and the query TypeScript makes instead of the one in progress there
+        // makes the first look at the return type.
+        let is_interrupted = self.unmarked_rejections != unmarked_rejections
+            && contextual_signature.is_some()
+            && f.ret.is_none()
+            && self
+                .innermost_barrier()
+                .is_some_and(|at| at < self.frames.len())
+            && !is_context_sensitive;
+        if is_check_final && !is_interrupted {
             (self.p.context_checked).insert(&self.task, (file, func), assigned, Stored::new());
             self.context_checked_here.insert((file, func));
             if let Some(this) = assigned_this {
@@ -4635,6 +4645,10 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.p.pat_types).insert(&self.task, name, (this, false), Stored::new());
             }
         } else if let Some(at) = self.fully_marked.outermost_tainted(&self.frames) {
+            let barrier = self
+                .innermost_barrier()
+                .filter(|&at| is_interrupted && at < self.frames.len());
+            let at = barrier.map_or(at, |barrier| barrier.max(at));
             let serial = self.frames[at].serial;
             let under = (at, serial, (file, func), assigned, assigned_this);
             self.context_checked_under.push(under);

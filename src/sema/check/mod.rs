@@ -913,6 +913,7 @@ impl<'s> Program<'s> {
             cut_parameters: 0,
             loop_values: Vec::new(),
             unmarked_rejections: 0,
+            interrupted_barrier: None,
             non_circular_returns: Vec::new(),
             any_returns_in_resolution: 0,
             comparisons_waiting_for_returns: Vec::new(),
@@ -2323,6 +2324,9 @@ pub struct Checker<'p, 's> {
     /// How many cycles `mark_cycle_from` has left unmarked because of `eager`. If it grows during a
     /// walk of a loop, tsgo doesn't make that walk. See `Flow::Loop` in `flow_type`.
     unmarked_rejections: u64,
+    /// The index and the serial of the outermost barrier in progress that a cycle hasn't been marked for, and the serial of the
+    /// innermost frame at the last such cycle.
+    interrupted_barrier: Option<(usize, u64, u64)>,
     /// The index in `stack` from which a query counts as in progress.
     resolution_start: usize,
     /// Number of times frames were marked non-cacheable for any reason except `mark_tainted_by_pattern_from`.
@@ -4419,6 +4423,45 @@ impl<'p, 's> Checker<'p, 's> {
         self.eager.contains(&i) && !self.loop_values.contains(&i)
     }
 
+    /// Call for a cycle that isn't marked because of a barrier at or above `stack[i]`.
+    fn note_interrupted_barrier(&mut self, i: usize) {
+        let barrier = match self.is_requested_eagerly(i) {
+            true => Some(i),
+            false => self
+                .eager
+                .iter()
+                .copied()
+                .find(|at| *at > i && !self.loop_values.contains(at)),
+        };
+        let first_predicate = self.predicate_floors.first().copied().unwrap_or(usize::MAX);
+        let Some(barrier) = barrier.filter(|&at| at < self.frames.len() && first_predicate <= at)
+        else {
+            return;
+        };
+        let innermost = self.frames.last().map_or(0, |frame| frame.serial);
+        let around = self.interrupted_barrier.filter(|it| {
+            it.0 < barrier
+                && self
+                    .frames
+                    .get(it.0)
+                    .is_some_and(|frame| frame.serial == it.1)
+        });
+        let (barrier, serial) =
+            around.map_or((barrier, self.frames[barrier].serial), |it| (it.0, it.1));
+        self.interrupted_barrier = Some((barrier, serial, innermost));
+    }
+
+    /// True if a cycle hasn't been marked because of a barrier that's still there, below `stack[i]`, since `stack[i]` was entered.
+    /// TypeScript makes another query instead of the one behind the barrier, and that one closes that cycle first.
+    fn is_interrupted_since(&self, i: usize) -> bool {
+        self.interrupted_barrier
+            .is_some_and(|(barrier, serial, innermost)| {
+                barrier < i
+                    && self.frames[barrier].serial == serial
+                    && self.frames[i].serial <= innermost
+            })
+    }
+
     /// `pushTypeResolution` when the query is already in progress at `i`. Every resolution from
     /// there up is in the cycle and resolves to `any`. Returns false and marks nothing if
     /// TypeScript doesn't search that far down, or wouldn't have made the query.
@@ -4433,6 +4476,11 @@ impl<'p, 's> Checker<'p, 's> {
             || barriers > loop_values
             || barriers > 0 && !self.is_cycle_of_initializers(i)
         {
+            self.unmarked_rejections += 1;
+            self.note_interrupted_barrier(i);
+            return false;
+        }
+        if self.is_interrupted_since(i) {
             self.unmarked_rejections += 1;
             return false;
         }

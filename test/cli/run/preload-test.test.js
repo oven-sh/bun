@@ -217,7 +217,7 @@ plugin({
         env: bunEnv,
       });
 
-      expect(stderr.toString()).toContain("preload not found ");
+      expect(stderr.toString()).toContain("preload not found: ");
       expect(stdout.toString()).toBe("");
       expect(exitCode).toBe(1);
     }
@@ -276,7 +276,7 @@ plugin({
     test("reports a later one that is missing", async () => {
       expect(await run({ "first.js": `console.log("first");` })).toEqual({
         stdout: "first\n",
-        stderr: expect.stringContaining('error: preload not found "./second.js"'),
+        stderr: expect.stringContaining('error: preload not found: "./second.js"'),
         exitCode: 1,
       });
     });
@@ -359,7 +359,7 @@ plugin({
       expect(await stderr("error: from first.js")).toContain("error: from first.js");
       rmSync(join(String(dir), "first.js"));
       writeFileSync(join(String(dir), "main.js"), `console.log("main ran");`);
-      expect(await stderr('preload not found "./first.js"')).toContain('preload not found "./first.js"');
+      expect(await stderr('preload not found: "./first.js"')).toContain('preload not found: "./first.js"');
       writeFileSync(join(String(dir), "first.js.new"), `console.log("first ran");`);
       renameSync(join(String(dir), "first.js.new"), join(String(dir), "first.js"));
       writeFileSync(join(String(dir), "main.js"), `console.log("main ran");`);

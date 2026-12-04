@@ -88,8 +88,9 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // A second exception: the engine of WebKit 8156ba68efab has 417,496 bytes more that an executable keeps, 376,536 of them in a trimmed one, and both bounds
 // went up by that. Before oven-sh/bun#48478 they measured 68,847,648 and 26,351,648 with it, against 68,430,152 and 25,975,112 with the engine before it.
 // Both restated with oven-sh/WebKit#1036: they measured 69,803,456 and 27,164,096.
-// The first went up by what oven-sh/bun#49286 adds: it measured 70,216,169, against 69,777,815 without it.
-const mostMappedBytes: Record<string, number> = { "": 70_590_000, "--trim": 27_340_000 };
+// The first went up by 260,000 with oven-sh/bun#49771: it measured 70,170,933 with zip, against 69,908,867 without.
+// And by 440,000 with oven-sh/bun#49286: it measured 70,216,169 with OpenTelemetry, against 69,777,815 without.
+const mostMappedBytes: Record<string, number> = { "": 70_850_000, "--trim": 27_340_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
 // And once with oven-sh/bun#47605, from what CI measured there and 1%: 23,755,040.

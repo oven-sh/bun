@@ -713,11 +713,13 @@ function onClientHandshake(self, socket, success, verifyError) {
     // Unlike Node, don't gate on !isSessionReused(): BoringSSL keeps the peer
     // chain on a resumed SSL_SESSION, so re-check it against this servername.
     // The gate alone is the cross-servername resume of CVE-2026-48934.
-    const { checkServerIdentity } = self[bunTLSConnectOptions];
+    const { checkServerIdentity, builtinCheckServerIdentity } = self[bunTLSConnectOptions];
     if (!verifyError && typeof checkServerIdentity === "function") {
       const options = self[kConnectOptions];
       const hostname = self.servername || options?.host || options?.socket?._host || self._host || "localhost";
-      const cert = self.getPeerCertificate(true);
+      // The builtin check reads the leaf alone. Only its error carries the chain.
+      const leaf = checkServerIdentity === builtinCheckServerIdentity && self.getPeerCertificate(false);
+      const cert = (!leaf || checkServerIdentity(hostname, leaf)) && self.getPeerCertificate(true);
       if (cert) {
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1671. After TLSSocket#connect() the callback can be the constructor's, and then `options` is not its owner.
         const receiver =

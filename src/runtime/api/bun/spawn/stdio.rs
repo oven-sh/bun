@@ -285,12 +285,12 @@ impl Stdio {
                     0 => {}
                     1 => {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stdout yet. For now, do .stdout"
+                            "ReadableStream cannot be used for stdout yet. Use \"pipe\" and read subprocess.stdout instead"
                         )));
                     }
                     2 => {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stderr yet. For now, do .stderr"
+                            "ReadableStream cannot be used for stderr yet. Use \"pipe\" and read subprocess.stderr instead"
                         )));
                     }
                     _ => {

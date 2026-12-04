@@ -424,13 +424,13 @@ describe("bun test", () => {
       const stderr = runTest({
         args: ["--timeout", "foo"],
       });
-      expect(stderr).toContain("Invalid timeout");
+      expect(stderr).toContain("Invalid --timeout");
     });
     test("must provide non-negative timeout", () => {
       const stderr = runTest({
         args: ["--timeout", "-1"],
       });
-      expect(stderr).toContain("Invalid timeout");
+      expect(stderr).toContain("Invalid --timeout");
     });
     // TODO: https://github.com/oven-sh/bun/issues/8069
     // This test crashes, which will pass because stderr contains "timed out"
@@ -2533,7 +2533,7 @@ describe.concurrent("test file discovery (scanner)", () => {
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-    expect(stderr).toContain("Failed to scan non-existent root directory");
+    expect(stderr).toMatch(/error: the test root directory .* does not exist/);
     expect(exitCode).toBe(1);
   });
 
@@ -3609,8 +3609,9 @@ test("reports a bunfig [test] root longer than the path buffer like a missing di
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-  expect(stderr).toContain("Failed to scan non-existent root directory for tests:");
+  expect(stderr).toContain("error: the test root directory ");
   expect(stderr).toContain(root);
+  expect(stderr).toContain(" does not exist");
   expect(exitCode).toBe(1);
 });
 

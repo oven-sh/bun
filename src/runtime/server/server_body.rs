@@ -1495,12 +1495,16 @@ where
         let global = cx.global();
         let topic = topic.to_js();
         if topic.is_undefined_or_null() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected string")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "server.publish() expects a topic string as its first argument"
+            )));
         }
         let topic_view = topic.to_js_string_view(global)?;
         let topic = topic_view.to_utf8();
         let Some((data, rest)) = rest.split_first() else {
-            return Err(global.throw_invalid_arguments(format_args!("Missing argument")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "server.publish() expects a message as its second argument"
+            )));
         };
         let compress = rest
             .first()
@@ -1533,8 +1537,9 @@ where
         request: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let request = request.as_class_ref::<Request>().ok_or_else(|| {
-            cx.global()
-                .throw_invalid_arguments(format_args!("Expected Request object"))
+            cx.global().throw_invalid_arguments(format_args!(
+                "server.requestIP() expects a Request object"
+            ))
         })?;
         if self.config.get().address.is_unix() {
             return Ok(JSValue::NULL);

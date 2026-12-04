@@ -492,6 +492,7 @@ unsafe extern "C" {
         entered: &mut *const JSGlobalObject,
     ) -> JSValue;
     safe fn Bun__ModuleGraph__enterRootContext(global: &JSGlobalObject) -> JSValue;
+    safe fn Bun__ModuleGraph__leaveEnteredContexts(global: &JSGlobalObject) -> JSValue;
     safe fn Bun__ModuleGraph__leaveContext(global: &JSGlobalObject, previous: JSValue);
     /// ModuleGraph.cpp: deliver an uncaught exception to the `onError` of the `Bun.ModuleGraph` in
     /// whose context it was thrown (the `Exception` carries it; a bare value: the context that is
@@ -1203,6 +1204,17 @@ impl VirtualMachine {
             }
         }
         scope
+    }
+
+    /// With no script on the stack: while the guard lives nothing is entered, as at the top of the event loop.
+    pub(crate) fn leave_entered_contexts(&self) -> ContextScope<'_> {
+        ContextScope {
+            vm: self,
+            context: self.root_context.id(),
+            previous: Bun__ModuleGraph__leaveEnteredContexts(self.global()),
+            entered: self.global.get().cast_const(),
+            previous_entered: self.entered_context.take(),
+        }
     }
 
     /// Whether the running script may name by number (a timer id) something `owner`'s script
@@ -4334,7 +4346,7 @@ impl VirtualMachine {
             reason
         } else {
             Ok(global.create_error_instance(format_args!(
-                "Error occurred loading entry point: {}",
+                "Could not load the entry point: {}",
                 err.name(),
             )))
         };

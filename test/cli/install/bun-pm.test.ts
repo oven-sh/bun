@@ -2523,7 +2523,7 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
 
     const { stdout, stderr, exitCode } = await runPm(String(dir), ["cache", "rm"], { BUN_INSTALL_CACHE_DIR: tooLong });
 
-    expect(stderr).toContain("ENAMETOOLONG getting cache directory");
+    expect(stderr).toContain("error: could not get the cache directory: ENAMETOOLONG");
     expect(stdout).toBe("");
     expect(exitCode).toBe(1);
     expect(await exists(join(String(dir), "node_modules"))).toBeFalse();
@@ -3561,7 +3561,7 @@ describe.concurrent("usage text keeps its indent", () => {
     expect(lines).toContain("  bun pm default-trusted      print the default trusted dependencies list");
 
     expect([bare.stderr, help.stderr]).toEqual(["", ""]);
-    expect(unknown.stderr).toBe('\nerror: "no-such-subcommand" unknown command\n');
+    expect(unknown.stderr).toBe('\nerror: unknown command "no-such-subcommand"\n');
     expect([bare.exitCode, help.exitCode, unknown.exitCode]).toEqual([0, 0, 1]);
   });
 

@@ -548,6 +548,18 @@ extern "C" void Bun__ModuleGraph__leaveContext(JSGlobalObject* lexicalGlobalObje
     leaveModuleGraphContext(defaultGlobalObject(lexicalGlobalObject), JSValue::decode(previous));
 }
 
+// VirtualMachine::leave_entered_contexts. Returns the async context to restore. Empty: nothing to do.
+extern "C" EncodedJSValue Bun__ModuleGraph__leaveEnteredContexts(JSGlobalObject* lexicalGlobalObject)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    ASSERT(!globalObject->vm().entryScope);
+    JSValue entered = moduleGraphAsyncContextAtEventLoop(globalObject);
+    if (entered.isUndefined())
+        return JSValue::encode(JSValue());
+    leaveModuleGraphContext(globalObject, jsUndefined());
+    return JSValue::encode(entered);
+}
+
 bool shouldDropCallbackOfStoppedModuleGraph(Zig::GlobalObject* globalObject, JSValue asyncContext)
 {
     auto* state = globalObject->m_moduleGraphs.get();

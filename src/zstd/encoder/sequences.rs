@@ -438,7 +438,10 @@ impl Sequences {
         vec::clear_for(&mut self.marks, pieces + usize::from(pieces != 0))?;
         if self.are_coded {
             let last = block.get(end as usize..).ok_or(Error::Internal)?;
-            self.literals.extend_from_slice(last);
+            // Longer copies can crawl on Zen 3 and 4.
+            for piece in last.chunks(2048) {
+                self.literals.extend_from_slice(piece);
+            }
             self.literals_end = self.literals.len();
             return Ok(());
         }

@@ -292,7 +292,7 @@ test.concurrent.each(cases)("%s", async (_, kind, entry, command, isCorrect) => 
   // `--no-bundle` prints the program to stdout.
   const printed = command === "bun build --no-bundle --check" ? stderr : stdout + stderr;
   expect({
-    codes: [...new Set(printed.match(/\bTS\d+/g))],
+    codes: [...new Set(printed.match(/\bTS\d+(?=:)/g))],
     mentionsFile: printed.includes(entry.wrong),
     ran: command === "bun --check" && stdout.includes("it ran"),
     exitCode,

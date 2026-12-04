@@ -1588,6 +1588,10 @@ impl<'s> Checker<'_, 's> {
             // finds it resolved, or being resolved. The first use of a module decides whether it
             // has a synthetic `default`.
             StmtKind::Import(x) => {
+                let files = self.files();
+                if files.module_of_specifier(file, hir[x].spec) == Some(files.file_symbol(file)) {
+                    self.note_look_at_export_equals(file);
+                }
                 let scope = bound.import_scope[x.idx()];
                 if scope.is_some() {
                     let locals = bound.scopes[scope.idx()].locals;

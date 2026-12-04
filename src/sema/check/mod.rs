@@ -950,6 +950,7 @@ impl<'s> Program<'s> {
             mapped_constraints_in_progress: Vec::new(),
             mapped_props_reentered_through_members: Vec::new(),
             serialization_level: 0,
+            discards_errors_of_export_equals: None,
             flow_type_cache: Default::default(),
             flow_type_cache_depth: usize::MAX,
             flow_invocation_count: 0,
@@ -2884,6 +2885,9 @@ pub struct Checker<'p, 's> {
     /// `c.serializationLevel`: how many `TypeToString` calls are in progress, counting those whose
     /// resolutions are made eagerly.
     serialization_level: u32,
+    /// Whether `addDiagnostic` discards the errors of the first call that resolves the `export =` of `task.file`. `None`
+    /// before that call.
+    discards_errors_of_export_equals: Option<bool>,
     instantiation_depth: u32,
     /// `instantiationCount`: the instantiations computed since the last statement, type node or expression check began.
     instantiation_count: u32,

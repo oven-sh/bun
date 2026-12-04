@@ -1509,11 +1509,21 @@ impl Checker<'_, '_> {
         self.check_import_attributes(cx, s, spec, is_type_only);
     }
 
+    /// `getSuggestedSymbolForNonexistentSymbol` resolves the exports of `file` that are aliases.
+    pub(super) fn note_look_at_export_equals(&mut self, file: FileId) {
+        if self.task.file == Some(file) && self.discards_errors_of_export_equals.is_none() {
+            let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
+            self.discards_errors_of_export_equals = Some(is_discarded);
+        }
+    }
+
     /// `checkExternalModuleExports` resolves the `export =` of the file, which `checkExportAssignment` doesn't get to if
     /// it's misplaced.
     pub(super) fn resolve_misplaced_export_equals(&mut self, file: FileId) {
         // `leave_unvisited`
-        if self.never_checked.borrow().is_empty() {
+        if self.never_checked.borrow().is_empty()
+            || self.discards_errors_of_export_equals == Some(true)
+        {
             return;
         }
         let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());

@@ -332,6 +332,7 @@ impl Checker<'_, '_> {
         self.find_left_out_ranges(file);
         self.clear_dead_code_ranges();
         self.unknown_symbols.clear();
+        self.discards_errors_of_export_equals = None;
         self.functions_marked_in_messages.clear();
         self.alias_targets_reported.clear();
         self.signatures_resolved_with_errors_discarded.clear();
@@ -1543,6 +1544,7 @@ impl Checker<'_, '_> {
             self.keep_until_checked();
         }
         self.keep_unreached_jsdoc_until_checked(file, hir[e].pos);
+        self.note_look_at_export_equals(file);
         if self.task.file == Some(file) {
             let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
             let key = (file, hir[e].pos);
@@ -2492,6 +2494,7 @@ impl Checker<'_, '_> {
         names: Span<NameId>,
         meaning: SymFlags,
     ) {
+        self.note_look_at_export_equals(file);
         let hir = self.hir(file);
         let Some(first) = names.iter().next() else {
             return;

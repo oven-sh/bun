@@ -616,6 +616,7 @@ describe.concurrent("the thread that runs macros", () => {
       "m.ts": `
         process.nextTick(() => {});
         export ${kind} m() {
+          // A caller that goes on too early prints first.
           queueMicrotask(() => (Bun.sleepSync(100), console.log("microtask")));
           process.nextTick(() => console.log("tick"));
           return typeof globalThis.fromProgram;
@@ -634,6 +635,7 @@ describe.concurrent("the thread that runs macros", () => {
         import { existsSync } from "node:fs";
         let calls = 0;
         export function m() {
+          // Nothing tells that the other calls are queued.
           if (++calls === 2) Bun.sleepSync(200);
           if (calls === 4) for (let i = 0; i < 300 && !existsSync("answered-3"); i++) Bun.sleepSync(10);
           return calls + (existsSync("answered-3") ? " after 3" : "");
@@ -658,6 +660,7 @@ describe.concurrent("the thread that runs macros", () => {
           let calls = 0;
           export function m() {
             console.log(++calls);
+            // Nothing tells that the other calls are queued.
             if (calls === 2) Bun.sleepSync(100), process.exit(3);
           }`,
         ...Object.fromEntries(names.map(name => [name, page])),

@@ -236,34 +236,31 @@ fn on_init_error_noop(err: InitError, opts: &InitOpts) -> ! {
     match err {
         InitError::LoadCAFile => {
             if !bun_sys::exists_z(opts.abs_ca_file_name) {
-                Output::err(
-                    "HTTPThread",
-                    "failed to find CA file: '{}'",
+                Output::err_generic(
+                    "could not find the CA file '{}'",
                     (bstr::BStr::new(opts.abs_ca_file_name),),
                 );
             } else {
-                Output::err(
-                    "HTTPThread",
-                    "failed to load CA file: '{}'",
+                Output::err_generic(
+                    "could not load the CA file '{}': it can't be read, or it holds no valid PEM certificate",
                     (bstr::BStr::new(opts.abs_ca_file_name),),
                 );
             }
         }
         InitError::InvalidCAFile => {
-            Output::err(
-                "HTTPThread",
-                "the CA file is invalid: '{}'",
+            Output::err_generic(
+                "the CA file '{}' holds no valid certificate",
                 (bstr::BStr::new(opts.abs_ca_file_name),),
             );
         }
         InitError::InvalidCA => {
-            Output::err("HTTPThread", "the provided CA is invalid", ());
+            Output::err_generic("the CA certificate is invalid", ());
         }
         InitError::InvalidCRL => {
-            Output::err("HTTPThread", "the provided CRL is invalid", ());
+            Output::err_generic("the certificate revocation list (CRL) is invalid", ());
         }
         InitError::FailedToOpenSocket => {
-            bun_core::err_generic!("failed to start HTTP client thread");
+            bun_core::err_generic!("could not start the HTTP client thread");
         }
     }
     bun_core::Global::crash();

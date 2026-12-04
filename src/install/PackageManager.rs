@@ -1241,12 +1241,14 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
         Ok(d) => d,
         Err(e) if e.get_errno() == bun_sys::E::EEXIST => {
             // it should not exist
-            bun_core::pretty_errorln!("<r><red>error<r>: node-gyp tempdir already exists");
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: the temporary directory for node-gyp already exists"
+            );
             Global::crash();
         }
         Err(e) => {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b><red>{}<r> creating node-gyp tempdir",
+                "<r><red>error<r>: could not create the temporary directory for node-gyp: <b><red>{}<r>",
                 bstr::BStr::new(e.name()),
             );
             Global::crash();
@@ -1280,7 +1282,7 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
         Ok(f) => f,
         Err(e) => {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b><red>{}<r> creating node-gyp tempdir",
+                "<r><red>error<r>: could not create the temporary directory for node-gyp: <b><red>{}<r>",
                 bstr::BStr::new(e.name()),
             );
             Global::crash();
@@ -1310,9 +1312,9 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
 
     if let Err(e) = node_gyp_file.write_all(CONTENT.as_bytes()) {
         bun_core::pretty_errorln!(
-            "<r><red>error<r>: <b><red>{}<r> writing to {} file",
-            bstr::BStr::new(e.name()),
+            "<r><red>error<r>: could not write the {} file: <b><red>{}<r>",
             FILE_NAME,
+            bstr::BStr::new(e.name()),
         );
         Global::crash();
     }
@@ -1346,34 +1348,31 @@ fn http_thread_on_init_error(err: http::InitError, opts: &http::http_thread::Ini
             let mut with_drive = Path::from(abs_ca_z);
             with_drive.add_current_drive();
             if !bun_sys::exists_z(&with_drive) {
-                Output::err(
-                    "HTTPThread",
-                    "could not find CA file: '{s}'",
+                Output::err_generic(
+                    "could not find the CA file '{s}'",
                     &[&bstr::BStr::new(abs_ca_z.as_bytes())],
                 );
             } else {
-                Output::err(
-                    "HTTPThread",
-                    "invalid CA file: '{s}'",
+                Output::err_generic(
+                    "could not load the CA file '{s}': it can't be read, or it holds no valid PEM certificate",
                     &[&bstr::BStr::new(abs_ca_z.as_bytes())],
                 );
             }
         }
         http::InitError::InvalidCAFile => {
-            Output::err(
-                "HTTPThread",
-                "invalid CA file: '{s}'",
+            Output::err_generic(
+                "the CA file '{s}' holds no valid certificate",
                 &[&bstr::BStr::new(abs_ca_z.as_bytes())],
             );
         }
         http::InitError::InvalidCA => {
-            Output::err("HTTPThread", "the CA is invalid", ());
+            Output::err_generic("the \"ca\" setting holds no valid certificate", ());
         }
         http::InitError::InvalidCRL => {
-            Output::err("HTTPThread", "the CRL is invalid", ());
+            Output::err_generic("the certificate revocation list (CRL) is invalid", ());
         }
         http::InitError::FailedToOpenSocket => {
-            Output::err_generic("failed to start HTTP client thread", ());
+            Output::err_generic("could not start the HTTP client thread", ());
         }
     }
     Global::crash();
@@ -2504,9 +2503,8 @@ pub fn init(
     let abs_ca_file_name = ZBox::from_bytes(manager.options.ca_file_name);
     // The path is still relative if joining it to its directory did not fit in a path buffer.
     if !abs_ca_file_name.is_empty() && !bun_paths::is_absolute(abs_ca_file_name.as_bytes()) {
-        Output::err(
-            "HTTPThread",
-            "could not find CA file: '{s}'",
+        Output::err_generic(
+            "could not find the CA file '{s}'",
             &[&bstr::BStr::new(abs_ca_file_name.as_bytes())],
         );
         Global::crash();

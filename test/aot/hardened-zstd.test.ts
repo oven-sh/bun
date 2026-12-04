@@ -8,7 +8,7 @@ import { without } from "./harness/capabilities";
 
 const { encode, decode } = await loadCases();
 
-describe.skipIf(!!without("a hardened build"))("zstd gives what was recorded", () => {
+describe.skipIf(!!without("hardened build"))("zstd gives what was recorded", () => {
   test.each(inParts(encode, ["mixed", "small", "workers"], 40))("compress, part %#", async some => {
     expect(await encodeDifferences(some)).toBe("");
   });

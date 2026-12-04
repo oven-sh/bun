@@ -42,10 +42,10 @@ fn assert_inflates(mut stream: &[u8], window_bits: i32, dictionary: &[u8], expec
         if window_bits < 0 {
             reference.set_dictionary(dictionary);
         }
-        let mut result = reference.inflate(&mut stream, out, 0);
+        let mut result = reference.inflate_strictly(&mut stream, out, 0);
         if result.0 == zlib::NEED_DICT {
             assert_eq!(reference.set_dictionary(dictionary), 0);
-            result = reference.inflate(&mut stream, out, 0);
+            result = reference.inflate_strictly(&mut stream, out, 0);
         }
         assert_eq!(
             (result, stream.len()),
@@ -193,7 +193,7 @@ impl<'a> Stream<'a> {
         INFLATED.with_borrow_mut(|out| {
             let mut new = self.out.get(self.checked[0]..).unwrap_or_default();
             self.checked[0] += new.len();
-            let (code, len) = self.reference.inflate(&mut new, out, 0);
+            let (code, len) = self.reference.inflate_strictly(&mut new, out, 0);
             assert!(code != zlib::DATA_ERROR, "{}", self.reference.message());
             assert!(self.input[self.checked[1]..self.read].starts_with(&out[..len]));
             self.checked[1] += len;

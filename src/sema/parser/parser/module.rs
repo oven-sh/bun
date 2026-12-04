@@ -962,7 +962,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         // TypeScript sets the await context even on the first parse, so it applies to names too.
         let in_names = self.names_are_in_await_context;
         self.names_are_in_await_context |= !self.options.dialect.oxc;
-        let expression = self.assignment_expression();
+        let expression = self.outside_await_names(|p| p.assignment_expression());
         self.names_are_in_await_context = in_names;
         self.context = saved;
         self.semicolon();
@@ -982,7 +982,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.next();
         self.expect(T::Namespace);
         let saved = self.clear_top_level_await_context();
-        let (name, _) = self.identifier();
+        let (name, _) = self.outside_await_names(|p| p.identifier());
         self.context = saved;
         self.semicolon();
         self.add_stmt(StmtKind::ExportAsNamespace(name), start, modifiers)

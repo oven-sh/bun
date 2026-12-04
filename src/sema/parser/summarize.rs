@@ -8,6 +8,7 @@ pub use compile::{
     CompileParseOptions, parse_appended_expressions, parse_for_compile, parse_for_compile_in,
 };
 
+use crate::parser::FirstParseStage;
 use crate::{Options, Part, Rejection, Scratch};
 use bun_alloc::Arena;
 use bun_sema::atom::{Intern, Interner};
@@ -303,6 +304,38 @@ fn parse_file_as(
     // The language reads `await` as a name at the top of a CommonJS file. A file that has the operator there and no such name keeps it.
     let may_name_await = how.compiles && is_js && path.ends_with(b".cjs");
     let attempt = |mut options: Options, scratch: &mut Scratch| {
+        // `parseSourceFileWorker`
+        if options.recovers
+            && !rejects_top_level_await
+            && dialect == Dialect::default()
+            && !how.compiles
+            && !how.reads_as_bun_run
+            && !options.is_declaration_file
+            && !options.await_is_a_name
+            && bun_core::strings::contains(text, b"await")
+        {
+            let outside_await_context = Options {
+                await_is_a_name: true,
+                ..options
+            };
+            scratch.first_parse.stage = FirstParseStage::Recorded;
+            let first = once(outside_await_context, scratch);
+            scratch.first_parse = Default::default();
+            let first = first.map_err(|it| (it.why, it.at, it.after))?.file;
+            let is_module = every_file_is_a_module
+                || first.has_module_syntax
+                || ([&b".mts"[..], b".cts", b".mjs", b".cjs"].iter()).any(|e| path.ends_with(e))
+                || (first.exprs.iter()).any(|e| matches!(e.kind, ExprKind::ImportMeta));
+            if !is_module {
+                return Ok(first);
+            }
+            scratch.recycle(first);
+            scratch.first_parse = std::mem::take(&mut scratch.recorded_first_parse);
+            scratch.first_parse.stage = FirstParseStage::Reparsed;
+            let second = once(options, scratch);
+            scratch.first_parse = Default::default();
+            return (second.map(|it| it.file)).map_err(|it| (it.why, it.at, it.after));
+        }
         let with_operator = once(options, scratch);
         if may_name_await && (with_operator.as_ref()).map_or(true, |it| it.names_await_at_top_level)
         {
@@ -324,15 +357,9 @@ fn parse_file_as(
             scratch.recycle(first.file);
             return Err((Rejection::Reported, 0, 0));
         }
-        // With errors, the parser can meet an `await` in an attempt that it drops: `async<T, await>`.
-        let is_parse_error = |it: &Diagnostic| it.kind == DiagnosticKind::Parse;
-        let may_have_dropped_await = options.recovers
-            && dialect == Dialect::default()
-            && first.file.diagnostics.iter().any(is_parse_error)
-            && bun_core::strings::contains(text, b"await");
         // `parseSourceFileWorker`: only a file with an `ExternalModuleIndicator` has an [Await]
         // context at its top level.
-        let parse_again = (first.has_top_level_await || may_have_dropped_await)
+        let parse_again = first.has_top_level_await
             && !every_file_is_a_module
             && !first.file.has_module_syntax
             && (dialect.script

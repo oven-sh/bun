@@ -1079,7 +1079,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 let had_plain = self.has_plain_top_level_await;
                 self.note_await();
                 // Outside the await context it's a name, except before a word or a literal.
-                if self.has_context(ctx::TOP_LEVEL) && !self.next_is_word_or_literal_on_same_line()
+                if self.first_parse_is_off()
+                    && self.has_context(ctx::TOP_LEVEL)
+                    && !self.next_is_word_or_literal_on_same_line()
                 {
                     self.has_await_identifier = true;
                     self.has_plain_top_level_await = had_plain;

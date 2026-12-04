@@ -689,7 +689,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             T::Enum if self.is_flow() => self.flow_enum(start, base, flags),
             T::Enum => {
                 self.clear_await_like_oxc(flags);
-                self.enum_declaration(start, base, flags)
+                self.outside_await_names(|p| p.enum_declaration(start, base, flags))
             }
             T::Module if self.is_flow() && self.peek() == T::Dot => {
                 self.flow_declare_module_exports(start, base)
@@ -700,7 +700,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             T::Global | T::Module | T::Namespace => {
                 self.clear_await_like_oxc(flags);
-                self.module_declaration(start, base, flags)
+                self.outside_await_names(|p| p.module_declaration(start, base, flags))
             }
             T::Import => self.import_declaration_or_import_equals(start, base, flags),
             T::Export => {
@@ -1668,6 +1668,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     false => start.pos,
                 };
                 self.note_identifier(label, at);
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 label
             }
@@ -1896,6 +1899,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.next();
             let body = self.embedded_statement();
             self.f.rare_syntax |= rare::ODD_JUMP;
+            return self.add_stmt(StmtKind::Labeled { label, body }, start, Span::EMPTY);
+        }
+        // The missing name is a label.
+        if self.token() == T::Colon && self.recovers() && self.pos() == start.pos {
+            self.next();
+            let body = self.embedded_statement();
+            let label = known::empty;
             return self.add_stmt(StmtKind::Labeled { label, body }, start, Span::EMPTY);
         }
         // `parseSemicolon`

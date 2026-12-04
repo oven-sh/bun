@@ -318,6 +318,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 }
                 let (name, pos) = (self.lx.atom, self.pos());
                 self.note_identifier(name, pos);
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 (name, pos, start)
             } else {
@@ -785,26 +788,17 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 // `parsePossibleParenthesizedArrowFunctionExpression`
                 let at = self.pos();
                 // Outside a speculation only `reparseTopLevelAwait` goes back, so earlier positions can be dropped.
-                if self.speculations == 0 && !self.is_reparse_possible {
+                if self.speculations == 0 && !self.is_reparse_possible && self.first_parse_is_off()
+                {
                     let read = self.not_arrows.partition_point(|&it| it < at);
                     self.not_arrows.drain(..read);
                 }
                 if self.not_arrows.binary_search(&at).is_err() {
-                    let mut end = at;
                     let arrow = self.try_parse(|p| {
-                        let arrow =
-                            p.parenthesized_arrow_function(Tristate::Unknown, allow_return_type);
-                        end = p.lx.end;
-                        arrow
+                        p.parenthesized_arrow_function(Tristate::Unknown, allow_return_type)
                     });
                     if arrow.is_some() {
                         return arrow;
-                    }
-                    if self.is_reparse_possible && !self.is_in_reparse {
-                        let arrow = self.arrow_function_of_first_parse(end, allow_return_type);
-                        if arrow.is_some() {
-                            return arrow;
-                        }
                     }
                     let insert_at = self.not_arrows.partition_point(|&it| it < at);
                     self.not_arrows.insert(insert_at, at);
@@ -833,40 +827,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let full = self.full_start();
         let (name, pos, end) = (self.lx.atom, self.lx.start, self.lx.end);
         self.note_identifier(name, pos);
+        if !self.first_parse_is_off() && self.token() == T::Await {
+            self.note_await_as_a_name();
+        }
         self.next_after_name();
         Some(self.simple_arrow_function(name, (pos, end, full), true, start, allow_return_type))
-    }
-
-    /// Call after an attempt to parse an arrow function that read as far as `end` and failed. TypeScript first parses
-    /// a top-level statement of a module outside the await context, where `<T, await>(x: T) => x` is an arrow
-    /// function. Its `await` is a name, which makes TypeScript reparse the statement. See `top_level_statement`.
-    #[cold]
-    #[inline(never)]
-    fn arrow_function_of_first_parse(
-        &mut self,
-        end: u32,
-        allow_return_type: bool,
-    ) -> Option<ExprId> {
-        let at = self.pos();
-        let read = self.lx.src.get(at as usize..end as usize);
-        if self.speculations != 0
-            || !self.has_context(ctx::AWAIT)
-            || self.await_context_of_module() == 0
-            || !bun_core::strings::contains(read.unwrap_or_default(), b"await")
-        {
-            return None;
-        }
-        // The failed attempt looked for arrow functions inside this one, in the await context.
-        let before = self.not_arrows.partition_point(|&it| it < at);
-        self.not_arrows.truncate(before);
-        let saved = self.enter_context(0, ctx::AWAIT);
-        let arrow = self
-            .try_parse(|p| p.parenthesized_arrow_function(Tristate::Unknown, allow_return_type));
-        self.context = saved;
-        if arrow.is_some() {
-            (self.has_await_in_name, self.has_await_identifier) = (true, true);
-        }
-        arrow
     }
 
     /// `isParenthesizedArrowFunctionExpressionWorker`
@@ -1077,6 +1042,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             // `parseIdentifier`
             _ if self.is_identifier() => {
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.take_as_name();
                 let name = self.note_identifier(self.lx.atom, self.lx.start);
                 (FnBody::Expr(self.token_expr(ExprKind::Ident(name))), 0)

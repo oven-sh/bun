@@ -211,6 +211,10 @@ pub struct Scratch {
     html_opens: lexer::HtmlOpens,
     /// True if the last parsed text has a top-level `await` and every one of them could be a name: `await (a)`.
     has_only_ambiguous_awaits: bool,
+    /// For the next parse.
+    first_parse: parser::FirstParse,
+    /// From the last first parse.
+    recorded_first_parse: parser::FirstParse,
 }
 
 impl Scratch {

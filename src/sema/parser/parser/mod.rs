@@ -293,6 +293,7 @@ pub(crate) struct Parser<'a, const GENERAL: bool, const COMMENTS: bool> {
     pub(crate) recovery_hit_await: bool,
     /// True once the `reparseTopLevelAwait` reparse has run past the end of its statement. See `skip_to_element`.
     pub(crate) reparses_rest_of_file: bool,
+    pub(crate) first_parse: FirstParse,
     /// True if `report` was called during one of them.
     has_reported: bool,
 }
@@ -326,6 +327,52 @@ fn is_an_external_module_indicator(f: &FileBuilder, id: StmtId) -> bool {
 }
 
 /// What a finished parser hands back.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FirstParseStage {
+    #[default]
+    Off,
+    /// This is the first parse.
+    Recorded,
+    /// This parse follows the first one.
+    Reparsed,
+}
+
+/// What TypeScript's first parse of a file, outside the await context, found for `reparseTopLevelAwait`.
+#[derive(Clone, Default)]
+pub(crate) struct FirstParse {
+    pub(crate) stage: FirstParseStage,
+    /// `Pos` and `End` of the statements.
+    pub(crate) statements: Vec<(u32, u32)>,
+    /// `possibleAwaitSpans`, as indices of `statements`.
+    pub(crate) spans: Vec<(usize, usize)>,
+    /// `savedParseDiagnostics`
+    pub(crate) errors: Vec<Diagnostic>,
+    /// For each of `errors`, the largest start of the ones up to it.
+    pub(crate) largest_starts: Vec<u32>,
+    pub(crate) not_arrows: Vec<u32>,
+    /// The index of the next span, or of the one that's parsed.
+    pub(crate) next: usize,
+    /// The index of the next statement. While a span is parsed: of the one after the span.
+    pub(crate) after: usize,
+    /// The index of the first statement whose errors aren't copied yet.
+    pub(crate) copied: usize,
+    pub(crate) is_in_span: bool,
+}
+
+impl FirstParse {
+    pub(crate) fn is_off(&self) -> bool {
+        self.stage == FirstParseStage::Off
+    }
+
+    /// The errors that were reported after the first one at `start` or behind it, with that one.
+    pub(crate) fn errors_from(&self, start: Option<u32>) -> &[Diagnostic] {
+        let first = start.map(|start| self.largest_starts.partition_point(|&it| it < start));
+        first
+            .and_then(|it| self.errors.get(it..))
+            .unwrap_or_default()
+    }
+}
+
 struct Harvest<'a> {
     file: Box<FileBuilder>,
     lx: Lexer<'a>,
@@ -336,6 +383,7 @@ struct Harvest<'a> {
     has_top_level_await: bool,
     has_plain_top_level_await: bool,
     names_await_at_top_level: bool,
+    first_parse: FirstParse,
 }
 
 #[cfg(test)]
@@ -394,9 +442,15 @@ pub(crate) fn run<'a>(
         has_top_level_await,
         has_plain_top_level_await,
         names_await_at_top_level,
+        first_parse,
     } = match (is_general, options.attach_comments) {
         (true, _) => {
-            Parser::<true, true>::new(lx, file, stacks, declared, options, jsdoc).parse_source()
+            let mut parser = Parser::<true, true>::new(lx, file, stacks, declared, options, jsdoc);
+            parser.first_parse = scratch.first_parse.clone();
+            parser
+                .not_arrows
+                .clone_from(&scratch.first_parse.not_arrows);
+            parser.parse_source()
         }
         (false, true) => {
             Parser::<false, true>::new(lx, file, stacks, declared, options, jsdoc).parse_source()
@@ -412,6 +466,9 @@ pub(crate) fn run<'a>(
     let (comment_directives, leading_comments) = (lx.comment_directives, lx.leading_comments);
     let ignore_comments = lx.ignore_comments;
     f.comments = lx.comments;
+    if scratch.first_parse.stage == FirstParseStage::Recorded {
+        scratch.recorded_first_parse = first_parse;
+    }
     scratch.stacks = stacks;
     scratch.declared = declared;
     scratch.html_opens = lx.html_opens;
@@ -752,6 +809,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             names_are_in_await_context: false,
             recovery_hit_await: false,
             reparses_rest_of_file: false,
+            first_parse: FirstParse::default(),
             reparsed_at: u32::MAX,
             jsx_child_with_stale_token: u32::MAX,
             parameter_question_pos: 0,
@@ -792,7 +850,16 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             has_top_level_await: self.has_top_level_await,
             has_plain_top_level_await: self.has_plain_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
+            first_parse: FirstParse {
+                not_arrows: self.not_arrows,
+                ..self.first_parse
+            },
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn first_parse_is_off(&self) -> bool {
+        !GENERAL || self.first_parse.is_off()
     }
 
     /// `Options::recovers`
@@ -905,6 +972,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             }
             self.push_statement(statement);
         }
+        if !self.first_parse.is_off() {
+            self.end_parse_of_file();
+        }
         if self.reads_jsdoc() {
             self.end_of_file_jsdoc(reparsed);
         }
@@ -934,6 +1004,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             self.f
                 .diagnostics
                 .shared_sort_by_key(|it| (it.start, it.code));
+        }
+        if self.first_parse.stage == FirstParseStage::Reparsed {
+            self.drop_errors_of_both_parses();
         }
         let is_parse_error = |it: &Diagnostic| it.kind == DiagnosticKind::Parse;
         self.f.has_parse_diagnostics =
@@ -1482,6 +1555,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         }
         let (atom, pos) = (self.lx.atom, self.lx.start);
         self.note_identifier(atom, pos);
+        if self.recovers() && self.token() == T::Await {
+            self.note_await_as_a_name();
+        }
         self.next_after_name();
         (atom, pos)
     }
@@ -1495,6 +1571,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         if self.lx.token == T::PrivateIdentifier && !self.recovers() {
             self.fail();
             return (Atom::NONE, self.pos());
+        }
+        if !self.first_parse_is_off() && self.token() == T::Await {
+            self.note_await_as_a_name();
         }
         let (atom, pos) = (self.lx.atom, self.lx.start);
         self.next_after_name();

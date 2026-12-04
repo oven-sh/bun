@@ -925,6 +925,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 && !self.newline_before()
             {
                 self.s.names.push((self.lx.atom, self.lx.start));
+                if !self.first_parse_is_off() && token == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 continue;
             }

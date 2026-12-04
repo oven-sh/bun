@@ -333,6 +333,21 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.d.ts(1,10): error TS2305: Module '\"./b\"' has no exported member 'z'.",
     ],
   },
+  "a variable in the body of a with statement that a later file reads first": {
+    files: {
+      "a.ts":
+        "type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;\ntype S = `${D}${D}${D}${D}`;\ndeclare const s: S;\nconst t: `${D}${D}${D}${D}` | 'x' = s;\nv;\n",
+      "b.ts": "with (1) {\n  var v = [];\n}\n",
+      "c.ts": "v = 1;\n",
+    },
+    errors: [
+      "a.ts(5,1): error TS7005: Variable 'v' implicitly has an 'any[]' type.",
+      "b.ts(1,1): error TS1101: 'with' statements are not allowed in strict mode.",
+      "b.ts(1,1): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "b.ts(2,7): error TS7034: Variable 'v' implicitly has type 'any[]' in some locations where its type cannot be determined.",
+      "c.ts(1,1): error TS2322: Type 'number' is not assignable to type 'any[]'.",
+    ],
+  },
   "a misplaced export that an earlier file reads through an import that adds no file": {
     files: {
       "a.tsx": "// @ts-ignore: no --jsx\nimport * as m from './b';\nm.default;\n",

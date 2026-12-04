@@ -117,7 +117,7 @@ The argument is a regular expression for the names of kernels. `--module` saves 
 `proved.json` has a hash of each file with code that is proved, without comment lines and indentation. A source lint compares them with the files. `./update.py` proves what depends on the files that have changed, on all cores, and writes the new hashes.
 
 - It needs Linux on x64, and AVX-512 for `checksums` and `zstd_encoder`. If you cannot run it, set the hash to `null`. The lint passes then, the reviewer sees it, and the next run catches up.
-- It remembers what is proved in `build/prove-kernels/proved`, by the formula, the solvers and the code that asks them (`DECIDERS` in `prover/proved.py`), and only asks the solvers what is new.
+- It remembers what is proved in `build/prove-kernels/proved`, by the formula, the solvers and the code that asks them (`DECIDERS` in `prover/proved.py`), and only asks the solvers what is new. On 32 cores, everything takes 2.5 hours the first time and 25 minutes the second, and the kernels of one file 5 to 60 minutes and then 1 to 10.
 - What is `unknown` is tried with four times the time, and then with z3. Running it again goes on from there.
 - Run `./update.py --all` after an upgrade of LLVM, Rust or Highway, or a change to the prover, its `flags.json`, a specification, `highway_dispatch.h` or what the kernels use of `src/highway/lib.rs`, `bun_pod` and `bun_core`. The lint does not look at these.
 - `minutes.txt` has the time for a kernel, from the first pattern that matches. It only serves to balance the jobs.

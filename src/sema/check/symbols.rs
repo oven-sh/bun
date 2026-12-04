@@ -291,24 +291,42 @@ impl<'p, 's> Checker<'p, 's> {
         let mut value_declaration = self.files().value_declaration(sym);
         // A parameter property has the type of its parameter, which is a separate query.
         if let Some((file, Decl::ParameterProperty(p))) = value_declaration {
-            let pat = self.hir(file)[p].pat;
+            let param = &self.hir(file)[p];
+            let pat = param.pat;
             let parameter = Query::Pat(file, pat);
+            // The two symbols evaluate one declaration, each for itself. Only the type of a default depends on when.
+            let is_typed_by_default = param.ty.is_none() && param.default.is_some();
             if self.may_be_in_flight(parameter)
                 && let Some(at) = self.stack.iter().rposition(|&q| q == parameter)
-                && !self.parameters_resolved_as_properties.contains(&at)
             {
+                if !self.parameters_resolved_as_properties.contains(&at) {
+                    return self.type_of_property_of_parameter_in_flight(sym, file, pat);
+                }
+                // A request that stands for the property's and that a call in resolution hides isn't found in progress
+                // (`resolutionStart`), so this one is another resolution of the property.
+                if is_typed_by_default && at < self.resolution_start {
+                    self.begin_again_above(at);
+                    return self.type_of_property_of_parameter_in_flight(sym, file, pat);
+                }
+            }
+            // The parameter has its type. The first request for the property evaluates the default as it is by now.
+            if is_typed_by_default && self.p.pat_types.get(&self.task, &(file, pat)).is_some() {
+                cold_path();
                 return self.type_of_property_of_parameter_in_flight(sym, file, pat);
             }
             let scope = self.begin_scope();
             self.parameters_resolved_as_properties
                 .push(self.stack.len());
-            let ty = self.type_of_param(file, p);
+            let (ty, is_unassigned) = self.type_of_param_and_is_unassigned(file, p);
             self.parameters_resolved_as_properties.pop();
             // Cached here once it's cached there, because every `this.x` queries it. The cached value is copied,
             // because `ty` can be provisional while the final type is stored.
             let cached = (self.p.pat_types.get(&self.task, &(file, pat))).map(|(ty, _)| ty);
             if let (Ok(stored), Some(cached)) = (self.end_scope(scope), cached) {
-                self.p.symbol_types.insert(&self.task, sym, cached, stored);
+                // The request stood for the property's, so `ty` is `links.resolvedType` of the property. A request inside
+                // it that assigned another type was for the parameter.
+                let assigned = if is_unassigned { ty } else { cached };
+                (self.p.symbol_types).insert(&self.task, sym, assigned, stored);
             }
             return ty;
         }
@@ -468,8 +486,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getTypeOfSymbol` of the property `sym` that the parameter named `pat` declares, while the type of the parameter
-    /// is being resolved. They're two symbols, so the property gets a resolution of its own, which evaluates the
-    /// declaration again, whatever the parameter has been assigned in the meantime.
+    /// is being resolved or once it's assigned. They're two symbols, so the property gets a resolution of its own, which
+    /// evaluates the declaration again, whatever the parameter has been assigned in the meantime.
     #[cold]
     #[inline(never)]
     fn type_of_property_of_parameter_in_flight(
@@ -2790,13 +2808,45 @@ impl<'p, 's> Checker<'p, 's> {
             // `assignBindingElementTypes` assigns the type from that of the pattern.
             _ if is_unassigned || self.is_in_pattern_assigned_unknown(file, pat) => {}
             Ok(stored) => {
-                self.p
-                    .pat_types
-                    .insert(&self.task, (file, pat), (ty, false), stored);
+                let (assigned, _) =
+                    (self.p.pat_types).insert(&self.task, (file, pat), (ty, false), stored);
+                if assigned != ty {
+                    cold_path();
+                    self.unassigned_type_of_name = Some(((file, pat), ty));
+                }
             }
             Err(open) => self.cache_provisionally(query, u64::from(ty.0), open),
         }
         ty
+    }
+
+    /// `type_of_pat` for a caller of `getTypeOfSymbol` that keeps the `t` it returns. The flag is true if `t` isn't
+    /// `links.resolvedType`: the request computed it, and a request inside it had assigned another type.
+    pub(super) fn type_of_pat_and_is_unassigned(
+        &mut self,
+        file: FileId,
+        pat: PatId,
+    ) -> (TypeId, bool) {
+        self.type_of_name_and_is_unassigned(file, pat, |c| c.type_of_pat(file, pat))
+    }
+
+    /// `type_of_pat_and_is_unassigned`, for `type_of_param`.
+    fn type_of_param_and_is_unassigned(&mut self, file: FileId, p: ParamId) -> (TypeId, bool) {
+        let pat = self.hir(file)[p].pat;
+        self.type_of_name_and_is_unassigned(file, pat, |c| c.type_of_param(file, p))
+    }
+
+    /// `request` asks for the type of the name `pat`. See `type_of_pat_and_is_unassigned`.
+    fn type_of_name_and_is_unassigned(
+        &mut self,
+        file: FileId,
+        pat: PatId,
+        request: impl FnOnce(&mut Self) -> TypeId,
+    ) -> (TypeId, bool) {
+        self.unassigned_type_of_name = None;
+        let ty = request(self);
+        let unassigned = self.unassigned_type_of_name.take();
+        (ty, unassigned == Some(((file, pat), ty)))
     }
 
     /// True if `pat` is in the pattern of a parameter whose `links.resolvedType` is `unknown` while
@@ -3133,7 +3183,53 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.check_in_flow_loop = outer_check;
         if outer_check.is_none() && !self.checked_in_flow_loop.is_empty() {
-            self.checked_in_flow_loop.clear();
+            // Those of `check_type_only_root_again` are for a `getTypeOfExpression` that's still in progress.
+            (self.checked_in_flow_loop).retain(|_, kept| kept.1 & Self::CHECK_OF_ROOT != 0);
+        }
+    }
+
+    /// `check_expression_in_flow_loop` where no loop is being analyzed, for the `e` of a `getTypeOfExpression` that
+    /// `note_unassigned_type_under_type_only_roots` found. `root` is its entry of `type_only_roots`. tsgo's
+    /// `checkExpressionEx(e, CheckModeTypeOnly)` reports what it finds with the types it read. The check of the
+    /// statement reads the assigned ones, and may find something else or nothing.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn check_type_only_root_again(&mut self, file: FileId, e: ExprId, root: u32) {
+        let id = Self::CHECK_OF_ROOT | u64::from(root);
+        let check = CheckInFlowLoop {
+            work: id,
+            height: Self::height_of_type_only_root(root),
+            reported: self.reported.len(),
+            interruptions: self.interruptions(),
+            is_second_visit: true,
+        };
+        let outer_check = self.check_in_flow_loop.replace(check);
+        let outer = std::mem::replace(&mut self.is_checking_in_flow_loop, true);
+        let node_outside = self.type_only_node.replace((file, e));
+        let mode_outside = std::mem::replace(&mut self.mode_of_recheck, CheckMode::TYPE_ONLY);
+        self.check_expression(file, e);
+        self.mode_of_recheck = mode_outside;
+        self.type_only_node = node_outside;
+        self.is_checking_in_flow_loop = outer;
+        if check.interruptions == self.interruptions() {
+            self.log_reported_in_flow_loop(check.reported, file, e);
+        }
+        self.check_in_flow_loop = outer_check;
+        self.checked_in_flow_loop.retain(|_, kept| kept.1 != id);
+    }
+
+    /// The innermost frame, of `e` with the type `ty`, has just been left and stores nothing. If it was above a
+    /// `getTypeOfExpression` that has `READ_UNASSIGNED_TYPE`, `check_type_only_root_again` finds `ty`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keep_type_under_type_only_root(&mut self, file: FileId, e: ExprId, ty: TypeId) {
+        let at = self.stack.len();
+        let is_below = |&&root: &&u32| {
+            root & Self::READ_UNASSIGNED_TYPE != 0 && Self::height_of_type_only_root(root) <= at
+        };
+        if let Some(&root) = self.type_only_roots.iter().rfind(is_below) {
+            let kept = (u64::from(ty.0), Self::CHECK_OF_ROOT | u64::from(root));
+            (self.checked_in_flow_loop).insert(Query::Expr(file, e), kept);
         }
     }
 

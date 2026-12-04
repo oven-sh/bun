@@ -138,7 +138,7 @@ struct OutsideInferenceContext {
     recheck: (usize, usize),
 }
 
-/// See `Checker::last_call_outcome`.
+/// How `resolve_call` got the signature it returns.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum CallOutcome {
     /// `chooseOverload` returned it, or `resolveCall` didn't run.
@@ -235,6 +235,102 @@ impl<'p, 's> Checker<'p, 's> {
             ret: (self.p.call_return_types).insert(&self.task, key, resolved.ret, stored),
             sig: self.p.calls.insert(&self.task, key, resolved.sig, stored),
         }
+    }
+
+    /// `c.signatureLinks.Get(node).resolvedSignature = result` in `resolveCall`, over what a resolution inside this one
+    /// stored. Not for a decorator, whose key is that of its expression. Not for a resolution whose result isn't used:
+    /// `getResolvedSignature` returns the signature that's assigned and runs none. Not for one that a rejected query or
+    /// a limit has cut short: it may not fail when it's made from elsewhere, and what was computed inside it is
+    /// computed again and has to find the same signature. It is for a resolution under a loop that's being analyzed:
+    /// `getResolvedSignature` restores what was cached before it, which drops the signature of the resolution inside
+    /// too, and the next resolution of the call fails like this one, unless this one failed because of what the loop
+    /// has collected so far.
+    #[cold]
+    #[inline(never)]
+    fn assign_signature_of_failed_call(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        node: CallLike,
+        resolved: ResolvedCall,
+    ) {
+        let frame = self.innermost_in_flight(Query::Call(file, call));
+        if matches!(node, CallLike::Decorator(_))
+            || self.calls_to_resolve_afresh.is_some_and(|it| it.0 == file)
+                && (self.calls_resolved_afresh.iter()).any(|it| it.0 == call && it.1.is_none())
+            || self.cached_resolved_signature(file, call).is_none()
+            || frame.is_none_or(|at| {
+                at as u32 + 1 == self.innermost_resolution_with_unused_result
+                    || self.rejected_at.max(self.limit_at) >= self.frames[at].serial
+            })
+        {
+            return;
+        }
+        if let Some(replaced) = self.cached_resolved_signature(file, call) {
+            self.replaced_signatures.push((file, call, replaced));
+        }
+        self.rewrite_call(file, call, resolved);
+        // What was stored with the signature of the resolution inside stays, so the result depends on which file's
+        // check got here first.
+        self.task.commit_only_between_files();
+        self.task.discard_unless_first(|| false);
+        self.keep_members_stored_inside();
+        let read_loop = frame.is_some_and(|at| self.frames[at].incomplete_flow);
+        self.keep_type_of_node_around_failed_call(file, call, read_loop);
+    }
+
+    /// tsgo has an object type for each check of an object literal. Here the literal has one type, whose members
+    /// are read from `literal_prop_types`. What a check inside the resolution of a call that fails stored there is
+    /// part of the types that were stored with it, such as that of the literal's variable or of the function that
+    /// returns it, which every later request gets. So the check of a member that's in progress around the call
+    /// stores nothing, as in `note_members_in_place_read_above`.
+    fn keep_members_stored_inside(&mut self) {
+        for at in 0..self.stack.len() {
+            if let Query::LiteralProp(of, p) = self.stack[at]
+                && (self.p.literal_prop_types.get(&self.task, &(of, p))).is_some()
+            {
+                self.frames[at].has_read_members_in_place = true;
+            }
+        }
+    }
+
+    /// The resolution of `call`, whose frame had the serial number `serial`, is over, and no candidate accepted it:
+    /// `resolveCall` assigned `resolved` after the resolutions inside it assigned theirs. What
+    /// `assign_signature_of_failed_call` stored has no return type yet, and what `reportCallResolutionErrors` printed
+    /// since may have stored a member too. Returns true if `calls` has `resolved` now. That's not for a resolution that
+    /// a rejected query or a limit has cut short: `calls` has again what it had before.
+    #[cold]
+    #[inline(never)]
+    fn keep_signature_of_failed_call(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        serial: u64,
+    ) -> bool {
+        self.signatures_resolved_within
+            .retain(|r| !(r.0 == file && r.1 == call));
+        let known = self.cached_resolved_signature(file, call);
+        let has_failure = known.is_some_and(|it| it.sig == resolved.sig);
+        let is_kept = self.rejected_at.max(self.limit_at) < serial && has_failure;
+        let replaced =
+            (self.replaced_signatures.iter()).rposition(|it| (it.0, it.1) == (file, call));
+        let replaced = replaced.map(|at| self.replaced_signatures.swap_remove(at).2);
+        if is_kept {
+            self.rewrite_call(file, call, resolved);
+            self.keep_members_stored_inside();
+        } else if has_failure && let Some(replaced) = replaced {
+            // It was cut short while the errors were reported: the resolution assigns nothing.
+            self.rewrite_call(file, call, replaced);
+        }
+        is_kept
+    }
+
+    /// `cache_call`, over the value that's stored.
+    fn rewrite_call(&mut self, file: FileId, call: ExprId, resolved: ResolvedCall) {
+        let (key, stored) = ((file, call), Stored::new());
+        (self.p.call_return_types).rewrite(&self.task, key, resolved.ret, stored);
+        self.p.calls.rewrite(&self.task, key, resolved.sig, stored);
     }
 
     /// `anySignature`, which `getContextuallyTypedParameterType` assigns to
@@ -362,11 +458,12 @@ impl<'p, 's> Checker<'p, 's> {
             && (self.signatures_resolved_within.iter()).any(|r| r.0 == file && r.1 == call);
         let outer_errors = self.call_resolution_errors.take();
         let is_re_resolved = std::mem::replace(&mut self.is_call_re_resolved, is_in_progress);
-        self.last_call_outcome = CallOutcome::Chosen;
-        self.resolutions_with_unused_result += u32::from(is_assigned);
-        let resolved = self.resolve_signature(file, call);
-        self.resolutions_with_unused_result -= u32::from(is_assigned);
-        let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
+        let unused_around = self.innermost_resolution_with_unused_result;
+        if is_assigned {
+            self.innermost_resolution_with_unused_result = self.stack.len() as u32;
+        }
+        let (resolved, outcome) = self.resolve_signature(file, call);
+        self.innermost_resolution_with_unused_result = unused_around;
         self.is_call_re_resolved = is_re_resolved;
         let reported = std::mem::replace(&mut self.call_resolution_errors, outer_errors);
         self.resolution_start = resolution_start;
@@ -385,10 +482,9 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_assigned
             && (self.signatures_resolved_within.iter())
                 .any(|r| r.0 == file && r.1 == call && r.2.sig.is_none());
-        if outcome != CallOutcome::Chosen && !is_assigned {
-            self.signatures_resolved_within
-                .retain(|r| !(r.0 == file && r.1 == call));
-        }
+        let is_kept = outcome != CallOutcome::Chosen
+            && !is_assigned
+            && self.keep_signature_of_failed_call(file, call, resolved, serial);
         let assigned_within = (self.signatures_resolved_within.iter())
             .find(|r| r.0 == file && r.1 == call)
             .map(|r| r.2);
@@ -417,7 +513,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let is_tainted_by_patterns_only = !self.contextual_binding_patterns.is_empty()
             && self.taints == self.taints_before_patterns;
-        let stored = (left.ok()).or_else(|| is_tainted_by_patterns_only.then(Stored::new));
+        // `resolveCall` reports the errors of the signature it assigns. `calls` has that signature whatever this
+        // resolution depends on, and the next request finds it there and resolves nothing. So its errors are stored too.
+        let is_stored_anyway = is_tainted_by_patterns_only || is_kept;
+        let stored = (left.ok()).or_else(|| is_stored_anyway.then(Stored::new));
         // A call that's requested while it's being resolved is resolved again, and `resolveCall`
         // reports its errors in the state at that time.
         if is_in_progress {
@@ -445,6 +544,9 @@ impl<'p, 's> Checker<'p, 's> {
             if let Ok(stored) = left
                 && !self.is_in_flow_loop()
             {
+                // The resolution around this one may fail and assign another signature. Until then what's computed
+                // from this one stays with the task.
+                self.task.commit_only_between_files();
                 return self.cache_call(file, call, resolved, stored);
             }
             if left.is_err()
@@ -595,7 +697,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.calls_resolved_afresh.push((call, None));
         self.resolution_start = self.stack.len();
         let outer_errors = self.call_resolution_errors.take();
-        let resolved = self.resolve_signature(file, call);
+        let (resolved, _) = self.resolve_signature(file, call);
         self.call_resolution_errors = outer_errors;
         self.resolution_start = resolution_start;
         self.push_resolved_meanwhile(file, call, resolved, false);
@@ -866,7 +968,7 @@ impl<'p, 's> Checker<'p, 's> {
         true
     }
 
-    fn resolve_signature(&mut self, file: FileId, call: ExprId) -> ResolvedCall {
+    fn resolve_signature(&mut self, file: FileId, call: ExprId) -> (ResolvedCall, CallOutcome) {
         let hir = self.hir(file);
         if let ExprKind::Jsx(j) = hir[call].kind {
             return self.resolve_jsx_opening_like_element(file, call, j);
@@ -882,24 +984,26 @@ impl<'p, 's> Checker<'p, 's> {
             let callee = self.type_of_expr(file, tag);
             let apparent = self.apparent_type(callee);
             if self.is_error_type(apparent) {
-                return self.resolve_error_call(file, exprs);
+                return (self.resolve_error_call(file, exprs), CallOutcome::Chosen);
             }
             if callee == TypeId::UNRESOLVED {
-                return ResolvedCall {
+                let resolved = ResolvedCall {
                     ret: callee,
                     ..self.resolve_untyped_call(file, exprs)
                 };
+                return (resolved, CallOutcome::Chosen);
             }
             let sigs = self.signatures(callee, false);
             if sigs.is_empty() {
                 let constructs = self.signatures(callee, true).len();
-                return if self.is_untyped_function_call(callee, apparent, 0, constructs) {
+                let resolved = if self.is_untyped_function_call(callee, apparent, 0, constructs) {
                     self.resolve_untyped_call(file, exprs)
                 } else {
                     // `invocationError`
                     self.resolve_by_printing(apparent);
                     self.resolve_error_call(file, exprs)
                 };
+                return (resolved, CallOutcome::Chosen);
             }
             let type_args = hir.list_at(type_args);
             self.precheck_type_nodes(file, type_args);
@@ -931,25 +1035,27 @@ impl<'p, 's> Checker<'p, 's> {
             ExprKind::Call(c) => (c, false),
             ExprKind::New(c) => (c, true),
             _ => {
-                return ResolvedCall {
+                let unresolved = ResolvedCall {
                     sig: None,
                     ret: TypeId::UNRESOLVED,
                 };
+                return (unresolved, CallOutcome::Chosen);
             }
         };
         // `checkCallExpression`: if the callee is `super` the expression has type `void`, whatever
         // it resolves to. `super` only represents the base class's constructors as a callee. The
         // `super` of `new super()` is the same as in `super.x`.
         if matches!(hir[hir[id].callee].kind, ExprKind::Super) {
-            let resolved = if is_new {
+            let (resolved, outcome) = if is_new {
                 self.resolve_call_or_new(file, call, id, true)
             } else {
                 self.resolve_super_call(file, call, id)
             };
-            return ResolvedCall {
+            let resolved = ResolvedCall {
                 ret: TypeId::VOID,
                 ..resolved
             };
+            return (resolved, outcome);
         }
         self.resolve_call_or_new(file, call, id, is_new)
     }
@@ -1003,17 +1109,22 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `resolveCallExpression` for `super(..)`: the callee is one of the constructors of the base
     /// class, instantiated with the type arguments of the `extends` clause.
-    fn resolve_super_call(&mut self, file: FileId, call: ExprId, id: CallId) -> ResolvedCall {
+    fn resolve_super_call(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        id: CallId,
+    ) -> (ResolvedCall, CallOutcome) {
         let hir = self.hir(file);
         let Call { callee, args, .. } = hir[id];
         // `IsTypeAny`, which the error type of a misplaced `super` is too.
         let super_type = self.type_of_expr(file, callee);
         if self.is_any(super_type) {
-            return self.resolve_untyped_call(file, args);
+            return (self.resolve_untyped_call(file, args), CallOutcome::Chosen);
         }
         let class = hir.class_of(hir.get_containing_class(hir.node(call)));
         if class.is_none() || hir[class].extends.is_none() {
-            return self.resolve_untyped_call(file, args);
+            return (self.resolve_untyped_call(file, args), CallOutcome::Chosen);
         }
         let class = self.class_sym(file, class);
         let sigs = self.super_constructor_sigs(class);
@@ -1038,7 +1149,7 @@ impl<'p, 's> Checker<'p, 's> {
         call: ExprId,
         id: CallId,
         is_new: bool,
-    ) -> ResolvedCall {
+    ) -> (ResolvedCall, CallOutcome) {
         let hir = self.hir(file);
         let data = &hir[id];
         let is_re_resolved = self.is_call_re_resolved;
@@ -1058,14 +1169,16 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // `silentNeverSignature`
         if callee == TypeId::SILENT_NEVER {
-            return ResolvedCall {
+            let silent_never = ResolvedCall {
                 sig: None,
                 ret: callee,
             };
+            return (silent_never, CallOutcome::Chosen);
         }
         let apparent = self.apparent_type(callee);
         if self.is_error_type(apparent) {
-            return self.resolve_error_call(file, data.args);
+            let resolved = self.resolve_error_call(file, data.args);
+            return (resolved, CallOutcome::Chosen);
         }
         // `isUntypedFunctionCall`, and `IsTypeAny(expressionType)` in `resolveNewExpression`.
         if self.is_any(callee) || is_new && self.has_any_flag(apparent) {
@@ -1073,7 +1186,7 @@ impl<'p, 's> Checker<'p, 's> {
             let outer = std::mem::replace(&mut self.untyped_call_resolved_again, again);
             let resolved = self.resolve_untyped_call(file, data.args);
             self.untyped_call_resolved_again = outer;
-            return ResolvedCall {
+            let resolved = ResolvedCall {
                 ret: if callee == TypeId::UNRESOLVED {
                     callee
                 } else {
@@ -1081,6 +1194,7 @@ impl<'p, 's> Checker<'p, 's> {
                 },
                 ..resolved
             };
+            return (resolved, CallOutcome::Chosen);
         }
         let in_place = self.members_in_place_hits;
         let mut sigs = self.signatures(callee, is_new);
@@ -1097,7 +1211,8 @@ impl<'p, 's> Checker<'p, 's> {
                 .is_some()
                 || self.has_abstract_construct_signature(callee))
         {
-            return self.resolve_error_call(file, data.args);
+            let resolved = self.resolve_error_call(file, data.args);
+            return (resolved, CallOutcome::Chosen);
         }
         // `new` on a type that has only call signatures is resolved as a call.
         let is_call_by_new = is_new && sigs.is_empty();
@@ -1109,7 +1224,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let constructs = self.signatures(callee, true).len();
                 self.is_untyped_function_call(callee, apparent, 0, constructs)
             };
-            return if is_untyped {
+            let resolved = if is_untyped {
                 self.resolve_untyped_call(file, data.args)
             } else {
                 if self.members_in_place_hits != in_place
@@ -1122,6 +1237,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.resolve_by_printing(apparent);
                 self.resolve_error_call(file, data.args)
             };
+            return (resolved, CallOutcome::Chosen);
         }
         let type_args = if data.type_args.is_empty() {
             Vec::new()
@@ -1142,7 +1258,7 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             ExpectsReturn::Yes
         };
-        let resolved = self.resolve_call(
+        let (resolved, outcome) = self.resolve_call(
             file,
             call,
             node,
@@ -1156,12 +1272,13 @@ impl<'p, 's> Checker<'p, 's> {
         // `checkCallExpression`: `new` on something that isn't a constructor yields `any`.
         if is_call_by_new {
             let constructed = self.type_constructed_by_function(file, data.callee, resolved.sig);
-            ResolvedCall {
+            let resolved = ResolvedCall {
                 ret: constructed.unwrap_or(TypeId::ANY),
                 ..resolved
-            }
+            };
+            (resolved, outcome)
         } else {
-            resolved
+            (resolved, outcome)
         }
     }
 
@@ -1195,11 +1312,12 @@ impl<'p, 's> Checker<'p, 's> {
         call: ExprId,
         left: ExprId,
         right: ExprId,
-    ) -> ResolvedCall {
+    ) -> (ResolvedCall, CallOutcome) {
         let any_signature = ResolvedCall {
             sig: None,
             ret: TypeId::ANY,
         };
+        let any_signature = (any_signature, CallOutcome::Chosen);
         // `checkBinaryLikeExpression` has checked both operands, without a contextual type.
         self.type_of_expr(file, left);
         let right_type = self.type_of_expr(file, right);
@@ -1211,6 +1329,7 @@ impl<'p, 's> Checker<'p, 's> {
             sig: None,
             ret: TypeId::ERROR,
         };
+        let unknown_signature = (unknown_signature, CallOutcome::Chosen);
         let Some(method) = self.symbol_has_instance_method_of_object_type(right_type) else {
             let function = self.global_ref(known::Function, &[]);
             if !self.signatures(right_type, false).is_empty()
@@ -1364,20 +1483,22 @@ impl<'p, 's> Checker<'p, 's> {
         this_arg: Option<ExprId>,
         expects_return: ExpectsReturn,
         head_message: Option<u32>,
-    ) -> ResolvedCall {
+    ) -> (ResolvedCall, CallOutcome) {
         let candidates = self.candidates_in_order(signatures);
         // `unknownSignature`
         if candidates.is_empty() {
-            return ResolvedCall {
+            let unknown_signature = ResolvedCall {
                 sig: None,
                 ret: TypeId::ERROR,
             };
+            return (unknown_signature, CallOutcome::Chosen);
         }
         let is_single_non_generic_candidate =
             candidates.len() == 1 && self.sig_type_params(candidates[0]).is_empty();
         // If the arguments don't fit, `candidate_for_overload_failure` returns the candidate too, and an error is reported.
         if is_single_non_generic_candidate && !self.is_error_still_reported_in(file) {
-            return self.resolved_to(file, call, candidates[0], expects_return);
+            let resolved = self.resolved_to(file, call, candidates[0], expects_return);
+            return (resolved, CallOutcome::Chosen);
         }
         let mut s = CallState {
             file,
@@ -1430,6 +1551,7 @@ impl<'p, 's> Checker<'p, 's> {
         let resolved = self.resolved_to(file, call, sig, expects_return);
         if !is_chosen {
             // `resolvedSignature = result`, before the errors are reported.
+            self.assign_signature_of_failed_call(file, call, node, resolved);
             self.push_resolved_meanwhile(file, call, resolved, true);
             let marked = self.calls_with_own_instantiation.len();
             if has_own_instantiation {
@@ -1449,12 +1571,12 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.call_resolution_errors.get_or_insert_default()).extend(reported);
             }
         }
-        self.last_call_outcome = match (is_chosen, has_own_instantiation) {
+        let outcome = match (is_chosen, has_own_instantiation) {
             (true, _) => CallOutcome::Chosen,
             (false, false) => CallOutcome::Failed,
             (false, true) => CallOutcome::FailedWithOwnInstantiation,
         };
-        resolved
+        (resolved, outcome)
     }
 
     #[inline]

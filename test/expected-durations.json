@@ -52652,6 +52652,10 @@
     "windows": 2700,
     "windows-aarch64": 2500
   },
+  "cli/check/names-assigned-in-unchecked-code.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/names-imported-as-types-and-exported.test.ts": {
     "default": 50,
     "asan": 410,

@@ -500,6 +500,14 @@ fn an_old_survey_will_do_for_a_thread_per_core() {
 }
 
 #[test]
+fn a_survey_that_reads_no_mounts_keeps_them() {
+    let fixture = Fixture::new();
+    fixture.pool.state.lock().survey.mounts = Some(Arc::default());
+    fixture.pool.survey(fixture.pool.state.lock());
+    assert!(fixture.pool.state.lock().survey.mounts.is_some());
+}
+
+#[test]
 fn the_pool_leaves_as_many_threads_as_it_takes() {
     const MAX_THREADS: usize = 21;
     let fixture = Fixture::new();

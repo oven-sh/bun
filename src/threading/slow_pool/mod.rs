@@ -453,7 +453,7 @@ impl SlowPool {
             at: Some(Instant::now()),
             max_threads: max_threads(0),
             max_threads_for_speed: max_threads(spoken_for),
-            mounts,
+            mounts: mounts.or_else(|| state.survey.mounts.take()),
             ..Survey::default()
         };
         if state.has_short_line {

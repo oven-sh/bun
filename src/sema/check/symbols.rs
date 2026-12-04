@@ -6038,7 +6038,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Calls `callback` and returns it as the diagnostic.
-    fn call_deferred_diagnostic(&mut self, mut callback: Reported) -> Reported {
+    pub(super) fn call_deferred_diagnostic(&mut self, mut callback: Reported) -> Reported {
         let Some(deferred) = callback.deferred.take() else {
             return callback;
         };

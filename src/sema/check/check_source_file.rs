@@ -135,7 +135,7 @@ impl<'s> Checker<'_, 's> {
     /// Processes `unvisited_exprs`. A query that computes a type from one of them checks all of it
     /// (`checkDeclarationInitializer`, `checkComputedPropertyName`,
     /// `checkAndAggregateYieldOperandTypes`). Any that no query has reached by the end of
-    /// `checkSourceFile` is never checked.
+    /// `checkSourceFile` is only checked if a message of `produceDeferredDiagnostics` prints that type.
     fn check_exprs_visited_by_queries(&mut self, file: FileId) {
         if !self.unvisited_exprs.is_empty() || !self.hir(file).with_bodies.is_empty() {
             self.discard_task_unless_it_sees_earlier_visits(file);
@@ -163,6 +163,9 @@ impl<'s> Checker<'_, 's> {
             }
             self.check_deferred_nodes(file);
         }
+        if !unvisited.is_empty() {
+            self.check_exprs_visited_by_deferred_messages(file, &mut unvisited);
+        }
         for (start, e) in unvisited {
             let range = (start, self.end_of_expr(file, e));
             self.never_check_unless_visited_by_query(file, self.hir(file).node(e), range);
@@ -170,6 +173,95 @@ impl<'s> Checker<'_, 's> {
         self.never_check_with_bodies(file);
         self.never_check_specifier_expressions(file);
         self.never_check_options_of_import_types(file);
+    }
+
+    /// `produceDeferredDiagnostics` runs after `checkDeferredNodes` and prints types. Checks those of `unvisited` that
+    /// this reaches, and removes them. What they defer is never checked.
+    fn check_exprs_visited_by_deferred_messages(
+        &mut self,
+        file: FileId,
+        unvisited: &mut Vec<(u32, ExprId)>,
+    ) {
+        let of_queries = self.task.diagnostics.iter().map(|it| &it.1);
+        let callbacks: Vec<_> = (self.reported.iter().chain(of_queries))
+            .filter(|d| d.deferred.is_some())
+            .cloned()
+            .collect();
+        if callbacks.is_empty() {
+            return;
+        }
+        let saves = std::mem::replace(&mut self.save_deferred_diagnostics, false);
+        for callback in callbacks {
+            self.call_deferred_diagnostic(callback);
+        }
+        self.save_deferred_diagnostics = saves;
+        let reported = self.reported.len();
+        loop {
+            let (visited, rest): (Vec<_>, Vec<_>) = (unvisited.drain(..))
+                .partition(|&(_, e)| self.cached_type_of_expr(file, e).is_some());
+            *unvisited = rest;
+            if visited.is_empty() {
+                break;
+            }
+            for (_, e) in visited {
+                self.check_expression(file, e);
+            }
+        }
+        let mut since = self.reported.split_off(reported);
+        since.retain(|d| d.deferred.is_none());
+        self.reported.append(&mut since);
+        let hir = self.hir(file);
+        for deferred in std::mem::take(&mut self.deferred_nodes) {
+            let mut never_checked = Vec::new();
+            let mut unchecked_exprs: Vec<ExprId> = Vec::new();
+            match hir[deferred].kind {
+                ExprKind::Fn(func) => match hir[func].body {
+                    FnBody::None => {}
+                    FnBody::Expr(e) if self.cached_type_of_expr(file, e).is_some() => {}
+                    FnBody::Expr(e) => never_checked.push((
+                        hir.node(e),
+                        (self.start_of(file, e), self.end_of_expr(file, e)),
+                    )),
+                    FnBody::Block(statements) => never_checked.extend(
+                        hir.ids(statements)
+                            .map(|s| (hir.node(s), (hir[s].start, hir[s].loc.end))),
+                    ),
+                },
+                ExprKind::Class(class) => {
+                    for m in hir[class].members.iter() {
+                        let node = hir.node(m);
+                        never_checked.push((node, (hir.start(node), self.end_of_node(file, node))));
+                    }
+                }
+                ExprKind::Unary { operand, .. } => unchecked_exprs.push(operand),
+                ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c) => {
+                    unchecked_exprs.extend(hir.ids(hir[c].args));
+                }
+                ExprKind::As { ty, .. } => {
+                    if (self.p.type_node_types.get(&self.task, &(file, ty))).is_none() {
+                        let range = (hir[ty].pos, self.end_of_type_node(file, ty));
+                        never_checked.push((hir.node(ty), range));
+                    }
+                }
+                ExprKind::Jsx(_) => {
+                    let range = (
+                        self.start_of(file, deferred),
+                        self.end_of_expr(file, deferred),
+                    );
+                    never_checked.push((hir.node(deferred), range));
+                }
+                _ => {}
+            }
+            for e in unchecked_exprs {
+                if self.cached_type_of_expr(file, e).is_none() {
+                    let range = (self.start_of(file, e), self.end_of_expr(file, e));
+                    never_checked.push((hir.node(e), range));
+                }
+            }
+            for (node, range) in never_checked {
+                self.never_check_unless_visited_by_query(file, node, range);
+            }
+        }
     }
 
     /// True if `pos` is in a range given to `never_check`.

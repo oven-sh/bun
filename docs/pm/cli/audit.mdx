@@ -109,7 +109,7 @@ The report has three groups:
 | **no published version fixes**     | Every version Bun could install is vulnerable                      | Replace the package, or silence the advisory with the printed `--ignore` command                                                                                                     |
 
 - If no newer version is safe but an older one is, Bun downgrades and marks the row `(downgrade)`. It only downgrades within the installed major version, or within the minor version below 1.0.0.
-- A dependency's `peerDependencies` range doesn't hold back your own copy of a package. Bun upgrades it, and lists the dependent under **blocked by a dependent's range**, marked `(peer)`.
+- A dependency's `peerDependencies` range doesn't hold back a package that your root `package.json` depends on. Bun upgrades the root's copy, and also lists the package under **blocked by a dependent's range**, with that dependent marked `(peer)`.
 - A fix that is newer than `--minimum-release-age` is still installed, marked `(newer than --minimum-release-age)`.
 - Patched dependencies are upgraded like any other. Re-create the patch with `bun patch` afterwards.
 - After installing, Bun audits again. The `remaining` count and the exit code are what a `bun audit` would report next.
@@ -129,4 +129,4 @@ Same as `bun audit fix`, but ranges in your own `package.json` files, catalogs, 
 
 `0` if no vulnerabilities remain after Bun applies `--audit-level` and `--ignore`, `1` otherwise. For `bun audit fix`, this is based on the re-audit after installing (or the plan, with `--dry-run`).
 
-If the registry request fails, or the answer isn't an advisory report (such as a proxy's HTML page or an empty body), both commands print an error and exit with `1`. An answer Bun can't read never counts as a clean audit.
+If the request to the default registry fails, or its answer isn't an advisory report (such as a proxy's HTML page or an empty body), both commands print an error and exit with `1`. An answer Bun can't read never counts as a clean audit.

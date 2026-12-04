@@ -1484,7 +1484,9 @@ impl DocumentHandler {
         this_object: JSValue,
     ) -> JsResult<DocumentHandler> {
         if !this_object.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "HTMLRewriter.onDocument() expects an object of handlers"
+            )));
         }
 
         let doctype = callback_property(global, this_object, "doctype")?;
@@ -1536,7 +1538,9 @@ impl ElementHandler {
         this_object: JSValue,
     ) -> JsResult<ElementHandler> {
         if !this_object.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "HTMLRewriter.on() expects an object of handlers as its second argument"
+            )));
         }
 
         let element = callback_property(global, this_object, "element")?;
@@ -2078,7 +2082,7 @@ impl Element {
         };
         if function.is_undefined_or_null() || !function.is_callable() {
             return Err(global_object
-                .throw_type_error(format_args!("Expected a function"))
+                .throw_type_error(format_args!("element.onEndTag() expects a function"))
                 .into());
         }
 

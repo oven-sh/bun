@@ -702,7 +702,7 @@ describe("Bun.build", () => {
     expect(build.outputs).toHaveLength(0);
     expect(build.logs).toHaveLength(1);
     expect(build.logs[0]).toBeInstanceOf(BuildMessage);
-    expect(build.logs[0].message).toMatch(/ModuleNotFound/);
+    expect(build.logs[0].message).toMatch(/^Could not find the entry point ".*does-not-exist\.ts"$/);
     expect(build.logs[0].name).toBe("BuildMessage");
     expect(build.logs[0].position).toEqual(null);
     expect(build.logs[0].level).toEqual("error");
@@ -720,7 +720,7 @@ describe("Bun.build", () => {
       assert(e instanceof AggregateError);
       expect(e.errors).toHaveLength(1);
       expect(e.errors[0]).toBeInstanceOf(BuildMessage);
-      expect(e.errors[0].message).toMatch(/ModuleNotFound/);
+      expect(e.errors[0].message).toMatch(/^Could not find the entry point ".*does-not-exist\.ts"$/);
       expect(e.errors[0].name).toBe("BuildMessage");
       expect(e.errors[0].position).toEqual(null);
       expect(e.errors[0].level).toEqual("error");
@@ -770,7 +770,7 @@ describe("Bun.build", () => {
       name: "BuildMessage",
       level: "error",
       position: null,
-      message: '"./entry.js" is disabled due to "browser" field in package.json (entry point)',
+      message: 'Cannot use "./entry.js" as an entry point: the "browser" field in package.json disables it',
     };
     expect(stderr).toBe("");
     expect(JSON.parse(stdout)).toEqual({
@@ -810,7 +810,7 @@ describe("Bun.build", () => {
     const notFound = {
       success: false,
       outputs: 0,
-      logs: [["BuildMessage", `ModuleNotFound resolving "${Buffer.alloc(100_000, "a").toString()}" (entry point)`]],
+      logs: [["BuildMessage", `Could not find the entry point "${Buffer.alloc(100_000, "a").toString()}"`]],
     };
     expect(JSON.parse(stdout)).toEqual({ alone: notFound, withValidEntryPoint: notFound });
     expect(exitCode).toBe(0);
@@ -847,7 +847,7 @@ describe("Bun.build", () => {
     expect(JSON.parse(stdout)).toEqual([
       failedWith('Cannot use "bun:wrap" as an entry point: it resolves to a builtin module'),
       failedWith('Cannot use "node:fs" as an entry point: it resolves to a builtin module'),
-      failedWith(`ModuleNotFound resolving "${image}" (entry point)`),
+      failedWith(`Could not find the entry point "${image}"`),
     ]);
     expect(exitCode).toBe(0);
   });
@@ -1223,7 +1223,7 @@ describe("Bun.build", () => {
     });
     expect(x.success).toBe(false);
     expect(x.logs).toHaveLength(1);
-    expect(x.logs[0].message).toMatch(/ModuleNotFound/);
+    expect(x.logs[0].message).toMatch(/^Could not find the entry point ".*does-not-exist\.ts"$/);
     expect(x.logs[0].name).toBe("BuildMessage");
     expect(x.logs[0].position).toEqual(null);
   });

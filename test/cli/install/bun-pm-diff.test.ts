@@ -1498,6 +1498,23 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["U+2028", "\u2028", "\n"],
+    ["U+2029", "\u2029", "\n"],
+    ["a CR", "\r", "\n"],
+    ["a CR among CRLFs", "\r", "\r\n"],
+    ["a CRLF", "\r\n", "\n"],
+    ["a dash", "\u2014", "\n"],
+  ])("the changed line is the one shown after %s in a comment", async (_, between, end) => {
+    const file = (...lines: string[]) => [`/* a${between}b */`, ...lines, ""].join(end);
+    const { text, exitCode } = await pretty({
+      "a/x.js": file("f('a');", "g(1);", "h('b');"),
+      "b/x.js": file('f("a");', "g(2);", 'h("b");'),
+    });
+    expect(text.match(/│[-+] .*/g)).toEqual(["│- g(1);", "│+ g(2);"]);
+    expect(exitCode).toBe(0);
+  });
+
   test("long files are colored line by line, in order", async () => {
     const names = ["f0.js", "f1.js", "f2.js"];
     const numbers = Array.from({ length: isDebug ? 700 : 4000 }, (_, i) => i + 1);

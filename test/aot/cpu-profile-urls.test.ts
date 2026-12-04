@@ -548,7 +548,7 @@ test("a function of WebAssembly has a frame of its own", async () => {
 });
 
 // musl keeps other values in rbp.
-test.skipIf(!isLinux || process.arch !== "x64" || !!without("a C compiler"))(
+test.skipIf(!isLinux || process.arch !== "x64" || !!without("C compiler"))(
   "time in a C library that overwrites the frame pointer belongs to the function that called it",
   async () => {
     using dir = tempDir("aot-cpu-profile-frame-pointer", {

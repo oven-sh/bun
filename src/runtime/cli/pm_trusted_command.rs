@@ -324,7 +324,7 @@ pub(crate) struct TrustCommand;
 
 impl TrustCommand {
     fn error_expected_args() -> ! {
-        Output::err_generic("expected package names(s) or --all", ());
+        Output::err_generic("expected package name(s) or --all", ());
         Global::crash();
     }
 
@@ -421,7 +421,7 @@ impl TrustCommand {
 
         if pm.options.enable.frozen_lockfile() && !pm.options.dry_run {
             Output::err_generic(
-                "lockfile is frozen. refusing to update package.json & lockfile",
+                "the lockfile is frozen, so bun pm trust can't update package.json and the lockfile",
                 (),
             );
             Global::crash();

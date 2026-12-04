@@ -129,6 +129,12 @@ fn discard_pages(start: usize, size: usize) {
     let _ = (start, size);
 }
 
+/// mimalloc is told to discard nothing below a size that is more than a page (2 MiB under gVisor). The empty pages of
+/// a chunk are less, so they stay.
+fn keeps_empty_pages(page_size: usize) -> bool {
+    mimalloc::mi_option_get_size(mimalloc::Option::minimal_purge_size) > page_size
+}
+
 impl BlockChunk {
     fn new() -> BlockChunk {
         BlockChunk {
@@ -191,7 +197,7 @@ impl BlockChunk {
         // `stop_filling` sets the flag before it reads the counts, so whoever comes second of the two sees that a page is
         // empty. The count is read only behind the flag: until the flag is set, the arena may lay another block into the
         // page. From then on the counts only fall, so a page that is empty stays so.
-        if !self.is_full.load(Ordering::SeqCst) {
+        if !self.is_full.load(Ordering::SeqCst) || keeps_empty_pages(page_size) {
             return;
         }
         let own = self.whole_pages(page_size);

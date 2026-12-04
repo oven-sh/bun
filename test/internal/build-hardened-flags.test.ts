@@ -111,6 +111,7 @@ const namesAllocatorReads = (cfg: Config) =>
 const namesOfSizesAndPace = [
   "mimalloc_allow_thp",
   "mimalloc_arena_eager_commit",
+  "mimalloc_arena_purge_min_size",
   "mimalloc_arena_purge_mult",
   "mimalloc_arena_reserve",
   "mimalloc_generic_collect",

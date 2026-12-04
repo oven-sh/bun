@@ -909,10 +909,25 @@ pub(crate) mod command {
         Tag::AutoCommand
     }
 
+    /// Under gVisor ([`bun_core::is_gvisor`]) mimalloc discards nothing below 2 MiB, the unit that its kernel backs
+    /// memory in, and neither does what reads the size from mimalloc (`JSCInitialize` for the pages of a MarkedBlock,
+    /// `bun_alloc::MimallocArena`). The cost is memory: what is free inside such a unit stays resident.
+    /// `MIMALLOC_ARENA_PURGE_MIN_SIZE` in the environment sets another size (`4KiB` is the system page).
+    /// Not held to it: JIT code and WebAssembly memory, which JSC frees by the page.
+    #[cold]
+    fn keep_discards_whole() {
+        use bun_alloc::mimalloc;
+        mimalloc::mi_option_set_default(mimalloc::Option::minimal_purge_size, 2048);
+    }
+
     /// Initialize the process-global `CONTEXT_DATA` and publish it via
     /// `Context::set_global`. Shared by `create_context_data` and the
     /// standalone-graph fast path in `start()`.
     fn write_context_no_parse(log: &mut bun_ast::Log) -> &'static mut ContextData {
+        // Here: every command that does work comes through once, before its first thread, and `bun --version` does not.
+        if bun_core::is_gvisor() {
+            keep_discards_whole();
+        }
         // SAFETY: single-threaded CLI startup; first and only write to
         // `CONTEXT_DATA` for the process lifetime. `log` is the `&'static mut`
         // borrow of `Cli::LOG_` taken in `Cli::start()`, so storing its raw

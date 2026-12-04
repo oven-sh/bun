@@ -60,6 +60,8 @@ test.skipIf(!isLinux || isASAN)(
         ...bunEnv,
         BUN_JSC_useZombieMode: "1",
         BUN_JSC_poisonDecommittedMarkedBlockPages: "1",
+        // The size of the system page: under gVisor the default is 2 MiB, and no page of a block would be given back.
+        MIMALLOC_ARENA_PURGE_MIN_SIZE: "0",
       });
       expect({ stdout, exitCode }).toEqual({
         stdout:

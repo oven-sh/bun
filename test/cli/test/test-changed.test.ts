@@ -431,12 +431,13 @@ describe.concurrent("bun test --changed", () => {
       "lib/add.ts": `export const add = (a: number, b: number) => a + b;\n`,
       "lib/sub.ts": `export const sub = (a: number, b: number) => a - b;\n`,
       "tests/alias.test.ts": `import { test, expect } from "bun:test";\nimport { add } from "@lib";\ntest("alias", () => expect(add(1, 2)).toBe(3));\n`,
+      "tests/unrelated.test.ts": `import { test, expect } from "bun:test";\ntest("unrelated", () => expect(1).toBe(1));\n`,
     });
     initRepo(String(dir));
     appendFileSync(join(String(dir), "lib", "sub.ts"), "// touched\n");
 
     const { stderr, exitCode } = await runTestChanged(String(dir));
-    expect(ranFiles(stderr, ["alias.test.ts"])).toEqual(["alias.test.ts"]);
+    expect(ranFiles(stderr, ["alias.test.ts", "unrelated.test.ts"])).toEqual(["alias.test.ts"]);
     expect(exitCode).toBe(0);
   });
 

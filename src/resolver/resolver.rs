@@ -1434,9 +1434,7 @@ impl<'a> Resolver<'a> {
                     let _ = this.flush_debug_logs(FlushMode::Fail);
                     return ResultUnion::Failure(err);
                 }
-                // `bun test --changed` scans with packages=external and needs
-                // every import edge behind the alias. With `"sideEffects": false`
-                // read here, a barrel defers the re-exports that nothing reads.
+                // `bun test --changed` needs every import edge behind an aliased barrel.
                 result.primary_side_effects_data = SideEffects::HasSideEffects;
                 let _ = this.flush_debug_logs(FlushMode::Success);
                 return ResultUnion::Success(result);

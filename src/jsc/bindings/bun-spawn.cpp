@@ -339,12 +339,17 @@ extern "C" ssize_t posix_spawn_bun(
         // cgroup v1 / pre-5.7 fallback. First, so every page the exec'd image
         // touches is charged to the cgroup. Writing "0" moves the writer.
         if (join_cgroup_in_child) {
-            int procs = openat(request->cgroup_fd, "cgroup.procs", O_WRONLY | O_CLOEXEC);
-            if (procs < 0 || write(procs, "0", 1) != 1) {
+            // v1's "tasks" moves only the calling thread, which is all this child
+            // has, and skips the lock that writing cgroup.procs takes.
+            int members = openat(request->cgroup_fd, "tasks", O_WRONLY | O_CLOEXEC);
+            if (members < 0) {
+                members = openat(request->cgroup_fd, "cgroup.procs", O_WRONLY | O_CLOEXEC);
+            }
+            if (members < 0 || write(members, "0", 1) != 1) {
                 cgroup_failed = true;
                 return childFailed();
             }
-            close(procs);
+            close(members);
         }
 #endif
 

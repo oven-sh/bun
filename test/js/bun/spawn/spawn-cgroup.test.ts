@@ -178,7 +178,7 @@ describe.skipIf(!cg)("spawn({ cgroup })", () => {
 
 // These exercise the option's plumbing without root or a writable cgroupfs: a
 // plain directory is not a cgroup2 dir, so CLONE_INTO_CGROUP is refused and the
-// child falls back to writing "0" into <dir>/cgroup.procs before exec.
+// child falls back to writing "0" into <dir>/tasks, or <dir>/cgroup.procs, before exec.
 describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () => {
   test("child writes itself into <dir>/cgroup.procs before exec", async () => {
     using dir = tempDir("spawn-cgroup", { "cgroup.procs": "" });
@@ -193,6 +193,14 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
     expect(stdout).toBe("0");
     expect(readFileSync(join(String(dir), "cgroup.procs"), "utf8")).toBe("0");
     expect(exitCode).toBe(0);
+  });
+
+  test("child joins through the cgroup v1 tasks file when there is one", () => {
+    using dir = tempDir("spawn-cgroup", { "tasks": "", "cgroup.procs": "" });
+    const result = Bun.spawnSync({ cmd: ["true"], cgroup: String(dir), env: bunEnv });
+    expect(readFileSync(join(String(dir), "tasks"), "utf8")).toBe("0");
+    expect(readFileSync(join(String(dir), "cgroup.procs"), "utf8")).toBe("");
+    expect(result.exitCode).toBe(0);
   });
 
   test("directory fd form, spawnSync", () => {

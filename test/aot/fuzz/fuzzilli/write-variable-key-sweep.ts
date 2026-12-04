@@ -157,9 +157,7 @@ function write(cell: number): { name: string; text: string } {
   const key = pick(keys);
   // The constructor of a function compiles text, which an executable refuses.
   const use = key[0] === "constructor" && drawnUse[1].includes("(turn)") ? uses[0] : drawnUse;
-  const drawnObject = pick(objects);
-  // Plain Bun converts the key of a store in front of the question whether there is an object.
-  const object = key[0] === "object" && drawnObject[0] === "null-sometimes" ? objects[0] : drawnObject;
+  const object = pick(objects);
   const holding = pick(holdings);
   const drawn = pick(changes);
   const change = object[0] === "global" ? changes[0] : drawn;

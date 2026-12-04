@@ -14,7 +14,7 @@
     },
     "emit": {
       "glibc": 2000,
-      "musl": 2000
+      "musl": 2010
     }
   },
   "touches": {

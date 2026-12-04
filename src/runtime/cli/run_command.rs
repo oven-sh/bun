@@ -876,7 +876,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     ) -> crate::Result<crate::shell::ExitCode> {
         // Dummy transpiler so we can load .env.
         let mut args = ctx.args.clone();
-        args.write = Some(false);
         args.target = Some(api::Target::Bun);
         let mut bundle = Transpiler::init(cli_arena(), ctx.log, args, None)?;
         bundle.run_env_loader(bundle.options.env.disable_default_env_files)?;
@@ -1635,7 +1634,7 @@ impl Run<'_> {
         }
 
         // These create undefined references to externally-defined C symbols
-        // (uv_* stubs, v8:: shims) so the linker pulls those archive
+        // (uv_* polyfills, v8:: shims) so the linker pulls those archive
         // members from libbun.a in CI's split link-only mode and keeps them
         // through `--gc-sections`. Without them, dlopen'd NAPI modules see
         // `undefined symbol: uv_*` instead of the friendly crash message.
@@ -1646,7 +1645,6 @@ impl Run<'_> {
             ReturnDefault,
             crate::napi::fix_dead_code_elimination
         );
-        bun_crash_handler::fix_dead_code_elimination();
         vm.global_exit();
     }
 }

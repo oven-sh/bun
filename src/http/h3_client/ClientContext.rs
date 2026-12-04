@@ -117,9 +117,7 @@ impl ClientContext {
         self.sessions.push(registry_ref);
         session_mut(session).enqueue(client);
 
-        let result = self
-            .qctx
-            .connect(host_z, port, host_z, reject, session.cast());
+        let result = self.qctx.connect(host_z, port, host_z, reject);
         match result {
             ConnectResult::Socket(qs) => {
                 session_mut(session).qsocket = NonNull::new(qs);

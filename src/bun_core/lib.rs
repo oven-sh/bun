@@ -22,6 +22,7 @@ pub mod comptime_string_map;
 pub mod error;
 pub mod hint;
 pub mod result;
+pub mod round_trip;
 pub mod scoped;
 pub mod thread_id;
 pub mod tty;
@@ -489,10 +490,6 @@ impl OutputSink {
 bun_dispatch::link_interface! {
     pub ErrnoNames[Sys] {
         fn name(errno: i32) -> Option<&'static str>;
-        fn max_dense() -> u32;
-        // Raw Win32 `GetLastError()` code → `SystemErrno` tag name.
-        // Always `None` on non-Windows.
-        fn win32_name(code: u32) -> Option<&'static str>;
     }
 }
 
@@ -2336,14 +2333,6 @@ pub mod ffi {
     pub fn boxed_zeroed<T: Zeroable>() -> Box<T> {
         // SAFETY: `T: Zeroable` asserts the all-zero bit pattern is a valid `T`.
         unsafe { Box::<T>::new_zeroed().assume_init() }
-    }
-
-    /// [`boxed_zeroed`] for memory that may be refused.
-    #[inline]
-    pub fn try_boxed_zeroed<T: Zeroable>() -> Result<Box<T>, bun_alloc::AllocError> {
-        let zeroed = Box::<T>::try_new_zeroed().map_err(|_| bun_alloc::AllocError)?;
-        // SAFETY: `T: Zeroable` asserts the all-zero bit pattern is a valid `T`.
-        Ok(unsafe { zeroed.assume_init() })
     }
 
     /// Safe `uname(2)` wrapper: zero-init a `utsname`, call `libc::uname`, return

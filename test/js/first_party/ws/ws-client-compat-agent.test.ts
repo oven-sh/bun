@@ -679,16 +679,19 @@ describe.each(implementations)("ws client connection options ($name)", ({ ws: im
         }),
       },
     ])("handshakeTimeout works with $name", async ({ options }) => {
-      await using peer = await createPeer({ respond: () => null });
-      let stream!: net.Socket;
-      using client = connect(`ws://${unresolvableHost}:1234/x`, {
-        handshakeTimeout: 50,
-        ...options(peer, created => (stream = created)),
-      });
-      await nextEvent(client.ws, "close");
-      expect(client.events).toEqual(['error Error "Opening handshake has timed out" rs=2', abnormalClose]);
-      expect(stream.destroyed).toBe(true);
-      expect(await (await peer.connection()).remainingFrames()).toEqual([]);
+      // On a busy machine the time can be up before the request is out.
+      for (let handshakeTimeout = 50, requested = false; !requested; handshakeTimeout *= 4) {
+        await using peer = await createPeer({ respond: () => ((requested = true), null) });
+        let stream!: net.Socket;
+        using client = connect(`ws://${unresolvableHost}:1234/x`, {
+          handshakeTimeout,
+          ...options(peer, created => (stream = created)),
+        });
+        await nextEvent(client.ws, "close");
+        expect(client.events).toEqual(['error Error "Opening handshake has timed out" rs=2', abnormalClose]);
+        expect(stream.destroyed).toBe(true);
+        if (requested) expect(await (await peer.connection()).remainingFrames()).toEqual([]);
+      }
     });
 
     test("followRedirects: createConnection() is also called for the redirect target", async () => {

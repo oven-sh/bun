@@ -1109,8 +1109,8 @@
     "asan": 12400
   },
   "aot/a-question-for-a-member-of-bun-makes-what-the-member-reads.test.ts": {
-    "default": 10000,
-    "asan": 40000
+    "default": 3500,
+    "asan": 14000
   },
   "aot/a-question-to-require-cache-costs-the-same-in-a-larger-program.test.ts": {
     "default": 1200,
@@ -3222,6 +3222,10 @@
   "aot/a-declaration-file-in-a-run-that-may-mock-any-module.test.ts": {
     "default": 1100,
     "asan": 4400
+  },
+  "aot/import-meta-of-a-typed-import-that-a-plugin-loads.test.ts": {
+    "default": 3000,
+    "asan": 12000
   },
   "aot/import-meta-of-typed-import.test.ts": {
     "default": 2600,

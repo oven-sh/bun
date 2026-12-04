@@ -364,6 +364,22 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.js(9,1): error TS2322: Type 'null' is not assignable to type 'any[]'.",
     ],
   },
+  "a missing name in a function of a later file that an earlier file calls, before a name that is assigned": {
+    files: {
+      "b.ts":
+        "import './a';\nlet v: any;\nexport function f() {\n  class C<T = typeof v> extends Missing {}\n  import x = C.a;\n  y = 1;\n  return new C();\n}\n",
+      "a.ts": "import { f } from './b';\nf();\n",
+    },
+    errors: [
+      "b.ts(4,33): error TS2304: Cannot find name 'Missing'.",
+      "b.ts(4,9): error TS2310: Type 'C<T>' recursively references itself as a base type.",
+      "b.ts(4,9): error TS2506: 'C' is referenced directly or indirectly in its own base expression.",
+      "b.ts(5,14): error TS2702: 'C' only refers to a type, but is being used as a namespace here.",
+      "b.ts(5,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "b.ts(5,3): error TS2303: Circular definition of import alias 'x'.",
+      "b.ts(6,3): error TS2304: Cannot find name 'y'.",
+    ],
+  },
   "a missing module in a `@type` tag that two earlier files read, the first inside two messages": {
     files: {
       "b.js": [

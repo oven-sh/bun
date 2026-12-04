@@ -52662,6 +52662,10 @@
     "default": 500,
     "asan": 2000
   },
+  "cli/check/missing-names-and-import-aliases.test.ts": {
+    "default": 1000,
+    "asan": 5000
+  },
   "cli/check/modules-imported-in-two-modes.test.ts": {
     "default": 80,
     "asan": 470,

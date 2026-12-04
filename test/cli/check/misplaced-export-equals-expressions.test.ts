@@ -171,6 +171,44 @@ const cases: Case[] = [
       "a.ts(4,26): error TS2304: Cannot find name 'y'.",
     ],
   },
+  {
+    name: "a decorator of a field",
+    files: { "a.ts": "export {};\nfunction d() {}\n{ export = class { @d x = 1 }; }\n" },
+    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "decorators of methods",
+    files: { "a.ts": "export {};\nconst d = 1;\n{ export = class { @d m() {} @d() static n() {} }; }\n" },
+    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "decorators of accessors",
+    files: { "a.ts": "export {};\nconst d = 1;\n{ export = class { @d get g() { return 1; } @d accessor a = 1 }; }\n" },
+    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "a decorator in front of modifiers",
+    files: {
+      "a.ts": "export {};\nconst d = 1;\n{ export = class extends Array { @d private static x = missing }; }\n",
+    },
+    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "a decorator of a member and of the class",
+    files: { "a.ts": "export {};\nconst d = 1;\n{ export = @d class { @d x = 1 }; }\n" },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,13): error TS1238: Unable to resolve signature of class decorator when called as an expression.",
+    ],
+  },
+  {
+    name: "a decorator in front of a computed name",
+    files: { "a.ts": "export {};\nfunction d() {}\n{ export = class { @d [missing]() {} }; }\n" },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,24): error TS2304: Cannot find name 'missing'.",
+    ],
+  },
 ];
 
 test.concurrent.each(cases)("$name", async ({ files, errors }) => {

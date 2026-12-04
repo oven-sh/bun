@@ -1146,7 +1146,7 @@ impl UpgradeCommand {
                                 ),
                             );
                             Output::err_generic(
-                                "Failed to restore the working copy of Bun. The installation is now corrupt.\n\nPlease reinstall Bun manually with the following command:\n   {}\n",
+                                "Failed to restore the working copy of Bun. The installation is now corrupt.\n\nReinstall Bun manually with this command:\n   {}\n",
                                 (Self::MANUAL_UPGRADE_COMMAND,),
                             );
                             return Ok(1);
@@ -1154,7 +1154,7 @@ impl UpgradeCommand {
                     }
 
                     Output::err_generic(
-                        "Failed to move the new version of Bun to {}: {}\n\nPlease reinstall Bun manually with the following command:\n   {}\n",
+                        "Failed to move the new version of Bun to {}: {}\n\nReinstall Bun manually with this command:\n   {}\n",
                         (
                             bstr::BStr::new(destination_executable),
                             bstr::BStr::new(err.name()),

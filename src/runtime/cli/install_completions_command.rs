@@ -214,7 +214,7 @@ impl InstallCompletionsCommand {
 
                             if !bun_paths::is_absolute(completions_dir) {
                                 pretty_errorln!(
-                                    "<r><red>error:<r> Please pass an absolute path. {} is relative",
+                                    "<r><red>error:<r> {} is a relative path. Pass an absolute path",
                                     bstr::BStr::new(completions_dir),
                                 );
                                 Global::exit(fail_exit_code);

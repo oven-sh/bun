@@ -16,7 +16,7 @@ impl UnlinkCommand {
         let (manager, _) = link_command::init_for_link(&mut *ctx, Subcommand::Unlink)?;
 
         if manager.options.positionals.len() != 1 {
-            bun_core::prettyln!(
+            bun_core::pretty_errorln!(
                 "<r><red>error:<r> bun unlink doesn't take a package name yet. Run bun unlink in the linked package's own folder"
             );
             Global::crash();

@@ -960,6 +960,23 @@ it("link and unlink ignore -g", async () => {
   expect(await readdirSorted(join(global, "node_modules"))).toEqual([]);
 });
 
+it("bun unlink <name> prints its error on stderr", async () => {
+  using dir = tempDir("unlink-by-name", {
+    "package.json": JSON.stringify({ name: "app", version: "1.0.0" }),
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "unlink", "linkme"],
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...env, BUN_INSTALL: join(String(dir), "bun-install") },
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain("error: bun unlink doesn't take a package name yet");
+  expect(stdout).not.toContain("error:");
+  expect(exitCode).toBe(1);
+});
+
 describe.each(["link", "unlink"])("bun %s", command => {
   it.each([
     [{ version: "0.0.1" }, 'error: package.json missing "name"'],

@@ -5349,9 +5349,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }));
                 }
                 _ => {
+                    text.push(self.next());
+                    self.inc(1);
                     let off = self.pos;
                     self.skip_scalar_text(|c| c == 0x27 /* ' */);
-                    text.extend_from_slice(self.slice(off, self.pos));
+                    if self.pos != off {
+                        text.extend_from_slice(self.slice(off, self.pos));
+                    }
                 }
             }
         }
@@ -5490,9 +5494,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     self.inc(1);
                 }
                 _ => {
+                    text.push(self.next());
+                    self.inc(1);
                     let off = self.pos;
                     self.skip_scalar_text(|c| matches!(c, 0x22 | 0x5C /* " \ */));
-                    text.extend_from_slice(self.slice(off, self.pos));
+                    if self.pos != off {
+                        text.extend_from_slice(self.slice(off, self.pos));
+                    }
                 }
             }
         }

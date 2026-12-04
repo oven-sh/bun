@@ -740,6 +740,9 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
         [
           "JSC/jsc.cpp",
           "JSC/tools/JSDollarVMShell.cpp",
+          "JSC/shell/StructuredClone.cpp",
+          "JSC/shell/Worker.cpp",
+          "JSC/shell/WorkerChannel.cpp",
           "B/programs/jsc/AOTShell.cpp",
           "B/programs/jsc/AOTNoFeatureRemoved.cpp",
         ],

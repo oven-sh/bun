@@ -461,6 +461,7 @@ const rows: Row[] = [
   ["ENABLE_WEBDRIVER_TOUCH_INTERACTIONS", 0],
   ["ENABLE_WEBDRIVER_WHEEL_INTERACTIONS", 0],
   ["ENABLE_WEBGL", 0],
+  ["ENABLE_WEBGL_WEBGPU", 0],
   ["ENABLE_WEBGPU", 0],
   ["ENABLE_WEBGPU_SWIFT", 0],
   ["ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY", 0],
@@ -2138,7 +2139,16 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     .map(f => `b3/${f}`);
   const jscShell = program(
     "jsc",
-    ["jsc.cpp", "tools/JSDollarVMShell.cpp", ...shell, ...embedder],
+    [
+      "jsc.cpp",
+      "tools/JSDollarVMShell.cpp",
+      // The shell's Worker (WebKit/WebKit@b7b5ddaafe): `jsc_SOURCES` in shell/CMakeLists.txt.
+      "shell/StructuredClone.cpp",
+      "shell/Worker.cpp",
+      "shell/WorkerChannel.cpp",
+      ...shell,
+      ...embedder,
+    ],
     cfg.darwin ? ["-ledit"] : [],
   );
   const testaot = program(

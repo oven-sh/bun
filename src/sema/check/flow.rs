@@ -199,9 +199,9 @@ pub(super) struct FlowMemo {
     /// One bit per flow node, set for a settled call at which both searches stop no matter what's
     /// settled later. An entry that points to such a call isn't recomputed.
     stopping_calls: Vec<u64>,
-    /// The functions whose `type_predicates_from_body` is being computed:
-    /// `sig.resolvedTypePredicate = c.noTypePredicate`.
-    type_predicates_in_progress: FxHashSet<(FileId, FnId)>,
+    /// The functions whose `type_predicates_from_body` is being computed
+    /// (`sig.resolvedTypePredicate = c.noTypePredicate`), and the length of `Checker::stack` at that point.
+    type_predicates_in_progress: FxHashMap<(FileId, FnId), usize>,
     /// `flowNodePostSuper`
     flow_node_post_super: FxHashMap<(FileId, FlowId), bool>,
     /// `finalArrayType` of an evolving array type whose element type is a union.
@@ -10897,12 +10897,15 @@ impl<'p, 's> Checker<'p, 's> {
         let (body, before) = self.returned_expression_of_type_guard(file, func)?;
         // `sig.resolvedTypePredicate = c.noTypePredicate // avoid infinite loop`. A condition
         // evaluated below may call this function.
-        if (self.flow_memo.type_predicates_in_progress).contains(&(file, func)) {
+        let in_progress = &self.flow_memo.type_predicates_in_progress;
+        if let Some(&height) = in_progress.get(&(file, func)) {
+            self.close_cycle_above(height);
             return None;
         }
         self.resolve_return_type_before_predicate(file, func);
-        (self.flow_memo.type_predicates_in_progress).insert((file, func));
-        self.predicate_floors.push(self.stack.len());
+        let height = self.stack.len();
+        (self.flow_memo.type_predicates_in_progress).insert((file, func), height);
+        self.predicate_floors.push(height);
         let (predicate, stored) = self.run_memoizable(|c| {
             c.check_if_expression_refines_any_parameter(file, func, body, before)
         });
@@ -10936,7 +10939,7 @@ impl<'p, 's> Checker<'p, 's> {
             .get(&self.task, &(file, func))
             .is_some();
         match is_stored {
-            true => !(self.flow_memo.type_predicates_in_progress).contains(&(file, func)),
+            true => !(self.flow_memo.type_predicates_in_progress).contains_key(&(file, func)),
             false => self.returned_expression_of_type_guard(file, func).is_none(),
         }
     }

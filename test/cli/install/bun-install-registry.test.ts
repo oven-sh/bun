@@ -20,6 +20,8 @@ import {
   assertManifestsPopulated,
   bunEnv,
   bunExe,
+  githubTarball,
+  hostedGitRepository,
   isDebug,
   isFlaky,
   isLinux,
@@ -2095,43 +2097,46 @@ describe.concurrent("bundledDependencies", () => {
     });
 
     test(`(${textLockfile ? "bun.lock" : "bun.lockb"}) git dependencies`, async () => {
-      const { packageDir, packageJson, env } = await setupTest();
-      await Promise.all([
-        write(
-          packageJson,
-          JSON.stringify({
-            name: "bundled-git",
-            dependencies: {
-              // bundledDependencies: ["zod"],
-              "install-test1": "dylan-conway/bundled-install-test#7824752",
-              // bundledDependencies: true,
-              "install-test2": "git+ssh://git@github.com/dylan-conway/bundled-install-test#1301309",
-            },
-          }),
-        ),
-        // Both git packages depend on `zod`, which the local registry does not have: even though it is
-        // bundled, bun still resolves it, so this test has to use the default registry.
-        write(
-          join(packageDir, "bunfig.toml"),
-          Bun.TOML.stringify({
-            install: {
-              cache: join(packageDir, ".bun-cache"),
-              saveTextLockfile: false,
-            },
-          }),
-        ),
-      ]);
+      const { packageDir, packageJson, env: baseEnv } = await setupTest();
+      const files = (bundledDependencies: true | string[]) => ({
+        "package.json": JSON.stringify({
+          name: "bundled-install-test",
+          dependencies: { "no-deps": "1.0.0" },
+          bundledDependencies,
+        }),
+        "node_modules/no-deps/package.json": JSON.stringify({ name: "no-deps", version: "1.0.0", bundled: true }),
+        ".gitignore": "!node_modules",
+      });
+      const tarball = await githubTarball("owner-bundled-install-test-7824752", files(["no-deps"]));
+      using github = Bun.serve({
+        port: 0,
+        routes: { "/repos/owner/bundled-install-test/tarball/7824752": () => new Response(tarball) },
+      });
+      using repository = await hostedGitRepository(["https://github.com/owner/bundled-install-test"], files(true));
+      const gitConfig = Object.entries(repository.env).filter(([key]) => key.startsWith("GIT_"));
+      const env = { ...baseEnv, ...Object.fromEntries(gitConfig), GITHUB_API_URL: github.url.origin };
+      await write(
+        packageJson,
+        JSON.stringify({
+          name: "bundled-git",
+          dependencies: {
+            "install-test1": "owner/bundled-install-test#7824752",
+            "install-test2": `git+ssh://git@github.com/owner/bundled-install-test#${repository.sha.slice(0, 7)}`,
+          },
+        }),
+      );
 
       await installSavingLockfile(packageDir, env, textLockfile);
 
       async function check() {
+        const bundled = { name: "no-deps", version: "1.0.0", bundled: true };
         expect(
           await Promise.all([
-            exists(join(packageDir, "node_modules", "zod", "package.json")),
-            exists(join(packageDir, "node_modules", "install-test1", "node_modules", "zod", "package.json")),
-            exists(join(packageDir, "node_modules", "install-test2", "node_modules", "zod", "package.json")),
+            exists(join(packageDir, "node_modules", "no-deps", "package.json")),
+            file(join(packageDir, "node_modules", "install-test1", "node_modules", "no-deps", "package.json")).json(),
+            file(join(packageDir, "node_modules", "install-test2", "node_modules", "no-deps", "package.json")).json(),
           ]),
-        ).toEqual([false, true, true]);
+        ).toEqual([false, bundled, bundled]);
       }
 
       await check();

@@ -1512,6 +1512,166 @@ impl Checker<'_, '_> {
             }
         }
         self.unresolved_identifiers.push((file, e, name));
+        self.resolve_aliases_in_reach(file, e, name);
+    }
+
+    /// `getSuggestedSymbolForNonexistentSymbol` resolves the aliases in reach of the identifier `e`, while the query
+    /// that checks `e` is in progress. If the target of one of them depends on that query, it's circular.
+    fn resolve_aliases_in_reach(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let (files, bound) = (self.files(), self.bound(file));
+        // `getTargetOfAliasLikeExpression` runs before any types are known. See `report_unresolved_identifier_if`.
+        if self.stack.is_empty()
+            || !files.failed_lookups_of(file, e).is_empty()
+            || SUGGESTED_LIBS.contains_key(self.atoms().bytes(name))
+        {
+            return;
+        }
+        let unresolved_until = match self.aliases_of_properties {
+            (of, known) if of == file => known,
+            _ => self.unresolved_until(file),
+        };
+        self.aliases_of_properties = (file, unresolved_until);
+        let Ok(i) = bound.free_idents.binary_search_by_key(&e, |ident| ident.0) else {
+            return;
+        };
+        let scope = bound.free_idents[i].1;
+        // `checkAndReportErrorForUsingNamespaceAsTypeOrValue`, `checkAndReportErrorForUsingTypeAsValue`: there's no
+        // suggestion for a name that has another meaning.
+        if self.hir(file)[e].pos >= unresolved_until
+            || super::errors_enums_names::is_primitive_type_name(self.atoms().bytes(name))
+            || files
+                .resolve_name(file, scope, name, SymFlags::all())
+                .is_some()
+        {
+            return;
+        }
+        let is_in_type_query = bound.is_in_type_query(e);
+        // FOR SPEED: the aliases in reach are resolved one after the other, not each from the one before.
+        if is_in_type_query
+            && (self.reporting_nonexistent.iter())
+                .any(|&(file, e, _)| self.bound(file).is_in_type_query(e))
+        {
+            return;
+        }
+        if self.is_prefix_known_to_be_missing(file, e, name) {
+            return;
+        }
+        // `links.resolvedSymbol` isn't set yet, so a query that gets to `e` again looks it up again, without the aliases
+        // in progress.
+        // An access of the identifier has the error type then, too.
+        let outer = self.reporting_nonexistent.len();
+        let (hir, depth) = (self.hir(file), self.stack.len());
+        self.resolving_aliases_in_reach.push(depth);
+        self.reporting_nonexistent.push((file, e, depth));
+        let mut accessed = e;
+        while let Parent::Expr(access) = bound.parent_of_expr(accessed)
+            && let ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } = hir[access].kind
+            && obj == accessed
+        {
+            self.reporting_nonexistent.push((file, access, depth));
+            accessed = access;
+        }
+        // `checkVariableLikeDeclaration` and `checkTypeParameter` check a type node before they ask for the type, so none of
+        // the queries in progress are.
+        let resolution_start = self.resolution_start;
+        if is_in_type_query {
+            self.resolution_start = depth;
+        }
+        // The target of a global alias is a module. `try_resolve_alias` returns `None` for an alias in progress.
+        let before = (self.cycles, self.taints);
+        let is_cacheable =
+            self.alias_targets_in_progress.is_empty() && !self.is_any_alias_target_in_progress();
+        let known = std::mem::take(&mut self.suggestions_among_globals);
+        let found = SuggestionsAmongGlobals::default();
+        let _ = files.suggested_symbol_for_nonexistent_symbol(
+            Some((file, scope)),
+            (name, self.atoms().bytes(name)),
+            SymFlags::VALUE | SymFlags::EXPORT_VALUE,
+            &mut AliasesInReach(self),
+            SuggestionGlobals::Skipped(is_cacheable.then_some((&known, &found))),
+        );
+        // `report_unresolved_identifiers` finds the same, unless something in progress was asked for.
+        if (self.cycles, self.taints) == before {
+            let found = found.into_inner().among_locals;
+            known.borrow_mut().among_locals.extend(found);
+        }
+        self.suggestions_among_globals = known;
+        self.resolution_start = resolution_start;
+        self.reporting_nonexistent.truncate(outer);
+        self.resolving_aliases_in_reach.pop();
+    }
+
+    /// The end of the part of `file` where a name that isn't found can be the first to resolve an alias whose target
+    /// isn't in the symbol tables: the first import or export at the top of the file of a name that isn't found. Its check,
+    /// and whatever asks for the type of the module, resolves the aliases in reach before anything depends on them.
+    fn unresolved_until(&self, file: FileId) -> u32 {
+        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
+        let aliases = || {
+            let symbols = (0..bound.symbols.len()).map(|i| crate::bind::SymbolId(i as u32));
+            let symbols = symbols.map(|symbol| files.sym(file, symbol));
+            symbols.filter(|&symbol| files.flags(symbol).contains(SymFlags::ALIAS))
+        };
+        let has_alias_of_property = aliases().any(|alias| {
+            !files.flags(alias).intersects(SymFlags::VALUE)
+                && (files.resolve_alias(alias).is_none() || files.has_symbol_to_combine(alias))
+        });
+        if !has_alias_of_property {
+            return 0;
+        }
+        let names = aliases()
+            .flat_map(|alias| files.decls_of(alias).to_vec())
+            .filter_map(|(of, decl)| {
+                let (s, scope, name) = match decl {
+                    _ if of != file => return None,
+                    Decl::ExportSpec(x) if !hir[hir[x].export].has_module_specifier => {
+                        let export = hir[x].export;
+                        (
+                            hir[export].stmt,
+                            bound.export_scope[export.idx()],
+                            hir[x].local,
+                        )
+                    }
+                    Decl::ExportExpr(s) => {
+                        let (StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e)) = hir[s].kind
+                        else {
+                            return None;
+                        };
+                        let ExprKind::Ident(name) = hir[e].kind else {
+                            return None;
+                        };
+                        (s, *bound.expr_scope.get(&e)?, name)
+                    }
+                    Decl::ImportEquals(x) => {
+                        let ImportEqualsTarget::Entity(names) = hir[x].target else {
+                            return None;
+                        };
+                        let name = (!names.is_empty()).then(|| hir[names.at(0)].text)?;
+                        (hir[x].stmt, bound.import_equals_scope[x.idx()], name)
+                    }
+                    _ => return None,
+                };
+                let all = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
+                let is_missing = matches!(bound.parent_of_stmt(s), Parent::File)
+                    && scope.is_some()
+                    && files.resolve_name(file, scope, name, all).is_none();
+                is_missing.then(|| hir[s].start)
+            });
+        let Some(first) = names.min() else {
+            return u32::MAX;
+        };
+        let module = Some(files.sym(file, bound.file_symbol));
+        let until = files.rank_of_file(file) as usize;
+        let is_imported = (files.order.iter().take(until.saturating_add(1))).any(|&other| {
+            let importer = files.module(other);
+            (other == file || !importer.is_leaf)
+                && (importer.imports.iter()).any(|(&(spec, mode), &target)| {
+                    target == file && files.module_of_specifier_as(other, spec, mode) == module
+                })
+        });
+        match is_imported {
+            true => 0,
+            false => first,
+        }
     }
 
     /// True if the check of an earlier file got to an unresolved identifier first, and discarded the error.
@@ -1538,6 +1698,40 @@ impl Checker<'_, '_> {
             self.discard_task_unless_first();
         }
         (self.names_met_in_later_files).insert((file, pos), (rank, is_discarded));
+    }
+
+    /// True if `checkAndReportErrorForMissingPrefix` reports an error for the identifier `e`, as far as it can be known
+    /// without the types of the classes around it, which may be in progress.
+    fn is_prefix_known_to_be_missing(&mut self, file: FileId, e: ExprId, name: Atom) -> bool {
+        let (files, hir) = (self.files(), self.hir(file));
+        let location = hir.node(e);
+        if hir.is_in_type_query(location) {
+            return false;
+        }
+        let container = hir.get_this_container(location, false, false);
+        let mut is_in_class = false;
+        let mut at = container;
+        while hir.parent(at).is_some() {
+            if let Some(class) = hir.class_of(hir.parent(at)).some() {
+                is_in_class = true;
+                let class = self.class_sym(file, class);
+                let is_instance = at == container && !hir.is_static(at);
+                if name == known::prototype
+                    || files.export(class, name).is_some()
+                    || is_instance && files.member(class, name).is_some()
+                {
+                    return true;
+                }
+            }
+            at = hir.parent(at);
+        }
+        // A class has the members of `Function` and `Object`.
+        is_in_class
+            && [known::Function, known::Object].iter().any(|&global| {
+                files
+                    .global(global, SymFlags::TYPE)
+                    .is_some_and(|global| files.member(global, name).is_some())
+            })
     }
 
     /// `addLazyDiagnostic`, which wraps `onFailedToResolveSymbol` in checker.ts. Choosing the message queries class
@@ -2428,13 +2622,17 @@ fn spelling_suggestion_in_scope(
     let name = (name, c.atoms().bytes(name));
     let among_globals = std::mem::take(&mut c.suggestions_among_globals);
     // `try_resolve_alias` returns `None` for an alias in progress.
-    let is_cacheable = c.alias_targets_in_progress.is_empty();
+    let is_cacheable =
+        c.alias_targets_in_progress.is_empty() && !c.is_any_alias_target_in_progress();
     let suggested = files.suggested_symbol_for_nonexistent_symbol(
         location,
         name,
         meaning,
         c,
-        is_cacheable.then_some(&among_globals),
+        match is_cacheable {
+            true => SuggestionGlobals::Cached(&among_globals),
+            false => SuggestionGlobals::Searched,
+        },
     );
     c.suggestions_among_globals = among_globals;
     // `Resolve` returns nil where the name can't be used.
@@ -2449,9 +2647,19 @@ pub(crate) trait SuggestionLookup: crate::program::EntityNameLookup {
 
 impl SuggestionLookup for Checker<'_, '_> {
     fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
+        self.try_resolve_alias_ex(candidate, false)
+    }
+}
+
+impl Checker<'_, '_> {
+    /// `try_resolve_alias`. `asks_for_type`: request the type of an `import a = b.c` that resolves to nothing, so that a
+    /// target that depends on the alias itself is found to be circular.
+    fn try_resolve_alias_ex(&mut self, candidate: Sym, asks_for_type: bool) -> Option<SymFlags> {
         let files = self.files();
         // `findResolutionCycleStartIndex(symbol, TypeSystemPropertyNameAliasTarget) >= 0`
-        if self.alias_targets_in_progress.contains(&candidate) {
+        if self.alias_targets_in_progress.contains(&candidate)
+            || self.is_alias_target_in_progress(candidate)
+        {
             return None;
         }
         self.note_name_in_export(candidate);
@@ -2471,10 +2679,39 @@ impl SuggestionLookup for Checker<'_, '_> {
                 _ => SymFlags::PROPERTY,
             },
             AliasTarget::Unknown => {
+                let is_import_equals = || match files.decls_of(candidate)[..] {
+                    [(_, decl)] => matches!(decl, Decl::ImportEquals(_)),
+                    _ => matches!(
+                        files.declaration_of_alias_symbol(candidate),
+                        Some((_, Decl::ImportEquals(_)))
+                    ),
+                };
+                if asks_for_type && is_import_equals() {
+                    let _ = self.type_of_symbol(candidate);
+                }
                 self.check_target_of_alias_symbol(candidate);
                 files.flags(files.unknown_symbol)
             }
         })
+    }
+}
+
+/// The lookup of `resolve_aliases_in_reach`.
+struct AliasesInReach<'a, 'p, 's>(&'a mut Checker<'p, 's>);
+
+impl crate::program::EntityNameLookup for AliasesInReach<'_, '_, '_> {
+    fn get_symbol(&mut self, table_symbol: Option<Sym>, meaning: SymFlags) -> Option<Sym> {
+        self.0.get_symbol(table_symbol, meaning)
+    }
+
+    fn resolve_alias(&mut self, alias: Sym) -> Option<Sym> {
+        crate::program::EntityNameLookup::resolve_alias(self.0, alias)
+    }
+}
+
+impl SuggestionLookup for AliasesInReach<'_, '_, '_> {
+    fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
+        self.0.try_resolve_alias_ex(candidate, true)
     }
 }
 
@@ -2490,12 +2727,22 @@ pub(crate) struct SuggestionCache {
 
 pub(crate) type SuggestionsAmongGlobals = std::cell::RefCell<SuggestionCache>;
 
+/// How `suggested_symbol_for_nonexistent_symbol` looks in `globals`.
+#[derive(Copy, Clone)]
+pub(crate) enum SuggestionGlobals<'a> {
+    /// And caches what it finds, there and in every other table. Only if `try_resolve_alias` is a pure function of its
+    /// argument.
+    Cached(&'a SuggestionsAmongGlobals),
+    Searched,
+    /// With what is known of the other tables, and where to add what is found in them.
+    Skipped(Option<(&'a SuggestionsAmongGlobals, &'a SuggestionsAmongGlobals)>),
+}
+
 impl Files<'_> {
     /// `getSuggestedSymbolForNonexistentSymbol`, plus a flag that's true if the result is among the locals of a block
     /// that exports it.
     /// - `location`: the node's file and scope. `None` is nil, so only `globals` is searched.
     /// - `text`: the text of `name`, which may be a task-local atom.
-    /// - `among_globals`: pass it only if `try_resolve_alias` is a pure function of its argument.
     /// - `Err`: see `resolve_with`.
     pub(crate) fn suggested_symbol_for_nonexistent_symbol(
         &self,
@@ -2503,9 +2750,18 @@ impl Files<'_> {
         (name, text): (Atom, &[u8]),
         meaning: SymFlags,
         symbols: &mut dyn SuggestionLookup,
-        among_globals: Option<&SuggestionsAmongGlobals>,
+        in_globals: SuggestionGlobals<'_>,
     ) -> Result<Option<(SpellingSuggestion, bool)>, (u32, MemberId)> {
         let files = self;
+        let among_globals = match in_globals {
+            SuggestionGlobals::Cached(among_globals) => Some(among_globals),
+            SuggestionGlobals::Searched | SuggestionGlobals::Skipped(_) => None,
+        };
+        let among_locals = match in_globals {
+            SuggestionGlobals::Cached(among_globals) => Some((among_globals, among_globals)),
+            SuggestionGlobals::Searched => None,
+            SuggestionGlobals::Skipped(among_locals) => among_locals,
+        };
         let (mut word, mut is_among_locals) = (None, false);
         // `getSuggestionForSymbolNameLookup`
         let lookup = &mut |table: SymbolTable, table_entry: Option<Sym>, meaning: SymFlags| {
@@ -2548,17 +2804,16 @@ impl Files<'_> {
                         return None;
                     }
                     let key = (file, scope, meaning.bits(), name);
-                    let known =
-                        among_globals.and_then(|it| it.borrow().among_locals.get(&key).copied());
+                    let known = among_locals
+                        .and_then(|(known, _)| known.borrow().among_locals.get(&key).copied());
                     known.unwrap_or_else(|| {
                         let locals = bound.table(s.locals).iter().filter(is_in_table);
                         let locals =
                             locals.map(|&(candidate, id)| (candidate, files.sym(file, id)));
                         let locals = locals.filter(is_candidate).map(named);
                         let suggestion = get_spelling_suggestion_for_name(files, text, locals);
-                        if let Some(among_globals) = among_globals {
-                            let known = &mut among_globals.borrow_mut().among_locals;
-                            known.insert(key, suggestion);
+                        if let Some((_, found)) = among_locals {
+                            found.borrow_mut().among_locals.insert(key, suggestion);
                         }
                         suggestion
                     })
@@ -2568,6 +2823,7 @@ impl Files<'_> {
                     text,
                     files.each_export(container).filter(is_candidate).map(named),
                 ),
+                SymbolTable::Globals if let SuggestionGlobals::Skipped(_) = in_globals => None,
                 SymbolTable::Globals
                     if let Some(known) = among_globals.and_then(|it| {
                         let known = it.borrow();

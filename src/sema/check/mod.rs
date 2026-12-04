@@ -932,6 +932,7 @@ impl<'s> Program<'s> {
             permanently_early_bound: Default::default(),
             declared_members_in_progress: Vec::new(),
             reporting_nonexistent: Vec::new(),
+            resolving_aliases_in_reach: Vec::new(),
             declared_index_infos_in_progress: Vec::new(),
             anonymous_members_in_place: Vec::new(),
             index_infos_in_instantiation: Vec::new(),
@@ -1216,6 +1217,7 @@ impl<'s> Program<'s> {
             work_at_last_error: 0,
             alias_targets_reported: Default::default(),
             alias_targets_in_progress: Vec::new(),
+            aliases_of_properties: (FileId(u32::MAX), 0),
             is_deferred_node: Default::default(),
             deferred_diagnostics: Vec::new(),
             save_deferred_diagnostics: false,
@@ -2516,6 +2518,8 @@ pub struct Checker<'p, 's> {
     /// `nonExistentProperties`: property accesses whose 2339 message is being printed, with
     /// `stack.len()` when printing started.
     reporting_nonexistent: Vec<(FileId, ExprId, usize)>,
+    /// How many queries were in progress at each call of `resolve_aliases_in_reach`.
+    resolving_aliases_in_reach: Vec<usize>,
     /// The `resolveDeclaredMembers` calls that are inside `getIndexInfosOfSymbol`, with `declaredMembersResolved` set.
     /// Each entry is the depth of `stack` at that point (with the `Query::Shape` on top if `resolveObjectTypeMembers`
     /// is the caller) and the first member of the declaration whose computed name is some string, number or symbol. The
@@ -2763,6 +2767,8 @@ pub struct Checker<'p, 's> {
     withheld_until_the_file_ends: Vec<[u32; 3]>,
     /// The ones for which `resolveAlias` is in progress.
     alias_targets_in_progress: Vec<Sym>,
+    /// The file `resolve_aliases_in_reach` was last called for, and its `unresolved_until`.
+    aliases_of_properties: (FileId, u32),
     /// `deferredDiagnosticCallbacks`: the declarations for which `checkWeakMapSetCollision` or
     /// `checkReflectCollision` is deferred. The other callbacks are in `reported`
     /// (`Reported::deferred`).
@@ -4075,6 +4081,7 @@ impl<'p, 's> Checker<'p, 's> {
         //   function that gets its type immediately.
         // - It gets the signature that a call has been assigned since, before the call's errors are reported.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
+        // - It looks for the name that isn't found again, without the aliases in progress.
         // - It reaches the `typeToStringEx` call that led here, with no type resolution on the way, and
         //   prints one serialization level higher. That can close a cycle through what the first call
         //   is resolving. At `maxSerializationLevel` the printer returns "?" and resolves nothing.
@@ -4095,7 +4102,8 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_identical_base_type_in_progress(i)
                 || self.ends_at_function_in_context_check(i)
                 || self.ends_at_resolved_call(q, i)
-                || self.is_below_stale_resolution(i))
+                || self.is_below_stale_resolution(i)
+                || self.ends_at_reported_name(i))
         {
             return false;
         }
@@ -4194,6 +4202,12 @@ impl<'p, 's> Checker<'p, 's> {
                 ..
             }
         ))
+    }
+
+    /// True if `resolve_aliases_in_reach` comes before every resolution on the path from `stack[i]`.
+    fn ends_at_reported_name(&self, i: usize) -> bool {
+        (self.resolving_aliases_in_reach.iter())
+            .any(|&depth| depth > i && !self.stack[i..depth].iter().any(|&q| self.is_resolution(q)))
     }
 
     /// True if the first resolution on the path from `stack[i]` is a return type that

@@ -2913,6 +2913,7 @@ struct ImportMatcher<'m, 'a> {
     entry_point_kinds: &'m [EntryPoint::Kind],
     code_splitting: bool,
     output_format: Format,
+    export_star_statements: &'m crate::linker_graph::ExportStarStatements,
     symbols: &'m mut bun_ast::symbol::Map,
     cycle_detector: &'m mut Vec<ImportTracker>,
     log: &'m mut Log,
@@ -3118,6 +3119,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     .potentially_ambiguous_export_star_refs
                     .slice(),
                 default_alias_of,
+                exporter: crate::Index::init(other_id),
             };
         }
 
@@ -3489,6 +3491,16 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                                 source_index: bun_ast::Index::init(tracker.source_index.get()),
                             });
                         }
+                    }
+
+                    // An export that came through `export *` from a lazily initialized
+                    // module also depends on the statement that initializes that module
+                    if let Some(statement) = self
+                        .export_star_statements
+                        .get(&(advanced.exporter.get(), next_tracker.import_ref))
+                        .copied()
+                    {
+                        re_exports.push(statement);
                     }
 
                     // If this is a re-export of another import, continue for another
@@ -3959,6 +3971,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             entry_point_kinds: self.graph.files.items_entry_point_kind(),
             code_splitting: self.graph.code_splitting,
             output_format: self.options.output_format,
+            export_star_statements: &self.graph.export_star_statements,
             symbols: &mut self.graph.symbols,
             cycle_detector,
             log,

@@ -473,6 +473,9 @@ pub(crate) fn scan_imports_and_exports(
                             on_stack: bun_collections::AutoBitSet::init_empty(
                                 this.graph.ast.items_named_exports().len(),
                             )?,
+                            lazy_file_entry: None,
+                            record_parts: HashMap::default(),
+                            statements: Default::default(),
                         });
                     }
                     export_star_ctx
@@ -493,6 +496,9 @@ pub(crate) fn scan_imports_and_exports(
                     ..Default::default()
                 };
             }
+            this.graph.export_star_statements = export_star_ctx
+                .map(|ctx| ctx.statements)
+                .unwrap_or_default();
         }
 
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
@@ -668,6 +674,8 @@ pub(crate) fn scan_imports_and_exports(
         let (arena, code_splitting) = (this.graph.arena(), this.graph.code_splitting);
         this.entry_point_part_indices = vec![u32::MAX; this.graph.ast.len()];
 
+        let file_side_effects = this.parse_graph().input_files.items_side_effects();
+        let ignore_dce_annotations = this.options.ignore_dce_annotations;
         let ast = this.graph.ast.split_mut();
         let meta = this.graph.meta.split_mut();
         let entry_point_kinds = this.graph.files.items_entry_point_kind();
@@ -919,6 +927,15 @@ pub(crate) fn scan_imports_and_exports(
                     let mut target_source_index = exp.data.source_index;
                     let mut target_ref = exp.data.import_ref;
 
+                    if let Some(statement) = this
+                        .graph
+                        .export_star_statements
+                        .get(&(source_index, target_ref))
+                        .copied()
+                    {
+                        dependencies.push(statement);
+                    }
+
                     // If this is an import, then target what the import points to
                     if let Some(import_data) =
                         uses.imports_to_bind[target_source_index.get() as usize].get(&target_ref)
@@ -1003,6 +1020,13 @@ pub(crate) fn scan_imports_and_exports(
                 bstr::BStr::new(&source.path.text),
                 id
             );
+
+            // An unwrapped file without side effects can drop an `export *` of a
+            // lazily initialized module that nothing is read through (below).
+            let can_drop_export_star = wrap == WrapKind::None
+                && !uses.ast_flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                && file_side_effects[id] != bun_ast::SideEffects::HasSideEffects
+                && !ignore_dce_annotations;
 
             let parts_len = uses.parts[id].len() as usize;
             for part_index in 0..parts_len {
@@ -1152,6 +1176,23 @@ pub(crate) fn scan_imports_and_exports(
                                 1,
                                 Index::source(other_source_index),
                             )?;
+                        }
+
+                        // A static `export *` of a lazily initialized module prints only
+                        // `init_other()`. Each binding that is read through it depends on
+                        // this part (`LinkerGraph::export_star_statements`), so it is kept
+                        // like `export { x } from`: only if something uses it. A run-time
+                        // `__reExport` has no such dependency and stays.
+                        if can_drop_export_star
+                            && kind == ImportKind::Stmt
+                            && other_flags.wrap == WrapKind::Esm
+                            && wrapper_ref.is_valid()
+                            && !other_export_kind.is_dynamic()
+                        {
+                            let part = &mut uses.parts[id].as_mut_slice()[part_index];
+                            if is_export_star_part(part) {
+                                part.can_be_removed_if_unused = true;
+                            }
                         }
 
                         // This is an ES6 import of a CommonJS module, so it needs the
@@ -1365,6 +1406,14 @@ pub(crate) fn scan_imports_and_exports(
     Ok(())
 }
 
+/// A part that is one `export * from "path"` statement.
+fn is_export_star_part(part: &Part) -> bool {
+    matches!(
+        part.stmts.slice(),
+        [stmt] if matches!(&stmt.data, bun_ast::StmtData::SExportStar(star) if star.alias.is_none())
+    )
+}
+
 #[inline]
 fn should_call_runtime_require(format: options::Format) -> bool {
     format != Format::Cjs
@@ -1522,6 +1571,9 @@ struct ExportStarContext {
     stack: Vec<ExportStarFrame>,
     /// Has a bit set for each source index on `stack`.
     on_stack: bun_collections::AutoBitSet,
+    lazy_file_entry: Option<(usize, Dependency)>,
+    record_parts: HashMap<IndexInt, Vec<u32>>,
+    statements: crate::linker_graph::ExportStarStatements,
 }
 
 impl ExportStarContext {
@@ -1534,10 +1586,14 @@ impl ExportStarContext {
         let named_exports = graph.ast.items_named_exports();
         let exports_kind = graph.ast.items_exports_kind();
         let ast_flags = graph.ast.items_flags();
+        let wrapper_refs = graph.ast.items_wrapper_ref();
+        let parts_list = graph.ast.items_parts();
         let meta = graph.meta.split_mut();
+        let target_id = source_index;
         let resolved_exports = &mut meta.resolved_exports[source_index as usize];
 
         debug_assert!(self.stack.is_empty());
+        debug_assert!(self.lazy_file_entry.is_none());
         self.push(source_index);
 
         while let Some(frame) = self.stack.last_mut() {
@@ -1547,6 +1603,12 @@ impl ExportStarContext {
             else {
                 self.stack.pop();
                 self.on_stack.unset(source_index as usize);
+                if self
+                    .lazy_file_entry
+                    .is_some_and(|(depth, _)| depth == self.stack.len())
+                {
+                    self.lazy_file_entry = None;
+                }
                 continue;
             };
             frame.next_record += 1;
@@ -1578,6 +1640,19 @@ impl ExportStarContext {
                 continue;
             }
 
+            let init_statement = match self.lazy_file_entry {
+                Some((_, statement)) => Some(statement),
+                None => init_statement_of_record(
+                    &mut self.record_parts,
+                    meta.flags,
+                    wrapper_refs,
+                    parts_list,
+                    source_index,
+                    import_id,
+                    other_id,
+                ),
+            };
+
             let exports = &named_exports[other_id];
             'next_export: for (alias, &name) in exports.keys().iter().zip(exports.values()) {
                 // ES6 export star statements ignore exports named "default"
@@ -1604,6 +1679,10 @@ impl ExportStarContext {
                         },
                         ..Default::default()
                     };
+                    if let Some(statement) = init_statement {
+                        self.statements
+                            .insert((target_id as u32, name.ref_), statement);
+                    }
 
                     // Make sure the symbol is marked as imported so that code splitting
                     // imports it correctly if it ends up being shared with another chunk
@@ -1638,6 +1717,11 @@ impl ExportStarContext {
             // Search further through this file's export stars, unless it's
             // already on the stack (a cycle)
             if !self.on_stack.is_set(other_id) {
+                if self.lazy_file_entry.is_none()
+                    && let Some(statement) = init_statement
+                {
+                    self.lazy_file_entry = Some((self.stack.len(), statement));
+                }
                 self.push(other_source_index);
             }
         }
@@ -1650,6 +1734,40 @@ impl ExportStarContext {
             next_record: 0,
         });
     }
+}
+
+fn init_statement_of_record(
+    record_parts: &mut HashMap<IndexInt, Vec<u32>>,
+    flags: &[js_meta::Flags],
+    wrapper_refs: &[Ref],
+    parts: &[bun_ast::PartList],
+    source_index: IndexInt,
+    record: u32,
+    other_id: usize,
+) -> Option<Dependency> {
+    if flags[source_index as usize].wrap != WrapKind::None
+        || flags[other_id].wrap != WrapKind::Esm
+        || !wrapper_refs[other_id].is_valid()
+    {
+        return None;
+    }
+    let record_parts = record_parts.entry(source_index).or_insert_with(|| {
+        let mut record_parts = Vec::new();
+        for (part_index, part) in parts[source_index as usize].iter().enumerate() {
+            for &record in part.import_record_indices.iter() {
+                if record_parts.len() <= record as usize {
+                    record_parts.resize(record as usize + 1, u32::MAX);
+                }
+                record_parts[record as usize] = part_index as u32;
+            }
+        }
+        record_parts
+    });
+    let part_index = *record_parts.get(record as usize)?;
+    (part_index != u32::MAX).then_some(Dependency {
+        source_index: bun_ast::Index::source(source_index as usize),
+        part_index,
+    })
 }
 
 // ──────────────────────────────────────────────────────────────────────────

@@ -254,11 +254,21 @@ pub struct LinkerGraph<'a> {
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
 
+    /// `(file, export symbol)` -> the `export *` statement that initializes
+    /// the module the symbol is declared in. Only for an export that `file`
+    /// has through an `export *` path that enters a lazily initialized ES
+    /// module: that statement prints the `init_*()` call, so whatever binds to
+    /// the export depends on it, like on a named re-export statement.
+    /// Step 3 of `scan_imports_and_exports` writes it. It is read-only after.
+    pub(crate) export_star_statements: ExportStarStatements,
+
     /// The files to copy to the output directory, which `AdditionalFile::OutputFile` refers to.
     pub(crate) additional_output_files: Vec<crate::options::OutputFile>,
     /// Source index of the HTML file that each of `Graph::html_imports` stands for.
     pub(crate) html_source_indices: Vec<u32>,
 }
+
+pub(crate) type ExportStarStatements = bun_collections::HashMap<(u32, Ref), Dependency>;
 
 impl Drop for LinkerGraph<'_> {
     fn drop(&mut self) {
@@ -289,6 +299,16 @@ impl<'a> LinkerGraph<'a> {
         self.bump
     }
 
+    /// See `export_star_statements`. `symbol` is the export's `import_ref` in
+    /// `file`'s resolved exports.
+    #[inline]
+    pub(crate) fn export_star_statement(&self, file: u32, symbol: Ref) -> Option<Dependency> {
+        if self.export_star_statements.is_empty() {
+            return None;
+        }
+        self.export_star_statements.get(&(file, symbol)).copied()
+    }
+
     pub(crate) fn new(bump: &'a Arena) -> Self {
         LinkerGraph {
             files: FileList::default(),
@@ -307,6 +327,7 @@ impl<'a> LinkerGraph<'a> {
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
             additional_output_files: Vec::new(),
             html_source_indices: Vec::new(),
+            export_star_statements: ExportStarStatements::default(),
         }
     }
 }

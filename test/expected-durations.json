@@ -52617,10 +52617,6 @@
     "windows": 220,
     "windows-aarch64": 220
   },
-  "cli/check/misplaced-import-aliases.test.ts": {
-    "default": 500,
-    "asan": 2000
-  },
   "cli/check/modules-imported-in-two-modes.test.ts": {
     "default": 80,
     "asan": 470,

@@ -381,6 +381,130 @@ f() await;
 `,
     ["(2,7) TS1109", "(2,47) TS1128", "(2,49) TS1128"],
   ],
+  [
+    "a namespace between two statements that are reparsed",
+    `export {};
+await
+a;
+namespace A { await }
+(await);
+`,
+    ["(4,21) TS1109", "(5,7) TS1109"],
+  ],
+  [
+    "a namespace behind a statement whose reparse reads the next one",
+    `export {};
+await
+a;
+namespace A { await }
+`,
+    ["(4,21) TS1109"],
+  ],
+  [
+    "an enum and a namespace between two statements that are reparsed",
+    `export {};
+await
+a;
+enum E { a = await }
+namespace C { await }
+(await);
+`,
+    ["(5,21) TS1109", "(6,7) TS1109"],
+  ],
+  [
+    "a computed name between two statements that are reparsed",
+    `await
+a;
+class A { [await] = 1 }
+(await);
+}
+export {};
+`,
+    ["(3,17) TS1109", "(4,7) TS1109"],
+  ],
+  [
+    "an exported class of a namespace",
+    `export {};
+namespace A { export class B { [await] = 1 } }
+`,
+    ["(2,38) TS1109"],
+  ],
+  [
+    "an import alias behind a reparsed statement",
+    `export {};
+await
+a;
+import q = await.b;
+(await);
+`,
+    ["(4,12) TS1003", "(4,17) TS1109", "(5,7) TS1109"],
+  ],
+  [
+    "an import alias named await behind a reparsed statement",
+    `export {};
+await
+a;
+import await = require('./b');
+(await);
+`,
+    ["(4,14) TS1109", "(5,7) TS1109"],
+  ],
+  [
+    "the name of a global behind a reparsed statement",
+    `export {};
+await
+a;
+export as namespace await;
+(await);
+`,
+    ["(4,21) TS1003", "(4,26) TS1109", "(5,7) TS1109"],
+  ],
+  [
+    "an import of a name await behind a reparsed statement",
+    `export {};
+await
+a;
+import { await } from './b';
+(await);
+`,
+    ["(4,10) TS1003", "(5,7) TS1109"],
+  ],
+  [
+    "a default import of await behind a reparsed statement",
+    `export {};
+await
+a;
+import await from './b';
+`,
+    ["(4,19) TS1005"],
+  ],
+  [
+    "a namespace import of await behind a reparsed statement",
+    `export {};
+await
+a;
+import * as await from './b';
+n() { x }
+(await);
+let q = ;
+`,
+    ["(4,13) TS1003", "(4,24) TS1005", "(5,5) TS1005", "(6,7) TS1109", "(7,9) TS1109"],
+  ],
+  [
+    "an import attribute",
+    `import q from './b' with { await: 'json' };
+`,
+    ["(1,15) TS2307", "(1,28) TS1262"],
+  ],
+  [
+    "a declared module behind a reparsed statement",
+    `export {};
+await
+a;
+declare module 'm' { import q = await.b; }
+`,
+    ["(4,33) TS1003", "(4,38) TS1109"],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {

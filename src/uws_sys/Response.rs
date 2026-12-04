@@ -11,13 +11,15 @@
 //! - Maintains zero-cost abstractions over the underlying µWebSockets API
 
 use core::ffi::{c_int, c_void};
-use core::marker::{PhantomData, PhantomPinned};
+
+use bun_http1::request::RequestParser;
 
 use crate::thunk;
 use crate::thunk::OpaqueHandle;
-use crate::us_socket_t;
+use crate::{WebSocketUpgradeContext, us_socket_t};
 use bun_core::{BoundedArray, Fd};
 use bun_ptr::{AnyRefCounted, RefPtr};
+use bun_websocket::deflate::Params;
 
 // ─── Forward-declared opaques (cycle-break: were `bun_uws::*`, tier > 0) ───
 /// Remote socket address as returned by uWS. The IP text is copied into
@@ -60,43 +62,17 @@ impl SocketAddress {
     }
 }
 
-bun_opaque::opaque_ffi! {
-    /// Opaque uWS WebSocket socket handle (forward-decl; concrete type lives in `bun_uws`).
-    pub struct Socket;
-    /// Opaque uWS WebSocket upgrade context (forward-decl; concrete type lives in `bun_uws`).
-    pub struct WebSocketUpgradeContext;
-}
-
-/// Negotiated permessage-deflate parameters (RFC 7692 7.1). Out-of-range window bits are clamped.
-/// Must match `uWS::PerMessageDeflateParams` in PerMessageDeflate.h.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PerMessageDeflateParams {
-    pub server_max_window_bits: c_int,
-    pub client_max_window_bits: c_int,
-    pub server_no_context_takeover: bool,
-    pub client_no_context_takeover: bool,
-}
-
 /// Opaque handle for `uws::Response<SSL>`.
 ///
 /// The SSL flag is modeled as a `const SSL: bool` parameter on an opaque
 /// extern type (Nomicon pattern).
 #[repr(C)]
-pub struct Response<const SSL: bool> {
-    _p: core::cell::UnsafeCell<[u8; 0]>,
-    _m: PhantomData<(*mut u8, PhantomPinned)>,
-}
+pub struct Response<const SSL: bool>(c::uws_res);
 
 impl<const SSL: bool> Response<SSL> {
     #[inline(always)]
     const fn ssl_flag() -> i32 {
         SSL as i32
-    }
-
-    #[inline]
-    pub fn cast_res(res: *mut c::uws_res) -> *mut Response<SSL> {
-        res.cast::<Response<SSL>>()
     }
 
     /// The `AnyResponse` variant for this `SSL` flag.
@@ -114,20 +90,16 @@ impl<const SSL: bool> Response<SSL> {
         std::ptr::from_mut::<Self>(self).cast::<c::uws_res>()
     }
 
-    /// `&mut uws_res` view of self for `safe fn` shims. Both types are
-    /// `#[repr(C)]` opaque ZSTs with `UnsafeCell<[u8; 0]>`, so the cast is a
-    /// no-op and the reference is ABI-identical to the non-null pointer the C
-    /// shim expects.
+    /// `&mut uws_res` view of self for `safe fn` shims.
     #[inline]
     fn as_raw(&mut self) -> &mut c::uws_res {
-        // SAFETY: `Response<SSL>` and `c::uws_res` are layout-identical opaque
-        // ZSTs over the same C++ object; the borrow reborrows `&mut self`.
-        unsafe { &mut *std::ptr::from_mut::<Self>(self).cast::<c::uws_res>() }
+        &mut self.0
     }
 
     #[inline]
-    pub(crate) fn downcast_socket(&mut self) -> *mut us_socket_t {
-        std::ptr::from_mut::<Self>(self).cast::<us_socket_t>()
+    pub(crate) fn downcast_socket(&self) -> &us_socket_t {
+        // SAFETY: the handle of an HTTP/1 response is its socket.
+        unsafe { &*std::ptr::from_ref::<Self>(self).cast() }
     }
 
     pub fn end(&mut self, data: &[u8], close_connection: bool) {
@@ -161,6 +133,13 @@ impl<const SSL: bool> Response<SSL> {
         c::uws_res_is_connect_request(Self::ssl_flag(), self.as_raw())
     }
 
+    fn take_request_trailers(&mut self) -> Vec<u8> {
+        let parser = c::uws_res_get_parser(Self::ssl_flag(), self.as_raw());
+        // SAFETY: null once the parser is destroyed. http1.rs does not borrow it while a handler runs.
+        unsafe { parser.cast::<RequestParser>().as_mut() }
+            .map_or_else(Vec::new, RequestParser::take_trailers)
+    }
+
     pub(crate) fn flush_headers(&mut self, flush_immediately: bool) {
         c::uws_res_flush_headers(Self::ssl_flag(), self.as_raw(), flush_immediately)
     }
@@ -170,11 +149,7 @@ impl<const SSL: bool> Response<SSL> {
     }
 
     pub(crate) fn state(&self) -> State {
-        // SAFETY: `Response<SSL>` and `c::uws_res` are layout-identical opaque
-        // ZSTs (both `UnsafeCell<[u8; 0]>`); the reborrow is a no-op cast.
-        c::uws_res_state(Self::ssl_flag() as c_int, unsafe {
-            &*std::ptr::from_ref::<Self>(self).cast::<c::uws_res>()
-        })
+        c::uws_res_state(Self::ssl_flag() as c_int, &self.0)
     }
 
     pub fn should_close_connection(&self) -> bool {
@@ -183,15 +158,13 @@ impl<const SSL: bool> Response<SSL> {
 
     /// Valid after the close callback: uSockets frees a closed socket only when the outermost tick ends.
     pub(crate) fn is_closed(&self) -> bool {
-        // Same view as `downcast_socket`: the response handle is the socket.
-        us_socket_t::opaque_ref(std::ptr::from_ref::<Self>(self).cast::<us_socket_t>()).is_closed()
+        self.downcast_socket().is_closed()
     }
 
     /// False if the socket is closed or already sent its FIN / close_notify. `upgrade()` returns
-    /// null for those.
+    /// false for those.
     pub(crate) fn can_upgrade(&self) -> bool {
-        let socket =
-            us_socket_t::opaque_ref(std::ptr::from_ref::<Self>(self).cast::<us_socket_t>());
+        let socket = self.downcast_socket();
         !socket.is_closed() && !socket.is_shutdown()
     }
 
@@ -429,33 +402,24 @@ impl<const SSL: bool> Response<SSL> {
     /// zero-sized type (function item or capture-less closure): the trampoline
     /// is monomorphized over `H` and conjures the ZST inside, so the user
     /// handler is baked in with no runtime storage.
+    /// It gets `*mut U`, never `&mut U`: handlers re-enter code that reaches `U`.
     pub(crate) fn on_writable<U, H>(&mut self, _handler: H, user_data: *mut U)
     where
-        H: Fn(*mut U, u64, &mut Response<SSL>) -> bool + Copy + 'static,
+        H: Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
         extern "C" fn handle<U, H, const SSL: bool>(
-            this: *mut c::uws_res,
+            this: &mut c::uws_res,
             amount: u64,
             data: *mut c_void,
         ) -> bool
         where
-            H: Fn(*mut U, u64, &mut Response<SSL>) -> bool + Copy + 'static,
+            H: Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static,
         {
             // null user-data is always a no-op.
             if data.is_null() {
                 return true;
             }
-            // SAFETY: uWS callback contract — `this` is live for the call, `H`
-            // is a ZST handler (asserted in `thunk::zst`).
-            unsafe {
-                thunk::zst::<H>()(
-                    data.cast::<U>(),
-                    amount,
-                    thunk::handle_mut(Response::<SSL>::cast_res(this)),
-                )
-            }
+            thunk::zst::<H>()(data.cast::<U>(), amount, Response::<SSL>::res_to_any(this))
         }
         c::uws_res_on_writable(
             Self::ssl_flag(),
@@ -478,26 +442,17 @@ impl<const SSL: bool> Response<SSL> {
 
     pub(crate) fn on_aborted<U, H>(&mut self, _handler: H, optional_data: *mut U)
     where
-        H: Fn(*mut U, &mut Response<SSL>) + Copy + 'static,
+        H: Fn(*mut U, AnyResponse) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn handle<U, H, const SSL: bool>(this: *mut c::uws_res, user_data: *mut c_void)
+        extern "C" fn handle<U, H, const SSL: bool>(this: &mut c::uws_res, user_data: *mut c_void)
         where
-            H: Fn(*mut U, &mut Response<SSL>) + Copy + 'static,
+            H: Fn(*mut U, AnyResponse) + Copy + 'static,
         {
             // null user-data is always a no-op.
             if user_data.is_null() {
                 return;
             }
-            // SAFETY: uWS callback contract — `this` is live for the call, `H`
-            // is a ZST handler (asserted in `thunk::zst`).
-            unsafe {
-                thunk::zst::<H>()(
-                    user_data.cast::<U>(),
-                    thunk::handle_mut(Response::<SSL>::cast_res(this)),
-                )
-            }
+            thunk::zst::<H>()(user_data.cast::<U>(), Response::<SSL>::res_to_any(this))
         }
         c::uws_res_on_aborted(
             Self::ssl_flag(),
@@ -513,26 +468,17 @@ impl<const SSL: bool> Response<SSL> {
 
     pub fn on_timeout<U, H>(&mut self, _handler: H, optional_data: *mut U)
     where
-        H: Fn(*mut U, &mut Response<SSL>) + Copy + 'static,
+        H: Fn(*mut U, AnyResponse) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn handle<U, H, const SSL: bool>(this: *mut c::uws_res, user_data: *mut c_void)
+        extern "C" fn handle<U, H, const SSL: bool>(this: &mut c::uws_res, user_data: *mut c_void)
         where
-            H: Fn(*mut U, &mut Response<SSL>) + Copy + 'static,
+            H: Fn(*mut U, AnyResponse) + Copy + 'static,
         {
             // null user-data is always a no-op.
             if user_data.is_null() {
                 return;
             }
-            // SAFETY: uWS callback contract — `this` is live for the call, `H`
-            // is a ZST handler (asserted in `thunk::zst`).
-            unsafe {
-                thunk::zst::<H>()(
-                    user_data.cast::<U>(),
-                    thunk::handle_mut(Response::<SSL>::cast_res(this)),
-                )
-            }
+            thunk::zst::<H>()(user_data.cast::<U>(), Response::<SSL>::res_to_any(this))
         }
         c::uws_res_on_timeout(
             Self::ssl_flag(),
@@ -552,33 +498,27 @@ impl<const SSL: bool> Response<SSL> {
 
     pub fn on_data<U, H>(&mut self, _handler: H, optional_data: *mut U)
     where
-        H: Fn(*mut U, &mut Response<SSL>, &[u8], bool) + Copy + 'static,
+        H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
     {
         // Safe fn item: nested local thunk, only coerced to the C-ABI
         // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
         extern "C" fn handle<U, H, const SSL: bool>(
-            this: *mut c::uws_res,
+            this: &mut c::uws_res,
             chunk_ptr: *const u8,
             len: usize,
             last: bool,
             user_data: *mut c_void,
         ) where
-            H: Fn(*mut U, &mut Response<SSL>, &[u8], bool) + Copy + 'static,
+            H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
         {
             // null user-data is always a no-op.
             if user_data.is_null() {
                 return;
             }
-            // SAFETY: uWS callback contract — `this` live, `chunk_ptr[..len]`
-            // valid for the call, `H` is a ZST handler (asserted in `thunk::zst`).
-            unsafe {
-                thunk::zst::<H>()(
-                    user_data.cast::<U>(),
-                    thunk::handle_mut(Response::<SSL>::cast_res(this)),
-                    thunk::c_slice(chunk_ptr, len),
-                    last,
-                )
-            }
+            // SAFETY: uWS callback contract — `chunk_ptr[..len]` is valid for the call.
+            let chunk = unsafe { thunk::c_slice(chunk_ptr, len) };
+            let res = Response::<SSL>::res_to_any(this);
+            thunk::zst::<H>()(user_data.cast::<U>(), res, chunk, last)
         }
         c::uws_res_on_data(
             Self::ssl_flag(),
@@ -631,54 +571,6 @@ impl<const SSL: bool> Response<SSL> {
             handle::<U>,
         );
     }
-
-    pub fn upgrade<D>(
-        &mut self,
-        data: *mut D,
-        sec_web_socket_key: &[u8],
-        sec_web_socket_protocol: &[u8],
-        sec_web_socket_extensions: &[u8],
-        ctx: Option<&mut WebSocketUpgradeContext>,
-    ) -> *mut Socket {
-        // SAFETY: self is a live opaque uws_res handle owned by uWS; FFI call has no extra preconditions.
-        unsafe {
-            c::uws_res_upgrade(
-                Self::ssl_flag(),
-                self.downcast(),
-                data.cast::<c_void>(),
-                sec_web_socket_key.as_ptr(),
-                sec_web_socket_key.len(),
-                sec_web_socket_protocol.as_ptr(),
-                sec_web_socket_protocol.len(),
-                sec_web_socket_extensions.as_ptr(),
-                sec_web_socket_extensions.len(),
-                ctx.map_or(core::ptr::null_mut(), std::ptr::from_mut),
-            )
-        }
-    }
-
-    /// Like `upgrade`, but the caller already negotiated. `handshake` is the complete response head
-    /// and is written verbatim. `deflate_params` is `None` if permessage-deflate wasn't negotiated.
-    pub(crate) fn upgrade_raw<D>(
-        &mut self,
-        data: *mut D,
-        handshake: &[u8],
-        deflate_params: Option<&PerMessageDeflateParams>,
-        ctx: &mut WebSocketUpgradeContext,
-    ) -> *mut Socket {
-        // SAFETY: self is a live opaque uws_res handle owned by uWS; ptr+len from &[u8].
-        unsafe {
-            c::uws_res_upgrade_raw(
-                Self::ssl_flag(),
-                self.downcast(),
-                data.cast::<c_void>(),
-                handshake.as_ptr(),
-                handshake.len(),
-                deflate_params,
-                ctx,
-            )
-        }
-    }
 }
 
 pub type TCPResponse = Response<false>;
@@ -728,53 +620,6 @@ macro_rules! any_dispatch {
             }
         }
     };
-}
-
-/// Stamp one ZST adapter per variant and register it via that variant's `$method`.
-/// Each arm is a generic fn *item* monomorphized over `<U, H>`, so it is itself
-/// a ZST satisfying the `$method` bound (`Fn(*mut U, …)`).
-///
-/// Syntax:
-///   any_response_register_cb! {
-///       self, $method, $opt_data;
-///       <U, H: [bounds…]>
-///       |u $(, pre: PreTy)* ; r, any $(, post: PostTy)*| -> Ret { body }
-///   }
-/// - `u` is `*mut U`, never `&mut U`: handlers re-enter code that reaches `U`, and a
-///   `noalias` param lets LLVM fold away the ref they hold across that call.
-/// - `r` is the typed `&mut {TLS,TCP,H3,H2}Response` param; `any` is the
-///   `AnyResponse` re-wrap of `r`. Underscore-prefix either if unused.
-macro_rules! any_response_register_cb {
-    (
-        $self:expr, $method:ident, $opt_data:expr;
-        <$U:ident, $H:ident : [$($bound:tt)*]>
-        |$u:ident $(, $pre:ident : $pre_ty:ty)* ; $r:ident, $any:ident $(, $post:ident : $post_ty:ty)*| -> $ret:ty
-        { $($body:tt)* }
-    ) => {{
-        const { assert!(core::mem::size_of::<$H>() == 0, "handler must be a fn item or capture-less closure") };
-        fn ssl<$U, $H: $($bound)*>($u: *mut $U $(, $pre: $pre_ty)*, $r: &mut TLSResponse $(, $post: $post_ty)*) -> $ret {
-            let $any = AnyResponse::SSL(std::ptr::from_mut($r));
-            $($body)*
-        }
-        fn tcp<$U, $H: $($bound)*>($u: *mut $U $(, $pre: $pre_ty)*, $r: &mut TCPResponse $(, $post: $post_ty)*) -> $ret {
-            let $any = AnyResponse::TCP(std::ptr::from_mut($r));
-            $($body)*
-        }
-        fn h3<$U, $H: $($bound)*>($u: *mut $U $(, $pre: $pre_ty)*, $r: &mut H3Response $(, $post: $post_ty)*) -> $ret {
-            let $any = AnyResponse::H3(std::ptr::from_mut($r));
-            $($body)*
-        }
-        fn h2<$U, $H: $($bound)*>($u: *mut $U $(, $pre: $pre_ty)*, $r: &mut H2Response $(, $post: $post_ty)*) -> $ret {
-            let $any = AnyResponse::H2(std::ptr::from_mut($r));
-            $($body)*
-        }
-        match $self {
-            AnyResponse::SSL(ptr) => TLSResponse::as_handle(ptr).$method(ssl::<$U, $H>, $opt_data),
-            AnyResponse::TCP(ptr) => TCPResponse::as_handle(ptr).$method(tcp::<$U, $H>, $opt_data),
-            AnyResponse::H3(ptr) => H3Response::as_handle(ptr).$method(h3::<$U, $H>, $opt_data),
-            AnyResponse::H2(ptr) => H2Response::as_handle(ptr).$method(h2::<$U, $H>, $opt_data),
-        }
-    }};
 }
 
 impl AnyResponse {
@@ -894,15 +739,13 @@ impl AnyResponse {
         any_dispatch!(self, |r| r.timeout(seconds))
     }
 
-    pub fn on_data<U: 'static, H>(self, _handler: H, optional_data: *mut U)
+    pub fn on_data<U: 'static, H>(self, handler: H, optional_data: *mut U)
     where
         H: Fn(*mut U, &[u8], bool) + Copy + 'static,
     {
-        any_response_register_cb! {
-            self, on_data, optional_data;
-            <U, H: [Fn(*mut U, &[u8], bool) + Copy + 'static]>
-            |u; _r, _any, d: &[u8], l: bool| -> () { thunk::zst::<H>()(u, d, l) }
-        }
+        any_dispatch!(self, |r| {
+            r.on_data(move |u, _, d, l| handler(u, d, l), optional_data)
+        })
     }
 
     pub fn write_status(self, status: &[u8]) {
@@ -989,12 +832,13 @@ impl AnyResponse {
     pub fn force_close(self) {
         match self {
             AnyResponse::SSL(ptr) => {
-                // S008: `us_socket_t` is an `opaque_ffi!` ZST — safe deref.
-                us_socket_t::opaque_mut(TLSResponse::as_handle(ptr).downcast_socket())
+                TLSResponse::as_handle(ptr)
+                    .downcast_socket()
                     .close(crate::us_socket::CloseCode::failure);
             }
             AnyResponse::TCP(ptr) => {
-                us_socket_t::opaque_mut(TCPResponse::as_handle(ptr).downcast_socket())
+                TCPResponse::as_handle(ptr)
+                    .downcast_socket()
                     .close(crate::us_socket::CloseCode::failure);
             }
             AnyResponse::H3(ptr) => H3Response::as_handle(ptr).force_close(),
@@ -1014,37 +858,25 @@ impl AnyResponse {
         any_dispatch!(self, |r| r.prepare_for_sendfile())
     }
 
-    pub fn on_writable<U: 'static, H>(self, _handler: H, optional_data: *mut U)
+    pub fn on_writable<U: 'static, H>(self, handler: H, optional_data: *mut U)
     where
         H: Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static,
     {
-        any_response_register_cb! {
-            self, on_writable, optional_data;
-            <U, H: [Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static]>
-            |u, off: u64; r, any| -> bool { thunk::zst::<H>()(u, off, any) }
-        }
+        any_dispatch!(self, |r| r.on_writable(handler, optional_data))
     }
 
-    pub fn on_timeout<U: 'static, H>(self, _handler: H, optional_data: *mut U)
+    pub fn on_timeout<U: 'static, H>(self, handler: H, optional_data: *mut U)
     where
         H: Fn(*mut U, AnyResponse) + Copy + 'static,
     {
-        any_response_register_cb! {
-            self, on_timeout, optional_data;
-            <U, H: [Fn(*mut U, AnyResponse) + Copy + 'static]>
-            |u; r, any| -> () { thunk::zst::<H>()(u, any) }
-        }
+        any_dispatch!(self, |r| r.on_timeout(handler, optional_data))
     }
 
-    pub fn on_aborted<U: 'static, H>(self, _handler: H, optional_data: *mut U)
+    pub fn on_aborted<U: 'static, H>(self, handler: H, optional_data: *mut U)
     where
         H: Fn(*mut U, AnyResponse) + Copy + 'static,
     {
-        any_response_register_cb! {
-            self, on_aborted, optional_data;
-            <U, H: [Fn(*mut U, AnyResponse) + Copy + 'static]>
-            |u; r, any| -> () { thunk::zst::<H>()(u, any) }
-        }
+        any_dispatch!(self, |r| r.on_aborted(handler, optional_data))
     }
 
     /// The registrant keeps a ref on `owner` until it clears the handler, which gets a ref of its own.
@@ -1089,6 +921,15 @@ impl AnyResponse {
         any_dispatch!(self, |r| r.is_connect_request())
     }
 
+    /// The trailer section that a `node:http` server received after the body.
+    pub fn take_request_trailers(self) -> Vec<u8> {
+        match self {
+            AnyResponse::H3(_) | AnyResponse::H2(_) => Vec::new(),
+            AnyResponse::SSL(ptr) => TLSResponse::as_handle(ptr).take_request_trailers(),
+            AnyResponse::TCP(ptr) => TCPResponse::as_handle(ptr).take_request_trailers(),
+        }
+    }
+
     pub fn end_stream(self, close_connection: bool) {
         any_dispatch!(self, |r| r.end_stream(close_connection))
     }
@@ -1110,7 +951,7 @@ impl AnyResponse {
         }
     }
 
-    /// Returns null if the socket can't be upgraded (see `can_upgrade`). Nothing was written and
+    /// Returns false if the socket can't be upgraded (see `can_upgrade`). Nothing was written and
     /// the caller still owns `data`.
     pub fn upgrade<D>(
         self,
@@ -1118,22 +959,22 @@ impl AnyResponse {
         sec_web_socket_key: &[u8],
         sec_web_socket_protocol: &[u8],
         sec_web_socket_extensions: &[u8],
-        ctx: Option<&mut WebSocketUpgradeContext>,
-    ) -> *mut Socket {
+        ctx: &WebSocketUpgradeContext,
+    ) -> bool {
         match self {
             // server.upgrade() returns false before reaching here for H3
             // (request_context.get(RequestContext) is null — the H3 ctx is a
             // different type and upgrade_context is never set).
             AnyResponse::H3(_) | AnyResponse::H2(_) => unreachable!(),
             AnyResponse::SSL(ptr) => TLSResponse::as_handle(ptr).upgrade(
-                data,
+                data.cast(),
                 sec_web_socket_key,
                 sec_web_socket_protocol,
                 sec_web_socket_extensions,
                 ctx,
             ),
             AnyResponse::TCP(ptr) => TCPResponse::as_handle(ptr).upgrade(
-                data,
+                data.cast(),
                 sec_web_socket_key,
                 sec_web_socket_protocol,
                 sec_web_socket_extensions,
@@ -1142,21 +983,29 @@ impl AnyResponse {
         }
     }
 
-    /// See `Response::upgrade_raw`. Returns null in the same cases as `upgrade`.
-    pub fn upgrade_raw<D>(
+    /// See `Response::write_handshake`.
+    pub fn write_handshake(self, handshake: &[u8]) -> bool {
+        match self {
+            AnyResponse::H3(_) | AnyResponse::H2(_) => false,
+            AnyResponse::SSL(ptr) => TLSResponse::as_handle(ptr).write_handshake(handshake),
+            AnyResponse::TCP(ptr) => TCPResponse::as_handle(ptr).write_handshake(handshake),
+        }
+    }
+
+    /// After `write_handshake` succeeded.
+    pub fn become_web_socket<D>(
         self,
         data: *mut D,
-        handshake: &[u8],
-        deflate_params: Option<&PerMessageDeflateParams>,
-        ctx: &mut WebSocketUpgradeContext,
-    ) -> *mut Socket {
+        deflate_params: Option<Params>,
+        ctx: &WebSocketUpgradeContext,
+    ) {
         match self {
-            AnyResponse::H3(_) | AnyResponse::H2(_) => core::ptr::null_mut(),
+            AnyResponse::H3(_) | AnyResponse::H2(_) => unreachable!(),
             AnyResponse::SSL(ptr) => {
-                TLSResponse::as_handle(ptr).upgrade_raw(data, handshake, deflate_params, ctx)
+                TLSResponse::as_handle(ptr).become_web_socket(data.cast(), deflate_params, ctx)
             }
             AnyResponse::TCP(ptr) => {
-                TCPResponse::as_handle(ptr).upgrade_raw(data, handshake, deflate_params, ctx)
+                TCPResponse::as_handle(ptr).become_web_socket(data.cast(), deflate_params, ctx)
             }
         }
     }
@@ -1279,6 +1128,7 @@ pub mod c {
         pub(crate) safe fn us_socket_mark_needs_more_not_ssl(socket: &mut uws_res);
         pub(crate) safe fn uws_res_state(ssl: c_int, res: &uws_res) -> State;
         pub(crate) safe fn uws_res_is_connect_request(ssl: i32, res: &mut uws_res) -> bool;
+        pub(crate) safe fn uws_res_get_parser(ssl: i32, res: &mut uws_res) -> *mut c_void;
         // Out-params are `&mut` (non-null, valid for write); the C shim only
         // stores into them and returns a length — no read-through precondition.
         pub(crate) safe fn uws_res_get_remote_address_info(
@@ -1384,20 +1234,20 @@ pub mod c {
         pub(crate) safe fn uws_res_on_writable(
             ssl: i32,
             res: &mut uws_res,
-            handler: Option<unsafe extern "C" fn(*mut uws_res, u64, *mut c_void) -> bool>,
+            handler: Option<extern "C" fn(&mut uws_res, u64, *mut c_void) -> bool>,
             user_data: *mut c_void,
         );
         pub(crate) safe fn uws_res_clear_on_writable(ssl: i32, res: &mut uws_res);
         pub(crate) safe fn uws_res_on_aborted(
             ssl: i32,
             res: &mut uws_res,
-            handler: Option<unsafe extern "C" fn(*mut uws_res, *mut c_void)>,
+            handler: Option<extern "C" fn(&mut uws_res, *mut c_void)>,
             optional_data: *mut c_void,
         );
         pub(crate) safe fn uws_res_on_timeout(
             ssl: i32,
             res: &mut uws_res,
-            handler: Option<unsafe extern "C" fn(*mut uws_res, *mut c_void)>,
+            handler: Option<extern "C" fn(&mut uws_res, *mut c_void)>,
             optional_data: *mut c_void,
         );
         pub(crate) fn uws_res_try_end(
@@ -1410,36 +1260,18 @@ pub mod c {
         ) -> bool;
         pub(crate) safe fn uws_res_end_stream(ssl: i32, res: &mut uws_res, close_connection: bool);
         pub(crate) safe fn uws_res_prepare_for_sendfile(ssl: i32, res: &mut uws_res);
-        pub(crate) safe fn uws_res_get_native_handle(ssl: i32, res: &mut uws_res) -> *mut Socket;
+        pub(crate) safe fn uws_res_get_native_handle(
+            ssl: i32,
+            res: &mut uws_res,
+        ) -> *mut us_socket_t;
         pub(crate) safe fn uws_res_on_data(
             ssl: i32,
             res: &mut uws_res,
             handler: Option<
-                unsafe extern "C" fn(*mut uws_res, *const u8, usize, bool, *mut c_void),
+                unsafe extern "C" fn(&mut uws_res, *const u8, usize, bool, *mut c_void),
             >,
             optional_data: *mut c_void,
         );
-        pub(crate) fn uws_res_upgrade(
-            ssl: i32,
-            res: *mut uws_res,
-            data: *mut c_void,
-            sec_web_socket_key: *const u8,
-            sec_web_socket_key_length: usize,
-            sec_web_socket_protocol: *const u8,
-            sec_web_socket_protocol_length: usize,
-            sec_web_socket_extensions: *const u8,
-            sec_web_socket_extensions_length: usize,
-            ws: *mut WebSocketUpgradeContext,
-        ) -> *mut Socket;
-        pub(crate) fn uws_res_upgrade_raw(
-            ssl: i32,
-            res: *mut uws_res,
-            data: *mut c_void,
-            handshake: *const u8,
-            handshake_length: usize,
-            deflate_params: Option<&PerMessageDeflateParams>,
-            ws: *mut WebSocketUpgradeContext,
-        ) -> *mut Socket;
         // safe: cork is synchronous — `ctx` is passed straight back to
         // `corker` without being dereferenced by the C++ shim itself, so the
         // call has no preconditions beyond the live opaque handle.

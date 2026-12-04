@@ -2,9 +2,9 @@
 
 use core::cell::Cell;
 use core::ffi::{c_int, c_uint, c_void};
-use core::mem::ManuallyDrop;
 use core::ptr::{self, NonNull};
 
+use crate::dispatch::fold;
 use crate::generated_bindgen::socket_body::{
     AnySocket, BunSocket, DuplexTLSOptions, SocketHandle, js_TCPSocket, js_TLSSocket,
 };
@@ -14,7 +14,7 @@ use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_ptr::{OptionCellExt as _, RefPtr, RefPtrCellExt as _};
+use bun_ptr::{AliasableBox, RefPtr};
 // do NOT `use bun_boringssl_sys::SSL` here — it shadows the
 // `const SSL: bool` generic param in `NewSocket<SSL>` below, making rustc
 // resolve `<SSL>` as a type arg (E0747). Use the qualified path instead.
@@ -30,24 +30,11 @@ use crate::crypto::boringssl_jsc::err_to_js as boringssl_err_to_js;
 use crate::node::{BlobOrStringOrBuffer, StringObjects, StringOrBuffer};
 use crate::socket::{SSLConfig, SSLConfigFromJs};
 use bun_boringssl_sys as boringssl_sys;
-use bun_cares_sys::c_ares_draft as c_ares;
 use bun_core::String as BunString;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys as sys;
-use bun_uws as uws;
-
-// `uws::NewSocketHandler::from_duplex` is now inherent on the canonical
-// `bun_uws_sys::socket` impl; thin local wrapper that erases the concrete
-// `runtime::socket::UpgradedDuplex` to the opaque `bun_uws_sys::UpgradedDuplex`
-// handle (same allocation, different-crate newtype — see uws_sys/lib.rs §shim).
-#[inline]
-fn from_duplex<const SSL: bool>(duplex: &UpgradedDuplex) -> uws::NewSocketHandler<SSL> {
-    uws::NewSocketHandler::<SSL>::from_duplex(
-        std::ptr::from_ref::<UpgradedDuplex>(duplex)
-            .cast_mut()
-            .cast(),
-    )
-}
+use bun_uws::vtable::SocketWithExt;
+use bun_uws::{self as uws, SocketOwner, SocketOwnerRef, SocketWithOwner};
 
 /// The error behind a close that the event loop initiated: the `recv()`
 /// failure or `SO_ERROR` that uSockets closed the socket with (`> 2`, see
@@ -111,17 +98,14 @@ macro_rules! log {
 /// per-connection `*TLSSocket` is a UAF when handshakes overlap. Read the
 /// socket back from the per-SSL ex_data slot set in `onOpen` instead.
 extern "C" fn select_alpn_callback(
-    ssl: *mut bun_boringssl_sys::SSL,
+    ssl: &bun_boringssl_sys::SSL,
     out: *mut *const u8,
     outlen: *mut u8,
     in_: *const u8,
     inlen: c_uint,
     _arg: *mut c_void,
 ) -> c_int {
-    // BoringSSL never invokes the ALPN callback with a null `SSL*`; route
-    // through the const-asserted opaque-ZST accessor so the call is safe.
-    let this_ptr =
-        tls_socket_functions::ffi::SSL_get_ex_data(boringssl_sys::SSL::opaque_ref(ssl), 0);
+    let this_ptr = boringssl_sys::SSL_get_ex_data(ssl, 0);
     if this_ptr.is_null() {
         return boringssl_sys::SSL_TLSEXT_ERR_NOACK;
     }
@@ -162,7 +146,7 @@ extern "C" fn select_alpn_callback(
                 [core::ptr::null_mut(); LOOP_STATE_SLOTS];
             if matches!(this.socket.get().socket, uws::InternalSocket::Connected(_)) {
                 tls_socket_functions::ffi::us_internal_ssl_loop_state_save(
-                    boringssl_sys::SSL::opaque_ref(ssl),
+                    ssl,
                     saved_loop_state.as_mut_ptr(),
                 );
             }
@@ -184,7 +168,7 @@ extern "C" fn select_alpn_callback(
             let buffer = match JSValue::create_buffer_from_length(&global, wire_len) {
                 Ok(b) => b,
                 Err(err) => {
-                    crate::dispatch::fold(Err(err));
+                    fold(Err(err));
                     return boringssl_sys::SSL_TLSEXT_ERR_ALERT_FATAL;
                 }
             };
@@ -193,16 +177,10 @@ extern "C" fn select_alpn_callback(
                 // and `in_` is valid for `inlen` per the callback contract.
                 unsafe { core::ptr::copy_nonoverlapping(in_, ab.ptr, wire_len) };
             }
-            // SAFETY: `ssl` is the live SSL handle passed into this ALPN
-            // callback; SSL_get_servername reads the negotiated SNI name and
-            // returns NULL or a NUL-terminated string owned by the SSL.
-            let servername_ptr = unsafe { boringssl_sys::SSL_get_servername(ssl.cast_const(), 0) };
-            let servername_js = if servername_ptr.is_null() {
-                JSValue::UNDEFINED
-            } else {
-                // SAFETY: BoringSSL hands back a NUL-terminated name.
-                let name = unsafe { core::ffi::CStr::from_ptr(servername_ptr) };
-                EncodedSlice::latin1(name.to_bytes()).to_js(&global)
+            // SAFETY: nothing else touches `ssl` until the name is copied.
+            let servername_js = match unsafe { NonNull::from(ssl).as_mut() }.servername() {
+                Some(name) => EncodedSlice::latin1(name).to_js(&global),
+                None => JSValue::UNDEFINED,
             };
             let result =
                 match callback.call(&global, this_value, &[this_value, servername_js, buffer]) {
@@ -210,9 +188,7 @@ extern "C" fn select_alpn_callback(
                     Err(err) => global.take_exception(err),
                 };
             if let Some(err_value) = result.to_error() {
-                crate::dispatch::fold(
-                    handlers.call_error_handler(this_value, &[this_value, err_value]),
-                );
+                fold(handlers.call_error_handler(this_value, &[this_value, err_value]));
                 return boringssl_sys::SSL_TLSEXT_ERR_ALERT_FATAL;
             }
             if !result.is_boolean() || result.to_boolean() {
@@ -226,9 +202,7 @@ extern "C" fn select_alpn_callback(
                         // toString): hand it to `error` like the callback's own
                         // throw, then refuse the protocol.
                         let err_value = global.take_error(err);
-                        crate::dispatch::fold(
-                            handlers.call_error_handler(this_value, &[this_value, err_value]),
-                        );
+                        fold(handlers.call_error_handler(this_value, &[this_value, err_value]));
                         return boringssl_sys::SSL_TLSEXT_ERR_ALERT_FATAL;
                     }
                 };
@@ -278,12 +252,12 @@ extern "C" fn select_alpn_callback(
 
 /// BoringSSL reads the server ALPN callback off the *current* `ssl->ctx`, and
 /// SNI replaces that with `SSL_set_SSL_CTX` before ALPN negotiation.
-pub(in crate::socket) fn install_sni_alpn_selector(ctx: &boringssl_sys::OwnedSslCtx) {
-    tls_socket_functions::ffi::SSL_CTX_set_alpn_select_cb(
-        SSL_CTX::opaque_ref(ctx.as_ptr()),
-        Some(select_alpn_callback),
-        ptr::null_mut(),
-    );
+pub(in crate::socket) fn install_alpn_selector(ctx: &SSL_CTX) {
+    // SAFETY: the callback reads no `arg`, only ex_data slot 0, which `on_open` alone sets. It reports
+    // a selection only once it has written one.
+    unsafe {
+        boringssl_sys::SSL_CTX_set_alpn_select_cb(ctx, Some(select_alpn_callback), ptr::null_mut());
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -295,7 +269,7 @@ pub(in crate::socket) fn install_sni_alpn_selector(ctx: &boringssl_sys::OwnedSsl
 #[repr(C)]
 #[derive(bun_ptr::RefCounted)]
 pub(crate) struct NewSocket<const SSL: bool> {
-    pub(crate) socket: Cell<uws::NewSocketHandler<SSL>>,
+    pub(crate) socket: uws::SocketCell<SSL>,
     /// `SSL_CTX` this client connection was opened with. Server-accepted
     /// sockets and plain TCP leave this `None` (the Listener / SecureContext
     /// owns the ref there).
@@ -334,7 +308,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// expects at index 0). The encrypted half holds a ref on the raw half
     /// here so a single `onClose` can retire both — no `Handlers.clone()`,
     /// no second context.
-    pub(crate) twin: Cell<Option<RefPtr<Self>>>,
+    pub(crate) twin: SocketOwnerRef<Self, SSL>,
     /// Owned copy of the handshake verify error, so `getAuthorizationError()`
     /// keeps its verdict after detach (the live error borrows the `SSL`, and
     /// EPROTO reasons are stack-copied in uSockets).
@@ -344,7 +318,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
 }
 
 /// Associated `Socket` handler type.
-pub(super) type SocketHandler<const SSL: bool> = uws::NewSocketHandler<SSL>;
+pub(super) type SocketHandler<'a, const SSL: bool> = uws::NewSocketHandler<'a, SSL>;
 
 impl<const SSL: bool> Drop for NewSocket<SSL> {
     fn drop(&mut self) {
@@ -353,63 +327,144 @@ impl<const SSL: bool> Drop for NewSocket<SSL> {
     }
 }
 
-/// A native socket's ext slot: one ref on its [`NewSocket`]. No `Drop`: uSockets copies and frees it.
-#[repr(transparent)]
-pub(crate) struct NativeRef<const SSL: bool>(ManuallyDrop<Option<RefPtr<NewSocket<SSL>>>>);
+// SAFETY: the kinds of a Bun socket, and one field. `consumer` and `begin_event` are the last use of `s`.
+unsafe impl<const SSL: bool> SocketOwner<SSL> for NewSocket<SSL> {
+    const KIND: uws::SocketKind = if SSL {
+        uws::SocketKind::BunSocketTls
+    } else {
+        uws::SocketKind::BunSocketTcp
+    };
+    const HAS_ON_LONG_TIMEOUT: bool = false;
 
-impl<const SSL: bool> NativeRef<SSL> {
-    pub(crate) fn new(socket: RefPtr<NewSocket<SSL>>) -> Self {
-        Self(ManuallyDrop::new(Some(socket)))
+    type Handle = SocketHandler<'static, SSL>;
+    fn socket(&self) -> &uws::SocketCell<SSL> {
+        &self.socket
     }
 
-    pub(crate) fn of(s: *mut uws::us_socket_t) -> &'static mut Self {
-        uws::us_socket_t::opaque_mut(s).ext()
+    fn on_open(self: RefPtr<Self>, _: SocketHandler<SSL>) {
+        fold(Self::on_open(self));
     }
-
-    pub(crate) fn of_connecting(c: *mut uws::ConnectingSocket) -> &'static mut Self {
-        uws::ConnectingSocket::opaque_mut(c).ext()
-    }
-
-    pub(crate) fn cloned(&self) -> Option<RefPtr<NewSocket<SSL>>> {
-        self.0.as_ref().cloned()
-    }
-
-    /// For what cannot close the socket.
-    pub(crate) fn owner_ref(&self) -> Option<&NewSocket<SSL>> {
-        self.0.as_deref()
-    }
-
-    /// Counts the socket only if the event goes to JS.
-    pub(crate) fn consumer(&self, read_from: Option<SocketHandler<SSL>>) -> Option<Consumer<SSL>> {
-        let socket = self.0.as_ref()?;
-        if !socket.begin_event(read_from) {
-            return None;
+    fn dispatch_data(s: SocketWithOwner<Self, SSL>, data: &[u8]) {
+        if let Some(consumer) = Self::consumer(&s, Event::Data) {
+            fold(consumer.on_data(data));
         }
-        let h2 = socket.native_callback.get().h2_ref();
-        Some(h2.map_or_else(|| Consumer::Js(socket.clone()), Consumer::H2))
+    }
+    fn dispatch_writable(s: SocketWithOwner<Self, SSL>) {
+        if let Some(consumer) = Self::consumer(&s, Event::Writable) {
+            fold(consumer.on_writable());
+        }
+    }
+    fn dispatch_handshake(s: SocketWithOwner<Self, SSL>, ok: i32, err: uws::us_bun_verify_error_t) {
+        if let Some(this) = Self::begin_event(&s, Event::Handshake) {
+            fold(Self::on_handshake(this, ok, err));
+        }
+    }
+    fn on_close(self: RefPtr<Self>, s: SocketHandler<SSL>, code: i32) {
+        fold(Self::on_close(self, s, code));
+    }
+    fn on_timeout(self: RefPtr<Self>) {
+        fold(Self::on_timeout(self));
+    }
+    fn on_end(self: RefPtr<Self>, s: SocketHandler<SSL>) {
+        fold(Self::on_end(self, s));
+    }
+    fn on_connect_error(self: RefPtr<Self>, s: SocketHandler<SSL>, code: i32) {
+        jsc::mark_binding!();
+        self.detach_twin();
+        fold(self.handle_connect_error(code, s.dns_error()));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Open,
+    Handshake,
+    Data,
+    Writable,
+}
+
+impl<const SSL: bool> NewSocket<SSL> {
+    /// Counts the socket only if the event goes to JS. `None`: a late event, see [`Self::on_open`].
+    fn consumer(s: &SocketWithOwner<Self, SSL>, event: Event) -> Option<Consumer<SSL>> {
+        jsc::mark_binding!();
+        let choose = |this: &RefPtr<Self>| {
+            if !this.has_handlers() || (event == Event::Writable && this.socket.get().is_detached())
+            {
+                return None;
+            }
+            if event == Event::Data {
+                s.attach();
+            }
+            let h2 = this.native_callback.get().h2_ref();
+            Some(h2.map_or_else(|| Consumer::Js(this.clone()), Consumer::H2))
+        };
+        // SAFETY: `choose` runs no script and closes nothing.
+        unsafe { s.owner().with_owner(choose) }?
     }
 
-    /// SAFETY: `new` wrote this slot, and none of the copies a connecting socket's candidates get was taken.
-    pub(crate) unsafe fn take(&mut self) -> Option<RefPtr<NewSocket<SSL>>> {
-        self.0.take()
+    /// As [`Self::consumer`], for a handshake, or for the open event of a duplex or a pipe.
+    fn begin_event(s: &SocketWithOwner<Self, SSL>, event: Event) -> Option<RefPtr<Self>> {
+        let begin = |this: &RefPtr<Self>| {
+            // The close in a finalizer reports the unfinished handshake, and may not inspect other cells mid-sweep.
+            let is_late = !this.has_handlers()
+                || (event == Event::Handshake && this.this_value.get().is_finalized());
+            if !is_late {
+                s.attach();
+            }
+            if event == Event::Open {
+                this.latest_session.set(None);
+            }
+            (!is_late).then(|| this.clone())
+        };
+        // SAFETY: `begin` runs no script and closes nothing.
+        unsafe { s.owner().with_owner(begin) }?
+    }
+
+    pub(super) fn on_duplex_or_pipe_open(s: &SocketWithOwner<Self, SSL>) {
+        if let Some(this) = Self::begin_event(s, Event::Open) {
+            fold(this.emit_open());
+        }
+    }
+
+    /// For a socket that goes without a close event. The raw half shares it.
+    fn detach_twin(&self) {
+        if SSL && let Some(raw) = self.twin.cloned() {
+            raw.socket.detach();
+        }
+    }
+}
+
+impl TLSSocket {
+    /// Who a tapped read goes to.
+    pub(super) fn twin_consumer(
+        s: &SocketWithExt<SocketOwnerRef<Self, true>>,
+    ) -> Option<Consumer<true>> {
+        let socket = SocketHandler::from(s);
+        // SAFETY: as where `upgrade_tls_impl` attaches the twin. `consumer` closes nothing.
+        unsafe {
+            (s.ext()).with_owner(|tls| {
+                Self::consumer(&SocketWithOwner::new(&tls.twin, socket), Event::Data)
+            })
+        }
+        .unwrap()
     }
 }
 
 /// Who a read or a drain goes to.
-pub(crate) enum Consumer<const SSL: bool> {
+pub(super) enum Consumer<const SSL: bool> {
     Js(RefPtr<NewSocket<SSL>>),
     H2(RefPtr<H2FrameParser>),
 }
 
 impl<const SSL: bool> Consumer<SSL> {
-    pub(crate) fn on_data(self, data: &[u8]) -> JsResult<()> {
+    pub(super) fn on_data(self, data: &[u8]) -> JsResult<()> {
         match self {
             Self::Js(socket) => socket.emit_data(data),
             Self::H2(h2) => h2.on_native_read(data),
         }
     }
 
-    pub(crate) fn on_writable(self) -> JsResult<()> {
+    fn on_writable(self) -> JsResult<()> {
         match self {
             Self::Js(socket) => socket.emit_drain(),
             Self::H2(h2) => {
@@ -594,76 +649,32 @@ impl<const SSL: bool> NewSocket<SSL> {
         let group = vm
             .client_socket_groups_in(context)
             .bun_connect_group::<SSL>(loop_);
-        let kind: uws::SocketKind = if SSL {
-            uws::SocketKind::BunSocketTls
-        } else {
-            uws::SocketKind::BunSocketTcp
-        };
         let flags: i32 = if self.flags.get().contains(Flags::ALLOW_HALF_OPEN) {
             uws::LIBUS_SOCKET_ALLOW_HALF_OPEN
         } else {
             0
         };
-        let ssl_ctx: Option<*mut uws::SslCtx> = if SSL {
-            self.owned_ssl_ctx
-                .get()
-                .as_ref()
-                .map(|p| p.as_ptr().cast::<uws::SslCtx>())
-        } else {
-            None
-        };
+        let ssl_ctx = self.owned_ssl_ctx.get().as_deref();
+        let connect = |target, flags| group.connect(ssl_ctx, target, flags, self.clone());
 
         use super::listener::UnixOrHost;
         match self.connection.get() {
             Some(UnixOrHost::Host { host, port }) => {
-                // getaddrinfo doesn't accept bracketed IPv6.
-                let hostz =
-                    bun_core::ZBox::from_bytes(bun_core::ip_address::strip_ipv6_brackets(host));
-                let port = *port;
-                // `host` borrow ends here; `self.connection` no longer borrowed.
-
                 // Bind to the requested local address before connecting, if any.
                 let local = self.local_binding.get();
                 let local_z = local
                     .as_ref()
                     .map(|(h, p)| (bun_core::ZBox::from_bytes(h), *p));
-                self.socket.set(
-                    match group.connect(
-                        kind,
-                        ssl_ctx,
-                        &hostz,
-                        c_int::from(port),
-                        local_z.as_ref().map(|(z, p)| (z.as_zstr(), *p)),
-                        flags,
-                        core::mem::size_of::<*mut c_void>() as c_int,
-                    ) {
-                        uws::ConnectResult::Failed => {
-                            return Err(crate::Error::FailedToOpenSocket);
-                        }
-                        uws::ConnectResult::Socket(s) => {
-                            *NativeRef::of(s) = NativeRef::new(self.clone());
-                            SocketHandler::<SSL>::from(s)
-                        }
-                        uws::ConnectResult::Connecting(c) => {
-                            *NativeRef::of_connecting(c) = NativeRef::new(self.clone());
-                            SocketHandler::<SSL>::from_connecting(c)
-                        }
-                    },
-                );
+                let local = local_z.as_ref().map(|(z, p)| (z.as_zstr(), *p));
+                connect(
+                    uws::ConnectTarget::Host(host, c_int::from(*port), local),
+                    flags,
+                )
+                .map_err(|_| crate::Error::FailedToOpenSocket)?;
             }
             Some(UnixOrHost::Unix(u)) => {
-                let s = group.connect_unix(
-                    kind,
-                    ssl_ctx,
-                    u,
-                    flags,
-                    core::mem::size_of::<*mut c_void>() as c_int,
-                );
-                if s.is_null() {
-                    return Err(crate::Error::FailedToOpenSocket);
-                }
-                *NativeRef::of(s) = NativeRef::new(self.clone());
-                self.socket.set(SocketHandler::<SSL>::from(s));
+                connect(uws::ConnectTarget::Unix(u), flags)
+                    .map_err(|_| crate::Error::FailedToOpenSocket)?;
             }
             Some(UnixOrHost::Fd(f)) => {
                 // The fd is connected, so it is registered paused outright; a dial is paused in on_open.
@@ -675,21 +686,10 @@ impl<const SSL: bool> NewSocket<SSL> {
                 // `LIBUS_SOCKET_DESCRIPTOR` is `c_int` on POSIX, `SOCKET`
                 // (`usize`) on Windows; `Fd::native()` is `c_int` / HANDLE
                 // (`*mut c_void`) respectively; cast to bridge the Rust-side `usize` alias.
-                let s = group.from_fd(
-                    kind,
-                    ssl_ctx,
-                    core::mem::size_of::<*mut c_void>() as c_int,
-                    f.native() as uws::LIBUS_SOCKET_DESCRIPTOR,
-                    flags,
-                    false,
-                );
-                if s.is_null() {
-                    return Err(crate::Error::ConnectionFailed);
-                }
-                *NativeRef::of(s) = NativeRef::new(self.clone());
-                let sock = SocketHandler::<SSL>::from(s);
-                self.socket.set(sock);
-                self.clone().on_open(sock)?;
+                let fd = f.native() as uws::LIBUS_SOCKET_DESCRIPTOR;
+                connect(uws::ConnectTarget::Fd { fd, ipc: false }, flags)
+                    .map_err(|_| crate::Error::ConnectionFailed)?;
+                self.clone().on_open()?;
             }
             None => unreachable!("do_connect requires this.connection to be set"),
         }
@@ -823,7 +823,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             context
                 .as_class_ref::<crate::api::bun_secure_context::SecureContext>()
                 .map(|sc| sc.ctx.clone())
-                .inspect(install_sni_alpn_selector)
+                .inspect(|ctx| install_alpn_selector(ctx))
         };
         socket.sni_resolve(ctx, is_error);
     }
@@ -839,27 +839,6 @@ impl<const SSL: bool> NewSocket<SSL> {
         let called = handlers.call_error_handler(this_value, &[this_value, err_value]);
         self.exit_scope(scope);
         called
-    }
-
-    /// The events own a ref: JS can close the socket, which releases the transport's.
-    pub(crate) fn on_writable(self: RefPtr<Self>, _socket: SocketHandler<SSL>) -> JsResult<()> {
-        if !self.begin_event(None) {
-            return Ok(());
-        }
-        let h2 = self.native_callback.get().h2_ref();
-        h2.map_or(Consumer::Js(self), Consumer::H2).on_writable()
-    }
-
-    /// `false`: a late event, as after a JS-side destroy of a TLS socket over a duplex.
-    fn begin_event(&self, read_from: Option<SocketHandler<SSL>>) -> bool {
-        jsc::mark_binding!();
-        if !self.has_handlers() {
-            return false;
-        }
-        if let Some(s) = read_from {
-            self.socket.set(s);
-        }
-        !self.socket.get().is_detached()
     }
 
     fn emit_drain(self: RefPtr<Self>) -> JsResult<()> {
@@ -936,7 +915,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         Ok(())
     }
 
-    pub(crate) fn on_timeout(self: RefPtr<Self>, _socket: SocketHandler<SSL>) -> JsResult<()> {
+    pub(crate) fn on_timeout(self: RefPtr<Self>) -> JsResult<()> {
         jsc::mark_binding!();
         // A late event on a socket that already released its Handlers through
         // a path that did not route back through this dispatch - e.g. a
@@ -1041,8 +1020,6 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.buffered_data_for_node_net
             .with_mut(|b| b.clear_and_free());
 
-        self.socket.set(SocketHandler::<SSL>::DETACHED);
-
         let vm = handlers.vm;
         self.poll_ref.unref_on_next_tick(bun_io::js_vm_ctx());
 
@@ -1073,13 +1050,13 @@ impl<const SSL: bool> NewSocket<SSL> {
         // matching `node:dns` — never collapsed into ECONNREFUSED. On that
         // path `errno` carries the same (possibly negative) getaddrinfo code
         // as `dns_error`, so it is only treated as an errno in the else arm.
-        let dns_err = c_ares::Error::init_eai(dns_error).filter(|_| dns_error != 0);
+        let dns_err = bun_dns::getaddrinfo_error(dns_error).filter(|_| dns_error != 0);
         let err = if let Some(dns_err) = dns_err {
             let hostname: &[u8] = match self.connection.get() {
                 Some(super::listener::UnixOrHost::Host { host, .. }) => host,
                 _ => b"",
             };
-            crate::dns_jsc::cares_jsc::system_error_with_syscall_and_hostname(
+            crate::dns_jsc::answer_jsc::system_error_with_syscall_and_hostname(
                 dns_err,
                 b"getaddrinfo",
                 hostname,
@@ -1161,7 +1138,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.this_value.with_mut(|r| r.downgrade());
             if let Some(promise) = handlers.take_promise() {
                 // reject the promise on connect() error
-                let js_promise = jsc::JSPromise::opaque_mut(promise.as_promise().unwrap());
+                let js_promise = promise.as_promise().unwrap();
                 let err_value = err.to_error_instance_with_async_stack(&global, js_promise);
                 js_promise.reject(&global, Ok(err_value))?;
             }
@@ -1197,7 +1174,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         } else if let Some(val) = handlers.take_promise() {
             // They've defined a `connectError` callback
             // The error is effectively handled, but we should still reject the promise.
-            let promise = jsc::JSPromise::opaque_mut(JSValue::as_promise(val).unwrap());
+            let promise = val.as_promise().unwrap();
             let err_ = err_for_promise
                 .take()
                 .to_error_instance_with_async_stack(&global, promise);
@@ -1207,15 +1184,6 @@ impl<const SSL: bool> NewSocket<SSL> {
         // `_scope_guard` (declared after `cleanup`) drops first → scope.exit();
         // then `cleanup` → mark_inactive.
         Ok(())
-    }
-
-    pub(crate) fn on_connect_error(
-        self: RefPtr<Self>,
-        socket: SocketHandler<SSL>,
-        errno: c_int,
-    ) -> JsResult<()> {
-        jsc::mark_binding!();
-        self.handle_connect_error(errno, socket.dns_error())
     }
 
     pub(crate) fn mark_active(&self) {
@@ -1239,7 +1207,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.buffered_data_for_node_net
             .with_mut(|b| b.clear_and_free());
 
-        self.socket.set(SocketHandler::<SSL>::DETACHED);
+        self.socket.detach();
         self.detach_native_callback();
 
         socket.close(code);
@@ -1257,19 +1225,15 @@ impl<const SSL: bool> NewSocket<SSL> {
     /// not live in the ext slot so those are left for the caller's existing
     /// `debug_assert!` to catch.
     pub(crate) fn detach_for_reconnect(&self) {
-        let old = self.socket.get();
-        let slot = match old.socket {
-            uws::InternalSocket::Connected(s) => NativeRef::<SSL>::of(s),
-            uws::InternalSocket::Connecting(c) => NativeRef::<SSL>::of_connecting(c),
-            _ => return,
+        debug_assert!(!self.flags.get().contains(Flags::BYPASS_TLS));
+        let Some(_native_ref) = self.close_without_event(|| {
+            self.detach_twin();
+            self.buffered_data_for_node_net
+                .with_mut(|b| b.clear_and_free());
+            self.detach_native_callback();
+        }) else {
+            return;
         };
-        // SAFETY: the slot of our own socket, which is never a losing candidate.
-        let _native_ref = unsafe { slot.take() };
-        self.socket.set(SocketHandler::<SSL>::DETACHED);
-        self.buffered_data_for_node_net
-            .with_mut(|b| b.clear_and_free());
-        self.detach_native_callback();
-        old.close(uws::CloseCode::Failure);
         self.poll_ref.unref(bun_io::js_vm_ctx());
         if self.flags.get().contains(Flags::IS_ACTIVE) {
             self.update_flags(|f| f.remove(Flags::IS_ACTIVE));
@@ -1327,8 +1291,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.is_server() || self.flags.get().contains(Flags::TLS_SERVER_ROLE)
     }
 
-    pub(crate) fn on_open(self: RefPtr<Self>, socket: SocketHandler<SSL>) -> JsResult<()> {
-        let this_ptr = self.as_ptr();
+    pub(crate) fn on_open(self: RefPtr<Self>) -> JsResult<()> {
         self.latest_session.set(None);
         // A late event on a socket that already released its Handlers through
         // a path that did not route back through this dispatch - e.g. a
@@ -1337,6 +1300,11 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.has_handlers() {
             return Ok(());
         }
+        self.emit_open()
+    }
+
+    fn emit_open(self: RefPtr<Self>) -> JsResult<()> {
+        let this_ptr = self.as_ptr();
         log!(
             "onOpen {} {:p} {} {}",
             if self.is_server() { "S" } else { "C" },
@@ -1344,9 +1312,6 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.socket.get().is_detached(),
             self.ref_count.get()
         );
-        // update the internal socket instance to the one that was just connected
-        // This socket must be replaced because the previous one is a connecting socket not a uSockets socket
-        self.socket.set(socket);
         // Stale if node:net reconnected through this wrapper while it was paused.
         self.update_flags(|f| f.remove(Flags::IS_PAUSED));
         if !self.ref_pollref_on_connect.replace(true) {
@@ -1360,31 +1325,19 @@ impl<const SSL: bool> NewSocket<SSL> {
         // Add SNI support for TLS (mongodb and others requires this)
         if SSL {
             if let Some(ssl_ptr) = self.socket.get().ssl() {
-                if tls_socket_functions::ffi::SSL_is_init_finished(boringssl_sys::SSL::opaque_ref(
-                    ssl_ptr,
-                )) == 0
-                {
+                // SAFETY: the socket has just opened, and nothing in this block closes it.
+                let ssl = unsafe { &*ssl_ptr };
+                if boringssl_sys::SSL_is_init_finished(ssl) == 0 {
                     if let Some(server_name) = self.server_name.get() {
                         let host: &[u8] = server_name.as_ref();
                         if !host.is_empty() {
-                            let host_z = bun_core::ZBox::from_bytes(host);
-                            // SAFETY: `host_z` is NUL-terminated; FFI reads until NUL.
-                            unsafe {
-                                boringssl_sys::SSL_set_tlsext_host_name(ssl_ptr, host_z.as_ptr())
-                            };
+                            ssl.set_servername(&bun_core::ZBox::from_bytes(host));
                         }
                     } else if let Some(connection) = self.connection.get() {
                         if let super::listener::UnixOrHost::Host { host, .. } = connection {
                             let host = bun_core::ip_address::strip_ipv6_brackets(host.as_ref());
                             if !host.is_empty() {
-                                let host_z = bun_core::ZBox::from_bytes(host);
-                                // SAFETY: `host_z` is NUL-terminated; FFI reads until NUL.
-                                unsafe {
-                                    boringssl_sys::SSL_set_tlsext_host_name(
-                                        ssl_ptr,
-                                        host_z.as_ptr(),
-                                    )
-                                };
+                                ssl.set_servername(&bun_core::ZBox::from_bytes(host));
                             }
                         }
                     }
@@ -1393,26 +1346,16 @@ impl<const SSL: bool> NewSocket<SSL> {
                     // selector consults the callback first and falls back to
                     // the static list). The callback reads `self` from the SSL,
                     // not the CTX-level arg (shared across the listener).
-                    // ffi-safe-fn: opaque-ZST `&SSL`/`&SSL_CTX` redecls;
-                    // `ssl_ptr` non-null in this branch and `SSL_get_SSL_CTX`
-                    // never returns null for a live SSL.
                     if self.acts_as_tls_server()
                         && (self.protos.get().is_some()
                             || !self.get_handlers().on_alpn_callback().is_empty())
                     {
-                        let ssl_ref = boringssl_sys::SSL::opaque_ref(ssl_ptr);
-                        tls_socket_functions::ffi::SSL_set_ex_data(
-                            ssl_ref,
-                            0,
-                            this_ptr.cast::<c_void>(),
-                        );
-                        tls_socket_functions::ffi::SSL_CTX_set_alpn_select_cb(
-                            SSL_CTX::opaque_ref(tls_socket_functions::ffi::SSL_get_SSL_CTX(
-                                ssl_ref,
-                            )),
-                            Some(select_alpn_callback),
-                            ptr::null_mut(),
-                        );
+                        // SAFETY: slot 0 is `select_alpn_callback`'s, and the transport that drives
+                        // `ssl` holds `self`. `ssl` holds a reference to its context.
+                        unsafe {
+                            boringssl_sys::SSL_set_ex_data(ssl_ptr, 0, this_ptr.cast::<c_void>());
+                            install_alpn_selector(&*boringssl_sys::SSL_get_SSL_CTX(ssl));
+                        }
                     }
                     // A rejecting client must refuse a bad chain DURING the
                     // handshake, like node observably does (its post-verify
@@ -1427,18 +1370,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                             // Registered above (selector + ex_data); nothing
                             // further to do for the static server list here.
                         } else {
-                            // SAFETY: `ssl_ptr` non-null in this branch;
-                            // `protos.as_ptr()` is readable for `protos.len()`
-                            // bytes (borrowed `&[u8]` from `self.protos`) and
-                            // BoringSSL copies the buffer internally — raw
-                            // ptr+len pair is the genuine FFI precondition here.
-                            unsafe {
-                                boringssl_sys::SSL_set_alpn_protos(
-                                    ssl_ptr,
-                                    protos.as_ptr(),
-                                    protos.len(),
-                                );
-                            }
+                            ssl.set_alpn_protos(protos);
                         }
                     }
                 }
@@ -1613,28 +1545,14 @@ impl<const SSL: bool> NewSocket<SSL> {
         Ok(())
     }
 
-    pub(crate) fn on_handshake(
+    fn on_handshake(
         self: RefPtr<Self>,
-        s: SocketHandler<SSL>,
         success: i32,
         ssl_error: uws::us_bun_verify_error_t,
     ) -> JsResult<()> {
         jsc::mark_binding!();
-        // A late event on a socket that already released its Handlers through
-        // a path that did not route back through this dispatch - e.g. a
-        // JS-side destroy on a TLS socket driven by an upgraded duplex. There
-        // is nothing to dispatch to. Nor from the GC finalizer's own close
-        // (an SSL shutdown reports the never-finished handshake): a finalizer
-        // dispatches nothing and may not inspect other cells mid-sweep.
-        if !self.has_handlers() || self.this_value.get().is_finalized() {
-            return Ok(());
-        }
         let first_report = !self.flags.get().contains(Flags::HANDSHAKE_COMPLETE);
         self.update_flags(|f| f.insert(Flags::HANDSHAKE_COMPLETE));
-        self.socket.set(s);
-        if self.socket.get().is_detached() {
-            return Ok(());
-        }
         let handlers = self.get_handlers();
         log!(
             "onHandshake {} ({})",
@@ -1660,23 +1578,16 @@ impl<const SSL: bool> NewSocket<SSL> {
             && !flags.contains(Flags::DEFERS_SERVER_IDENTITY)
             && !self.acts_as_tls_server()
         {
-            if let Some(ssl_ptr) = self.socket.get().ssl() {
+            // SAFETY: the socket that reports its handshake is open, and this block only reads certificates.
+            if let Some(ssl) = unsafe { self.socket.get().ssl_mut() } {
                 let hostname = self.server_identity_hostname();
-                if rejected_in_handshake
-                    || !uws::check_server_identity(
-                        boringssl_sys::SSL::opaque_mut(ssl_ptr),
-                        hostname,
-                    )
-                {
+                if rejected_in_handshake || !uws::check_server_identity(ssl, hostname) {
                     authorized = false;
                     hostname_mismatch = true;
                     hostname_mismatch_message = Some(
-                        bun_boringssl::server_identity_mismatch_message(
-                            boringssl_sys::SSL::opaque_mut(ssl_ptr),
-                            hostname,
-                        )
-                        .into_bytes()
-                        .into_boxed_slice(),
+                        bun_boringssl::server_identity_mismatch_message(ssl, hostname)
+                            .into_bytes()
+                            .into_boxed_slice(),
                     );
                 }
             }
@@ -1884,28 +1795,12 @@ impl<const SSL: bool> NewSocket<SSL> {
     /// `session_buffer` fault rule simulates the allocation throwing: that
     /// failure needs JSC heap exhaustion, so it is unreachable from a test
     /// without injection.
-    fn create_dispatch_buffer(global: &JSGlobalObject, len: usize) -> JsResult<JSValue> {
+    fn create_dispatch_buffer(global: &JSGlobalObject, bytes: &[u8]) -> JsResult<JSValue> {
         #[cfg(socket_fault_injection)]
-        {
-            let mut out: isize = 0;
-            let mut clamp: c_int = 0;
-            // Deliberately skips `US_FAULT_CHECK`'s `us_fault_armed` fast-path
-            // load: session/keylog dispatch is a few calls per connection, not
-            // a per-packet hot path, so the unarmed-case lock is fine.
-            // SAFETY: `out`/`clamp` are valid for the duration of the call.
-            if unsafe {
-                bun_uws_sys::fault_inject::us_fault_hit(
-                    bun_uws_sys::fault_inject::SESSION_BUFFER,
-                    -1,
-                    &mut out,
-                    &mut clamp,
-                )
-            } != 0
-            {
-                return Err(global.throw_out_of_memory());
-            }
+        if bun_uws_sys::fault_inject::fails(bun_uws_sys::fault_inject::SESSION_BUFFER) {
+            return Err(global.throw_out_of_memory());
         }
-        JSValue::create_buffer_from_length(global, len)
+        jsc::ArrayBuffer::create_buffer(global, bytes)
     }
 
     /// A new resumable TLS session arrived (the peer's NewSessionTicket was
@@ -1937,14 +1832,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
         let global = handlers.global_object;
         let this_value = self.get_this_value(&global);
-        let buffer = Self::create_dispatch_buffer(&global, session.len())?;
-        if let Some(ab) = buffer.as_array_buffer(&global) {
-            // SAFETY: `ab.ptr` points to a freshly-created `session.len()`-byte
-            // JS buffer kept alive on the stack; `session` is valid for its length.
-            unsafe {
-                core::ptr::copy_nonoverlapping(session.as_ptr(), ab.ptr, session.len());
-            }
-        }
+        let buffer = Self::create_dispatch_buffer(&global, session)?;
         let result = match callback.call(&global, this_value, &[this_value, buffer]) {
             Ok(v) => v,
             Err(err) => global.take_exception(err),
@@ -1979,14 +1867,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
         let global = handlers.global_object;
         let this_value = self.get_this_value(&global);
-        let buffer = Self::create_dispatch_buffer(&global, line.len())?;
-        if let Some(ab) = buffer.as_array_buffer(&global) {
-            // SAFETY: `ab.ptr` points to a freshly-created `line.len()`-byte
-            // JS buffer kept alive on the stack; `line` is valid for its length.
-            unsafe {
-                core::ptr::copy_nonoverlapping(line.as_ptr(), ab.ptr, line.len());
-            }
-        }
+        let buffer = Self::create_dispatch_buffer(&global, line)?;
         let result = match callback.call(&global, this_value, &[this_value, buffer]) {
             Ok(v) => v,
             Err(err) => global.take_exception(err),
@@ -2002,19 +1883,20 @@ impl<const SSL: bool> NewSocket<SSL> {
         self: RefPtr<Self>,
         socket: SocketHandler<SSL>,
         err: c_int,
-        reason: Option<*mut c_void>,
     ) -> JsResult<()> {
         jsc::mark_binding!();
         self.latest_session.set(None);
         // A late close on a socket that already released its Handlers through
         // a path that did not route back through this dispatch - e.g. a
         // JS-side destroy on a TLS socket driven by an upgraded duplex. There
-        // is nothing to dispatch to: detach so nothing further
-        // dispatches either. mark_inactive is not needed: handlers being
+        // is nothing to dispatch to. mark_inactive is not needed: handlers being
         // null means the previous teardown already ran it.
         if !self.has_handlers() {
             self.detach_native_callback();
-            self.socket.set(SocketHandler::<SSL>::DETACHED);
+            // The raw twin of `upgradeTLS` gets its close only from here, as below.
+            if let Some(raw) = self.twin.take() {
+                fold(raw.on_close(socket, err));
+            }
             return Ok(());
         }
         let handlers = self.get_handlers();
@@ -2029,7 +1911,6 @@ impl<const SSL: bool> NewSocket<SSL> {
             err
         };
         self.detach_native_callback();
-        self.socket.set(SocketHandler::<SSL>::DETACHED);
         // Declared first so it drops last: ticks drain ahead of the teardown.
         let _cleanup = CloseTeardown {
             socket: &self,
@@ -2044,7 +1925,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // This frame is the twin's trampoline for
             // the event, so what its handlers left pending is folded here and
             // this socket's own close proceeds regardless.
-            crate::dispatch::fold(raw.on_close(socket, err, reason));
+            fold(raw.on_close(socket, err));
             scope
         });
 
@@ -2096,14 +1977,6 @@ impl<const SSL: bool> NewSocket<SSL> {
             handlers.call_error_handler(this_value, &[this_value, global.take_error(e)])?;
         }
         Ok(())
-    }
-
-    pub(crate) fn on_data(self: RefPtr<Self>, s: SocketHandler<SSL>, data: &[u8]) -> JsResult<()> {
-        if !self.begin_event(Some(s)) {
-            return Ok(());
-        }
-        let h2 = self.native_callback.get().h2_ref();
-        h2.map_or(Consumer::Js(self), Consumer::H2).on_data(data)
     }
 
     fn emit_data(self: RefPtr<Self>, data: &[u8]) -> JsResult<()> {
@@ -2456,6 +2329,16 @@ impl<const SSL: bool> NewSocket<SSL> {
         res
     }
 
+    fn try_buffer_for_node_net(&self, data: &[u8]) -> bool {
+        self.buffered_data_for_node_net.with_mut(|b| {
+            if b.try_reserve(data.len()).is_err() {
+                return false;
+            }
+            b.extend_from_slice(data);
+            true
+        })
+    }
+
     pub(crate) fn write_buffered(
         &self,
         cx: &mut JsScope<'_>,
@@ -2599,13 +2482,10 @@ impl<const SSL: bool> NewSocket<SSL> {
                 // fast-ish path: use writev() to avoid cloning to another buffer.
                 if let uws::InternalSocket::Connected(connected) = socket.socket {
                     if !buffer.slice().is_empty() {
-                        // SAFETY: `connected` is a live `*mut us_socket_t` (guard above).
-                        let rc = unsafe {
-                            (*connected).write2(
-                                self.buffered_data_for_node_net.get().slice(),
-                                buffer.slice(),
-                            )
-                        };
+                        let rc = connected.write2(
+                            self.buffered_data_for_node_net.get().slice(),
+                            buffer.slice(),
+                        );
                         let written: usize = usize::try_from(rc.max(0)).expect("int cast");
                         self.bytes_written
                             .set(self.bytes_written.get() + written as u64);
@@ -2625,11 +2505,10 @@ impl<const SSL: bool> NewSocket<SSL> {
                         self.buffered_data_for_node_net
                             .with_mut(|b| b.drain_front(written));
 
-                        if !remaining_in_input_data.is_empty() {
-                            // Result intentionally discarded
-                            let _ = self
-                                .buffered_data_for_node_net
-                                .with_mut(|b| b.append_slice(remaining_in_input_data));
+                        if !self.try_buffer_for_node_net(remaining_in_input_data) {
+                            self.buffered_data_for_node_net
+                                .with_mut(|b| b.clear_and_free());
+                            break 'brk -sys::UV_E::NOMEM;
                         }
 
                         break 'brk rc;
@@ -2638,10 +2517,11 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
 
             // slower-path: clone the data, do one write.
-            // Result intentionally discarded
-            let _ = self
-                .buffered_data_for_node_net
-                .with_mut(|b| b.append_slice(buffer.slice()));
+            if !self.try_buffer_for_node_net(buffer.slice()) {
+                self.buffered_data_for_node_net
+                    .with_mut(|b| b.clear_and_free());
+                break 'brk -sys::UV_E::NOMEM;
+            }
             // R-2: `write_maybe_corked` takes `&self` and does not touch
             // `buffered_data_for_node_net`, so a `JsCell::get()` projection
             // is valid for the duration of the call.
@@ -2861,11 +2741,12 @@ impl<const SSL: bool> NewSocket<SSL> {
         let wrote = self.write_maybe_corked(bytes);
         let uwrote: usize = usize::try_from(wrote.max(0)).expect("int cast");
         if buffer_unwritten_data {
-            let remaining = &bytes[uwrote..];
-            if !remaining.is_empty() {
-                let _ = self
-                    .buffered_data_for_node_net
-                    .with_mut(|b| b.append_slice(remaining)); // OOM/capacity: fire-and-forget
+            // A part may be sent, and the rest cannot follow: JS fails the write.
+            if !self.try_buffer_for_node_net(&bytes[uwrote..]) {
+                return WriteResult::Success {
+                    wrote: -sys::UV_E::NOMEM,
+                    total: bytes.len(),
+                };
             }
         }
 
@@ -3008,7 +2889,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         // which `destroy()` after `write()` must not do. The SSL layer may still
         // defer behind its ciphertext write spill (`ssl_close_after_spill`).
         socket.close(uws::CloseCode::FastShutdown);
-        self.socket.set(SocketHandler::<SSL>::DETACHED);
+        self.socket.detach();
         self.poll_ref.unref(bun_io::js_vm_ctx());
     }
 
@@ -3121,7 +3002,15 @@ impl<const SSL: bool> NewSocket<SSL> {
     pub(crate) fn get_bytes_written(&self) -> f64 {
         (self.bytes_written.get() + self.buffered_data_for_node_net.get().len() as u64) as f64
     }
+}
 
+impl TLSSocket {
+    pub(crate) fn upgrade_tls(&self, _: &mut JsScope<'_>, _: JsLocal<'_>) -> JsResult<JSValue> {
+        Ok(JSValue::UNDEFINED)
+    }
+}
+
+impl TCPSocket {
     /// In-place TCP→TLS upgrade. The underlying `us_socket_t` is
     /// `adoptTLS`'d into the per-VM TLS group with a fresh (or
     /// SecureContext-shared) `SSL_CTX*`. Returns `[raw, tls]` — two
@@ -3147,9 +3036,6 @@ impl<const SSL: bool> NewSocket<SSL> {
         opts: JSValue,
         defers_server_identity: bool,
     ) -> JsResult<JSValue> {
-        if SSL {
-            return Ok(JSValue::UNDEFINED);
-        }
         // adoptTLS needs a real `*us_socket_t`. `.connecting` (DNS /
         // happy-eyeballs in flight) and `.upgradedDuplex` have no fd to
         // adopt; the old `isDetached()/isNamedPipe()` guard let those
@@ -3283,13 +3169,13 @@ impl<const SSL: bool> NewSocket<SSL> {
         let vm = handlers.vm;
 
         let cfg = ssl_opts.as_ref();
-        let ctx_ptr = owned_ctx.as_ref().map(|c| c.as_ptr());
-        let reject_unauthorized = upgrade_reject_policy(vm, cfg, is_server, ctx_ptr);
+        let ctx = owned_ctx.as_deref();
+        let reject_unauthorized = upgrade_reject_policy(vm, cfg, is_server, ctx);
         let (adopt_request_cert, adopt_reject_unauthorized) = match cfg {
             Some(c) => (c.request_cert != 0, c.reject_unauthorized != 0),
             None => (
-                server_ctx_requests_cert(ctx_ptr),
-                server_ctx_rejects_unauthorized(ctx_ptr),
+                server_ctx_requests_cert(ctx),
+                server_ctx_rejects_unauthorized(ctx),
             ),
         };
         let mut initial_flags = Flags::initial(reject_unauthorized);
@@ -3298,7 +3184,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let tls = RefPtr::new(TLSSocket {
             ref_count: bun_ptr::RefCount::init(),
             handlers: JsCell::new(Some(handlers)),
-            socket: Cell::new(SocketHandler::<true>::DETACHED),
+            socket: Default::default(),
             owned_ssl_ctx: JsCell::new(owned_ctx),
             connection: JsCell::new(self.connection.get().clone()),
             local_binding: JsCell::new(None),
@@ -3313,7 +3199,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             buffered_data_for_node_net: JsCell::new(Vec::new()),
             bytes_written: Cell::new(0),
             native_callback: JsCell::new(NativeCallbacks::None),
-            twin: Cell::new(None),
+            twin: SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
             latest_session: JsCell::new(None),
         });
@@ -3337,36 +3223,26 @@ impl<const SSL: bool> NewSocket<SSL> {
                 listener_context.map_or_else(|| vm.root_context(), |id| vm.context_of(id));
             vm.client_socket_groups_in(context)
         } else {
-            // SAFETY: `raw_socket` is live (below) and client sockets only join a `SocketGroups` group.
-            unsafe { bun_jsc::rare_data::SocketGroups::of((*raw_socket).group()) }
+            // SAFETY: client sockets only join a `SocketGroups` group.
+            unsafe { bun_jsc::rare_data::SocketGroups::of(raw_socket) }
         };
         let group = groups.bun_connect_group::<true>(loop_);
-        // SAFETY: `raw_socket` is the live `*mut us_socket_t` extracted from
-        // `InternalSocket::Connected` above; `owned_ssl_ctx` is the +1 ref
-        // taken from SecureContext/ssl_ctx_cache and never null here.
-        let new_raw: NonNull<uws::us_socket_t> = match unsafe {
-            (*raw_socket).adopt_tls(
-                group,
-                uws::SocketKind::BunSocketTls,
-                &mut *(tls.owned_ssl_ctx.get().as_ref().unwrap().as_ptr()),
-                sni,
-                !is_server,
-                adopt_request_cert,
-                adopt_reject_unauthorized,
-                core::mem::size_of::<*mut c_void>() as i32,
-                core::mem::size_of::<*mut c_void>() as i32,
-            )
-        } {
-            Some(s) => s,
-            None => {
-                let err = boringssl_sys::ERR_get_error();
-                if err != 0 {
-                    return Err(global.throw_value(boringssl_err_to_js(global, err)));
-                }
-                return Err(global.throw(format_args!(
-                    "Failed to upgrade socket from TCP -> TLS. Is the TLS config correct?",
-                )));
+        let Some(_retired) = group.adopt_tls_for(
+            &**self,
+            tls.clone(),
+            tls.owned_ssl_ctx.get().as_ref().unwrap(),
+            sni,
+            !is_server,
+            adopt_request_cert,
+            adopt_reject_unauthorized,
+        ) else {
+            let err = boringssl_sys::ERR_get_error();
+            if err != 0 {
+                return Err(global.throw_value(boringssl_err_to_js(global, err)));
             }
+            return Err(global.throw(format_args!(
+                "Failed to upgrade socket from TCP -> TLS. Is the TLS config correct?",
+            )));
         };
 
         // Retire the original TCP wrapper before any TLS dispatch can run
@@ -3391,15 +3267,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // active_connections=1 it holds is transferring to `raw`.
             self.this_value.with_mut(|r| r.downgrade());
         }
-        // SAFETY: the adopted socket's slot still holds what our own socket's did.
-        let _retired = unsafe { NativeRef::<SSL>::of(new_raw.as_ptr()).take() };
         self.detach_native_callback();
-        self.socket.set(SocketHandler::<SSL>::DETACHED);
-
-        // Only NOW is it safe for dispatch to fire: ext + kind point at `tls`.
-        *NativeRef::of(new_raw.as_ptr()) = NativeRef::new(tls.clone());
-        tls.socket
-            .set(SocketHandler::<true>::from(new_raw.as_ptr()));
 
         // The `raw` half — same `us_socket_t*`, ORIGINAL pre-upgrade
         // *Handlers, writes bypass SSL. Dispatch reaches it via the
@@ -3407,7 +3275,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let raw = RefPtr::new(TLSSocket {
             ref_count: bun_ptr::RefCount::init(),
             handlers: JsCell::new(raw_handlers),
-            socket: Cell::new(SocketHandler::<true>::from(new_raw.as_ptr())),
+            socket: Default::default(),
             owned_ssl_ctx: JsCell::new(None),
             connection: JsCell::new(None),
             local_binding: JsCell::new(None),
@@ -3424,13 +3292,16 @@ impl<const SSL: bool> NewSocket<SSL> {
             buffered_data_for_node_net: JsCell::new(Vec::new()),
             bytes_written: Cell::new(0),
             native_callback: JsCell::new(NativeCallbacks::None),
-            twin: Cell::new(None),
+            twin: SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
             latest_session: JsCell::new(None),
         });
         let tls_js_value = tls.get_this_value(global);
         let raw_js_value = raw.get_this_value(global);
         tls.twin.set(Some(raw));
+        // SAFETY: the socket of `tls` is not closed. `on_close` takes the twin; else `detach_twin` detaches it.
+        // node:net does not dial a raw half.
+        unsafe { SocketWithOwner::new(&tls.twin, tls.socket.get()) }.attach();
         TLSSocket::data_set_cached(tls_js_value, global, default_data);
         // `raw` keeps the pre-upgrade `data` so its callbacks emit on the
         // original net.Socket, not the TLS one.
@@ -3445,29 +3316,29 @@ impl<const SSL: bool> NewSocket<SSL> {
         // SNICallback off, so the resolver goes on the SSL itself. Must run
         // before the handshake is driven.
         if is_server && !tls.get_handlers().on_server_name().is_empty() {
-            bun_opaque::opaque_deref_mut(new_raw.as_ptr()).on_server_name();
+            raw_socket.on_server_name();
         }
         // Fire onOpen with the right `this`, then send ClientHello. Doing
         // it before ext was repointed would have ALPN/onOpen land in the
         // dead TCPSocket.
         // What settling in the new socket's `on_open` left pending (a
         // terminating VM) is not run over: the handshake re-enters JS.
-        let socket = tls.socket.get();
-        tls.on_open(socket)?;
-        bun_opaque::opaque_deref_mut(new_raw.as_ptr()).start_tls_handshake();
+        tls.on_open()?;
+        raw_socket.start_tls_handshake();
         // The socket being wrapped may have had its readable interest off (an
         // accepted socket nobody was reading yet — its ClientHello is still in
         // the kernel buffer); make sure the adopted TLS socket is reading so
         // the handshake can be driven. A no-op when it was already reading.
-        bun_opaque::opaque_deref_mut(new_raw.as_ptr()).resume();
+        raw_socket.resume();
         // Feed bytes that arrived before the upgrade (already pulled off the fd
         // by the plain-TCP layer) into the TLS engine exactly as if they had
         // just been received — for a server-side wrap this is the ClientHello.
         if !initial_data.is_empty() {
-            bun_opaque::opaque_deref_mut(new_raw.as_ptr()).tls_feed(initial_data.as_slice());
+            raw_socket.tls_feed(initial_data.as_slice());
         }
         // After the feed: `raw` handed those bytes over, it is not shown them again.
-        bun_opaque::opaque_deref_mut(new_raw.as_ptr()).set_ssl_raw_tap(true);
+        // SAFETY: `adopt_tls_for` gave it the kind of `tls`, which it keeps.
+        unsafe { bun_uws_sys::us_socket::us_socket_set_ssl_raw_tap(raw_socket, 1) };
 
         let array = JSValue::create_empty_array(global, 2)?;
         array.put_index(global, 0, raw_js_value)?;
@@ -3645,7 +3516,7 @@ fn upgrade_reject_policy(
     vm: &VirtualMachine,
     cfg: Option<&SSLConfig>,
     is_server: bool,
-    ctx: Option<*mut SSL_CTX>,
+    ctx: Option<&SSL_CTX>,
 ) -> bool {
     if cfg.is_none() && is_server {
         server_ctx_rejects_unauthorized(ctx)
@@ -3656,18 +3527,16 @@ fn upgrade_reject_policy(
 
 /// The policy a server-side `SSL_CTX` was built with: `us_ssl_ctx_from_options` sets
 /// `FAIL_IF_NO_PEER_CERT` iff the context was created with `requestCert` and `rejectUnauthorized`.
-pub(crate) fn server_ctx_rejects_unauthorized(ctx: Option<*mut SSL_CTX>) -> bool {
+pub(crate) fn server_ctx_rejects_unauthorized(ctx: Option<&SSL_CTX>) -> bool {
     let Some(ctx) = ctx else { return false };
     const MODE: c_int =
         boringssl_sys::SSL_VERIFY_PEER | boringssl_sys::SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
-    // SAFETY: the caller holds a ref on `ctx` across the call; read-only.
-    unsafe { boringssl_sys::SSL_CTX_get_verify_mode(ctx) & MODE == MODE }
+    boringssl_sys::SSL_CTX_get_verify_mode(ctx) & MODE == MODE
 }
 
-pub(crate) fn server_ctx_requests_cert(ctx: Option<*mut SSL_CTX>) -> bool {
+pub(crate) fn server_ctx_requests_cert(ctx: Option<&SSL_CTX>) -> bool {
     let Some(ctx) = ctx else { return false };
-    // SAFETY: the caller holds a ref on `ctx` across the call; read-only.
-    unsafe { boringssl_sys::SSL_CTX_get_verify_mode(ctx) & boringssl_sys::SSL_VERIFY_PEER != 0 }
+    boringssl_sys::SSL_CTX_get_verify_mode(ctx) & boringssl_sys::SSL_VERIFY_PEER != 0
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -3700,37 +3569,37 @@ impl SocketMode {
 
 impl bun_event_loop::Taskable for DuplexUpgradeContext {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::DuplexUpgradeContext;
-    /// The context's one queued hop will not run. If the TLSSocket is still
-    /// attached (a `StartTLS` that never ran: no wrapper was created, so no
+    type Payload = RefPtr<Self>;
+    /// `run_start_tls` will not run. If the TLSSocket is still attached (no wrapper was created, so no
     /// close ever detached it), route it through its close first — that
     /// detaches it from the duplex, so its finalizer
-    /// during ~VM finds nothing to reach into. Then free the context, unless
-    /// an entry point holds it: the release of that ref queues the free.
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract; the single queue entry for `this`.
-        let ctx = unsafe { &*this };
-        if let Some(tls) = ctx.tls.replace(None) {
-            // An entry point on the stack keeps the context past this call.
+    /// during ~VM finds nothing to reach into.
+    fn release_unrun(ctx: Self::Payload) {
+        if let Some(tls) = ctx.tls.take() {
             // Neuter the listener thunks now, while the wrapper is still
             // strongly held.
             ctx.upgrade.teardown();
-            let socket = ctx.duplex_socket();
+            let socket = ctx.socket_with_owner().socket();
             // `Err` is left pending for the release dispatcher's fold.
-            let _ = tls.on_close(socket, 0, None);
+            let _ = tls.on_close(socket, 0);
         }
-        // Still `queued`, so at zero `queue_free` leaves the free to this call.
         ctx.release_connection();
-        ctx.queued.set(false);
-        if ctx.ref_count.get() == 0 {
-            // SAFETY: fn contract; nothing holds the context and no borrow of it is live.
-            unsafe { bun_core::heap::destroy(this) };
-        }
     }
     /// The hop continues the script that upgraded the duplex: once that context has stopped, a
-    /// `StartTLS` that has not run yet must not start (`release_unrun` closes what there is).
-    unsafe fn context(this: *const Self) -> bun_event_loop::ContextId {
-        // SAFETY: fn contract — the queued context.
-        unsafe { (*this).context }
+    /// `run_start_tls` that has not run yet must not start (`release_unrun` closes what there is).
+    fn context(ctx: &Self::Payload) -> bun_event_loop::ContextId {
+        ctx.context
+    }
+}
+
+/// [`DuplexUpgradeContext::queue_free`]'s task.
+pub(crate) struct DuplexUpgradeContextFree;
+impl bun_event_loop::Taskable for DuplexUpgradeContextFree {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::DuplexUpgradeContextFree;
+    type Payload = AliasableBox<DuplexUpgradeContext>;
+    fn release_unrun(_: Self::Payload) {}
+    fn context(ctx: &Self::Payload) -> bun_event_loop::ContextId {
+        ctx.context
     }
 }
 
@@ -3739,34 +3608,29 @@ pub(crate) static DUPLEX_UPGRADE_CONTEXT_LIVE_COUNT: core::sync::atomic::AtomicU
     core::sync::atomic::AtomicUsize::new(0);
 
 #[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = Self::queue_free)]
+#[ref_count(destroy_box = Self::queue_free)]
 pub(crate) struct DuplexUpgradeContext {
-    /// One ref for the open connection (`connection_ref`) and one per entry
+    /// One ref for the open connection (`connection_ref`), one for the queued `run_start_tls` and one per entry
     /// point on the stack ([`UpgradedDuplex::ctx`]). At zero the
-    /// `Close` hop is queued, which frees the context. No ref is taken after
+    /// free is queued. No ref is taken after
     /// that.
     ref_count: Cell<u32>,
     connection_ref: Cell<Option<RefPtr<Self>>>,
     // We only us a tls and not a raw socket when upgrading a Duplex, Duplex dont support socketpairs
-    pub tls: Cell<Option<RefPtr<TLSSocket>>>,
+    pub tls: SocketOwnerRef<TLSSocket, true>,
     /// JSC_BORROW: process-lifetime per-thread VM (immortal).
     pub vm: &'static VirtualMachine,
-    pub(in crate::socket) task_event: Cell<EventState>,
-    /// A `task_event` hop is in the VM's queue. The context is enqueued by
-    /// pointer, so at most one entry may exist: `StartTLS` first, and `Close`
-    /// once the ref count has reached zero.
-    queued: Cell<bool>,
     /// Config to build a fresh `SSL_CTX` from (legacy `{ca,cert,key}` callers).
-    /// Mutually exclusive with `owned_ctx` — `runEvent` prefers `owned_ctx`.
+    /// Mutually exclusive with `owned_ctx` — `run_start_tls` prefers `owned_ctx`.
     pub ssl_config: JsCell<Option<SSLConfig>>,
     /// Prebuilt `SSL_CTX` (from `opts.tls.secureContext` — the memoised
     /// `tls.createSecureContext` path). Moved into `start_tls_with_ctx`;
-    /// dropped with the context if Close races ahead of StartTLS.
+    /// dropped with the context if the transport closes ahead of `run_start_tls`.
     pub owned_ctx: JsCell<Option<boringssl_sys::OwnedSslCtx>>,
     pub upgrade: UpgradedDuplex,
     pub is_open: Cell<bool>,
     /// Server-side `requestCert`/`rejectUnauthorized`, applied to the `SSL*`
-    /// when `StartTLS` builds it. Unused for client upgrades.
+    /// when `run_start_tls` builds it. Unused for client upgrades.
     pub server_verify: crate::socket::upgraded_duplex::ServerVerify,
     mode: SocketMode,
     /// A TLS socket over a JS duplex is in no uSockets group, so the context
@@ -3789,20 +3653,18 @@ bun_jsc::impl_abort_handle_owner!(DuplexUpgradeContext, abort_handle, |this, _ca
     unsafe { &*this }.upgrade.close()
 });
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum EventState {
-    StartTLS,
-    Close,
-}
-
 impl DuplexUpgradeContext {
     #[inline(always)]
-    pub(super) fn duplex_socket(&self) -> SocketHandler<true> {
-        from_duplex::<true>(&self.upgrade)
+    pub(super) fn socket_with_owner(&self) -> SocketWithOwner<'_, TLSSocket, true> {
+        let duplex = ptr::from_ref(&self.upgrade).cast();
+        // SAFETY: the opaque handle stands for `upgrade`, and `tls` drops before it.
+        unsafe {
+            let socket = uws::InternalSocket::UpgradedDuplex(&*duplex);
+            SocketWithOwner::new(&self.tls, SocketHandler::from_any(socket))
+        }
     }
 
-    /// The transport closed, or `StartTLS` could not start it.
+    /// The transport closed, or `run_start_tls` could not start it.
     fn release_connection(&self) {
         if let Some(_connection_ref) = self.connection_ref.take() {
             // Nothing is left for the owning context to close, and its hook would take a ref.
@@ -3813,55 +3675,43 @@ impl DuplexUpgradeContext {
     /// The last ref is gone. It is usually an entry point's, which
     /// drops while that entry point's `&self` is live, so the context is not
     /// freed in place: the queued hop frees it.
-    fn queue_free(this: *mut Self) {
-        // SAFETY: the count just reached zero; `this` is live until that hop runs.
-        let (vm, queued) = unsafe {
-            (*this).task_event.set(EventState::Close);
-            ((*this).vm, (*this).queued.replace(true))
-        };
-        // An entry that is already in the queue runs the updated `task_event`.
-        if !queued {
-            vm.event_loop().enqueue_task(jsc::Task::init(this));
-        }
+    fn queue_free(this: AliasableBox<Self>) {
+        let event_loop = this.vm.event_loop();
+        event_loop.enqueue_task(jsc::Task::new::<DuplexUpgradeContextFree>(this));
     }
 
     pub(super) fn on_end(&self) {
-        let socket = self.duplex_socket();
+        let socket = self.socket_with_owner().socket();
         if let Some(tls) = self.tls.cloned() {
-            crate::dispatch::fold(tls.on_end(socket));
+            fold(tls.on_end(socket));
         }
     }
 
     pub(super) fn on_writable(&self) {
-        let socket = self.duplex_socket();
-        if let Some(tls) = self.tls.cloned() {
-            crate::dispatch::fold(tls.on_writable(socket));
-        }
+        TLSSocket::dispatch_writable(self.socket_with_owner());
     }
 
     pub(super) fn on_error(&self, err_value: JSValue) {
         if self.is_open.get() {
             if let Some(tls) = self.tls.cloned() {
-                crate::dispatch::fold(tls.handle_error(err_value));
+                fold(tls.handle_error(err_value));
                 return;
             }
-        } else if let Some(tls) = self.tls.replace(None) {
+        } else if let Some(tls) = self.tls.take() {
             // Pre-open error (e.g. the duplex emitted non-Buffer data
-            // before the queued `.StartTLS` task ran). `handle_connect_error`
+            // before the queued `run_start_tls` ran). `handle_connect_error`
             // → `mark_inactive` releases `tls.handlers`; null `tls` so the
-            // still-queued `.StartTLS` → `onOpen` — and any further
+            // still-queued `run_start_tls` → `onOpen` — and any further
             // duplex events — skip the TLSSocket instead of hitting
             // `has_handlers() == false` in `onOpen`.
             //
             // Neuter the JS listener thunks now, while the wrapper is still
             // strongly held, so the `Drop` teardown later (the
-            // queued `StartTLS` releases the connection's ref, after
+            // queued `run_start_tls` releases the connection's ref, after
             // `handle_connect_error` downgrades the wrapper) is a no-op on
             // already-cleared shadows.
             self.upgrade.teardown();
-            crate::dispatch::fold(
-                tls.handle_connect_error(sys::SystemErrno::ECONNREFUSED as c_int, 0),
-            );
+            fold(tls.handle_connect_error(sys::SystemErrno::ECONNREFUSED as c_int, 0));
             return;
         }
         // The socket has closed: uncaught, like what a transport method throws in node.
@@ -3870,114 +3720,74 @@ impl DuplexUpgradeContext {
     }
 
     pub(super) fn on_timeout(&self) {
-        let socket = self.duplex_socket();
         if let Some(tls) = self.tls.cloned() {
-            crate::dispatch::fold(tls.on_timeout(socket));
+            fold(tls.on_timeout());
         }
     }
 
     pub(super) fn on_close(&self) {
-        let socket = self.duplex_socket();
-        if let Some(tls) = self.tls.replace(None) {
+        let socket = self.socket_with_owner().socket();
+        if let Some(tls) = self.tls.take() {
             // Taken out first, so a throw
             // from `duplex.end()` (called right after this returns via
             // `finish_close` → `call_write_or_end`) hits the null-check
             // in `on_error` instead of reading the Handlers that `TLSSocket::on_close`
             // → `mark_inactive` just released.
-            crate::dispatch::fold(tls.on_close(socket, 0, None));
+            fold(tls.on_close(socket, 0));
         }
 
         self.release_connection();
     }
 
-    /// SAFETY: `this` is the queued context, which this may free.
-    pub(crate) unsafe fn run_event(this: *mut Self) {
-        // SAFETY: fn contract.
-        let event = unsafe {
-            (*this).queued.set(false);
-            (*this).task_event.get()
-        };
-        match event {
-            EventState::StartTLS => {
-                // `start_tls` dispatches `on_open` and the first handshake pass.
-                // SAFETY: the last ref turns the event into `Close`.
-                let this = unsafe { RefPtr::init_ref(this) };
-                // A pre-open error (onError's `!is_open` branch) may have
-                // already fired the connect-error callback, freed
-                // `tls.handlers`, and nulled `tls` while this task was
-                // queued. There is nothing to open in that case — and
-                // nothing else will release the connection's ref since the
-                // SSLWrapper (whose close callback normally does) is never
-                // created — so release it here instead of
-                // spinning up a wrapper that would dispatch `onOpen` into
-                // the dead socket.
-                if this.tls.is_none() {
-                    this.release_connection();
-                    return;
-                }
-                // The transport closed while this task was queued: an engine
-                // started now could never handshake, and nothing would free it.
-                if this.upgrade.pending_close.replace(false) {
-                    this.finish_close();
-                    return;
-                }
-                log!(
-                    "DuplexUpgradeContext.startTLS mode={}",
-                    <&'static str>::from(this.mode)
-                );
-                let is_client = this.mode == SocketMode::Client;
-                let verify = this.server_verify;
-                let started: crate::Result<()> = if let Some(ctx) = this.owned_ctx.take() {
-                    this.start_tls_with_ctx(ctx, is_client, verify)
-                } else if let Some(config) = this.ssl_config.replace(None) {
-                    // Lent out of the cell: `start_tls` dispatches `on_open` synchronously.
-                    let result = this.start_tls(&config, is_client, verify);
-                    this.ssl_config.set(Some(config));
-                    result
-                } else {
-                    Ok(())
-                };
-                if let Err(err) = started {
-                    if matches!(err, crate::Error::Alloc(_)) {
-                        bun_core::out_of_memory();
-                    }
-                    let errno = sys::SystemErrno::ECONNREFUSED as c_int;
-                    if let Some(tls) = this.tls.replace(None) {
-                        // Neuter the JS listener thunks now, while the wrapper
-                        // is still strongly held, so the `Drop`
-                        // teardown later is a no-op on already-cleared shadows.
-                        this.upgrade.teardown();
-                        crate::dispatch::fold(tls.handle_connect_error(errno, 0));
-                    }
-                    // `start_tls`/`start_tls_with_ctx` failed before the
-                    // SSLWrapper was assigned, so its close callback
-                    // was never registered and nothing else will release
-                    // the connection's ref. Same as the `tls == null`
-                    // early-return above.
-                    this.release_connection();
-                    return;
-                }
-                this.ssl_config.set(None); // Drop frees.
-                // Bytes the peer sent while this task was still queued were
-                // staged by `on_internal_receive_data` (the
-                // engine did not exist yet to receive them). Feed them now
-                // that StartTLS is fully done, so the replay is ordered
-                // exactly like an ordinary post-start delivery. Without this
-                // the bytes are dropped and the handshake never advances -
-                // e.g. both ends of a `duplexPair()` wrapped in-process, where
-                // the peer's ClientHello lands before this side starts.
-                this.drain_pending();
-            }
-            // SAFETY: `this` is the task's live context; its last ref queued this hop and no borrow of `*this` is live.
-            EventState::Close => unsafe { bun_core::heap::destroy(this) },
+    /// [`Self::queue_start_tls`]'s task.
+    pub(crate) fn run_start_tls(self: RefPtr<Self>) {
+        // After a pre-open error. No `SSLWrapper` is made, whose close would release the connection.
+        if self.tls.is_none() {
+            self.release_connection();
+            return;
         }
+        // The transport closed while this task was queued: an engine could never handshake.
+        if self.upgrade.pending_close.replace(false) {
+            self.finish_close();
+            return;
+        }
+        log!(
+            "DuplexUpgradeContext.startTLS mode={}",
+            <&'static str>::from(self.mode)
+        );
+        let is_client = self.mode == SocketMode::Client;
+        let verify = self.server_verify;
+        let started: crate::Result<()> = if let Some(ctx) = self.owned_ctx.take() {
+            self.start_tls_with_ctx(ctx, is_client, verify)
+        } else if let Some(config) = self.ssl_config.replace(None) {
+            // Lent out of the cell: `start_tls` dispatches `on_open` synchronously.
+            let result = self.start_tls(&config, is_client, verify);
+            self.ssl_config.set(Some(config));
+            result
+        } else {
+            Ok(())
+        };
+        if let Err(err) = started {
+            if matches!(err, crate::Error::Alloc(_)) {
+                bun_core::out_of_memory();
+            }
+            let errno = sys::SystemErrno::ECONNREFUSED as c_int;
+            if let Some(tls) = self.tls.take() {
+                // Neuter the listener thunks while the wrapper is still strongly held.
+                self.upgrade.teardown();
+                fold(tls.handle_connect_error(errno, 0));
+            }
+            // As above: no `SSLWrapper` was assigned.
+            self.release_connection();
+            return;
+        }
+        self.ssl_config.set(None); // Drop frees.
+        self.drain_pending();
     }
 
     fn queue_start_tls(self: &RefPtr<Self>) {
-        self.queued.set(true);
-        self.vm
-            .event_loop()
-            .enqueue_task(jsc::Task::init(self.as_ptr()));
+        let task = jsc::Task::new::<Self>(self.clone());
+        self.vm.event_loop().enqueue_task(task);
     }
 }
 
@@ -3994,7 +3804,7 @@ pub(crate) fn upgrade_tls_deferred<'a>(
 ) -> JsResult<JSValue> {
     match socket {
         BunSocket::Tcp(this) => this.upgrade_tls_impl(cx.global(), options.to_js(), true),
-        BunSocket::Tls(this) => this.upgrade_tls_impl(cx.global(), options.to_js(), true),
+        BunSocket::Tls(this) => this.upgrade_tls(cx, options),
     }
 }
 
@@ -4109,12 +3919,8 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
         options.data.to_js()
     };
 
-    let reject_unauthorized = upgrade_reject_policy(
-        handlers.vm,
-        socket_config,
-        is_server,
-        owned_ctx.as_ref().map(|c| c.as_ptr()),
-    );
+    let reject_unauthorized =
+        upgrade_reject_policy(handlers.vm, socket_config, is_server, owned_ctx.as_deref());
     // Server-side peer-cert policy, applied per-SSL once the engine exists.
     // A bare `secureContext` carries no parsed config, so read `requestCert`
     // back off the ctx's verify mode the same way `upgrade_reject_policy` does
@@ -4122,7 +3928,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
     let server_verify = crate::socket::upgraded_duplex::ServerVerify {
         request_cert: match socket_config {
             Some(cfg) => cfg.request_cert != 0,
-            None => server_ctx_requests_cert(owned_ctx.as_ref().map(|c| c.as_ptr())),
+            None => server_ctx_requests_cert(owned_ctx.as_deref()),
         },
         reject_unauthorized,
     };
@@ -4138,7 +3944,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
     let tls = RefPtr::new(TLSSocket {
         ref_count: bun_ptr::RefCount::init(),
         handlers: JsCell::new(Some(handlers)),
-        socket: Cell::new(SocketHandler::<true>::DETACHED),
+        socket: Default::default(),
         owned_ssl_ctx: JsCell::new(None),
         connection: JsCell::new(None),
         local_binding: JsCell::new(None),
@@ -4155,7 +3961,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
         buffered_data_for_node_net: JsCell::new(Vec::new()),
         bytes_written: Cell::new(0),
         native_callback: JsCell::new(NativeCallbacks::None),
-        twin: Cell::new(None),
+        twin: SocketOwnerRef::new(None),
         verify_error: JsCell::new(None),
         latest_session: JsCell::new(None),
     });
@@ -4182,11 +3988,9 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
         ptr::addr_of_mut!((*duplex_context).ref_count).write(Cell::new(1));
         ptr::addr_of_mut!((*duplex_context).connection_ref)
             .write(Cell::new(Some(RefPtr::from_raw(duplex_context))));
-        ptr::addr_of_mut!((*duplex_context).tls).write(Cell::new(None));
+        ptr::addr_of_mut!((*duplex_context).tls).write(SocketOwnerRef::new(None));
         ptr::addr_of_mut!((*duplex_context).vm).write(VirtualMachine::get());
-        ptr::addr_of_mut!((*duplex_context).task_event).write(Cell::new(EventState::StartTLS));
-        ptr::addr_of_mut!((*duplex_context).queued).write(Cell::new(false));
-        // When `owned_ctx` is set, `runEvent` builds from it and ignores
+        // When `owned_ctx` is set, `run_start_tls` builds from it and ignores
         // `ssl_config` for SSL_CTX construction; servername/ALPN already
         // copied onto `tls` above so the config's only remaining use is the
         // legacy build path.
@@ -4222,9 +4026,9 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
         drop(ssl_opts.take());
     }
 
-    tls.socket.set(duplex_context_ref.duplex_socket());
     tls.mark_active();
     duplex_context_ref.tls.set(Some(tls));
+    duplex_context_ref.socket_with_owner().attach();
     // Unlike a real socket, a TLS engine over a JS stream has no I/O of its
     // own to wait for - it is driven entirely by the stream's events - so it
     // must not hold the event loop open. Node's TLSWrap over a JS stream
@@ -4305,9 +4109,10 @@ pub(crate) fn set_socket_options(
     size: i32,
 ) -> JsResult<()> {
     let global = cx.global();
+    let as_ptr = uws::us_socket_t::as_mut_ptr;
     let socket = match socket {
-        AnySocket::Tcp(socket) => socket.socket.get().socket.get(),
-        AnySocket::Tls(socket) => socket.socket.get().socket.get(),
+        AnySocket::Tcp(socket) => socket.socket.get().socket.get().map(as_ptr),
+        AnySocket::Tls(socket) => socket.socket.get().socket.get().map(as_ptr),
         AnySocket::ServerWebSocket(websocket) => websocket.us_socket(),
         AnySocket::Other(other) => {
             NonNull::new(Bun__usSocketForTesting(other.to_js())).map(NonNull::as_ptr)
@@ -4328,7 +4133,8 @@ pub(crate) fn set_socket_options(
     };
 
     let mut value: c_int = 0;
-    let res = uws::us_socket_t::opaque_mut(socket).buffer_size(is_recv, size, &mut value);
+    // SAFETY: each arm gave a connected socket, and no script has run since.
+    let res = unsafe { &*socket }.buffer_size(is_recv, size, &mut value);
     if let Some(err) = get_us_error::<true>(res, sys::Tag::setsockopt) {
         return Err(global.throw_value(err.to_js(global)));
     }
@@ -4408,6 +4214,7 @@ pub(crate) mod testing_apis {
                 Syscall::PollStart => fi::POLL_START,
                 Syscall::SessionBuffer => fi::SESSION_BUFFER,
                 Syscall::SslWrite => fi::SSL_WRITE,
+                Syscall::ByteStreamBuffer => fi::BYTE_STREAM_BUFFER,
             };
 
             let action: c_int = match rule.action {
@@ -4469,19 +4276,21 @@ pub(crate) mod testing_apis {
                 )));
             }
 
-            // ssl_loop_buffer/session_buffer are allocations, not socket
+            // The buffers are allocations, not socket
             // operations: their hooks pass fd = -1, so a rule pinned to a
             // descriptor would arm and then silently never fire.
             let target_fd = rule.fd.unwrap_or(-1);
-            if (syscall == fi::SSL_LOOP_BUFFER || syscall == fi::SESSION_BUFFER) && target_fd != -1
+            let buffer = match syscall {
+                fi::SSL_LOOP_BUFFER => Some("ssl_loop_buffer"),
+                fi::SESSION_BUFFER => Some("session_buffer"),
+                fi::BYTE_STREAM_BUFFER => Some("byte_stream_buffer"),
+                _ => None,
+            };
+            if let Some(buffer) = buffer
+                && target_fd != -1
             {
                 return Err(global.throw(format_args!(
-                    "rule.fd is not supported for syscall \"{}\"",
-                    if syscall == fi::SSL_LOOP_BUFFER {
-                        "ssl_loop_buffer"
-                    } else {
-                        "session_buffer"
-                    }
+                    "rule.fd is not supported for syscall \"{buffer}\""
                 )));
             }
 

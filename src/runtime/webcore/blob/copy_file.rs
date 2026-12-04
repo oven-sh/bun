@@ -17,8 +17,6 @@ use crate::webcore::blob::{SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
 #[cfg(windows)]
 use bun_io::{self as aio, IntrusiveUvFs as _};
-#[cfg(windows)]
-use bun_jsc::JSPromise;
 #[cfg(not(windows))]
 use bun_jsc::SystemError;
 use bun_jsc::{self as jsc, JSValue};
@@ -213,7 +211,7 @@ impl CopyFile {
         let mut max_length = self.max_length;
         // BSD fstat on a pipe reports bytes currently buffered in st_size;
         // only a regular-file st_size is a length.
-        if stat.st_size != 0 && bun_sys::S::ISREG(mode) {
+        if stat.st_size > 0 && bun_sys::S::ISREG(mode) {
             max_length = (size_of_file(stat).min(max_length)).saturating_sub(self.offset);
             if max_length == 0 {
                 return Ok(0);
@@ -348,14 +346,13 @@ impl CopyFile {
 
 #[cfg(not(windows))]
 fn size_of_file(stat: &Stat) -> SizeType {
-    SizeType::try_from(stat.st_size).expect("int cast")
+    stat.st_size.max(0) as SizeType
 }
 
 /// Whether it was set.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn clear_append(fd: Fd) -> bool {
-    // SAFETY: F_GETFL takes no pointer.
-    let flags = unsafe { libc::fcntl(fd.native(), libc::F_GETFL, 0) };
+    let flags = bun_sys::get_fcntl_flags(fd).unwrap_or(0) as i32;
     if flags & bun_sys::O::APPEND == 0 {
         return false;
     }
@@ -820,11 +817,11 @@ impl CopyFileWindows {
         }
     }
 
-    fn throw(mut self: Box<Self>, err: bun_sys::Error) {
+    fn throw(self: Box<Self>, err: bun_sys::Error) {
         let _context = jsc::virtual_machine::VirtualMachine::get().enter_context(self.context);
         let global_this = self.event_loop.global_ref();
-        // A GC cell: not tied to `self`, which is dropped before it is settled.
-        let promise = JSPromise::opaque_mut(self.promise.swap());
+        let promise = self.promise.value();
+        let promise = promise.as_promise().unwrap();
         let err_instance = err.to_js_with_async_stack(global_this, promise);
 
         let _guard = self.event_loop.enter_scope();
@@ -890,7 +887,7 @@ impl CopyFileWindows {
         self.resolve_promise(written);
     }
 
-    fn resolve_promise(mut self: Box<Self>, written: usize) {
+    fn resolve_promise(self: Box<Self>, written: usize) {
         if let PathOrFileDescriptor::Path(path) =
             &self.destination_file_store.data.as_file().pathlike
         {
@@ -898,8 +895,8 @@ impl CopyFileWindows {
         }
         let _context = jsc::virtual_machine::VirtualMachine::get().enter_context(self.context);
         let global_this = self.event_loop.global_ref();
-        // A GC cell: not tied to `self`, which is dropped before it is settled.
-        let promise = JSPromise::opaque_mut(self.promise.swap());
+        let promise = self.promise.value();
+        let promise = promise.as_promise().unwrap();
         let _guard = self.event_loop.enter_scope();
 
         drop(self);

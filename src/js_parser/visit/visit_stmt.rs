@@ -62,7 +62,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> Result<(), Error> {
         // Statements nest arbitrarily deep (e.g. hundreds of `{` blocks), and each
         // level stacks a `visit_stmts` + `s_*` frame, so guard here like
-        // `visit_expr_in_out` does for expressions.
+        // `visit_expr_as` does for expressions.
         if !self.stack_check.is_safe_to_recurse() || self.reported_stack_overflow.get() {
             self.report_stack_overflow(stmt.loc);
             return Ok(());
@@ -1687,6 +1687,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         if let Some(val) = data.value.as_mut() {
+            val.any_in_tail_position(&mut |last| {
+                if let js_ast::ExprData::ENew(mut new) = last.data {
+                    new.is_in_tail_position = true;
+                }
+                false
+            });
             p.visit_expr(val);
 
             // "return undefined;" can safely just always be "return;"

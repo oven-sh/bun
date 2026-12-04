@@ -3591,3 +3591,49 @@ describe.concurrent("mocks and spies do not outlive their test file", () => {
     });
   });
 });
+
+describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun test %j", flags => {
+  test.each([
+    { WAY: "task", DISPOSES: "1" },
+    { WAY: "task", DISPOSES: "" },
+    { WAY: "exit", DISPOSES: "1" },
+    { WAY: "exit", DISPOSES: "" },
+  ])("what follows a test that ends in a callback of a Bun.ModuleGraph is the file's, and is next: %j", async env => {
+    using dir = tempDir("ends-in-a-graph", {
+      "calls-later.mjs": `
+        export const ways = {
+          task: callback => void Bun.password.hash("a", { algorithm: "bcrypt", cost: 4 }).then(callback),
+          exit: callback => void Bun.spawn({ cmd: [process.execPath, "--version"], stdout: "ignore", onExit: callback }),
+        };
+      `,
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        const file = Bun.ModuleGraph.current;
+        const say = what => console.log(what, Bun.ModuleGraph.current === file ? "in the file's context" : "in the graph's");
+        const graph = new Bun.ModuleGraph();
+        test("ends", async () => {
+          const { ways } = await graph.import(import.meta.dir + "/calls-later.mjs");
+          await new Promise(resolve => graph.run(ways[process.env.WAY], resolve));
+          if (process.env.DISPOSES) graph.dispose();
+          setTimeout(say, 1, "timer that is due");
+          Bun.sleepSync(2);
+        });
+        test("follows", () => {
+          say("test");
+          return {
+            then(resolve) {
+              expect(() => say("then")).not.toThrow();
+              setTimeout(resolve, 1);
+              graph.dispose();
+            },
+          };
+        });
+      `,
+    });
+    const { stdout, exitCode } = await runTests(String(dir), flags, ["./a.test.js"], { ...bunEnv, ...env });
+    expect({ said: stdout.trim().split("\n").slice(1), exitCode }).toEqual({
+      said: ["test", "then", "timer that is due"].map(what => what + " in the file's context"),
+      exitCode: 0,
+    });
+  });
+});

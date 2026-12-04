@@ -2890,6 +2890,7 @@ test.skipIf(isWindows)(
   30_000,
 );
 
+// Not tried with a named pipe as a source.
 test.skipIf(isWindows)(
   "Bun.build leaves threads to others while more sources than there are cores are slow to read",
   async () => {

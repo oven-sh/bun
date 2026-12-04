@@ -487,6 +487,10 @@ impl EventLoop {
             let Some(hooks) = crate::virtual_machine::runtime_hooks() else {
                 return Ok(());
             };
+            // The last test may have ended in a callback of a `Bun.ModuleGraph`. What follows is not that graph's.
+            let _left = vm.leave_entered_contexts();
+            let file = vm.test_isolation_state.file_context.get();
+            let _file = (file != crate::ContextId::NONE).then(|| vm.enter_context(file));
             // `exit()` drains before it decrements the count. Reset it so each test callback still drains its microtasks.
             {
                 let _entered = self.entered_event_loop_count.set_for_scope(0);

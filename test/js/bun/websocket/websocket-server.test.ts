@@ -2205,14 +2205,20 @@ describe.concurrent("publish() return value reflects subscriber backpressure", (
   }
 
   function expectDropsOverTheLimit(slow: ServerWebSocket<string>, publish: () => number) {
-    // The kernel takes megabytes first, and how many differs from run to run.
+    // The kernel takes megabytes first, how many differs from run to run, and any later write can find more room.
+    const isOverTheLimit = () => slow.getBufferedAmount() > backpressureLimit;
     const results: number[] = [];
-    while (slow.getBufferedAmount() <= backpressureLimit && results.length < 20_000) results.push(publish());
+    const overTheLimit: number[] = [];
+    while (overTheLimit.length < 100 && results.length < 20_000) {
+      const wasOverTheLimit = isOverTheLimit();
+      results.push(publish());
+      if (wasOverTheLimit && isOverTheLimit()) overTheLimit.push(results.at(-1)!);
+    }
     expect({
       undocumented: results.filter(result => !(result >= -1)),
-      publish: Array.from({ length: 100 }, publish).filter(result => result !== 0),
+      overTheLimit,
       send: slow.send("probe"),
-    }).toEqual({ undocumented: [], publish: [], send: 0 });
+    }).toEqual({ undocumented: [], overTheLimit: Array(100).fill(0), send: 0 });
   }
 
   it("returns 0 when the topic has no subscribers", async () => {
@@ -2258,18 +2264,8 @@ describe.concurrent("publish() return value reflects subscriber backpressure", (
     await withSlowSubscriber(({ slow, sender }) => {
       const text = Buffer.alloc(8000, "x").toString();
       const bin = Buffer.alloc(8000, 0x61);
-      let sawDroppedText = false;
-      let sawDroppedBinary = false;
-      for (let i = 0; i < 1000; i++) {
-        if (sender.publishText("t", text) === 0) sawDroppedText = true;
-        if (sender.publishBinary("t", bin) === 0) sawDroppedBinary = true;
-        if (sawDroppedText && sawDroppedBinary) break;
-      }
-      expect({ sawDroppedText, sawDroppedBinary, sendProbe: slow.send("probe") }).toEqual({
-        sawDroppedText: true,
-        sawDroppedBinary: true,
-        sendProbe: 0,
-      });
+      expectDropsOverTheLimit(slow, () => sender.publishText("t", text));
+      expectDropsOverTheLimit(slow, () => sender.publishBinary("t", bin));
     });
   });
 });

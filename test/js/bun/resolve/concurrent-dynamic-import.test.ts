@@ -32,6 +32,7 @@ test("concurrent dynamic imports of the same module both resolve", async () => {
   expect(exitCode).toBe(0);
 });
 
+// On Windows a pipe cannot take the place of a file in a directory.
 test.skipIf(isWindows)("a module is imported while more sources than there are cores are slow to read", async () => {
   const names = Array.from({ length: 8 }, (_, i) => `slow${i}.mjs`);
   using dir = tempDir("concurrent-dyn-import-slow", {

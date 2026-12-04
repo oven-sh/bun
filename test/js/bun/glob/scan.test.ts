@@ -59,6 +59,21 @@ const fgOpts = {
 
 describe("glob.match", async () => {
   const timeout = 30 * 1000;
+
+  // Real trees behind links. All of test/ has far more than 100,000 entries.
+  const root = tempDir("glob-real-trees", { node_modules: {} });
+  let previousCwd: string;
+  beforeAll(() => {
+    previousCwd = process.cwd();
+    for (const tree of ["js", "node_modules/fast-glob", "node_modules/express", "node_modules/@types"])
+      fs.symlinkSync(path.join(previousCwd, tree), path.join(String(root), tree), "junction");
+    process.chdir(String(root));
+  });
+  afterAll(() => {
+    process.chdir(previousCwd);
+    root[Symbol.dispose]();
+  });
+
   function testWithOpts(namePrefix: string, bunGlobOpts: GlobScanOptions, fgOpts: FgOpts) {
     test(
       `${namePrefix} recursively search node_modules`,
@@ -72,6 +87,7 @@ describe("glob.match", async () => {
 
         // console.error(filepaths);
         expect(filepaths.length).toEqual(fgFilepths.length);
+        expect(filepaths.length).toBeGreaterThan(100);
 
         const bunfilepaths = new Set(filepaths);
         for (const filepath of fgFilepths) {
@@ -93,6 +109,7 @@ describe("glob.match", async () => {
         ]);
 
         expect(filepaths.length).toEqual(fgFilepths.length);
+        expect(filepaths.length).toBeGreaterThan(100);
 
         const bunfilepaths = new Set(filepaths);
         for (const filepath of fgFilepths) {
@@ -114,6 +131,7 @@ describe("glob.match", async () => {
         ]);
 
         expect(filepaths.length).toEqual(fgFilepths.length);
+        expect(filepaths.length).toBeGreaterThan(100);
 
         const bunfilepaths = new Set(filepaths);
         for (const filepath of fgFilepths) {

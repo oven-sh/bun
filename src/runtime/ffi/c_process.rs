@@ -350,7 +350,6 @@ mod os {
 
     impl Alone {
         pub(in super::super) fn begin() -> Alone {
-            let buffer = vec![0u8; libc::BUFSIZ as usize].leak();
             // The variable is from `stdbuf`.
             let mode = match bun_core::env_var::_STDBUF_O::get() {
                 Some(b"0") => libc::_IONBF,
@@ -358,8 +357,11 @@ mod os {
                 None if bun_sys::isatty(bun_sys::Fd::stdout()) => libc::_IOLBF,
                 _ => libc::_IOFBF,
             };
-            // SAFETY: the buffer is never freed.
-            unsafe { libc::setvbuf(stdout, buffer.as_mut_ptr().cast(), mode, buffer.len()) };
+            if mode != libc::_IONBF {
+                let buffer = vec![0u8; libc::BUFSIZ as usize].leak();
+                // SAFETY: the buffer is never freed.
+                unsafe { libc::setvbuf(stdout, buffer.as_mut_ptr().cast(), mode, buffer.len()) };
+            }
             let reset = |signal| {
                 let mut before = MaybeUninit::uninit();
                 // SAFETY: `before` is writable.

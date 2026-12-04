@@ -216,11 +216,9 @@ impl Global {
     }
     pub(crate) fn open_source(&mut self, Source { path, contents }: Source<'_>) -> Option<u32> {
         let hash = crate::link::hash(path);
-        if let Some(known) = self
-            .file_index
-            .iter()
-            .find(|known| known.0 == hash && known.2 == path)
-        {
+        let at = self.file_index.partition_point(|known| known.0 < hash);
+        let mut alike = (self.file_index[at..].iter()).take_while(|known| known.0 == hash);
+        if let Some(known) = alike.find(|known| known.2 == path) {
             return (known.1 != u32::MAX).then_some(known.1);
         }
         let own = path.strip_prefix(OWN_HEADERS).map(own_header);
@@ -248,8 +246,7 @@ impl Global {
             self.files.push(file);
             self.files.len() as u32 - 1
         });
-        self.file_index
-            .push((hash, f.unwrap_or(u32::MAX), path.to_vec()));
+        (self.file_index).insert(at, (hash, f.unwrap_or(u32::MAX), path.to_vec()));
         f
     }
 }

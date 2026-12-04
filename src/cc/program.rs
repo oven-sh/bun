@@ -250,6 +250,7 @@ pub(crate) struct Global {
     pub(crate) known_names: u32,
     pub(crate) prelude: u32,
     pub(crate) files: Vec<File>,
+    /// By the hash of the path.
     pub(crate) file_index: Vec<(u32, u32, Vec<u8>)>,
     pub(crate) include_dirs: Vec<Vec<u8>>,
     pub(crate) first_system_dir: i32,

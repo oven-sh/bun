@@ -487,8 +487,10 @@ ZlibBase.prototype._transform = function (
   if (this[kHasWrittenAll])
     return process.nextTick(cb, chunk.byteLength === 0 ? undefined : $ERR_STREAM_WRITE_AFTER_END());
   const allInput = this[kAllInput];
-  this[kAllInput] = undefined;
-  if (chunk === allInput) return processAll(this, chunk, cb);
+  if (allInput !== undefined) {
+    this[kAllInput] = undefined;
+    if (chunk === allInput) return processAll(this, chunk, cb);
+  }
 
   let flushFlag = this._defaultFlushFlag;
   // We use a 'fake' zero-length chunk to carry information about flushes from the public API to the actual stream implementation.

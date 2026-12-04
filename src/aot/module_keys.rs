@@ -69,15 +69,30 @@ pub fn encode_prefixed_form(public_path: &[u8], query: &[u8]) -> Option<Vec<u8>>
     is_form.then(|| [file, b"?", word, b"\0", public_path, b"\0"].concat())
 }
 
-fn path_of_form_in_build(loaders_given_to_build: &[u8], path: &[u8], loader: Loader) -> Vec<u8> {
-    let without_prefix = path_of_form(path, loader);
+/// For code that a type attribute asked for, the same: `file_name` and `query` are those of the module.
+pub fn encode_code_form(
+    public_path: &[u8],
+    file_name: &[u8],
+    query: &[u8],
+    loader: Loader,
+) -> Vec<u8> {
+    let has_suffix = has_form_suffix(public_path, file_name, query, loader);
+    let file = path_without_form(public_path).filter(|_| has_suffix);
+    let without_prefix = path_of_form(file.unwrap_or(public_path), loader);
+    [&without_prefix[..], b"\0", public_path, b"\0"].concat()
+}
+
+fn find_form_in_build<'a>(
+    loaders_given_to_build: &'a [u8],
+    without_prefix: &[u8],
+) -> Option<&'a [u8]> {
     let mut fields = bun_core::strings::split(loaders_given_to_build, b"\0");
     while let (Some(given), Some(public_path)) = (fields.next(), fields.next()) {
         if given == without_prefix {
-            return public_path.to_vec();
+            return Some(public_path);
         }
     }
-    without_prefix
+    None
 }
 
 fn loader_by_name_in_build(loaders_given_to_build: &[u8], path: &[u8]) -> Loader {
@@ -190,6 +205,10 @@ pub fn has_form_suffix(path: &[u8], file_name: &[u8], query: &[u8], loader: Load
     })
 }
 
+pub fn is_code(loader: Loader) -> bool {
+    matches!(loader, Loader::Js | Loader::Jsx | Loader::Ts | Loader::Tsx)
+}
+
 pub fn parses_text_as_data(loader: Loader) -> bool {
     matches!(
         loader,
@@ -244,8 +263,18 @@ pub fn places_of_form(
     loaders_given_to_build: &[u8],
 ) -> Option<PlacesOfForm> {
     let has_form =
-        |&it: &Loader| parses_text_as_data(it) || it == Loader::Sqlite || it == Loader::File;
-    let loader = Loader::from_string(type_attribute).filter(has_form)?;
+        |it: Loader| parses_text_as_data(it) || it == Loader::Sqlite || it == Loader::File;
+    let loader = Loader::from_string(type_attribute)?;
+    if is_code(loader) {
+        let found = find_form_in_build(loaders_given_to_build, &path_of_form(path, loader))?;
+        return Some(PlacesOfForm {
+            path_of_form: found.to_vec(),
+            is_form_without_attributes: false,
+        });
+    }
+    if !has_form(loader) {
+        return None;
+    }
     if path.starts_with(b"./") || path.starts_with(b"../") {
         return (loader == Loader::Sqlite).then(|| PlacesOfForm {
             path_of_form: [DATABASE_NAMESPACE, b":", &name_of_database(path)].concat(),
@@ -254,8 +283,10 @@ pub fn places_of_form(
     }
     let has_query = bun_core::strings::contains_char(path, b'?');
     let read_by_build_with = loader_by_name_in_build(loaders_given_to_build, path);
+    let without_prefix = path_of_form(path, loader);
+    let found = find_form_in_build(loaders_given_to_build, &without_prefix).map(<[u8]>::to_vec);
     Some(PlacesOfForm {
-        path_of_form: path_of_form_in_build(loaders_given_to_build, path, loader),
+        path_of_form: found.unwrap_or(without_prefix),
         is_form_without_attributes: !is_url_with_text(path)
             && !has_query
             && loader == read_by_build_with,
@@ -386,6 +417,34 @@ mod tests {
         assert_eq!(places(text, b"file"), Some((as_file(text), false)));
         assert_eq!(places(picture, b"file"), Some((as_file(picture), true)));
         assert_eq!(places(b"./a.txt", b"file"), None);
+    }
+
+    #[test]
+    fn code_that_a_type_attribute_asked_for_is_found_where_the_build_made_it() {
+        let given = [
+            encode_code_form(b"/a.mjs?ts", b"/a.mjs", b"", Loader::Ts),
+            encode_code_form(b"/b.mjs", b"/b.mjs", b"", Loader::Js),
+            encode_code_form(b"/c.mjs?type=ts", b"/c.mjs", b"", Loader::Ts),
+            encode_code_form(b"/d.mjs?ts", b"/d.mjs?ts", b"?ts", Loader::Ts),
+        ]
+        .concat();
+        let found = |path: &[u8], type_attribute: &[u8]| {
+            let places = places_of_form(path, type_attribute, &given)?;
+            assert!(!places.is_form_without_attributes);
+            Some(places.path_of_form)
+        };
+        assert_eq!(found(b"/a.mjs", b"ts").as_deref(), Some(&b"/a.mjs?ts"[..]));
+        assert_eq!(found(b"/a.mjs", b"tsx"), None);
+        assert_eq!(found(b"/b.mjs", b"js").as_deref(), Some(&b"/b.mjs"[..]));
+        assert_eq!(
+            found(b"/c.mjs", b"ts").as_deref(),
+            Some(&b"/c.mjs?type=ts"[..])
+        );
+        assert_eq!(found(b"/d.mjs", b"ts"), None);
+        assert_eq!(
+            found(b"/d.mjs?ts", b"ts").as_deref(),
+            Some(&b"/d.mjs?ts"[..])
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "838ebf9cbed30429fb668166905650b001d34a45";
+export const WEBKIT_VERSION = "21a350edab3cbc4a789d6515e14213a408af6868";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -461,6 +461,7 @@ const rows: Row[] = [
   ["ENABLE_WEBDRIVER_TOUCH_INTERACTIONS", 0],
   ["ENABLE_WEBDRIVER_WHEEL_INTERACTIONS", 0],
   ["ENABLE_WEBGL", 0],
+  ["ENABLE_WEBGL_WEBGPU", 0],
   ["ENABLE_WEBGPU", 0],
   ["ENABLE_WEBGPU_SWIFT", 0],
   ["ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY", 0],
@@ -2137,7 +2138,16 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     .map(f => `b3/${f}`);
   const jscShell = program(
     "jsc",
-    ["jsc.cpp", "tools/JSDollarVMShell.cpp", ...shell, ...embedder],
+    [
+      "jsc.cpp",
+      "tools/JSDollarVMShell.cpp",
+      // The shell's Worker (WebKit/WebKit@b7b5ddaafe): `jsc_SOURCES` in shell/CMakeLists.txt.
+      "shell/StructuredClone.cpp",
+      "shell/Worker.cpp",
+      "shell/WorkerChannel.cpp",
+      ...shell,
+      ...embedder,
+    ],
     cfg.darwin ? ["-ledit"] : [],
   );
   const testaot = program(

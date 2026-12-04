@@ -16,17 +16,16 @@ use std::sync::Arc;
 use bun_core::{Output, ZStr};
 use bun_event_loop::EventLoopHandle;
 use bun_event_loop::MiniEventLoop as mini_event_loop;
-use bun_io::{
-    BufferedReader, IoEvent, Owner, PollTag, ReadResult, StreamingWriter, WriteHandler,
-    WriteResult, WriteStatus,
-};
 #[cfg(unix)]
-use bun_io::{FilePollFlag, PosixFlags};
+use bun_io::FilePollFlag;
+use bun_io::{
+    BufferedReader, IoEvent, Owner, PollTag, ReadResult, ReaderFlags, StreamingWriter,
+    WriteHandler, WriteResult, WriteStatus,
+};
 use bun_ptr::AliasableBox;
 use bun_sema_driver::host::{
     Call, CallError, Connection, Json, Mapper, Transport, receive_from_content_mapper, to_native,
 };
-#[cfg(unix)]
 use bun_spawn::SpawnResultExt as _;
 use bun_spawn::{ProcessExit, ProcessExitKind, ProcessHandle, SpawnOptions, Status, Stdio};
 use bun_threading::Guarded;
@@ -261,7 +260,6 @@ fn run_io_thread(inbox: &Guarded<Inbox>) {
         // SAFETY: nothing borrows the child now, and this writes to no other field of it.
         unsafe { (*child.as_ptr()).process = None };
     }
-    // The children outlive the loop, because on Windows a write's callback runs when the loop is closed.
     // SAFETY: every process has exited, `on_process_exit` has closed its pipes, and no other thread has the loop.
     // Neither `mini` nor `event_loop` is used from here on.
     unsafe { mini_event_loop::free_global() };
@@ -283,7 +281,7 @@ pub(crate) struct Child {
 impl Child {
     /// Starts `program`. If that fails, its connection ends with the reason, and there's no child.
     fn start(program: Arc<Program>, event_loop: EventLoopHandle) -> Option<AliasableBox<Child>> {
-        match Child::spawn(&program, event_loop) {
+        match Child::spawn(&program) {
             Ok(spawned) => Some(Child::adopt(program, event_loop, spawned)),
             Err(detail) => {
                 program.connection.end(CallError::NotStarted { detail });
@@ -294,10 +292,7 @@ impl Child {
 
     /// No shell is involved: the arguments are passed as they are declared. The program runs in its package's
     /// directory with this process's environment, and shares its standard error.
-    fn spawn(
-        program: &Program,
-        event_loop: EventLoopHandle,
-    ) -> Result<bun_spawn::SpawnProcessResult, Vec<u8>> {
+    fn spawn(program: &Program) -> Result<bun_spawn::SpawnResult, Vec<u8>> {
         let directory = to_native(&program.directory);
         let name = program.argv.first().map_or(&b""[..], |it| &it[..]);
         let search_path = bun_core::env_var::PATH.get().unwrap_or_default();
@@ -332,18 +327,11 @@ impl Child {
             stdout: Stdio::Buffer,
             stderr: Stdio::Inherit,
             cwd: Box::from(directory),
-            #[cfg(windows)]
-            windows: bun_spawn::WindowsOptions {
-                loop_: event_loop,
-                ..Default::default()
-            },
             // The kernel kills the program if this process ends without stopping it.
             #[cfg(any(target_os = "linux", target_os = "android"))]
             linux_pdeathsig: Some(bun_sys::SignalCode::SIGKILL.0),
             ..Default::default()
         };
-        #[cfg(unix)]
-        let _ = event_loop;
         let describe = |why: &[u8]| [b"fork/exec ", executable.as_bytes(), b": ", why].concat();
         match bun_spawn::spawn_process_z(&options, &argv, None) {
             Ok(Ok(spawned)) => Ok(spawned),
@@ -356,7 +344,7 @@ impl Child {
     fn adopt(
         program: Arc<Program>,
         event_loop: EventLoopHandle,
-        mut spawned: bun_spawn::SpawnProcessResult,
+        mut spawned: bun_spawn::SpawnResult,
     ) -> AliasableBox<Child> {
         let (stdin, stdout) = (spawned.stdin.take(), spawned.stdout.take());
         let process = spawned.to_process_handle(event_loop);
@@ -393,7 +381,6 @@ impl Child {
         child
     }
 
-    #[cfg(unix)]
     fn start_pipes(
         &self,
         stdin: Option<bun_sys::File>,
@@ -408,31 +395,15 @@ impl Child {
         let _ = bun_sys::set_nonblocking(stdin.fd());
         let _ = bun_sys::set_nonblocking(stdout.fd());
         let event_loop = self.event_loop.as_event_loop_ctx();
-        self.stdin.start(self, event_loop, stdin, true)?;
+        self.stdin.start_exclusive_pipe(self, event_loop, stdin)?;
+        #[cfg(unix)]
         self.stdin.set_poll_flag(FilePollFlag::Socket);
         self.stdout
-            .update_flags(|flags| flags.insert(PosixFlags::NONBLOCKING | PosixFlags::SOCKET));
-        match self.stdout.start(event_loop, stdout.into(), true)? {
+            .update_flags(|flags| flags.insert(ReaderFlags::NONBLOCKING | ReaderFlags::SOCKET));
+        match self.stdout.start_exclusive_pipe(event_loop, stdout)? {
             ReadResult::Err(error) => Err(error),
             ReadResult::Pending | ReadResult::Done => Ok(()),
         }
-    }
-
-    #[cfg(windows)]
-    fn start_pipes(
-        &self,
-        stdin: bun_spawn::SpawnedStdio,
-        stdout: bun_spawn::SpawnedStdio,
-    ) -> bun_sys::Result<()> {
-        use bun_spawn::SpawnedStdio::Buffer;
-        let (Buffer(stdin), Buffer(stdout)) = (stdin, stdout) else {
-            return Err(bun_sys::Error::from_code(
-                bun_sys::E::EBADF,
-                bun_sys::Tag::pipe,
-            ));
-        };
-        self.stdin.start_with_pipe(self, stdin);
-        self.stdout.start_with_pipe(stdout)
     }
 
     fn connection(&self) -> &Connection {
@@ -495,6 +466,10 @@ impl Child {
         self.has_exited.set(true);
         // Read the responses that the pipe still has. Then close it, because a process that the program started
         // may keep the other end open forever.
+        #[cfg(windows)]
+        if let Some(event) = self.stdout.try_read() {
+            self.read(Some(event));
+        }
         #[cfg(unix)]
         if !self.stdout.is_done() && self.stdout.get_fd() != bun_sys::Fd::INVALID {
             self.read(None);

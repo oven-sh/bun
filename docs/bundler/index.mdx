@@ -1360,7 +1360,7 @@ Writes the types of a library beside its JavaScript, without running `tsc`. Bun 
 
 Each `.d.ts` file is where its source file is relative to [`root`](#root). Where one imports another, Bun writes the file name that Node.js would need, so `"./area"` becomes `"./area.js"`. TypeScript finds `area.d.ts` under that name with every `moduleResolution`. Files in `node_modules` get no `.d.ts` file.
 
-Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` condition of `"exports"` at `index.aot.ts`: see [Publish a library](/compiler/libraries). [`bun compile --library`](/compiler/libraries) runs the same build and writes the `package.json` too.
+Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` condition of `"exports"` at `index.aot.ts`: see [Publish a library](/compiler/libraries). [`bun build --library`](/compiler/libraries) runs the same build and writes the `package.json` too.
 
 - **The CLI needs `--outdir`.** `Bun.build()` without `outdir` writes nothing and returns the files in `outputs`. They have `kind: "asset"`.
 - **`dts` can't be used with `compile`.**

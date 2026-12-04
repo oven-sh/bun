@@ -358,8 +358,6 @@ test("inspector.open() can be retried after a failed start", async () => {
   expect(summary.finalUrl).toBeNull();
 });
 
-// wait=true refs the event loop before the debugger thread attempts to bind;
-// on bind failure the ref must be released so the process can exit.
 const failedOpenWaitFixture = `
 import inspector from "node:inspector";
 
@@ -389,15 +387,20 @@ test("inspector.open() with wait=true does not hang the process after a bind fai
 
 // waitForDebugger() must block until a client sends Runtime.runIfWaitingForDebugger,
 // even when open() was called without `wait`. The client marks a global before
-// resuming, so the fixture can tell whether it actually waited.
+// resuming, so the fixture can tell whether it actually waited. As in Node, nothing else runs meanwhile.
 const waitForDebuggerFixture = `
 import inspector from "node:inspector";
 
 inspector.open(0, "127.0.0.1", false);
+const ran = [];
+setTimeout(() => ran.push("timer"));
+setImmediate(() => ran.push("immediate"));
+process.nextTick(() => ran.push("tick"));
+queueMicrotask(() => ran.push("microtask"));
 process.stderr.write("WAITING_FOR_DEBUGGER\\n");
 inspector.waitForDebugger();
 const resumedByClient = globalThis.__resumed_by_client === true;
-console.log(JSON.stringify({ resumedByClient }));
+console.log(JSON.stringify({ resumedByClient, ran }));
 inspector.close();
 process.exit(resumedByClient ? 0 : 7);
 `;
@@ -457,7 +460,7 @@ test("inspector.waitForDebugger() blocks until a client resumes the process", as
   await drained;
   ws.close();
 
-  expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ resumedByClient: true });
+  expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ resumedByClient: true, ran: [] });
   expect(exitCode).toBe(0);
 });
 
@@ -548,6 +551,62 @@ test("inspector.waitForDebugger() blocks again on the second call after a fronte
   await drained;
 
   expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ first: 1, second: 2 });
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.each([
+  ["Runtime.runIfWaitingForDebugger", {}],
+  ["Runtime.evaluate", { expression: "closeInspector()" }],
+])("clients come and go during inspector.waitForDebugger(), until one sends %s", async (method, params) => {
+  using dir = tempDir("inspector-wait-clients", {
+    "fixture.mjs": `
+      import inspector from "node:inspector";
+      globalThis.closeInspector = inspector.close;
+      inspector.open(0, "127.0.0.1", true);
+      console.log("resumed");
+      inspector.close();
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+
+  let stderrText = "";
+  for await (const chunk of proc.stderr.values({ preventCancel: true })) {
+    stderrText += Buffer.from(chunk).toString();
+    if (stderrText.endsWith("\n")) break;
+  }
+  const wsUrl = stderrText.match(/Debugger listening on (ws:\S+)/)![1];
+
+  // The scripts are only announced to a client if the one before it was disconnected.
+  async function enableDebugger() {
+    const ws = new WebSocket(wsUrl);
+    const enabled = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    let sawScript = false;
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: "Debugger.enable", params: {} }));
+    ws.onclose = () => (enabled.reject(new Error("closed")), closed.resolve());
+    ws.onmessage = ({ data }) => {
+      const message = JSON.parse(data);
+      sawScript ||= message.method === "Debugger.scriptParsed";
+      if (message.id === 1) enabled.resolve();
+    };
+    await enabled.promise;
+    expect(sawScript).toBe(true);
+    return { ws, closed: closed.promise };
+  }
+
+  const first = await enableDebugger();
+  first.ws.close();
+  await first.closed;
+  const second = await enableDebugger();
+  second.ws.send(JSON.stringify({ id: 2, method, params }));
+
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("resumed\n");
   expect(exitCode).toBe(0);
 });
 
@@ -882,7 +941,7 @@ export { after };
 // a module containing `debugger;`, and the client resumes the pause.
 test("breakpoints pause and resume over the inspector.open() DevTools server", async () => {
   using dir = tempDir("inspector-breakpoints", {
-    // wait=true blocks the inspected thread in waitForDebugger()'s tick loop
+    // wait=true blocks the inspected thread in waitForDebugger()
     // until Runtime.runIfWaitingForDebugger, so Debugger.enable is guaranteed
     // to have armed setPauseOnDebuggerStatements before mod.mjs evaluates.
     "entry.mjs": `

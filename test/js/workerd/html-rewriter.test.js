@@ -75,8 +75,7 @@ describe("HTMLRewriter", () => {
   // A handler that only settles once the event loop turns (setImmediate /
   // setTimeout / I/O) suspends the rewrite: `transform()` returns the
   // Response immediately and the failure surfaces on its body, exactly like
-  // Cloudflare's HTMLRewriter. It can no longer throw synchronously, because
-  // HTMLRewriter no longer nests the event loop inside `transform()`.
+  // Cloudflare's HTMLRewriter.
   it("fast async error inside element handler rejects the body", async () => {
     const res = new HTMLRewriter()
       .on("div", {
@@ -286,7 +285,7 @@ describe("HTMLRewriter", () => {
   });
 
   // Async content handlers suspend the lol-html rewrite until their promise
-  // settles, instead of spinning a nested event loop inside `transform()`.
+  // settles.
   // The rewritable unit is moved onto the heap for the duration of the
   // `await`, so post-`await` mutations still land on the element that gets
   // serialized, and handlers stay strictly one-at-a-time.
@@ -1144,13 +1143,8 @@ describe("HTMLRewriter", () => {
     });
 
     // A rejection from a Promise a handler creates but neither returns nor
-    // awaits is the user's to handle. Main's nested event loop hijacked it into
-    // `transform()`'s synchronous throw (swallowing unrelated rejections with
-    // exit 0); now it reaches the process-global unhandledRejection path.
-    //
-    // Fixture note: it has to be a real-await handler on a Response. A sync
-    // handler on a string input behaves the same pre- and post-PR, so that
-    // shape pins nothing.
+    // awaits is the user's to handle: it reaches the process-global
+    // unhandledRejection path.
     it("a detached rejection inside a handler reaches unhandledRejection", async () => {
       await using proc = Bun.spawn({
         cmd: [
@@ -3519,7 +3513,7 @@ describe("invalid arguments throw instead of returning an error value", () => {
       e => e,
     );
     expect(err).toBeInstanceOf(TypeError);
-    expect(err.message).toBe("Expected a function");
+    expect(err.message).toBe("element.onEndTag() expects a function");
   });
 });
 
@@ -3566,7 +3560,11 @@ it("a missing argument is treated as undefined", () => {
     code: "ERR_INVALID_ARG_TYPE",
     message: "Expected string",
   });
-  expect(missing["element.onEndTag()"]).toEqual({ name: "TypeError", code: undefined, message: "Expected a function" });
+  expect(missing["element.onEndTag()"]).toEqual({
+    name: "TypeError",
+    code: undefined,
+    message: "element.onEndTag() expects a function",
+  });
   expect(missing["detached.onEndTag()"]).toEqual({ returned: null });
 });
 

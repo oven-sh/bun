@@ -33,63 +33,60 @@ const iterations = 2_000_000;
 // A debug or ASAN build counts other instructions.
 const isSlowBuild = isDebug || isASAN;
 
-describe.skipIf(isSlowBuild || !!without("a counter of instructions"))(
-  "compile/aot/perf/lone-reads-in-cold-code",
-  () => {
-    const folder = String(tempDir("aot-lone-reads", {}));
-    const executable = join(folder, "main");
-    const env = { ...bunEnv, ...withSteadyCollections };
-    const costs = new Map<string, Promise<number | undefined>>();
+describe.skipIf(isSlowBuild || !!without("instruction counter"))("compile/aot/perf/lone-reads-in-cold-code", () => {
+  const folder = String(tempDir("aot-lone-reads", {}));
+  const executable = join(folder, "main");
+  const env = { ...bunEnv, ...withSteadyCollections };
+  const costs = new Map<string, Promise<number | undefined>>();
 
-    beforeAll(async () => {
-      built(
-        await spawned(
-          [
-            bunExe(),
-            "build",
-            "--compile",
-            "--aot",
-            ...withoutDebugInformation(),
-            join(root, "main.ts"),
-            "--outfile",
-            executable,
-          ],
-          root,
-          bunEnv,
-        ),
-      );
-      const compiled = await spawned([executable], root, bunEnv);
-      const plain = await spawned([bunExe(), "run", join(root, "main.ts")], root, bunEnv);
-      expect(compiled.stdout).toBe(plain.stdout);
-    }, 300_000);
+  beforeAll(async () => {
+    built(
+      await spawned(
+        [
+          bunExe(),
+          "build",
+          "--compile",
+          "--aot",
+          ...withoutDebugInformation(),
+          join(root, "main.ts"),
+          "--outfile",
+          executable,
+        ],
+        root,
+        bunEnv,
+      ),
+    );
+    const compiled = await spawned([executable], root, bunEnv);
+    const plain = await spawned([bunExe(), "run", join(root, "main.ts")], root, bunEnv);
+    expect(compiled.stdout).toBe(plain.stdout);
+  }, 300_000);
 
-    function costOf(reader: string) {
-      let cost = costs.get(reader);
-      if (!cost) {
-        cost = (async () => {
-          const few = iterations / 4;
-          const less = await measureCommand(root, [executable, reader, String(few)], 300_000, env);
-          const more = await measureCommand(root, [executable, reader, String(iterations)], 300_000, env);
-          if (less.instructions === undefined || more.instructions === undefined) return undefined;
-          return Math.round(((more.instructions - less.instructions) / (iterations - few)) * 10) / 10;
-        })();
-        costs.set(reader, cost);
-      }
-      return cost;
+  function costOf(reader: string) {
+    let cost = costs.get(reader);
+    if (!cost) {
+      cost = (async () => {
+        const few = iterations / 4;
+        const less = await measureCommand(root, [executable, reader, String(few)], 300_000, env);
+        const more = await measureCommand(root, [executable, reader, String(iterations)], 300_000, env);
+        if (less.instructions === undefined || more.instructions === undefined) return undefined;
+        return Math.round(((more.instructions - less.instructions) / (iterations - few)) * 10) / 10;
+      })();
+      costs.set(reader, cost);
     }
+    return cost;
+  }
 
-    for (const [reader, allowance] of rows) {
-      test(`${reader}: at most ${allowance + slack} instructions`, async () => {
-        const [expected, measured] = [await costOf("readNothing"), await costOf(reader)];
-        if (expected === undefined || measured === undefined)
-          return void console.error(`SKIPPED: ${reader}: instructions cannot be counted here`);
-        console.error(`LONE READS readNothing\t${expected}\t| ${reader}\t${measured}`);
-        expect({ reader, measured, isWithinAllowance: measured <= expected + allowance + slack + 0.5 }).toEqual({
-          reader,
-          measured,
-          isWithinAllowance: true,
-        });
-      }, 900_000);
-    }
-  },
-);
+  for (const [reader, allowance] of rows) {
+    test(`${reader}: at most ${allowance + slack} instructions`, async () => {
+      const [expected, measured] = [await costOf("readNothing"), await costOf(reader)];
+      if (expected === undefined || measured === undefined)
+        return void console.error(`SKIPPED: ${reader}: instructions cannot be counted here`);
+      console.error(`LONE READS readNothing\t${expected}\t| ${reader}\t${measured}`);
+      expect({ reader, measured, isWithinAllowance: measured <= expected + allowance + slack + 0.5 }).toEqual({
+        reader,
+        measured,
+        isWithinAllowance: true,
+      });
+    }, 900_000);
+  }
+});

@@ -31,7 +31,8 @@
 //!   old one conflicted with, so it finds those variances.
 //! - **A task that gives up at a limit isn't trusted** (`Checker::note_gave_up`). How far from a limit a computation
 //!   starts depends on what was computed before, which for a task includes the entries it found. It's discarded like an
-//!   invalid one, but its file waits for the last round.
+//!   invalid one, but its file waits for the last round. At a limit that every evaluation reaches, a task is trusted if
+//!   every earlier file is checked for good (`Checker::note_limit_for_every_caller`).
 //! - **A cycle is entered from the first file that leads to it.** What a query gets when it comes back around to
 //!   itself, or to a partial result it already has in place, depends on where the checker entered the cycle
 //!   (`Checker::close_ring_from`). `tsc --singleThreaded` enters from the first file in program order that leads there.
@@ -921,6 +922,7 @@ impl<'s> Checker<'_, 's> {
             && !self.task.was_discarded()
             && !self.task.has_resolved_a_cycle()
             && !self.task.commits_after_file_only()
+            && !self.task.commits_only_between_files()
         {
             cold_path();
             let is_between_files = false;

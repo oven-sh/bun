@@ -112,7 +112,7 @@ expectTypeOf(doubled).toBeFunction();
 console.log("held");
 `;
 
-describe.skipIf(!!without("a Bun that trims"))("in a trimmed executable", () => {
+describe.skipIf(!!without("--trim support"))("in a trimmed executable", () => {
   async function shownBy(text: string, flags: string[], ...operands: string[]) {
     using dir = tempDirForAotBuilds("aot-trim-test-runner", { "main.mjs": text });
     const folder = String(dir);
@@ -149,7 +149,7 @@ describe.skipIf(!!without("a Bun that trims"))("in a trimmed executable", () => 
 // Without --trim nobody asked for a smaller executable, so a name that is known only at run time counts too. The test runner leaves the executable where nothing
 // in it can come by the runner: the program names none of the four entries, reads no member of Bun under a key from run time, loads nothing by a name from run time,
 // and runs no code that the build has not compiled.
-describe.skipIf(!!without("a Bun that trims")).concurrent("in an executable built without --trim", () => {
+describe.skipIf(!!without("--trim support")).concurrent("in an executable built without --trim", () => {
   const indexOfTestRunner = model.features.find(each => each.name === featureNamed("Test"))!.index;
   type Sources = { text: string; flags?: string[]; files?: Record<string, string>; entries?: string[] };
 

@@ -30,26 +30,26 @@ test("HTMLRewriter should properly validate handler objects", () => {
     const rewriter = new HTMLRewriter();
     // @ts-expect-error
     rewriter.on("div", null);
-  }).toThrow("Expected object");
+  }).toThrow("HTMLRewriter.on() expects an object of handlers as its second argument");
 
   expect(() => {
     const rewriter = new HTMLRewriter();
     // @ts-expect-error
     rewriter.on("div", undefined);
-  }).toThrow("Expected object");
+  }).toThrow("HTMLRewriter.on() expects an object of handlers as its second argument");
 
   // Test non-object handlers
   expect(() => {
     const rewriter = new HTMLRewriter();
     // @ts-expect-error
     rewriter.on("div", "not an object");
-  }).toThrow("Expected object");
+  }).toThrow("HTMLRewriter.on() expects an object of handlers as its second argument");
 
   expect(() => {
     const rewriter = new HTMLRewriter();
     // @ts-expect-error
     rewriter.on("div", 42);
-  }).toThrow("Expected object");
+  }).toThrow("HTMLRewriter.on() expects an object of handlers as its second argument");
 });
 
 test("HTMLRewriter memory management - no leaks on selector parse errors", () => {

@@ -115,9 +115,6 @@ pub unsafe fn free_global() {
     // SAFETY: the caller's contract. `init_global` allocated `global`.
     unsafe {
         bun_uws::free_thread_loop();
-        // Runs the close callbacks that are still due.
-        #[cfg(windows)]
-        bun_io::Loop::close_thread_loop();
         bun_core::heap::destroy(global.as_ptr());
     }
 }

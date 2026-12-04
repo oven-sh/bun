@@ -6498,6 +6498,8 @@ module.exports = {};
       "z/b.js": "b;\n",
       // Enough for the search to go on on several threads.
       ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}/b.js`, "b;\n"])),
+      // Enough for each thread to take files. If one alone does, it isn't woken for a file that another thread finds.
+      "large.js": "//" + Buffer.alloc(4 * 32 * 1024, "-").toString() + "\n",
     };
     const result = await format(all, [...flags, "--threads=4", "."], {
       reads: [...Object.keys(files), "z/was-read.txt"],
@@ -6531,6 +6533,31 @@ module.exports = {};
     const saved = ["tsconfig.json", `{ "compilerOptions": { "jsx": "react" } }\n`];
     const result = await formatWhileSaving(files, [], "y/b.js", saved);
     expect(result.files["a.tsx"]).toBe(files["a.tsx"]);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test.skipIf(!keepsAccessTime)("a file that is found last doesn't wait for the end of the search", async () => {
+    const all = {
+      // So little that one thread alone takes files.
+      ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}/b.js`, "b;\n"])),
+      // By the time this is read, that thread has nothing left to do.
+      "y/.editorconfig": Buffer.alloc(8 << 20, "#\n").toString(),
+      "y/b.js": "b;\n",
+      "z/prettier.config.cjs": `const fs = require("fs");
+const isRead = () => fs.statSync(__dirname + "/../y/b.js").atimeMs > 1000;
+const end = Date.now() + 20_000;
+while (!isRead() && Date.now() < end) Bun.sleepSync(1);
+fs.writeFileSync(__dirname + "/was-read.txt", String(isRead()));
+module.exports = {};
+`,
+      "z/b.js": "b;\n",
+      ".prettierignore": "*.cjs\n",
+    };
+    const result = await format(all, ["--threads=4", "."], {
+      reads: ["z/was-read.txt"],
+      before: dir => unread(join(dir, "y/b.js")),
+    });
+    expect(result.files["z/was-read.txt"]).toBe("true");
     expect(result.exitCode).toBe(0);
   });
 
@@ -11606,11 +11633,17 @@ describe.concurrent("files that are formatted, or nearly", () => {
         .replace(/function \w+/g, "x = function ")
         .replace(/^}$/gm, "};"),
     };
-    // The first run of an executable takes longer.
-    await format({ "a.js": formatted }, ["-l"]);
-    const start = await format({ "a.js": formatted }, ["-l"]);
-    const [settled, all] = [await format(files, ["-l"]), await format(files, ["-l"], { env: formatsAll })];
-    expect([settled.stdout, all.stdout]).toEqual(["", ""]);
-    expect(all.cpu - start.cpu).toBeGreaterThan(1.5 * (settled.cpu - start.cpu));
+    // What else the machine does only adds to a run, so the least counts.
+    let [start, settled, all] = [Infinity, Infinity, Infinity];
+    for (let i = 0; i < 3; i++) {
+      const runs = [
+        await format({ "a.js": formatted }, ["-l"]),
+        await format(files, ["-l"]),
+        await format(files, ["-l"], { env: formatsAll }),
+      ];
+      expect(runs.map(it => it.stdout)).toEqual(["", "", ""]);
+      [start, settled, all] = [start, settled, all].map((least, i) => Math.min(least, runs[i].cpu));
+    }
+    expect(all - start).toBeGreaterThan(1.5 * (settled - start));
   });
 });

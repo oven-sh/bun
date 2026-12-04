@@ -41,7 +41,7 @@ impl Export {
 }
 
 #[derive(Default)]
-pub(super) struct NamesLookedUp {
+pub(super) struct NamesLookedUp<'r> {
     parsed_since: Vec<u32>,
     mocking_since: Vec<u32>,
     with_shared_types_since: Vec<u32>,
@@ -53,7 +53,7 @@ pub(super) struct NamesLookedUp {
     stars: Vec<OnceLock<Arc<Stars>>>,
     ever_parsed: FxHashSet<u32>,
     has_new_files: bool,
-    replacements: FxHashMap<u32, u32>,
+    replacements: FxHashMap<&'r [u8], u32>,
     file_count_of_replacements: usize,
     mocked: FxHashSet<u32>,
     mocked_variables: FxHashSet<(u32, SymbolId)>,
@@ -62,7 +62,7 @@ pub(super) struct NamesLookedUp {
     forms_that_share_a_module: FxHashSet<u32>,
 }
 
-impl NamesLookedUp {
+impl NamesLookedUp<'_> {
     pub(super) fn mocks_any_file(&self) -> bool {
         self.mocks_any_file
     }
@@ -122,7 +122,7 @@ struct SpareTables {
 
 struct Exports<'w, 's, 'r> {
     files: &'w [WalkedFile<'s, 'r>],
-    replacements: &'w FxHashMap<u32, u32>,
+    replacements: &'w FxHashMap<&'r [u8], u32>,
     mocked: &'w FxHashSet<u32>,
     mocked_variables: &'w FxHashSet<(u32, SymbolId)>,
     mocks_any_file: bool,
@@ -137,7 +137,7 @@ struct Exports<'w, 's, 'r> {
 impl<'w, 's, 'r> Exports<'w, 's, 'r> {
     fn new(
         files: &'w [WalkedFile<'s, 'r>],
-        looked_up: &'w NamesLookedUp,
+        looked_up: &'w NamesLookedUp<'r>,
         stars: &'w [OnceLock<Arc<Stars>>],
     ) -> Self {
         Exports {
@@ -177,10 +177,6 @@ impl<'w, 's, 'r> Exports<'w, 's, 'r> {
 }
 
 impl<'s> Exports<'_, 's, '_> {
-    fn loaded_target(&self, target: u32) -> Option<u32> {
-        (target != NOT_LOADED).then(|| *self.replacements.get(&target).unwrap_or(&target))
-    }
-
     fn target_of_site(&self, file: u32, site: ImportSiteKind) -> Result<u32, Export> {
         let walked = &self.files[file as usize];
         let code = walked.parsed.as_ref().map(|it| &it.code);
@@ -205,8 +201,14 @@ impl<'s> Exports<'_, 's, '_> {
             of_sites.extend(counts.scan(0, sum));
             start
         });
-        let target = walked.targets[of_sites[start as usize + site] as usize];
-        self.loaded_target(target).ok_or(Export::NotLoaded)
+        let place = of_sites[start as usize + site] as usize;
+        let target = walked.targets[place];
+        if target == NOT_LOADED {
+            return Err(Export::NotLoaded);
+        }
+        let required = code.targets[place].required;
+        let required = required.and_then(|it| self.replacements.get(it));
+        Ok(*required.unwrap_or(&target))
     }
 
     fn resolve_in_target(&mut self, file: u32, site: ImportSiteKind, name: Atom) -> Export {
@@ -591,7 +593,7 @@ fn find_forms_of_mocked_files(
 
 fn find_forms_that_share_a_module(
     files: &[WalkedFile<'_, '_>],
-    looked_up: &mut NamesLookedUp,
+    looked_up: &mut NamesLookedUp<'_>,
     parsed: &[u32],
 ) -> Vec<u32> {
     let NamesLookedUp {

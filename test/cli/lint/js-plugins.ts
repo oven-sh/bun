@@ -1,5 +1,5 @@
 // What js-plugins.test.ts and js-plugin-api.test.ts share.
-import { autoInstallTempDir, bunEnv, bunExe, isASAN, isDebug, normalizeBunSnapshot, tempDir } from "harness";
+import { autoInstallTempDir, bunEnv, bunExe, isASAN, isCI, isDebug, normalizeBunSnapshot, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "../children";
@@ -47,7 +47,8 @@ export const oxlintrc = (config: object) =>
   JSON.stringify({ categories: { correctness: "off" }, ignorePatterns: ["plugin.mjs"], ...config });
 
 // Each thread that lints a file starts a VM, which takes seconds in a debug build.
-export const timeout = isDebug || isASAN ? 120_000 : 10_000;
+// CI has a limit of its own.
+export const timeout = isCI ? undefined : isDebug || isASAN ? 120_000 : 10_000;
 
 // Reports every identifier called `foo`, using most of the report API.
 export const noFoo = `

@@ -4,7 +4,6 @@
 use bun_analytics as analytics;
 use bun_collections::{StringArrayHashMap, StringHashMap};
 use bun_core::strings;
-use bun_core::{Global, Output};
 use bun_dotenv as DotEnv;
 use bun_js_parser::parser::Runtime;
 use bun_options_types::schema::api;
@@ -24,13 +23,11 @@ pub use bun_options_types::global_cache::GlobalCache;
 pub use bun_options_types::offline_mode::OfflineMode;
 
 // Canonical alias lives in the resolver.
-pub use bun_resolver::package_json::ConditionsMap;
-/// Owning directory handle (closes the fd on `Drop`).
-pub type Dir = bun_sys::Dir;
 /// Unified with the canonical
 /// `bun_ast::LoaderHashTable` so the resolver and
 /// bundler share one nominal map type (PORTING.md crate-tier rule).
 pub(crate) use bun_ast::LoaderHashTable;
+pub use bun_resolver::package_json::ConditionsMap;
 
 /// `bun.http.MimeType` lives in `bun_http_types` (lower tier), not `bun_http`.
 mod bun_http {
@@ -1336,12 +1333,10 @@ pub struct BundleOptions<'a> {
     // `bun_url::URL<'a>` borrows its input string; the owned variant keeps the
     // struct self-contained.
     pub(crate) origin: bun_url::OwnedURL,
-    pub(crate) output_dir_handle: Option<Dir>,
 
     pub output_dir: Box<[u8]>,
     pub root_dir: Box<[u8]>,
 
-    pub(crate) write: bool,
     pub(crate) preserve_symlinks: bool,
     pub(crate) preserve_extensions: bool,
     pub production: bool,
@@ -1537,11 +1532,6 @@ fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
 }
 
 impl<'a> BundleOptions<'a> {
-    pub(crate) fn clear_output_dir(&mut self) {
-        self.output_dir = Box::default();
-        self.output_dir_handle = None;
-    }
-
     pub(crate) fn is_test(&self) -> bool {
         self.rewrite_jest_for_tests
     }
@@ -1609,10 +1599,8 @@ impl<'a> BundleOptions<'a> {
             origin: self.origin.clone(),
             // The owning handle stays with the parent; copying it here would
             // close the parent's fd when the worker options drop.
-            output_dir_handle: None,
             output_dir: self.output_dir.clone(),
             root_dir: self.root_dir.clone(),
-            write: self.write,
             preserve_symlinks: self.preserve_symlinks,
             preserve_extensions: self.preserve_extensions,
             production: self.production,
@@ -1850,7 +1838,6 @@ impl<'a> BundleOptions<'a> {
             loaders,
             output_dir: Box::from(transform.output_dir.as_deref().unwrap_or(b"out")),
             target,
-            write: transform.write.unwrap_or(false),
             external: ExternalModules::default(), // filled below
             entry_points: transform.entry_points.clone().into_boxed_slice(),
             out_extensions: StringHashMap::default(), // filled below
@@ -1881,7 +1868,6 @@ impl<'a> BundleOptions<'a> {
             react_compiler_filter: None,
             inject: None,
             origin: bun_url::OwnedURL::from_href(Box::default()),
-            output_dir_handle: None,
             root_dir: Box::default(),
             preserve_symlinks: false,
             preserve_extensions: false,
@@ -2087,16 +2073,6 @@ impl<'a> BundleOptions<'a> {
             opts.import_path_format = ImportPathFormat::AbsoluteUrl;
         }
 
-        if opts.write && !opts.output_dir.is_empty() {
-            let handle = open_output_dir(&opts.output_dir)?;
-            // The inline `bun_resolver::fs::FileSystem` does
-            // not yet expose `get_fd_path`, so resolve via `bun_sys` and box.
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let dir = bun_sys::get_fd_path(handle.fd(), &mut buf).map_err(crate::Error::from)?;
-            opts.output_dir = Box::from(&dir[..]);
-            opts.output_dir_handle = Some(handle);
-        }
-
         opts.polyfill_node_globals = opts.target == Target::Browser;
 
         if let Some(tsconfig) = &transform.tsconfig_override {
@@ -2146,40 +2122,6 @@ pub mod bundle_options_defaults {
         pub(crate) const MODULE_EXTENSION_ORDER: &[&[u8]] = &[
             b".mjs", b".jsx", b".mts", b".js", b".cjs", b".tsx", b".ts", b".cts", b".json",
         ];
-    }
-}
-
-pub(crate) fn open_output_dir(output_dir: &[u8]) -> Result<Dir, crate::Error> {
-    // Routed through `bun_sys` per CLAUDE.md (never `std::fs`).
-    match bun_sys::open_dir_at(bun_sys::Fd::cwd(), output_dir) {
-        Ok(d) => Ok(Dir::from_fd(d)),
-        Err(_) => {
-            // Single-level mkdir
-            // (fails ENOENT if parent missing). Do NOT use `make_path` (the
-            // recursive `mkdir -p` variant) here.
-            let path = bun_paths::Path::from(output_dir);
-            if let Err(err) = bun_sys::mkdirat(bun_sys::Fd::cwd(), &path, 0o755) {
-                let err: crate::Error = err.into();
-                Output::print_errorln(format_args!(
-                    "error: Unable to mkdir \"{}\": \"{}\"",
-                    bstr::BStr::new(output_dir),
-                    err.name(),
-                ));
-                Global::crash();
-            }
-
-            match bun_sys::open_dir_at(bun_sys::Fd::cwd(), output_dir) {
-                Ok(handle) => Ok(Dir::from_fd(handle)),
-                Err(err2) => {
-                    Output::print_errorln(format_args!(
-                        "error: Unable to open \"{}\": \"{}\"",
-                        bstr::BStr::new(output_dir),
-                        bstr::BStr::new(err2.name()),
-                    ));
-                    Global::crash();
-                }
-            }
-        }
     }
 }
 

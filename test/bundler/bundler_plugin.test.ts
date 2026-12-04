@@ -2084,7 +2084,7 @@ describe("bundler", () => {
       },
       declinedThenDisabledByBrowserField: {
         success: false,
-        logs: ['"./disabled.js" is disabled due to "browser" field in package.json (entry point)'],
+        logs: ['Cannot use "./disabled.js" as an entry point: the "browser" field in package.json disables it'],
         outputs: [],
       },
       declined: ["./disabled.js"],

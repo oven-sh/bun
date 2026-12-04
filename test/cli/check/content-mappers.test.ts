@@ -902,7 +902,7 @@ describe.concurrent("--check", () => {
       const { stdout, output, exitCode } = await run(dir, cmd, extra);
       // To `bun build`, what follows `--` is an entry point.
       const isEntryPoint = name.startsWith("bun build") && where.endsWith("after `--`");
-      expect(output).toContain(isEntryPoint ? `ModuleNotFound resolving "--runExternalCode"` : notAllowed);
+      expect(output).toContain(isEntryPoint ? `Could not find the entry point "--runExternalCode"` : notAllowed);
       expect({ mappers: pidsOf(dir), hasRun: hasRun(dir, stdout), exitCode }).toEqual({
         mappers: [],
         hasRun: false,

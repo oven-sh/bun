@@ -4252,7 +4252,7 @@ pub mod bv2_impl {
                         Some(source),
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "Module not found {} in namespace {}",
+                            "Could not load {}: it is in the namespace {}, and no onLoad plugin loaded it",
                             bun_core::fmt::quote(source.path.pretty),
                             bun_core::fmt::quote(source.path.namespace),
                         ),
@@ -4539,7 +4539,7 @@ pub mod bv2_impl {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "Module not found {} in namespace {}",
+                                "Could not resolve {}: it is in the namespace {}, and no onResolve plugin resolved it",
                                 bun_core::fmt::quote(resolve.import_record.specifier),
                                 bun_core::fmt::quote(resolve.import_record.namespace),
                             ),
@@ -4551,7 +4551,7 @@ pub mod bv2_impl {
                             Some(source),
                             resolve.import_record.range,
                             format_args!(
-                                "Module not found {} in namespace {}",
+                                "Could not resolve {}: it is in the namespace {}, and no onResolve plugin resolved it",
                                 bun_core::fmt::quote(resolve.import_record.specifier),
                                 bun_core::fmt::quote(resolve.import_record.namespace),
                             ),
@@ -7265,19 +7265,24 @@ pub mod bv2_impl {
                             // SAFETY: `transpiler.log` is a live BACKREF set in BundleV2::init.
                             err.log.append_to(this.transpiler.log_mut());
                         } else {
-                            let step_name = match err.step {
-                                crate::parse_task::Step::Pending => "pending",
+                            let failed_to = match err.step {
+                                crate::parse_task::Step::Pending => "read",
                                 crate::parse_task::Step::Parse => "parse",
-                                crate::parse_task::Step::Resolve => "resolve",
+                                crate::parse_task::Step::Resolve => "resolve the imports of",
                             };
+                            let path: &'a [u8] = this.graph.input_files.items_source()
+                                [err.source_index.get() as usize]
+                                .path
+                                .pretty;
                             // SAFETY: `transpiler.log` is a live BACKREF set in BundleV2::init.
                             this.transpiler.log_mut().add_error_fmt(
                                 None,
                                 bun_ast::Loc::EMPTY,
                                 format_args!(
-                                    "{} while {}",
-                                    bstr::BStr::new(err.err.name()),
-                                    step_name
+                                    "Could not {} {}: {}",
+                                    failed_to,
+                                    bun_core::fmt::quote(path),
+                                    bun_core::coreutils_error_map::Described(err.err.name()),
                                 ),
                             );
                         }

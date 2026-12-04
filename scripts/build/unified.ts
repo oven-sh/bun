@@ -122,11 +122,8 @@ const noUnify: readonly string[] = [
   // `fs.constants`, breaking Node.js parity and test/js/node/fs/fs.test.ts.
   "src/jsc/bindings/ProcessBindingConstants.cpp",
 
-  // Defines extern "C" replacements for platform symbols (strncasecmp,
-  // fstat64, environ, ...). On Windows an earlier sibling can leak
-  // `#define strncasecmp _strnicmp`, turning the definition here into a
-  // duplicate of the CRT's _strnicmp. Independent of the flags-override
-  // exclusion, which is linux-lto-only.
+  // Defines extern "C" replacements for platform symbols (environ, the glibc
+  // __wrap_* set) and #undefs CRT macros, which would leak into siblings.
   "src/jsc/bindings/workaround-missing-symbols.cpp",
 
   // Platform cert loaders include OS crypto headers (<wincrypt.h>,
@@ -165,12 +162,19 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/highway_webp_encoder.cpp",
   // The highway TU for the checksums of gzip and zlib — same reason.
   "src/jsc/bindings/highway_checksums.cpp",
-  // The highway TU of the Brotli encoder — same reason.
+  // The highway TUs of the Brotli encoder — same reason.
   "src/jsc/bindings/highway_brotli.cpp",
+  // The highway TU of the DEFLATE compressor — same reason.
+  "src/jsc/bindings/highway_deflate.cpp",
+  "src/jsc/bindings/highway_brotli_quick.cpp",
   // The highway TU of src/zlib — same reason.
   "src/jsc/bindings/highway_zlib.cpp",
-  // The highway TU of the zstd encoder — same reason.
+  // The highway TUs of the zstd encoder — same reason.
   "src/jsc/bindings/highway_zstd.cpp",
+  "src/jsc/bindings/highway_zstd_ladder.cpp",
+  "src/jsc/bindings/highway_zstd_stages.cpp",
+  // The highway TU of the DEFLATE decoders — same reason.
+  "src/jsc/bindings/highway_inflate.cpp",
   // Declares its own minimal CGRect/kCFStringEncodingUTF8/kCFNumberDoubleType
   // so it doesn't pull a CoreGraphics load command; bundled with files that
   // include the real CF headers those names become ambiguous.

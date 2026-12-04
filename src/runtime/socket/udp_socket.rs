@@ -17,7 +17,7 @@ use bun_ptr::BackRef;
 
 use crate::node::validators;
 #[cfg(windows)]
-use bun_libuv_sys::sockaddr_storage;
+use bun_sys::posix::sockaddr_storage;
 use bun_sys::{self, SystemErrno};
 use bun_uws as uws;
 #[cfg(not(windows))]
@@ -278,7 +278,9 @@ impl UDPSocketConfig {
         this_value: JSValue,
     ) -> JsResult<Self> {
         if options.is_empty_or_undefined_or_null() || !options.is_object() {
-            return Err(global_this.throw_invalid_arguments(format_args!("Expected an object")));
+            return Err(global_this.throw_invalid_arguments(format_args!(
+                "Bun.udpSocket() expects an options object"
+            )));
         }
 
         let port: u16 = 'brk: {

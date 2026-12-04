@@ -955,6 +955,8 @@ impl<'s> Program<'s> {
             last_enter: EnterOutcome::Entered,
             resolution_start: 0,
             eager: Vec::new(),
+            early_parameters: Vec::new(),
+            cut_parameters: 0,
             loop_values: Vec::new(),
             unmarked_rejections: 0,
             non_circular_returns: Vec::new(),
@@ -975,6 +977,9 @@ impl<'s> Program<'s> {
             instantiated_symbol_links: Default::default(),
             late_binding: Vec::new(),
             late_binding_by_symbol: Vec::new(),
+            declared_names: Vec::new(),
+            resolving_members_again: None,
+            symbol_names_in_progress: Vec::new(),
             permanently_early_bound: Default::default(),
             declared_members_in_progress: Vec::new(),
             computed_names_in_progress: Vec::new(),
@@ -2115,11 +2120,11 @@ pub struct Checker<'p, 's> {
     /// true if `limits` changed. While the mapper is active, no path to the limit is taken twice
     /// (`activeTypeMappersCaches`). The next caller hits the limit itself. An entry stored while no mapper was active has
     /// the number 0 and serves every caller until the end of the file.
-    instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, bool)>,
+    instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, Option<u64>)>,
     /// The same for `mapped_constraint`: tsgo assigns `constraintType` at any depth, and each level of `Partial<Partial<..>>`
     /// requests that of the next one twice. If `limits` changed, the number is that of the outermost activation, and
     /// otherwise 0.
-    mapped_constraints_up_to_a_limit: FxHashMap<(FileId, TypeNodeId, MapperId), (u32, TypeId)>,
+    mapped_constraints_up_to_a_limit: FxHashMap<(FileId, TypeNodeId, MapperId), (u32, TypeId, u64)>,
     /// The same for the results of `check_type_related_to` and of `variances_of` during which `cuts` changed.
     relations_cut_short: FxHashMap<relate::Key, (u64, bool)>,
     /// `enumRelation`, keyed by the source and target symbols.
@@ -2460,6 +2465,13 @@ pub struct Checker<'p, 's> {
     /// The containers (with true for the exports) for which `getLateBoundSymbol` itself is calling
     /// `getMembersOfSymbol` or `getExportsOfSymbol`.
     late_binding_by_symbol: Vec<(Sym, bool)>,
+    /// The classes and interfaces whose `declaredMembers` are in place and whose members are being resolved. A request in
+    /// the meantime resolves the members again, but it doesn't bind their names again.
+    declared_names: Vec<shape::DeclaredNames>,
+    /// The type whose members are about to be resolved again, for such a request.
+    resolving_members_again: Option<TypeId>,
+    /// The names `[Symbol.x]` that are being looked up in the type of the global `Symbol`.
+    symbol_names_in_progress: Vec<(FileId, ExprId)>,
     /// The `resolveDeclaredMembers` calls that are inside `getMembersOfSymbol`. Each assigns
     /// `declaredMembers` once the names are bound. See `gets_early_symbols_permanently`.
     declared_members_in_progress: Vec<shape::Declaring>,
@@ -2514,6 +2526,10 @@ pub struct Checker<'p, 's> {
     /// there, or not yet. A cycle through such a point may be an artifact of this resolver, so the
     /// result is unresolved rather than an error.
     eager: Vec<usize>,
+    /// The entries of `eager` that represent the type of a parameter, read before TypeScript requests it.
+    early_parameters: Vec<usize>,
+    /// How many parameters of the list being computed reached a limit early.
+    cut_parameters: u32,
     /// The entries of `eager` that represent the value assigned on the back edge of a loop in
     /// progress. TypeScript requests that value there as well. See `is_cycle_of_initializers`.
     loop_values: Vec<usize>,
@@ -4467,6 +4483,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call when a result that was cut short has been read. Records the same marks as recomputing
     /// it would, so that results computed from it are recorded in turn.
     fn cut_short_again(&mut self) {
+        if !self.is_comparing_for_query && !self.early_parameters.is_empty() {
+            self.note_gave_up();
+            return self.mark_tainted_by_limit();
+        }
         self.times_cut_short.set(self.times_cut_short.get() + 1);
         // Every other cut discards the task.
         if self.is_comparing_for_query {
@@ -4600,6 +4620,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Returns `UNRESOLVED` where the recursion here isn't evidence of recursion in tsgo: after a
     /// rejection, and more than 60 levels of `instantiate` deep under a conditional type.
     pub(super) fn excessively_deep(&mut self) -> TypeId {
+        self.note_gave_up();
         if !self.is_limit_in_tsgo() {
             return TypeId::UNRESOLVED;
         }
@@ -4612,14 +4633,15 @@ impl<'p, 's> Checker<'p, 's> {
     /// `root.instantiations` and reports nothing.
     pub(super) fn too_many_tail_calls(&mut self) -> TypeId {
         if !self.is_limit_in_tsgo() {
+            self.note_gave_up();
             return TypeId::UNRESOLVED;
         }
-        self.report_at_current_node(2589, sink::Args::default());
+        self.note_limit_for_every_caller();
+        self.report_limit_at_current_node(2589, sink::Args::default());
         TypeId::ERROR
     }
 
     fn is_limit_in_tsgo(&mut self) -> bool {
-        self.note_gave_up();
         // Only the call right after a rejected `enter` sees the rejection.
         match std::mem::replace(&mut self.last_enter, EnterOutcome::Entered) {
             EnterOutcome::Rejected => false,
@@ -4806,6 +4828,30 @@ impl<'p, 's> Checker<'p, 's> {
         self.report_limit_at_current_node(code, args)
     }
 
+    /// Call in front of `report_limit_at_current_node` at a limit that every evaluation of the type reaches, whatever was
+    /// computed before. Only the node to report at depends on which file gets there first. So the task is trusted if every
+    /// earlier file is final, and the file doesn't wait for the last round.
+    #[cold]
+    fn note_limit_for_every_caller(&mut self) {
+        if self.span_to_report_limit_at().is_none() {
+            return self.note_gave_up();
+        }
+        self.note_state_was_read();
+        self.task.commit_only_between_files();
+        self.task.discard_unless_first(|| false);
+    }
+
+    /// `error_at_current_node(2590)` for a cross product of unions.
+    #[cold]
+    pub(super) fn refuse_cross_product(&mut self) {
+        // `error_at_current_node` doesn't let these queries store their results.
+        if self.frames.iter().any(|frame| frame.entry_depth > 0) {
+            return self.error_at_current_node(2590);
+        }
+        self.note_limit_for_every_caller();
+        self.report_limit_at_current_node(2590, sink::Args::default());
+    }
+
     /// `error_at_current_node(2590)` for the intersection of two unions, neither of which has primitive types alone.
     #[cold]
     fn refuse_cross_product_of_two_unions(&mut self) {
@@ -4844,8 +4890,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.eager.is_empty() && self.instantiation_count >= 5_000_000 {
                 self.ran_out_of_stack.set(true);
             }
-            self.note_limit();
-            self.mark_tainted_from(0);
+            self.mark_tainted_by_limit();
             return false;
         };
         // Past the limit of 5,000,000, every further instantiation in the statement reports the same error.
@@ -5078,6 +5123,47 @@ impl<'p, 's> Checker<'p, 's> {
                 frame.is_checked_again_by_next_pass = frame.has_read_members_in_place;
             }
         }
+    }
+
+    /// A limit was hit where nothing can be reported. A caller that needs the type of a parameter requests it again
+    /// where TypeScript does, so what's below an early read of one doesn't depend on the limit.
+    pub(super) fn mark_tainted_by_limit(&mut self) {
+        self.note_limit();
+        let Some(&from) = self.early_parameters.last() else {
+            return self.mark_tainted_from(0);
+        };
+        let outer = std::mem::replace(&mut self.lowest_taint, usize::MAX);
+        self.mark_tainted_from(from);
+        self.lowest_taint = outer.min(from + 1);
+    }
+
+    fn begin_early_parameter(&mut self) -> (u64, u64, usize) {
+        self.eager.push(self.stack.len());
+        self.early_parameters.push(self.stack.len());
+        let outer = std::mem::replace(&mut self.lowest_taint, usize::MAX);
+        (self.limits, self.limit_at, outer)
+    }
+
+    fn end_early_parameter(&mut self, (limits, limit_at, outer): (u64, u64, usize)) {
+        self.eager.pop();
+        self.early_parameters.pop();
+        if self.limits != limits && self.lowest_taint > self.stack.len() {
+            (self.limits, self.limit_at) = (limits, limit_at);
+            self.cut_parameters += 1;
+        }
+        self.lowest_taint = self.lowest_taint.min(outer);
+    }
+
+    /// Identifies the outermost query in progress, or the outermost of the innermost early read of a parameter's type.
+    /// What was cut short under it is valid until it ends.
+    pub(super) fn serial_of_outermost(&self) -> u64 {
+        let early = self
+            .early_parameters
+            .last()
+            .and_then(|&at| self.frames.get(at));
+        early
+            .or_else(|| self.frames.first())
+            .map_or(0, |frame| frame.serial)
     }
 
     /// `mark_tainted_from` for the case where an identifier declared in a pattern in
@@ -5438,6 +5524,12 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.event_bits & 16 != 0 && !self.is_behind_barrier(entry.from as usize) {
             return None;
         }
+        // A limit that an early read of a parameter's type hit isn't one for other callers.
+        let has_limit = entry.event_bits & 2 != 0 && !matches!(entry.from, 0 | u32::MAX);
+        let early = self.early_parameters.last().copied();
+        if has_limit && early.is_none_or(|at| at < entry.from as usize) {
+            return None;
+        }
         // The same test as in `enter`. A member of an object literal is also read through the type of the literal, after
         // the context is popped, and that type has what the check that made it computed.
         if entry.from == u32::MAX
@@ -5450,8 +5542,11 @@ impl<'p, 's> Checker<'p, 's> {
             self.rejected_at = self.work;
         }
         // The counters that guard the other memo tables change if they changed then.
+        let is_early_limit =
+            has_limit && early == Some(entry.from as usize) && entry.event_bits & 5 == 0;
         match (entry.from, entry.event_bits & 4) {
             (u32::MAX, _) => {}
+            _ if is_early_limit => self.mark_tainted_by_limit(),
             (from, 0) => self.mark_tainted_from(from as usize),
             (from, _) => self.taint_from(from as usize),
         }
@@ -5461,7 +5556,7 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.event_bits & 32 != 0 {
             self.note_members_in_place();
         }
-        if entry.event_bits & 2 != 0 {
+        if entry.event_bits & 2 != 0 && !is_early_limit {
             self.note_limit();
         }
         if entry.event_bits & 64 != 0 {
@@ -5496,7 +5591,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// comparison limit (2859), for lack of native stack, or at a depth at which a query is rejected. The
     /// result then isn't a function of the question alone. How far from the limit a computation begins, and
     /// how much of it is left to do, depends on what was computed before, which for a task that sees commits
-    /// includes what it found there. Such a task is discarded. The one exception is `refuse_cross_product_of_two_unions`.
+    /// includes what it found there. Such a task is discarded. The exceptions are `refuse_cross_product_of_two_unions` and
+    /// `note_limit_for_every_caller`.
     #[cold]
     #[inline(never)]
     pub(super) fn note_gave_up(&self) {

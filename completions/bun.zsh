@@ -601,6 +601,7 @@ _bun_build_completion() {
         '--check[Type check the entry points and what they import. Nothing is bundled if there are type errors]' \
         '--runExternalCode[With --check: run the programs from node_modules that contentMappers in tsconfig.json lists]' \
         '--dts[Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir]' \
+        '--library[Build a package to publish\: JavaScript, .d.ts files and a package.json]' \
         '--format[Specifies the module format to be used in the generated bundles]: :->format' &&
         ret=0
 
@@ -818,8 +819,7 @@ _bun_compile_completion() {
         '--no-aot[Bundle the JavaScript into the executable instead of compiling it to machine code]' \
         '--trim[Remove the Bun and Node.js APIs your code never calls from the executable]' \
         '--trim-locales[Keep only these locales, such as en,de-AT. Implies --trim]:trim-locales' \
-        '--library[Build a package to publish instead of an executable]' \
-        '--outdir[With --library\: the folder the package is written to]:outdir:_files -/' \
+        '--outdir[With --target=browser\: the folder the HTML files are written to]:outdir:_files -/' \
         '--no-script[Run this command even if the project has a compile script]' \
         '--cwd[Set the working directory]:cwd:_files -/' \
         '--help[Print this help menu]' \

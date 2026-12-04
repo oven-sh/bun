@@ -97,3 +97,39 @@ export {};
     `a.ts(11,7): error ${returned("last")}`,
   ]);
 });
+
+// `own` is in a cycle of its own, which is found again when the type of the default is needed.
+const variables: [string, [number, string][]][] = [
+  ["if (a) return mapped(a); let own = otherwise(a); return own;", [[62, "own"]]],
+  ["let own = otherwise(a); if (a) return mapped(a); return own;", [[37, "own"]]],
+  [
+    "if (a) return mapped(a); let own = otherwise(a); let other = own; return other;",
+    [
+      [62, "own"],
+      [86, "other"],
+    ],
+  ],
+];
+
+test.concurrent.each(
+  [["[1, 2, 3].map(q => withDefault(q))", 45] as const, ["pick(q => withDefault(q), 1)", 36] as const].flatMap(
+    ([body, arrow]) => variables.map(([block, own]) => [body, block, arrow, own] as const),
+  ),
+)("%s %s", async (body, block, arrow, own) => {
+  const errors = await check(`declare function pick<T>(f: (x: T) => T, x: T): T;
+const withDefault = (a: number, parameter = otherwise(a)) => parameter;
+start();
+const mapped = (a: number) => ${body};
+function otherwise(a: number) { ${block} }
+function start(a?: number) { return pick(mapped, 1); }
+export {};
+`);
+  expect(errors).toEqual([
+    `a.ts(2,7): error ${returned("withDefault")}`,
+    `a.ts(2,33): error ${variable("parameter")}`,
+    `a.ts(4,7): error ${returned("mapped")}`,
+    `a.ts(4,${arrow}): error TS7024: Function implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.`,
+    `a.ts(5,10): error ${returned("otherwise")}`,
+    ...own.map(([column, name]) => `a.ts(5,${column}): error ${variable(name)}`),
+  ]);
+});

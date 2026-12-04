@@ -450,6 +450,7 @@ impl Checker<'_, '_> {
         // `checkWithStatement`, `checkReturnStatement`, `checkExportAssignment`: removes diagnostics in the nodes they
         // never check, whichever check reported them.
         self.remove_diagnostics_in_unchecked_ranges(file);
+        self.report_assigned_names_never_checked(file);
         // `MarkLinkedReferencesRecursively` visits those nodes too.
         if self.p.files.options.emits_first && self.elides_imports(file) {
             self.mark_identifier_aliases_referenced(file, true);
@@ -1270,6 +1271,12 @@ impl Checker<'_, '_> {
 
     /// `isNeverInitialized` of `checkIdentifier`, for the identifier `e`.
     fn is_never_initialized(&self, file: FileId, e: ExprId) -> bool {
+        self.is_declared_without_initializer(file, e)
+            && !self.is_symbol_assigned_definitely(file, self.bound(file).symbol_of_expr(e))
+    }
+
+    /// The part of `isNeverInitialized` that comes before `isSymbolAssignedDefinitely`.
+    fn is_declared_without_initializer(&self, file: FileId, e: ExprId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let Some((pat, d)) = self.value_declaration_of_variable(file, e) else {
             return false;
@@ -1282,7 +1289,6 @@ impl Checker<'_, '_> {
             && decl.init.is_none()
             && !decl.flags.contains(Flags::DEFINITE)
             && self.is_mutable_local_variable_declaration(file, d)
-            && !self.is_symbol_assigned_definitely(file, bound.symbol_of_expr(e))
     }
 
     /// `isMutableLocalVariableDeclaration`
@@ -1996,6 +2002,102 @@ impl Checker<'_, '_> {
             };
             if is_unresolved && hir.find_ancestor(parent, is_import).is_none() {
                 self.report_unresolved_identifier_if(file, e, name, is_checked);
+            }
+        }
+    }
+
+    /// True if no query of another type checks the identifier `e`: what it's part of is a statement that's an expression.
+    fn is_only_checked_in_its_turn(&self, file: FileId, e: ExprId) -> bool {
+        let hir = self.hir(file);
+        let mut node = hir.node(e);
+        loop {
+            let parent = hir.parent(node);
+            match hir.kind(parent) {
+                Kind::ExpressionStatement => return true,
+                Kind::ParenthesizedExpression
+                | Kind::PropertyAccessExpression
+                | Kind::ElementAccessExpression
+                | Kind::NonNullExpression
+                | Kind::VoidExpression
+                | Kind::TypeOfExpression => node = parent,
+                _ => return false,
+            }
+        }
+    }
+
+    /// `markNodeAssignmentsWorker`: `getResolvedSymbol` for every name that's assigned in a function that declares a
+    /// variable whose assignments `checkIdentifier` asks for, also in the nodes that are never checked.
+    fn report_assigned_names_never_checked(&mut self, file: FileId) {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let is_never_checked =
+            |c: &Self, e: ExprId| bound.is_unchecked(e.idx()) || c.is_never_checked(hir[e].pos);
+        let mut names = Vec::new();
+        for &(e, _) in bound.free_idents.iter() {
+            if let ExprKind::Ident(name) = hir[e].kind
+                && is_never_checked(self, e)
+                && bound.get_assignment_target_kind(hir, e) != AssignmentKind::None
+                && matches!(self.resolve_identifier(file, e, name, true), Ok(None))
+                && !(name == known::arguments && bound.is_arguments_object(e))
+            {
+                names.push((e, name));
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let mut markers = Vec::new();
+        for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
+            let symbol = bound.symbol_of_expr(e);
+            if !matches!(hir[e].kind, ExprKind::Ident(_))
+                || symbol.is_none()
+                || is_never_checked(self, e)
+                || bound.get_assignment_target_kind(hir, e) == AssignmentKind::Definite
+            {
+                continue;
+            }
+            if self.is_declared_without_initializer(file, e)
+                || self.is_captured_with_outer_flow(file, symbol, e)
+            {
+                let may_come_early = !self.is_only_checked_in_its_turn(file, e);
+                let depth = self.deferral_depth(file, e);
+                markers.push((depth, hir[e].pos, symbol, may_come_early));
+            }
+        }
+        // In the order of `checkSourceElements` and `checkDeferredNodes`. The query of a type can reach some of them earlier, and
+        // can defer a node earlier.
+        markers.shared_sort_unstable_by_key(|&(depth, pos, ..)| (depth, pos));
+        let mut marked = crate::util::FxHashSet::default();
+        let mut may_be_marked: crate::util::FxHashSet<_> = (markers.iter())
+            .filter(|it| it.3)
+            .filter_map(|it| self.function_that_declares(file, it.2))
+            .collect();
+        let first_deferred = markers.partition_point(|it| it.0 == 0);
+        for (i, &(_, _, symbol, may_come_early)) in markers.iter().enumerate() {
+            if i == first_deferred {
+                let deferred = markers[i..].iter();
+                may_be_marked
+                    .extend(deferred.filter_map(|it| self.function_that_declares(file, it.2)));
+            }
+            let Some(function) = self.function_that_declares(file, symbol) else {
+                continue;
+            };
+            // `lastAssignmentPos` may have been set by the walk of another function.
+            let is_assigned_in = |functions: &_| {
+                let mut assignments = bound.assignments_to(symbol).iter();
+                assignments.any(|&(_, e)| super::flow::is_marked(hir, functions, hir.node(e)))
+            };
+            if !may_come_early && is_assigned_in(&marked) {
+                continue;
+            }
+            may_be_marked.remove(&function);
+            if !is_assigned_in(&may_be_marked) {
+                marked.insert(function);
+            }
+            may_be_marked.insert(function);
+        }
+        for (e, name) in names {
+            if super::flow::is_marked(hir, &marked, hir.node(e)) {
+                self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
             }
         }
     }

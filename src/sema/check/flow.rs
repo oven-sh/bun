@@ -1534,6 +1534,16 @@ fn is_skipped_by_mark_node_assignments(kind: Kind) -> bool {
         )
 }
 
+/// True if `markNodeAssignments` reaches the identifier `node` from one of the functions in `marked`.
+pub(super) fn is_marked(hir: &File, marked: &crate::util::FxHashSet<Node>, node: Node) -> bool {
+    let mut is_marked = false;
+    hir.find_ancestor(hir.parent(node), |n| {
+        is_marked = marked.contains(&n);
+        is_marked || is_skipped_by_mark_node_assignments(hir.kind(n))
+    });
+    is_marked
+}
+
 /// `markNodeAssignmentsWorker`'s `referencingFunction != declaringFunction` for `node`, an identifier
 /// that assigns to a variable of `declaring_function`. Returns `None` if the walk of
 /// `declaring_function` doesn't reach `node`.
@@ -3400,6 +3410,46 @@ impl<'p, 's> Checker<'p, 's> {
             _ => return None,
         };
         Some(self.get_control_flow_container(file, declared_in))
+    }
+
+    /// The node whose assignments `markNodeAssignments` marks for the variable `symbol`.
+    pub(super) fn function_that_declares(&self, file: FileId, symbol: SymbolId) -> Option<Node> {
+        let hir = self.hir(file);
+        let pat = self.name_of_value_declaration(file, symbol)?;
+        Some(function_or_source_file_of(hir, hir.node(pat)))
+    }
+
+    /// How many of the nodes around `e` are given to `checkNodeDeferred`.
+    pub(super) fn deferral_depth(&self, file: FileId, e: ExprId) -> usize {
+        let hir = self.hir(file);
+        let mut depth = 0;
+        hir.find_ancestor(hir.parent(hir.node(e)), |n| {
+            depth += usize::from(match hir.kind(n) {
+                Kind::FunctionExpression | Kind::ArrowFunction | Kind::ClassExpression => true,
+                Kind::MethodDeclaration | Kind::GetAccessor | Kind::SetAccessor => {
+                    hir.kind(hir.parent(n)) == Kind::ObjectLiteralExpression
+                }
+                _ => false,
+            });
+            false
+        });
+        depth
+    }
+
+    /// True if `checkIdentifier` asks `isPastLastAssignment` for the parameter or mutable local variable `symbol` at `e`.
+    pub(super) fn is_captured_with_outer_flow(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+        e: ExprId,
+    ) -> bool {
+        if !self.is_parameter_or_mutable_local_variable(file, symbol) {
+            return false;
+        }
+        let container = self.get_control_flow_container(file, self.bound(file).parent_of_expr(e));
+        self.declaration_container(file, symbol)
+            .is_some_and(|declared_in| declared_in != container)
+            && matches!(container, Container::Fn(f) if self.parent_of_function_with_outer_flow(file, f).is_some())
     }
 
     /// From `checkIdentifier`. Returns how many times `flowContainer` moves to the enclosing

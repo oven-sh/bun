@@ -3236,8 +3236,8 @@
     "asan": 5600
   },
   "aot/typed-import-beside-query.test.ts": {
-    "default": 700,
-    "asan": 2800
+    "default": 2000,
+    "asan": 8000
   },
   "aot/place-code.test.ts": {
     "default": 2100,

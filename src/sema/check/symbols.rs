@@ -1726,10 +1726,11 @@ impl<'p, 's> Checker<'p, 's> {
         circular.get(&self.task, &alias).is_none() && self.enter(Query::AliasTarget(alias))
     }
 
-    /// `findResolutionCycleStartIndex(alias, TypeSystemPropertyNameAliasTarget) >= 0`
-    pub(super) fn is_alias_target_in_progress(&self, alias: Sym) -> bool {
-        let visible = &self.stack[self.resolution_start.min(self.stack.len())..];
-        visible.contains(&Query::AliasTarget(alias))
+    /// `findResolutionCycleStartIndex(alias, TypeSystemPropertyNameAliasTarget)`, an index in `stack`
+    pub(super) fn alias_target_in_progress(&self, alias: Sym) -> Option<usize> {
+        let start = self.resolution_start.min(self.stack.len());
+        let i = (self.stack[start..].iter()).rposition(|&q| q == Query::AliasTarget(alias))?;
+        Some(start + i)
     }
 
     pub(super) fn is_any_alias_target_in_progress(&self) -> bool {

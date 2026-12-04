@@ -2812,9 +2812,12 @@ impl Checker<'_, '_> {
     fn try_resolve_alias_ex(&mut self, candidate: Sym, asks_for_type: bool) -> Option<SymFlags> {
         let files = self.files();
         // `findResolutionCycleStartIndex(symbol, TypeSystemPropertyNameAliasTarget) >= 0`
-        if self.alias_targets_in_progress.contains(&candidate)
-            || self.is_alias_target_in_progress(candidate)
-        {
+        if self.alias_targets_in_progress.contains(&candidate) {
+            return None;
+        }
+        if let Some(i) = self.alias_target_in_progress(candidate) {
+            // What's in progress above it would depend on `candidate` if it had been entered from elsewhere.
+            self.close_cycle(i);
             return None;
         }
         self.note_name_in_export(candidate);

@@ -1421,8 +1421,7 @@ impl<'a> Resolver<'a> {
                             .to_vec(),
                     );
                 }
-                let _ = this.flush_debug_logs(FlushMode::Success);
-                return ResultUnion::Success(Result {
+                let mut result = Result {
                     import_kind: kind,
                     path_pair: res.path_pair,
                     package_json: res.package_json,
@@ -1430,7 +1429,17 @@ impl<'a> Resolver<'a> {
                     file_fd: res.file_fd,
                     jsx: this.opts.jsx.clone(),
                     ..Default::default()
-                });
+                };
+                if let Err(err) = this.finalize_result(&mut result, kind) {
+                    let _ = this.flush_debug_logs(FlushMode::Fail);
+                    return ResultUnion::Failure(err);
+                }
+                // `bun test --changed` scans with packages=external and needs
+                // every import edge behind the alias. With `"sideEffects": false`
+                // read here, a barrel defers the re-exports that nothing reads.
+                result.primary_side_effects_data = SideEffects::HasSideEffects;
+                let _ = this.flush_debug_logs(FlushMode::Success);
+                return ResultUnion::Success(result);
             }
         }
 

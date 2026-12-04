@@ -421,6 +421,25 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
   });
 
+  // The scan keeps every module that a barrel behind a tsconfig `paths` alias
+  // re-exports, also when the package.json says `"sideEffects": false`.
+  test("tsconfig paths alias to a barrel selects the test for a change behind another re-export", async () => {
+    using dir = tempDir("test-changed-tsconfig-paths-barrel", {
+      "package.json": JSON.stringify({ name: "aliasbarrel", type: "module", sideEffects: false }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@lib": ["./lib/index.ts"] } } }),
+      "lib/index.ts": `export { add } from "./add";\nexport { sub } from "./sub";\n`,
+      "lib/add.ts": `export const add = (a: number, b: number) => a + b;\n`,
+      "lib/sub.ts": `export const sub = (a: number, b: number) => a - b;\n`,
+      "tests/alias.test.ts": `import { test, expect } from "bun:test";\nimport { add } from "@lib";\ntest("alias", () => expect(add(1, 2)).toBe(3));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "lib", "sub.ts"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, ["alias.test.ts"])).toEqual(["alias.test.ts"]);
+    expect(exitCode).toBe(0);
+  });
+
   test.skipIf(!isLinux)("a scan that cannot start ends the threads it started", async () => {
     using dir = tempDir("test-changed-scan-fails", {
       "a.test.js": `

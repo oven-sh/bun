@@ -1216,6 +1216,33 @@ describe("Bun.build", () => {
     },
   );
 
+  // Same cause as https://github.com/oven-sh/bun/issues/50035: the resolver result for a
+  // `paths` alias under packages: external did not get the real path of the file.
+  test.concurrent.skipIf(isWindows)(
+    "packages: external bundles one module for a symlinked file that a tsconfig paths alias and a relative import name",
+    async () => {
+      using dir = tempDir("build-paths-alias-symlink", {
+        "real/lib/k.ts": `export const k = {};\n`,
+        "tsconfig.json": `{ "compilerOptions": { "paths": { "@lib/*": ["./src/lib/*"] } } }`,
+        "entry.ts": `
+          import { k as aliased } from "@lib/k";
+          import { k as relative } from "./src/lib/k";
+          console.log(aliased === relative);
+        `,
+      });
+      mkdirSync(join(String(dir), "src"));
+      symlinkSync("../real/lib", join(String(dir), "src", "lib"));
+
+      const result = await Bun.build({
+        entrypoints: [join(String(dir), "entry.ts")],
+        packages: "external",
+        target: "node",
+      });
+      const output = await result.outputs[0].text();
+      expect(output.match(/^\/\/ .*k\.ts$/gm)).toEqual([expect.stringMatching(/real\/lib\/k\.ts$/)]);
+    },
+  );
+
   test.concurrent("errors are returned as an array", async () => {
     const x = await buildNoThrow({
       entrypoints: [join(import.meta.dir, "does-not-exist.ts")],

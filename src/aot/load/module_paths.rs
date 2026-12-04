@@ -18,6 +18,7 @@ use crate::load::sources::{ModulePaths, PluginModuleName, SourceKind, parsed_sou
 use crate::module_keys::path_of_form_with_prefixes;
 use crate::options::PathOptions;
 use crate::statistics::Stage;
+use crate::test_run_loads::add_paths_read_under_queries;
 
 pub(super) fn file_ids(file_count: usize) -> impl Iterator<Item = FileId> {
     (0..file_count).map(|index| FileId(index as u32))
@@ -51,11 +52,14 @@ impl<'s> FileMaps<'s> {
                 let loader = files.compiled(file).map_or(BY_NAME, |it| it.loader);
                 maps.add_linkable_file(path, file, loader);
             }
-            let source = parsed_source(files, file);
-            if let Some(it) = source.and_then(|it| it.file_with_query.as_ref()) {
-                maps.paths_with_queries
-                    .insert([&*it.file, &*it.query].concat());
+            let Some(source) = parsed_source(files, file) else {
+                continue;
+            };
+            let paths = &mut maps.paths_with_queries;
+            if let Some(it) = &source.file_with_query {
+                paths.insert([&*it.file, &*it.query].concat());
             }
+            add_paths_read_under_queries(files, file, &source.of_run.loads, paths);
         }
         for (index, &file) in files.entry_points().iter().enumerate() {
             maps.entry_point_indexes.entry(file).or_insert(index);

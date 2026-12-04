@@ -303,6 +303,8 @@ static struct us_socket_t *us_internal_socket_close_and_notify(struct us_socket_
             loop->data.accept_retry_ns = 1;
         }
 
+        loop->data.num_lingering -= s->lingering;
+
         /* Mark the socket as closed */
         s->flags.is_closed = 1;
 
@@ -385,6 +387,7 @@ struct us_socket_t *us_socket_close_lingering(struct us_socket_t *s) {
         return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
     }
     us_socket_timeout(s, LIBUS_LINGER_SECONDS);
+    s->group->loop->data.num_lingering += !s->lingering;
     s->lingering = 1;
     /* The graceful TLS close waits for the peer's close_notify in the same way. */
     if (s->ssl) {

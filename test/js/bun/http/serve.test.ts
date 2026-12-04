@@ -15,6 +15,7 @@ import {
   isIPv4,
   isIPv6,
   isLinux,
+  isMusl,
   isPosix,
   isWindows,
   libcPathForDlopen,
@@ -4276,6 +4277,64 @@ describe("idle timeout with a forced sweep", () => {
         client.destroy();
       }
     });
+
+    // macOS drops the connection that accept() has no descriptor for. On musl Bun raises its own hard limit when it may.
+    it.skipIf(!isLinux || isMusl).each([1, 2])(
+      "gives up on the oldest idle clients when it runs out of descriptors, %d requests in a write",
+      async requests => {
+        const long = 1024 * 1024;
+        const script = `
+          const tls = ${JSON.stringify(secure ? tls : undefined)};
+          async function fetch(request) {
+            await new Promise(setImmediate);
+            const body = request.url.endsWith("/long") ? Buffer.alloc(${long}) : "bye";
+            return new Response(body, { headers: { Connection: "close" } });
+          }
+          console.log(Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch }).port);`;
+        await using proc = Bun.spawn({
+          cmd: ["/bin/sh", "-c", `ulimit -n 64 && exec "$@"`, "sh", bunExe(), "-e", script],
+          env: bunEnv,
+          stderr: "inherit",
+        });
+        const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+        const clients: net.Socket[] = [];
+        async function request() {
+          const client = halfOpenClient(port, secure).setNoDelay(true);
+          clients.push(client);
+          let reply = "";
+          const head = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+          client.on("data", data => (reply += data)).write(Buffer.alloc(head.length * requests, head));
+          await once(client, "end");
+          expect(reply).toEndWith("bye");
+          return client;
+        }
+        const write = (client: net.Socket, data: string | Buffer) =>
+          new Promise(resolve => client.write(data, resolve));
+        try {
+          const readsLate = halfOpenClient(port, secure).setNoDelay(true).pause();
+          clients.push(readsLate);
+          await once(readsLate, secure ? "secureConnect" : "connect");
+          setSocketOptions(readsLate, 2 /* SO_RCVBUF */, 64 * 1024);
+          await write(readsLate, "GET /long HTTP/1.1\r\nHost: x\r\n\r\n");
+          const [uploads, strays, silent] = [await request(), await request(), await request()];
+          await Promise.all([write(uploads, Buffer.alloc(4096)), write(strays, "\r\n")]);
+          // More than there are descriptors for.
+          while (clients.length < 64) await request();
+          const newest = clients.at(-1)!;
+          // A server that has closed resets the connection for these bytes.
+          const poke = () =>
+            Promise.all([readsLate, uploads, strays, silent, newest].map(client => write(client, "x"))).then(request);
+          while (!strays.destroyed || !silent.destroyed) (await poke()).destroy();
+          for (let i = 0; i < 2; i++) (await poke()).destroy();
+          expect({ uploads: uploads.destroyed, newest: newest.destroyed }).toEqual({ uploads: false, newest: false });
+          let received = 0;
+          for await (const chunk of readsLate) received += chunk.length;
+          expect(received).toBeGreaterThan(long);
+        } finally {
+          for (const client of clients) client.destroy();
+        }
+      },
+    );
 
     const last = (framing = "") => `POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n${framing}\r\n`;
     const twoBytes = last("Content-Length: 2\r\n");

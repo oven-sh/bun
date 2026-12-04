@@ -94,6 +94,7 @@ struct us_internal_loop_data_t {
     /* Absolute monotonic ns at which the listeners that backed off after a
      * failed accept() are polled again, or 0 if there are none. epoll only. */
     long long accept_retry_ns;
+    size_t num_lingering;
     /* No later than the earliest staggered connect attempt on this loop, monotonic ns, or -1.
      * Folded into the poll timeout with the sweep. */
     long long connect_next_tick_ns;

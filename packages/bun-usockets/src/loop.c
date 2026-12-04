@@ -33,6 +33,7 @@
 #ifdef __linux__
 #include <netinet/in.h>
 #include <linux/errqueue.h>
+#include <linux/sockios.h>
 #endif
 
 #if __has_include("wtf/Platform.h")
@@ -82,6 +83,50 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     }
 }
 
+#ifndef _WIN32
+/* More than a stray CRLF or HTTP/2 frame is an upload, which is what lingering is for. */
+static int us_internal_lingers_idly(struct us_socket_t *s) {
+    return s->lingering && s->lingered_bytes <= 1024 && !s->ssl_spilled;
+}
+
+/* Whether a reset would cut off what the kernel has yet to send. Elsewhere that can't be told from what a vanished peer never acknowledges. */
+static int us_internal_has_unsent_bytes(struct us_socket_t *s) {
+    int unsent = 0;
+#ifdef __linux__
+    ioctl(us_poll_fd(&s->p), SIOCOUTQNSD, &unsent);
+#else
+    (void) s;
+#endif
+    return unsent > 0;
+}
+
+/* For a listener that has no descriptor to accept with. Runs close handlers. */
+static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
+    enum { MAX_CLOSED = 32 };
+    struct us_socket_t *oldest[MAX_CLOSED];
+    size_t left = loop->data.num_lingering, found = 0;
+    uint32_t deadline = LIBUS_NO_TIMEOUT;
+    for (struct us_socket_group_t *group = loop->data.head; group && left; group = group->next) {
+        /* Newest first. */
+        for (struct us_socket_t *s = group->head_sockets; s && left; s = s->next) {
+            left -= s->lingering;
+            if (!us_internal_lingers_idly(s) || s->timeout > deadline || us_internal_has_unsent_bytes(s)) continue;
+            if (s->timeout < deadline) {
+                deadline = s->timeout;
+                found = 0;
+            }
+            oldest[found++ % MAX_CLOSED] = s;
+        }
+    }
+    for (size_t i = 0; i < found && i < MAX_CLOSED; i++) {
+        struct us_socket_t *s = oldest[i];
+        if (!us_socket_is_closed(s) && us_internal_lingers_idly(s) && us_socket_queued_input(s) != LIBUS_QUEUED_INPUT_DATA) {
+            us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
+        }
+    }
+}
+#endif
+
 #ifdef LIBUS_USE_EPOLL
 #define LIBUS_ACCEPT_RETRY_NS (10LL * 1000000LL)
 
@@ -119,6 +164,14 @@ static void us_internal_accept_retry_if_due(struct us_loop_t *loop) {
     for (struct us_socket_group_t *group = loop->data.head; group; group = group->next) {
         for (struct us_listen_socket_t *ls = group->head_listen_sockets; ls; ls = ls->next) {
             us_poll_change(&ls->s.p, loop, LIBUS_SOCKET_READABLE);
+        }
+    }
+    if (loop->data.num_lingering) {
+        const int spare = fcntl(loop->fd, F_DUPFD_CLOEXEC, 0);
+        if (spare != -1) {
+            close(spare);
+        } else if (errno == EMFILE) {
+            us_internal_close_oldest_lingering_sockets(loop);
         }
     }
 }
@@ -722,6 +775,11 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     us_internal_accept_failed(listen_socket, loop, error || eof);
 #else
                     /* Todo: back off here too. XNU drops the connection it has no descriptor for, FreeBSD does not. */
+#ifndef _WIN32
+                    if (errno == EMFILE) {
+                        us_internal_close_oldest_lingering_sockets(loop);
+                    }
+#endif
 #endif
                 } else {
                     int accepted = 0, lingering = 0, last = INT_MAX;

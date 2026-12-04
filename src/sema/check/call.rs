@@ -533,9 +533,18 @@ impl<'p, 's> Checker<'p, 's> {
     /// What `keep_context_checks_for_enclosing_resolution` kept for it is final: nothing checks those functions again.
     fn publish_context_checks_kept_for(&mut self, at: usize, serial: u64) {
         for i in 0..self.context_checked_under.len() {
-            let (under, of, function, assigned, assigned_this) = self.context_checked_under[i];
+            let (under, of, function, assigned, assigned_this, is_in_flow_loop) =
+                self.context_checked_under[i];
             if (under, of) == (at, serial) {
                 (self.p.context_checked).insert(&self.task, function, assigned, Stored::new());
+                if is_in_flow_loop {
+                    (self.p.context_checked_in_loops).insert(
+                        &self.task,
+                        function,
+                        (),
+                        Stored::new(),
+                    );
+                }
                 self.context_checked_here.insert(function);
                 if let Some(this) = assigned_this {
                     let hir = self.hir(function.0);

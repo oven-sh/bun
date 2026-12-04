@@ -75,7 +75,9 @@ Errors in what still runs, such as those ticks, still go to the graph's `onError
 
 Native addons are shared, but a Node-API async work item or thread-safe function belongs to the graph whose code created it, and its calls run in that graph's context. After `dispose()`, the addon's completion callback still runs, so it can free what it allocated, but it can't call into JavaScript: `napi_call_function` and the like return `napi_cannot_run_js`. A promise it settles for the disposed graph stays pending, and one for the host or another graph settles.
 
-A thread-safe function keeps the process running only while the graph that created it lives, whoever refs it with `napi_ref_threadsafe_function`. A ref taken after the graph was disposed holds until it's released. If an addon keeps one thread-safe function for everybody and calls your callbacks from it, load the addon in the host first, so that the function is the host's.
+A thread-safe function keeps the process running only while the graph that created it lives, whoever refs it with `napi_ref_threadsafe_function`. A ref that the host takes after the graph was disposed holds until it's released. Refs from the graph's leftover code, from the function's own calls or from another thread then hold nothing.
+
+If an addon keeps one thread-safe function for everybody and calls your callbacks from it, load the addon in the host first, so that the function is the host's.
 
 ## Calling into a graph
 

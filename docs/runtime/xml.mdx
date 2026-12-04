@@ -52,7 +52,7 @@ By default the result is a compact object keyed by element name, with the `@attr
 - An element with no attributes and no child elements becomes its character data: a string, `""` when empty. `<paid/>` and `<paid></paid>` are the same thing in XML.
 - Any other element becomes an object. It has a `"@name"` key per attribute, then one key per distinct child element name and a `"#text"` key for the element's own text, in the order each first appears.
 - When a child element name occurs more than once in the element, its key holds an array in document order. Otherwise it holds the single value. See [One or many](#one-or-many).
-- Text is kept as written, whitespace included, with CDATA sections and entities expanded and line ends as `\n`. An element's text runs are joined into one `"#text"`, leaving out the runs that are only whitespace, such as the line breaks between child elements. If a document is hand-formatted (`<name>\n  value\n</name>`), trim the values you read.
+- Text is kept as written, whitespace included, with CDATA sections and entities expanded and line ends as `\n`. An element's text runs are joined into one `"#text"`. In an element that has child elements, the runs that are only whitespace, such as the line breaks between them, are left out. If a document is hand-formatted (`<name>\n  value\n</name>`), trim the values you read.
 - All values are strings. Nothing is coerced to numbers, booleans, or `null`.
 - Names are kept as written, namespace prefix included (`"soap:Body"`); `xmlns` declarations are ordinary attributes.
 - Comments, processing instructions, the `<?xml …?>` declaration and the `<!DOCTYPE …>` are not represented.
@@ -159,7 +159,7 @@ A value with a string `name` and a `children` or `attributes` property is a tree
 The output is always well-formed XML. Bun escapes `&`, `<` and `>`. It writes `"`, tabs and newlines in attribute values, and carriage returns anywhere, as character references, so they parse back unchanged. `stringify` throws for what XML can't hold:
 
 - a name that isn't an XML name, such as `"first name"` or `"0"`
-- control characters such as U+0000, and unpaired surrogates
+- a character that XML can't hold: a control character below U+0020 other than tab, newline and carriage return, an unpaired surrogate, U+FFFE or U+FFFF
 - `--` in a comment, or `?>` in a processing instruction
 - an array at the root or inside another array, and circular structures
 

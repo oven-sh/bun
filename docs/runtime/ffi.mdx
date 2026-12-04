@@ -229,7 +229,9 @@ When used in `returns`, `FFIType.cstring` coerces the pointer to a JavaScript `s
 symbols.puts("Hello, world!"); // args: ["cstring"] — pass the string directly
 ```
 
-**Lifetime of a `cstring` return.** Bun copies the C string into a new JavaScript string when the function returns, so the memory stays the native side's to manage. A function that returns a pointer into a `cstring` argument you passed as a JavaScript string points into Bun's temporary copy of that argument, which Bun frees or reuses after the call. Keep the returned string, or copy it with `new CString`, not the raw address.
+**Lifetime of a `cstring` return.** Bun copies the C string into a new JavaScript string before the call returns, so the memory stays the native side's to manage.
+
+A `cstring` argument that you pass as a JavaScript string is a temporary copy, which Bun frees or reuses once the call returns. So declare a function that returns a pointer into its argument, like `strchr`, with `returns: "cstring"`. A `ptr` that it returns points to memory that `new CString` can't safely read after the call.
 
 ---
 

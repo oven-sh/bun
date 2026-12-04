@@ -137,7 +137,7 @@ Bun.TOML.stringify({
 // x = 2
 ```
 
-The top-level value must be an object, because a TOML document is a table. Values that TOML can't hold throw, and the error names them.
+The top-level value must be an object, because a TOML document is a table. For `undefined`, a function or a symbol there, `stringify` returns `undefined`, as `JSON.stringify` does. Values that TOML can't hold throw, and the error names them.
 
 | Value                                                                                 | Written as                                                                   |
 | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |

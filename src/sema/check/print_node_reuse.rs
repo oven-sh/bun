@@ -2209,7 +2209,33 @@ impl Checker<'_, '_> {
             let names = self.tracked_names.entry(file).or_default();
             if !names.contains(&used) {
                 names.push(used);
+                self.note_import_of_later_file(file, scope, name, meaning);
             }
+        }
+    }
+
+    /// `tracked_names` is only for this task, and another task may check `file`.
+    fn note_import_of_later_file(
+        &mut self,
+        file: FileId,
+        scope: ScopeId,
+        name: Atom,
+        meaning: SymFlags,
+    ) {
+        let files = self.files();
+        let rank = |file: FileId| files.rank_of_file(file);
+        if !(self.task.file).is_some_and(|visited| rank(visited) < rank(file)) {
+            return;
+        }
+        let start = self.bound(file).scope_to_resolve_from(scope, name);
+        let lookup = &mut |_, entry: Option<Sym>, meaning: SymFlags| {
+            entry.filter(|&sym| files.means(sym, meaning))
+        };
+        if let Ok(Some(found)) = files.resolve_with(file, start, name, meaning, false, lookup)
+            && let Some(&part) = files.parts(found).iter().find(|part| part.file == file)
+            && files.flags(part).contains(SymFlags::ALIAS)
+        {
+            self.imports_referenced_in_later_files.insert(part);
         }
     }
 

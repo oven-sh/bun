@@ -36,8 +36,18 @@ pub struct Checked {
     /// The private members that `checkUnusedClassMembers` reported, and where. See
     /// `Program::properties_referenced_before`.
     unused_private_members: Vec<(Sym, u32)>,
+    /// The imports that `reportUnusedImports` reported, by position. See `Program::imports_referenced_before`.
+    unused_imports: Vec<UnusedImport>,
     /// `Options::writes_declaration_files`: the emitted text of the file's declaration file, if it has one.
     pub declaration_file: Option<Vec<u8>>,
+}
+
+pub(super) struct UnusedImport {
+    pub(super) symbol: Sym,
+    /// Of its own error.
+    pub(super) start: u32,
+    /// Of the import declaration, if every import of it is unused.
+    pub(super) declaration: Option<u32>,
 }
 
 impl Checked {
@@ -52,6 +62,7 @@ impl Checked {
             expected_errors: Vec::new(),
             never_checked: Vec::new(),
             unused_private_members: Vec::new(),
+            unused_imports: Vec::new(),
             declaration_file: None,
         })
     }
@@ -70,6 +81,29 @@ impl Program<'_> {
                 *first = by;
             }
         }
+    }
+
+    /// Retracts what the check of a file reported for imports that the check of an earlier file has marked as referenced, and
+    /// leaves one error per declaration of which every import is unused.
+    fn retract_unused_imports(&self, mut unused: Vec<UnusedImport>, out: &mut Vec<Reported>) {
+        let referenced = self.imports_referenced_before.lock();
+        let is_referenced = |it: &UnusedImport| referenced.contains(&it.symbol);
+        let used = unused.iter().filter(|it| is_referenced(it));
+        let mut used: Vec<u32> = used.filter_map(|it| it.declaration).collect();
+        used.shared_sort_unstable();
+        unused.shared_sort_unstable_by_key(|it| it.start);
+        out.retain(|d| match d.code {
+            6192 => used.binary_search(&d.start).is_err(),
+            6133 | 6196 => match unused.binary_search_by_key(&d.start, |it| it.start) {
+                Ok(at) => {
+                    let it = &unused[at];
+                    let is_alone = |declaration| used.binary_search(&declaration).is_ok();
+                    !is_referenced(it) && it.declaration.is_none_or(is_alone)
+                }
+                Err(_) => true,
+            },
+            _ => true,
+        });
     }
 
     /// Returns the errors of `file`. Call it after the last task has ended. It doesn't run queries or read the HIR.
@@ -100,6 +134,9 @@ impl Program<'_> {
                     matches!(d.code, 6133 | 6138) && unused.iter().any(|it| it.1 == d.start)
                 };
                 out.retain(|d| !is_referenced(d));
+            }
+            if !checked.unused_imports.is_empty() {
+                self.retract_unused_imports(checked.unused_imports, &mut out);
             }
             // `getDiagnosticsWithPrecedingDirectives`
             let used = out.iter().map(|d| d.directive);
@@ -524,6 +561,7 @@ impl Checker<'_, '_> {
             expected_errors: Vec::new(),
             never_checked,
             unused_private_members: std::mem::take(&mut self.unused_private_members),
+            unused_imports: std::mem::take(&mut self.unused_imports),
             declaration_file: self.declaration_file.take(),
         }
     }

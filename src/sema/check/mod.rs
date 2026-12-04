@@ -288,6 +288,9 @@ pub struct Program<'s> {
     /// The unresolved identifiers that the check of an earlier file than theirs got to first, by file and position: that
     /// file's rank, and true if the error was discarded.
     names_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
+    /// The imports that the check of an earlier file than theirs marked as referenced when it printed a type
+    /// (`Checker::imports_referenced_in_later_files`). `finish_file` retracts what the check of their file reported.
+    imports_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
     /// `autoArrayType`
     auto_array_type: TypeId,
     /// See `Services::file_info`. Built on first use.
@@ -701,6 +704,7 @@ impl<'s> Program<'s> {
             commits: commit::Commits::new_in(session.arena())
                 .for_files(files.ranks(), session.arena()),
             properties_referenced_before: Default::default(),
+            imports_referenced_before: Default::default(),
             names_met_by_earlier_files: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
@@ -812,6 +816,7 @@ impl<'s> Program<'s> {
         *self.serial_variances.get_mut() = FxHashMap::default();
         *self.variances_of_discarded_visits.get_mut() = FxHashMap::default();
         *self.properties_referenced_before.get_mut() = Default::default();
+        *self.imports_referenced_before.get_mut() = Default::default();
         *self.names_met_by_earlier_files.get_mut() = FxHashMap::default();
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();
@@ -1188,6 +1193,8 @@ impl<'s> Program<'s> {
             keys_that_name_no_private_member: Default::default(),
             tracked_names: Default::default(),
             unused_private_members: Vec::new(),
+            unused_imports: Vec::new(),
+            imports_referenced_in_later_files: Default::default(),
             widening_contexts: Vec::new(),
             widened_types: spare.widened_types,
             iteration_types_cache: Default::default(),
@@ -2735,6 +2742,10 @@ pub struct Checker<'p, 's> {
     awaiting: Vec<TypeId>,
     /// `Checked::unused_private_members` of the file being checked.
     unused_private_members: Vec<(Sym, u32)>,
+    /// `Checked::unused_imports` of the file being checked.
+    unused_imports: Vec<errors::UnusedImport>,
+    /// The imports of later files that `tracked_names` refers to, since the last commit.
+    imports_referenced_in_later_files: crate::util::FxHashSet<Sym>,
     /// The contexts of the unions being widened. A `*WideningContext` is an index into it.
     widening_contexts: Vec<symbols::WideningContext<'p>>,
     /// The keys of the entries whose request has reported something that a frame in progress may

@@ -1318,6 +1318,10 @@ impl<'s> Checker<'_, 's> {
         if !self.names_met_in_later_files.is_empty() {
             p.note_names_met_in_later_files(&mut self.names_met_in_later_files);
         }
+        if !self.imports_referenced_in_later_files.is_empty() {
+            let mut referenced = p.imports_referenced_before.lock();
+            referenced.extend(self.imports_referenced_in_later_files.drain());
+        }
         p.commits.numbers.ranks.lock().push(rank);
         p.commits
             .announce_cycles(ring, number, || p.register_notes(&self.task));

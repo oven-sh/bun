@@ -2252,7 +2252,7 @@ impl Checker<'_, '_> {
     fn check_unused_locals_and_parameters(&mut self, u: &Unused<'_, '_>, scope: ScopeId) {
         let (hir, bound, file) = (u.hir, u.bound, u.file);
         let mut variable_parents: Vec<Node> = Vec::new();
-        let mut import_clauses: Vec<(Node, Node)> = Vec::new();
+        let mut import_clauses: Vec<(Node, Node, SymbolId)> = Vec::new();
         for &(name, local) in bound.table(bound.scopes[scope.idx()].locals) {
             // A missing name is a syntax error inside its declaration, so `reportUnused` drops its diagnostic.
             if name == known::empty || name.is_none() {
@@ -2282,8 +2282,8 @@ impl Checker<'_, '_> {
                         if !u.starts_with_underscore(name) {
                             // `importClauseFromImported`
                             let is_clause = |n: Node| hir.kind(n) == Kind::ImportClause;
-                            import_clauses
-                                .push((hir.find_ancestor(declaration, is_clause), declaration));
+                            let clause = hir.find_ancestor(declaration, is_clause);
+                            import_clauses.push((clause, declaration, local));
                         }
                     }
                     // `IsAmbientModule`
@@ -2347,13 +2347,19 @@ impl Checker<'_, '_> {
             let declaration_count = usize::from(import.default.is_some())
                 + usize::from(import.namespace.is_some())
                 + import.named.len();
-            if declaration_count > 1 && declaration_count == unuseds.len() {
-                let at = (file, hir[stmt].start, self.end_of_stmt(file, stmt));
+            let is_whole = declaration_count > 1 && declaration_count == unuseds.len();
+            let start = hir[stmt].start;
+            if is_whole {
+                let at = (file, start, self.end_of_stmt(file, stmt));
                 self.report_unused(u, clause, false, at, 6192, &[]);
-            } else {
-                for &(_, unused) in unuseds {
-                    self.report_unused_local(u, unused, hir.text(hir.name(unused)));
-                }
+            }
+            for &(_, unused, id) in unuseds {
+                self.report_unused_local(u, unused, hir.text(hir.name(unused)));
+                self.unused_imports.push(super::errors::UnusedImport {
+                    symbol: Sym { file, id },
+                    start: hir.start(hir.name(unused)),
+                    declaration: is_whole.then_some(start),
+                });
             }
         }
     }

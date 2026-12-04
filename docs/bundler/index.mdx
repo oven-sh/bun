@@ -583,7 +583,9 @@ Bun follows these uses of the result:
 - destructuring of `await Promise.all([import(x), import(y)])`
 - a bare `import(x);` or `require(x);` statement, which keeps only the module's side effects
 
-As soon as one use can't be followed, the module keeps every export. That happens when the namespace is passed, returned, stored, spread or iterated (`fn(ns)`, `{ ...ns }`, `Object.keys(ns)`), read with a computed key, handed to a `.then()` callback that isn't an arrow function, or imported with `import * as ns` elsewhere. CommonJS targets always keep every export. The imported module itself always runs.
+As soon as one use can't be followed, the module keeps every export. That happens when the namespace is passed, returned, stored, spread or iterated (`fn(ns)`, `{ ...ns }`, `Object.keys(ns)`), read with a computed key or with `?.` (`ns?.a`), handed to a `.then()` callback that isn't an arrow function, imported with `import * as ns` elsewhere, or visible to a direct `eval`.
+
+CommonJS targets always keep every export. The imported module itself always runs.
 
 <Tabs>
   <Tab title="JavaScript">
@@ -630,9 +632,11 @@ Code splitting gives each distinct set of importers its own chunk, then merges c
 
 An entrypoint whose file name has no `[hash]` (the default `naming`) takes no other chunk: whatever loads that file can add a query string to its URL (`index.js?v=123`), and an `import "./index.js"` in another chunk would then run it a second time. Its shared code goes into one hashed chunk next to it. Entrypoints that an HTML file loads still take the merge, and so do entrypoints with `[hash]` in `naming.entry`.
 
-`minChunkSize` also merges a chunk whose source files add up to fewer than this many bytes into a chunk that is loaded wherever it is, and in more places. It does that only when the chunk's modules run nothing at the top level (only declarations, `"sideEffects": false`, or code behind a lazy wrapper), and when everything they import is side-effect free too, or already loaded wherever the code ends up.
+`minChunkSize` also merges a chunk whose source files add up to fewer than this many bytes into a chunk that is loaded wherever it is, and in more places. It does that only when the chunk's modules run nothing at the top level: only declarations, `"sideEffects": false`, or code behind a lazy wrapper.
 
-The other entrypoints then carry some definitions they don't use, at most about 1.5% more code each. Nothing runs earlier than before, and nothing lazy is loaded up front, so a large `minChunkSize` is reasonable.
+An import of a CommonJS module such as `react` initializes that module, so it counts as running something, unless a chunk that the target imports initializes it first. Everything else the chunk imports must be side-effect free too, or already loaded wherever the code ends up.
+
+The other entrypoints then carry some definitions they don't use, at most about 1.5% more code each. No side effect runs earlier than before, and no lazily initialized CommonJS or ES module wrapper is initialized earlier, so a large `minChunkSize` is reasonable.
 
 For `target: "browser"`, where every chunk is a request, 16 KiB is a good start.
 
@@ -640,7 +644,7 @@ An entrypoint with exports of its own never takes in another chunk, so its expor
 
 ### modulePreload
 
-With `splitting` and `target: "browser"`, a browser finds the imports of a chunk only after it downloads and parses the chunk, one round trip per level. So that the whole chain downloads in parallel, Bun adds a `<link rel="modulepreload">` to HTML entrypoints for each chunk the page's script imports, and each `import()` first adds links for the chunks its target imports, at every depth. Outside a document, as in a worker, `import()` adds no links.
+With `splitting` and `target: "browser"`, a browser finds the imports of a chunk only after it downloads and parses the chunk, one round trip per level. So that the whole chain downloads in parallel, Bun adds a `<link rel="modulepreload">` to HTML entrypoints for each chunk the page's script statically imports, and each `import()` first adds links for the chunks its target statically imports, at every depth. Outside a document, as in a worker, `import()` adds no links.
 
 The links copy the nonce of a `<meta property="csp-nonce" nonce="...">` tag if the page has one. On by default. Set `modulePreload: false` (`--no-module-preload`) to emit plain `import()` calls and no links.
 
@@ -1497,7 +1501,9 @@ In each case, `z.object()` compiles to a direct reference to `object`, and the e
 
 Assignments (`z.x = 1`), optional chains, and non-literal computed keys (`z[key]`) are left as property accesses; `z["object"]` is treated like `z.object`. `export default someImport` is followed only when it ends at a namespace; a default that snapshots a `let` export keeps snapshot semantics.
 
-The same applies to the default import of a CommonJS module whose `exports.x = ...` assignments the bundler turned into ES module exports, such as `react` and `scheduler`. `import React from "react"; React.useState()` compiles to a direct call of `useState`, as long as every use of `React` reads, calls or assigns one of its properties: `React.useState`, `React[key]`, `const { useState } = React`. A write such as `React.useLayoutEffect = React.useEffect` reaches every importer, as a write to `module.exports` would.
+The same applies to the default import of a CommonJS module whose `exports.x = ...` assignments the bundler turned into ES module exports, such as `react` and `scheduler`. `import React from "react"; React.useState()` compiles to a direct call of `useState`, as long as every use of `React` reads, calls or assigns one of its properties: `React.useState`, `React[key]`, `const { useState } = React`.
+
+Unlike a call through an ES module namespace, `React.fn()` passes `React` as `this`, as a call on `module.exports` would. A write such as `React.useLayoutEffect = React.useEffect` reaches every importer, as a write to `module.exports` would.
 
 When code uses `React` itself as a value (`fn(React)`, `Object.keys(React)`, `const R = React`, a re-export) or deletes one of its properties, the module keeps its CommonJS wrapper, and the default import is the real `module.exports` object. So does a module that sets both `exports.__esModule` and `exports.default`, unless the importer is an ES module by type (`.mjs`, `.mts` or `"type": "module"`), because its default import then depends on that flag at run time.
 

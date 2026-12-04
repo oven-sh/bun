@@ -658,25 +658,21 @@ describe.concurrent("native binlink optimization", () => {
     });
 
     test("BUN_FEATURE_FLAG_DISABLE_IGNORE_SCRIPTS runs nested postinstall", async () => {
-      const { packageDir, install } = await setup({
+      const { packageDir, install, runBin } = await setup({
         linker: "hoisted",
         deps: { "test-postinstall-skip": "2.0.0", "test-postinstall-skip-parent": "1.0.0" },
         extraEnv: { BUN_FEATURE_FLAG_DISABLE_IGNORE_SCRIPTS: "1" },
       });
       await install();
 
+      const nested = join(packageDir, "node_modules", "test-postinstall-skip-parent", "node_modules");
       expect(
         postinstallRanMarkers({
           hoisted: join(packageDir, "node_modules", "test-postinstall-skip"),
-          nested: join(
-            packageDir,
-            "node_modules",
-            "test-postinstall-skip-parent",
-            "node_modules",
-            "test-postinstall-skip",
-          ),
+          nested: join(nested, "test-postinstall-skip"),
         }),
       ).toEqual({ hoisted: true, nested: true });
+      expect(await runBin(join(nested, ".bin"), "skip-test-cmd")).toEqual({ out: "native v1.0.0", err: "", code: 0 });
     });
   });
 });

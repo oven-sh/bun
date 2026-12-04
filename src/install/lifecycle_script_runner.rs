@@ -1,6 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::PackageManager;
+use crate::borrowed_names::missed_in;
 use crate::isolated_install::installer::{CompleteState, Installer, Step};
 use crate::isolated_install::store::{EntryColumns, entry};
 use crate::lockfile_real::Scripts as LockfileScripts;
@@ -566,6 +567,9 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     /// Used to be called from multiple threads during isolated installs; now single-threaded
     /// TODO: re-evaluate whether some variables still need to be atomic
     fn spawn_next_script(mut self: Box<Self>, next_script_index: u8) {
+        if crate::borrowed_names::exit_after_ctrl_c().is_break() {
+            return;
+        }
         bun_core::analytics::Features::LIFECYCLE_SCRIPTS.fetch_add(1, Ordering::Relaxed);
         // Relaxed is enough, because it's only read and written on the main thread.
         let _ = ALIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -573,7 +577,10 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         self.current_script_index = next_script_index;
         match self.spawn() {
             Ok(spawned) => self.watch(spawned),
-            Err(err) => self.exit_with_error(err),
+            Err(err) => {
+                let _ = ALIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+                self.exit_with_error(err)
+            }
         }
     }
 
@@ -780,6 +787,9 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
         // Relaxed is enough, because it's only read and written on the main thread.
         let _ = ALIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        if crate::borrowed_names::exit_after_ctrl_c().is_break() {
+            return;
+        }
 
         match status {
             Status::Exited(exit) => {
@@ -788,6 +798,8 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                         self.discard_failed_optional_package();
                         return;
                     }
+                    let missed = missed_in(self.stderr.final_buffer())
+                        .or_else(|| missed_in(self.stdout.final_buffer()));
                     self.print_output();
                     bun_core::pretty_errorln!(
                         "<r><red>error<r><d>:<r> <b>{}<r> script from \"<b>{}<r>\" exited with {}<r>",
@@ -799,6 +811,12 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                     if self.scripts.is_dependency && self.script_name().ends_with(b"prepare") {
                         bun_core::note!(
                             "devDependencies of a git dependency are not installed before its prepare scripts"
+                        );
+                    }
+                    if let Some(name) = missed {
+                        bun_core::note!(
+                            "scripts find {} only if the package that installs it is in trustedDependencies",
+                            bun_core::fmt::quote(&name)
                         );
                     }
                     self.discard_packages_with_unfinished_scripts();
@@ -882,6 +900,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                     signal_code.fmt(Output::enable_ansi_colors_stderr()),
                 );
                 self.discard_packages_with_unfinished_scripts();
+                crate::borrowed_names::release_unless_scripts_run();
 
                 Global::raise_ignoring_panic_handler_raw(core::ffi::c_int::from(signal));
             }

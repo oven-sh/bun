@@ -1,4 +1,5 @@
 use crate::lockfile::package::PackageColumns as _;
+use core::cell::LazyCell;
 use core::sync::atomic::Ordering;
 use std::io::Write as _;
 
@@ -12,6 +13,7 @@ use bun_paths::{EnvPath, Path};
 use bun_semver::string::Builder as SemverStringBuilder;
 use bun_sys as Syscall;
 
+use crate::borrowed_names::{Names, all_own_node_modules};
 use crate::bun_fs::FileSystem;
 use crate::bun_json;
 use crate::initialize_store;
@@ -340,7 +342,9 @@ impl PackageManager {
         // searched last.
         let mut env_path = EnvPath::init_capacity(original_path.len())?;
         if list.is_dependency {
-            append_path_without_ancestor_bins(&mut env_path, &original_path, cwd)?;
+            append_path_without_ancestor_bins(&mut env_path, &original_path, cwd, &self.lockfile)?;
+            let projects = crate::borrowed_names::installing_projects();
+            script_env.put(b"BUN_INTERNAL_INSTALLING_PROJECTS", &projects)?;
         }
         crate::bin::link_conflicting_bins(
             &self.lockfile,
@@ -416,7 +420,7 @@ impl PackageManager {
                             continue;
                         }
 
-                        add_package_to_set(&mut set, &self.lockfile, package_id);
+                        add_package_to_set(&mut set, &self.lockfile, &self.options, package_id);
                         break;
                     }
                 }
@@ -511,19 +515,23 @@ pub(crate) fn resolve_bin_dirs_in_path(
     env.map.put(b"PATH", &path)
 }
 
-/// Without the `node_modules/.bin` of `cwd` and its ancestors that a `bun run` above put in front.
+/// Without the `node_modules/.bin` of `cwd`, of its ancestors and of the workspaces, which a
+/// `bun run` above put in front.
 fn append_path_without_ancestor_bins(
     path: &mut EnvPath,
     inherited: &[u8],
     cwd: &[u8],
+    lockfile: &Lockfile,
 ) -> Result<(), bun_alloc::AllocError> {
     let bin = bun_paths::path_literal!("/node_modules/.bin").as_bytes();
+    let own = LazyCell::new(|| all_own_node_modules(lockfile));
     for entry in strings::split(inherited, &[bun_paths::DELIMITER]) {
         let is_ancestor_bin = bun_paths::without_trailing_sep(entry)
             .strip_suffix(bin)
             .is_some_and(|dir| {
                 cwd.strip_prefix(dir)
                     .is_some_and(|rest| rest.first().is_none_or(|&c| c == bun_paths::SEP))
+                    || own.iter().any(|own| own.dirname() == Some(dir))
             });
         if !is_ancestor_bin {
             path.append(entry)?;
@@ -535,35 +543,24 @@ fn append_path_without_ancestor_bins(
 fn add_package_to_set(
     set: &mut ArrayHashMap<PackageID, ()>,
     lockfile: &Lockfile,
+    options: &super::Options,
     package_id: PackageID,
 ) {
     if handle_oom(set.get_or_put(package_id)).found_existing {
         return;
     }
-    let mut visited = vec![false; lockfile.packages.len()];
-    visited[package_id as usize] = true;
-    let mut stack: Vec<PackageID> = vec![package_id];
-    while let Some(current) = stack.pop() {
-        let rows = lockfile.packages.items_dependencies()[current as usize];
-        for dep_id in rows.begin()..rows.end() {
-            let dep_package_id = lockfile.buffers.resolutions[dep_id as usize];
-            if dep_package_id == invalid_package_id {
-                continue;
-            }
-            if !core::mem::replace(&mut visited[dep_package_id as usize], true) {
-                stack.push(dep_package_id);
-            }
-            // `--trust` saves these packages by name in `trustedDependencies`. A package that a
-            // name cannot trust is left out, so that this install runs the same scripts as later
-            // installs. What it depends on is still visited.
-            if lockfile.can_trust_by_name(
-                lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
-                &lockfile.packages.items_resolution()[dep_package_id as usize],
-            ) {
-                let _ = handle_oom(set.get_or_put(dep_package_id));
-            }
+    Names::of_project(lockfile, options).trust(lockfile, package_id, |dep_id| {
+        let dep_package_id = lockfile.buffers.resolutions[dep_id as usize];
+        // `--trust` saves these packages by name in `trustedDependencies`. A package that a
+        // name cannot trust is left out, so that this install runs the same scripts as later
+        // installs. What it depends on is still visited.
+        if lockfile.can_trust_by_name(
+            lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
+            &lockfile.packages.items_resolution()[dep_package_id as usize],
+        ) {
+            let _ = handle_oom(set.get_or_put(dep_package_id));
         }
-    }
+    });
 }
 
 use bun_install::LogLevel;

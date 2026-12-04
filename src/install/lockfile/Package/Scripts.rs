@@ -385,7 +385,7 @@ pub struct List {
     /// True if these aren't the project's or a workspace's own scripts.
     pub(crate) is_dependency: bool,
     // Owned NUL-terminated heap string, not a borrow.
-    pub(crate) cwd: ZBox,
+    pub cwd: ZBox,
     pub(crate) package_name: Box<[u8]>,
     /// Set for a package in a hoisted tree.
     pub bin_conflicts: Vec<crate::bin::BinConflict>,

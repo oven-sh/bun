@@ -158,6 +158,10 @@ impl<'a, 'b> Wait<'a, 'b> {
             return true;
         }
         self.installer.release_members();
+        // A package that it waited for has failed after `run_tasks` looked.
+        if self.installer.next_script().is_some() {
+            crate::package_manager_real::INBOX.wake();
+        }
 
         let pkg_manager = self.installer.manager_mut();
         if let Some(node) = pkg_manager.scripts_node {
@@ -1671,6 +1675,7 @@ pub(crate) fn install_isolated_packages(
     warn_incorrect_peers: bool,
 ) -> Result<crate::package_install::Summary, AllocError> {
     analytics::features::isolated_bun_install.fetch_add(1, Ordering::Relaxed);
+    crate::borrowed_names::release_for_others(&manager.lockfile);
 
     let lockfile: *mut Lockfile = &raw mut *manager.lockfile;
     // SAFETY: `lockfile` was just derived from `&raw mut *manager.lockfile`;
@@ -1836,6 +1841,18 @@ pub(crate) fn install_isolated_packages(
                     _ => false,
                 };
                 entry_hashes[entry_idx] = u64::from(eligible);
+            }
+
+            // Such a link is moved aside while scripts run, which other projects must not see.
+            let names = crate::borrowed_names::Names::of_project(lockfile, &manager.options);
+            let pkg_id_of = |id: usize| node_pkg_ids[entry_node_ids[id].get() as usize];
+            for (entry_idx, links) in entry_dependencies.iter().enumerate() {
+                if links.slice().iter().any(|link| {
+                    let target = pkg_id_of(link.entry_id.get() as usize);
+                    names.is_foreign_to(lockfile, pkg_id_of(entry_idx), link.dep_id, target)
+                }) {
+                    entry_hashes[entry_idx] = 0;
+                }
             }
 
             // A trusted entry's scripts can write through its `node_modules/<dep>` links.
@@ -2155,6 +2172,8 @@ pub(crate) fn install_isolated_packages(
             },
             task_queue: Default::default(),
             held_members: Some(Vec::new()),
+            waiting_links: None,
+            is_filtered: !workspace_filters.is_empty() || packages_to_install.is_some(),
             left_out_entries: Vec::new(),
             pending_lifecycle_scripts: Default::default(),
         };
@@ -2534,6 +2553,7 @@ pub(crate) fn install_isolated_packages(
                 .all(|step| step.load(Ordering::Relaxed) == Step::Done as u32)
         );
 
+        installer.release_borrowed_names();
         installer.relink_bins_of_members_with_scripts();
         installer.unlink_left_out_entries();
         installer.warn_left_out_links();

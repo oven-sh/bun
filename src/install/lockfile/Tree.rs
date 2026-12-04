@@ -422,6 +422,8 @@ pub(crate) struct Hoisted {
     pub(crate) late_bound_peer: bool,
     /// See `Builder::places`.
     pub(crate) places: Vec<(u64, PackageID)>,
+    /// The rows that are neither kept nor shipped.
+    pub(crate) skipped: Vec<(Id, DependencyID)>,
 }
 
 /// Returns a key for each tree's `node_modules` folder: the `place_key` of the package that owns
@@ -511,8 +513,9 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     pub(crate) shipped_rows: bun_collections::HashMap<(Id, DependencyID), ()>,
     /// True if the folder that `process_subtree` is filling is one of `shipped_rows`.
     pub(crate) in_shipped_folder: bool,
-    /// `Filter` only: the `(tree, name)` places where two dependency groups of one package resolve
-    /// the name to different packages. Which one is installed depends on what the install skips.
+    /// `Filter` only: the `(tree, name)` places where two dependency groups of one local package
+    /// resolve the name to different packages. Which one is installed depends on what the install
+    /// skips.
     pub(crate) contested: bun_collections::HashMap<(Id, PackageNameHash), ()>,
     /// The dependencies that did not get the row at a contested place. Each still gets one tree of
     /// its own below that place, as a placed row does.
@@ -737,6 +740,7 @@ bun_collections::multi_array_columns! {
 pub(crate) struct CleanResult {
     pub trees: Vec<Tree>,
     pub dep_ids: Vec<DependencyID>,
+    pub skipped: Vec<(Id, DependencyID)>,
 }
 
 /// Returns `Some(n)` if two identical rounds of `n` trees end at `parent`, which means a third
@@ -1226,6 +1230,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
         }
 
         let mut dep_ids: DependencyIDList = Vec::with_capacity(total as usize);
+        let mut skipped = Vec::new();
 
         debug_assert_eq!(trees.len(), dependencies.len());
         for (tree, child) in trees.iter_mut().zip(dependencies.iter_mut()) {
@@ -1250,11 +1255,11 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
                     None => Some(dep_id),
                     Some(kept) => kept.get(tree.id, dep_id),
                 };
-                let (false, Some(edge)) = (shipped, edge) else {
-                    continue;
-                };
-
-                dep_ids.push(edge);
+                match (shipped, edge) {
+                    (false, Some(edge)) => dep_ids.push(edge),
+                    (false, None) => skipped.push((tree.id, dep_id)),
+                    (true, _) => {}
+                }
             }
             let len: u32 = dep_ids.len() as u32 - off;
 
@@ -1262,7 +1267,11 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
             tree.dependencies.len = len;
         }
 
-        Ok(CleanResult { trees, dep_ids })
+        Ok(CleanResult {
+            trees,
+            dep_ids,
+            skipped,
+        })
     }
 }
 
@@ -1573,6 +1582,9 @@ impl Tree {
                         builder.served.push((dep_id, res_id));
                     }
                 }
+                // A later command could not tell which of the two is at the place.
+                HoistDependencyResult::Contested { .. }
+                    if !lockfile.is_local_declarer(parent_pkg_id) => {}
                 HoistDependencyResult::Contested { id } => {
                     builder.contested.insert((id, dependency.name_hash), ());
                     // The dependency gets no row but still gets a tree, so its own dependencies are
@@ -1778,6 +1790,21 @@ impl Tree {
         if let Some(&dep_id) = builder.placed.get(&(this.id, dependency.name_hash)) {
             let dep = &deps[dep_id as usize];
             let res_id = builder.resolutions[dep_id as usize];
+
+            if !(dep.name).eql(dependency.name, builder.buf(), builder.buf()) {
+                let lockfile = builder.lockfile;
+                let [a, b] = [dep, dependency].map(|it| bstr::BStr::new(lockfile.str(&it.name)));
+                builder.log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "dependencies \"{}\" and \"{}\" cannot be installed together",
+                        bun_core::fmt::for_terminal(a),
+                        bun_core::fmt::for_terminal(b),
+                    ),
+                );
+                return HoistDependencyResult::DependencyLoop; // 3
+            }
 
             // A dependency that Bun installs never resolves to a row that a tarball ships. The
             // exception is a peer, which shares the bundled copy.

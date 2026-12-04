@@ -749,6 +749,9 @@ pub struct Linker<'a> {
     // linking each tree.
     pub seen: Option<&'a mut StringHashMap<()>>,
 
+    /// Which names to link. `None` means all of them.
+    pub wants: Option<&'a dyn Fn(&[u8]) -> bool>,
+
     pub node_modules_path: &'a ZStr,
 
     /// Used for generating relative paths
@@ -840,6 +843,10 @@ impl<'a> Linker<'a> {
         global: bool,
         target_needs_resolved_containment_check: bool,
     ) {
+        if (self.wants).is_some_and(|wants| !wants(path::basename(abs_dest))) {
+            return;
+        }
+
         debug_assert!(path::is_absolute(abs_target.as_bytes()));
         debug_assert!(path::is_absolute(abs_dest.as_bytes()));
         debug_assert!(abs_target.as_bytes()[abs_target.as_bytes().len() - 1] != SEP);
@@ -1581,6 +1588,7 @@ pub(crate) fn link_free_bins(
             target_node_modules_path: None,
             target_package_name: folder,
             seen: Some(&mut seen),
+            wants: None,
             node_modules_path: &node_modules_path,
             package_name: folder,
             global_bin_path: global_bin_path.unwrap_or(ZStr::EMPTY),
@@ -1597,7 +1605,7 @@ pub(crate) fn link_free_bins(
 /// Bins of a package's dependency that the hoisted tree gives to another package.
 #[derive(Clone)]
 pub struct BinConflict {
-    package_id: PackageID,
+    pub(crate) package_id: PackageID,
     alias: String,
     node_modules: Box<[u8]>,
     names: Vec<Box<[u8]>>,
@@ -1825,6 +1833,38 @@ fn for_each_bin_name(
     }
 }
 
+/// Links the bins that `wants(folder, name)` of the packages that are `placed` in `node_modules`.
+pub(crate) fn link_names(
+    lockfile: &Lockfile,
+    node_modules: &Path,
+    placed: impl Iterator<Item = (DependencyID, PackageID)>,
+    wants: impl Fn(&[u8], &[u8]) -> bool,
+) {
+    let mut seen = StringHashMap::default();
+    for (row, package_id) in placed {
+        let bin = lockfile.packages.items_bin()[package_id as usize];
+        let package_name = lockfile.str(&lockfile.buffers.dependencies[row as usize].name);
+        if bin.tag != Tag::None {
+            Linker {
+                bin,
+                target_node_modules_path: None,
+                target_package_name: package_name,
+                seen: Some(&mut seen),
+                wants: Some(&|name| wants(package_name, name)),
+                node_modules_path: node_modules,
+                package_name,
+                global_bin_path: ZStr::EMPTY,
+                string_buf: lockfile.buffers.string_bytes.as_slice(),
+                extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
+                is_behind_link: None,
+                err: None,
+                skipped_due_to_missing_bin: false,
+            }
+            .link(false);
+        }
+    }
+}
+
 /// Links `conflicts` into the `node_modules/.bin` of `cwd`, except for names in `env_path`.
 pub(crate) fn link_conflicting_bins(
     lockfile: &Lockfile,
@@ -1858,6 +1898,7 @@ pub(crate) fn link_conflicting_bins(
             target_node_modules_path: Some(&conflict.node_modules),
             target_package_name: package_name,
             seen: Some(&mut seen),
+            wants: None,
             node_modules_path: &node_modules_path,
             package_name,
             global_bin_path: ZStr::EMPTY,

@@ -13,7 +13,9 @@ use crate::PackageManager;
 use crate::bin_real as bin;
 use crate::lockfile::tree;
 use crate::package_install;
-use crate::package_installer::{DeferredLinks, NodeModulesFolder, PackageInstaller, TreeContext};
+use crate::package_installer::{
+    DeferredLinks, NodeModulesFolder, PackageInstaller, Rounds, TreeContext,
+};
 use crate::package_manager::{self, WorkspaceFilter};
 use crate::package_manager_real::run_tasks::{Caller, run_tasks};
 use crate::prune::LinkedNodeModules;
@@ -122,6 +124,7 @@ pub(crate) fn install_hoisted_packages(
     packages_to_install: Option<&[PackageID]>,
 ) -> crate::Result<package_install::Summary> {
     analytics::features::hoisted_bun_install.fetch_add(1, Ordering::Relaxed);
+    crate::borrowed_names::release_for_others(&this.lockfile);
 
     let mgr_ptr: *mut PackageManager = this;
     // SAFETY: `mgr_ptr` is freshly derived from the unique `&mut` fn param;
@@ -133,7 +136,9 @@ pub(crate) fn install_hoisted_packages(
     let original_trees = this.lockfile.buffers.trees.clone();
     let original_tree_dep_ids = this.lockfile.buffers.hoisted_dependencies.clone();
 
-    let places = {
+    let tree::Hoisted {
+        places, skipped, ..
+    } = {
         // `lockfile` is `Box<Lockfile>` so the heap object
         // is disjoint from the `PackageManager` struct; snapshot raw `*mut
         // Lockfile` and `*mut Log` first so `filter` can hold `&mut Lockfile`
@@ -146,15 +151,13 @@ pub(crate) fn install_hoisted_packages(
         // SAFETY: `log` is the always-live logger backref (never null);
         // `mgr_ptr` see shadow-reborrow above.
         unsafe {
-            (*lockfile_ptr)
-                .filter(
-                    &mut *log,
-                    &mut *mgr_ptr,
-                    install_root_dependencies,
-                    workspace_filters,
-                    packages_to_install,
-                )?
-                .places
+            (*lockfile_ptr).filter(
+                &mut *log,
+                &mut *mgr_ptr,
+                install_root_dependencies,
+                workspace_filters,
+                packages_to_install,
+            )?
         }
     };
     // SAFETY: `mgr_ptr` is the provenance root derived from the unique `&mut`
@@ -355,6 +358,16 @@ pub(crate) fn install_hoisted_packages(
                 summary: &mut summary,
                 successfully_installed: Bitset::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,
+                rounds: Rounds::Unknown,
+                skipped_rows: skipped,
+                rows_with_tree: {
+                    let buffers = &lockfile_ref.buffers;
+                    let mut rows = Bitset::init_empty(buffers.dependencies.len())?;
+                    for tree in buffers.trees.iter().skip(1) {
+                        rows.set(tree.dependency_id as usize);
+                    }
+                    rows
+                },
                 completed_trees,
                 pending_install_count: 0,
                 trees: 'trees: {

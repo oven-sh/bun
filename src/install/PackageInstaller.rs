@@ -1,3 +1,4 @@
+use core::cell::LazyCell;
 use core::ops::DerefMut;
 use core::sync::atomic::Ordering;
 
@@ -13,8 +14,10 @@ use bun_sys::{Dir, Fd};
 
 use crate::bin_real as bin;
 use crate::bin_real::Bin;
+use crate::borrowed_names::{self, Names, Round};
 use crate::bun_fs::FileSystem;
 use crate::bun_progress::NodeId;
+use crate::cache_publish::RenameRetry;
 
 use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess, UnfinishedScripts};
 // `Lockfile` here is the in-crate `crate::lockfile::Lockfile` (the
@@ -48,6 +51,19 @@ pub struct PendingLifecycleScript {
     pub(crate) dependency_id: DependencyID,
     pub(crate) tree_id: lockfile::tree::Id,
     pub(crate) optional: bool,
+}
+
+/// Of the scripts of dependencies.
+pub(crate) enum Rounds {
+    /// None is waiting yet.
+    Unknown,
+    /// None starts before `trees` are complete.
+    Awaiting { names: Names, trees: Bitset },
+    Running {
+        names: Names,
+        round: Round,
+        held_trees: Bitset,
+    },
 }
 
 pub struct PackageInstaller<'a> {
@@ -97,6 +113,10 @@ pub struct PackageInstaller<'a> {
     /// the tree ids a tree depends on before it can run the lifecycle scripts of it's immediate dependencies
     pub(crate) tree_ids_to_trees_the_id_depends_on: bun_collections::DynamicBitSetList,
     pub(crate) pending_lifecycle_scripts: Vec<PendingLifecycleScript>,
+    pub(crate) rounds: Rounds,
+    /// See `tree::Hoisted::skipped`.
+    pub(crate) skipped_rows: Vec<(lockfile::tree::Id, DependencyID)>,
+    pub(crate) rows_with_tree: Bitset,
     pub(crate) unfinished_scripts: UnfinishedScripts,
     pub(crate) direct_packages: bun_ptr::BackRef<DynamicBitSet>,
 
@@ -153,55 +173,59 @@ fn may_fold(name: &[u8]) -> bool {
         .any(|byte| byte.is_ascii_uppercase() || !byte.is_ascii())
 }
 
+/// Trees that may share a directory with another tree.
+pub(crate) fn shared_trees(lockfile: &Lockfile) -> Bitset {
+    let trees = lockfile.buffers.trees.as_slice();
+    let dependencies = lockfile.buffers.dependencies.as_slice();
+    let string_buf = lockfile.buffers.string_bytes.as_slice();
+    let resolutions = lockfile.packages.items_resolution();
+    // The package whose `node_modules` a tree is, if its folder can be a link to it.
+    let local_package = |tree: &Tree| -> Option<usize> {
+        let package_id = *lockfile
+            .buffers
+            .resolutions
+            .get(tree.dependency_id as usize)?;
+        let resolution = resolutions.get(package_id as usize)?;
+        (!resolution.tag.can_enqueue_install_task()).then_some(package_id as usize)
+    };
+
+    let mut seen = Bitset::init_empty(resolutions.len()).unwrap_or_oom();
+    let mut seen_twice = Bitset::init_empty(resolutions.len()).unwrap_or_oom();
+    // The root's is tree 0.
+    if !resolutions.is_empty() {
+        seen.set(0);
+    }
+    for package_id in trees.iter().filter_map(&local_package) {
+        if seen.is_set(package_id) {
+            seen_twice.set(package_id);
+        }
+        seen.set(package_id);
+    }
+
+    // A parent tree comes before its children.
+    let mut shared_trees = Bitset::init_empty(trees.len()).unwrap_or_oom();
+    for tree in trees {
+        if (tree.parent != lockfile::tree::INVALID_ID
+            && (shared_trees.is_set(tree.parent as usize)
+                || may_fold(tree.folder_name(dependencies, string_buf))))
+            || local_package(tree).is_some_and(|package_id| seen_twice.is_set(package_id))
+        {
+            shared_trees.set(tree.id as usize);
+        }
+    }
+    shared_trees
+}
+
 impl DeferredLinks {
     /// Each is an open directory.
     const MAX_TREES: usize = 64;
 
     pub(crate) fn init(lockfile: &Lockfile) -> DeferredLinks {
-        let trees = lockfile.buffers.trees.as_slice();
-        let dependencies = lockfile.buffers.dependencies.as_slice();
-        let string_buf = lockfile.buffers.string_bytes.as_slice();
-        let resolutions = lockfile.packages.items_resolution();
-        // The package whose `node_modules` a tree is, if its folder can be a link to it.
-        let local_package = |tree: &Tree| -> Option<usize> {
-            let package_id = *lockfile
-                .buffers
-                .resolutions
-                .get(tree.dependency_id as usize)?;
-            let resolution = resolutions.get(package_id as usize)?;
-            (!resolution.tag.can_enqueue_install_task()).then_some(package_id as usize)
-        };
-
-        let mut seen = Bitset::init_empty(resolutions.len()).unwrap_or_oom();
-        let mut seen_twice = Bitset::init_empty(resolutions.len()).unwrap_or_oom();
-        // The root's is tree 0.
-        if !resolutions.is_empty() {
-            seen.set(0);
-        }
-        for package_id in trees.iter().filter_map(&local_package) {
-            if seen.is_set(package_id) {
-                seen_twice.set(package_id);
-            }
-            seen.set(package_id);
-        }
-
-        // A parent tree comes before its children.
-        let mut shared_trees = Bitset::init_empty(trees.len()).unwrap_or_oom();
-        for tree in trees {
-            if (tree.parent != lockfile::tree::INVALID_ID
-                && (shared_trees.is_set(tree.parent as usize)
-                    || may_fold(tree.folder_name(dependencies, string_buf))))
-                || local_package(tree).is_some_and(|package_id| seen_twice.is_set(package_id))
-            {
-                shared_trees.set(tree.id as usize);
-            }
-        }
-
         DeferredLinks {
             jobs: Vec::new(),
             events: Vec::new(),
             tree_dirs: Vec::new(),
-            shared_trees,
+            shared_trees: shared_trees(lockfile),
         }
     }
 }
@@ -473,15 +497,22 @@ pub(crate) fn remove_placed_package(
     tree_id: lockfile::tree::Id,
     alias: &[u8],
 ) {
+    if let Some(held) = borrowed_names::held_part_of(lockfile, tree_id) {
+        remove_package(&held, alias);
+    }
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let Some(Ok(node_modules)) =
-        abs_node_modules_path(lockfile, string_buf, tree_id).map(|path| Dir::open(&path))
-    else {
-        return;
-    };
+    if let Some(path) = abs_node_modules_path(lockfile, string_buf, tree_id)
+        && let Ok(node_modules) = Dir::open(&path)
+    {
+        remove_package(&node_modules, alias);
+        borrowed_names::prune_bins(path, &node_modules);
+    }
+}
+
+fn remove_package(node_modules: &Dir, alias: &[u8]) {
     // Rename first: a delete can stop midway, and a half-deleted package must not pass `verify`.
     let moved = package_install::move_aside(
-        &node_modules,
+        node_modules,
         &bun_core::ZBox::from_bytes(alias),
         bun_core::fast_random(),
     );
@@ -489,13 +520,28 @@ pub(crate) fn remove_placed_package(
         drop(old);
     } else {
         // If the rename fails, delete the files `verify` reads first.
-        if let Some(package) = crate::prune::descend(&node_modules, alias) {
+        if let Some(package) = crate::prune::descend(node_modules, alias) {
             let _ = package.delete_tree(b"package.json");
             let _ = package.delete_tree(package_install::BUN_TAG);
         }
         let _ = node_modules.delete_tree(alias);
     }
-    crate::prune::prune_bins(&node_modules);
+}
+
+/// Like `remove_package`, but leaves its `node_modules`.
+fn remove_own_files(node_modules: &Dir, alias: &[u8]) {
+    let name = bun_core::ZBox::from_bytes(alias);
+    let Some(old) = package_install::move_aside(node_modules, &name, bun_core::fast_random())
+    else {
+        return remove_package(node_modules, alias);
+    };
+    let [from, to] = [old.as_bytes(), alias].map(|it| Path::from_parts(&[it, b"node_modules"]));
+    if ([old.as_bytes(), &from].iter())
+        .all(|it| crate::prune::lstat_kind(node_modules, it) == bun_sys::EntryKind::Directory)
+        && bun_sys::mkdirat(node_modules, &name, 0o755).is_ok()
+    {
+        let _ = RenameRetry::new().rename(node_modules.fd(), &from, node_modules.fd(), &to);
+    }
 }
 
 /// Only checks the path rules. Used for the name of the project itself, of a workspace, or of a
@@ -781,6 +827,7 @@ impl<'a> PackageInstaller<'a> {
                     string_buf,
                     extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
                     seen: Some(&mut self.seen_bin_links),
+                    wants: None,
                     target_node_modules_path: target_node_modules_path_opt
                         .as_deref()
                         .map(ZStr::as_bytes),
@@ -895,15 +942,122 @@ impl<'a> PackageInstaller<'a> {
     }
 
     pub(crate) fn run_available_scripts(&mut self, log_level: Options::LogLevel) {
+        // See `link_remaining_bins`.
+        let bins_wait = || {
+            (self.trees.iter().enumerate())
+                .any(|(id, tree)| tree.binaries.count() > 0 && self.completed_trees.is_set(id))
+        };
+        if self.pending_lifecycle_scripts.is_empty() || bins_wait() {
+            return;
+        }
+        let is_linked = self.completed_trees.count() == self.trees.len();
+        if !self.enter_round(is_linked, log_level) {
+            return;
+        }
         let mut i: usize = self.pending_lifecycle_scripts.len();
         while i > 0 {
             i -= 1;
-            if !self.can_run_scripts(self.pending_lifecycle_scripts[i].tree_id) {
+            let entry = &self.pending_lifecycle_scripts[i];
+            if !self.is_in_round(entry) || !self.can_run_scripts(entry.tree_id) {
                 continue;
             }
             let entry = self.pending_lifecycle_scripts.swap_remove(i);
             self.spawn_scripts(entry, log_level);
         }
+    }
+
+    fn is_in_round(&self, entry: &PendingLifecycleScript) -> bool {
+        match &self.rounds {
+            Rounds::Unknown => !entry.list.is_dependency,
+            Rounds::Awaiting { .. } => false,
+            Rounds::Running { names, round, .. } => {
+                names.round(self.lockfile(), entry.tree_id, entry.dependency_id) == *round
+            }
+        }
+    }
+
+    /// True if `node_modules` is prepared for the scripts that are `is_in_round`.
+    fn enter_round(&mut self, is_linked: bool, log_level: Options::LogLevel) -> bool {
+        let (lockfile, manager) = (self.lockfile(), self.manager());
+        let pending = &self.pending_lifecycle_scripts;
+        if let Rounds::Unknown = self.rounds {
+            if pending.iter().all(|entry| !entry.list.is_dependency) {
+                return is_linked;
+            }
+            let also_trusted = self.trusted_dependencies_from_update_requests.keys();
+            let names = Names::of_install(manager, also_trusted);
+            let trees = names.trees_to_link_first(lockfile);
+            self.rounds = Rounds::Awaiting { names, trees };
+        }
+        self.rounds = match core::mem::replace(&mut self.rounds, Rounds::Unknown) {
+            Rounds::Awaiting { mut names, trees }
+                if is_linked || trees.subset_of(&self.completed_trees) =>
+            {
+                for entry in pending {
+                    let id = lockfile.buffers.resolutions[entry.dependency_id as usize];
+                    names.trust_tools(lockfile, id, entry.list.cwd.as_bytes());
+                }
+                Rounds::Running {
+                    round: names.first_round(lockfile),
+                    names,
+                    held_trees: Bitset::init_empty(self.trees.len()).unwrap_or_oom(),
+                }
+            }
+            rounds @ (Rounds::Unknown | Rounds::Awaiting { .. } | Rounds::Running { .. }) => rounds,
+        };
+        let mut places: Vec<_> = (pending.iter())
+            .filter(|entry| is_linked || self.are_trees_complete(entry.tree_id))
+            .map(|entry| (entry.tree_id, entry.dependency_id))
+            .collect();
+        let Rounds::Running {
+            names,
+            round,
+            held_trees,
+        } = &mut self.rounds
+        else {
+            return false;
+        };
+        let round_of = |&(id, row): &(_, _)| names.round(lockfile, id, row);
+        if is_linked
+            && let Some(next) = places.iter().map(round_of).min()
+            && next != *round
+        {
+            if (manager.pending_lifecycle_script_tasks).load(Ordering::Relaxed) > 0
+                && (next != Round::Project || borrowed_names::is_held())
+            {
+                return false;
+            }
+            let restored = match next {
+                Round::Project => borrowed_names::release(),
+                Round::First | Round::InStrangers | Round::Alone(..) => {
+                    borrowed_names::put_back_between_rounds()
+                }
+            };
+            self.summary.fail += u32::from(restored.is_err());
+            *round = next;
+            held_trees.set_all(false);
+        }
+        places.retain(|place| round_of(place) == *round);
+        if *round == Round::Project || places.iter().all(|&(id, _)| held_trees.is_set(id as usize))
+        {
+            return true;
+        }
+        let skipped = &self.skipped_rows;
+        let Err(err) = borrowed_names::hold_in_trees(lockfile, skipped, names, &places, held_trees)
+        else {
+            return true;
+        };
+        let failed: Vec<_> = (self.pending_lifecycle_scripts)
+            .extract_if(.., |entry| {
+                places.contains(&(entry.tree_id, entry.dependency_id))
+            })
+            .collect();
+        for entry in failed {
+            let name = &entry.list.package_name;
+            remove_placed_package(lockfile, entry.tree_id, name);
+            self.on_scripts_error(log_level, "spawn life-cycle", name, err);
+        }
+        false
     }
 
     fn spawn_scripts(&mut self, mut entry: PendingLifecycleScript, log_level: Options::LogLevel) {
@@ -916,6 +1070,9 @@ impl<'a> PackageInstaller<'a> {
                 entry.tree_id,
                 entry.dependency_id,
             );
+            if let Rounds::Running { names, .. } = &self.rounds {
+                names.retain_commands(&mut entry.list.bin_conflicts);
+            }
         }
         if let Err(err) = self.manager_mut().spawn_package_lifecycle_scripts(
             entry.list,
@@ -1038,20 +1195,33 @@ impl<'a> PackageInstaller<'a> {
     }
 
     pub(crate) fn complete_remaining_scripts(&mut self, log_level: Options::LogLevel) {
-        for entry in core::mem::take(&mut self.pending_lifecycle_scripts) {
-            // Don't use `sleep`, which only returns once every script has exited. One script
-            // exiting is enough to make room.
-            self.manager_mut().sleep_until(|manager| {
-                manager.report_slow_lifecycle_scripts();
-                // .monotonic is okay because this value isn't modified from any other thread.
-                // (Scripts are spawned on this thread.)
-                LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
-                    < manager.options.max_concurrent_lifecycle_scripts
-            });
+        while !self.pending_lifecycle_scripts.is_empty() {
+            if !self.enter_round(true, log_level) {
+                self.wait_for_scripts(log_level);
+                continue;
+            }
+            let (now, later) = (core::mem::take(&mut self.pending_lifecycle_scripts).into_iter())
+                .partition(|entry| self.is_in_round(entry));
+            self.pending_lifecycle_scripts = later;
+            for entry in now {
+                // Don't use `sleep`, which only returns once every script has exited. One script
+                // exiting is enough to make room.
+                self.manager_mut().sleep_until(|manager| {
+                    manager.report_slow_lifecycle_scripts();
+                    // .monotonic is okay because this value isn't modified from any other thread.
+                    // (Scripts are spawned on this thread.)
+                    LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
+                        < manager.options.max_concurrent_lifecycle_scripts
+                });
 
-            self.spawn_scripts(entry, log_level);
+                self.spawn_scripts(entry, log_level);
+            }
         }
+        self.wait_for_scripts(log_level);
+        self.summary.fail += u32::from(borrowed_names::release().is_err());
+    }
 
+    fn wait_for_scripts(&mut self, log_level: Options::LogLevel) {
         // .monotonic is okay because this value isn't modified from any other thread.
         while self
             .manager()
@@ -1074,11 +1244,17 @@ impl<'a> PackageInstaller<'a> {
 
     /// Check if a tree is ready to start running lifecycle scripts
     fn can_run_scripts(&self, scripts_tree_id: lockfile::tree::Id) -> bool {
-        let deps = self.tree_ids_to_trees_the_id_depends_on.at(scripts_tree_id);
         // .monotonic is okay because this value isn't modified from any other thread.
-        (deps.subset_of(&self.completed_trees) || deps.eql(&self.completed_trees))
+        self.are_trees_complete(scripts_tree_id)
             && LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
                 < self.manager().options.max_concurrent_lifecycle_scripts
+    }
+
+    /// The tree, and the ones above and below it.
+    fn are_trees_complete(&self, id: lockfile::tree::Id) -> bool {
+        let (completed, trees) = (&self.completed_trees, &self.lockfile().buffers.trees);
+        (self.tree_ids_to_trees_the_id_depends_on.at(id)).subset_of(completed)
+            && Self::can_install_package_for_tree(completed, trees, id)
     }
 
     /// A tree can start installing packages when the parent has installed all its packages. If the parent
@@ -2263,6 +2439,60 @@ impl<'a> PackageInstaller<'a> {
         }
     }
 
+    /// Deletes what the tarball of `owner` has where a dependency goes. Nothing replaces it if the
+    /// dependency is skipped or fails.
+    fn clear_places_in(&self, destination: &Dir, owner: DependencyID) {
+        let lockfile = self.lockfile();
+        let name_of = |row| lockfile.str(&lockfile.buffers.dependencies[row as usize].name);
+        let has_bundle = LazyCell::new(|| {
+            crate::prune::descend(destination, name_of(owner))
+                .is_some_and(|package| borrowed_names::has_bundle(&package))
+        });
+        let tree_id = self.node_modules.tree_id;
+        self.for_each_place_in(destination, tree_id, owner, |shipped, tree_id, row| {
+            let id = lockfile.buffers.resolutions[row as usize];
+            if *has_bundle
+                && lockfile.packages.items_resolution()[id as usize].can_enqueue_install_task()
+                && !self.skipped_rows.contains(&(tree_id, row))
+            {
+                // It has the versions that the rest of the bundle hides.
+                remove_own_files(shipped, name_of(row));
+                self.for_each_place_in(shipped, tree_id, row, |inside, _, row| {
+                    remove_package(inside, name_of(row));
+                });
+            } else {
+                remove_package(shipped, name_of(row));
+            }
+        });
+    }
+
+    /// `owner` is in `node_modules`, the folder of the tree `parent`.
+    fn for_each_place_in(
+        &self,
+        node_modules: &Dir,
+        parent: lockfile::tree::Id,
+        owner: DependencyID,
+        visit: impl Fn(&Dir, lockfile::tree::Id, DependencyID),
+    ) {
+        let lockfile = self.lockfile();
+        let name = lockfile.str(&lockfile.buffers.dependencies[owner as usize].name);
+        if self.rows_with_tree.is_set(owner as usize)
+            && let path = Path::from_parts(&[name, b"node_modules"])
+            && let Some(shipped) = crate::prune::open_real_subdir(node_modules, &path)
+        {
+            // Also the tree of a row that this install leaves out, if `owner` has taken its place.
+            for tree in (lockfile.buffers.trees.iter())
+                .filter(|it| it.parent == parent && it.dependency_id == owner)
+            {
+                let kept = (tree.dependencies).get(&lockfile.buffers.hoisted_dependencies);
+                let skipped = (self.skipped_rows.iter()).filter(|it| it.0 == tree.id);
+                for &row in kept.iter().chain(skipped.map(|it| &it.1)) {
+                    visit(&shipped, tree.id, row);
+                }
+            }
+        }
+    }
+
     /// What follows the files of a package in the current tree.
     fn finish_install(
         &mut self,
@@ -2285,8 +2515,6 @@ impl<'a> PackageInstaller<'a> {
             };
         }
         let alias = self.lockfile().buffers.dependencies.as_slice()[dependency_id as usize].name;
-        #[cfg(windows)]
-        let _ = destination_fd;
 
         match install_result {
             package_install::InstallResult::Success => {
@@ -2314,6 +2542,10 @@ impl<'a> PackageInstaller<'a> {
                         pkg_name.slice(string_buf!()),
                         resolution,
                     );
+
+                if !is_trusted && resolution.can_enqueue_install_task() {
+                    self.clear_places_in(Dir::borrow(&destination_fd), dependency_id);
+                }
 
                 if resolution.tag != resolution::Tag::Root
                     && (resolution.tag == resolution::Tag::Workspace || is_trusted)

@@ -15,6 +15,8 @@ use crate::process::Status;
 static CHILDREN: AtomicU32 = AtomicU32::new(0);
 /// A Ctrl+C arrived while `CHILDREN > 0` and was left to them.
 static RECEIVED: AtomicBool = AtomicBool::new(false);
+/// See `Child::enter_waking`.
+static WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// Process-lifetime; the handler is inert while no `Child` is alive. Not
 /// inherited by children: a caught signal resets to `SIG_DFL` on exec, and a
@@ -23,13 +25,17 @@ pub fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         #[cfg(unix)]
-        // SAFETY: zeroed sigaction + a handler fn is a valid disposition.
+        // SAFETY: zeroed sigaction + a handler fn is a valid disposition, and `old` is writable.
         unsafe {
             let mut sa: libc::sigaction = bun_core::ffi::zeroed();
             sa.sa_sigaction = handler as *const () as usize;
             sa.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&raw mut sa.sa_mask);
-            libc::sigaction(libc::SIGINT, &raw const sa, core::ptr::null_mut());
+            let mut old: libc::sigaction = bun_core::ffi::zeroed();
+            libc::sigaction(libc::SIGINT, core::ptr::null(), &raw mut old);
+            if WAKE.get().is_none() || old.sa_sigaction != libc::SIG_IGN {
+                libc::sigaction(libc::SIGINT, &raw const sa, core::ptr::null_mut());
+            }
         }
         #[cfg(windows)]
         {
@@ -41,19 +47,26 @@ pub fn install() {
 #[cfg(unix)]
 extern "C" fn handler(sig: core::ffi::c_int) {
     if CHILDREN.load(Ordering::SeqCst) > 0 {
-        RECEIVED.store(true, Ordering::SeqCst);
-        return;
+        return receive();
     }
+    bun_core::Output::source::stdio::restore();
     bun_core::Global::raise_default_action(sig);
 }
 
 #[cfg(windows)]
 extern "system" fn handler(ctrl_type: bun_sys::windows::DWORD) -> bun_sys::windows::BOOL {
     if ctrl_type == bun_sys::windows::CTRL_C_EVENT && CHILDREN.load(Ordering::SeqCst) > 0 {
-        RECEIVED.store(true, Ordering::SeqCst);
+        receive();
         return bun_sys::windows::TRUE;
     }
     bun_sys::windows::FALSE
+}
+
+fn receive() {
+    RECEIVED.store(true, Ordering::SeqCst);
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
 }
 
 /// A live foreground child. Enter before spawning so there is no window in
@@ -63,6 +76,14 @@ impl Child {
     pub fn enter() -> Self {
         CHILDREN.fetch_add(1, Ordering::SeqCst);
         Self(())
+    }
+
+    /// For a process that only has to clean up first. `wake` runs in the signal handler. A SIGINT
+    /// that is ignored stays ignored.
+    pub fn enter_waking(wake: fn()) -> Self {
+        WAKE.get_or_init(|| wake);
+        install();
+        Self::enter()
     }
 
     pub fn alive() -> u32 {
@@ -78,6 +99,10 @@ impl Drop for Child {
 /// Whether a Ctrl+C was left to the children since the last call.
 pub fn take_received() -> bool {
     RECEIVED.swap(false, Ordering::SeqCst)
+}
+
+pub fn was_received() -> bool {
+    RECEIVED.load(Ordering::SeqCst)
 }
 
 /// `status` is that of a `Child` that just exited: did a Ctrl+C we left to it

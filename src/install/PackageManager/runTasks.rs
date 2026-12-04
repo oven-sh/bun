@@ -26,7 +26,7 @@ use super::{
 };
 use crate::isolated_install::installer as store_installer;
 use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _};
-use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess};
+use crate::lifecycle_script_runner::InstallCtx;
 use crate::network_task::{Authorization, ForTarballError, add_error_or_warning, stored_string};
 use crate::package_manifest_map::Value as ManifestEntry;
 use bun_core::fmt::PathSep;
@@ -206,6 +206,7 @@ pub(crate) fn run_tasks(
     install_peer: bool,
     log_level: Options::LogLevel,
 ) -> crate::Result<()> {
+    let _ = crate::borrowed_names::exit_after_ctrl_c();
     // `Cell<bool>` so `FinishPass` below can read it via `&self`
     // while the loop body sets it — no raw-ptr provenance dance needed.
     let has_updated_this_run = Cell::new(false);
@@ -309,13 +310,8 @@ pub(crate) fn run_tasks(
             }
         }
 
-        // Relaxed is enough, because scripts are spawned and reaped on this thread.
-        while LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
-            < manager.options.max_concurrent_lifecycle_scripts
-        {
-            let Some(entry_id) = installer.pending_lifecycle_scripts.pop_front() else {
-                break;
-            };
+        while let Some(entry_id) = installer.next_script() {
+            installer.pending_lifecycle_scripts.pop_front();
             let node_id = installer.store.entries.items_node_id()[entry_id.get() as usize];
             let dep_id = installer.store.nodes.items_dep_id()[node_id.get() as usize];
             let pkg_id = installer.store.nodes.items_pkg_id()[node_id.get() as usize];
@@ -323,15 +319,21 @@ pub(crate) fn run_tasks(
             let list_val = (installer.tasks[entry_id.get() as usize].scripts.as_deref())
                 .expect("a queued entry has a scripts list")
                 .clone();
-            let spawn_res = manager.spawn_package_lifecycle_scripts(
-                list_val,
-                optional,
-                false,
-                Some(InstallCtx::Isolated {
-                    entry_id,
-                    installer: installer_ptr,
-                }),
-            );
+            let held = match list_val.is_dependency {
+                true => installer.hold_borrowed_names(manager),
+                false => Ok(()),
+            };
+            let spawn_res = held.and_then(|()| {
+                manager.spawn_package_lifecycle_scripts(
+                    list_val,
+                    optional,
+                    false,
+                    Some(InstallCtx::Isolated {
+                        entry_id,
+                        installer: installer_ptr,
+                    }),
+                )
+            });
             if let Err(err) = spawn_res {
                 // Relaxed is enough, because the task was popped from the queue and isn't running
                 // anymore.

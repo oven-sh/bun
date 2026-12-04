@@ -1722,6 +1722,10 @@ pub(crate) fn pack(
     ctx.bundled_deps = get_bundled_deps(&json.root, "bundledDependencies")
         .or_else(|| get_bundled_deps(&json.root, "bundleDependencies"))
         .unwrap_or_default();
+    if !ctx.bundled_deps.is_empty() && bun_install::borrowed_names::is_incomplete() {
+        Output::err_generic("node_modules is incomplete until the next bun install", ());
+        Global::crash();
+    }
 
     let mut workspace_manifests =
         needs_workspace_manifests(json.root).then(|| WorkspaceManifests::load(ctx.manager));

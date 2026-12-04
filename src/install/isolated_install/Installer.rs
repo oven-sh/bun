@@ -22,9 +22,11 @@ use super::store::{self, Store};
 use super::store::{EntryColumns as _, NodeColumns as _};
 use super::symlinker::{self, Symlinker};
 use crate::bin_real;
+use crate::borrowed_names::{self, Names, WaitingLinks};
 use crate::bun_fs;
 use crate::bun_progress::NodeId;
 use crate::cache_publish::{RenameError, RenameRetry};
+use crate::lifecycle_script_runner::LifecycleScriptSubprocess;
 use crate::lockfile::package;
 use crate::lockfile_real::package::PackageColumns as _;
 use crate::package_install::{
@@ -92,6 +94,11 @@ pub struct Installer<'a> {
 
     /// Main-thread only: see `release_members`.
     pub(crate) held_members: Option<Vec<StoreEntryId>>,
+
+    /// From `hold_borrowed_names` to `release_borrowed_names`, which wait until no task runs.
+    pub(crate) waiting_links: Option<WaitingLinks>,
+    /// `store` leaves out a part of the project.
+    pub(crate) is_filtered: bool,
 
     /// Main-thread only: see `leave_out_entry`.
     pub(crate) left_out_entries: Vec<StoreEntryId>,
@@ -546,10 +553,98 @@ impl<'a> Installer<'a> {
             .as_ref()
             .is_some_and(|held| !held.is_empty() && held.len() == pending)
         {
+            self.release_borrowed_names();
             for entry_id in self.held_members.take().unwrap_or_default() {
                 self.on_task_blocked(entry_id);
             }
         }
+    }
+
+    /// See `Names::trust_tools`.
+    fn trusted_sources(&self) -> impl Iterator<Item = StoreEntryId> {
+        ((0..self.tasks.len() as u32).map(StoreEntryId::from)).filter(|&entry_id| {
+            self.resolution(entry_id).tag != ResolutionTag::Npm
+                && !self.is_member(entry_id)
+                && self.is_trusted(entry_id)
+        })
+    }
+
+    /// If it can start. The first one waits for the `trusted_sources`.
+    pub(crate) fn next_script(&self) -> Option<StoreEntryId> {
+        let steps = self.store.entries.items_step();
+        (self.pending_lifecycle_scripts.front().copied()).filter(|_| {
+            // Relaxed is enough, because scripts are spawned and reaped on this thread.
+            LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
+                < self.manager().options.max_concurrent_lifecycle_scripts
+                && (self.waiting_links.is_some()
+                    || self.trusted_sources().all(|id| {
+                        steps[id.get() as usize].load(Ordering::Acquire) != Step::LinkPackage as u32
+                    }))
+        })
+    }
+
+    /// Main thread, before a script of a dependency starts.
+    pub(crate) fn hold_borrowed_names(&mut self, manager: &PackageManager) -> crate::Result<()> {
+        if self.waiting_links.is_none() {
+            self.tasks_in_flight.wait();
+            let lockfile = &*manager.lockfile;
+            let also_trusted = self.trusted_dependencies_from_update_requests.keys();
+            let mut names = Names::of_install(manager, also_trusted);
+            for entry_id in self.trusted_sources() {
+                let id = self.store.ids(entry_id).pkg_id;
+                names.trust_tools(lockfile, id, &self.abs_store_path(entry_id)?);
+            }
+            let whole = (self.is_filtered)
+                .then(|| super::build_whole_store(manager, lockfile))
+                .transpose()?;
+            self.waiting_links = Some(borrowed_names::hold_in_store(
+                lockfile,
+                names,
+                self.store,
+                whole.as_ref(),
+                self.is_new_bun_modules,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Main thread, once the tasks of all dependencies are done.
+    pub(crate) fn release_borrowed_names(&mut self) {
+        self.tasks_in_flight.wait();
+        self.summary.fail += u32::from(borrowed_names::release().is_err());
+        let Some(waiting) = self.waiting_links.take() else {
+            return;
+        };
+
+        // `None`: it had nothing to do, or has failed.
+        let has_linked = |this: &Self, id: StoreEntryId| {
+            !matches!(this.tasks[id.get() as usize].result, Result::None)
+        };
+        let (store, lockfile) = (self.store, self.lockfile());
+        for &(to, row) in &waiting.hoisted {
+            if has_linked(self, to) && self.resolution(to).can_enqueue_install_task() {
+                let name = lockfile.str(&lockfile.buffers.dependencies[row as usize].name);
+                let _ = Self::link_hidden_name(store, lockfile, to, name, false);
+            }
+        }
+        let mut dependents = vec![StoreEntryId::ROOT];
+        dependents.extend(waiting.from.iter().map(|&(from, _)| from));
+        dependents.dedup();
+        for dependent in dependents {
+            if has_linked(self, dependent)
+                && let Err(err) = self
+                    .symlink_dependencies(dependent, symlinker::Strategy::ExpectExisting, false)
+                    .map_err(TaskError::SymlinkDependencies)
+                    .and_then(|_| self.link_dependency_bins(dependent))
+            {
+                self.manager().increment_pending_tasks(1);
+                self.on_task_fail(dependent, &err);
+            }
+        }
+    }
+
+    fn link_waits(&self, from: StoreEntryId, dep_id: DependencyID) -> bool {
+        (self.waiting_links.as_ref()).is_some_and(|links| links.from.contains(&(from, dep_id)))
     }
 
     fn is_member(&self, entry_id: StoreEntryId) -> bool {
@@ -1185,7 +1280,7 @@ impl Task {
                             .bin_links(entry_id)
                             .map_err(crate::Error::from)
                             .and_then(|mut links| {
-                                installer.link_bins(&mut links, pkg_id, own_name, false)
+                                installer.link_bins(&mut links, pkg_id, own_name, None, false)
                             })
                             .map_err(TaskError::Binaries)?;
                     }
@@ -1812,6 +1907,10 @@ impl<'a> Installer<'a> {
                     .filter(move |key| key.entry_id == entry_id)
                     .map(|key| key.dep_id),
             )
+            .filter(move |&dep_id| {
+                (self.waiting_links.as_ref())
+                    .is_none_or(|links| !links.hoisted.contains(&(entry_id, dep_id)))
+            })
             .map(move |dep_id| lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name))
     }
 
@@ -2019,6 +2118,9 @@ impl<'a> Installer<'a> {
 
         let mut changed = Relink::Unchanged;
         for dep in self.store.entries.items_dependencies()[entry_id.get() as usize].slice() {
+            if self.link_waits(entry_id, dep.dep_id) {
+                continue;
+            }
             let dep_name = dependencies[dep.dep_id as usize].name.slice(string_buf);
 
             dest.truncate(base_len);
@@ -2185,6 +2287,7 @@ impl<'a> Installer<'a> {
             .slice()
             .iter()
             .filter(|dep| pkg_bins[store.ids(dep.entry_id).pkg_id as usize].tag != bin::Tag::None)
+            .filter(|dep| !self.link_waits(parent_entry_id, dep.dep_id))
             .collect();
         bun_collections::index_sort::sort_slice_by(&mut deps_with_bins, |a, b| {
             let [a, b] = [a, b].map(|dep| {
@@ -2205,6 +2308,8 @@ impl<'a> Installer<'a> {
                 .map_err(|err| TaskError::Binaries(err.into()))?;
         }
 
+        let waiting =
+            (self.waiting_links.as_ref()).filter(|_| parent_entry_id == StoreEntryId::ROOT);
         for dep in deps_with_bins {
             let pkg_id = store.ids(dep.entry_id).pkg_id;
             let global = parent_entry_id == StoreEntryId::ROOT && self.manager().options.global;
@@ -2215,7 +2320,13 @@ impl<'a> Installer<'a> {
             }
 
             let alias = dependencies[dep.dep_id as usize].name.slice(string_buf);
-            if let Err(err) = self.link_bins(&mut links, pkg_id, alias, global) {
+            let wants = |command: &[u8]| {
+                waiting.is_none_or(|waiting| waiting.may_link(lockfile, alias, command))
+            };
+            // `release_borrowed_names` links them again.
+            if let Err(err) = self.link_bins(&mut links, pkg_id, alias, Some(&wants), global)
+                && waiting.is_none()
+            {
                 failed.push((dep.entry_id, err));
             }
         }
@@ -2249,6 +2360,7 @@ impl<'a> Installer<'a> {
         links: &mut BinLinks,
         pkg_id: PackageID,
         package_name: &[u8],
+        wants: Option<&dyn Fn(&[u8]) -> bool>,
         global: bool,
     ) -> crate::Result<()> {
         let lockfile = self.lockfile();
@@ -2284,6 +2396,7 @@ impl<'a> Installer<'a> {
             string_buf: lockfile.buffers.string_bytes.as_slice(),
             extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
             seen: Some(&mut links.seen),
+            wants,
             target_node_modules_path,
             node_modules_path: &links.node_modules_path,
             is_behind_link: links.is_behind_link,
@@ -2791,7 +2904,7 @@ struct BinLinks {
 /// `buf` is the project's directory. Appends the path of a workspace. On Windows, the path of a
 /// workspace outside the project is normalized, because the `..` in the path of a new link isn't
 /// resolved there. Elsewhere the kernel resolves it, also when the project is behind a symlink.
-fn append_workspace_path(buf: &mut Path, workspace_path: &[u8]) {
+pub(crate) fn append_workspace_path(buf: &mut Path, workspace_path: &[u8]) {
     if cfg!(not(windows)) || !crate::bin::path_climbs_out(workspace_path) {
         return buf.push(workspace_path);
     }

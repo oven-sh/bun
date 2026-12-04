@@ -1272,6 +1272,7 @@ impl<'s> Program<'s> {
             context_sensitive_functions: Default::default(),
             context_sensitivity_visits: Default::default(),
             augmentation_ranges: Default::default(),
+            file_without_augmentation: Default::default(),
             unwind_to: usize::MAX,
             lowest_to_start_over: 0,
             failed_restart_search: FailedRestartSearch::default(),
@@ -2412,6 +2413,8 @@ pub struct Checker<'p, 's> {
     context_sensitivity_visits: std::cell::Cell<u64>,
     /// The ranges of the outermost `declare module "m"` and `declare global` of these files, in order.
     augmentation_ranges: std::cell::RefCell<FxHashMap<FileId, Box<[hir::TextRange]>>>,
+    /// The last file that `is_in_augmentation` was asked about and that has none.
+    file_without_augmentation: std::cell::Cell<Option<FileId>>,
     /// Set when a query was rejected for lack of stack. `enter` rejects every query while `stack` is
     /// higher than this. `usize::MAX` if no query was rejected. See `starts_over_from_lower`.
     unwind_to: usize,

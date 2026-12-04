@@ -2458,7 +2458,9 @@ impl<'p, 's> Checker<'p, 's> {
         let local = bound.symbol_of_expr(e);
         if local.is_some() {
             let sym = files.sym(file, local);
-            if let Some(export) = self.value_in_reach_of_augmentation(file, e, name, sym) {
+            if !self.hir(file).modules.is_empty()
+                && let Some(export) = self.value_in_reach_of_augmentation(file, e, name, sym)
+            {
                 return Ok(Some(export));
             }
             // `getSymbol`: an alias that doesn't resolve to a value doesn't match the value
@@ -2497,6 +2499,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// What `e` resolves to instead of `local`, which the binder found in `e`'s own file: in an augmentation, the
     /// exports of the module, namespace or enum it's merged with come before the names declared around it.
+    #[inline(never)]
     fn value_in_reach_of_augmentation(
         &self,
         file: FileId,
@@ -2516,12 +2519,13 @@ impl<'p, 's> Checker<'p, 's> {
         (found.file != file && found != local).then_some(found)
     }
 
-    /// Whether `pos` is in a `declare module "m"` or a `declare global`. It's asked for every identifier.
+    /// Whether `pos` is in a `declare module "m"` or a `declare global`. It's asked for every identifier of a file that
+    /// declares a module or a namespace.
     fn is_in_augmentation(&self, file: FileId, pos: u32) -> bool {
-        let hir = self.hir(file);
-        if hir.modules.is_empty() {
+        if self.file_without_augmentation.get() == Some(file) {
             return false;
         }
+        let hir = self.hir(file);
         let mut known = self.augmentation_ranges.borrow_mut();
         let ranges = known.entry(file).or_insert_with(|| {
             let augmentations = (hir.modules.iter())
@@ -2531,6 +2535,10 @@ impl<'p, 's> Checker<'p, 's> {
             ranges.dedup_by(|inner, outer| inner.end <= outer.end);
             ranges.into_boxed_slice()
         });
+        if ranges.is_empty() {
+            self.file_without_augmentation.set(Some(file));
+            return false;
+        }
         let before = ranges.partition_point(|loc| loc.pos <= pos);
         before > 0 && pos < ranges[before - 1].end
     }

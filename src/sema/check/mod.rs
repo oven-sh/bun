@@ -2572,7 +2572,7 @@ pub struct Checker<'p, 's> {
     eager: Vec<usize>,
     /// The entries of `eager` that represent the type of a parameter, read before TypeScript requests it.
     early_parameters: Vec<usize>,
-    /// How many parameters of the list being computed reached a limit early.
+    /// How many parameters of the list being computed reached a limit early, or have a type that isn't assigned yet.
     cut_parameters: u32,
     /// The entries of `eager` that represent the value assigned on the back edge of a loop in
     /// progress. TypeScript requests that value there as well. See `is_cycle_of_initializers`.

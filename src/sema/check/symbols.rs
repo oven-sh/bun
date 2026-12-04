@@ -2682,8 +2682,11 @@ impl<'p, 's> Checker<'p, 's> {
         // gets `t`.
         match left {
             // `isParameterOfContextSensitiveSignature`: `links.resolvedType` stays nil, and
-            // `assignBindingElementTypes` assigns the type from that of the pattern.
-            _ if is_unassigned || self.is_in_pattern_assigned_unknown(file, pat) => {}
+            // `assignBindingElementTypes` assigns the type from that of the pattern. A parameter list
+            // isn't stored with such a type either.
+            _ if is_unassigned || self.is_in_pattern_assigned_unknown(file, pat) => {
+                self.cut_parameters += u32::from(is_unassigned);
+            }
             Ok(stored) => {
                 self.p
                     .pat_types

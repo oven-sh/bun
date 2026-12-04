@@ -1,5 +1,5 @@
 // What a misplaced `export =` exports is still resolved. For that, a path that fails past its first name is checked,
-// and so is a class expression, without its members unless an import of the file itself gets there first.
+// and so is a class expression, without its members unless an import gets there first.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -208,6 +208,90 @@ const cases: Case[] = [
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(3,24): error TS2304: Cannot find name 'missing'.",
     ],
+  },
+  {
+    name: "a class that a file checked earlier imports",
+    files: {
+      "a.ts": "import './b';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
+      "b.ts": "import x from './a';\nx;\n",
+    },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+      "a.ts(3,34): error TS2304: Cannot find name 'missing'.",
+    ],
+  },
+  {
+    name: "a class that a file checked later imports",
+    files: {
+      "a.ts": "import x from './b';\nx;\n",
+      "b.ts": "import './a';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
+    },
+    errors: ["b.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "a class in a cycle of imports without names",
+    files: {
+      "a.ts": "import './b';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
+      "b.ts": "import './a';\nimport {} from './a';\nexport {};\n",
+    },
+    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+  },
+  {
+    name: "a class whose type a file checked earlier imports",
+    files: {
+      "a.ts": "import './b';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
+      "b.ts": "export let x: import('./a');\n",
+    },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+      "a.ts(3,34): error TS2304: Cannot find name 'missing'.",
+    ],
+  },
+  {
+    name: "a class that a file checked earlier exports again",
+    files: {
+      "a.ts": "import './b';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
+      "b.ts": "import './c';\nexport {};\n",
+      "c.ts": "export { default as q } from './a';\n",
+    },
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+      "a.ts(3,34): error TS2304: Cannot find name 'missing'.",
+    ],
+  },
+  {
+    name: "a class that a file checked earlier imports through another one",
+    files: {
+      "a.ts": "import './b';\nimport './c';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
+      "b.ts": "import { q } from './c';\nq;\n",
+      "c.ts": "export { default as q } from './a';\n",
+    },
+    errors: [
+      "a.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(4,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+      "a.ts(4,34): error TS2304: Cannot find name 'missing'.",
+    ],
+  },
+  {
+    name: "a class that the file itself imports",
+    files: {
+      "a.ts": "import x from './a';\nx;\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
+    },
+    errors: [
+      "a.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(4,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+      "a.ts(4,34): error TS2304: Cannot find name 'missing'.",
+    ],
+  },
+  {
+    name: "a class in a file that imports itself without names",
+    files: {
+      "a.ts": "import './a';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
+    },
+    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
   },
 ];
 

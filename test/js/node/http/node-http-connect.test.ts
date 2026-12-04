@@ -2644,36 +2644,32 @@ test.each([
 });
 
 // Node.js throws a TypeError for each of these assignments.
-test("the socket of a server's connection keeps a peer address that the program assigns", async () => {
-  const { promise: assigned, resolve: onAssigned, reject } = Promise.withResolvers<object>();
-  await using server = http.createServer((req, res) => {
-    try {
+test.each(["http", "https"] as const)(
+  "%s: the socket of a server's connection keeps a peer address that the program assigns",
+  async proto => {
+    const seen: object[] = [];
+    const listener: http.RequestListener = (req, res) => {
       const socket = req.socket as any;
       const before = { address: socket.remoteAddress, family: socket.remoteFamily, port: typeof socket.remotePort };
       socket.remoteAddress = "192.0.2.1";
       socket.remotePort = 7;
       socket.remoteFamily = "IPv6";
-      onAssigned({ before, address: socket.remoteAddress, port: socket.remotePort, family: socket.remoteFamily });
-    } catch (error) {
-      reject(error);
+      seen.push({ before, address: socket.remoteAddress, port: socket.remotePort, family: socket.remoteFamily });
+      res.end();
+    };
+    await using server = proto === "https" ? https.createServer(tlsCert, listener) : http.createServer(listener);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const options = { port: (server.address() as AddressInfo).port, host: "127.0.0.1", ca: tlsCert.cert };
+    // The sockets after the first get the accessors another way.
+    for (let i = 0; i < 3; i++) {
+      const client = proto === "https" ? tls.connect(options) : net.connect(options);
+      client.resume().write("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+      await once(client, "close");
     }
-    res.end();
-  });
-  await once(server.listen(0, "127.0.0.1"), "listening");
-  const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
-  try {
-    client.on("error", () => {}).resume();
-    client.write("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
-    expect(await assigned).toEqual({
-      before: { address: "127.0.0.1", family: "IPv4", port: "number" },
-      address: "192.0.2.1",
-      port: 7,
-      family: "IPv6",
-    });
-  } finally {
-    client.destroy();
-  }
-});
+    const before = { address: "127.0.0.1", family: "IPv4", port: "number" };
+    expect(seen).toEqual(Array(3).fill({ before, address: "192.0.2.1", port: 7, family: "IPv6" }));
+  },
+);
 
 // Every value is Node v26.3.0's.
 describe.each(["http", "https"] as const)("%s: the socket of a server's connection", proto => {

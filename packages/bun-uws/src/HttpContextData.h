@@ -81,6 +81,7 @@ private:
         struct us_socket_t *socket;
         /* A handler of that one ticks the loop (waitForPromise). */
         Parse *outer;
+        const char *endOfRead;
         /* The new owner already has what follows the request head in this read. */
         bool restOfReadTaken = false;
     };

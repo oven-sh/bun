@@ -456,6 +456,9 @@ private:
                 return s;
             }
         }
+        if constexpr (!IsNodeHttp) {
+            httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_PEER_SENT_ALL;
+        }
         /* Nor is anything parsed behind a complete response that closes the connection, while that response drains (onWritable closes then). */
         if (httpResponseData->isDrainingBeforeClose() && !httpResponseData->isConnectRequest) [[unlikely]] {
             return s;
@@ -465,7 +468,7 @@ private:
         ((AsyncSocket<SSL> *) s)->cork();
 
         /* Mark that we are inside the parser now */
-        typename HttpContextData<SSL>::Parse thisParse{s, httpContextData->parsing};
+        typename HttpContextData<SSL>::Parse thisParse{s, httpContextData->parsing, data + length};
         httpContextData->parsing = &thisParse;
         const bool wasIdle = httpResponseData->isIdle;
         httpResponseData->isIdle = false;
@@ -551,6 +554,7 @@ private:
                     httpResponseData->isIdle = false;
                 }
             } else {
+                [[maybe_unused]] const bool isFirstRequest = !(httpResponseData->state & HttpResponseData<SSL>::HTTP_STATUS_CALLED);
                 httpResponseData->beginResponse(httpResponseData->stateForRequest(httpRequest->isAncient()));
 
                 httpResponseData->requestBodyBudget = UINT64_MAX;
@@ -562,6 +566,9 @@ private:
                 if constexpr (!IsNodeHttp) {
                     if (httpResponseData->isConnectRequest || (httpResponseData->state & HttpResponseData<SSL>::HTTP_CLOSE_WHEN_IDLE)) [[unlikely]] {
                         httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+                    }
+                    if (isFirstRequest && httpResponseData->sawConnectionClose && !httpResponseData->isConnectRequest) [[unlikely]] {
+                        httpResponseData->state |= HttpResponseData<SSL>::HTTP_ONLY_REQUEST | (httpRequest->endsWithRead() ? HttpResponseData<SSL>::HTTP_PEER_SENT_ALL : 0);
                     }
                 }
 
@@ -652,6 +659,12 @@ private:
                         && httpResponseData->nodeHttpQueuedPipelinedCount == 0) {
                         httpResponseData->isIdle = true;
                     }
+                }
+            }
+
+            if constexpr (!IsNodeHttp) {
+                if (fin && data.length && (httpResponseData->state & HttpResponseData<SSL>::HTTP_ONLY_REQUEST) && data.data + data.length == httpContextData->parsing->endOfRead) [[unlikely]] {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_PEER_SENT_ALL;
                 }
             }
 

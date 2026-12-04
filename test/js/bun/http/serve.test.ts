@@ -4276,6 +4276,128 @@ describe("idle timeout with a forced sweep", () => {
         client.destroy();
       }
     });
+
+    const last = (framing = "") => `POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n${framing}\r\n`;
+    const twoBytes = last("Content-Length: 2\r\n");
+    describe.each(["right away", "later"])("that is sent %s", when => {
+      // The second write follows once the handler has the request.
+      it.each([
+        ["closes", "a last request", last(), ""],
+        ["closes", "an HTTP/1.0 request", "GET / HTTP/1.0\r\n\r\n", ""],
+        ["closes", "a last request with its body", twoBytes + "ab", ""],
+        ["waits", "a last request behind another one", "GET /first HTTP/1.1\r\nHost: x\r\n\r\n" + last(), ""],
+        ["waits", "a request that may not be the last", "GET / HTTP/1.1\r\nHost: x\r\n\r\n", ""],
+        ["waits", "a last request for a long body", last().replace("/", "/long"), ""],
+        ["waits", "a last request for a long header", last().replace("/", "/header"), ""],
+        ["waits", "a last request for a stream", last().replace("/", "/stream"), ""],
+        ["waits", "half of a body", twoBytes + "a", ""],
+        ["waits", "a chunked body that has not started", last("Transfer-Encoding: chunked\r\n"), ""],
+        ["waits", "bytes behind a last request", last() + "GET", ""],
+        ["waits", "bytes behind the body of a last request", twoBytes + "abGET", ""],
+        ...(when === "later"
+          ? [
+              ["closes", "a last request whose body follows", twoBytes, "ab"],
+              ["waits", "bytes that follow a last request", last(), "GET"],
+              ["waits", "bytes that follow a last request and are not read yet", last(), "GET"],
+              ["waits", "bytes behind a body that follows", twoBytes, "abGET"],
+            ]
+          : []),
+      ])("%s after %s", async (expected, name, first, second) => {
+        const arrived = Promise.withResolvers<void>();
+        const respond = Promise.withResolvers<void>();
+        const body = first.includes("/long") ? Buffer.alloc(100_000, "x") + "bye" : "bye";
+        async function* chunks() {
+          yield "x";
+          await new Promise(setImmediate);
+          yield "bye";
+        }
+        const headers = {
+          Connection: "close",
+          Pad: Buffer.alloc(first.includes("/header") ? 20_000 : 1, "x").toString(),
+        };
+        const bye = () => new Response(first.includes("/stream") ? chunks() : body, { headers });
+        using server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls: secure ? tls : undefined,
+          routes: { "/first": new Response(), "/fence": new Response() },
+          fetch: () => (arrived.resolve(), when === "later" ? respond.promise.then(bye) : bye()),
+        });
+        // The server has read what was sent before, and the client has seen what came of it.
+        const fence = () => fetch(new URL("/fence", server.url), { tls: { ca: tls.cert } }).then(res => res.text());
+        const client = halfOpenClient(server.port!, secure).setNoDelay(true);
+        try {
+          let reply = "";
+          client.on("data", data => (reply += data));
+          const ended = once(client, "end");
+          client.write(first);
+          await arrived.promise;
+          // The first fence can be accepted in the same batch as the client, ahead of the next read.
+          if (name.endsWith("not read yet")) await fence().then(() => client.write(second));
+          else if (second) await new Promise(resolve => client.write(second, resolve)).then(fence).then(fence);
+          respond.resolve();
+          await ended;
+          // A server that has closed resets the connection for these bytes.
+          for (let i = 0; i < (expected === "closes" ? 200 : 4) && !client.destroyed; i++) {
+            await new Promise(resolve => client.write("x", resolve)).then(fence);
+          }
+          expect({ reply: reply.includes("bye"), server: client.destroyed ? "closes" : "waits" }).toEqual({
+            reply: true,
+            server: expected,
+          });
+        } finally {
+          client.destroy();
+        }
+      });
+    });
+  });
+
+  // Linux only: elsewhere a connection is not read as it is accepted.
+  describe.skipIf(!isLinux)("an accept queue of connections that wait for the client's FIN", () => {
+    function serveClosing(work: () => void) {
+      const batches = { most: 0, current: 0 };
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch() {
+          if (++batches.current === 1) setImmediate(() => (batches.current = 0));
+          batches.most = Math.max(batches.most, batches.current);
+          work();
+          return new Response("bye", { headers: { Connection: "close" } });
+        },
+      });
+      return Object.assign(batches, { port: server.port!, [Symbol.dispose]: () => void server.stop(true) });
+    }
+    // `clients` at a time, each connects again once it has its answer.
+    const requests = (port: number, clients: number, each: number) => `
+      const open = socket => void socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+      await Promise.all(Array.from({ length: ${clients} }, async () => {
+        for (let i = 0; i < ${each}; i++) {
+          const { promise, resolve: close } = Promise.withResolvers();
+          await Bun.connect({ hostname: "127.0.0.1", port: ${port}, socket: { open, close, data() {} } });
+          await promise;
+        }
+      }));`;
+
+    it("is not followed for as long as the clients fill it again", async () => {
+      using batches = serveClosing(() => {
+        // Slower than the clients, so that the queue is never empty.
+        for (const until = Bun.nanoseconds() + 200_000; Bun.nanoseconds() < until;);
+      });
+      expect(await bunRun(["-e", requests(batches.port, 16, 20)])).toSpawn("");
+      expect(batches.most).toBeLessThanOrEqual(32 + 16);
+    });
+
+    it("is not held to the smallest batch", async () => {
+      // The clients fill the queue meanwhile.
+      using batches = serveClosing(() => void (batches.most === 1 && Bun.sleepSync(20)));
+      // A process that loses the CPU in the middle of a batch gets the smallest one.
+      for (let attempt = 0; attempt < 20 && batches.most <= 32; attempt++) {
+        batches.most = 0;
+        expect(await bunRun(["-e", requests(batches.port, 100, 1)])).toSpawn("");
+      }
+      expect(batches.most).toBeGreaterThan(32);
+    });
   });
 
   describe.each([0, 255])("a graceful stop() with idleTimeout: %d", idleTimeout => {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 53828f61c1bdb221a5b957762d80ead09f15336c17ca47289b7b6cd14f1d42e9.
+// Written against that file with the SHA-256 c45b30b12ab6552a01ba06c8a1e8ea8ef4448dac3745fe9bbd2b9dc93e231d8a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -983,6 +983,15 @@ Object.defineProperties(Server.prototype, {
     },
     set(this: $Node.HttpServer, value) {
       assignTLSOption(this, "_SNICallback", value);
+    },
+  },
+  _sharedCreds: {
+    configurable: true,
+    get(this: $Node.HttpServer) {
+      return this[tlsSymbol]?._sharedCreds;
+    },
+    set(this: $Node.HttpServer, value) {
+      assignTLSOption(this, "_sharedCreds", value);
     },
   },
 });
@@ -3228,7 +3237,7 @@ function onSocketTimeoutTimerExpired(this: $Node.HttpServerSocket) {
 
 let NetSocket: $Node.SocketConstructor | undefined;
 let TLSSocket: $Node.TLSSocketConstructor | undefined;
-let assignablePeerAddress: PropertyDescriptorMap | undefined;
+let assignablePeerAddress: object | undefined;
 let netSocketPrototype: object | undefined;
 // No method equals it. A saved side that is a function or an object is compared by its bits.
 const noMethod = {};
@@ -3256,11 +3265,11 @@ function loadNet(tls: $Node.HttpServerTLSOptions | null) {
     const resumeOfSocket = netSymbols.resumeOfSocket;
     netSocketResume = typeof resumeOfSocket === "function" ? resumeOfSocket : noMethod;
     netSocketSetTimeout = ownPrototype.setTimeout;
-    assignablePeerAddress = {
+    assignablePeerAddress = Object.create(null, {
       remoteAddress: assignablePeerMember("remoteAddress", "address"),
       remotePort: assignablePeerMember("remotePort", "port"),
       remoteFamily: assignablePeerMember("remoteFamily", "family"),
-    };
+    });
   }
   if (tls) TLSSocket ??= require("node:tls").TLSSocket;
 }
@@ -3302,13 +3311,13 @@ function nativeConnectionListener(server: $Node.HttpServer, socket: $Node.HttpSe
   const serverTimeout = server.timeout;
   if (serverTimeout && !(socket.timeout > 0 && socket.timeout < serverTimeout)) socket.setTimeout(serverTimeout);
   else socket._unrefTimer();
-  socket.on("timeout", socketOnTimeout);
   socket.parser = createServerParserShim(socket);
-  socket.on("error", socketOnError);
-  socket.on("close", nativeSocketOnClose);
-  socket.on("end", nativeSocketOnEnd);
   // uWS reads for the parser. The listener keeps the socket flowing like Node's, so that 'end' comes at the peer's FIN.
   socket.on("data", noopOnData);
+  socket.on("end", nativeSocketOnEnd);
+  socket.on("timeout", socketOnTimeout);
+  socket.on("error", socketOnError);
+  socket.on("close", nativeSocketOnClose);
   socket.on("resume", nativeSocketOnResume);
   socket.on("pause", onSocketPause);
   socket.on("newListener", unconsumeForListener);
@@ -3328,7 +3337,7 @@ function nativeConnectionListener(server: $Node.HttpServer, socket: $Node.HttpSe
   socket[kConnectionState] = undefined;
   socket[kHandedOff] = false;
   // In Node an assignment to one of these throws in strict mode. Here a server's socket has always kept the value.
-  Object.defineProperties(socket, assignablePeerAddress!);
+  socket[kHandle]!.copyAccessors(socket, assignablePeerAddress!);
   socket.$ownReadableState = socket._readableState;
   if (IS_COMPILED_AHEAD_OF_TIME) socket.$resumeUnlessFlowing = resumeUnlessFlowing;
 }
@@ -3450,10 +3459,15 @@ function closeWithConnection(
     emitClose(socket, isException);
   }
   http.onclose = function (this: $Node.NodeHTTPServerSocket, left?: $Node.HttpServerSocket) {
-    onclose.$call(this, left);
+    try {
+      onclose.$call(this, left);
+    } catch (error) {
+      setImmediate(emit);
+      throw error;
+    }
     emit();
   };
-  setImmediate(emit);
+  if (http.mayCloseLate) setImmediate(emit);
 }
 
 // Node's socketOnEnd. What becomes of a connection that uWS parses after a clean end is uWS's decision, right behind this.

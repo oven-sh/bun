@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fba6542db5d8dcd97e2c9cb9b202b2e31685cc89912757e51b3b8b3565497022.
+// Written against that file with the SHA-256 f9be07282d631ff0026161e2abd9bd1cbc8e34b0d28bfbe3639da9a4ba0e3f68.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -203,6 +203,7 @@ declare global {
       keepAliveInitialDelay?: number;
       typeOfService?: number;
       blockList?: BlockList;
+      secureContext?: SecureContext;
     }
 
     interface SocketConstructor {
@@ -489,7 +490,7 @@ interface InternalSocketHandler<Data> {
   timeout?(socket: $Node.SocketHandle<Data>): void;
   writeComplete?(socket: $Node.SocketHandle<Data>, status: number): void;
   session?(socket: $Node.SocketHandle<Data>, session: Uint8Array): void;
-  keylog?(socket: $Node.SocketHandle<Data>, line: Uint8Array): void;
+  keylog?(socket: $Node.SocketHandle<Data>, line: Uint8Array): null | undefined;
   alpnCallback?(
     socket: $Node.SocketHandle<Data>,
     servername: string | undefined,
@@ -1381,11 +1382,13 @@ const SocketHandlers = {
       self[kpendingSession] = session;
     }
   },
+  // null: nothing listens, so the lines that came with this one are dropped.
   keylog(socket, line) {
     const self = socket.data;
-    self.emit("keylog", line);
+    const isHeard = self.emit("keylog", line) !== false || tlsKeylogPath !== undefined;
     if (tlsKeylogPath !== undefined) appendTlsKeylog(tlsKeylogPath, line);
-    self.server?.emit?.("keylog", line, self);
+    const server = self.server;
+    return (server && server.emit?.("keylog", line, self) !== false) || isHeard ? undefined : null;
   },
   alpnCallback(socket: $Node.SocketHandle<$Node.TLSSocket>, servername, protocolsWire) {
     // Returns false when this server has no ALPNCallback (the native side
@@ -1705,6 +1708,10 @@ function onSocketTLSError(this: $Node.TLSSocket, err: Error) {
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1246-L1257
 function onSocketTLSClose(this: $Node.TLSSocket, hadError: boolean) {
+  if (this[khandshakeTimer]) {
+    clearTimeout(this[khandshakeTimer]);
+    this[khandshakeTimer] = undefined;
+  }
   if (hadError) return;
   if (!this._controlReleased && !this[kerrorEmitted]) {
     this[kerrorEmitted] = true;
@@ -1721,13 +1728,6 @@ function onHandshakeDeadline(socket: $Node.TLSSocket) {
 }
 
 // 'close' listener: `this` is the socket.
-function clearHandshakeTimeout(this: $Node.TLSSocket) {
-  if (this[khandshakeTimer]) {
-    clearTimeout(this[khandshakeTimer]);
-    this[khandshakeTimer] = undefined;
-  }
-}
-
 function initAcceptedTLSSocket(server: $Node.NetServer, socket: $Node.TLSSocket) {
   socket[kerrorEmitted] = false;
   socket.on("_tlsError", onSocketTLSError);
@@ -1742,7 +1742,6 @@ function initAcceptedTLSSocket(server: $Node.NetServer, socket: $Node.TLSSocket)
   // stalls mid-handshake.
   timer.unref?.();
   socket[khandshakeTimer] = timer;
-  socket.once("close", clearHandshakeTimeout);
 }
 // Node.js-compatible onconnection: assigned to server._handle.onconnection in
 // kRealListen and invoked from SocketHandlers.open with `this` bound to the
@@ -1769,6 +1768,7 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
   const _socket = new SClass!({
     allowHalfOpen: self.allowHalfOpen,
     highWaterMark: self.highWaterMark,
+    secureContext: SClass === Socket ? undefined : (self as $Node.TLSServer)._sharedCreds,
   });
   _socket.isServer = true;
   // Use the server's normalized fields so the per-socket flag agrees with the
@@ -2334,13 +2334,6 @@ Socket.prototype[kAttach] = function (socket: $Node.SocketHandle<$Node.Socket>) 
   }
   this._handle = socket;
   this.connecting = false;
-
-  if (!this[kupgraded]) {
-    // this is not actually emitted on nodejs when socket used on the connection
-    // this is already emmited on non-TLS socket and on TLS socket is emmited secureConnect after handshake
-    this.emit("connect", this);
-    this.emit("ready");
-  }
 };
 
 Socket.prototype[kCloseRawConnection] = function (this: $Node.Socket) {

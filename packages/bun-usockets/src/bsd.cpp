@@ -1042,6 +1042,22 @@ int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd) {
     return bsd_would_block() ? LIBUS_QUEUED_INPUT_NONE : LIBUS_QUEUED_INPUT_ERROR;
 }
 
+int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd) {
+#if defined(__linux__)
+    struct tcp_info info;
+    socklen_t len = sizeof(info);
+    /* tcp_get_info() puts it there for a listener. */
+    return getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) == 0 ? (int) info.tcpi_unacked : -1;
+#elif defined(SO_LISTENQLEN)
+    int length;
+    socklen_t len = sizeof(length);
+    return getsockopt(fd, SOL_SOCKET, SO_LISTENQLEN, &length, &len) == 0 ? length : -1;
+#else
+    (void) fd;
+    return -1;
+#endif
+}
+
 int bsd_peer_ended(LIBUS_SOCKET_DESCRIPTOR fd) {
 #ifdef _WIN32
     WSAPOLLFD p = { .fd = fd, .events = POLLRDNORM };

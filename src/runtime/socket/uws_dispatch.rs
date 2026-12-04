@@ -212,7 +212,7 @@ unsafe extern "C" fn us_dispatch_ssl_raw_tap(
     s.as_mut_ptr()
 }
 
-/// A session or a keylog line that BoringSSL delivered inside `SSL_read` / `SSL_do_handshake`, for either TLS engine. Returns 0 once the socket has closed or reconnected.
+/// A session or a keylog line that BoringSSL delivered inside `SSL_read` / `SSL_do_handshake`, for either TLS engine. Returns 0 once the socket has closed or reconnected, or if nothing listens for keylog lines.
 ///
 /// # Safety
 /// `bun_socket` is the live `TLSSocket` its `on_open` gave to `us_ssl_set_bun_socket`, and `data` points to `len` readable bytes.
@@ -228,12 +228,13 @@ pub(crate) unsafe extern "C" fn us_dispatch_tls_event(
     // SAFETY: fn contract.
     let slice = unsafe { core::slice::from_raw_parts(data, len as usize) };
     let entered = tls.socket.get();
+    let mut is_heard = true;
     crate::dispatch::fold(if is_keylog != 0 {
-        tls.clone().on_keylog(slice)
+        tls.clone().on_keylog(slice).map(|it| is_heard = it)
     } else {
         tls.clone().on_session(slice)
     });
-    c_int::from(!entered.is_detached() && tls.socket.get().socket == entered.socket)
+    c_int::from(is_heard && !entered.is_detached() && tls.socket.get().socket == entered.socket)
 }
 
 /// The name check of the verify step for a Bun socket, over either TLS engine: a `US_IDENTITY_*` verdict.

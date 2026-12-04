@@ -366,12 +366,12 @@ static void ssl_hand_over_events(SSL *ssl) {
   void *bun_socket = rare->bun_socket;
   auto events = std::move(rare->pending_head);
   rare->pending_tail = NULL;
-  int is_open = bun_socket != NULL;
+  int goes_on = bun_socket != NULL;
   /* Sessions first, then keylog lines. */
   for (int is_keylog = 0; is_keylog <= 1; is_keylog++) {
-    for (struct us_ssl_pending_event_t *event = events.get(); event && is_open; event = event->next) {
+    for (struct us_ssl_pending_event_t *event = events.get(); event && goes_on; event = event->next) {
       if (event->is_keylog != is_keylog) continue;
-      is_open = us_dispatch_tls_event(bun_socket, is_keylog, event->data, event->length);
+      goes_on = us_dispatch_tls_event(bun_socket, is_keylog, event->data, event->length);
     }
   }
 }

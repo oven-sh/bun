@@ -190,6 +190,16 @@ public:
         }
     }
 
+    /* Nothing says that the peer sends more. A close_notify or a stray CRLF can still follow, so the response has to fit TCP's initial window: a reset then finds none of it unsent. */
+    bool canCloseWithoutLingering(HttpResponseData<SSL> *httpResponseData) {
+        using Data = HttpResponseData<SSL>;
+        if ((httpResponseData->state & (Data::HTTP_PEER_SENT_ALL | Data::HTTP_WRITE_CALLED)) != Data::HTTP_PEER_SENT_ALL || httpResponseData->headerBytes + httpResponseData->offset > 8 * 1024 || httpResponseData->readPauseReasons) {
+            return false;
+        }
+        const bool wasJustRead = !SSL && HttpContext<SSL>::getSocketContextDataS((us_socket_t *) this)->isParsing((us_socket_t *) this);
+        return wasJustRead || us_socket_queued_input((us_socket_t *) this) != LIBUS_QUEUED_INPUT_DATA;
+    }
+
     /* The connection's last byte is out. Whatever the peer still sends must not reset the connection under it, so Bun.serve lingers. node:http closes, like Node's destroySoon(). */
     void closeAfterLastByte() {
         if (HttpContext<SSL>::fromSocket((us_socket_t *) this)->isNodeHttp()) {
@@ -206,7 +216,12 @@ public:
             /* A TLS socket still delivers what the peer sends ahead of its close_notify. In this state onData drops it. */
             HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
             httpResponseData->state = (httpResponseData->state | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) & ~HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
-            us_socket_close_lingering((us_socket_t *) this);
+            if (canCloseWithoutLingering(httpResponseData)) {
+                Super::shutdown();
+                Super::close();
+            } else {
+                us_socket_close_lingering((us_socket_t *) this);
+            }
         }
     }
 
@@ -703,6 +718,7 @@ public:
             break;
         }
 
+        httpResponseData->headerBytes += (uint32_t) (key.length() + value.length());
         writeHeaderLine(key, value);
         return this;
     }

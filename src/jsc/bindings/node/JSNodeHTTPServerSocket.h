@@ -94,6 +94,7 @@ public:
     void halfClose();
     /* The FIN of socket.end() has left. It waits for bytes that are still queued. */
     bool finSent() const;
+    bool mayCloseLate() const;
 
     /* Closes the connection if uWS counts it as idle (HttpResponse::closeIfIdle). Returns whether it closed it. */
     bool closeIfIdle();

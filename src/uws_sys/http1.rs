@@ -161,6 +161,12 @@ extern "C" fn Bun__Http1Request__isHttp10(request: &Request<'_>) -> bool {
     request.is_http_1_0()
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn Bun__Http1Request__endsWithRead(request: &Request<'_>) -> bool {
+    !request.has_transfer_encoding()
+        && request.after_head().len() as u64 == request.content_length().unwrap_or(0)
+}
+
 /// `NO_CONTENT_LENGTH` (Utilities.h) if there is none.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__Http1Request__contentLength(request: &Request<'_>) -> u64 {

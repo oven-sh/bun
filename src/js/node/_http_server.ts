@@ -560,6 +560,15 @@ Object.defineProperties(Server.prototype, {
       assignTLSOption(this, "_SNICallback", value);
     },
   },
+  _sharedCreds: {
+    configurable: true,
+    get() {
+      return this[tlsSymbol]?._sharedCreds;
+    },
+    set(value) {
+      assignTLSOption(this, "_sharedCreds", value);
+    },
+  },
 });
 
 Object.defineProperty(Server.prototype, "listening", {
@@ -2446,11 +2455,11 @@ function assignablePeerMember(name, member) {
 function loadNet(tls) {
   if (NetSocket === undefined) {
     NetSocket = require("node:net").Socket;
-    assignablePeerAddress = {
+    assignablePeerAddress = Object.create(null, {
       remoteAddress: assignablePeerMember("remoteAddress", "address"),
       remotePort: assignablePeerMember("remotePort", "port"),
       remoteFamily: assignablePeerMember("remoteFamily", "family"),
-    };
+    });
   }
   if (tls) TLSSocket ??= require("node:tls").TLSSocket;
 }
@@ -2492,16 +2501,28 @@ function nativeConnectionListener(server: Server, socket) {
   const serverTimeout = server.timeout;
   if (serverTimeout && !(socket.timeout > 0 && socket.timeout < serverTimeout)) socket.setTimeout(serverTimeout);
   else socket._unrefTimer();
-  socket.on("timeout", socketOnTimeout);
   socket.parser = createServerParserShim(socket);
-  socket.on("error", socketOnError);
-  socket.on("close", nativeSocketOnClose);
-  socket.on("end", nativeSocketOnEnd);
   // uWS reads for the parser. The listener keeps the socket flowing like Node's, so that 'end' comes at the peer's FIN.
   socket.on("data", noopOnData);
-  socket.on("resume", nativeSocketOnResume);
-  socket.on("pause", onSocketPause);
-  socket.on("newListener", unconsumeForListener);
+  socket.on("end", nativeSocketOnEnd);
+  if (socket._eventsCount !== 2) {
+    socket.on("timeout", socketOnTimeout);
+    socket.on("error", socketOnError);
+    socket.on("close", nativeSocketOnClose);
+    socket.on("resume", nativeSocketOnResume);
+    socket.on("pause", onSocketPause);
+    socket.on("newListener", unconsumeForListener);
+  } else {
+    // What on() would store: nothing listens for these on a net.Socket that the program hasn't seen yet.
+    const events = socket._events;
+    events.timeout = socketOnTimeout;
+    events.error = socketOnError;
+    events.close = nativeSocketOnClose;
+    events.resume = nativeSocketOnResume;
+    events.pause = onSocketPause;
+    events.newListener = unconsumeForListener;
+    socket._eventsCount = 8;
+  }
   socket.removeAllListeners = removeAllListeners;
   socket.setEncoding = socketSetEncoding;
   socket._onTimeout = onSocketTimeoutTimerExpired;
@@ -2518,7 +2539,7 @@ function nativeConnectionListener(server: Server, socket) {
   socket[kConnectionState] = undefined;
   socket[kHandedOff] = false;
   // In Node an assignment to one of these throws in strict mode. Here a server's socket has always kept the value.
-  Object.defineProperties(socket, assignablePeerAddress);
+  socket[kHandle].copyAccessors(socket, assignablePeerAddress);
 }
 
 // Node stores functions of its own in socket.on and its like for this: https://github.com/nodejs/node/blob/v26.5.0/lib/_http_server.js#L1432-L1448
@@ -2612,10 +2633,15 @@ function closeWithConnection(emitClose, socket, isException) {
     emitClose(socket, isException);
   }
   http.onclose = function (left) {
-    onclose.$call(this, left);
+    try {
+      onclose.$call(this, left);
+    } catch (error) {
+      setImmediate(emit);
+      throw error;
+    }
     emit();
   };
-  setImmediate(emit);
+  if (http.mayCloseLate) setImmediate(emit);
 }
 
 // Node's socketOnEnd. What becomes of a connection that uWS parses after a clean end is uWS's decision, right behind this.

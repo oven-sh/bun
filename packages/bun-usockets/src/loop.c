@@ -19,6 +19,7 @@
 #include "internal/internal.h"
 #include "quic.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -667,7 +668,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 
                     /* Todo: stop timer if any */
 
-                    int accepted = 0;
+                    int accepted = 0, lingering = 0, last = INT_MAX;
                     const uint64_t start = us_internal_monotonic_ns();
                     const uint64_t budget = start - loop->data.accept_batches_ns - listen_socket->last_batch_ns;
                     const uint64_t deadline = start + (budget < MAX_ACCEPT_BATCH_NS ? budget : MAX_ACCEPT_BATCH_NS);
@@ -722,7 +723,13 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             break;
                         }
 
-                    } while ((++accepted < MIN_ACCEPTS_PER_BATCH || us_internal_monotonic_ns() < deadline) &&
+                        /* Only the poll gives these descriptors back, so they pile up if the peers that were just answered fill the queue again. */
+                        if (s && s->lingering && ++lingering == MIN_ACCEPTS_PER_BATCH) {
+                            const int queued = bsd_accept_queue_length(us_poll_fd(p));
+                            if (queued >= 0) last = accepted + queued;
+                        }
+
+                    } while ((++accepted < MIN_ACCEPTS_PER_BATCH || (accepted <= last && us_internal_monotonic_ns() < deadline)) &&
                              (client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
                     loop->data.accept_batches_ns += us_internal_monotonic_ns() - start;
                 }

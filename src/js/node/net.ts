@@ -175,7 +175,7 @@ interface TLSConnectOptions {
 interface InternalSocketHandler<Data> extends SocketHandler<Data> {
   writeComplete?(socket: Socket<Data>, status: number): void;
   session?(socket: Socket<Data>, session: Buffer): void;
-  keylog?(socket: Socket<Data>, line: Buffer): void;
+  keylog?(socket: Socket<Data>, line: Buffer): null | undefined;
   alpnCallback?(
     socket: Socket<Data>,
     servername: string | undefined,
@@ -1001,11 +1001,13 @@ const SocketHandlers = {
       self[kpendingSession] = session;
     }
   },
+  // null: nothing listens, so the lines that came with this one are dropped.
   keylog(socket, line) {
     const self = socket.data;
-    self.emit("keylog", line);
+    const isHeard = self.emit("keylog", line) !== false || tlsKeylogPath !== undefined;
     if (tlsKeylogPath !== undefined) appendTlsKeylog(tlsKeylogPath, line);
-    self.server?.emit?.("keylog", line, self);
+    const server = self.server;
+    return (server && server.emit?.("keylog", line, self) !== false) || isHeard ? undefined : null;
   },
   alpnCallback(socket: Socket<TLSSocketInstance>, servername, protocolsWire) {
     // Returns false when this server has no ALPNCallback (the native side
@@ -1325,6 +1327,10 @@ function onSocketTLSError(err) {
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1246-L1257
 function onSocketTLSClose(hadError) {
+  if (this[khandshakeTimer]) {
+    clearTimeout(this[khandshakeTimer]);
+    this[khandshakeTimer] = undefined;
+  }
   if (hadError) return;
   if (!this._controlReleased && !this[kerrorEmitted]) {
     this[kerrorEmitted] = true;
@@ -1341,13 +1347,6 @@ function onHandshakeDeadline(socket) {
 }
 
 // 'close' listener: `this` is the socket.
-function clearHandshakeTimeout() {
-  if (this[khandshakeTimer]) {
-    clearTimeout(this[khandshakeTimer]);
-    this[khandshakeTimer] = undefined;
-  }
-}
-
 function initAcceptedTLSSocket(server, socket) {
   socket[kerrorEmitted] = false;
   socket.on("_tlsError", onSocketTLSError);
@@ -1362,7 +1361,6 @@ function initAcceptedTLSSocket(server, socket) {
   // stalls mid-handshake.
   timer.unref?.();
   socket[khandshakeTimer] = timer;
-  socket.once("close", clearHandshakeTimeout);
 }
 // Node.js-compatible onconnection: assigned to server._handle.onconnection in
 // kRealListen and invoked from SocketHandlers.open with `this` bound to the
@@ -1389,6 +1387,7 @@ function onconnection(err, clientHandle) {
   const _socket = new SClass({
     allowHalfOpen: self.allowHalfOpen,
     highWaterMark: self.highWaterMark,
+    secureContext: SClass === Socket ? undefined : self._sharedCreds,
   }) as SocketInstance;
   _socket.isServer = true;
   // Use the server's normalized fields so the per-socket flag agrees with the
@@ -1943,13 +1942,6 @@ Socket.prototype[kAttach] = function (socket) {
   }
   this._handle = socket;
   this.connecting = false;
-
-  if (!this[kupgraded]) {
-    // this is not actually emitted on nodejs when socket used on the connection
-    // this is already emmited on non-TLS socket and on TLS socket is emmited secureConnect after handshake
-    this.emit("connect", this);
-    this.emit("ready");
-  }
 };
 
 Socket.prototype[kCloseRawConnection] = function () {

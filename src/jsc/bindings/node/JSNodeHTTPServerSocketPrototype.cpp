@@ -3,7 +3,9 @@
 #include "AsyncContextFrame.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
+#include <JavaScriptCore/GetterSetter.h>
 #include <JavaScriptCore/JSCJSValueInlines.h>
+#include <JavaScriptCore/StructureInlines.h>
 #include <wtf/text/WTFString.h>
 #include <cmath>
 
@@ -35,12 +37,14 @@ JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketFinishParsing);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParser);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParserAfterRead);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCloseIfIdle);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCopyAccessors);
 JSC_DECLARE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterResponse);
 JSC_DECLARE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterDuplex);
 JSC_DECLARE_CUSTOM_SETTER(jsNodeHttpServerSocketSetterDuplex);
 JSC_DECLARE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterCloseError);
 JSC_DECLARE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterPeerEnded);
 JSC_DECLARE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterFinSent);
+JSC_DECLARE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterMayCloseLate);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketLeaveHttp);
 
 JSC_DEFINE_CUSTOM_SETTER(noOpSetter, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName propertyName))
@@ -65,9 +69,11 @@ static const JSC::HashTableValue JSNodeHTTPServerSocketPrototypeTableValues[] = 
     { "detachParserAfterRead"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketDetachParserAfterRead, 0 } },
     { "finishParsing"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketFinishParsing, 0 } },
     { "closeIfIdle"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketCloseIfIdle, 0 } },
+    { "copyAccessors"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketCopyAccessors, 2 } },
     { "closeError"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly), JSC::NoIntrinsic, { JSC::HashTableValue::GetterSetterType, jsNodeHttpServerSocketGetterCloseError, noOpSetter } },
     { "peerEnded"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly), JSC::NoIntrinsic, { JSC::HashTableValue::GetterSetterType, jsNodeHttpServerSocketGetterPeerEnded, noOpSetter } },
     { "finSent"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly), JSC::NoIntrinsic, { JSC::HashTableValue::GetterSetterType, jsNodeHttpServerSocketGetterFinSent, noOpSetter } },
+    { "mayCloseLate"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly), JSC::NoIntrinsic, { JSC::HashTableValue::GetterSetterType, jsNodeHttpServerSocketGetterMayCloseLate, noOpSetter } },
     { "leaveHttp"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketLeaveHttp, 1 } },
 };
 
@@ -171,6 +177,46 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParserAfterRead, (J
     return JSValue::encode(JSC::jsUndefined());
 }
 
+// Object.defineProperties() reads three descriptors and allocates three GetterSetters for each connection.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCopyAccessors, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* to = callFrame->argument(0).getObject();
+    auto* from = callFrame->argument(1).getObject();
+    if (!to || !from || from->structure()->isCompiledStructure()) [[unlikely]] {
+        return JSValue::encode(JSC::jsUndefined());
+    }
+    struct Accessor {
+        JSC::Identifier name;
+        JSC::GetterSetter* getterSetter;
+        unsigned attributes;
+    };
+    std::array<Accessor, 3> accessors;
+    size_t count = 0;
+    from->structure()->forEachProperty(vm, [&](const JSC::PropertyTableEntry& entry) {
+        if (entry.attributes() & JSC::PropertyAttribute::Accessor) {
+            accessors[count++] = { JSC::Identifier::fromUid(vm, entry.key()), uncheckedDowncast<JSC::GetterSetter>(from->getDirect(entry.offset())), entry.attributes() };
+        }
+        return count < accessors.size();
+    });
+    for (auto& [name, getterSetter, attributes] : std::span(accessors).first(count)) {
+        auto* structure = to->structure();
+        JSC::PropertyOffset offset;
+        // An object of this structure has taken this property before.
+        if (to->type() == JSC::FinalObjectType && !structure->isCompiledStructure() && !structure->isDictionary()
+            && JSC::Structure::addPropertyTransitionToExistingStructure(structure, name, attributes, offset)) [[likely]] {
+            to->putDirectNonIndexAccessor(vm, name, getterSetter, attributes);
+            continue;
+        }
+        JSC::PropertyDescriptor descriptor;
+        descriptor.setAccessorDescriptor(getterSetter, attributes);
+        to->methodTable()->defineOwnProperty(to, globalObject, name, descriptor, true);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    return JSValue::encode(JSC::jsUndefined());
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketFinishParsing, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
@@ -210,6 +256,15 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterFinSent, (JSC::JSGlobalObje
         return JSValue::encode(JSC::jsUndefined());
     }
     return JSValue::encode(JSC::jsBoolean(thisObject->finSent()));
+}
+
+JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterMayCloseLate, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
+{
+    auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
+    if (!thisObject) [[unlikely]] {
+        return JSValue::encode(JSC::jsUndefined());
+    }
+    return JSValue::encode(JSC::jsBoolean(thisObject->mayCloseLate()));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterDuplex, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))

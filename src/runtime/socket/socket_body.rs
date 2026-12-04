@@ -2038,17 +2038,18 @@ impl<const SSL: bool> NewSocket<SSL> {
         Ok(())
     }
 
-    pub(crate) fn on_keylog(self: RefPtr<Self>, line: &[u8]) -> JsResult<()> {
+    /// Whether anything listens.
+    pub(crate) fn on_keylog(self: RefPtr<Self>, line: &[u8]) -> JsResult<bool> {
         jsc::mark_binding!();
         let Some(handlers) = self.dispatch_handlers() else {
-            return Ok(());
+            return Ok(false);
         };
         if handlers.vm.script_execution_status() != jsc::ScriptExecutionStatus::Running {
-            return Ok(());
+            return Ok(false);
         }
         let callback = handlers.on_keylog();
         if callback.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let _scope = ScopeExit {
             socket: &self,
@@ -2064,7 +2065,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if let Some(err_value) = result.to_error() {
             handlers.call_error_handler(this_value, &[this_value, err_value])?;
         }
-        Ok(())
+        Ok(!result.is_null())
     }
 
     /// `self` is the ref the closed transport held. It is detached from `socket`.

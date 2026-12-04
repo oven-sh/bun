@@ -181,7 +181,7 @@ extern struct us_socket_t *us_dispatch_end(us_socket_r s);
 extern struct us_socket_t *us_dispatch_connect_error(us_socket_r s, int code);
 extern struct us_connecting_socket_t *us_dispatch_connecting_error(struct us_connecting_socket_t *c, int code);
 extern void us_dispatch_handshake(us_socket_r s, int success, struct us_bun_verify_error_t err);
-/* A serialized session or a keylog line for the socket given to us_ssl_set_bun_socket. Returns 0 once that socket has closed. */
+/* A serialized session or a keylog line for the socket given to us_ssl_set_bun_socket. Returns 0 once that socket has closed, or if nothing listens for keylog lines. */
 extern int us_dispatch_tls_event(void *bun_socket, int is_keylog, const unsigned char *data, unsigned int length);
 /* Returns a US_IDENTITY_* verdict on the name of the server's certificate. Must not run JS. */
 extern int us_dispatch_server_identity(us_socket_r s, struct ssl_st *ssl);

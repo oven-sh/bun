@@ -212,6 +212,10 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         /* The caller wrote this response's Connection header (a Response or route header, node:http's writeHead, the 101 of upgrade()), so uWS adds none. */
         HTTP_WROTE_CONNECTION_HEADER = 1 << 27,
         HTTP_WROTE_TRANSFER_ENCODING_HEADER = 1 << 28,
+        /* Bun.serve: the request is the first of the connection and says that it is the last. */
+        HTTP_ONLY_REQUEST = 1 << 29,
+        /* The last read ended where that request ends. */
+        HTTP_PEER_SENT_ALL = 1 << 30,
 
         /* Bits that describe the connection rather than the response in flight.
          * There is one HttpResponseData per socket, reused by every request on a
@@ -329,6 +333,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
 
     /* node:http: requests that were dispatched and whose responses wait for the connection (JSNodeHTTPServerSocket::startResponse). */
     uint32_t nodeHttpQueuedPipelinedCount = 0;
+    /* Names and values that HttpResponse::writeHeader() wrote since the connection opened. */
+    uint32_t headerBytes = 0;
 
     /* Whether the connection should be torn down once the in-flight response (if
      * any) has completed and all buffered outgoing data has been flushed. A peer

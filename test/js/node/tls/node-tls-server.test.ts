@@ -4590,9 +4590,8 @@ describe.each(["TLSv1.2", "TLSv1.3"] as const)("server names after close() (%s)"
     expect({ stderr, result: JSON.parse(stdout || "null") }).toEqual({
       stderr: "",
       result: {
-        // The 4 entries, the server's own (_sharedCreds, which the listener served and each accepted
-        // SSL holds), and the one the accepted TLSSockets share.
-        open: 6,
+        // The 4 entries and the server's own (_sharedCreds, which the listener served and each accepted SSL holds).
+        open: 5,
         served: ["agent1", "agent1", "agent1", "agent1"],
         left: 0,
       },

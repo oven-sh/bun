@@ -255,6 +255,11 @@ bool JSNodeHTTPServerSocket::finSent() const
     return ended && !isClosed() && us_socket_is_shut_down(socket);
 }
 
+bool JSNodeHTTPServerSocket::mayCloseLate() const
+{
+    return is_ssl && !isClosed() && !(us_socket_is_shut_down(socket) && reinterpret_cast<uWS::AsyncSocket<true>*>(socket)->hasFullyDrained());
+}
+
 bool JSNodeHTTPServerSocket::closeIfIdle()
 {
     if (isClosed()) {

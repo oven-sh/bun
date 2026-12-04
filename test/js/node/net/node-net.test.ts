@@ -173,6 +173,20 @@ describe("net.BlockList and an IPv6 zone id", () => {
   });
 });
 
+// As in Node v26.3.0.
+it("an accepted socket emits neither 'connect' nor 'ready'", async () => {
+  const script = `
+    const net = require("node:net");
+    const events = new Map();
+    net.Socket.prototype.emit = function (name) {
+      events.set(this, [...(events.get(this) ?? []), name]);
+      return require("node:events").prototype.emit.apply(this, arguments);
+    };
+    const server = net.createServer(socket => (console.log(JSON.stringify(events.get(socket) ?? [])), process.exit(0)));
+    server.listen(0, "127.0.0.1", () => net.connect(server.address().port, "127.0.0.1"));`;
+  expect(await bunRun(["-e", script])).toSpawn("[]");
+});
+
 describe("net.Socket read", () => {
   var unix_servers = 0;
   for (let [message, label] of [

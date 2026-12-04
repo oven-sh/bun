@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, tempDir, tls as validCert } from "harness";
+import { bunEnv, bunExe, bunRun, isLinux, tempDir, tls as validCert } from "harness";
 import { spawn } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
@@ -354,6 +354,43 @@ describe.concurrent("a listening https.Server emits the events of a tls.Server",
     client.on("error", () => {}).on("close", () => onClosed());
     await closed;
     expect(lines).toEqual([{ label: "CLIENT_RANDOM", socket: true }]);
+  });
+
+  test.each(["server", "socket", "server, whose emit() returns nothing,"])(
+    "every 'keylog' line of TLS 1.3 if only the %s listens",
+    async who => {
+      const labels: string[] = [];
+      const onLine = (line: Buffer) => void labels.push(line.toString("latin1").split(" ")[0]);
+      await using server = https.createServer(validCert, (_req, res) => res.end());
+      if (who === "socket") server.on("connection", socket => socket.on("keylog", onLine));
+      else server.on("keylog", onLine);
+      if (who.includes("emit")) {
+        const emit = server.emit;
+        server.emit = ((...args: any[]) => void emit.apply(server, args as any)) as any;
+      }
+      const client = tls.connect({ port: await listen(server), host: "127.0.0.1", ca: validCert.cert });
+      client.resume().write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      await once(client, "close");
+      expect(labels.sort()).toEqual([
+        "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+        "CLIENT_TRAFFIC_SECRET_0",
+        "EXPORTER_SECRET",
+        "SERVER_HANDSHAKE_TRAFFIC_SECRET",
+        "SERVER_TRAFFIC_SECRET_0",
+      ]);
+    },
+  );
+
+  test("an accepted socket needs no TLS context besides the server's", async () => {
+    const script = `
+      const { sslCtxLiveCount } = require("bun:internal-for-testing");
+      const server = require("node:https").createServer(${JSON.stringify(validCert)});
+      server.listen(0, "127.0.0.1", () => {
+        const before = sslCtxLiveCount();
+        server.on("connection", () => (console.log(sslCtxLiveCount() - before), process.exit(0)));
+        require("node:net").connect(server.address().port, "127.0.0.1").write("x");
+      });`;
+    expect(await bunRun(["-e", script])).toSpawn("0");
   });
 
   test("'clientError' and 'tlsClientError' for a peer that doesn't speak TLS", async () => {

@@ -2441,6 +2441,8 @@ declare namespace $Node {
     readonly peerEnded: boolean;
     /** The FIN of `end()` has left, rather than waiting for queued bytes. */
     readonly finSent: boolean;
+    /** A close can wait for ciphertext that the peer doesn't take. */
+    readonly mayCloseLate: boolean;
     close(): void;
     leaveHttp(resumes: boolean): boolean;
     leaveHttpAfterBody(): void;
@@ -2452,6 +2454,8 @@ declare namespace $Node {
     /** Whether the connection ended in the middle of a message. */
     finishParsing(): boolean;
     closeIfIdle(): boolean;
+    /** Defines the first three accessors of `from` on `to`. */
+    copyAccessors(to: object, from: object): void;
   }
 
   interface Timeout {

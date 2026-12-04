@@ -103,6 +103,7 @@ extern "C" void Bun__Http1Request__target(const Request *, Bytes *);
 extern "C" void Bun__Http1Request__path(const Request *, Bytes *);
 extern "C" void Bun__Http1Request__afterHead(const Request *, Bytes *);
 extern "C" bool Bun__Http1Request__isHttp10(const Request *);
+extern "C" bool Bun__Http1Request__endsWithRead(const Request *);
 extern "C" uint64_t Bun__Http1Request__contentLength(const Request *);
 extern "C" void Bun__Http1Request__field(const Request *, const char *name, size_t length, Bytes *);
 extern "C" bool Bun__Http1Request__fieldAt(const Request *, size_t index, Bytes *name, Bytes *value);
@@ -116,6 +117,8 @@ struct HttpRequest {
     explicit HttpRequest(const http1::Request *parsed) : parsed(parsed) {}
 
     bool isAncient() { return http1::Bun__Http1Request__isHttp10(parsed); }
+    /* The read has the whole request and nothing behind it. */
+    bool endsWithRead() { return http1::Bun__Http1Request__endsWithRead(parsed); }
     /* The number the parser frames the body by, or NO_CONTENT_LENGTH. */
     uint64_t getContentLength() { return http1::Bun__Http1Request__contentLength(parsed); }
     std::string_view getCaseSensitiveMethod() { return get<http1::Bun__Http1Request__method>(); }

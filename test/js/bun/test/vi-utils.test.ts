@@ -1218,6 +1218,9 @@ describe.concurrent("vi.dynamicImportSettled", () => {
   });
 });
 
+// For a wait whose limit is not the subject. On a busy Windows machine a timer of 1 ms can take a second.
+const untimed = { interval: 1, timeout: 1_000_000 };
+
 describe("vi.waitFor", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -1225,13 +1228,10 @@ describe("vi.waitFor", () => {
 
   test("resolves with the value of the first call that does not throw", async () => {
     let calls = 0;
-    const promise = vi.waitFor(
-      () => {
-        if (++calls < 3) throw new Error("not yet");
-        return "value " + calls;
-      },
-      { interval: 1 },
-    );
+    const promise = vi.waitFor(() => {
+      if (++calls < 3) throw new Error("not yet");
+      return "value " + calls;
+    }, untimed);
     expect(promise).toBeInstanceOf(Promise);
     expect(calls).toBe(1);
     expect(await promise).toBe("value 3");
@@ -1304,17 +1304,14 @@ describe("vi.waitFor", () => {
     let calls = 0;
     let active = 0;
     let mostActive = 0;
-    const value = await vi.waitFor(
-      async () => {
-        calls++;
-        mostActive = Math.max(mostActive, ++active);
-        await Bun.sleep(5);
-        active--;
-        if (calls < 3) throw new Error("not yet");
-        return calls;
-      },
-      { interval: 1 },
-    );
+    const value = await vi.waitFor(async () => {
+      calls++;
+      mostActive = Math.max(mostActive, ++active);
+      await Bun.sleep(5);
+      active--;
+      if (calls < 3) throw new Error("not yet");
+      return calls;
+    }, untimed);
     expect({ value, calls, mostActive }).toEqual({ value: 3, calls: 3, mostActive: 1 });
   });
 
@@ -1363,7 +1360,7 @@ describe("vi.waitFor", () => {
           reject(new Error("ignored"));
         },
       }),
-      { interval: 1 },
+      untimed,
     );
     expect(value).toBe(3);
   });
@@ -1380,7 +1377,7 @@ describe("vi.waitFor", () => {
           };
         },
       }),
-      { interval: 1 },
+      untimed,
     );
     expect(value).toBe(3);
   });
@@ -1400,7 +1397,7 @@ describe("vi.waitFor", () => {
     }
     let calls = 0;
     // @ts-expect-error
-    await vi.waitFor(() => expect(++calls).toBe(3), { timeout: "1000", interval: { valueOf: () => 0 } });
+    await vi.waitFor(() => expect(++calls).toBe(3), { timeout: "1000000", interval: { valueOf: () => 0 } });
   });
 
   test("reads the options once, in order, before it calls the callback", async () => {
@@ -1448,13 +1445,10 @@ describe("vi.waitFor", () => {
     const storage = new AsyncLocalStorage<string>();
     const stores: unknown[] = [];
     await storage.run("caller", () =>
-      vi.waitFor(
-        () => {
-          stores.push(storage.getStore());
-          if (stores.length < 3) throw new Error("not yet");
-        },
-        { interval: 1 },
-      ),
+      vi.waitFor(() => {
+        stores.push(storage.getStore());
+        if (stores.length < 3) throw new Error("not yet");
+      }, untimed),
     );
     expect(stores).toEqual(["caller", "caller", "caller"]);
   });
@@ -1463,13 +1457,10 @@ describe("vi.waitFor", () => {
     const values = await Promise.all(
       Array.from({ length: 20 }, (_, i) => {
         let calls = 0;
-        return vi.waitFor(
-          async () => {
-            if (++calls < 3) throw new Error("not yet");
-            return vi.waitFor(() => i, { interval: 1 });
-          },
-          { interval: 1 },
-        );
+        return vi.waitFor(async () => {
+          if (++calls < 3) throw new Error("not yet");
+          return vi.waitFor(() => i, untimed);
+        }, untimed);
       }),
     );
     expect(values).toEqual(Array.from({ length: 20 }, (_, i) => i));
@@ -1477,14 +1468,11 @@ describe("vi.waitFor", () => {
 
   test("a pending wait survives garbage collection", async () => {
     let calls = 0;
-    const value = await vi.waitFor(
-      () => {
-        Bun.gc(true);
-        if (++calls < 4) throw new Error("attempt " + calls);
-        return { calls };
-      },
-      { interval: 1 },
-    );
+    const value = await vi.waitFor(() => {
+      Bun.gc(true);
+      if (++calls < 4) throw new Error("attempt " + calls);
+      return { calls };
+    }, untimed);
     expect(value).toEqual({ calls: 4 });
 
     const error = await vi
@@ -1511,8 +1499,8 @@ describe("vi.waitFor", () => {
         };
         return [
           () => vi.waitFor(() => {}),
-          () => vi.waitFor(attempt, { interval: 1 }),
-          () => vi.waitFor(async () => attempt(), { interval: 1 }),
+          () => vi.waitFor(attempt, untimed),
+          () => vi.waitFor(async () => attempt(), untimed),
           () => vi.waitFor(() => expect.unreachable(), { interval: 1, timeout: 5 }),
           () => vi.waitUntil(() => new Promise(() => {}), { interval: 1, timeout: 5 }),
         ][i % 5]();
@@ -1538,7 +1526,7 @@ describe("vi.waitFor", () => {
           events.push(["callback", Date.now() - start]);
           if (!fired) throw new Error("not yet");
         },
-        { interval: 50 },
+        { ...untimed, interval: 50 },
       );
       expect(events).toEqual([
         ["callback", 50],
@@ -1561,9 +1549,9 @@ describe("vi.waitFor", () => {
         () => {
           if (++calls < 3) throw new Error("not yet");
         },
-        { interval: 0 },
+        { ...untimed, interval: 0 },
       );
-      await vi.waitUntil(() => ++calls === 6, { interval: 0 });
+      await vi.waitUntil(() => ++calls === 6, { ...untimed, interval: 0 });
       expect({ calls, fired, moved: Date.now() - start }).toEqual({ calls: 6, fired: [0], moved: 0 });
     });
 
@@ -1571,7 +1559,7 @@ describe("vi.waitFor", () => {
       vi.useFakeTimers();
       const start = Date.now();
       const callback = vi.fn(() => new Promise(resolve => setTimeout(resolve, 100, "fake timer")));
-      expect(await vi.waitFor(callback, { interval: 20 })).toBe("fake timer");
+      expect(await vi.waitFor(callback, { ...untimed, interval: 20 })).toBe("fake timer");
       expect(callback).toHaveBeenCalledTimes(1);
       expect(Date.now() - start).toBe(120);
     });
@@ -1603,7 +1591,7 @@ describe("vi.waitFor", () => {
           if (calls === 4) vi.useRealTimers();
           if (calls < 6) throw new Error("not yet");
         },
-        { interval: 10 },
+        { ...untimed, interval: 10 },
       );
       expect(elapsed.slice(0, 2)).toEqual([10, 20]);
     });
@@ -1614,7 +1602,7 @@ describe("vi.waitFor", () => {
         throw new Error("thrown by a fake timer");
       }, 10);
       const callback = vi.fn();
-      await expect(vi.waitFor(callback, { interval: 10 })).rejects.toThrow("thrown by a fake timer");
+      await expect(vi.waitFor(callback, { ...untimed, interval: 10 })).rejects.toThrow("thrown by a fake timer");
       expect(callback).not.toHaveBeenCalled();
     });
   });
@@ -1628,13 +1616,13 @@ describe("vi.waitUntil", () => {
   test("resolves with the first truthy value", async () => {
     const values = [0, "", null, undefined, false, NaN, "truthy", "unused"];
     const callback = vi.fn(() => values.shift());
-    expect(await vi.waitUntil(callback, { interval: 1 })).toBe("truthy");
+    expect(await vi.waitUntil(callback, untimed)).toBe("truthy");
     expect(callback).toHaveBeenCalledTimes(7);
   });
 
   test("resolves with the first truthy value of an async callback", async () => {
     let calls = 0;
-    expect(await vi.waitUntil(async () => (++calls < 3 ? null : calls), { interval: 1 })).toBe(3);
+    expect(await vi.waitUntil(async () => (++calls < 3 ? null : calls), untimed)).toBe(3);
   });
 
   test("an error rejects at once and ends the wait", async () => {
@@ -1642,9 +1630,9 @@ describe("vi.waitUntil", () => {
     const callback = vi.fn(() => {
       throw error;
     });
-    await expect(vi.waitUntil(callback, { interval: 1 })).rejects.toBe(error);
+    await expect(vi.waitUntil(callback, untimed)).rejects.toBe(error);
     let polls = 0;
-    await vi.waitUntil(() => ++polls === 10, { interval: 1 });
+    await vi.waitUntil(() => ++polls === 10, untimed);
     expect(callback).toHaveBeenCalledTimes(1);
   });
 
@@ -1655,9 +1643,9 @@ describe("vi.waitUntil", () => {
       if (++calls === 2) throw error;
       return false;
     });
-    await expect(vi.waitUntil(callback, { interval: 1 })).rejects.toBe(error);
+    await expect(vi.waitUntil(callback, untimed)).rejects.toBe(error);
     let polls = 0;
-    await vi.waitUntil(() => ++polls === 10, { interval: 1 });
+    await vi.waitUntil(() => ++polls === 10, untimed);
     expect(callback).toHaveBeenCalledTimes(2);
   });
 
@@ -1687,7 +1675,7 @@ describe("vi.waitUntil", () => {
     const start = Date.now();
     let fired = false;
     setTimeout(() => (fired = true), 100);
-    expect(await vi.waitUntil(() => fired, { interval: 25 })).toBe(true);
+    expect(await vi.waitUntil(() => fired, { ...untimed, interval: 25 })).toBe(true);
     expect(Date.now() - start).toBe(100);
   });
 

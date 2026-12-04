@@ -871,12 +871,21 @@ describe("a port sent to a worker that never received it is closed", () => {
         const { Worker, MessageChannel } = require("node:worker_threads");
         const entry = require("node:path").resolve("missing.js");
         console.log("start");
-        if (${why === "no file descriptor is left"}) for (;;) { try { fs.openSync("/dev/null", "r"); } catch { break; } }
+        const held = [];
+        if (${why === "no file descriptor is left"}) for (;;) { try { held.push(fs.openSync("/dev/null", "r")); } catch { break; } }
         const { port1, port2 } = new MessageChannel();
         port1.on("message", () => {});
-        port1.on("close", () => console.log("close"));
+        port1.on("close", () => {
+          console.log("close");
+          // LeakSanitizer needs one at exit.
+          for (const fd of held) fs.closeSync(fd);
+        });
         ${send}
-        if (worker.on) worker.on("error", () => {});
+        let isOutOfFiles = false;
+        const onError = e => void (isOutOfFiles = e.message.includes("EMFILE"));
+        if (worker.on) worker.on("error", onError);
+        else worker.addEventListener("error", onError);
+        process.on("exit", () => console.log(isOutOfFiles));
       `;
       const cmd = [bunExe(), "--no-install", "-e", fixture];
       await using proc = Bun.spawn({
@@ -887,7 +896,10 @@ describe("a port sent to a worker that never received it is closed", () => {
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout, stderr }).toEqual({ stdout: "start\nclose\n", stderr: "" });
+      expect({ stdout, stderr }).toEqual({
+        stdout: `start\nclose\n${why === "no file descriptor is left"}\n`,
+        stderr: "",
+      });
       expect(exitCode).toBe(0);
     });
   });

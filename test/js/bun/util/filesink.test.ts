@@ -1962,22 +1962,20 @@ it.skipIf(isWindows)("a pending write does not settle because the writer is coll
   const path = join(String(dir), "fifo");
   mkfifo(path, 0o666);
   const reader = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-  try {
-    const size = 1024 * 1024;
-    let settled = false;
-    const written = Promise.resolve((() => Bun.file(path).writer().write(Buffer.alloc(size)))()).finally(() => {
-      settled = true;
-    });
-    for (let i = 0; i < 3; i++) {
-      Bun.gc(true);
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    expect(settled).toBe(false);
-
-    let read = 0;
-    for await (const chunk of Bun.file(reader).stream()) if ((read += chunk.length) === size) break;
-    expect(await written).toBe(size);
-  } finally {
-    fs.closeSync(reader);
+  let settled = false;
+  const written = Promise.resolve(
+    (() =>
+      Bun.file(path)
+        .writer()
+        .write(Buffer.alloc(1024 * 1024)))(),
+  )
+    .catch(error => error.code)
+    .finally(() => (settled = true));
+  for (let i = 0; i < 3; i++) {
+    Bun.gc(true);
+    await new Promise(resolve => setImmediate(resolve));
   }
+  const settledEarly = settled;
+  fs.closeSync(reader);
+  expect({ settledEarly, written: await written }).toEqual({ settledEarly: false, written: "EPIPE" });
 });

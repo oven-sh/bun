@@ -381,7 +381,9 @@ impl Response {
             bun_jsc::AbortHandle::follow_owner_until_collected(listener.as_ptr(), signal.ref_())
         };
         let _ = this.abort_listener.set(listener);
-        js::signal_set_cached(this.to_js(), global, signal.to_js(global));
+        if matches!(this.get_body_value(), BodyValue::Locked(_)) {
+            js::signal_set_cached(this.to_js(), global, signal.to_js(global));
+        }
     }
 
     #[inline]

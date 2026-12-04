@@ -1170,7 +1170,9 @@ impl Drop for WrapperRef {
         self.0.release_ref_stranded_by_shutdown();
         self.0.js_sink_ref.set(Default::default());
         // The task holds a ref until the flush at the end of this tick has run. It would settle
-        // a pending promise early, and I/O in flight holds a ref of its own.
+        // a pending promise early, and I/O in flight holds a ref of its own. On Windows the
+        // writer writes what it has buffered when it drops.
+        #[cfg(not(windows))]
         if self.0.auto_flusher.registered.get()
             && self.0.pending.get().state != streams::PendingState::Pending
             && self.0.js_vm().is_some_and(|vm| !vm.is_shutting_down())

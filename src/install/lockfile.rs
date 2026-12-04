@@ -38,8 +38,8 @@ use crate::update_request::UpdateRequest;
 use crate::{
     self as Install, DependencyID, ExternalSlice, Features, PackageID, PackageManager,
     PackageNameAndVersionHash, PackageNameHash, TruncatedPackageNameHash, dependency,
-    dependency::Dependency, dependency::DependencyExt as _, initialize_store,
-    invalid_dependency_id, invalid_package_id, npm as Npm,
+    dependency::Dependency, dependency::DependencyExt as _, dependency::TagExt as _,
+    initialize_store, invalid_dependency_id, invalid_package_id, npm as Npm,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 
@@ -3696,6 +3696,69 @@ impl Lockfile {
         }
         let registry = options.scope_for_package_name(pkg_name).url.href();
         url == registry_tarball_url(registry, pkg_name, npm.version, buf).as_slice()
+    }
+
+    /// The scripts of a trusted package load its peers by name. Exits if a package that is not
+    /// trusted installs another package than the registry's under such a name, and the project
+    /// does not ask for the same. `to_run` get their trust from the command line.
+    pub fn verify_peers_of_trusted(&self, options: &PackageManagerOptions, to_run: &[PackageID]) {
+        let (names, resolutions) = (self.packages.items_name(), self.packages.items_resolution());
+        let name_of = |id: PackageID| self.str(&names[id as usize]);
+        let is_npm = |id: PackageID| resolutions[id as usize].tag == ResolutionTag::Npm;
+        let is_listed = |alias, id: PackageID| {
+            self.has_trusted_dependency(options, alias, name_of(id), &resolutions[id as usize])
+        };
+        let (mut peers, mut others, mut listed) = (vec![], vec![], vec![false; names.len()]);
+        for (rows, owner) in self.packages.items_dependencies().iter().zip(0..) {
+            for row in rows.begin() as usize..rows.end() as usize {
+                let dep = &self.buffers.dependencies[row];
+                let (name, id) = (self.str(&dep.name), self.buffers.resolutions[row]);
+                if dep.behavior.is_peer() {
+                    peers.push((owner, name));
+                }
+                if (id as usize) < names.len() && !(is_npm(id) && name_of(id) == name) {
+                    listed[id as usize] |= !is_npm(id) && is_listed(name, id);
+                    others.push((owner, dep, name, id));
+                }
+            }
+        }
+        let is_trusted = |id: PackageID| listed[id as usize] || is_listed(name_of(id), id);
+        let asks_registry_for = |dep: &Dependency, name: &[u8]| {
+            dep.version.tag().is_npm() && self.str(&dep.realname()) == name
+        };
+        peers.retain(|&(owner, _)| to_run.contains(&owner) || is_trusted(owner));
+        if peers.is_empty() {
+            return;
+        }
+        let (allowed, others): (Vec<_>, Vec<_>) = (others.into_iter())
+            .partition(|&(owner, ..)| self.is_local_declarer(owner) || is_trusted(owner));
+        for (owner, dep, name, id) in others {
+            let is_alias_for_it = |it| is_npm(id) && asks_registry_for(it, name_of(id));
+            // A package also serves the peers below it that have the name in its package.json.
+            if let Some(&(trusted, peer)) = peers.iter().find(|(_, peer)| {
+                peer.eq_ignore_ascii_case(name) || !is_npm(id) && *peer == name_of(id)
+            }) && !asks_registry_for(dep, name)
+                && dep.version.tag() != dependency::Tag::Workspace
+                && !is_trusted(id)
+                && !allowed.iter().any(|&(_, it, alias, target)| {
+                    alias == name && (is_alias_for_it(it) || target == id && !it.behavior.is_peer())
+                })
+                && !self.overrides.values().any(|rule| {
+                    let [it, own] = [rule, dep].map(|it| self.str(&it.version.literal));
+                    self.str(&rule.name) == name && (is_alias_for_it(rule) || it == own)
+                })
+            {
+                Output::err_generic(
+                    "{} installs another package as {}, which is a peer dependency of the trusted package {}",
+                    &[name_of(owner), peer, name_of(trusted)].map(bun_core::fmt::quote),
+                );
+                bun_core::note!(
+                    "to allow this, copy its entry {} to dependencies or overrides in package.json",
+                    bun_core::fmt::quote(name)
+                );
+                Global::exit(1);
+            }
+        }
     }
 
     /// Returns true if listing `alias` in `trustedDependencies` can make `has_trusted_dependency`

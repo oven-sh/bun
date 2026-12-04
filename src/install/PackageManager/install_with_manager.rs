@@ -684,6 +684,11 @@ pub fn install_with_manager(
             }
         }
 
+        if manager.options.do_.run_scripts() && !manager.options.lockfile_only {
+            let from_args = manager.find_trusted_dependencies_from_update_requests();
+            (manager.lockfile).verify_peers_of_trusted(&manager.options, from_args.keys());
+        }
+
         if manager.options.security_scanner.is_some() {
             // Another package manager's lockfile doesn't say what the scanner has already seen.
             let loaded_bun_lockfile = lockfile_before_clean.loaded_package_count > 0

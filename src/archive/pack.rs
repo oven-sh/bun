@@ -42,6 +42,7 @@ pub fn is_directory(name: &[u8]) -> bool {
 pub const USUAL_PERMISSIONS: Mode = 0o644;
 
 impl NewFile {
+    #[inline(never)]
     pub(crate) fn open(&self) -> Result<Opened> {
         let range = match &self.origin {
             Origin::File(range) => range,
@@ -67,6 +68,7 @@ impl NewFile {
         })
     }
 
+    #[cold]
     pub(crate) fn with_path(&self, error: Failure) -> Failure {
         match (&self.origin, error) {
             (_, Failure::Shrank(_)) => Failure::Shrank(self.name.clone()),
@@ -100,6 +102,7 @@ impl Output {
             }
     }
 
+    #[optimize(size)]
     fn flush(&mut self) -> Result<()> {
         if let Sink::File { fd, written } = &mut self.sink {
             write_at(*fd, *written, &self.buffer)?;
@@ -109,6 +112,7 @@ impl Output {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<()> {
         const BUFFER_LEN: usize = 256 * 1024;
         if self.buffer.len() + bytes.len() > BUFFER_LEN {
@@ -127,6 +131,7 @@ impl Output {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn view(&mut self) -> Result<View<'_>> {
         self.flush()?;
         Ok(match &self.sink {
@@ -139,6 +144,7 @@ impl Output {
         })
     }
 
+    #[optimize(size)]
     pub(crate) fn overwrite(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         self.flush()?;
         match self.sink {

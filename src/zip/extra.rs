@@ -269,6 +269,12 @@ pub(crate) fn unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterato
 
 /// Whether readers that look for a Unicode Path field all come to the same name.
 pub(crate) fn has_one_name(extra: &[u8], name: &[u8], flags: u16) -> bool {
+    fields(extra).all(|(id, _)| id != id::UNICODE_PATH) || unicode_paths_agree(extra, name, flags)
+}
+
+#[inline(never)]
+#[optimize(size)]
+fn unicode_paths_agree(extra: &[u8], name: &[u8], flags: u16) -> bool {
     let mut all = all_unicode_paths(extra, name).peekable();
     let Some(first) = all.peek().map(|it| it.path) else {
         return true;

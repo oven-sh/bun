@@ -87,8 +87,14 @@ fn of_zstd(error: bun_zstd::Error) -> Problem {
 }
 
 /// Memory that is kept from one input to the next.
-#[derive(Default)]
 pub struct Compressor(one_shot::Compressor);
+
+impl Default for Compressor {
+    #[inline(never)]
+    fn default() -> Self {
+        Self(one_shot::Compressor::default())
+    }
+}
 
 impl Compressor {
     /// Gives up if that takes more room than stored blocks do.

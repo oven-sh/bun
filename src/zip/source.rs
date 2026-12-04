@@ -1,3 +1,5 @@
+use core::cell::Cell;
+
 use crate::{Error, Problem, append};
 
 /// Where an archive is read from.
@@ -38,6 +40,53 @@ impl Source for [u8] {
     fn in_memory(&self) -> Option<&[u8]> {
         Some(self)
     }
+}
+
+/// What reads the headers is compiled once, for this one.
+pub(crate) struct AnySource<'a> {
+    pub(crate) size: u64,
+    pub(crate) in_memory: Option<&'a [u8]>,
+    pub(crate) read_into: &'a dyn Fn(u64, usize, &mut Vec<u8>) -> Result<(), Error>,
+}
+
+impl Source for AnySource<'_> {
+    type Error = Error;
+
+    /// What reads streams does not compile with it.
+    const MAX_READ: usize = 0;
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_into(&self, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+        (self.read_into)(offset, len, out)
+    }
+
+    fn in_memory(&self) -> Option<&[u8]> {
+        self.in_memory
+    }
+}
+
+/// `run` has to give up at the first error in reading.
+pub(crate) fn with_any<S: Source + ?Sized, T>(
+    source: &S,
+    run: impl FnOnce(&AnySource<'_>) -> Result<T, Error>,
+) -> Result<T, S::Error> {
+    let failure = Cell::new(None);
+    let result = run(&AnySource {
+        size: source.size(),
+        in_memory: source.in_memory(),
+        read_into: &|offset, len, out| {
+            source.read_into(offset, len, out).map_err(|error| {
+                failure.set(Some(error));
+                Problem::UnexpectedEnd.into()
+            })
+        },
+    });
+    let failure = failure.take();
+    debug_assert!(failure.is_some() <= result.is_err());
+    result.map_err(|error| failure.unwrap_or_else(|| error.into()))
 }
 
 /// The `len` bytes at `offset`, in `buffer` unless they are in memory already.

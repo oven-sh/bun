@@ -28,6 +28,7 @@ import {
   readlinkSync,
   readSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -387,6 +388,25 @@ describe.concurrent("creating a zip archive", () => {
     const entries = parse(await new Bun.Archive(files, { ...zip, compress, level: 1 }).bytes());
     expect(entries.map(it => it.name)).toEqual(Object.keys(files));
     expect(entries.filter(it => !it.data.equals(files[it.name]))).toEqual([]);
+  });
+
+  test.concurrent("more than may wait in memory, behind files whose parts take turns", async () => {
+    using dir = tempDir("zip-wait", { slow: counting(MiB + 1), long: "", noise: noise(50_000) });
+    truncateSync(join(String(dir), "long"), 16 * MiB);
+    const script = `
+      const files = { slow: Bun.file("slow"), long: Bun.file("long"), again: Bun.file("long") };
+      const quick = new Blob([Buffer.alloc(${MiB})]);
+      for (let i = 0; i < 66; i++) files[i + "."] = quick;
+      // Without it, the archive is too small for what it has in it.
+      files.noise = Bun.file("noise");
+      await Bun.write("out", new Bun.Archive(files, { format: "zip", compress: "zstd", level: 19 }));
+      console.log([...(await new Bun.Archive(Bun.file("out")).files())].map(([name, file]) => name + file.size).join());`;
+    const quick = Array.from({ length: 66 }, (_, i) => `${i}.${MiB}`);
+    expect(await run([bunExe(), "-e", script], String(dir), { ...bunEnv, UV_THREADPOOL_SIZE: "16" })).toEqual({
+      stdout: [`slow${MiB + 1}`, `long${16 * MiB}`, `again${16 * MiB}`, ...quick, "noise50000\n"].join(),
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("zstd is told how long a file of several parts is", async () => {
@@ -835,8 +855,10 @@ describe.each([
       const refused = (async () => Bun.write(missing, archive, { createPath: false }))();
       expect(await refused.catch(error => error)).toMatchObject({ code: "ENOENT", path: missing });
       expect(await Bun.Archive.write(missing, archive).catch(error => error)).toMatchObject({ code: "ENOENT" });
-      await Bun.write(join(String(dir), "out"), archive, { mode: 0o600 });
-      if (isPosix) expect(permissions(join(String(dir), "out"))).toBe(0o600);
+      for (const mode of [0o666, 0o600, 0o664]) {
+        await Bun.write(join(String(dir), "out"), archive, { mode });
+        if (isPosix) expect(permissions(join(String(dir), "out"))).toBe(mode);
+      }
       const readOnly = join(String(dir), "read-only");
       await Bun.write(readOnly, archive, { mode: 0o444 });
       expect(readFileSync(readOnly).equals(await archive.bytes())).toBe(true);

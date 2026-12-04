@@ -135,7 +135,7 @@ pub fn symlinkat_where_safe(
     target: &ZStr,
     dir: Fd,
     path: &[u8],
-    is_safe: impl FnOnce(&[u8]) -> bool,
+    is_safe: &dyn Fn(&[u8]) -> bool,
 ) -> Maybe<()> {
     let result = symlinkat(target, dir, path, Symlinks::Refuse);
     let (Err(err), Some(slash)) = (&result, strings::last_index_of_char(path, b'/')) else {

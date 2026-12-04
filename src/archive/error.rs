@@ -62,6 +62,7 @@ impl From<bun_tar::Error> for Failure {
 }
 
 impl From<bun_zip::Error> for Failure {
+    #[cold]
     fn from(e: bun_zip::Error) -> Self {
         match e.problem {
             bun_zip::Problem::Alloc(e) => Self::Alloc(e),
@@ -71,6 +72,7 @@ impl From<bun_zip::Error> for Failure {
 }
 
 impl From<bun_zip::Problem> for Failure {
+    #[cold]
     fn from(problem: bun_zip::Problem) -> Self {
         bun_zip::Error::from(problem).into()
     }

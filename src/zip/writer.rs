@@ -223,6 +223,17 @@ fn is_objectionable(header: &Header<'_>) -> bool {
         || (header.flags() & flag::UTF8 != 0 && !(is_text(header.name) && is_text(header.comment)))
 }
 
+/// In a tenth of the code that the method takes.
+#[optimize(size)]
+fn rotate_right(bytes: &mut [u8], by: usize) {
+    if by != 0 {
+        bytes.reverse();
+        let (moved, rest) = bytes.split_at_mut(by);
+        moved.reverse();
+        rest.reverse();
+    }
+}
+
 /// What says where the directory is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ending {
@@ -350,7 +361,7 @@ impl Directory {
                     Ok(()) => {
                         self.bytes.try_reserve(padding)?;
                         self.bytes.extend(core::iter::repeat_n(0, padding));
-                        self.bytes.rotate_right(padding);
+                        rotate_right(&mut self.bytes, padding);
                         self.padding = padding;
                         return Ok(&self.bytes);
                     }
@@ -413,7 +424,7 @@ impl Directory {
         append(&mut self.bytes, start.as_flattened())?;
         self.write_zip64_records(offset, records_at)?;
         append(&mut self.bytes, &[0])?;
-        (self.bytes.split_at_mut(last.comment_start).1).rotate_right(SIGNPOST_LEN);
+        rotate_right(self.bytes.split_at_mut(last.comment_start).1, SIGNPOST_LEN);
         self.set_last_extra_len(last.extra_len + SIGNPOST_LEN as u16);
         self.is_signposted = true;
         Ok(records_at)

@@ -196,6 +196,7 @@ impl Problem {
         }
     }
 
+    #[cold]
     pub fn of(self, entry: &[u8]) -> Error {
         Error::from(self).of(entry)
     }
@@ -215,6 +216,7 @@ pub struct Error {
 }
 
 impl Error {
+    #[cold]
     pub fn of(mut self, entry: &[u8]) -> Self {
         let mut name = Vec::new();
         self.entry = crate::append(&mut name, entry).ok().map(|()| name);

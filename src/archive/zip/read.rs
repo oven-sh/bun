@@ -36,6 +36,11 @@ fn sort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) -> Result<()> 
     Ok(sort_by(items, |a, b| key(a).cmp(&key(b)))?)
 }
 
+#[inline(never)]
+fn hash(bytes: &[u8]) -> u64 {
+    bun_wyhash::hash(bytes)
+}
+
 /// Hashes, each with a number in the lower half.
 #[derive(Default)]
 struct ByHash(Vec<u128>);
@@ -59,11 +64,38 @@ impl ByHash {
 const PIECE_LEN: usize = 1 << 20;
 
 /// An entry that the filter lets through.
-struct Chosen<T> {
+struct Chosen {
     index: usize,
     contents: Contents,
     kind: EntryKind,
-    with: T,
+    with: Target,
+}
+
+struct Target {
+    /// In what has the paths of all.
+    path: Range<usize>,
+    perm: Option<Mode>,
+    /// The same for paths that differ in case at most, and in their order.
+    first_alike: usize,
+    /// In `Extraction::lanes`, of which a directory has a few.
+    lane: u8,
+    is_left_out: bool,
+}
+
+impl Target {
+    fn new(path: Range<usize>, perm: Option<Mode>) -> Self {
+        Self {
+            first_alike: path.start,
+            path,
+            perm,
+            lane: 0,
+            is_left_out: false,
+        }
+    }
+
+    fn path_in<'a>(&self, paths: &'a [OSPathChar]) -> &'a [OSPathChar] {
+        &paths[self.path.start..self.path.end]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,6 +135,7 @@ impl Claimant {
 }
 
 /// One entry hides another only if it does so for everybody. An empty file makes way for a directory.
+#[inline(never)]
 #[optimize(size)]
 fn settle_shared_paths(
     archive: &Archive,
@@ -163,6 +196,7 @@ fn turns_back(name: &[u8]) -> bool {
 }
 
 /// To those who do not take a backslash for half of a character.
+#[optimize(size)]
 fn decode_for_others(raw_name: &[u8]) -> Result<Vec<u8>> {
     let slashed = gathered(
         raw_name
@@ -218,11 +252,14 @@ fn other_destination(
 }
 
 fn claim(claims: &mut ByHash, destination: &[u8], index: usize, by: Claimant) -> Result<()> {
-    let hash = bun_wyhash::hash(strings::trim_right(destination, b"/"));
-    claims.add(hash, by.number(index))
+    claims.add(
+        hash(strings::trim_right(destination, b"/")),
+        by.number(index),
+    )
 }
 
 /// A directory goes by its name with or without the slash.
+#[optimize(size)]
 fn selects(filter: Filter<'_>, destination: &[u8]) -> bool {
     let Some(name) = destination.strip_suffix(b"/") else {
         return filter(destination) == Verdict::Selected;
@@ -319,14 +356,14 @@ fn contents_of(entry: &Entry<'_>) -> Result<(Contents, EntryKind)> {
 }
 
 /// Fails for all that can be told from the headers, before anything is decompressed. `pick` gets the destination. The directories that are not selected come second.
-// There are two of it, which share what is out of line above, and its callers are compiled for size.
+// Its callers are compiled for size. What is out of line above would take half as much code again in here.
 #[inline(never)]
-fn choose<T>(
+fn choose(
     archive: &mut Archive,
     input: View<'_>,
     filter: Option<Filter<'_>>,
-    mut pick: impl FnMut(&Entry<'_>, Vec<u8>) -> Result<Option<T>>,
-) -> Result<(Vec<Chosen<T>>, Vec<T>)> {
+    pick: &mut dyn FnMut(&Entry<'_>, Vec<u8>) -> Result<Option<Target>>,
+) -> Result<(Vec<Chosen>, Vec<Target>)> {
     /// On disk. In the archive, it takes 2 bytes in each header.
     const DIRECTORY_LEN: u64 = 4096;
     let (mut picked, mut claims, mut total) = (Vec::new(), ByHash::default(), 0u64);
@@ -392,9 +429,9 @@ fn with_name(error: Failure, archive: &Archive, index: usize) -> Failure {
     }
 }
 
-struct Queue<T> {
+struct Queue {
     input: Input,
-    files: Vec<Chosen<T>>,
+    files: Vec<Chosen>,
     /// Of `files`. One thread takes all of it, in order.
     batches: Vec<Range<usize>>,
     next_batch: AtomicUsize,
@@ -403,23 +440,18 @@ struct Queue<T> {
     failure: Guarded<Option<Failure>>,
 }
 
-impl<T> Queue<T> {
+impl Queue {
     #[optimize(size)]
-    fn new(
-        input: Input,
-        files: Vec<Chosen<T>>,
-        stay_together: impl Fn(&T, &T) -> bool,
-    ) -> Result<Self> {
+    fn new(input: Input, files: Vec<Chosen>) -> Result<Self> {
         const FULL_BATCH: u64 = 256 * 1024;
         /// What any file weighs, in bytes.
         const OVERHEAD: u64 = FULL_BATCH / 16;
         let (mut weighed, mut start, mut weight) = (Vec::new(), 0, 0);
         for (at, file) in files.iter().enumerate() {
             weight += OVERHEAD + file.contents.size;
-            let next = files.get(at + 1);
-            if next
-                .is_none_or(|next| weight >= FULL_BATCH && !stay_together(&file.with, &next.with))
-            {
+            if (files.get(at + 1)).is_none_or(|next| {
+                weight >= FULL_BATCH && file.with.first_alike != next.with.first_alike
+            }) {
                 weighed.try_reserve(1)?;
                 weighed.push((weight, start..at + 1));
                 (start, weight) = (at + 1, 0);
@@ -443,22 +475,21 @@ impl<T> Queue<T> {
         self.batches.len().saturating_sub(1)
     }
 
-    fn work_off<W: Work>(
-        &self,
-        shift: &Shift<'_, W>,
-        mut read: impl FnMut(&Chosen<T>) -> Result<()>,
-    ) {
+    /// `read` gets a place in `files`.
+    #[optimize(size)]
+    fn work_off(&self, shift: &Shift<'_>, read: &mut dyn FnMut(usize) -> Result<()>) {
         let take = || (self.batches).get(self.next_batch.fetch_add(1, Ordering::Relaxed));
         while !shift.is_over()
             && let Some(batch) = take()
         {
-            for file in &self.files[batch.start..batch.end] {
-                if file.index > self.first_failure.load(Ordering::Relaxed) {
+            for at in batch.start..batch.end {
+                let index = self.files[at].index;
+                if index > self.first_failure.load(Ordering::Relaxed) {
                     continue;
                 }
-                if let Err(error) = read(file) {
+                if let Err(error) = read(at) {
                     let mut failure = self.failure.lock();
-                    if file.index < self.first_failure.fetch_min(file.index, Ordering::Relaxed) {
+                    if index < self.first_failure.fetch_min(index, Ordering::Relaxed) {
                         *failure = Some(error);
                     }
                 }
@@ -466,7 +497,8 @@ impl<T> Queue<T> {
         }
     }
 
-    fn finish(mut self, archive: &Archive) -> Result<Vec<Chosen<T>>> {
+    #[optimize(size)]
+    fn finish(mut self, archive: &Archive) -> Result<Vec<Chosen>> {
         match self.failure.get_mut().take() {
             Some(error) => Err(with_name(error, archive, self.first_failure.into_inner())),
             None => Ok(self.files),
@@ -474,25 +506,8 @@ impl<T> Queue<T> {
     }
 }
 
-struct Target {
-    /// In `Extraction::paths`.
-    path: Range<usize>,
-    perm: Option<Mode>,
-    /// The same for paths that differ in case at most, and in their order.
-    first_alike: usize,
-    /// In `Extraction::lanes`, of which a directory has a few.
-    lane: u8,
-    is_left_out: bool,
-}
-
-impl Target {
-    fn path_in<'a>(&self, paths: &'a [OSPathChar]) -> &'a [OSPathChar] {
-        &paths[self.path.start..self.path.end]
-    }
-}
-
 struct Extraction {
-    queue: Queue<Target>,
+    queue: Queue,
     paths: Vec<OSPathChar>,
     disk: Destination,
     /// A directory takes one new file at a time, and the threads that wait for it in the kernel spin.
@@ -503,7 +518,7 @@ impl Extraction {
     #[optimize(size)]
     fn extract(
         &self,
-        file: &Chosen<Target>,
+        file: &Chosen,
         path: &OSPath,
         reader: &mut Reader,
         buffer: &mut Vec<u8>,
@@ -536,9 +551,10 @@ impl Extraction {
 
 impl Work for Extraction {
     #[optimize(size)]
-    fn run(&self, shift: &Shift<'_, Self>) {
+    fn run(&self, shift: &Shift<'_>) {
         let (mut reader, mut buffer, mut path) = (Reader::default(), Vec::new(), OSPath::new());
-        self.queue.work_off(shift, |file| {
+        self.queue.work_off(shift, &mut |at| {
+            let file = &self.queue.files[at];
             path.set(file.with.path_in(&self.paths));
             reader.start(file.contents, Checksum::Verify)?;
             self.extract(file, &path, &mut reader, &mut buffer)
@@ -563,13 +579,13 @@ fn first_of_each(hashes: &[u64]) -> Result<Vec<usize>> {
 /// Returns whether symlinks that are there lead to any of `chosen`, and leaves out what they lead to a path that is excluded.
 #[optimize(size)]
 fn follow_symlinks(
-    chosen: &mut Vec<Chosen<Target>>,
+    chosen: &mut Vec<Chosen>,
     passed_over: &mut Vec<Target>,
     paths: &[OSPathChar],
     disk: &Destination,
     filter: Option<Filter<'_>>,
 ) -> Result<bool> {
-    let folder = |entry: &Chosen<Target>| match entry.kind {
+    let folder = |entry: &Chosen| match entry.kind {
         EntryKind::Directory => entry.with.path_in(paths),
         _ => bun_paths::dirname(entry.with.path_in(paths)).unwrap_or_default(),
     };
@@ -607,6 +623,7 @@ fn follow_symlinks(
 }
 
 /// A symlink can stand for a directory.
+#[optimize(size)]
 fn is_excluded(filter: Filter<'_>, path: &[u8], kind: EntryKind) -> bool {
     let mut as_directory = Path::from(path);
     as_directory.extend_from_slice(b"/");
@@ -615,6 +632,7 @@ fn is_excluded(filter: Filter<'_>, path: &[u8], kind: EntryKind) -> bool {
 }
 
 /// Whether `filter` selects what the symlink at `path` leads to.
+#[optimize(size)]
 fn selects_target(filter: Filter<'_>, path: &[u8], target: &[u8]) -> bool {
     let mut target = Path::join(&[bun_paths::dirname_or_root(path), target]);
     let len = strings::trim_right(&target, b"/").len();
@@ -631,7 +649,7 @@ fn selects_target(filter: Filter<'_>, path: &[u8], target: &[u8]) -> bool {
 /// Sorted. Fails if the file system has made one file of entries with different paths, which it does not leave there.
 #[optimize(size)]
 fn identities(
-    files: &[Chosen<Target>],
+    files: &[Chosen],
     paths: &[OSPathChar],
     disk: &Destination,
 ) -> Result<Vec<(Identity, usize)>> {
@@ -642,7 +660,7 @@ fn identities(
         all.extend(disk.identity_of(&path).map(|identity| (identity, at)));
     }
     sort_by_key(&mut all, |&(identity, at)| (identity, files[at].index))?;
-    let mut first_failure: Option<&Chosen<Target>> = None;
+    let mut first_failure: Option<&Chosen> = None;
     for &[(identity, first), (next_identity, next)] in all.array_windows() {
         let (first, next) = (files[first].with.path_in(paths), &files[next]);
         if identity != next_identity || first == next.with.path_in(paths) {
@@ -699,31 +717,26 @@ fn on_the_way<'a>(
 pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<u32> {
     let mut archive = Archive::open(&input.view())?;
     let mut paths: Vec<OSPathChar> = Vec::new();
-    let (mut chosen, mut others) =
-        choose(&mut archive, input.view(), filter, |entry, destination| {
-            if destination.is_empty() {
-                return match entry.has_contents_without_file() {
-                    true => Err(entry.error(Problem::ContentsWithoutFile).into()),
-                    false => Ok(None),
-                };
-            }
-            let path = path_for(&destination).map_err(Failure::Write)?;
-            let start = paths.len();
-            paths.try_reserve(path.len())?;
-            paths.extend_from_slice(&path);
-            Ok(Some(Target {
-                path: start..paths.len(),
-                perm: match entry.header.unix_mode() {
-                    // To Windows, it means something else for a directory.
-                    0 if entry.kind() == EntryKind::Directory => None,
-                    0 => entry.header.is_read_only().then_some(0o444),
-                    mode => Some(mode & 0o777),
-                },
-                first_alike: 0,
-                lane: 0,
-                is_left_out: false,
-            }))
-        })?;
+    let mut pick = |entry: &Entry<'_>, destination: Vec<u8>| {
+        if destination.is_empty() {
+            return match entry.has_contents_without_file() {
+                true => Err(entry.error(Problem::ContentsWithoutFile).into()),
+                false => Ok(None),
+            };
+        }
+        let path = path_for(&destination).map_err(Failure::Write)?;
+        let perm = match entry.header.unix_mode() {
+            // To Windows, it means something else for a directory.
+            0 if entry.kind() == EntryKind::Directory => None,
+            0 => entry.header.is_read_only().then_some(0o444),
+            mode => Some(mode & 0o777),
+        };
+        let start = paths.len();
+        paths.try_reserve(path.len())?;
+        paths.extend_from_slice(&path);
+        Ok(Some(Target::new(start..paths.len(), perm)))
+    };
+    let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, &mut pick)?;
 
     let disk = Destination::make(root).map_err(Failure::Write)?;
     let has_links = chosen.iter().any(|it| it.kind == EntryKind::Symlink);
@@ -789,7 +802,7 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
     files.truncate(file_count);
     let folders = gathered(files.iter().map(|file| {
         let folder = bun_paths::dirname(file.with.path_in(&paths));
-        bun_wyhash::hash(slice_as_bytes(folder.unwrap_or_default()))
+        hash(slice_as_bytes(folder.unwrap_or_default()))
     }))?;
     for (at, first) in first_of_each(&folders)?.into_iter().enumerate() {
         if at == first {
@@ -809,7 +822,7 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
     }
     sort_by_key(&mut files, |file| (file.with.first_alike, file.index))?;
 
-    let queue = Queue::new(input, files, |a, b| a.first_alike == b.first_alike)?;
+    let queue = Queue::new(input, files)?;
     let helpers = queue.helpers();
     let extraction = Extraction {
         queue,
@@ -840,16 +853,19 @@ pub struct ReadFile {
     pub data: Vec<u8>,
 }
 
-struct Reading(Queue<(Vec<u8>, OnceLock<Vec<u8>>)>);
+struct Reading {
+    queue: Queue,
+    data: Vec<OnceLock<Vec<u8>>>,
+}
 
 impl Work for Reading {
     #[optimize(size)]
-    fn run(&self, shift: &Shift<'_, Self>) {
-        let (mut reader, input) = (Reader::default(), self.0.input.view());
-        self.0.work_off(shift, |file| {
-            let mut data = Vec::new();
-            reader.read_all(&input, file.contents, Checksum::Verify, &mut data)?;
-            let _ = file.with.1.set(data);
+    fn run(&self, shift: &Shift<'_>) {
+        let (mut reader, input) = (Reader::default(), self.queue.input.view());
+        self.queue.work_off(shift, &mut |at| {
+            let (contents, mut data) = (self.queue.files[at].contents, Vec::new());
+            reader.read_all(&input, contents, Checksum::Verify, &mut data)?;
+            let _ = self.data[at].set(data);
             Ok(())
         });
     }
@@ -859,21 +875,31 @@ impl Work for Reading {
 #[optimize(size)]
 pub fn read_files(input: Input, filter: Option<Filter<'_>>) -> Result<Vec<ReadFile>> {
     let mut archive = Archive::open(&input.view())?;
-    let (files, _) = choose(&mut archive, input.view(), filter, |entry, destination| {
-        Ok((entry.kind() == EntryKind::File).then(|| (destination, OnceLock::new())))
-    })?;
-    let queue = Queue::new(input, files, |_, _| false)?;
+    let mut names = Vec::new();
+    let mut pick = |entry: &Entry<'_>, destination: Vec<u8>| {
+        if entry.kind() != EntryKind::File {
+            return Ok(None);
+        }
+        names.try_reserve(1)?;
+        names.push(destination);
+        Ok(Some(Target::new(names.len() - 1..names.len(), None)))
+    };
+    let (files, _) = choose(&mut archive, input.view(), filter, &mut pick)?;
+    let data = gathered(files.iter().map(|_| OnceLock::new()))?;
+    let queue = Queue::new(input, files)?;
     let helpers = queue.helpers();
-    let files = work_together(Reading(queue), helpers).0.finish(&archive)?;
-    let mut read = Vec::new();
+    let Reading { queue, data } = work_together(Reading { queue, data }, helpers);
+    let (files, mut read) = (queue.finish(&archive)?, Vec::new());
     read.try_reserve_exact(files.len())?;
-    read.extend(files.into_iter().filter_map(|file| {
-        Some(ReadFile {
-            name: file.with.0,
-            modified: archive.entry(file.index)?.modified(),
-            data: file.with.1.into_inner()?,
-        })
-    }));
+    for (file, data) in files.iter().zip(data) {
+        if let (Some(entry), Some(data)) = (archive.entry(file.index), data.into_inner()) {
+            read.push(ReadFile {
+                name: core::mem::take(&mut names[file.with.path.start]),
+                modified: entry.modified(),
+                data,
+            });
+        }
+    }
     Ok(read)
 }
 
@@ -883,6 +909,7 @@ pub fn is_embedded(input: View<'_>) -> Result<bool> {
 }
 
 /// Only regular files.
+#[optimize(size)]
 pub fn count_files(input: View<'_>) -> Result<usize> {
     let archive = Archive::open(&input)?;
     let files = archive.entries().filter(|it| it.kind() == EntryKind::File);

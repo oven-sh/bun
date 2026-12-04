@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bun_core::strings;
@@ -126,7 +126,7 @@ struct Piece {
 impl Piece {
     /// The memory that it takes up until it is written.
     fn weight(&self) -> usize {
-        (size_of::<(Place, Self, Outline)>() + self.entry.header.capacity())
+        (size_of::<(VecDeque<Self>, Self, Outline)>() + self.entry.header.capacity())
             + match &self.done.bytes {
                 Bytes::Own(bytes) => bytes.capacity(),
                 Bytes::PartOf(_) => 0,
@@ -143,6 +143,7 @@ type Place = (usize, u64);
 
 /// An entry with parts that nobody has begun.
 struct Split {
+    index: usize,
     entry: Arc<OpenEntry>,
     next_part: u64,
     /// With it, the parts are compressed one after the other. `None` while one is.
@@ -157,14 +158,16 @@ enum Job {
 #[derive(Default)]
 struct State {
     next_entry: usize,
-    splits: BTreeMap<usize, Split>,
-    waiting: BTreeMap<Place, Piece>,
+    /// No more than there are threads, as no entry is opened while one of them is free.
+    splits: Vec<Split>,
+    /// For each entry from that of `next_to_write` on, in order.
+    waiting: VecDeque<VecDeque<Piece>>,
     waiting_weight: usize,
     /// A thread has left because too much is waiting.
     has_turned_away: bool,
     next_to_write: Place,
     /// `None` while a thread writes.
-    progress: Option<Progress>,
+    progress: Option<Box<Progress>>,
     failure: Option<(usize, Failure)>,
 }
 
@@ -177,9 +180,11 @@ impl State {
         let is_free = |split: &Split| {
             split.zstd.is_some() || !matches!(split.entry.compression, Compression::Zstd(_))
         };
-        let split = (self.splits.range_mut(..end)).find(|(_, split)| is_free(split));
+        let split = (self.splits.iter_mut().enumerate())
+            .filter(|(_, split)| split.index < end && is_free(split))
+            .min_by_key(|(_, split)| split.index);
         let place = match &split {
-            Some((index, split)) => (**index, split.next_part),
+            Some((_, split)) => (split.index, split.next_part),
             None if self.next_entry < end => (self.next_entry, 0),
             None => return None,
         };
@@ -187,18 +192,52 @@ impl State {
             self.has_turned_away = true;
             return None;
         }
-        let Some((_, split)) = split else {
+        let Some((at, split)) = split else {
             self.next_entry += 1;
             return Some(Job::Open(place.0));
         };
         let job = Job::Part(place, Arc::clone(&split.entry), split.zstd.take());
         split.next_part += 1;
         if split.next_part == split.entry.outline.parts {
-            self.splits.remove(&place.0);
+            self.splits.swap_remove(at);
         }
         Some(job)
     }
 
+    #[inline(never)]
+    #[optimize(size)]
+    fn hold(&mut self, index: usize, piece: Piece) -> Result<()> {
+        let at = index - self.next_to_write.0;
+        while self.waiting.len() <= at {
+            self.waiting.try_reserve(1)?;
+            self.waiting.push_back(VecDeque::new());
+        }
+        let parts = &mut self.waiting[at];
+        // Most entries have one.
+        if parts.len() == parts.capacity() {
+            parts.try_reserve_exact(parts.len().max(1))?;
+        }
+        self.waiting_weight += piece.weight();
+        parts.push_back(piece);
+        for at in (1..parts.len()).rev() {
+            if parts[at - 1].part < parts[at].part {
+                break;
+            }
+            parts.swap(at - 1, at);
+        }
+        Ok(())
+    }
+
+    fn take_next_to_write(&mut self) -> Option<(Box<Progress>, Piece)> {
+        let parts = self.waiting.front_mut()?;
+        let piece = parts.pop_front_if(|it| it.part == self.next_to_write.1)?;
+        Some((
+            self.progress.take().expect("what is written came first"),
+            piece,
+        ))
+    }
+
+    #[cold]
     fn fail(&mut self, index: usize, error: Failure) {
         if self.failure.as_ref().is_none_or(|first| index < first.0) {
             self.failure = Some((index, error));
@@ -252,7 +291,7 @@ impl Packing {
         })
     }
 
-    fn run_job(&self, job: Job, scratch: &mut Scratch, shift: &Shift<'_, Self>) -> Result<Piece> {
+    fn run_job(&self, job: Job, scratch: &mut Scratch, shift: &Shift<'_>) -> Result<Piece> {
         let (index, part, entry, mut zstd) = match job {
             Job::Part((index, part), entry, zstd) => (index, part, entry, zstd),
             Job::Open(index) => {
@@ -260,14 +299,16 @@ impl Packing {
                 let (mut zstd, &Outline { size, parts, .. }) = (None, &*entry.outline);
                 if parts > 1 {
                     let split = Split {
+                        index,
                         entry: Arc::clone(&entry),
                         next_part: 1,
                         zstd: None,
                     };
-                    self.state.lock().splits.insert(index, split);
+                    self.state.lock().splits.push(split);
                     match entry.compression {
                         Compression::Zstd(level) => {
                             zstd = Some(Box::new(ZstdStream::new(level, Some(size))));
+                            shift.invite(usize::from(index + 1 < self.files.len()));
                         }
                         _ => shift.invite(parts as usize - 1),
                     }
@@ -277,7 +318,7 @@ impl Packing {
         };
         let done = compress(&entry, part, zstd.as_deref_mut(), scratch)?;
         if zstd.is_some()
-            && let Some(split) = self.state.lock().splits.get_mut(&index)
+            && let Some(split) = (self.state.lock().splits.iter_mut()).find(|it| it.index == index)
         {
             split.zstd = zstd;
         }
@@ -286,19 +327,17 @@ impl Packing {
     }
 
     /// Whoever finds the output unattended writes what is next in line. Returns what to do next.
-    fn deliver(&self, place: Place, piece: Result<Piece>, shift: &Shift<'_, Self>) -> Option<Job> {
+    fn deliver(&self, index: usize, piece: Result<Piece>, shift: &Shift<'_>) -> Option<Job> {
         let mut state = self.state.lock();
-        match piece {
-            Ok(piece) => {
-                state.waiting_weight += piece.weight();
-                state.waiting.insert(place, piece);
-            }
-            Err(error) => state.fail(place.0, self.files[place.0].with_path(error)),
+        let held = piece.and_then(|piece| match state.failure {
+            Some(_) => Ok(()),
+            None => state.hold(index, piece),
+        });
+        if let Err(error) = held {
+            state.fail(index, self.files[index].with_path(error));
         }
         while state.failure.is_none()
-            && state.waiting.keys().next() == Some(&state.next_to_write)
-            && let Some(mut progress) = state.progress.take()
-            && let Some((place, piece)) = state.waiting.pop_first()
+            && let Some((mut progress, piece)) = state.take_next_to_write()
         {
             state.waiting_weight -= piece.weight();
             let has_room_again = state.waiting_weight < MAX_WAITING_WEIGHT / 2
@@ -308,15 +347,16 @@ impl Packing {
                 shift.invite(usize::MAX);
             }
             let written = progress.write(&piece);
-            let next = match piece.is_last() {
-                true => (place.0 + 1, 0),
-                false => (place.0, place.1 + 1),
-            };
+            let is_last = piece.is_last();
             drop(piece);
 
             state = self.state.lock();
             state.progress = Some(progress);
-            state.next_to_write = next;
+            state.next_to_write.1 += 1;
+            if is_last {
+                state.next_to_write = (state.next_to_write.0 + 1, 0);
+                state.waiting.pop_front();
+            }
             if let Err(error) = written {
                 // Nothing is worth reading any more.
                 state.failure = Some((0, error));
@@ -366,15 +406,12 @@ fn compress(
 }
 
 impl Work for Packing {
-    fn run(&self, shift: &Shift<'_, Self>) {
+    fn run(&self, shift: &Shift<'_>) {
         let mut scratch = Scratch::default();
         let mut next = self.state.lock().next_job(self.files.len());
         while let Some(job) = next {
-            let place = match job {
-                Job::Open(index) => (index, 0),
-                Job::Part(place, ..) => place,
-            };
-            next = self.deliver(place, self.run_job(job, &mut scratch, shift), shift);
+            let (Job::Open(index) | Job::Part((index, _), ..)) = job;
+            next = self.deliver(index, self.run_job(job, &mut scratch, shift), shift);
         }
     }
 }
@@ -382,28 +419,30 @@ impl Work for Packing {
 #[optimize(size)]
 pub(crate) fn write(files: Arc<[NewFile]>, settings: Settings, output: Output) -> Result<Output> {
     const FILES_PER_HELPER: usize = 8;
-    let helpers = files.len() / FILES_PER_HELPER;
+    let count = files.len();
     let packing = Packing {
         files,
         settings,
         state: Guarded::init(State {
-            progress: Some(Progress {
+            progress: Some(Box::new(Progress {
                 output,
                 directory: Directory::default(),
                 unfinished: None,
-            }),
+            })),
             ..State::default()
         }),
     };
-    let state = core::mem::take(work_together(packing, helpers).state.get_mut());
+    let mut packing = work_together(packing, count / FILES_PER_HELPER);
+    let state = core::mem::take(packing.state.get_mut());
     if let Some((_, error)) = state.failure {
         return Err(error);
     }
+    assert!(state.next_to_write == (count, 0), "all have been written");
     let Progress {
         mut output,
         mut directory,
         ..
-    } = state.progress.expect("nobody is writing");
+    } = *state.progress.expect("nobody is writing");
     let (len, mut buffer) = (output.len(), Vec::new());
     let lookbehind = len.min(Directory::LOOKBEHIND as u64);
     let in_front = (output.view()?).read_up_to(len - lookbehind, lookbehind, &mut buffer)?;

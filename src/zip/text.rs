@@ -72,11 +72,12 @@ pub(crate) fn parts(name: &[u8]) -> impl Iterator<Item = (&[u8], Option<u8>)> {
 
 /// Of a name with contents, which makes it likely that a backslash at the end is half of a character.
 pub(crate) fn last_part(name: &[u8]) -> &[u8] {
-    match strings::last_index_of_any(name, b"/\\") {
-        _ if matches!(name, [.., 0x81..=0xfe, b'\\']) && !strings::is_valid_utf8(name) => name,
-        Some(at) => name.split_at(at + 1).1,
-        None => name,
+    if matches!(name, [.., 0x81..=0xfe, b'\\']) && !strings::is_valid_utf8(name) {
+        return name;
     }
+    b"/\\".iter().fold(name, |name, &slash| {
+        strings::last_index_of_char(name, slash).map_or(name, |at| name.split_at(at + 1).1)
+    })
 }
 
 pub(crate) fn with_slashes(name: &[u8]) -> impl Iterator<Item = u8> {
@@ -84,6 +85,7 @@ pub(crate) fn with_slashes(name: &[u8]) -> impl Iterator<Item = u8> {
 }
 
 /// Whether `fallback` can be `path` in a code page. All have ASCII, so there is no need for another name.
+#[optimize(size)]
 pub(crate) fn may_stand_for(fallback: &[u8], path: &[u8]) -> bool {
     if path.is_ascii() {
         return with_slashes(fallback).eq(with_slashes(path));

@@ -476,6 +476,8 @@ fn unicode_paths() {
     assert_eq!(with(none, &other, b""), Ok(()));
     assert_eq!(with(none, &other, &same), disagree);
     assert_eq!(with([0, UTF8], &same, b""), Ok(()));
+    let too_short = field(0x7075, b"\x01123");
+    assert_eq!(with(none, &too_short, &too_short), Ok(()));
 
     let respelled = |extra: &[u8]| {
         verdict(Raw::stored(name, "").with(|it| {

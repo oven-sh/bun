@@ -9,7 +9,7 @@ use crate::format::{
     CentralRecord, End64Record, EndRecord, LocalRecord, Locator, SEE_ZIP64_16, SEE_ZIP64_32, WRAP,
     record_at, safe_integer,
 };
-use crate::source::read_at;
+use crate::source::{AnySource, read_at};
 use crate::{Error, Problem, Source};
 
 /// With the longest comment, and what a writer of whole blocks adds. As much as `node:zlib` searches.
@@ -23,10 +23,7 @@ pub(crate) struct Tail<'a> {
 }
 
 impl<'a> Tail<'a> {
-    pub(crate) fn read<S: Source + ?Sized>(
-        source: &'a S,
-        buffer: &'a mut Vec<u8>,
-    ) -> Result<Self, S::Error> {
+    pub(crate) fn read(source: &'a AnySource<'_>, buffer: &'a mut Vec<u8>) -> Result<Self, Error> {
         // Each record that is found has what could be its locator in front of it.
         let start = (source.size()).saturating_sub((Locator::LEN + TAIL_LEN) as u64);
         let bytes = read_at(source, start, (source.size() - start) as usize, buffer)?;
@@ -40,19 +37,6 @@ impl<'a> Tail<'a> {
 
     fn end(&self) -> u64 {
         self.start + self.bytes.len() as u64
-    }
-}
-
-/// In front of it can be whatever is looked for.
-impl Source for Tail<'_> {
-    type Error = Error;
-
-    fn size(&self) -> u64 {
-        self.end()
-    }
-
-    fn read_into(&self, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
-        (self.from(offset).ok_or(Problem::AmbiguousEnd)?).read_into(0, len, out)
     }
 }
 
@@ -187,18 +171,14 @@ impl Candidate {
     }
 }
 
-pub(crate) fn has<S: Source + ?Sized>(
-    source: &S,
-    offset: u64,
-    signature: &[u8],
-) -> Result<bool, S::Error> {
+pub(crate) fn has(source: &AnySource<'_>, offset: u64, signature: &[u8]) -> Result<bool, Error> {
     let len = signature.len();
     Ok(offset.saturating_add(len as u64) <= source.size()
         && read_at(source, offset, len, &mut Vec::new())? == signature)
 }
 
-fn refuse<T, E: From<Error>>(problem: Problem) -> Result<T, E> {
-    Err(Error::from(problem).into())
+fn refuse<T>(problem: Problem) -> Result<T, Error> {
+    Err(problem.into())
 }
 
 /// Of the last directory, with those who compare it to others: libzip before 1.11 takes the one that spans most of what it approves of.
@@ -210,15 +190,15 @@ pub(crate) enum Standing {
 }
 
 #[optimize(size)]
-pub(crate) fn find<'a, S: Source + ?Sized>(
-    source: &S,
+pub(crate) fn find<'a>(
+    source: &AnySource<'_>,
     tail: &Tail<'a>,
     standing: Standing,
-) -> Result<End<'a>, S::Error> {
+) -> Result<End<'a>, Error> {
     let first = tail.end().saturating_sub(TAIL_LEN as u64);
     let all = || Candidate::all_in(tail.bytes, tail.start).take_while(|it| it.position >= first);
     let longest_comment = LazyCell::new(|| all().filter(|it| it.end() == tail.end()).last());
-    let is_text_in_comment = |it: &Candidate| -> Result<bool, S::Error> {
+    let is_text_in_comment = |it: &Candidate| -> Result<bool, Error> {
         Ok(it.may_be_text(tail.end())
             && longest_comment.is_some_and(|around| around.comment_start() <= it.position)
             && !(leads_to_signature(source, it)? || ends_part_of_it(source, it)?))
@@ -230,7 +210,7 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
             Some(it) if it.leads_somewhere(tail.end()) && !is_text_in_comment(&it)? => break it,
             Some(candidate) => passed_over = passed_over.or(Some(candidate)),
             // It has the more telling error.
-            None => break passed_over.ok_or(Problem::NoEnd).map_err(Error::from)?,
+            None => break passed_over.ok_or(Problem::NoEnd)?,
         }
     };
     let mut end = follow(source, tail, &last)?;
@@ -302,13 +282,21 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
 #[optimize(size)]
 pub(crate) fn check(start: u64, bytes: &[u8], standing: Standing) -> Result<(), Problem> {
     let tail = Tail { start, bytes };
-    let checked = find(&tail, &tail, standing).and_then(|end| end.check_for_writing());
+    let known = AnySource {
+        size: tail.end(),
+        in_memory: None,
+        // In front of it can be whatever is looked for.
+        read_into: &|offset, len, out| {
+            (tail.from(offset).ok_or(Problem::AmbiguousEnd)?).read_into(0, len, out)
+        },
+    };
+    let checked = find(&known, &tail, standing).and_then(|end| end.check_for_writing());
     checked.map_err(|error| error.problem)
 }
 
 /// Whether the Zip64 record at `offset` leads to the directory of `end`, also for those who take it to be in front of the record.
 #[optimize(size)]
-fn is_for<S: Source + ?Sized>(end: &End<'_>, source: &S, offset: u64) -> Result<bool, S::Error> {
+fn is_for(end: &End<'_>, source: &AnySource<'_>, offset: u64) -> Result<bool, Error> {
     let Range { start, end: stop } = end.directory;
     let (len, mut buffer) = (source.size() - offset, Vec::new());
     let bytes = read_at(
@@ -325,16 +313,13 @@ fn is_for<S: Source + ?Sized>(end: &End<'_>, source: &S, offset: u64) -> Result<
 }
 
 /// Among archives that are stored in entries, that happens by chance.
-fn leads_to_signature<S: Source + ?Sized>(
-    source: &S,
-    earlier: &Candidate,
-) -> Result<bool, S::Error> {
+fn leads_to_signature(source: &AnySource<'_>, earlier: &Candidate) -> Result<bool, Error> {
     let offset = earlier.record.directory_offset;
     has(source, offset.into(), CentralRecord::SIGNATURE)
 }
 
 /// See [`Standing::Disapproved`].
-fn can_stand_in<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Result<bool, S::Error> {
+fn can_stand_in(source: &AnySource<'_>, earlier: &Candidate) -> Result<bool, Error> {
     Ok(earlier.locator.is_some()
         || (claim_of_classic(&earlier.record).is_ok()
             && (earlier.record.count == 0 || leads_to_signature(source, earlier)?)))
@@ -342,7 +327,7 @@ fn can_stand_in<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Result<b
 
 /// Whether it ends another archive that starts where the input does.
 #[optimize(size)]
-fn ends_this_input<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Result<bool, S::Error> {
+fn ends_this_input(source: &AnySource<'_>, earlier: &Candidate) -> Result<bool, Error> {
     if let Some(locator) = earlier.locator
         && let Some(len) = (earlier.position - Locator::LEN as u64).checked_sub(locator.offset)
         && len >= End64Record::LEN as u64
@@ -362,7 +347,7 @@ fn ends_this_input<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Resul
 }
 
 /// Whether it ends an archive that starts further in, like one that is stored in an entry.
-fn ends_part_of_it<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Result<bool, S::Error> {
+fn ends_part_of_it(source: &AnySource<'_>, earlier: &Candidate) -> Result<bool, Error> {
     match earlier.adjoining_directory() {
         _ if earlier.locator.is_some() => Ok(true),
         Some(start) if start == earlier.position => Ok(true),
@@ -373,12 +358,12 @@ fn ends_part_of_it<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Resul
 
 /// The record that `locator` is for, and where it is.
 #[optimize(size)]
-fn find_zip64<S: Source + ?Sized>(
-    source: &S,
+fn find_zip64(
+    source: &AnySource<'_>,
     tail: &Tail<'_>,
     locator: &Locator,
     locator_position: u64,
-) -> Result<Option<(End64Record, u64)>, S::Error> {
+) -> Result<Option<(End64Record, u64)>, Error> {
     let Some(adjoining) = locator_position.checked_sub(End64Record::LEN as u64) else {
         return Ok(None);
     };
@@ -460,11 +445,7 @@ fn claim_of_classic(record: &EndRecord) -> Result<Claim, Problem> {
 }
 
 #[optimize(size)]
-fn follow<'a, S: Source + ?Sized>(
-    source: &S,
-    tail: &Tail<'a>,
-    last: &Candidate,
-) -> Result<End<'a>, S::Error> {
+fn follow<'a>(source: &AnySource<'_>, tail: &Tail<'a>, last: &Candidate) -> Result<End<'a>, Error> {
     let comment = tail.from(last.comment_start());
     let Some(comment) = comment.and_then(|rest| rest.get(..last.record.comment_len.into())) else {
         return refuse(Problem::NoEnd);
@@ -489,7 +470,7 @@ fn follow<'a, S: Source + ?Sized>(
         count,
         mut directory_len,
         directory_offset,
-    } = claim.map_err(Error::from)?;
+    } = claim?;
 
     // Adobe Animate counts too much.
     let has_right_len = !(directory_offset..directory_offset + directory_len).contains(&start);

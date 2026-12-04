@@ -2,6 +2,7 @@
 
 use core::ops::Range;
 
+use bun_collections::DynamicBitSet;
 use bun_collections::index_sort::try_sort_slice_unstable_by;
 use bun_core::strings;
 
@@ -13,7 +14,7 @@ use crate::format::{
     SEE_ZIP64_16, SEE_ZIP64_32, WRAP, flag, method, record_at, take_bytes,
 };
 use crate::header::{EntryKind, Header};
-use crate::source::read_at;
+use crate::source::{AnySource, read_at, with_any};
 use crate::time::Modified;
 use crate::{Error, Problem, Source, append, size_limit, text};
 
@@ -101,6 +102,7 @@ pub struct Archive {
     names_other_disks: bool,
 }
 
+#[cold]
 fn of_entry(problem: Problem, header: &Header<'_>) -> Error {
     match header.name() {
         Ok(name) => problem.of(&name),
@@ -108,6 +110,7 @@ fn of_entry(problem: Problem, header: &Header<'_>) -> Error {
     }
 }
 
+#[inline(never)]
 fn by_offset<'a>(
     places: &mut dyn Iterator<Item = &'a mut Place>,
     most: usize,
@@ -126,6 +129,10 @@ fn by_offset<'a>(
 impl Archive {
     /// Reads the central directory, and none of the local headers.
     pub fn open<S: Source + ?Sized>(source: &S) -> Result<Self, S::Error> {
+        with_any(source, Self::read)
+    }
+
+    fn read(source: &AnySource<'_>) -> Result<Self, Error> {
         let mut buffer = Vec::new();
         let tail = Tail::read(source, &mut buffer)?;
         let end = end::find(source, &tail, Standing::Unknown)?;
@@ -133,7 +140,7 @@ impl Archive {
         let Range { start, end: stop } = end.directory;
         let (len, mut directory) = ((stop - start) as usize, Vec::new());
         match tail.from(start).and_then(|rest| rest.get(..len)) {
-            Some(bytes) => append(&mut directory, bytes).map_err(Error::from)?,
+            Some(bytes) => append(&mut directory, bytes)?,
             None => read_headers(source, start, len, &mut directory)?,
         }
         let (mut places, names_other_disks) = read_directory(source, &directory, &end)?;
@@ -142,12 +149,12 @@ impl Archive {
         }
         set_bounds(&mut places, &directory, &end, source.size())?;
         if has_other_directory(source, &places, &directory, &end)? {
-            return Err(Error::from(Problem::AmbiguousEnd).into());
+            return Err(Problem::AmbiguousEnd.into());
         }
         places.retain(|place| place.local != Local::Repeated);
 
         let mut comment = Vec::new();
-        append(&mut comment, end.comment).map_err(Error::from)?;
+        append(&mut comment, end.comment)?;
         Ok(Self {
             directory,
             directory_offset: start,
@@ -162,10 +169,11 @@ impl Archive {
 
     /// The first step of [`open`](Self::open), for what has just been written from start to end.
     pub fn check_end<S: Source + ?Sized>(source: &S) -> Result<(), S::Error> {
-        let mut buffer = Vec::new();
-        let tail = Tail::read(source, &mut buffer)?;
-        let end = end::find(source, &tail, Standing::Preferred)?;
-        Ok(end.check_for_writing()?)
+        with_any(source, |source| {
+            let mut buffer = Vec::new();
+            let tail = Tail::read(source, &mut buffer)?;
+            end::find(source, &tail, Standing::Preferred)?.check_for_writing()
+        })
     }
 
     /// Reads the local headers of the entries whose index is `wanted`.
@@ -174,6 +182,14 @@ impl Archive {
         source: &S,
         wanted: &dyn Fn(usize) -> bool,
     ) -> Result<(), S::Error> {
+        with_any(source, |source| self.read_locals(source, wanted))
+    }
+
+    fn read_locals(
+        &mut self,
+        source: &AnySource<'_>,
+        wanted: &dyn Fn(usize) -> bool,
+    ) -> Result<(), Error> {
         /// Enough for nearly every header.
         const GUESSED_LEN: u64 = 512;
         /// It takes about as long to read so much more as to read once more.
@@ -202,14 +218,15 @@ impl Archive {
             let window = read_at(source, start, (end - start) as usize, &mut buffer)?;
             for place in rest.split_off_mut(..count).unwrap_or_default() {
                 let bytes = window.split_at((place.local_offset - start) as usize).1;
-                let header = place.header(&self.directory).map_err(Error::from)?;
+                let header = place.header(&self.directory)?;
                 place.local = read_local(source, bytes, place, &header, &mut self.local_extras)?;
             }
         }
-        Ok(self.refuse_names_of_others().map_err(Error::from)?)
+        Ok(self.refuse_names_of_others()?)
     }
 
     /// To those who go by the local headers, a file must replace the same files as to the others.
+    #[inline(never)]
     #[optimize(size)]
     fn refuse_names_of_others(&mut self) -> Result<(), Problem> {
         let is_respelled =
@@ -217,7 +234,8 @@ impl Archive {
         if !self.places.iter().any(is_respelled) {
             return Ok(());
         }
-        let (mut spellings, mut refused) = (Vec::new(), Vec::new());
+        let mut spellings = Vec::new();
+        let mut is_refused = DynamicBitSet::init_empty(self.places.len())?;
         let counts =
             |it: &Entry<'_>| it.local_flags().is_some() && it.kind() != EntryKind::Directory;
         for (index, entry) in self.entries().enumerate().filter(|it| counts(&it.1)) {
@@ -237,15 +255,15 @@ impl Archive {
             let are_one = (same.array_windows())
                 .all(|[a, b]| core::iter::zip(slashed(a.3), slashed(b.3)).all(|(a, b)| a.eq(b)));
             let mut is_taken = false;
-            refused.try_reserve(same.len())?;
             for &((is_local, _), _, name, _, index) in same {
                 is_taken |= same.first().is_some_and(|first| first.2 != name);
-                refused.extend(index.filter(|_| if is_local { is_taken } else { !are_one }));
+                if let Some(index) = index.filter(|_| if is_local { is_taken } else { !are_one }) {
+                    is_refused.set(index);
+                }
             }
         }
-        refused.sort_unstable();
         (self.places.iter_mut().enumerate())
-            .filter(|(index, _)| refused.binary_search(index).is_ok())
+            .filter(|(index, _)| is_refused.is_set(*index))
             .for_each(|(_, place)| place.local = Local::Refused(Problem::SharedPath));
         Ok(())
     }
@@ -322,18 +340,20 @@ fn widest(narrow: u32, wide: Option<u64>) -> u64 {
 }
 
 /// The `len` bytes at `offset`, unless they turn out to be something else on the way.
-fn read_headers<S: Source + ?Sized>(
-    source: &S,
+#[inline(never)]
+#[optimize(size)]
+fn read_headers(
+    source: &AnySource<'_>,
     offset: u64,
     len: usize,
     out: &mut Vec<u8>,
-) -> Result<(), S::Error> {
+) -> Result<(), Error> {
     const FIRST_PIECE_LEN: usize = 1 << 20;
     let mut checked = 0;
     while out.len() < len {
         let done = out.len();
         let more = (len - done).min(done.max(FIRST_PIECE_LEN));
-        (out.try_reserve_exact(more)).map_err(|it| Error::from(Problem::from(it)))?;
+        out.try_reserve_exact(more).map_err(Problem::from)?;
         source.read_into(offset + done as u64, more, out)?;
         let mut rest = out.split_at(checked).1;
         let problem = loop {
@@ -345,19 +365,21 @@ fn read_headers<S: Source + ?Sized>(
         if problem == Problem::CentralSignature
             && len - checked > DIGITAL_SIGNATURE.len() + 2 + usize::from(u16::MAX)
         {
-            return Err(Error::from(problem).into());
+            return Err(problem.into());
         }
     }
     Ok(())
 }
 
 /// Not everybody goes by the offset and the length.
-fn has_other_directory<S: Source + ?Sized>(
-    source: &S,
+#[inline(never)]
+#[optimize(size)]
+fn has_other_directory(
+    source: &AnySource<'_>,
     places: &[Place],
     directory: &[u8],
     end: &End<'_>,
-) -> Result<bool, S::Error> {
+) -> Result<bool, Error> {
     let Range { start, end: stop } = end.directory;
     // Otherwise, there are two archives.
     let is_continued = |at| places.iter().any(|place| place.local_offset < at);
@@ -365,7 +387,7 @@ fn has_other_directory<S: Source + ?Sized>(
         return Ok(true);
     }
     if let (Some(at), Some(last)) = (end.signpost, places.last()) {
-        let name = last.header(directory).map_err(Error::from)?.name;
+        let name = last.header(directory)?.name;
         if at < start + (last.header_at + CentralRecord::LEN + name.len()) as u64 {
             return Ok(true);
         }
@@ -391,13 +413,15 @@ fn has_other_directory<S: Source + ?Sized>(
 }
 
 /// Whether those who go by `other` come to other contents than those of `place`.
-fn leads_elsewhere<S: Source + ?Sized>(
-    source: &S,
+#[inline(never)]
+#[optimize(size)]
+fn leads_elsewhere(
+    source: &AnySource<'_>,
     other: &Zip64,
     place: &Place,
     method: u16,
     shift: u64,
-) -> Result<bool, S::Error> {
+) -> Result<bool, Error> {
     let offsets = [other.values.local_offset, other.other_offset];
     for offset in offsets.into_iter().flatten() {
         let at = offset.saturating_add(shift);
@@ -420,15 +444,16 @@ fn leads_elsewhere<S: Source + ?Sized>(
 }
 
 /// And [`Archive::names_other_disks`]
-fn read_directory<S: Source + ?Sized>(
-    source: &S,
+fn read_directory(
+    source: &AnySource<'_>,
     directory: &[u8],
     end: &End<'_>,
-) -> Result<(Vec<Place>, bool), S::Error> {
-    let refused = |error| Error::from(Problem::from(error));
+) -> Result<(Vec<Place>, bool), Error> {
     let (mut places, mut disks) = (Vec::new(), 0);
     let least = end.count.least(directory.len() as u64);
-    places.try_reserve_exact(least as usize).map_err(refused)?;
+    places
+        .try_reserve_exact(least as usize)
+        .map_err(Problem::from)?;
 
     let mut rest = directory;
     let is_signature = |rest: &[u8]| {
@@ -439,7 +464,7 @@ fn read_directory<S: Source + ?Sized>(
     };
     while !rest.is_empty() && !is_signature(rest) {
         let header_at = directory.len() - rest.len();
-        let header = Header::take(&mut rest).map_err(Error::from)?;
+        let header = Header::take(&mut rest)?;
         let record = &header.record;
         let wanted = Wanted {
             size: record.size == SEE_ZIP64_32,
@@ -460,24 +485,22 @@ fn read_directory<S: Source + ?Sized>(
         };
         for other in extra::each_zip64(header.extra, wanted).flatten() {
             if leads_elsewhere(source, &other, &place, record.method, end.shift)? {
-                return Err(of_entry(Problem::AmbiguousZip64Extra, &header).into());
+                return Err(of_entry(Problem::AmbiguousZip64Extra, &header));
             }
         }
-        places.try_reserve(1).map_err(refused)?;
+        places.try_reserve(1).map_err(Problem::from)?;
         places.push(place);
     }
     if !end.count.matches(places.len()) {
-        return Err(Error::from(Problem::WrongCount).into());
+        return Err(Problem::WrongCount.into());
     }
     Ok((places, disks != 0))
 }
 
 /// macOS lists the entries in the order that they are in.
-fn unwrap_offsets<S: Source + ?Sized>(
-    source: &S,
-    places: &mut [Place],
-    wrapped: u64,
-) -> Result<(), S::Error> {
+#[inline(never)]
+#[optimize(size)]
+fn unwrap_offsets(source: &AnySource<'_>, places: &mut [Place], wrapped: u64) -> Result<(), Error> {
     let mut earliest = 0u64;
     for place in places {
         let last = place.local_offset + wrapped;
@@ -490,7 +513,7 @@ fn unwrap_offsets<S: Source + ?Sized>(
         }
         // Others take what is missing for something in front of the archive.
         if place.local_offset < last && end::has(source, last, LocalRecord::SIGNATURE)? {
-            return Err(Error::from(Problem::AmbiguousEnd).into());
+            return Err(Problem::AmbiguousEnd.into());
         }
         let end = place.local_offset + LocalRecord::LEN as u64 + place.compressed_size;
         earliest = end.min(source.size());
@@ -539,13 +562,13 @@ fn set_bounds(
 }
 
 /// `bytes` has at least the fixed part.
-fn read_local<S: Source + ?Sized>(
-    source: &S,
+fn read_local(
+    source: &AnySource<'_>,
     bytes: &[u8],
     place: &Place,
     header: &Header<'_>,
     extras: &mut Vec<u8>,
-) -> Result<Local, S::Error> {
+) -> Result<Local, Error> {
     let Some(record) = record_at::<LocalRecord>(bytes, 0) else {
         return Ok(Local::Refused(Problem::InvalidLocalHeader));
     };
@@ -568,7 +591,7 @@ fn read_local<S: Source + ?Sized>(
         .and_then(|crc32| Ok((crc32, other_names(record.flags, name, extra, header)?)));
     let (crc32, names) = match compared {
         Ok(compared) => compared,
-        Err(problem @ Problem::Alloc(_)) => return Err(Error::from(problem).into()),
+        Err(problem @ Problem::Alloc(_)) => return Err(problem.into()),
         Err(problem) => return Ok(Local::Refused(problem)),
     };
     if ends_with_stream(&record) && place.compressed_size == 0 {
@@ -604,7 +627,7 @@ fn read_local<S: Source + ?Sized>(
     }
 
     let extra_at = extras.len();
-    extra::write_times_and_owners(extras, extra).map_err(Error::from)?;
+    extra::write_times_and_owners(extras, extra)?;
     let extra_len = (extras.len() - extra_at) as u16;
     let kept = extras.split_at(extra_at).1;
     let has_lost_target = header.is_symlink(place.size)
@@ -613,7 +636,7 @@ fn read_local<S: Source + ?Sized>(
     let may_be_file = hides_contents
         && header.kind(place.size) == EntryKind::Directory
         && !header.name.ends_with(b"/");
-    (names.iter().try_for_each(|it| append(extras, it))).map_err(Error::from)?;
+    (names.iter().try_for_each(|it| append(extras, it)))?;
     Ok(Local::Found {
         flags: record.flags,
         crc32,
@@ -727,6 +750,7 @@ fn compare(
 }
 
 /// For [`Entry::local_names`]
+#[inline(never)]
 #[optimize(size)]
 fn other_names<'a>(
     flags: u16,

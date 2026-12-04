@@ -27,6 +27,7 @@ use crate::generated_bindgen::node_zip_binding::js_ZipMember;
 
 type Buffer<'a> = bindgen::Result<'a, JsLocal<'a, BufferSource>>;
 
+#[cold]
 fn thrown<'a>(heap: &JsHeap<'a>, error: impl Into<Failure>) -> bindgen::Error<'a> {
     // SAFETY: making an error runs no JavaScript.
     let error = error_to_js(unsafe { heap.global() }, &error.into());
@@ -84,6 +85,7 @@ impl ZipIndex {
         Ok(Self(Arc::new(archive)))
     }
 
+    #[optimize(size)]
     fn open(fd: Fd) -> Result<Self, Failure> {
         let file = FileRange {
             location: Location::Fd(fd),
@@ -215,7 +217,9 @@ impl ZipMember {
                 (entry.header, entry.local_extra())
             }
             Headers::New(bytes) => {
-                let header = Header::take(&mut &**bytes).expect("NewEntry wrote it");
+                let Ok(header) = Header::take(&mut &**bytes) else {
+                    unreachable!("NewEntry wrote it");
+                };
                 (header, header.extra())
             }
         };
@@ -231,6 +235,7 @@ impl ZipMember {
         }
     }
 
+    #[cold]
     fn name_in(&self, error: Failure) -> Failure {
         match (error, self.member().header.name()) {
             (Failure::Zip(error), Ok(name)) => Failure::Zip(error.of(&name)),
@@ -238,6 +243,7 @@ impl ZipMember {
         }
     }
 
+    #[inline(never)]
     fn contents(&self, is_in_file: bool) -> Result<Contents, Failure> {
         match self.refused {
             Some(problem) => Err(self.name_in(problem.into())),
@@ -249,6 +255,7 @@ impl ZipMember {
         }
     }
 
+    #[inline(never)]
     fn with_sizes(&self, sizes: Sizes, size_limit: u64) -> Self {
         let mut changed = Self {
             sizes,
@@ -259,6 +266,7 @@ impl ZipMember {
         changed
     }
 
+    #[inline(never)]
     fn with_sum(&self, method: u16, sum: Sum, compressed_size: u64) -> Self {
         let contents = Contents {
             method,
@@ -299,6 +307,7 @@ impl ZipMember {
     }
 
     /// PKZIP and minizip-ng have it in a header.
+    #[inline(never)]
     fn link_target(&self) -> &[u8] {
         match &self.headers {
             Headers::Read(archive, index) if self.contents.size == 0 && self.get_is_symlink() => {
@@ -584,6 +593,8 @@ struct Reading {
 }
 
 impl Reading {
+    #[inline(never)]
+    #[optimize(size)]
     fn read(&self, source: View<'_>) -> Result<Vec<u8>, Failure> {
         let (mut state, mut out) = (self.reader.lock(), Vec::new());
         if let Some(mut reader) = state.take() {
@@ -685,6 +696,8 @@ impl ZipEncoder {
     }
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn create_encoder<'a>(
     heap: &JsHeap<'a>,
     member: &ZipMember,
@@ -709,6 +722,8 @@ struct Part {
 }
 
 impl Part {
+    #[inline(never)]
+    #[optimize(size)]
     fn compress(&mut self) -> Result<Vec<u8>, Problem> {
         let (input, mut out) = (core::mem::take(&mut self.input), Vec::new());
         match self.zstd.take() {
@@ -870,6 +885,8 @@ impl JobContext for Task {
     type OffThread = Self;
     type Js = JSPromiseStrong;
 
+    #[inline(never)]
+    #[optimize(size)]
     fn run(task: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
         task.outcome = match &mut task.work {
             Work::Open(fd) => ZipIndex::open(*fd).map(Outcome::Index),
@@ -885,6 +902,8 @@ impl JobContext for Task {
         Some(done)
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn then(task: Self, mut promise: JSPromiseStrong, cx: &JsThread<'_>) -> JsResult<()> {
         let global = cx.global();
         let value = match task.outcome {
@@ -899,6 +918,8 @@ impl JobContext for Task {
     }
 }
 
+#[inline(never)]
+#[optimize(size)]
 fn schedule(cx: &mut JsScope<'_>, work: Work) -> JSValue {
     let promise = JSPromiseStrong::init(cx.global());
     let value = promise.value();

@@ -78,6 +78,7 @@ enum Contents {
 }
 
 impl Clone for Contents {
+    #[optimize(size)]
     fn clone(&self) -> Self {
         match self {
             Self::Packed {
@@ -167,6 +168,7 @@ impl Located {
     }
 
     /// For what resolves the path anew.
+    #[optimize(size)]
     fn to_blob(&self) -> Blob {
         let blob = self.dupe();
         if let Some(path) = self.path().and_then(FilePath::left_behind) {
@@ -258,6 +260,7 @@ impl Archive {
 
 /// The size of the archive and the number of files in it, as far as they can be told without I/O.
 #[inline(never)]
+#[optimize(size)]
 fn measure(contents: &Contents) -> (Option<usize>, Option<usize>) {
     let (data, known) = match contents {
         Contents::Loose { files, .. } => {
@@ -292,6 +295,7 @@ fn count_files_in_tar(data: &[u8]) -> usize {
 }
 
 /// A zip archive can start with anything, so it is what remains.
+#[optimize(size)]
 fn detect(input: View<'_>) -> Fallible<Format> {
     const TAR_BLOCK_LEN: usize = 512;
     let (mut buffer, mut skipped) = (Vec::new(), 0);
@@ -355,6 +359,7 @@ struct Options {
 }
 
 impl Options {
+    #[optimize(size)]
     fn from_js(global: &JSGlobalObject, options: JSValue) -> JsResult<Self> {
         if options.is_undefined_or_null() {
             return Ok(Self::default());
@@ -427,6 +432,7 @@ impl Options {
     }
 
     /// Without `compress`, the method stays as in `before`.
+    #[optimize(size)]
     fn zip(&self, global: &JSGlobalObject, before: Compression) -> JsResult<Compression> {
         const MAX_ZSTD_LEVEL: i32 = 22;
         match (self.compress, before) {
@@ -448,6 +454,7 @@ impl Options {
     }
 
     /// For bytes that are an archive already.
+    #[optimize(size)]
     fn gzip_around(
         &self,
         global: &JSGlobalObject,
@@ -717,6 +724,8 @@ impl Contents {
         }
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn with_options(&self, global: &JSGlobalObject, options: &Options) -> JsResult<Self> {
         if let (Some(wanted), Some(format)) = (options.format, self.format())
             && wanted != format
@@ -866,6 +875,7 @@ fn zip_name(global: &JSGlobalObject, key: &[u8]) -> JsResult<Vec<u8>> {
     Ok(name)
 }
 
+#[optimize(size)]
 fn path_from_js(global: &JSGlobalObject, path: JSValue) -> JsResult<Box<[u8]>> {
     let path = path.to_utf8(global)?;
     Valid::no_null_bytes(&path, "path", "a string", global)?;
@@ -1086,6 +1096,8 @@ impl Archive {
         Ok(self.start(&cx, Operation::Files { globs }))
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn start(&self, cx: &JsThread<'_>, operation: Operation) -> JSValue {
         Task::start(cx, self.contents.clone(), operation, None)
     }
@@ -1148,6 +1160,7 @@ struct Opened {
 }
 
 impl Opened {
+    #[optimize(size)]
     fn new(data: &Located, known: Known) -> Fallible<Option<Self>> {
         let input = match &data.on_disk {
             Some(range) if !range.is_stream().map_err(Failure::Read)? => range.open()?.0,
@@ -1169,6 +1182,7 @@ impl Opened {
         }
     }
 
+    #[optimize(size)]
     fn into_vec(self) -> Fallible<Vec<u8>> {
         let mut buffer = Vec::new();
         match self.input {
@@ -1178,6 +1192,7 @@ impl Opened {
         Ok(buffer)
     }
 
+    #[optimize(size)]
     fn check_claim(&self) -> Fallible<()> {
         /// Enough to look inside gzip, whose header can have 64 KiB of extra fields.
         const START_LEN: u64 = 256 * 1024;
@@ -1221,6 +1236,7 @@ impl Opened {
         }
     }
 
+    #[inline(never)]
     fn files(self, globs: Option<&[GlobPattern]>) -> Fallible<Vec<FileEntry>> {
         if self.format()? == Format::Tar {
             return read_files_of_tar(self.all(&mut Vec::new())?, globs);
@@ -1343,6 +1359,7 @@ impl NewArchiveFile<'_> {
         })
     }
 
+    #[optimize(size)]
     fn create_at(&self, dir: Fd, path: &[u8], flags: i32) -> bun_sys::Result<File> {
         let flags = flags | O::CREAT | O::WRONLY;
         let Some(mode) = self.exact_mode.filter(|_| cfg!(unix)) else {
@@ -1539,6 +1556,8 @@ struct TaskJs {
 }
 
 impl Task {
+    #[inline(never)]
+    #[optimize(size)]
     fn start(
         cx: &JsThread<'_>,
         mut contents: Contents,
@@ -1562,6 +1581,7 @@ impl Task {
         value
     }
 
+    #[optimize(size)]
     fn open(&self, globs: Option<&[GlobPattern]>) -> Fallible<Option<Opened>> {
         let (files, recipe) = match &self.contents {
             Contents::Packed { data, known, .. } => return Opened::new(data, *known),
@@ -1703,6 +1723,8 @@ impl Task {
         Ok(false)
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn work(&self) -> Fallible<Outcome> {
         match &self.operation {
             Operation::Extract { path, globs } => {
@@ -1832,6 +1854,8 @@ impl bun_jsc::JobContext for Task {
     type OffThread = Self;
     type Js = TaskJs;
 
+    #[inline(never)]
+    #[optimize(size)]
     fn run(task: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         task.outcome = task.work().map_err(|error| task.name_in(error));
         if let Ok(Outcome::Bytes(bytes)) = &mut task.outcome {
@@ -1840,6 +1864,8 @@ impl bun_jsc::JobContext for Task {
         Some(done)
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn then(mut task: Self, mut js: TaskJs, cx: &JsThread<'_>) -> JsResult<()> {
         let global = cx.global();
         match core::mem::replace(&mut task.outcome, Ok(Outcome::NotReadYet)) {
@@ -1971,6 +1997,8 @@ pub(crate) struct GlobPattern {
     folded: Option<glob::Prepared<Box<[u8]>>>,
 }
 
+const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
 impl GlobPattern {
     fn new(pattern: &[u8]) -> GlobPattern {
         let positive = pattern.strip_prefix(b"!");
@@ -1979,7 +2007,7 @@ impl GlobPattern {
             glob: glob::Prepared::new(positive.unwrap_or(pattern).into()),
             // `[A-Z]` is there to tell case apart.
             folded: positive
-                .filter(|it| cfg!(any(windows, target_os = "macos")) && !it.is_empty())
+                .filter(|it| USUALLY_IGNORES_CASE && !it.is_empty())
                 .filter(|it| !strings::contains_char(it, b'['))
                 .map(|it| glob::Prepared::new(zip::folded(it).as_bytes().into())),
         }
@@ -1993,10 +2021,12 @@ impl GlobPattern {
 fn judge_zip_entry(patterns: &[GlobPattern], pathname: &[u8]) -> zip::Verdict {
     let mut folded = None;
     let mut folded_patterns = patterns.iter().filter_map(|it| it.folded.as_ref());
-    if folded_patterns.any(|pattern| {
-        let folded = folded.get_or_insert_with(|| zip::folded(pathname));
-        pattern.r#match(folded).matches()
-    }) {
+    if USUALLY_IGNORES_CASE
+        && folded_patterns.any(|pattern| {
+            let folded = folded.get_or_insert_with(|| zip::folded(pathname));
+            pattern.r#match(folded).matches()
+        })
+    {
         zip::Verdict::Excluded
     } else if match_glob_patterns(patterns, pathname) {
         zip::Verdict::Selected

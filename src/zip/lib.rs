@@ -37,6 +37,7 @@ pub use text::{decode as decode_comment, decode_name};
 pub use time::{DosTime, Modified};
 pub use writer::{Directory, Member, NewEntry, Sizes};
 
+#[inline(never)]
 fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Problem> {
     out.try_reserve(bytes.len())?;
     out.extend_from_slice(bytes);

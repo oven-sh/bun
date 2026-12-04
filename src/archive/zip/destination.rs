@@ -165,6 +165,7 @@ pub(super) fn identity(stat: &Stat) -> Option<Identity> {
     (number != 0 && number != u64::MAX && !is_shared).then_some((stat.st_dev as _, number))
 }
 
+#[cold]
 pub(super) fn with_path(err: &bun_sys::Error, path: &OSPath) -> bun_sys::Error {
     err.with_path(&Path::from(path))
 }
@@ -296,6 +297,7 @@ impl Destination {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn make_directory(&self, path: &OSPath, perm: Option<Mode>) -> bun_sys::Result<()> {
         // There are files to be put in it.
         let mode = perm.map_or(ANY_DIRECTORY, |perm| directory_mode(perm) | 0o700);
@@ -325,11 +327,12 @@ impl Destination {
     }
 
     /// With the directory that `path` is in, its path without symlinks, and a name that is not taken there.
-    fn beside<T>(
+    #[optimize(size)]
+    fn beside(
         &self,
         path: &[u8],
-        then: impl FnOnce(Fd, &[u8], &ZStr) -> bun_sys::Result<T>,
-    ) -> bun_sys::Result<T> {
+        then: &dyn Fn(Fd, &[u8], &ZStr) -> bun_sys::Result<()>,
+    ) -> bun_sys::Result<()> {
         let real = beneath::real_path(self.0.fd(), bun_paths::dirname(path).unwrap_or(b"."))?;
         let parent = beneath::open_dir(self.0.fd(), &Path::from(&*real), Symlinks::Refuse)?;
         let mut buffer = [0; 64];
@@ -342,9 +345,9 @@ impl Destination {
         &self,
         path: &[u8],
         target: &ZStr,
-        is_safe: impl FnOnce(&[u8]) -> bool,
+        is_safe: &dyn Fn(&[u8]) -> bool,
     ) -> bun_sys::Result<()> {
-        self.beside(path, |parent, real, draft| {
+        self.beside(path, &|parent, real, draft| {
             let name = Path::from(bun_paths::basename(path));
             if !is_safe(&Path::join(&[real, &name])) {
                 return Err(bun_sys::Error::from_code(E::EXDEV, Tag::symlink));
@@ -355,7 +358,7 @@ impl Destination {
     }
 
     fn takes_files_beside(&self, path: &[u8]) -> bool {
-        (self.beside(path, |parent, _, draft| {
+        (self.beside(path, &|parent, _, draft| {
             Tmpfile::open(parent, draft, CREATE, 0o600).map(drop)
         }))
         .is_ok()
@@ -484,10 +487,10 @@ impl DeferredSymlinks {
             let is_safe = |path: &[u8]| {
                 is_symlink_target_safe(path, target.as_bytes()) && may_lead(path, target.as_bytes())
             };
-            let create = || beneath::symlinkat_where_safe(target, root, path.as_bytes(), is_safe);
+            let create = || beneath::symlinkat_where_safe(target, root, path.as_bytes(), &is_safe);
             let created = create().or_else(|err| match err.get_errno() {
                 E::EEXIST if may_replace(path) => {
-                    destination.replace_with_symlink(path, target, is_safe)
+                    destination.replace_with_symlink(path, target, &is_safe)
                 }
                 _ => Err(err),
             });

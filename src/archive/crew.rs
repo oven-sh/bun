@@ -6,32 +6,32 @@ use std::time::Instant;
 
 use bun_threading::{Condition, Guarded, WorkPool};
 
-pub(crate) trait Work: Send + Sync + Sized + 'static {
+pub(crate) trait Work: Send + Sync + 'static {
     /// Returns when there is nothing to begin, without waiting for it, or when the shift is over.
-    fn run(&self, shift: &Shift<'_, Self>);
+    fn run(&self, shift: &Shift<'_>);
 }
 
-struct State<W> {
+struct State {
     /// Gone when it is too late to join.
-    work: Option<Arc<W>>,
+    work: Option<Arc<dyn Work>>,
     /// Those who help, or have been asked to.
     invited: usize,
     helping: usize,
     has_more_to_begin: bool,
 }
 
-struct Crew<W> {
-    state: Guarded<State<W>>,
+struct Crew {
+    state: Guarded<State>,
     changed: Condition,
 }
 
-pub(crate) struct Shift<'a, W> {
-    crew: &'a Arc<Crew<W>>,
+pub(crate) struct Shift<'a> {
+    crew: &'a Arc<Crew>,
     /// `None` on the calling thread.
     started: Option<Instant>,
 }
 
-impl<W: Work> Shift<'_, W> {
+impl Shift<'_> {
     /// The pool has other things to do, which wait for as long as all of its threads are here.
     pub(crate) fn is_over(&self) -> bool {
         const LEN: Duration = Duration::from_millis(20);
@@ -39,6 +39,7 @@ impl<W: Work> Shift<'_, W> {
     }
 
     /// There is something to begin for `count` more threads.
+    #[inline(never)]
     pub(crate) fn invite(&self, count: usize) {
         let room = WorkPool::get().allowed_threads().saturating_sub(1);
         let mut state = self.crew.state.lock();
@@ -56,7 +57,7 @@ impl<W: Work> Shift<'_, W> {
 
 #[expect(clippy::needless_pass_by_value, reason = "as the pool calls it")]
 #[optimize(size)]
-fn help<W: Work>(crew: Arc<Crew<W>>) {
+fn help(crew: Arc<Crew>) {
     let mut state = crew.state.lock();
     let Some(work) = state.work.clone() else {
         return;
@@ -83,13 +84,18 @@ fn help<W: Work>(crew: Arc<Crew<W>>) {
     }
 }
 
-/// Does not wait for helpers that have not begun: all threads of the pool could be waiting here.
-#[optimize(size)]
 pub(crate) fn work_together<W: Work>(work: W, helpers: usize) -> W {
     let work = Arc::new(work);
+    lead(&(Arc::clone(&work) as _), helpers);
+    Arc::into_inner(work).expect("each helper lets go of it before it leaves")
+}
+
+/// Does not wait for helpers that have not begun: all threads of the pool could be waiting here.
+#[optimize(size)]
+fn lead(work: &Arc<dyn Work>, helpers: usize) {
     let crew = Arc::new(Crew {
         state: Guarded::init(State {
-            work: Some(Arc::clone(&work)),
+            work: Some(Arc::clone(work)),
             invited: 0,
             helping: 0,
             has_more_to_begin: false,
@@ -113,5 +119,4 @@ pub(crate) fn work_together<W: Work>(work: W, helpers: usize) -> W {
         }
     }
     state.work = None;
-    Arc::into_inner(work).expect("each helper lets go of it before it leaves")
 }

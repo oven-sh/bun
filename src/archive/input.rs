@@ -22,8 +22,8 @@ pub enum Location {
 
 #[derive(Clone)]
 pub struct FilePath {
-    given: Box<[u8]>,
-    pinned: Option<Box<bun_sys::Result<Box<[u8]>>>>,
+    given: Arc<[u8]>,
+    pinned: Option<Arc<bun_sys::Result<Box<[u8]>>>>,
 }
 
 impl FilePath {
@@ -61,6 +61,7 @@ impl FilePath {
     }
 
     /// As `Bun.file()` and `Bun.write()` hand it to the system.
+    #[optimize(size)]
     pub fn resolved(&self) -> bun_sys::Result<Path> {
         match self.pinned.as_deref() {
             Some(pinned) => pinned.as_deref().map(Path::from).map_err(Clone::clone),
@@ -132,10 +133,11 @@ impl FileRange {
         if self.needs_pin()
             && let Location::Path(path) = &mut self.location
         {
-            path.pinned = Some(Box::new(path.resolve().map(|it| it.as_bytes().into())));
+            path.pinned = Some(Arc::new(path.resolve().map(|it| it.as_bytes().into())));
         }
     }
 
+    #[cold]
     fn with_path(&self, err: &bun_sys::Error) -> bun_sys::Error {
         match &self.location {
             Location::Path(path) => err.with_path(path.given()),
@@ -144,6 +146,7 @@ impl FileRange {
     }
 
     /// For an error in reading the file.
+    #[cold]
     pub fn name_in(&self, error: Failure) -> Failure {
         match error {
             Failure::Read(err) => Failure::Read(self.with_path(&err)),
@@ -151,6 +154,7 @@ impl FileRange {
         }
     }
 
+    #[optimize(size)]
     fn stat(&self) -> bun_sys::Result<Stat> {
         let stat = match &self.location {
             Location::Path(path) => path.resolved().and_then(|it| stat(&it)),
@@ -236,6 +240,7 @@ impl Input {
     }
 
     /// What is read at once is taken as it is. Otherwise, the size has been counted on.
+    #[inline(never)]
     pub(crate) fn read_part<'a>(&'a self, part: u64, buffer: &'a mut Vec<u8>) -> Result<&'a [u8]> {
         let (view, len) = (self.view(), PART_LEN as u64);
         let bytes = view.read_up_to(part * len, len, buffer)?;
@@ -247,6 +252,7 @@ impl Input {
     }
 
     /// Returns how much that was.
+    #[optimize(size)]
     pub fn copy_to(&self, file: &File) -> Result<u64> {
         let (mut buffer, mut done) = (Vec::new(), 0);
         loop {

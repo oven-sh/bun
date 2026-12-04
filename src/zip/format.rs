@@ -1,6 +1,6 @@
 //! The fixed part of each record, for reading and for writing.
 
-use crate::Problem;
+use crate::{Problem, append};
 
 /// 4.4.5
 pub mod method {
@@ -90,6 +90,14 @@ macro_rules! fields {
 }
 fields!(u8, u16, u32, u64);
 
+/// Returns what is behind it. With `out` an array, all that is left of it is a store.
+#[inline(always)]
+fn put<const LEN: usize>(out: &mut [u8], field: [u8; LEN]) -> &mut [u8] {
+    let (place, rest) = out.split_at_mut(LEN);
+    place.copy_from_slice(&field);
+    rest
+}
+
 macro_rules! records {
     ($($(#[$doc:meta])* $name:ident = $signature:literal { $($field:ident: $type:ty,)* })*) => {$(
         $(#[$doc])*
@@ -103,10 +111,11 @@ macro_rules! records {
             pub(crate) const LEN: usize = Self::SIGNATURE.len() $(+ size_of::<$type>())*;
 
             pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<(), Problem> {
-                out.try_reserve(Self::LEN)?;
-                out.extend_from_slice(Self::SIGNATURE);
-                $(out.extend_from_slice(&self.$field.to_le_bytes());)*
-                Ok(())
+                let mut bytes = [0; Self::LEN];
+                let rest = put(&mut bytes, *Self::SIGNATURE);
+                $(let rest = put(rest, self.$field.to_le_bytes());)*
+                debug_assert!(rest.is_empty());
+                append(out, &bytes)
             }
         }
 

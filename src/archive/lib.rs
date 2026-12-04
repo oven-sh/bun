@@ -337,7 +337,7 @@ pub fn create_deferred_symlinks(dir_fd: Fd, symlinks: &[DeferredSymlink], log: b
     for symlink in symlinks {
         let (target, path) = (symlink.target.as_zstr(), symlink.path.as_bytes());
         let is_safe = |path: &[u8]| is_symlink_target_safe(path, target.as_bytes());
-        match beneath::symlinkat_where_safe(target, dir_fd, path, is_safe) {
+        match beneath::symlinkat_where_safe(target, dir_fd, path, &is_safe) {
             Ok(()) => created += 1,
             Err(_) => {
                 if log {

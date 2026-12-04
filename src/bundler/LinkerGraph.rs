@@ -146,6 +146,7 @@ pub mod js_meta {
     pub struct Flags {
         pub(crate) is_async_or_has_async_dependency: bool,
         pub(crate) needs_exports_variable: bool,
+        /// Set only for CommonJS output, on an entry point that has `export`.
         pub(crate) force_include_exports_for_entry_point: bool,
         pub(crate) needs_export_symbol_from_runtime: bool,
         pub(crate) did_wrap_dependencies: bool,

@@ -697,7 +697,7 @@ fn import_preload<'a>(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} resolving preload {}",
+                            "could not resolve the preload {1}: {0}",
                             e.name(),
                             bun_core::fmt::format_json_string_latin1(preload_slice),
                         ),
@@ -712,7 +712,7 @@ fn import_preload<'a>(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "preload not found {}",
+                            "preload not found: {}",
                             bun_core::fmt::format_json_string_latin1(preload_slice),
                         ),
                     );
@@ -2197,7 +2197,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                                     }
                                     e => global_object.throw_error(
                                         bun_jsc::CrateError::from(e),
-                                        "converting module to JavaScript",
+                                        "Failed to convert the module to JavaScript",
                                     ),
                                 }
                                 .into());
@@ -3464,9 +3464,9 @@ fn unreadable_file_error(
         None,
         bun_ast::Loc::EMPTY,
         format_args!(
-            "{} reading \"{}\"",
-            bstr::BStr::new(error.name()),
+            "Could not read \"{}\": {}",
             bstr::BStr::new(path),
+            bun_core::coreutils_error_map::Described(error.name()),
         ),
     );
     Some(bun_jsc::virtual_machine::process_fetch_log(

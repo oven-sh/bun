@@ -1625,7 +1625,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         minify_syntax: flags.minify,
         dce: false,
         relayout: true,
-        source_map: style.pretty,
+        source_map: style.pretty && (style.hunks || (old.is_some() && new.is_some())),
     };
     let popts = if readable_js {
         normalize::Options {
@@ -1648,17 +1648,18 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
         (true, false, Some(o), Some(n)) if js_family && style.pretty => {
             match normalize::normalize_minified_pair(path, o, n, nopts, threads) {
-                Pair::Renamed { old, new, .. } => {
+                Pair::Renamed {
+                    old, new, apart, ..
+                } => {
                     renamed = Some((old, new));
-                    let not_shown = nopts.without_source_map();
-                    threads.join(
-                        o.len().min(n.len()),
-                        || normalize::normalize(path, o, not_shown),
-                        || normalize::normalize(path, n, not_shown),
-                    )
+                    *apart
                 }
                 Pair::Apart { old, new } => (old, new),
             }
+        }
+        // The print of a removed file is only ever shown in place of minified code.
+        (true, _, Some(o), None) if !normalize::looks_minified(o) => {
+            (normalize::parse_only(path, o, popts), None)
         }
         _ => (
             old.and_then(|b| normalize::normalize(path, b, popts)),
@@ -3449,15 +3450,26 @@ struct Tinted<'a> {
 
 impl core::fmt::Write for Tinted<'_> {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        const RESET: &[u8] = b"\x1b[0m";
+        const RESET: &[u8; 4] = b"\x1b[0m";
+        // `defang` leaves no ESC in code, and the highlighter's resets start or end what it writes.
         let mut rest = text.as_bytes();
-        while let Some(at) = strings::index_of(rest, RESET) {
-            let part;
-            (part, rest) = rest.split_at(at + RESET.len());
-            self.out.extend_from_slice(part);
+        if rest.first_chunk() == Some(RESET) {
+            self.out.extend_from_slice(RESET);
             self.out.extend_from_slice(self.bg.as_bytes());
+            rest = &rest[RESET.len()..];
         }
         self.out.extend_from_slice(rest);
+        if rest.last_chunk() == Some(RESET) {
+            self.out.extend_from_slice(self.bg.as_bytes());
+        }
+        Ok(())
+    }
+
+    fn write_char(&mut self, c: char) -> core::fmt::Result {
+        match u8::try_from(c) {
+            Ok(byte) if byte.is_ascii() => self.out.push(byte),
+            _ => (self.out).extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
         Ok(())
     }
 }

@@ -213,7 +213,9 @@ impl Listener {
         }
 
         if !opts.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected options object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "listener.reload() expects an options object"
+            )));
         }
 
         let socket_obj = match opts.get(global, "socket")? {
@@ -238,7 +240,7 @@ impl Listener {
         if !opts.is_object() {
             return Err(cx
                 .global()
-                .throw_invalid_arguments(format_args!("Expected object")));
+                .throw_invalid_arguments(format_args!("Bun.listen() expects an options object")));
         }
 
         let vm = VirtualMachine::get();
@@ -819,7 +821,9 @@ impl Listener {
 
         let out = out.to_js();
         if !out.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "getsockname() expects an object to fill in"
+            )));
         }
 
         let mut buf = [0u8; 64];

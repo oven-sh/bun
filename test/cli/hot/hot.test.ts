@@ -78,11 +78,11 @@ async function driveErrorReloadCycle(
 
       // Windows: writeHotFileAtomicSync's rm+rename has a brief gap where the
       // entry file doesn't exist. A reload that lands in it prints one of
-      // "Module not found" / "ENOENT reading" / "EPERM reading" (delete
+      // "Module not found" / "Could not read" with ENOENT or EPERM (delete
       // pending). Skip it; the rename's own watcher event drives the real
       // reload, so re-saving here would only race that. POSIX rename is
       // atomic, so these showing up there would be a real bug.
-      if (isWindows && /Module not found|\w+ reading "/.test(line)) continue;
+      if (isWindows && /Module not found|Could not read "/.test(line)) continue;
 
       // If we see the previous error repeated, the pending reload hasn't
       // taken effect yet. Re-save the file and put remaining unprocessed

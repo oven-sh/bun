@@ -281,7 +281,9 @@ impl UDPSocketConfig {
         this_value: JSValue,
     ) -> JsResult<Self> {
         if options.is_empty_or_undefined_or_null() || !options.is_object() {
-            return Err(global_this.throw_invalid_arguments(format_args!("Expected an object")));
+            return Err(global_this.throw_invalid_arguments(format_args!(
+                "Bun.udpSocket() expects an options object"
+            )));
         }
 
         let port: u16 = 'brk: {

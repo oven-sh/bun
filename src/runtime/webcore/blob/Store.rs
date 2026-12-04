@@ -265,7 +265,7 @@ impl S3Ext for S3 {
     ) -> JsResult<JSValue> {
         if !list_options.is_empty_or_undefined_or_null() && !list_options.is_object() {
             return Err(cx.global().throw_invalid_arguments(format_args!(
-                "S3Client.listObjects() needs a S3ListObjectsOption as it's first argument"
+                "S3Client.list() expects an options object as its first argument"
             )));
         }
 

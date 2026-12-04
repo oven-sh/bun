@@ -81,7 +81,7 @@ function server(name: string) {
       },
       requestIP: {
         args: { request: Request },
-        expected: { request: "Expected Request object" },
+        expected: { request: "server.requestIP() expects a Request object" },
         returns: b.any.returning("object", "null"),
         capability: "js",
         throws: true,

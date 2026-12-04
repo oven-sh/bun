@@ -1056,7 +1056,7 @@ fn spawn_maybe_sync(
         Err(err) => {
             return Err(cx
                 .global()
-                .throw_error(crate::Error::from(err), ": failed to spawn process"));
+                .throw_error(crate::Error::from(err), "failed to spawn process"));
         }
         Ok(maybe) => match maybe {
             sys::Result::Err(err) => {

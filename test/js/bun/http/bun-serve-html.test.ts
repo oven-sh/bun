@@ -1293,7 +1293,7 @@ describe("server.reload() that adds the first html route", () => {
     expect({ result: stdout === "" ? null : JSON.parse(stdout), exitCode }, stderr).toEqual({
       result: {
         failed: {
-          threw: "EMFILE while initializing file watcher for development server",
+          threw: "Failed to start the file watcher of the development server: EMFILE",
           api: "api",
           page: "old fallback",
         },

@@ -756,6 +756,240 @@ describe("fs.watch", () => {
     ]);
   });
 
+  // inotify follows the inode.
+  // A path can come to name another inode while the old inode stays alive: a
+  // second hard link or an open descriptor keeps it, or an ancestor directory
+  // moved. The kernel then reports no deletion of the old inode. A call in the
+  // same tick as the replace also runs before any report of it is read. In
+  // each case the new watcher must follow what the path names now and must
+  // report nothing of the old inode, as in node.
+  describe.skipIf(!isLinux)("fs.watch on a path that no longer names an open watcher's root", () => {
+    function observe(target: string, recursive = false) {
+      const events: [string, string | null][] = [];
+      let next = Promise.withResolvers<void>();
+      const watcher = fs.watch(target, { recursive }, (eventType, filename) => {
+        events.push([eventType, filename]);
+        next.resolve();
+        next = Promise.withResolvers<void>();
+      });
+      watcher.once("error", err => next.reject(err));
+      return {
+        events,
+        // Resolves once `count` events (of `type`, if given) have arrived.
+        async saw(type?: string, count = 1) {
+          while (events.filter(([t]) => !type || t === type).length < count) await next.promise;
+        },
+        [Symbol.dispose]: () => watcher.close(),
+      };
+    }
+
+    function replace(target: string, how: "rename-over" | "unlink+create" | "unlink+mkdir") {
+      if (how === "rename-over") {
+        fs.writeFileSync(target + ".tmp", "2");
+        fs.renameSync(target + ".tmp", target);
+      } else {
+        fs.unlinkSync(target);
+        if (how === "unlink+mkdir") fs.mkdirSync(target);
+        else fs.writeFileSync(target, "2");
+      }
+    }
+
+    describe("a file", () => {
+      describe.each(["hard link", "open descriptor"] as const)("kept by a second %s", keep => {
+        test.each(["rename-over", "unlink+create", "unlink+mkdir"] as const)("replaced by %s", async how => {
+          using dir = tempDir("fs-watch-rebound-file", { "f.txt": "1" });
+          const target = path.join(String(dir), "f.txt");
+          const link = path.join(String(dir), "link.txt");
+          let fd = keep === "open descriptor" ? fs.openSync(target, "r") : -1;
+          if (keep === "hard link") fs.linkSync(target, link);
+          try {
+            using stale = observe(target);
+            replace(target, how);
+            // The old inode lost a name. Once its watcher has reported that, no
+            // event of the replace is on its way to a watcher that joins it.
+            await stale.saw();
+            using fresh = observe(target);
+            // Only the old inode reports this: its other name moves, or it dies.
+            if (keep === "hard link") fs.renameSync(link, link + ".moved");
+            else (fs.closeSync(fd), (fd = -1));
+            await stale.saw("rename");
+            if (how === "unlink+mkdir") fs.writeFileSync(path.join(target, "new.txt"), "x");
+            else fs.appendFileSync(target, "x");
+            await fresh.saw();
+            expect(fresh.events[0]).toEqual(how === "unlink+mkdir" ? ["rename", "new.txt"] : ["change", "f.txt"]);
+          } finally {
+            if (fd !== -1) fs.closeSync(fd);
+          }
+        });
+      });
+
+      test("kept by a second hard link, replaced by rename-over, watched with fs.promises.watch", async () => {
+        using dir = tempDir("fs-watch-rebound-promises", { "f.txt": "1" });
+        const target = path.join(String(dir), "f.txt");
+        const link = path.join(String(dir), "link.txt");
+        fs.linkSync(target, link);
+        using stale = observe(target);
+        replace(target, "rename-over");
+        await stale.saw();
+        const ac = new AbortController();
+        const fresh = fs.promises.watch(target, { signal: ac.signal })[Symbol.asyncIterator]();
+        try {
+          const first = fresh.next();
+          fs.renameSync(link, link + ".moved");
+          await stale.saw("rename");
+          fs.appendFileSync(target, "x");
+          expect(await first).toEqual({ done: false, value: { eventType: "change", filename: "f.txt" } });
+        } finally {
+          ac.abort();
+        }
+      });
+    });
+
+    describe("a directory or an ancestor", () => {
+      test.each(["directory", "recursive directory", "file"] as const)(
+        "a directory kept by an open descriptor, removed and replaced by a %s",
+        async kind => {
+          using dir = tempDir("fs-watch-rebound-dir", { "d": {} });
+          const target = path.join(String(dir), "d");
+          const recursive = kind === "recursive directory";
+          let fd = fs.openSync(target, "r");
+          try {
+            using stale = observe(target, recursive);
+            // The descriptor keeps the removed directory, so its watcher hears nothing yet.
+            fs.rmdirSync(target);
+            if (kind === "file") fs.writeFileSync(target, "1");
+            else fs.mkdirSync(target);
+            using fresh = observe(target, recursive);
+            (fs.closeSync(fd), (fd = -1));
+            await stale.saw("rename");
+            if (kind === "file") fs.appendFileSync(target, "x");
+            else fs.writeFileSync(path.join(target, "new.txt"), "x");
+            await fresh.saw();
+            expect(fresh.events[0]).toEqual(kind === "file" ? ["change", "d"] : ["rename", "new.txt"]);
+          } finally {
+            if (fd !== -1) fs.closeSync(fd);
+          }
+        },
+      );
+
+      describe.each(["the path itself", "its parent directory"] as const)(
+        "%s renamed aside, the path recreated",
+        moved => {
+          test.each(["file", "directory", "recursive directory"] as const)("a %s", async kind => {
+            using dir = tempDir("fs-watch-rebound-moved", { "parent": { "x": kind === "file" ? "1" : {} } });
+            const parent = path.join(String(dir), "parent");
+            const aside = path.join(String(dir), "aside");
+            const target = path.join(parent, "x");
+            const recursive = kind === "recursive directory";
+            using stale = observe(target, recursive);
+            // Where the old inode is after the move. A move of the parent tells
+            // the old inode's watcher nothing.
+            let old = aside;
+            if (moved === "the path itself") {
+              fs.renameSync(target, aside);
+            } else {
+              fs.renameSync(parent, aside);
+              fs.mkdirSync(parent);
+              old = path.join(aside, "x");
+            }
+            if (kind === "file") fs.writeFileSync(target, "2");
+            else fs.mkdirSync(target);
+            using fresh = observe(target, recursive);
+            // Only the old inode reports this move.
+            fs.renameSync(old, old + ".again");
+            await stale.saw("rename");
+            if (kind === "file") fs.appendFileSync(target, "x");
+            else fs.writeFileSync(path.join(target, "new.txt"), "x");
+            await fresh.saw();
+            expect(fresh.events[0]).toEqual(kind === "file" ? ["change", "x"] : ["rename", "new.txt"]);
+          });
+        },
+      );
+
+      // Nothing keeps the old inode here. It dies at the replace, but the
+      // reader thread has not read that yet when fs.watch() runs again, and
+      // ext4 gives the new file the old inode number. A watcher that joined
+      // the old one gets the old inode's last events (IN_DELETE_SELF and
+      // IN_IGNORED, each a "rename") and never an event of the new one.
+      test.each([
+        ["file", "rename-over"],
+        ["file", "unlink+create"],
+        ["directory", "rmdir+mkdir"],
+        ["recursive directory", "rmdir+mkdir"],
+      ] as const)("a %s watched again in the same tick as the %s", async (kind, how) => {
+        using dir = tempDir("fs-watch-rebound-same-tick", {});
+        const recursive = kind === "recursive directory";
+        for (let i = 0; i < 10; i++) {
+          const name = `t${i}`;
+          const target = path.join(String(dir), name);
+          if (kind === "file") fs.writeFileSync(target, "1");
+          else fs.mkdirSync(target);
+          using stale = observe(target, recursive);
+          if (how === "rmdir+mkdir") {
+            fs.rmdirSync(target);
+            fs.mkdirSync(target);
+          } else {
+            replace(target, how);
+          }
+          using fresh = observe(target, recursive);
+          // A recursive root reports no "rename" for IN_IGNORED.
+          await stale.saw("rename", recursive ? 1 : 2);
+          // The old inode's events are all delivered. This watcher joins
+          // `fresh`, after it, so its first event comes after any of `fresh`.
+          using later = observe(target, recursive);
+          if (kind === "file") fs.appendFileSync(target, "x");
+          else fs.mkdirSync(path.join(target, "new"));
+          await later.saw();
+          const expected: typeof fresh.events = [kind === "file" ? ["change", name] : ["rename", "new"]];
+          expect({ fresh: fresh.events, later: later.events }).toEqual({ fresh: expected, later: expected });
+        }
+      });
+    });
+  });
+
+  // Each call reaches the kernel watch that the first watcher shares.
+  test.skipIf(!isLinux)("a watcher misses nothing while others join it", async () => {
+    using dir = tempDir("fs-watch-join", {});
+    const count = 10_000;
+    const missing = new Set(Array.from({ length: count }, (_, i) => "f" + i));
+    const all = Promise.withResolvers<void>();
+    const watcher = fs.watch(String(dir), (_, filename) => {
+      missing.delete(filename!);
+      if (missing.size === 0 || filename === "last") all.resolve();
+    });
+    watcher.once("error", all.reject);
+    try {
+      // In small steps, so that the kernel's queue does not overflow.
+      await using writer = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const { closeSync, openSync } = require("fs");
+           for (let i = 0; i < ${count}; i++) {
+             closeSync(openSync("f" + i, "w")); // One event each.
+             if (i % 50 === 0) Bun.sleepSync(1);
+           }`,
+        ],
+        cwd: String(dir),
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      let exited = false;
+      const exit = writer.exited.finally(() => (exited = true));
+      while (!exited) {
+        for (let i = 0; i < 100; i++) fs.watch(String(dir), () => {}).close();
+        await new Promise(setImmediate);
+      }
+      expect(await exit).toBe(0);
+      // Its event comes after those of the files before it.
+      fs.writeFileSync(path.join(String(dir), "last"), "");
+      await all.promise;
+      expect([...missing]).toEqual([]);
+    } finally {
+      watcher.close();
+    }
+  });
+
   // Past fs.inotify.max_queued_events the kernel drops events and queues one
   // IN_Q_OVERFLOW; Bun reports it as ('change', null) on every watcher sharing
   // the inotify fd, the same shape node uses for overflow on Windows.
@@ -784,9 +1018,10 @@ describe("fs.watch", () => {
   test.skipIf(!canOverflowInotify)(
     "inotify queue overflow is delivered as ('change', null)",
     async () => {
-      using dir = tempDir("fs-watch-overflow", { "observed": {} });
+      using dir = tempDir("fs-watch-overflow", { "observed": {}, "moved": {} });
       const root = String(dir);
       const observedDir = path.join(root, "observed");
+      const movedDir = path.join(root, "moved");
       const treeDir = path.join(root, "tree");
       fs.mkdirSync(treeDir);
       for (let i = 0; i < overflowDirCount; i++) fs.mkdirSync(path.join(treeDir, "d" + i));
@@ -794,10 +1029,13 @@ describe("fs.watch", () => {
       const overflow = Promise.withResolvers<[string, string | null]>();
       const bufferOverflow = Promise.withResolvers<[string, Buffer | null]>();
       const survived = Promise.withResolvers<[string, string | null]>();
-      // An error or unexpected close on either watcher must reject every pending
+      const movedAway = Promise.withResolvers<void>();
+      const movedOverflow = Promise.withResolvers<[string, string | null]>();
+      const rewatchedOverflow = Promise.withResolvers<[string, string | null]>();
+      // An error or unexpected close on any watcher must reject every pending
       // promise so the test reports the failure instead of hanging to the
       // timeout. The no-op catch keeps the not-yet-awaited ones handled.
-      const pending = [overflow, bufferOverflow, survived];
+      const pending = [overflow, bufferOverflow, survived, movedAway, movedOverflow, rewatchedOverflow];
       for (const p of pending) p.promise.catch(() => {});
       const fail = (err: unknown) => pending.forEach(p => p.reject(err));
       const watcher = fs.watch(observedDir, (eventType, filename) => {
@@ -808,20 +1046,40 @@ describe("fs.watch", () => {
       const bufferWatcher = fs.watch(observedDir, { encoding: "buffer" }, (eventType, filename) => {
         if (filename === null) bufferOverflow.resolve([eventType, filename]);
       });
+      // A watcher whose directory was renamed away still watches that
+      // directory, also after a new watch took over the old path. It loses
+      // events like any other watcher, so it gets the same notice.
+      const movedWatcher = fs.watch(movedDir, (eventType, filename) => {
+        if (filename === null) movedOverflow.resolve([eventType, filename]);
+        else movedAway.resolve();
+      });
+      let rewatched: fs.FSWatcher | undefined;
       let closing = false;
-      for (const w of [watcher, bufferWatcher]) {
+      const guard = (w: fs.FSWatcher) => {
         w.once("error", fail);
         w.once("close", () => {
           if (!closing) fail(new Error("watcher closed unexpectedly"));
         });
-      }
+        return w;
+      };
+      for (const w of [watcher, bufferWatcher, movedWatcher]) guard(w);
       try {
+        fs.renameSync(movedDir, path.join(root, "moved-away"));
+        await movedAway.promise;
+        fs.mkdirSync(movedDir);
+        rewatched = guard(
+          fs.watch(movedDir, (eventType, filename) => {
+            if (filename === null) rewatchedOverflow.resolve([eventType, filename]);
+          }),
+        );
         // Closing the recursive watcher unregisters one inotify watch per
         // directory in a single critical section; each unregister queues an
         // IN_IGNORED the blocked reader can't drain, overflowing the queue.
         fs.watch(treeDir, { recursive: true }, () => {}).close();
         expect(await overflow.promise).toEqual(["change", null]);
         expect(await bufferOverflow.promise).toEqual(["change", null]);
+        expect(await movedOverflow.promise).toEqual(["change", null]);
+        expect(await rewatchedOverflow.promise).toEqual(["change", null]);
         // Overflow signals lost events; the watcher itself must keep working.
         fs.writeFileSync(path.join(observedDir, "f.txt"), "x");
         expect(await survived.promise).toEqual(["rename", "f.txt"]);
@@ -829,6 +1087,8 @@ describe("fs.watch", () => {
         closing = true;
         watcher.close();
         bufferWatcher.close();
+        movedWatcher.close();
+        rewatched?.close();
       }
     },
     90_000,

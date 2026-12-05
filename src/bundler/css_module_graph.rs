@@ -68,7 +68,7 @@ struct CssModuleFile<'a> {
     source: Source<'a>,
     /// `None` when the file's loader is not CSS.
     sheet: Option<BundlerStyleSheet<'a>>,
-    symbols: Vec<Symbol>,
+    symbols: Vec<Symbol<'a>>,
     import_records: Vec<ImportRecord<'a>>,
 }
 
@@ -244,9 +244,7 @@ impl<'a> CssModuleGraph<'a> {
                         value.extend_from_slice(&scoped_name(
                             scratch,
                             file.source.path.pretty,
-                            file.symbols[ref_.inner_index() as usize]
-                                .original_name
-                                .slice(),
+                            file.symbols[ref_.inner_index() as usize].original_name,
                         ));
                     }
                     ExportedName::Global(name) => value.extend_from_slice(name),

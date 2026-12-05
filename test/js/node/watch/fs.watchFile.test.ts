@@ -1,5 +1,6 @@
 import { pathToFileURL } from "bun";
 import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "path";
 
@@ -219,6 +220,52 @@ describe("fs.watchFile", () => {
     expect(entries[0][0].mtimeMs).toBeGreaterThan(entries[0][1].mtimeMs);
   });
 
+  test("a slightly longer interval does not skip every other check", async () => {
+    using dir = tempDir("watch-intervals", { a: "", b: "" });
+    const [a, b] = ["a", "b"].map(name => path.join(String(dir), name));
+    const calls = { a: 0, b: 0 };
+    const done = Promise.withResolvers<void>();
+    // Each check finds a change, so the calls count the checks.
+    let time = 1;
+    const toucher = setInterval(() => {
+      time++;
+      for (const file of [a, b]) fs.utimesSync(file, time, time);
+    }, 5);
+    fs.watchFile(a, { interval: 60 }, () => void (++calls.a === 12 && done.resolve()));
+    fs.watchFile(b, { interval: 62 }, () => void calls.b++);
+    try {
+      await done.promise;
+      expect(calls.b).toBeGreaterThan(8);
+    } finally {
+      clearInterval(toucher);
+      fs.unwatchFile(a);
+      fs.unwatchFile(b);
+    }
+  });
+
+  test("the passes of a short interval do not shorten a longer one", async () => {
+    using dir = tempDir("watch-period", { fast: "", slow: "" });
+    const [fast, slow] = ["fast", "slow"].map(name => path.join(String(dir), name));
+    const done = Promise.withResolvers<number>();
+    let time = 1;
+    const toucher = setInterval(() => {
+      time++;
+      for (const file of [fast, slow]) fs.utimesSync(file, time, time);
+    }, 2);
+    let checks = 0;
+    fs.watchFile(fast, { interval: 5 }, () => {});
+    const start = performance.now();
+    fs.watchFile(slow, { interval: 320 }, () => void (++checks === 4 && done.resolve(performance.now() - start)));
+    try {
+      // Only the last check may be early, by a sixteenth of the interval. A slow machine makes it later.
+      expect(await done.promise).toBeGreaterThan(4 * 320 - 21);
+    } finally {
+      clearInterval(toucher);
+      fs.unwatchFile(fast);
+      fs.unwatchFile(slow);
+    }
+  });
+
   test("watchFile returns a shared StatWatcher and unwatchFile stops it", async () => {
     const file = path.join(testDir, "watch.txt");
     const listener1 = () => {};
@@ -241,6 +288,37 @@ describe("fs.watchFile", () => {
       expect(watcher.listenerCount("change")).toBe(0);
     } finally {
       fs.unwatchFile(file);
+    }
+  });
+
+  test("the passes of a short interval poll the other watchers only when they are due", async () => {
+    const intervals = { fast: 5, slow: 150, stopped: 150, idle: 600_000 };
+    const names = Object.keys(intervals) as (keyof typeof intervals)[];
+    using dir = tempDir("watch-intervals", Object.fromEntries(names.map(name => [name, "a"])));
+    const file = (name: string) => path.join(String(dir), name);
+    const times = { fast: [], slow: [], stopped: [], idle: [] } as Record<string, number[]>;
+    const slowTwice = Promise.withResolvers<void>();
+    const writer = repeat(() => names.forEach(name => fs.appendFileSync(file(name), "a")));
+    try {
+      const watchers = Object.fromEntries(
+        names.map(name => [
+          name,
+          fs.watchFile(file(name), { interval: intervals[name] }, () => {
+            if (times[name].push(performance.now()) === 2 && name === "slow") slowTwice.resolve();
+          }),
+        ]),
+      );
+      await once(watchers.stopped, "change");
+      fs.unwatchFile(file("stopped"));
+      watchers.stopped.on("change", () => times.stopped.push(performance.now()));
+      await slowTwice.promise;
+      await once(watchers.slow, "change");
+      expect({ stopped: times.stopped.length, idle: times.idle.length }).toEqual({ stopped: 1, idle: 0 });
+      expect(times.fast.length).toBeGreaterThan(times.slow.length);
+      expect(times.slow.at(-1)! - times.slow[0]).toBeGreaterThan(intervals.slow);
+    } finally {
+      clearInterval(writer);
+      for (const name of names) fs.unwatchFile(file(name));
     }
   });
 

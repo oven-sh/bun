@@ -304,6 +304,8 @@ Why not auto-register in emit functions? Some rules are shared (`cxx` used by bo
 
 **PCH, cc, and no-PCH cxx need implicit dep on `depHeaderSignal`**, not order-only. A fetch writes a dep's headers as an undeclared side effect (only the stamp, or the prebuilt's `lib*.a`, are declared outputs). Depfiles record those headers, but ninja stats them before the fetch runs — order-only lags one build. The declared output is the invalidation signal. Codegen headers, and the headers a dep's `steps` generate (`consumerOutputs`), stay order-only: they're declared outputs with restat, so depfile tracking is exact.
 
+**A step that succeeds prints nothing,** unless it used the network, checked the executable or has a warning. Statistics go behind `VERBOSE=1`.
+
 **`isExecutable` must check `isFile()`.** `X_OK` on a directory means traversable — a `cmake/` dir in PATH would shadow the real cmake binary.
 
 **cmd.exe quoting is partial.** `shell.ts` quote() handles spaces/special chars but NOT `%VAR%` expansion, `^` escape, `&|>` redirection. If an arg contains those, switch to powershell.

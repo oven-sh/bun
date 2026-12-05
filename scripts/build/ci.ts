@@ -458,7 +458,7 @@ function makeZip(cfg: Config, name: string, files: string[], zip = `${name}.zip`
   console.log(`Creating ${zip} (${copied} files)...`);
   // Relative path `name` puts `name/` prefix inside the zip — what test
   // steps expect: they extract → `chmod +x ${triplet}/bun`.
-  run([cfg.cmake, "-E", "tar", "cfv", zip, "--format=zip", name], buildDir);
+  run([cfg.cmake, "-E", "tar", "cf", zip, "--format=zip", name], buildDir);
 
   // Clean up the staging dir.
   rmSync(stageDir, { recursive: true, force: true });

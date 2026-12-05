@@ -641,10 +641,7 @@ function strippedVerifyStamp(cfg: Config): string | undefined {
 
 /** Stamp of the duplicate-definition scan of the link inputs (its report is `<exe>.duplicate-symbols.txt`). */
 function duplicateSymbolsStamp(cfg: Config, exeName: string): string | undefined {
-  // COFF objects need llvm-objdump to tell COMDAT from strong (verify-binary.ts coffDefinitions).
-  return cfg.nm !== undefined && !(cfg.windows && cfg.objdump === undefined)
-    ? resolve(cfg.buildDir, `${exeName}.duplicate-symbols-checked`)
-    : undefined;
+  return cfg.nm !== undefined ? resolve(cfg.buildDir, `${exeName}.duplicate-symbols-checked`) : undefined;
 }
 
 function binaryVerifyTools(cfg: Config): { nm: string; readobj: string; objdump: string; cxxfilt: string } | undefined {
@@ -799,10 +796,9 @@ function emitDuplicateSymbolCheck(
   const report = resolve(cfg.buildDir, `${exeName}.duplicate-symbols.txt`);
   const q = (p: string) => quote(p, cfg.windows);
   const nm = cfg.nm!;
-  const objdump = cfg.windows ? cfg.objdump! : undefined;
   // The report is always written; $out is the stamp, written only on success.
   n.rule("duplicate_symbols", {
-    command: `${cfg.jsRuntime} ${q(streamPath)} check --label=${exeName} --elapsed --stamp=$out ${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} duplicates ${q(nm)} $out.rsp ${q(report)}${objdump !== undefined ? ` ${q(objdump)} ${cfg.arch}` : ""}`,
+    command: `${cfg.jsRuntime} ${q(streamPath)} check --label=${exeName} --elapsed --stamp=$out ${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} duplicates ${q(nm)} $out.rsp ${q(report)}${cfg.windows ? ` ${cfg.arch}` : ""}`,
     description: `check ${exeName} link inputs for duplicate definitions`,
     rspfile: "$out.rsp",
     rspfile_content: "$in_newline",
@@ -811,7 +807,10 @@ function emitDuplicateSymbolCheck(
     outputs: [stamp],
     rule: "duplicate_symbols",
     inputs: linkInputs,
-    implicitInputs: [verifyBinaryPath],
+    implicitInputs: [
+      verifyBinaryPath,
+      ...["archive.ts", "binary-reader.ts", "coff-objects.ts"].map(file => resolve(import.meta.dirname, "trim", file)),
+    ],
     ...(strippedExe !== undefined ? { orderOnlyInputs: [strippedExe] } : {}),
   });
   return [stamp];

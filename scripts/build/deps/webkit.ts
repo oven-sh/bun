@@ -971,6 +971,7 @@ function icuBuild(wk: WebKitBuild): string[] {
  * clang-cl included): what it enables, what it turns off, and the two it
  * makes errors. -Wno-character-conversion is upstream's answer to clang 21's
  * new diagnostic pending https://bugs.webkit.org/show_bug.cgi?id=299689.
+ * -Wno-missing-field-initializers is OptionsCocoa.cmake's.
  */
 const webkitWarningFlags: readonly string[] = [
   "-Wcast-align",
@@ -989,6 +990,7 @@ const webkitWarningFlags: readonly string[] = [
   "-Werror=undefined-inline",
   "-Werror=undefined-internal",
   "-Wno-character-conversion",
+  "-Wno-missing-field-initializers",
 ];
 
 function webkitFlags(wk: WebKitBuild): WebKitFlags {
@@ -1172,7 +1174,6 @@ function bmallocGroup(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists):
       // bmalloc's own TUs never see cmakeconfig.h (BPlatform.h reads -D's).
       ...(usesMimalloc(cfg) ? ["-DUSE_MIMALLOC=1", "-DUSE_EXTERNAL_MIMALLOC=1"] : []),
       "-Wno-cast-align",
-      "-Wno-missing-field-initializers",
       // libpas' 16-byte CAS on x64 (bmalloc/CMakeLists.txt, MSVC branch; the
       // unix -march levels already imply it).
       ...(cfg.windows && cfg.x64 ? ["-mcx16"] : []),
@@ -2106,6 +2107,8 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
         ...standaloneExeLinkFlags(cfg),
         ...(cfg.darwin ? (name === "jsc" ? ["-ledit"] : []) : cfg.windows ? [] : ["-Wl,--strip-debug"]),
         ...(hasCompressedData ? [icuHook] : []),
+        // "loop not vectorized", of the pragmas of simde in the bitcode of these tarballs. lld has no switch for it alone.
+        ...(cfg.abi === "musl" ? ["-Wl,--no-warnings"] : []),
       ],
       libs: [programObjects(cfg, name), ...prebuiltIcuLibs(cfg).code].map(lib => resolve(prebuiltDestDir(cfg), lib)),
     }));

@@ -67,7 +67,7 @@ export const tinycc: Dependency = {
       sources,
       defines,
       includes: [".", "include"],
-      cflags: ["-fno-strict-aliasing"],
+      cflags: ["-fno-strict-aliasing", "-Wno-deprecated-declarations", "-Wno-unused-result"],
       // tcc sources #include "config.h" — autotools would generate it,
       // we just stub it.
       headers: { "config.h": "" },

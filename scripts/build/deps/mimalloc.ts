@@ -173,6 +173,7 @@ export const mimalloc: Dependency = {
       "-fvisibility=hidden",
       "-Wno-deprecated",
       "-Wno-static-in-inline",
+      "-Wno-attribute-alias",
       // An override needs it. It also keeps LTO from inlining mi_malloc and mi_free into their callers, which adds
       // 3 to 4.5 MB.
       "-fno-builtin-malloc",

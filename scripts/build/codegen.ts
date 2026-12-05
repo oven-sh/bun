@@ -157,8 +157,8 @@ export function registerCodegenRules(n: Ninja, cfg: CodegenFields): void {
   const touch = hostWin ? "type nul >" : "touch";
   n.rule("bun_install", {
     command: hostWin
-      ? `cmd /c "cd /d $dir && ${bun} install --frozen-lockfile && ${touch} $stamp"`
-      : `cd $dir && ${bun} install --frozen-lockfile && ${touch} $stamp`,
+      ? `cmd /c "cd /d $dir && ${bun} install --frozen-lockfile --no-summary && ${touch} $stamp"`
+      : `cd $dir && ${bun} install --frozen-lockfile --no-summary && ${touch} $stamp`,
     description: "install $dir",
     restat: true,
     // bun install can be memory-hungry and grabs a lockfile; serialize.
@@ -447,6 +447,7 @@ function emitBunError({ n, cfg, sources, o, dirStamp }: Ctx): void {
         "--bundle",
         "--platform=browser",
         "--format=esm",
+        "--log-level=warning",
       ]),
     },
   });
@@ -571,6 +572,7 @@ function emitRuntimeJs({ n, cfg, o, dirStamp }: Ctx): void {
         "--platform=node",
         "--minify",
         "--external:/bun:*",
+        "--log-level=warning",
       ]),
     },
   });
@@ -588,7 +590,7 @@ function emitNodeFallbacks({ n, cfg, sources, o, dirStamp }: Ctx): void {
   // builds) and its zstd-compressed `.js.zst` twin (embedded by release
   // builds — see src/resolver/node_fallbacks.rs).
   const jsOutputs = sources.nodeFallbacks.map(s => resolve(outDir, basename(s)));
-  const outputs = [...jsOutputs, ...jsOutputs.map(o => `${o}.zst`)];
+  const outputs = [...jsOutputs, ...jsOutputs.map(o => `${o}.zst`), resolve(outDir, "react-refresh.js")];
 
   // The script (build-fallbacks.ts) reads its args as [outdir, ...sources]
   // but actually ignores the sources — it does readdirSync(".") to discover
@@ -610,33 +612,6 @@ function emitNodeFallbacks({ n, cfg, sources, o, dirStamp }: Ctx): void {
 
   o.all.push(...outputs);
   o.rustInputs.push(...outputs);
-
-  // ─── react-refresh (separate bundle, uses node-fallbacks' node_modules) ───
-  const rrSrc = resolve(sourceDir, "node_modules", "react-refresh", "cjs", "react-refresh-runtime.development.js");
-  const rrOut = resolve(outDir, "react-refresh.js");
-  n.build({
-    outputs: [rrOut],
-    rule: "codegen_bun",
-    inputs: [resolve(sourceDir, "package.json"), resolve(sourceDir, "bun.lock")],
-    implicitInputs: [installStamp],
-    orderOnlyInputs: [dirStamp],
-    vars: {
-      cwd: sourceDir,
-      desc: "node-fallbacks/react-refresh.js",
-      args: shJoin(cfg, [
-        "build",
-        rrSrc,
-        `--outfile=${rrOut}`,
-        "--target=browser",
-        "--format=cjs",
-        "--minify",
-        `--define:process.env.NODE_ENV="development"`,
-      ]),
-    },
-  });
-
-  o.all.push(rrOut);
-  o.rustInputs.push(rrOut);
 }
 
 /**

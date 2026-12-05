@@ -9,7 +9,7 @@
  * real toolchain (`cfg.hostCxx`), so we write the per-target `linker = `
  * lines from that discovered path rather than hardcoding one.
  *
- * For the `bun bd` / ninja build this file is purely advisory: `rust.ts`
+ * For the `bun bd` build this file is purely advisory: `rust.ts`
  * passes `-C linker=` (plus `CC`/`CXX`/`AR` in the environment) and
  * `-Clink-arg=-fuse-ld=lld` on every rustc edge itself, which overrides
  * anything here. The file matters for a contributor running `cargo build` /
@@ -39,7 +39,7 @@ function tripleOs(triple: string): "linux" | "darwin" | "windows" | "freebsd" {
  * discovered host clang++ can drive the link (a linux clang++ links every
  * linux arch's staticlib; macOS clang is multi-arch) — use the absolute path
  * so a versioned/non-PATH toolchain still works. For a foreign OS we don't
- * have a verified cross-linker path; `cargo check` never links and the ninja
+ * have a verified cross-linker path; `cargo check` never links and our
  * build sets the linker via env anyway, so fall back to the conventional
  * driver name and let PATH resolve it if someone actually cross-links.
  */
@@ -47,11 +47,11 @@ function linkerFor(triple: string, cfg: Config): string {
   // android needs the NDK sysroot/runtimes; musl needs a different libc/sysroot.
   // The host's gnu clang++ isn't a valid driver for either even on a linux
   // host, so fall back to the conventional driver name (PATH-resolved) —
-  // matches the foreign-OS case below. `cargo check` never links, and the ninja
+  // matches the foreign-OS case below. `cargo check` never links, and our
   // build passes `-C linker=` on its rustc edges anyway.
   if (triple.includes("android") || triple.includes("musl")) return "clang++";
   // cfg.hostCxx, not cfg.cxx: this entry covers HOST artifacts (build
-  // scripts, proc-macros) even during ninja builds, and when cross-compiling
+  // scripts, proc-macros) even during our builds, and when cross-compiling
   // for windows cfg.cxx is clang-cl — not a valid posix link driver.
   return tripleOs(triple) === cfg.host.os ? cfg.hostCxx : "clang++";
 }

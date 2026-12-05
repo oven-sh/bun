@@ -1,13 +1,13 @@
 /**
- * Build-time driver for one Rust unit. ninja runs
+ * Build-time driver for one Rust unit. The build runs
  *
  *   run.ts rustc        <unit.json>   compile: a library, a proc-macro, a build script, a bin root
  *   run.ts build-script <unit.json>   run a compiled build script, record its `cargo:` directives
  *
  * `<unit.json>` is the `UnitManifest` configure wrote (units.ts): argv, env, cwd, outputs. This process lives
  * exactly as long as the rustc (or build script) it runs. What it adds around the command is what cargo does around
- * it: build-script-derived flags and environment, the dynamic-library search path, rustc's dep-info rewritten
- * into a ninja depfile, and output mtimes ninja can rely on.
+ * it: build-script-derived flags and environment, the dynamic-library search path, and rustc's dep-info
+ * rewritten into the edge's depfile.
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -28,6 +28,7 @@ import { availableParallelism, constants as osConstants } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { BuildError } from "../error.ts";
 import { writeIfChanged } from "../fs.ts";
+import { EARLY_OUTPUT } from "../graph.ts";
 import type { Phase } from "../timings.ts";
 import { type BuildScriptOutput, envify } from "./cargo-env.ts";
 import type { RustcUnitManifest, UnitManifest } from "./units.ts";
@@ -54,10 +55,8 @@ function main(): void {
 }
 
 /**
- * Write to this process's stdout (1) or stderr (2) synchronously. ninja reads both through one pipe, and this
- * process ends with process.exit(): a buffered stream (what process.stdout/stderr are for a pipe) can be cut off
- * by the exit, and two of them onto one pipe can interleave mid-line — which would hide an early-output
- * announcement from ninja. One blocking write per message keeps the order and loses nothing.
+ * Write to this process's stdout (1) or stderr (2) synchronously. This process ends with process.exit(), which
+ * can cut off a buffered stream (what process.stdout/stderr are for a pipe).
  */
 function emit(fd: 1 | 2, text: string): void {
   const bytes = Buffer.from(text);
@@ -164,18 +163,10 @@ function runRustc(unit: RustcUnitManifest): void {
     status ?? 128 + (signal === null ? 0 : (osConstants.signals[signal] ?? 0));
   const finish = (status: number): never => {
     if (status === 0) {
-      stampOutput(unit.output);
-      // A ninja that was not told of the `.rmeta` early released it now, with the rest: same time as the output, so
-      // that the timings do not read an early release that did not happen.
-      if (unit.rmeta !== undefined && earlyOutputPrefix === undefined && existsSync(unit.rmeta)) {
-        const { mtime } = statSync(unit.output);
-        utimesSync(unit.rmeta, mtime, mtime);
-      }
       // A bin is also wanted under its target's name, where its user looks for it (cargo "uplifts" it the same way).
       if (unit.binDestination !== undefined) {
         mkdirSync(dirname(unit.binDestination), { recursive: true });
         copyFileSync(unit.output, unit.binDestination);
-        stampOutput(unit.binDestination);
       }
       writeDepfile(unit);
       if (unit.phases !== undefined) writeFileSync(unit.phases, JSON.stringify(phases) + "\n");
@@ -184,9 +175,7 @@ function runRustc(unit: RustcUnitManifest): void {
   };
 
   // rustc reports on stderr, as JSON lines, its diagnostics and the moment each artifact is written; only a library
-  // writes a metadata artifact. A ninja that releases outputs early says so by exporting the edge's
-  // `early_output_prefix`; any other ninja leaves the variable unset, and nothing is announced.
-  const earlyOutputPrefix = process.env.NINJA_EARLY_OUTPUT_PREFIX || undefined;
+  // writes a metadata artifact.
   const phases: Phase[] = [];
   const child = spawn(unit.rustc, spawnableArgv(unit, argv), {
     cwd: unit.cwd,
@@ -207,13 +196,7 @@ function runRustc(unit: RustcUnitManifest): void {
         phases.push(pass);
         continue;
       }
-      if (!renderRustcMessage(line) || unit.rmeta === undefined) continue;
-      // The .rmeta is complete: give it a current mtime (see stampOutput) and tell ninja, which starts the
-      // dependents now instead of when this process exits. Any other ninja gets it stamped with the output.
-      if (earlyOutputPrefix === undefined) continue;
-      stampOutput(unit.rmeta);
-      emit(1, `${earlyOutputPrefix}${unit.rmetaNinjaName}\n`);
-      emit(1, `${earlyOutputPrefix}${unit.rmeta}\n`);
+      if (renderRustcMessage(line) && unit.rmeta !== undefined) emit(1, `${EARLY_OUTPUT}${unit.rmeta}\n`);
     }
   });
   child.on("error", e => {
@@ -254,51 +237,24 @@ function renderRustcMessage(line: string): boolean {
 }
 
 /**
- * Give the finished output the current time. Under `-C incremental` rustc can hard-link an unchanged artifact out
- * of the incremental cache, so it carries the mtime of the build that first produced it and ninja would see the edge
- * as out of date forever. cargo fingerprints contents and never notices.
- *
- * "Current time" is the filesystem's, read back from a file written now — not the process clock: the kernel stamps
- * files from a coarser clock that trails `Date.now()` by up to a few milliseconds, and a stamp taken from the process
- * clock can land *after* the mtime of an output a dependent writes moments later.
- */
-function stampOutput(path: string): void {
-  if (!existsSync(path)) return;
-  const probe = `${path}.stamp`;
-  writeFileSync(probe, "");
-  const now = statSync(probe).mtime;
-  rmSync(probe, { force: true });
-  utimesSync(path, now, now);
-}
-
-/**
  * rustc's dep-info names every emitted artifact as a target (`x.rlib: …`, `x.d: …`), adds a `file:` line per
- * source (like gcc -MP) and `# env-dep:` / `# checksum` comments. ninja wants the rule for this edge's output
- * only, so keep that line and the per-source phony lines. Paths are as rustc saw them — relative to its cwd for
- * workspace sources — while ninja reads depfile paths relative to the build directory, so everything is made
+ * source (like gcc -MP) and `# env-dep:` / `# checksum` comments. The build wants the rule for this edge's output
+ * only. Paths are as rustc saw them — relative to its cwd for
+ * workspace sources — while the build reads depfile paths relative to the build directory, so everything is made
  * absolute. Spaces are `\ `-escaped on both sides (Makefile syntax).
  */
 export function writeDepfile(unit: RustcUnitManifest): void {
   if (!existsSync(unit.depInfo)) throw new BuildError(`rustc did not write ${unit.depInfo}`);
   const abs = (p: string) => (isAbsolute(p) ? p : resolve(unit.cwd, p.replace(/\\ /g, " ")).replace(/ /g, "\\ "));
-  const lines: string[] = [];
-  let sawRule = false;
   for (const line of readFileSync(unit.depInfo, "utf8").split("\n")) {
-    if (line.startsWith("#") || line.trim() === "") continue;
-    // `target: dep dep…` or a bare `target:`; split on ": " so a Windows drive letter (`C:\…`) stays whole.
-    const m = /^(.*?): (.*)$/.exec(line) ?? /^(.*):\s*$/.exec(line);
-    if (!m) continue;
-    const target = abs(m[1]!);
-    const deps = (m[2] ?? "").match(/(?:\\ |[^ ])+/g) ?? [];
-    if (deps.length === 0) lines.push(`${target}:`);
-    else if (target.replace(/\\ /g, " ") === unit.output) {
-      lines.push(`${target}: ${deps.map(abs).join(" ")}`);
-      sawRule = true;
-    }
+    // Split on ": " so a Windows drive letter (`C:\…`) stays whole.
+    const m = /^(?!#)(.*?): (.*)$/.exec(line);
+    if (!m || abs(m[1]!).replace(/\\ /g, " ") !== unit.output) continue;
+    const deps = m[2]!.match(/(?:\\ |[^ ])+/g) ?? [];
+    return writeFileSync(unit.depfile, `${abs(m[1]!)}: ${deps.map(abs).join(" ")}\n`);
   }
-  // Without that rule ninja would record no dependencies at all and never rebuild the crate on a source edit.
-  if (!sawRule) throw new BuildError(`${unit.depInfo} has no rule for ${unit.output}`);
-  writeFileSync(unit.depfile, lines.join("\n") + "\n");
+  // Without that rule the build would record no dependencies at all and never rebuild the crate on a source edit.
+  throw new BuildError(`${unit.depInfo} has no rule for ${unit.output}`);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -353,7 +309,7 @@ function runBuildScript(unit: Extract<UnitManifest, { kind: "build-script-run" }
     process.exit(1);
   }
   // Files the script regenerated with the same bytes keep their old mtime (crates `include!` them; a fresh mtime on
-  // identical content would recompile the package and everything downstream one build later, when ninja next stats).
+  // identical content would recompile the package and everything downstream).
   const after = snapshotDir(script.outDir);
   for (const [rel, [hash, mtime]] of after) {
     const prev = before.get(rel);
@@ -366,7 +322,7 @@ function runBuildScript(unit: Extract<UnitManifest, { kind: "build-script-run" }
   // Keep the raw streams next to the parsed result, as cargo does (useful when a script misbehaves).
   writeFileSync(join(dirname(unit.output), "stdout"), r.stdout);
   writeFileSync(join(dirname(unit.output), "stderr"), r.stderr);
-  // Only if changed: the package's rustc edges and dependents' scripts depend on this file (restat).
+  // Only if changed: the package's rustc edges and dependents' scripts depend on this file.
   writeIfChanged(unit.output, JSON.stringify(out, null, 1) + "\n");
   // rerun-if-changed → the edge's depfile (paths relative to the manifest dir; a directory means anything beneath it, so
   // it is listed itself — its mtime moves when entries come or go — along with everything under it). Without any
@@ -381,7 +337,7 @@ function runBuildScript(unit: Extract<UnitManifest, { kind: "build-script-run" }
   const deps: string[] = [];
   const walk = (p: string): void => {
     // A path that does not exist is listed too: cargo reruns the script on every build until it appears, and so
-    // does ninja for a depfile input that is missing (output.json is restat'd, so nothing downstream rebuilds).
+    // does the build for a depfile input that is missing (output.json stays as it is, so nothing downstream rebuilds).
     deps.push(p);
     const st = statSync(p, { throwIfNoEntry: false });
     if (st?.isDirectory()) for (const e of readdirSync(p)) walk(join(p, e));

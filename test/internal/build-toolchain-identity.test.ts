@@ -1,7 +1,7 @@
 /**
  * The build directory's tool identity files (scripts/build/tools.ts).
  *
- * ninja names a tool by path, so a compiler replaced behind a stable path (a package manager's `current` link)
+ * A command names a tool by path, so a compiler replaced behind a stable path (a package manager's `current` link)
  * leaves every command line unchanged and the old compiler's objects in place. Each file records what one tool
  * says it is; an edge takes the files of the tools it runs as inputs.
  */
@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { pins } from "../../scripts/build/ci-images/spec.ts";
 import { cc, cxx, link, nasm } from "../../scripts/build/compile.ts";
 import type { Config } from "../../scripts/build/config.ts";
-import { Ninja } from "../../scripts/build/ninja.ts";
+import { Graph } from "../../scripts/build/graph.ts";
 import { type IdentifiedTool, toolIdentity, toolIdentityFile, writeToolIdentities } from "../../scripts/build/tools.ts";
 
 /** A stand-in tool: answers `--version` the way the real one does. */
@@ -98,31 +98,21 @@ test("an edge takes the identity of the tools it runs, and of no other", () => {
     nasm: "/fake/nasm",
     ld: "/fake/ld.lld",
   } as Config;
-  const n = new Ninja({ buildDir });
+  const n = new Graph({ buildDir });
   // Each rule's text names the variables its edges bind, which `n.rule()` checks.
-  n.rule("cc", { command: "clang $cflags -c $in -o $out" });
-  n.rule("cxx", { command: "clang++ $cxxflags -c $in -o $out" });
-  n.rule("nasm", { command: "nasm $nasmflags -o $out $in" });
-  n.rule("link", { command: "clang++ $in $lazy $ldflags -o $out" });
-  n.rule("mkdir_stamp", { command: "mkdir -p $dir && touch $out" });
+  n.rule("cc", { command: "clang $cflags -c $in -o $out", description: "" });
+  n.rule("cxx", { command: "clang++ $cxxflags -c $in -o $out", description: "" });
+  n.rule("nasm", { command: "nasm $nasmflags -o $out $in", description: "" });
+  n.rule("link", { command: "clang++ $in $lazy $ldflags -o $out", description: "" });
   cc(n, cfg, "a.c", { flags: [] });
   cxx(n, cfg, "b.cpp", { flags: [] });
   nasm(n, cfg, "c.asm", { flags: [] });
   link(n, cfg, "exe", ["obj/a.c.o"], { flags: [], libs: [] });
 
-  const statements = n
-    .toString()
-    .replace(/\$\n\s*/g, "")
-    .split("\n");
-  // As build.ninja spells them: relative to the build directory, with the host's separator.
-  const identity = (tool: IdentifiedTool) => n.rel(toolIdentityFile(cfg, tool));
+  const identity = (tool: IdentifiedTool) => toolIdentityFile(cfg, tool);
   const identityFiles = (["cc", "cxx", "hostCc", "nasm", "ld"] as const).map(identity);
-  const identitiesOf = (rule: string): string[] => {
-    const edge = statements.find(line => line.startsWith("build ") && line.includes(`: ${rule} `));
-    // build <outputs>: <rule> <inputs> | <implicit inputs> || <order-only inputs>
-    const implicitInputs = edge?.slice(edge.indexOf(": ")).split(" || ")[0]!.split(" | ")[1] ?? "";
-    return implicitInputs.split(" ").filter(path => identityFiles.includes(path));
-  };
+  const identitiesOf = (rule: string): string[] =>
+    n.edges.find(edge => edge.rule === rule)!.implicitInputs.filter(path => identityFiles.includes(path));
   expect(identitiesOf("cc")).toEqual([identity("cc")]);
   expect(identitiesOf("cxx")).toEqual([identity("cxx")]);
   expect(identitiesOf("nasm")).toEqual([identity("nasm")]);

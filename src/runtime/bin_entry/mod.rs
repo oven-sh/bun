@@ -1,6 +1,6 @@
 //! The process entry point. `bun_runtime` is built as a staticlib
 //! (`cargo build -p bun_runtime`, emitted from `scripts/build/rust.ts`) and
-//! linked into the final `bun-debug` executable by ninja's link step.
+//! linked into the final `bun-debug` executable by the build's link step.
 //! The clang++ driver supplies the
 //! C runtime startup (`_start` → `main`); `main` below is the process entry.
 //!

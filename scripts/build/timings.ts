@@ -2,120 +2,37 @@
  * Where a build's time went: `bun scripts/build.ts --timings` (design: the "Timings" section of CLAUDE.md). The
  * report for the terminal, and the same as a chart (`chartHtml`).
  *
- * Nothing is measured for this. Every build already records what the report needs:
- *
- *   .ninja_log    one line per output of every command ninja ran: when it started and ended on that ninja's clock,
- *                 and a file timestamp (see `LogEntry.stamp`) that places the command on the wall clock
- *   build.ninja   the graph: each edge's rule, pool, inputs and outputs
- *   the outputs   an edge that releases an output before it exits (`early_output_prefix`: a crate's `.rmeta`) stamps
- *                 that file then (rust/run.ts `stampOutput`), so its mtime says how far into the command its
- *                 dependents could start
- *
- * and, when the build was configured with `--time-trace=on`, what each compiler says about its own phases.
+ * Nothing is measured for this. It reads the graph, the log of the commands that ran (build-log.ts) and, when the
+ * build was configured with `--time-trace=on`, what each compiler says about its own phases.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
-import { BuildError } from "./error.ts";
-import { type Manifest, type ManifestEdge, type RuleName, expand, readManifest } from "./ninja.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { relative, sep } from "node:path";
+import { BuildLog } from "./build-log.ts";
+import type { Edge, Graph, PoolName, RuleName } from "./graph.ts";
 import { rustcPhasesPath } from "./rust/units.ts";
 import { formatElapsed } from "./tty.ts";
-
-// ───────────────────────────────────────────────────────────────────────────
-// .ninja_log
-// ───────────────────────────────────────────────────────────────────────────
-
-export interface LogEntry {
-  /** Milliseconds since the ninja process that ran the command started. */
-  start: number;
-  end: number;
-  /**
-   * ninja's `TimeStamp` of a file (src/build.cc `Builder::FinishCommand`): of `.ninja_lock`, which ninja touches as it
-   * starts the command, or, for a `restat` or `generator` rule whose command changed its output, of the newest output.
-   * So it is the command's start on the filesystem's clock, or a moment between its start and its end.
-   */
-  stamp: bigint;
-  output: string;
-}
-
-/** The one format the ninja this build runs reads and writes (src/build_log.cc `kCurrentVersion`). */
-const LOG_SIGNATURE = "# ninja log v7";
-
-export function parseNinjaLog(text: string): LogEntry[] {
-  const lines = text.split("\n");
-  if (lines[0] !== LOG_SIGNATURE) {
-    throw new BuildError(`.ninja_log starts with ${JSON.stringify(lines[0])}, not "${LOG_SIGNATURE}"`, {
-      hint: "The timings read the log of the ninja this build pins (oven-sh/ninja). Another ninja built this directory.",
-    });
-  }
-  const entries: LogEntry[] = [];
-  for (const line of lines.slice(1)) {
-    const [start, end, stamp, output] = line.split("\t");
-    if (output === undefined) continue; // the empty line after the last newline, or a line cut short by a kill
-    entries.push({ start: Number(start), end: Number(end), stamp: BigInt(stamp!), output });
-  }
-  return entries;
-}
-
-/**
- * A `TimeStamp` as Unix milliseconds. POSIX: nanoseconds since 1970. Windows (src/disk_interface.cc
- * `TimeStampFromFileTime`): 100 ns ticks since `NINJA_WINDOWS_EPOCH_MS`.
- */
-function stampToUnixMs(stamp: bigint, windowsHost: boolean): number {
-  return windowsHost ? Number(stamp / 10_000n) + NINJA_WINDOWS_EPOCH_MS : Number(stamp / 1_000_000n);
-}
-
-/**
- * ninja moves FILETIME's epoch (1601) forward by 12622770400 seconds, which it calls 400 years and is 10400 seconds
- * short of them: its zero is 2000-12-31 21:06:40 UTC, not 2001-01-01.
- */
-const NINJA_WINDOWS_EPOCH_MS = Date.UTC(1601, 0, 1) + 12_622_770_400_000;
-
-// A command's stamp and its `start` are read from two clocks at two moments, so `stamp - start` only brackets when
-// its ninja started.
-
-/**
- * The stamp can be early: the kernel stamps files from a clock it advances once per timer tick, which is 10 ms on
- * Linux at HZ=100 and 15.6 ms on Windows by default.
- */
-const STAMP_EARLY_MS = 16;
-/**
- * The stamp can be late: ninja reads its clock, creates the outputs' directories, and only then touches
- * `.ninja_lock`. Up to 57 ms in the log of a build of everything on 32 cores; the bound is that with room to spare.
- */
-const STAMP_LATE_MS = 100;
-/** ninja starts a command whose last input just appeared in the same pass of its loop (1 to 5 ms in real logs). */
-const START_AFTER_INPUT_MS = 10;
 
 // ───────────────────────────────────────────────────────────────────────────
 // Executions and runs
 // ───────────────────────────────────────────────────────────────────────────
 
-/** One time ninja ran one edge's command. */
+/** One time an edge's command ran. */
 export interface Execution {
-  edge: ManifestEdge;
-  /** What ninja printed for it: the rule's description with this edge's variables. */
+  edge: Edge;
+  /** What the build printed for it. */
   label: string;
-  pool: string | undefined;
   /** On its run's clock. */
   start: number;
   end: number;
-  stampMs: number;
-  /** `stampMs` is the command's start (see `LogEntry.stamp`). */
-  stampIsStart: boolean;
-  /** The command that writes `build.ninja` (a `generator` rule). */
-  writesManifest: boolean;
-  /**
-   * Outputs released before the command ended, by absolute path: milliseconds after `start`. Known only for an
-   * edge's last execution, whose files are the ones on disk.
-   */
+  /** Outputs released before the command ended, by absolute path: milliseconds after `start`. */
   released: Map<string, number>;
   selfReport: Phase[];
 }
 
-/** One run of ninja: a ninja process that ran at least one command, together with the processes it became. */
+/** One build that ran at least one command. */
 export interface Run {
-  /** Unix milliseconds of the first process's start: what `start` and `end` of its executions count from. */
+  /** Unix milliseconds of its start: what `start` and `end` of its executions count from. */
   epochMs: number;
   /** The end of its last command. */
   wallMs: number;
@@ -126,124 +43,6 @@ const duration = (x: Execution): number => x.end - x.start;
 
 /** How long `x` held up whatever reads `path`: until it released that output, which for most is until it ended. */
 const heldFor = (x: Execution, path: string): number => x.released.get(path) ?? duration(x);
-
-/**
- * A rule's description with `$out`, `$in` and the edge's own variables expanded, as ninja prints it, with paths into
- * the build directory and the checkout shortened to how the graph and the repository name them.
- */
-function describe(where: Where, manifest: Manifest, edge: ManifestEdge): string {
-  const text = manifest.rules.get(edge.rule)?.description ?? `${edge.rule} $out`;
-  const value = (name: string) =>
-    name === "out" ? edge.outputs.join(" ") : name === "in" ? edge.inputs.join(" ") : (edge.bindings[name] ?? "");
-  return expand(text, value)
-    .replaceAll(resolve(where.buildDir) + sep, "")
-    .replaceAll(where.cwd + sep, "")
-    .replaceAll(where.cwd, ".")
-    .trim();
-}
-
-/**
- * Split executions into the runs of ninja that made them. The log does not say: every ninja process counts from its
- * own zero, and ninja rewrites the log in no particular order when it compacts it.
- *
- * What places an execution in a process is its stamp. When the stamp is the command's start, `stamp - start` is when
- * its process started (its epoch), early by at most `STAMP_EARLY_MS` and late by at most `STAMP_LATE_MS`. Two ninjas
- * on one build directory never overlap, so the next process's epoch is past every end of this one: sorted by epoch,
- * an execution belongs to the process before it exactly when its epoch falls before that process's last end so far.
- * When the stamp may be an output's mtime, the epoch lies anywhere in `[stamp - end, stamp - start]`; such an
- * execution goes to the latest process whose epoch that allows, and the ones no process allows (a ninja that only
- * fetched and planned) are processes of their own. One case cannot be told from the log: a command of that kind that
- * left its output unchanged, in a process with nothing to pin it, which ran for longer than the process before it had
- * been over; it is put in that one.
- *
- * The command that writes `build.ninja` is the exception: its stamp is not its own. Every configure stamps
- * `build.ninja` and has ninja record that (`ninja -t restat`, configure.ts), so the entry's stamp is the last
- * configure's, whenever the command ran. Its start and end are still its process's. ninja brings `build.ninja` up to
- * date before anything else, so that process ran nothing but what `build.ninja` needs (`beforeManifest`), and ninja
- * starts the command the moment its last input exists: it belongs to the process made only of such commands in which
- * one that makes an input of it (`feeds`) ended right at its start. With no such process in the log it is in no run.
- *
- * When that command rewrote `build.ninja`, ninja starts over at once with the new graph, counting from zero again.
- * That is one build: the process that begins where it ended is the same run, on the first one's clock.
- */
-function groupRuns(executions: Execution[], feeds: Set<ManifestEdge>, beforeManifest: Set<ManifestEdge>): Run[] {
-  // The process's epoch is somewhere in [epochLo, epochHi]; `epochMs` is the estimate the run is dated by.
-  type Process = Run & { epochLo: number; epochHi: number };
-  const processes: Process[] = [];
-  const started = (epochLo: number, epochMs: number, epochHi: number): Process => {
-    const p = { epochMs, epochLo, epochHi, wallMs: 0, executions: [] };
-    processes.push(p);
-    return p;
-  };
-  const add = (p: Process, x: Execution) => {
-    p.wallMs = Math.max(p.wallMs, x.end);
-    p.executions.push(x);
-  };
-  const epochOf = (x: Execution) => x.stampMs - x.start;
-  const byEpoch = (a: Execution, b: Execution) => epochOf(a) - epochOf(b);
-  const placedByStamp = executions.filter(x => !x.writesManifest);
-
-  for (const x of placedByStamp.filter(x => x.stampIsStart).sort(byEpoch)) {
-    const p = processes.at(-1);
-    const epoch = epochOf(x);
-    add(
-      p === undefined || epoch >= p.epochMs + p.wallMs
-        ? started(epoch - STAMP_LATE_MS, epoch, epoch + STAMP_EARLY_MS)
-        : p,
-      x,
-    );
-  }
-
-  const pinned = processes.length;
-  for (const x of placedByStamp.filter(x => !x.stampIsStart).sort(byEpoch)) {
-    const lo = x.stampMs - x.end - STAMP_LATE_MS;
-    const hi = epochOf(x) + STAMP_EARLY_MS;
-    const allows = (p: Process) => lo <= p.epochHi && hi >= p.epochLo;
-    // Processes with a command that pins the epoch first; then the ones this loop started, the newest of which is
-    // the only one still open to an execution in epoch order, and whose bounds each execution narrows.
-    let p = processes.slice(0, pinned).filter(allows).at(-1);
-    const open = processes.length > pinned ? processes.at(-1)! : undefined;
-    if (p === undefined && open !== undefined && allows(open)) {
-      p = open;
-      p.epochLo = Math.max(p.epochLo, lo);
-      p.epochHi = Math.min(p.epochHi, hi);
-    }
-    add(p ?? started(lo, epochOf(x), hi), x);
-  }
-  processes.sort((a, b) => a.epochMs - b.epochMs);
-
-  for (const x of executions.filter(x => x.writesManifest)) {
-    const ranIt = (p: Process) =>
-      p.executions.every(f => beforeManifest.has(f.edge)) &&
-      p.executions.some(f => feeds.has(f.edge) && x.start >= f.end && x.start - f.end <= START_AFTER_INPUT_MS);
-    const p = processes.filter(ranIt).at(-1);
-    if (p !== undefined) add(p, x);
-  }
-
-  const runs: Process[] = [];
-  for (const next of processes) {
-    const run = runs.at(-1);
-    const last = run?.executions.reduce((a, b) => (b.end > a.end ? b : a));
-    const continues =
-      run !== undefined &&
-      last!.writesManifest &&
-      next.epochLo <= run.epochHi + run.wallMs &&
-      next.epochHi >= run.epochLo + run.wallMs;
-    if (!continues) {
-      runs.push(next);
-      continue;
-    }
-    const restart = run.wallMs;
-    for (const x of next.executions) {
-      x.start += restart;
-      x.end += restart;
-      add(run, x);
-    }
-  }
-
-  for (const run of runs) run.executions.sort((a, b) => a.start - b.start || a.end - b.end);
-  return runs;
-}
 
 // ───────────────────────────────────────────────────────────────────────────
 // What a compiler says about itself (--time-trace=on)
@@ -295,8 +94,8 @@ function readReport<T>(path: string): T | undefined {
   }
 }
 
-function readSelfReport(buildDir: string, edge: ManifestEdge): Phase[] {
-  const output = resolve(buildDir, edge.outputs[0]!);
+function readSelfReport(edge: Edge): Phase[] {
+  const output = edge.outputs[0]!;
   if (edge.rule === RUSTC) {
     const passes = readReport<Phase[]>(rustcPhasesPath(output)) ?? [];
     return passes.filter(p => p.endMs - p.startMs >= PHASE_FLOOR_MS);
@@ -347,143 +146,64 @@ function largestPhases(x: Execution): [name: string, ms: number][] {
 // ───────────────────────────────────────────────────────────────────────────
 
 export interface Build {
-  buildDir: string;
-  manifest: Manifest;
+  graph: Graph;
   /** Oldest first. */
   runs: Run[];
   /** Each edge's last execution; an edge that is a phony, or that no build has run, has none. */
-  last: Map<ManifestEdge, Execution>;
-  /** The edge that makes each file (or phony name), by absolute path. */
-  producer: Map<string, ManifestEdge>;
-  /** The edge that writes `build.ninja`, and what it needs first: itself and every edge upstream of it. */
-  manifestEdge: ManifestEdge | undefined;
-  beforeManifest: Set<ManifestEdge>;
+  last: Map<Edge, Execution>;
 }
-
-type Producers = Build["producer"];
 
 /** An edge's inputs of every kind that an edge makes, as `[path, that edge]`. */
-function* inputProducers(buildDir: string, producer: Producers, edge: ManifestEdge): Generator<[string, ManifestEdge]> {
+function* producers(build: Build, edge: Edge): Generator<[string, Edge]> {
   for (const input of [...edge.inputs, ...edge.implicitInputs, ...edge.orderOnlyInputs]) {
-    const path = resolve(buildDir, input);
-    const from = producer.get(path);
-    if (from !== undefined) yield [path, from];
+    const from = build.graph.producer(input);
+    if (from !== undefined) yield [input, from];
   }
 }
 
-/**
- * What an edge waits for: its inputs, and `build.ninja`. No build statement names the manifest as an input, but ninja
- * brings it up to date before it builds anything else, so everything that is not needed for that waits on it.
- */
-function* producers(build: Build, edge: ManifestEdge): Generator<[string, ManifestEdge]> {
-  yield* inputProducers(build.buildDir, build.producer, edge);
-  if (build.manifestEdge !== undefined && !build.beforeManifest.has(edge)) {
-    yield [resolve(build.buildDir, build.manifestEdge.outputs[0]!), build.manifestEdge];
-  }
-}
+/** `cwd` is the checkout. */
+export function loadBuild(graph: Graph, cwd: string): Build {
+  // With paths into the build directory and the checkout shortened to how the graph and the repository name them.
+  const label = (edge: Edge) =>
+    graph
+      .description(edge)
+      .replaceAll(graph.buildDir + sep, "")
+      .replaceAll(cwd + sep, "")
+      .replaceAll(cwd, ".");
 
-/** Where a build is: what `Config` says of it. */
-export interface Where {
-  buildDir: string;
-  /** The checkout. */
-  cwd: string;
-  host: { os: string };
-}
-
-export function loadBuild(where: Where): Build {
-  const buildDir = resolve(where.buildDir);
-  const manifestPath = resolve(buildDir, "build.ninja");
-  const logPath = resolve(buildDir, ".ninja_log");
-  if (!existsSync(manifestPath) || !existsSync(logPath)) {
-    throw new BuildError(`${buildDir} has not been built`, {
-      hint: "Timings describe a build that has run: build first, with the same flags and without --configure-only.",
-    });
-  }
-  const manifest = readManifest(readFileSync(manifestPath, "utf8"));
-  const producer: Producers = new Map();
-  for (const edge of manifest.edges) {
-    for (const out of [...edge.outputs, ...edge.implicitOutputs]) producer.set(resolve(buildDir, out), edge);
-  }
-
-  // Everything reachable from the manifest's edge through its inputs, going on through the edges `through` accepts.
-  const manifestEdge = manifest.edges.find(e => manifest.rules.get(e.rule)?.generator === true);
-  const reach = (through: (edge: ManifestEdge) => boolean): Set<ManifestEdge> => {
-    const reached = new Set<ManifestEdge>();
-    const walk = (edge: ManifestEdge): void => {
-      for (const [, from] of inputProducers(buildDir, producer, edge)) {
-        if (reached.has(from)) continue;
-        reached.add(from);
-        if (through(from)) walk(from);
-      }
-    };
-    if (manifestEdge !== undefined) walk(manifestEdge);
-    return reached;
-  };
-  // What makes an input of the manifest's edge, looking through phonies; and everything upstream of it, with itself.
-  const feeds = reach(edge => edge.rule === "phony");
-  const beforeManifest = reach(() => true);
-  if (manifestEdge !== undefined) beforeManifest.add(manifestEdge);
-
-  // An execution is logged once per output, with the same times on each line. Lines whose output no edge makes any
-  // more are from a graph that is gone.
-  const seen = new Map<string, Execution>();
-  for (const entry of parseNinjaLog(readFileSync(logPath, "utf8"))) {
-    const edge = producer.get(resolve(buildDir, entry.output));
-    if (edge === undefined) continue;
-    const key = `${edge.outputs[0]} ${entry.start} ${entry.end} ${entry.stamp}`;
-    if (seen.has(key)) continue;
-    const rule = manifest.rules.get(edge.rule);
-    seen.set(key, {
+  const log = new BuildLog(graph.buildDir);
+  const runs = new Map<number, Run>();
+  const last = new Map<Edge, Execution>();
+  const epochOf = new Map<Execution, number>();
+  for (const ran of log.history) {
+    const edge = graph.producer(log.paths[ran.outputs[0]!]!);
+    // From a graph that is gone.
+    if (edge === undefined || edge.rule === "phony") continue;
+    const x: Execution = {
       edge,
-      label: describe(where, manifest, edge),
-      pool: edge.bindings.pool ?? rule?.pool,
-      start: entry.start,
-      end: entry.end,
-      stampMs: stampToUnixMs(entry.stamp, where.host.os === "windows"),
-      // A restat or generator rule's stamp is its output's mtime when the command changed the output.
-      stampIsStart: rule !== undefined && !rule.restat && !rule.generator,
-      writesManifest: edge === manifestEdge,
-      released: new Map(),
+      label: label(edge),
+      start: ran.start,
+      end: ran.end,
+      released: new Map(ran.released.map(([file, at]) => [log.paths[file]!, at - ran.start])),
       selfReport: [],
-    });
+    };
+    let run = runs.get(ran.build);
+    if (run === undefined) runs.set(ran.build, (run = { epochMs: ran.build, wallMs: 0, executions: [] }));
+    run.wallMs = Math.max(run.wallMs, x.end);
+    run.executions.push(x);
+    last.set(x.edge, x);
+    epochOf.set(x, ran.build);
   }
-  const executions = [...seen.values()];
-  const runs = groupRuns(executions, feeds, beforeManifest);
+  for (const run of runs.values()) run.executions.sort((a, b) => a.start - b.start || a.end - b.end);
 
-  const last = new Map<ManifestEdge, Execution>();
-  for (const run of runs) for (const x of run.executions) last.set(x.edge, x);
-  // The manifest's command can be in no run. ninja appends to the log and compacting it keeps one entry per output,
-  // so of one output's lines the last is the latest.
-  for (const x of executions) if (x.writesManifest) last.set(x.edge, x);
   for (const x of last.values()) {
-    readReleased(buildDir, x);
-    x.selfReport = readSelfReport(buildDir, x.edge).filter(
-      // A report left by another execution than the logged one (a build that was interrupted) says nothing about it.
-      // A compiler reads the process clock, which a file stamp trails.
-      p => p.startMs >= x.stampMs - STAMP_LATE_MS && p.endMs <= x.stampMs + duration(x) + STAMP_EARLY_MS,
+    const epoch = epochOf.get(x)!;
+    // A report left by another execution than the logged one (a build that was interrupted) says nothing about it.
+    x.selfReport = readSelfReport(x.edge).filter(
+      p => p.startMs >= epoch + x.start - PHASE_FLOOR_MS && p.endMs <= epoch + x.end + PHASE_FLOOR_MS,
     );
   }
-  return { buildDir, manifest, runs, last, producer, manifestEdge, beforeManifest };
-}
-
-/**
- * When an edge that announces outputs early released each one. Such a command stamps an output as it announces it
- * (rust/run.ts `stampOutput`), from the same clock the log's stamp of the command's start comes from.
- */
-function readReleased(buildDir: string, x: Execution): void {
-  if (x.edge.bindings.early_output_prefix === undefined || !x.stampIsStart) return;
-  const after = x.edge.outputs.map(o => {
-    const mtimeMs = statSync(resolve(buildDir, o), { throwIfNoEntry: false })?.mtimeMs;
-    return mtimeMs === undefined ? undefined : Math.floor(mtimeMs) - x.stampMs;
-  });
-  // Files from another execution than the logged one (a build that was interrupted) say nothing about it. The start's
-  // stamp can be late, so an output stamped just after the start can seem to come before it.
-  if (after.some(ms => ms === undefined || ms < -STAMP_LATE_MS || ms > duration(x) + STAMP_EARLY_MS)) return;
-  // The output stamped last is the one the command ended with, not an early one.
-  const last = Math.max(...(after as number[]));
-  x.edge.outputs.forEach((o, i) => {
-    if (after[i]! < last) x.released.set(resolve(buildDir, o), Math.max(0, after[i]!));
-  });
+  return { graph, runs: [...runs.values()], last };
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -528,10 +248,10 @@ export function criticalPath(build: Build): { steps: PathStep[]; totalMs: number
   interface Timing {
     ready: number;
     /** The input's edge `ready` came from, and how long that edge held this one back. */
-    via: { edge: ManifestEdge; blocksNextForMs: number } | undefined;
+    via: { edge: Edge; blocksNextForMs: number } | undefined;
   }
-  const timings = new Map<ManifestEdge, Timing>();
-  const timing = (edge: ManifestEdge): Timing => {
+  const timings = new Map<Edge, Timing>();
+  const timing = (edge: Edge): Timing => {
     let t = timings.get(edge);
     if (t !== undefined) return t;
     t = { ready: 0, via: undefined };
@@ -548,7 +268,7 @@ export function criticalPath(build: Build): { steps: PathStep[]; totalMs: number
     return t;
   };
 
-  let lastEdge: ManifestEdge | undefined;
+  let lastEdge: Edge | undefined;
   let totalMs = 0;
   for (const [edge, x] of build.last) {
     const end = timing(edge).ready + duration(x);
@@ -604,8 +324,8 @@ export function lowParallelismWindows(run: Run): LowParallelismWindow[] {
 }
 
 export interface QueueTotal {
-  /** A pool's name; `undefined` for commands in no pool, which wait only for one of ninja's `-j` job slots. */
-  pool: string | undefined;
+  /** A pool's name; `undefined` for commands in no pool, which wait only for one of the `-j` job slots. */
+  pool: PoolName | undefined;
   depth: number | undefined;
   commands: number;
   totalMs: number;
@@ -624,15 +344,15 @@ export interface Wait {
 
 /** For each of the run's commands, what it waited on and for how long after that. */
 export function waits(build: Build, run: Run): Map<Execution, Wait> {
-  const inRun = new Map<ManifestEdge, Execution>(run.executions.map(x => [x.edge, x]));
+  const inRun = new Map<Edge, Execution>(run.executions.map(x => [x.edge, x]));
   interface Ready {
     at: number;
     by: Execution | undefined;
   }
   // When an edge's inputs existed in this run, and which of the run's commands made the last of them; an input
   // whose edge the run did not execute (up to date, or a phony) stands for that edge's own inputs.
-  const memo = new Map<ManifestEdge, Ready>();
-  const ready = (edge: ManifestEdge): Ready => {
+  const memo = new Map<Edge, Ready>();
+  const ready = (edge: Edge): Ready => {
     let r = memo.get(edge);
     if (r !== undefined) return r;
     r = { at: 0, by: undefined };
@@ -658,12 +378,13 @@ export function waits(build: Build, run: Run): Map<Execution, Wait> {
  * whichever is full.
  */
 export function queueTimes(build: Build, run: Run): QueueTotal[] {
-  const totals = new Map<string | undefined, QueueTotal>();
+  const totals = new Map<PoolName | undefined, QueueTotal>();
   for (const [x, { ms }] of waits(build, run)) {
-    const t = totals.get(x.pool);
+    const { pool } = x.edge;
+    const t = totals.get(pool);
     if (t === undefined) {
-      const depth = x.pool === "console" ? 1 : x.pool === undefined ? undefined : build.manifest.pools.get(x.pool);
-      totals.set(x.pool, { pool: x.pool, depth, commands: 1, totalMs: ms, longest: { execution: x, ms } });
+      const depth = pool === undefined ? undefined : build.graph.pools.get(pool);
+      totals.set(pool, { pool, depth, commands: 1, totalMs: ms, longest: { execution: x, ms } });
     } else {
       t.commands++;
       t.totalMs += ms;
@@ -697,7 +418,7 @@ export function formatReport(build: Build, style: ReportStyle): string {
   const executions = [...build.last.values()];
   const run = build.runs.at(-1);
 
-  out.push(`${bold("build timings")}  ${relative(process.cwd(), build.buildDir) || "."}`);
+  out.push(`${bold("build timings")}  ${relative(process.cwd(), build.graph.buildDir) || "."}`);
   if (run === undefined) {
     out.push("  nothing in the log yet");
     return out.join("\n") + "\n";
@@ -807,8 +528,6 @@ const lanes = [
 type Lane = (typeof lanes)[number]["name"];
 
 const ruleLane: Record<RuleName, Lane> = {
-  dep_cargo: "dependencies",
-  dep_cargo_cross: "dependencies",
   dep_check_defined: "dependencies",
   dep_check_undefined: "dependencies",
   dep_codegen: "dependencies",
@@ -847,8 +566,6 @@ const ruleLane: Record<RuleName, Lane> = {
   strip: "link and checks",
   stripped_verify: "link and checks",
   host_tool_cc: "other",
-  mkdir_stamp: "other",
-  regen: "other",
 };
 
 export interface ChartBar {
@@ -900,7 +617,7 @@ const RUNS_DRAWN = 1 + EARLIER_RUNS_LISTED;
 function chartRun(build: Build, run: Run, steps: Map<Execution, { step: number; blocksNextForMs: number }>): ChartRun {
   const waited = waits(build, run);
   const index = new Map(run.executions.map((x, i) => [x, i]));
-  const laneOf = (x: Execution): Lane => ruleLane[x.edge.rule as RuleName] ?? "other";
+  const laneOf = (x: Execution): Lane => ruleLane[x.edge.rule as RuleName];
   const used = lanes.filter(lane => run.executions.some(x => laneOf(x) === lane.name));
   // A bar goes in the first row of its lane with nothing in its way. The critical path is placed first, so its steps
   // take the top rows of their lanes and read as a staircase.
@@ -932,7 +649,7 @@ function chartRun(build: Build, run: Run, steps: Map<Execution, { step: number; 
       waited: waited.get(x)!.ms,
       blocker: index.get(waited.get(x)!.blocker!),
       readyAt: waited.get(x)!.readyAt,
-      pool: x.pool,
+      pool: x.edge.pool,
       phases: largestPhases(x),
     })),
   };
@@ -942,7 +659,7 @@ export function chartData(build: Build): ChartData {
   const path = criticalPath(build);
   const steps = new Map(path.steps.map((s, step) => [s.execution, { step, blocksNextForMs: s.blocksNextForMs }]));
   return {
-    buildDir: relative(process.cwd(), build.buildDir) || ".",
+    buildDir: relative(process.cwd(), build.graph.buildDir) || ".",
     edges: build.last.size,
     runs: [...build.runs]
       .reverse()

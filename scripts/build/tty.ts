@@ -11,12 +11,12 @@ import { isatty } from "node:tty";
 
 /**
  * True when stderr is a terminal a human is watching — enables ANSI
- * colors, cursor control, and live FD3 streaming. False for pipes,
+ * colors and cursor control. False for pipes,
  * files, and CI log capture.
  */
-export const interactive: boolean = isatty(2);
+const interactive: boolean = isatty(2);
 
-const useColor = interactive && (globalThis.Bun?.enableANSIColors ?? true);
+export const useColor: boolean = interactive && (globalThis.Bun?.enableANSIColors ?? true);
 
 export const bold = (s: string): string => (useColor ? `\x1b[1m${s}\x1b[22m` : s);
 export const dim = (s: string): string => (useColor ? `\x1b[2m${s}\x1b[22m` : s);
@@ -40,13 +40,9 @@ export function formatElapsed(ms: number): string {
  * Hash a name to a stable 256-color. Same name → same color across runs,
  * so `[tinycc]` in stream output and `tinycc` in the done line match.
  * zig overridden to brand orange.
- *
- * `color` defaults to this module's stderr-TTY check. stream.ts passes
- * its own — it writes to FD 3 (a terminal when set up by build.ts) while
- * its FD 2 is a ninja pipe, so the default check would wrongly disable.
  */
-export function nameColor(name: string, text: string = name, color: boolean = useColor): string {
-  if (!color) return text;
+export function nameColor(name: string, text: string = name): string {
+  if (!useColor) return text;
   const overrides: Record<string, number> = { zig: 214 };
   const palette = [220, 184, 154, 120, 114, 86, 87, 81, 111, 147, 141, 183];
   let h = 2166136261;
@@ -60,8 +56,7 @@ export function nameColor(name: string, text: string = name, color: boolean = us
 
 /**
  * Write a status line to stderr. In a terminal, clears the current line
- * first (erases ninja's [N/M] progress or stream.ts prefixes that may be
- * sitting there). In a pipe, just writes.
+ * first. In a pipe, just writes.
  */
 export function status(line: string): void {
   process.stderr.write(interactive ? `\r\x1b[K${line}\n` : `${line}\n`);

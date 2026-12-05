@@ -211,9 +211,7 @@ describe("other sources", () => {
       "1 error generated.",
     ];
 
-    expect(
-      parseAnnotations([...diagnostic, "ninja: build stopped: subcommand failed."].join("\n")).annotations,
-    ).toEqual([
+    expect(parseAnnotations([...diagnostic, "build stopped: a command failed."].join("\n")).annotations).toEqual([
       {
         source: "clang",
         level: "error",

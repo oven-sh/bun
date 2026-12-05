@@ -243,12 +243,11 @@ export type IdentifiedTool = "cc" | "cxx" | "hostCc" | "nasm" | "ld";
  * replacing a tool rebuilds what that tool produced and nothing else. The Rust
  * units get the same from the rustc version and commit in their hash.
  *
- * ninja cannot see a replaced tool on its own. A command line names the tool
+ * A replaced tool does not show otherwise. A command line names the tool
  * by path, and an upgrade behind a stable path (a package manager's `current`
  * link, a Homebrew `opt/` symlink, /usr/bin) leaves the path, and so the
- * command, unchanged. Naming the binary as an input does not help either: a
- * freshly installed binary keeps its packaged mtime, which is usually older
- * than the objects it should invalidate. The build directory then holds
+ * command, unchanged, and the file at that path can be a launcher that does
+ * not change with it. The build directory then holds
  * objects from two compilers, and with LTO their bitcode meets in one link —
  * LLVM 21's next to LLVM 23's failed with `undefined symbol: hwy::Abort`.
  *
@@ -259,7 +258,7 @@ export function toolIdentityFile(cfg: Config, tool: IdentifiedTool): string {
   return resolve(cfg.buildDir, "toolchain-identity", `${tool}.txt`);
 }
 
-/** Called by configure, before ninja runs. An unchanged tool keeps its file's mtime and rebuilds nothing. */
+/** Called by configure, before the build runs. An unchanged tool keeps its file's mtime and rebuilds nothing. */
 export function writeToolIdentities(cfg: Config): void {
   const tools: IdentifiedTool[] = ["cc", "cxx", "hostCc", "nasm", "ld"];
   for (const tool of tools) {

@@ -1114,7 +1114,7 @@ export const linkerFlags: Flag[] = [
     // (no source inputs, /link separator), so on arm64 lld-link would
     // autodetect x64 and reject every arm64 input. CMake's Windows-MSVC
     // platform module always set /machine: from CMAKE_SYSTEM_PROCESSOR,
-    // which is why the pre-ninja build never needed this in BuildBun.cmake.
+    // which is why the CMake build never needed this in BuildBun.cmake.
     flag: c => `/machine:${c.arm64 ? "arm64" : "x64"}`,
     when: c => c.windows,
     desc: "Target machine type for lld-link (required on arm64; x64 hosts default correctly but explicit is harmless)",
@@ -1168,7 +1168,7 @@ export const linkerFlags: Flag[] = [
       // equivalent). Helps .rdata the same way --icf handles .rodata.cst on ELF.
       "/OPT:lldtailmerge",
       // 512-byte section file alignment (default is 4 KB). Was present in
-      // the pre-ninja CMake config; harmless to page-in cost since sections
+      // the old CMake config; harmless to page-in cost since sections
       // are few and large.
       "/FILEALIGN:0x200",
       "/DEBUG:FULL",
@@ -1593,7 +1593,7 @@ export const linkerFlags: Flag[] = [
 
   // ─── Symbols / exports ───
   // These reference files on disk — linkDepends() lists the same paths
-  // so ninja relinks when they change (cmake's LINK_DEPENDS equivalent).
+  // so a change to one relinks (cmake's LINK_DEPENDS equivalent).
   {
     flag: c => `/DEF:${slash(join(c.cwd, "src/symbols.def"))}`,
     when: c => c.windows,
@@ -1770,7 +1770,7 @@ export function orderFilePath(cfg: Pick<Config, "buildDir">): string {
 /**
  * Whether the link writes its map(s); mirrors the map flags above (linux and
  * freebsd: the `-Map` entry, darwin: `-dead_strip`, windows: `/lldmap` + `/map`).
- * `linkerMapOutputs()` names them: bun.ts declares those to ninja as the link's
+ * `linkerMapOutputs()` names them: bun.ts declares those as the link's
  * outputs, and ci.ts ships them in the profile zip — on windows the trace-order
  * step cannot work without them (see the `/lldmap` entry).
  */
@@ -1834,8 +1834,8 @@ export function exportListPath(cfg: Pick<Config, "buildDir">): string {
 }
 
 /**
- * Files the linker reads via flags above. Return as implicit inputs so
- * ninja relinks when exported symbols / version script change.
+ * Files the linker reads via flags above. Return as implicit inputs, to
+ * relink when exported symbols / version script change.
  * CMake tracks these via set_target_properties LINK_DEPENDS.
  *
  * The release symbol ordering file is one of them on every target that uses

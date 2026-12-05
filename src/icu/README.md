@@ -48,22 +48,22 @@ No call may take longer than with ICU4C's package, neither the first one nor tho
 (`bench/snippets/intl-hot-paths.mjs`, with and without `FIRST=1`). So little is expanded that the call does not read,
 and nothing twice.
 
-| What                                | Form                                                              | Expanded                 |
-| ----------------------------------- | ----------------------------------------------------------------- | ------------------------ |
-| Long lists of names, date skeletons | Pieces from a table of the language, copies from a similar one    | In chunks of about 1 KB  |
-| Other text of locales               | Literal bytes and copies                                          | In chunks of about 1 KB  |
-| The root order                      | A trie, as in ICU4C                                               | Only Han, 32 code points |
-| Other collation data                | Runs of weights, and for each tailoring what it changes           | 32 code points           |
-| Han in Chinese and Japanese order   | A weight for each character, and above U+FFFF a bitmap to find it | No                       |
-| The rest of the Japanese order      | A trie, as in ICU4C                                               | No                       |
-| Dictionaries for breaking text      | A trie with bitmaps in the place of pointers                      | No                       |
-| Break rules, `rbnf/`, `CurrencyMap` | Literal bytes and copies                                          | A file                   |
-| Other bundles                       | As in `.res` files, with shared keys and strings                  | No                       |
-| Normalization, emoji                | As in ICU4C                                                       | No                       |
+| What                                | Form                                                              | Expanded                |
+| ----------------------------------- | ----------------------------------------------------------------- | ----------------------- |
+| Long lists of names, date skeletons | Pieces from a table of the language, copies from a similar one    | In chunks of about 1 KB |
+| Other text of locales               | Literal bytes and copies                                          | In chunks of about 1 KB |
+| The root order and the Korean one   | A trie, as in ICU4C                                               | No, but for rare Han    |
+| Other collation data                | Runs of weights, and for each tailoring what it changes           | 32 code points          |
+| Han in Chinese and Japanese order   | A weight for each character, and above U+FFFF a bitmap to find it | No                      |
+| The rest of the Japanese order      | A trie, as in ICU4C                                               | No                      |
+| Dictionaries for breaking text      | A trie with bitmaps in the place of pointers                      | No                      |
+| Break rules, `rbnf/`, `CurrencyMap` | Literal bytes and copies                                          | A file                  |
+| Other bundles                       | As in `.res` files, with shared keys and strings                  | No                      |
+| Normalization, emoji                | As in ICU4C                                                       | No                      |
 
 `is_squeezed` in `src/icu_pack/schema.rs` chooses between the first two forms. A chunk takes about 5 µs in the first and
-1 µs in the second, which is four times as large. A collator expands its indexes when it is opened. What has been expanded
-stays.
+1 µs in the second, which is four times as large. Most collators expand their indexes when they are opened. What has been
+expanded stays.
 
 One kind of call does take longer: the name of a time zone, a currency, a language, a script or a region from a chunk that
 has not been read, after another call has read from the same list. ICU4C has paid for the whole list by then. To put these

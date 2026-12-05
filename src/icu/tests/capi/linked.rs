@@ -319,7 +319,10 @@ fn threads_that_read_the_same_data_first() {
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
+                assert_eq!(order(c"zh", &PAIRS).unwrap(), [-1, 1, -1, 1, -1]);
                 assert_eq!(order(c"ko", &PAIRS).unwrap(), [-1, 1, -1, 1, -1]);
+                // Like 丸 and 侮, which the root has the other way round.
+                assert_eq!(order(c"ko", &[("\u{2f801}", "\u{2f805}")]).unwrap(), [1]);
                 assert_eq!(
                     formatted(c"fi", "currency/SEK .00", 2.0).unwrap(),
                     "2,00\u{a0}SEK"

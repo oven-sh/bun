@@ -230,7 +230,7 @@ for (const locale of ["en", "ru", "ar", "cy"]) {
 const collations = [
   ...sorted.map(locale => [locale, locale]),
   ...["en", "ja", "ko", "zh", "zh-TW", "zh-u-co-zhuyin"].map(locale => [locale, "Han"]),
-  ...["en", "zh", "zh-TW"].map(locale => [locale, "rare Han"]),
+  ...["en", "ko", "zh", "zh-TW"].map(locale => [locale, "rare Han"]),
   ...["en", "ko"].map(locale => [locale, "Hangul"]),
   ...["en", "en-u-co-emoji"].map(locale => [locale, "emoji"]),
   ["en", "symbols"],

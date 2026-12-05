@@ -17,7 +17,7 @@ use crate::i18n::collationtrie::{self, BmpIndex, CollationTrie};
 use crate::i18n::collunsafe::UNSAFE_SERIALIZED_DATA;
 use crate::i18n::unicode::ucol::UCOL_REORDER_CODE_FIRST;
 use bun_core::slice_as_bytes;
-use bun_icu_format::collation::trie::UNIFIED_HAN;
+use bun_icu_format::collation::trie::RARE_HAN;
 use bun_icu_format::collation::{
     DATA_FORMAT as PACKED_FORMAT, MAX_TRIES, Mappings, Root, Tailoring,
 };
@@ -277,8 +277,8 @@ fn read_mappings(
 
 fn read_packed_root(root: &Root<'static>) -> Result<Arc<CollationData>, UErrorCode> {
     let mut data = open_packed(None, &root.mappings(), root)?;
-    // The first call takes page faults, for which the first comparison of Han would have to pay.
-    data.trie.fill(UNIFIED_HAN.start as u32);
+    // The first call takes page faults, for which the first comparison of rare Han would have to pay.
+    data.trie.fill(RARE_HAN[0].start);
     data.numeric_primary = numeric_primary(root.options);
     data.unsafe_backward_set = unsafe_backward_set(None, U16s::EMPTY)?;
     data.fast_latin_table = U16s::of(root.fast_latin);

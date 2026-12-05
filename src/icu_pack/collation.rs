@@ -38,7 +38,7 @@ const HANGUL: Range<u32> = 0xac00..0xd7a4;
 const LEADS: Range<u32> = 0xd800..0xdc00;
 const EMOJI: Range<u32> = 0x1f000..0x20000;
 const FIRST_CJK: u32 = 0x2e80;
-/// A tailoring with more mappings has those from `FIRST_CJK` on in runs.
+/// A tailoring with more mappings does not have those from `FIRST_CJK` on in layers.
 const MAX_EAGER: usize = 5000;
 
 /// What a CE32 stands for, whatever the tables that it refers to.
@@ -464,8 +464,8 @@ fn add_block(values: &mut Vec<u32>, first: u32, value: &dyn Fn(u32) -> u32) -> u
     entry
 }
 
-fn is_han(c: u32) -> bool {
-    matches!(c, 0x3400..0x4dc0 | 0x4e00..0xa000 | 0x20000..0x40000)
+fn is_rare_han(c: u32) -> bool {
+    trie::RARE_HAN.iter().any(|it| it.contains(&c))
 }
 
 /// Returns `Root::index`, `Root::index_2` and `Root::values`.
@@ -473,7 +473,7 @@ fn write_root_trie(root: &BTreeMap<u32, u32>) -> [Vec<u8>; 3] {
     use trie::*;
     let mut values = write_shared_values(root);
     let value = |c| match root.get(&c) {
-        _ if is_han(c) => 0,
+        _ if is_rare_han(c) => 0,
         ce32 => ce32.unwrap_or(&UNASSIGNED).wrapping_sub(LAZY_CE32),
     };
     let mut add = |first| add_block(&mut values, first, &value);
@@ -485,15 +485,20 @@ fn write_root_trie(root: &BTreeMap<u32, u32>) -> [Vec<u8>; 3] {
     let mut index_2 = [fallback, unassigned]
         .map(|it| [it; INDEX_2_BLOCK_LENGTH])
         .concat();
-    let parts = supplementary_parts(root).filter(|it| !is_han(it.start));
+    let parts = supplementary_parts(root).filter(|it| !is_rare_han(it.start));
     index_2.extend(parts.flat_map(|it| it.step_by(BLOCK_LENGTH)).map(add));
-    assert!(values.len() + ROOT_VALUES <= MAX_VALUES);
+    assert!(values.len() + LATE_VALUES <= MAX_VALUES);
     let values = values.into_iter().flat_map(u32::to_le_bytes).collect();
     [to_bytes(&index), to_bytes(&index_2), values]
 }
 
-/// Returns what `Mappings::trie_in_place` reads. `own` has the CE32s of code units other than `Mappings::primaries`.
-fn write_trie(own: &BTreeMap<u32, u32>, hangul: usize, root: &BTreeMap<u32, u32>) -> Vec<u8> {
+/// Returns what `Mappings::trie_in_place` reads. `own` has the CE32s of code units other than `primaries`.
+fn write_trie(
+    own: &BTreeMap<u32, u32>,
+    primaries: &[u16],
+    hangul: usize,
+    root: &BTreeMap<u32, u32>,
+) -> Vec<u8> {
     use trie::{BLOCK_LENGTH, BLOCK_SHIFT, BMP_INDEX_LENGTH, GRANULARITY, UNIFIED_HAN};
     let mut values = write_shared_values(root);
     let hangul = values[hangul];
@@ -503,7 +508,7 @@ fn write_trie(own: &BTreeMap<u32, u32>, hangul: usize, root: &BTreeMap<u32, u32>
     };
     let blocks = (0..(BMP_INDEX_LENGTH as u32) << BLOCK_SHIFT).step_by(BLOCK_LENGTH);
     let mut index: Vec<_> = (blocks.map(|it| add_block(&mut values, it, &value))).collect();
-    for first in UNIFIED_HAN.step_by(BLOCK_LENGTH) {
+    for first in UNIFIED_HAN.take(primaries.len()).step_by(BLOCK_LENGTH) {
         if (own
             .range(first as u32..(first + BLOCK_LENGTH) as u32)
             .next())
@@ -514,6 +519,7 @@ fn write_trie(own: &BTreeMap<u32, u32>, hangul: usize, root: &BTreeMap<u32, u32>
         }
     }
     assert!(usize::from(index[0]) * GRANULARITY == trie::ASCII_BLOCKS);
+    assert!(values.len() + trie::LATE_VALUES <= trie::MAX_VALUES);
     let values = values.into_iter().flat_map(u32::to_le_bytes);
     to_bytes(&index).into_iter().chain(values).collect()
 }
@@ -699,7 +705,7 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
     for number in [0, 0, root_jamo, 0, 0, 0, 0, 0, 0, 0, 0] {
         push_number(&mut mappings, number);
     }
-    let (han, others) = root_ce32s.iter().partition(|it| is_han(*it.0));
+    let (han, others) = root_ce32s.iter().partition(|it| is_rare_han(*it.0));
     let mut index_1 = Vec::new();
     for values in [&others, &han] {
         point_index_1(&mut index_1, values, empty_of_root, &mut next_index_2);
@@ -747,13 +753,15 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
                 &fast_latin::changes(root.fast_latin, source.fast_latin),
             );
             let (primaries, mut in_place) = (take_primaries(&mut in_runs), Vec::new());
-            // ICU4C prepares nothing for it, and few blocks are left.
-            if ce32s.is_empty()
+            // ICU4C prepares nothing for these.
+            if is_large
+                && ce32s.is_empty()
                 && source.fast_latin.is_empty()
-                && !primaries.is_empty()
-                && in_runs.keys().all(|&c| c < 0x10000)
+                && (primaries.is_empty() || in_runs.keys().all(|&c| c < 0x10000))
             {
-                in_place = write_trie(&std::mem::take(&mut in_runs), hangul, &root_ce32s);
+                let supplementary = in_runs.split_off(&0x10000);
+                in_place = write_trie(&in_runs, &primaries, hangul, &root_ce32s);
+                in_runs = supplementary;
             }
             push_aligned(&mut packed, &in_place);
             let mut numbers = Vec::new();
@@ -849,7 +857,10 @@ fn verify(
             first_primary = trie::TAILORED_VALUES;
         }
         let value = |at: usize| match at.checked_sub(first_primary) {
-            Some(index) => ce32_of_primary(Words::of(mappings.primaries).at(index)),
+            Some(index) => {
+                assert!(2 * index < mappings.primaries.len());
+                ce32_of_primary(Words::of(mappings.primaries).at(index))
+            }
             None => values[at].load(Relaxed).wrapping_add(LAZY_CE32),
         };
         let high_start = 0x10000 + ((mappings.index_1.len() as u32 / 2) << trie::INDEX_1_SHIFT);
@@ -890,7 +901,6 @@ fn verify(
         let blocks = (0..high_start).step_by(trie::BLOCK_LENGTH);
         mappings.values + trie::BLOCK_LENGTH * blocks.filter(is_added).count()
     };
-    assert!(check(&packed.mappings(), root) <= trie::ROOT_VALUES);
     let unsafe_backward: Vec<_> = Words::of(root.unsafe_backward).iter().collect();
     let known = code_points(&collunsafe::UNSAFE_SERIALIZED_DATA);
     assert!(code_points(&unsafe_backward).is_subset(&known));
@@ -901,13 +911,18 @@ fn verify(
         assert!(tailoring.reorder_table == source.reorder_table);
         let Some(mappings) = tailoring.mappings else {
             assert!(source.values.is_empty());
-            return 0;
+            return (false, 0);
         };
         let mut fast_latin = vec![[0; 2]; mappings.fast_latin_units()];
         mappings.expand_fast_latin(packed, &mut fast_latin);
         assert!(fast_latin.as_flattened() == source.fast_latin);
         assert!(mappings.unsafe_backward == source.unsafe_backward);
-        check(&mappings, source)
+        (mappings.trie_in_place().is_some(), check(&mappings, source))
     });
-    assert!(trie::SHARED_VALUES + added.iter().sum::<usize>() <= trie::TAILORED_VALUES);
+    let added = |in_place| -> usize {
+        let counts = added.iter().filter(|it| it.0 == in_place);
+        counts.map(|it| it.1).sum()
+    };
+    assert!(check(&packed.mappings(), root) + added(true) <= trie::LATE_VALUES);
+    assert!(trie::SHARED_VALUES + added(false) <= trie::TAILORED_VALUES);
 }

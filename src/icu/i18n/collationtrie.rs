@@ -35,11 +35,11 @@ impl<const N: usize> Values<[AtomicU32; N]> {
 
 impl Values {
     fn of(mappings: &Mappings) -> &'static Self {
-        static OF_ROOT: Values<[AtomicU32; ROOT_VALUES]> = Values::new();
-        static OF_TAILORINGS: Values<[AtomicU32; TAILORED_VALUES]> = Values::new();
-        match mappings.number {
-            0 => &OF_ROOT,
-            _ => &OF_TAILORINGS,
+        static LATE: Values<[AtomicU32; LATE_VALUES]> = Values::new();
+        static TAILORED: Values<[AtomicU32; TAILORED_VALUES]> = Values::new();
+        match (mappings.number, mappings.trie_in_place()) {
+            (1.., None) => &TAILORED,
+            _ => &LATE,
         }
     }
 
@@ -68,8 +68,8 @@ pub(crate) struct CollationTrie {
     bias: u32,
     /// Their indexes start after those of `values`.
     primaries: U16s<'static>,
-    /// So do these, in the root.
-    han: &'static [LoadOnly<AtomicU32>],
+    /// So do these, if there are no `primaries` and `values` are in the package.
+    late: &'static [LoadOnly<AtomicU32>],
     ascii: &'static [LoadOnly<AtomicU32>; ASCII.end],
     /// From U+10000 on.
     index_1: U16s<'static>,
@@ -154,7 +154,7 @@ impl CollationTrie {
             values,
             bias: 0,
             primaries: U16s::EMPTY,
-            han: &[],
+            late: &[],
             ascii: values.first_chunk()?,
             index_1: trie.index_1(),
             index_2: index,
@@ -172,16 +172,14 @@ impl CollationTrie {
         expanded: &'static [AtomicU16],
     ) -> Option<Self> {
         let filled = LoadOnly::slice_of(&Values::of(mappings).all);
-        let (values, han) = match mappings.number {
-            0 => (LoadOnly::<AtomicU32>::slice_in(root.values)?, filled),
-            _ => (filled, &[][..]),
+        let (index, values) = match (mappings.number, mappings.trie_in_place()) {
+            (_, Some((index, values))) => (LoadOnly::<AtomicU16>::slice_in(index)?, Some(values)),
+            (0, None) => (LoadOnly::slice_of(expanded), Some(root.values)),
+            (1.., None) => (LoadOnly::slice_of(expanded), None),
         };
-        let (index, values) = match mappings.trie_in_place() {
-            Some((index, values)) => (
-                LoadOnly::<AtomicU16>::slice_in(index)?,
-                LoadOnly::<AtomicU32>::slice_in(values)?,
-            ),
-            None => (LoadOnly::slice_of(expanded), values),
+        let (values, late) = match values {
+            Some(values) => (LoadOnly::<AtomicU32>::slice_in(values)?, filled),
+            None => (filled, &[][..]),
         };
         let index_1 = U16s::of(mappings.index_1);
         let ascii = usize::from(index.first()?.load()) * GRANULARITY;
@@ -190,7 +188,7 @@ impl CollationTrie {
             values,
             bias: LAZY_CE32,
             primaries: U16s::of(mappings.primaries),
-            han,
+            late,
             ascii: values.get(ascii..)?.first_chunk()?,
             index_1,
             index_2: LoadOnly::slice_of(&PACKED_INDEX_2),
@@ -200,7 +198,7 @@ impl CollationTrie {
             packed: Some(Packed {
                 index: expanded,
                 values: Values::of(mappings),
-                first_value: if han.is_empty() { 0 } else { values.len() },
+                first_value: if late.is_empty() { 0 } else { values.len() },
                 null_entry: (mappings.null_block() / GRANULARITY) as u16,
                 runs: mappings.runs,
             }),
@@ -222,7 +220,7 @@ impl CollationTrie {
             Some(0) => Mapping::Ce32(FALLBACK_CE32),
             Some(primary) => Mapping::Primary(primary.into()),
             None => {
-                let ce32 = (self.han.get(index)).map(|it| it.load().wrapping_add(LAZY_CE32));
+                let ce32 = (self.late.get(index)).map(|it| it.load().wrapping_add(LAZY_CE32));
                 Mapping::Ce32(ce32.soft_unwrap())
             }
         }

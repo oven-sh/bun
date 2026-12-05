@@ -39,7 +39,7 @@ pub struct Root<'a> {
     /// What the index for the BMP and the supplementary indexes start with, 16 bits each.
     pub index: &'a [u8],
     pub index_2: &'a [u8],
-    /// Those of all but Han. The arrays of the tailorings start like them.
+    /// Those of all but rare Han. The arrays of the tailorings start like them.
     pub values: &'a [u8],
     /// It is read as CEs, as CE32s and as contexts.
     pub pool: &'a [u8],
@@ -79,8 +79,8 @@ impl<'a> Root<'a> {
     }
 }
 
-/// The tries are like `UTrie2`. The root has an array of values for Han, the tailorings share one unless they are read in place, and
-/// all share the supplementary indexes.
+/// The tries are like `UTrie2`. Those with values in the package share an array for what is in the runs, the others share one for all
+/// their values, and all share the supplementary indexes.
 pub mod trie {
     use core::ops::Range;
 
@@ -95,10 +95,11 @@ pub mod trie {
 
     /// The entries of the first index from here on lead to `Mappings::sparse`.
     pub const INDEX_2_LENGTH: usize = 0x1480;
-    /// The lengths of the arrays of values, which have room for all blocks. The entries beyond `Root::values` lead to this one.
-    pub const ROOT_VALUES: usize = 0x1_a000;
+    /// The lengths of the arrays of values, which have room for all blocks. The entries beyond values in the package lead to this one,
+    /// or to `Mappings::primaries` if there are any.
+    pub const LATE_VALUES: usize = 0x1_5000;
     /// The entries from here on lead to `Mappings::primaries`.
-    pub const TAILORED_VALUES: usize = 0x1_c000;
+    pub const TAILORED_VALUES: usize = 0x1_6000;
 
     pub const MAX_VALUES: usize = GRANULARITY << u16::BITS;
     const _: () = assert!(TAILORED_VALUES + UNIFIED_HAN.end - UNIFIED_HAN.start <= MAX_VALUES);
@@ -118,6 +119,8 @@ pub mod trie {
     pub const ASCII: Range<usize> = 0..0x80;
     pub const LATIN_1: Range<usize> = 0xc0..0x100;
     pub const UNIFIED_HAN: Range<usize> = 0x4e00..0xa000;
+    /// What the root has in the runs.
+    pub const RARE_HAN: [Range<u32>; 2] = [0x3400..0x4dc0, 0x20000..0x40000];
     pub const HANGUL: Range<usize> = 0xac00..0xd7a4;
     pub const LEADS: Range<usize> = 0xd800..0xdc00;
 }
@@ -308,7 +311,7 @@ impl<'a> Mappings<'a> {
         }
     }
 
-    /// Returns the index for the BMP and the values if nothing is expanded. The entries beyond these values lead to `primaries`.
+    /// Returns the index for the BMP and the values if they are not expanded.
     pub fn trie_in_place(&self) -> Option<(&'a [u8], &'a [u8])> {
         self.in_place.split_at_checked(2 * trie::BMP_INDEX_LENGTH)
     }

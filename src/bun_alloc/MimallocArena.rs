@@ -129,6 +129,19 @@ fn discard_pages(start: usize, size: usize) {
     let _ = (start, size);
 }
 
+/// The system pages in the shortest discard: one, unless mimalloc is told to discard nothing below a size (2 MiB under
+/// gVisor). Then a discard here is of whole groups of that many pages, each at a multiple of the size, as it is there.
+fn pages_in_shortest_discard(page_size: usize) -> usize {
+    mimalloc::mi_option_get_size(mimalloc::Option::arena_purge_min_size)
+        .div_ceil(page_size)
+        .max(1)
+}
+
+/// The whole groups of `group` pages in a run of pages, where a group starts at a multiple of `group`. Empty: none.
+fn whole_groups(run: core::ops::Range<usize>, group: usize) -> core::ops::Range<usize> {
+    run.start.next_multiple_of(group)..run.end / group * group
+}
+
 impl BlockChunk {
     fn new() -> BlockChunk {
         BlockChunk {
@@ -195,12 +208,21 @@ impl BlockChunk {
             return;
         }
         let own = self.whole_pages(page_size);
+        // A group goes when its last page is empty, so look at all of each group that the range has a page of.
+        let group = pages_in_shortest_discard(page_size);
+        let pages = pages.start / group * group..pages.end.next_multiple_of(group);
         let mut pages = pages.start.max(own.start)..pages.end.min(own.end);
         let is_empty =
             |page: usize| self.units_in_page(page, page_size).load(Ordering::SeqCst) == 0;
         while let Some(first) = pages.find(|&page| is_empty(page)) {
             let end = pages.find(|&page| !is_empty(page)).unwrap_or(pages.end);
-            discard_pages(first * page_size, (end - first) * page_size);
+            let whole = whole_groups(first..end, group);
+            if whole.start < whole.end {
+                discard_pages(
+                    whole.start * page_size,
+                    (whole.end - whole.start) * page_size,
+                );
+            }
         }
     }
 
@@ -1013,5 +1035,27 @@ impl<'a, T> ArenaVecExt<'a, T> for crate::BabyVec<'a, T> {
     #[inline]
     fn bump(&self) -> &'a MimallocArena {
         *self.allocator()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::whole_groups;
+
+    #[test]
+    fn whole_groups_are_at_multiples_of_the_group() {
+        // a group of one page: every run as it is
+        assert_eq!(whole_groups(3..9, 1), 3..9);
+        // 512 pages of 4 KiB are 2 MiB
+        assert_eq!(whole_groups(512..1024, 512), 512..1024);
+        assert_eq!(whole_groups(500..1030, 512), 512..1024);
+        assert_eq!(whole_groups(1..2047, 512), 512..1536);
+        // not a power of two
+        assert_eq!(whole_groups(4..10, 3), 6..9);
+        // no whole group: the range is empty, whichever way its ends lie
+        for run in [0..511, 1..512, 513..1023, 700..701, 512..512] {
+            let whole = whole_groups(run, 512);
+            assert!(whole.start >= whole.end, "{whole:?}");
+        }
     }
 }

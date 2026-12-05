@@ -2225,8 +2225,7 @@ pub fn linux_kernel_version() -> Version {
             patch: packed & 0x3ff,
         };
     }
-    let uts = crate::ffi::uname();
-    let release = crate::ffi::c_field_bytes(&uts.release);
+    let release = crate::ffi::c_field_bytes(&crate::ffi::cached_uname().release);
     let v = Version::parse_dotted(release);
     // Cache; clamp components to 10 bits (kernel versions fit comfortably).
     let p = ((v.major & 0x3ff) << 20) | ((v.minor & 0x3ff) << 10) | (v.patch & 0x3ff);
@@ -2241,6 +2240,23 @@ pub fn linux_kernel_version() -> Version {
         minor: 0,
         patch: 0,
     }
+}
+
+/// The kernel under this process is gVisor's (`runsc`), not Linux. gVisor answers `uname(2)` with one fixed
+/// `version` under every `release` it has reported (4.4.0, 4.19.0-gvisor).
+///
+/// gVisor backs memory in units of 2 MiB. On its systrap and ptrace platforms a discard of part of a unit
+/// (`MADV_DONTNEED`) splits the mapping of that unit in the host process that runs the sandbox, and the next write
+/// there adds another. The host's `vm.max_map_count`, which the sandbox cannot read, ends the sandbox. A discard of
+/// the whole unit leaves no mapping behind. `uname` does not say which platform it is.
+#[cfg(target_os = "linux")]
+pub fn is_gvisor() -> bool {
+    ffi::c_field_bytes(&ffi::cached_uname().version) == b"#1 SMP Sun Jan 10 15:06:54 PST 2016"
+}
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub fn is_gvisor() -> bool {
+    false
 }
 
 /// FFI helpers shared by `#[uws_callback]` thunks and raw C-string call sites.

@@ -913,6 +913,14 @@ pub(crate) mod command {
     /// `Context::set_global`. Shared by `create_context_data` and the
     /// standalone-graph fast path in `start()`.
     fn write_context_no_parse(log: &mut bun_ast::Log) -> &'static mut ContextData {
+        // Here: every command that does work comes through once, before its first thread, and `bun --version` does not.
+        if bun_core::is_gvisor() {
+            unsafe extern "C" {
+                // ZigGlobalObject.cpp
+                safe fn Bun__keepDiscardsWhole();
+            }
+            Bun__keepDiscardsWhole();
+        }
         // SAFETY: single-threaded CLI startup; first and only write to
         // `CONTEXT_DATA` for the process lifetime. `log` is the `&'static mut`
         // borrow of `Cli::LOG_` taken in `Cli::start()`, so storing its raw

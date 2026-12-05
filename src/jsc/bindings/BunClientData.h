@@ -90,6 +90,11 @@ namespace Bun {
 class StrongRootBlock;
 struct IsolatedInternalModule;
 
+// ZigGlobalObject.cpp. Set under gVisor, where Bun sets the least size of a discard while memory is not short
+// (Bun__keepDiscardsWhole).
+extern std::atomic<bool> discardSizeFollowsMemory;
+void followMemoryWithDiscardSize(JSC::VM&);
+
 // JSC measures the live size of the heap at the end of each collection, but only
 // publishes it per scope: an eden collection updates
 // Heap::sizeAfterLastEdenCollection() and a full collection updates
@@ -127,6 +132,8 @@ private:
         m_sizeAfterLastCollection = scope == JSC::CollectionScope::Full
             ? m_heap.sizeAfterLastFullCollection()
             : m_heap.sizeAfterLastEdenCollection();
+        if (discardSizeFollowsMemory.load()) [[unlikely]]
+            followMemoryWithDiscardSize(m_heap.vm());
     }
 
     JSC::Heap& m_heap;

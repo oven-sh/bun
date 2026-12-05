@@ -671,6 +671,41 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "m.ts(3,18): error TS1058: The return type of an async function must either be a valid promise or must not contain a callable 'then' member.",
     ],
   },
+  "a computed name whose type leads back to members that all have computed names": {
+    files: {
+      "a.ts": "export enum E { k }\nexport class C { [E.k]() {} }\n",
+      "b.ts":
+        'import { C } from "./a";\ndeclare module "./a" { interface C { [v]: any; [E.k]: number } }\nconst v = new C().p;\n',
+    },
+    errors: [
+      "b.ts(3,19): error TS2339: Property 'p' does not exist on type 'C'.",
+      "b.ts(3,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
+  "a property of another type behind a computed name whose type leads back to the members": {
+    files: {
+      "a.ts": "export interface C { [Symbol.hasInstance]: any }\n",
+      "b.ts":
+        'import { C } from "./a";\ndeclare module "./a" { interface C { [v]: number; [Symbol.hasInstance]: number } }\nconst v = (null! as C).p;\n',
+    },
+    errors: [
+      "b.ts(3,24): error TS2339: Property 'p' does not exist on type 'C'.",
+      "b.ts(3,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
+  "two properties behind a computed name whose type leads back to the members": {
+    files: {
+      "a.ts": "export interface C { [Symbol.hasInstance]: any }\n",
+      "b.ts":
+        'import { C } from "./a";\ndeclare module "./a" { interface C { [v]: number; [Symbol.iterator]: number } }\nconst v = (null! as C).p;\n',
+      "c.ts": 'import { C } from "./a";\ndeclare module "./a" { interface C { [Symbol.iterator]: any } }\n',
+    },
+    errors: [
+      "b.ts(3,24): error TS2339: Property 'p' does not exist on type 'C'.",
+      "b.ts(3,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "c.ts(2,38): error TS2717: Subsequent property declarations must have the same type.  Property '[Symbol.iterator]' must be of type 'number', but here has type 'any'.",
+    ],
+  },
   "a misplaced export that an earlier file reads through an import that adds no file": {
     files: {
       "a.tsx": "// @ts-ignore: no --jsx\nimport * as m from './b';\nm.default;\n",

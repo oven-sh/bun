@@ -8269,6 +8269,10 @@
     "default": 1300,
     "asan": 5500
   },
+  "cli/check/intersections-of-tuples-and-primitives.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/types-of-exports-that-share-a-name.test.ts": {
     "default": 1200,
     "asan": 5000

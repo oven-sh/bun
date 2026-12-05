@@ -7633,9 +7633,12 @@ impl<'p, 's> Checker<'p, 's> {
                     return ty;
                 }
                 let apparent = self.apparent_type_of_intersection_type(ty, original_type);
-                // References that could have become one type and haven't are left unchanged too.
+                // References that could have become one type and haven't are left unchanged too. So is an intersection
+                // with a tuple, which has no slot for the `this` argument: the members are those of the constituents'
+                // apparent types either way (`members_of_constituent`).
                 let is_unchanged = self.is_intersection(apparent)
-                    && self.types().can_become_one_reference(members);
+                    && (self.types().can_become_one_reference(members)
+                        || members.iter().any(|&member| self.is_tuple(member)));
                 return if is_unchanged { ty } else { apparent };
             }
             TypeData::Intrinsic(Intrinsic::String)

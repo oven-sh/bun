@@ -161,7 +161,9 @@ describe("uv stubs", () => {
   });
 
   test("hrtime", () => {
+    const before = process.hrtime.bigint();
     const result = nativeModule.testHrtime();
+    const elapsed = process.hrtime.bigint() - before;
 
     // Reconstruct the 64-bit values
     const time1 = (BigInt(result.time1High) << 32n) | BigInt(result.time1Low >>> 0);
@@ -176,9 +178,8 @@ describe("uv stubs", () => {
     const diff = time2 - time1;
     expect(diff >= 1_000_000n).toBe(true);
 
-    // 3. The difference shouldn't be unreasonably large
-    // Let's say not more than 100ms (100,000,000 ns)
-    expect(diff <= 100_000_000n).toBe(true);
+    // 3. The difference is no more than the call took
+    expect(diff).toBeLessThanOrEqual(elapsed);
   });
 
   test("uv_tty_reset_mode", async () => {

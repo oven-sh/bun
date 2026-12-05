@@ -238,6 +238,8 @@ fn run_to_end(
         stdin: SyncStdio::Pipe(read_end.handle()),
         cwd: Box::<[u8]>::from(cwd),
         envp: Some(envp.as_list()),
+        // Threads run these at the same time.
+        foreground: false,
         ..Default::default()
     };
     // Write the input while reading the program's output, so that neither side blocks the other.
@@ -304,16 +306,6 @@ pub(crate) fn run_and_exit(
     if let Some(cwd) = cwd {
         change_directory(cwd);
     }
-    // Start one process at a time, because spawning uses state that threads share.
-    let spawn_lock = bun_threading::Guarded::new(());
-    let run_script = |script: &Script| {
-        let _spawn_guard = spawn_lock.lock();
-        run_script(script)
-    };
-    let run_git = |command: &git::Command| {
-        let _spawn_guard = spawn_lock.lock();
-        run_git(command)
-    };
     let command_line: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
     let js_engine = super::lint_js::Engines::default();
     // `path.win32.resolve` needs it when a path is on a different drive than its base.

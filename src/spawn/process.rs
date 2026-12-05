@@ -1426,6 +1426,11 @@ mod spawn_process_body {
             pub use_execve_on_macos: bool,
             pub argv0: Option<CStrRef<'a>>,
 
+            /// Whether the signals that this process receives are forwarded to the child, and `--no-orphans` supervises
+            /// it. Both use state of the whole process, so there can be only one such child at a time. Without it,
+            /// each thread can wait for a child of its own, and on Linux the child is killed when its thread ends.
+            pub foreground: bool,
+
             /// Whether the child gets this process's descriptor `3 + index`, under the same number.
             #[cfg(windows)]
             pub inherited_extra_fds: Box<[bool]>,
@@ -1467,6 +1472,7 @@ mod spawn_process_body {
                     envp: None,
                     use_execve_on_macos: false,
                     argv0: None,
+                    foreground: true,
                     #[cfg(windows)]
                     inherited_extra_fds: Box::default(),
                     #[cfg(windows)]
@@ -1488,6 +1494,7 @@ mod spawn_process_body {
                     stream: false,
                     argv0: self.argv0,
                     new_process_group,
+                    linux_pdeathsig: (!self.foreground).then_some(bun_sys::SignalCode::SIGKILL.0),
                     #[cfg(windows)]
                     extra_fds: self
                         .inherited_extra_fds
@@ -1717,7 +1724,11 @@ mod spawn_process_body {
             // exit statuses. Those callers fall through to the plain
             // `reap_child(pid)` path below; the inherited PDEATHSIG on the main
             // thread still tears the whole process down if our parent dies.
-            let no_orphans = ParentDeathWatchdog::is_enabled()
+            //
+            // A child that isn't in the foreground takes that path on every thread,
+            // so that the arming thread doesn't reap what another thread waits for.
+            let no_orphans = options.foreground
+                && ParentDeathWatchdog::is_enabled()
                 && bun_spawn_sys::pdeathsig::is_arming_thread()
                 && !(cfg!(target_os = "macos") && options.use_execve_on_macos);
 
@@ -1789,8 +1800,10 @@ mod spawn_process_body {
                 }
             }
 
-            Bun__currentSyncPID.store(0, core::sync::atomic::Ordering::SeqCst);
-            let _signals = SignalForwarding::register();
+            let _signals = options.foreground.then(|| {
+                Bun__currentSyncPID.store(0, core::sync::atomic::Ordering::SeqCst);
+                SignalForwarding::register()
+            });
 
             let process =
                 match spawn_process_posix(&options.to_spawn_options(no_orphans), argv, envp)? {
@@ -1801,14 +1814,16 @@ mod spawn_process_body {
             // a SIGTERM/SIGINT delivered to `bun run` reaches every descendant
             // that hasn't `setsid()`-escaped.
             // SeqCst pairs with the signal handler (see `Bun__sendPendingSignalIfNecessary`).
-            Bun__currentSyncPID.store(
-                if no_orphans {
-                    -i64::from(process.pid)
-                } else {
-                    i64::from(process.pid)
-                },
-                core::sync::atomic::Ordering::SeqCst,
-            );
+            if options.foreground {
+                Bun__currentSyncPID.store(
+                    if no_orphans {
+                        -i64::from(process.pid)
+                    } else {
+                        i64::from(process.pid)
+                    },
+                    core::sync::atomic::Ordering::SeqCst,
+                );
+            }
 
             let mut jc = JobControl {
                 prev: 0,
@@ -1864,7 +1879,9 @@ mod spawn_process_body {
                     }
                 }
             });
-            Bun__sendPendingSignalIfNecessary();
+            if options.foreground {
+                Bun__sendPendingSignalIfNecessary();
+            }
 
             let mut out: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
             let mut out_files = [process.stdout, process.stderr];
@@ -2369,11 +2386,12 @@ mod spawn_process_body {
                 // The `wait4(-1)` orphan drain is only valid when `drain_orphans`
                 // (i.e. on the watchdog-arming thread, where subreaper is armed
                 // and there is exactly one wait loop in the process). Off-thread
-                // callers — install's threadpool `git` clones — run several wait
-                // loops concurrently with no subreaper; a `wait4(-1)` there would
-                // reap a sibling thread's `git` child, discard its status as an
-                // "orphan", and leave that sibling busy-polling a permanently-
-                // readable pidfd. Target `child` directly in that case.
+                // callers — the threads of `bun lint` and `bun fmt` that load
+                // configurations — run several wait loops concurrently with no
+                // subreaper; a `wait4(-1)` there would reap a sibling thread's
+                // child, discard its status as an "orphan", and leave that sibling
+                // busy-polling a permanently-readable pidfd. Target `child`
+                // directly in that case.
                 //
                 // WUNTRACED only on a TTY: bridges Ctrl-Z via `JobControl`.
                 // Non-TTY callers never see stops, matching plain `bun run`.

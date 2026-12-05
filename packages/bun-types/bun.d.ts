@@ -6890,7 +6890,7 @@ declare module "bun" {
      * - `1` gives least compression, fastest speed
      * - `9` gives best compression, slowest speed
      */
-    level?: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+    level?: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | undefined;
     /**
      * How much memory to allocate for the internal compression state.
      *
@@ -6898,21 +6898,20 @@ declare module "bun" {
      *
      * A value of `9` uses maximum memory for optimal speed. The default is `8`. Any other value throws.
      */
-    memLevel?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+    memLevel?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | undefined;
     /**
      * The base 2 logarithm of the window size (the size of the history buffer).
      *
-     * Larger values of this parameter result in better compression at the expense of memory usage.
+     * `Bun.deflateSync` and `Bun.gzipSync` do not use this value at present
+     * (https://github.com/oven-sh/bun/issues/30276). The output is raw DEFLATE or gzip with a 32 KB window,
+     * whatever the value is.
      *
-     * The following value ranges are supported:
-     * - `9..15`: The output has a zlib header and footer (Deflate)
-     * - `-9..-15`: The output does **not** have a zlib header or footer (Raw Deflate)
-     * - `25..31` (16+`9..15`): The output has a gzip header and footer (gzip)
-     *
-     * The gzip header has no file name, no extra data, no comment, no modification time (set to zero) and no header CRC.
+     * `Bun.inflateSync` and `Bun.gunzipSync` use their own option of this name:
+     * {@link ZlibDecompressionOptions.windowBits}.
      */
     windowBits?:
-      -9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31;
+      | (-9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31)
+      | undefined;
     /**
      * Tunes the compression algorithm. One of these `constants` of `node:zlib`; any other value throws.
      *
@@ -6928,18 +6927,56 @@ declare module "bun" {
      * somewhat intermediate between `Z_DEFAULT_STRATEGY` and `Z_HUFFMAN_ONLY`.
      * Filtered data consists mostly of small values with a somewhat random distribution.
      */
-    strategy?: number;
+    strategy?: number | undefined;
 
-    library?: "zlib";
+    library?: "zlib" | undefined;
   }
 
   interface LibdeflateCompressionOptions {
-    level?: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
-    library?: "libdeflate";
+    level?: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | undefined;
+    library?: "libdeflate" | undefined;
+  }
+
+  /** Decompression options for `Bun.inflateSync` and `Bun.gunzipSync` */
+  interface ZlibDecompressionOptions {
+    /**
+     * The format of the compressed data. The values are those of `windowBits` in zlib's `inflateInit2()`:
+     *
+     * - `-8..-15`: raw DEFLATE, with no header and no checksum. `Bun.deflateSync`, `deflateRawSync` of
+     *   `node:zlib` and `CompressionStream("deflate-raw")` write it.
+     * - `0`, `8..15`: a zlib stream. `deflateSync` of `node:zlib` and `CompressionStream("deflate")` write it.
+     * - `16`, `24..31`: gzip
+     * - `32`, `40..47`: a zlib stream or gzip. The header of the data says which.
+     *
+     * Any other integer throws. No value reads both raw DEFLATE and a zlib stream.
+     *
+     * A zlib stream declares the size of its window (history buffer) in its header. With `8..15` or `40..47`,
+     * a stream that declares a window of more than `2 ** (windowBits % 16)` bytes throws. `0` and `32` accept
+     * every size. For raw DEFLATE and gzip, the window part of the value changes nothing.
+     *
+     * @default -15 for `Bun.inflateSync`, 31 for `Bun.gunzipSync`
+     */
+    windowBits?:
+      | (-15 | -14 | -13 | -12 | -11 | -10 | -9 | -8)
+      | (0 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15)
+      | (16 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31)
+      | (32 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47)
+      | undefined;
+    /** Accepted for parity with the options of `Bun.deflateSync` and `Bun.gzipSync`, but ignored. */
+    level?: ZlibCompressionOptions["level"] | LibdeflateCompressionOptions["level"] | undefined;
+    /** Accepted for parity with the options of `Bun.deflateSync` and `Bun.gzipSync`, but ignored. */
+    memLevel?: ZlibCompressionOptions["memLevel"] | undefined;
+    /** Accepted for parity with the options of `Bun.deflateSync` and `Bun.gzipSync`, but ignored. */
+    strategy?: ZlibCompressionOptions["strategy"] | undefined;
+
+    library?: "zlib" | undefined;
   }
 
   /**
    * Compresses a chunk of data with the `zlib` DEFLATE algorithm.
+   *
+   * The output is raw DEFLATE, with no zlib header and no checksum. To write a zlib stream, use `deflateSync`
+   * from `node:zlib`.
    * @param data The buffer of data to compress
    * @param options Compression options to use
    * @returns The output buffer with the compressed data
@@ -6950,6 +6987,8 @@ declare module "bun" {
   ): Uint8Array<ArrayBuffer>;
   /**
    * Compresses a chunk of data with the `zlib` GZIP algorithm.
+   *
+   * The gzip header has no file name, no extra data, no comment, no modification time (set to zero) and no header CRC.
    * @param data The buffer of data to compress
    * @param options Compression options to use
    * @returns The output buffer with the compressed data
@@ -6959,22 +6998,28 @@ declare module "bun" {
     options?: ZlibCompressionOptions | LibdeflateCompressionOptions,
   ): Uint8Array<ArrayBuffer>;
   /**
-   * Decompresses a chunk of data with the `zlib` INFLATE algorithm.
+   * Decompresses a chunk of raw DEFLATE data, which is what `Bun.deflateSync` writes.
+   *
+   * To read a zlib stream or gzip, set `options.windowBits`.
    * @param data The buffer of data to decompress
+   * @param options Decompression options to use
    * @returns The output buffer with the decompressed data
    */
   function inflateSync(
     data: Uint8Array<ArrayBuffer> | string | ArrayBuffer,
-    options?: ZlibCompressionOptions | LibdeflateCompressionOptions,
+    options?: ZlibDecompressionOptions | LibdeflateCompressionOptions,
   ): Uint8Array<ArrayBuffer>;
   /**
-   * Decompresses a chunk of data with the `zlib` GUNZIP algorithm.
+   * Decompresses a chunk of gzip data, which is what `Bun.gzipSync` writes.
+   *
+   * To read raw DEFLATE or a zlib stream, set `options.windowBits`.
    * @param data The buffer of data to decompress
+   * @param options Decompression options to use
    * @returns The output buffer with the decompressed data
    */
   function gunzipSync(
     data: Uint8Array<ArrayBuffer> | string | ArrayBuffer,
-    options?: ZlibCompressionOptions | LibdeflateCompressionOptions,
+    options?: ZlibDecompressionOptions | LibdeflateCompressionOptions,
   ): Uint8Array<ArrayBuffer>;
 
   /**

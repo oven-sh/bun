@@ -729,7 +729,7 @@ static lsquic_conn_ctx_t *us_quic_on_new_mini_conn(void *if_ctx, lsquic_conn_t *
 static lsquic_conn_ctx_t *us_quic_on_new_conn(void *if_ctx, lsquic_conn_t *conn) {
     us_quic_socket_context_t *ctx = (us_quic_socket_context_t *) if_ctx;
     if (ctx->closing) {
-        /* Its handshake was in flight at stop(). lsquic_conn_close sends an idle server conn nothing. */
+        /* Its handshake was in flight at stop(). lsquic_conn_close would send NO_ERROR, which reads as a clean close. */
         lsquic_conn_abort_error(conn, 0, US_QUIC_CONNECTION_REFUSED, NULL);
         return NULL;
     }

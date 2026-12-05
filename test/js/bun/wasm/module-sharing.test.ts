@@ -193,6 +193,7 @@ test("a Worker gets the native module that the main thread compiled", async () =
     const { promise, resolve, reject } = Promise.withResolvers<WebAssembly.Module>();
     worker.onmessage = event => resolve(event.data);
     worker.onerror = event => reject(event);
+    worker.addEventListener("close", () => reject(new Error("the Worker closed before it answered")));
     worker.postMessage(bytes);
     expect(isSame(await promise, shared)).toBe(enabled);
   } finally {
@@ -218,7 +219,8 @@ test.skipIf(!enabled || sharesFromFirstCompile)("the sharing keeps no native mod
   expect(wasmModuleSharing()!.recentModules).toBe(0);
 });
 
-test("BUN_JSC_useWasmModuleSharing=0 turns the sharing off", async () => {
+// The two tests below only wait for a process of their own, so they run beside one another.
+test.concurrent("BUN_JSC_useWasmModuleSharing=0 turns the sharing off", async () => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -252,7 +254,7 @@ test("BUN_JSC_useWasmModuleSharing=0 turns the sharing off", async () => {
 // timing. So the fixture tries again, with another module, until a compile was cancelled: then this thread is asked
 // for that compile when it calls the function. A debug build compiles some hundred times slower, so it gets fewer
 // functions.
-test.skipIf(!enabled)(
+test.concurrent.skipIf(!enabled)(
   "a Worker that ends does not leave functions of a shared native module waiting for a cancelled compile",
   async () => {
     using dir = tempDir("wasm-module-sharing", {

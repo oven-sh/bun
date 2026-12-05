@@ -5560,8 +5560,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // The type is the intersection of their types, and such a variable's type has no
                 // `undefined`.
                 let has_variable = !list.iter().all(|p| is_member(&p));
-                prop.flags
-                    .set(PropFlags::WITHOUT_OPTIONALITY, optional && has_variable);
+                let without_optionality = has_variable || every(PropFlags::WITHOUT_OPTIONALITY);
+                prop.flags.set(
+                    PropFlags::WITHOUT_OPTIONALITY,
+                    optional && without_optionality,
+                );
                 prop.flags
                     .set(PropFlags::READONLY, every(PropFlags::READONLY));
                 prop.flags.set(PropFlags::METHOD, every(PropFlags::METHOD));

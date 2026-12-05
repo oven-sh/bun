@@ -44,7 +44,7 @@ bun_core::declare_scope!(StandaloneModuleGraph, hidden);
 
 // `bun_webcore::Blob` lives in a higher tier and `cached_blob` is only ever
 // set from `bun_runtime`, so it is modeled as an opaque erased pointer here.
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque stand-in for `bun_webcore::Blob`. Only stored as `NonNull<Blob>`.
     pub struct Blob;
 }
@@ -642,9 +642,9 @@ mod macho {
 
     unsafe extern "C" {
         /// `<mach-o/getsect.h>`: the named segment's load command in the main executable.
-        fn getsegbyname(
-            segname: *const core::ffi::c_char,
-        ) -> *const bun_sys::macho::segment_command_64;
+        safe fn getsegbyname(
+            segname: bun_core::CStrRef<'_>,
+        ) -> Option<&'static bun_sys::macho::segment_command_64>;
         /// `<mach-o/dyld.h>`: the path dyld loaded image `image_index` from.
         fn _dyld_get_image_name(image_index: u32) -> *const core::ffi::c_char;
     }
@@ -654,14 +654,9 @@ mod macho {
     /// (`MADV_WILLNEED` blocks on Darwin until the pages are in, so it is no use
     /// for overlapping I/O with startup.)
     pub(super) fn read_ahead(lo: usize, hi: usize) {
-        // SAFETY: NUL-terminated segment name; returns null or a pointer into the
-        // main image's load commands, which live as long as the process.
-        let segment = unsafe { getsegbyname(c"__BUN".as_ptr()) };
-        if segment.is_null() {
+        let Some(segment) = getsegbyname(c"__BUN".into()) else {
             return;
-        }
-        // SAFETY: non-null per the check above.
-        let segment = unsafe { &*segment };
+        };
         let slide = bun_sys::c::_dyld_get_image_vmaddr_slide(0) as usize;
         let segment_start = (segment.vmaddr as usize).wrapping_add(slide);
         let segment_end = segment_start.saturating_add(segment.filesize as usize);

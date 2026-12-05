@@ -323,9 +323,8 @@ mod os {
     ) -> Option<*mut *mut c_char> {
         let all = bun_core::util::raw_os_argv()?;
         let last = &all[all.len().checked_sub(count)?..];
-        // SAFETY: terminated strings.
-        let given = last.iter().map(|&it| unsafe { CStr::from_ptr(it) });
-        (given.map(CStr::to_bytes).eq(arguments)).then(|| last.as_ptr().cast_mut().cast())
+        let given = last.iter().map(|it| it.to_cstr().to_bytes());
+        given.eq(arguments).then(|| last.as_ptr().cast_mut().cast())
     }
 
     pub(in super::super) fn remember_descriptors() {

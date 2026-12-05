@@ -23,12 +23,6 @@ pub(crate) type ResolveResults = HashMap<u64, ()>;
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
 use js_ast::Macro::MacroContext;
-pub use js_ast::Macro::{MacroJSCtx, MacroLoadStates};
-/// The default (zero) macro JS context value.
-#[inline]
-pub const fn default_macro_js_value() -> MacroJSCtx {
-    MacroJSCtx::ZERO
-}
 
 /// This structure was the JavaScript transpiler before bundle_v2 was written. It
 /// now acts mostly as a configuration object, but it also contains stateful
@@ -185,11 +179,10 @@ impl<'a> Transpiler<'a> {
     /// The contract of [`MacroContext::new`].
     pub unsafe fn macro_context<'p>(
         this: *mut Self,
-        macro_load_states: &'p MacroLoadStates,
-        macro_js_ctx: MacroJSCtx,
+        last_argument: Option<&'p [u8]>,
     ) -> MacroContext<'p> {
         // SAFETY: the caller's contract.
-        unsafe { MacroContext::new(this.cast(), macro_load_states, macro_js_ctx) }
+        unsafe { MacroContext::new(this.cast(), last_argument) }
     }
 
     /// Returns the resolver's auto-install package-manager handle. Errs when
@@ -210,9 +203,8 @@ impl<'a> Transpiler<'a> {
         // `E::Object`) — same lifetime as the block-store. Only the bundler
         // resets it; install/`--define` (which also use the block-store) hold
         // `StoreRef`s across reset, see `store_ast_alloc_heap` doc. Must mirror
-        // the block-store's FULL early-return gate (`DISABLE_RESET ||
-        // memory_allocator() != null`, Stmt.rs `Store::reset`): macro
-        // evaluation pins the store via `DisableStoreReset`, and
+        // the block-store's early-return gate (`memory_allocator() != null`,
+        // Stmt.rs `Store::reset`):
         // `ParseTask`/`RuntimeTranspilerStore` call this from inside an
         // `ASTMemoryAllocator::Scope` (where the block-store reset is a no-op
         // and the active `AstAlloc` state belongs to that scope, NOT the
@@ -221,9 +213,7 @@ impl<'a> Transpiler<'a> {
         // transpiles left while `--define`/install still hold `StoreRef`s
         // into them (and the side module's debug assert that *its* state is
         // the installed one would fire).
-        if !bun_ast::stmt::data::Store::disable_reset()
-            && bun_ast::stmt::data::Store::memory_allocator().is_null()
-        {
+        if bun_ast::stmt::data::Store::memory_allocator().is_null() {
             bun_ast::store_ast_alloc_heap::reset();
         }
     }
@@ -725,8 +715,7 @@ pub struct ParseOptions<'a, 'b> {
     /// the lib.rs shim. Callers pass `transpiler.options.jsx.clone()`.
     pub jsx: crate::options_impl::jsx::Pragma,
     pub macro_remappings: MacroRemap,
-    pub macro_js_ctx: MacroJSCtx,
-    pub macro_load_states: &'a MacroLoadStates,
+    pub macro_last_argument: Option<&'a [u8]>,
     pub virtual_source: Option<&'b bun_ast::Source<'a>>,
     pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
     pub inject_jest_globals: bool,
@@ -1399,8 +1388,7 @@ impl<'a> Transpiler<'a> {
                     opts.macro_remap = Some(&(*transpiler).options.macro_remap);
                     opts.macro_context = Some(Self::macro_context(
                         transpiler,
-                        this_parse.macro_load_states,
-                        this_parse.macro_js_ctx,
+                        this_parse.macro_last_argument,
                     ));
                 }
                 // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
@@ -2443,18 +2431,14 @@ impl<'a> Transpiler<'a> {
         &mut self,
         import_path_format: options::ImportPathFormat,
     ) -> crate::Result<()> {
-        let macro_load_states = MacroLoadStates::default();
         while let Some(item) = self.resolve_queue.pop_front() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
             bun_ast::store_ast_alloc_heap::reset();
 
             let errors_before = self.log().errors;
-            let output_file = match self.build_with_resolve_result_eager(
-                &item,
-                import_path_format,
-                &macro_load_states,
-            ) {
+            let output_file = match self.build_with_resolve_result_eager(&item, import_path_format)
+            {
                 Ok(Some(f)) => f,
                 Ok(None) => continue,
                 Err(err) => {
@@ -2538,7 +2522,6 @@ impl<'a> Transpiler<'a> {
         &mut self,
         resolve_result: &resolver::Result,
         import_path_format: options::ImportPathFormat,
-        macro_load_states: &MacroLoadStates,
     ) -> crate::Result<Option<options::OutputFile>> {
         if resolve_result.flags.is_external() {
             return Ok(None);
@@ -2611,8 +2594,7 @@ impl<'a> Transpiler<'a> {
                     file_descriptor: None,
                     opened_file: None,
                     macro_remappings,
-                    macro_js_ctx: default_macro_js_value(),
-                    macro_load_states,
+                    macro_last_argument: None,
                     jsx,
                     emit_decorator_metadata,
                     experimental_decorators,

@@ -448,9 +448,7 @@ impl All {
         loop {
             let (min, now) = {
                 let wtf = self.wtf_timers.lock();
-                let min = wtf.peek()?;
-                // SAFETY: `peek` returned a live heap node.
-                let min_next = unsafe { (*min).next.get() };
+                let min_next = wtf.first_deadline()?;
                 let now = *maybe_now
                     .get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime));
                 if min_next.greater(&now) {
@@ -626,10 +624,7 @@ impl All {
     /// in either heap, whatever its kind. Owners keep their nodes (now
     /// `CANCELLED`, which their own `state == ACTIVE` checks respect); nothing
     /// can fire afterwards even if the loop turns again.
-    ///
-    /// # Safety
-    /// JS thread; never on a VM that keeps running.
-    pub(crate) unsafe fn disarm_all_for_vm_teardown(&self) {
+    pub(crate) fn disarm_all_for_vm_teardown(&self) {
         for node in self.linked_nodes() {
             // SAFETY: linked when collected, and `remove` frees nothing.
             self.remove(unsafe { &*node });

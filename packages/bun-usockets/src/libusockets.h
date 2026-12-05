@@ -708,6 +708,8 @@ int us_socket_ipc_write_fd(us_socket_r s, const char *data, int length, int fd) 
 /* Dispatches on_writable once the socket is writable, as if a us_socket_write() had come up short.
  * Safe to call from on_writable. Doesn't resume a paused read side. */
 void us_socket_request_writable(us_socket_r s) nonnull_fn_decl;
+int us_listen_socket_adopt_fd(struct us_listen_socket_t *ls, LIBUS_SOCKET_DESCRIPTOR fd) nonnull_fn_decl;
+struct us_socket_group_t *us_listen_socket_group(struct us_listen_socket_t *ls) nonnull_fn_decl;
 /* Call before another process gets a duplicate of the listening socket. */
 void us_listen_socket_set_shared(struct us_listen_socket_t *ls) nonnull_fn_decl;
 /* Walk a group's live listeners. The list is the source of truth — anything

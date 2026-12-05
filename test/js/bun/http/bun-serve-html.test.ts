@@ -609,9 +609,6 @@ async function waitForServer(
     cwd: dir,
     stdio: ["inherit", "inherit", "inherit"],
     ipc(message, subprocess) {
-      subprocess.send({
-        files: entryPoints,
-      });
       defer.resolve({
         subprocess,
         port: message.port,
@@ -619,6 +616,7 @@ async function waitForServer(
       });
     },
   });
+  process.send({ files: entryPoints });
   return defer.promise;
 }
 

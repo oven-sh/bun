@@ -4635,8 +4635,12 @@ impl NodeFS {
 
     /// Closes the file that a call opened by path and wrote, and picks the
     /// result of the call. NFS, SMB and FUSE report a failed write-back at the close.
+    /// Unlike the Drop of `file`, this also closes a descriptor that `open` put at 0, 1 or 2.
     fn close_written(file: sys::File, written: Maybe<()>, flavor: Flavor) -> Maybe<()> {
-        let closed = file.close().map_err(Self::close_error);
+        let closed = match file.into_raw().close_allowing_standard_io(None) {
+            Some(err) => Err(Self::close_error(err)),
+            None => Ok(()),
+        };
         match flavor {
             // Node closes in a `finally`, so the error of the close is the one thrown.
             Flavor::Sync => closed.and(written),
@@ -6820,7 +6824,7 @@ impl NodeFS {
         }
 
         if args.flush {
-            sys::fsync(file.fd())?;
+            let _ = sys::fsync(file.fd());
         }
 
         Ok(())

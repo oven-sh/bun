@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5ea56b3eb8410a89291c554094d58c40333b1a0c329a60f082ac685e818ee1b7.
+// Written against that file with the SHA-256 bf3f6afacef49f13e336d186e05dc2ec00377709a38812739b7d641201f7b1af.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -3217,12 +3217,14 @@ function withStreamFrame<A = undefined, B = undefined, C = undefined>(
     return runInFrame(frame, handler, undefined, self, stream, a, b, c);
   };
 }
-// The descriptor was only read, so the error of its close says nothing about the response.
-function ignoreCloseError() {}
+// As node's tryClose, which passes `assert.ifError`: "an error really should not happen at this point".
+function assertClosed(err: Error | null) {
+  if (err != null) require("node:assert").ifError(err);
+}
 // Only for a descriptor that the stream opened itself, which is a number.
 function tryClose(fd: number | InstanceType<typeof FileHandle>) {
   try {
-    fs.close(fd as number, ignoreCloseError);
+    fs.close(fd as number, assertClosed);
   } catch {}
 }
 
@@ -3408,10 +3410,10 @@ function doSendFileFD(
   });
   fileStream.pipe(sink);
 }
-function onFileStreamError(this: Http2Stream, fileStream: { readableEnded: boolean }) {
-  // After "end" the whole file is read, and only the close of the descriptor can fail.
-  if (fileStream.readableEnded) return;
-  if (!this.destroyed && !this.closed) this.close(NGHTTP2_INTERNAL_ERROR);
+function onFileStreamError(this: Http2Stream, fileStream: { readableEnded: boolean }, err: Error) {
+  // After "end" only the close of the descriptor can fail. As node's onFileUnpipe, its error destroys the stream.
+  if (fileStream.readableEnded) this.destroy(err);
+  else if (!this.destroyed && !this.closed) this.close(NGHTTP2_INTERNAL_ERROR);
 }
 const kFileResponseFinal = Symbol("fileResponseFinal");
 // node processRespondWithFD: a file response closes the user-facing writable side

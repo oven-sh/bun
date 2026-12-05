@@ -33,9 +33,10 @@ pub trait FdExt: Copy + Sized {
     /// as you see EBADF errors in unrelated places.
     ///
     /// Drops every other error of the close. A caller that wrote to the
-    /// descriptor and can report reads the result of one of the two below.
+    /// descriptor and can report the error reads the result of one of the two below.
     fn close(self);
-    /// fd function will NOT CLOSE stdin/stdout/stderr.
+    /// fd function will NOT CLOSE stdin/stdout/stderr. It returns every error
+    /// that `close_allowing_standard_io` returns.
     /// Prefer asserting that EBADF does not happen with `.close()`.
     fn close_allowing_bad_file_descriptor(
         self,

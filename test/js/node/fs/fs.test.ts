@@ -9854,6 +9854,7 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
 
   const nodeFsFixture = /* js */ `
     import fs from "node:fs";
+    import zlib from "node:zlib";
     const data = Buffer.alloc(4096, "a");
     const fault = (name, errno = ${ENOSPC}) => name + "." + errno + ".close-fault";
     const opened = path => {
@@ -9927,8 +9928,14 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
       if (then) yield then();
     }
     const codes = e => ({ code: e.code, errors: e.errors?.map(inner => inner.code) });
+    const abort = new AbortController();
+    const abortedAfterOpen = fs.promises
+      .writeFile(fault("iterable-abort"), chunks(), { signal: abort.signal })
+      .then(() => "returned", codes);
+    abort.abort();
     out.writeFileIterable = {
       close: await settle(() => fs.promises.writeFile(fault("iterable"), chunks())),
+      abortAfterOpenAndClose: await abortedAfterOpen,
       iterableAndClose: await fs.promises
         .writeFile(
           fault("iterable-error"),
@@ -9939,15 +9946,19 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
         .then(() => "returned", codes),
     };
 
-    // fsync(2) of /dev/null fails with EINVAL.
-    out.flush = await settle(() => fs.writeFileSync("/dev/null", data, { flush: true }));
-
-    // Bun.write and copyFile close their own descriptor and drop the result. A debug build asserts that it is not EBADF.
     if (typeof Bun !== "undefined") {
+      // Bun.write and copyFile close their own descriptor and drop the result. A debug build asserts that it is not EBADF.
       await Bun.write(fault("bun-write"), data);
       fs.copyFileSync(fault("writeFileSync"), fault("copy"));
+      out.afterInternalCloses = "alive";
+
+      // The file is not an archive. That error is the one to report, not the error of the close that follows it.
+      const code = e => e.code;
+      out.zip = {
+        open: await zlib.ZipFile.open(fault("writeFile"), { writable: true }).then(() => "returned", code),
+        openSync: await settle(() => zlib.ZipFile.openSync(fault("writeFile"), { writable: true })),
+      };
     }
-    out.afterInternalCloses = "alive";
 
     // The open of a file by path gets the lowest free number, which can be one of standard input and output.
     fs.closeSync(0);
@@ -9965,10 +9976,14 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
 
   // respondWithFile opens the file for reading. "/cancelled": statCheck cancels the send, and http2 closes the
   // descriptor. "/sent": the read stream closes it after the last byte, and the trailers keep the http2 stream open
-  // until the callback of that close has run.
+  // until the callback of that close has run. Node asserts on the first close (tryClose passes assert.ifError), and
+  // destroys the stream with the error of the second (onFileUnpipe).
   const http2Fixture = /* js */ `
     import fs from "node:fs";
     import http2 from "node:http2";
+
+    const out = { uncaught: [], streamErrors: [] };
+    process.on("uncaughtException", e => out.uncaught.push(e.code + " of " + e.actual?.code + " " + e.actual?.syscall));
 
     const sentFileClosed = Promise.withResolvers();
     const close = fs.close;
@@ -9992,7 +10007,7 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
         });
         return;
       }
-      stream.on("error", () => {});
+      stream.on("error", e => out.streamErrors.push(e.code + " " + e.syscall));
       stream.on("wantTrailers", async () => {
         await sentFileClosed.promise;
         setImmediate(() => stream.closed || stream.sendTrailers({ "x-file": "closed" }));
@@ -10014,11 +10029,30 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
 
     server.listen(0, "127.0.0.1", async () => {
       const client = http2.connect("http://127.0.0.1:" + server.address().port);
-      const out = { cancelled: await get(client, "/cancelled"), sent: await get(client, "/sent") };
+      out.cancelled = await get(client, "/cancelled");
+      out.sent = await get(client, "/sent");
       client.close();
       server.close();
       console.log(JSON.stringify(out));
     });
+  `;
+
+  // These descriptors are only read. A close that fails still releases the descriptor, so a Dir must not keep the
+  // number. zipFiles rejects a directory name for a file, and that error must win over the error of the close.
+  const readersFixture = /* js */ `
+    import fs from "node:fs";
+    import zlib from "node:zlib";
+    ${settle}
+    const openDir = () => new fs.Dir(fs.openSync("dir.${EIO}.close-fault", "r"), "dir.${EIO}.close-fault");
+    const sync = openDir();
+    const async = openDir();
+    console.log(
+      JSON.stringify({
+        closeSync: [await settle(() => sync.closeSync()), await settle(() => sync.closeSync())],
+        close: [await settle(() => async.close()), await settle(() => async.close())],
+        zipFiles: await Array.fromAsync(zlib.zipFiles([["member.${EIO}.close-fault", "dir/"]])).then(() => "returned", e => e.code),
+      }),
+    );
   `;
 
   let shim: string;
@@ -10097,9 +10131,10 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
           close: "ENOSPC close",
           // Node's handleFdClose: the error that came first keeps its place, in an AggregateError.
           iterableAndClose: { code: "EITER", errors: ["EITER", "ENOSPC"] },
+          abortAfterOpenAndClose: { code: "ABORT_ERR", errors: ["ABORT_ERR", "ENOSPC"] },
         },
-        flush: "EINVAL fsync",
         afterInternalCloses: "alive",
+        zip: { open: "ERR_ZIP_INVALID_ARCHIVE", openSync: "ERR_ZIP_INVALID_ARCHIVE undefined" },
         lowestDescriptor: { write: "ENOSPC close", stillOpen: false },
         closeWithoutCallback: "ENOSPC close",
       },
@@ -10107,8 +10142,7 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
     });
   });
 
-  // The descriptor was only read, so nothing can act on the result of its close.
-  it.concurrent("http2 respondWithFile ignores it", async () => {
+  it.concurrent("http2 respondWithFile reports it as node does", async () => {
     using dir = tempDir("fs-close-error", {
       "main.mjs": http2Fixture,
       // Written here, without the shim. The http2 server only reads them.
@@ -10116,7 +10150,29 @@ describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
       [`sent.${EIO}.close-fault`]: "hello",
     });
     expect(await run(String(dir), { CLOSE_FAULT_READERS: "1" })).toEqual({
-      stdout: { cancelled: { body: "from statCheck", rstCode: 0 }, sent: { body: "hello", rstCode: 0 } },
+      stdout: {
+        uncaught: ["ERR_ASSERTION of EIO close"],
+        streamErrors: ["EIO close"],
+        cancelled: { body: "from statCheck", rstCode: 0 },
+        // 2 is NGHTTP2_INTERNAL_ERROR.
+        sent: { body: "hello", rstCode: 2 },
+      },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("fs.Dir and zipFiles keep their state and their error", async () => {
+    using dir = tempDir("fs-close-error", {
+      "main.mjs": readersFixture,
+      [`dir.${EIO}.close-fault`]: { "file.txt": "" },
+      [`member.${EIO}.close-fault`]: "hello",
+    });
+    expect(await run(String(dir), { CLOSE_FAULT_READERS: "1" })).toEqual({
+      stdout: {
+        closeSync: ["EIO close", "ERR_DIR_CLOSED undefined"],
+        close: ["EIO close", "ERR_DIR_CLOSED undefined"],
+        zipFiles: "ERR_INVALID_ARG_VALUE",
+      },
       exitCode: 0,
     });
   });

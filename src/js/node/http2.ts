@@ -3126,11 +3126,13 @@ function withStreamFrame(handler) {
     return runInFrame(frame, handler, undefined, self, stream, a, b, c);
   };
 }
-// The descriptor was only read, so the error of its close says nothing about the response.
-function ignoreCloseError() {}
+// As node's tryClose, which passes `assert.ifError`: "an error really should not happen at this point".
+function assertClosed(err: Error | null) {
+  if (err != null) require("node:assert").ifError(err);
+}
 function tryClose(fd) {
   try {
-    fs.close(fd, ignoreCloseError);
+    fs.close(fd, assertClosed);
   } catch {}
 }
 
@@ -3308,10 +3310,10 @@ function doSendFileFD(options, fd, headers, err, stat) {
   });
   fileStream.pipe(sink);
 }
-function onFileStreamError(this: Http2Stream, fileStream: { readableEnded: boolean }) {
-  // After "end" the whole file is read, and only the close of the descriptor can fail.
-  if (fileStream.readableEnded) return;
-  if (!this.destroyed && !this.closed) this.close(NGHTTP2_INTERNAL_ERROR);
+function onFileStreamError(this: Http2Stream, fileStream: { readableEnded: boolean }, err: Error) {
+  // After "end" only the close of the descriptor can fail. As node's onFileUnpipe, its error destroys the stream.
+  if (fileStream.readableEnded) this.destroy(err);
+  else if (!this.destroyed && !this.closed) this.close(NGHTTP2_INTERNAL_ERROR);
 }
 const kFileResponseFinal = Symbol("fileResponseFinal");
 // node processRespondWithFD: a file response closes the user-facing writable side

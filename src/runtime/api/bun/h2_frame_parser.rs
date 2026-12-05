@@ -2309,7 +2309,7 @@ impl H2FrameParser {
                 self.run_deferred();
                 break;
             }
-            // Park the rest first. A callback that spins the event loop reads this socket again and continues from here.
+            // Park the rest first. A JS transport can push more bytes from a callback, and that read continues from here.
             if direct {
                 owned.extend_from_slice(&bytes[pos..]);
                 direct = false;

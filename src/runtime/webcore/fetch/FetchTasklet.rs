@@ -777,7 +777,7 @@ impl FetchTasklet {
         self.has_deferred_failure = true;
         self.result.fail = None;
         self.result.has_more = true;
-        // The upload's `cancel()` may wait for the failure.
+        // The upload's `cancel()` runs after the body has the failure.
         self.result.left_transport = false;
         Some(fail)
     }
@@ -798,7 +798,7 @@ impl FetchTasklet {
                 None
             };
             let is_done = !(*this).result.has_more;
-            // A copy: script that runs below can spin the event loop up to the last update.
+            // A copy: the HTTP thread can take it once the lock is released.
             let mut next_update = (!is_done).then(|| JsThreadRef(js_ref.clone()));
             if deferred_failure.is_none() {
                 (*this).js_ref = next_update.take();
@@ -845,7 +845,6 @@ impl FetchTasklet {
             return Ok(());
         };
         let (events, publisher) = (trace.events.clone(), trace.publisher());
-        // One by one: a subscriber that spins the event loop gets the rest in order.
         while let Some(event) = events.pop() {
             let published = match event {
                 TraceEvent::Redirect(_)

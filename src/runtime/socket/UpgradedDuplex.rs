@@ -137,9 +137,8 @@ impl UpgradedDuplex {
     ///
     /// `self` must not be freed while a frame of this engine is on the
     /// stack. It frees itself from a task that it queues once the connection
-    /// has closed and nothing holds it, and a callback only has to turn the
-    /// event loop synchronously for queued tasks to run under that frame
-    /// (`expect().resolves` does). The close can come from the program, the peer or
+    /// has closed and nothing holds it, and a VM that is being torn down releases
+    /// that task at once. The close can come from the program, the peer or
     /// the engine. An entry point that dispatches to a handler, to the TLS
     /// engine or to the wrapped stream holds this guard, so the free waits
     /// until the entry point is done.
@@ -152,7 +151,7 @@ impl UpgradedDuplex {
         unsafe { RefPtr::init_ref(std::ptr::from_ref(self).cast_mut()) }
     }
 
-    /// A handler or the wrapped stream runs JS, which can close the socket and turn the event loop before it returns.
+    /// A handler or the wrapped stream runs JS, which can close the socket.
     #[inline]
     fn debug_assert_kept_alive(&self) {
         debug_assert!(

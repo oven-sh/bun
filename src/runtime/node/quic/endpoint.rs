@@ -277,7 +277,7 @@ impl QuicEndpoint {
         // A session must not end in the middle of a microtask chain.
         let draining = point == PassPoint::AfterMicrotasks;
         let global_ptr = self.global.get();
-        // A pass that's already on the stack flushes at its end. At the other points, one of its callbacks is running the loop.
+        // A pass that's already on the stack flushes at its end.
         if (draining && self.scope_held()) || global_ptr.is_null() {
             return 0;
         }

@@ -389,17 +389,17 @@ pub(crate) fn run_task(
         }
         // A server that speaks TLS was given TLS options, which is what retains `TlsSockets`.
         task_tag::HTTPServerDeinit => task_arm!(task, [Serve], |server: HTTPServer| {
-            HTTPServer::run_scheduled_deinit(server);
+            drop(server);
         }),
         task_tag::HTTPSServerDeinit => task_arm!(task, [TlsSockets], |server: HTTPSServer| {
-            HTTPSServer::run_scheduled_deinit(server);
+            drop(server);
         }),
         task_tag::DebugHTTPServerDeinit => task_arm!(task, [Serve], |server: DebugHTTPServer| {
-            DebugHTTPServer::run_scheduled_deinit(server);
+            drop(server);
         }),
         task_tag::DebugHTTPSServerDeinit => {
             task_arm!(task, [TlsSockets], |server: DebugHTTPSServer| {
-                DebugHTTPSServer::run_scheduled_deinit(server);
+                drop(server);
             })
         }
         #[cfg(windows)]
@@ -902,7 +902,7 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
             })
         }
 
-        // Neither JS nor a nested tick runs under these.
+        // No JS runs under these.
         PollTag::FilterRunHandle => io_arm!(
             [Tools],
             <*mut _>::as_mut_unchecked,

@@ -166,9 +166,8 @@ impl WindowsNamedPipe {
     /// Holds a ref on `self` until the returned guard drops.
     ///
     /// `self` frees itself from a task it queues when [`on_close`] releases
-    /// the connection's ref. A handler can close the socket and then spin the
-    /// event loop before it returns (`expect().resolves` blocks on a promise
-    /// that way), which runs that task. A callback that uses `self` after it
+    /// the connection's ref, and a VM that is being torn down releases that
+    /// task at once. A callback that uses `self` after it
     /// dispatched to a handler holds this guard, so the free waits until the
     /// callback is done. `inflight_write_ref` does the same around an in-flight write,
     /// and the `PipeConnect` callback around the connect.

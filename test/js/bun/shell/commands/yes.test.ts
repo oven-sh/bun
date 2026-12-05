@@ -57,4 +57,16 @@ describe("yes", async () => {
     });
     expect(exitCode).toBe(0);
   });
+
+  test("bun exec: the rest of a pipeline goes on while `yes` writes to memory", async () => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "exec", `echo $( ($BUN -e 0 && $BUN -e 'console.error("second")') | yes )`],
+      env: { ...bunEnv, BUN: bunExe() },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    // `yes` never ends, so the process is killed at the end of the scope.
+    const { value } = await proc.stderr.getReader().read();
+    expect(Buffer.from(value!).toString().trim()).toBe("second");
+  });
 });

@@ -743,9 +743,6 @@ int us_socket_set_tos(us_socket_r s, int tos);
 int us_socket_get_tos(us_socket_r s);
 void us_socket_resume(us_socket_r s);
 void us_socket_pause(us_socket_r s);
-/* Pause and resume without the writable event that those ask for. */
-void us_socket_hold_reads(us_socket_r s);
-void us_socket_release_reads(us_socket_r s);
 #ifndef WIN32
 void us_socket_read_now(us_socket_r s);
 #endif

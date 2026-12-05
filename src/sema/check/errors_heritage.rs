@@ -438,15 +438,24 @@ impl Checker<'_, '_> {
         let mut merged_instantiations = false;
         for other in others {
             let (other_target, other_instantiation) = self.target_symbol_and_instantiation(other);
-            if other_target.source != target.source {
+            if other_target.source != target.source
+                && (!matches!(
+                    (&target.source, &other_target.source),
+                    (PropSource::Intersected(..), PropSource::Intersected(..))
+                ) || self.identity_of_target_symbol(other_target, other)
+                    != self.identity_of_target_symbol(target, single_prop))
+            {
                 return None;
             }
             // `prop != singleProp`
             merged_instantiations |= other_instantiation != instantiation;
         }
         let ty = self.type_of_prop(single_prop, MapperId::IDENTITY);
-        if (others.iter()).any(|other| self.type_of_prop(other, MapperId::IDENTITY) != ty) {
-            return None;
+        for other in others {
+            let other = self.type_of_prop(other, MapperId::IDENTITY);
+            if other != ty && self.regular(other) != self.regular(ty) {
+                return None;
+            }
         }
         Some(SingleProp {
             prop: single_prop,
@@ -464,22 +473,32 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// What identifies `getTargetSymbol(prop)`, where the type that has `prop` has `mapper`. An intersection's property is
-    /// one symbol per instantiation of the intersection.
+    /// What identifies `target`, the target symbol of `prop`. An intersection's property is one symbol per instantiation
+    /// of the intersection.
+    fn identity_of_target_symbol<'a>(
+        &mut self,
+        target: &'a Prop<'a>,
+        prop: &Prop,
+    ) -> Result<TypeId, &'a PropSource<'a>> {
+        let PropSource::Intersected(whole, _) = target.source else {
+            return Err(&target.source);
+        };
+        let containing_type = self.instantiate(whole, target.mapper);
+        Ok(match std::ptr::eq(target, prop) {
+            true => containing_type,
+            false => self.instantiate(containing_type, prop.mapper),
+        })
+    }
+
+    /// What identifies `getTargetSymbol(prop)`, where the type that has `prop` has `mapper`.
     fn target_symbol_identity<'a>(
         &mut self,
         prop: &'a Prop<'a>,
         mapper: MapperId,
     ) -> Result<TypeId, &'a PropSource<'a>> {
         let target = self.target_symbol(prop);
-        let PropSource::Intersected(whole, _) = target.source else {
-            return Err(&target.source);
-        };
-        let mut containing_type = self.instantiate(whole, target.mapper);
-        if !std::ptr::eq(target, prop) {
-            containing_type = self.instantiate(containing_type, prop.mapper);
-        }
-        Ok(self.instantiate(containing_type, mapper))
+        self.identity_of_target_symbol(target, prop)
+            .map(|containing_type| self.instantiate(containing_type, mapper))
     }
 
     /// `getTargetSymbol`, and, for a member of a generic class or interface, `instantiation_of_member`.

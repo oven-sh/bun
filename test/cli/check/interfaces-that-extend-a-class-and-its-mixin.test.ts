@@ -41,6 +41,16 @@ test.each([
     mixin("protected x = 1;", "protected x = 2;") + "class E extends mix(B) {}\nexport interface H extends D, E {}\n",
   ],
   [
+    "an intersection of two classes of a mixin with its own protected property",
+    mixin("protected x = 1;", "protected x = 2;") +
+      "class E extends mix(D) {}\nclass F extends mix(D) {}\ntype I = F & E;\nexport interface H extends I, E {}\n",
+  ],
+  [
+    "an intersection of a class and its mixin with a readonly property",
+    mixin("protected readonly x = 1;") +
+      "class E extends mix(D) {}\ntype I = D & E;\nexport interface H extends B, I {}\n",
+  ],
+  [
     "an intersection",
     "class B { protected x = 1; }\nclass E extends B {}\ntype I = B & E;\nexport interface H extends I, B, E {}\n",
   ],

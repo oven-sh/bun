@@ -1890,7 +1890,8 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
           hostname: "127.0.0.1",
           socket: {
             data(socket, m, port, address) {
-              if (!(m[0] & 0x80)) return;
+              // Version 0 is the answer of such a peer. On macOS the client of another test can have this port on [::].
+              if (!(m[0] & 0x80) || m.readUInt32BE(1) === 0) return;
               const dcid = m.subarray(6, 6 + m[5]);
               const scid = m.subarray(7 + m[5], 7 + m[5] + m[6 + m[5]]);
               dials.add(scid.toString("hex"));

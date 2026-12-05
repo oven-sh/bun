@@ -496,6 +496,15 @@ const rules: Record<string, Case[]> = {
       `${count}class A {\n  m(count: number, @d(«b.split(",").length») p: number) {}\n}`,
       `${count}class A {\n  m(count: number, @d(() => «b.split(",").length») p: number) {}\n}`,
     ].map(code => ({ code, options: countFunction, output: code.replace(/«.*»/, `count(b, ",") + 1`) })),
+    // No fix that drops a comment.
+    { code: `${count}const a = «b.split("," /* c */).length»;`, options: countFunction },
+    { code: `${count}const a = «b /* c */.split(",").length»;`, options: countFunction },
+    { code: `${count}const a = «b.split(",").length /* c */ - 1»;`, options: countFunction },
+    {
+      code: `${count}const a = «(b /* c */ + d).split(",").length»;`,
+      options: countFunction,
+      output: `${count}const a = count(b /* c */ + d, ",") + 1;`,
+    },
     // The `(` of the fix would continue a line that has no semicolon.
     {
       code: `${count}const c = d\n«b.split(",").length».toFixed();`,

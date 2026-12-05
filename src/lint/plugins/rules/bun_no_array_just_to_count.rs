@@ -115,7 +115,7 @@ impl Rule for NoArrayJustToCount {
                     }
                     (None, false) => [&call[..], b" + 1"].concat(),
                 };
-                Some(fixer.replace(reported, text))
+                Some(fixer.replace(reported, text)).filter(|it| fixer.keeps_comments(it))
             });
         }
     }

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bf3f6afacef49f13e336d186e05dc2ec00377709a38812739b7d641201f7b1af.
+// Written against that file with the SHA-256 7b52ff4f0e015ee9e64606cce4b8451fc468bdf9a5cf5d93767364a574bdf94a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -3219,7 +3219,9 @@ function withStreamFrame<A = undefined, B = undefined, C = undefined>(
 }
 // As node's tryClose, which passes `assert.ifError`: "an error really should not happen at this point".
 function assertClosed(err: Error | null) {
-  if (err != null) require("node:assert").ifError(err);
+  if (err == null) return;
+  const ifError: (value: unknown) => void = require("node:assert").ifError;
+  ifError(err);
 }
 // Only for a descriptor that the stream opened itself, which is a number.
 function tryClose(fd: number | InstanceType<typeof FileHandle>) {

@@ -915,6 +915,7 @@ function concatArchiveSync(entries: Iterable<ZipEntry>, options: ArchiveOptions)
 /** No more than `size` bytes: the file can be the archive itself. */
 function fileSource(fd: number, size: number) {
   async function* read() {
+    let isRead = false;
     try {
       yield kEmpty;
       const buffer = BufferAllocUnsafe(kReadLength);
@@ -923,9 +924,11 @@ function fileSource(fd: number, size: number) {
         if (read === 0) break;
         yield view(buffer, 0, read);
       }
+      isRead = true;
     } finally {
       unclosedFiles!.unregister(source);
-      await binding.close(fd);
+      if (isRead) await binding.close(fd);
+      else await closeAfterError(fd);
     }
   }
   const source = read();

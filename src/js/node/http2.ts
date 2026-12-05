@@ -3128,7 +3128,9 @@ function withStreamFrame(handler) {
 }
 // As node's tryClose, which passes `assert.ifError`: "an error really should not happen at this point".
 function assertClosed(err: Error | null) {
-  if (err != null) require("node:assert").ifError(err);
+  if (err == null) return;
+  const ifError: (value: unknown) => void = require("node:assert").ifError;
+  ifError(err);
 }
 function tryClose(fd) {
   try {

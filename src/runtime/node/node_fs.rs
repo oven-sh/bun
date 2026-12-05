@@ -4609,6 +4609,9 @@ impl NodeFS {
                     let written = sys::write(*fd, data)?;
                     data = &data[written..];
                 }
+                if args.flush {
+                    sys::fsync(*fd)?;
+                }
                 Ok(())
             }
             PathOrFileDescriptor::Path(path) => {
@@ -4628,6 +4631,9 @@ impl NodeFS {
                         }
                     }
                 }
+                if args.flush && result.is_ok() {
+                    result = sys::fsync(file.fd());
+                }
                 Self::close_written(file, result, flavor)
             }
         }
@@ -4638,7 +4644,7 @@ impl NodeFS {
     /// Unlike the Drop of `file`, this also closes a descriptor that `open` put at 0, 1 or 2.
     fn close_written(file: sys::File, written: Maybe<()>, flavor: Flavor) -> Maybe<()> {
         let closed = match file.into_raw().close_allowing_standard_io(None) {
-            Some(err) => Err(Self::close_error(err)),
+            Some(err) => Err(Self::close_error(&err)),
             None => Ok(()),
         };
         match flavor {
@@ -4649,7 +4655,7 @@ impl NodeFS {
     }
 
     /// As in Node, the error of a close names the syscall and nothing else.
-    fn close_error(err: sys::Error) -> sys::Error {
+    fn close_error(err: &sys::Error) -> sys::Error {
         sys::Error {
             errno: err.errno,
             syscall: err.syscall,
@@ -4664,7 +4670,7 @@ impl NodeFS {
         #[cfg(not(windows))]
         bun_standalone_graph::forget_descriptor(args.fd);
         match args.fd.close_allowing_standard_io(None) {
-            Some(err) => Err(Self::close_error(err)),
+            Some(err) => Err(Self::close_error(&err)),
             None => Ok(()),
         }
     }
@@ -6824,7 +6830,8 @@ impl NodeFS {
         }
 
         if args.flush {
-            let _ = sys::fsync(file.fd());
+            // The fsync takes the write-back error of the file, so the close after it can succeed.
+            sys::fsync(file.fd())?;
         }
 
         Ok(())

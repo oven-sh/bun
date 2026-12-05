@@ -9766,6 +9766,65 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
   });
 });
 
+// fsync(2) of /dev/null fails with EINVAL on Linux. Node reports that for a path and for a descriptor number.
+// It does not sync a FileHandle: its promises.writeFile returns before handleFdSync.
+it.skipIf(!isLinux)("writeFile and appendFile with flush: true report the error of the fsync", async () => {
+  const settle = async (fn: () => unknown) => {
+    try {
+      await fn();
+      return "returned";
+    } catch (e: any) {
+      return `${e.code} ${e.syscall}`;
+    }
+  };
+  const withCallback = (fn: Function, ...args: unknown[]) =>
+    new Promise<void>((resolve, reject) => fn(...args, (e: Error | null) => (e ? reject(e) : resolve())));
+  const flush = { flush: true };
+  const fd = openSync("/dev/null", "w");
+  await using handle = await fs.promises.open("/dev/null", "w");
+  try {
+    const synced = {
+      "writeFileSync(path)": () => fs.writeFileSync("/dev/null", "x", flush),
+      "writeFile(path, cb)": () => withCallback(fs.writeFile, "/dev/null", "x", flush),
+      "promises.writeFile(path)": () => fs.promises.writeFile("/dev/null", "x", flush),
+      "writeFileSync(fd)": () => fs.writeFileSync(fd, "x", flush),
+      "writeFile(fd, cb)": () => withCallback(fs.writeFile, fd, "x", flush),
+      "appendFileSync(path)": () => fs.appendFileSync("/dev/null", "x", flush),
+      "appendFile(path, cb)": () => withCallback(fs.appendFile, "/dev/null", "x", flush),
+      "promises.appendFile(path)": () => fs.promises.appendFile("/dev/null", "x", flush),
+      "appendFileSync(fd)": () => fs.appendFileSync(fd, "x", flush),
+      "appendFile(fd, cb)": () => withCallback(fs.appendFile, fd, "x", flush),
+    };
+    const notSynced = {
+      "promises.writeFile(handle)": () => fs.promises.writeFile(handle, "x", flush),
+      "promises.appendFile(handle)": () => fs.promises.appendFile(handle, "x", flush),
+      "handle.writeFile()": () => handle.writeFile("x", flush as any),
+      "handle.appendFile()": () => handle.appendFile("x", flush),
+    };
+    const invalid = {
+      "promises.writeFile(handle)": () => fs.promises.writeFile(handle, "x", { flush: "yes" as any }),
+      "handle.appendFile()": () => handle.appendFile("x", { flush: "yes" as any }),
+    };
+    const results = async (calls: Record<string, () => unknown>) => {
+      const out: Record<string, string> = {};
+      for (const [name, call] of Object.entries(calls)) out[name] = await settle(call);
+      return out;
+    };
+    const each = (calls: object, result: string) => Object.fromEntries(Object.keys(calls).map(name => [name, result]));
+    expect({
+      synced: await results(synced),
+      notSynced: await results(notSynced),
+      invalid: await results(invalid),
+    }).toEqual({
+      synced: each(synced, "EINVAL fsync"),
+      notSynced: each(notSynced, "returned"),
+      invalid: each(invalid, "ERR_INVALID_ARG_TYPE undefined"),
+    });
+  } finally {
+    closeSync(fd);
+  }
+});
+
 // NFS, SMB and FUSE report a failed write-back at close(2): the write returned
 // success, so the close is the only report. Node passes that error to the caller.
 //

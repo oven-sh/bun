@@ -263,8 +263,19 @@ impl<'p, 's> Checker<'p, 's> {
                 if args.len() == 2 && self.is_named(place, &[b"Record"]) {
                     return Some((place.0, hir.id_at(args, 1)));
                 }
-                let lists: [&[u8]; 4] = [b"Array", b"ReadonlyArray", b"Set", b"Iterable"];
-                if name.is_none() && args.len() == 1 && self.is_named(place, &lists) {
+                let lists: [&[u8]; 10] = [
+                    b"Array",
+                    b"ReadonlyArray",
+                    b"Set",
+                    b"Iterable",
+                    b"IterableIterator",
+                    b"Iterator",
+                    b"Generator",
+                    b"AsyncIterable",
+                    b"AsyncIterableIterator",
+                    b"AsyncGenerator",
+                ];
+                if name.is_none() && self.is_named(place, &lists) {
                     return Some((place.0, hir.id_at(args, 0)));
                 }
             }

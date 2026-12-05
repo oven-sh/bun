@@ -98,13 +98,15 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             ExprKind::Object(props) => {
                 let (mut named, mut rest) = (Vec::new(), Value::default());
                 let mut spread = Value::default();
+                let mut spreads: SmallVec<[(ExprId, Value); 2]> = SmallVec::new();
                 let mut folded = Value::default();
                 for prop in props.iter() {
                     let hir::Prop {
                         kind, key, value, ..
                     } = hir[prop];
                     if let PropKey::Computed(key) = key {
-                        self.expr(key);
+                        let value = self.expr(key);
+                        self.touch_expr(&value, key, "a property name");
                     }
                     let part = self.optional_expr(value);
                     match key.name() {
@@ -113,8 +115,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                             // It replaces what is written before it, unless it can lack the property.
                             for (name, before) in &mut named {
                                 let before: &mut Value = before;
-                                let given = part.property(Some(*name));
-                                match self.always_has(value, *name) {
+                                let given = self.property_of(value, &part, *name);
+                                match self.always_spreads(value, *name) {
                                     true => *before = given,
                                     false => before.join(&given),
                                 }
@@ -123,8 +125,15 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                                 if named.iter().any(|it| it.0 == name) {
                                     continue;
                                 }
-                                if !self.always_has(value, name) {
-                                    given.join(&spread.property(Some(name)));
+                                let mut is_set = self.always_spreads(value, name);
+                                for (earlier, part) in spreads.iter().rev() {
+                                    if is_set {
+                                        break;
+                                    }
+                                    given.join(&self.property_of(*earlier, part, name));
+                                    is_set = self.always_spreads(*earlier, name);
+                                }
+                                if !is_set {
                                     given.join(&rest);
                                 }
                                 named.push((name, given));
@@ -132,6 +141,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                             rest.join(&part.unnamed_parts());
                             spread.join(&part.without_parts());
                             folded.join(&part.folded_parts());
+                            spreads.push((value, part));
                         }
                         Some(name) => named.push((name, part)),
                         None => rest.join(&part),
@@ -163,7 +173,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     Some(name) => self.property_of(obj, &value, name),
                     None => value.property(None),
                 };
-                element.join(&self.expr(index).whole());
+                let name = self.expr(index);
+                self.touch_expr(&name, index, "a property name");
+                element.join(&name.whole());
                 element
             }
             ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call) => {
@@ -199,11 +211,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 left,
                 right,
             } => {
+                let outer = self.state.condition.clone();
+                let ways_out = self.frame.ways_out;
                 let mut value = self.expr(left);
+                self.state.condition.join(&value.whole());
                 let past = self.state.clone();
                 value.join_path(&self.expr(right));
-                let into = std::mem::replace(&mut self.state, past);
-                self.state.merge(into);
+                self.join_branches(&outer, ways_out, past);
                 value
             }
             ExprKind::Binary { .. } => {
@@ -224,23 +238,31 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             }
             ExprKind::Assign { op, target, value } => {
                 let is_logical = matches!(op, Some(BinOp::And | BinOp::Or | BinOp::Nullish));
-                let before = self.state.clone();
-                let mut assigned = self.expr(value);
+                let known = match op {
+                    Some(_) => self.expr(target),
+                    None => Value::default(),
+                };
+                let outer = self.state.condition.clone();
+                let ways_out = self.frame.ways_out;
                 if is_logical {
-                    self.state.merge(before);
+                    self.state.condition.join(&known.whole());
                 }
-                if op.is_some() {
-                    let known = self.expr(target);
-                    if !is_logical {
-                        self.touch_expr(&assigned, value, "an operator");
-                        self.touch_expr(&known, target, "an operator");
-                    }
-                    assigned.join(&known);
+                let before = is_logical.then(|| self.state.clone());
+                let mut assigned = self.expr(value);
+                if let Some(before) = before {
+                    self.join_branches(&outer, ways_out, before);
+                } else if op.is_some() {
+                    self.touch_expr(&assigned, value, "an operator");
+                    self.touch_expr(&known, target, "an operator");
                 }
+                assigned.join(&known);
                 if let Some(place) = self.place_of_target(target) {
                     self.check_against(value, place);
                 }
-                self.assign(target, &assigned);
+                match op {
+                    Some(_) => self.assign_known(target, &assigned),
+                    None => self.assign(target, &assigned),
+                }
                 assigned
             }
             ExprKind::Cond { test, branches } => {
@@ -273,8 +295,29 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 }
                 value.awaited()
             }
-            ExprKind::Yield { value, .. } => {
-                let yielded = self.optional_expr(value);
+            ExprKind::Yield { value, star } => {
+                let mut yielded = self.optional_expr(value);
+                if star {
+                    self.touch_expr(&yielded, value, "iteration");
+                    yielded = yielded.property(None);
+                } else if self.frame.is_async && value.is_some() {
+                    self.touch_expr(&yielded, value, "'yield' in an async function");
+                }
+                if self.frame.is_async {
+                    yielded = yielded.awaited();
+                }
+                if let Some(of) = self.frame.ret
+                    && let Some(place) = self.c.property_place(of, None)
+                    && value.is_some()
+                {
+                    match star {
+                        true => {
+                            let at = self.range(value);
+                            self.check_value(&yielded, None, place, at, places::MAX_DEPTH);
+                        }
+                        false => self.check_against(value, place),
+                    }
+                }
                 self.frame.result.get_or_insert_default().join(&yielded);
                 Value::default()
             }

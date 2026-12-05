@@ -21,6 +21,13 @@ const MAX_PATH: usize = 5;
 /// Steps of a path that aren't properties: an element, and what a promise leads to.
 pub(super) const ELEMENT: Atom = Atom(u32::MAX);
 const AWAITED: Atom = Atom(u32::MAX - 1);
+/// The names of the properties.
+const NAMES: Atom = Atom(u32::MAX - 2);
+
+/// Whether a step of a path is a property's name.
+pub(super) fn is_name(step: Atom) -> bool {
+    step.0 < NAMES.0
+}
 
 /// A parameter of the function being summarized, or a property of one.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -45,7 +52,7 @@ impl Source {
     /// Returns false if the path is too long. The source is then dropped: a shorter path would stand for other
     /// properties too, and report those.
     fn enter(&mut self, name: Atom) -> bool {
-        if name == AWAITED && self.path().last() == Some(AWAITED) {
+        if matches!(name, AWAITED | NAMES) && self.path().last() == Some(name) {
             return true;
         }
         let free = self.path.iter_mut().find(|it| **it == Atom::NONE.0);
@@ -215,6 +222,13 @@ impl Value {
         }
     }
 
+    /// The names of its properties. What they hold says nothing about them.
+    pub(super) fn names(&self) -> Value {
+        let mut names = self.without_parts();
+        names.enter(NAMES);
+        names
+    }
+
     /// The value and everything in it as one.
     pub(super) fn whole(&self) -> Value {
         let mut all = self.without_parts();
@@ -284,6 +298,7 @@ impl Value {
         match step {
             ELEMENT => self.property(None),
             AWAITED => self.awaited(),
+            NAMES => self.names(),
             name => self.property(Some(name)),
         }
     }
@@ -315,6 +330,22 @@ impl Value {
         Value::of_parts(Vec::new(), self.property(None))
     }
 
+    /// The elements can have changed places.
+    pub(super) fn mix_elements(&mut self) {
+        let Some(parts) = self.parts.take() else {
+            return;
+        };
+        let mut all = parts.rest.clone();
+        parts.named.iter().for_each(|it| all.join(&it.1));
+        let mixed = Parts {
+            depth: all.depth() + 1,
+            rest: all,
+            folded: parts.folded.clone(),
+            ..Parts::default()
+        };
+        *self = mixed.into_value(std::mem::take(self));
+    }
+
     /// True if `property` knows the property itself.
     pub(super) fn knows_property(&self, name: Atom) -> bool {
         let parts = self.parts.as_ref();
@@ -341,6 +372,9 @@ impl Value {
         if let Some(parts) = &declared.parts
             && !parts.rest.is_unknown()
         {
+            if let Some(own) = &mut self.parts {
+                Rc::make_mut(own).rest = Value::default();
+            }
             self.add_element(&parts.rest);
         }
         self.join(&declared.folded_parts());

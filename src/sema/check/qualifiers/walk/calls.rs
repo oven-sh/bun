@@ -11,11 +11,6 @@ fn print_path(path: &[Box<[u8]>]) -> Vec<u8> {
     }
 }
 
-/// Whether a step of a path is a property's name.
-fn is_name(step: Atom) -> bool {
-    step.0 < ELEMENT.0 - 1
-}
-
 /// What a value that may be a promise leads to.
 fn promise_of(value: &Value) -> Promise {
     match &value.promise {
@@ -139,6 +134,16 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 Value::default()
             }
         };
+        let outer = self.state.condition.clone();
+        let ways_out = self.frame.ways_out;
+        if is_optional {
+            // It decides whether the arguments are evaluated.
+            let decides = match hir[callee].kind {
+                ExprKind::Dot { .. } => receiver.whole(),
+                _ => self.value_of(callee).whole(),
+            };
+            self.state.condition.join(&decides);
+        }
         let resolved = self.c.resolved_signature(self.file, e);
         let target = resolved
             .sig
@@ -251,11 +256,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         self.learn_endorsed(&mut state, e, call, true);
         self.state = state;
         if let Some(before) = before {
-            self.state.merge(before);
+            self.join_branches(&outer, ways_out, before);
         }
-        let is_of_promise = matches!(hir[callee].kind, ExprKind::Dot { obj, .. }
-            if matches!(hir[obj].kind, ExprKind::Ident(name) if self.c.files().atoms.bytes(name) == b"Promise"));
-        self.library_method(method, is_of_promise, &receiver, &passed)
+        self.library_method(method, callee, &receiver, &passed)
             .unwrap_or(value)
     }
 
@@ -365,15 +368,23 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             b"push" | b"unshift" | b"add" | b"fill" => passed,
             b"set" if passed.len() == 2 => &passed[1..],
             b"splice" => passed.get(2..).unwrap_or_default(),
+            b"reverse" | b"sort" | b"shift" | b"copyWithin" => &[],
             _ => return,
         };
+        let moves = matches!(
+            method,
+            b"unshift" | b"splice" | b"reverse" | b"sort" | b"shift" | b"copyWithin"
+        );
         let ExprKind::Dot { obj, .. } = self.hir()[callee].kind else {
             return;
         };
         let place = self.place_of_target(obj);
         let element = place.and_then(|it| self.c.property_place(it, None));
         let mut known = self.value_of(obj);
-        let mut has_origin = false;
+        let mut has_origin = moves && !known.known_properties().is_empty();
+        if moves {
+            known.mix_elements();
+        }
         for it in added {
             if let Some(element) = element {
                 self.check_against(it.argument, element);
@@ -444,12 +455,43 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     fn library_method(
         &mut self,
         method: &[u8],
-        is_of_promise: bool,
+        callee: ExprId,
         receiver: &Value,
         passed: &[Passed],
     ) -> Option<Value> {
+        let ExprKind::Dot { obj, .. } = self.hir()[callee].kind else {
+            return None;
+        };
+        let object = match self.hir()[obj].kind {
+            ExprKind::Ident(name) => self.c.files().atoms.bytes(name),
+            _ => b"",
+        };
         let function = |w: &Self, index: usize| passed.get(index).filter(|it| w.is_function(it));
         match method {
+            b"keys" | b"getOwnPropertyNames" | b"entries" => {
+                let (names, values) = match object {
+                    b"Object" => {
+                        let of = &passed.first()?.value;
+                        (of.names(), of.property(None))
+                    }
+                    _ => {
+                        let ty = self.c.type_of_expr(self.file, obj);
+                        if !self.c.is_array_or_tuple(ty) {
+                            return None;
+                        }
+                        (Value::default(), receiver.property(None))
+                    }
+                };
+                let element = match method {
+                    b"entries" => {
+                        let places = [names, values].into_iter().enumerate();
+                        let places = places.map(|(at, it)| (self.c.name_of_element(at), it));
+                        Value::of_parts(places.collect(), Value::default())
+                    }
+                    _ => names,
+                };
+                Some(Value::of_parts(Vec::new(), element))
+            }
             b"filter" | b"find" => {
                 let ty = self.c.type_of_expr(self.file, function(self, 0)?.argument);
                 let signature = self.c.only_call_signature(ty)?;
@@ -508,7 +550,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 }
                 Some(Value::of_promise(after))
             }
-            b"all" | b"allSettled" | b"race" | b"any" if is_of_promise => {
+            b"all" | b"allSettled" | b"race" | b"any" if object == b"Promise" => {
                 self.combined(method, passed.first()?)
             }
             _ => None,
@@ -531,7 +573,16 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         let mut all = Promise::default();
         let (mut named, mut joined) = (Vec::new(), Value::default());
         for (index, element) in elements.iter().enumerate() {
-            let promise = promise_of(element);
+            let mut promise = promise_of(element);
+            if method == b"allSettled" {
+                let atoms = self.c.files().atoms;
+                let reason = Value::of(promise.rejects.take().unwrap_or_default());
+                let settled = [
+                    (atoms.intern(b"value"), promise.value),
+                    (atoms.intern(b"reason"), reason),
+                ];
+                promise.value = Value::of_parts(settled.into(), Value::default());
+            }
             named.push((self.c.name_of_element(index), promise.value.clone()));
             joined.join(&promise.value);
             all.rejects = either(all.rejects, promise.rejects);
@@ -542,12 +593,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
         all.gives.sort_unstable();
         all.gives.dedup();
-        if method == b"allSettled" {
-            all.rejects = None;
-        }
         all.value = match method {
             b"race" | b"any" => joined,
-            b"all" if is_written => Value::of_parts(named, Value::default()),
+            b"all" | b"allSettled" if is_written => Value::of_parts(named, Value::default()),
             _ => Value::of_parts(Vec::new(), joined),
         };
         Some(Value::of_promise(all))

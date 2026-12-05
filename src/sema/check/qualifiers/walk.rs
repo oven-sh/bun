@@ -3,7 +3,7 @@
 use super::super::*;
 use super::annotations::{Held, Place, is_never};
 use super::state::Variable;
-use super::value::{ELEMENT, Promise, Source, Value, join_sources};
+use super::value::{Promise, Source, Value, is_name, join_sources};
 use super::vocabulary::{compact, operand_text, qualifier_of, qualifiers_of};
 use super::{Analysis, Decision, Need, Sink, Sources, State, Subject, Summaries, Summary};
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, SymbolId};
@@ -55,6 +55,7 @@ struct Frame {
     /// The same in the function type that the function is for.
     expected_ret: Option<Place>,
     is_async: bool,
+    is_generator: bool,
     /// How many ways out of the function there have been so far.
     ways_out: u32,
 }
@@ -250,6 +251,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             self.frame.ret = Some((self.file, ret));
         }
         self.frame.is_async = func.flags.contains(Flags::ASYNC);
+        self.frame.is_generator = func.flags.contains(Flags::GENERATOR);
         if self.frame.is_async {
             let promised = self.frame.ret.and_then(|it| self.c.promised_place(it));
             self.frame.ret = promised.or(self.frame.ret);
@@ -309,10 +311,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             if symbol.id.is_none() && !sees_this {
                 continue;
             }
-            if let Some(mut variable) = self.state.get(symbol) {
-                variable.value.join(&end.value);
-                self.state.set(symbol, variable);
-            }
+            let mut variable = self.state.get(symbol).unwrap_or_else(|| Variable {
+                or_unchanged: true,
+                can_change: end.can_change,
+                ..Variable::default()
+            });
+            variable.value.join(&end.value);
+            self.state.set(symbol, variable);
         }
         self.is_top_level = outer.is_top_level;
         let mut needed = Vec::new();
@@ -574,7 +579,10 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 let value = self.expr(expr);
                 self.touch_expr(&value, expr, "iteration");
                 let is_await = matches!(hir[s].kind, StmtKind::ForOf { is_await: true, .. });
-                let mut element = value.property(None);
+                let mut element = match hir[s].kind {
+                    StmtKind::ForIn { .. } => value.names(),
+                    _ => value.property(None),
+                };
                 if is_await {
                     let rejects = element.promise.as_ref().and_then(|it| it.rejects);
                     if let Some(rejects) = rejects {
@@ -727,7 +735,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             leaves.merge(self.state.clone());
             self.state.merge(after);
             if self.frame.ways_out == ways_out {
-                self.state.condition = outer;
+                self.state.condition = outer.clone();
             }
         }
         if finalizer.is_some() {
@@ -737,6 +745,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             entry.merge(leaves.clone());
             let returned = self.frame.exits.get(exits..).unwrap_or_default().to_vec();
             returned.into_iter().for_each(|exit| entry.merge(exit));
+            // Nothing in the block decides whether it runs.
+            entry.condition = outer;
             self.state = entry.clone();
             self.stmt(finalizer);
             let exits = self.frame.exits.get_mut(exits..).unwrap_or_default();
@@ -848,7 +858,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
 
     fn switch(&mut self, subject: ExprId, cases: Span<CaseId>, is_exhaustive: bool) {
         let hir = self.hir();
-        let entry = self.state.clone();
+        let mut entry = self.state.clone();
         self.frame.jumps.push(Jumps {
             label: Atom::NONE,
             is_loop: false,
@@ -862,7 +872,9 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             let fallen = std::mem::replace(&mut self.state, entry.clone());
             match hir[case].test.some() {
                 Some(test) => {
-                    self.expr(test);
+                    let tested = self.expr(test).whole();
+                    self.state.condition.join(&tested);
+                    entry.condition.join(&tested);
                     let mut state = std::mem::take(&mut self.state);
                     self.learn_equal(&mut state, subject, test);
                     self.state = state;
@@ -900,6 +912,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
 
     fn returned(&mut self, value: &Value, e: ExprId) {
         if self.state.is_dead {
+            return;
+        }
+        if self.frame.is_async && e.is_some() {
+            self.touch_expr(value, e, "a return from an async function");
+        }
+        // What a generator returns isn't one of its elements.
+        if self.frame.is_generator {
             return;
         }
         let value_returned = match self.frame.is_async {

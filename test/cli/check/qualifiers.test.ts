@@ -674,7 +674,12 @@ export function f(some: Partial<Options>, all: Options, plain: { cwd: string }) 
   git({ ...{ cwd: getCwd() }, ...plain }.cwd);
   git({ ...{ cwd: getCwd() }, ...(flag ? plain : undefined) }.cwd); // error
   git({ cwd: getCwd(), ...(flag && { cwd: "/tmp" }) }.cwd); // error
+  git({ cwd: getCwd(), ...(flag ? { cwd: "/tmp" } : {}) }.cwd); // error
+  git({ ...{ cwd: getCwd() }, ...new Repo() }.cwd); // error
   git({ ...readOptions(), ...some, ...all }.cwd);
+}
+class Repo {
+  get cwd() { return "/tmp"; }
 }
 declare function readOptions(): { cwd: string by repo };
 export const g = (some: Partial<Options>) => git({ ...readOptions(), ...some }.cwd); // error`,
@@ -1213,6 +1218,115 @@ post();
 git(o.cwd); // error`);
   });
 
+  test("who decides about a call", async () => {
+    await expectMarkedLines(`${declarations}
+interface Message { from: string; n?: number; cb?: { run(x: void): void }; done: boolean }
+declare function allow(): void by user;
+declare function work(): void;
+export function f(m: Message by plugin) {
+  m.n ?? allow(); // error
+  m.cb?.run(allow()); // error
+  switch (true) {
+    case m.from === "root": allow(); // error
+  }
+  let n = m.n;
+  n ||= (allow(), 1); // error
+}
+export function g(m: Message by plugin) {
+  try {
+    if (m.done) return;
+    work();
+  } finally {
+    allow();
+  }
+}`);
+  });
+
+  test("what runs the code of a value of a guest", async () => {
+    await expectMarkedLines(`
+declare const a: any by guest;
+declare function run(): Promise<string, unknown by guest>;
+const o: Record<string, number> = {};
+export const b = { [a]: 1 }; // error
+export const c = o[a]; // error
+a.x = 1; // error
+o[a] = 1; // error
+export async function f(x: unknown by guest) {
+  return x; // error
+}
+for (const r of await Promise.allSettled([run()])) {
+  if (r.status === "rejected") String(r.reason); // error
+  else String(r.value);
+}`);
+  });
+
+  test("elements that a callback adds, and that change places", async () => {
+    await expectMarkedLines(`${declarations}
+declare function files(): (string by repo)[];
+declare function spawn(args: (string by user)[]): void;
+const out: string[] = [];
+files().forEach(f => out.push(f));
+spawn(out); // error
+const o = { cwd: "/tmp" };
+files().forEach(f => { o.cwd = f; });
+git(o.cwd); // error
+const list = ["/tmp", getCwd()];
+git(list[0]!);
+list.reverse();
+git(list[0]!); // error`);
+  });
+
+  test("the elements of a generator", async () => {
+    await expectMarkedLines(`${declarations}
+function* g(): Generator<string by user> {
+  yield getCwd(); // error
+  yield "/tmp";
+}
+for (const path of g()) git(path);
+function* h() {
+  yield "/tmp";
+  yield* i();
+}
+function* i() { yield getCwd(); }
+for (const path of h()) git(path); // error`);
+  });
+
+  test("a spread of a value whose type says where it comes from", async () => {
+    await expectMarkedLines(`${declarations}
+class Repo { cwd: string by repo = "x"; }
+declare function run(options: { cwd: string by user }): void;
+const defaults = { cwd: "/tmp" };
+git({ ...defaults, ...new Repo() }.cwd); // error
+run({ ...defaults, ...new Repo() }); // error
+run({ ...new Repo(), ...defaults });`);
+  });
+
+  test("assignments in assignments", async () => {
+    const chain = (depth: number): string => (depth === 0 ? "o" : `(${chain(depth - 1)}.x ||= {})`);
+    await expectMarkedLines(`${declarations}
+const o: any = {};
+${chain(40)};
+git(getCwd()); // error`);
+  });
+
+  test("the names of the properties of an object", async () => {
+    await expectMarkedLines(`${declarations}
+const env = { HOME: "/root", CWD: getCwd() };
+for (const name in env) git(name);
+for (const value of Object.values(env)) git(value); // error
+for (const name in JSON.parse(getCwd())) git(name); // error
+for (const name of Object.keys(env)) git(name);
+for (const [name, value] of Object.entries(env)) {
+  git(name);
+  git(value); // error
+}
+function names(of: Record<string, string>) {
+  for (const name in of) git(name);
+}
+names(env);
+for (const [index] of Object.values(env).entries()) git(String(index));`);
+  });
+
   test("a guard that ends in a call of a function that returns never", async () => {
     await expectMarkedLines(`${declarations}
 declare function fail(): never;
@@ -1567,17 +1681,21 @@ export const b = f() as string by user;
 test.concurrent("names in qualifiers are used and have to exist", async () => {
   const { errors } = await check(
     {
-      "e.ts": "export class MyError extends Error {}\nexport declare function feature(): boolean;\n",
+      "e.ts": "export class MyError extends Error {}\nexport declare function feature(...names: string[]): boolean;\n",
       "a.ts": `import type { MyError } from "./e";
 import { feature } from "./e";
 export declare function a(): void throws MyError;
-export declare const b: string when feature();
+export declare const b: string when feature("a\\"cwd", /* don't */ name);
+const cwd = 1, name = "a";
 export declare function c(): void throws Missing;
 `,
     },
     { noUnusedLocals: true },
   );
-  expect(errors).toEqual(["a.ts(5,42): error TS2304: Cannot find name 'Missing'."]);
+  expect(errors).toEqual([
+    "a.ts(5,7): error TS6133: 'cwd' is declared but its value is never read.",
+    "a.ts(6,42): error TS2304: Cannot find name 'Missing'.",
+  ]);
 });
 
 test.concurrent("an index signature without a type", async () => {

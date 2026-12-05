@@ -207,11 +207,21 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
-    /// False if the property can be missing.
-    pub(super) fn always_has(&mut self, obj: ExprId, name: Atom) -> bool {
+    /// Whether a spread of `obj` always sets the property.
+    pub(super) fn always_spreads(&mut self, obj: ExprId, name: Atom) -> bool {
         let ty = self.c.type_of_expr(self.file, obj);
-        let property = self.c.get_property_of_type(ty, name);
-        property.is_some_and(|(it, _)| !it.flags.contains(PropFlags::OPTIONAL))
+        let ty = self.c.apparent_type(ty);
+        let one = [ty];
+        let types = match self.c.data(ty) {
+            TypeData::Union(types) => types,
+            _ => &one[..],
+        };
+        types.iter().all(|&ty| {
+            let property = self.c.get_property_of_type(ty, name);
+            property.is_some_and(|(it, _)| {
+                !it.flags.contains(PropFlags::OPTIONAL) && self.c.is_spreadable_property(it)
+            })
+        })
     }
 
     /// The variable that `obj.name` is, if `obj` is a namespace.
@@ -300,11 +310,21 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     pub(super) fn assign(&mut self, target: ExprId, value: &Value) {
+        if let ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } = self.hir()[target].kind {
+            let object = self.expr(obj);
+            self.touch_expr(&object, obj, "a property write");
+        }
+        if let ExprKind::Index { index, .. } = self.hir()[target].kind {
+            let name = self.expr(index);
+            self.touch_expr(&name, index, "a property name");
+        }
+        self.assign_known(target, value);
+    }
+
+    /// The same for a target that has been evaluated.
+    pub(super) fn assign_known(&mut self, target: ExprId, value: &Value) {
         match self.hir()[target].kind {
             ExprKind::Ident(_) | ExprKind::Dot { .. } => {
-                if let ExprKind::Dot { obj, .. } = self.hir()[target].kind {
-                    self.expr(obj);
-                }
                 if let Some(reference) = self.reference_of(target) {
                     let mut value = value.clone();
                     if reference.1.is_empty() {
@@ -315,17 +335,15 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     self.state = state;
                 }
             }
-            ExprKind::Index { obj, index, .. } if self.name_of_index(index).is_some() => {
-                self.expr(obj);
+            ExprKind::Index { index, .. } if self.name_of_index(index).is_some() => {
                 if let Some(reference) = self.reference_of(target) {
                     let mut state = std::mem::take(&mut self.state);
                     self.assign_in(&mut state, reference, value.clone());
                     self.state = state;
                 }
             }
-            ExprKind::Index { obj, index, .. } => {
-                let mut known = self.expr(obj);
-                self.expr(index);
+            ExprKind::Index { obj, .. } => {
+                let mut known = self.value_of(obj);
                 if let Some(reference) = self.reference_of(obj) {
                     known.add_element(value);
                     let mut state = std::mem::take(&mut self.state);

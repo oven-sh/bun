@@ -283,10 +283,6 @@ const win32 = {
   matchesGlob: undefined! as $Node.Path["matchesGlob"],
 } as $Node.Win32Path;
 
-function posixCwd() {
-  return isWindows ? toForeignCwd(coerceToString(processCwd())) : processCwd();
-}
-
 /** `this` is the number that `tryResolvePosix` returned. */
 function finishResolvePosix(this: number, ...paths: any[]): string {
   if (this >= 0) {
@@ -294,10 +290,12 @@ function finishResolvePosix(this: number, ...paths: any[]): string {
     throw $ERR_INVALID_ARG_TYPE(`paths[${this}]`, "string", paths[this]);
   }
   if (meansCwd(paths)) {
-    const cwd = posixCwd();
+    let cwd = processCwd();
+    if (isWindows) cwd = toForeignCwd(coerceToString(cwd));
     if (coerceToString(cwd).$charCodeAt(0) === CHAR_FORWARD_SLASH) return cwd;
   }
-  return resolveWithCwdPosix.$apply(undefined, prepend(coerceToString(posixCwd()), paths));
+  const cwd = coerceToString(processCwd());
+  return resolveWithCwdPosix.$apply(undefined, prepend(isWindows ? toForeignCwd(cwd) : cwd, paths));
 }
 
 function joinConvertingPosix() {

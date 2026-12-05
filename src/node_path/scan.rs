@@ -92,7 +92,7 @@ pub(crate) fn count_seps<U: CodeUnit, const SEPARATOR: u8>(path: &[U]) -> usize 
     match U::units(path) {
         CodeUnits::U8(path) if SEPARATOR == SLASH => bun_highway::count_slashes(path),
         CodeUnits::U8(path) => bun_highway::count_backslashes(path),
-        CodeUnits::U16(path) => path.iter().filter(|unit| unit.eq_ascii(SEPARATOR)).count(),
+        CodeUnits::U16(path) => utf16::count(path, SEPARATOR),
     }
 }
 
@@ -100,8 +100,7 @@ pub(crate) fn count_seps<U: CodeUnit, const SEPARATOR: u8>(path: &[U]) -> usize 
 pub(crate) fn common_prefix_length<A: CodeUnit, B: CodeUnit>(a: &[A], b: &[B]) -> usize {
     match (A::units(a), B::units(b)) {
         (CodeUnits::U8(a), CodeUnits::U8(b)) => bun_highway::common_prefix_length(a, b),
-        _ => utf16::first_pair(a, b, |a, b| a.into() != b.into(), |_| true)
-            .unwrap_or_else(|| a.len().min(b.len())),
+        _ => utf16::common_prefix_length(a, b),
     }
 }
 
@@ -114,7 +113,7 @@ pub(crate) fn eql<A: CodeUnit, B: CodeUnit>(a: &[A], b: &[B]) -> bool {
 mod utf16 {
     use bun_paths::PathChar;
 
-    use crate::{DOT, dot_segment_len};
+    use crate::{CodeUnit, DOT, dot_segment_len};
 
     const LANES: usize = 16;
     const HALF: usize = LANES / 2;
@@ -150,7 +149,7 @@ mod utf16 {
 
     /// The first index at which `is(a[i], b[i])` and `confirm(i)` hold.
     #[inline(always)]
-    pub(super) fn first_pair<A: Copy, B: Copy>(
+    fn first_pair<A: Copy, B: Copy>(
         a: &[A],
         b: &[B],
         is: impl Fn(A, B) -> bool + Copy,
@@ -185,13 +184,25 @@ mod utf16 {
         first_confirmed(0, found, confirm)
     }
 
-    #[inline(always)]
+    // The scans stay out of line: a copy in each caller adds tens of KB to every executable.
+    #[inline(never)]
+    pub(super) fn common_prefix_length<A: CodeUnit, B: CodeUnit>(a: &[A], b: &[B]) -> usize {
+        first_pair(a, b, |a, b| a.into() != b.into(), |_| true)
+            .unwrap_or_else(|| a.len().min(b.len()))
+    }
+
+    #[inline(never)]
+    pub(super) fn count(text: &[u16], ascii: u8) -> usize {
+        text.iter().filter(|unit| unit.eq_ascii(ascii)).count()
+    }
+
+    #[inline(never)]
     pub(super) fn first(text: &[u16], is: impl Fn(u16) -> bool + Copy) -> Option<usize> {
         first_pair(text, text, |unit, _| is(unit), |_| true)
     }
 
     /// Also stops where `is_stop` holds, except at the last unit.
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn index_of_untidy_sep<const SEPARATOR: u8>(
         path: &[u16],
         is_stop: impl Fn(u16) -> bool + Copy,
@@ -212,7 +223,7 @@ mod utf16 {
         )
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn last(text: &[u16], is: impl Fn(u16) -> bool + Copy) -> Option<usize> {
         let is_pair = |unit, _| is(unit);
         let mut rest = text;

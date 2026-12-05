@@ -7,7 +7,7 @@ use bun_paths::PathChar;
 use crate::normalize_string::normalize_string;
 use crate::{
     BACKSLASH, COLON, CodeUnit, DOT, JoinedSize, Origin, Output, ParsedRanges, PathArgs, Relative,
-    ResolveStep, Result, SLASH, Scratch, append_joined, byte_at, dot_segment_len,
+    ResolveStep, Resolved, Result, SLASH, Scratch, append_joined, byte_at, dot_segment_len,
     last_index_of_sep_in, len_without_trailing_sep, scan, to_utf16_in, unicode, without_suffix,
 };
 
@@ -318,16 +318,16 @@ fn has_colon_before_sep_or_end<U: CodeUnit>(path: &[U]) -> bool {
 pub fn join<'s, P: PathArgs>(
     paths: P,
     scratch: &'s mut Scratch,
-) -> Result<Option<Output<'s>>, P::Error> {
+) -> Result<Option<CodeUnits<'s>>, P::Error> {
     let size = JoinedSize::of_non_empty(paths)?;
     Ok(if size.len == 0 {
         None
     } else if size.is_16bit {
         let joined = concat_args(paths, size, scratch)?.normalize();
-        Some(Output::Built(CodeUnits::U16(joined)))
+        Some(CodeUnits::U16(joined))
     } else {
         let joined = concat_args(paths, size, scratch)?.normalize();
-        Some(Output::Built(CodeUnits::U8(joined)))
+        Some(CodeUnits::U8(joined))
     })
 }
 
@@ -335,16 +335,16 @@ pub fn join<'s, P: PathArgs>(
 pub fn join_unnormalized<'s, P: PathArgs>(
     paths: P,
     scratch: &'s mut Scratch,
-) -> Result<Option<Output<'s>>, P::Error> {
+) -> Result<Option<CodeUnits<'s>>, P::Error> {
     let size = JoinedSize::of_non_empty(paths)?;
     Ok(if size.len == 0 {
         None
     } else if size.is_16bit {
         let joined = concat_args(paths, size, scratch)?;
-        Some(Output::Built(CodeUnits::U16(joined.into_path())))
+        Some(CodeUnits::U16(joined.into_path()))
     } else {
         let joined = concat_args(paths, size, scratch)?;
-        Some(Output::Built(CodeUnits::U8(joined.into_path())))
+        Some(CodeUnits::U8(joined.into_path()))
     })
 }
 
@@ -516,7 +516,7 @@ pub fn resolve<'s, P: PathArgs>(
     cwd: Option<CodeUnits<'_>>,
     paths: P,
     scratch: &'s mut Scratch,
-) -> Result<ResolveStep<Output<'s>>, P::Error> {
+) -> Result<ResolveStep<Resolved<'s>>, P::Error> {
     let mut state = ResolveState {
         size: JoinedSize::default(),
         device: Device::None,
@@ -532,7 +532,7 @@ pub fn resolve<'s, P: PathArgs>(
             continue;
         }
         if state.size.len == 0 && match_code_units!(path, |path| is_trivially_resolved(path)) {
-            return Ok(ResolveStep::Done(Output::Arg(index)));
+            return Ok(ResolveStep::Done(Resolved::Arg(index)));
         }
         if state.accumulate(path, Some(index)).is_some() {
             state.first_arg = index;
@@ -553,7 +553,7 @@ pub fn resolve<'s, P: PathArgs>(
             (Some(cwd), _) => state.cwd_tail = state.accumulate(cwd, None),
         }
     }
-    Ok(ResolveStep::Done(Output::Built(if state.size.is_16bit {
+    Ok(ResolveStep::Done(Resolved::Built(if state.size.is_16bit {
         CodeUnits::U16(state.build(cwd, paths, scratch)?)
     } else {
         CodeUnits::U8(state.build(cwd, paths, scratch)?)
@@ -636,8 +636,8 @@ fn resolve_without_cwd<'s>(
     scratch: &'s mut Scratch,
 ) -> Result<Option<(CodeUnits<'s>, Origin)>> {
     Ok(match resolve(None, &[path][..], scratch)? {
-        ResolveStep::Done(Output::Built(resolved)) => Some((resolved, Origin::Scratch)),
-        ResolveStep::Done(_) => Some((path, Origin::Arg)),
+        ResolveStep::Done(Resolved::Built(resolved)) => Some((resolved, Origin::Scratch)),
+        ResolveStep::Done(Resolved::Arg(_)) => Some((path, Origin::Arg)),
         ResolveStep::NeedsCwd | ResolveStep::NeedsDriveCwd(_) => None,
     })
 }

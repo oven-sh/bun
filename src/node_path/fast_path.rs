@@ -6,7 +6,7 @@ use bun_core::strings::CodeUnits;
 use bun_core::vec::BorrowedBuf;
 
 use crate::win32::Padded;
-use crate::{BACKSLASH, Origin, Output, PathArgs, ResolveStep, SLASH, posix, win32};
+use crate::{BACKSLASH, Origin, Output, PathArgs, ResolveStep, Resolved, SLASH, posix, win32};
 
 const CAPACITY: usize = 512;
 
@@ -147,7 +147,7 @@ pub fn resolve<const WIN32: bool, P: PathArgs>(
     cwd: impl Fn() -> Result<Option<P::Guard>, P::Error>,
     paths: P,
     buffer: &mut StackBuffer,
-) -> Result<Option<ResolveStep<Output<'_>>>, P::Error> {
+) -> Result<Option<ResolveStep<Resolved<'_>>>, P::Error> {
     let (mut first_relative, mut relative_len) = (paths.len(), 0);
     let base = loop {
         if first_relative == 0 {
@@ -163,7 +163,7 @@ pub fn resolve<const WIN32: bool, P: PathArgs>(
         let path = or_bail!(latin1(P::units(&guard)));
         if let PlainRoot::FullyQualified = or_bail!(plain_root::<WIN32>(path)) {
             if relative_len == 0 && is_trivially_resolved::<WIN32>(path) {
-                return Ok(Some(ResolveStep::Done(Output::Arg(first_relative - 1))));
+                return Ok(Some(ResolveStep::Done(Resolved::Arg(first_relative - 1))));
             }
             break guard;
         }
@@ -182,7 +182,7 @@ pub fn resolve<const WIN32: bool, P: PathArgs>(
         }
     }
     let resolved = resolve_in_place::<WIN32>(joined.into_filled_mut(), None);
-    Ok(Some(ResolveStep::Done(Output::Built(CodeUnits::U8(
+    Ok(Some(ResolveStep::Done(Resolved::Built(CodeUnits::U8(
         resolved,
     )))))
 }

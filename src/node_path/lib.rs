@@ -88,7 +88,7 @@ impl CodeUnit for u16 {
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn append_latin1_as_utf16(to: &mut BorrowedCursor<'_, u16>, latin1: &[u8]) {
     let mut utf16 = [0; 32];
     for block in latin1.chunks(utf16.len()) {
@@ -135,6 +135,7 @@ impl<'p> PathArgs for &[CodeUnits<'p>] {
 }
 
 /// The path that a function returns.
+#[derive(Clone)]
 pub enum Output<'s> {
     Arg(usize),
     ArgSlice(usize, Range<usize>),
@@ -144,6 +145,22 @@ pub enum Output<'s> {
 
 impl Output<'static> {
     const DOT: Self = Output::Built(CodeUnits::U8(b"."));
+}
+
+/// The cases of [`Output`] that `resolve` has, so that its callers get no code for the others.
+pub enum Resolved<'s> {
+    Arg(usize),
+    Built(CodeUnits<'s>),
+}
+
+impl<'s> From<Resolved<'s>> for Output<'s> {
+    #[inline(always)]
+    fn from(resolved: Resolved<'s>) -> Self {
+        match resolved {
+            Resolved::Arg(index) => Output::Arg(index),
+            Resolved::Built(text) => Output::Built(text),
+        }
+    }
 }
 
 pub enum ResolveStep<T> {
@@ -173,6 +190,7 @@ impl<T> ResolveStep<T> {
 }
 
 /// `count` times "..", joined by `separator`, then `rest`.
+#[derive(Clone)]
 pub struct DotDots<'s> {
     count: usize,
     separator: u8,

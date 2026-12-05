@@ -63,7 +63,7 @@ test("a server answers alike from both texts", async () => {
 
 test("node:path calls what a script has replaced from both texts", async () => {
   const { plain, second, first } = await printedInThreeWays(
-    join(parallel, "what-node-path-brings", "what-a-script-has-replaced-is-called-beside-node-http.js"),
+    join(parallel, "what-node-path-brings", "what-a-script-has-replaced-is-called.js"),
   );
   expect(plain.exitCode).toBe(0);
   expect(first).toEqual(plain);

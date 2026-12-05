@@ -189,6 +189,16 @@ fn to_detached_js_string<'a>(
     text.detached_substring(heap, range.unwrap_or_else(|| 0..text.units().len()))
 }
 
+/// `clone` reads field by field. A move is one wide copy, which waits for the stores that have just written `output`.
+#[inline(never)]
+fn relative_to_js_string<'a>(
+    heap: &JsHeap<'a>,
+    args: &[JsStr<'a>; 2],
+    output: &Output<'_>,
+) -> StrResult<'a> {
+    to_detached_js_string(heap, args, output.clone())
+}
+
 /// The receiver conversion of `String.prototype` methods, for what a replaced function returned.
 #[inline(always)]
 fn coerce_to_string<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> StrResult<'a> {
@@ -322,10 +332,8 @@ fn join_normalized<'a, const WIN32: bool>(
     }
     out_of_line(|| {
         let mut scratch = Scratch::new();
-        let output = platform_call!(WIN32, join(Args { heap, paths }, &mut scratch))?;
-        Ok(output
-            .map(|output| to_js_string(heap, paths, output))
-            .transpose()?)
+        let joined = platform_call!(WIN32, join(Args { heap, paths }, &mut scratch))?;
+        Ok(joined.map(|text| create_string(heap, text)).transpose()?)
     })
 }
 
@@ -346,7 +354,7 @@ fn join_unnormalized<'a, const WIN32: bool>(
     let mut scratch = Scratch::new();
     platform_call!(WIN32, join_unnormalized(Args { heap, paths }, &mut scratch))
         .map_err(|error| error.into_js_error(heap))?
-        .map(|output| to_js_string(heap, paths, output))
+        .map(|text| create_string(heap, text))
         .transpose()
 }
 
@@ -388,10 +396,11 @@ fn try_relative<'a, const WIN32: bool>(
     out_of_line(|| {
         let (args, mut scratch) = ([from, to], Scratch::new());
         let (from, to) = (from.characters(heap)?, to.characters(heap)?);
-        platform_call!(WIN32, relative(from.units(), to.units(), &mut scratch))
-            .map_err(|error| to_js_error(heap, error))?
-            .map(|output| to_detached_js_string(heap, &args, output))
-            .transpose()
+        match platform_call!(WIN32, relative(from.units(), to.units(), &mut scratch)) {
+            Ok(Some(ref output)) => Ok(Some(relative_to_js_string(heap, &args, output)?)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(to_js_error(heap, error)),
+        }
     })
 }
 
@@ -407,7 +416,7 @@ fn relative_of_resolved<'a, const WIN32: bool>(
     } else {
         posix::relative_of_resolved(from.units(), to.units())
     };
-    to_detached_js_string(heap, &args, output)
+    relative_to_js_string(heap, &args, &output)
 }
 
 #[inline(always)]
@@ -510,7 +519,7 @@ fn resolve_step<'a, const WIN32: bool>(
     if let Some(step) = fast_path::resolve::<WIN32, _>(cwd, Args { heap, paths }, &mut buffer)? {
         return Ok(step.try_map(
             #[inline(always)]
-            |output| to_detached_js_string(heap, paths, output),
+            |resolved| to_detached_js_string(heap, paths, resolved.into()),
         )?);
     }
     out_of_line(|| {
@@ -523,7 +532,7 @@ fn resolve_step<'a, const WIN32: bool>(
         }
         Ok(step?.try_map(
             #[inline(always)]
-            |output| to_detached_js_string(heap, paths, output),
+            |resolved| to_detached_js_string(heap, paths, resolved.into()),
         )?)
     })
 }
@@ -561,12 +570,12 @@ fn resolve_with_cwd<'a, const WIN32: bool>(
     };
     let step = fast_path::resolve::<WIN32, _>(load_cwd, args, &mut buffer);
     if let Some(step) = step.map_err(|error| error.into_js_error(heap))? {
-        return to_js_string(heap, paths, step.unwrap_done());
+        return to_js_string(heap, paths, step.unwrap_done().into());
     }
     let (cwd, mut scratch) = (cwd.characters(heap)?, Scratch::new());
     let step = platform_call!(WIN32, resolve(Some(cwd.units()), args, &mut scratch));
     let step = step.map_err(|error| error.into_js_error(heap))?;
-    to_js_string(heap, paths, step.unwrap_done())
+    to_js_string(heap, paths, step.unwrap_done().into())
 }
 
 #[inline(always)]
@@ -683,7 +692,9 @@ pub(crate) fn resolve_with_real_cwd<'a>(
     let heap = &cx.heap;
     let (args, mut scratch) = (Args { heap, paths }, Scratch::new());
     let drive_cwd = match platform_call!(HOST_IS_WIN32, resolve(None, args, &mut scratch)) {
-        Ok(ResolveStep::Done(output)) => return to_detached_js_string(heap, paths, output),
+        Ok(ResolveStep::Done(resolved)) => {
+            return to_detached_js_string(heap, paths, resolved.into());
+        }
         Ok(ResolveStep::NeedsCwd) => None,
         Ok(ResolveStep::NeedsDriveCwd(letter)) => drive_cwd(heap, letter)?,
         Err(ArgError::NotAString { index }) => {

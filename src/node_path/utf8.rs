@@ -4,7 +4,7 @@ use bun_core::UnwrapOrOom;
 use bun_core::strings::{self, CodeUnits};
 use bun_paths::fs::FileSystem;
 
-use crate::{Output, ResolveStep, Result, Scratch};
+use crate::{Output, ResolveStep, Resolved, Result, Scratch};
 
 /// The working directory as of startup or the last `process.chdir()`, even if a script replaces `process.cwd`.
 pub fn real_cwd() -> &'static [u8] {
@@ -35,8 +35,8 @@ fn into_bytes(output: Output<'_>, args: &[CodeUnits<'_>]) -> Vec<u8> {
     }
 }
 
-fn step_into_bytes(step: Result<ResolveStep<Output<'_>>>, args: &[CodeUnits<'_>]) -> Vec<u8> {
-    into_bytes(step.unwrap_or_oom().unwrap_done(), args)
+fn step_into_bytes(step: Result<ResolveStep<Resolved<'_>>>, args: &[CodeUnits<'_>]) -> Vec<u8> {
+    into_bytes(step.unwrap_or_oom().unwrap_done().into(), args)
 }
 
 pub mod posix {
@@ -57,7 +57,7 @@ pub mod posix {
         let paths = &paths.map(CodeUnits::U8)[..];
         let mut scratch = Scratch::new();
         let joined = posix::join(paths, &mut scratch).unwrap_or_oom();
-        into_bytes(joined.unwrap_or(Output::DOT), paths)
+        into_bytes(joined.map_or(Output::DOT, Output::Built), paths)
     }
 
     pub fn resolve<const N: usize>(paths: [&[u8]; N]) -> Vec<u8> {
@@ -68,7 +68,7 @@ pub mod posix {
         let (mut scratch, mut cwd_scratch) = (Scratch::new(), Scratch::new());
         if let ResolveStep::Done(output) = posix::resolve(None, paths, &mut scratch).unwrap_or_oom()
         {
-            return into_bytes(output, paths);
+            return into_bytes(output.into(), paths);
         }
         let mut cwd = real_cwd();
         if cfg!(windows) {
@@ -119,7 +119,7 @@ pub mod win32 {
         with_code_units(paths, |args| {
             let mut scratch = Scratch::new();
             let joined = win32::join(args, &mut scratch).unwrap_or_oom();
-            into_bytes(joined.unwrap_or(Output::DOT), args)
+            into_bytes(joined.map_or(Output::DOT, Output::Built), args)
         })
     }
 
@@ -131,7 +131,7 @@ pub mod win32 {
     fn resolve_slice(paths: &[CodeUnits<'_>]) -> Vec<u8> {
         let mut scratch = Scratch::new();
         let drive_cwd = match win32::resolve(None, paths, &mut scratch).unwrap_or_oom() {
-            ResolveStep::Done(output) => return into_bytes(output, paths),
+            ResolveStep::Done(output) => return into_bytes(output.into(), paths),
             ResolveStep::NeedsCwd => None,
             ResolveStep::NeedsDriveCwd(letter) => win32::drive_cwd(letter),
         };

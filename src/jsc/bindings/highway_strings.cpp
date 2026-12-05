@@ -651,20 +651,26 @@ static HWY_INLINE size_t IndexOfUntidySeparatorBy(D d, const uint8_t* HWY_RESTRI
     }
 }
 
+// Every target but the static one needs a path that is longer than this.
+static constexpr size_t kMostLanesForUntidySeparator = 32;
+
 template<uint8_t separator, bool stops_at_slash_or_colon>
 static HWY_INLINE size_t IndexOfUntidySeparator(const uint8_t* HWY_RESTRICT path, size_t len)
 {
-    const hn::CappedTag<uint8_t, 32> d32;
-    const hn::CappedTag<uint8_t, 16> d16;
+    const hn::CappedTag<uint8_t, kMostLanesForUntidySeparator> d;
+#if HWY_TARGET != HWY_STATIC_TARGET
+    ASSERT(len > kMostLanesForUntidySeparator);
+    return IndexOfUntidySeparatorBy<separator, stops_at_slash_or_colon>(d, path, len);
+#else
     const hn::CappedTag<uint8_t, 8> d8;
-    if (len > hn::Lanes(d32)) return IndexOfUntidySeparatorBy<separator, stops_at_slash_or_colon>(d32, path, len);
-    if (hn::Lanes(d16) < hn::Lanes(d32) && len > hn::Lanes(d16)) return IndexOfUntidySeparatorBy<separator, stops_at_slash_or_colon>(d16, path, len);
+    if (len > hn::Lanes(d)) return IndexOfUntidySeparatorBy<separator, stops_at_slash_or_colon>(d, path, len);
     if (len > hn::Lanes(d8)) return IndexOfUntidySeparatorBy<separator, stops_at_slash_or_colon>(d8, path, len);
     for (size_t at = 0; at + 1 < len; ++at) {
         if (stops_at_slash_or_colon && IsSlashOrColon(path[at])) return at;
         if (path[at] == separator && IsUntidyPathPartAt<separator>(path, len, at + 1)) return at;
     }
     return stops_at_slash_or_colon && len != 0 && IsSlashOrColon(path[len - 1]) ? len - 1 : len;
+#endif
 }
 
 // Index of the first '/' in front of a part that is empty, "." or "..", or `len` if there is none.
@@ -2941,22 +2947,22 @@ size_t highway_last_index_of_any_char(const uint8_t* HWY_RESTRICT text, size_t t
     return BUN_HWY_DISPATCH(LastIndexOfAnyCharImpl)(text, text_len, chars, chars_len);
 }
 
-// Up to 32 bytes no target has a wider vector to use, and the call through the table is what would cost.
+// Only the static target has code for a short path: no other has a wider vector for it, and the call through the table is what would cost.
 size_t highway_index_of_untidy_slash(const uint8_t* HWY_RESTRICT path, size_t len)
 {
-    if (len <= 32) return HWY_STATIC_DISPATCH(IndexOfUntidySlashImpl)(path, len);
+    if (len <= HWY_NAMESPACE::kMostLanesForUntidySeparator) return HWY_STATIC_DISPATCH(IndexOfUntidySlashImpl)(path, len);
     return BUN_HWY_DISPATCH(IndexOfUntidySlashImpl)(path, len);
 }
 
 size_t highway_index_of_untidy_backslash(const uint8_t* HWY_RESTRICT path, size_t len)
 {
-    if (len <= 32) return HWY_STATIC_DISPATCH(IndexOfUntidyBackslashImpl)(path, len);
+    if (len <= HWY_NAMESPACE::kMostLanesForUntidySeparator) return HWY_STATIC_DISPATCH(IndexOfUntidyBackslashImpl)(path, len);
     return BUN_HWY_DISPATCH(IndexOfUntidyBackslashImpl)(path, len);
 }
 
 size_t highway_index_of_untidy_backslash_or_slash_or_colon(const uint8_t* HWY_RESTRICT path, size_t len)
 {
-    if (len <= 32) return HWY_STATIC_DISPATCH(IndexOfUntidyBackslashOrSlashOrColonImpl)(path, len);
+    if (len <= HWY_NAMESPACE::kMostLanesForUntidySeparator) return HWY_STATIC_DISPATCH(IndexOfUntidyBackslashOrSlashOrColonImpl)(path, len);
     return BUN_HWY_DISPATCH(IndexOfUntidyBackslashOrSlashOrColonImpl)(path, len);
 }
 

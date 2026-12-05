@@ -5741,8 +5741,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let rounds: Guarded<Vec<RoundReport>> = Guarded::new(Vec::new());
     // The files of the discarded tasks.
     let lost: Guarded<Vec<usize>> = Guarded::new(Vec::new());
-    // The files of which a part has given up at a limit, as indexes into `to_check`.
-    let gave_up_in_parts: Guarded<Vec<usize>> = Guarded::new(Vec::new());
     let note_cycles_entered = file_work
         .filter(|work| !(work.is_last_pass)())
         .and_then(|work| work.note_cycles_entered);
@@ -6203,7 +6201,18 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         checker.set_first_in_round(order.2);
                         checker.set_requested(work.requested_while_asked(program.files, file));
                         checker.begin_questions(file);
-                        ask(&mut checker, part);
+                        checker.leave_depth_limit_unreported(is_last_round);
+                        checker.allow_refused_instantiations_of_next_file();
+                        loop {
+                            ask(&mut checker, part);
+                            if !is_last_round
+                                || checker.compute_refused_instantiations()
+                                    != RefusedInstantiations::Computed
+                            {
+                                break;
+                            }
+                        }
+                        checker.leave_depth_limit_unreported(false);
                         if checker.has_unshared_variances() {
                             part_has_unshared_variances.store(true, Ordering::Relaxed);
                         }
@@ -6220,13 +6229,17 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         drop(reading);
                         bun_sema::session::give_back_free_memory();
                     };
-                    host.parallel_while(count, &ask_part, meanwhile);
+                    if is_last_round {
+                        (0..count).for_each(ask_part);
+                        meanwhile();
+                    } else {
+                        host.parallel_while(count, &ask_part, meanwhile);
+                    }
                     !was_discarded.into_inner()
                 };
                 let parts_of_visit = PartsOfVisit {
                     run: &run_parts,
                     in_parallel: &|count, work| host.parallel(count, work),
-                    has_given_up: is_last_round && gave_up_in_parts.lock().contains(&index),
                 };
                 let passes_over_depth_limit = file_work.is_some() && is_last_round;
                 checker.leave_depth_limit_unreported(passes_over_depth_limit);
@@ -6317,9 +6330,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     }
                     // A limit that a part has reached is one of the visit: the file waits for the last round.
                     let has_part_given_up = has_part_given_up.into_inner();
-                    if has_part_given_up {
-                        gave_up_in_parts.lock().push(index);
-                    }
                     let can_recheck_early = checker.can_recheck_early() && !has_part_given_up;
                     let recheck_when_first = !can_recheck_early
                         && (checker.has_unshared_variances()

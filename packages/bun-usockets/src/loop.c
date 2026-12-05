@@ -614,6 +614,7 @@ static const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, 
 
 extern void Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
+extern void Bun__CPUProfiler__setIdle(void * _Nonnull jsc_vm, int is_idle);
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
@@ -638,7 +639,8 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts);
 
     const unsigned int had_wakeups = __atomic_exchange_n(&loop->pending_wakeups, 0, __ATOMIC_ACQUIRE);
-    int will_idle_inside_event_loop = had_wakeups == 0 && (!timeout || (timeout->tv_nsec != 0 || timeout->tv_sec != 0));
+    const int has_time_to_wait = !timeout || (timeout->tv_nsec != 0 || timeout->tv_sec != 0);
+    int will_idle_inside_event_loop = had_wakeups == 0 && has_time_to_wait;
     /* `now_ns` is the reading the JS side took to pick `timeout`
      * (timer::All::get_timeout), reused here to rate-limit the idle sweep; 0
      * if it had none to share. */
@@ -647,7 +649,8 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
 
     /* Must come after everything that can change a poll. */
-    if (us_internal_loop_prepare_wait(loop))
+    const int has_work = us_internal_loop_prepare_wait(loop);
+    if (has_work)
         will_idle_inside_event_loop = 0;
 
     /* The scavenger sweeps our heaps while we are in the kernel. Must come after
@@ -667,8 +670,19 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         }
     }
 
+#ifdef __APPLE__
+    const int may_block = will_idle_inside_event_loop;
+#else
+    /* had_wakeups also counts a wakeup that ended the previous wait. */
+    const int may_block = has_time_to_wait && !has_work;
+#endif
+    if (may_block && loop->data.jsc_vm)
+        Bun__CPUProfiler__setIdle(loop->data.jsc_vm, 1);
+
     us_internal_loop_wait(loop, timeout, now_ns, will_idle_inside_event_loop);
 
+    if (may_block && loop->data.jsc_vm)
+        Bun__CPUProfiler__setIdle(loop->data.jsc_vm, 0);
     /* Before anything can allocate again. */
     if (handed_off)
         mi_on_thread_idle_end();

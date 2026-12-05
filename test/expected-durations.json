@@ -52745,6 +52745,10 @@
     "windows": 190,
     "windows-aarch64": 230
   },
+  "cli/check/members-of-default-exported-namespaces.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/members-of-large-unions-that-are-filtered.test.ts": {
     "default": 450,
     "asan": 746,

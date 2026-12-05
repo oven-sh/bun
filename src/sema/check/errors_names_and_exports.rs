@@ -82,7 +82,11 @@ impl Checker<'_, '_> {
             else {
                 return;
             };
-            if !files.flags(resolved).intersects(SymFlags::NAMESPACE) {
+            // A local symbol has none of the exports of its `exportSymbol`, whose meanings count where it is found.
+            if !files
+                .flags(resolved)
+                .intersects(SymFlags::NAMESPACE | SymFlags::EXPORT_VALUE)
+            {
                 return;
             }
             let is_last = i + 1 == names.len();

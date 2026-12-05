@@ -172,6 +172,12 @@ impl DirInfo {
         self.flags.contains(Flags::InsideNodeModules)
     }
 
+    /// Is there a "package.json" file, whether or not it was read?
+    #[inline]
+    pub(crate) fn has_package_json_file(&self) -> bool {
+        self.flags.contains(Flags::HasPackageJsonFile)
+    }
+
     pub(crate) fn get_file_descriptor(&self) -> Fd {
         if FeatureFlags::STORE_FILE_DESCRIPTORS {
             // Scalar field read; see `get_entries_const` for the contract.
@@ -333,6 +339,8 @@ bitflags::bitflags! {
         /// This directory has a node_modules subdirectory
         const HasNodeModules    = 1 << 1;
         const InsideNodeModules = 1 << 2;
+        /// This directory has a package.json file, which may not parse
+        const HasPackageJsonFile = 1 << 3;
     }
 }
 impl Flags {

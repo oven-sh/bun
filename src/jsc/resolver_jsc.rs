@@ -3,13 +3,41 @@
 
 use crate::HostReturn as _;
 
+use crate::virtual_machine::VirtualMachine;
 use crate::{JSGlobalObject, JSValue};
 use bun_core::String as BunString;
 use bun_paths::Path;
+use bun_resolver::{DirInfoRef, Resolver};
 
 pub(crate) fn node_module_paths(path: &BunString) -> Vec<BunString> {
     crate::mark_binding!();
     node_module_paths_list(path, false)
+}
+
+pub(crate) fn package_json_of_package(dir: &[u8], name: &[u8]) -> Option<BunString> {
+    with_resolver(|resolver| resolver.find_package_dir(dir, name)).map(package_json_in)
+}
+
+pub(crate) fn closest_package_json(dir: &[u8]) -> Option<BunString> {
+    with_resolver(|resolver| resolver.find_closest_package_json_dir(dir)).map(package_json_in)
+}
+
+fn package_json_in(dir: DirInfoRef) -> BunString {
+    BunString::clone_utf8(&Path::from_parts(&[dir.abs_path, b"package.json"]))
+}
+
+// A package.json that does not parse is still found, so keep its parse error out of the VM's log.
+fn with_resolver<T>(lookup: impl FnOnce(&mut Resolver) -> T) -> T {
+    let transpiler = &VirtualMachine::get().transpiler;
+    let mut log = bun_ast::Log::init();
+    // SAFETY: the VM and its resolver outlive this call, and this is dropped before `log`.
+    let _restore_log = unsafe {
+        Resolver::scoped_log(
+            &raw mut (*transpiler.as_ptr()).resolver,
+            core::ptr::NonNull::from(&mut log),
+        )
+    };
+    transpiler.with_mut(|t| lookup(&mut t.resolver))
 }
 
 #[unsafe(no_mangle)]

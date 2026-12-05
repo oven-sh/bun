@@ -1685,3 +1685,127 @@ console.log("survived", require("./late.js"));`,
     expect(exitCode).toBe(0);
   });
 });
+
+describe.concurrent("findPackageJSON", () => {
+  const manifest = (fields = {}) => JSON.stringify(fields);
+  const tree = {
+    "app/package.json": manifest({ name: "app", exports: "./index.js" }),
+    "app/index.js": "",
+    "app/src/file.js": "",
+    "app/src/nested/package.json": manifest({ type: "module" }),
+    "app/src/nested/file.js": "",
+    "app/node_modules/dep/package.json": manifest({ name: "dep", main: "lib/main.js" }),
+    "app/node_modules/dep/lib/main.js": "",
+    "app/node_modules/dep/lib/package.json": manifest({ type: "commonjs" }),
+    "app/node_modules/types-only/package.json": manifest({ name: "types-only", types: "index.d.ts" }),
+    "app/node_modules/subpaths-only/package.json": manifest({ name: "subpaths-only", exports: { "./a": "./a.js" } }),
+    "app/node_modules/@scope/pkg/package.json": manifest({ name: "@scope/pkg" }),
+    "app/node_modules/no-manifest/index.js": "",
+    "app/node_modules/unparseable/package.json": "{",
+    "node_modules/above/package.json": manifest({ name: "above" }),
+  };
+  const fromFile = (root, specifier) =>
+    Module.findPackageJSON(specifier, Bun.pathToFileURL(path.join(root, "app/src/file.js")));
+
+  // A bare specifier names the package's directory, whatever its package.json holds.
+  test.each([
+    ["dep", "app/node_modules/dep/package.json"],
+    ["dep/lib/main.js", "app/node_modules/dep/package.json"],
+    ["dep/missing", "app/node_modules/dep/package.json"],
+    ["types-only", "app/node_modules/types-only/package.json"],
+    ["subpaths-only", "app/node_modules/subpaths-only/package.json"],
+    ["@scope/pkg", "app/node_modules/@scope/pkg/package.json"],
+    ["@scope/pkg/x", "app/node_modules/@scope/pkg/package.json"],
+    ["no-manifest", "app/node_modules/no-manifest/package.json"],
+    ["unparseable", "app/node_modules/unparseable/package.json"],
+    ["above", "node_modules/above/package.json"],
+    ["app", "app/package.json"],
+  ])("bare specifier %s", (specifier, expected) => {
+    using dir = tempDir("find-package-json-bare", tree);
+    expect(fromFile(String(dir), specifier)).toBe(path.join(String(dir), expected));
+  });
+
+  // A path finds the closest package.json, starting from its parent unless it ends with a separator.
+  test.each([
+    [".", "app/package.json"],
+    ["..", "app/package.json"],
+    ["./", "app/package.json"],
+    ["./nested", "app/package.json"],
+    ["./nested/", "app/src/nested/package.json"],
+    ["./nested/file.js", "app/src/nested/package.json"],
+    ["../node_modules/dep/lib/main.js", "app/node_modules/dep/lib/package.json"],
+    // Node returns the path it was given here, against its documented `string | undefined`:
+    // https://github.com/nodejs/node/blob/v24.19.0/lib/internal/modules/package_json_reader.js#L44-L54
+    ["../node_modules/dep", undefined],
+  ])("relative specifier %s", (specifier, expected) => {
+    using dir = tempDir("find-package-json-relative", tree);
+    const found = fromFile(String(dir), specifier);
+    expect(found).toBe(expected && path.toNamespacedPath(path.join(String(dir), expected)));
+  });
+
+  test("a file URL needs no base", () => {
+    using dir = tempDir("find-package-json-url", tree);
+    const target = Bun.pathToFileURL(path.join(String(dir), "app/src/nested/file.js")).href;
+    expect(Module.findPackageJSON(target)).toBe(
+      path.toNamespacedPath(path.join(String(dir), "app/src/nested/package.json")),
+    );
+  });
+
+  test.each([
+    ["missing", "ERR_MODULE_NOT_FOUND", "Cannot find package 'missing' imported from <file>"],
+    ["./nope.js", "ERR_MODULE_NOT_FOUND", "Cannot find module '<dir>nope.js' imported from <file>"],
+    [".dep", "ERR_INVALID_MODULE_SPECIFIER", 'Invalid module ".dep" is not a valid package name imported from <file>'],
+    ["%2e", "ERR_INVALID_MODULE_SPECIFIER", 'Invalid module "%2e" is not a valid package name imported from <file>'],
+    [
+      "@scope",
+      "ERR_INVALID_MODULE_SPECIFIER",
+      'Invalid module "@scope" is not a valid package name imported from <file>',
+    ],
+    ["node:fs", "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file"],
+    ["https://example.com/a.js", "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file"],
+  ])("%s throws %s", (specifier, code, message) => {
+    using dir = tempDir("find-package-json-errors", tree);
+    const file = path.join(String(dir), "app/src/file.js");
+    const expected = message.replace("<file>", file).replace("<dir>", path.dirname(file) + path.sep);
+    expect(() => fromFile(String(dir), specifier)).toThrow(expect.objectContaining({ code, message: expected }));
+  });
+
+  test("a bare specifier needs a file base", () => {
+    expect(() => Module.findPackageJSON("dep")).toThrow(expect.objectContaining({ code: "ERR_INVALID_URL" }));
+  });
+
+  test("has the length of Node's function", () => {
+    expect(Module.findPackageJSON).toHaveLength(1);
+  });
+
+  test("finds package.json files from a compiled executable", async () => {
+    using dir = tempDir("find-package-json-compile", {
+      "package.json": manifest({ name: "app" }),
+      "node_modules/dep/package.json": manifest({ name: "dep" }),
+      "entry.js": `
+        const { findPackageJSON } = require("node:module");
+        const base = require("node:url").pathToFileURL(process.cwd() + "/");
+        console.log(JSON.stringify([findPackageJSON("./entry.js", base), findPackageJSON("dep", base)]));
+      `,
+    });
+    const cwd = String(dir);
+    const executable = path.join(cwd, isWindows ? "app.exe" : "app");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "entry.js", "--outfile", executable],
+      cwd,
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, buildStderr, buildExitCode] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    expect({ buildStderr, buildExitCode }).toEqual({ buildStderr: "", buildExitCode: 0 });
+
+    await using proc = Bun.spawn({ cmd: [executable], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ found: JSON.parse(stdout), stderr, exitCode }).toEqual({
+      found: [path.toNamespacedPath(path.join(cwd, "package.json")), path.join(cwd, "node_modules/dep/package.json")],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});

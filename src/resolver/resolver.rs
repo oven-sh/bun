@@ -289,6 +289,12 @@ fn abs_path_in<'b>(path: &'b mut AbsPath, parts: &[&[u8]]) -> Option<&'b mut Abs
     Some(path)
 }
 
+fn closest_package_json_dir(info: DirInfoRef) -> Option<DirInfoRef> {
+    std::iter::successors(Some(info), |dir| dir.get_parent())
+        .take_while(|dir| !dir.is_node_modules())
+        .find(|dir| dir.has_package_json_file())
+}
+
 fn with_suffix_in<'b>(
     path: &'b mut StackPath<MAX_PATH_BYTES>,
     name: &[u8],
@@ -2471,7 +2477,7 @@ impl<'a> Resolver<'a> {
         let mut source_dir_info: DirInfoRef = match self.dir_info_cached(source_dir) {
             Err(_) => return ResultUnion::NotFound,
             Ok(Some(d)) => d,
-            Ok(None) => 'dir: {
+            Ok(None) => {
                 // It is possible to resolve with a source file that does not exist:
                 // A. Bundler plugin refers to a non-existing `resolveDir`.
                 // B. `createRequire()` is called with a path that does not exist. This was
@@ -2496,19 +2502,12 @@ impl<'a> Resolver<'a> {
                 // [1]: https://github.com/oven-sh/bun/issues/16705
                 // [2]: https://github.com/nodejs/node/blob/e346323109b49fa6b9a4705f4e3816fc3a30c151/lib/internal/modules/cjs/loader.js#L1934
                 debug_assert!(is_package_path(import_path));
-                let mut closest_dir = source_dir;
-                // `dirname` returns `None` once the entire directory tree
-                // has been visited. `None` is theoretically impossible since
-                // the drive root should always exist.
-                while let Some(current) = bun_paths::dirname(closest_dir) {
-                    match self.dir_info_cached(current) {
-                        Err(_) => return ResultUnion::NotFound,
-                        Ok(Some(dir)) => break 'dir dir,
-                        Ok(None) => {}
-                    }
-                    closest_dir = current;
+                match bun_paths::dirname(source_dir)
+                    .map(|parent| self.closest_existing_dir_info(parent))
+                {
+                    Some(Ok(Some(dir))) => dir,
+                    _ => return ResultUnion::NotFound,
                 }
-                return ResultUnion::NotFound;
             }
         };
 
@@ -4301,6 +4300,48 @@ impl<'a> Resolver<'a> {
     /// Like `readDirInfo`, but returns `null` instead of throwing an error.
     pub fn read_dir_info_ignore_error(&mut self, path: &[u8]) -> Option<DirInfoRef> {
         self.dir_info_cached_maybe_log(false, path).ok().flatten()
+    }
+
+    /// The `DirInfo` of `dir`, or of its closest ancestor that exists.
+    fn closest_existing_dir_info(&mut self, dir: &[u8]) -> crate::CrateResult<Option<DirInfoRef>> {
+        let mut current = dir;
+        loop {
+            if let Some(info) = self.dir_info_cached(current)? {
+                return Ok(Some(info));
+            }
+            let Some(parent) = bun_paths::dirname(current) else {
+                return Ok(None);
+            };
+            current = parent;
+        }
+    }
+
+    /// The directory of the package `name` that `module.findPackageJSON()` finds from `dir`:
+    /// the enclosing package when it references itself, else the first `node_modules/<name>` above `dir`.
+    /// https://github.com/nodejs/node/blob/v24.19.0/lib/internal/modules/package_json_reader.js#L267-L302
+    pub fn find_package_dir(&mut self, dir: &[u8], name: &[u8]) -> Option<DirInfoRef> {
+        if name.is_empty() {
+            return None;
+        }
+        let start = self.closest_existing_dir_info(dir).ok().flatten()?;
+        if let Some(scope) = closest_package_json_dir(start)
+            && let Some(package_json) = scope.package_json
+            && package_json.exports.is_some()
+            && package_json.name.as_ref() == name
+        {
+            return Some(scope);
+        }
+        std::iter::successors(Some(start), |info| info.get_parent())
+            .filter(|info| info.has_node_modules())
+            .find_map(|info| {
+                let package_dir = bun_paths::Path::resolve(&[info.abs_path, b"node_modules", name]);
+                self.read_dir_info_ignore_error(&package_dir)
+            })
+    }
+
+    /// The closest directory to `dir`, inclusive, that has a package.json file.
+    pub fn find_closest_package_json_dir(&mut self, dir: &[u8]) -> Option<DirInfoRef> {
+        closest_package_json_dir(self.read_dir_info_ignore_error(dir)?)
     }
 
     // NOTE: `follow_symlinks` is `true` at every call
@@ -6178,63 +6219,66 @@ impl<'a> Resolver<'a> {
         }
 
         // Record if this directory has a package.json file
-        if self.opts.load_package_json {
-            if let Some(lookup) = entries!().get_comptime_query(b"package.json") {
-                if lookup.entry().kind(self.rfs_ref(), self.store_fd)
+        let has_package_json_file = match entries!().get_comptime_query(b"package.json") {
+            Some(lookup) => {
+                lookup.entry().kind(self.rfs_ref(), self.store_fd)
                     == Fs::file_system::EntryKind::File
-                {
-                    // A package in the global cache has a `package_id`, and keeps it even if its
-                    // tarball shipped a `node_modules` folder.
-                    info.package_json = if self.use_package_manager()
-                        && (package_id.is_some() || !info.has_node_modules())
-                        && !info.is_node_modules()
-                    {
-                        self.parse_package_json::<true>(
-                            path,
-                            if FeatureFlags::STORE_FILE_DESCRIPTORS {
-                                fd
-                            } else {
-                                FD::INVALID
-                            },
-                            package_id,
-                        )
-                        .ok()
-                        .flatten()
+            }
+            None => false,
+        };
+        info.flags
+            .set_present(DirInfo::Flag::HasPackageJsonFile, has_package_json_file);
+        if self.opts.load_package_json && has_package_json_file {
+            // A package in the global cache has a `package_id`, and keeps it even if its
+            // tarball shipped a `node_modules` folder.
+            info.package_json = if self.use_package_manager()
+                && (package_id.is_some() || !info.has_node_modules())
+                && !info.is_node_modules()
+            {
+                self.parse_package_json::<true>(
+                    path,
+                    if FeatureFlags::STORE_FILE_DESCRIPTORS {
+                        fd
                     } else {
-                        self.parse_package_json::<false>(
-                            path,
-                            if FeatureFlags::STORE_FILE_DESCRIPTORS {
-                                fd
-                            } else {
-                                FD::INVALID
-                            },
-                            None,
-                        )
-                        .ok()
-                        .flatten()
-                    };
+                        FD::INVALID
+                    },
+                    package_id,
+                )
+                .ok()
+                .flatten()
+            } else {
+                self.parse_package_json::<false>(
+                    path,
+                    if FeatureFlags::STORE_FILE_DESCRIPTORS {
+                        fd
+                    } else {
+                        FD::INVALID
+                    },
+                    None,
+                )
+                .ok()
+                .flatten()
+            };
 
-                    if let Some(pkg) = info.package_json {
-                        if pkg.browser_map.count() > 0 {
-                            info.enclosing_browser_scope = result.index;
-                            info.package_json_for_browser_field = Some(pkg);
-                        }
+            if let Some(pkg) = info.package_json {
+                if pkg.browser_map.count() > 0 {
+                    info.enclosing_browser_scope = result.index;
+                    info.package_json_for_browser_field = Some(pkg);
+                }
 
-                        if !pkg.name.is_empty() || self.care_about_bin_folder {
-                            info.enclosing_package_json = Some(pkg);
-                        }
+                if !pkg.name.is_empty() || self.care_about_bin_folder {
+                    info.enclosing_package_json = Some(pkg);
+                }
 
-                        if pkg.lists_dependencies() {
-                            info.package_json_for_dependencies = Some(pkg);
-                        }
+                if pkg.lists_dependencies() {
+                    info.package_json_for_dependencies = Some(pkg);
+                }
 
-                        if let Some(logs) = self.debug_logs.as_mut() {
-                            logs.add_note_fmt(format_args!(
-                                "Resolved package.json in \"{}\"",
-                                bstr::BStr::new(path)
-                            ));
-                        }
-                    }
+                if let Some(logs) = self.debug_logs.as_mut() {
+                    logs.add_note_fmt(format_args!(
+                        "Resolved package.json in \"{}\"",
+                        bstr::BStr::new(path)
+                    ));
                 }
             }
         }

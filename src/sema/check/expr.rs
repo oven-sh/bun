@@ -627,6 +627,9 @@ impl<'p, 's> Checker<'p, 's> {
             .iter()
             .rev()
             .find(|r| r.0 == file && r.1 == e)?;
+        if self.is_in_pattern_implied_since(file, e, depth) {
+            return None;
+        }
         // `GetConstantValue` does check the access before whatever encloses it. Every resolution
         // since then was started by printing the message, and the second visit closes none of them.
         if self.is_emitting {
@@ -716,6 +719,19 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.type_of_expr_uncached(file, e);
         self.end_recheck(outer);
         ty
+    }
+
+    /// True if `e` is inside a pattern whose implied type was requested since `stack` had `depth` queries. The pattern's
+    /// names are typed as any there, so checking `e` again takes a different path.
+    fn is_in_pattern_implied_since(&self, file: FileId, e: ExprId, depth: usize) -> bool {
+        let hir = self.hir(file);
+        (self.contextual_binding_patterns.iter().rev())
+            .take_while(|implied| implied.2 >= depth)
+            .filter(|implied| implied.0 == file)
+            .any(|implied| {
+                let pattern = hir.node(implied.1);
+                hir.find_ancestor(hir.node(e), |n| n == pattern).is_some()
+            })
     }
 
     /// If `e` is in a default inside a pattern whose implied initializer type is being computed,

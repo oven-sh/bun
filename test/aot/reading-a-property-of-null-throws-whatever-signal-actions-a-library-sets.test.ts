@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isMusl, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMusl, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
 import { afterAll } from "./harness/default-timeout";
@@ -293,10 +293,10 @@ async function build(directory: string, file: string, ...furtherEntryPoints: str
   return executable;
 }
 
-async function buildLibrary(directory: string, ...flags: string[]) {
+async function buildLibrary(directory: string) {
   const path = join(directory, "libtakes.so");
   const built = await run(
-    [compiler!, "-shared", "-fPIC", "-w", ...flags, "-o", path, "library.c", "-lpthread", "-ldl"],
+    [compiler!, "-shared", "-fPIC", "-w", "-o", path, "library.c", "-lpthread", "-ldl"],
     directory,
   );
   expect(built).toMatchObject({ exitCode: 0 });
@@ -575,50 +575,135 @@ describe.skipIf(skipped).concurrent("reading a property of null throws a TypeErr
   }, 120_000);
 });
 
-const signalsWhileAnotherThreadLoads = `#define _GNU_SOURCE
+const occupiesTheLoader = `#define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 static void require(int holds, const char* text) { if (!holds) { write(2, text, strlen(text)); _exit(2); } }
-static int threads(void) { struct stat folder; require(!stat("/proc/self/task", &folder), "no /proc"); return folder.st_nlink; }
-static void handle(int n) { sigset_t set; pthread_sigmask(SIG_BLOCK, 0, &set); sigprocmask(SIG_BLOCK, 0, &set); _exit(70); }
 static void* load(void* path) { dlopen(path, RTLD_NOW); _exit(1); }
+static void occupy_loader(void)
+{
+    pthread_t thread;
+    // open() returns when the loader has opened the other end, from which it reads for good.
+    require(!mkfifo("./fifo", 0600) && !pthread_create(&thread, 0, load, "./fifo") && open("./fifo", O_WRONLY) >= 0, "no thread is in the loader");
+}
+`;
+const sendsToBun = (signal: string) => `${occupiesTheLoader}
+// A handler cannot rely on this one either.
+long syscall(long number, ...)
+{
+    va_list list;
+    long a[6];
+    va_start(list, number);
+    for (int i = 0; i < 6; i++) a[i] = va_arg(list, long);
+    va_end(list);
+    return ((long (*)(long, ...))dlsym(RTLD_NEXT, "syscall"))(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+static int threads_at_start;
+static int threads(void) { struct stat folder; require(!stat("/proc/self/task", &folder), "no /proc"); return folder.st_nlink; }
 static void* send_signal(void* unused)
 {
-    int before = threads();
     // System calls, so that the handler is the first to call the functions.
     unsigned long all = ~0ul, action[4] = { 0 };
     syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, 0, 8);
-    while (action[0] <= 1) syscall(SYS_rt_sigaction, SIGINT, 0, action, 8);
-    signal(SIGUSR2, handle);
-    pthread_t thread;
-    // open() returns when the loader has opened the other end, from which it reads for good.
-    require(!pthread_create(&thread, 0, load, "./fifo") && open("./fifo", O_WRONLY) >= 0, "no thread is in the loader");
-    require(threads() == before + 1, "Bun has started a thread, for which it calls the functions");
-    kill(getpid(), SENT);
+    for (time_t end = time(0) + 30; action[0] <= 1; syscall(SYS_rt_sigaction, ${signal}, 0, action, 8))
+        require(time(0) < end, "Bun has set no handler");
+    occupy_loader();
+    require(threads() == threads_at_start + 2, "Bun has started a thread, for which it calls the functions");
+    kill(getpid(), ${signal});
     return 0;
 }
 __attribute__((constructor)) static void start(void)
 {
     pthread_t thread;
-    require(!mkfifo("./fifo", 0600) && !pthread_create(&thread, 0, send_signal, 0), "no FIFO, or no thread");
+    threads_at_start = threads();
+    require(!pthread_create(&thread, 0, send_signal, 0), "no thread");
 }
 `;
+const crashesBunWhileItWatches = `${occupiesTheLoader}
+int clock_nanosleep(clockid_t clock, int flags, const struct timespec* length, struct timespec* rest)
+{
+    if (length->tv_sec > 1000000) { occupy_loader(); raise(SIGSEGV); }
+    return syscall(SYS_clock_nanosleep, clock, flags, length, rest) ? errno : 0;
+}
+__attribute__((constructor)) static void start(void) { if (!access("./fifo", F_OK)) _exit(70); }
+`;
+const signalsItself = `${occupiesTheLoader}
+void (*__sysv_signal(int, void (*)(int)))(int);
+static void handle(int n)
+{
+    sigset_t set;
+    sigprocmask(SIG_BLOCK, 0, &set);
+    __sysv_signal(n, SIG_DFL);
+    sigset(n, SIG_DFL);
+    sigignore(n);
+    sighold(n);
+    _exit(70);
+}
+void signal_itself(void) { signal(SIGUSR2, handle); occupy_loader(); raise(SIGUSR2); }
+`;
+
+const inFrontOfPreloaded = (path: string) => [path, bunEnv.LD_PRELOAD].filter(Boolean).join(":");
 
 // The executable finds the definitions of libc with dlsym(), which waits for a dlopen() on another thread.
-test.concurrent.skipIf(skipped || !isLinux).each([
-  ["Bun", "SIGINT", { signalCode: "SIGINT" }],
-  ["a library", "SIGUSR2", { exitCode: 70 }],
-])("the handler of %s for %s does not wait for the loader", async (_, sent, end) => {
-  using directory = tempDir("aot-a-handler-and-the-loader", { "library.c": signalsWhileAnotherThreadLoads });
-  const path = await buildLibrary(String(directory), `-DSENT=${sent}`);
-  const preloaded = bunEnv.LD_PRELOAD ? `${path}:${bunEnv.LD_PRELOAD}` : path;
-  const command = ["env", `LD_PRELOAD=${preloaded}`, bunExe(), "exec", "yes > /dev/null"];
-  expect(await run(command, String(directory), {}, 60_000)).toMatchObject({ stdout: "", stderr: "", ...end });
+describe.skipIf(skipped || !isLinux).concurrent("while another thread is in the loader", () => {
+  test.each([
+    ["SIGINT", "a pipe"],
+    ["SIGTERM", "a terminal"],
+  ])("%s ends Bun, which writes to %s", async (signal, output) => {
+    using directory = tempDir("aot-a-handler-of-bun-and-the-loader", { "library.c": sendsToBun(signal) });
+    const path = await buildLibrary(String(directory));
+    let text = "";
+    await using proc = Bun.spawn({
+      // `yes` is built into the shell, so there is neither a child nor a thread.
+      cmd: [bunExe(), "exec", "yes > /dev/null"],
+      cwd: String(directory),
+      env: { ...bunEnv, LD_PRELOAD: inFrontOfPreloaded(path) },
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+      ...(output === "a terminal"
+        ? { terminal: { data: (_, bytes) => void (text += Buffer.from(bytes).toString()) } }
+        : { stdout: "ignore", stderr: "pipe" }),
+    });
+    await using _terminal = proc.terminal;
+    text += (await proc.stderr?.text()) ?? "";
+    await proc.exited;
+    expect({ text, signalCode: proc.signalCode }).toEqual({ text: "", signalCode: signal });
+  });
+
+  // The report itself waits: with musl to find the library of a frame, in a debug build to start the symbolizer.
+  test.skipIf(isMusl || isDebug)("bun build --watch restarts after a crash", async () => {
+    using directory = tempDir("aot-a-restart-and-the-loader", { "library.c": crashesBunWhileItWatches, "main.ts": "" });
+    const preloaded = `LD_PRELOAD=${inFrontOfPreloaded(await buildLibrary(String(directory)))}`;
+    const command = ["env", preloaded, bunExe(), "build", "--watch", "main.ts"];
+    expect(await run(command, String(directory), {}, 60_000)).toMatchObject({
+      stderr: expect.stringContaining("Bun is auto-restarting due to crash"),
+      exitCode: 70,
+    });
+  });
+
+  test("the handler of a library sets actions and masks", async () => {
+    using directory = tempDir("aot-a-handler-of-a-library-and-the-loader", {
+      "library.c": signalsItself,
+      "main.ts": `import { dlopen } from "bun:ffi";
+dlopen(process.argv[2], { signal_itself: { args: [], returns: "void" } }).symbols.signal_itself();
+`,
+    });
+    const path = await buildLibrary(String(directory));
+    expect(await run([bunExe(), "main.ts", path], String(directory), {}, 60_000)).toEqual({
+      stdout: "",
+      stderr: "",
+      exitCode: 70,
+      signalCode: null,
+    });
+  });
 });

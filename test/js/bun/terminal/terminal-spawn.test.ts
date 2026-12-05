@@ -1,6 +1,6 @@
 import { dlopen, FFIType, type Library } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMusl, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMusl, isWindows, tempDir } from "harness";
 import fs from "node:fs";
 
 // Cross-platform Bun.Terminal + Bun.spawn integration tests that don't rely
@@ -516,6 +516,31 @@ describe("Bun.Terminal subprocess integration", () => {
     expect(terminal.localFlags & ICANON).not.toBe(0);
     expect(terminal.localFlags & ECHO).not.toBe(0);
     expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(!isLinux)("SIGTTOU does not stop a background job that restores termios on exit", async () => {
+    const reported = Promise.withResolvers<void>();
+    let output = "";
+    await using proc = Bun.spawn({
+      // `stty` shows that the terminal does stop such a job.
+      cmd: [
+        "sh",
+        "-c",
+        `set -m; stty sane & wait $!; echo "stty $?"; kill -KILL $!; "$0" -e 0 & wait $!; echo "bun $?"`,
+        bunExe(),
+      ],
+      env: bunEnv,
+      terminal: {
+        data(_, chunk) {
+          output += Buffer.from(chunk).toString();
+          if (/^bun \d+\r?\n/m.test(output)) reported.resolve();
+        },
+      },
+    });
+    await using _terminal = proc.terminal!;
+    await reported.promise;
+    expect(output.match(/^(stty|bun) \d+/gm)).toEqual(["stty 150", "bun 0"]);
+    expect(await proc.exited).toBe(0);
   });
 
   // A line read blocks a thread in ReadConsoleW and can outlive the stream

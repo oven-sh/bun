@@ -467,6 +467,7 @@ dependencies = [
  "bun_highway",
  "bun_opaque",
  "bun_output_tags",
+ "bun_platform",
  "bun_pod",
  "bun_simdutf_sys",
  "bun_windows_sys",

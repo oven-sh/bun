@@ -120,10 +120,11 @@ impl Drop for SignalStack {
             // macOS returns `ENOMEM` for less than `MINSIGSTKSZ`.
             ss_size: GivesRecordBack::SIGNAL_STACK_SIZE,
         };
+        // Whichever stack the thread has: a library that finds its own in place may put this one back.
         // SAFETY: it reads `none`, which names no memory.
         let is_removed = unsafe { libc::sigaltstack(&raw const none, core::ptr::null_mut()) } == 0;
         if is_removed || lacks_signal_stack() {
-            // SAFETY: the thread takes no signal on the mapping any more, and nobody else knows it.
+            // SAFETY: the thread has no stack for signals now, so nothing runs on the mapping.
             unsafe { libc::munmap(self.0.as_ptr(), GivesRecordBack::SIGNAL_STACK_SIZE) };
         }
     }

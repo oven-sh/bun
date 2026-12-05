@@ -388,14 +388,12 @@ mod tests {
         }
 
         extern "C" fn work_and_end(case: *mut c_void) -> *mut c_void {
-            assert!(!work(case).is_null());
-            // SAFETY: `left_at_the_end` keeps it until this thread is joined.
-            unsafe {
-                SMALLEST_SIZE.set((*case.cast::<Case>()).smallest_size);
-                assert_eq!(
-                    libc::pthread_setspecific((*case.cast::<Case>()).key, case),
-                    0
-                );
+            if !work(case).is_null() {
+                // SAFETY: `left_at_the_end` keeps it until this thread is joined.
+                unsafe {
+                    SMALLEST_SIZE.set((*case.cast::<Case>()).smallest_size);
+                    libc::pthread_setspecific((*case.cast::<Case>()).key, case);
+                }
             }
             core::ptr::null_mut()
         }
@@ -444,8 +442,8 @@ mod tests {
 
         extern "C" fn work_with_every_stack_refused(_: *mut c_void) -> *mut c_void {
             SMALLEST_SIZE.set(usize::MAX);
-            assert!(work(core::ptr::null_mut()).is_null());
-            core::ptr::without_provenance_mut(usize::from(IS_UNMAPPED.get()))
+            let is_refused = work(core::ptr::null_mut()).is_null();
+            core::ptr::without_provenance_mut(usize::from(is_refused && IS_UNMAPPED.get()))
         }
 
         #[test]

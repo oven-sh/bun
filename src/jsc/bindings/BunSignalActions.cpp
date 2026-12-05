@@ -72,7 +72,9 @@ static Function* findNextDefinition(LibcFunction function)
 
 void findDefinitionsForSignalHandler()
 {
-    for (auto function : { LibcFunction::Sigaction, LibcFunction::Signal, LibcFunction::PthreadSigmask, LibcFunction::Sigprocmask })
+    using enum LibcFunction;
+    // Not Sigblock and Sigsetmask: musl lacks them, and keeps the message of a failed lookup for the next dlerror().
+    for (auto function : { Sigaction, Signal, UnderscoredSysvSignal, Sigset, Sigignore, PthreadSigmask, Sigprocmask, Sighold })
         findNextDefinition<void>(function);
 }
 

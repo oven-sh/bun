@@ -28,5 +28,8 @@ bun_highway.workspace = true
 bun_wyhash.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+bun_platform.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 bun_windows_sys.workspace = true

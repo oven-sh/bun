@@ -86,8 +86,9 @@ pub(crate) struct ScopeTree {
     /// Computed on demand.
     zone_ends: OnceCell<Vec<(u32, u32)>>,
     /// True if some part of a scope is evaluated in the enclosing scope. A scope in such a part has
-    /// that enclosing scope as its `parent`, not the scope whose range it's in.
-    has_lifted_parts: bool,
+    /// that enclosing scope as its `parent`, not the scope whose range it's in, so `contains` is
+    /// true for a scope that isn't around it.
+    pub(crate) has_lifted_parts: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -430,6 +431,20 @@ impl ScopeTree {
         self.changes
             .get(after.wrapping_sub(1))
             .map_or(0, |it| it.from)
+    }
+
+    /// `scope_at` for a name in front of the node with this range. That's not a scope that the node
+    /// itself creates, like the one for the name of a function expression that it starts with.
+    pub(crate) fn scope_before(&self, start: u32, end: u32) -> u32 {
+        let mut scope = self.scope_at(start);
+        while let Some(it) = self.scopes.get(scope as usize)
+            && start <= it.start
+            && it.end <= end
+            && it.parent != NONE
+        {
+            scope = it.parent;
+        }
+        scope
     }
 
     fn regions(&self) -> &[Region] {

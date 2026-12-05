@@ -6,7 +6,7 @@ use bun_lint_oxlint::ast_util::static_string;
 /// Disallow `.split(separator).length` with a one-character separator, which builds an array only to count.
 pub struct NoArrayJustToCount {
     /// `countFunction`: `countFunction(string, separator)` returns how often the separator occurs.
-    count_function: Option<Box<[u8]>>,
+    count_function: Option<Box<str>>,
 }
 
 const ARRAY_TO_COUNT: &Message = &Message::new(
@@ -39,14 +39,17 @@ fn binds_tighter_than_addition(e: Expr) -> bool {
     }
 }
 
-/// True if `symbol` is a function that a call in place of `at` can call, and not the function that `at` is in. An
-/// import and a function declaration have their value before the code around them runs. A variable might not.
+/// True if `symbol` is an imported value or a function declaration, and not the function that `at` is in. A variable
+/// isn't accepted, because it might not have its value yet when the call runs.
 fn is_count_function<'a>(symbol: Symbol<'a>, at: Expr<'a>) -> bool {
     symbol.declaration_count() > 0
         && symbol.declarations().all(|it| match it {
             Declaration::ImportSpec(it) => !it.is_type_only() && !it.import().is_type_only(),
             Declaration::ImportDefault(it) => !it.is_type_only(),
-            Declaration::Fn(it) => !it.is_async() && !it.is_generator() && !it.span().contains(at.span()),
+            Declaration::Fn(it) => {
+                let is_plain = it.kind() == FnKind::Decl && !it.is_async() && !it.is_generator();
+                is_plain && !it.span().contains(at.span())
+            }
             _ => false,
         })
 }
@@ -57,7 +60,7 @@ impl Rule for NoArrayJustToCount {
     type State<'a> = ();
 
     fn new(options: &Options) -> Self {
-        NoArrayJustToCount { count_function: options.object(0).str("countFunction").map(|it| it.as_bytes().into()) }
+        NoArrayJustToCount { count_function: options.object(0).str("countFunction").map(Into::into) }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
@@ -93,7 +96,7 @@ impl Rule for NoArrayJustToCount {
                 if !e.resolve_value(function).is_some_and(|it| is_count_function(it, e)) {
                     return None;
                 }
-                let call = [function, b"(", string.text(), b", ", separator.text(), b")"].concat();
+                let call = [function.as_bytes(), b"(", string.text(), b", ", separator.text(), b")"].concat();
                 let text = match (minus_one, binds_tighter_than_addition(e)) {
                     (Some(_), _) => call,
                     (None, true) => [b"(", &call[..], b" + 1)"].concat(),

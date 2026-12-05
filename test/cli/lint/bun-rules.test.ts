@@ -444,6 +444,9 @@ const rules: Record<string, Case[]> = {
       `function count(s) {\n  return «s.split(",").length - 1»;\n}`,
       `function count(s, c, a = «s.split(",").length») {}`,
       `const f = function count(s) {\n  return «s.split(",").length»;\n};`,
+      `const a = «function count() {\n  return "a,b";\n}().split(",").length»;`,
+      `${count}function f(count) {\n  return «function count() {}.name.split(",").length»;\n}`,
+      `const a = «class count {}.name.split(",").length»;`,
       // The function isn't visible from where the call would be.
       `function f(a = «b.split(",").length») {\n  function count(s, c) {}\n}`,
       `switch («b.split(",").length») {\n  case 1:\n    function count(s, c) {}\n}`,
@@ -485,7 +488,19 @@ const rules: Record<string, Case[]> = {
       // A variable of another scope doesn't either.
       `${count}function f(count) {}\nconst a = «b.split(",").length»;`,
       `${count}function f(a = «b.split(",").length») {\n  const count = 0;\n}`,
+      // A parameter isn't visible from the decorator of a parameter.
+      `${count}class A {\n  m(count: number, @d(«b.split(",").length») p: number) {}\n}`,
+      `${count}class A {\n  m(count: number, @d(() => «b.split(",").length») p: number) {}\n}`,
     ].map(code => ({ code, options: countFunction, output: code.replace(/«.*»/, `count(b, ",") + 1`) })),
+    // The name of a function or class expression that the code starts with isn't visible in front of it.
+    ...[
+      [`«function count() {}.name.split(",").length»`, `count(function count() {}.name, ",") + 1`],
+      [`«class count {}.name.split(",").length»`, `count(class count {}.name, ",") + 1`],
+    ].map(([code, output]) => ({
+      code: `${count}const a = ${code};`,
+      options: countFunction,
+      output: `${count}const a = ${output};`,
+    })),
 
     `const a = b.split(",");`,
     `const a = b.split(", ").length;`,

@@ -844,16 +844,18 @@ impl Variables {
                 && scope.kind != ScopeKind::With
         };
         // The innermost scope has the highest number.
-        let end = self.range_of_scope(from).end;
-        let before = named.partition_point(|&it| (it as usize) < end);
-        const SCANNED: usize = 8;
-        for &index in named[..before].iter().rev().take(SCANNED) {
-            if tree.contains(self.list[index as usize].scope, from) && is_valid(index) {
-                return Some(index);
+        if !tree.has_lifted_parts {
+            let end = self.range_of_scope(from).end;
+            let before = named.partition_point(|&it| (it as usize) < end);
+            const SCANNED: usize = 8;
+            for &index in named[..before].iter().rev().take(SCANNED) {
+                if tree.contains(self.list[index as usize].scope, from) && is_valid(index) {
+                    return Some(index);
+                }
             }
-        }
-        if before <= SCANNED {
-            return None;
+            if before <= SCANNED {
+                return None;
+            }
         }
         let mut scope = from;
         while let Some(data) = tree.scopes.get(scope as usize) {

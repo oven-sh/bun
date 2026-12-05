@@ -13,3 +13,6 @@ workspace = true
 bun_core.workspace = true
 bun_http_types.workspace = true
 bun_threading.workspace = true
+
+[dev-dependencies]
+bun_alloc.workspace = true

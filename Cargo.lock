@@ -2155,6 +2155,7 @@ dependencies = [
 name = "bun_telemetry"
 version = "0.0.0"
 dependencies = [
+ "bun_alloc",
  "bun_core",
  "bun_http_types",
  "bun_threading",
@@ -2165,6 +2166,7 @@ name = "bun_telemetry_cold"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_alloc",
  "bun_base64",
  "bun_core",
  "bun_paths",

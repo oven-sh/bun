@@ -1,7 +1,7 @@
 // A JavaScript file of 4 MB or more is lowered in parts, on as many threads as the build has. `--aot-testing=LowersInParts` does the same with a
 // small one. The program does what it does under `bun run`, and the executable is the same on one thread and on all of them.
 import { describe, expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { slot, spawned, unsupported } from "./harness/commands";
@@ -178,3 +178,94 @@ describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
     }),
   );
 });
+
+// Two chains of functions, each of which calls the next one, through twelve files. The checker reaches a limit in some part of them, and which part that is depends on the order of the threads.
+function writeChains() {
+  const fileCount = 12;
+  const chains = [
+    {
+      name: "alias",
+      length: 4137,
+      fileOf: (index: number) => (index * 2) % fileCount,
+      body: (call: string) => `const v = ${call}; return v;`,
+    },
+    {
+      name: "copy",
+      length: 3486,
+      fileOf: (index: number) => (Math.floor(index / 40) * 4 + 1) % fileCount,
+      body: (call: string) => `const v = ${call}; return { n: v.n, k: v.k, l: v.l };`,
+    },
+  ];
+  const texts = Array.from({ length: fileCount }, () => [] as string[]);
+  const imported = Array.from({ length: fileCount }, () => new Map<string, number>());
+  const readers = Array.from({ length: fileCount }, () => [] as string[]);
+  for (const { name, length, fileOf, body } of chains) {
+    const callFrom = (file: number, index: number) => {
+      if (fileOf(index) !== file) imported[file].set(`${name}${index}`, fileOf(index));
+      return `${name}${index}(a)`;
+    };
+    for (let index = 0; index <= length; index++) {
+      const file = fileOf(index);
+      const result = index === length ? `return { n: 1, k: "a", l: ["x", "y"] };` : body(callFrom(file, index + 1));
+      texts[file].push(`export function ${name}${index}(a) { ${result} }`);
+    }
+    for (let reader = 0; reader < 24; reader++) {
+      const file = reader % fileCount;
+      const start = [0, length, (reader * 37) % (length + 1), (reader * 11) % Math.floor(length / 10)][reader % 4];
+      const call = callFrom(file, start);
+      const use = [
+        `const v = ${call}; t += v.n;`,
+        `for (const x of ${call}.l) t += x.length;`,
+        `const { n, k } = ${call}; t += n + k.length;`,
+      ][reader % 3];
+      readers[file].push(`${name}Reader${reader}`);
+      texts[file].push(`export function ${name}Reader${reader}(a) { let t = 0; ${use} return t; }`);
+    }
+  }
+  const files: Record<string, string> = {};
+  texts.forEach((functions, file) => {
+    const imports = [...imported[file]].map(([name, from]) => `import { ${name} } from "./m${from}.js";`);
+    files[`m${file}.js`] = [...imports, ...functions, ""].join("\n");
+  });
+  files["entry.js"] = [
+    ...readers.map((names, file) => `import { ${names.join(", ")} } from "./m${file}.js";`),
+    "let t = 0;",
+    ...readers.flat().map(name => `try { t += ${name}(1); } catch {}`),
+    "console.log(t);",
+  ].join("\n");
+  return files;
+}
+
+test.skipIf(!!unsupported)(
+  "a file in which a part gave up is the same in every build",
+  () =>
+    slot(async () => {
+      using dir = tempDir("aot-in-parts-gave-up", writeChains());
+      const folder = String(dir);
+      const programs = new Set<string>();
+      for (let build = 0; build < (isASAN ? 6 : 12); build++) {
+        const written = join(folder, `program${build}`);
+        const built = await spawned(
+          [
+            bunExe(),
+            "build",
+            "--compile",
+            "--aot",
+            "--aot-threads=8",
+            "--aot-testing=LowersInParts",
+            "--aot-testing=NoExecutable",
+            `--aot-out=${written}`,
+            "./entry.js",
+            "--outfile",
+            join(folder, "program"),
+          ],
+          folder,
+          env,
+        );
+        expect(built.exitCode, built.stderr).toBe(0);
+        programs.add(Bun.SHA256.hash(readFileSync(written), "hex"));
+      }
+      expect(programs.size).toBe(1);
+    }),
+  120_000,
+);

@@ -2465,8 +2465,8 @@
     "asan": 360
   },
   "aot/large-javascript-files-are-lowered-in-parts.test.ts": {
-    "default": 4000,
-    "asan": 3000
+    "default": 8300,
+    "asan": 40000
   },
   "aot/late-rejections.test.ts": {
     "default": 7100,

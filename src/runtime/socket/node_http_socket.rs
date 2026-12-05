@@ -165,6 +165,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let Some(s) = self.socket_for_web_socket(server_handlers) else {
             return Ok(None);
         };
+        bun_telemetry_jsc::http_server::set_switched_socket(core::ptr::from_ref(s).cast());
         // SAFETY: its ext holds only the ref on this socket. `forgetWebSocket` detaches it.
         let adopted =
             unsafe { adopt_into_web_socket(SSL, s, self.as_ctx_ptr().cast(), server, upgrade) };

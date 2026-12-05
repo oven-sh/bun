@@ -2940,6 +2940,10 @@
     "default": 2600,
     "asan": 1100
   },
+  "aot/opentelemetry-in-an-executable.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
   "aot/options-that-are-no-literal-keep-what-they-name.test.ts": {
     "default": 34700,
     "asan": 46000

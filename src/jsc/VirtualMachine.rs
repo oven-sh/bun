@@ -742,6 +742,9 @@ impl VMHolder {
         crate::node_compile_cache::persist_now();
         // Written once, and writing it ends the recording: only before a signal that is sure to end the process, not
         // one a program sends itself along the way (SIGTSTP on Ctrl-Z, SIGWINCH, one that is being ignored, ...).
+        if signal_ends_process {
+            flush_telemetry(TelemetryFlush::WithoutExit);
+        }
         if signal_ends_process && vm.is_main_thread() {
             crate::bytecode_order_recorder::write_at_exit(vm, standalone_module_graph());
         }
@@ -929,6 +932,13 @@ impl VirtualMachine {
     pub fn get_main_thread_vm() -> Option<*mut VirtualMachine> {
         let p = MAIN_THREAD_VM.load(core::sync::atomic::Ordering::Acquire);
         if p.is_null() { None } else { Some(p) }
+    }
+
+    /// Callable from any thread.
+    pub fn main_thread_handle() -> Option<crate::VmHandle> {
+        let vm = MAIN_THREAD_VM.load(core::sync::atomic::Ordering::Acquire);
+        // SAFETY: it outlives every other VM, and `handle` is never written after `init`.
+        (!vm.is_null()).then(|| unsafe { (*vm).handle.clone() })
     }
 
     #[inline]
@@ -2020,14 +2030,9 @@ impl VirtualMachine {
 
         ExitHandler::dispatch_on_exit(self);
 
-        // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
-        if !self.is_inside_deferred_task_queue.get() {
-            let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
-            self.event_loop().deferred_tasks.run();
-        }
+        flush_telemetry(TelemetryFlush::BeforeScriptStops);
 
-        // The loop won't tick again, so flush now.
-        uws::Loop::get().flush_pending_writes();
+        self.flush_writes_at_exit();
 
         self.is_shutting_down.set(true);
 
@@ -2040,6 +2045,9 @@ impl VirtualMachine {
             uws::Loop::get().drain_quic_if_necessary();
         }
 
+        // After the last writes, whose peers should not wait for the collector.
+        flush_telemetry(TelemetryFlush::AtExit);
+
         if self.exit_tears_down_napi_envs() {
             self.run_cleanup_hooks();
         }
@@ -2051,6 +2059,17 @@ impl VirtualMachine {
             crate::node_compile_cache::persist_at_exit();
             crate::bytecode_order_recorder::write_at_exit(self, standalone_module_graph());
         }
+    }
+
+    pub fn flush_writes_at_exit(&self) {
+        // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
+        if !self.is_inside_deferred_task_queue.get() {
+            let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
+            self.event_loop().deferred_tasks.run();
+        }
+
+        // The loop won't tick again, so flush now.
+        uws::Loop::get().flush_pending_writes();
     }
 
     /// Whether `on_exit()` runs `RareData::cleanup_hooks`, i.e. `NapiEnv::cleanup` for
@@ -2090,6 +2109,9 @@ impl VirtualMachine {
 
     pub fn global_exit(&self) -> ! {
         debug_assert!(self.is_shutting_down());
+        if !self.has_run_cleanup_hooks() {
+            flush_telemetry(TelemetryFlush::AtExit);
+        }
         // FIXME: we should be doing this, but we're not, but unfortunately
         // doing it causes like 50+ tests to break
         // self.event_loop().tick();
@@ -2190,6 +2212,10 @@ impl VirtualMachine {
         // 'close'/'error' handler runs after 'exit', and nothing can reopen what
         // a sweep just closed.
         self.forbid_script();
+        if matches!(kind, Teardown::Worker) {
+            // What `on_exit` ran after its flush may have turned tracing on.
+            flush_telemetry(TelemetryFlush::AtExit);
+        }
         #[cfg(windows)]
         if matches!(kind, Teardown::Worker) {
             self.uws_loop().port().set_thread_exiting();
@@ -2492,6 +2518,30 @@ pub struct TimersLeft {
     pub holds_loop_ref: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryFlush {
+    /// [`AtExit`](Self::AtExit) follows, too late for an exporter that is a function.
+    BeforeScriptStops,
+    /// The VM of this thread runs no more script.
+    AtExit,
+    /// The process is replaced or kills itself, from any thread. A collector that is down must not hold it up.
+    WithoutExit,
+    /// `bun test --isolate`, while the file's functions can still be called.
+    AtEndOfTestFile,
+}
+
+/// Exports the OpenTelemetry spans that have ended.
+pub fn flush_telemetry(when: TelemetryFlush) {
+    if let Some(hooks) = runtime_hooks() {
+        (hooks.flush_telemetry)(when);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__flushTelemetryBeforeExecve() {
+    flush_telemetry(TelemetryFlush::WithoutExit);
+}
+
 /// Which of its timers a `--hot` run takes with it.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum CancelHotRunTimers {
@@ -2651,6 +2701,9 @@ pub struct RuntimeHooks {
     pub stop_active_handles_for_vm_teardown: unsafe fn(vm: &VirtualMachine) -> SweepResult,
     /// Teardown only (never on a live VM): unlink every remaining EventLoopTimer.
     pub disarm_all_timers_for_vm_teardown: fn(),
+    /// Turns OpenTelemetry tracing on for the calling thread's VM if the environment asks for it.
+    pub start_telemetry: fn(),
+    pub flush_telemetry: fn(TelemetryFlush),
 }
 
 bun_io::link_impl_EventLoopCtx! {
@@ -3097,6 +3150,9 @@ impl VirtualMachine {
 
         let hooks = runtime_hooks();
         let _ = self.ensure_debugger(true);
+        if let Some(hooks) = hooks {
+            (hooks.start_telemetry)();
+        }
 
         // Node.js `--trace-*` and `--stack-trace-limit` flags need
         // `internal/process/pre_execution` to run before any user code.
@@ -4119,6 +4175,7 @@ impl VirtualMachine {
         // execve will not reach on_exit; flush the compile cache here like
         // node's child does via AtExit(FlushCompileCache) on every restart.
         crate::node_compile_cache::persist_now();
+        flush_telemetry(TelemetryFlush::WithoutExit);
         bun_core::Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
             bun_core::reload_process(should_clear_terminal, may_return);
@@ -5048,6 +5105,9 @@ impl VirtualMachine {
         self.event_loop().ensure_waker();
 
         let _ = self.ensure_debugger(true);
+        if let Some(hooks) = runtime_hooks() {
+            (hooks.start_telemetry)();
+        }
 
         if !self.transpiler.get().options.disable_transpilation {
             if let Some(hooks) = runtime_hooks() {
@@ -5257,6 +5317,7 @@ impl VirtualMachine {
     /// outgoing global) before the blind socket-group close below.
     pub fn swap_global_for_test_isolation(&self) {
         debug_assert!(self.test_isolation_enabled.get());
+        flush_telemetry(TelemetryFlush::AtEndOfTestFile);
         // Only the file's graph and its context are torn down. The global object is kept.
         let shares_global = self.test_isolation_state.shares_global.get();
 

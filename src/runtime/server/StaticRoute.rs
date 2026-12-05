@@ -10,6 +10,7 @@ use bun_ptr::RefPtr;
 
 use bun_http_types::MimeType::MimeType;
 use bun_jsc::HTTPHeaderName;
+use bun_telemetry_jsc::http_server::AnsweredRequest;
 use bun_uws::{AnyRequest, AnyResponse};
 
 use crate::server::file_route::{status_for_preconditions, write_route_headers};
@@ -248,7 +249,9 @@ impl StaticRoute {
 
     // HEAD requests have no body.
     pub(crate) fn on_head_request(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse) {
-        if self.render_precondition(Method::HEAD, &mut req, resp) {
+        let mut span = self.begin_span(&req, resp);
+        if let Some(status) = self.render_precondition(Method::HEAD, &mut req, resp) {
+            span.set_status(status);
             return;
         }
 
@@ -281,6 +284,17 @@ impl StaticRoute {
         resp.end_without_body(resp.should_close_connection());
     }
 
+    /// It ends when the response is handed to the socket.
+    #[inline]
+    fn begin_span(&self, req: &AnyRequest, resp: AnyResponse) -> AnsweredRequest {
+        let Some(server) = self.server.get() else {
+            return AnsweredRequest::default();
+        };
+        let mut span = server.begin_span(req, resp, core::ptr::from_ref(self).cast());
+        span.set_status(self.status_code);
+        span
+    }
+
     pub(crate) fn on_request(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse) {
         let method = Method::find(req.method()).unwrap_or(Method::GET);
         if method == Method::GET {
@@ -289,6 +303,7 @@ impl StaticRoute {
             self.on_head_request(req, resp);
         } else {
             // For other methods, use the original behavior
+            let _span = self.begin_span(&req, resp);
             let mut req = req;
             req.set_yield(false);
             self.on(resp);
@@ -296,7 +311,9 @@ impl StaticRoute {
     }
 
     pub(crate) fn on_get(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse) {
-        if self.render_precondition(Method::GET, &mut req, resp) {
+        let mut span = self.begin_span(&req, resp);
+        if let Some(status) = self.render_precondition(Method::GET, &mut req, resp) {
+            span.set_status(status);
             return;
         }
 
@@ -423,8 +440,13 @@ impl StaticRoute {
         }
     }
 
-    /// Writes a 412 or 304 response and returns `true` when a precondition short-circuits the request.
-    fn render_precondition(&self, method: Method, req: &mut AnyRequest, resp: AnyResponse) -> bool {
+    /// Writes a 412 or 304 response and returns its status when a precondition short-circuits the request.
+    fn render_precondition(
+        &self,
+        method: Method,
+        req: &mut AnyRequest,
+        resp: AnyResponse,
+    ) -> Option<u16> {
         let status = status_for_preconditions(
             req,
             method,
@@ -438,10 +460,13 @@ impl StaticRoute {
             },
             RangeRequest::Result::None,
         );
-        status != self.status_code && self.render_bodiless(req, resp, status)
+        if status == self.status_code {
+            return None;
+        }
+        self.render_bodiless(req, resp, status)
     }
 
-    fn render_bodiless(&self, req: &mut AnyRequest, resp: AnyResponse, status: u16) -> bool {
+    fn render_bodiless(&self, req: &mut AnyRequest, resp: AnyResponse, status: u16) -> Option<u16> {
         req.set_yield(false);
         self.on_response_start();
         write_status(resp, status);
@@ -451,6 +476,6 @@ impl StaticRoute {
         }
         resp.end_without_body(resp.should_close_connection());
         self.on_response_complete(resp);
-        true
+        Some(status)
     }
 }

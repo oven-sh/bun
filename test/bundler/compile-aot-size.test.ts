@@ -89,7 +89,8 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // went up by that. Before oven-sh/bun#48478 they measured 68,847,648 and 26,351,648 with it, against 68,430,152 and 25,975,112 with the engine before it.
 // Both restated with oven-sh/WebKit#1036: they measured 69,803,456 and 27,164,096.
 // The first went up by 260,000 with oven-sh/bun#49771: it measured 70,170,933 with zip, against 69,908,867 without.
-const mostMappedBytes: Record<string, number> = { "": 70_410_000, "--trim": 27_340_000 };
+// And by 440,000 with oven-sh/bun#49286: it measured 70,216,169 with OpenTelemetry, against 69,777,815 without.
+const mostMappedBytes: Record<string, number> = { "": 70_850_000, "--trim": 27_340_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
 // And once with oven-sh/bun#47605, from what CI measured there and 1%: 23,755,040.
@@ -99,7 +100,8 @@ const mostMappedBytes: Record<string, number> = { "": 70_410_000, "--trim": 27_3
 // And behind oven-sh/bun#48714, from 30,813,843.
 // And with oven-sh/WebKit#1083, from 30,906,666, against 30,888,250 with the engine before it.
 // And with the engine of WebKit 0c44a1d1abad (oven-sh/WebKit#1099), from 30,942,992, against 30,912,374 with the engine before it.
-const mostBytesOfCompiler = 30_960_000;
+// And with oven-sh/bun#49286, whose API has rows in the table of built-ins: 12,349 more, with the room it had.
+const mostBytesOfCompiler = 30_972_500;
 
 const importsItsArguments = `
   import { join } from "node:path";

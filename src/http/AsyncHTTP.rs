@@ -665,6 +665,7 @@ fn release_past_peak<V>(map: &mut bun_collections::ArrayHashMap<u64, V>) {
 impl HTTPClient<'_> {
     /// Taking a slot back never waits: the request is already under way.
     pub(crate) fn hold_slot(&mut self, hold: bool) {
+        let hold = hold && !self.flags.ignores_request_limit;
         if core::mem::replace(&mut self.holds_slot, hold) == hold {
             return;
         }

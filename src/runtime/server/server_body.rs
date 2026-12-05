@@ -1354,7 +1354,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         if sec_websocket_version.slice() != b"13" {
             resp.write_status(b"426 Upgrade Required");
             resp.write_header(b"Sec-WebSocket-Version", b"13");
-            upgrader.flags.set_has_written_status(true);
+            upgrader.did_write_status(426);
             upgrader.end_without_body(true);
             return Ok(false);
         }
@@ -1431,6 +1431,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             // on_abort nor an end path can reclaim a parked handler promise's
             // claim later. Reclaim it here.
             upgrader.reclaim_promise_cell();
+            upgrader.span.set_status(101);
+            upgrader.span.end(false);
             drop(detached);
 
             if !resp.upgrade(
@@ -2012,11 +2014,17 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         );
     }
 
-    pub(super) fn on_mux_404<R>(_this: &Self, _req: &mut uws::H3::Request, resp: &mut R)
+    pub(super) fn on_mux_404<R>(this: &Self, req: &mut uws::H3::Request, resp: &mut R)
     where
         uws::AnyResponse: From<*mut R>,
     {
         let resp = uws::AnyResponse::from(std::ptr::from_mut(resp));
+        let mut span = super::AnyServer::from(std::ptr::from_ref(this)).begin_span(
+            &uws::AnyRequest::H3(req),
+            resp,
+            core::ptr::null(),
+        );
+        span.set_status(404);
         resp.write_status(b"404 Not Found");
         resp.end_without_body(false);
     }
@@ -2111,6 +2119,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, |request, js_request| {
+                let _active = (ctx.span).enter_route(global, user_route.route.path.as_bytes());
                 call_route(
                     global,
                     user_route.id,
@@ -2152,11 +2161,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         debug_assert!(!on_request.is_empty());
         let global = server.global_this();
         let request = DispatchedRequest(request.wrap(global));
-        let response_value = match on_request.call(global, server_js, &[request.to_js(), server_js])
-        {
-            Ok(v) => v,
-            Err(err) => global.take_exception(err),
-        };
+        let response_value =
+            ctx.call_handler(global, on_request, server_js, &[request.to_js(), server_js]);
 
         Self::handle_request(this, &request, ctx, req, response_value);
     }

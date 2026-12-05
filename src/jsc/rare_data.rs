@@ -216,6 +216,9 @@ pub struct RareData {
     pub http_client_tls_defaults: JsCell<Option<bun_http::ssl_config::SharedPtr>>,
     pub(crate) tls_defaults_version: Cell<u64>,
 
+    /// `bun_telemetry_jsc::VmState`, whose crate depends on this one.
+    pub telemetry: OnceCell<Box<dyn core::any::Any>>,
+
     /// Watch-mode restart needs to RST every listen socket so the new process
     /// can rebind without `EADDRINUSE`. Written on the JS thread; drained on
     /// the watcher thread — hence the mutex (PORTING.md §Concurrency: lock
@@ -276,6 +279,7 @@ impl RareData {
             default_client_ssl_ctx: JsCell::new(None),
             http_client_tls_defaults: JsCell::new(None),
             tls_defaults_version: Cell::new(0),
+            telemetry: OnceCell::new(),
             listening_sockets_for_watch_mode: Mutex::new(Vec::new()),
             pipe_read_scratch: Box::new(bun_event_loop::PipeReadScratch::new()),
             h2_header_scratch: JsCell::new(None),

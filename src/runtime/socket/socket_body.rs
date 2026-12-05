@@ -33,6 +33,7 @@ use bun_boringssl_sys as boringssl_sys;
 use bun_core::String as BunString;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys as sys;
+use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, SpanCell, SpanKind};
 use bun_uws::vtable::SocketWithExt;
 use bun_uws::{self as uws, SocketOwner, SocketOwnerRef, SocketWithOwner};
 
@@ -352,6 +353,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// keeps its verdict after detach (the live error borrows the `SSL`, and
     /// EPROTO reasons are stack-copied in uSockets).
     pub(crate) verify_error: JsCell<Option<StoredVerifyError>>,
+    pub(crate) connect_span: SpanCell,
 }
 
 /// Associated `Socket` handler type.
@@ -668,6 +670,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             native_callback: JsCell::new(NativeCallbacks::None),
             twin: SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
+            connect_span: Default::default(),
         })
     }
 
@@ -738,6 +741,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
 
         use super::listener::UnixOrHost;
+        self.connect_span.set(self.begin_connect_span(vm.global()));
         match connection {
             UnixOrHost::Host { host, port } => {
                 // Bind to the requested local address before connecting, if any.
@@ -773,6 +777,36 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
         }
         Ok(Ok(()))
+    }
+
+    #[inline]
+    fn begin_connect_span(&self, global: &JSGlobalObject) -> NativeSpan {
+        use super::listener::UnixOrHost;
+        let (name, transport, host, port): (&str, &str, &[u8], u16) = match self.connection.get() {
+            Some(UnixOrHost::Unix(path)) => ("ipc.connect", "unix", path, 0),
+            Some(UnixOrHost::Host { host, port }) => ("tcp.connect", "tcp", host, *port),
+            Some(UnixOrHost::Fd(_)) | None => return NativeSpan::NONE,
+        };
+        NativeSpan::start(global, Instrument::Net, SpanKind::Client, |r| {
+            r.set_name(if SSL { "tls.connect" } else { name }.as_bytes());
+            r.attr("network.transport", transport).server(host, port);
+        })
+    }
+
+    /// `unauthorized`: why the peer is not authorized, which the caller accepts.
+    #[inline]
+    fn end_connect_span(&self, unauthorized: Option<&[u8]>) {
+        self.connect_span.take().end_with(|r| {
+            if SSL {
+                r.attr("tls.authorized", unauthorized.is_none());
+                r.attr_opt("tls.authorization_error", unauthorized.unwrap_or_default());
+            }
+            let socket = self.socket.get();
+            r.peer(
+                socket.remote_address(&mut [0; 16]).unwrap_or_default(),
+                socket.remote_port().unwrap_or(0),
+            );
+        });
     }
 
     pub(crate) fn resume(&self, _: &mut JsScope<'_>) {
@@ -1245,6 +1279,13 @@ impl<const SSL: bool> NewSocket<SSL> {
             err
         };
 
+        if errno == sys::SystemErrno::ECANCELED && dns_error == 0 {
+            // The caller gave up, as `autoSelectFamily` does with the address that is too slow.
+            self.connect_span.set(NativeSpan::NONE);
+        } else {
+            self.connect_span.take().settle(&err);
+        }
+
         let _scope_guard = ScopeExit {
             socket: &self,
             scope: Some(handlers.enter()),
@@ -1528,6 +1569,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.update_flags(|f| f.remove(Flags::IS_PAUSED));
         if !self.ref_pollref_on_connect.replace(true) {
             self.poll_ref.unref(bun_io::js_vm_ctx());
+        }
+        if !SSL || self.acts_as_tls_server() {
+            self.end_connect_span(None);
         }
         if !SSL {
             self.pause_on_connect_once();
@@ -1823,6 +1867,13 @@ impl<const SSL: bool> NewSocket<SSL> {
         // BYPASS_TLS write path in the window before JS tears the pair down.
         let transport_unusable = reject_unauthorized || (SSL && success == 0);
 
+        match (self.verify_error.get(), transport_unusable) {
+            (problem, false) => self.end_connect_span(problem.as_ref().map(|e| &*e.code)),
+            (Some(e), true) => self.connect_span.take().settle(Failed(&e.code, &e.reason)),
+            (None, true) => (self.connect_span.take())
+                .settle(Failed(b"handshake_failed", b"TLS handshake failed")),
+        }
+
         // `REJECTED` is set before the callback runs so no write path can
         // deliver application data to a peer that is about to be rejected —
         // including the raw twin of an `upgradeTLS` pair, which shares the fd.
@@ -2064,6 +2115,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     ) -> JsResult<()> {
         jsc::mark_binding!();
         Self::leave_ssl_of(socket);
+        (self.connect_span.take()).settle(Failed(b"closed", b"closed before connecting"));
         // A late close on a socket that already released its Handlers through
         // a path that did not route back through this dispatch - e.g. a
         // JS-side destroy on a TLS socket driven by an upgraded duplex. There

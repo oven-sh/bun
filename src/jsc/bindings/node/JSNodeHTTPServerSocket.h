@@ -14,6 +14,7 @@ struct us_socket_t;
 struct us_bun_verify_error_t;
 
 void Bun__NodeHTTPResponse_takeBackConnection(void* zigResponse, JSC::EncodedJSValue jsValue);
+void Bun__NodeHTTPResponse_switchesProtocols(void* zigResponse);
 size_t Bun__NodeHTTPResponse_bytesWritten(void* zigResponse);
 void Bun__NodeHTTPSocket__addBytesWritten(void* handle, bool ssl, uint64_t bytes);
 }

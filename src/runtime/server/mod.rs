@@ -14,6 +14,7 @@ use bun_uws_sys::app::c as uws_app_c;
 
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult};
 use bun_ptr::AsCtxPtr;
+use bun_telemetry_jsc::http_server::{AnsweredRequest, HandledRequest};
 
 use crate::socket::listener::Connections;
 use crate::webcore::Request;
@@ -145,6 +146,19 @@ pub(crate) enum AnyRoute {
 }
 
 impl AnyRoute {
+    fn answers_with(&self, route: *const ()) -> bool {
+        match self {
+            AnyRoute::Static(r) => r.as_ptr().cast_const().cast() == route,
+            AnyRoute::File(r) => r.as_ptr().cast_const().cast() == route,
+            AnyRoute::Directory(r) => r.as_ptr().cast_const().cast() == route,
+            AnyRoute::Html(r) => {
+                r.as_ptr().cast_const().cast() == route
+                    || (r.built_page()).is_some_and(|p| p.as_ptr().cast_const().cast() == route)
+            }
+            AnyRoute::FrameworkRouter => false,
+        }
+    }
+
     pub(crate) fn memory_cost(&self) -> usize {
         match self {
             AnyRoute::Static(r) => r.memory_cost(),
@@ -661,10 +675,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         args.extend_from_slice(&extra_args);
 
         let _entered = self.vm().enter_event_loop_scope_without_checkpoint();
-        let response_value = match callback.call(global, server_js, &args) {
-            Ok(v) => v,
-            Err(err) => global.take_exception(err),
-        };
+        let response_value = ctx.call_handler(global, callback, server_js, &args);
 
         let Some(ctx) = ServerRequestContext::respond(ctx, self, request.to_js(), response_value)
         else {
@@ -743,7 +754,18 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // Computed once in `init()` (stable heap address) — just load it.
         let any_server_packed = self.any_server_packed;
 
-        let mut node_http_response = None;
+        let span = HandledRequest::begin(
+            global,
+            &uws::AnyRequest::H1(std::ptr::from_mut(req)),
+            any_response_from::<SSL>(std::ptr::from_mut(resp)),
+            SSL,
+        );
+        let active = span.enter(global);
+        let callback = active.adopt(callback);
+        let mut creation = node_http_response::Creation {
+            response: None,
+            span,
+        };
 
         let on_request_ffi = if SSL {
             ffi::NodeHTTPServer__onRequest_https
@@ -758,12 +780,13 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 method_string,
                 req,
                 std::ptr::from_mut::<uws_sys::NewAppResponse<SSL>>(resp).cast(),
-                &mut node_http_response,
+                &mut creation,
             )
         })
         .unwrap_or_else(|err| global.take_exception(err));
+        drop(active);
 
-        let Some(nhr) = node_http_response else {
+        let Some(nhr) = creation.response else {
             // The request never reached the handler: an exception (in practice
             // a termination request landing in the header conversion) unwound
             // before the response object existed. Nothing adopted the response;
@@ -850,6 +873,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         match &http_result {
             HttpResult::Exception(err) | HttpResult::Rejection(err) => {
+                nhr.span.fail(global, *err);
                 let _ = self.vm().uncaught_exception(
                     global,
                     *err,
@@ -862,6 +886,15 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         }
 
         let nhr_flags = nhr.flags.get();
+        if nhr_flags.contains(NhrFlags::ASKS_TO_LEAVE_HTTP | NhrFlags::SOCKET_CLOSED) {
+            nhr.span.end_after_hand_off(std::ptr::from_mut(resp).cast());
+        } else if nhr_flags.contains(NhrFlags::ASKS_TO_LEAVE_HTTP | NhrFlags::HOLDS)
+            && (nhr.reader())
+                .is_some_and(|raw| raw.state().contains(uws::State::HTTP_NODE_PARSER_DETACHED))
+        {
+            // The listener has the socket, which leaves HTTP behind the responses ahead.
+            nhr.span.end(false);
+        }
         if let Some(raw) = nhr.reader() {
             if !nhr_flags.contains(NhrFlags::REQUEST_HAS_COMPLETED)
                 && raw.state().is_response_pending()
@@ -2313,9 +2346,16 @@ mod trampoline {
 
     pub(super) extern "C" fn on_404<const SSL: bool, const DEBUG: bool>(
         res: *mut uws_res,
-        _req: *mut UwsRequest,
-        _user_data: *mut c_void,
+        req: *mut UwsRequest,
+        user_data: *mut c_void,
     ) {
+        let mut span = AnyServer::from(user_data.cast_const().cast::<NewServer<SSL, DEBUG>>())
+            .begin_span(
+                &uws::AnyRequest::H1(req),
+                any_response_from::<SSL>(res.cast()),
+                core::ptr::null(),
+            );
+        span.set_status(404);
         // S008: `Response<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
         let resp = bun_opaque::opaque_deref_mut(res.cast::<uws_sys::NewAppResponse<SSL>>());
         resp.write_status(b"404 Not Found");
@@ -2474,7 +2514,7 @@ mod ffi {
             method_string: jsc::JSValue,
             request: *mut uws_sys::Request,
             response: *mut c_void, // *uws.NewApp(false).Response
-            node_response_ptr: &mut Option<bun_ptr::RefPtr<NodeHTTPResponse>>,
+            creation: &mut super::node_http_response::Creation,
         ) -> jsc::JSValue;
 
         pub(super) safe fn NodeHTTPServer__onRequest_https(
@@ -2484,7 +2524,7 @@ mod ffi {
             method_string: jsc::JSValue,
             request: *mut uws_sys::Request,
             response: *mut c_void, // *uws.NewApp(true).Response
-            node_response_ptr: &mut Option<bun_ptr::RefPtr<NodeHTTPResponse>>,
+            creation: &mut super::node_http_response::Creation,
         ) -> jsc::JSValue;
     }
 }
@@ -2700,6 +2740,34 @@ impl AnyServer {
     #[inline]
     pub(crate) fn config(&self) -> &ServerConfig {
         any_server_dispatch!(self, |s| s.config.get())
+    }
+
+    /// For a request that `route`, the address of what an [`AnyRoute`] holds, answers without script.
+    #[inline(always)]
+    pub(crate) fn begin_span(
+        &self,
+        req: &uws::AnyRequest,
+        resp: uws::AnyResponse,
+        route: *const (),
+    ) -> AnsweredRequest {
+        let https = matches!(
+            self.tag,
+            AnyServerTag::HTTPSServer | AnyServerTag::DebugHTTPSServer
+        );
+        AnsweredRequest::begin(self.global_this(), req, resp, https, || {
+            let url = req.url();
+            let path = bun_core::strings::split(url, b"?").next().unwrap_or(url);
+            let mut patterns = (self.config().static_routes.iter())
+                .filter(|entry| entry.route.answers_with(route))
+                .map(|entry| &*entry.path);
+            let first = patterns.next().unwrap_or_default();
+            // One HTML bundle can be the route of several paths.
+            if first != path && patterns.any(|other| other == path) {
+                path
+            } else {
+                first
+            }
+        })
     }
 
     /// Whether a route of the `routes` option, or a static route, has exactly this path.

@@ -48,8 +48,7 @@ const api = async path => {
   }
 };
 
-const isNodeStyle = p =>
-  p.includes("js/node/test/parallel/") || p.includes("js/node/test/sequential/") || p.includes("js/bun/test/parallel/");
+const isNodeStyle = p => /js\/node\/test\/(?:parallel|sequential|as-bun)\/|js\/bun\/test\/parallel\//.test(p);
 function listBunTestFiles() {
   const out = [];
   const walk = rel => {

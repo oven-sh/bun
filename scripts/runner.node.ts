@@ -532,18 +532,356 @@ const spawnBunTimeout = 20_000; // when running with ASAN/LSAN bun can take a bi
 const testTimeout = 3 * 60_000;
 const integrationTimeout = 5 * 60_000;
 
+/** Under `bun test`, node:test runs one test at a time and refuses `run({ isolation: "none" })`. */
+const needsNodeRunner = new Set([
+  "parallel/test-runner-concurrency.js",
+  "parallel/test-runner-coverage-isolation-none-api.mjs",
+  "parallel/test-runner-entry-file.mjs",
+  "parallel/test-runner-log.mjs",
+  "parallel/test-runner-run.mjs",
+  "parallel/test-runner-tags-events.mjs",
+]);
+
+/** Files of test/js/node/test that check Node's command line or its output. They run through a link named `node`. */
+const runsAsNode = new Set([
+  "abort/test-abort-backtrace.js",
+  "abort/test-abort-fatal-error.js",
+  "client-proxy/test-http-proxy-fetch.mjs",
+  "client-proxy/test-http-proxy-request-proxy-failure-hang-up.mjs",
+  "client-proxy/test-http-set-global-proxy-from-env-fetch-default.mjs",
+  "client-proxy/test-http-set-global-proxy-from-env-fetch-https.mjs",
+  "client-proxy/test-http-set-global-proxy-from-env-fetch-restore.mjs",
+  "client-proxy/test-http-set-global-proxy-from-env-fetch.mjs",
+  "client-proxy/test-http-set-global-proxy-from-env-override-fetch.mjs",
+  "client-proxy/test-https-proxy-fetch.mjs",
+  "client-proxy/test-https-proxy-request-empty-response.mjs",
+  "client-proxy/test-https-proxy-request-header-overflow.mjs",
+  "client-proxy/test-https-proxy-request-malformed-response.mjs",
+  "client-proxy/test-https-proxy-request-proxy-failure-404.mjs",
+  "client-proxy/test-https-proxy-request-proxy-failure-500.mjs",
+  "client-proxy/test-https-proxy-request-proxy-failure-502.mjs",
+  "client-proxy/test-https-proxy-request-proxy-failure-hang-up.mjs",
+  "client-proxy/test-https-proxy-request-server-failure-hang-up.mjs",
+  "client-proxy/test-use-env-proxy-cli-http.mjs",
+  "client-proxy/test-use-env-proxy-cli-https.mjs",
+  "es-module/test-cjs-esm-warn.js",
+  "es-module/test-esm-dynamic-import-commonjs.js",
+  "es-module/test-esm-dynamic-import-commonjs.mjs",
+  "es-module/test-esm-dynamic-import.js",
+  "es-module/test-esm-error-cache.js",
+  "es-module/test-esm-export-not-found.mjs",
+  "es-module/test-esm-extensionless-esm-and-wasm.mjs",
+  "es-module/test-esm-import-assertion-warning.mjs",
+  "es-module/test-esm-import-attributes-identity.mjs",
+  "es-module/test-esm-import-flag.mjs",
+  "es-module/test-esm-import-meta-main-eval.mjs",
+  "es-module/test-esm-import-meta-main.mjs",
+  "es-module/test-esm-import-meta-resolve-hooks.mjs",
+  "es-module/test-esm-in-require-cache-2.mjs",
+  "es-module/test-esm-in-require-cache.js",
+  "es-module/test-esm-invalid-pjson.js",
+  "es-module/test-esm-json-cache.mjs",
+  "es-module/test-esm-live-binding.mjs",
+  "es-module/test-esm-loader-custom-condition.mjs",
+  "es-module/test-esm-loader-http-imports.mjs",
+  "es-module/test-esm-loader-mock.mjs",
+  "es-module/test-esm-loader-programmatically.mjs",
+  "es-module/test-esm-loader-resolve-type.mjs",
+  "es-module/test-esm-loader-spawn-promisified.mjs",
+  "es-module/test-esm-loader-text-format.mjs",
+  "es-module/test-esm-loader-thenable.mjs",
+  "es-module/test-esm-loader-with-syntax-error.mjs",
+  "es-module/test-esm-loader.mjs",
+  "es-module/test-esm-named-exports.mjs",
+  "es-module/test-esm-register-deprecation.mjs",
+  "es-module/test-esm-snapshot.mjs",
+  "es-module/test-esm-syntax-error.mjs",
+  "es-module/test-esm-tla-syntax-errors-not-recognized-as-tla-error.mjs",
+  "es-module/test-esm-tla-unfinished.mjs",
+  "es-module/test-esm-virtual-json.mjs",
+  "es-module/test-esm-wasm-escape-import-names.mjs",
+  "es-module/test-esm-wasm-globals-all-types.mjs",
+  "es-module/test-esm-wasm-jitless.mjs",
+  "es-module/test-esm-wasm-js-string-builtins.mjs",
+  "es-module/test-esm-wasm-load-exports.mjs",
+  "es-module/test-esm-wasm-module-instances-warning.mjs",
+  "es-module/test-esm-wasm-no-code-injection.mjs",
+  "es-module/test-esm-wasm-non-identifier-exports.mjs",
+  "es-module/test-esm-wasm-reject-wasm-export-names.mjs",
+  "es-module/test-esm-wasm-reject-wasm-import-names.mjs",
+  "es-module/test-esm-wasm-reject-wasm-js-export-names.mjs",
+  "es-module/test-esm-wasm-reject-wasm-js-import-module.mjs",
+  "es-module/test-esm-wasm-reject-wasm-js-import-names.mjs",
+  "es-module/test-esm-wasm-source-phase-dynamic.mjs",
+  "es-module/test-esm-wasm-source-phase-no-execute.mjs",
+  "es-module/test-esm-wasm-source-phase-static.mjs",
+  "es-module/test-esm-wasm-top-level-execution.mjs",
+  "es-module/test-import-preload-require-cycle.js",
+  "es-module/test-import-require-tla-twice.js",
+  "es-module/test-require-esm-from-imported-cjs.js",
+  "es-module/test-require-module-cycle-esm-esm-cjs-esm.js",
+  "es-module/test-require-module-tla-execution.js",
+  "es-module/test-require-module-tla-instantiation-error.js",
+  "es-module/test-require-module-tla-nested.js",
+  "es-module/test-require-module-tla-rejected.js",
+  "es-module/test-require-module-tla-resolved.js",
+  "es-module/test-require-module-tla-retry-import-2.js",
+  "es-module/test-require-module-tla-retry-import.js",
+  "es-module/test-require-module-tla-retry-require.js",
+  "es-module/test-require-module-tla-unresolved.js",
+  "es-module/test-typescript-eval.mjs",
+  "es-module/test-wasm-memory-out-of-bound.js",
+  "module-hooks/test-async-loader-hooks-called-with-register.mjs",
+  "module-hooks/test-async-loader-hooks-initialize-in-sequence.mjs",
+  "module-hooks/test-async-loader-hooks-initialize-never-settling.mjs",
+  "module-hooks/test-async-loader-hooks-register-with-cjs.mjs",
+  "module-hooks/test-async-loader-hooks-register-with-import.mjs",
+  "module-hooks/test-async-loader-hooks-register-with-ports.mjs",
+  "module-hooks/test-async-loader-hooks-register-with-require.mjs",
+  "module-hooks/test-async-loader-hooks-register-with-url-parenturl.mjs",
+  "module-hooks/test-async-loader-hooks-use-hooks-require-esm.mjs",
+  "module-hooks/test-module-hooks-builtin-require.js",
+  "module-hooks/test-module-hooks-create-require-with-url.mjs",
+  "module-hooks/test-module-hooks-custom-conditions-cjs.js",
+  "module-hooks/test-module-hooks-custom-conditions-special-values.js",
+  "module-hooks/test-module-hooks-custom-conditions.mjs",
+  "module-hooks/test-module-hooks-dispose.js",
+  "module-hooks/test-module-hooks-import-wasm.mjs",
+  "module-hooks/test-module-hooks-load-async-and-sync.js",
+  "module-hooks/test-module-hooks-load-buffers.js",
+  "module-hooks/test-module-hooks-load-builtin-import.mjs",
+  "module-hooks/test-module-hooks-load-builtin-override-commonjs.js",
+  "module-hooks/test-module-hooks-load-builtin-override-json.js",
+  "module-hooks/test-module-hooks-load-builtin-override-module.js",
+  "module-hooks/test-module-hooks-load-builtin-require.js",
+  "module-hooks/test-module-hooks-load-chained.js",
+  "module-hooks/test-module-hooks-load-context-merged-esm.mjs",
+  "module-hooks/test-module-hooks-load-context-merged.js",
+  "module-hooks/test-module-hooks-load-context-optional-esm.mjs",
+  "module-hooks/test-module-hooks-load-context-optional.js",
+  "module-hooks/test-module-hooks-load-detection.js",
+  "module-hooks/test-module-hooks-load-esm-mock.js",
+  "module-hooks/test-module-hooks-load-esm.js",
+  "module-hooks/test-module-hooks-load-import-cjs-custom-source.js",
+  "module-hooks/test-module-hooks-load-import-cjs.js",
+  "module-hooks/test-module-hooks-load-invalid.js",
+  "module-hooks/test-module-hooks-load-mock.js",
+  "module-hooks/test-module-hooks-load-short-circuit-required-middle.js",
+  "module-hooks/test-module-hooks-load-short-circuit-required-start.js",
+  "module-hooks/test-module-hooks-load-short-circuit.js",
+  "module-hooks/test-module-hooks-load-url-change-import.mjs",
+  "module-hooks/test-module-hooks-load-url-change-require.js",
+  "module-hooks/test-module-hooks-preload.js",
+  "module-hooks/test-module-hooks-require-esm.js",
+  "module-hooks/test-module-hooks-require-wasm.js",
+  "module-hooks/test-module-hooks-resolve-builtin-builtin-import.mjs",
+  "module-hooks/test-module-hooks-resolve-builtin-builtin-require.js",
+  "module-hooks/test-module-hooks-resolve-builtin-on-disk-import.mjs",
+  "module-hooks/test-module-hooks-resolve-builtin-on-disk-require-with-prefix.js",
+  "module-hooks/test-module-hooks-resolve-builtin-on-disk-require.js",
+  "module-hooks/test-module-hooks-resolve-context-merged-esm.mjs",
+  "module-hooks/test-module-hooks-resolve-context-merged.js",
+  "module-hooks/test-module-hooks-resolve-context-optional-esm.mjs",
+  "module-hooks/test-module-hooks-resolve-context-optional.js",
+  "module-hooks/test-module-hooks-resolve-import-cjs.js",
+  "module-hooks/test-module-hooks-resolve-invalid.js",
+  "module-hooks/test-module-hooks-resolve-load-builtin-override-both-prefix.js",
+  "module-hooks/test-module-hooks-resolve-load-builtin-override-both.js",
+  "module-hooks/test-module-hooks-resolve-load-builtin-redirect-prefix.js",
+  "module-hooks/test-module-hooks-resolve-load-builtin-redirect.js",
+  "module-hooks/test-module-hooks-resolve-load-import-inline-typescript-override.mjs",
+  "module-hooks/test-module-hooks-resolve-load-import-inline-typescript.mjs",
+  "module-hooks/test-module-hooks-resolve-load-require-inline-typescript-override.js",
+  "module-hooks/test-module-hooks-resolve-load-require-inline-typescript.js",
+  "module-hooks/test-module-hooks-resolve-require-resolve-builtin.js",
+  "module-hooks/test-module-hooks-resolve-require-resolve-consistency.js",
+  "module-hooks/test-module-hooks-resolve-require-resolve-create-require.js",
+  "module-hooks/test-module-hooks-resolve-require-resolve-fallthrough.js",
+  "module-hooks/test-module-hooks-resolve-require-resolve-imported-cjs.js",
+  "module-hooks/test-module-hooks-resolve-require-resolve-loaded-with-source.js",
+  "module-hooks/test-module-hooks-resolve-require-resolve-paths.js",
+  "module-hooks/test-module-hooks-resolve-require-resolve-redirect.js",
+  "module-hooks/test-module-hooks-resolve-short-circuit-required-middle.js",
+  "module-hooks/test-module-hooks-resolve-short-circuit-required-start.js",
+  "module-hooks/test-module-hooks-resolve-short-circuit.js",
+  "parallel/test-aborted-util.js",
+  "parallel/test-assert-deep.js",
+  "parallel/test-assert.js",
+  "parallel/test-async-hooks-stack-overflow-try-catch.js",
+  "parallel/test-async-hooks-stack-overflow.js",
+  "parallel/test-bash-completion.js",
+  "parallel/test-blob.js",
+  "parallel/test-buffer-alloc.js",
+  "parallel/test-buffer-constants.js",
+  "parallel/test-cli-bad-options.js",
+  "parallel/test-cli-eval.js",
+  "parallel/test-cli-node-options.js",
+  "parallel/test-cli-node-print-help-style.js",
+  "parallel/test-cli-node-print-help.js",
+  "parallel/test-cli-options-negation.js",
+  "parallel/test-cli-print-promise.mjs",
+  "parallel/test-cli-syntax-eval.js",
+  "parallel/test-cli-syntax-piped-bad.js",
+  "parallel/test-cli-syntax-piped-good.js",
+  "parallel/test-common.js",
+  "parallel/test-compile-cache-typescript-strip-sourcemaps.js",
+  "parallel/test-config-file.js",
+  "parallel/test-console-clear.js",
+  "parallel/test-console-count.js",
+  "parallel/test-console-diagnostics-channels.js",
+  "parallel/test-console-no-swallow-stack-overflow.js",
+  "parallel/test-console-stdio-setters.js",
+  "parallel/test-console.js",
+  "parallel/test-debugger-list.js",
+  "parallel/test-debugger-probe-launch.js",
+  "parallel/test-debugger-probe-script-throws.js",
+  "parallel/test-debugger-probe-target-syntax-error.js",
+  "parallel/test-debugger-watch-validation.js",
+  "parallel/test-dns-memory-error.js",
+  "parallel/test-dotenv-edge-cases.js",
+  "parallel/test-dotenv.js",
+  "parallel/test-error-aggregateTwoErrors.js",
+  "parallel/test-error-reporting.js",
+  "parallel/test-errors-systemerror.js",
+  "parallel/test-esm-loader-hooks-inspect-brk.js",
+  "parallel/test-esm-loader-hooks-inspect-wait.js",
+  "parallel/test-force-repl-with-eval.js",
+  "parallel/test-force-repl.js",
+  "parallel/test-fs-access.js",
+  "parallel/test-fs-readdir-stack-overflow.js",
+  "parallel/test-fs-rm.js",
+  "parallel/test-fs-write-sigxfsz.js",
+  "parallel/test-global.js",
+  "parallel/test-inspect-async-hook-setup-at-inspect.js",
+  "parallel/test-inspector-async-hook-setup-at-inspect-brk.js",
+  "parallel/test-inspector-async-stack-traces-set-interval.js",
+  "parallel/test-inspector-ip-detection.js",
+  "parallel/test-inspector-network-fetch.js",
+  "parallel/test-inspector.js",
+  "parallel/test-internal-modules.js",
+  "parallel/test-module-builtin-experimental.js",
+  "parallel/test-module-circular-dependency-warning.js",
+  "parallel/test-module-loading-deprecated.js",
+  "parallel/test-module-main-fail.js",
+  "parallel/test-module-main-preserve-symlinks-fail.js",
+  "parallel/test-navigator.js",
+  "parallel/test-node-output-vm.mjs",
+  "parallel/test-os-userinfo-handles-getter-errors.js",
+  "parallel/test-process-exit-code-validation.js",
+  "parallel/test-process-finalization.mjs",
+  "parallel/test-process-timeout-blocked.js",
+  "parallel/test-process-timeout-inspector.js",
+  "parallel/test-process-timeout-options.js",
+  "parallel/test-process-uncaught-exception-monitor.js",
+  "parallel/test-repl-underscore.js",
+  "parallel/test-repl-unsafe-array-iteration.js",
+  "parallel/test-repl-user-error-handler.js",
+  "parallel/test-runner-assert.js",
+  "parallel/test-runner-cli.js",
+  "parallel/test-runner-coverage.js",
+  "parallel/test-runner-enqueue-file-syntax-error.js",
+  "parallel/test-runner-mocking.js",
+  "parallel/test-runner-no-isolation-different-cwd.mjs",
+  "parallel/test-runner-no-isolation-load-error.js",
+  "parallel/test-runner-no-isolation.mjs",
+  "parallel/test-runner-string-to-regexp.js",
+  "parallel/test-runner-tag-filter-cli.mjs",
+  "parallel/test-source-map-enable.js",
+  "parallel/test-sqlite-authz.js",
+  "parallel/test-sqlite-config.js",
+  "parallel/test-sqlite-serialize.js",
+  "parallel/test-sqlite-session.js",
+  "parallel/test-sqlite.js",
+  "parallel/test-stack-size-limit.js",
+  "parallel/test-stdin-script-child.js",
+  "parallel/test-throw-error-with-getter-throw-traced.mjs",
+  "parallel/test-throw-undefined-or-null-traced.mjs",
+  "parallel/test-tls-cipher-list.js",
+  "parallel/test-tls-handshake-exception.js",
+  "parallel/test-unhandled-exception-rethrow-error.js",
+  "parallel/test-util-callbackify.js",
+  "parallel/test-vfs-flag.js",
+  "parallel/test-vm-api-handles-getter-errors.js",
+  "parallel/test-vm-dynamic-import-callback-missing-flag.js",
+  "parallel/test-vm-measure-memory-multi-context.js",
+  "parallel/test-vm-syntax-error-stderr.js",
+  "parallel/test-webstorage-without-sqlite.js",
+  "parallel/test-webstorage.js",
+  "parallel/test-whatwg-url-custom-properties.js",
+  "parallel/test-worker-cli-options.js",
+  "parallel/test-worker-data-url.js",
+  "parallel/test-worker-error-stack-getter-throws.js",
+  "parallel/test-worker-eval-typescript.js",
+  "parallel/test-worker-execargv.js",
+  "report/test-report-process-timeout-worker.js",
+  "report/test-report-process-timeout.js",
+  "parallel/test-worker-track-unmanaged-fds.js",
+  "sequential/test-cli-syntax-file-not-found.js",
+  "sequential/test-cli-syntax-good.js",
+  "sequential/test-cli-syntax-require.js",
+  "sequential/test-debugger-pid.js",
+  "sequential/test-inspector-port-cluster.js",
+  "sequential/test-module-loading.js",
+  "sequential/test-process-warnings.js",
+  "sequential/test-repl-timeout-throw.js",
+  "sequential/test-resolution-inspect-brk.js",
+  "sequential/test-runner-run-inspect.mjs",
+  "sequential/test-watch-mode-restart-esm-loading-error.mjs",
+  "sequential/test-watch-mode.mjs",
+  "test-runner/test-output-arbitrary-output-colored.mjs",
+  "test-runner/test-output-default-output.mjs",
+  "test-runner/test-output-eval-dot.mjs",
+  "test-runner/test-output-eval-spec.mjs",
+  "test-runner/test-output-eval-tap.mjs",
+  "test-runner/test-output-global-after-should-fail-the-test.mjs",
+  "test-runner/test-output-hooks-spec-reporter.mjs",
+  "test-runner/test-output-hooks.mjs",
+  "test-runner/test-output-junit-empty-diagnostic.mjs",
+  "test-runner/test-output-source-mapped-locations.mjs",
+  "test-runner/test-output-test-runner-watch-spec.mjs",
+  "test-runner/test-output-test-timeout-flag-with-test.mjs",
+  "test-runner/test-output-test-timeout-flag.mjs",
+  "test-runner/test-output-timeout-in-before-each.mjs",
+  "test-runner/test-run-watch-different-cwd-dependency.mjs",
+  "test-runner/test-run-watch-different-cwd-rename.mjs",
+]);
+
+/**
+ * test/js/node/test/as-bun has the text that a file of `runsAsNode` needs to pass as `bun`.
+ * It runs like a file of the folder that has the text of Node.js.
+ */
+function pathInNodeSuite(path: string): string {
+  return path
+    .replaceAll("\\", "/")
+    .replace(/(?<=js\/node\/test\/)as-bun(?=\/(.+))/, (_, name) =>
+      runsAsNode.has(`sequential/${name}`) ? "sequential" : "parallel",
+    );
+}
+
 const resolutionGatingFlags = new Set([
   "--expose-internals",
+  "--experimental-bench",
+  "--experimental-dtls",
   "--experimental-quic",
+  "--experimental-require-module",
   "--experimental-stream-iter",
+  "--experimental-vfs",
   "--no-warnings",
 ]);
 
+/** Files of test/js/node/test that start a hundred processes or more. */
+const startsManyProcesses =
+  /\/test-(?:runner-(?:cli|cli-randomize|coverage|coverage-thresholds|flag-propagation|global-setup-teardown|reporters|run)|watch-mode|benchmark-node-bench-tools)\.m?js$/;
+
 function getNodeParallelTestTimeout(testPath: string): number {
+  if (options.step?.includes("-asan-") && startsManyProcesses.test(testPath)) return 180_000;
+  if (testPath.endsWith("test-watch-mode.mjs")) return 60_000; // waits for some thirty restarts, one at a time
+  if (testPath.endsWith("test-runner-cli.js")) return 60_000; // runs the test runner dozens of times, one at a time
   if (testPath.includes("test-dns")) return 60_000;
   if (testPath.includes("test-cluster-")) return 60_000; // cluster IPC + socket-handle passing is process-heavy under runner concurrency
   if (testPath.includes("-docker-")) return 60_000;
   if (testPath.includes("test-stdin-pipe-large")) return 60_000; // pipes 1MB stdin->stdout through an extra child process; slow under runner concurrency
+  if (/test-quic-(stream-truncated-reads-destroy|h3-stream-without-onstream)/.test(testPath)) return 60_000; // wait for several idle timeouts
   if (!isCI) return 60_000; // everything slower in debug mode
   if (options.step?.includes("-asan-")) return 60_000;
   return 20_000;
@@ -1229,7 +1567,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           Math.min(parallelSafeCap, Math.ceil(availableParallelism() / 3), Math.floor(totalmem() / (3 * 1024 ** 3))),
         );
   const isParallelSafeTest = (testPath: string) => {
-    const p = testPath.replaceAll("\\", "/");
+    const p = pathInNodeSuite(testPath);
     return p.includes("js/node/test/parallel/") || p.includes("js/bun/test/parallel/");
   };
   console.log("parallel-safe width", parallelSafeWidth);
@@ -1409,10 +1747,12 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       if (isNodeTest(testPath)) {
         const testContent = readFileSync(absoluteTestPath, "utf-8");
         const flagsMatch = /^\/\/ Flags:[^\S\r\n]+(--[^\r\n]*)$/m.exec(testContent);
-        const testFlags = flagsMatch
-          ? // The group of the pattern is not optional, and split() returns at least one element.
-            flagsMatch[1]!.split(/\s+/).filter(flag => resolutionGatingFlags.has(flag.split("=")[0]!))
-          : [];
+        const allFlags = flagsMatch?.[1]!.split(/\s+/) ?? [];
+        // What these name decides how the imports of the file resolve. The name is relative to Node's checkout.
+        const startsWithLoader = allFlags.includes("--import") || allFlags.includes("--experimental-loader");
+        const testFlags = startsWithLoader
+          ? allFlags
+          : allFlags.filter(flag => resolutionGatingFlags.has(flag.split("=")[0]!));
         let runWithBunTest = title.includes("needs-test") || testContent.includes("node:test");
         // don't wanna have a filter for includes("bun:test") but these need our mocks
         runWithBunTest ||= title === "test/js/node/test/parallel/test-fs-append-file-flush.js";
@@ -1423,7 +1763,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         // `bun test` a file registering no tests of its own exits before its
         // run() finishes. Files that also register tests at the top level (as
         // opposed to inside a NODE_TEST_CONTEXT child branch) still need
-        // `bun test`. run() spawns its own children with `bun test`.
+        // `bun test`.
         const importsRun =
           /\brun\b[^\n]*=\s*require\(['"]node:test['"]\)/.test(testContent) ||
           /import\s*{[^}]*\brun\b[^}]*}\s*from\s*['"]node:test['"]/.test(testContent);
@@ -1440,7 +1780,11 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         const isRunDriver = importsRun && !registersAtColumnZero && (!registersTests || guardsOnTestContext);
         // The needs-test filename opt-in wins over this heuristic.
         if (isRunDriver && !title.includes("needs-test")) runWithBunTest = false;
-        const subcommand = runWithBunTest ? "test" : "run";
+        if (needsNodeRunner.has(title.slice("test/js/node/test/".length))) runWithBunTest = false;
+        // node:test has two implementations: Node's runner in a plain script, and one on bun:test under `bun test`.
+        const asNode = runsAsNode.has(title.slice("test/js/node/test/".length));
+        const subcommands =
+          !runWithBunTest || asNode ? ["run"] : testContent.includes("bun:test") ? ["test"] : ["run", "test"];
         const env: SpawnEnv = {
           FORCE_COLOR: "0",
           NO_COLOR: "1",
@@ -1449,8 +1793,12 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           // drains, and common.mustCall() verifies counts in 'exit' handlers.
           BUN_TEST_DRAIN_EVENT_LOOP: "1",
         };
-        if (title.includes("test-util-styletext")) {
-          // These assert styleText's own color decisions against a TTY, so they need a
+        if (testContent.includes("process.env.TEST_PARALLEL")) {
+          // As Node's tools/test.py sets it. Without it, these files run subtests at once that share a file or race a clock.
+          env.TEST_PARALLEL = /\/test\/(?:sequential|abort)\//.test(pathInNodeSuite(title)) ? "0" : "1";
+        }
+        if (/test-util-styletext|test-console-tty-colors|test-util-debug\.js|test-repl-colors/.test(title)) {
+          // These assert node's own color decisions against a TTY, so they need a
           // color-capable environment they can then override per case. Drop the forced
           // settings above, spawnBun's FORCE_COLOR, and CI (which resolves to "no color"
           // in containers that don't identify the vendor), and pin TERM so every agent
@@ -1461,7 +1809,14 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           env.CI = undefined;
           env.TERM = "xterm-256color";
         }
-        if (!isWindows && title.includes("/sequential/")) {
+        // These compare the colors and the paths that reporters print, as they are in Node's own checkout.
+        const testsNodeRunner = /\/test-runner[-/]/.test(title);
+        if (testsNodeRunner) {
+          env.FORCE_COLOR = undefined;
+          // Empty counts as unset, and test/preload.ts leaves it so.
+          env.NO_COLOR = "";
+        }
+        if (!isWindows && pathInNodeSuite(title).includes("/sequential/")) {
           // Sequential node tests share common.PORT (12346); a cluster worker
           // or child_process subprocess that outlives its test can keep that
           // port bound and flake the next file. --no-orphans wires
@@ -1485,25 +1840,37 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         return runTest(
           title,
           async index => {
-            const { ok, error, stdout, crashes, exitCode, signalCode, duration } = await spawnBun(execPath, {
-              cwd: cwd,
-              args: [
-                subcommand,
-                "--config=" + join(import.meta.dirname, "../bunfig.node-test.toml"),
-                ...(subcommand === "run" ? testFlags : []),
-                absoluteTestPath,
-              ],
-              timeout: getNodeParallelTestTimeout(title),
-              env: {
-                ...env,
-                // test/common/tmpdir.js derives `.tmp.${TEST_SERIAL_ID}` from this;
-                // a unique value per test file keeps concurrent tmpdir.refresh()
-                // calls from wiping each other when parallelSafeWidth > 1.
-                TEST_SERIAL_ID: String(index),
-              },
-              stdout: concurrent ? () => {} : pipeTestStdout(process.stdout),
-              stderr: concurrent ? () => {} : pipeTestStdout(process.stderr),
-            });
+            const spawnWith = (subcommand: string) =>
+              spawnBun(asNode ? linkAsNode(execPath) : execPath, {
+                cwd:
+                  (testsNodeRunner || startsWithLoader) && subcommand === "run" ? join(testsPath, "js", "node") : cwd,
+                args: [
+                  ...(asNode ? [] : [subcommand]),
+                  "--config=" + join(import.meta.dirname, "../bunfig.node-test.toml"),
+                  ...(subcommand === "run" ? testFlags : []),
+                  // A test that starts many processes passes the default of 5 seconds.
+                  ...(subcommand === "test" &&
+                  (hasSanitizer(execPath) || /\/test-(?:runner|watch|run-watch)-/.test(title))
+                    ? [`--timeout=${getNodeParallelTestTimeout(title)}`]
+                    : []),
+                  absoluteTestPath,
+                ],
+                timeout: getNodeParallelTestTimeout(title),
+                // These abort a child on purpose. Node's tools/test.py disables core files for them too.
+                disableCoreFiles: !isWindows && title.includes("js/node/test/abort/"),
+                env: {
+                  ...env,
+                  // test/common/tmpdir.js derives `.tmp.${TEST_SERIAL_ID}` from this;
+                  // a unique value per test file keeps concurrent tmpdir.refresh()
+                  // calls from wiping each other when parallelSafeWidth > 1.
+                  TEST_SERIAL_ID: String(index),
+                },
+                stdout: concurrent ? () => {} : pipeTestStdout(process.stdout),
+                stderr: concurrent ? () => {} : pipeTestStdout(process.stderr),
+              });
+            let result = await spawnWith(subcommands[0]!);
+            if (result.ok && subcommands[1]) result = await spawnWith(subcommands[1]);
+            const { ok, error, stdout, crashes, exitCode, signalCode, duration } = result;
             const mb = 1024 ** 3;
             let stdoutPreview = stdout.slice(0, mb).split("\n").slice(0, 50).join("\n");
             if (crashes) stdoutPreview += crashes;
@@ -2457,7 +2824,22 @@ function getCombinedPath(execPath: string): string {
   return combinedPath;
 }
 
-type SpawnBunOptions = Omit<SpawnOptions, "command">;
+const nodeLinks = new Map<string, string>();
+
+/** The same kind of link as `bun --bun` puts in PATH. */
+function linkAsNode(execPath: string): string {
+  let link = nodeLinks.get(execPath);
+  if (!link) {
+    // A hard link cannot cross volumes.
+    const folder = ownTemporaryFolder(mkdtempSync(join(isWindows ? dirname(execPath) : tmpdir(), "bun-node-")));
+    link = join(realpathSync(folder), isWindows ? "node.exe" : "node");
+    (isWindows ? linkSync : symlinkSync)(realpathSync(execPath), link);
+    nodeLinks.set(execPath, link);
+  }
+  return link;
+}
+
+type SpawnBunOptions = Omit<SpawnOptions, "command"> & { disableCoreFiles?: boolean };
 
 type SpawnBunResult = SpawnResult & { crashes?: string };
 
@@ -2470,7 +2852,7 @@ interface RemappedTrace {
 
 async function spawnBun(
   execPath: string,
-  { args, cwd, timeout, gracefulTimeout, idleTimeout, env, stdout, stderr }: SpawnBunOptions,
+  { args, cwd, timeout, gracefulTimeout, idleTimeout, env, stdout, stderr, disableCoreFiles }: SpawnBunOptions,
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
   const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
@@ -2528,8 +2910,9 @@ async function spawnBun(
   try {
     const existingCores = options["coredump-upload"] ? readdirSync(coresDir!) : [];
     const result: SpawnBunResult = await spawnWithTimeout({
-      command: execPath,
-      args,
+      // exec keeps the pid, so the check for a core of the main process still applies.
+      command: disableCoreFiles ? "/bin/sh" : execPath,
+      args: disableCoreFiles ? ["-c", 'ulimit -c 0 && exec "$@"', "--", execPath, ...(args ?? [])] : args,
       cwd,
       timeout,
       gracefulTimeout,
@@ -3087,6 +3470,9 @@ function isJavaScriptTest(path: string): boolean {
   return isJavaScript(path) && /\.test|spec\./.test(basename(path));
 }
 
+const nodeSuites =
+  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|module-hooks|report|test-runner|trace_events|wasi)\/test-[^/]+$/;
+
 function isNodeTest(path: string): boolean {
   // Do not run node tests on macOS x64 in CI, those machines are slow and expensive.
   if (isCI && isMacOS && isX64) {
@@ -3095,10 +3481,11 @@ function isNodeTest(path: string): boolean {
   if (!isJavaScript(path)) {
     return false;
   }
-  const unixPath = path.replaceAll(sep, "/");
+  const unixPath = pathInNodeSuite(path);
   return (
     unixPath.includes("js/node/test/parallel/") ||
     unixPath.includes("js/node/test/sequential/") ||
+    nodeSuites.test(unixPath) ||
     unixPath.includes("js/bun/test/parallel/")
   );
 }
@@ -3122,7 +3509,7 @@ function isTestStrict(path: string): boolean {
 }
 
 function isHidden(path: string): boolean {
-  return /node_modules|node.js/.test(dirname(path)) || /^\./.test(basename(path));
+  return /node_modules|node.js|node.test.fixtures/.test(dirname(path)) || /^\./.test(basename(path));
 }
 
 function getTests(cwd: string): string[] {
@@ -3311,7 +3698,7 @@ const aotProgramsAtOnce = 4;
  * not a count of this machine's processors: every shard must compute the same assignment.
  */
 function filesAtOnce(testPath: string) {
-  const path = testPath.replaceAll("\\", "/");
+  const path = pathInNodeSuite(testPath);
   if (path.includes("js/node/test/parallel/") || path.includes("js/bun/test/parallel/")) return 3;
   if (!isTestStrict(path) || isNodeTest(path) || needsDockerService(path)) return 1;
   const isInBucket = isParallelAllowlisted(path) && !/stress/i.test(path);

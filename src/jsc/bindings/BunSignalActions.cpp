@@ -73,12 +73,13 @@ static Function* findNextDefinition(LibcFunction function)
 // A signal handler cannot call dlsym().
 static void findDefinitionsForSignalHandler()
 {
-    for (auto function : { LibcFunction::Sigaction, LibcFunction::Signal, LibcFunction::PthreadSigmask })
+    for (auto function : { LibcFunction::Sigaction, LibcFunction::Signal, LibcFunction::PthreadSigmask, LibcFunction::Sigprocmask })
         findNextDefinition<void>(function);
 }
 
 static int callLibcSigaction(int signalNumber, const struct sigaction* action, struct sigaction* previousAction)
 {
+    findDefinitionsForSignalHandler();
     return findNextDefinition<int(int, const struct sigaction*, struct sigaction*)>(LibcFunction::Sigaction)(signalNumber, action, previousAction);
 }
 
@@ -97,8 +98,6 @@ static ALWAYS_INLINE bool isInExecutable(void* address)
 }
 
 #else // !DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
-
-static void findDefinitionsForSignalHandler() {}
 
 static int callLibcSigaction(int signalNumber, const struct sigaction* action, struct sigaction* previousAction)
 {
@@ -285,7 +284,6 @@ static void installHandlerOnce(int signalNumber, AccessFaultSignal& signal)
             sched_yield();
         return;
     }
-    findDefinitionsForSignalHandler();
     struct sigaction actionOfEngine;
     callLibcSigaction(signalNumber, nullptr, &actionOfEngine);
     signal.maskOfEngine = actionOfEngine.sa_mask;
@@ -407,7 +405,6 @@ void setDefaultSignalAction(int signalNumber)
     memset(&action, 0, sizeof(action));
     action.sa_sigaction = endProcessUnlessOwnCrash;
     action.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
-    findDefinitionsForSignalHandler();
     callLibcSigaction(signalNumber, &action, nullptr);
 }
 

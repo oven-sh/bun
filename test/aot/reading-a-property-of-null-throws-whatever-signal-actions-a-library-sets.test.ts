@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isMusl, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isGlibc, isLinux, isMusl, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
 import { afterAll } from "./harness/default-timeout";
@@ -573,4 +573,19 @@ describe.skipIf(skipped).concurrent("reading a property of null throws a TypeErr
       signalCode: null,
     });
   }, 120_000);
+});
+
+// The executable finds the definitions of libc with dlsym(), which a signal handler cannot call. The loader of glibc says what was found.
+// `--version` installs the crash handler and calls neither function itself.
+test.concurrent.skipIf(!isGlibc || isASAN)("what a signal handler calls of libc is found before it runs", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--version"],
+    env: { ...bunEnv, LD_DEBUG: "bindings" },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const found = [...stderr.matchAll(/ to \S*\/lib(?:c|pthread)\.so\S* \[0\]: normal symbol `(\w+)'/g)].map(it => it[1]);
+  expect(["pthread_sigmask", "sigprocmask"].filter(name => !found.includes(name))).toEqual([]);
+  expect(exitCode).toBe(0);
 });

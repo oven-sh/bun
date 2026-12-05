@@ -198,7 +198,7 @@ console.log(`Extracted ${count} entries`);
 
 `extract()` creates the target directory if it doesn't exist and replaces existing files. It returns the number of files, directories and symlinks that it extracted.
 
-Files, directories and symlinks get the modification times in the archive, the same that `files()` returns as `lastModified`. Those of a tarball are whole seconds. To give them the current time, pass `mtime: false`. Build tools such as `make` compare these times, and take a file with an old time to be unchanged:
+Files, directories and symlinks get the modification times in the archive, the same that `files()` returns as `lastModified`. Those of a tarball are whole seconds. `extract()` does not reject when it cannot set a time, as on some network file systems. To leave everything with the current time, pass `mtime: false`. Build tools such as `make` compare these times, and take a file with an old time to be unchanged:
 
 ```ts
 await archive.extract("./vendor", { mtime: false });

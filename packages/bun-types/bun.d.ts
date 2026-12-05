@@ -11119,7 +11119,7 @@ declare module "bun" {
 
     /**
      * Whether files, directories and symlinks get the modification times in the archive.
-     * With `false`, they get the current time.
+     * With `false`, they get the current time. A time that cannot be set is not an error.
      *
      * @default true
      */

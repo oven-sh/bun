@@ -150,7 +150,7 @@ pub fn symlinkat_where_safe(
     let parent = z(&path[..slash], Tag::symlinkat)?;
     let mut resolved = resolve_symlinks(dir, &parent, 0, Symlinks::FollowInside, Missing::Last)?;
     resolved.pop();
-    resolved.extend_from_slice(&path[slash..]);
+    let resolved = Path::join(&[&resolved, &path[slash + 1..]]);
     if !is_safe(&resolved) {
         return Err(Error::from_code(E::EXDEV, Tag::symlinkat).with_path(path));
     }
@@ -239,6 +239,13 @@ enum Missing {
     Any,
 }
 
+#[derive(PartialEq, Eq)]
+enum Tail {
+    Nothing,
+    Slash,
+    Dot,
+}
+
 /// `path` without its symlinks and with a NUL. Only what refuses symlinks may use it: the disk can change after this has read it.
 fn resolve_symlinks(
     dir: Fd,
@@ -264,7 +271,7 @@ fn resolve_symlinks(
     let exclusive = flags & (O::CREAT | O::EXCL) == O::CREAT | O::EXCL;
     let mut target_buf = path_buffer_pool::get();
     let mut resolved: Vec<u8> = Vec::with_capacity(path.len() + 3);
-    let mut tail: &[u8] = b"";
+    let mut tail = Tail::Nothing;
     let mut spliced: Vec<u8>;
     let mut rest = path.as_bytes();
     let mut followed = 0;
@@ -278,7 +285,7 @@ fn resolve_symlinks(
         }
         if matches!(name, b"." | b"..") {
             // The kernel looks these up in a directory, and `EINVAL` says that `x/.` is one.
-            if !resolved.is_empty() && tail != b"/." {
+            if !resolved.is_empty() && tail != Tail::Dot {
                 resolved.extend_from_slice(b"/.");
                 let looked_up = read_link(&mut resolved, &mut target_buf.0);
                 resolved.truncate(parent);
@@ -294,7 +301,7 @@ fn resolve_symlinks(
                 }
                 resolved.truncate(strings::last_index_of_char(&resolved, b'/').unwrap_or(0));
             }
-            tail = b"/.";
+            tail = Tail::Dot;
             rest = after;
             continue;
         }
@@ -314,7 +321,10 @@ fn resolve_symlinks(
                 return Err(with_path(err));
             }
             _ => {
-                tail = if after.is_empty() { b"" } else { b"/" };
+                tail = match after.is_empty() {
+                    true => Tail::Nothing,
+                    false => Tail::Slash,
+                };
                 rest = after;
                 continue;
             }
@@ -337,7 +347,11 @@ fn resolve_symlinks(
     if resolved.is_empty() {
         resolved.push(b'.');
     } else {
-        resolved.extend_from_slice(tail);
+        resolved.extend_from_slice(match tail {
+            Tail::Nothing => b"",
+            Tail::Slash => b"/",
+            Tail::Dot => b"/.",
+        });
     }
     resolved.push(0);
     Ok(resolved)

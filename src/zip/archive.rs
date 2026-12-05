@@ -831,9 +831,9 @@ fn is_another_spelling(flags: u16, local: &[u8], extra: &[u8], header: &Header<'
 }
 
 /// It shows where the code page differs from that of `path`, or lacks a character.
-fn is_fallback(name: &[u8], path: &[u8]) -> bool {
-    (name.iter()).any(|it| matches!(it, b'?' | b'#' | b'%' | 0x80..=0xff))
-        && text::may_stand_for(name, path)
+fn is_fallback(stored: &[u8], path: &[u8]) -> bool {
+    (stored.iter()).any(|it| matches!(it, b'?' | b'#' | b'%' | 0x80..=0xff))
+        && text::may_stand_for(stored, path)
 }
 
 #[derive(Clone, Copy)]

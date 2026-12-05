@@ -2525,7 +2525,8 @@ describe.concurrent.each([
     ["\u00e9", "\u00c9"],
   ])("%p and %p, also if the file system takes one for the other", async (first, last) => {
     using dir = tempDir("zip-alias", { [`probe/${first}`]: "" });
-    const isSame = existsSync(join(String(dir), "probe", last));
+    // On Windows, the names in a tarball are composed.
+    const isSame = existsSync(join(String(dir), "probe", isWindows && !isZip ? last.normalize() : last));
     const entries = [
       { name: first, data: "1" },
       { name: last, data: "2" },
@@ -2679,7 +2680,9 @@ describe.concurrent.each([
   test("keeps modification times", async () => {
     using dir = tempDir("zip-times", {});
     const before = Date.now() - 2000;
-    const expected = Object.fromEntries(timed.map(it => [String(it.name).replace(/\/$/, ""), it.modified]));
+    // On Windows, node:fs has 32 bits for the seconds.
+    const shown = (seconds: number) => (isWindows ? seconds >>> 0 : seconds);
+    const expected = Object.fromEntries(timed.map(it => [String(it.name).replace(/\/$/, ""), shown(it.modified!)]));
     // The second time, everything is there.
     for (const mtime of [undefined, true]) {
       expect(await new Bun.Archive(pack(timed)).extract(String(dir), { glob: all, mtime })).toBe(timed.length);
@@ -3111,6 +3114,12 @@ describe.skipIf(!isPosix).each([
     [["**", "!dir/a"], { to: "dir" }, [{ name: "to/a" }, link("to/a2", "a"), { name: "to/b" }], ["dir/b"]],
     [["**", "!dir/a"], { to: "dir" }, [{ name: "to/a/" }, { name: "to/b/" }], ["dir/b"]],
     [["to/**"], { to: "dir" }, [{ name: "to/a" }], ["dir/a"]],
+    ...["..", "../", "../.", ".", "./", "./.", "../y", "../y/", "../y/."].map((to): (typeof cases)[number] => [
+      ["**", "!dir/x/a", "!dir/x/y/a"],
+      {},
+      [link("dir/x/y/file", to), link("dir/x/y/file/a", "c"), link("dir/x/y/file/b", "c")],
+      ["dir/x/y/file", join("dir/x/y", to, "b")].sort(),
+    ]),
   ];
 
   test.concurrent.each([
@@ -3123,6 +3132,7 @@ describe.skipIf(!isPosix).each([
         cases.flatMap(([, , entries], i) => [
           [`${i}.in`, pack(entries)],
           [`${i}/dir/x/y/z`, ""],
+          ...entries.filter(it => it.name === "dir/x/y/file").map(it => [`${i}/${it.name}`, ""]),
         ]),
       ),
     );
@@ -3293,6 +3303,7 @@ describe.concurrent("a file system that cannot do everything", () => {
     [{ fchmod: EIO }, 0o700, "EIO"],
     [{ fchmod: EIO }, 0o777, "2"],
     [{ utimensat: EPERM }, 0o700, "2"],
+    [{ utimensat: EIO }, 0o700, "2"],
   ])("takes no permissions or times, with %j and %o", async (failing, mode, outcome) => {
     using dir = tempDir("zip-limited", { "in.tar": buildTar([{ name: "a/b" }, { name: "a/", mode }]) });
     const script = `

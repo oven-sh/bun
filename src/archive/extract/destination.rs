@@ -269,7 +269,7 @@ impl Destination {
         }
     }
 
-    /// After the last write. Not every file system takes every time, or any.
+    /// After the last write. Not every file system takes every time, or any, and some say so with `EIO`.
     pub(crate) fn set_modified(&self, file: Fd, ms: Option<i64>) {
         if let Some(ms) = ms {
             let _ = bun_sys::futimens(file, self.2, time_of(ms));

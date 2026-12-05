@@ -152,19 +152,21 @@ describe.concurrent("config files in sibling directories", () => {
   test(
     "bun lint loads only as many at the same time as fit in memory",
     async () => {
-      // Each holds a lock for as long as a config that loads plugins takes, and sees whether the other one has it.
-      const config = `import { mkdirSync, rmdirSync } from "node:fs";
-        const lock = new URL("../lock", import.meta.url);
-        let alone = true;
-        try { mkdirSync(lock); } catch { alone = false; }
-        await new Promise(resolve => setTimeout(resolve, 300));
-        if (alone) rmdirSync(lock);
+      // The first one gives the other one the time that a process needs to start. The other one starts only when the
+      // first has finished, and then doesn't wait.
+      const config = (other: string) => `import { existsSync, writeFileSync } from "node:fs";
+        writeFileSync(new URL("./started", import.meta.url), "");
+        const [started, finished] = ["started", "finished"].map(name => new URL("../${other}/" + name, import.meta.url));
+        const deadline = Date.now() + ${slow ? 3_000 : 1_000};
+        while (!existsSync(started) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+        const alone = existsSync(finished) || !existsSync(started);
+        writeFileSync(new URL("./finished", import.meta.url), "");
         export default [{ rules: { [alone ? "no-var" : "no-debugger"]: "error" } }];`;
       using dir = tempDir("bun-lint-config-processes", {
         "eslint.config.mjs": "export default [{}];",
         ...Object.fromEntries(names.map(name => [`packages/${name}/index.js`, "var x;\ndebugger;\n"])),
-        "packages/a/eslint.config.mjs": config,
-        "packages/b/eslint.config.mjs": config,
+        "packages/a/eslint.config.mjs": config("b"),
+        "packages/b/eslint.config.mjs": config("a"),
       });
       await using proc = spawn({
         cmd: [bunExe(), "lint", "--threads", "2", "-f", "json-with-metadata"],

@@ -278,11 +278,12 @@ impl QuicEndpoint {
         let draining = point == PassPoint::AfterMicrotasks;
         let global_ptr = self.global.get();
         // A pass that's already on the stack flushes at its end.
-        if (draining && self.scope_held()) || global_ptr.is_null() {
+        if self.scope_held() || global_ptr.is_null() {
             return 0;
         }
         // SAFETY: `global_ptr` is the realm that created this endpoint and outlives it.
         let global = unsafe { &*global_ptr };
+        debug_assert!(!global.vm().is_entered() || !global.bun_vm().script_allowed());
         let follow_up_is_due = match (point, self.follow_up.get()) {
             (PassPoint::BeforePoll, FollowUp::Requested) => {
                 self.follow_up.set(FollowUp::AfterNextPoll);
@@ -301,9 +302,9 @@ impl QuicEndpoint {
                 ran = true;
             }
         } else if follow_up_is_due || self.driver().is_pending() || self.next_pass_us() == 0 {
-            let outer = self.defer_closes.replace(draining);
+            self.defer_closes.set(draining);
             self.process(global);
-            self.defer_closes.set(outer);
+            self.defer_closes.set(false);
             ran = true;
         }
         if (ran && point == PassPoint::BeforePoll)

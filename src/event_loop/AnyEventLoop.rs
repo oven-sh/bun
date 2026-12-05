@@ -255,23 +255,17 @@ impl EventLoopHandle {
         }
     }
 
-    /// As [`AnyEventLoop::tick`].
+    /// One turn of a mini loop, which waits if there is nothing to run.
     pub fn tick(self, context: *mut core::ffi::c_void) {
         match self {
-            EventLoopHandle::Js { owner } => {
-                owner.tick();
-                owner.auto_tick();
-            }
+            EventLoopHandle::Js { .. } => unreachable!(),
             EventLoopHandle::Mini(mini) => mini.tick_once(context),
         }
     }
 
     pub fn tick_once(self, context: *mut core::ffi::c_void) {
         match self {
-            EventLoopHandle::Js { owner } => {
-                owner.tick();
-                owner.auto_tick_active();
-            }
+            EventLoopHandle::Js { .. } => unreachable!(),
             EventLoopHandle::Mini(mini) => mini.tick_without_idle(context),
         }
     }

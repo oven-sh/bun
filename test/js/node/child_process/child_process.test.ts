@@ -418,10 +418,12 @@ describe("fork() IPC", () => {
         "parent.js": parent(`
           child.send(Buffer.alloc(4 << 20, "x").toString(), callback("first"));
           child.send("arrives", callback("arrives"));
-          child.send(Buffer.alloc(8 << 20, "x").toString(), callback("last"));`),
+          child.send(Buffer.alloc(8 << 20, "x").toString(), callback("last"));
+          fs.writeFileSync("go", "");`),
+        // Reads on once all three wait: beside a reader that keeps up, one write can take 4 MB.
         "child.js": `${shared}
           process.on("message", message => {
-            if (message === "leave") fs.writeFileSync("left", "");
+            if (message === "leave") fs.writeFileSync("left", ""), waitFor("go");
             if (message === "arrives") process.exit(0);
           });
           process.send("ready");`,

@@ -106,7 +106,7 @@ pub(crate) fn normalize(path: &[u8], bytes: &[u8], options: Options) -> Option<N
                 let source = bun_ast::Source::init_path_string(path, bytes);
                 let mut ast = parse_js(&arena, &source, loader, options)?;
                 let symbols = take_symbols(&mut ast);
-                relayout(&arena, &mut ast, options.relayout);
+                relayout(&arena, &mut ast, options.relayout)?;
                 print_js(&arena, &ast, symbols, &source, options)
             };
             printed.map(|printed| printed.decode(bytes))
@@ -290,7 +290,7 @@ fn print_pair(
             old: apart(o.map(|it| it.0), old),
             new: apart(n.map(|it| it.0), new),
         },
-        // The printer gave up after the symbols were renamed.
+        // Too deep to lay out or print, after the symbols were renamed.
         _ => one_by_one(),
     }
 }
@@ -308,10 +308,10 @@ fn print_with(
     let arena = Arena::new();
     let source = bun_ast::Source::init_path_string(path, bytes);
     let mut ast = parse_js(&arena, &source, loader, options)?;
-    let locals = Locals::take_from(&mut ast);
+    let locals = Locals::take_from(&mut ast)?;
     let as_parsed = also_apart.then(|| locals.symbols.iter().map(copy_symbol).collect());
     let (symbols, renamed) = symbols_for(locals)?;
-    relayout(&arena, &mut ast, options.relayout);
+    relayout(&arena, &mut ast, options.relayout)?;
     let printed = print_js(&arena, &ast, symbols, &source, options)?;
     let apart = (as_parsed.filter(|_| renamed))
         .and_then(|it| print_js(&arena, &ast, it, &source, options.without_source_map()));
@@ -686,21 +686,21 @@ struct Locals {
 }
 
 impl Locals {
-    fn take_from(ast: &mut bun_ast::Ast<'_>) -> Locals {
+    fn take_from(ast: &mut bun_ast::Ast<'_>) -> Option<Locals> {
         let (scopes, members, nesting) = flatten(&ast.module_scope);
         let exports = ast.named_exports.values().iter();
         let mut pinned: Vec<u32> = exports.map(|export| export.ref_.inner_index()).collect();
         if ast.module_scope.contains_direct_eval {
             pinned.extend((ast.module_scope.members.values()).map(|it| it.ref_.inner_index()));
         }
-        Locals {
+        Some(Locals {
             pinned,
-            profiles: super::pm_diff_profile::profiles(ast, ast.symbols.len()),
+            profiles: super::pm_diff_profile::profiles(ast, ast.symbols.len())?,
             symbols: take_symbols(ast),
             scopes,
             members,
             nesting,
-        }
+        })
     }
 }
 

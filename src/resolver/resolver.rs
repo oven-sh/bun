@@ -4194,7 +4194,7 @@ impl<'a> Resolver<'a> {
     ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
-        let contents = self.caches.fs.read_file_and_close(file, dirname_fd)?;
+        let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
 
         // The file name needs to be persistent because it can have errors
         // and if those errors need to print the filename

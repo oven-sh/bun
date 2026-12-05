@@ -404,7 +404,7 @@ impl PackageJSON {
         // (allocator dropped — global mimalloc)
 
         let entry_contents: Box<[u8]> =
-            match (r.caches.fs).read_file_and_close(package_json_path, dirname_fd) {
+            match crate::cache::Fs::read_file_and_close(package_json_path, dirname_fd) {
                 Ok(contents) => contents.into_boxed_slice(),
                 Err(err) => {
                     if err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR) {

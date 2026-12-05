@@ -1,4 +1,5 @@
 use bun_core::strings;
+use std::alloc::{Allocator, Global};
 
 struct PercentEncoding;
 
@@ -190,32 +191,39 @@ impl<'a> DataURL<'a> {
 
     /// Decodes the data from the data URL. Always returns an owned slice.
     pub fn decode_data(&self) -> Result<Vec<u8>, DecodeDataError> {
+        self.decode_data_in(Global)
+    }
+
+    pub fn decode_data_in<A: Allocator>(&self, alloc: A) -> Result<Vec<u8, A>, DecodeDataError> {
         // `import` and the bundler also take the URL-safe alphabet.
-        self.decode_data_with(|base64| {
-            let decoded = bun_base64::decode_alloc(base64).ok()?;
+        self.decode_data_with(alloc, |base64, alloc| {
+            let decoded = bun_base64::decode_alloc_in(base64, alloc).ok()?;
             (decoded.len() == bun_base64::decode_len(base64)).then_some(decoded)
         })
     }
 
-    fn decode_data_with(
+    fn decode_data_with<A: Allocator>(
         &self,
-        decode_base64: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
-    ) -> Result<Vec<u8>, DecodeDataError> {
+        alloc: A,
+        decode_base64: impl FnOnce(&[u8], A) -> Option<Vec<u8, A>>,
+    ) -> Result<Vec<u8, A>, DecodeDataError> {
         let percent_decoded_owned: Option<Vec<u8>> = PercentEncoding::decode_unstrict(self.data)?;
         let percent_decoded: &[u8] = percent_decoded_owned.as_deref().unwrap_or(self.data);
 
         if self.is_base64 {
-            return decode_base64(percent_decoded).ok_or(DecodeDataError::Base64DecodeError);
+            return decode_base64(percent_decoded, alloc).ok_or(DecodeDataError::Base64DecodeError);
         }
 
-        Ok(percent_decoded.to_vec())
+        Ok(percent_decoded.to_vec_in(alloc))
     }
 
     /// https://fetch.spec.whatwg.org/#data-url-processor; `input` is the serialized URL without its fragment.
     pub fn process_for_fetch(input: &[u8]) -> Option<FetchDataURL> {
         let parsed = DataURL::parse(input).ok()??;
         let body = parsed
-            .decode_data_with(|base64| bun_base64::decode_forgiving_alloc(base64).ok())
+            .decode_data_with(Global, |base64, _| {
+                bun_base64::decode_forgiving_alloc(base64).ok()
+            })
             .ok()?;
 
         let mut mime_type = parsed.mime_type;

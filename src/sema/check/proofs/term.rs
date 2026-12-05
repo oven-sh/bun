@@ -6,6 +6,7 @@
 
 use super::ir::*;
 use crate::util::FxHashMap as HashMap;
+use crate::util::SharedSort;
 use std::rc::Rc;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -156,6 +157,7 @@ impl Terms {
         self.add(Op::Unknown(self.unknowns), &[], kind.base())
     }
 
+    #[inline(never)]
     pub(super) fn literal(&mut self, literal: &Literal) -> Term {
         let kind = Kind::Literal(literal.clone()).base();
         // `-0 === 0`, and nothing here tells them apart.
@@ -166,6 +168,7 @@ impl Terms {
         self.add(Op::Literal(literal), &[], kind)
     }
 
+    #[inline(never)]
     pub(super) fn number(&mut self, value: f64) -> Term {
         self.literal(&Literal::number(value))
     }
@@ -174,6 +177,7 @@ impl Terms {
         self.literal(&Literal::Boolean(value))
     }
 
+    #[inline(never)]
     pub(super) fn as_number(&self, term: Term) -> Option<f64> {
         match self.node(term).op {
             Op::Literal(Literal::Number(it)) => Some(f64::from_bits(it)),
@@ -181,6 +185,7 @@ impl Terms {
         }
     }
 
+    #[inline(never)]
     pub(super) fn as_boolean(&self, term: Term) -> Option<bool> {
         match self.node(term).op {
             Op::Literal(Literal::Boolean(it)) => Some(it),
@@ -190,6 +195,7 @@ impl Terms {
 
     // ───────────────────────────── conditions ─────────────────────────────
 
+    #[inline(never)]
     pub(super) fn not(&mut self, term: Term) -> Term {
         match (&self.node(term).op, self.as_boolean(term)) {
             (_, Some(it)) => self.boolean(!it),
@@ -198,10 +204,12 @@ impl Terms {
         }
     }
 
+    #[inline(never)]
     pub(super) fn all(&mut self, parts: &[Term]) -> Term {
         self.joined(Op::And, parts, false)
     }
 
+    #[inline(never)]
     pub(super) fn any(&mut self, parts: &[Term]) -> Term {
         self.joined(Op::Or, parts, true)
     }
@@ -218,7 +226,7 @@ impl Terms {
                 None => all.push(part),
             }
         }
-        all.sort_unstable();
+        all.shared_sort_unstable();
         all.dedup();
         for &part in &all {
             if self.node(part).op == Op::Not && all.binary_search(&self.node(part).args[0]).is_ok()
@@ -233,6 +241,7 @@ impl Terms {
         }
     }
 
+    #[inline(never)]
     pub(super) fn implies(&mut self, when: &[Term], then: Term) -> Term {
         let when = self.all(when);
         let not = self.not(when);
@@ -247,6 +256,7 @@ impl Terms {
 
     // ───────────────────────────── numbers ─────────────────────────────
 
+    #[inline(never)]
     pub(super) fn at_most(&mut self, a: Term, b: Term) -> Term {
         if a == b {
             return self.boolean(true);
@@ -259,12 +269,14 @@ impl Terms {
         self.add(Op::AtMost, &[a, b], Kind::Boolean)
     }
 
+    #[inline(never)]
     pub(super) fn below(&mut self, a: Term, b: Term) -> Term {
         let back = self.at_most(b, a);
         self.not(back)
     }
 
     /// Equal as reals, or as whatever else they are.
+    #[inline(never)]
     pub(super) fn equal(&mut self, a: Term, b: Term) -> Term {
         let there = self.at_most(a, b);
         let back = self.at_most(b, a);
@@ -272,6 +284,7 @@ impl Terms {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn is_nan(&mut self, term: Term) -> Term {
         if let Some(&known) = self.tests.get(&(term, false)) {
             return known;
@@ -305,6 +318,7 @@ impl Terms {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn is_integer(&mut self, term: Term) -> Term {
         if let Some(&known) = self.tests.get(&(term, true)) {
             return known;
@@ -349,6 +363,7 @@ impl Terms {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn is_finite(&mut self, term: Term) -> Term {
         let node = self.node(term);
         match &node.op {
@@ -381,6 +396,7 @@ impl Terms {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn sum(&mut self, a: Term, b: Term) -> Term {
         match (self.as_number(a), self.as_number(b)) {
             (Some(0.0), _) => return b,

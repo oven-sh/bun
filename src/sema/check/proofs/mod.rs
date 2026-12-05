@@ -51,12 +51,28 @@ fn says_something(program: &Program, function: &Function) -> bool {
 }
 
 impl<'p, 's> Checker<'p, 's> {
+    #[optimize(size)]
     pub(super) fn check_conditions(&mut self, file: FileId) {
         if !self.p.has_conditions || self.hir(file).kind == FileKind::Declaration {
             return;
         }
         let count = self.hir(file).fns.len();
+        let is_strict = self.reports_null_checks(file);
         let mut lowering = Lowering::new(self, file);
+        if !is_strict {
+            // `null` can be anywhere, whatever the types say.
+            let mut all = lowering.unseen();
+            let hir = self.hir(file);
+            let written = hir
+                .qualifiers
+                .iter()
+                .filter(|it| matches!(it.kind, QualifierKind::That | QualifierKind::Refines));
+            all.extend(written.map(|it| (file, hir[it.ty].pos, hir[it.ty].end)));
+            for at in all {
+                self.error_at(at, 100819, &[]);
+            }
+            return;
+        }
         let mut all = Vec::new();
         for index in 0..count {
             let function = FnId(index as u32);
@@ -99,12 +115,15 @@ impl<'p, 's> Checker<'p, 's> {
             QualifierKind::Refines => !refined.contains(&(file, it.pos)),
             _ => false,
         });
-        let misplaced: Vec<TypeNodeId> = (misplaced.iter())
-            .filter(|it| it.0 == file)
-            .map(|it| it.1)
-            .chain(unchecked.map(|it| it.ty))
-            .collect();
-        for ty in misplaced {
+        let mut all_misplaced: Vec<TypeNodeId> = unchecked.map(|it| it.ty).collect();
+        for &(of, ty) in &misplaced {
+            let is_around =
+                |it: &TypeNodeId| hir[ty].pos <= hir[*it].pos && hir[*it].end <= hir[ty].end;
+            if of == file && !all_misplaced.iter().any(is_around) {
+                all_misplaced.push(ty);
+            }
+        }
+        for ty in all_misplaced {
             self.error_at((file, hir[ty].pos, hir[ty].end), 100817, &[]);
         }
         for (at, what) in unreadable {
@@ -132,6 +151,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn check_function(&mut self, file: FileId, id: Option<FnId>, program: &Program, index: usize) {
         let function = &program.functions[index];
         let hir = self.hir(file);

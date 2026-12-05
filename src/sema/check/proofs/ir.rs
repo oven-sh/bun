@@ -1,5 +1,6 @@
 //! What the prover and the interpreter work on: the part of TypeScript that they understand.
 
+use crate::util::SharedSort;
 use std::rc::Rc;
 
 /// What a type says about a value, as far as it matters here.
@@ -333,7 +334,7 @@ pub(super) fn assigned_in(list: &[Stmt], more: &[&Expr]) -> Vec<usize> {
     list.iter().for_each(|it| it.visit(&mut see, &mut stmt));
     more.iter().for_each(|it| it.visit(&mut see));
     let mut all = all.into_inner();
-    all.sort_unstable();
+    all.shared_sort_unstable();
     all.dedup();
     all
 }

@@ -55,6 +55,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.accepted_origin_in(vocabulary, place, MAX_STEPS)
     }
 
+    #[optimize(size)]
     fn accepted_origin_in(
         &mut self,
         vocabulary: &Vocabulary<'_>,
@@ -107,6 +108,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The declaration that a type reference names, and for an interface all of them.
+    #[optimize(size)]
     pub(in crate::check) fn declarations_named_by(
         &mut self,
         (file, ty): Place,
@@ -139,6 +141,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The type that `place` stands for: the target of an alias, and the argument of a type that keeps the properties of
     /// what it's given.
+    #[optimize(size)]
     pub(super) fn resolved_place(&mut self, mut place: Place) -> Place {
         for _ in 0..MAX_STEPS {
             let hir = self.hir(place.0);
@@ -197,6 +200,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The members of an object type, with those that it inherits behind its own.
+    #[optimize(size)]
     fn members_of_place(&mut self, place: Place, steps: u32) -> Vec<(FileId, MemberId)> {
         let hir = self.hir(place.0);
         let in_file =
@@ -254,6 +258,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The annotation of the property `name`, or of the elements if there is no `name`.
+    #[optimize(size)]
     pub(super) fn property_place(&mut self, place: Place, name: Option<Atom>) -> Option<Place> {
         place.1.some()?;
         let place = self.resolved_place(place);
@@ -340,6 +345,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The parts of a type that hold an origin, with their names. Elements have none.
+    #[optimize(size)]
     pub(super) fn parts_with_origins(
         &mut self,
         place: Place,
@@ -404,6 +410,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.holds(place, Held::Origin)
     }
 
+    #[optimize(size)]
     pub(super) fn holds(&mut self, place: Place, what: Held) -> bool {
         if place.1.is_none() {
             return false;
@@ -490,6 +497,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.declared_value_in(vocabulary, place, MAX_DEPTH)
     }
 
+    #[optimize(size)]
     fn declared_value_in(
         &mut self,
         vocabulary: &Vocabulary<'_>,

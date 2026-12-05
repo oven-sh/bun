@@ -163,7 +163,7 @@ impl Runner<'_> {
         let body = function
             .body
             .as_ref()
-            .filter(|_| function.is_plain || self.calls == 0);
+            .filter(|_| function.is_plain || self.depth == 0);
         let body = body.ok_or(Stop::Unknown)?;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -195,8 +195,9 @@ impl Runner<'_> {
         if matches!(value, Value::Opaque) {
             return Err(Stop::Unknown);
         }
-        let result = self.known(function, frame, &predicate.body)?;
-        Ok(is_truthy(&result))
+        // A call in a condition isn't one that the function makes.
+        let result = self.known(function, frame, &predicate.body);
+        Ok(is_truthy(&result.map_err(|_| Stop::Unknown)?))
     }
 
     /// The first predicate on a parameter that isn't true.

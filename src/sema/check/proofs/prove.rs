@@ -4,6 +4,7 @@
 use super::ir::*;
 use super::solver::follows;
 use super::term::*;
+use crate::util::SharedSort;
 use std::rc::Rc;
 
 /// What couldn't be proved.
@@ -1778,7 +1779,7 @@ fn reassigned(of: &Function) -> Vec<usize> {
     let owned = of.variables.iter().enumerate();
     let owned = owned.filter(|it| it.1.is_owned || it.1.is_var);
     all.extend(owned.map(|it| it.0));
-    all.sort_unstable();
+    all.shared_sort_unstable();
     all.dedup();
     all
 }

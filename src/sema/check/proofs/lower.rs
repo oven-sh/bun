@@ -11,6 +11,7 @@ use crate::hir::{
 };
 use crate::types::{PropFlags, PropSource, TypeData, tf};
 use crate::util::FxHashSet;
+use crate::util::SharedSort;
 use bun_core::strings;
 use std::rc::Rc;
 
@@ -516,18 +517,28 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             let ty = self.c.type_of_param(file, param);
             let mut kind = self.kind(ty, 4);
             if flags.contains(Flags::OPTIONAL) || default.is_some() {
-                kind = Kind::Union([kind, Kind::Literal(Literal::Undefined)].into());
+                let undefined = Kind::Literal(Literal::Undefined);
+                // The type of `n?: number` has it already.
+                if let Kind::Union(parts) = &kind {
+                    let mut others: Vec<Kind> = parts.iter().cloned().collect();
+                    others.retain(|it| *it != undefined);
+                    kind = match others.len() {
+                        1 => others.remove(0),
+                        _ => Kind::Union(others.into()),
+                    };
+                }
+                kind = Kind::Union([kind, undefined].into());
             }
-            let index = match hir[pat].kind {
-                PatKind::Ident(name) if !flags.contains(Flags::REST) => {
-                    let name = self.text(name);
-                    scope.variable(name, kind)
-                }
-                _ => {
-                    scope.is_understood = false;
-                    scope.variable("_".into(), Kind::Other)
-                }
+            let PatKind::Ident(name) = hir[pat].kind else {
+                indexes.push(scope.variable("_".into(), Kind::Other));
+                continue;
             };
+            if flags.contains(Flags::REST) {
+                indexes.push(scope.variable("_".into(), Kind::Other));
+                continue;
+            }
+            let name = self.text(name);
+            let index = scope.variable(name, kind);
             let id = self.c.bound(file).pat_symbol[pat.idx()];
             if id.is_some() {
                 let symbol = self.c.files().sym(file, id);
@@ -542,7 +553,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             let ty = hir[param].ty;
             let can_miss =
                 hir[param].default.is_some() || hir[param].flags.contains(Flags::OPTIONAL);
-            if has_name {
+            if has_name && !hir[param].flags.contains(Flags::REST) {
                 scope.variables[index].predicates = self.predicates(&mut scope, file, ty);
                 scope.variables[index].can_miss = can_miss;
                 continue;
@@ -584,20 +595,25 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             }
         }
         let mut list = Vec::new();
-        for (param, &index) in params.iter().zip(&indexes) {
-            let Some(default) = hir[param].default.some().filter(|_| has_body) else {
-                continue;
-            };
-            let value = boxed(self.expr(&mut scope, default));
-            let is_missing = same(ir::Expr::Variable(index), literal(Literal::Undefined));
-            let assign = ir::Expr::Assign {
-                target: index,
-                value,
-                gives_old: false,
-                at: (hir[default].pos, hir[default].end),
-            };
-            let assign = vec![ir::Stmt::Expr(assign)];
-            list.push(ir::Stmt::If(is_missing, assign, Vec::new()));
+        for (param, &index) in params.iter().zip(&indexes).filter(|_| has_body) {
+            if let Some(default) = hir[param].default.some() {
+                let value = boxed(self.expr(&mut scope, default));
+                let is_missing = same(ir::Expr::Variable(index), literal(Literal::Undefined));
+                let assign = ir::Expr::Assign {
+                    target: index,
+                    value,
+                    gives_old: false,
+                    at: (hir[default].pos, hir[default].end),
+                };
+                let assign = vec![ir::Stmt::Expr(assign)];
+                list.push(ir::Stmt::If(is_missing, assign, Vec::new()));
+            }
+            let pat = hir[param].pat;
+            let is_pattern = !matches!(hir[pat].kind, PatKind::Ident(_));
+            if is_pattern || hir[param].flags.contains(Flags::REST) {
+                self.defaults(&mut scope, pat, &mut list);
+                self.declare_all(&mut scope, pat, &mut list);
+            }
         }
         if scope.is_understood {
             match body {
@@ -906,6 +922,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// The calls, assignments and declarations with conditions that the prover doesn't look at.
+    #[optimize(size)]
     pub(super) fn unseen(&mut self) -> Vec<(FileId, u32, u32)> {
         let (file, mut all) = (self.main, Vec::new());
         let hir = self.c.hir(file);
@@ -1083,7 +1100,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
                 .filter(|it| matches!(it.1.kind, Kind::Array(_)))
                 .map(|it| it.0),
         );
-        all.sort_unstable();
+        all.shared_sort_unstable();
         all.dedup();
         all
     }
@@ -1126,6 +1143,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             | StmtKind::Interface(_)
             | StmtKind::TypeAlias(_)
             | StmtKind::Import(_)
+            | StmtKind::ImportEquals(_)
             | StmtKind::ExportNamed(_)
             | StmtKind::ExportStar { .. }
             | StmtKind::ExportAsNamespace(_)
@@ -1295,24 +1313,13 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         } = hir[declaration];
         // That runs code at the end of the block.
         scope.is_understood &= !matches!(kind, VarKind::Using | VarKind::AwaitUsing);
-        let PatKind::Ident(name) = hir[pat].kind else {
-            let mut names = Vec::new();
-            self.names(scope.file, pat, &mut names);
+        let PatKind::Ident(_) = hir[pat].kind else {
             let value = init.some().map(|it| self.expr(scope, it));
             list.extend(value.map(ir::Stmt::Expr));
             self.defaults(scope, pat, list);
-            for pat in names {
-                let index = self.declare(scope, pat);
-                let kind = scope.variables[index].kind.clone();
-                list.push(ir::Stmt::Declare(
-                    index,
-                    Some(ir::Expr::Opaque(kind)),
-                    (0, 0),
-                ));
-            }
+            self.declare_all(scope, pat, list);
             return;
         };
-        let _ = name;
         let value = init.some().map(|it| self.expr(scope, it));
         let index = self.declare(scope, pat);
         scope.variables[index].is_var = kind == VarKind::Var;
@@ -1326,6 +1333,18 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             None => (loc.pos, loc.end),
         };
         list.push(ir::Stmt::Declare(index, value, at));
+    }
+
+    /// Declares the variables of a pattern. What they hold isn't known.
+    #[optimize(size)]
+    fn declare_all(&mut self, scope: &mut Scope, pat: PatId, list: &mut Vec<ir::Stmt>) {
+        let mut names = Vec::new();
+        self.names(scope.file, pat, &mut names);
+        for pat in names {
+            let index = self.declare(scope, pat);
+            let value = ir::Expr::Opaque(scope.variables[index].kind.clone());
+            list.push(ir::Stmt::Declare(index, Some(value), (0, 0)));
+        }
     }
 
     /// The defaults and the computed names in a pattern.
@@ -1410,11 +1429,19 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     fn for_any(&mut self, scope: &mut Scope, left: StmtId, body: StmtId, list: &mut Vec<ir::Stmt>) {
         let hir = self.c.hir(scope.file);
         let mut inner = Vec::new();
-        let StmtKind::Var(declarations) = hir[left].kind else {
-            scope.is_understood = false;
-            return;
+        let declarations = match hir[left].kind {
+            StmtKind::Var(declarations) => Some(declarations),
+            _ => {
+                let range = (hir.start(hir.node(left)), self.end_of(scope.file, left));
+                inner.push(ir::Stmt::Expr(ir::Expr::Unknown {
+                    kind: Kind::Other,
+                    parts: Vec::new(),
+                    assigned: self.assigned_in(scope, range),
+                }));
+                None
+            }
         };
-        for it in declarations.iter() {
+        for it in declarations.iter().flat_map(|it| it.iter()) {
             let mut names = Vec::new();
             self.names(scope.file, hir[it].pat, &mut names);
             self.defaults(scope, hir[it].pat, &mut inner);

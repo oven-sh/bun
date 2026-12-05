@@ -78,6 +78,10 @@ const OWN_MESSAGES: &[(u32, &str)] = &[
         "A condition can only be on a variable, or on a parameter or the result of a function with a name.",
     ),
     (100818, "Can't check the conditions that apply here."),
+    (
+        100819,
+        "Conditions can only be checked with 'strictNullChecks'.",
+    ),
 ];
 
 /// Returns the category and text of message `code`. `{0}`, `{1}`, ... are placeholders for its arguments.

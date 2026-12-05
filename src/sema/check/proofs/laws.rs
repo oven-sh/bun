@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 impl Terms {
     /// `when` implies `then`.
+    #[inline(never)]
     fn law(&mut self, laws: &mut Vec<Term>, when: &[Term], then: &[Term]) {
         let then = self.all(then);
         let law = self.implies(when, then);
@@ -72,6 +73,14 @@ impl Terms {
                     self.law(laws, &[is_number, term, above], &[integer]);
                 }
             }
+            Op::IsTruthy => {
+                for nothing in [Literal::Undefined, Literal::Null] {
+                    let nothing = self.literal(&nothing);
+                    let is_nothing = self.same(args[0], nothing);
+                    let is_something = self.not(is_nothing);
+                    self.law(laws, &[term], &[is_something]);
+                }
+            }
             Op::If => {
                 let not = self.not(args[0]);
                 let same = self.equal(term, args[1]);
@@ -97,6 +106,7 @@ impl Terms {
     }
 
     /// `every` is about `list`, which is a part of another one or made of it.
+    #[optimize(size)]
     fn laws_of_part(
         &mut self,
         every: Term,
@@ -181,6 +191,7 @@ impl Terms {
         self.law(laws, &[every, is_there], &[holds]);
     }
 
+    #[optimize(size)]
     fn laws_of_number(&mut self, term: Term, laws: &mut Vec<Term>) {
         let (is_nan, is_integer) = (self.is_nan(term), self.is_integer(term));
         let is_finite = self.is_finite(term);
@@ -192,6 +203,7 @@ impl Terms {
         self.law(laws, &[is_number, above, below], &[is_finite]);
     }
 
+    #[optimize(size)]
     fn laws_of_operator(&mut self, t: Term, op: Binary, x: Term, y: Term, laws: &mut Vec<Term>) {
         let zero = self.number(0.0);
         let one = self.number(1.0);
@@ -422,6 +434,7 @@ impl Terms {
         }
     }
 
+    #[optimize(size)]
     fn laws_of_function(
         &mut self,
         t: Term,

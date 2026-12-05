@@ -2084,7 +2084,7 @@ import * as m from "./b";
 declare function takesNat(n: Nat): void;
 declare function setTimeout(f: () => void, n: number): void;
 export function fi1(): number & { r | r > 0 } { for (;;) { try { throw 0; } finally { break; } } return -1; } // error
-const limits = [1, 2, 3]; function current(): number { return limits.length; } let used: number & { u | u <= current() } = 0; // error
+const limits = [1, 2, 3]; function current(): number { return limits.length; } let used: number & { u | u <= current() } = 0;
 export function get(): number & { r | r <= current() } { return used; } // error
 gn ||= -1; // error
 [gn] = [-1]; // error
@@ -2140,6 +2140,83 @@ declare function count(): number by repo;
 declare const list: (string by user)[];
 list.fill("x", 0, count());
 `);
+  });
+
+  test("rest, destructured and optional parameters", async () => {
+    await expectMarkedLines(`${types}
+declare function takesNat(n: Nat): void;
+export function rest(...xs: number[]) { takesNat(1); takesNat(xs.length); }
+export function rest2(...xs: number[]) { takesNat(xs.length - 1); } // error
+export function pattern({ a, b = 3 }: { a: number; b?: number }, [c]: number[]) { if (a > 2 && Number.isInteger(a)) takesNat(a); }
+export function pattern2({ a = 1 }: { a?: number }) { takesNat(a); } // error
+export function whole(...xs: number[][] & { a | a.length > 1 }) {} // error
+export function optional(n?: Nat) { if (n !== undefined) takesNat(n); }
+export function truthy(n?: Nat) { if (n) takesNat(n); }
+export function initialized(n: Nat = 3) { takesNat(n); }
+optional(1); optional(); initialized(); initialized(2);
+optional(-1); // error
+initialized(-1); // error
+export function left(xs: Iterable<number>): number & { r | r === 0 } { let x = 0; for (x of xs) takesNat(2); return x; } // error
+`);
+  });
+
+  test("a condition that calls a function with conditions", async () => {
+    expect(
+      await errorsOf(`
+function isSmall(k: number & { k | k < 100 }): boolean { return k >= 0; }
+function g(n: number & { n | isSmall(n) }) {}
+export function f(x: number) { g(x); }
+function isValid(n: number) { return n >= 0; }
+declare function take(k: number & { k | k > 10 }): void;
+export async function h(n: number & { n | isValid(n) }) { take(n); }
+`),
+    ).toMatchInlineSnapshot(`
+      [
+        "a.ts(7,32): error TS100813: 'isSmall(n)' is false for g(-1), which f(-1) calls.",
+        "a.ts(10,59): error TS100813: 'k > 10' is false for take(0), which h(0) calls.",
+      ]
+    `);
+  });
+
+  test("a file with `import x = require()`", async () => {
+    const { errors } = await check(
+      {
+        "a.cts": `import b = require("./b.cjs");
+declare function takesNat(n: number & { n | n >= 0 }): void;
+takesNat(1);
+takesNat(-1);
+b;
+`,
+        "b.cts": `export const one = 1;
+`,
+      },
+      { module: "nodenext", moduleResolution: "nodenext" },
+    );
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        "a.cts(4,1): error TS100815: 'n >= 0' is false for takesNat(-1).",
+      ]
+    `);
+  });
+
+  test("conditions need strictNullChecks", async () => {
+    const { errors } = await check(
+      {
+        "a.ts": `export function n(a: number[]): number & { r | r >= 0 } { return a ? a.length : -1; }
+import { take } from "./b";
+take(1);
+`,
+        "b.d.ts": `export declare function take(n: number & { n | n >= 0 }): void;
+`,
+      },
+      { strictNullChecks: false },
+    );
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        "a.ts(1,42): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
+        "a.ts(3,1): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
+      ]
+    `);
   });
 
   test("a program with conditions compiles and runs", async () => {

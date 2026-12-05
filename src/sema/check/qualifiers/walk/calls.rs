@@ -1,5 +1,6 @@
 use super::*;
 use crate::atom::Interner;
+use crate::util::SharedSort;
 
 /// The functions on the way to what needs a fact. Of a long way, the two at each end.
 fn print_path(path: &[Box<[u8]>]) -> Vec<u8> {
@@ -42,7 +43,7 @@ fn settled(outcome: Outcome) -> Promise {
 
 fn add_facts(all: &mut Vec<Box<[u8]>>, more: &[Box<[u8]>]) {
     all.extend(more.iter().cloned());
-    all.sort_unstable();
+    all.shared_sort_unstable();
     all.dedup();
 }
 
@@ -599,7 +600,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 all.gives.extend(promise.gives);
             }
         }
-        all.gives.sort_unstable();
+        all.gives.shared_sort_unstable();
         all.gives.dedup();
         all.value = match method {
             b"race" | b"any" => joined,
@@ -696,6 +697,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
 
     /// Compares what a function does with the function type at its place. One that is written there has been walked with
     /// that type.
+    #[optimize(size)]
     pub(super) fn check_function(&mut self, e: ExprId, place: Place) {
         if matches!(self.hir()[e].kind, ExprKind::Fn(_)) {
             return;

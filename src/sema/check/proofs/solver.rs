@@ -4,6 +4,7 @@
 use super::ir::*;
 use super::linear::*;
 use super::term::*;
+use crate::util::SharedSort;
 use crate::util::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::rc::Rc;
 
@@ -81,7 +82,7 @@ fn relevant_laws(terms: &mut Terms, of: &[Term]) -> Vec<Term> {
     let mut order: Vec<Term> = Vec::new();
     let mut next: Vec<Term> = of.to_vec();
     let mut paired: HashSet<(Term, Term)> = HashSet::default();
-    for round in 0..MAX_ROUNDS {
+    for _ in 0..MAX_ROUNDS {
         while let Some(term) = next.pop() {
             if seen.len() > MAX_TERMS || !seen.insert(term) {
                 continue;
@@ -98,8 +99,6 @@ fn relevant_laws(terms: &mut Terms, of: &[Term]) -> Vec<Term> {
             next.extend(inner.iter().copied());
         }
         let before = laws.len();
-        let from = if round == 0 { 0 } else { order.len() };
-        let _ = from;
         let mut has_laws: HashSet<Term> = HashSet::default();
         for &term in &order {
             if has_laws.insert(term) && !paired.contains(&(term, term)) {
@@ -148,6 +147,7 @@ fn relevant_laws(terms: &mut Terms, of: &[Term]) -> Vec<Term> {
 }
 
 /// The same function gives the same for the same arguments.
+#[optimize(size)]
 fn congruences(
     terms: &mut Terms,
     order: &[Term],
@@ -233,7 +233,7 @@ impl Solver<'_> {
 
     #[optimize(size)]
     fn clause(&mut self, mut clause: Vec<Fact>) {
-        clause.sort_unstable();
+        clause.shared_sort_unstable();
         clause.dedup();
         if !clause.iter().any(|it| clause.binary_search(&-it).is_ok()) {
             self.clauses.push(clause);
@@ -450,6 +450,7 @@ impl Trail {
 
 impl Solver<'_> {
     /// Whether there is no way for all clauses to hold.
+    #[optimize(size)]
     fn search(mut self, fuel: &mut u32) -> bool {
         let count = self.orders.len();
         let mut trail = Trail {
@@ -639,7 +640,7 @@ impl Solver<'_> {
             Answer::Conflict(of) => {
                 let facts = of.iter().flat_map(|&it| &reasons[it as usize]);
                 let mut clause: Vec<Fact> = facts.map(|&it| -it).collect();
-                clause.sort_unstable();
+                clause.shared_sort_unstable();
                 clause.dedup();
                 Some(clause)
             }

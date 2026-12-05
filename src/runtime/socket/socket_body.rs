@@ -1,7 +1,7 @@
 //! TCP/TLS socket JS bindings (`Bun.connect` / `Bun.listen` socket wrappers).
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_uint, c_void};
+use core::ffi::{c_int, c_uint};
 use core::ptr::{self, NonNull};
 
 use crate::dispatch::fold;
@@ -179,21 +179,9 @@ pub(crate) extern "C" fn us_dispatch_alpn_offer(
             // handler, the selection's `toString`, the scope's checkpoint), and
             // restore it on every path back to BoringSSL — after the scope guard
             // below has exited, since this guard is declared first.
-            const LOOP_STATE_SLOTS: usize = 6; // US_SSL_LOOP_STATE_SLOTS
-            debug_assert_eq!(
-                LOOP_STATE_SLOTS as core::ffi::c_int,
-                tls_socket_functions::ffi::us_internal_ssl_loop_state_slots(),
-                "loop-state snapshot size drifted from US_SSL_LOOP_STATE_SLOTS in internal.h"
-            );
-            let mut saved_loop_state: [*mut c_void; LOOP_STATE_SLOTS] =
-                [core::ptr::null_mut(); LOOP_STATE_SLOTS];
-            tls_socket_functions::ffi::us_internal_ssl_loop_state_save(
-                ssl,
-                saved_loop_state.as_mut_ptr(),
-            );
-            let _restore_loop_state = scopeguard::guard(saved_loop_state, |mut saved| {
-                tls_socket_functions::ffi::us_internal_ssl_loop_state_restore(saved.as_mut_ptr());
-            });
+            let mut saved = tls_socket_functions::ffi::SavedLoopState::empty();
+            // SAFETY: `saved` is dropped before returning to BoringSSL.
+            unsafe { tls_socket_functions::ffi::us_internal_ssl_loop_state_save(ssl, &mut saved) };
             // Exited (and, at loop entry, checkpointed) when this block ends or
             // returns, before the loop state is restored.
             let _scope = ScopeExit {

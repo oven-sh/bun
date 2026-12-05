@@ -143,7 +143,7 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
     let mut headers = None;
     if let Some(headers_value) = proxy_arg.get(global, "headers")? {
         if !headers_value.is_undefined_or_null()
-            && let Some(fetch_headers) = HeadersInit::from_js(global, headers_value)?
+            && let Some(fetch_headers) = HeadersInit::from_js(global, &headers_value)?
         {
             headers = Some(from_fetch_headers(global, Some(fetch_headers.get()), None)?);
         }

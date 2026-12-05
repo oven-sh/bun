@@ -35,10 +35,6 @@ impl<const CAPACITY: usize> HiveBitSet<CAPACITY> {
     } else {
         CAPACITY.div_ceil(WORD_BITS)
     };
-    const _FITS: () = assert!(
-        CAPACITY <= HIVE_BITSET_WORDS * WORD_BITS,
-        "HiveArray CAPACITY exceeds HiveBitSet backing (raise HIVE_BITSET_WORDS)"
-    );
     /// Mask of valid bits in the last live word (all-ones when CAPACITY is a
     /// multiple of 64; otherwise zeros in the high padding bits).
     const LAST_WORD_MASK: usize = {
@@ -51,6 +47,12 @@ impl<const CAPACITY: usize> HiveBitSet<CAPACITY> {
     };
 
     pub const fn init_empty() -> Self {
+        const {
+            assert!(
+                CAPACITY <= HIVE_BITSET_WORDS * WORD_BITS,
+                "HiveArray CAPACITY exceeds HiveBitSet backing (raise HIVE_BITSET_WORDS)"
+            )
+        };
         Self {
             masks: [const { Cell::new(0) }; HIVE_BITSET_WORDS],
         }
@@ -151,6 +153,16 @@ impl<const CAPACITY: usize> HiveBitSetIter<CAPACITY> {
 ///
 /// All slot operations take `&self`: each slot is an `UnsafeCell`, so its pointer survives `&self` reborrows of
 /// the pool (the `bumpalo` / `typed-arena` shape). `HiveArray` is `!Sync`.
+///
+/// `CAPACITY` is at most the 2048 bits of [`HiveBitSet`]:
+///
+/// ```
+/// bun_collections::HiveArray::<u8, 2048>::new_boxed();
+/// ```
+///
+/// ```compile_fail,E0080
+/// bun_collections::HiveArray::<u8, 2049>::new_boxed();
+/// ```
 pub struct HiveArray<T, const CAPACITY: usize> {
     buffer: [UnsafeCell<MaybeUninit<T>>; CAPACITY],
     pub used: HiveBitSet<CAPACITY>,

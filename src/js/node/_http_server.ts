@@ -47,6 +47,7 @@ const {
   kSharesWrites,
   kForeignListener,
   kHandleClosed,
+  kRealListen,
   kSNIContexts,
   readInProgress,
 } = require("internal/net/symbols");
@@ -57,7 +58,6 @@ const {
   kHandle,
   kLeaveHttp,
   httpServerParts,
-  kRealListen,
   kUpgradeStream,
   tlsSymbol,
   kPendingCallbacks,

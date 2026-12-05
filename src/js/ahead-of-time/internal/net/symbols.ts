@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 647eb43fbafa30dc3a9e490ca8a8a20fde8011041f081edcf23bd755c3feec37.
+// Written against that file with the SHA-256 3d156eff519da294a3fae3f4b75fab384ff53c81edbefd281797811316e19c4b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -16,6 +16,8 @@ export default {
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
+  // http.Server.prototype method that starts the native server. process.send() asks a net.Server for it, and that loads none of node:http.
+  kRealListen: Symbol("kRealListen"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
   // Internal handshake-settled signal: server-side sockets emit no user
@@ -54,6 +56,7 @@ export default {
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
+  readonly kRealListen: unique symbol;
   readonly kReadStop: unique symbol;
   readonly kSecureConnectDone: unique symbol;
   readonly kSNIError: unique symbol;

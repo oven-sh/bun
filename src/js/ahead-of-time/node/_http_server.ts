@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c45b30b12ab6552a01ba06c8a1e8ea8ef4448dac3745fe9bbd2b9dc93e231d8a.
+// Written against that file with the SHA-256 95a96a1121c26db75ea95db8c26a21c2b839398610beb03409ab8d0eae742781.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -85,6 +85,7 @@ const http = require("internal/http");
 const netSymbols = require("internal/net/symbols");
 const kForeignListener: typeof netSymbols.kForeignListener = netSymbols.kForeignListener;
 const kHandleClosed: typeof netSymbols.kHandleClosed = netSymbols.kHandleClosed;
+const kRealListen: typeof netSymbols.kRealListen = netSymbols.kRealListen;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
 const readInProgress = netSymbols.readInProgress;
 const kSNIContexts: typeof netSymbols.kSNIContexts = netSymbols.kSNIContexts;
@@ -113,7 +114,6 @@ const kMadeOverHandle: typeof http.kMadeOverHandle = http.kMadeOverHandle;
 // A literal: a call of Symbol while this file loads is one that a program can count.
 const kResponseMadeOverHandle = { __proto__: null } as $Node.ServerResponseOptions;
 const kLeaveHttp: typeof http.kLeaveHttp = http.kLeaveHttp;
-const kRealListen: typeof http.kRealListen = http.kRealListen;
 const kUpgradeStream: typeof http.kUpgradeStream = http.kUpgradeStream;
 const tlsSymbol: typeof http.tlsSymbol = http.tlsSymbol;
 const kPendingCallbacks: typeof http.kPendingCallbacks = http.kPendingCallbacks;
@@ -732,6 +732,16 @@ declare global {
       [kHttpAllowHalfOpen]: boolean;
       [kMaxHeadersCount]: number | null;
       [kOptimizeEmptyRequests]: boolean;
+      [kRealListen](
+        tls: HttpServerTLSOptions | null,
+        port: number | string | undefined,
+        host: string | undefined,
+        socketPath: string | undefined,
+        reusePort: boolean,
+        ipv6Only: boolean,
+        fd?: number,
+        wildcard?: string,
+      ): void;
     }
 
     type HttpServerConstructor = typeof Server;

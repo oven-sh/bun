@@ -308,6 +308,7 @@ fn is_for(end: &End<'_>, source: &AnySource<'_>, offset: u64) -> Result<bool, Er
     Ok(record_at::<End64Record>(bytes, 0).is_some_and(|record| {
         record.count == end.count.least(stop - start)
             && record.directory_offset == start
+            && (end.shift, end.wrapped) == (0, 0)
             && offset.checked_sub(record.directory_len) == Some(start)
     }))
 }

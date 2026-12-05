@@ -2832,13 +2832,16 @@ mod posix_impl {
         Ok(())
     }
     pub fn lutimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
+        lutimensat(Fd::cwd(), path, atime, mtime)
+    }
+    pub(crate) fn lutimensat(dir: Fd, path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
         check_p!(
             // SAFETY: `path` is NUL-terminated (`ZStr`); `ts` is a 2-element
             // stack array and `utimensat` reads exactly two `timespec`s.
             unsafe {
                 libc::utimensat(
-                    libc::AT_FDCWD,
+                    dir.native(),
                     path.as_ptr(),
                     ts.as_ptr(),
                     libc::AT_SYMLINK_NOFOLLOW,

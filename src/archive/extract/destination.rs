@@ -7,11 +7,11 @@ use bun_alloc::AllocError;
 use bun_core::ZStr;
 use bun_core::strings::{self, NormalizationForm};
 #[cfg(unix)]
-use bun_paths::fs::FileSystem;
+use bun_paths::{MAX_PATH_BYTES, fs::FileSystem};
 use bun_paths::{OSPath, OSPathChar, Path};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
-use bun_sys::{Dir, E, Fd, FdDirExt as _, File, Mode, O, S, Stat, Tag};
+use bun_sys::{Dir, E, Fd, FdDirExt as _, File, Mode, O, S, Stat, Tag, TimeLike};
 #[cfg(unix)]
 use bun_sys::{Tmpfile, UnlinkOnDrop};
 
@@ -31,6 +31,48 @@ pub enum Verdict {
 
 /// Decides by the [`destination_of`] an entry.
 pub type Filter<'a> = &'a dyn Fn(&[u8]) -> Verdict;
+
+/// A directory goes by its name with or without the slash.
+#[optimize(size)]
+pub(crate) fn selects(filter: Filter<'_>, destination: &[u8]) -> bool {
+    let Some(name) = destination.strip_suffix(b"/") else {
+        return filter(destination) == Verdict::Selected;
+    };
+    let verdicts = [destination, name].map(filter);
+    verdicts.contains(&Verdict::Selected) && !verdicts.contains(&Verdict::Excluded)
+}
+
+/// A symlink can stand for a directory.
+#[optimize(size)]
+pub(crate) fn is_excluded(filter: Filter<'_>, path: &[u8], is_file: bool) -> bool {
+    let mut as_directory = Path::from(path);
+    as_directory.extend_from_slice(b"/");
+    filter(path) == Verdict::Excluded || (!is_file && filter(&as_directory) == Verdict::Excluded)
+}
+
+/// Whether `filter` selects what the symlink at `path` leads to.
+#[cfg(unix)]
+#[optimize(size)]
+fn selects_target(filter: Filter<'_>, path: &[u8], target: &[u8]) -> bool {
+    let mut target = Path::join(&[bun_paths::dirname_or_root(path), target]);
+    let len = strings::trim_right(&target, b"/").len();
+    target.truncate(len);
+    if target.as_bytes() == b"." {
+        return filter(b"") == Verdict::Selected;
+    }
+    let as_file = filter(&target);
+    target.extend_from_slice(b"/");
+    let verdicts = [as_file, filter(&target)];
+    verdicts.contains(&Verdict::Selected) && !verdicts.contains(&Verdict::Excluded)
+}
+
+/// Whether there can be a symlink from `path` to `target`.
+#[cfg(unix)]
+fn may_lead(filter: Option<Filter<'_>>, path: &[u8], target: &[u8]) -> bool {
+    filter.is_none_or(|filter| {
+        !is_excluded(filter, path, false) && selects_target(filter, path, target)
+    })
+}
 
 fn with_room(len: usize) -> Result<Vec<u8>, AllocError> {
     let mut path = Vec::new();
@@ -143,9 +185,18 @@ pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>
     Ok(Some(path))
 }
 
-pub(super) fn path_for(destination: &[u8]) -> bun_sys::Result<OSPath> {
-    /// A system call takes a walk through all of them.
-    const MAX_DEPTH: usize = 256;
+/// A system call takes a walk through all of them.
+const MAX_DEPTH: usize = 256;
+
+/// What DEFLATE can make of an archive of `len` bytes, 258 bytes of 2 bits.
+pub(crate) fn most_contents_of(len: u64) -> u64 {
+    len.saturating_mul(1032).max(64 * 1024 * 1024)
+}
+
+/// On disk. In an archive, it takes 2 bytes of a name.
+pub(crate) const DIRECTORY_LEN: u64 = 4096;
+
+pub(crate) fn path_for(destination: &[u8]) -> bun_sys::Result<OSPath> {
     let destination = strings::trim_right(destination, b"/");
     let path = OSPath::from(&*bun_paths::to_native(destination)).check_len();
     (path.ok())
@@ -154,10 +205,10 @@ pub(super) fn path_for(destination: &[u8]) -> bun_sys::Result<OSPath> {
 }
 
 /// Tells files apart, whatever they are called.
-pub(super) type Identity = (u64, u64);
+pub(crate) type Identity = (u64, u64);
 
 /// Not every file system has a number for every file.
-pub(super) fn identity(stat: &Stat) -> Option<Identity> {
+pub(crate) fn identity(stat: &Stat) -> Option<Identity> {
     /// https://github.com/apple-oss-distributions/msdosfs/blob/msdosfs-503.0.1/msdosfs.kextproj/msdosfs.kmodproj/fat.h
     const EMPTY_ON_FAT: u64 = 999_999_999;
     let number = stat.st_ino as u64;
@@ -166,15 +217,22 @@ pub(super) fn identity(stat: &Stat) -> Option<Identity> {
 }
 
 #[cold]
-pub(super) fn with_path(err: &bun_sys::Error, path: &OSPath) -> bun_sys::Error {
+pub(crate) fn with_path(err: &bun_sys::Error, path: &OSPath) -> bun_sys::Error {
     err.with_path(&Path::from(path))
 }
 
-/// With whether a file has taken the place of something.
-pub(super) struct Destination(Dir, AtomicBool);
+fn time_of(ms: i64) -> TimeLike {
+    TimeLike {
+        sec: ms.div_euclid(1000),
+        nsec: ms.rem_euclid(1000) * 1_000_000,
+    }
+}
+
+/// With whether a file has taken the place of something, and the time at which all counts as accessed.
+pub(crate) struct Destination(Dir, AtomicBool, TimeLike);
 
 impl Destination {
-    pub(super) fn make(root: &[u8]) -> bun_sys::Result<Self> {
+    pub(crate) fn make(root: &[u8]) -> bun_sys::Result<Self> {
         let mut root = Path::from(root);
         root.add_current_drive();
         let made = Fd::cwd().make_path(&root);
@@ -182,14 +240,15 @@ impl Destination {
             E::ENOENT => made.err().unwrap_or(err),
             _ => err,
         });
-        opened.map(|dir| Self(dir, AtomicBool::new(false)))
+        let now = time_of(bun_core::time::milli_timestamp());
+        opened.map(|dir| Self(dir, AtomicBool::new(false), now))
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         matches!(bun_sys::iterate_dir(self.0.fd()).next(), Ok(None))
     }
 
-    pub(super) fn has_made_way(&self) -> bool {
+    pub(crate) fn has_made_way(&self) -> bool {
         self.1.load(Ordering::Relaxed)
     }
 
@@ -198,15 +257,31 @@ impl Destination {
     }
 
     /// Not of what has hard links, which has been there before.
-    pub(super) fn identity_of(&self, path: &OSPath) -> Option<Identity> {
+    pub(crate) fn identity_of(&self, path: &OSPath) -> Option<Identity> {
         let stat = bun_sys::lstatat(&self.0, &Path::from(path)).ok();
         identity(&stat.filter(|it| it.st_nlink <= 1)?)
     }
 
     /// If this fails, the file tries again, and gets to tell what is wrong.
-    pub(super) fn make_folder_of(&self, path: &OSPath) {
+    pub(crate) fn make_folder_of(&self, path: &OSPath, made: Made<'_>) {
         if path.dirname().is_some_and(|it| self.stat(it).is_err()) {
-            let _ = self.make_parents(path);
+            let _ = self.make_parents(path, made);
+        }
+    }
+
+    /// After the last write. Not every file system takes every time, or any.
+    pub(crate) fn set_modified(&self, file: Fd, ms: Option<i64>) {
+        if let Some(ms) = ms {
+            let _ = bun_sys::futimens(file, self.2, time_of(ms));
+        }
+    }
+
+    /// Once all is in it.
+    pub(crate) fn set_modified_of_directory(&self, path: &OSPath, ms: Option<i64>) {
+        if ms.is_some()
+            && let Ok(directory) = self.open_to_change(path)
+        {
+            self.set_modified(directory.fd(), ms);
         }
     }
 
@@ -227,14 +302,14 @@ impl Destination {
         }
     }
 
-    pub(super) fn create_file(&self, path: &OSPath, perm: Option<Mode>) -> bun_sys::Result<File> {
+    pub(crate) fn create_file(&self, path: &OSPath, perm: Option<Mode>) -> bun_sys::Result<File> {
         /// Others can be extracting to the same place.
         const ATTEMPTS: usize = 16;
         let mut created = self.create_new_file(path, perm);
         for attempt in 1..ATTEMPTS {
             let prepared = match created.as_ref().map_err(bun_sys::Error::get_errno) {
                 Err(E::EEXIST) => self.make_way(path),
-                Err(E::ENOENT) if attempt == 1 => self.make_parents(path),
+                Err(E::ENOENT) if attempt == 1 => self.make_parents(path, &mut |_| {}),
                 _ => break,
             };
             prepared.map_err(|err| with_path(&err, path))?;
@@ -244,6 +319,9 @@ impl Destination {
     }
 }
 
+/// Is told of each directory that was not there.
+type Made<'a> = &'a mut dyn FnMut(&[OSPathChar]);
+
 const CREATE: i32 = O::WRONLY | O::CREAT | O::EXCL;
 /// For what the archive has no permissions for, less the umask.
 #[cfg(unix)]
@@ -251,10 +329,16 @@ const ANY_FILE: Mode = 0o666;
 #[cfg(unix)]
 const ANY_DIRECTORY: Mode = 0o777;
 
+/// There are files to be put in it.
+#[cfg(unix)]
+fn mode_of_directory(perm: Option<Mode>) -> Mode {
+    perm.map_or(ANY_DIRECTORY, |perm| directory_mode(perm) | 0o700)
+}
+
 #[cfg(unix)]
 impl Destination {
     /// `None` if there are none on the way to `folder`.
-    pub(super) fn where_symlinks_lead(&self, folder: &[u8]) -> Option<bun_sys::Result<Vec<u8>>> {
+    pub(crate) fn where_symlinks_lead(&self, folder: &[u8]) -> Option<bun_sys::Result<Vec<u8>>> {
         if folder.is_empty() {
             return None;
         }
@@ -267,17 +351,18 @@ impl Destination {
     }
 
     #[optimize(size)]
-    fn make_parents(&self, path: &[u8]) -> bun_sys::Result<()> {
+    fn make_parents(&self, path: &[u8], made: Made<'_>) -> bun_sys::Result<()> {
         let Some(parent) = bun_paths::dirname(path) else {
             return Ok(());
         };
-        let make = |dir, path, links| match beneath::mkdirat(dir, path, ANY_DIRECTORY, links) {
-            Err(err) if err.get_errno() == E::EEXIST => Ok(()),
-            made => made,
-        };
-        match make(self.0.fd(), parent, Symlinks::FollowInside) {
+        let mut make =
+            |dir, name, links, len| match beneath::mkdirat(dir, name, ANY_DIRECTORY, links) {
+                Err(err) if err.get_errno() == E::EEXIST => Ok(()),
+                result => result.map(|()| made(&parent[..len])),
+            };
+        match make(self.0.fd(), parent, Symlinks::FollowInside, parent.len()) {
             Err(err) if err.get_errno() == E::ENOENT => {}
-            made => return made,
+            result => return result,
         }
         // Each in the one before, and not from the top again.
         let (mut above, mut len) = (None, 0);
@@ -286,7 +371,7 @@ impl Destination {
             let dir = above.as_ref().unwrap_or(&self.0).fd();
             let open = || beneath::open_dir(dir, &Path::from(name), Symlinks::Refuse);
             let opened = open().or_else(|err| match err.get_errno() {
-                E::ENOENT => make(dir, name, Symlinks::Refuse).and_then(|()| open()),
+                E::ENOENT => make(dir, name, Symlinks::Refuse, len - 1).and_then(|()| open()),
                 _ => {
                     let so_far = Path::from(&parent[..len - 1]);
                     beneath::open_dir(self.0.fd(), &so_far, Symlinks::FollowInside)
@@ -298,12 +383,11 @@ impl Destination {
     }
 
     #[optimize(size)]
-    pub(super) fn make_directory(&self, path: &OSPath, perm: Option<Mode>) -> bun_sys::Result<()> {
-        // There are files to be put in it.
-        let mode = perm.map_or(ANY_DIRECTORY, |perm| directory_mode(perm) | 0o700);
+    pub(crate) fn make_directory(&self, path: &OSPath, perm: Option<Mode>) -> bun_sys::Result<()> {
+        let mode = mode_of_directory(perm);
         let make = || beneath::mkdirat(self.0.fd(), path, mode, Symlinks::FollowInside);
         let made = make().or_else(|err| match err.get_errno() {
-            E::ENOENT => self.make_parents(path).and_then(|()| make()),
+            E::ENOENT => (self.make_parents(path, &mut |_| {})).and_then(|()| make()),
             _ => Err(err),
         });
         let made = made.or_else(|err| match err.get_errno() {
@@ -317,12 +401,34 @@ impl Destination {
         made.map_err(|err| err.with_path(path))
     }
 
+    fn open_to_change(&self, path: &OSPath) -> bun_sys::Result<File> {
+        let flags = O::RDONLY | O::DIRECTORY;
+        beneath::openat(self.0.fd(), path, flags, 0, Symlinks::FollowInside).map(File::from_fd)
+    }
+
+    /// Of a directory that was made before its permissions were known, which left it with all that the umask allows.
+    pub(crate) fn take_permissions(&self, path: &OSPath, perm: Mode) -> bun_sys::Result<()> {
+        let taken = self.open_to_change(path).and_then(|directory| {
+            let has = bun_sys::fstat(directory.fd())?.st_mode as Mode & 0o7777;
+            let kept = has & (mode_of_directory(Some(perm)) | 0o7000);
+            if kept == has {
+                return Ok(());
+            }
+            bun_sys::fchmod(directory.fd(), kept).or_else(|err| match err.get_errno() {
+                // FAT has none.
+                E::EPERM | E::ENOTSUP | E::ENOSYS => Ok(()),
+                _ => Err(err),
+            })
+        });
+        taken.map_err(|err| err.with_path(path))
+    }
+
     fn create_new_file(&self, path: &OSPath, perm: Option<Mode>) -> bun_sys::Result<Fd> {
         let mode = perm.unwrap_or(ANY_FILE);
         beneath::openat(self.0.fd(), path, CREATE, mode, Symlinks::FollowInside)
     }
 
-    pub(super) fn remove_file(&self, path: &OSPath) -> bun_sys::Result<()> {
+    pub(crate) fn remove_file(&self, path: &OSPath) -> bun_sys::Result<()> {
         beneath::unlinkat(self.0.fd(), path, Symlinks::FollowInside)
     }
 
@@ -367,23 +473,44 @@ impl Destination {
 
 #[cfg(windows)]
 impl Destination {
-    pub(super) fn where_symlinks_lead(&self, _: &[u16]) -> Option<bun_sys::Result<Vec<u8>>> {
+    pub(crate) fn where_symlinks_lead(&self, _: &[u16]) -> Option<bun_sys::Result<Vec<u8>>> {
         None
     }
 
-    fn make_parents(&self, path: &OSPath) -> bun_sys::Result<()> {
-        make_path_u16(self.0.fd(), bun_paths::dirname(path).unwrap_or_default())
+    /// There is no telling which were there.
+    fn make_parents(&self, path: &OSPath, made: Made<'_>) -> bun_sys::Result<()> {
+        let parent = bun_paths::dirname(path).unwrap_or_default();
+        make_path_u16(self.0.fd(), parent)?;
+        bun_paths::ancestors(parent).for_each(made);
+        Ok(())
     }
 
-    pub(super) fn make_directory(&self, path: &OSPath, _: Option<Mode>) -> bun_sys::Result<()> {
+    pub(crate) fn make_directory(&self, path: &OSPath, _: Option<Mode>) -> bun_sys::Result<()> {
         make_path_u16(self.0.fd(), path).map_err(|err| with_path(&err, path))
+    }
+
+    fn open_to_change(&self, path: &OSPath) -> bun_sys::Result<File> {
+        use bun_sys::windows as w;
+        let options = bun_sys::NtCreateFileOptions {
+            access_mask: w::FILE_WRITE_ATTRIBUTES | w::SYNCHRONIZE,
+            disposition: w::FILE_OPEN,
+            options: w::FILE_DIRECTORY_FILE
+                | w::FILE_OPEN_REPARSE_POINT
+                | w::FILE_SYNCHRONOUS_IO_NONALERT,
+            ..Default::default()
+        };
+        bun_sys::open_file_at_windows(self.0.fd(), path, options).map(File::from_fd)
+    }
+
+    pub(crate) fn take_permissions(&self, _: &OSPath, _: Mode) -> bun_sys::Result<()> {
+        Ok(())
     }
 
     fn create_new_file(&self, path: &OSPath, _: Option<Mode>) -> bun_sys::Result<Fd> {
         bun_sys::openat_windows(self.0.fd(), path, CREATE | O::NOFOLLOW, 0)
     }
 
-    pub(super) fn remove_file(&self, path: &OSPath) -> bun_sys::Result<()> {
+    pub(crate) fn remove_file(&self, path: &OSPath) -> bun_sys::Result<()> {
         bun_sys::unlinkat(self.0.fd(), &Path::from(path))
     }
 }
@@ -391,25 +518,26 @@ impl Destination {
 /// Whether a symlink has to leave it in its place.
 type IsKept<'a> = &'a dyn Fn(&Stat) -> bool;
 
-/// From a path to a target.
-type MayLead<'a> = &'a dyn Fn(&[u8], &[u8]) -> bool;
-
 /// They are made last, so that nothing is extracted through them. On Windows, where that takes a privilege, they are not made.
 #[derive(Default)]
-pub(super) struct DeferredSymlinks {
+pub(crate) struct DeferredSymlinks {
     /// A path and a target for each, with a NUL behind both.
     #[cfg(unix)]
     all: Vec<u8>,
+    #[cfg(unix)]
+    modified: Vec<Option<i64>>,
 }
 
 #[cfg(unix)]
 impl DeferredSymlinks {
-    pub(super) fn add(
+    /// Returns whether it is one to make.
+    pub(crate) fn add(
         &mut self,
         path: &OSPath,
         target: &[u8],
-        may_lead: MayLead<'_>,
-    ) -> Result<(), Failure> {
+        modified: Option<i64>,
+        filter: Option<Filter<'_>>,
+    ) -> Result<bool, Failure> {
         /// In bytes of memory. Targets take next to nothing once they are compressed.
         const LIMIT: usize = 128 * 1024 * 1024;
         let mut target = Path::from(target);
@@ -417,21 +545,25 @@ impl DeferredSymlinks {
             make_legal_on_macos(target.as_mut_slice());
         }
         let target = target.as_bytes();
-        if strings::contains_char(target, 0)
+        if target.len() >= MAX_PATH_BYTES
+            || strings::count_char(target, b'/') >= MAX_DEPTH
+            || strings::contains_char(target, 0)
             || !is_symlink_target_safe(path, target)
-            || !may_lead(path, target)
+            || !may_lead(filter, path, target)
         {
-            return Ok(());
+            return Ok(false);
         }
         let len = path.len() + target.len() + 2;
-        if self.all.len() + len > LIMIT {
+        if self.all.len() + size_of_val(&*self.modified) + len > LIMIT {
             return Err(Failure::TooManySymlinks);
         }
         self.all.try_reserve(len)?;
         for part in [path.as_bytes(), b"\0", target, b"\0"] {
             self.all.extend_from_slice(part);
         }
-        Ok(())
+        self.modified.try_reserve(1)?;
+        self.modified.push(modified);
+        Ok(true)
     }
 
     fn iter(&self) -> impl Iterator<Item = (&ZStr, &ZStr)> {
@@ -444,22 +576,22 @@ impl DeferredSymlinks {
         core::iter::from_fn(move || Some((take()?, take()?)))
     }
 
-    pub(super) fn paths(&self) -> impl Iterator<Item = &[OSPathChar]> {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &[OSPathChar]> {
         self.iter().map(|(path, _)| path.as_bytes())
     }
 
     /// Whether something is in the place of one.
-    pub(super) fn may_replace(&self, destination: &Destination) -> bool {
+    pub(crate) fn may_replace(&self, destination: &Destination) -> bool {
         (self.iter()).any(|(path, _)| bun_sys::lstatat(&destination.0, path).is_ok())
     }
 
     /// Returns how many there are now.
     #[optimize(size)]
-    pub(super) fn create(
+    pub(crate) fn create(
         &self,
         destination: &Destination,
         is_kept: IsKept<'_>,
-        may_lead: MayLead<'_>,
+        filter: Option<Filter<'_>>,
     ) -> bun_sys::Result<u32> {
         let root = destination.0.fd();
         let may_replace =
@@ -480,12 +612,13 @@ impl DeferredSymlinks {
             }
         };
         for (path, _) in self.iter() {
-            is_done(destination.make_parents(path.as_bytes()), path)?;
+            is_done(destination.make_parents(path.as_bytes(), &mut |_| {}), path)?;
         }
         let mut count = 0;
-        for (path, target) in self.iter() {
+        for ((path, target), modified) in self.iter().zip(&self.modified) {
             let is_safe = |path: &[u8]| {
-                is_symlink_target_safe(path, target.as_bytes()) && may_lead(path, target.as_bytes())
+                is_symlink_target_safe(path, target.as_bytes())
+                    && may_lead(filter, path, target.as_bytes())
             };
             let create = || beneath::symlinkat_where_safe(target, root, path.as_bytes(), &is_safe);
             let created = create().or_else(|err| match err.get_errno() {
@@ -494,6 +627,9 @@ impl DeferredSymlinks {
                 }
                 _ => Err(err),
             });
+            if let (Ok(()), &Some(ms)) = (&created, modified) {
+                let _ = beneath::lutimens(root, path.as_bytes(), destination.2, time_of(ms));
+            }
             count += u32::from(is_done(created, path)?);
         }
         Ok(count)
@@ -502,23 +638,29 @@ impl DeferredSymlinks {
 
 #[cfg(windows)]
 impl DeferredSymlinks {
-    pub(super) fn add(&mut self, _: &OSPath, _: &[u8], _: MayLead<'_>) -> Result<(), Failure> {
-        Ok(())
+    pub(crate) fn add(
+        &mut self,
+        _: &OSPath,
+        _: &[u8],
+        _: Option<i64>,
+        _: Option<Filter<'_>>,
+    ) -> Result<bool, Failure> {
+        Ok(false)
     }
 
-    pub(super) fn paths(&self) -> impl Iterator<Item = &[OSPathChar]> {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &[OSPathChar]> {
         core::iter::empty()
     }
 
-    pub(super) fn may_replace(&self, _: &Destination) -> bool {
+    pub(crate) fn may_replace(&self, _: &Destination) -> bool {
         false
     }
 
-    pub(super) fn create(
+    pub(crate) fn create(
         &self,
         _: &Destination,
         _: IsKept<'_>,
-        _: MayLead<'_>,
+        _: Option<Filter<'_>>,
     ) -> bun_sys::Result<u32> {
         Ok(0)
     }

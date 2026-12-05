@@ -449,7 +449,7 @@ fn read_directory(
     directory: &[u8],
     end: &End<'_>,
 ) -> Result<(Vec<Place>, bool), Error> {
-    let (mut places, mut disks) = (Vec::new(), 0);
+    let (mut places, mut disks, mut leads_to_start) = (Vec::new(), 0, None);
     let least = end.count.least(directory.len() as u64);
     places
         .try_reserve_exact(least as usize)
@@ -462,7 +462,7 @@ fn read_directory(
                 u16::take(&mut rest).is_some_and(|len| usize::from(len) == rest.len())
             })
     };
-    while !rest.is_empty() && !is_signature(rest) {
+    while !rest.is_empty() && (places.is_empty() || !is_signature(rest)) {
         let header_at = directory.len() - rest.len();
         let header = Header::take(&mut rest)?;
         let record = &header.record;
@@ -487,12 +487,21 @@ fn read_directory(
             if leads_elsewhere(source, &other, &place, record.method, end.shift)? {
                 return Err(of_entry(Problem::AmbiguousZip64Extra, &header));
             }
+            if [other.values.local_offset, other.other_offset].contains(&Some(0)) {
+                leads_to_start = Some(header);
+            }
         }
         places.try_reserve(1).map_err(Problem::from)?;
         places.push(place);
     }
     if !end.count.matches(places.len()) {
         return Err(Problem::WrongCount.into());
+    }
+    if let Some(header) = leads_to_start
+        && places.iter().all(|place| place.local_offset != end.shift)
+        && end::has(source, end.shift, LocalRecord::SIGNATURE)?
+    {
+        return Err(of_entry(Problem::AmbiguousZip64Extra, &header));
     }
     Ok((places, disks != 0))
 }
@@ -587,14 +596,14 @@ fn read_local(
     let (name, extra) = variable.split_at(record.name_len.into());
     let data_offset = place.local_offset + len as u64;
     let room = place.bound - data_offset;
-    let compared = compare(&record, extra, place, &header.record, room)
+    let compared = compare(&record, extra, place, header, room)
         .and_then(|crc32| Ok((crc32, other_names(record.flags, name, extra, header)?)));
     let (crc32, names) = match compared {
         Ok(compared) => compared,
         Err(problem @ Problem::Alloc(_)) => return Err(problem.into()),
         Err(problem) => return Ok(Local::Refused(problem)),
     };
-    if ends_with_stream(&record) && place.compressed_size == 0 {
+    if record.method != method::STORE && place.compressed_size == 0 {
         /// No stream starts like that. A descriptor need not have its signature.
         const NO_STREAM: [&[u8; 4]; 4] = [
             Descriptor::SIGNATURE,
@@ -602,12 +611,13 @@ fn read_local(
             CentralRecord::SIGNATURE,
             &[0; 4],
         ];
-        let mut buffer = Vec::new();
-        let next = match bytes.get(len..len + 4) {
+        let (mut buffer, next_len) = (Vec::new(), EMPTY_STREAM_LEN as usize);
+        let next = match bytes.get(len..len + next_len) {
             Some(next) => next,
-            None => read_at(source, data_offset, 4, &mut buffer)?,
+            None => read_at(source, data_offset, next_len, &mut buffer)?,
         };
-        if !NO_STREAM.iter().any(|it| *it == next) {
+        let is_left_over = !ends_with_stream(&record) && inflates_to_nothing(next);
+        if !is_left_over && !NO_STREAM.iter().any(|it| next.starts_with(*it)) {
             return Ok(Local::Refused(Problem::SizesDisagree));
         }
     }
@@ -633,9 +643,7 @@ fn read_local(
     let has_lost_target = header.is_symlink(place.size)
         && header.link_target().is_none()
         && extra::link_targets(kept).next() != extra::link_targets(extra).next();
-    let may_be_file = hides_contents
-        && header.kind(place.size) == EntryKind::Directory
-        && !header.name.ends_with(b"/");
+    let may_be_file = hides_contents && header.is_file_to_some(place.size);
     (names.iter().try_for_each(|it| append(extras, it)))?;
     Ok(Local::Found {
         flags: record.flags,
@@ -705,9 +713,10 @@ fn compare(
     local: &LocalRecord,
     extra: &[u8],
     place: &Place,
-    central: &CentralRecord,
+    header: &Header<'_>,
     room: u64,
 ) -> Result<u32, Problem> {
+    let central = &header.record;
     // .NET, SharpCompress and DotNetZip decide to store an empty file when a part of it is written.
     let is_empty = place.size == 0
         && place.compressed_size <= EMPTY_STREAM_LEN
@@ -736,9 +745,17 @@ fn compare(
         compressed_size: local.compressed_size == SEE_ZIP64_32,
         ..Wanted::default()
     };
+    // Nothing else tells where a stored file ends.
+    let needs_len = wanted.compressed_size
+        && (local.method, local.flags & flag::DESCRIPTOR) == (method::STORE, 0)
+        && !header.name.ends_with(b"/");
     // Python adds a field to those of the central header that it copies.
     for zip64 in extra::each_zip64(extra, wanted) {
-        compare_sizes(local, &zip64?, place, central, room, are_guesses)?;
+        let zip64 = zip64?;
+        if needs_len && matches!(zip64.values.compressed_size, None | Some(u64::MAX)) {
+            return Err(Problem::SizesDisagree);
+        }
+        compare_sizes(local, &zip64, place, central, room, are_guesses)?;
     }
     match (local.crc32, central.crc32) {
         _ if local.flags & flag::DESCRIPTOR != 0 || is_unfinished => Ok(central.crc32),
@@ -766,16 +783,21 @@ fn other_names<'a>(
         return Err(Problem::AmbiguousName);
     }
     let other = if is_same { b"" } else { name };
-    // All fields have the same path. Not everybody checks it against the name in the same header.
-    let mut paths = [name, header.name].map(|name| extra::unicode_paths(extra, name));
-    match paths.iter_mut().flatten().next() {
+    // Not everybody checks a field against the name in the same header.
+    let mut paths = [(extra, name), (extra, header.name), (header.extra, name)]
+        .map(|(extra, name)| extra::unicode_paths(extra, name));
+    let mut paths = paths.iter_mut().flatten();
+    let path = paths.next();
+    if paths.any(|it| Some(it) != path) {
+        return Err(Problem::NamesDisagree);
+    }
+    match path {
         Some(path) if *path != *header.name()? => {
             // fastjar drops the field. Python before 3.12 changes the name, and leaves it.
-            match extra::unicode_paths(extra, name).next().is_some()
-                && extra::unicode_paths(header.extra, name).all(|it| it == path)
+            match ([extra, header.extra].iter())
+                .any(|it| extra::unicode_paths(it, name).next().is_some())
                 && header.unicode_path().is_none()
-                && (name.iter()).any(|it| matches!(it, b'?' | b'#' | b'%' | 0x80..=0xff))
-                && text::may_stand_for(name, path)
+                && is_fallback(name, path)
             {
                 true => Ok([other, path]),
                 false => Err(Problem::NamesDisagree),
@@ -805,8 +827,13 @@ fn is_another_spelling(flags: u16, local: &[u8], extra: &[u8], header: &Header<'
     let paths = [extra, header.extra].map(|extra| extra::unicode_paths(extra, local));
     ascii_of(local).eq(ascii_of(header.name))
         || local == name
-        || (paths.into_iter().flatten().any(|path| path == name)
-            && text::may_stand_for(local, name))
+        || (paths.into_iter().flatten().any(|path| path == name) && is_fallback(local, name))
+}
+
+/// It shows where the code page differs from that of `path`, or lacks a character.
+fn is_fallback(name: &[u8], path: &[u8]) -> bool {
+    (name.iter()).any(|it| matches!(it, b'?' | b'#' | b'%' | 0x80..=0xff))
+        && text::may_stand_for(name, path)
 }
 
 #[derive(Clone, Copy)]
@@ -854,6 +881,11 @@ impl<'a> Entry<'a> {
     /// Some extract such contents, and some do not see them.
     pub fn has_contents_without_file(&self) -> bool {
         (self.header).has_contents_without_file(self.size(), self.compressed_size())
+    }
+
+    /// Whether some make a file of what is a directory or a symlink.
+    pub fn is_file_to_some(&self) -> bool {
+        self.header.is_file_to_some(self.size())
     }
 
     /// For a symlink without contents.

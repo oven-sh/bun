@@ -3,7 +3,7 @@
 // display language of Windows, elsewhere from setlocale(). Where the language of either was removed, en-US takes its place.
 import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isGlibc, isMacOS, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { bunEnv, bunExe, isCI, isGlibc, isMacOS, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { existsSync, mkdirSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -217,7 +217,7 @@ function afterSetlocale(name: string, env: Env) {
 }
 // On Windows the default of ICU is the regional format, whatever LANG says. 0x409 is en-US.
 const canSetLocale = isWindows
-  ? dlopen("kernel32.dll", { GetUserDefaultLCID: { returns: "u32" } }).symbols.GetUserDefaultLCID() === 0x409
+  ? isCI || dlopen("kernel32.dll", { GetUserDefaultLCID: { returns: "u32" } }).symbols.GetUserDefaultLCID() === 0x409
   : isGlibc && existsSync(localeFiles);
 
 async function expectInAllGlobals(cmd: string[], printed: Record<string, string>) {

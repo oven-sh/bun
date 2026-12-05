@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "fs";
-import { tempDir } from "harness";
+import { bunEnv, bunExe, isPosix, tempDir } from "harness";
 import { join } from "path";
 
 const project = {
@@ -171,6 +171,77 @@ export { join };
     expect(filesIn(join(root, "a/out"))).toEqual(WRITTEN);
     expect(filesIn(join(root, "b/out"))).toEqual(WRITTEN.filter(path => path !== "join.d.ts"));
     expect(readFileSync(join(root, "b/out/index.d.ts"), "utf8")).toBe("export declare const other: number;\n");
+  });
+
+  // For these types the build reads the declaration files it has just emitted, which `skipLibCheck` keeps out of the check.
+  describe.concurrent("a type that comes from a value", () => {
+    const cases: Record<string, { sources: Record<string, string>; declarations: Record<string, string> }> = {
+      "typeof an array in another module": {
+        sources: {
+          "a.ts": `export const X = [1];\nexport type T = typeof X;\n`,
+          "index.ts": `import type { T } from "./a.ts";\nexport type D = T;\n`,
+        },
+        declarations: {
+          "a.d.ts": `export declare const X: number[];\nexport type T = typeof X;\n`,
+          "index.d.ts": `import type { T } from "./a.js";\nexport type D = T;\n`,
+        },
+      },
+      "a class in another module": {
+        sources: {
+          "a.ts": `export class View {}\n`,
+          "index.ts": `import type { View } from "./a.ts";\nexport function f(v: View): void {}\n`,
+        },
+        declarations: {
+          "a.d.ts": `export declare class View {\n}\n`,
+          "index.d.ts": `import type { View } from "./a.js";\nexport declare function f(v: View): void;\n`,
+        },
+      },
+      "a class that is not exported": {
+        sources: { "index.ts": `class Raw {}\nexport type X = Raw;\n` },
+        declarations: { "index.d.ts": `declare class Raw {\n}\nexport type X = Raw;\nexport {};\n` },
+      },
+      "what an imported function returns": {
+        sources: {
+          "a.ts": `export async function open() {\n  return { id: 1 };\n}\n`,
+          "index.ts": `import type { open } from "./a.ts";\nexport type Page = Awaited<ReturnType<typeof open>>;\n`,
+        },
+        declarations: {
+          "a.d.ts": `export declare function open(): Promise<{\n    id: number;\n}>;\n`,
+          "index.d.ts": `import type { open } from "./a.js";\nexport type Page = Awaited<ReturnType<typeof open>>;\n`,
+        },
+      },
+    };
+
+    async function declarationsWrittenBy(cmd: string[], sources: Record<string, string>) {
+      using dir = tempDir("build-api-dts-value", sources);
+      await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stdout: "ignore", stderr: "pipe" });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const out = join(String(dir), "out");
+      expect(filesIn(out)).toContain("index.aot.ts");
+      const names = filesIn(out).filter(name => name.endsWith(".d.ts"));
+      return Object.fromEntries(names.map(name => [name, readFileSync(join(out, name), "utf8")]));
+    }
+
+    const { compilerOptions } = JSON.parse(project["tsconfig.json"]);
+    describe.each([
+      ["without a tsconfig.json", {}],
+      [
+        "with skipLibCheck",
+        { "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, skipLibCheck: true } }) },
+      ],
+    ])("%s", (_, config) => {
+      test.each(Object.entries(cases))("%s", async (_, { sources, declarations }) => {
+        const build = `await Bun.build({ entrypoints: ["./index.ts"], outdir: "out", dts: true })`;
+        expect(await declarationsWrittenBy([bunExe(), "-e", build], { ...sources, ...config })).toEqual(declarations);
+      });
+    });
+
+    test.skipIf(!isPosix)("bun build --dts with a main thread that has 2 MB of stack", async () => {
+      const { sources, declarations } = cases["typeof an array in another module"];
+      const cmd = ["sh", "-c", `ulimit -s 2048 && exec "$0" build ./index.ts --outdir=out --dts`, bunExe()];
+      expect(await declarationsWrittenBy(cmd, sources)).toEqual(declarations);
+    });
   });
 
   test("cannot be used with compile", () => {

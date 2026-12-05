@@ -6362,21 +6362,25 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             for file in to_check.iter().chain(&only_emitted) {
                 is_checked[file.idx()] = true;
             }
-            for i in 0..program.files.modules.len() {
-                let (file, module) = (FileId(i as u32), &program.files.modules[i]);
-                // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
-                // file.
-                let is_excluded = match module.is_lib {
-                    true => !options.lib_replacement,
-                    false => !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json),
-                };
-                if is_excluded || is_checked[i] {
-                    continue;
+            host.parallel(1, &|_| {
+                for i in 0..program.files.modules.len() {
+                    let (file, module) = (FileId(i as u32), &program.files.modules[i]);
+                    // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
+                    // file.
+                    let is_excluded = match module.is_lib {
+                        true => !options.lib_replacement,
+                        false => {
+                            !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json)
+                        }
+                    };
+                    if is_excluded || is_checked[i] {
+                        continue;
+                    }
+                    let mut checker = boxed_checker(None);
+                    checker.begin_stack_budget();
+                    after_file(&mut checker, file);
                 }
-                let mut checker = boxed_checker(None);
-                checker.begin_stack_budget();
-                after_file(&mut checker, file);
-            }
+            });
         }
     }
     report.deepest_stack = deepest_stack.into_inner();

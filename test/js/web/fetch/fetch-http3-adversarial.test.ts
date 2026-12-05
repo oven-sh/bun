@@ -11,6 +11,7 @@ let base: string;
 beforeAll(() => {
   server = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     tls,
     http3: true,
     http1: false,
@@ -240,6 +241,7 @@ describe("http3 response header field validation", () => {
     // instead of passing vacuously.)
     using upstream = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,

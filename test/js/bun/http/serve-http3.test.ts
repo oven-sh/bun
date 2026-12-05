@@ -63,6 +63,7 @@ function serveFixture(dir: string, { http1 = true } = {}) {
   const hugeFile = join(dir, "huge.bin");
   return Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     tls,
     http3: true,
     http1,
@@ -231,7 +232,7 @@ test.skipIf(!canUnshare)("port 0 finds the port that is free for TCP and UDP", a
       for (let port = 40000; port < 40100; port++) {
         if (port !== 40042) taken.push(await Bun.udpSocket({ port, hostname: "::" }));
       }
-      const server = Bun.serve({ port: 0, tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response() });
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response() });
       console.log(server.port);
       process.exit(0);
     `,
@@ -401,7 +402,7 @@ describe.concurrent("Bun.serve HTTP/3", () => {
     const script = `
       const tls = ${JSON.stringify(tls)};
       const server = Bun.serve({
-        port: 0, tls, http3: true, http1: false,
+        port: 0, hostname: "127.0.0.1", tls, http3: true, http1: false,
         fetch: () => new Response("ok"),
       });
       console.error("PORT=" + server.port);
@@ -435,7 +436,7 @@ describe.concurrent("Bun.serve HTTP/3", () => {
     const script = `
       const tls = ${JSON.stringify(tls)};
       const server = Bun.serve({
-        port: 0, tls, http3: true,
+        port: 0, hostname: "127.0.0.1", tls, http3: true,
         maxRequestBodySize: 64 * 1024,
         async fetch(req) {
           try { await req.arrayBuffer(); return new Response("read"); }
@@ -499,7 +500,7 @@ describe.concurrent("Bun.serve HTTP/3", () => {
     const script = `
       const tls = ${JSON.stringify(tls)};
       const server = Bun.serve({
-        port: 0, tls, http3: true,
+        port: 0, hostname: "127.0.0.1", tls, http3: true,
         routes: { "/*": { GET: () => new Response("from-route") } },
         fetch: req => new Response("from-fetch:" + req.method),
       });
@@ -1122,7 +1123,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
     const script = `
       const tls = ${JSON.stringify(tls)};
       let server = Bun.serve({
-        port: 0, tls, http3: true,
+        port: 0, hostname: "127.0.0.1", tls, http3: true,
         routes: { "/old": new Response("old-route") },
         fetch: () => new Response("fallback", { status: 404 }),
       });
@@ -1166,7 +1167,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       let server;
       const start = port => {
         server = Bun.serve({
-          port, tls, http3: true,
+          port, hostname: "127.0.0.1", tls, http3: true,
           async fetch(req) {
             const body = await req.arrayBuffer();
             return new Response(body, { headers: { "x-len": String(body.byteLength) } });
@@ -1234,7 +1235,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
     const script = `
       const tls = ${JSON.stringify(tls)};
       const server = Bun.serve({
-        port: 0, tls, http3: true,
+        port: 0, hostname: "127.0.0.1", tls, http3: true,
         async fetch(req) {
           if (new URL(req.url).pathname === "/stop") {
             ${beforeStop}
@@ -1444,6 +1445,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
     const afterStop = Promise.withResolvers<string>();
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -1522,7 +1524,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
     const script = `
       const tls = ${JSON.stringify(tls)};
       const server = Bun.serve({
-        port: 0, tls, http3: true,
+        port: 0, hostname: "127.0.0.1", tls, http3: true,
         fetch: () => new Response("alive"),
       });
       console.error("PORT=" + server.port);
@@ -1558,7 +1560,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       const script = `
       const tls = ${JSON.stringify(tls)};
       const server = Bun.serve({
-        port: 0, tls, http3: true, http1: false,
+        port: 0, hostname: "127.0.0.1", tls, http3: true, http1: false,
         fetch(req) {
           // Do NOT consume req.body: for H3 body-bearing methods the
           // RequestContext's request_body stays Locked until FIN, and the
@@ -1651,7 +1653,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       const tls = ${JSON.stringify(tls)};
       let stopping = false, inflight = 0;
       const server = Bun.serve({
-        port: 0, tls, http3: true, idleTimeout: 30,
+        port: 0, hostname: "127.0.0.1", tls, http3: true, idleTimeout: 30,
         async fetch(req) {
           const url = new URL(req.url);
           if (url.pathname === "/slow") {
@@ -1696,7 +1698,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
     using dir = tempDir("serve-http3-exit", {
       "server.mjs": `
         const server = Bun.serve({
-          port: 0, tls: ${JSON.stringify(tls)}, http3: true, http1: false,
+          port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, http1: false,
           fetch: () => new Response("ok"),
         });
         console.error("PORT=" + server.port);
@@ -1733,7 +1735,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
     using dir = tempDir("serve-http3-stop-twice", {
       "server.mjs": `
         const server = Bun.serve({
-          port: 0, tls: ${JSON.stringify(tls)}, http3: true, http1: false,
+          port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, http1: false,
           fetch() {
             console.error("HELD");
             return new Promise(() => {});
@@ -1782,7 +1784,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
     const script = `
       let answered;
       const server = Bun.serve({
-        port: 0, tls: ${JSON.stringify(tls)}, http3: true, http1: false,
+        port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, http1: false,
         async fetch() {
           // From a timer, so that no packet leads up to the response.
           await Bun.sleep(1);
@@ -1840,6 +1842,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       test.each(Object.keys(requests))("%s", async request => {
         await using server = Bun.serve({
           port: 0,
+          hostname: "127.0.0.1",
           tls,
           http3: true,
           http1: false,
@@ -1860,6 +1863,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
     test("a direct stream whose pull() never settles after it ended the response", async () => {
       await using server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         http1: false,
@@ -1889,7 +1893,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       const tls = ${JSON.stringify(tls)};
       let aborted = 0;
       const server = Bun.serve({
-        port: 0, tls, http3: true,
+        port: 0, hostname: "127.0.0.1", tls, http3: true,
         async fetch(req) {
           const url = new URL(req.url);
           if (url.pathname === "/hang") {
@@ -1981,7 +1985,7 @@ describe.concurrent("Bun.serve HTTP/3 production", () => {
     const script = `
       const tls = ${JSON.stringify(tls)};
       const server = Bun.serve({
-        port: 0, tls, http3: true,
+        port: 0, hostname: "127.0.0.1", tls, http3: true,
         websocket: { message() {} },
         fetch(req, srv) {
           const ok = srv.upgrade(req);
@@ -2058,6 +2062,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
     let reachedWithProbe = 0;
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       fetch(req) {
@@ -2088,6 +2093,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
   test("strips leading and trailing whitespace from a field value, like the HTTP/1 listener", async () => {
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       fetch(req) {
@@ -2133,6 +2139,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
   test("enforces the header size limit it advertises, counted as in RFC 9114 section 4.2.2", async () => {
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       fetch(req) {
@@ -2184,6 +2191,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
   test("accepts as many request fields as HTTP/1 and HTTP/2 do", async () => {
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       fetch(req) {
@@ -2216,6 +2224,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
       `
       const server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls: ${JSON.stringify(tls)},
         http3: true,
         fetch(req) {
@@ -2289,6 +2298,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
       const calls: string[] = [];
       const server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         routes: {
@@ -2403,6 +2413,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
   test("request.url falls back to the :path when :authority is not a valid host", async () => {
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       fetch(req) {
@@ -2434,6 +2445,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
     const release = Promise.withResolvers<void>();
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       async fetch(req) {
@@ -2496,6 +2508,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
     let handled = 0;
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: {
         key: pem("agent1-key.pem"),
         cert: pem("agent1-cert.pem"),
@@ -2526,6 +2539,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
     const credentials = { key: pem("agent1-key.pem"), cert: pem("agent1-cert.pem"), ca: pem("ca1-cert.pem") };
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: [
         // No requestCert: the `ca` must not make the server ask for a certificate.
         credentials,
@@ -2611,6 +2625,7 @@ describe.concurrent("Bun.serve HTTP/3 sends the automatic 100 Continue ahead of 
   const serve = () =>
     Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -2634,6 +2649,7 @@ describe.concurrent("Bun.serve HTTP/3 sends the automatic 100 Continue ahead of 
   test("but not when content-length exceeds maxRequestBodySize", async () => {
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -2696,6 +2712,7 @@ describe.concurrent("Bun.serve HTTP/3 sends the automatic 100 Continue ahead of 
     ])("%s", async (_, handlers, expected) => {
       await using server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         http1: false,
@@ -2728,7 +2745,7 @@ client.closed.catch(() => {});
 // connect() resolves in a microtask, so no server packet has been processed yet.
 const other =
   process.env.OTHER === "serve"
-    ? Bun.serve({ port: 0, tls: ${JSON.stringify(tls)}, http3: true, http1: false, fetch: () => new Response("x") })
+    ? Bun.serve({ port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, http1: false, fetch: () => new Response("x") })
     : fetch("https://127.0.0.1:" + port + "/hello", { protocol: "http3", tls: { rejectUnauthorized: false } }).then(r => r.text());
 await client.opened;
 let status = "";
@@ -2813,6 +2830,7 @@ describe("Bun.serve HTTP/3 request handlers run to completion before the callbac
     using viaRoute = await openHeldSocket();
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       routes: { "/route": viaRoute.handler },
@@ -2860,6 +2878,7 @@ describe("Bun.serve HTTP/3 SNI", () => {
   test("a later entry with the same serverName replaces the earlier one", async () => {
     using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: [
         identity("agent1"),
         { serverName: "admin.example.com", ...identity("agent2") },
@@ -2880,6 +2899,7 @@ describe("Bun.serve HTTP/3 SNI", () => {
   test("serverName entries match regardless of case and a wildcard covers one label", async () => {
     using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: [
         identity("agent1"),
         { serverName: "Agent2.Example", ...identity("agent2") },
@@ -2924,6 +2944,7 @@ describe("Bun.serve HTTP/3 SNI", () => {
     const strict = { ...identity("agent3"), ca: pem("ca1-cert.pem"), requestCert: true, rejectUnauthorized: true };
     using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: [
         identity("agent2"),
         { serverName: "Admin.Example.com", ...strict },
@@ -3261,6 +3282,7 @@ describe("Bun.serve HTTP/3 request body that isn't read yet", () => {
     const gate = Promise.withResolvers<void>();
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -3294,6 +3316,7 @@ describe("Bun.serve HTTP/3 request body that isn't read yet", () => {
     const seen = Promise.withResolvers<{ length: number; sha: string } | { name: string }>();
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -3443,6 +3466,7 @@ describe("Bun.serve HTTP/3 response body that fails after its first chunk", () =
     const { promise: released, resolve: release } = Promise.withResolvers();
     const server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: ${JSON.stringify(tls)},
       http3: true,
       http1: false,
@@ -3521,6 +3545,7 @@ describe("Bun.serve HTTP/3 response body that fails after its first chunk", () =
     const { promise: released, resolve: release } = Promise.withResolvers<void>();
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -3595,6 +3620,7 @@ describe("Bun.serve HTTP/3 response that the client stopped while its request is
     const ended = Promise.withResolvers<string>();
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       fetch(req) {
@@ -3636,6 +3662,7 @@ describe("Bun.serve HTTP/3 response that the client stopped while its request is
       const aborted = Promise.withResolvers<string>();
       await using server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         routes: {
@@ -3683,6 +3710,7 @@ describe("Bun.serve HTTP/3 response that the client stopped while its request is
     const finish = Promise.withResolvers<void>();
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       routes: {
@@ -3784,6 +3812,7 @@ describe("Bun.serve HTTP/3 writes to another connection's stream from a handler"
     await using holderEndpoint = new QuicEndpoint();
     const server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,

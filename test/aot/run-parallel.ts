@@ -1139,7 +1139,8 @@ async function measureGrowthOfBuild(
         start(
           countsInstructions ? ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd] : cmd,
           folder,
-          environmentOfBuilds,
+          // What is freed goes back to the system on a timer: when that comes moves the peak by 30 MB.
+          { ...environmentOfBuilds, MIMALLOC_PURGE_DELAY: "0" },
           timeLimit(cmd, 8),
         ),
       );

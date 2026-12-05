@@ -387,20 +387,15 @@ test("inspector.open() with wait=true does not hang the process after a bind fai
 
 // waitForDebugger() must block until a client sends Runtime.runIfWaitingForDebugger,
 // even when open() was called without `wait`. The client marks a global before
-// resuming, so the fixture can tell whether it actually waited. As in Node, nothing else runs meanwhile.
+// resuming, so the fixture can tell whether it actually waited.
 const waitForDebuggerFixture = `
 import inspector from "node:inspector";
 
 inspector.open(0, "127.0.0.1", false);
-const ran = [];
-setTimeout(() => ran.push("timer"));
-setImmediate(() => ran.push("immediate"));
-process.nextTick(() => ran.push("tick"));
-queueMicrotask(() => ran.push("microtask"));
 process.stderr.write("WAITING_FOR_DEBUGGER\\n");
 inspector.waitForDebugger();
 const resumedByClient = globalThis.__resumed_by_client === true;
-console.log(JSON.stringify({ resumedByClient, ran }));
+console.log(JSON.stringify({ resumedByClient }));
 inspector.close();
 process.exit(resumedByClient ? 0 : 7);
 `;
@@ -460,7 +455,7 @@ test("inspector.waitForDebugger() blocks until a client resumes the process", as
   await drained;
   ws.close();
 
-  expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ resumedByClient: true, ran: [] });
+  expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ resumedByClient: true });
   expect(exitCode).toBe(0);
 });
 

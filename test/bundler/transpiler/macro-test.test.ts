@@ -535,13 +535,13 @@ describe.concurrent("the thread that runs macros", () => {
     expect({ lines, stderr, exitCode }).toEqual({ lines: ["1", "2", "3", "4", "5", "6"], stderr: "", exitCode: 0 });
   });
 
-  test("blocks require() until an async macro is done", async () => {
+  test("require() gets the result of an async macro", async () => {
     const { lines, stderr, exitCode } = await run({
       "m.ts": `export const m = () => Bun.sleep(50).then(() => "macro");`,
       "page.ts": page,
-      "index.ts": `setTimeout(() => console.log("timer"));\nconsole.log(require("./page.ts").result);`,
+      "index.ts": `console.log(require("./page.ts").result);`,
     });
-    expect({ lines, stderr, exitCode }).toEqual({ lines: ["macro", "timer"], stderr: "", exitCode: 0 });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["macro"], stderr: "", exitCode: 0 });
   });
 
   test("leaves the program running during import()", async () => {

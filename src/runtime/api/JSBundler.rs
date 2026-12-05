@@ -1887,7 +1887,7 @@ pub(crate) mod js_bundler {
     pub(crate) struct ParkedBuild {
         ref_count: core::cell::Cell<u32>,
         call: u64,
-        abort_handle: jsc::AbortHandle,
+        abort_handle: jsc::AbortHandleOf<Self>,
     }
 
     jsc::impl_abort_handle_owner!(ParkedBuild, abort_handle, |this, _cause| {
@@ -2573,8 +2573,8 @@ pub(crate) struct BuildArtifact {
 pub(crate) use bun_bundler::options::OutputKind;
 
 /// `JSValue::as(Blob)` BuildArtifact fallback — declared
-/// `extern "Rust"` in `bun_jsc::webcore_types`; link-time resolved.
-#[unsafe(no_mangle)]
+/// with `declare_linked!` in `bun_jsc::webcore_types`; link-time resolved.
+#[bun_core::define_linked(bun_jsc)]
 fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob {
     // The caller makes the guard.
     core::mem::ManuallyDrop::new(<BuildArtifact as bun_jsc::JsClass>::from_js(&value))

@@ -51770,6 +51770,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "cli/check/late-bound-properties-with-accessors.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "aot/a-build-lets-go-of-the-modules-of-its-project-that-nothing-imports.test.ts": {
     "default": 2200,
     "asan": 6500

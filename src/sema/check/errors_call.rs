@@ -173,8 +173,6 @@ impl Checker<'_, '_> {
                 call_sigs.len(),
                 construct_sigs.len(),
             ) {
-                // It may have been resolved in a cycle, where the callee had another type.
-                self.report_call_resolution(file, e);
                 if has_type_args && !self.is_error_type(called) {
                     let node_start = self.start_inside_parentheses(file, e);
                     self.error_at(
@@ -221,7 +219,6 @@ impl Checker<'_, '_> {
             return;
         }
         if self.is_any(apparent) {
-            self.report_call_resolution(file, e);
             if has_type_args {
                 let node_start = self.start_inside_parentheses(file, e);
                 self.error_at(
@@ -975,7 +972,6 @@ impl Checker<'_, '_> {
         }
         let mut params = self.sig_params_with_first(sig, args.len().min(1));
         let is_open = matches!(params, List::Own(_));
-        let requests_each = is_open && self.has_undeclared_type(&params);
         let rest = self.non_array_rest_type(&params);
         let count = if rest.is_some() {
             (self.parameter_count(&params) - 1).min(args.len())
@@ -989,17 +985,14 @@ impl Checker<'_, '_> {
             }
             // `getTypeAtPosition(signature, i)`: a cycle through a parameter's type is found here, but not for a
             // parameter after the first argument that fails.
-            if is_open && !requests_each {
+            if is_open {
                 params = self.sig_params_up_to(sig, i + 1);
             }
             let Some(expected) = self.param_type_asked_at(sig, &params, i) else {
                 continue;
             };
             let actual = match arg {
-                Arg::Expr(x)
-                    if s.checks_arguments_once
-                        && !(requests_each && self.is_type_of_parameter_unassigned(&params, i)) =>
-                {
+                Arg::Expr(x) if s.checks_arguments_once => {
                     self.cached_arg_type_for_param(file, x, expected)
                 }
                 _ => self.check_argument(file, arg, expected, None, check_mode),

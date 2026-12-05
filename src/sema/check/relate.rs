@@ -8262,14 +8262,11 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let mut count = count.unwrap_or_else(|| Self::min_args(params));
-        let is_open = |param: &SigParam| param.ty == TypeId::UNRESOLVED && !param.rest;
         // Trailing parameters that accept `void` are optional.
         while count > 0 {
             let ty = match sig {
-                Some(sig) if params.get(count - 1).is_some_and(is_open) => {
-                    self.param_type_asked_at(sig, params, count - 1)
-                }
-                _ => self.param_type_at(params, count - 1),
+                Some(sig) => self.param_type_asked_at(sig, params, count - 1),
+                None => self.param_type_at(params, count - 1),
             };
             let ty = ty.unwrap_or(TypeId::ANY);
             if !self.is_some_type_of_kind(ty, tf::VOID) {
@@ -8360,16 +8357,16 @@ impl<'p, 's> Checker<'p, 's> {
             return Ternary::FALSE;
         }
         let (mut source, mut target) = (source, target);
-        let mut tp = self.sig_params_to_count(target);
+        let mut tp = self.sig_params(target);
         let target_count = self.parameter_count(&tp);
         {
-            let sp = self.sig_params_to_count(source);
+            let sp = self.sig_params(source);
             let source_has_more_parameters = !self.has_effective_rest_parameter(&tp)
                 && if check_mode & STRICT_ARITY != 0 {
                     self.has_effective_rest_parameter(&sp)
                         || self.parameter_count(&sp) > target_count
                 } else {
-                    self.min_argument_count_for(Some(source), &sp) > target_count
+                    self.min_argument_count(&sp) > target_count
                 };
             if source_has_more_parameters {
                 if REPORT && check_mode & STRICT_ARITY == 0 {
@@ -8401,7 +8398,7 @@ impl<'p, 's> Checker<'p, 's> {
                 c.compare_types_related::<false>(r, s, t, state) != Ternary::FALSE
             });
         }
-        let sp = self.sig_params_to_count(source);
+        let sp = self.sig_params(source);
         let source_count = self.parameter_count(&sp);
         let (source_rest, target_rest) =
             (self.non_array_rest_type(&sp), self.non_array_rest_type(&tp));
@@ -8454,18 +8451,11 @@ impl<'p, 's> Checker<'p, 's> {
             None
         };
         // `tryGetTypeAtPosition`: a cycle through the type of a parameter is found here.
-        let [mut sp, mut tp] = [(source, sp), (target, tp)].map(|(sig, params)| match params {
+        let [sp, tp] = [(source, sp), (target, tp)].map(|(sig, params)| match params {
             List::Own(_) => self.sig_params_compared_up_to(sig, param_count),
             stored => stored,
         });
         for i in 0..param_count {
-            // The list is one for a caller that counts the parameters.
-            let is_open = |param: &SigParam| param.ty == TypeId::UNRESOLVED;
-            if sp.get(i).is_some_and(is_open) || tp.get(i).is_some_and(is_open) {
-                cold_path();
-                sp = self.sig_params_compared_up_to(source, param_count);
-                tp = self.sig_params_compared_up_to(target, param_count);
-            }
             let (source_type, target_type) = if Some(i) == rest_index {
                 (
                     Some(self.rest_or_any_type_at_position(&sp, i)),

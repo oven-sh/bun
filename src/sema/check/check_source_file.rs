@@ -76,7 +76,6 @@ impl<'s> Checker<'_, 's> {
         self.variances_awaiting_commit.get_mut().clear();
         self.fixed_length_asked_last = None;
         self.refused_instantiations_tried.clear();
-        self.return_types_assigned_within.clear();
     }
 
     /// Call after `check_file`. Returns true if the native stack ran out in that file, and resets
@@ -1958,11 +1957,6 @@ impl<'s> Checker<'_, 's> {
                 if callee.is_none() || !matches!(hir[callee].kind, ExprKind::Super) {
                     self.check_type_nodes(file, hir.list_at(hir[c].type_args));
                 }
-                // The first check of an expression that `checkExpressionCached` hides a loop from hasn't hidden it. Whether
-                // the call fails is needed below.
-                if self.is_checking_in_flow_loop && !self.is_in_flow_loop() {
-                    self.resolved_signature(file, e);
-                }
                 // `getCandidateForOverloadFailure` begins with `checkNodeDeferred(node)`.
                 if (self.p.call_diagnostics)
                     .get_ref(&self.task, &(file, e))
@@ -2019,11 +2013,7 @@ impl<'s> Checker<'_, 's> {
                 {
                     self.check_grammar_for_generator(file, func);
                 }
-                // `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` checks the signature the first time, and that
-                // check is in progress.
-                if !self.is_checking_in_flow_loop || !self.context_checking.contains(file, func) {
-                    self.check_signature_declaration(file, func);
-                }
+                self.check_signature_declaration(file, func);
                 self.check_node_deferred(file, e);
             }
             // `checkClassExpression`: `type_of_expr` has run `checkClassLikeDeclaration`.

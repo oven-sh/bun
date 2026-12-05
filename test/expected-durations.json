@@ -8237,10 +8237,6 @@
     "default": 800,
     "asan": 3500
   },
-  "cli/check/requests-of-parameter-types-in-cycles.test.ts": {
-    "default": 1500,
-    "asan": 6000
-  },
   "cli/check/return-types-of-functions-named-in-their-bodies.test.ts": {
     "default": 1500,
     "asan": 6000

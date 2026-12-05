@@ -25,7 +25,7 @@ pub(crate) use bun_jsc::HeadersRef;
 
 /// Errors the owning fetch `Response`'s body on abort (Fetch spec "abort a fetch" step 4).
 pub(crate) struct BodyAbortListener {
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// `Response` owns `Self`, so a ref-counted pointer here would cycle.
     response: bun_ptr::ParentRef<Response, bun_ptr::Mut>,
     global: GlobalRef,
@@ -33,20 +33,14 @@ pub(crate) struct BodyAbortListener {
     context: bun_jsc::ContextId,
 }
 
-bun_jsc::impl_abort_handle_owner!(
-    BodyAbortListener,
-    abort_handle,
-    keep_alive = |this| -> RefPtr<Response> {
-        // SAFETY: the `Response` drops this box, and with it the handle, before it goes.
-        unsafe { RefPtr::init_ref((*this).response.as_mut_ptr()) }
-    },
-    |this, cause| {
-        if let bun_jsc::AbortCause::Signal(reason) = cause {
-            // SAFETY: the `Response` that owns the box is kept alive.
-            unsafe { (*this).on_abort(reason) }
-        }
+bun_jsc::impl_abort_handle_owner!(BodyAbortListener, abort_handle, |this, cause| {
+    // SAFETY: the `Response` owns this box, so it is live while the handle is armed.
+    let _response = unsafe { RefPtr::init_ref((*this).response.as_mut_ptr()) };
+    if let bun_jsc::AbortCause::Signal(reason) = cause {
+        // SAFETY: `_response` keeps the owner of the box alive.
+        unsafe { (*this).on_abort(reason) }
     }
-);
+});
 
 impl BodyAbortListener {
     fn on_abort(&self, reason: JSValue) {

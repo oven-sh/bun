@@ -199,7 +199,7 @@ pub struct FetchTasklet {
     url_len: usize,
 
     /// The context whose script called `fetch()`, and its `signal` option.
-    pub(crate) abort_handle: jsc::AbortHandle,
+    pub(crate) abort_handle: jsc::AbortHandleOf<Self>,
     /// That context's id: the handle forgets its context once that stops.
     pub(crate) context: jsc::ContextId,
     pub(crate) signals: Signals,

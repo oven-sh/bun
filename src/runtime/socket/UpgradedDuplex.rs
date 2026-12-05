@@ -52,7 +52,7 @@ pub(crate) struct UpgradedDuplex {
     /// The peer's close_notify ends the read side only.
     half_open: bool,
     /// No uSockets group holds this socket, so the context that upgraded it closes it through this owner when it stops.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// That context.
     context: bun_jsc::ContextId,
     /// Set by `start_tls` and freed with `self`: a `handle_traffic` frame can be on the stack when the connection closes.

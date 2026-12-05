@@ -1561,10 +1561,11 @@ describe.concurrent("matchers that have to wait for a promise", () => {
           return { pass: received === id, message: () => "toBeLater" };
         },
       });
-      test("counts", async () => {
-        for (const before of [0, 3, 4, 5]) {
-          for (const after of [0, 5]) {
-            for (const laterOnes of [1, 2]) {
+      // One test for each: CI collects after every matcher, and 250 collections take a busy machine over 5 seconds.
+      for (const before of [0, 3, 4, 5]) {
+        for (const after of [0, 5]) {
+          for (const laterOnes of [1, 2]) {
+            test("counts", async () => {
               const received = Array.from({ length: before + laterOnes + after }, (_, i) => i);
               const isLater = i => i >= before && i < before + laterOnes;
               const expected = wrong => received.map((_, i) => expect[isLater(i) ? "toBeLater" : "toBeNow"](i === wrong ? -1 : i));
@@ -1580,13 +1581,13 @@ describe.concurrent("matchers that have to wait for a promise", () => {
               const outcome = await expect(received).toEqual(expected(last)).then(() => "fulfilled", () => "rejected");
               const asked = inOrder.replace(new RegExp(last + "$"), "-1");
               if (outcome !== "rejected" || calls.join() !== asked) console.log("fails:", before, laterOnes, after, outcome, calls.join());
-            }
+            });
           }
         }
-      });
+      }
     `);
     expect(stdout).toEqual([]);
-    expect(results).toEqual(["(pass) counts"]);
+    expect(results).toEqual(Array(16).fill("(pass) counts"));
     expect(exitCode).toBe(0);
   });
 

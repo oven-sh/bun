@@ -319,6 +319,8 @@ pub mod c {
             err: &mut create_bun_socket_error_t,
         ) -> Option<OwnedSslCtx>;
         // safe: no args; reads a process-global counter — no preconditions.
+        pub safe fn us_ssl_ca_certs_parsed() -> c_long;
+        // safe: no args; reads a process-global counter — no preconditions.
         pub safe fn us_ssl_ctx_live_count() -> c_long;
         // safe: no args; computed once per process and never freed.
         pub safe fn us_get_default_ca_store_digest() -> &'static [u8; 32];

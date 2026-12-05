@@ -1070,11 +1070,11 @@ static JSC::Structure* createNodeModuleSourceMapEntryStructure(JSC::VM& vm, JSC:
     RELEASE_ASSERT(offset == 0);
     structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "generatedColumn"), 0, offset);
     RELEASE_ASSERT(offset == 1);
-    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "originalLine"), 0, offset);
-    RELEASE_ASSERT(offset == 2);
-    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "originalColumn"), 0, offset);
-    RELEASE_ASSERT(offset == 3);
     structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "originalSource"), 0, offset);
+    RELEASE_ASSERT(offset == 2);
+    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "originalLine"), 0, offset);
+    RELEASE_ASSERT(offset == 3);
+    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "originalColumn"), 0, offset);
     RELEASE_ASSERT(offset == 4);
     structure = Structure::addPropertyTransition(vm, structure, vm.propertyNames->name, 0, offset);
     RELEASE_ASSERT(offset == 5);
@@ -1086,9 +1086,9 @@ extern "C" JSC::EncodedJSValue Bun__createNodeModuleSourceMapEntryObject(
     JSC::JSGlobalObject* globalObject,
     JSC::EncodedJSValue encodedGeneratedLine,
     JSC::EncodedJSValue encodedGeneratedColumn,
+    JSC::EncodedJSValue encodedOriginalSource,
     JSC::EncodedJSValue encodedOriginalLine,
     JSC::EncodedJSValue encodedOriginalColumn,
-    JSC::EncodedJSValue encodedOriginalSource,
     JSC::EncodedJSValue encodedName)
 {
     auto& vm = globalObject->vm();
@@ -1096,9 +1096,9 @@ extern "C" JSC::EncodedJSValue Bun__createNodeModuleSourceMapEntryObject(
     JSObject* object = JSC::constructEmptyObject(vm, zigGlobalObject->m_nodeModuleSourceMapEntryStructure.getInitializedOnMainThread(zigGlobalObject));
     object->putDirectOffset(vm, 0, JSC::JSValue::decode(encodedGeneratedLine));
     object->putDirectOffset(vm, 1, JSC::JSValue::decode(encodedGeneratedColumn));
-    object->putDirectOffset(vm, 2, JSC::JSValue::decode(encodedOriginalLine));
-    object->putDirectOffset(vm, 3, JSC::JSValue::decode(encodedOriginalColumn));
-    object->putDirectOffset(vm, 4, JSC::JSValue::decode(encodedOriginalSource));
+    object->putDirectOffset(vm, 2, JSC::JSValue::decode(encodedOriginalSource));
+    object->putDirectOffset(vm, 3, JSC::JSValue::decode(encodedOriginalLine));
+    object->putDirectOffset(vm, 4, JSC::JSValue::decode(encodedOriginalColumn));
     object->putDirectOffset(vm, 5, JSC::JSValue::decode(encodedName));
     return JSValue::encode(object);
 }
@@ -1110,11 +1110,11 @@ static JSC::Structure* createNodeModuleSourceMapOriginStructure(JSC::VM& vm, JSC
 
     structure = Structure::addPropertyTransition(vm, structure, vm.propertyNames->name, 0, offset);
     RELEASE_ASSERT(offset == 0);
-    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "line"), 0, offset);
-    RELEASE_ASSERT(offset == 1);
-    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "column"), 0, offset);
-    RELEASE_ASSERT(offset == 2);
     structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "fileName"), 0, offset);
+    RELEASE_ASSERT(offset == 1);
+    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "lineNumber"), 0, offset);
+    RELEASE_ASSERT(offset == 2);
+    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "columnNumber"), 0, offset);
     RELEASE_ASSERT(offset == 3);
 
     return structure;
@@ -1123,18 +1123,27 @@ static JSC::Structure* createNodeModuleSourceMapOriginStructure(JSC::VM& vm, JSC
 extern "C" JSC::EncodedJSValue Bun__createNodeModuleSourceMapOriginObject(
     JSC::JSGlobalObject* globalObject,
     JSC::EncodedJSValue encodedName,
-    JSC::EncodedJSValue encodedLine,
-    JSC::EncodedJSValue encodedColumn,
-    JSC::EncodedJSValue encodedSource)
+    JSC::EncodedJSValue encodedFileName,
+    JSC::EncodedJSValue encodedLineNumber,
+    JSC::EncodedJSValue encodedColumnNumber)
 {
     auto& vm = globalObject->vm();
     auto* zigGlobalObject = defaultGlobalObject(globalObject);
     JSObject* object = JSC::constructEmptyObject(vm, zigGlobalObject->m_nodeModuleSourceMapOriginStructure.getInitializedOnMainThread(zigGlobalObject));
     object->putDirectOffset(vm, 0, JSC::JSValue::decode(encodedName));
-    object->putDirectOffset(vm, 1, JSC::JSValue::decode(encodedLine));
-    object->putDirectOffset(vm, 2, JSC::JSValue::decode(encodedColumn));
-    object->putDirectOffset(vm, 3, JSC::JSValue::decode(encodedSource));
+    object->putDirectOffset(vm, 1, JSC::JSValue::decode(encodedFileName));
+    object->putDirectOffset(vm, 2, JSC::JSValue::decode(encodedLineNumber));
+    object->putDirectOffset(vm, 3, JSC::JSValue::decode(encodedColumnNumber));
     return JSValue::encode(object);
+}
+
+// What `<` compares an argument of `SourceMap.prototype.findEntry` as: ToNumeric, with a BigInt as the nearest double.
+extern "C" double Bun__NodeModuleSourceMap__toNumeric(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSC::JSValue numeric = JSC::JSValue::decode(encodedValue).toNumeric(globalObject);
+    RETURN_IF_EXCEPTION(scope, 0);
+    return numeric.isBigInt() ? JSC::JSBigInt::toNumber(numeric).asNumber() : numeric.asNumber();
 }
 
 void addNodeModuleConstructorProperties(JSC::VM& vm,

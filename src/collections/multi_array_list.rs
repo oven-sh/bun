@@ -51,6 +51,8 @@ use std::alloc::{Allocator, Global};
 
 use bun_alloc::AllocError;
 
+use crate::index_sort;
+
 /// Declares typed column-accessor extension traits for a `MultiArrayList<$T>`
 /// element struct.
 ///
@@ -974,18 +976,32 @@ impl<T, A: Allocator> MultiArrayList<T, A> {
         Ok(result)
     }
 
-    /// Stable insertion sort by field `NAME`.
+    /// Stable sort by field `NAME`: by insertion while the rows are close to their places, and through an index sort if they are not.
     pub fn sort_by_column<const NAME: &'static str, F>(
         &mut self,
         cmp: impl Fn(&F, &F) -> Ordering,
     ) {
+        /// Past this many moves for each row, insertion costs more than the index sort.
+        const MOVES_PER_ROW: usize = 8;
         let mut columns = self.columns();
+        let mut moves = 0;
         for i in 1..self.len {
             let mut j = i;
             while j > 0 && cmp(&self.items::<NAME, F>()[j], &self.items::<NAME, F>()[j - 1]).is_lt()
             {
                 columns.swap_rows(j, j - 1);
                 j -= 1;
+            }
+            moves += i - j;
+            if moves > MOVES_PER_ROW * self.len {
+                let keys = self.items::<NAME, F>();
+                let mut order = index_sort::identity(self.len);
+                index_sort::sort_indices(&mut order, &mut |a, b| {
+                    cmp(&keys[a as usize], &keys[b as usize])
+                });
+                return index_sort::apply_permutation_by_swaps(&mut order, |a, b| {
+                    columns.swap_rows(a, b)
+                });
             }
         }
     }
@@ -1267,5 +1283,41 @@ mod tests {
         list.sort_by_column::<"a", u32>(u32::cmp);
         assert_eq!(list.items::<"a", u32>(), &[0, 1, 2, 3, 4]);
         assert_eq!(list.items::<"c", u64>(), &[0, 10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn sort_matches_the_stable_sort_of_the_standard_library() {
+        // Keys in order, with one row out of place, in reverse and scattered. The last two take more moves than insertion gets.
+        let patterns: [fn(u32) -> u32; 4] = [
+            |i| i / 3,
+            |i| if i == 200 { 0 } else { i / 3 },
+            |i| (239 - i) / 3,
+            |i| i * 7919 % 100,
+        ];
+        for key in patterns {
+            let mut list = MultiArrayList::<Foo>::default();
+            let mut expected = Vec::new();
+            for i in 0..240u32 {
+                list.push(Foo {
+                    a: key(i),
+                    b: i as u8,
+                    c: u64::from(i),
+                })
+                .unwrap();
+                expected.push((key(i), i as u8, u64::from(i)));
+            }
+            expected.sort_by_key(|&(key, ..)| key);
+            list.sort_by_column::<"a", u32>(u32::cmp);
+            let rows: Vec<(u32, u8, u64)> = (0..240)
+                .map(|at| {
+                    (
+                        list.items::<"a", u32>()[at],
+                        list.items::<"b", u8>()[at],
+                        list.items::<"c", u64>()[at],
+                    )
+                })
+                .collect();
+            assert_eq!(rows, expected);
+        }
     }
 }

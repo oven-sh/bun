@@ -4,7 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import zlib from "node:zlib";
 
-const writers = [];
+const ends = [];
 const stuck = [];
 for (const pipe of process.argv.slice(2)) {
   if (process.platform === "win32") {
@@ -12,12 +12,13 @@ for (const pipe of process.argv.slice(2)) {
     await once(server, "listening");
     stuck.push(fs.promises.readFile(pipe));
     const [socket] = await once(server, "connection");
-    writers.push(() => (socket.end(), server.close()));
+    ends.push(() => (socket.end(), server.close()));
   } else {
-    stuck.push(fs.promises.readFile(pipe));
+    // More than fits. On macOS a read() that starts as the last writer closes never returns.
+    stuck.push(fs.promises.writeFile(pipe, Buffer.alloc(2 << 20)).catch(() => {}));
     // Returns once the other end is open.
-    const fd = fs.openSync(pipe, "w");
-    writers.push(() => fs.closeSync(fd));
+    const fd = fs.openSync(pipe, "r");
+    ends.push(() => fs.closeSync(fd));
   }
 }
 
@@ -38,6 +39,6 @@ for (const [name, stream, flush, input] of [
   written.push(once(stream, "data").then(() => stream.destroy()));
 }
 
-for (const close of writers) close();
+for (const close of ends) close();
 await Promise.all([...stuck, ...written]);
 console.log(JSON.stringify(isDone));

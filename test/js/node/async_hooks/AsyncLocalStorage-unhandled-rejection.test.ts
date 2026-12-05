@@ -148,13 +148,15 @@ describe.concurrent("the handlers of an unhandled rejection run in the async con
     "warning (UnhandledPromiseRejectionWarning): store",
     "warning (UnhandledPromiseRejectionWarning): store",
   ];
-  const modes: [flags: string[], how: string, expected: string[]][] = [
+  const modes: [flags: string[], how: string, expected: string[], exitCode?: number][] = [
     [[], "listener", ["unhandledRejection: store"]],
     [["--unhandled-rejections=none"], "listener", ["unhandledRejection: store"]],
     [["--unhandled-rejections=warn"], "listener", ["unhandledRejection: store", ...warnings]],
     [["--unhandled-rejections=warn"], "no-listener", warnings],
     [["--unhandled-rejections=warn-with-error-code"], "listener", ["unhandledRejection: store"]],
+    [["--unhandled-rejections=warn-with-error-code"], "no-listener", warnings, 1],
     [["--unhandled-rejections=strict"], "listener", [...asUncaughtException, "unhandledRejection: store"]],
+    [["--unhandled-rejections=strict"], "no-listener", [...asUncaughtException, ...warnings]],
     [["--unhandled-rejections=throw"], "listener", ["unhandledRejection: store"]],
     [["--unhandled-rejections=throw"], "no-listener", asUncaughtException],
     [
@@ -178,9 +180,38 @@ describe.concurrent("the handlers of an unhandled rejection run in the async con
     ],
     [["--unhandled-rejections=throw"], "listener-throws", ["unhandledRejection: store", ...listenerThrew]],
   ];
-  test.each(modes)("%j, %s", async (flags, how, expected) => {
+  test.each(modes)("%j, %s", async (flags, how, expected, expectedExitCode = 0) => {
     const { stdout, exitCode } = await run(everyHandler, ...flags, how);
-    expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: 0 });
+    expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: expectedExitCode });
+  });
+
+  test("in a module, across a top-level await", async () => {
+    using dir = tempDir("als-unhandled-rejection-esm", {
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const als = new AsyncLocalStorage();
+        process.on("unhandledRejection", reason => console.log(reason.message + ": " + als.getStore()));
+        als.run("first", () => void Promise.reject(new Error("before the first await")));
+        await null;
+        als.run("second", () => void Promise.reject(new Error("after an await")));
+        await new Promise(resolve => setTimeout(resolve, 1));
+        als.enterWith("third");
+        Promise.reject(new Error("after a timer and enterWith()"));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+      stdout: ["before the first await: first", "after an await: second", "after a timer and enterWith(): third"],
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("a promise rejected in a node:vm context, and in a worker", async () => {

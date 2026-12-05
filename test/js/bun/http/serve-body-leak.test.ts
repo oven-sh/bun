@@ -191,9 +191,9 @@ afterAll(async () => {
 // not show in the RSS of the other. The HTTP/1.1 tests run first: each also starts its scenario on the HTTP/2
 // fixture, and the HTTP/2 test of that scenario awaits the report. With a filter that selects only HTTP/1.1
 // tests, no test awaits those HTTP/2 measurements.
-function measure(http2: boolean, scenario: Scenario, counts: [http1: number, http2: number]): Promise<Report> {
-  if (!http2) fixtures[1].measureEarly(scenario, counts[1]);
-  return fixtures[Number(http2)].measure(scenario, counts[Number(http2)]);
+function measure(http2: boolean, scenario: Scenario): Promise<Report> {
+  if (!http2) fixtures[1].measureEarly(scenario, http2RequestCount);
+  return fixtures[Number(http2)].measure(scenario, http2 ? http2RequestCount : requestCount);
 }
 
 describe.each([false, true])("request body leak (http2: %p)", http2 => {
@@ -203,22 +203,23 @@ describe.each([false, true])("request body leak (http2: %p)", http2 => {
     it(
       scenario.name,
       async () => {
-        const report = await measure(http2, scenario, [requestCount, http2RequestCount]);
+        const report = await measure(http2, scenario);
         console.log(protocol, scenario.path, report);
         expect(report.growthMB).toBeLessThanOrEqual(maxGrowthMB);
         expect(report.endMB).toBeLessThanOrEqual(maxRssMB);
       },
-      60_000,
+      isDebug || isASAN ? 60_000 : 40_000,
     );
   }
 
   // /retain keeps every body, so the same measurement has to flag it. macOS doesn't count pages that the
   // allocator gave back and took again, so this keeps more (640 MB) than the scenarios above peak at (450 MB).
-  // Runs last because the bodies stay resident until the fixture exits.
+  // Runs last because the bodies stay resident until the fixture exits. It does not start early on the HTTP/2
+  // fixture for the same reason: a retry of an HTTP/2 test above would measure behind it.
   it(
     retained.name,
     async () => {
-      const report = await measure(http2, retained, [retainedCount, retainedCount]);
+      const report = await fixtures[Number(http2)].measure(retained, retainedCount);
       console.log(protocol, retained.path, report);
       // The first checkpoint is the baseline, and the bodies kept after it are all resident. On macOS some of
       // them are in those pages that it doesn't count.

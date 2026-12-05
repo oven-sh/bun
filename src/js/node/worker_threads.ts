@@ -8,6 +8,7 @@ type WebWorker = InstanceType<typeof globalThis.Worker> & {
   startCpuProfileInternal(): Promise<void>;
   stopCpuProfileInternal(): Promise<string>;
   cpuUsageInternal(): Promise<{ user: number; system: number }>;
+  readonly exitCodeInternal: number;
 };
 
 const EventEmitter = require("node:events");
@@ -1083,8 +1084,8 @@ class Worker extends EventEmitter {
     const { resolve, promise } = Promise.withResolvers<number>();
     this.#worker.addEventListener(
       "close",
-      event => {
-        resolve(event.code);
+      () => {
+        resolve(this.#worker.exitCodeInternal);
       },
       { once: true },
     );
@@ -1178,7 +1179,7 @@ class Worker extends EventEmitter {
     return Promise.$resolve({ stop: () => Promise.$resolve(empty) });
   }
 
-  #onClose(e) {
+  #onClose() {
     this.#exited = true;
     // Revoke the eval blob: URL now that the worker has exited; the
     // FinalizationRegistry remains only as a GC safety net.
@@ -1221,11 +1222,13 @@ class Worker extends EventEmitter {
         }
       } finally {
         this.#publicPort.close();
-        this.#onExitPromise = e.code;
+        // The whole exit code: CloseEvent.code is an unsigned short.
+        const exitCode = this.#worker.exitCodeInternal;
+        this.#onExitPromise = exitCode;
         try {
-          this.emit("exit", e.code);
+          this.emit("exit", exitCode);
         } finally {
-          this.#resolveOnExit?.(e.code);
+          this.#resolveOnExit?.(exitCode);
         }
       }
     }

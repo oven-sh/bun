@@ -1020,6 +1020,140 @@ describe("process.exitCode", () => {
   });
 });
 
+// The code stays an int32 from the setter to the OS call, as in node (#50032).
+describe("process exit code outside 0..255", () => {
+  const fixture = body => `
+    const log = [];
+    process.on("beforeExit", code => log.push(["beforeExit", code, process.exitCode]));
+    process.on("exit", code => {
+      log.push(["exit", code, process.exitCode]);
+      console.log(JSON.stringify(log));
+    });
+    ${body};
+    log.push(["get", process.exitCode]);
+  `;
+  const whole = code => [
+    ["get", code],
+    ["beforeExit", code, code],
+    ["exit", code, code],
+  ];
+
+  // [what the program does, what it prints (node v26.3.0 prints the same), the low byte that POSIX keeps of the code]
+  it.concurrent.each([
+    ["process.exitCode = 3010", whole(3010), 194],
+    ["process.exitCode = -1", whole(-1), 255],
+    ["process.exitCode = 256", whole(256), 0],
+    ["process.exitCode = '3010'", whole(3010), 194],
+    // node stores the code in an Int32Array, so it wraps at 32 bits.
+    ["process.exitCode = 2 ** 31", whole(-2147483648), 0],
+    ["process.exitCode = 2 ** 32 + 5", whole(5), 5],
+    ["process.exit(3010)", [["exit", 3010, 3010]], 194],
+    ["process.exit(-1)", [["exit", -1, -1]], 255],
+    ["process.exit('3010')", [["exit", 3010, 3010]], 194],
+    [
+      "process.exitCode = 3010; process.once('beforeExit', () => { process.exitCode = 4000; })",
+      [
+        ["get", 3010],
+        ["beforeExit", 3010, 3010],
+        ["exit", 4000, 4000],
+      ],
+      160,
+    ],
+    ["process.exitCode = 3010; process.on('exit', () => { process.exitCode = 70000; })", whole(3010), 112],
+  ])("%s", async (body, printed, lowByte) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture(body)],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ printed: JSON.parse(stdout.trim() || "null"), stderr }).toEqual({ printed, stderr: "" });
+    // The status that Windows keeps is checked below: Bun.spawn reads one byte of it.
+    if (!isWindows) expect(exitCode).toBe(lowByte);
+  });
+
+  it.concurrent("process.exit(3010) gives 3010 to a replaced process.reallyExit", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const reallyExit = process.reallyExit;
+         process.reallyExit = code => { console.log("reallyExit", code); reallyExit.call(process, code); };
+         process.exit(3010);`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "reallyExit 3010\n", stderr: "" });
+    if (!isWindows) expect(exitCode).toBe(194);
+  });
+
+  // node: process.reallyExit takes ToInt32 of its argument, and 0 when that throws.
+  it.concurrent.each([
+    ["'7'", 7],
+    ["3.7", 3],
+    ["true", 1],
+    ["{ valueOf: () => 9 }", 9],
+    ["'abc'", 0],
+    ["undefined", 0],
+    ["Symbol()", 0],
+    ["{ valueOf() { throw new Error('valueOf'); } }", 0],
+  ])("process.reallyExit(%s) ends the process with %d", async (argument, status) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `process.reallyExit(${argument}); console.log("returned");`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: status });
+  });
+
+  it.concurrent("an uncaught exception still ends the process with 1", async () => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `process.on("exit", code => console.log("exit", code)); process.exitCode = 257; throw 1;`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "exit 1\n", exitCode: 1 });
+  });
+
+  // A Windows exit code has 32 bits. cmd.exe prints all of them, as a signed number.
+  it.skipIf(!isWindows)("Windows gets the whole code", async () => {
+    const programs = {
+      "exit-code.js": "process.exitCode = 3010;",
+      "exit.js": "process.exit(3010);",
+      "really-exit.js": "process.reallyExit(3010);",
+      "multiple-of-256.js": "process.exitCode = 256;",
+      "negative.js": "process.exitCode = -1;",
+    };
+    using dir = tempDir("process-exit-code-windows", {
+      ...programs,
+      "run.cmd": Object.keys(programs)
+        .map(program => `@"${bunExe()}" ${program}\r\n@echo %errorlevel%\r\n`)
+        .join(""),
+    });
+    await using proc = Bun.spawn({
+      cmd: ["cmd.exe", "/d", "/c", "run.cmd"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ codes: stdout.trim().split(/\s+/), stderr }).toEqual({
+      codes: ["3010", "3010", "3010", "256", "-1"],
+      stderr: "",
+    });
+  });
+});
+
 it("process exitCode range (#6284)", () => {
   const { exitCode, stdout } = spawnSync({
     cmd: [bunExe(), join(import.meta.dir, "process-exitCode-fixture.js"), "255"],

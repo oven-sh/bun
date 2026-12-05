@@ -987,33 +987,34 @@ impl QuicEndpoint {
         if !self.udp.get().is_null() {
             return Ok(true);
         }
-        let mut err: c_int = 0;
         let cfg = self.bind_config.get();
         // SAFETY: `cfg.host` is NUL-terminated.
-        let udp = unsafe {
+        let created = unsafe {
             self.driver().create_udp(
                 cfg.host.as_ptr().cast(),
                 cfg.port,
                 cfg.flags,
-                &mut err,
                 on_data,
                 on_recv_error,
             )
         };
-        let bound = if udp.is_null() {
-            Err(err)
-        } else {
-            self.udp.set(udp);
-            cfg.apply_socket_options(uws::quic::Udp::opaque_ref(udp).socket().unwrap())
+        // `cfg.host` is an IP literal, so the failure is never a lookup's `dns_error`.
+        let bound = created.map_err(|failure| failure.error).and_then(|udp| {
+            self.udp.set(udp.as_ptr());
+            let udp = uws::quic::Udp::opaque_ref(udp.as_ptr());
+            cfg.apply_socket_options(udp.socket().unwrap())?;
+            Ok(udp)
+        });
+        let udp = match bound {
+            Ok(udp) => udp,
+            Err(errno) => {
+                this_value.set_js_ref_strong(global);
+                self.finish_close();
+                self.pending_endpoint_close.set(false);
+                self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
+                return Ok(false);
+            }
         };
-        if let Err(errno) = bound {
-            this_value.set_js_ref_strong(global);
-            self.finish_close();
-            self.pending_endpoint_close.set(false);
-            self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
-            return Ok(false);
-        }
-        let udp = uws::quic::Udp::opaque_ref(udp);
         // SAFETY: `stats` is a `[u64; ENDPOINT_STATS_FIELDS.len()]` that the wrapper keeps alive for as long as `self`.
         unsafe {
             udp.count_sent(

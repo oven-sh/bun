@@ -3,7 +3,7 @@
 // Bun.listen must throw and accepted connections must be closed, not parked.
 // The shim also makes getaddrinfo() fail for a few fixed names.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, tempDir, tls } from "harness";
 import net from "node:net";
 import { join } from "node:path";
 
@@ -97,6 +97,19 @@ for (const hostname of ${JSON.stringify(Object.keys(EAI_CASES).map(key => `eai-$
     out["Bun.listen " + hostname] = "listening";
   } catch (e) {
     out["Bun.listen " + hostname] = shape(e);
+  }
+  // Without HTTP/1 the only lookup is the one of the UDP bind.
+  try {
+    Bun.serve({ hostname, port: 0, tls: ${JSON.stringify(tls)}, http3: true, http1: false, fetch: () => new Response() }).stop(true);
+    out["Bun.serve http3 " + hostname] = "listening";
+  } catch (e) {
+    out["Bun.serve http3 " + hostname] = shape(e);
+  }
+  try {
+    (await Bun.udpSocket({ hostname, port: 0 })).close();
+    out["Bun.udpSocket " + hostname] = "bound";
+  } catch (e) {
+    out["Bun.udpSocket " + hostname] = shape(e);
   }
   for (const name of ["http", "net"]) {
     out[name + " " + hostname] = await new Promise(resolve => {
@@ -404,7 +417,15 @@ test.concurrent.skipIf(!isLinux || !cc)(
     const out: Record<string, object> = {};
     for (const [key, [code, errno]] of Object.entries(EAI_CASES)) {
       const hostname = `eai-${key}.test`;
-      for (const api of ["Bun.serve", "Bun.listen", "http", "net", ...(key === "system" ? [] : ["dns"])]) {
+      for (const api of [
+        "Bun.serve",
+        "Bun.listen",
+        "Bun.serve http3",
+        "Bun.udpSocket",
+        "http",
+        "net",
+        ...(key === "system" ? [] : ["dns"]),
+      ]) {
         out[`${api} ${hostname}`] = {
           code,
           errno,

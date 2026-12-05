@@ -248,6 +248,65 @@ describe("udpSocket()", () => {
     });
   });
 
+  // A failed lookup of the bind hostname is not an errno of bind(2).
+  // getaddrinfo() rejects the literal without a lookup. Only the Linux resolvers are known to do so.
+  test.skipIf(!isLinux)("bind to an IPv6 literal whose zone names no interface fails with EINVAL", async () => {
+    const hostname = "fe80::1%nosuchif0";
+    let error: any;
+    try {
+      (await udpSocket({ hostname, port: 0 })).close();
+    } catch (e) {
+      error = e;
+    }
+    const { name, code, syscall, address, message } = error ?? {};
+    expect({ name, code, syscall, address, message }).toEqual({
+      name: "Error",
+      code: "EINVAL",
+      syscall: "bind",
+      address: hostname,
+      message: `bind EINVAL ${hostname}`,
+    });
+  });
+
+  // At the limit the lookup of a name fails, with the cause in errno. Only the Linux resolvers are known to do so.
+  test.skipIf(!isLinux)("bind to a name whose lookup fails at the descriptor limit fails with EMFILE", async () => {
+    using dir = tempDir("udp-bind-emfile", {
+      "bind.js": /* js */ `
+        const fs = require("fs");
+        // Loads what the call below needs while descriptors are free.
+        (await Bun.udpSocket({ hostname: "127.0.0.1", port: 0 })).close();
+        const held = [];
+        try {
+          for (;;) held.push(fs.openSync(process.execPath, "r"));
+        } catch (e) {
+          if (e.code !== "EMFILE") throw e;
+        }
+        let out;
+        try {
+          (await Bun.udpSocket({ hostname: "localhost", port: 0 })).close();
+          out = "bound";
+        } catch ({ code, syscall, address, message }) {
+          out = { code, syscall, address, message };
+        }
+        for (const fd of held) fs.closeSync(fd);
+        console.log(JSON.stringify(out));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: ["/bin/sh", "-c", 'ulimit -n 128 && exec "$@"', "sh", bunExe(), "bind.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      stdout: { code: "EMFILE", syscall: "bind", address: "localhost", message: "bind EMFILE localhost" },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   // Out-of-range connect.port used to be silently rewritten to 0, so send()
   // returned true while every datagram was dropped. The bind path already
   // rejected the same values; connect must too. Values beyond the i32 range

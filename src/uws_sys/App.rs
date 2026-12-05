@@ -415,7 +415,7 @@ impl<const SSL: bool> App<SSL> {
     // directly.
 }
 
-/// `us_socket_group_listen`'s two out-params after it returned null.
+/// The two out-params of a listen or a UDP bind that returned null. See `us_socket_group_listen`.
 #[derive(Clone, Copy, Default)]
 pub struct ListenError {
     pub error: c_int,

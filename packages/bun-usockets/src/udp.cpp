@@ -220,14 +220,15 @@ struct us_udp_socket_t *us_create_udp_socket(
     const char *host,
     unsigned short port,
     int flags,
-    int *err,
+    int *error,
+    int *dns_error,
     void *user
 ) {
 
     /* IP_RECVERR is only useful when there is an on_recv_error handler to
      * drain the error queue; without one it only poisons subsequent sends. */
     if (!recv_error_cb) flags &= ~LIBUS_UDP_LINUX_RECVERR;
-    us_fd_t fd = bsd_create_udp_socket(host, port, flags, err);
+    us_fd_t fd = bsd_create_udp_socket(host, port, flags, error, dns_error);
     if (!fd) {
         return 0;
     }
@@ -235,7 +236,7 @@ struct us_udp_socket_t *us_create_udp_socket(
     struct us_poll_t *p = us_internal_start_poll(loop, std::move(fd), POLL_TYPE_UDP, sizeof(struct us_udp_socket_t),
                                                  LIBUS_SOCKET_READABLE | LIBUS_SOCKET_WRITABLE);
     if (!p) {
-        if (err) *err = errno;
+        *error = errno;
         return 0;
     }
 

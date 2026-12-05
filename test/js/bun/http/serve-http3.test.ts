@@ -8,6 +8,7 @@ import { once } from "node:events";
 import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
 import { connect as connectTLS } from "node:tls";
+import { getSystemErrorName } from "node:util";
 import { join } from "path";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
 
@@ -257,8 +258,10 @@ test("the TCP port is released if the UDP port is taken", async () => {
         try {
           Bun.serve({ hostname, port, tls: ${JSON.stringify(tls)}, http3: true, fetch });
         } catch (error) {
-          if (error.code === "EADDRINUSE") continue;
+          // The TCP port is taken too.
+          if (error.syscall === "listen") continue;
           console.log(error.message.replace(port, "N"));
+          console.log(error.code, error.syscall, error.errno < 0, error.address, error.port === port);
         }
         const server = Bun.serve({ hostname, port, fetch });
         console.log(await (await globalThis.fetch(server.url)).text());
@@ -275,7 +278,7 @@ test("the TCP port is released if the UDP port is taken", async () => {
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, exitCode }, stderr).toEqual({
-    stdout: "Failed to listen on UDP port N for HTTP/3\nok\n",
+    stdout: "Failed to listen on UDP port N for HTTP/3\nEADDRINUSE bind true 127.0.0.1 true\nok\n",
     exitCode: 0,
   });
 });
@@ -534,6 +537,106 @@ describe.concurrent("Bun.serve HTTP/3", () => {
     });
   });
 
+  test("a taken UDP port throws the error of the bind", async () => {
+    const hostname = "127.0.0.1";
+    const udp = await Bun.udpSocket({ hostname, port: 0 });
+    try {
+      let error: any;
+      try {
+        Bun.serve({ hostname, port: udp.port, tls, http3: true, http1: false, fetch: () => new Response("x") }).stop(
+          true,
+        );
+      } catch (e) {
+        error = e;
+      }
+      const { name, code, syscall, address, port, message } = error ?? {};
+      expect({ name, code, syscall, address, port, message }).toEqual({
+        name: "Error",
+        code: "EADDRINUSE",
+        syscall: "bind",
+        address: hostname,
+        port: udp.port,
+        message: `Failed to listen on UDP port ${udp.port} for HTTP/3`,
+      });
+      expect(getSystemErrorName(error.errno)).toBe("EADDRINUSE");
+    } finally {
+      udp.close();
+    }
+  });
+
+  // getaddrinfo() rejects the literal without a lookup. Only the Linux resolvers are known to do so.
+  test.skipIf(!isLinux)("an IPv6 literal whose zone names no interface throws EINVAL for the UDP bind", () => {
+    const hostname = "fe80::1%nosuchif0";
+    let error: any;
+    try {
+      Bun.serve({ hostname, port: 0, tls, http3: true, http1: false, fetch: () => new Response("x") }).stop(true);
+    } catch (e) {
+      error = e;
+    }
+    const { name, code, errno, syscall, address, port, message } = error ?? {};
+    expect({ name, code, errno, syscall, address, port, message }).toEqual({
+      name: "Error",
+      code: "EINVAL",
+      errno: -22,
+      syscall: "bind",
+      address: hostname,
+      port: 0,
+      message: "Failed to listen on UDP port 0 for HTTP/3",
+    });
+  });
+
+  // At the limit the lookup of a name fails, with the cause in errno. Only the Linux resolvers are known to do so.
+  test.skipIf(!isLinux)("a lookup that fails at the descriptor limit throws EMFILE for the UDP bind", async () => {
+    using dir = tempDir("serve-http3-emfile", {
+      "serve.js": /* js */ `
+        const fs = require("fs");
+        const tls = ${JSON.stringify(tls)};
+        const fetch = () => new Response("x");
+        const serve = options => Bun.serve({ port: 0, fetch, ...options }).stop(true);
+        // Loads what the calls below need while descriptors are free.
+        serve({ hostname: "127.0.0.1", tls, http3: true });
+        const held = [];
+        try {
+          for (;;) held.push(fs.openSync(process.execPath, "r"));
+        } catch (e) {
+          if (e.code !== "EMFILE") throw e;
+        }
+        const out = {};
+        for (const [name, options] of [["tcp", {}], ["udp", { tls, http3: true, http1: false }]]) {
+          try {
+            serve({ hostname: "localhost", ...options });
+            out[name] = "listening";
+          } catch ({ code, syscall, address, message }) {
+            out[name] = { code, syscall, address, message };
+          }
+        }
+        for (const fd of held) fs.closeSync(fd);
+        console.log(JSON.stringify(out));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: ["/bin/sh", "-c", 'ulimit -n 128 && exec "$@"', "sh", bunExe(), "serve.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      stdout: {
+        tcp: { code: "EMFILE", syscall: "listen", address: "localhost", message: expect.any(String) },
+        udp: {
+          code: "EMFILE",
+          syscall: "bind",
+          address: "localhost",
+          message: "Failed to listen on UDP port 0 for HTTP/3",
+        },
+      },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("validation: http3 without tls throws", async () => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", "Bun.serve({ port: 0, http3: true, fetch: () => new Response('x') })"],
@@ -697,7 +800,7 @@ describe.concurrent("Bun.serve HTTP/3", () => {
             } catch (e) {
               error = e;
             }
-            if (error?.code === "EADDRINUSE" && attempt < 5) {
+            if (error?.syscall === "listen" && attempt < 5) {
               udp.close();
               continue;
             }

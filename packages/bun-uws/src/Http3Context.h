@@ -141,9 +141,9 @@ struct Http3Context {
         }, method == "*" ? cd->router.LOW_PRIORITY : cd->router.MEDIUM_PRIORITY);
     }
 
-    us_quic_udp_t *listen(const char *host, int port, int flags) {
+    us_quic_udp_t *listen(const char *host, int port, int flags, int *error, int *dnsError) {
         return us_quic_socket_context_listen((us_quic_socket_context_t *) this,
-            host, port, flags, sizeof(Http3ResponseData));
+            host, port, flags, sizeof(Http3ResponseData), error, dnsError);
     }
 
     void shutdown() { us_quic_socket_context_shutdown((us_quic_socket_context_t *) this); }

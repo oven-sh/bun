@@ -1,9 +1,11 @@
 //! `us_quic_driver_t` and `us_quic_udp_t`, which every lsquic engine in Bun runs on. The HTTP/3 contexts use them from C, `node:quic` from here.
 
 use core::ffi::{c_char, c_int, c_void};
+use core::ptr::NonNull;
 
 use bun_boringssl_sys::SSL_CTX;
 
+use crate::app::ListenError;
 use crate::{Loop, udp};
 
 bun_opaque::opaque_ffi! {
@@ -43,10 +45,11 @@ unsafe extern "C" {
         host: *const c_char,
         port: c_int,
         flags: c_int,
-        err: *mut c_int,
+        error: *mut c_int,
+        dns_error: *mut c_int,
         on_data: udp::DataCb<Udp>,
         on_recv_error: udp::RecvErrorCb<Udp>,
-    ) -> *mut Udp;
+    ) -> Option<NonNull<Udp>>;
     safe fn us_quic_udp_owner(udp: &Udp) -> *mut c_void;
     safe fn us_quic_udp_socket(udp: &Udp) -> Option<&udp::Socket>;
     safe fn us_quic_udp_local(udp: &Udp) -> &udp::sockaddr_storage;
@@ -116,29 +119,31 @@ impl Driver {
         unsafe { us_quic_driver_set_ssl_ctx(self.as_mut_ptr(), ssl_ctx) }
     }
 
-    /// Binds a UDP socket to the NUL-terminated `host`. Its user data is the returned `Udp`. Null on failure, with the errno in `err`.
+    /// Binds a UDP socket to the NUL-terminated `host`. Its user data is the returned `Udp`.
     /// SAFETY: a callback does not use the `Udp` after `Driver::close`.
     pub unsafe fn create_udp<H: Fn(&udp::WithUser<Udp>, udp::Packets<'_>) + Copy + 'static>(
         &self,
         host: *const c_char,
         port: u16,
         flags: c_int,
-        err: &mut c_int,
         _on_data: H,
         on_recv_error: udp::RecvErrorCb<Udp>,
-    ) -> *mut Udp {
-        // SAFETY: caller contract. `err` is a valid out-param.
-        unsafe {
+    ) -> Result<NonNull<Udp>, ListenError> {
+        let mut failure = ListenError::default();
+        // SAFETY: caller contract. C writes `failure` during the call.
+        let udp = unsafe {
             us_quic_udp_create(
                 self.as_mut_ptr(),
                 host,
                 c_int::from(port),
                 flags,
-                err,
+                &raw mut failure.error,
+                &raw mut failure.dns_error,
                 udp::on_data::<Udp, H>,
                 on_recv_error,
             )
-        }
+        };
+        udp.ok_or(failure)
     }
 }
 

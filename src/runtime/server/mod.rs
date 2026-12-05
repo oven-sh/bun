@@ -1250,11 +1250,24 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
     }
 
-    pub(crate) fn on_h3_listen(&self, socket: Option<*mut uws_sys::h3::ListenSocket>) {
+    /// The UDP socket of the HTTP/3 listener did not bind to `port`.
+    #[cold]
+    fn on_h3_listen_failed(&self, port: u16, failure: uws_sys::app::ListenError) {
+        use crate::socket::uws_jsc::{ListenApi, ListenTarget, throw_listen_error};
+        let hostname = match &self.config.get().address {
+            server_config::Address::Tcp { hostname, .. } => {
+                hostname.as_ref().map(|hostname| hostname.as_bytes())
+            }
+            server_config::Address::Unix(_) => None,
+        };
+        let target = ListenTarget::Udp { hostname, port };
+        let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
+    }
+
+    pub(crate) fn on_h3_listen(&self, socket: *mut uws_sys::h3::ListenSocket) {
         if !Self::HAS_H3 {
             return;
         }
-        let Some(socket) = socket else { return };
         // S008: `h3::ListenSocket` is an `opaque_ffi!` ZST — safe deref.
         let port = bun_opaque::opaque_deref_mut(socket).get_local_port();
         self.h3_listener.set(Some(socket));
@@ -2073,31 +2086,28 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                                 None => port,
                             };
                             // S008: `h3::App` is an `opaque_ffi!` ZST — safe deref.
-                            bun_opaque::opaque_deref_mut(h3_app).listen_with_config(
-                                this,
-                                |s: &Self, ls: Option<&mut uws_sys::h3::ListenSocket>| {
-                                    s.on_h3_listen(ls.map(std::ptr::from_mut));
-                                },
+                            let listened = bun_opaque::opaque_deref_mut(h3_app).listen_with_config(
                                 &uws_sys::h3::ListenConfig {
                                     port: h3_port,
                                     host,
                                     options,
                                 },
                             );
-                            if this_ref.h3_listener.get().is_none() {
-                                // Only retry if TCP actually succeeded.
-                                if tcp
-                                    && port == 0
-                                    && refused_ports.len() < MAX_REFUSED_PORTS
-                                    && let Some(ls) = this_ref.listener.take()
-                                {
-                                    refused_ports.push(ls);
-                                    continue;
-                                }
-                                if !global.has_exception() {
-                                    let _ = global.throw(format_args!(
-                                        "Failed to listen on UDP port {h3_port} for HTTP/3"
-                                    ));
+                            match listened {
+                                Ok(socket) => this_ref.on_h3_listen(socket.as_ptr()),
+                                Err(failure) => {
+                                    // Only retry if TCP actually succeeded.
+                                    if tcp
+                                        && port == 0
+                                        && refused_ports.len() < MAX_REFUSED_PORTS
+                                        && let Some(ls) = this_ref.listener.take()
+                                    {
+                                        refused_ports.push(ls);
+                                        continue;
+                                    }
+                                    if !global.has_exception() {
+                                        this_ref.on_h3_listen_failed(h3_port, failure);
+                                    }
                                 }
                             }
                             if !tcp {

@@ -1127,7 +1127,7 @@ static void us_quic_release_pending_port(struct us_loop_t *loop, int port) {
     }
 }
 
-us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int port, int flags, int *err,
+us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int port, int flags, int *error, int *dns_error,
     void (*on_data)(struct us_udp_socket_t *, void *, int),
     void (*on_recv_error)(struct us_udp_socket_t *, int, int))
 {
@@ -1135,7 +1135,7 @@ us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int por
     if (!qu) return NULL;
     qu->driver = d;
     qu->udp = us_create_udp_socket(d->loop, on_data, us_quic_udp_on_drain, us_quic_udp_on_close,
-        on_recv_error, host, (unsigned short) port, flags, err, qu.get());
+        on_recv_error, host, (unsigned short) port, flags, error, dns_error, qu.get());
     if (!qu->udp) return NULL;
     us_quic_set_dontfrag(qu->udp);
 
@@ -1173,12 +1173,11 @@ lsquic_conn_t *us_quic_udp_connect(us_quic_udp_t *qu, lsquic_engine_t *engine, c
 
 us_quic_udp_t *us_quic_socket_context_listen(
     us_quic_socket_context_t *ctx, const char *host, int port, int flags,
-    unsigned int stream_ext_size)
+    unsigned int stream_ext_size, int *error, int *dns_error)
 {
     ctx->stream_ext_size = stream_ext_size;
     us_quic_release_pending_port(ctx->driver->loop, port);
-    int err = 0;
-    return us_quic_udp_create(ctx->driver, host, port, flags, &err, us_quic_udp_on_data, NULL);
+    return us_quic_udp_create(ctx->driver, host, port, flags, error, dns_error, us_quic_udp_on_data, NULL);
 }
 
 void us_quic_listen_socket_close(us_quic_udp_t *ls) {
@@ -1540,10 +1539,10 @@ us_quic_socket_context_t *us_create_quic_client_context(
  * and refuse v6 connects. The endpoint lives for the context's lifetime. */
 static us_quic_udp_t *us_quic_client_endpoint(us_quic_socket_context_t *ctx) {
     if (ctx->client_udp) return ctx->client_udp;
-    int err = 0;
-    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, 0, &err, us_quic_udp_on_data, NULL);
+    int error = 0, dns_error = 0;
+    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, 0, &error, &dns_error, us_quic_udp_on_data, NULL);
     if (!ctx->client_udp)
-        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, 0, &err, us_quic_udp_on_data, NULL);
+        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, 0, &error, &dns_error, us_quic_udp_on_data, NULL);
     return ctx->client_udp;
 }
 

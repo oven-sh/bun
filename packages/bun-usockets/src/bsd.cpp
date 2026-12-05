@@ -1490,15 +1490,15 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int 
     return fd.release();
 }
 
-us_fd_t bsd_create_listen_socket(const char *host, int port, int options, int* error, int* dns_error) {
-    bsd_winsock_ensure();
+/* Looks up the addresses that a listener or a UDP socket for `host` can bind. On failure it returns false, with the
+ * out-params as us_socket_group_listen describes them. */
+static bool bsd_lookup_bind_addresses(const char *host, int port, int socktype, bsd_addrinfo_ptr *result, int *error, int *dns_error) {
     struct addrinfo hints;
-    bsd_addrinfo_ptr result;
     memset(&hints, 0, sizeof(struct addrinfo));
 
     hints.ai_flags = AI_PASSIVE;
     hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_socktype = socktype;
 
     char port_string[16];
     snprintf(port_string, 16, "%d", port);
@@ -1506,29 +1506,38 @@ us_fd_t bsd_create_listen_socket(const char *host, int port, int options, int* e
 #ifndef _WIN32
     errno = 0;
 #endif
-    int gai = bsd_getaddrinfo(host, port_string, &hints, &result);
-    if (gai != 0) {
+    int gai = bsd_getaddrinfo(host, port_string, &hints, result);
+    if (gai == 0) {
+        return true;
+    }
 #ifndef _WIN32
-        /* At the descriptor limit glibc answers EAI_NONAME or EAI_SYSTEM, with the cause in errno. */
-        if (errno != 0 && (gai == EAI_SYSTEM || errno == EMFILE || errno == ENFILE)) {
-            *error = errno;
-            return {};
-        }
-        /* With no cause in errno, Node reports ENOTFOUND. */
-        if (gai == EAI_SYSTEM) {
-            gai = EAI_NONAME;
-        }
+    /* At the descriptor limit glibc answers EAI_NONAME or EAI_SYSTEM, with the cause in errno. */
+    if (errno != 0 && (gai == EAI_SYSTEM || errno == EMFILE || errno == ENFILE)) {
+        *error = errno;
+        return false;
+    }
+    /* With no cause in errno, Node reports ENOTFOUND. */
+    if (gai == EAI_SYSTEM) {
+        gai = EAI_NONAME;
+    }
 #endif
-        if (host && strchr(host, ':')) {
-            /* An IPv6 literal needs no lookup. It fails when its %zone names no interface. */
+    if (host && strchr(host, ':')) {
+        /* An IPv6 literal needs no lookup. It fails when its %zone names no interface. */
 #ifdef _WIN32
-            *error = WSAEINVAL;
+        *error = WSAEINVAL;
 #else
-            *error = EINVAL;
+        *error = EINVAL;
 #endif
-            return {};
-        }
-        *dns_error = gai;
+        return false;
+    }
+    *dns_error = gai;
+    return false;
+}
+
+us_fd_t bsd_create_listen_socket(const char *host, int port, int options, int* error, int* dns_error) {
+    bsd_winsock_ensure();
+    bsd_addrinfo_ptr result;
+    if (!bsd_lookup_bind_addresses(host, port, SOCK_STREAM, &result, error, dns_error)) {
         return {};
     }
 
@@ -1911,28 +1920,10 @@ int bsd_bind_udp_fd(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int
     return 0;
 }
 
-us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err) {
+us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *error, int *dns_error) {
     bsd_winsock_ensure();
-    if (err != NULL) {
-        *err = 0;
-    }
-
-    struct addrinfo hints;
     bsd_addrinfo_ptr result;
-    memset(&hints, 0, sizeof(struct addrinfo));
-
-    hints.ai_flags = AI_PASSIVE;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-
-    char port_string[16];
-    snprintf(port_string, 16, "%d", port);
-
-    int gai_result = bsd_getaddrinfo(host, port_string, &hints, &result);
-    if (gai_result != 0) {
-        if (err != NULL) {
-            *err = -gai_result;
-        }
+    if (!bsd_lookup_bind_addresses(host, port, SOCK_DGRAM, &result, error, dns_error)) {
         return {};
     }
 
@@ -1940,14 +1931,14 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err)
     struct addrinfo *listenAddr = NULL;
     for (struct addrinfo *a = result.get(); a && !listenFd; a = a->ai_next) {
         if (a->ai_family == AF_INET6) {
-            listenFd = us_fd_t{bsd_create_socket(a->ai_family, a->ai_socktype, a->ai_protocol, err)};
+            listenFd = us_fd_t{bsd_create_socket(a->ai_family, a->ai_socktype, a->ai_protocol, error)};
             listenAddr = a;
         }
     }
 
     for (struct addrinfo *a = result.get(); a && !listenFd; a = a->ai_next) {
         if (a->ai_family == AF_INET) {
-            listenFd = us_fd_t{bsd_create_socket(a->ai_family, a->ai_socktype, a->ai_protocol, err)};
+            listenFd = us_fd_t{bsd_create_socket(a->ai_family, a->ai_socktype, a->ai_protocol, error)};
             listenAddr = a;
         }
     }
@@ -1957,13 +1948,11 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err)
     }
 
     if (bsd_set_reuse(listenFd.get(), options) != 0) {
-        if (err != NULL) {
 #ifdef _WIN32
-            *err = WSAGetLastError();
+        *error = WSAGetLastError();
 #else
-            *err = errno;
+        *error = errno;
 #endif
-        }
         return {};
     }
 
@@ -1971,9 +1960,7 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err)
     if (listenAddr->ai_family == AF_INET6) {
         int enabled = (options & LIBUS_SOCKET_IPV6_ONLY) != 0;
         if (setsockopt(listenFd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)) != 0) {
-            if (err != NULL) {
-                *err = LIBUS_ERR;
-            }
+            *error = LIBUS_ERR;
             return {};
         }
     }
@@ -1983,19 +1970,14 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err)
 
     /* We bind here as well */
     if (bind(listenFd.get(), listenAddr->ai_addr, (socklen_t) listenAddr->ai_addrlen)) {
-        if (err != NULL) {
 #ifdef _WIN32
-            *err = WSAGetLastError();
+        *error = WSAGetLastError();
 #else
-            *err = errno;
+        *error = errno;
 #endif
-        }
         return {};
     }
 
-    if (err != NULL) {
-        *err = 0;
-    }
     return listenFd;
 }
 

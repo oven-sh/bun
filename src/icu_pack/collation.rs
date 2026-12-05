@@ -455,7 +455,7 @@ fn untailored(unit: u32, root: &BTreeMap<u32, u32>) -> u32 {
 }
 
 /// Returns the entry that leads to the block from `first` on.
-fn add_block(values: &mut Vec<u32>, first: u32, value: impl Fn(u32) -> u32) -> u16 {
+fn add_block(values: &mut Vec<u32>, first: u32, value: &dyn Fn(u32) -> u32) -> u16 {
     use trie::{BLOCK_LENGTH, GRANULARITY};
     let block: [_; BLOCK_LENGTH] = std::array::from_fn(|i| value(first + i as u32));
     let known = (values.array_windows().step_by(GRANULARITY)).position(|it| *it == block);
@@ -476,7 +476,7 @@ fn write_root_trie(root: &BTreeMap<u32, u32>) -> [Vec<u8>; 3] {
         _ if is_han(c) => 0,
         ce32 => ce32.unwrap_or(&UNASSIGNED).wrapping_sub(LAZY_CE32),
     };
-    let mut add = |first| add_block(&mut values, first, value);
+    let mut add = |first| add_block(&mut values, first, &value);
     let [fallback, unassigned] =
         [FALLBACK_BLOCK, UNASSIGNED_BLOCK].map(|it| (it / GRANULARITY) as u16);
     let mut index: Vec<_> = (0..0x10000).step_by(BLOCK_LENGTH).map(&mut add).collect();
@@ -502,7 +502,7 @@ fn write_trie(own: &BTreeMap<u32, u32>, hangul: usize, root: &BTreeMap<u32, u32>
         own => (own.copied().unwrap_or_else(|| untailored(unit, root))).wrapping_sub(LAZY_CE32),
     };
     let blocks = (0..(BMP_INDEX_LENGTH as u32) << BLOCK_SHIFT).step_by(BLOCK_LENGTH);
-    let mut index: Vec<_> = (blocks.map(|it| add_block(&mut values, it, value))).collect();
+    let mut index: Vec<_> = (blocks.map(|it| add_block(&mut values, it, &value))).collect();
     for first in UNIFIED_HAN.step_by(BLOCK_LENGTH) {
         if (own
             .range(first as u32..(first + BLOCK_LENGTH) as u32)

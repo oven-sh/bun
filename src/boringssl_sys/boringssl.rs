@@ -98,6 +98,14 @@ pub struct EVP_MD {
     _p: [usize; 0],
 }
 opaque!(
+    /// `struct evp_cipher_st` (`typedef ... EVP_CIPHER`).
+    EVP_CIPHER
+);
+opaque!(
+    /// `struct evp_cipher_ctx_st` (`typedef ... EVP_CIPHER_CTX`).
+    EVP_CIPHER_CTX
+);
+opaque!(
     /// `struct ssl_st` (`typedef ... SSL`). A `&SSL` can change under its holder, so getters that lend take `&mut SSL`.
     SSL
 );
@@ -1252,6 +1260,28 @@ unsafe extern "C" {
         digest: *const EVP_MD,
         key_len: usize,
         out_key: *mut u8,
+    ) -> c_int;
+
+    // ── AES ──────────────────────────────────────────────────────────────
+    pub(crate) safe fn EVP_aes_128_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_aes_192_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_aes_256_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_CIPHER_CTX_new() -> *mut EVP_CIPHER_CTX;
+    pub(crate) fn EVP_CIPHER_CTX_free(ctx: *mut EVP_CIPHER_CTX);
+    pub(crate) fn EVP_EncryptInit_ex(
+        ctx: *mut EVP_CIPHER_CTX,
+        cipher: *const EVP_CIPHER,
+        engine: *mut ENGINE,
+        key: *const u8,
+        iv: *const u8,
+    ) -> c_int;
+    pub(crate) fn EVP_EncryptUpdate_ex(
+        ctx: *mut EVP_CIPHER_CTX,
+        out: *mut u8,
+        out_len: &mut usize,
+        max_out_len: usize,
+        input: *const u8,
+        input_len: usize,
     ) -> c_int;
 
     // ── RSA / PEM ────────────────────────────────────────────────────────

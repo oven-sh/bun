@@ -18,6 +18,9 @@ class GlobalObject;
 
 namespace Bun {
 
+class RejectionHandlersScope;
+class OutsideRejectionHandlersScope;
+
 // Zig::GlobalObject::m_aboutToBeNotifiedRejectedPromises. Only the JS thread writes, under owner->cellLock(); the GC thread visits.
 class RejectedPromiseQueue {
 public:
@@ -51,6 +54,11 @@ private:
     WTF::Vector<Entry> m_held;
     // Promises reported as unhandled. Weak: a reported promise that dies leaves it.
     JSC::WriteBarrier<JSC::JSWeakSet> m_reported;
+
+    friend class RejectionHandlersScope;
+    friend class OutsideRejectionHandlersScope;
+    // The innermost one on the stack; null outside handleRejectedPromises()'s calls of a rejection's handlers.
+    RejectionHandlersScope* m_handlersScope { nullptr };
 };
 
 // handleRejectedPromises(): the handlers of an unhandled rejection ('unhandledRejection', and what the

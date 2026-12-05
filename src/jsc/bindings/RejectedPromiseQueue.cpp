@@ -87,23 +87,23 @@ template void RejectedPromiseQueue::visit(JSC::JSCell*, JSC::SlotVisitor&);
 
 RejectionHandlersScope::RejectionHandlersScope(Zig::GlobalObject* globalObject, JSC::JSValue asyncContext)
     : m_globalObject(globalObject)
-    , m_outer(globalObject->m_rejectionHandlersScope)
+    , m_outer(globalObject->rejectedPromises().m_handlersScope)
     , m_previous(globalObject->m_asyncContextData.get()->getInternalField(0))
 {
     globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
-    globalObject->m_rejectionHandlersScope = this;
+    globalObject->rejectedPromises().m_handlersScope = this;
 }
 
 RejectionHandlersScope::~RejectionHandlersScope()
 {
-    m_globalObject->m_rejectionHandlersScope = m_outer;
+    m_globalObject->rejectedPromises().m_handlersScope = m_outer;
     m_globalObject->m_asyncContextData.get()->putInternalField(m_globalObject->vm(), 0, m_previous);
 }
 
 OutsideRejectionHandlersScope::OutsideRejectionHandlersScope(JSC::JSGlobalObject* lexicalGlobalObject)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto* handlersScope = globalObject->m_rejectionHandlersScope;
+    auto* handlersScope = globalObject->rejectedPromises().m_handlersScope;
     if (!handlersScope) [[likely]]
         return;
     m_globalObject = globalObject;
@@ -112,14 +112,14 @@ OutsideRejectionHandlersScope::OutsideRejectionHandlersScope(JSC::JSGlobalObject
     m_handlersContext = asyncContextData->getInternalField(0);
     asyncContextData->putInternalField(globalObject->vm(), 0, handlersScope->m_previous);
     // What the report runs is not one of the rejection's handlers.
-    globalObject->m_rejectionHandlersScope = nullptr;
+    globalObject->rejectedPromises().m_handlersScope = nullptr;
 }
 
 OutsideRejectionHandlersScope::~OutsideRejectionHandlersScope()
 {
     if (!m_globalObject) [[likely]]
         return;
-    m_globalObject->m_rejectionHandlersScope = m_handlersScope;
+    m_globalObject->rejectedPromises().m_handlersScope = m_handlersScope;
     m_globalObject->m_asyncContextData.get()->putInternalField(m_globalObject->vm(), 0, m_handlersContext);
 }
 

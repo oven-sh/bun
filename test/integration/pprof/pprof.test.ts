@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, canBuildNodeAddons, isBroken, isMusl, isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 // pprof (google/pprof-nodejs) ships no prebuilds: its nan addon is compiled
@@ -10,13 +11,11 @@ import { join } from "node:path";
 // overloads on every platform.
 describe.skipIf(!canBuildNodeAddons() || isWindows).todoIf(isBroken && isMusl)("pprof", () => {
   test("time.profile() returns a profile with samples", async () => {
+    // bun.lock pins every version (#49769). `bun install --lockfile-only --minimum-release-age=259200` writes it.
+    const fixture = join(import.meta.dir, "fixture");
     using dir = tempDir("pprof", {
-      "package.json": JSON.stringify({
-        name: "pprof-fixture",
-        version: "0.0.0",
-        dependencies: { pprof: "5.0.0" },
-        devDependencies: { "node-gyp": "~11.2.0" },
-      }),
+      "package.json": readFileSync(join(fixture, "package.json")),
+      "bun.lock": readFileSync(join(fixture, "bun.lock")),
       "index.mjs": /* js */ `
         import pprof from "pprof";
 
@@ -61,7 +60,7 @@ describe.skipIf(!canBuildNodeAddons() || isWindows).todoIf(isBroken && isMusl)("
 
     {
       await using install = Bun.spawn({
-        cmd: [bunExe(), "install", "--ignore-scripts"],
+        cmd: [bunExe(), "install", "--frozen-lockfile", "--ignore-scripts"],
         env: bunEnv,
         cwd: String(dir),
         stdout: "pipe",

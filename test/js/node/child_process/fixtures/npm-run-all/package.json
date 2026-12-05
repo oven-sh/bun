@@ -1,0 +1,13 @@
+{
+  "name": "npm-run-all-test",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "all": "run-p echo-hello echo-world",
+    "echo-hello": "echo hello",
+    "echo-world": "echo world"
+  },
+  "devDependencies": {
+    "npm-run-all": "4.1.5"
+  }
+}

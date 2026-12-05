@@ -1488,27 +1488,12 @@ it("should call close and exit before process exits", async () => {
 });
 
 it("it accepts stdio passthrough", async () => {
-  const package_dir = tmpdirSync();
-
-  await fs.promises.writeFile(
-    path.join(package_dir, "package.json"),
-    JSON.stringify({
-      "name": "npm-run-all-test",
-      "version": "1.0.0",
-      "type": "module",
-      "scripts": {
-        "all": "run-p echo-hello echo-world",
-        "echo-hello": "echo hello",
-        "echo-world": "echo world",
-      },
-      "devDependencies": {
-        "npm-run-all": "4.1.5",
-      },
-    }),
-  );
+  // bun.lock pins every version (#49769). `bun install --lockfile-only --minimum-release-age=259200` writes it.
+  using dir = tempDir("npm-run-all", path.join(import.meta.dir, "fixtures", "npm-run-all"));
+  const package_dir = String(dir);
 
   await using installProc = Bun.spawn({
-    cmd: [bunExe(), "install"],
+    cmd: [bunExe(), "install", "--frozen-lockfile"],
     cwd: package_dir,
     stdio: ["inherit", "pipe", "pipe"],
     env: bunEnv,
